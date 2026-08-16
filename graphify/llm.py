@@ -481,6 +481,26 @@ def _no_window_kwargs() -> dict:
     return {}
 
 
+def _claude_cli_bare_args() -> list[str]:
+    """``--bare`` for `claude -p`, opt-in via GRAPHIFY_CLAUDE_CLI_BARE=1.
+
+    Each `claude -p` spawn (one per extraction chunk, plus one per community
+    label) boots a full Claude Code session with the user's global config,
+    including SessionStart/SessionEnd hooks and plugins. For an unattended
+    extraction pipeline this is pure overhead, and worse: a failing or
+    cancelled SessionEnd hook can flip the process exit code to nonzero, so a
+    chunk whose extraction actually succeeded gets recorded as a hook
+    failure instead (#2693). `--bare` skips auto-discovery of hooks, skills,
+    plugins, MCP servers, auto memory, and CLAUDE.md for that one spawn — it
+    does not touch the user's global config, and does not affect the
+    subscription/OAuth auth graphify's claude-cli backend relies on.
+
+    Opt-in and off by default: existing users may rely on their hooks firing
+    for every session, including these ones.
+    """
+    return ["--bare"] if os.environ.get("GRAPHIFY_CLAUDE_CLI_BARE", "").strip() == "1" else []
+
+
 def _resolve_api_timeout(default: float = 600.0) -> float:
     """Honour GRAPHIFY_API_TIMEOUT env var override, else use default (seconds)."""
     raw = os.environ.get("GRAPHIFY_API_TIMEOUT", "").strip()
@@ -1965,7 +1985,10 @@ def _claude_cli_args(command: str) -> list[str]:
         extra = shlex.split(os.environ.get("GRAPHIFY_CLAUDE_CLI_ARGS", ""))
     except ValueError as exc:
         raise ValueError(f"Invalid GRAPHIFY_CLAUDE_CLI_ARGS: {exc}") from exc
-    return [command, "-p", "--output-format", "json", "--no-session-persistence", *extra]
+    return [
+        command, "-p", "--output-format", "json", "--no-session-persistence",
+        *_claude_cli_bare_args(), *extra,
+    ]
 
 
 def _call_claude_cli(user_message: str, max_tokens: int = 8192, *, deep_mode: bool = False, images: list[_ImageRef] | None = None) -> dict:
