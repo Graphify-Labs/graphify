@@ -391,6 +391,54 @@ def _with_hint(nudge: str, terms: "list[str] | None" = None, rel_file: "str | No
         return nudge
 
 
+def _parse_graph_option(args: list[str]) -> "tuple[str, bool, list[str]]":
+    """Strip the --graph selection out of ``args``.
+
+    Returns ``(graph_path, graph_given, remaining)``. ``remaining`` keeps every
+    other token in order so each command can run its own flag loop over it
+    (``--budget``/``--context``, ``--depth``/``--relation``,
+    ``--directed``/``--undirected``).
+
+    query/path/explain/affected each grew their own copy of this parsing in two
+    different styles, and only ``affected`` ever handled the ``--graph=PATH``
+    form — the others silently dropped the token, so an explicitly selected
+    graph was ignored and the user queried the default graph with no warning.
+    A valueless ``--graph`` (trailing, or the empty ``--graph=``) was likewise
+    silently dropped; it now exits 2, because an empty path resolves to the
+    cwd — a directory — which only two of the four commands guard with a .json
+    suffix check. One parser keeps the four surfaces honest.
+
+    ``graph_given`` is unused by the callers today but is part of the contract:
+    a later ``--cluster`` option needs it for its mutual-exclusion check.
+    """
+    graph_path = _default_graph_path()
+    graph_given = False
+    remaining: list[str] = []
+    i = 0
+    while i < len(args):
+        arg = args[i]
+        value: "str | None" = None
+        if arg == "--graph":
+            if i + 1 < len(args):
+                value = args[i + 1]
+                i += 2
+            else:
+                i += 1
+        elif arg.startswith("--graph="):
+            value = arg.split("=", 1)[1]
+            i += 1
+        else:
+            remaining.append(arg)
+            i += 1
+            continue
+        if not value:
+            print("error: --graph requires a path", file=sys.stderr)
+            sys.exit(2)
+        graph_path = value
+        graph_given = True
+    return graph_path, graph_given, remaining
+
+
 def _stamped_manifest_files(
     files_by_type: dict[str, list[str]],
     sem_result: dict,
@@ -2246,12 +2294,11 @@ def dispatch_command(cmd: str) -> None:
             demote_docs_flag = True
         budget: int | None = None
         depth: int | None = None
-        graph_path = _default_graph_path()
         context_filters: list[str] = []
         seeds: list[str] = []
         exclusions: list[re.Pattern[str]] = []
         no_tests = False
-        args = sys.argv[3:]
+        graph_path, _graph_given, args = _parse_graph_option(sys.argv[3:])
         i = 0
         while i < len(args):
             if args[i] in ("--no-doc-demotion", "--no-demote-docs"):
@@ -2322,9 +2369,6 @@ def dispatch_command(cmd: str) -> None:
                 # Fail closed: a --seed with no value must not quietly become a keyword query.
                 print("error: --seed needs a value (node id, label or file path)", file=sys.stderr)
                 sys.exit(1)
-            elif args[i] == "--graph" and i + 1 < len(args):
-                graph_path = args[i + 1]
-                i += 2
             else:
                 i += 1
         gp = Path(graph_path).resolve()
@@ -2451,19 +2495,12 @@ def dispatch_command(cmd: str) -> None:
             resolve_seed_outcome,
         )
         query = sys.argv[2]
-        graph_path = _default_graph_path()
         depth = 2
         relations: list[str] = []
-        args = sys.argv[3:]
+        graph_path, _graph_given, args = _parse_graph_option(sys.argv[3:])
         i = 0
         while i < len(args):
-            if args[i] == "--graph" and i + 1 < len(args):
-                graph_path = args[i + 1]
-                i += 2
-            elif args[i].startswith("--graph="):
-                graph_path = args[i].split("=", 1)[1]
-                i += 1
-            elif args[i] == "--depth" and i + 1 < len(args):
+            if args[i] == "--depth" and i + 1 < len(args):
                 try:
                     depth = int(args[i + 1])
                 except ValueError:
@@ -2773,13 +2810,10 @@ def dispatch_command(cmd: str) -> None:
 
         source_label = sys.argv[2]
         target_label = sys.argv[3]
-        graph_path = _default_graph_path()
-        args = sys.argv[4:]
+        graph_path, _graph_given, args = _parse_graph_option(sys.argv[4:])
         direction_flag = None
-        for i, a in enumerate(args):
-            if a == "--graph" and i + 1 < len(args):
-                graph_path = args[i + 1]
-            elif a == "--directed":
+        for a in args:
+            if a == "--directed":
                 if direction_flag == "undirected":
                     print(
                         "error: --directed and --undirected are mutually exclusive",
@@ -2966,12 +3000,8 @@ def dispatch_command(cmd: str) -> None:
         from graphify.serve import _confidence_tag, _is_ambiguity_refusal, _resolve_single_node
 
         label = sys.argv[2]
-        graph_path = _default_graph_path()
-        args = sys.argv[3:]
+        graph_path, _graph_given, args = _parse_graph_option(sys.argv[3:])
         show_all = "--all" in args
-        for i, a in enumerate(args):
-            if a == "--graph" and i + 1 < len(args):
-                graph_path = args[i + 1]
         gp = Path(graph_path).resolve()
         G = _load_cli_graph(gp)
         nid, refusal = _resolve_single_node(G, label)
