@@ -3006,9 +3006,12 @@ def save_manifest(
     --code-only doc rows). When this argument is set, two or more absolute
     keys that share a directory prefix and match relative keys this save writes
     are a previous checkout and are dropped (#3581). A single include row stays.
-    Callers saving a SUBSET of files (changed_paths hooks, skill runbooks, #917)
-    must leave this None so their untouched rows, including out-of-root rows,
-    are preserved.
+    Out-of-root entries are otherwise never pruned merely for being outside
+    the current scan (they were never walked by detect, so their absence
+    from the corpus is not exclusion evidence) — only when the file no
+    longer exists on disk at all (#3426). Callers saving a SUBSET of files
+    (changed_paths hooks, skill runbooks, #917) must leave this None so
+    their untouched rows, including out-of-root rows, are preserved.
 
     ``clear_semantic`` (#1948): files that were dispatched this run but
     produced no stamped output (e.g. the LLM omitted their chunk on a
@@ -3163,6 +3166,15 @@ def save_manifest(
         stale_checkout = _previous_checkout_absolute_keys(
             existing.keys(), storage_root, new_rels
         )
+    #
+    # A review finding pointed out that _in_root(f) alone leaves an
+    # out-of-root row (a merged/foreign corpus entry, or a root that could
+    # not be resolved) permanently unpruned even on a full scan, since
+    # _in_root() fails open for exactly those paths. A full scan is still
+    # the same safe reconciliation point detect_incremental() already had
+    # its chance to report against this run, so an out-of-root row whose
+    # file no longer exists on disk is pruned here too — never on a
+    # partial/subset save, matching the in-root case above.
     manifest: dict[str, dict] = {}
     for f, entry in existing.items():
         normalised = _normalise_entry(entry)
@@ -3170,8 +3182,17 @@ def save_manifest(
             continue
         if f in stale_checkout:
             continue  # previous checkout copied with graphify-out (#3581)
-        if scan_set is not None and not _in_scan(f) and _in_root(f):
-            continue  # excluded-or-deleted, not in this scan: drop the stale row (#1908)
+        if scan_set is not None and not _in_scan(f):
+            if _in_root(f):
+                continue  # excluded-or-deleted, not in this scan: drop the stale row (#1908)
+            try:
+                out_of_root_gone = not Path(f).exists()
+            except OSError:
+                # Cannot tell: fail open and keep the row, matching _in_root's
+                # own "cannot tell in-root from out-of-root" fail-open rule.
+                out_of_root_gone = False
+            if out_of_root_gone:
+                continue  # out-of-root deletion: safe to prune on a full scan
         if clear_ast_set is not None and _in_clear_ast(f):
             # AST failure this run (missing extra / zero nodes, #2543): blank
             # both hashes so either detect_incremental kind re-queues. A genuine
