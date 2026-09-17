@@ -235,10 +235,10 @@ Both bounds matter. The line bound is not only about the 2000-line Read cap: a s
 Wait for all subagents. For each result:
 - Check that `graphify-out/.graphify_chunk_NN.json` exists on disk — this is the success signal
 - If the file exists and contains valid JSON with `nodes` and `edges`, include it and save to cache
-- If the file is missing, the subagent was likely dispatched as read-only (Explore type) — print a warning: "chunk N missing from disk — subagent may have been read-only. Re-run with @@WRITER_AGENT@@." Do not silently skip.
+- If the file is missing, the subagent was likely dispatched as a read-only type (e.g. Explore) — print a warning: "chunk N missing from disk — subagent may have been dispatched without Write and Bash access. Re-run with a subagent type that has both (@@WRITER_AGENT@@ by default)." Do not silently skip.
 - If a subagent failed or returned invalid JSON, print a warning and skip that chunk - do not abort
 
-If more than half the chunks failed or are missing, stop and tell the user to re-run and ensure @@WRITER_AGENT_ARG@@ is used.
+If more than half the chunks failed or are missing, stop and tell the user to re-run using a subagent type that has Write and Bash access (@@WRITER_AGENT_ARG@@ by default; any host-permitted type with those two tools otherwise).
 
 **Step B3.5 - Verify each reported file was actually read to its end**
 
@@ -282,7 +282,6 @@ elif not unread:
 ```
 
 Tell the user which files came up short and what was lost (the line counts are printed above). The nodes already extracted for those files are kept - they are still true - but the file is cached as partial and left unstamped in the manifest below, so the next `--update` re-dispatches it and replace-on-re-extract swaps the partial node set for a complete one. This is the same mechanism the library path uses for a truncated LLM response (#933, #1950), so both paths now recover instead of silently keeping a half-read file forever. A dispatched file with no coverage entry, or 0, was never opened, so whatever its chunk holds for it was guessed from its name: those items are dropped and the file is flagged the same way (#2225).
-
 Merge all chunk files into `.graphify_semantic_new.json`. **After each Agent call completes, read the real token counts from the Agent tool result's `usage` field and write them back into the chunk JSON before merging** — the chunk JSON itself always has placeholder zeros. Then run:
 ```bash
 $(cat graphify-out/.graphify_python) -c "
