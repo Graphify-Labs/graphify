@@ -200,6 +200,8 @@ class Project:
         self.out = root / "graphify-out"
         self.out.mkdir(parents=True, exist_ok=True)
         (self.out / ".graphify_python").write_text(sys.executable, encoding="utf-8")
+        # Step 1 records the scan root here; every block reads it back (#4762).
+        (self.out / ".graphify_root").write_text(".", encoding="utf-8")
         # keep it out of the scanned corpus: detect() ignores graphify-out/
         self.spec = self.out / "extraction-spec.md"
         self.spec.write_text("extraction prompt fixture\n", encoding="utf-8")
@@ -243,7 +245,18 @@ class Project:
 
     def block(self, name: str) -> None:
         subprocess.run(
-            ["bash", "-e", "-c", POLICY_BODIES[self.policy][name].replace("INPUT_PATH", ".")],
+            ["bash", "-e", "-c", POLICY_BODIES[self.policy][name]],
+            cwd=self.root,
+            env=self._env(),
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+
+    def real(self, name: str) -> None:
+        """Run the rendered block exactly as shipped, with no policy injected."""
+        subprocess.run(
+            ["bash", "-e", "-c", BODIES[name]],
             cwd=self.root,
             env=self._env(),
             check=True,
@@ -568,11 +581,19 @@ def test_edit_site_and_state_budget():
     # 'delete' changes no reader: it only removes a file before it can be read.
     delete_sites = core.count("for stale in Path('graphify-out').glob('.graphify_chunk_*.json')")
     assert delete_sites == 1, "B0's existing stale-file cleanup is the natural home"
-    assert "graphify_partial" not in update_md, (
-        "the --update runbook now mentions the partial list: a start hook was "
-        "shipped, so re-point this harness at the shipped fix instead of the "
-        "simulated 'delete' policy"
+    b0 = BODIES["b0"]
+    assert "Path('graphify-out/.graphify_partial.txt').unlink(missing_ok=True)" in b0, (
+        "B0 must drop the partial list before B3.5 can rewrite it (#4814)"
     )
+    # The update runbook stops before Step 9, so it needs its own start hook.
+    assert "Path('graphify-out/.graphify_partial.txt').unlink(missing_ok=True)" in update_md, (
+        "the --update runbook can write the partial list but never cleans it up"
+    )
+    assert update_md.index(
+        "Path('graphify-out/.graphify_partial.txt').unlink(missing_ok=True)"
+    ) < update_md.index(
+        "detect_incremental("
+    ), "the update's start hook must run before its extraction pipeline"
 
     # 'runid' must touch every reader of the file, not just Step 9.
     b3_cache = next(b for b in _bash_blocks(core) if "partial_source_files=partial" in b)
@@ -592,6 +613,34 @@ def test_edit_site_and_state_budget():
     )
 
 
+def test_the_shipped_runbook_drops_a_stale_list_before_step9(tmp_path):
+    """End-to-end regression for #4814, against the real fragments (no policy shim).
+
+    Reproduction from the issue: an --update left a list naming a doc, then a
+    full build served that doc in full from the semantic cache (so B3.5 never ran
+    and the list was never rewritten). Step 9 must stamp the doc, because this
+    build had it whole.
+    """
+    project = Project(tmp_path, "baseline")  # 'baseline' never touches the real B0 body
+    doc = project.add_doc("long.md")
+    (project.out / ".graphify_partial.txt").write_text(doc + "\n", encoding="utf-8")
+    project.seed_cache([doc])
+    project.detect()
+
+    project.real("b0")  # the shipped B0 must clear the stale list
+    assert not (project.out / ".graphify_partial.txt").exists(), (
+        "B0 left a stale partial list in place; Step 9 would read it as this run's"
+    )
+
+    # The cache hit means B3.5 never runs, so the list stays absent through Step 9.
+    project.write_extract([doc], full=True)
+    project.real("step9")
+    assert project.next_update_queue() == set(), (
+        "#4814 reproduced against the shipped fragments: a doc served in full is "
+        "re-queued because of a stale partial list"
+    )
+
+
 def _update_manifest_tail() -> str:
     """The real manifest-save tail of the --update runbook, from the rendered reference."""
     arts = gen.render_all(gen.load_platforms(), only="claude")
@@ -606,14 +655,12 @@ def _update_manifest_tail() -> str:
     return tail[:-1]
 
 
-def test_a_half_read_doc_on_the_update_path_is_still_stamped(tmp_path):
-    """The sibling gap, measured: --update's own manifest save passes no partial set.
+def test_a_half_read_doc_on_the_update_path_is_not_stamped(tmp_path):
+    """The sibling gap (#4807): --update's own manifest save honours the partial set.
 
     An update stops before Step 9, so it stamps through the merge block in
-    ``references/update.md``. That call has no ``partial_source_files``, so a
-    doc B3.5 just flagged partial is stamped anyway and never retried.
-    Whichever #4814 fix is chosen must be paired with this one-line change; this
-    test pins today's behaviour so the pairing cannot be forgotten.
+    ``references/update.md``. A doc B3.5 just flagged partial must stay unstamped
+    there too, or it is never retried.
     """
     project = Project(tmp_path, "delete")  # the candidate the scoreboard picks
     doc = project.add_doc("long.md")
@@ -641,15 +688,14 @@ def test_a_half_read_doc_on_the_update_path_is_still_stamped(tmp_path):
     project.py(
         "import json\nfrom pathlib import Path\n"
         "from graphify.detect import save_manifest\n"
+        "INPUT_PATH = '.'\n"
         "incremental = json.loads(Path('graphify-out/.graphify_incremental.json').read_text())\n"
         "new_extraction = json.loads(Path('graphify-out/.graphify_extract.json').read_text())\n"
-        + _update_manifest_tail().replace("INPUT_PATH", ".")
+        + _update_manifest_tail()
     )
 
-    # Today: the half-read doc is stamped, so the next --update drops it.
-    assert project.next_update_queue() == set(), (
-        "the update path now honours its own partial list - remove this pin and "
-        "add the scenario to the scoreboard"
+    assert project.next_update_queue() == {doc}, (
+        "a half-read doc was stamped by the update path and will never be retried"
     )
 
 
