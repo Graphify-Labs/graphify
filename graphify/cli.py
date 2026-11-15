@@ -5577,6 +5577,10 @@ def dispatch_command(cmd: str) -> None:
                                     "min_arity",
                                     "variadic",
                                     "signature",
+                                    # HTTP-boundary bridge (#5232): include-prefix
+                                    # facts on urls.py file nodes must survive
+                                    # into the resolve context (see watch.py).
+                                    "urlconf_includes",
                                 )
                                 if key in _metadata
                             }

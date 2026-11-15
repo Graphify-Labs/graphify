@@ -15,6 +15,14 @@ from graphify.extractors.base import (
     _read_source_bytes,
     _read_text,
 )
+from graphify.http_endpoints import (
+    HTTP_MEMBER_CALLEES,
+    HTTP_MEMBER_RECEIVERS,
+    HTTP_VERB_METHODS,
+    KEY_HTTP_METHOD,
+    KEY_HTTP_URL,
+    decode_url_escapes,
+)
 from graphify.ids import DeclIdRegistry, decl_salt, normalize_id
 from graphify.extractors.models import LanguageConfig
 from graphify.extractors.python_scope import _python_param_names, _python_param_shadow_checker
@@ -10972,6 +10980,73 @@ def take_python_parse(path_str: str) -> "tuple[bytes, object] | None":
     return stashed[0][1], stashed[0][2]
 
 
+# Function-like scope node types (tree-sitter JS/TS family) for the HTTP-callee
+# shadow guard: a bare call whose callee is bound in any enclosing scope is a
+# local binding, not the global fetch site.
+_JS_FUNCTION_SCOPES = frozenset({
+    "function_declaration", "function_expression", "function", "arrow_function",
+    "generator_function", "generator_function_declaration", "function_signature",
+    "method_definition",
+})
+
+
+def _http_module_shadow_names(root, source: bytes) -> frozenset:
+    """Names bound at module scope that shadow the global HTTP callees: every
+    top-level declarator (function-valued included — a module-level
+    ``const fetch = (u) => u`` binds the whole file), every top-level
+    function/generator declaration name, and every import binding. Fail-closed
+    by design: module scope is where a shadow bites the entire file; the
+    function-scoped corner is handled lexically in ``_http_callee_shadowed``.
+    """
+    names: set = set()
+
+    def _collect(stmt) -> None:
+        t = stmt.type
+        if t == "export_statement":
+            for child in stmt.children:
+                _collect(child)
+            return
+        if t in ("function_declaration", "generator_function_declaration"):
+            nm = stmt.child_by_field_name("name")
+            if nm is not None and nm.type == "identifier":
+                names.add(_read_text(nm, source))
+        elif t in ("variable_statement", "lexical_declaration"):
+            for child in stmt.children:
+                if child.type == "variable_declarator":
+                    nm = child.child_by_field_name("name")
+                    if nm is not None:
+                        _js_collect_pattern_idents(nm, source, names)
+        elif t in ("import_statement", "import_from_statement"):
+            for child in stmt.children:
+                if child.type in ("import_clause", "actual_name", "identifier",
+                                  "dotted_name", "aliased_import"):
+                    _js_collect_pattern_idents(child, source, names)
+
+    for stmt in root.children:
+        _collect(stmt)
+    return frozenset(names)
+
+
+def _js_block_lexically_binds(block, name: str, source: bytes) -> bool:
+    """True when *block*'s own statements declare `name` (let/const/var and
+    for/for-in/for-of headers alike — their declarations carry the same
+    node shapes). Nested blocks are different scopes and are not scanned."""
+    for child in block.children:
+        if child.type not in ("lexical_declaration", "variable_declaration"):
+            continue
+        for decl in child.children:
+            if decl.type != "variable_declarator":
+                continue
+            nm = decl.child_by_field_name("name")
+            if nm is None:
+                continue
+            bound: set = set()
+            _js_collect_pattern_idents(nm, source, bound)
+            if name in bound:
+                return True
+    return False
+
+
 def _extract_generic(
     path: Path, config: LanguageConfig, *, source_override: bytes | None = None,
     scan_root: Path | None = None,
@@ -15300,6 +15375,45 @@ def _extract_generic(
                 "source_location": f"L{loc_node.start_point[0] + 1}",
             })
 
+    # Fail-closed shadow guard for bare HTTP callees: `fetch` bound at module
+    # scope, or in any function scope enclosing the call (a parameter, or a
+    # declarator in its body), is not the global fetch — the call is a local
+    # binding, not a network site. Member calls are NOT gated:
+    # `const axios = require('axios')` is the real library under a local name.
+    _http_module_names: frozenset = frozenset()
+    if (getattr(config, "http_callees", None)
+            and config.ts_module in ("tree_sitter_javascript", "tree_sitter_typescript")):
+        _http_module_names = _http_module_shadow_names(root, source)
+
+    def _http_callee_shadowed(name: str, call_node) -> bool:
+        """Lexical shadow guard: `name` is bound at module scope, or in any
+        function scope enclosing the call (parameters and `var` via the cached
+        `_js_local_bound_names`; block-scoped `let`/`const` via the ancestor
+        blocks) — the call is a local binding, not the global fetch site."""
+        if name in _http_module_names:
+            return True
+        cur = call_node.parent
+        while cur is not None:
+            t = cur.type
+            if t in _JS_FUNCTION_SCOPES:
+                if name in _js_local_bound_names(cur, source):
+                    return True
+            elif t == "statement_block":
+                if _js_block_lexically_binds(cur, name, source):
+                    return True
+            elif t == "catch_clause":
+                # `catch (fetch) { ... }` — the catch parameter shadows the
+                # global inside the clause (the indirect-call machinery tracks
+                # these bindings separately; the stamp must not miss them).
+                param = cur.child_by_field_name("parameter")
+                if param is not None:
+                    bound: set = set()
+                    _js_collect_pattern_idents(param, source, bound)
+                    if name in bound:
+                        return True
+            cur = cur.parent
+        return False
+
     def walk_calls(
         node,
         caller_nid: str,
@@ -16639,6 +16753,93 @@ def _extract_generic(
                                         )
                                     ):
                                         rc_entry["_ts_new_namespace_shadowed"] = True
+                        # JS-family HTTP call sites (``fetch('/api/devices')``,
+                        # ``axios.get('/api/y')``) name a literal URL no call
+                        # graph can express. The config-gated ``http_callees``
+                        # key opts a language into the scan (plain JS/TS/Svelte
+                        # configs only); the shared contract lives in
+                        # graphify/http_endpoints.py so the frontend resolver
+                        # and the Django route side mint one endpoint per
+                        # pattern. Additive raw_call keys — the markdown
+                        # raw_calls' ``language``/``path`` precedent. Fail
+                        # closed: only a string or template_string first
+                        # argument carries a URL (a template keeps its
+                        # ``${...}`` substitutions as written — the resolver
+                        # unifies them with route parameters); an identifier,
+                        # binary_expression, or call with a computed URL
+                        # stamps nothing. A second-arg init object whose
+                        # ``method`` value is not a string literal stamps the
+                        # URL but no method — an unknown verb is left
+                        # unstamped rather than fabricated; the URL is the
+                        # explicit fact.
+                        _http_callees = getattr(config, "http_callees", None) or frozenset()
+                        if _http_callees:
+                            _recv = swift_receiver or member_receiver
+                            _is_http_call = (
+                                (not is_member_call and callee_name in _http_callees
+                                 and not _http_callee_shadowed(callee_name, node))
+                                or (
+                                    is_member_call
+                                    and _recv in HTTP_MEMBER_RECEIVERS
+                                    and callee_name in HTTP_MEMBER_CALLEES
+                                )
+                            )
+                            if _is_http_call:
+                                _args = node.child_by_field_name("arguments")
+                                # tree-sitter names comments: inside the
+                                # argument list they are trivia, not a
+                                # positional argument hiding the URL behind it.
+                                _pos = (
+                                    [c for c in _args.children
+                                     if c.is_named and c.type != "comment"]
+                                    if _args is not None else []
+                                )
+                                _url = None
+                                if _pos:
+                                    if _pos[0].type == "string":
+                                        _url = _read_text(_pos[0], source).strip("'\" ")
+                                    elif _pos[0].type == "template_string":
+                                        _url = _read_text(_pos[0], source).strip("`")
+                                if _url:
+                                    # `'/api/x\/y'` === '/api/x/y' at runtime:
+                                    # stamp the URL as requested, not its
+                                    # escape spelling.
+                                    _url = decode_url_escapes(_url)
+                                    rc_entry[KEY_HTTP_URL] = _url
+                                    # The member verb names the method for
+                                    # axios-style calls (``axios.post`` ->
+                                    # POST); an init object's literal `method`
+                                    # below still wins when present.
+                                    if is_member_call:
+                                        _verb = HTTP_VERB_METHODS.get(callee_name)
+                                        if _verb:
+                                            rc_entry[KEY_HTTP_METHOD] = _verb
+                                    # The init-object scan is fetch's contract
+                                    # (second arg = RequestInit). For a member
+                                    # verb the second arg is axios's DATA body:
+                                    # a `method` field there is payload, not
+                                    # the verb — the stamped verb wins.
+                                    if (KEY_HTTP_METHOD not in rc_entry
+                                            and len(_pos) > 1
+                                            and _pos[1].type == "object"):
+                                        for _pair in _pos[1].children:
+                                            if _pair.type != "pair":
+                                                continue
+                                            _pkey = _pair.child_by_field_name("key")
+                                            _pval = _pair.child_by_field_name("value")
+                                            if (
+                                                _pkey is not None
+                                                and _pval is not None
+                                                and _pval.type == "string"
+                                                and _read_text(_pkey, source).strip("'\" ")
+                                                == "method"
+                                            ):
+                                                _verb = _read_text(
+                                                    _pval, source,
+                                                ).strip("'\" ").upper()
+                                                if _verb:
+                                                    rc_entry[KEY_HTTP_METHOD] = _verb
+                                                break
                         if python_receiver_shadowed is not None and is_member_call:
                             if python_dotted_receiver and not member_receiver:
                                 # The chain's root name (`pkg`) is the binding
