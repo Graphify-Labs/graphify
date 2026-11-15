@@ -39,6 +39,14 @@ DEFAULT_AFFECTED_RELATIONS = (
     # its defining file and then continues through `imports` to consumers.
     "defines",
     "requires",
+    # `calls_endpoint` / `serves` — the HTTP-boundary bridge: a frontend
+    # fetch()/axios call site links to the shared `http_endpoint` node
+    # (`calls_endpoint`), and the Django route's view links back to it
+    # (`serves`). Without both, `affected "<view>"` stops at the endpoint
+    # node and never reaches the frontend caller — a route change would
+    # look client-invisible.
+    "calls_endpoint",
+    "serves",
 )
 
 

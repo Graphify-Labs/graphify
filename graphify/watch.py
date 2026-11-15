@@ -3842,6 +3842,12 @@ def _rebuild_code_inner(
                                 "full_name",
                                 "accepted_arities",
                                 "namespace",
+                                # HTTP-boundary bridge (#5232): the include-prefix
+                                # fact persisted on a urls.py file node must
+                                # survive into the resolve context, or a
+                                # child-only incremental edit composes the
+                                # parent's prefix from nothing.
+                                "urlconf_includes",
                             )
                             if key in metadata
                         }
