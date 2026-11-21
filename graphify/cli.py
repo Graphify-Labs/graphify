@@ -2360,6 +2360,12 @@ def dispatch_command(cmd: str) -> None:
         _enforce_graph_size_cap_or_exit(gp)
         from graphify.query_snapshot import SnapshotReadError, graph_identity, open_snapshot, write_snapshot
 
+        if use_snapshot:
+            try:
+                for text in (question, *seeds):
+                    text.encode()
+            except UnicodeEncodeError:
+                use_snapshot = False
         # A snapshot holds the whole graph, so path filters load and filter instead.
         filtered = no_tests or bool(exclusions)
         generation = graph_identity(gp) if use_snapshot and not filtered else None
