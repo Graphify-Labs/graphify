@@ -352,6 +352,8 @@ def to_json(G: nx.Graph, communities: dict[int, list[str]], output_path: str, *,
     replaced_sources = set(G.graph.pop("_replaced_sources", None) or ())
     # Safety check: refuse to silently shrink an existing graph (#479)
     existing_path = Path(output_path)
+    _prev_hyperedges = None
+    _prev_hyperedges_loaded = False
     if not force and existing_path.exists():
         from graphify.security import check_graph_file_size_cap
         try:
@@ -361,6 +363,7 @@ def to_json(G: nx.Graph, communities: dict[int, list[str]], output_path: str, *,
             # be the very DoS the cap guards against. Can't verify — let the new
             # graph replace the oversized file.
             oversized = True
+            _prev_hyperedges_loaded = True
         else:
             oversized = False
         if not oversized:
@@ -373,12 +376,18 @@ def to_json(G: nx.Graph, communities: dict[int, list[str]], output_path: str, *,
                 # no nodes to lose, so any new graph is a growth — proceed.
                 existing_n = 0
                 existing_nodes = []
+                _prev_hyperedges_loaded = True
             else:
                 try:
                     existing_data = json.loads(raw)
                     del raw
-                    existing_nodes = existing_data.get("nodes", [])
-                    # Only the node list is compared; let the links go now.
+                    if isinstance(existing_data, dict):
+                        _prev_hyperedges = existing_data.get("hyperedges")
+                        existing_nodes = existing_data.get("nodes", [])
+                    else:
+                        existing_nodes = []
+                    _prev_hyperedges_loaded = True
+                    # Only the node list and hyperedges flag are needed; let the links go now.
                     del existing_data
                     if not isinstance(existing_nodes, list):
                         existing_nodes = []
@@ -535,18 +544,19 @@ def to_json(G: nx.Graph, communities: dict[int, list[str]], output_path: str, *,
         # the graph's truth rather than preserving the stale set — resurrecting
         # hyperedges whose members may no longer exist would reintroduce the
         # dangling-member shape #1916 removed.
-        _prev_hyperedges = None
-        try:
-            if existing_path.exists():
-                from graphify.security import check_graph_file_size_cap
-                check_graph_file_size_cap(existing_path)
-                _prev = json.loads(existing_path.read_text(encoding="utf-8"))
-                if isinstance(_prev, dict):
-                    _prev_hyperedges = _prev.get("hyperedges")
-                # Only the hyperedges are read; do not hold the whole parse.
-                del _prev
-        except Exception:
+        if not _prev_hyperedges_loaded:
             _prev_hyperedges = None
+            try:
+                if existing_path.exists():
+                    from graphify.security import check_graph_file_size_cap
+                    check_graph_file_size_cap(existing_path)
+                    _prev = json.loads(existing_path.read_text(encoding="utf-8"))
+                    if isinstance(_prev, dict):
+                        _prev_hyperedges = _prev.get("hyperedges")
+                    # Only the hyperedges are read; do not hold the whole parse.
+                    del _prev
+            except Exception:
+                _prev_hyperedges = None
         if _prev_hyperedges:
             print(
                 f"[graphify] WARNING: graph carries no hyperedge metadata but "
