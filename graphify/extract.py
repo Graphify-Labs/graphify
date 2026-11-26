@@ -9,6 +9,7 @@ import posixpath
 import re
 import sys
 import textwrap
+import functools
 from bisect import bisect_right
 from collections import Counter
 from dataclasses import dataclass, field
@@ -120,6 +121,7 @@ from graphify.extractors.resolution import (  # noqa: E402,F401
     _JS_PRIMITIVE_TYPES,
     _JS_RESOLVE_EXTS,
     _NON_JS_SCRIPT_TYPE_RE,
+    _JS_CONFIG_DIR_CACHE,
     _PACKAGE_IMPORTS_CACHE,
     _SCAN_ROOT_NAMESPACE_CACHE,
     _TSCONFIG_ALIAS_CACHE,
@@ -127,6 +129,8 @@ from graphify.extractors.resolution import (  # noqa: E402,F401
     _VUE_SCRIPT_LANG_RE,
     _VUE_SCRIPT_RE,
     _WORKSPACE_MANIFEST_NAMES,
+    _WORKSPACE_ROOT_DIR_CACHE,
+    _GO_MODULE_DIR_CACHE,
     _apply_symbol_resolution_facts,
     _augment_symbol_resolution_edges,
     _cached_realpath,
@@ -140,6 +144,7 @@ from graphify.extractors.resolution import (  # noqa: E402,F401
     _go_import_path_for_file,
     _is_python_package_dir,
     _is_type_like_definition,
+    _is_absolute_path_str,
     _js_call_identifier,
     _js_default_export_name,
     _js_default_import_name,
@@ -6553,20 +6558,39 @@ def _resolve_swift_member_calls(
         })
 
 
+@functools.lru_cache(maxsize=131072)
+def _source_file_stem(source_file: str) -> str:
+    """``Path(source_file).stem`` memoized.
+
+    ``_module_stem_key`` runs this once per edge endpoint (176k calls on the
+    graphify corpus) over a few thousand distinct source paths. Pure string
+    transform; no invalidation needed.
+    """
+    return Path(source_file).stem
+
+
 def _stamp_python_fixture_paths(per_file: "list[dict | None]", root: Path) -> None:
     """Repo-relative locations for the pytest-fixture arm of
     _resolve_python_member_calls. A re-extracted file carries absolute paths while
     an unchanged file's context node (changed-files rebuild) is repo-relative; the
     arm walks directories, so it gets one form. In memory only: results were cached
     before resolution."""
+    memo: dict[str, str] = {}
+
     def rel(source_file: str) -> str:
+        cached = memo.get(source_file)
+        if cached is not None:
+            return cached
         path = Path(source_file)
-        if not path.is_absolute():
-            return path.as_posix()
-        try:
-            return path.resolve().relative_to(root).as_posix()
-        except (OSError, ValueError):
-            return path.as_posix()
+        if not _is_absolute_path_str(source_file):
+            result = path.as_posix()
+        else:
+            try:
+                result = path.resolve().relative_to(root).as_posix()
+            except (OSError, ValueError):
+                result = path.as_posix()
+        memo[source_file] = result
+        return result
 
     for result in per_file:
         if not result:
@@ -6708,7 +6732,7 @@ def _resolve_python_member_calls(
         if not n:
             return ""
         sf = n.get("source_file") or ""
-        stem = Path(sf).stem if sf else ""
+        stem = _source_file_stem(sf) if sf else ""
         return _key(stem or n.get("label", ""))
 
     existing_pairs = {(e.get("source"), e.get("target")) for e in all_edges}
@@ -12870,6 +12894,13 @@ def extract(
     _TSCONFIG_ALIAS_CACHE.clear()
     _TSCONFIG_BASEURL_CACHE.clear()
     _PACKAGE_IMPORTS_CACHE.clear()
+    # Directory-keyed probes: nearest tsconfig/jsconfig, nearest
+    # workspace root, nearest go.mod. Each is a pure function of the directory
+    # and the tree within a run, so clearing per run keeps watch/MCP honest
+    # while collapsing the per-file ancestor walks to one per directory.
+    _JS_CONFIG_DIR_CACHE.clear()
+    _WORKSPACE_ROOT_DIR_CACHE.clear()
+    _GO_MODULE_DIR_CACHE.clear()
     _XAML_CSHARP_CLASS_CACHE.clear()
     _MD_LINK_INDEX_CACHE.clear()
     _SCAN_ROOT_NAMESPACE_CACHE.clear()

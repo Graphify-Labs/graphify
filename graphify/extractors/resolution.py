@@ -38,6 +38,20 @@ _WORKSPACE_MANIFEST_NAMES = ("pnpm-workspace.yaml", "package.json")
 # mtime component, so extract() clears it per run.
 _PACKAGE_IMPORTS_CACHE: "dict[str, tuple[Path, dict] | None]" = {}
 
+# Nearest tsconfig/jsconfig walk result per resolved start directory.
+# Every JS/TS resolution asked the same question and each miss probed two names
+# per ancestor; read-only for a run, cleared per extract().
+_JS_CONFIG_DIR_CACHE: "dict[str, tuple[Path, Path] | None]" = {}
+
+# Nearest pnpm/npm workspace root per resolved start directory, same
+# lifetime as _JS_CONFIG_DIR_CACHE.
+_WORKSPACE_ROOT_DIR_CACHE: "dict[str, Path | None]" = {}
+
+# Go module (go.mod directory, module path) per source directory.
+# The walk probes go.mod at every ancestor for every file; the answer depends
+# only on the directory and the tree, so one probe per directory per run.
+_GO_MODULE_DIR_CACHE: "dict[Path, tuple[Path | None, str | None]]" = {}
+
 _JS_RESOLVE_EXTS = (".ts", ".tsx", ".mts", ".cts", ".svelte", ".ejs", ".js", ".jsx", ".mjs", ".cjs")
 
 _JS_INDEX_FILES = ("index.ts", "index.tsx", "index.svelte", "index.ejs", "index.js", "index.jsx", "index.mjs")
@@ -272,14 +286,31 @@ def _find_js_config(start_dir: Path) -> "tuple[Path, Path] | None":
     configures resolution in jsconfig.json got no aliases at all (#2153).
     tsconfig.json wins when both sit in one directory, matching tsc and editors,
     which consult jsconfig.json only when there is no tsconfig.json.
+
+    Memoized per start directory. Every JS/TS file resolution
+    asked this the same question, and each miss walks every ancestor probing two
+    names: 166k ``exists()`` calls on a 1.8k-file Go+TS slice. The answer is a
+    pure function of the directory and the tree, and extract() clears the memo
+    per run so config edits in a long-lived watch/MCP process are still seen.
     """
-    current = _resolve_cached(start_dir)
+    try:
+        key = str(_resolve_cached(start_dir))
+    except OSError:
+        key = str(start_dir)
+    if key in _JS_CONFIG_DIR_CACHE:
+        return _JS_CONFIG_DIR_CACHE[key]
+    current = Path(key)
+    found: "tuple[Path, Path] | None" = None
     for candidate in [current, *current.parents]:
         for name in ("tsconfig.json", "jsconfig.json"):
             config = candidate / name
             if config.exists():
-                return config, candidate
-    return None
+                found = (config, candidate)
+                break
+        if found is not None:
+            break
+    _JS_CONFIG_DIR_CACHE[key] = found
+    return found
 
 def _load_tsconfig_aliases(start_dir: Path) -> dict[str, list[str]]:
     """Walk up from start_dir to find tsconfig/jsconfig.json and return compilerOptions.paths aliases.
@@ -411,10 +442,18 @@ def _resolve_tsconfig_alias(raw: str, aliases: dict[str, list[str]],
     return first
 
 def _find_workspace_root(start_dir: Path) -> Path | None:
-    current = _resolve_cached(start_dir)
+    try:
+        key = str(_resolve_cached(start_dir))
+    except OSError:
+        key = str(start_dir)
+    if key in _WORKSPACE_ROOT_DIR_CACHE:
+        return _WORKSPACE_ROOT_DIR_CACHE[key]
+    current = Path(key)
+    found: Path | None = None
     for candidate in [current, *current.parents]:
         if (candidate / "pnpm-workspace.yaml").exists():
-            return candidate
+            found = candidate
+            break
         package_json = candidate / "package.json"
         if package_json.is_file():
             try:
@@ -422,8 +461,10 @@ def _find_workspace_root(start_dir: Path) -> Path | None:
             except Exception:
                 continue
             if "workspaces" in data:
-                return candidate
-    return None
+                found = candidate
+                break
+    _WORKSPACE_ROOT_DIR_CACHE[key] = found
+    return found
 
 def _pnpm_workspace_globs(workspace_file: Path) -> list[str]:
     globs: list[str] = []
@@ -1399,7 +1440,7 @@ def _js_source_path(source_file: str, root: Path) -> Path | None:
     if not source_file:
         return None
     path = Path(source_file)
-    if not path.is_absolute():
+    if not _is_absolute_path_str(source_file):
         path = root / path
     try:
         return _resolve_cached(path)
@@ -4992,26 +5033,30 @@ def _go_import_path_for_file(
 
     module_dir: Path | None = None
     module_path: str | None = None
-    for candidate in (directory, *directory.parents):
-        if candidate in cache:
-            cached = cache[candidate]
-            if cached:
-                module_dir, module_path = candidate, cached
+    if directory in _GO_MODULE_DIR_CACHE:
+        module_dir, module_path = _GO_MODULE_DIR_CACHE[directory]
+    else:
+        for candidate in (directory, *directory.parents):
+            if candidate in cache:
+                cached = cache[candidate]
+                if cached:
+                    module_dir, module_path = candidate, cached
+                break
+            go_mod = candidate / "go.mod"
+            if not go_mod.is_file():
+                continue
+            try:
+                match = re.search(
+                    r"(?m)^\s*module\s+([^\s]+)",
+                    go_mod.read_text(encoding="utf-8"),
+                )
+            except (OSError, UnicodeError):
+                match = None
+            module_dir = candidate
+            module_path = match.group(1) if match else None
+            cache[candidate] = module_path
             break
-        go_mod = candidate / "go.mod"
-        if not go_mod.is_file():
-            continue
-        try:
-            match = re.search(
-                r"(?m)^\s*module\s+([^\s]+)",
-                go_mod.read_text(encoding="utf-8"),
-            )
-        except (OSError, UnicodeError):
-            match = None
-        module_dir = candidate
-        module_path = match.group(1) if match else None
-        cache[candidate] = module_path
-        break
+        _GO_MODULE_DIR_CACHE[directory] = (module_dir, module_path)
 
     if not module_dir or not module_path:
         return None
