@@ -2662,6 +2662,11 @@ def _rebuild_code(
 ) -> bool:
     """Re-run AST extraction + build + optional cluster + report for code files. No LLM needed.
 
+    Thin wrapper: the rebuild freezes the heap once extraction is done (see
+    :func:`_freeze_heap_for_graph_phases`) and this unfreezes it on every exit
+    path, so a long-lived ``watch``/MCP process goes back to collecting normally
+    between rebuilds.
+
     When ``force`` is True the node-count safety check in ``to_json`` is bypassed
     so the rebuilt graph overwrites graph.json even if it has fewer nodes.
     Use this after refactors that legitimately delete code.
@@ -2690,6 +2695,80 @@ def _rebuild_code(
 
     Returns True on success, False on error or skipped-due-to-lock.
     """
+    frozen = _gc_frozen_here()
+    try:
+        return _rebuild_code_inner(
+            watch_path,
+            changed_paths=changed_paths,
+            incremental=incremental,
+            follow_symlinks=follow_symlinks,
+            force=force,
+            no_cluster=no_cluster,
+            acquire_lock=acquire_lock,
+            block_on_lock=block_on_lock,
+        )
+    finally:
+        _gc_unfreeze(frozen)
+
+
+_GC_BUILD_MODE = os.environ.get("GRAPHIFY_BUILD_GC", "freeze").strip().lower()
+
+
+def _gc_frozen_here() -> bool:
+    """True when the heap was already frozen when this rebuild started."""
+    try:
+        import gc
+        return bool(gc.get_freeze_count())  # type: ignore[attr-defined]
+    except Exception:
+        return False
+
+
+def _freeze_heap_for_graph_phases() -> None:
+    """Freeze everything reachable now that extraction is finished.
+
+    A rebuild allocates millions of short-lived dicts while holding the whole
+    extracted graph, so every cyclic collection walks a live set that only grows
+    — 45k collections, 3.6-4.8% of a full build's wall time. Nothing already
+    alive is garbage, so moving it to gc's permanent generation takes it out of
+    the scan; only the objects the graph phases themselves allocate are walked.
+    The wrapper above unfreezes on exit. ``GRAPHIFY_BUILD_GC=off`` disables it.
+    """
+    if _GC_BUILD_MODE in ("off", "0", "none"):
+        return
+    try:
+        import gc
+        gc.collect()
+        if _GC_BUILD_MODE == "disable":
+            gc.disable()
+        else:
+            gc.freeze()
+    except Exception:
+        pass
+
+
+def _gc_unfreeze(was_frozen: bool) -> None:
+    if _GC_BUILD_MODE in ("off", "0", "none") or was_frozen:
+        return
+    try:
+        import gc
+        gc.unfreeze()
+        if not gc.isenabled():
+            gc.enable()
+    except Exception:
+        pass
+
+
+def _rebuild_code_inner(
+    watch_path: Path,
+    *,
+    changed_paths: list[Path] | None = None,
+    incremental: bool = False,
+    follow_symlinks: bool = False,
+    force: bool = False,
+    no_cluster: bool = False,
+    acquire_lock: bool = True,
+    block_on_lock: bool = False,
+) -> bool:
     if not _stabilize_rebuild_cwd(watch_path):
         return False
 
@@ -3344,6 +3423,12 @@ def _rebuild_code(
             "input_tokens": 0, "output_tokens": 0,
         }
         _rebase_relative_source_files(result, watch_root, project_root)
+
+        # Extraction is over: everything reachable is live for the rest of the
+        # rebuild, so take it out of the cyclic collector's scan before the graph
+        # phases (build/cluster/betweenness/export) allocate on top of it. The
+        # wrapper above unfreezes on exit.
+        _freeze_heap_for_graph_phases()
 
         # #2543: AST sources that failed this run (error result, or extractor
         # present but zero nodes) must not be stamped kind="ast" below, and any
