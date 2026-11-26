@@ -15,7 +15,7 @@ import unicodedata
 from concurrent.futures import ThreadPoolExecutor
 from enum import Enum
 from pathlib import Path
-from typing import Any, Callable, Iterable
+from typing import Any, Callable, Iterable, cast
 
 from graphify.google_workspace import (
     GOOGLE_WORKSPACE_EXTENSIONS,
@@ -1992,7 +1992,7 @@ def _is_ignored(
                     folded[0] = tuple(map(os.path.normcase, target_parts))
                 got = _lexical_relative(target, target_parts, anchor, folded[0])
                 rel_by_anchor[anchor] = got
-            return got
+            return cast("str | None", got)
 
         def _matches(rel: str, p: str, path_relative: bool) -> bool:
             nonlocal target_name_nfc

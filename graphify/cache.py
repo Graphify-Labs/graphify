@@ -692,7 +692,7 @@ def cached_word_count(path: Path, root: Path, compute, cache_root: "Path | None"
     try:
         st = src.stat()
         entry = _stat_index.get(abs_key)
-        if _stat_sig_fresh(entry, st) and "word_count" in entry:
+        if entry is not None and _stat_sig_fresh(entry, st) and "word_count" in entry:
             return entry["word_count"]
     except OSError:
         pass

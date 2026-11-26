@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 from pathlib import Path
+from typing import Any
 from graphify.ids import DeclIdRegistry
 from graphify.extractors.base import (
     _LANGUAGE_BUILTIN_GLOBALS,
@@ -283,7 +284,7 @@ def _go_receiver_type_tables(
     """
     all_table: dict[str, str | None] = {}
     package_table: dict[str, str | None] = {}
-    stack: list[tuple[object, bool]] = [(root, True)]
+    stack: list[tuple[Any, bool]] = [(root, True)]
     while stack:
         n, package_visible = stack.pop()
         t = n.type
