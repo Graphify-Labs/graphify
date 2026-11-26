@@ -270,6 +270,76 @@ def _go_receiver_type_table(
     return table
 
 
+def _go_receiver_type_tables(
+    root, source: bytes,
+) -> tuple[dict[str, str | None], dict[str, str | None]]:
+    """Both file-level receiver tables from one walk: ``(all, package_only)``.
+
+    `extract_go` needs the whole-file table and the package-scope-only table at the
+    same time, and each used to walk the tree itself. The two rules differ only by
+    the node types `package_only` skips, so one pass can fill both: a skipped node
+    contributes to ``all`` and not to ``package_only``. Every ``setdefault`` sees
+    nodes in the same pre-order as before, so both dicts are identical.
+    """
+    all_table: dict[str, str | None] = {}
+    package_table: dict[str, str | None] = {}
+    stack: list[tuple[object, bool]] = [(root, True)]
+    while stack:
+        n, package_visible = stack.pop()
+        t = n.type
+        if t == "block" or (t == "func_literal" and n != root):
+            continue
+        if package_visible and t in (
+            "function_declaration", "method_declaration", "func_literal", "type_declaration",
+        ):
+            # The original package-only walk skipped these subtrees entirely, so the
+            # flag turns "do not descend" into a per-branch state both tables share.
+            package_visible = False
+        package_ok = package_visible
+        if t in (
+            "field_declaration", "parameter_declaration",
+            "variadic_parameter_declaration", "var_spec",
+        ):
+            names = [c for c in n.children if c.type in ("field_identifier", "identifier")]
+            type_name = (None if t == "variadic_parameter_declaration"
+                         else _go_single_type_name(n.child_by_field_name("type"), source))
+            inferred = {}
+            if t == "var_spec" and not type_name:
+                value = n.child_by_field_name("value")
+                if value is not None:
+                    inferred = dict(_go_inferred_composite_bindings(
+                        names, [c for c in value.children if c.is_named], source,
+                    ))
+            for name_node in names:
+                name = _read_text(name_node, source)
+                bound = type_name or inferred.get(name)
+                all_table.setdefault(name, bound)
+                if package_ok:
+                    package_table.setdefault(name, bound)
+        elif t == "short_var_declaration":
+            left, right = n.child_by_field_name("left"), n.child_by_field_name("right")
+            if left is not None and right is not None:
+                names = [c for c in left.children if c.type == "identifier"]
+                values = [c for c in right.children if c.is_named]
+                inferred = dict(_go_inferred_composite_bindings(names, values, source))
+                for name_node in names:
+                    name = _read_text(name_node, source)
+                    bound = inferred.get(name)
+                    all_table.setdefault(name, bound)
+                    if package_ok:
+                        package_table.setdefault(name, bound)
+        elif t == "range_clause" and any(c.type == ":=" for c in n.children):
+            left = n.child_by_field_name("left")
+            for name_node in left.named_children if left is not None else ():
+                if name_node.type == "identifier":
+                    name = _read_text(name_node, source)
+                    all_table.setdefault(name, None)
+                    if package_ok:
+                        package_table.setdefault(name, None)
+        stack.extend((child, package_visible) for child in reversed(n.children))
+    return all_table, package_table
+
+
 def _go_struct_field_types(root, source: bytes) -> dict[str, dict[str, str]]:
     """``struct name -> {field name -> TypeName}`` for every struct this file declares.
 
@@ -845,8 +915,7 @@ def extract_go(path: Path) -> dict:
         file_node = next(n for n in nodes if n["id"] == file_nid)
         file_node["_go_fields"] = dict(sorted(struct_fields.items()))
 
-    type_table = _go_receiver_type_table(root, source)
-    package_types = _go_receiver_type_table(root, source, package_only=True)
+    type_table, package_types = _go_receiver_type_tables(root, source)
     local_type_names = {n["label"] for n in nodes if n["id"] in callable_class_nids}
 
     method_nids = {e["target"] for e in edges if e["relation"] == "method"}
