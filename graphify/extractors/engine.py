@@ -6399,30 +6399,63 @@ def _ts_field_destructured_from_this(ident, name: str, source: bytes) -> str | N
     around the call (or around an arrow function holding it, since an arrow keeps
     the outer `this`) make `creator` / `c` the `creator` field. The search stops at
     the first function that binds its own `this`, and only reads declarations of
-    that function itself, not of functions nested in it."""
+    that function itself, not of functions nested in it.
+
+    A function body is scanned at most once per (body, name) per file: the walk
+    below is a full subtree visit, and a file that calls `x.m()` a hundred times
+    inside one long method used to re-walk that method a hundred times.
+    """
     node = ident.parent
     while node is not None:
         if node.type in _TS_FUNCTION_NODES:
             body = node.child_by_field_name("body")
-            stack = [body] if body is not None else []
-            while stack:
-                n = stack.pop()
-                if n.type == "variable_declarator":
-                    pattern, value = n.child_by_field_name("name"), n.child_by_field_name("value")
-                    if (pattern is not None and pattern.type == "object_pattern"
-                            and value is not None and value.type == "this"):
-                        for p in pattern.named_children:
-                            if p.type == "shorthand_property_identifier_pattern" and _read_text(p, source) == name:
-                                return name
-                            if p.type == "pair_pattern":
-                                key, val = p.child_by_field_name("key"), p.child_by_field_name("value")
-                                if (key is not None and val is not None and val.type == "identifier"
-                                        and _read_text(val, source) == name):
-                                    return _read_text(key, source)
-                stack.extend(c for c in n.children if c.type not in _TS_FUNCTION_NODES)
+            if body is not None:
+                key = (body.start_byte, body.end_byte, name)
+                if key in _TS_THIS_FIELD_CACHE:
+                    found = _TS_THIS_FIELD_CACHE[key]
+                else:
+                    found = _ts_field_destructured_scan(body, name, source)
+                    _TS_THIS_FIELD_CACHE[key] = found
+                if found is not None:
+                    return found
             if node.type != "arrow_function":
                 return None
         node = node.parent
+    return None
+
+
+# (body start, body end, name) -> this-field name or None, for the file currently
+# being extracted. Byte ranges are only unique within one source file, so
+# _extract_generic clears this before parsing the next one.
+_TS_THIS_FIELD_CACHE: dict[tuple[int, int, str], "str | None"] = {}
+
+
+def _ts_this_field_cache_clear() -> None:
+    _TS_THIS_FIELD_CACHE.clear()
+
+
+def _ts_field_destructured_scan(body, name: str, source: bytes) -> str | None:
+    """One function body's `const {x} = this` bindings (see the caller)."""
+    # Cheap necessary condition in C before the node walk: no `this` token in the
+    # body means no `= this` declaration to find.
+    if b"this" not in source[body.start_byte:body.end_byte]:
+        return None
+    stack = [body]
+    while stack:
+        n = stack.pop()
+        if n.type == "variable_declarator":
+            pattern, value = n.child_by_field_name("name"), n.child_by_field_name("value")
+            if (pattern is not None and pattern.type == "object_pattern"
+                    and value is not None and value.type == "this"):
+                for p in pattern.named_children:
+                    if p.type == "shorthand_property_identifier_pattern" and _read_text(p, source) == name:
+                        return name
+                    if p.type == "pair_pattern":
+                        key, val = p.child_by_field_name("key"), p.child_by_field_name("value")
+                        if (key is not None and val is not None and val.type == "identifier"
+                                and _read_text(val, source) == name):
+                            return _read_text(key, source)
+        stack.extend(c for c in n.children if c.type not in _TS_FUNCTION_NODES)
     return None
 
 
@@ -9082,6 +9115,9 @@ def _extract_generic(
 
     try:
         source = _read_source_bytes(path) if source_override is None else source_override
+        # Per-file memo for the `const {x} = this` scan (engine._ts_field_destructured_from_this):
+        # its keys are byte ranges, which are only unique inside one file.
+        _ts_this_field_cache_clear()
         if config.ts_module == "tree_sitter_cpp":
             # Persisted lookup offsets and call sites must share line-ending-independent bytes.
             source = source.replace(b"\r\n", b"\n")
