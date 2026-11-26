@@ -2228,6 +2228,10 @@ def detect(root: Path, *, follow_symlinks: bool | None = None, google_workspace:
     _RESOLVED_ROOT_CACHE.clear()
     _FOLDED_ANCHOR_PARTS.clear()
     _PATTERN_PARTS_CACHE.clear()
+    # Same contract for the stat index's path identity, which detect() asks for
+    # once per scanned file.
+    from graphify.cache import clear_resolved_key_memo
+    clear_resolved_key_memo()
     # The project's extension->language declarations (#2961) shape
     # classification for this scan.
     activate_language_overrides(root)

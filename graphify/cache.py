@@ -502,6 +502,26 @@ def _flush_stat_index() -> None:
     _stat_index_dirty = False
 
 
+# str(path) -> resolved, normalized key (the stat index's identity for a file).
+# detect() asks for it once per scanned file and each answer is a
+# `Path.resolve()` syscall pair on Windows; the memo is cleared at the start of
+# every scan so a symlink repoint is still seen.
+_RESOLVED_KEY_MEMO: dict[str, str] = {}
+
+
+def clear_resolved_key_memo() -> None:
+    _RESOLVED_KEY_MEMO.clear()
+
+
+def _resolved_key(path: Path) -> str:
+    raw = str(path)
+    got = _RESOLVED_KEY_MEMO.get(raw)
+    if got is None:
+        got = str(_normalize_path(path.resolve()))
+        _RESOLVED_KEY_MEMO[raw] = got
+    return got
+
+
 def _normalize_path(path: Path) -> Path:
     """Normalize a path for cache identity without folding case.
 
@@ -667,7 +687,7 @@ def cached_word_count(path: Path, root: Path, compute, cache_root: "Path | None"
     raw_root = Path(root)
     src = Path(_os_long_path(raw_path))
     _ensure_stat_index(_normalize_path(raw_root), cache_root=cache_root)
-    abs_key = str(_normalize_path(src.resolve()))
+    abs_key = _resolved_key(src)
     st: "os.stat_result | None" = None
     try:
         st = src.stat()
