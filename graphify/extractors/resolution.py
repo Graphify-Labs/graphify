@@ -1090,6 +1090,17 @@ def _svelte_mask_non_script(src: str) -> tuple[str, str | None]:
     return "".join(chars), lang
 
 
+@functools.lru_cache(maxsize=65536)
+def _is_absolute_path_str(path_str: str) -> bool:
+    """``Path(path_str).is_absolute()`` memoized.
+
+    ``_memo_cwd`` ran this on 418k calls in a build of graphify's own source,
+    over a few thousand distinct source paths. Host path rules are fixed for
+    the process, so the answer is a pure function of the string.
+    """
+    return Path(path_str).is_absolute()
+
+
 def _memo_cwd(path_str: str) -> str:
     """The cwd part of a path-memo key: empty for an absolute path (#perf).
 
@@ -1099,7 +1110,7 @@ def _memo_cwd(path_str: str) -> str:
     on Windows depends on the current drive, and ``Path.is_absolute()``
     keeps it keyed on the cwd.
     """
-    return "" if Path(path_str).is_absolute() else os.getcwd()
+    return "" if _is_absolute_path_str(path_str) else os.getcwd()
 
 
 @functools.lru_cache(maxsize=65536)
