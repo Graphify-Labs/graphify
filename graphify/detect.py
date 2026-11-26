@@ -2303,12 +2303,44 @@ def detect(root: Path, *, follow_symlinks: bool | None = None, google_workspace:
                 ignore_patterns.append((root, line))
                 explicit_ignore_patterns.append((root, line))
 
-    def _ignored_for_scan(path: Path) -> bool:
+    def _active_patterns(
+        directory: Path, patterns: list[tuple[Path, str]]
+    ) -> list[tuple[Path, str]]:
+        """``patterns`` restricted to those that can match an entry in ``directory``.
+
+        A pattern applies only to paths under its own anchor (gitignore
+        semantics), so a rule loaded from a sibling subtree can never match here —
+        but the accumulated list is re-scanned for every scanned entry, which is
+        the single largest cost of a build on a tree with many nested ignore
+        files. Pre-filtering per directory keeps last-match-wins order (the
+        subset is a stable subsequence of the original list) and is exact: a
+        pattern whose anchor is not an ancestor of ``directory`` (or
+        ``directory`` itself) cannot match an entry inside it, nor one of its
+        ancestors, since those are outside the anchor as well.
+
+        Keyed on the list identity and length because both lists only ever grow
+        during the walk, so a longer list forces a recompute.
+        """
+        key = (id(patterns), len(patterns), directory)
+        got = _active_patterns_cache.get(key)
+        if got is None:
+            parts = directory.parts
+            got = [pat for pat in patterns if _lexical_relative(directory, parts, pat[0]) is not None]
+            _active_patterns_cache[key] = got
+        return got
+
+    _active_patterns_cache: dict[tuple[int, int, Path], list[tuple[Path, str]]] = {}
+
+    def _ignored_for_scan(path: Path, directory: Path | None = None) -> bool:
+        # `directory` is the scanned directory the entry was found in. Resolution
+        # inputs (memory/ files, sidecars) are passed explicitly; every other
+        # caller lets it default to the entry's own parent.
+        where = directory if directory is not None else path.parent
         return _is_scan_ignored(
             path,
             root,
-            ignore_patterns,
-            explicit_ignore_patterns,
+            _active_patterns(where, ignore_patterns),
+            _active_patterns(where, explicit_ignore_patterns),
             tracked_files,
             tracked_dirs,
             cache=ignore_cache,
