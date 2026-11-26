@@ -5603,8 +5603,13 @@ def _rewire_unique_stub_nodes(
     reexports: dict[tuple[str, str], set[str]] = {}
     for edge in edges:
         info = edge.get("_rust_pub_use")
+        if not isinstance(info, dict):
+            # Nothing to do for a non-Rust edge; resolving its crate used to
+            # happen first and cost a Path build + a walk-up probe per edge on
+            # every corpus, Rust or not.
+            continue
         owner = crate_of(str(edge.get("source_file", "")))
-        if not isinstance(info, dict) or owner is None:
+        if owner is None:
             continue
         root = str(info.get("root", ""))
         if root != "crate":
