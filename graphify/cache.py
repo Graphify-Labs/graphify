@@ -1091,6 +1091,103 @@ def _absolutize_source_files_in(payload: dict, root: Path) -> None:
                     continue
 
 
+# Top-level buckets whose items carry a re-anchorable source path (mirrors the
+# relativize side, `_relativize_source_files_in`).
+_SOURCE_FILE_BUCKETS = frozenset({"nodes", "edges", "hyperedges", "raw_calls"})
+
+
+def _reanchor_payload_in_place(payload: dict, path: "str | Path", root: Path) -> None:
+    """One traversal for both re-anchor passes of a warm cache hit.
+
+    Replaces calling :func:`_absolutize_source_files_in` and then
+    :func:`_absolutize_ids_in`. The former touches only ``source_file`` /
+    ``definition_file`` inside the four source buckets; the latter restores any
+    marker-prefixed id or path anywhere in the payload plus the one id-keyed ObjC
+    table. The two are disjoint — a bare relative source path never carries the
+    marker, and a marker value is never a source_file — so applying both in one
+    walk yields the same payload, and the walk itself (two full traversals of
+    nodes/edges per hit) was a large part of a warm hit's cost.
+    """
+    try:
+        root_resolved = Path(root).resolve()
+    except OSError:
+        root_resolved = None
+    _, id_restore, _, path_restore = _portability_anchors(path, root)
+    marker = _ROOT_MARKER
+    abs_cache: dict[str, "str | None"] = {}
+
+    def _absolutized(source: str) -> "str | None":
+        sp = Path(source)
+        if sp.is_absolute():
+            return None  # legacy absolute entry — leave unchanged
+        if root_resolved is None:
+            return None
+        try:
+            return str(root_resolved / sp)
+        except (TypeError, OSError):
+            return None
+
+    def _restore(value: str) -> str:
+        if not value.startswith(marker):
+            return value
+        rest = value[len(marker):]
+        if not rest:
+            return path_restore
+        if rest[0] == "/":
+            tail = rest[1:]
+            return str(Path(path_restore) / tail) if tail else path_restore
+        if rest[0] == "_":
+            return (id_restore + rest) if id_restore else rest[1:]
+        return value
+
+    stack: list[tuple[object, str, bool]] = [(payload, "", False)]
+    while stack:
+        cur, bucket, item_level = stack.pop()
+        if isinstance(cur, dict):
+            for key, value in cur.items():
+                if isinstance(value, str):
+                    if item_level and key in ("source_file", "definition_file"):
+                        if not value:
+                            # Mirrors the original pass: an empty source_file is
+                            # left alone (and carries no marker to restore).
+                            continue
+                        cached = abs_cache.get(value, "")
+                        if cached == "":
+                            cached = _absolutized(value)
+                            abs_cache[value] = cached
+                        if cached is not None:
+                            cur[key] = cached
+                        continue
+                    new = _restore(value)
+                    if new != value:
+                        cur[key] = new
+                elif isinstance(value, (dict, list)):
+                    # The payload's own keys name the bucket; anything deeper keeps
+                    # it, so a list under "nodes" stays a nodes bucket.
+                    stack.append((value, key if not bucket else bucket, False))
+        elif isinstance(cur, list):
+            # Only the direct dict items of a source bucket get the source_file
+            # transform — the original pass never looked inside an item.
+            items_of_source_bucket = bucket in _SOURCE_FILE_BUCKETS
+            for i, value in enumerate(cur):
+                if isinstance(value, str):
+                    new = _restore(value)
+                    if new != value:
+                        cur[i] = new
+                elif isinstance(value, dict):
+                    stack.append((value, bucket, items_of_source_bucket))
+                elif isinstance(value, list):
+                    stack.append((value, bucket, False))
+    # The one id-keyed bucket (`objc_field_types["tables"]`) re-anchors its keys
+    # too (#3150); `_rewrite_strings` deliberately never touches keys.
+    ft = payload.get("objc_field_types") if isinstance(payload, dict) else None
+    tables = ft.get("tables") if isinstance(ft, dict) else None
+    if isinstance(tables, dict):
+        ft["tables"] = {
+            (_restore(k) if isinstance(k, str) else k): v for k, v in tables.items()
+        }
+
+
 def cache_dir(root: Path = Path("."), kind: str = "ast",
               prompt_fp: str | None = None) -> Path:
     """Returns the cache directory for ``kind`` - creates it if needed.
@@ -1244,13 +1341,12 @@ def load_cached(path: Path, root: Path = Path("."), kind: str = "ast",
         # absolute-path shape that a fresh in-process extraction produces
         # (#777). Legacy entries with absolute source_file pass through.
         if isinstance(result, dict):
-            _absolutize_source_files_in(result, root)
-            # Same contract for the ids and remaining paths the entry embeds
-            # (#2257): without this a warm hit under a different absolute root
-            # replays ids minted from the ORIGINAL root, which extract()'s
-            # id-remap cannot fix because they match none of its current-path
-            # keys. Order is free — source_file never carries the marker.
-            _absolutize_ids_in(result, path, root)
+            # Both re-anchor passes in one traversal: bare-relative source paths
+            # (#777) and marker-prefixed ids/paths minted under the ORIGINAL root
+            # (#2257) — without the latter a warm hit under a different absolute
+            # root replays ids extract()'s id-remap cannot fix, because they match
+            # none of its current-path keys.
+            _reanchor_payload_in_place(result, path, root)
             targets = result.pop(_CACHED_TARGETS_KEY, None)
             if isinstance(targets, list) and not all(
                 _target_file_present(t, root) for t in targets if isinstance(t, str)
