@@ -1754,6 +1754,7 @@ def _load_graphifyignore(root: Path, *, gitignore: bool = True) -> list[tuple[Pa
 # time, so cap it and clear wholesale on overflow (parsing is cheap, so a rare
 # full re-fill costs nothing that matters).
 _PARSED_PATTERN_CACHE: dict[str, tuple[bool, bool, bool, str]] = {}
+_MISSING = object()
 _PARSED_PATTERN_CACHE_MAX = 100_000
 
 
@@ -1804,7 +1805,8 @@ def _relative_parts(path: Path, root: Path) -> tuple[str, ...] | None:
 
 
 def _lexical_relative(
-    target: Path, target_parts: tuple[str, ...], anchor: Path
+    target: Path, target_parts: tuple[str, ...], anchor: Path,
+    folded_parts: tuple[str, ...] | None = None,
 ) -> str | None:
     """String-space equivalent of ``_nfc(str(target.relative_to(anchor)).replace(os.sep, "/"))``.
 
@@ -1814,6 +1816,10 @@ def _lexical_relative(
     of constructing a Path object (and, on 3.12+, walking ``parents``
     quadratically) per pattern per scanned entry. That construction was the
     dominant cost of large scans (see CHANGELOG: 76k-file vault, 50+ min).
+
+    ``folded_parts`` is the same tuple casefolded by the caller once per target;
+    recomputing it per anchor was millions of ``os.path.normcase`` calls (each a
+    ``LCMapStringEx`` on Windows) on a corpus with many nested ignore files.
     """
     anchor_parts = anchor.parts
     if not anchor_parts:
@@ -1828,16 +1834,30 @@ def _lexical_relative(
     if len(target_parts) < n:
         return None
     head = target_parts[:n]
-    if head != anchor_parts and (
-        not _CASEFOLD_PATHS
-        or tuple(map(os.path.normcase, head))
-        != tuple(map(os.path.normcase, anchor_parts))
-    ):
-        return None
+    if head != anchor_parts:
+        if not _CASEFOLD_PATHS:
+            return None
+        if folded_parts is None:
+            folded_parts = tuple(map(os.path.normcase, target_parts))
+        if folded_parts[:n] != _folded_anchor_parts(anchor):
+            return None
     tail = target_parts[n:]
     if not tail:
         return "."
     return _nfc("/".join(tail))
+
+
+# Anchor -> its casefolded parts, per detect() run. Casefolded once instead of
+# once per scanned file (see _lexical_relative); cleared on detect() entry.
+_FOLDED_ANCHOR_PARTS: dict[Path, tuple[str, ...]] = {}
+
+
+def _folded_anchor_parts(anchor: Path) -> tuple[str, ...]:
+    got = _FOLDED_ANCHOR_PARTS.get(anchor)
+    if got is None:
+        got = tuple(map(os.path.normcase, anchor.parts))
+        _FOLDED_ANCHOR_PARTS[anchor] = got
+    return got
 
 
 def _match_globstar_parts(
@@ -1887,10 +1907,27 @@ def _match_globstar_parts(
     return result
 
 
+# Anchored pattern -> its "/"-split parts, per detect() run: the same handful of
+# patterns is matched against every scanned entry, and splitting the pattern for
+# each of them was millions of str.split calls on a large corpus.
+_PATTERN_PARTS_CACHE: dict[str, tuple[str, ...]] = {}
+_PATTERN_PARTS_CACHE_MAX = 20_000
+
+
+def _pattern_parts(pattern: str) -> tuple[str, ...]:
+    got = _PATTERN_PARTS_CACHE.get(pattern)
+    if got is None:
+        got = tuple(pattern.split("/"))
+        if len(_PATTERN_PARTS_CACHE) >= _PATTERN_PARTS_CACHE_MAX:
+            _PATTERN_PARTS_CACHE.clear()
+        _PATTERN_PARTS_CACHE[pattern] = got
+    return got
+
+
 def _match_anchored_ignore_pattern(path: str, pattern: str) -> bool:
     """Match an anchored gitignore pattern without letting ``*`` cross ``/``."""
     path_parts = tuple(path.split("/"))
-    pattern_parts = tuple(pattern.split("/"))
+    pattern_parts = _pattern_parts(pattern)
     # Fast path: with no ``**`` the match is a straight segment-wise fnmatch of
     # equal-length paths, so skip the recursive matcher and its memo entirely.
     if "**" not in pattern_parts:
@@ -1944,6 +1981,18 @@ def _is_ignored(
         # rel string (or None = outside anchor) per distinct anchor; patterns
         # overwhelmingly share a handful of anchors.
         rel_by_anchor: dict[Path, str | None] = {}
+        # Casefolded parts computed at most once per target, on the first anchor
+        # whose prefix differs in case (Windows only).
+        folded: list[tuple[str, ...] | None] = [None]
+
+        def _rel_for(anchor: Path) -> str | None:
+            got = rel_by_anchor.get(anchor, _MISSING)
+            if got is _MISSING:
+                if folded[0] is None and _CASEFOLD_PATHS:
+                    folded[0] = tuple(map(os.path.normcase, target_parts))
+                got = _lexical_relative(target, target_parts, anchor, folded[0])
+                rel_by_anchor[anchor] = got
+            return got
 
         def _matches(rel: str, p: str, path_relative: bool) -> bool:
             nonlocal target_name_nfc
@@ -1971,9 +2020,7 @@ def _is_ignored(
             # let e.g. .hypothesis/.gitignore's bare "*" ignore the ENTIRE repo
             # (detect() returned 0 files). The anchor dir itself is exempt — an
             # ignore file governs its directory's contents, not the directory.
-            if anchor not in rel_by_anchor:
-                rel_by_anchor[anchor] = _lexical_relative(target, target_parts, anchor)
-            rel_anchor = rel_by_anchor[anchor]
+            rel_anchor = _rel_for(anchor)
             if rel_anchor is None:
                 continue  # target outside this pattern's anchor: cannot match
             matched = False
@@ -2147,14 +2194,40 @@ def _auto_follow_symlinks(root: Path) -> bool:
 def _resolves_under_root(path: Path, root: Path) -> bool:
     """True when ``path`` resolves to a target inside ``root``."""
     try:
-        path.resolve().relative_to(root.resolve())
+        path.resolve().relative_to(_resolved_root(root))
     except (OSError, RuntimeError, ValueError):
         return False
     return True
 
 
+# Root -> its resolved form, per detect() run. detect() resolves the same root
+# once per scanned file otherwise (one ``nt._getfinalpathname`` per call), and
+# the root cannot move under a single scan: detect() resolves it up front and
+# clears this cache on entry, so a symlinked scan root is re-read every run.
+_RESOLVED_ROOT_CACHE: dict[str, Path] = {}
+
+
+def _resolved_root(root: Path) -> Path:
+    key = str(root)
+    got = _RESOLVED_ROOT_CACHE.get(key)
+    if got is None:
+        try:
+            got = root.resolve()
+        except (OSError, RuntimeError):
+            got = root
+        _RESOLVED_ROOT_CACHE[key] = got
+    return got
+
+
 def detect(root: Path, *, follow_symlinks: bool | None = None, google_workspace: bool | None = None, extra_excludes: list[str] | None = None, cache_root: Path | None = None, gitignore: bool = True) -> dict:
     root = root.resolve()
+    # Path-space memos below are pure functions of the paths/patterns this scan
+    # sees, so they are cleared per run: a long-lived `graphify watch`/MCP
+    # process must re-read a symlinked root or a new nested .gitignore instead of
+    # replaying a previous scan's answer.
+    _RESOLVED_ROOT_CACHE.clear()
+    _FOLDED_ANCHOR_PARTS.clear()
+    _PATTERN_PARTS_CACHE.clear()
     # The project's extension->language declarations (#2961) shape
     # classification for this scan.
     activate_language_overrides(root)
