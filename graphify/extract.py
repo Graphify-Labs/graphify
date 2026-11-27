@@ -195,6 +195,7 @@ from graphify.extractors.resolution import (  # noqa: E402,F401
     _resolve_js_import_target,
     _resolve_js_module_path,
     _resolve_lua_import_target,
+    _resolve_cached,
     _probe_python_module_candidate,
     _PYTHON_STDLIB_MODULE_NAMES,
     _resolve_python_module_path,
@@ -973,14 +974,20 @@ def _import_python(
     scope_stack: list[str] | None = None, scan_root: Path | None = None,
 ) -> None:
     t = node.type
+    # _resolve_cached, not Path.resolve(): both of these are per-FILE constants
+    # asked for once per import statement, and on Windows each one is an
+    # nt._getfinalpathname walk -- 7,413 resolves, 8.5 s of a 384.5 s cold
+    # in-process extraction of graphify's own source. Same per-run memo (keyed
+    # by path plus cwd, cleared at the top of extract()) the symbol-resolution
+    # passes use, and it raises exactly like Path.resolve().
     current_path = Path(str_path)
     try:
-        current_path = current_path.resolve()
+        current_path = _resolve_cached(current_path)
     except OSError:
         pass
     root = Path(scan_root) if scan_root is not None else current_path.parent
     try:
-        root = root.resolve()
+        root = _resolve_cached(root)
     except OSError:
         pass
     # Imports under `if TYPE_CHECKING:` never run, so they are stamped `type_only`
@@ -12506,7 +12513,12 @@ def _safe_extract_with_xaml_root(extractor, path: Path, root: Path) -> dict:
     # direction) so root-dependent extractors — Markdown link resolution, the
     # XAML C# project clamp — can read it without reaching back into this module
     # (#3666). Despite the XAML-era name this wraps every extractor.
-    previous_root = set_active_scan_root(root.resolve())
+    #
+    # One scan root per run, but this runs per FILE, and on Windows resolve() is
+    # an nt._getfinalpathname walk every time: 1,804 resolves and 3.6 s of a
+    # 168.6 s cold in-process extraction of grafana-slice. Same per-run memo as
+    # the rest of extract(), so the answer is still recomputed once per run.
+    previous_root = set_active_scan_root(_resolve_cached(root))
     try:
         return _safe_extract(extractor, path, scan_root=root)
     finally:
