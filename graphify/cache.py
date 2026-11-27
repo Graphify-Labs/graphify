@@ -885,6 +885,7 @@ def _relativize_source_files_in(payload: dict, root: Path) -> None:
     # definition_file (#2990) is a path into the scanned tree exactly like
     # source_file; a cache entry keeping it absolute replayed the build host's
     # layout on every warm hit (#3223).
+    relativized = _source_value_relativizer(root_resolved)
     for bucket in ("nodes", "edges", "hyperedges", "raw_calls"):
         for item in payload.get(bucket, []):
             if not isinstance(item, dict):
@@ -893,9 +894,31 @@ def _relativize_source_files_in(payload: dict, root: Path) -> None:
                 source = item.get(key)
                 if not source:
                     continue
-                rel = _relativized_source_value(source, root_resolved)
+                rel = relativized(source)
                 if rel is not None:
                     item[key] = rel
+
+
+def _source_value_relativizer(root_resolved: Path):
+    """:func:`_relativized_source_value` memoized for ONE payload traversal.
+
+    Every node, edge and raw_call an extractor produces for a file carries that
+    file's own ``source_file`` string, so a single cold-build cache write asked
+    for the same answer once per item — 126k ``os.path.relpath`` calls, 8% of
+    the per-file extraction CPU, for 849 distinct answers. The memo is local to
+    the traversal, so it never outlives the filesystem state
+    :func:`_relativized_source_value` probes for a relative value.
+    """
+    memo: dict[str, "str | None"] = {}
+
+    def relativized(source: str) -> "str | None":
+        try:
+            return memo[source]
+        except KeyError:
+            value = memo[source] = _relativized_source_value(source, root_resolved)
+            return value
+
+    return relativized
 
 
 def _relativized_source_value(source: str, root_resolved: Path) -> "str | None":
@@ -1584,6 +1607,7 @@ def _relativize_source_files_cow(payload: dict, root: Path) -> dict:
         root_resolved = Path(root).resolve()
     except OSError:
         return payload
+    relativized = _source_value_relativizer(root_resolved)
     new_payload: "dict | None" = None
     for bucket in ("nodes", "edges", "hyperedges", "raw_calls"):
         items = payload.get(bucket)
@@ -1598,7 +1622,7 @@ def _relativize_source_files_cow(payload: dict, root: Path) -> dict:
                 source = item.get(key)
                 if not source:
                     continue
-                rel = _relativized_source_value(source, root_resolved)
+                rel = relativized(source)
                 if rel is not None and rel != source:
                     if new_item is None:
                         new_item = dict(item)
