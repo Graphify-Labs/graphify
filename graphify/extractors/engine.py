@@ -9166,6 +9166,30 @@ def _build_parser(ts_module: str, ts_language_fn: str):
         return None, str(e)
 
 
+#: The bytes and tree :func:`_extract_generic` just parsed, for the one Python
+#: file named in the first slot. A handoff, not a cache: ``extract_python``'s
+#: ``_extract_python_rationale`` post-pass walks the SAME file, and re-reading
+#: and re-parsing it there was a second full parse of every ``.py`` in the
+#: corpus. ``take_python_parse`` empties the slot, so nothing survives the call
+#: that filled it and a rebuilding watch/MCP process can never see a stale tree.
+#: Only filled when the parsed bytes are exactly what the file holds -- see the
+#: trailing-newline append above, which the post-pass's own read would not do.
+_PYTHON_PARSE_HANDOFF: "list[tuple[str, bytes, object]]" = []
+
+
+def _stash_python_parse(path_str: str, source: bytes, tree) -> None:
+    _PYTHON_PARSE_HANDOFF[:] = ((path_str, source, tree),)
+
+
+def take_python_parse(path_str: str) -> "tuple[bytes, object] | None":
+    """The bytes and tree last parsed for *path_str*, clearing the slot."""
+    stashed = _PYTHON_PARSE_HANDOFF[:]
+    _PYTHON_PARSE_HANDOFF.clear()
+    if not stashed or stashed[0][0] != path_str:
+        return None
+    return stashed[0][1], stashed[0][2]
+
+
 def _extract_generic(
     path: Path, config: LanguageConfig, *, source_override: bytes | None = None,
     scan_root: Path | None = None,
@@ -9202,12 +9226,16 @@ def _extract_generic(
         # In C and C++, if the .h file does not end with a newline '\n' an error
         # is throwed even if the file is valid. In order to avoid this, a new line
         # char is added only if the original file does not end with it.
+        source_as_read = source
         if source and not source.endswith(b"\n"):
             source = source + b"\n"
             tree = None
         if tree is None:
             tree = parser.parse(source)
         root = tree.root_node
+        if (config.ts_module == "tree_sitter_python" and source_override is None
+                and source is source_as_read):
+            _stash_python_parse(str(path), source, tree)
     except Exception as e:
         return {"nodes": [], "edges": [], "error": str(e)}
 
