@@ -3715,6 +3715,16 @@ def _python_module_bound_names(root, source: bytes) -> set[str]:
     return bound
 
 
+# Names that can rebind an import without leaving an assignment in the AST, as
+# the raw source bytes (see the scan in _python_receiver_shadow_checker).
+_PYTHON_DYNAMIC_BINDING_NAMES: frozenset[bytes] = frozenset(
+    (b"exec", b"eval", b"globals", b"locals", b"vars", b"setattr", b"delattr")
+)
+_PYTHON_DYNAMIC_BINDING_LENGTHS: frozenset[int] = frozenset(
+    len(name) for name in _PYTHON_DYNAMIC_BINDING_NAMES
+)
+
+
 def _python_receiver_shadow_checker(root, source: bytes, *, module_bindings=None):
     """Conservative lexical guard for a module or proved module-instance receiver.
 
@@ -3727,17 +3737,26 @@ def _python_receiver_shadow_checker(root, source: bytes, *, module_bindings=None
     # A nested function can mutate module/captured bindings later. Dynamic
     # namespace operations can also replace an import without an assignment AST.
     dynamic_binding = False
-    dynamic_names = {"exec", "eval", "globals", "locals", "vars", "setattr", "delattr"}
     pending = [root]
     while pending:
         candidate = pending.pop()
         # Namespace mutators can be called directly, qualified, or saved under
         # an alias. Reject references as well as calls, including imported aliases.
-        if (candidate.type in {"global_statement", "nonlocal_statement"}
-                or (candidate.type == "identifier"
-                    and _read_text(candidate, source) in dynamic_names)):
+        if candidate.type in {"global_statement", "nonlocal_statement"}:
             dynamic_binding = True
             break
+        if candidate.type == "identifier":
+            # Matched as bytes, and only for an identifier whose length is one
+            # of the seven names': this scan visits every named node in the
+            # file, and decoding each identifier to compare seven ASCII names
+            # was all it cost. Same answer either way -- a replacement
+            # character cannot equal an ASCII name, and no non-ASCII text
+            # decodes to one.
+            start, end = candidate.start_byte, candidate.end_byte
+            if (end - start) in _PYTHON_DYNAMIC_BINDING_LENGTHS and \
+                    source[start:end] in _PYTHON_DYNAMIC_BINDING_NAMES:
+                dynamic_binding = True
+                break
         pending.extend(candidate.named_children)
 
     def target_names(node, names: set[str]) -> bool:
