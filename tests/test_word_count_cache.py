@@ -127,6 +127,8 @@ def _fresh_index(monkeypatch):
     monkeypatch.setattr(cache, "_stat_index", {})
     monkeypatch.setattr(cache, "_stat_index_root", None)
     monkeypatch.setattr(cache, "_RUN_MD5", {})
+    monkeypatch.setattr(cache, "_RUN_HASH", {})
+    monkeypatch.setattr(cache, "_ROOT_KEY_MEMO", {})
     return cache
 
 
@@ -185,6 +187,46 @@ def test_word_count_and_hash_primes_file_hash_without_a_second_read(tmp_path, mo
     assert cache.file_hash(f, tmp_path)
 
 
+def test_file_hash_serves_the_primed_digest_without_resolving(tmp_path, monkeypatch):
+    """The primed digest is a per-build memo entry, so a cold load_cached() no
+    longer pays two Path.resolve() calls per file for a key it already has."""
+    import hashlib
+
+    cache = _fresh_index(monkeypatch)
+    f = tmp_path / "m.py"
+    f.write_text("x = 1\n")
+    _settle(f)
+    cache.cached_word_count_and_hash(f, tmp_path)
+
+    resolved: list[str] = []
+    real_resolve = Path.resolve
+
+    def counting_resolve(self, *a, **k):
+        resolved.append(str(self))
+        return real_resolve(self, *a, **k)
+
+    monkeypatch.setattr(Path, "resolve", counting_resolve)
+    expected = hashlib.sha256(f.read_bytes() + b"\x00" + b"m.py").hexdigest()
+    assert cache.file_hash(f, tmp_path) == expected
+    assert str(f) not in resolved
+
+
+def test_primed_digest_is_not_served_after_the_file_changes(tmp_path, monkeypatch):
+    import hashlib
+
+    cache = _fresh_index(monkeypatch)
+    f = tmp_path / "m.py"
+    f.write_text("x = 1\n")
+    _settle(f)
+    cache.cached_word_count_and_hash(f, tmp_path)
+
+    f.write_text("x = 2\n")            # same size, new content
+    newer = f.stat().st_mtime_ns - 30_000_000_000
+    os.utime(f, ns=(newer, newer))
+    expected = hashlib.sha256(b"x = 2\r\n" + b"\x00" + b"m.py").hexdigest()
+    assert cache.file_hash(f, tmp_path) == expected
+
+
 def test_run_md5_is_not_served_while_the_mtime_tick_is_open(tmp_path, monkeypatch):
     """A file modified inside the granularity window is racily clean: its
     recorded MD5 must not be trusted (save_manifest reads it fresh instead)."""
@@ -206,3 +248,22 @@ def test_run_md5_is_not_served_once_the_file_changes(tmp_path, monkeypatch):
     f.write_text("x = 2  # changed\n")
     _settle(f)
     assert cache.run_file_md5(f, f.stat()) is None
+
+
+def test_markdown_ast_hash_keeps_frontmatter_after_word_count_priming(tmp_path):
+    """detect()'s word count primes the plain (frontmatter-stripped) Markdown
+    digest. An AST caller asks for the digest WITH frontmatter; it must not be
+    served the primed one, or a frontmatter-only edit would reuse a stale entry."""
+    from graphify import cache
+
+    root = tmp_path
+    doc = root / "page.md"
+    doc.write_text("---\ntitle: A\n---\n# Body\ntext here\n", encoding="utf-8")
+    cache._RUN_HASH.clear()
+    cache.cached_word_count_and_hash(doc, root, cache_root=tmp_path / "out")
+    plain = cache.file_hash(doc, root, cache_root=tmp_path / "out")
+    with_fm = cache.file_hash(doc, root, cache_root=tmp_path / "out", include_frontmatter=True)
+    assert plain != with_fm
+    cache._RUN_HASH.clear()
+    cache._stat_index.clear()
+    assert with_fm == cache.file_hash(doc, root, cache_root=tmp_path / "fresh", include_frontmatter=True)

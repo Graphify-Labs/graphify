@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 import re
+import stat
 import tempfile
 import time
 import warnings
@@ -619,6 +620,31 @@ def file_hash(
     raw_root = Path(root)
     src = Path(_os_long_path(raw_path))
     root_src = Path(_os_long_path(raw_root))
+    # The build's earlier word-count read already computed this exact digest and
+    # parked it here keyed by the same (path, root): serving it skips the two
+    # Path.resolve() calls below, which dominate a cold load_cached() pass once
+    # the content read is gone. Same stat + racily-clean proof as the stat index.
+    # The memo holds the plain-slot digest (Markdown frontmatter stripped), so an
+    # AST caller asking for a Markdown hash with its frontmatter skips it.
+    memo = (
+        None
+        if include_frontmatter and raw_path.suffix.lower() == ".md"
+        else _RUN_HASH.get((str(raw_path), _root_key(raw_root)))
+    )
+    if memo is not None:
+        size, mtime_ns, indexed_at_ns, digest = memo
+        try:
+            st_memo: "os.stat_result | None" = os.stat(src)
+        except OSError:
+            st_memo = None
+        if (
+            st_memo is not None
+            and stat.S_ISREG(st_memo.st_mode)
+            and st_memo.st_size == size
+            and st_memo.st_mtime_ns == mtime_ns
+            and mtime_ns + _mtime_granularity_ns() <= indexed_at_ns
+        ):
+            return digest
     if not src.is_file():
         raise IsADirectoryError(f"file_hash requires a file, got: {src}")
 
@@ -744,10 +770,36 @@ def cached_word_count(path: Path, root: Path, compute, cache_root: "Path | None"
 # save_manifest(), so memory stays bounded to one build.
 _RUN_MD5: dict[str, tuple[int, int, int, str]] = {}
 
+# Same build-scoped idea for the salted cache-key digest detect() primes. The
+# stat index already serves it, but reaching that entry in file_hash() costs two
+# Path.resolve() calls per file (the file and the root) before the lookup — on
+# Windows roughly half of a cold load_cached() pass. Keyed by (caller path,
+# resolved root) so a digest hashed under one root is never served under
+# another, and validated against the current stat with the same racily-clean
+# rule as the stat index.
+_RUN_HASH: dict[tuple[str, str], tuple[int, int, int, str]] = {}
+_ROOT_KEY_MEMO: dict[str, str] = {}
+
+
+def _root_key(root: Path) -> str:
+    """Resolved identity of a cache-key root, memoized per detect() run."""
+    raw = str(root)
+    got = _ROOT_KEY_MEMO.get(raw)
+    if got is None:
+        long_root = Path(_os_long_path(raw))
+        try:
+            got = str(_normalize_path(long_root.resolve()))
+        except OSError:
+            got = str(_normalize_path(long_root))
+        _ROOT_KEY_MEMO[raw] = got
+    return got
+
 
 def clear_run_md5() -> None:
-    """Drop the build-scoped MD5 memo (detect() clears it per scan)."""
+    """Drop the build-scoped file memos (detect() clears them per scan)."""
     _RUN_MD5.clear()
+    _RUN_HASH.clear()
+    _ROOT_KEY_MEMO.clear()
 
 
 def run_file_md5(path: Path, st: "os.stat_result | None" = None) -> "str | None":
@@ -831,9 +883,16 @@ def cached_word_count_and_hash(
         if not isinstance(hashes, dict):
             hashes = {}
             entry["hashes"] = hashes
-        hashes[salt] = _content_digest(raw, salt, src.suffix.lower())
+        digest = _content_digest(raw, salt, src.suffix.lower())
+        hashes[salt] = digest
         entry.pop("hash", None)  # retire any un-salted legacy digest
         entry["word_count"] = wc
+        _RUN_HASH[(str(raw_path), _root_key(raw_root))] = (
+            st.st_size,
+            st.st_mtime_ns,
+            observed_at_ns,
+            digest,
+        )
         _RUN_MD5[str(raw_path)] = (
             st.st_size,
             st.st_mtime_ns,
