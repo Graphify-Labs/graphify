@@ -84,6 +84,15 @@ def _grammar_fingerprint() -> str:
 # Version dirs already swept this process — cleanup runs once per (base, version).
 _cleaned_ast_dirs: set[str] = set()
 
+# Cache directory already computed+created this process, keyed by (cwd,
+# GRAPHIFY_OUT, root, kind, namespace). Every load_cached()/save_cached() call
+# asks for it; before this memo each call paid Path(root).resolve() plus a
+# mkdir, which on Windows was most of a cold load_cached() pass once the
+# content read itself had been eliminated. The key carries every input
+# (including the AST version/schema/grammar namespace), so a cwd, output-dir or
+# version switch in a long-lived process cannot reuse a stale path.
+_CACHE_DIR_MEMO: dict[tuple[str, str, str, str, str], Path] = {}
+
 
 def _cleanup_stale_ast_entries(ast_base: Path, current_dir: Path) -> None:
     """Remove AST cache entries left behind by other graphify versions or
@@ -1426,15 +1435,32 @@ def cache_dir(root: Path = Path("."), kind: str = "ast",
     Omitting it yields the historical flat layout, where entries of unknown
     vintage live.
     """
+    try:
+        cwd = os.getcwd()
+    except OSError:
+        cwd = ""
+    if kind == "ast":
+        namespace = f"v{_EXTRACTOR_VERSION}-s{_AST_CACHE_SCHEMA}-g{_grammar_fingerprint()}"
+    else:
+        namespace = f"p{prompt_fp}" if prompt_fp else ""
+    key = (cwd, _GRAPHIFY_OUT, str(root), kind, namespace)
+    got = _CACHE_DIR_MEMO.get(key)
+    if got is not None:
+        # A caller may have deleted graphify-out between rebuilds; recreating
+        # the directory is a stat on the common path, instead of the
+        # Path.resolve() + mkdir this used to do per file.
+        if not got.is_dir():
+            got.mkdir(parents=True, exist_ok=True)
+        return got
     _out = Path(_GRAPHIFY_OUT)
     base = _out if _out.is_absolute() else Path(root).resolve() / _out
     d = base / "cache" / kind
+    if namespace:
+        d = d / namespace
     if kind == "ast":
-        d = d / f"v{_EXTRACTOR_VERSION}-s{_AST_CACHE_SCHEMA}-g{_grammar_fingerprint()}"
         _cleanup_stale_ast_entries(d.parent, d)
-    elif prompt_fp:
-        d = d / f"p{prompt_fp}"
     d.mkdir(parents=True, exist_ok=True)
+    _CACHE_DIR_MEMO[key] = d
     return d
 
 
