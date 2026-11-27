@@ -3388,7 +3388,7 @@ def _python_import_bound_names(node, source: bytes) -> list[str]:
     return names
 
 
-def _python_local_import_names(func_def_node, source: bytes) -> set[str]:
+def _python_local_import_names(func_def_node, source: bytes) -> frozenset[str]:
     """Names a Python function body's OWN `import`/`from ... import` statements
     bind, not descending into nested `function_definition`/`class_definition`/
     `lambda` subtrees (their imports belong to a different scope).
@@ -3397,7 +3397,34 @@ def _python_local_import_names(func_def_node, source: bytes) -> set[str]:
     separate so the bare-call lexical resolution guard built on it (#5421)
     does not also start suppressing the parameter-shadowing case, which is a
     distinct, already-tracked issue (#5418).
+
+    Memoized per (scope byte range) for the file being extracted, exactly like
+    `_js_local_bound_names`. The guard asks for the ENCLOSING scope's set once
+    per bare call site, so a function holding N call sites walked its whole body
+    N times — quadratic in function size, and the dominant cost of a cold Python
+    extraction (49 M walk frames, 38% of the per-file CPU on graphify's own
+    source, concentrated in the handful of big files that set the pool's tail:
+    one 318 KB module took 61 s of a 385 s serial run). Byte ranges are unique
+    only within one file, so `_extract_generic` clears the memo per file.
     """
+    key = (func_def_node.start_byte, func_def_node.end_byte)
+    cached = _PYTHON_LOCAL_IMPORT_CACHE.get(key)
+    if cached is None:
+        cached = frozenset(_python_local_import_names_uncached(func_def_node, source))
+        _PYTHON_LOCAL_IMPORT_CACHE[key] = cached
+    return cached
+
+
+# (scope start, scope end) -> the names its own import statements bind, for the
+# file currently being extracted (see _python_local_import_names).
+_PYTHON_LOCAL_IMPORT_CACHE: dict[tuple[int, int], frozenset[str]] = {}
+
+
+def _python_local_import_cache_clear() -> None:
+    _PYTHON_LOCAL_IMPORT_CACHE.clear()
+
+
+def _python_local_import_names_uncached(func_def_node, source: bytes) -> set[str]:
     bound: set[str] = set()
 
     def walk(n) -> None:
@@ -9147,6 +9174,9 @@ def _extract_generic(
         # Same contract for the function-wide binding sets
         # (engine._js_local_bound_names): asked for repeatedly within one file.
         _js_local_bound_cache_clear()
+        # And for a Python scope's own local imports
+        # (engine._python_local_import_names): asked once per bare call site.
+        _python_local_import_cache_clear()
         if config.ts_module == "tree_sitter_cpp":
             # Persisted lookup offsets and call sites must share line-ending-independent bytes.
             source = source.replace(b"\r\n", b"\n")
