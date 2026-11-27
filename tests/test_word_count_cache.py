@@ -117,3 +117,92 @@ def test_file_hash_ignores_legacy_unsalted_entry(tmp_path, monkeypatch):
     assert cache.file_hash(f, tmp_path) == exp        # recomputed, not "deadbeef"
     entry = cache._stat_index[key]
     assert "hash" not in entry and entry["hashes"]["m.py"] == exp
+
+
+# --- cold-build fusion: one read serves the word count, the cache key and the
+# --- manifest MD5 ------------------------------------------------------------
+
+def _fresh_index(monkeypatch):
+    import graphify.cache as cache
+    monkeypatch.setattr(cache, "_stat_index", {})
+    monkeypatch.setattr(cache, "_stat_index_root", None)
+    monkeypatch.setattr(cache, "_RUN_MD5", {})
+    return cache
+
+
+def test_word_count_and_hash_matches_count_words(tmp_path, monkeypatch):
+    """The fused read must reproduce count_words() exactly, including CRLF and
+    a missing trailing newline, and store the same digest file_hash() computes."""
+    import hashlib
+    from graphify.detect import count_words
+
+    cache = _fresh_index(monkeypatch)
+    cases = {
+        "a.py": b"x = 1\nprint(x)\n",
+        "crlf.py": b"x = 1\r\nprint(x)\r\n",
+        "noeol.py": b"one two three",
+        "empty.py": b"",
+    }
+    for name, raw in cases.items():
+        f = tmp_path / name
+        f.write_bytes(raw)
+        _settle(f)
+        expected_wc = count_words(f)
+        assert cache.cached_word_count_and_hash(f, tmp_path) == expected_wc, name
+        expected = hashlib.sha256(raw + b"\x00" + name.encode()).hexdigest()
+        assert cache.file_hash(f, tmp_path) == expected, name
+
+
+def test_word_count_and_hash_serves_a_warm_entry_without_reading(tmp_path, monkeypatch):
+    cache = _fresh_index(monkeypatch)
+    f = tmp_path / "m.py"
+    f.write_text("one two three\n")
+    _settle(f)
+
+    assert cache.cached_word_count_and_hash(f, tmp_path) == 3
+
+    def _no_read(self):
+        raise AssertionError("warm word count re-read the file")
+
+    monkeypatch.setattr(Path, "read_bytes", _no_read)
+    assert cache.cached_word_count_and_hash(f, tmp_path) == 3
+
+
+def test_word_count_and_hash_primes_file_hash_without_a_second_read(tmp_path, monkeypatch):
+    """A cold detect read must leave the stat index provably current, so the
+    extraction cache key is a stat lookup instead of another full read."""
+    cache = _fresh_index(monkeypatch)
+    f = tmp_path / "m.py"
+    f.write_text("x = 1\n")
+    _settle(f)
+
+    cache.cached_word_count_and_hash(f, tmp_path)
+
+    def _no_read(self):
+        raise AssertionError("file_hash re-read a file detect() already hashed")
+
+    monkeypatch.setattr(Path, "read_bytes", _no_read)
+    assert cache.file_hash(f, tmp_path)
+
+
+def test_run_md5_is_not_served_while_the_mtime_tick_is_open(tmp_path, monkeypatch):
+    """A file modified inside the granularity window is racily clean: its
+    recorded MD5 must not be trusted (save_manifest reads it fresh instead)."""
+    cache = _fresh_index(monkeypatch)
+    f = tmp_path / "m.py"
+    f.write_text("x = 1\n")   # deliberately NOT settled
+
+    cache.cached_word_count_and_hash(f, tmp_path)
+    assert cache.run_file_md5(f, f.stat()) is None
+
+
+def test_run_md5_is_not_served_once_the_file_changes(tmp_path, monkeypatch):
+    cache = _fresh_index(monkeypatch)
+    f = tmp_path / "m.py"
+    f.write_text("x = 1\n")
+    _settle(f)
+    cache.cached_word_count_and_hash(f, tmp_path)
+
+    f.write_text("x = 2  # changed\n")
+    _settle(f)
+    assert cache.run_file_md5(f, f.stat()) is None

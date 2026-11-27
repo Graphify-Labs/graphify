@@ -541,6 +541,55 @@ def _normalize_path(path: Path) -> Path:
     return Path(os.path.normpath(s))
 
 
+def _file_salt(
+    raw_path: Path, raw_root: Path, resolved: Path, resolved_root: Path
+) -> str:
+    """The path component that enters :func:`file_hash`'s digest.
+
+    Split out of ``file_hash`` so :func:`cached_word_count_and_hash` can prime
+    the stat index with the exact digest a later ``file_hash`` call would
+    compute: both must agree on the salt or the primed entry is never served.
+    Keep the two call sites sharing this one implementation.
+    """
+    try:
+        resolved_rel = resolved.relative_to(resolved_root)
+    except ValueError:
+        # Preserve the existing fallback for a target outside the corpus. An
+        # in-root symlink to such a target is excluded by collect_files(), but
+        # direct cache callers still rely on the resolved external identity.
+        return resolved.as_posix()
+    walked = Path(os.path.abspath(raw_path))
+    walked_root = Path(os.path.abspath(raw_root))
+    try:
+        walked_rel = walked.relative_to(walked_root)
+    except ValueError:
+        # extract() resolves its operational root, while paths collected
+        # through a symlinked scan root retain that walked spelling. Find
+        # the lexical ancestor representing the resolved corpus root so a
+        # leaf symlink still contributes its own relative path to the key.
+        walked_rel = None
+        for parent in walked.parents:
+            try:
+                if _normalize_path(parent.resolve()) == resolved_root:
+                    walked_rel = walked.relative_to(parent)
+                    break
+            except OSError:
+                continue
+        if walked_rel is None:
+            walked_rel = resolved_rel
+    return walked_rel.as_posix()
+
+
+def _content_digest(raw: bytes, salt: str, suffix: str) -> str:
+    """SHA256 of ``raw`` (frontmatter-stripped for Markdown) plus the salt."""
+    content = _body_content(raw) if suffix == ".md" else raw
+    h = hashlib.sha256()
+    h.update(content)
+    h.update(b"\x00")
+    h.update(salt.encode())
+    return h.hexdigest()
+
+
 def file_hash(
     path: Path, root: Path = Path("."), cache_root: "Path | None" = None,
     *, include_frontmatter: bool = False,
@@ -593,34 +642,7 @@ def file_hash(
     # and poisoning the persisted stat-index across runs (#1989). Store one digest
     # per salt so alternating roots don't force re-reads.
     resolved_root = _normalize_path(root_src.resolve())
-    try:
-        resolved_rel = resolved.relative_to(resolved_root)
-    except ValueError:
-        # Preserve the existing fallback for a target outside the corpus. An
-        # in-root symlink to such a target is excluded by collect_files(), but
-        # direct cache callers still rely on the resolved external identity.
-        salt = resolved.as_posix()
-    else:
-        walked = Path(os.path.abspath(raw_path))
-        walked_root = Path(os.path.abspath(raw_root))
-        try:
-            walked_rel = walked.relative_to(walked_root)
-        except ValueError:
-            # extract() resolves its operational root, while paths collected
-            # through a symlinked scan root retain that walked spelling. Find
-            # the lexical ancestor representing the resolved corpus root so a
-            # leaf symlink still contributes its own relative path to the key.
-            walked_rel = None
-            for parent in walked.parents:
-                try:
-                    if _normalize_path(parent.resolve()) == resolved_root:
-                        walked_rel = walked.relative_to(parent)
-                        break
-                except OSError:
-                    continue
-            if walked_rel is None:
-                walked_rel = resolved_rel
-        salt = walked_rel.as_posix()
+    salt = _file_salt(raw_path, raw_root, resolved, resolved_root)
 
     markdown = src.suffix.lower() == ".md"
     # Keep the two Markdown modes separate in the shared stat fastpath.
@@ -649,12 +671,9 @@ def file_hash(
     # the extractor; the \\?\ long-path form is for I/O only. The cache key below
     # is still the SHA256 of these same raw bytes, unchanged.
     _stash_preread_bytes(raw_path, raw)
-    content = _body_content(raw) if markdown and not include_frontmatter else raw
-    h = hashlib.sha256()
-    h.update(content)
-    h.update(b"\x00")
-    h.update(salt.encode())
-    digest = h.hexdigest()
+    # The plain slot strips Markdown frontmatter, the AST slot keeps it; the
+    # shared helper is what cached_word_count_and_hash() primes the plain slot with.
+    digest = _content_digest(raw, salt, ".md" if markdown and not include_frontmatter else "")
 
     if st is not None:
         entry = _stat_entry_for(abs_key, st, observed_at_ns)
@@ -704,6 +723,123 @@ def cached_word_count(path: Path, root: Path, compute, cache_root: "Path | None"
 
     if st is not None:
         _stat_entry_for(abs_key, st, observed_at_ns)["word_count"] = wc
+        _stat_index_dirty = True
+
+    return wc
+
+
+# MD5 of each file's raw bytes, recorded by the one build-time read that
+# detect()'s word count already performs and consumed by save_manifest(), which
+# used to open and MD5 every corpus file a second time. The manifest stores MD5
+# (not the extraction cache's salted SHA256), so the two cannot be derived from
+# each other; deriving both from the same read is the point.
+#
+# Keyed by the caller's path with the stat signature and the pre-read clock
+# reading stored alongside, and served only when the current stat still matches
+# AND the file's mtime tick had already closed before that read (the same
+# racily-clean rule as _stat_sig_fresh). That makes the lookup a pure function
+# of the file's observable state: a long-lived watch/MCP process can never be
+# served a hash from a previous rebuild for a changed file. Entries are also
+# cleared at the start of each detect() run and consumed (popped) by
+# save_manifest(), so memory stays bounded to one build.
+_RUN_MD5: dict[str, tuple[int, int, int, str]] = {}
+
+
+def clear_run_md5() -> None:
+    """Drop the build-scoped MD5 memo (detect() clears it per scan)."""
+    _RUN_MD5.clear()
+
+
+def run_file_md5(path: Path, st: "os.stat_result | None" = None) -> "str | None":
+    """Return this build's recorded raw-bytes MD5 of ``path``, or None.
+
+    Only served while ``st`` matches the signature recorded at read time and
+    the file is provably not racily clean (see module comment above). Pops the
+    entry so a single manifest pass consumes it.
+    """
+    got = _RUN_MD5.pop(str(path), None)
+    if got is None:
+        return None
+    size, mtime_ns, indexed_at_ns, digest = got
+    if st is None:
+        try:
+            st = Path(_os_long_path(path)).stat()
+        except OSError:
+            return None
+    if st.st_size != size or st.st_mtime_ns != mtime_ns:
+        return None
+    if st.st_mtime_ns + _mtime_granularity_ns() > indexed_at_ns:
+        return None
+    return digest
+
+
+def cached_word_count_and_hash(
+    path: Path, root: Path, cache_root: "Path | None" = None
+) -> int:
+    """Word count for a text corpus file, read once per build.
+
+    ``detect()`` counts words in every source file to size the corpus, and a
+    cold build then read the same bytes again three more times: once here for
+    the count, once in ``load_cached()``'s ``file_hash()`` for the cache key,
+    and once in ``save_manifest()`` for the MD5. This is the fused path for
+    files whose count is ``count_words()``'s plain-text branch: one
+    ``read_bytes()`` produces the count, primes the stat index with the exact
+    salted digest ``file_hash()`` would return (so ``load_cached()`` becomes a
+    pure stat lookup), and records the MD5 for ``save_manifest()``.
+
+    A warm file whose entry is fresh still returns its cached count without any
+    read, exactly like :func:`cached_word_count`; the digest is only primed
+    while we are reading anyway. Non-text formats (PDF/docx/xlsx) and binary
+    media keep the parser-based :func:`cached_word_count` path.
+    """
+    global _stat_index_dirty
+    raw_path = Path(path)
+    raw_root = Path(root)
+    src = Path(_os_long_path(raw_path))
+    _ensure_stat_index(_normalize_path(raw_root), cache_root=cache_root)
+    abs_key = _resolved_key(src)
+    st: "os.stat_result | None" = None
+    try:
+        st = src.stat()
+        entry = _stat_index.get(abs_key)
+        if entry is not None and _stat_sig_fresh(entry, st) and "word_count" in entry:
+            return entry["word_count"]
+    except OSError:
+        pass
+
+    # Captured BEFORE the read so the stamp can never post-date content that
+    # changed while we were reading it (see _stat_sig_fresh).
+    observed_at_ns = time.time_ns()
+    try:
+        raw = src.read_bytes()
+    except OSError:
+        # count_words() reports 0 for an unreadable file; keep that contract
+        # and leave nothing cached (the stat may have been an earlier success).
+        return 0
+
+    # Same tokens count_words() produces: text mode with errors="ignore" and
+    # str.split() (which treats \n and \r alike, so newline translation is
+    # irrelevant), just decoded from the bytes we already have in hand.
+    wc = len(raw.decode("utf-8", errors="ignore").split())
+
+    if st is not None:
+        resolved_root = _normalize_path(Path(_os_long_path(raw_root)).resolve())
+        resolved = _normalize_path(src.resolve())
+        salt = _file_salt(raw_path, raw_root, resolved, resolved_root)
+        entry = _stat_entry_for(abs_key, st, observed_at_ns)
+        hashes = entry.get("hashes")
+        if not isinstance(hashes, dict):
+            hashes = {}
+            entry["hashes"] = hashes
+        hashes[salt] = _content_digest(raw, salt, src.suffix.lower())
+        entry.pop("hash", None)  # retire any un-salted legacy digest
+        entry["word_count"] = wc
+        _RUN_MD5[str(raw_path)] = (
+            st.st_size,
+            st.st_mtime_ns,
+            observed_at_ns,
+            hashlib.md5(raw, usedforsecurity=False).hexdigest(),
+        )
         _stat_index_dirty = True
 
     return wc

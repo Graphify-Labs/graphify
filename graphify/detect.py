@@ -52,6 +52,8 @@ IMAGE_EXTENSIONS = {'.png', '.jpg', '.jpeg', '.gif', '.webp', '.svg'}
 OFFICE_EXTENSIONS = {'.docx', '.xlsx'}
 VIDEO_EXTENSIONS = {'.mp4', '.mov', '.webm', '.mkv', '.avi', '.m4v', '.mp3', '.wav', '.m4a', '.ogg'}
 _BINARY_MEDIA_EXTENSIONS = (IMAGE_EXTENSIONS - {'.svg'}) | VIDEO_EXTENSIONS
+# Formats whose word count needs a parser rather than a text read (detect._wc).
+_PARSED_WORD_SUFFIXES = {'.pdf', '.docx', '.xlsx'}
 
 CORPUS_WARN_THRESHOLD = 50_000    # words - below this, warn "you may not need a graph"
 CORPUS_UPPER_THRESHOLD = 500_000  # words - above this, warn about token cost
@@ -2232,6 +2234,10 @@ def detect(root: Path, *, follow_symlinks: bool | None = None, google_workspace:
     # once per scanned file.
     from graphify.cache import clear_resolved_key_memo
     clear_resolved_key_memo()
+    # Same contract for the MD5 memo the word-count read fills and
+    # save_manifest() consumes: one build's worth of raw-bytes hashes.
+    from graphify.cache import clear_run_md5
+    clear_run_md5()
     # The project's extension->language declarations (#2961) shape
     # classification for this scan.
     activate_language_overrides(root)
@@ -2273,7 +2279,12 @@ def detect(root: Path, *, follow_symlinks: bool | None = None, google_workspace:
         # cache_root (when given, e.g. from `extract --out`) keeps this cache out
         # of the scanned corpus (#1747).
         from graphify import cache as _cache
-        return _cache.cached_word_count(path, root, count_words, cache_root=cache_root)
+        if path.suffix.lower() in _PARSED_WORD_SUFFIXES:
+            return _cache.cached_word_count(path, root, count_words, cache_root=cache_root)
+        # Plain-text files: the count needs the bytes anyway, so that one read
+        # also primes the extraction cache key and the manifest MD5 the cold
+        # build would otherwise read the same file for twice more.
+        return _cache.cached_word_count_and_hash(path, root, cache_root=cache_root)
 
     skipped_sensitive: list[str] = []
     unclassified: list[str] = []
@@ -2648,12 +2659,23 @@ def _md5_file(path: Path) -> str:
 
 
 def _stat_and_hash(path_str: str) -> tuple[str, float, str] | None:
-    """Stat + MD5 a single file; returns None on OSError (e.g. deleted mid-run)."""
+    """Stat + MD5 a single file; returns None on OSError (e.g. deleted mid-run).
+
+    The MD5 normally comes from :func:`graphify.cache.run_file_md5`, i.e. the
+    bytes detect()'s word-count read already hashed and cache-keyed this build.
+    Only files that read did not cover (binaries, parser-counted docs) are read
+    here.
+    """
     try:
         p = Path(path_str)
-        return path_str, os.stat(_os_path(p)).st_mtime, _md5_file(p)
+        st = os.stat(_os_path(p))
     except OSError:
         return None
+    from graphify.cache import run_file_md5
+    digest = run_file_md5(p, st)
+    if digest is None:
+        digest = _md5_file(p)
+    return path_str, st.st_mtime, digest
 
 
 def _nfc(s: str) -> str:

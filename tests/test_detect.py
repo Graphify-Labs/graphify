@@ -70,6 +70,33 @@ def test_detect_incremental_requeues_changed_verilog_header(tmp_path):
         Path(path).resolve() for path in changed["new_files"]["code"]
     }
 
+def test_save_manifest_reuses_the_detect_read(tmp_path, monkeypatch):
+    """detect()'s word-count read also supplies the manifest MD5, so a cold
+    build does not open every source file a second time to hash it."""
+    import hashlib
+    import json
+
+    mod = tmp_path / "mod.py"
+    mod.write_text("x = 1\n", encoding="utf-8")
+    # Settle the mtime past the racily-clean window so the recorded MD5 is
+    # allowed to be served (see cache._stat_sig_fresh).
+    old = mod.stat().st_mtime_ns - 10_000_000_000
+    os.utime(mod, ns=(old, old))
+
+    full = detect(tmp_path)
+
+    def _boom(path):
+        raise AssertionError("save_manifest re-read a file detect() already hashed")
+
+    monkeypatch.setattr(detect_mod, "_md5_file", _boom)
+
+    manifest_path = tmp_path / "graphify-out" / "manifest.json"
+    save_manifest(full["files"], str(manifest_path), root=tmp_path, kind="ast")
+
+    data = json.loads(manifest_path.read_text(encoding="utf-8"))
+    assert data["mod.py"]["ast_hash"] == hashlib.md5(mod.read_bytes()).hexdigest()
+
+
 def test_classify_powershell_module():
     # #1315: .psm1 modules were never indexed (CODE_EXTENSIONS gap).
     assert classify_file(Path("Utils.psm1")) == FileType.CODE
