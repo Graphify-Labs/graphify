@@ -97,6 +97,52 @@ def test_save_manifest_reuses_the_detect_read(tmp_path, monkeypatch):
     assert data["mod.py"]["ast_hash"] == hashlib.md5(mod.read_bytes()).hexdigest()
 
 
+def test_save_manifest_reuses_prior_hash_for_unchanged_rows(tmp_path, monkeypatch):
+    """A manifest re-save on an unchanged file must not open it again: the
+    previous row's ast_hash is provably current by mtime, the same rule the
+    incremental gate trusts."""
+    import json
+
+    mod = tmp_path / "mod.py"
+    mod.write_text("x = 1\n", encoding="utf-8")
+    old = mod.stat().st_mtime_ns - 10_000_000_000
+    os.utime(mod, ns=(old, old))
+
+    manifest_path = tmp_path / "graphify-out" / "manifest.json"
+    files = {"code": [str(mod)]}
+    save_manifest(files, str(manifest_path), root=tmp_path, kind="ast")
+    first = json.loads(manifest_path.read_text(encoding="utf-8"))
+
+    def _boom(path):
+        raise AssertionError("unchanged manifest row was re-hashed from disk")
+
+    monkeypatch.setattr(detect_mod, "_md5_file", _boom)
+    save_manifest(files, str(manifest_path), root=tmp_path, kind="ast")
+    assert json.loads(manifest_path.read_text(encoding="utf-8")) == first
+
+
+def test_save_manifest_rehashes_a_row_whose_mtime_moved(tmp_path, monkeypatch):
+    import hashlib
+    import json
+
+    mod = tmp_path / "mod.py"
+    mod.write_text("x = 1\n", encoding="utf-8")
+    old = mod.stat().st_mtime_ns - 10_000_000_000
+    os.utime(mod, ns=(old, old))
+    manifest_path = tmp_path / "graphify-out" / "manifest.json"
+    files = {"code": [str(mod)]}
+    save_manifest(files, str(manifest_path), root=tmp_path, kind="ast")
+
+    mod.write_text("x = 2\n", encoding="utf-8")
+    older = mod.stat().st_mtime_ns - 20_000_000_000
+    os.utime(mod, ns=(older, older))
+    expected = hashlib.md5(mod.read_bytes()).hexdigest()
+
+    save_manifest(files, str(manifest_path), root=tmp_path, kind="ast")
+    data = json.loads(manifest_path.read_text(encoding="utf-8"))
+    assert data["mod.py"]["ast_hash"] == expected
+
+
 def test_classify_powershell_module():
     # #1315: .psm1 modules were never indexed (CODE_EXTENSIONS gap).
     assert classify_file(Path("Utils.psm1")) == FileType.CODE

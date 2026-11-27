@@ -2658,13 +2658,17 @@ def _md5_file(path: Path) -> str:
     return h.hexdigest()
 
 
-def _stat_and_hash(path_str: str) -> tuple[str, float, str] | None:
+def _stat_and_hash(
+    path_str: str, prior: "dict[str, Any] | None" = None
+) -> tuple[str, float, str] | None:
     """Stat + MD5 a single file; returns None on OSError (e.g. deleted mid-run).
 
-    The MD5 normally comes from :func:`graphify.cache.run_file_md5`, i.e. the
-    bytes detect()'s word-count read already hashed and cache-keyed this build.
-    Only files that read did not cover (binaries, parser-counted docs) are read
-    here.
+    Most of the build's MD5s come from earlier phases: :func:`graphify.cache.run_file_md5`
+    returns the hash detect()'s word-count read already computed for this build,
+    and for a row the previous build stamped, an unchanged mtime (and a row not
+    written in the file's own mtime tick — the same racily-clean rule
+    :func:`classify_manifest_files` uses) proves that stored ``ast_hash`` still
+    describes the content. Only files that neither covers are read here.
     """
     try:
         p = Path(path_str)
@@ -2673,6 +2677,21 @@ def _stat_and_hash(path_str: str) -> tuple[str, float, str] | None:
         return None
     from graphify.cache import run_file_md5
     digest = run_file_md5(p, st)
+    if digest is None and prior:
+        entry = prior.get(path_str)
+        if entry is None:
+            entry = prior.get(_nfc(path_str))
+        if isinstance(entry, dict):
+            stored = entry.get("ast_hash")
+            stored_mtime = entry.get("mtime")
+            if (
+                isinstance(stored, str)
+                and stored
+                and isinstance(stored_mtime, (int, float))
+                and stored_mtime == st.st_mtime
+                and not _mtime_may_hide_a_rewrite(st.st_mtime, entry)
+            ):
+                digest = stored
     if digest is None:
         digest = _md5_file(p)
     return path_str, st.st_mtime, digest
@@ -3159,7 +3178,7 @@ def save_manifest(
     hashed: dict[str, tuple[float, str]] = {}
     if stamp_files:
         with ThreadPoolExecutor() as pool:
-            raw = pool.map(_stat_and_hash, stamp_files)
+            raw = pool.map(lambda p: _stat_and_hash(p, existing), stamp_files)
         hashed = {r[0]: (r[1], r[2]) for r in raw if r is not None}
 
     for f in stamp_files:
