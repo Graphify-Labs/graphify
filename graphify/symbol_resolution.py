@@ -3,15 +3,18 @@
 from __future__ import annotations
 
 import ast
+import os
 import re
 import unicodedata
+from collections import Counter
+from collections.abc import Sequence
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
-from collections.abc import Sequence
 from typing import Any
 
 from graphify.extractors.base import _read_source_text
+from graphify.extractors.bash import _safe_to_probe, _within_tree
 from graphify.ids import make_id as _shared_make_id
 from graphify.paths import disambiguate_ambiguous_candidates
 from graphify.security import sanitize_metadata
@@ -564,6 +567,170 @@ def _context_file_nid(source_file: str, root: Path) -> str:
     return _file_node_id_for_path(p, root)
 
 
+def _resolve_bash_path(
+    raw_target: Any,
+    source_dir: Path,
+    safe_roots: tuple[Path, ...],
+    resolved_root: Path,
+    *,
+    require_in_roots: bool = False,
+) -> Path | None:
+    """Resolve a bash source target path safely, refusing UNC and out-of-root probes."""
+    if not isinstance(raw_target, (str, Path)) or not str(raw_target).strip():
+        return None
+    cand = Path(raw_target)
+    if not cand.is_absolute():
+        cand = source_dir / cand
+    if not _safe_to_probe(cand, None):
+        return None
+    if require_in_roots and not any(_safe_to_probe(cand, sr) for sr in safe_roots):
+        return None
+    try:
+        resolved = cand.resolve()
+    except (OSError, RuntimeError):
+        return None
+    if require_in_roots and not _safe_to_probe(resolved, resolved_root):
+        return None
+    return resolved
+
+
+def _safe_bash_base_identity(
+    base_str: str,
+    safe_roots: tuple[Path, ...],
+    resolved_root: Path,
+) -> Path | None:
+    """Return canonical Path identity for *base_str* if safe inside *safe_roots*, else None."""
+    if not _safe_to_probe(Path(base_str), None):
+        return None
+    norm = Path(os.path.normpath(base_str))
+    return _resolve_bash_path(norm, resolved_root, safe_roots, resolved_root, require_in_roots=True)
+
+
+def _resolve_bash_var_source_target(
+    vs: dict[str, Any],
+    base_path: Path,
+    safe_roots: tuple[Path, ...],
+    resolved_root: Path,
+    file_nid_by_path: dict[Path, str],
+) -> str | None:
+    """Resolve one variable-based `source` entry against a caller-supplied base."""
+    suffix = vs.get("suffix")
+    if not isinstance(suffix, str) or not suffix or "$" in suffix:
+        return None
+    is_dirname = bool(vs.get("dirname"))
+    if (is_dirname and ".." in suffix.split("/")) or not _safe_to_probe(base_path, None):
+        return None
+    effective_base = base_path.parent if is_dirname else base_path
+    candidate = Path(os.path.normpath(str(effective_base / suffix)))
+    ceiling = effective_base if is_dirname else base_path.parent
+    if not _within_tree(ceiling, candidate):
+        return None
+    resolved = _resolve_bash_path(candidate, resolved_root, safe_roots, resolved_root, require_in_roots=True)
+    return file_nid_by_path.get(resolved) if resolved is not None else None
+
+
+def _site_var_state(entry: dict[str, Any]) -> tuple[dict[str, str], set[str]]:
+    """Return ``(var_bases, blocked_vars)`` active at a single source site."""
+    rb, blk = entry.get("var_bases"), entry.get("blocked_vars")
+    sv = {k: v for k, v in rb.items() if isinstance(k, str) and k and isinstance(v, str) and v} if isinstance(rb, dict) else {}
+    sb = {k for k in blk if isinstance(k, str) and k} if isinstance(blk, (list, tuple, set)) else set()
+    return sv, sb
+
+
+def _propagate_bash_var_sources(
+    var_sources_by_file: dict[str, list[dict[str, Any]]],
+    concrete_source_items: list[tuple[str, str, dict[str, Any], str]],
+    fallback_for_entry: dict[tuple[str, int], str],
+    safe_roots: tuple[Path, ...],
+    resolved_root: Path,
+    file_nid_by_path: dict[Path, str],
+) -> tuple[dict[tuple[str, int], str], set[tuple[str, str, str]]]:
+    """Fixed-point propagation of caller-defined variable bases across bash sources."""
+    concrete_states = [_site_var_state(src_obj) for _, _, src_obj, _ in concrete_source_items]
+    var_source_states = {
+        (src_nid, idx): _site_var_state(vs)
+        for src_nid, items in var_sources_by_file.items()
+        for idx, vs in enumerate(items)
+    }
+    needed_vars: set[str] = {
+        vs["var_name"]
+        for items in var_sources_by_file.values()
+        for vs in items
+        if isinstance(vs.get("var_name"), str) and vs["var_name"]
+    }
+    resolved_var_targets: dict[tuple[str, int], str] = {}
+    if needed_vars and any(sv for sv, _ in (*concrete_states, *var_source_states.values())):
+        ident_cache: dict[str, Path | None] = {}
+        for _ in range(max(len(file_nid_by_path), 1) + 2):
+            active: dict[str, list[tuple[str, dict[str, str], set[str]]]] = {}
+            for (src_nid, tgt_nid, _, _), (sv, sb) in zip(concrete_source_items, concrete_states):
+                if src_nid != tgt_nid:
+                    active.setdefault(tgt_nid, []).append((src_nid, sv, sb))
+            for (src_nid, idx), tgt_nid in resolved_var_targets.items():
+                if src_nid != tgt_nid:
+                    active.setdefault(tgt_nid, []).append((src_nid, *var_source_states[(src_nid, idx)]))
+            for (src_nid, idx), fb_nid in fallback_for_entry.items():
+                if (src_nid, idx) not in resolved_var_targets and src_nid != fb_nid:
+                    active.setdefault(fb_nid, []).append((src_nid, *var_source_states[(src_nid, idx)]))
+
+            incoming_vars: dict[str, dict[str, set[Path | None]]] = {}
+            for var_name in sorted(needed_vars):
+                changed = True
+                while changed:
+                    changed = False
+                    for tgt_nid in sorted(active):
+                        cur = incoming_vars.setdefault(tgt_nid, {}).setdefault(var_name, set())
+                        before = len(cur)
+                        for loader_nid, sv, sb in active[tgt_nid]:
+                            if var_name in sv:
+                                vb_str = sv[var_name]
+                                if vb_str not in ident_cache:
+                                    ident_cache[vb_str] = _safe_bash_base_identity(vb_str, safe_roots, resolved_root)
+                                cur.add(ident_cache[vb_str])
+                            elif var_name in sb:
+                                cur.add(None)
+                            else:
+                                cur.update(incoming_vars.get(loader_nid, {}).get(var_name, ()))
+                        if len(cur) != before:
+                            changed = True
+
+            next_resolved: dict[tuple[str, int], str] = {}
+            for src_nid in sorted(var_sources_by_file):
+                for idx, vs in enumerate(var_sources_by_file[src_nid]):
+                    var_name = vs.get("var_name")
+                    if not isinstance(var_name, str) or not var_name:
+                        continue
+                    sv, sb = var_source_states[(src_nid, idx)]
+                    if var_name in sv or var_name in sb:
+                        continue
+                    candidates = incoming_vars.get(src_nid, {}).get(var_name, set())
+                    if len(candidates) == 1 and (chosen_base := next(iter(candidates))) is not None:
+                        target_nid = _resolve_bash_var_source_target(
+                            vs, chosen_base, safe_roots, resolved_root, file_nid_by_path
+                        )
+                        if target_nid is not None:
+                            next_resolved[(src_nid, idx)] = target_nid
+
+            if next_resolved == resolved_var_targets:
+                break
+            resolved_var_targets = next_resolved
+
+    superseded_to_drop: set[tuple[str, str, str]] = set()
+    if fallback_for_entry and resolved_var_targets:
+        superseded: set[tuple[str, str, str]] = set()
+        surviving: set[tuple[str, str, str]] = set()
+        always = {
+            (src_nid, tgt_nid, loc if isinstance((loc := src_obj.get("source_location")), str) else "")
+            for src_nid, tgt_nid, src_obj, _ in concrete_source_items
+        }
+        for (src_nid, idx), fb_nid in fallback_for_entry.items():
+            loc = var_sources_by_file[src_nid][idx].get("source_location")
+            key = (src_nid, fb_nid, loc if isinstance(loc, str) else "")
+            (superseded if (src_nid, idx) in resolved_var_targets and resolved_var_targets[(src_nid, idx)] != fb_nid else surviving).add(key)
+        superseded_to_drop = superseded - always - surviving
+    return resolved_var_targets, superseded_to_drop
+
+
 def resolve_bash_source_edges(
     per_file: Sequence[dict | None],
     paths: Sequence[Path],
@@ -593,31 +760,57 @@ def resolve_bash_source_edges(
         - Inputs of type ``str`` and ``pathlib.Path`` are processed.
           Anything else is silently skipped.
     """
+    resolved_root = Path(root).resolve()
+    abs_root = Path(os.path.abspath(str(root)))
+    safe_roots: tuple[Path, ...] = (
+        (resolved_root,) if abs_root == resolved_root else (abs_root, resolved_root)
+    )
     path_by_index = [Path(p).resolve() for p in paths]
     file_nid_by_path = {p: _file_node_id_for_path(p, root) for p in path_by_index}  # resolved paths only
+    str_path_by_nid = {file_nid_by_path[p]: str(p) for p in path_by_index}
     bash_file_nids: set[str] = set(file_nid_by_path.values())
 
     functions_by_file: dict[str, dict[str, str]] = {}
+    var_sources_by_file: dict[str, list[dict[str, Any]]] = {}
+    fallback_for_entry: dict[tuple[str, int], str] = {}
+    fallback_counts: Counter[tuple[str, str, str]] = Counter()
+
     for result, path in zip(per_file, path_by_index):
         if not isinstance(result, dict):
             continue
         file_nid = file_nid_by_path[path]
         nodes = result.get("nodes", [])
-        if not isinstance(nodes, list):
-            continue
-        for node in nodes:
-            if not isinstance(node, dict):
-                continue
-            metadata = node.get("metadata", {})
-            if not isinstance(metadata, dict):
-                continue
-            if metadata.get("kind") != "bash_function":
-                continue
-            name = str(node.get("label", "")).removesuffix("()").strip()
-            node_id = node.get("id")
-            if not name or not node_id:
-                continue
-            functions_by_file.setdefault(file_nid, {})[name] = str(node_id)
+        if isinstance(nodes, list):
+            for node in nodes:
+                if not isinstance(node, dict):
+                    continue
+                metadata = node.get("metadata", {})
+                if not isinstance(metadata, dict) or metadata.get("kind") != "bash_function":
+                    continue
+                name = str(node.get("label", "")).removesuffix("()").strip()
+                node_id = node.get("id")
+                if not name or not node_id:
+                    continue
+                functions_by_file.setdefault(file_nid, {})[name] = str(node_id)
+
+        raw_var_sources = result.get("bash_var_sources", [])
+        if isinstance(raw_var_sources, list):
+            for vs in raw_var_sources:
+                if not isinstance(vs, dict):
+                    continue
+                vn, sfx = vs.get("var_name"), vs.get("suffix")
+                if not isinstance(vn, str) or not vn or not isinstance(sfx, str) or not sfx:
+                    continue
+                entry_idx = len(var_sources_by_file.get(file_nid, ()))
+                var_sources_by_file.setdefault(file_nid, []).append(vs)
+                fb_res = _resolve_bash_path(
+                    vs.get("fallback_target_path"), path.parent, safe_roots, resolved_root, require_in_roots=True
+                )
+                fb_nid = file_nid_by_path.get(fb_res) if fb_res is not None else None
+                if fb_nid is not None:
+                    fallback_for_entry[(file_nid, entry_idx)] = fb_nid
+                    loc = vs.get("source_location")
+                    fallback_counts[(file_nid, fb_nid, loc if isinstance(loc, str) else "")] += 1
 
     for node in context_nodes or ():
         if not isinstance(node, dict):
@@ -641,9 +834,6 @@ def resolve_bash_source_edges(
         functions_by_file.setdefault(ctx_file_nid, {}).setdefault(name, str(node_id))
 
     sourced_files: dict[str, set[str]] = {}
-    resolved_edges: list[dict] = []
-    existing = existing_edge_pairs(existing_edges or [])
-
     for edge in context_edges or ():
         if not isinstance(edge, dict) or edge.get("relation") != "imports_from":
             continue
@@ -654,6 +844,7 @@ def resolve_bash_source_edges(
         if src_s in bash_file_nids or tgt_s in bash_file_nids:
             sourced_files.setdefault(src_s, set()).add(tgt_s)
 
+    source_items: list[tuple[str, str, dict[str, Any], str, bool]] = []
     for result, path in zip(per_file, path_by_index):
         if not isinstance(result, dict):
             continue
@@ -664,42 +855,85 @@ def resolve_bash_source_edges(
         for source in bash_sources:
             if not isinstance(source, dict):
                 continue
-            raw_target = source.get("target_path")
-            if not isinstance(raw_target, (str, Path)) or not str(raw_target).strip():
-                continue
             # Relative paths resolve against the source file's directory —
-            # Graphify static-analysis policy (NOT bash runtime semantics;
-            # at runtime `source ./X` is CWD-relative, but static analysis
-            # can't know the future CWD, so we resolve relative to the
-            # file being analyzed for deterministic, reproducible edges).
-            candidate = Path(raw_target)
-            if not candidate.is_absolute():
-                candidate = path.parent / candidate
-            try:
-                target_path = candidate.resolve()
-            except (OSError, RuntimeError):
-                continue
-            target_file_nid = file_nid_by_path.get(target_path)
+            # Graphify static-analysis policy (deterministic across runs).
+            target_path = _resolve_bash_path(
+                source.get("target_path"), path.parent, safe_roots, resolved_root
+            )
+            target_file_nid = file_nid_by_path.get(target_path) if target_path is not None else None
             if target_file_nid is None:
                 continue
-            sourced_files.setdefault(src_file_nid, set()).add(target_file_nid)
-            key = (src_file_nid, target_file_nid, "imports_from")
-            if key in existing:
-                continue
-            existing.add(key)
-            resolved_edges.append(
-                {
-                    "source": src_file_nid,
-                    "target": target_file_nid,
-                    "relation": "imports_from",
-                    "context": "import",
-                    "confidence": "EXTRACTED",
-                    "confidence_score": 1.0,
-                    "source_file": source.get("source_file", str(path)),
-                    "source_location": source.get("source_location", ""),
-                    "weight": 1.0,
-                }
+            loc = source.get("source_location")
+            loc_str = loc if isinstance(loc, str) else ""
+            fb_key = (src_file_nid, target_file_nid, loc_str)
+            is_fb = fallback_counts.get(fb_key, 0) > 0
+            if is_fb:
+                fallback_counts[fb_key] -= 1
+            source_items.append((src_file_nid, target_file_nid, source, str(path), is_fb))
+
+    resolved_var_targets: dict[tuple[str, int], str] = {}
+    superseded_to_drop: set[tuple[str, str, str]] = set()
+    if var_sources_by_file:
+        concrete_items = [item[:4] for item in source_items if not item[4]]
+        resolved_var_targets, superseded_to_drop = _propagate_bash_var_sources(
+            var_sources_by_file, concrete_items, fallback_for_entry,
+            safe_roots, resolved_root, file_nid_by_path,
+        )
+    if superseded_to_drop and isinstance(existing_edges, list):
+        existing_edges[:] = [
+            e
+            for e in existing_edges
+            if not (
+                e.get("relation") == "imports_from"
+                and (str(e.get("source", "")), str(e.get("target", "")), str(e.get("source_location", "")))
+                in superseded_to_drop
             )
+        ]
+
+    resolved_edges: list[dict] = []
+    existing = existing_edge_pairs(existing_edges or [])
+
+    def _emit_import(
+        src_nid: str, tgt_nid: str, src_file: str, src_loc: str, *,
+        confidence: str, confidence_score: float,
+    ) -> None:
+        sourced_files.setdefault(src_nid, set()).add(tgt_nid)
+        key = (src_nid, tgt_nid, "imports_from")
+        if key in existing:
+            return
+        existing.add(key)
+        resolved_edges.append(
+            {
+                "source": src_nid,
+                "target": tgt_nid,
+                "relation": "imports_from",
+                "context": "import",
+                "confidence": confidence,
+                "confidence_score": confidence_score,
+                "source_file": src_file,
+                "source_location": src_loc,
+                "weight": 1.0,
+            }
+        )
+
+    for src_nid, tgt_nid, src_obj, fallback_path, is_fb in source_items:
+        loc = src_obj.get("source_location")
+        loc_str = loc if isinstance(loc, str) else ""
+        if is_fb and (src_nid, tgt_nid, loc_str) in superseded_to_drop:
+            continue
+        _emit_import(
+            src_nid, tgt_nid,
+            src_obj.get("source_file", fallback_path), loc_str,
+            confidence="EXTRACTED", confidence_score=1.0,
+        )
+    for (src_nid, idx), tgt_nid in sorted(resolved_var_targets.items()):
+        vs = var_sources_by_file[src_nid][idx]
+        _emit_import(
+            src_nid, tgt_nid,
+            vs.get("source_file", str_path_by_nid.get(src_nid, "")),
+            vs.get("source_location", ""),
+            confidence="INFERRED", confidence_score=0.85,
+        )
 
     def _transitive_loads(start_fid: str) -> set[str]:
         """All file IDs transitively sourced by *start_fid*, cycle-safe."""

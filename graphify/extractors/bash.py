@@ -167,19 +167,25 @@ _BASH_DIRNAME_PATH = re.compile(
 )
 
 
-def _bash_assignment_base(value: str, script_dir: Path) -> Path | None:
+def _bash_assignment_base(
+    value: str,
+    script_dir: Path,
+    var_bases: dict[str, Path] | None = None,
+) -> Path | None:
     """Resolve a top-level assignment's value to a directory, or None if untracked.
 
-    Covers the two forms that make a ``source "${VAR}/lib/x.sh"`` target knowable
+    Covers the forms that make a ``source "${VAR}/lib/x.sh"`` target knowable
     statically (#2172):
 
     * the script-dir idiom ``"$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"``,
       including any number of trailing ``/..`` hops (and the ``$0`` spelling)
+    * a leading tracked variable plus literal subpath (``"$ROOT/lib"``) when
+      *var_bases* already holds ``ROOT`` and no command substitution is present
     * a literal path, absolute or relative to the script's own directory
 
-    Anything else -- a value built from other variables, or command substitution
-    we do not model -- is left untracked so the caller keeps its previous
-    script-dir guess rather than binding somewhere invented.
+    Anything else -- a value built from untracked variables, or command
+    substitution we do not model -- is left untracked so the caller keeps its
+    previous script-dir guess rather than binding somewhere invented.
     """
     val = value.strip().strip("'\"")
     if not val:
@@ -195,7 +201,17 @@ def _bash_assignment_base(value: str, script_dir: Path) -> Path | None:
         if tail and ".." not in tail.group(1).split("/"):
             base = base / tail.group(1).lstrip("/")
         return base
-    if "$" in val or "`" in val:
+    if "`" in val or "$(" in val:
+        return None
+    if "$" in val:
+        if var_bases:
+            m = _BASH_LEADING_VAR.match(val)
+            if m:
+                vn = m.group(1) or m.group(2)
+                if vn in var_bases:
+                    sub = val[m.end():].lstrip("/")
+                    if "$" not in sub:
+                        return var_bases[vn] if not sub else Path(os.path.normpath(var_bases[vn] / sub))
         return None
     candidate = Path(val)
     return candidate if candidate.is_absolute() else script_dir / candidate
@@ -234,10 +250,32 @@ def extract_bash(path: Path) -> dict:
     # can't resolve these itself (#2141).
     raw_calls: list[dict] = []
     bash_sources: list[dict] = []
+    bash_var_sources: list[dict] = []
     raw_seen: set[tuple[str, str]] = set()
     seen_ids: set[str] = set()
     function_bodies: list[tuple[str, Any]] = []
     defined_functions: set[str] = set()
+    scan_roots: tuple[Path, ...] = ()
+    resolved_scan_root: Path | None = None
+    if scan_root is not None:
+        resolved_scan_root = scan_root.resolve()
+        roots_list = [scan_root]
+        if resolved_scan_root != scan_root:
+            roots_list.append(resolved_scan_root)
+        try:
+            abs_self = Path(os.path.abspath(str(path)))
+            rel_self = path.resolve().relative_to(resolved_scan_root)
+            if rel_self.parts and len(abs_self.parts) > len(rel_self.parts):
+                walked_cand = abs_self.parents[len(rel_self.parts) - 1]
+                if walked_cand not in roots_list and walked_cand.resolve() == resolved_scan_root:
+                    roots_list.append(walked_cand)
+        except (OSError, RuntimeError, ValueError):
+            pass
+        scan_roots = tuple(roots_list)
+    var_bases: dict[str, Path] = {}
+    blocked_vars: set[str] = set()
+    unsafe_vars: set[str] = set()
+    deferred_fn_sources: list[tuple[str, int]] = []
 
     from graphify.security import sanitize_metadata  # module-level cached import
 
@@ -434,6 +472,196 @@ def extract_bash(path: Path) -> dict:
                             })
             walk_calls(child, func_nid, seen_calls)
 
+    def _probe_ok(p: Path) -> bool:
+        if not _safe_to_probe(p, None):
+            return False
+        return scan_root is None or any(_safe_to_probe(p, sr) for sr in scan_roots)
+
+    def _anchorable_base_str(vb: Path) -> str | None:
+        if not _safe_to_probe(vb, None):
+            return None
+        abs_vb = Path(os.path.abspath(str(vb)))
+        if not _safe_to_probe(abs_vb, None):
+            return None
+        if scan_root is None:
+            return str(abs_vb)
+        if _safe_to_probe(abs_vb, scan_root) or (
+            resolved_scan_root is not None and _safe_to_probe(abs_vb, resolved_scan_root)
+        ):
+            return str(abs_vb)
+        if any(_safe_to_probe(abs_vb, sr) for sr in scan_roots):
+            try:
+                res_vb = abs_vb.resolve()
+            except OSError:
+                return None
+            if resolved_scan_root is not None and _safe_to_probe(res_vb, resolved_scan_root):
+                return str(res_vb)
+        return None
+
+    def _snapshot_var_state() -> tuple[dict[str, str], list[str]]:
+        serialized: dict[str, str] = {}
+        effective_blocked = set(blocked_vars)
+        for vn, vb in var_bases.items():
+            anchored = _anchorable_base_str(vb)
+            if anchored is not None:
+                serialized[vn] = anchored
+            else:
+                effective_blocked.add(vn)
+        return serialized, sorted(effective_blocked)
+
+    def _record_top_level_assignment(assign_node) -> None:
+        name_node = assign_node.child_by_field_name("name")
+        value_node = assign_node.child_by_field_name("value")
+        if name_node is None:
+            return
+        name = _read_text(name_node, source).strip()
+        if not name:
+            return
+        if value_node is None:
+            var_bases.pop(name, None)
+            blocked_vars.add(name)
+            unsafe_vars.add(name)
+            return
+        rhs = _read_text(value_node, source)
+        base = _bash_assignment_base(rhs, path.parent, var_bases=var_bases)
+        if base is not None and _anchorable_base_str(base) is None:
+            var_bases.pop(name, None)
+            blocked_vars.add(name)
+            unsafe_vars.add(name)
+            return
+        if base is not None:
+            var_bases[name] = base
+            blocked_vars.discard(name)
+            unsafe_vars.discard(name)
+        elif not re.fullmatch(rf'["\']?\$\{{?{re.escape(name)}(?::?-[^}}]*)?\}}?["\']?', rhs.strip()):
+            var_bases.pop(name, None)
+            blocked_vars.add(name)
+            unsafe_vars.discard(name)
+
+    def _apply_unset(tokens: list[str | None]) -> None:
+        if "-f" in tokens:
+            return
+        for vn in tokens:
+            if vn and not vn.startswith("-") and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", vn):
+                var_bases.pop(vn, None)
+                blocked_vars.add(vn)
+                unsafe_vars.add(vn)
+
+    def _process_source_command(raw: str, line: int) -> None:
+        site_bases, site_blocked = _snapshot_var_state()
+
+        def _emit_source(resolved: Path, target_path: str, confidence: str) -> None:
+            add_edge(file_nid, _make_id(str(resolved)), "imports_from", line,
+                     confidence=confidence, context="import", target_file=str(resolved))
+            entry: dict[str, Any] = {
+                "target_path": target_path,
+                "source_file": str_path,
+                "source_location": f"L{line}",
+            }
+            if site_bases:
+                entry["var_bases"] = dict(site_bases)
+            if site_blocked:
+                entry["blocked_vars"] = list(site_blocked)
+            bash_sources.append(entry)
+
+        def _record_var_source(
+            var_name: str, suffix: str, *, is_dirname: bool, fallback: Path | None,
+        ) -> None:
+            var_entry: dict[str, Any] = {
+                "var_name": var_name,
+                "suffix": suffix,
+                "dirname": is_dirname,
+                "source_file": str_path,
+                "source_location": f"L{line}",
+            }
+            if site_bases:
+                var_entry["var_bases"] = dict(site_bases)
+            if site_blocked:
+                var_entry["blocked_vars"] = list(site_blocked)
+            if fallback is not None:
+                var_entry["fallback_target_path"] = str(fallback)
+            bash_var_sources.append(var_entry)
+
+        if raw.startswith((".", "/")):
+            # Only emit the edge if the target actually exists on disk (B-1, GHSA-g6c9-j4vm-mwq4).
+            resolved = _resolve_safe(path.parent / raw, scan_root)
+            if resolved is not None and resolved.exists():
+                _emit_source(resolved, raw, "EXTRACTED")
+        elif "$" in raw:
+            # Variable-built path, e.g. `source "${BENCH_DIR}/lib/x.sh"` (#2079),
+            # `$(dirname "$VAR")/lib/x.sh` (#2596), or inline script-dir idiom (#5562).
+            dirname_match = _BASH_SOURCE_DIRNAME.match(raw)
+            inline = _bash_inline_script_dir_path(raw, path.parent)
+            if inline is not None:
+                resolved = _resolve_safe(inline, scan_root)
+                if resolved is not None and resolved.is_file():
+                    _emit_source(resolved, str(resolved), "INFERRED")
+            elif dirname_match:
+                var_name = dirname_match.group(1)
+                is_tracked = var_name in var_bases
+                base = var_bases[var_name].parent if is_tracked else path.parent.parent
+                suffix = raw[dirname_match.end():].lstrip("/")
+                resolved_dirname: Path | None = None
+                if suffix and "$" not in suffix and ".." not in suffix.split("/"):
+                    cand = base / suffix
+                    if (is_tracked or var_name not in unsafe_vars) and _probe_ok(base) and _probe_ok(cand):
+                        try:
+                            resolved = cand.resolve()
+                        except OSError:
+                            resolved = None
+                        if resolved is not None and _probe_ok(resolved) and resolved.is_file():
+                            resolved_dirname = resolved
+                            _emit_source(resolved, str(resolved), "INFERRED")
+                    if not is_tracked and var_name not in blocked_vars:
+                        _record_var_source(var_name, suffix, is_dirname=True, fallback=resolved_dirname)
+            else:
+                var_match = _BASH_LEADING_VAR.match(raw)
+                var_name = (var_match.group(1) or var_match.group(2)) if var_match else ""
+                is_tracked = bool(var_name and var_name in var_bases)
+                suffix = _bash_source_suffix(raw, allow_dotdot=is_tracked)
+                fallback_resolved: Path | None = None
+                if suffix and (is_tracked or var_name not in unsafe_vars):
+                    base = var_bases[var_name] if is_tracked else path.parent
+                    cand = base / suffix
+                    if is_tracked:
+                        resolved = Path(os.path.normpath(cand)) if (_probe_ok(base) and _probe_ok(cand)) else None
+                        ceiling = base.parent
+                    else:
+                        try:
+                            resolved = cand.resolve() if _probe_ok(cand) else None
+                        except OSError:
+                            resolved = None
+                        ceiling = base
+                    if (
+                        resolved is not None
+                        and _within_tree(ceiling, resolved)
+                        and _probe_ok(resolved)
+                        and resolved.is_file()
+                    ):
+                        if not is_tracked:
+                            fallback_resolved = resolved
+                        _emit_source(resolved, str(resolved), "INFERRED")
+                if var_name and not is_tracked and var_name not in blocked_vars:
+                    var_suffix = _bash_source_suffix(raw, allow_dotdot=True)
+                    if var_suffix:
+                        _record_var_source(var_name, var_suffix, is_dirname=False, fallback=fallback_resolved)
+        else:
+            # Bare `source lib.sh` (#2171): bind to sibling if present, else opaque `imports`.
+            sibling: Path | None = None
+            if raw:
+                try:
+                    cand = _resolve_safe(path.parent / raw, scan_root)
+                    if cand is not None and cand.is_file():
+                        sibling = cand
+                except OSError:
+                    sibling = None
+            if sibling is not None:
+                _emit_source(sibling, raw, "INFERRED")
+            else:
+                tgt_nid = _make_id(raw)
+                if tgt_nid:
+                    add_edge(file_nid, tgt_nid, "imports", line, context="import")
+
     def walk(node, parent_nid: str) -> None:
         t = node.type
         if t == "function_definition":
@@ -461,6 +689,24 @@ def extract_bash(path: Path) -> dict:
                     walk(body, fn_nid)
             return
 
+        if t in ("variable_assignment", "variable_assignments"):
+            if node.parent and node.parent.type == "program":
+                for child in (node,) if t == "variable_assignment" else node.children:
+                    if child.type == "variable_assignment":
+                        _record_top_level_assignment(child)
+            for child in node.children:
+                walk(child, parent_nid)
+            return
+
+        if t == "unset_command":
+            if node.parent and node.parent.type == "program":
+                _apply_unset([
+                    _read_text(c, source).strip()
+                    for c in node.children
+                    if c.type in ("word", "variable_name")
+                ])
+            return
+
         if t == "command":
             if is_inside_expansion(node):
                 return
@@ -477,184 +723,17 @@ def extract_bash(path: Path) -> dict:
                     if args:
                         raw = _read_text(args[0], source).strip().strip("'\"")
                         line = node.start_point[0] + 1
-                        if raw.startswith((".", "/")):
-                            # Only emit the edge if the target actually exists on
-                            # disk — prevents graph pollution from crafted paths
-                            # like `source ../../etc/passwd` that traverse outside
-                            # the project tree (B-1). _resolve_safe refuses (and
-                            # never resolves) a corpus-chosen UNC/out-of-tree path
-                            # before it is stat-ed (GHSA-g6c9-j4vm-mwq4).
-                            resolved = _resolve_safe(path.parent / raw, scan_root)
-                            if resolved is not None and resolved.exists():
-                                tgt_nid = _make_id(str(resolved))
-                                add_edge(file_nid, tgt_nid, "imports_from", line,
-                                         context="import",
-                                         target_file=str(resolved))
-                                # Record the sourced file so resolve_bash_source_edges
-                                # can bind calls into its functions (#2141). Gated on
-                                # existence like the edge above, so crafted traversal
-                                # paths never enter the resolver's data.
-                                bash_sources.append({
-                                    "target_path": raw,
-                                    "source_file": str_path,
-                                    "source_location": f"L{line}",
-                                })
-                        elif "$" in raw:
-                            # Variable-built path, e.g. the ubiquitous
-                            # `source "${BENCH_DIR}/lib/x.sh"` idiom. The raw text
-                            # bakes the unexpanded `${VAR}` into the id, which
-                            # matches no node and is dropped as a dangling edge
-                            # (#2079). Strip the leading expansion(s) and resolve
-                            # the literal suffix against the script's own dir;
-                            # emit INFERRED (the expansion can't be proven
-                            # statically) only when it resolves to a real file,
-                            # never a dead id.
-
-                            # Form 3 (#2596): `source "$(dirname "$VAR")/lib/x.sh"`
-                            # — command substitution in the source argument.
-                            # Recognise the dirname idiom on the source line the
-                            # same way _bash_assignment_base does on assignment
-                            # lines: treat `$(dirname "$VAR")` as
-                            # `var_bases[VAR].parent` (falling back to
-                            # `script_dir.parent` when VAR is untracked), then
-                            # resolve the literal suffix against it.
-                            dirname_match = _BASH_SOURCE_DIRNAME.match(raw)
-                            # The script-dir idiom inline, with no variable (#5562):
-                            # `. "$(cd "$(dirname "$0")/.." && pwd)/lib/x.sh"`.
-                            inline = _bash_inline_script_dir_path(raw, path.parent)
-                            if inline is not None:
-                                resolved = _resolve_safe(inline, scan_root)
-                                if resolved is not None and resolved.is_file():
-                                    add_edge(file_nid, _make_id(str(resolved)),
-                                             "imports_from", line,
-                                             confidence="INFERRED", context="import",
-                                             target_file=str(resolved))
-                                    bash_sources.append({
-                                        "target_path": str(resolved),
-                                        "source_file": str_path,
-                                        "source_location": f"L{line}",
-                                    })
-                            elif dirname_match:
-                                var_name = dirname_match.group(1)
-                                if var_name in var_bases:
-                                    base = var_bases[var_name].parent
-                                else:
-                                    # Untracked var: fall back to the script's
-                                    # own directory, so dirname resolves to its
-                                    # parent — matching the existing untracked-var
-                                    # fallback semantics.
-                                    base = path.parent.parent
-                                # Strip the $(dirname ...) prefix and any leading
-                                # slash to get the literal suffix.
-                                suffix = raw[dirname_match.end():].lstrip("/")
-                                # The base is a guessed script dir, so reject a
-                                # `..` suffix outright — same policy as
-                                # _bash_source_suffix(allow_dotdot=False); without
-                                # it, `$(dirname "$VAR")/../../../etc/passwd`
-                                # resolves and gets probed/recorded (#2596).
-                                if (suffix and "$" not in suffix
-                                        and ".." not in suffix.split("/")):
-                                    resolved = _resolve_safe(base / suffix, scan_root)
-                                    if resolved is not None and resolved.is_file():
-                                        add_edge(file_nid, _make_id(str(resolved)),
-                                                 "imports_from", line,
-                                                 confidence="INFERRED", context="import",
-                                                 target_file=str(resolved))
-                                        bash_sources.append({
-                                            "target_path": str(resolved),
-                                            "source_file": str_path,
-                                            "source_location": f"L{line}",
-                                        })
-                            else:
-                                # Check if the leading variable is tracked
-                                # before deciding whether to allow `..` in
-                                # the suffix (Form 4, #2596).  When the base
-                                # is a known var_bases entry, `..` is safe.
-                                var_match = _BASH_LEADING_VAR.match(raw)
-                                allow_dotdot = False
-                                if var_match:
-                                    _vn = var_match.group(1) or var_match.group(2)
-                                    if _vn in var_bases:
-                                        allow_dotdot = True
-                                suffix = _bash_source_suffix(raw, allow_dotdot=allow_dotdot)
-                                if suffix:
-                                    # Resolve against the variable's tracked base
-                                    # when we know it, else fall back to the
-                                    # script's own directory as before (#2172).
-                                    base = path.parent
-                                    if var_match:
-                                        var_name = var_match.group(1) or var_match.group(2)
-                                        if var_name in var_bases:
-                                            base = var_bases[var_name]
-                                    if var_match and var_name in var_bases:
-                                        resolved = Path(os.path.normpath(base / suffix))
-                                        # A tracked base may reach a sibling via
-                                        # `$VAR/../lib`, so the ceiling is one
-                                        # level up — but `..` must not walk past
-                                        # it to an arbitrary host path (#2596).
-                                        ceiling = base.parent
-                                    else:
-                                        resolved = (base / suffix).resolve()
-                                        # Untracked base: `..` was already rejected
-                                        # by _bash_source_suffix, so the target is
-                                        # under base; the gate is belt-and-braces.
-                                        ceiling = base
-                                    if _within_tree(ceiling, resolved) and resolved.is_file():
-                                        add_edge(file_nid, _make_id(str(resolved)),
-                                                 "imports_from", line,
-                                                 confidence="INFERRED", context="import",
-                                                 target_file=str(resolved))
-                                        # Integration (#2141 + #2079): record
-                                        # the resolved sourced file so calls
-                                        # into its functions resolve too, not
-                                        # just the source edge. target_path is
-                                        # absolute here; resolve_bash_source_edges
-                                        # takes it as-is.
-                                        bash_sources.append({
-                                            "target_path": str(resolved),
-                                            "source_file": str_path,
-                                            "source_location": f"L{line}",
-                                        })
+                        if parent_nid == file_nid:
+                            _process_source_command(raw, line)
                         else:
-                            # Bare `source lib.sh` (no leading ./ or /). Bash
-                            # itself resolves such a name via $PATH at runtime,
-                            # but in practice the file sits next to the script,
-                            # so bind it when a sibling of that name exists
-                            # (#2171). Same existence gate as the ./-prefixed
-                            # branch above: a name that resolves to nothing keeps
-                            # the old opaque `imports` edge and records no
-                            # bash_sources entry, so nothing is fabricated.
-                            sibling: Path | None = None
-                            if raw:
-                                try:
-                                    # _resolve_safe first: a bare `source
-                                    # \\host\share\x` makes `path.parent / raw`
-                                    # the absolute UNC path; refusing it before any
-                                    # stat avoids coercing SMB auth on Windows
-                                    # (GHSA-g6c9-j4vm-mwq4).
-                                    cand = _resolve_safe(path.parent / raw, scan_root)
-                                    if cand is not None and cand.is_file():
-                                        sibling = cand
-                                except OSError:
-                                    sibling = None
-                            if sibling is not None:
-                                # A bare `source lib.sh` resolves via $PATH at
-                                # runtime; binding it to the sibling of that name
-                                # is a heuristic, so mark it INFERRED (#2171).
-                                add_edge(file_nid, _make_id(str(sibling)),
-                                         "imports_from", line,
-                                         confidence="INFERRED", context="import",
-                                         target_file=str(sibling))
-                                bash_sources.append({
-                                    "target_path": raw,
-                                    "source_file": str_path,
-                                    "source_location": f"L{line}",
-                                })
-                            else:
-                                tgt_nid = _make_id(raw)
-                                if tgt_nid:
-                                    add_edge(file_nid, tgt_nid, "imports", line,
-                                             context="import")
+                            deferred_fn_sources.append((raw, line))
+                elif (
+                    cmd == "unset"
+                    and cmd not in defined_functions
+                    and node.parent
+                    and node.parent.type == "program"
+                ):
+                    _apply_unset([literal(a) for a in args])
                 elif cmd not in defined_functions:
                     runner = cmd in _BASH_SCRIPT_RUNNERS and bool(args)
                     operand = args[0] if runner else cmd_name_node
@@ -732,6 +811,7 @@ def extract_bash(path: Path) -> dict:
                                 line = child.start_point[0] + 1
                                 add_node(var_nid, var, line)
                                 add_edge(file_nid, var_nid, "defines", line)
+                        _record_top_level_assignment(child)
             return
 
         for child in node.children:
@@ -752,13 +832,8 @@ def extract_bash(path: Path) -> dict:
                 _prescan_functions(child)
 
     _prescan_functions(root)
-    # Bases for `source "${VAR}/lib/x.sh"` resolution (#2172). #2079 always resolved
-    # the literal suffix against the script's own directory, which is right for the
-    # `DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"` idiom but wrong whenever
-    # the variable points elsewhere -- e.g. ROOT=".../scripts/.." with a same-named
-    # decoy under the script dir bound to the decoy. Track top-level assignments so
-    # the real base is used; untracked variables keep the script-dir guess.
-    var_bases: dict[str, Path] = {}
+    # Script-invocation directory bases (#5597); `var_bases` is tracked in
+    # source order inside `walk()` so each `source` snapshots its site state.
     invocation_bases: dict[str, tuple[int, Path | None]] = {}
     for _assign in root.children:
         if _assign.type != "variable_assignment":
@@ -774,10 +849,10 @@ def extract_bash(path: Path) -> dict:
                  if _value_node is not None else None)
         # Multiple assignments make the runtime base uncertain.
         invocation_bases[_name] = (_assign.end_byte, None if _name in invocation_bases else _base)
-        if _base is not None:
-            var_bases[_name] = _base
 
     walk(root, file_nid)
+    for fn_raw, fn_line in deferred_fn_sources:
+        _process_source_command(fn_raw, fn_line)
 
     # Second pass: cross-function calls
     top_seen: set = set()
@@ -786,4 +861,5 @@ def extract_bash(path: Path) -> dict:
         walk_calls(body, fn_nid, set())
 
     return {"nodes": nodes, "edges": edges,
-            "raw_calls": raw_calls, "bash_sources": bash_sources}
+            "raw_calls": raw_calls, "bash_sources": bash_sources,
+            "bash_var_sources": bash_var_sources}
