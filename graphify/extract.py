@@ -95,6 +95,7 @@ from graphify.extractors.r import extract_r, resolve_r_sourced_calls  # noqa: F4
 from graphify.extractors.razor import extract_razor  # noqa: F401
 from graphify.extractors.robot import extract_robot  # noqa: F401
 from graphify.extractors.rust import extract_rust  # noqa: F401
+from graphify.extractors.scss import extract_scss  # noqa: F401
 from graphify.extractors.sln import extract_sln  # noqa: F401
 from graphify.extractors.solidity import (  # noqa: F401
     extract_solidity,
@@ -103,6 +104,7 @@ from graphify.extractors.solidity import (  # noqa: F401
 )
 from graphify.extractors.sql import _norm_ident as _sql_norm_ident, extract_sql  # noqa: F401
 from graphify.extractors.terraform import extract_terraform, prepare_terraform, resolve_terraform_modules  # noqa: F401
+from graphify.extractors.twig import extract_twig, _PROVIDER_ROOT_CACHE, _SDC_INDEX_CACHE  # noqa: F401
 from graphify.extractors.verilog import extract_verilog  # noqa: F401
 from graphify.extractors.vbnet import extract_vbnet, resolve_vbnet_partial_calls  # noqa: F401
 from graphify.extractors.zig import extract_zig  # noqa: F401
@@ -5083,6 +5085,11 @@ _LANG_FAMILY_BY_EXT: dict[str, str] = {
     ".sql": "sql",
     ".sh": "shell", ".bash": "shell",
     ".ps1": "powershell", ".psm1": "powershell", ".psd1": "powershell",
+    # Template and stylesheet families. Naming them keeps a Twig include stub or
+    # an SCSS mixin stub from being remapped onto a same-labeled function in an
+    # unrelated language, which is what an unknown (None) family permits.
+    ".twig": "twig",
+    ".scss": "sass", ".sass": "sass",
 }
 
 
@@ -12107,6 +12114,9 @@ _DISPATCH: dict[str, Any] = {
     ".resource": extract_robot,
     ".cls": extract_apex,
     ".trigger": extract_apex,
+    ".twig": extract_twig,
+    ".scss": extract_scss,
+    ".sass": extract_scss,
 }
 
 
@@ -12724,6 +12734,9 @@ def extract(
     _XAML_CSHARP_CLASS_CACHE.clear()
     _MD_LINK_INDEX_CACHE.clear()
     _SCAN_ROOT_NAMESPACE_CACHE.clear()
+    # Same for Twig: a component or info.yml added or removed between rebuilds must be seen.
+    _SDC_INDEX_CACHE.clear()
+    _PROVIDER_ROOT_CACHE.clear()
     # Path-resolution memoization (#3500) is keyed by path (plus the cwd for a
     # relative path) with no mtime component, so — like the alias caches above —
     # a symlink repoint or a path that starts/stops existing between rebuilds in
@@ -13729,7 +13742,8 @@ def extract(
     # canonical half; it would miss and leave them on a dead id. Run first, it
     # splits only genuinely distinct nodes; the merge then joins the halves by
     # type path, whatever their (salted) ids.
-    _disambiguate_colliding_node_ids(all_nodes, all_edges, all_raw_calls, root)
+    _disambiguate_colliding_node_ids(all_nodes, all_edges, all_raw_calls, root,
+                                     context_nodes=resolution_context_nodes)
     _merge_csharp_partial_class_nodes(per_file, all_nodes, all_edges, paths, root)
     _canonicalize_csharp_namespace_nodes(all_nodes, all_edges)
     # PHP namespace/use disambiguation must run BEFORE the unique-stub rewire:
