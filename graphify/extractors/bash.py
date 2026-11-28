@@ -355,7 +355,7 @@ def extract_bash_source(
     _BASH_SCRIPT_RUNNERS = frozenset({"bash", "sh", "zsh", "ksh", "dash"})
     _BASH_NOARG_SHORT_FLAGS = re.compile(r"^[-+][abefhkmnptuvxBCHPlr]+$")
     _BASH_NOARG_LONG_FLAGS = frozenset({"--norc", "--noprofile", "--posix", "--login", "--restricted"})
-    _BASH_ARG_FLAGS = frozenset({"-o", "+o", "--rcfile", "--init-file"})
+    _BASH_ARG_FLAGS = frozenset({"-o", "+o", "-O", "+O", "--rcfile", "--init-file"})
 
     def _bash_runner_target_arg(args: list[Any]) -> Any | None:
         i = 0
@@ -369,9 +369,9 @@ def extract_bash_source(
             if val in _BASH_ARG_FLAGS or (
                 val.startswith(("-", "+"))
                 and not val.startswith("--")
-                and val.endswith("o")
+                and val.endswith(("o", "O"))
                 and len(val) > 1
-                and all(ch in "abefhkmnptuvxBCHPlro" for ch in val[1:])
+                and all(ch in "abefhkmnptuvxBCHPlroO" for ch in val[1:])
             ):
                 i += 2
                 continue

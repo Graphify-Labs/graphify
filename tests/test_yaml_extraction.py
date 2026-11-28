@@ -488,12 +488,13 @@ def test_github_workflow_fail_closed_and_security(tmp_path, monkeypatch):
     import pathlib
     from graphify.extractors.base import set_active_scan_root
 
-    wf = tmp_path / ".github" / "workflows"
-    scripts = tmp_path / "scripts"
+    repo = tmp_path / "repo"
+    wf = repo / ".github" / "workflows"
+    scripts = repo / "scripts"
     wf.mkdir(parents=True)
     scripts.mkdir()
 
-    outside = _write(tmp_path.parent / f"outside_{tmp_path.name}.sh", "echo outside\n")
+    outside = _write(tmp_path / "outside.sh", "echo outside\n")
     _write(scripts / "check.sh", "#!/usr/bin/env bash\necho ok\n")
     _write(scripts / "lib.sh", "helper() { echo ok; }\n")
     _write(scripts / "lint", "#!/usr/bin/env bash\necho lint\n")
@@ -551,11 +552,11 @@ def test_github_workflow_fail_closed_and_security(tmp_path, monkeypatch):
         "        run: bash scripts/check.sh\n",
     )
     non_wf = _write(
-        tmp_path / "deploy.yml",
+        repo / "deploy.yml",
         "jobs:\n  x:\n    steps:\n      - run: bash scripts/check.sh\n",
     )
 
-    prev = set_active_scan_root(tmp_path.resolve())
+    prev = set_active_scan_root(repo.resolve())
     try:
         wf_res = extract_yaml(ci)
         non_wf_res = extract_yaml(non_wf)
@@ -731,3 +732,30 @@ def test_github_workflow_relative_path_extract_pipeline(tmp_path, monkeypatch):
     assert ("github_workflows_ci", "calls", "scripts_check_sh__entry", "L8") in full_edges
     assert ("github_workflows_ci", "imports_from", "scripts_lib", "L9") in full_edges
     assert ("github_workflows_ci", "calls", "scripts_lib_lib_fn", "L10") in full_edges
+
+
+def test_github_workflow_bash_shopt_flag_O(tmp_path):
+    """#5565: bash -O / +O shopt option and its value do not hide the script operand."""
+    wf = tmp_path / ".github" / "workflows"
+    scripts = tmp_path / "scripts"
+    wf.mkdir(parents=True)
+    scripts.mkdir()
+    check_sh = _write(scripts / "check.sh", "#!/usr/bin/env bash\necho ok\n")
+    ci = _write(
+        wf / "shopt.yml",
+        "name: shopt\n"
+        "on: push\n"
+        "jobs:\n"
+        "  check:\n"
+        "    runs-on: ubuntu-latest\n"
+        "    steps:\n"
+        "      - run: bash -O extglob scripts/check.sh\n"
+        "      - run: bash +O nullglob scripts/check.sh\n"
+        "      - run: bash -O extglob\n",
+    )
+    res = extract_yaml(ci)
+    edges = [e for e in res["edges"] if e["relation"] != "contains"]
+    assert [(e["source_location"], Path(e["target_file"]).resolve()) for e in edges] == [
+        ("L7", check_sh.resolve()),
+        ("L8", check_sh.resolve()),
+    ]
