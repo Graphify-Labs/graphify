@@ -484,3 +484,20 @@ def test_ambiguous_scale_does_not_mutate_graph_and_subgraph_uses_native_fast_pat
 
     res = _native_leiden(sub, 1.0, stable_graph=_forbid_stable, ambiguous_scale=0.25)
     assert res is None or set(res) == {"a", "b", "c"}
+
+
+def test_cluster_digraph_uses_undirected_view_without_deepcopy(monkeypatch):
+    import copy
+
+    G = nx.DiGraph()
+    G.add_edge("a", "b", weight=1.0, confidence="EXTRACTED")
+    G.add_edge("b", "c", weight=1.0, confidence="AMBIGUOUS")
+    G.add_edge("c", "a", weight=1.0, confidence="EXTRACTED")
+
+    expected = cluster(G.to_undirected())
+
+    def _forbid_deepcopy(*_args, **_kwargs):
+        raise AssertionError("cluster(DiGraph) must not deepcopy via to_undirected(as_view=False)")
+
+    monkeypatch.setattr(copy, "deepcopy", _forbid_deepcopy)
+    assert cluster(G) == expected

@@ -132,7 +132,7 @@ def _sorted_native_edges(
     for u, v, attrs in G.edges(data=True):
         # Preserve the stable graph's argument validation and any custom
         # conversions by leaving unusual attributes on the existing path.
-        if type(attrs) is not dict:
+        if type(attrs) is not dict and not isinstance(attrs, collections.abc.Mapping):
             return None
         weight = attrs.get("weight", 1.0)
         if type(weight) not in (float, int, str, bool):
@@ -477,7 +477,7 @@ def cluster(
     if G.number_of_nodes() == 0:
         return {}
     if G.is_directed():
-        G = G.to_undirected()
+        G = G.to_undirected(as_view=True)
     if G.number_of_edges() == 0:
         return {i: [n] for i, n in enumerate(sorted(G.nodes))}
 
