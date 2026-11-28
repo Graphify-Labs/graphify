@@ -735,6 +735,104 @@ def test_bash_sibling_pool_transitive_cycles_and_incremental_context(tmp_path: P
     assert ("lib_a_again", "lib_b_shout") in incr_calls
 
 
+def test_bash_caller_var_multicaller_conflict_poison_agreement_and_cycle(tmp_path: Path) -> None:
+    """#5563: multi-caller conflict (direct or transitive) and poison fail closed;
+    un-poisoned missing caller + canonical path agreement resolve; cycles terminate."""
+    (tmp_path / "a").mkdir()
+    (tmp_path / "b").mkdir()
+    (tmp_path / "a" / "target.sh").write_text("t_fn() { :; }\n", encoding="utf-8")
+    (tmp_path / "b" / "target.sh").write_text("t_fn() { :; }\n", encoding="utf-8")
+    shared = tmp_path / "shared.sh"
+    shared.write_text('. "$ROOT/target.sh"\n', encoding="utf-8")
+    c1 = tmp_path / "c1.sh"
+    c2 = tmp_path / "c2.sh"
+    top2 = tmp_path / "top2.sh"
+    for f in (c1, c2, top2):
+        f.write_text("#!/usr/bin/env bash\n", encoding="utf-8")
+
+    # 1. Direct caller sets /a, second un-poisoned caller never mentions ROOT -> resolves /a.
+    edges_agree = resolve_bash_source_edges(
+        [
+            {"nodes": [], "raw_calls": [], "bash_sources": [{"target_path": "./shared.sh", "var_bases": {"ROOT": str(tmp_path / "a")}}]},
+            {"nodes": [], "raw_calls": [], "bash_sources": [{"target_path": "./shared.sh"}]},
+            {"nodes": [], "raw_calls": [], "bash_sources": [], "bash_var_sources": [{"var_name": "ROOT", "suffix": "target.sh", "dirname": False}]},
+            {"nodes": [], "raw_calls": [], "bash_sources": []},
+        ],
+        [c1, c2, shared, tmp_path / "a" / "target.sh"],
+        tmp_path,
+    )
+    assert any(e["source"] == "shared" and e["target"] == "a_target" for e in edges_agree), edges_agree
+
+    # 2. Equivalent path spellings (e.g. a/.) resolve as one canonical identity.
+    edges_canon = resolve_bash_source_edges(
+        [
+            {"nodes": [], "raw_calls": [], "bash_sources": [{"target_path": "./shared.sh", "var_bases": {"ROOT": str(tmp_path / "a")}}]},
+            {"nodes": [], "raw_calls": [], "bash_sources": [{"target_path": "./shared.sh", "var_bases": {"ROOT": str(tmp_path / "a" / ".")}}]},
+            {"nodes": [], "raw_calls": [], "bash_sources": [], "bash_var_sources": [{"var_name": "ROOT", "suffix": "target.sh", "dirname": False}]},
+            {"nodes": [], "raw_calls": [], "bash_sources": []},
+        ],
+        [c1, c2, shared, tmp_path / "a" / "target.sh"],
+        tmp_path,
+    )
+    assert any(e["source"] == "shared" and e["target"] == "a_target" for e in edges_canon), edges_canon
+
+    # 3. Transitive conflict (c1 -> /a, top2 -> /b -> c2 -> shared) -> fail closed.
+    edges_conflict = resolve_bash_source_edges(
+        [
+            {"nodes": [], "raw_calls": [], "bash_sources": [{"target_path": "./shared.sh", "var_bases": {"ROOT": str(tmp_path / "a")}}]},
+            {"nodes": [], "raw_calls": [], "bash_sources": [{"target_path": "./c2.sh", "var_bases": {"ROOT": str(tmp_path / "b")}}]},
+            {"nodes": [], "raw_calls": [], "bash_sources": [{"target_path": "./shared.sh"}]},
+            {"nodes": [], "raw_calls": [], "bash_sources": [], "bash_var_sources": [{"var_name": "ROOT", "suffix": "target.sh", "dirname": False}]},
+            {"nodes": [], "raw_calls": [], "bash_sources": []},
+            {"nodes": [], "raw_calls": [], "bash_sources": []},
+        ],
+        [c1, top2, c2, shared, tmp_path / "a" / "target.sh", tmp_path / "b" / "target.sh"],
+        tmp_path,
+    )
+    assert not any(e["source"] == "shared" for e in edges_conflict), edges_conflict
+
+    # 4. Transitive poison (c1 -> /a, top2 blocks ROOT -> c2 -> shared) -> fail closed.
+    edges_poison = resolve_bash_source_edges(
+        [
+            {"nodes": [], "raw_calls": [], "bash_sources": [{"target_path": "./shared.sh", "var_bases": {"ROOT": str(tmp_path / "a")}}]},
+            {"nodes": [], "raw_calls": [], "bash_sources": [{"target_path": "./c2.sh", "blocked_vars": ["ROOT"]}]},
+            {"nodes": [], "raw_calls": [], "bash_sources": [{"target_path": "./shared.sh"}]},
+            {"nodes": [], "raw_calls": [], "bash_sources": [], "bash_var_sources": [{"var_name": "ROOT", "suffix": "target.sh", "dirname": False}]},
+            {"nodes": [], "raw_calls": [], "bash_sources": []},
+        ],
+        [c1, top2, c2, shared, tmp_path / "a" / "target.sh"],
+        tmp_path,
+    )
+    assert not any(e["source"] == "shared" for e in edges_poison), edges_poison
+
+    # 5. Cycle guard + $(dirname "$VAR") resolution via caller var.
+    cyc_a = tmp_path / "cyc_a.sh"
+    cyc_b = tmp_path / "cyc_b.sh"
+    (tmp_path / "a" / "sub").mkdir()
+    cyc_a.write_text("#!/bin/bash\n", encoding="utf-8")
+    cyc_b.write_text("#!/bin/bash\n", encoding="utf-8")
+    edges_cycle = resolve_bash_source_edges(
+        [
+            {"nodes": [], "raw_calls": [], "bash_sources": [{"target_path": "./cyc_a.sh", "var_bases": {"ROOT": str(tmp_path / "a" / "sub")}}]},
+            {"nodes": [], "raw_calls": [], "bash_sources": [{"target_path": "./cyc_b.sh"}]},
+            {
+                "nodes": [],
+                "raw_calls": [],
+                "bash_sources": [{"target_path": "./cyc_a.sh"}],
+                "bash_var_sources": [
+                    {"var_name": "ROOT", "suffix": "target.sh", "dirname": True},
+                    "bad-entry",
+                    {"var_name": None, "suffix": "../evil.sh"},
+                ],
+            },
+            {"nodes": [], "raw_calls": [], "bash_sources": []},
+        ],
+        [c1, cyc_a, cyc_b, tmp_path / "a" / "target.sh"],
+        tmp_path,
+    )
+    assert any(e["source"] == "cyc_b" and e["target"] == "a_target" for e in edges_cycle), edges_cycle
+
+
 def test_bash_make_id_identical_to_make_id() -> None:
     from graphify.extract import _make_id
 

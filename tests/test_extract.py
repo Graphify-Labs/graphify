@@ -5206,6 +5206,257 @@ def test_extract_bash_source_dotdot_tracked_var_cannot_escape_to_root(tmp_path):
     assert not leaked, f"traversal target leaked as an edge: {leaked}"
 
 
+def test_bash_caller_defined_var_resolves_sourced_chain_and_calls_5563(tmp_path):
+    """#5563: entry script defines ROOT and sources lib/alpha.sh, which sources
+    lib/beta.sh via $ROOT and calls beta(); integrates cleanly with #5589."""
+    bin_dir = tmp_path / "bin"
+    lib_dir = tmp_path / "lib"
+    bin_dir.mkdir()
+    lib_dir.mkdir()
+    tool = bin_dir / "tool"
+    alpha = lib_dir / "alpha.sh"
+    beta = lib_dir / "beta.sh"
+    gamma = lib_dir / "gamma.sh"
+    delta = lib_dir / "delta.sh"
+    tool.write_text(
+        '#!/usr/bin/env bash\n'
+        'SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"\n'
+        'ROOT="$(cd "$(dirname "$0")/.." && pwd)"\n'
+        'LIB="$ROOT/lib"\n'
+        '. "$LIB/alpha.sh"\n'
+        '. "$ROOT/lib/gamma.sh"\n'
+        'alpha\n',
+        encoding="utf-8",
+    )
+    alpha.write_text('. "$ROOT/lib/beta.sh"\n. "$(dirname "$SCRIPT_DIR")/lib/delta.sh"\nalpha() { beta; delta_fn; }\n', encoding="utf-8")
+    beta.write_text("beta() { echo beta; }\n", encoding="utf-8")
+    gamma.write_text("gamma() { beta; }\n", encoding="utf-8")
+    delta.write_text("delta_fn() { echo delta; }\n", encoding="utf-8")
+
+    result = extract([tool, alpha, beta, gamma, delta], root=tmp_path, cache_root=tmp_path, parallel=False)
+    imports = {(e["source"], e["target"]) for e in result["edges"] if e.get("relation") == "imports_from"}
+    calls = {(e["source"], e["target"], e.get("confidence")) for e in result["edges"] if e.get("relation") == "calls"}
+    assert ("bin_tool", "lib_alpha") in imports, imports
+    assert ("lib_alpha", "lib_beta") in imports, imports
+    assert ("lib_alpha", "lib_delta") in imports, imports
+    assert ("bin_tool__entry", "lib_alpha_alpha", "EXTRACTED") in calls, calls
+    assert ("lib_alpha_alpha", "lib_beta_beta", "EXTRACTED") in calls, calls
+    assert ("lib_alpha_alpha", "lib_delta_delta_fn", "EXTRACTED") in calls, calls
+    assert ("lib_gamma_gamma", "lib_beta_beta", "INFERRED") in calls, calls
+
+
+def test_bash_source_order_snapshot_and_dynamic_overwrite_5563(tmp_path):
+    """#5563: variables set AFTER a source line must not leak backward; dynamic
+    overwrites or unsets block stale outer loader bases from bleeding through;
+    intra-file reassignments and deferred function-body sources resolve at site."""
+    (tmp_path / "dir_a").mkdir()
+    (tmp_path / "dir_b").mkdir()
+    (tmp_path / "dir_a" / "item.sh").write_text("item_a() { :; }\n", encoding="utf-8")
+    (tmp_path / "dir_b" / "item.sh").write_text("item_b() { :; }\n", encoding="utf-8")
+    early = tmp_path / "early.sh"
+    mid = tmp_path / "mid.sh"
+    late = tmp_path / "late.sh"
+    after_dyn = tmp_path / "after_dyn.sh"
+    after_unset = tmp_path / "after_unset.sh"
+    for f in (early, mid, late, after_dyn, after_unset):
+        f.write_text('. "$BASE/item.sh"\n', encoding="utf-8")
+
+    outer = tmp_path / "outer.sh"
+    inner = tmp_path / "inner.sh"
+    fn_loader = tmp_path / "fn_loader.sh"
+    outer.write_text(
+        '#!/usr/bin/env bash\n'
+        f'BASE="{tmp_path / "dir_a"}"\n'
+        '. ./inner.sh\n',
+        encoding="utf-8",
+    )
+    fn_loader.write_text(
+        '#!/usr/bin/env bash\n'
+        'load_late() { . ./late.sh; }\n'
+        f'export BASE="{tmp_path / "dir_b"}"\n'
+        'load_late\n',
+        encoding="utf-8",
+    )
+    inner.write_text(
+        '#!/usr/bin/env bash\n'
+        f'BASE="{tmp_path / "dir_a"}"\n'
+        '. ./mid.sh\n'
+        'BASE="$RUNTIME_ENV"\n'
+        '. ./after_dyn.sh\n'
+        f'BASE="{tmp_path / "dir_a"}"\n'
+        'unset BASE\n'
+        '. ./after_unset.sh\n',
+        encoding="utf-8",
+    )
+    isolated = tmp_path / "isolated.sh"
+    isolated.write_text(
+        '#!/usr/bin/env bash\n'
+        '. ./early.sh\n'
+        f'BASE="{tmp_path / "dir_a"}"\n',
+        encoding="utf-8",
+    )
+
+    # First check isolated: early.sh sourced BEFORE BASE=... must not see BASE.
+    iso_res = extract(
+        [isolated, early, tmp_path / "dir_a" / "item.sh"],
+        root=tmp_path, cache_root=tmp_path / "c1", parallel=False,
+    )
+    iso_imports = {(e["source"], e["target"]) for e in iso_res["edges"] if e.get("relation") == "imports_from"}
+    assert ("early", "dir_a_item") not in iso_imports, iso_imports
+
+    # Now check snapshot ordering, function-body deferral, dynamic overwrite & unset.
+    res = extract(
+        [outer, inner, fn_loader, mid, late, after_dyn, after_unset,
+         tmp_path / "dir_a" / "item.sh", tmp_path / "dir_b" / "item.sh"],
+        root=tmp_path, cache_root=tmp_path / "c2", parallel=False,
+    )
+    imports = {(e["source"], e["target"]) for e in res["edges"] if e.get("relation") == "imports_from"}
+    assert ("mid", "dir_a_item") in imports, imports
+    assert ("late", "dir_b_item") in imports, imports
+    assert not any(s == "after_dyn" for s, _ in imports), imports
+    assert not any(s == "after_unset" for s, _ in imports), imports
+
+    # Intra-file reassignment uses source-order snapshot per line.
+    seq = tmp_path / "seq.sh"
+    seq.write_text(
+        '#!/usr/bin/env bash\n'
+        'ROOT="$(cd "$(dirname "$0")" && pwd)"\n'
+        'DIR="$ROOT/dir_a"\n'
+        '. "$DIR/item.sh"\n'
+        'DIR="$ROOT/dir_b"\n'
+        '. "$DIR/item.sh"\n',
+        encoding="utf-8",
+    )
+    seq_res = extract(
+        [seq, tmp_path / "dir_a" / "item.sh", tmp_path / "dir_b" / "item.sh"],
+        root=tmp_path, cache_root=tmp_path / "c3", parallel=False,
+    )
+    seq_imports = {(e["source"], e["target"], e["source_location"])
+                   for e in seq_res["edges"] if e.get("relation") == "imports_from"}
+    assert ("seq", "dir_a_item", "L4") in seq_imports, seq_imports
+    assert ("seq", "dir_b_item", "L6") in seq_imports, seq_imports
+
+
+def test_bash_nested_chain_additive_shadowing_and_decoy_supersede_5563(tmp_path):
+    """#5563: nested sourcing propagates variables additively, respects shadowing,
+    supersedes a wrong #2079 local decoy when caller defines VAR, and keeps fallback
+    when no caller defines VAR."""
+    (tmp_path / "lib" / "lib").mkdir(parents=True)
+    (tmp_path / "mod").mkdir()
+    entry = tmp_path / "entry.sh"
+    boot = tmp_path / "lib" / "boot.sh"
+    mid = tmp_path / "lib" / "mid.sh"
+    real_beta = tmp_path / "lib" / "beta.sh"
+    decoy_beta = tmp_path / "lib" / "lib" / "beta.sh"
+    mod_x = tmp_path / "mod" / "x.sh"
+    shadow_dir = tmp_path / "shadow"
+    shadow_dir.mkdir()
+    shadow_x = shadow_dir / "x.sh"
+
+    entry.write_text(
+        '#!/usr/bin/env bash\n'
+        'ROOT="$(cd "$(dirname "$0")" && pwd)"\n'
+        'OVERRIDE="$ROOT/mod"\n'
+        '. "$ROOT/lib/boot.sh"\n',
+        encoding="utf-8",
+    )
+    boot.write_text(
+        f'OVERRIDE="{shadow_dir}"\n'
+        '. "$ROOT/lib/mid.sh"\n',
+        encoding="utf-8",
+    )
+    mid.write_text(
+        '. "$ROOT/lib/beta.sh"\n'
+        '. "$OVERRIDE/x.sh"\n'
+        'call_both() { real_fn; shadow_fn; }\n',
+        encoding="utf-8",
+    )
+    real_beta.write_text("real_fn() { :; }\n", encoding="utf-8")
+    decoy_beta.write_text("real_fn() { :; }\n", encoding="utf-8")
+    mod_x.write_text("shadow_fn() { :; }\n", encoding="utf-8")
+    shadow_x.write_text("shadow_fn() { :; }\n", encoding="utf-8")
+
+    res = extract(
+        [entry, boot, mid, real_beta, decoy_beta, mod_x, shadow_x],
+        root=tmp_path, cache_root=tmp_path / "c_real", parallel=False,
+    )
+    imports = {(e["source"], e["target"]) for e in res["edges"] if e.get("relation") == "imports_from"}
+    calls = {(e["source"], e["target"]) for e in res["edges"] if e.get("relation") == "calls"}
+    assert ("lib_mid", "lib_beta") in imports, imports
+    assert ("lib_mid", "lib_lib_beta") not in imports, f"decoy survived: {imports}"
+    assert ("lib_mid", "shadow_x") in imports, imports
+    assert ("lib_mid", "mod_x") not in imports, f"shadowing failed: {imports}"
+    assert ("lib_mid_call_both", "lib_beta_real_fn") in calls, calls
+    assert ("lib_mid_call_both", "shadow_x_shadow_fn") in calls, calls
+
+    # Without entry/boot, standalone mid keeps #2079 local fallback to lib/lib/beta.sh.
+    standalone = extract(
+        [mid, real_beta, decoy_beta],
+        root=tmp_path, cache_root=tmp_path / "c_fb", parallel=False,
+    )
+    st_imports = {(e["source"], e["target"]) for e in standalone["edges"] if e.get("relation") == "imports_from"}
+    assert ("lib_mid", "lib_lib_beta") in st_imports, st_imports
+
+
+def test_bash_caller_var_fail_closed_and_cache_portability_5563(tmp_path):
+    """#5563: unknown vars, traversal escaping scan_root, and out-of-root bases emit
+    no edges; warm AST cache copied to a new root reproduces identical ids."""
+    import shutil
+
+    outside = tmp_path / "outside.sh"
+    outside.write_text("secret() { :; }\n", encoding="utf-8")
+
+    def build_tree(base: Path) -> tuple[Path, list[Path]]:
+        proj = base / "proj"
+        (proj / "bin").mkdir(parents=True)
+        (proj / "lib").mkdir()
+        tool = proj / "bin" / "tool"
+        alpha = proj / "lib" / "alpha.sh"
+        beta = proj / "lib" / "beta.sh"
+        tool.write_text(
+            '#!/usr/bin/env bash\n'
+            'ROOT="$(cd "$(dirname "$0")/.." && pwd)"\n'
+            '. "$ROOT/lib/alpha.sh"\n'
+            'alpha\n',
+            encoding="utf-8",
+        )
+        alpha.write_text(
+            '. "$ROOT/lib/beta.sh"\n'
+            '. "$UNKNOWN/lib/beta.sh"\n'
+            '. "$ROOT/../../outside.sh"\n'
+            'alpha() { beta; }\n',
+            encoding="utf-8",
+        )
+        beta.write_text("beta() { :; }\n", encoding="utf-8")
+        return proj, [tool, alpha, beta]
+
+    proj_a, files_a = build_tree(tmp_path / "root_a")
+    res_a = extract(files_a, root=proj_a, cache_root=proj_a, parallel=False)
+    imports_a = {(e["source"], e["target"]) for e in res_a["edges"] if e.get("relation") == "imports_from"}
+    assert ("lib_alpha", "lib_beta") in imports_a
+    assert not any("outside" in str(e.get("target", "")) for e in res_a["edges"])
+
+    proj_b_parent = tmp_path / "root_b"
+    proj_b_parent.mkdir()
+    proj_b = proj_b_parent / "proj"
+    shutil.copytree(proj_a, proj_b)
+    files_b = [proj_b / "bin" / "tool", proj_b / "lib" / "alpha.sh", proj_b / "lib" / "beta.sh"]
+
+    warm_b = extract(files_b, root=proj_b, cache_root=proj_b, parallel=False)
+    cold_b = extract(files_b, root=proj_b, cache_root=tmp_path / "cold_b_cache", parallel=False)
+    warm_ids = (
+        sorted(n["id"] for n in warm_b["nodes"]),
+        sorted((e["source"], e["target"], e["relation"]) for e in warm_b["edges"]),
+    )
+    cold_ids = (
+        sorted(n["id"] for n in cold_b["nodes"]),
+        sorted((e["source"], e["target"], e["relation"]) for e in cold_b["edges"]),
+    )
+    assert warm_ids == cold_ids
+    assert not any("root_a" in s for s in warm_ids[0])
+    assert ("lib_alpha_alpha", "lib_beta_beta", "calls") in warm_ids[1]
+
+
 # ---------------------------------------------------------------------------
 # JSON extractor tests (#866)
 # ---------------------------------------------------------------------------
