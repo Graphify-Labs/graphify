@@ -9,6 +9,7 @@ from dataclasses import dataclass, field
 _WORKSPACE_PACKAGE_CACHE: dict[str, dict[str, Path]] = {}
 
 _JS_CACHE_BYPASS_SUFFIXES = {".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx", ".mts", ".cts", ".vue", ".svelte", ".ejs"}
+_TsCallableScopeFacts = tuple[dict[str, tuple[int, int]], list[int], list[tuple[str, str, int]]]
 
 @dataclass
 class LanguageConfig:
@@ -121,6 +122,7 @@ class _SymbolUseFact:
     relation: str
     context: str
     line: int
+    scoped_import: tuple[Path, str] | None = None
 
 @dataclass
 class _SymbolResolutionFacts:

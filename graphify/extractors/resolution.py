@@ -4,6 +4,7 @@ from __future__ import annotations
 from typing import Any, Callable
 from pathlib import Path
 from graphify.extractors.models import LanguageConfig, _JS_CACHE_BYPASS_SUFFIXES, _NamespaceExportFact, _StarExportFact, _SymbolAliasFact, _SymbolDeclarationFact, _SymbolExportFact, _SymbolImportFact, _SymbolResolutionFacts, _SymbolUseFact, _WORKSPACE_PACKAGE_CACHE  # noqa: E402,F401
+from graphify.extractors.models import _TsCallableScopeFacts
 from graphify.extractors.base import (  # noqa: F401
     _LANGUAGE_BUILTIN_GLOBALS,
     _file_stem,
@@ -1606,11 +1607,16 @@ def _apply_symbol_resolution_facts(
     named_exports_by_file: dict[Path, dict[str, tuple[Path, str]]] = {}
     export_origins: dict[tuple[Path, str], set[tuple[Path, str]]] = {}
     star_exports_by_file: dict[Path, list[Path]] = {}
+    value_export_origins: dict[tuple[Path, str], set[tuple[Path, str]]] = {}
+    value_star_exports_by_file: dict[Path, list[Path]] = {}
+    has_scoped_import_calls = any(use.scoped_import is not None for use in facts.uses)
 
     for star_fact in facts.star_exports:
         source_path = _resolve_cached(star_fact.file_path)
         target_path = _resolve_cached(star_fact.target_path)
         star_exports_by_file.setdefault(source_path, []).append(target_path)
+        if has_scoped_import_calls and not star_fact.type_only:
+            value_star_exports_by_file.setdefault(source_path, []).append(target_path)
         source_id = source_file_id.get(source_path)
         if source_id is not None:
             target_id, target_file = reexport_file_target(target_path)
@@ -1660,6 +1666,7 @@ def _apply_symbol_resolution_facts(
 
     for export_fact in facts.exports:
         file_path = _resolve_cached(export_fact.file_path)
+        export_key = (file_path, export_fact.exported_name)
         origin: tuple[Path, str] | None = None
         if export_fact.target_path is not None and export_fact.target_name is not None:
             origin = (_resolve_cached(export_fact.target_path), export_fact.target_name)
@@ -1671,11 +1678,14 @@ def _apply_symbol_resolution_facts(
             # An explicit export remains evidence even when extraction did not
             # materialize its binding. Do not mistake it for an absent export.
             if export_fact.local_name is not None:
-                export_origins.setdefault((file_path, export_fact.exported_name), set()).add(
-                    (file_path, export_fact.local_name)
-                )
+                origin = (file_path, export_fact.local_name)
+                export_origins.setdefault(export_key, set()).add(origin)
+                if has_scoped_import_calls and not export_fact.type_only:
+                    value_export_origins.setdefault(export_key, set()).add(origin)
             continue
-        export_origins.setdefault((file_path, export_fact.exported_name), set()).add(origin)
+        export_origins.setdefault(export_key, set()).add(origin)
+        if has_scoped_import_calls and not export_fact.type_only:
+            value_export_origins.setdefault(export_key, set()).add(origin)
         named_exports_by_file.setdefault(file_path, {})[export_fact.exported_name] = origin
         if origin[0] != file_path:
             source_id = source_file_id.get(file_path)
@@ -1713,30 +1723,33 @@ def _apply_symbol_resolution_facts(
         return key
 
     def exported_candidates(
-        key: tuple[Path, str], seen: frozenset[tuple[Path, str]]
+        key: tuple[Path, str], seen: frozenset[tuple[Path, str]], *, values_only: bool = False,
     ) -> tuple[set[tuple[Path, str]], bool]:
         # Distinguish a cycle cutoff from an absent export. A cycle contributes
         # no origin; a named export of an unrepresented binding remains unknown.
         if key in seen:
             return set(), True
         seen = seen | {key}
-        origins = export_origins.get(key)
+        origins = value_export_origins.get(key) if values_only else export_origins.get(key)
         candidates: set[tuple[Path, str]] = set()
         cyclic = False
         if origins is None:
-            for path in star_exports_by_file.get(key[0], []):
-                branch, branch_cyclic = exported_candidates((path, key[1]), seen)
+            if values_only and key[1] == "default":
+                return candidates, cyclic
+            stars = value_star_exports_by_file if values_only else star_exports_by_file
+            for path in stars.get(key[0], []):
+                branch, branch_cyclic = exported_candidates((path, key[1]), seen, values_only=values_only)
                 candidates.update(branch)
                 cyclic |= branch_cyclic
             return candidates, cyclic
         for origin in origins:
-            if origin == key:
+            if origin == key or (values_only and origin[0] == key[0]):
                 candidates.add(origin)
             else:
-                branch, branch_cyclic = exported_candidates(origin, seen)
+                branch, branch_cyclic = exported_candidates(origin, seen, values_only=values_only)
                 candidates.update(branch)
                 cyclic |= branch_cyclic
-                if not branch and not branch_cyclic:
+                if not values_only and not branch and not branch_cyclic:
                     candidates.add(origin)
         return candidates, cyclic
 
@@ -2024,6 +2037,15 @@ def _apply_symbol_resolution_facts(
     # survives, and the file id is exactly what the #2231 remap
     # canonicalizes — or drop it when no file node id is available.
     owned = {str(n.get("id")) for n in nodes}
+    scoped_call_targets: set[tuple[Path, str]] = set()
+    if has_scoped_import_calls:
+        for node in (*nodes, *(resolution_context_nodes or ())):
+            if not node.get("_callable") or node.get("_callable_class"):
+                continue
+            path = _js_source_path(str(node.get("source_file") or ""), root)
+            label = str(node.get("label") or "").strip("()").lstrip(".")
+            if path is not None and symbol_nodes.get((path, label)) == node.get("id"):
+                scoped_call_targets.add((path, label))
 
     # Group the nodes `_collision_aware` may pick by the plain id they belong
     # to, once, in node order: a node under its own id, and an
@@ -2083,6 +2105,16 @@ def _apply_symbol_resolution_facts(
 
     for use_fact in facts.uses:
         file_path = _resolve_cached(use_fact.file_path)
+        if use_fact.scoped_import is not None:
+            candidates, _ = exported_candidates(use_fact.scoped_import, frozenset(), values_only=True)
+            if len(candidates) != 1 or use_fact.source_id not in owned:
+                continue
+            origin = next(iter(candidates))
+            if origin in scoped_call_targets and origin not in member_symbol_keys:
+                add_edge(use_fact.source_id, symbol_nodes[origin], use_fact.relation,
+                         use_fact.context, use_fact.line, use_fact.file_path,
+                         target_file=str(path_by_resolved.get(origin[0], origin[0])))
+            continue
         target_id = None
         unresolved_origin = _local_alias(file_path, use_fact.local_name, use_fact.source_id)
         if unresolved_origin is not None:
@@ -2191,10 +2223,12 @@ def _js_module_specifier(node, source: bytes) -> str | None:
     raw = _read_text(source_node, source).strip()
     return raw.strip("'\"`") or None
 
-def _js_named_specifiers(node, source: bytes, specifier_type: str) -> list[tuple[str, str]]:
+def _js_named_specifiers(node, source: bytes, specifier_type: str, *, type_only: bool | None = None) -> list[tuple[str, str]]:
     pairs: list[tuple[str, str]] = []
     for child in _walk_js_tree(node):
         if child.type != specifier_type:
+            continue
+        if type_only is not None and _js_has_type_keyword(child) != type_only:
             continue
         name_node = child.child_by_field_name("name")
         if name_node is None:
@@ -2206,6 +2240,10 @@ def _js_named_specifiers(node, source: bytes, specifier_type: str) -> list[tuple
             pairs.append((name, exposed))
     return pairs
 
+
+def _js_has_type_keyword(node) -> bool:
+    return any(child.type == "type" and not child.is_named for child in node.children)
+
 def _js_export_clause(node):
     for child in node.children:
         if child.type == "export_clause":
@@ -2214,6 +2252,23 @@ def _js_export_clause(node):
 
 def _js_export_statement_is_star(node) -> bool:
     return any(child.type == "*" for child in node.children)
+
+
+def _js_export_statement_is_type_only(node, source: bytes) -> bool:
+    if _js_has_type_keyword(node):
+        return True
+    # TypeScript 0.23 recovers `export type *` with an ERROR at `type`.
+    return _js_export_statement_is_star(node) and any(
+        child.type == "ERROR" and _read_text(child, source) == "type" for child in node.named_children
+    )
+
+
+def _js_in_owned_body(node, body_ranges: set[tuple[int, int]]) -> bool:
+    while node is not None:
+        if (node.start_byte, node.end_byte) in body_ranges:
+            return True
+        node = node.parent
+    return False
 
 def _js_namespace_export_name(node, source: bytes) -> str | None:
     for child in node.children:
@@ -2782,7 +2837,7 @@ _JS_FACT_NODE_TYPES = frozenset({
 
 def _collect_js_symbol_resolution_facts(
     paths: list[Path], facts: _SymbolResolutionFacts, *,
-    ts_callable_scopes: dict[Path, tuple[dict[str, tuple[int, int]], list[int]]] | None = None,
+    ts_callable_scopes: dict[Path, _TsCallableScopeFacts] | None = None,
     raw_calls: list[dict] | None = None,
     exports_only: bool = False,
 ) -> None:
@@ -2811,10 +2866,12 @@ def _collect_js_symbol_resolution_facts(
         if parsed is None:
             continue
         source, root_node = parsed
+        owned_bodies, local_offsets, import_alias_calls = ts_callable_scopes.get(path, ({}, [], []))
+        scoped_imports: dict[str, list[tuple[Path, str]]] = {}
         candidates = root_node.named_children if exports_only else _walk_js_tree(root_node)
         indexed = [
             node for node in candidates
-            if node.type in _JS_FACT_NODE_TYPES
+            if node is not None and node.type in _JS_FACT_NODE_TYPES
         ]
 
         for node in indexed:
@@ -2871,7 +2928,8 @@ def _collect_js_symbol_resolution_facts(
             if target_path is None:
                 continue
             target_path = _resolve_cached(target_path)
-            for imported_name, local_name in _js_named_specifiers(node, source, "import_specifier"):
+            named_imports = _js_named_specifiers(node, source, "import_specifier")
+            for imported_name, local_name in named_imports:
                 facts.imports.append(
                     _SymbolImportFact(
                         path,
@@ -2882,6 +2940,12 @@ def _collect_js_symbol_resolution_facts(
                     )
                 )
             default_local = _js_default_import_name(node, source)
+            if import_alias_calls and node.parent == root_node and not _js_has_type_keyword(node):
+                runtime_imports = _js_named_specifiers(node, source, "import_specifier", type_only=False)
+                if default_local is not None:
+                    runtime_imports.append(("default", default_local))
+                for imported_name, local_name in runtime_imports:
+                    scoped_imports.setdefault(local_name, []).append((target_path, imported_name))
             if default_local is not None:
                 facts.imports.append(
                     _SymbolImportFact(
@@ -2934,7 +2998,10 @@ def _collect_js_symbol_resolution_facts(
                         )
                     )
 
+        skip_ranges = set(owned_bodies.values())
         for node in indexed:
+            if node.type != "lexical_declaration" or (skip_ranges and _js_in_owned_body(node, skip_ranges)):
+                continue
             for alias, target in _js_lexical_aliases(node, source):
                 facts.aliases.append(
                     _SymbolAliasFact(path, alias, target, node.start_point[0] + 1)
@@ -2949,10 +3016,7 @@ def _collect_js_symbol_resolution_facts(
             # `export type { X } from ...` / `export type * from ...`: the
             # statement-level `type` keyword is a bare anonymous child; the
             # default binding NAMED type sits inside the clause instead (#3123).
-            stmt_type_only = any(
-                child.type == "type" and not child.is_named
-                for child in node.children
-            )
+            stmt_type_only = _js_export_statement_is_type_only(node, source)
             if raw_module is not None:
                 target_path = _resolve_js_module_path(raw_module, path.parent)
                 if target_path is None:
@@ -2975,9 +3039,8 @@ def _collect_js_symbol_resolution_facts(
                                         type_only=stmt_type_only)
                     )
                 if export_clause is not None:
-                    for original_name, exported_name in _js_named_specifiers(
-                        export_clause, source, "export_specifier"
-                    ):
+                    type_specifiers = set(_js_named_specifiers(export_clause, source, "export_specifier", type_only=True))
+                    for original_name, exported_name in _js_named_specifiers(export_clause, source, "export_specifier"):
                         facts.exports.append(
                             _SymbolExportFact(
                                 path,
@@ -2985,12 +3048,13 @@ def _collect_js_symbol_resolution_facts(
                                 node.start_point[0] + 1,
                                 target_path=target_path,
                                 target_name=original_name,
-                                type_only=stmt_type_only,
+                                type_only=stmt_type_only or (original_name, exported_name) in type_specifiers,
                             )
                         )
                 continue
 
             if export_clause is not None:
+                type_specifiers = set(_js_named_specifiers(export_clause, source, "export_specifier", type_only=True))
                 for local_name, exported_name in _js_named_specifiers(
                     export_clause, source, "export_specifier"
                 ):
@@ -3000,6 +3064,7 @@ def _collect_js_symbol_resolution_facts(
                             exported_name,
                             node.start_point[0] + 1,
                             local_name=local_name,
+                            type_only=stmt_type_only or (local_name, exported_name) in type_specifiers,
                         )
                     )
                 continue
@@ -3031,8 +3096,6 @@ def _collect_js_symbol_resolution_facts(
 
         if exports_only:
             continue
-        owned_bodies, local_offsets = ts_callable_scopes.get(path, ({}, []))
-        skip_ranges = set(owned_bodies.values())
         skip_calls = set(local_offsets)
         for source_id, body in _js_top_level_function_bodies(path, root_node, source):
             for node in _walk_js_tree(body, skip_ranges=skip_ranges):
@@ -3057,6 +3120,13 @@ def _collect_js_symbol_resolution_facts(
                 facts.uses.append(_SymbolUseFact(
                     path, call["caller_nid"], call["callee"], "calls", "call",
                     int(call["source_location"].removeprefix("L")),
+                ))
+
+        for caller_id, imported_name, line in import_alias_calls:
+            origins = scoped_imports.get(imported_name, ())
+            if len(origins) == 1:
+                facts.uses.append(_SymbolUseFact(
+                    path, caller_id, imported_name, "calls", "call", line, scoped_import=origins[0],
                 ))
 
         stem = _file_stem(path)
@@ -3731,7 +3801,7 @@ def _augment_symbol_resolution_edges(
     ambiguous_python_modules: set[str] | None = None,
     resolution_context_nodes: list[dict] | None = None,
     raw_calls: list[dict] | None = None,
-    ts_callable_scopes: dict[Path, tuple[dict[str, tuple[int, int]], list[int]]] | None = None,
+    ts_callable_scopes: dict[Path, _TsCallableScopeFacts] | None = None,
 ) -> None:
     facts = _SymbolResolutionFacts()
     _collect_js_symbol_resolution_facts(
