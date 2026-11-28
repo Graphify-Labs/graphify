@@ -103,7 +103,7 @@ from graphify.extractors.solidity import (  # noqa: F401
 )
 from graphify.extractors.sql import _norm_ident as _sql_norm_ident, extract_sql  # noqa: F401
 from graphify.extractors.terraform import extract_terraform, prepare_terraform, resolve_terraform_modules  # noqa: F401
-from graphify.extractors.twig import extract_twig  # noqa: F401
+from graphify.extractors.twig import extract_twig, _PROVIDER_ROOT_CACHE, _SDC_INDEX_CACHE  # noqa: F401
 from graphify.extractors.verilog import extract_verilog  # noqa: F401
 from graphify.extractors.vbnet import extract_vbnet, resolve_vbnet_partial_calls  # noqa: F401
 from graphify.extractors.zig import extract_zig  # noqa: F401
@@ -12614,6 +12614,9 @@ def extract(
     _XAML_CSHARP_CLASS_CACHE.clear()
     _MD_LINK_INDEX_CACHE.clear()
     _SCAN_ROOT_NAMESPACE_CACHE.clear()
+    # Same for Twig: a component or info.yml added or removed between rebuilds must be seen.
+    _SDC_INDEX_CACHE.clear()
+    _PROVIDER_ROOT_CACHE.clear()
     # Path-resolution memoization (#3500) is keyed by path (plus the cwd for a
     # relative path) with no mtime component, so — like the alias caches above —
     # a symlink repoint or a path that starts/stops existing between rebuilds in

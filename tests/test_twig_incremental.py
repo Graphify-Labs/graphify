@@ -78,6 +78,24 @@ def test_changed_template_keeps_its_ids_and_include_edges(tmp_path):
     assert ids == full_ids
 
 
+def test_component_added_between_rebuilds_resolves_on_the_next_one(tmp_path):
+    """`graphify watch` rebuilds in one process, so the first build's SDC index must not outlive it."""
+    root = tmp_path / "mytheme"
+    _write(root, "mytheme.info.yml", "name: My Theme\ntype: theme\n")
+    page = _write(root, "templates/page.html.twig", "{% include 'mytheme:card' %}\n")
+    _rebuild(root)
+    _, edges, _ = _shape(root)
+    page_to_card = ("templates/page.html.twig", "includes", "components/molecules/card/card.twig")
+    assert page_to_card not in edges
+
+    card = _write(root, "components/molecules/card/card.twig", "<article></article>\n")
+    page.write_text(page.read_text(encoding="utf-8") + "{# edited #}\n", encoding="utf-8")
+    _rebuild(root, [card, page])
+
+    _, edges, _ = _shape(root)
+    assert page_to_card in edges
+
+
 def test_changed_stylesheet_does_not_break_its_template(tmp_path):
     root = _theme(tmp_path)
     _rebuild(root)
