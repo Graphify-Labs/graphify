@@ -69,7 +69,8 @@ _MAX_WALK_UP = 12
 
 # Component index per Drupal extension root, keyed by that root's path string.
 # Module-level dicts rather than functools.lru_cache, matching the caching
-# convention in extractors/resolution.py.
+# convention in extractors/resolution.py: no mtime component, so extract()
+# clears both per run.
 _SDC_INDEX_CACHE: dict[str, dict[str, Path]] = {}
 
 # Resolved extension root per (start dir, provider); None means "not found".
