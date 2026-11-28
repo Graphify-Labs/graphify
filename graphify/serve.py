@@ -3412,6 +3412,11 @@ def _build_server(graph_path: str):
                     "properties": {
                         "target": {"type": "string", "description": "Node id, unique label, or file path"},
                         "depth": {"type": "integer", "default": 2, "description": "Reverse traversal depth"},
+                        "no_tests": {
+                            "type": "boolean",
+                            "default": False,
+                            "description": "Exclude test nodes from target lookup and traversal",
+                        },
                         "relations": {
                             "type": "array",
                             "items": {"type": "string"},
@@ -3645,6 +3650,7 @@ def _build_server(graph_path: str):
         from graphify.affected import (
             DEFAULT_AFFECTED_RELATIONS,
             format_affected,
+            graph_without_tests,
             resolve_seed_outcome,
         )
 
@@ -3662,14 +3668,19 @@ def _build_server(graph_path: str):
             not isinstance(relations, list) or not all(isinstance(r, str) for r in relations)
         ):
             return "error: relations must be a list of strings"
+        no_tests = arguments.get("no_tests", False)
+        if not isinstance(no_tests, bool):
+            return "error: no_tests must be a boolean"
+        assert G is not None  # call_tool selects a graph before invoking the handler.
+        graph = graph_without_tests(G) if no_tests else G
         root = _graph_root()
-        seed, rivals = resolve_seed_outcome(G, target, root)
+        seed, rivals = resolve_seed_outcome(graph, target, root)
         if seed is None:
             if rivals:
-                return _ambiguity_message(G, target, rivals)
+                return _ambiguity_message(graph, target, rivals)
             return f"No unique node match for {target}"
         return format_affected(
-            G,
+            graph,
             target,
             relations=relations or DEFAULT_AFFECTED_RELATIONS,
             depth=depth,

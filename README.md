@@ -513,6 +513,13 @@ Commit or share the graph so your whole team queries the same context, and revie
 
 Beyond your AI assistant, query `graph.json` straight from the CLI with `graphify query`, `graphify path`, and `graphify explain`. A name that matches several nodes is refused with the candidates listed rather than guessed. Scripts can read the outcome from the exit code: `0` an answer, `3` an ambiguous name, `4` no matching node. See **[Ask better graph questions](https://docs.graphify.com/guides/querying)** and the **[query reference](https://docs.graphify.com/reference/query)**.
 
+Run `graphify affected "transport" --no-tests` to measure impact with test paths
+excluded. Like `graphify query --no-tests`, this uses Graphify's test directory
+and filename conventions. Excluded nodes cannot be targets, appear in the
+results, or connect a target to another result. The MCP `affected` tool accepts
+`{"target": "transport", "no_tests": true}` for the same behavior. Both commands
+include test paths by default.
+
 ---
 
 ## Environment variables

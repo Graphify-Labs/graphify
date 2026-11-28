@@ -44,6 +44,66 @@ def test_affected_cli_reverse_traverses_impact_edges(monkeypatch, tmp_path, caps
     assert "imports" in out
 
 
+@pytest.fixture()
+def affected_test_graph(tmp_path):
+    graph = nx.MultiDiGraph()
+    graph.add_node("target", label="Foo", source_file="pkg/foo.ts")
+    graph.add_node("test_foo", label="Foo", source_file="pkg/foo.test.ts")
+    graph.add_node("test_caller", label="testCaller", source_file=r"C:\work\TeStS\bridge.ts")
+    graph.add_node("test_indirect", label="viaTestOnly", source_file="pkg/indirect.ts")
+    graph.add_node("caller", label="prodCaller", source_file="pkg/contest.ts")
+    graph.add_node("callee", label="prodCallee", source_file="pkg/callee.ts")
+    graph.add_edge("test_foo", "target", relation="calls")
+    graph.add_edge("test_caller", "target", relation="calls")
+    graph.add_edge("test_indirect", "test_caller", relation="calls")
+    graph.add_edge("caller", "target", relation="references")
+    graph.add_edge("caller", "target", relation="calls", source_location="L10")
+    graph.add_edge("target", "callee", relation="calls")
+    graph_path = tmp_path / "graph.json"
+    graph_path.write_text(json.dumps(json_graph.node_link_data(graph, edges="links")), encoding="utf-8")
+    return graph_path
+
+
+def test_affected_cli_no_tests_filters_seed_and_reverse_walk(monkeypatch, capsys, affected_test_graph):
+    monkeypatch.setattr(mainmod, "_check_skill_version", lambda _: None)
+    args = ["graphify", "affected", "target", "--relation", "calls", "--graph", str(affected_test_graph)]
+    monkeypatch.setattr(mainmod.sys, "argv", args)
+
+    mainmod.main()
+
+    default = capsys.readouterr().out
+    assert "- testCaller [calls]" in default
+    assert "- viaTestOnly [calls]" in default
+
+    # The test node also named Foo must not compete with the production seed.
+    args[2] = "Foo"
+    args.append("--no-tests")
+    mainmod.main()
+
+    assert capsys.readouterr().out.splitlines() == [
+        "Affected nodes for Foo",
+        "Relations: calls",
+        "Depth: 2",
+        "- prodCaller [calls] pkg/contest.ts:L10",
+    ]
+
+
+@pytest.mark.parametrize("target", ["test_foo", "pkg/foo.test.ts"])
+def test_affected_cli_no_tests_excludes_explicit_test_targets(monkeypatch, capsys, affected_test_graph, target):
+    monkeypatch.setattr(mainmod, "_check_skill_version", lambda _: None)
+    monkeypatch.setattr(
+        mainmod.sys,
+        "argv",
+        ["graphify", "affected", target, "--graph", str(affected_test_graph), "--no-tests"],
+    )
+
+    with pytest.raises(SystemExit) as exc:
+        mainmod.main()
+
+    assert exc.value.code == 4
+    assert capsys.readouterr().err.strip() == f"No unique node match for {target}"
+
+
 def test_affected_cli_relation_filter_limits_reverse_traversal(monkeypatch, tmp_path, capsys):
     graph_path = _write_graph(tmp_path)
     monkeypatch.setattr(mainmod, "_check_skill_version", lambda _: None)

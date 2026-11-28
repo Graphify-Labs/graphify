@@ -2421,17 +2421,23 @@ def dispatch_command(cmd: str) -> None:
             sys.exit(EXIT_NOT_FOUND)
     elif cmd == "affected":
         if len(sys.argv) < 3:
-            print("Usage: graphify affected \"<node-or-label>\" [--relation R] [--depth N] [--graph path]", file=sys.stderr)
+            print(
+                'Usage: graphify affected "<node-or-label>" '
+                '[--relation R] [--depth N] [--no-tests] [--graph path]',
+                file=sys.stderr,
+            )
             sys.exit(1)
         from graphify.affected import (
             DEFAULT_AFFECTED_RELATIONS,
             format_affected,
+            graph_without_tests,
             load_graph,
             resolve_seed_outcome,
         )
         query = sys.argv[2]
         graph_path = _default_graph_path()
         depth = 2
+        no_tests = False
         relations: list[str] = []
         args = sys.argv[3:]
         i = 0
@@ -2462,6 +2468,9 @@ def dispatch_command(cmd: str) -> None:
             elif args[i].startswith("--relation="):
                 relations.append(args[i].split("=", 1)[1])
                 i += 1
+            elif args[i] == "--no-tests":
+                no_tests = True
+                i += 1
             else:
                 i += 1
         gp = Path(graph_path).resolve()
@@ -2483,6 +2492,8 @@ def dispatch_command(cmd: str) -> None:
         # --graph falls back to its own directory.
         from graphify.paths import GRAPHIFY_OUT_NAME
         graph_root = gp.parent.parent if gp.parent.name == GRAPHIFY_OUT_NAME else gp.parent
+        if no_tests:
+            graph = graph_without_tests(graph)
         # Resolve once so an unresolvable seed can set the documented exit code
         # (3 = ambiguous name, 4 = no matching node), matching `explain`; a
         # script could not branch on `affected` while it always exited 0 (#4792).

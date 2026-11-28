@@ -9,6 +9,7 @@ import unicodedata
 import networkx as nx
 
 from graphify.build import edge_lines
+from graphify.paths import _is_test_path
 
 
 DEFAULT_AFFECTED_RELATIONS = (
@@ -468,6 +469,19 @@ def affected_nodes(
                 queue.append((source, current_depth + 1))
 
     return hits
+
+
+def graph_without_tests(graph: nx.Graph) -> nx.Graph:
+    """Use the non-test subgraph for both seed lookup and reverse traversal."""
+    excluded = {
+        node_id for node_id, data in graph.nodes(data=True)
+        if _is_test_path(str(data.get("source_file") or ""))
+    }
+    view = nx.subgraph_view(graph, filter_node=lambda node_id: node_id not in excluded)
+    # NetworkX views share graph attributes by default. Seed lookup caches
+    # normalized node fields and trigram postings there; this view needs its own.
+    view.graph = {}
+    return view
 
 
 def resolve_seed_outcome(
