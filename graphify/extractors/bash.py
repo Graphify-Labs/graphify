@@ -167,6 +167,48 @@ _BASH_DIRNAME_PATH = re.compile(
 )
 
 
+_GHA_EXPR_PLACEHOLDER_VAR = "__GHA_EXPR__"
+
+
+def _neutralize_gha_expressions(text: str) -> str:
+    """Replace GitHub Actions ``${{ ... }}`` expressions with a safe placeholder
+    while preserving line count so errors never split adjacent tokens."""
+    if "${{" not in text:
+        return text
+    out: list[str] = []
+    i = 0
+    n = len(text)
+    while i < n:
+        start = text.find("${{", i)
+        if start == -1:
+            out.append(text[i:])
+            break
+        out.append(text[i:start])
+        j = start + 3
+        in_single = False
+        while j < n:
+            ch = text[j]
+            if in_single:
+                if ch == "'" and j + 1 < n and text[j + 1] == "'":
+                    j += 2
+                    continue
+                if ch == "'":
+                    in_single = False
+                j += 1
+                continue
+            if ch == "'":
+                in_single = True
+                j += 1
+                continue
+            if text.startswith("}}", j):
+                j += 2
+                break
+            j += 1
+        out.append("${" + _GHA_EXPR_PLACEHOLDER_VAR + "}" + ("\n" * text[start:j].count("\n")))
+        i = j
+    return "".join(out)
+
+
 def _bash_assignment_base(value: str, script_dir: Path) -> Path | None:
     """Resolve a top-level assignment's value to a directory, or None if untracked.
 
@@ -204,27 +246,56 @@ def _bash_assignment_base(value: str, script_dir: Path) -> Path | None:
 def extract_bash(path: Path) -> dict:
     """Extract functions, source imports, and cross-function calls from a .sh file."""
     try:
+        import tree_sitter_bash as tsbash  # noqa: F401
+    except ImportError:
+        return {"nodes": [], "edges": [], "error": "tree-sitter-bash not installed"}
+    try:
+        source = _read_source_bytes(path)
+    except Exception as e:
+        return {"nodes": [], "edges": [], "error": str(e)}
+    return extract_bash_source(source, source_path=path, scan_root=active_scan_root())
+
+
+def extract_bash_source(
+    source: bytes,
+    *,
+    source_path: Path,
+    base_dir: Path | None = None,
+    file_nid: str | None = None,
+    entry_nid: str | None = None,
+    scan_root: Path | None = None,
+    line_offset: int = 0,
+    include_declarations: bool = True,
+    initial_var_bases: dict[str, Path] | None = None,
+    gha_mode: bool = False,
+) -> dict:
+    """Extract bash edges/nodes from in-memory *source* bytes anchored at *source_path*."""
+    try:
         import tree_sitter_bash as tsbash
         from tree_sitter import Language, Parser
     except ImportError:
         return {"nodes": [], "edges": [], "error": "tree-sitter-bash not installed"}
 
     try:
+        if gha_mode:
+            source = _neutralize_gha_expressions(source.decode("utf-8", errors="replace")).encode("utf-8")
         language = Language(tsbash.language())
         parser = Parser(language)
-        source = _read_source_bytes(path)
         tree = parser.parse(source)
         root = tree.root_node
     except Exception as e:
         return {"nodes": [], "edges": [], "error": str(e)}
 
+    path = source_path
+    base_path = base_dir if base_dir is not None else path.parent
     stem = _file_stem(path)
     str_path = str(path)
     # Scan root of the extraction in flight (set by extract()); None on a direct
     # call. Used to keep corpus-chosen source/invocation paths from being stat-ed
     # outside the indexed tree, which on Windows coerces SMB auth over a UNC path
     # (GHSA-g6c9-j4vm-mwq4). Gated on via _safe_to_probe before every probe.
-    scan_root = active_scan_root()
+    if scan_root is None and include_declarations:
+        scan_root = active_scan_root()
     nodes: list[dict] = []
     edges: list[dict] = []
     # Cross-file resolution scaffolding consumed by resolve_bash_source_edges in
@@ -240,6 +311,9 @@ def extract_bash(path: Path) -> dict:
     defined_functions: set[str] = set()
 
     from graphify.security import sanitize_metadata  # module-level cached import
+
+    def line_of(row: int) -> int:
+        return row + 1 + line_offset
 
     def add_node(nid: str, label: str, line: int, kind: str = "code") -> None:
         if nid and nid not in seen_ids:
@@ -268,16 +342,48 @@ def extract_bash(path: Path) -> dict:
             edge["target_file"] = target_file
         edges.append(edge)
 
-    file_nid = _make_id(str(path))
+    file_nid = file_nid if file_nid is not None else _make_id(str(path))
     # file_nid is fully path-derived and never produced by _make_id(stem, func_name),
     # so appending "__entry" guarantees a distinct ID from any function node.
-    entry_nid = file_nid + "__entry"
-    add_node(file_nid, path.name, 1, kind="file")
-    add_node(entry_nid, f"{path.name} script", 1, kind="bash_entrypoint")
-    add_edge(file_nid, entry_nid, "contains", 1)
+    entry_nid = entry_nid if entry_nid is not None else (file_nid + "__entry")
+    if include_declarations:
+        add_node(file_nid, path.name, 1, kind="file")
+        add_node(entry_nid, f"{path.name} script", 1, kind="bash_entrypoint")
+        add_edge(file_nid, entry_nid, "contains", 1)
 
     _BASH_SOURCE_COMMANDS = frozenset({"source", "."})
     _BASH_SCRIPT_RUNNERS = frozenset({"bash", "sh", "zsh", "ksh", "dash"})
+    _BASH_NOARG_SHORT_FLAGS = re.compile(r"^[-+][abefhkmnptuvxBCHPlr]+$")
+    _BASH_NOARG_LONG_FLAGS = frozenset({"--norc", "--noprofile", "--posix", "--login", "--restricted"})
+    _BASH_ARG_FLAGS = frozenset({"-o", "+o", "--rcfile", "--init-file"})
+
+    def _bash_runner_target_arg(args: list[Any]) -> Any | None:
+        i = 0
+        while i < len(args):
+            arg_node = args[i]
+            val = literal(arg_node)
+            if val is None:
+                return arg_node
+            if val == "--":
+                return args[i + 1] if i + 1 < len(args) else None
+            if val in _BASH_ARG_FLAGS or (
+                val.startswith(("-", "+"))
+                and not val.startswith("--")
+                and val.endswith("o")
+                and len(val) > 1
+                and all(ch in "abefhkmnptuvxBCHPlro" for ch in val[1:])
+            ):
+                i += 2
+                continue
+            if val.startswith("-") and not val.startswith("--") and any(ch in val[1:] for ch in ("c", "s")):
+                return None
+            if _BASH_NOARG_SHORT_FLAGS.match(val) or val in _BASH_NOARG_LONG_FLAGS:
+                i += 1
+                continue
+            if val.startswith(("-", "+")):
+                return None
+            return arg_node
+        return None
     # Keywords that open a branch or loop body; never a callee (#5572).
     _BASH_KEYWORDS = frozenset({"if", "then", "elif", "else", "do", "while", "until"})
     # Non-shell interpreters a pipeline orchestrator commonly hands a script
@@ -340,7 +446,9 @@ def extract_bash(path: Path) -> dict:
     def invoked_script(operand, runner: bool) -> Path | None:
         raw = literal(operand)
         word = text(operand)
-        base = path.parent
+        if gha_mode and _GHA_EXPR_PLACEHOLDER_VAR in word:
+            return None
+        base = base_path
         if raw is None:
             # Only plain variable expansions with a literal suffix identify a path.
             word = word.removeprefix('"').removesuffix('"')
@@ -390,6 +498,9 @@ def extract_bash(path: Path) -> dict:
                 # enclosing scope.
                 continue
             if child.type == "command" and _bash_call_in_command_allowed(child):
+                if gha_mode and any(c.type == "ERROR" or c.is_error for c in child.children):
+                    walk_calls(child, func_nid, seen_calls)
+                    continue
                 cmd_name_node = child.child_by_field_name("name")
                 if cmd_name_node is None and child.children:
                     cmd_name_node = child.children[0]
@@ -407,13 +518,14 @@ def extract_bash(path: Path) -> dict:
                     # would create false negatives when a user defines a
                     # function shadowing an external (`install`, `find`, etc.).
                     if name and name in defined_functions:
-                        tgt = _make_id(stem, name)
-                        key = (func_nid, tgt)
-                        if tgt and key not in seen_calls:
-                            seen_calls.add(key)
-                            add_edge(func_nid, tgt, "calls",
-                                     child.start_point[0] + 1,
-                                     confidence="EXTRACTED", context="call")
+                        if include_declarations:
+                            tgt = _make_id(stem, name)
+                            key = (func_nid, tgt)
+                            if tgt and key not in seen_calls:
+                                seen_calls.add(key)
+                                add_edge(func_nid, tgt, "calls",
+                                         line_of(child.start_point[0]),
+                                         confidence="EXTRACTED", context="call")
                     elif (name and name not in _BASH_SOURCE_COMMANDS
                           and name not in _BASH_SCRIPT_RUNNERS):
                         # Callee isn't defined in this file — it may be a function
@@ -430,7 +542,7 @@ def extract_bash(path: Path) -> dict:
                                 "callee": name,
                                 "caller_nid": func_nid,
                                 "source_file": str_path,
-                                "source_location": f"L{child.start_point[0] + 1}",
+                                "source_location": f"L{line_of(child.start_point[0])}",
                             })
             walk_calls(child, func_nid, seen_calls)
 
@@ -439,14 +551,6 @@ def extract_bash(path: Path) -> dict:
         if t == "function_definition":
             name = _bash_func_name(node)
             if name:
-                fn_nid = _make_id(stem, name)
-                line = node.start_point[0] + 1
-                add_node(fn_nid, f"{name}()", line, kind="bash_function")
-                # Its file defines it, inside another function's body too, as
-                # bash does (#5573): an outer function's `defines` would share
-                # the pair with the outer's `calls` to it, and the graph keeps
-                # one edge per pair.
-                add_edge(file_nid, fn_nid, "defines", line)
                 defined_functions.add(name)
                 # find the compound_statement body
                 body = None
@@ -454,15 +558,30 @@ def extract_bash(path: Path) -> dict:
                     if child.type == "compound_statement":
                         body = child
                         break
-                function_bodies.append((fn_nid, body))
-                # Recurse into the body so nested function definitions are discovered
-                # and added to function_bodies for the second-pass walk_calls.
-                if body is not None:
-                    walk(body, fn_nid)
+                if include_declarations:
+                    fn_nid = _make_id(stem, name)
+                    line = line_of(node.start_point[0])
+                    add_node(fn_nid, f"{name}()", line, kind="bash_function")
+                    # Its file defines it, inside another function's body too, as
+                    # bash does (#5573): an outer function's `defines` would share
+                    # the pair with the outer's `calls` to it, and the graph keeps
+                    # one edge per pair.
+                    add_edge(file_nid, fn_nid, "defines", line)
+                    function_bodies.append((fn_nid, body))
+                    # Recurse into the body so nested function definitions are discovered
+                    # and added to function_bodies for the second-pass walk_calls.
+                    if body is not None:
+                        walk(body, fn_nid)
+                else:
+                    function_bodies.append((entry_nid, body))
+                    if body is not None:
+                        walk(body, file_nid)
             return
 
         if t == "command":
             if is_inside_expansion(node):
+                return
+            if gha_mode and any(c.type == "ERROR" or c.is_error for c in node.children):
                 return
             cmd_name_node = node.child_by_field_name("name")
             if cmd_name_node is None and node.children:
@@ -476,7 +595,9 @@ def extract_bash(path: Path) -> dict:
                     # find the path argument (first word after command name)
                     if args:
                         raw = _read_text(args[0], source).strip().strip("'\"")
-                        line = node.start_point[0] + 1
+                        if gha_mode and _GHA_EXPR_PLACEHOLDER_VAR in raw:
+                            return
+                        line = line_of(node.start_point[0])
                         if raw.startswith((".", "/")):
                             # Only emit the edge if the target actually exists on
                             # disk — prevents graph pollution from crafted paths
@@ -484,7 +605,7 @@ def extract_bash(path: Path) -> dict:
                             # the project tree (B-1). _resolve_safe refuses (and
                             # never resolves) a corpus-chosen UNC/out-of-tree path
                             # before it is stat-ed (GHSA-g6c9-j4vm-mwq4).
-                            resolved = _resolve_safe(path.parent / raw, scan_root)
+                            resolved = _resolve_safe(base_path / raw, scan_root)
                             if resolved is not None and resolved.exists():
                                 tgt_nid = _make_id(str(resolved))
                                 add_edge(file_nid, tgt_nid, "imports_from", line,
@@ -495,11 +616,13 @@ def extract_bash(path: Path) -> dict:
                                 # existence like the edge above, so crafted traversal
                                 # paths never enter the resolver's data.
                                 bash_sources.append({
-                                    "target_path": raw,
+                                    "target_path": str(resolved) if base_dir is not None else raw,
                                     "source_file": str_path,
                                     "source_location": f"L{line}",
                                 })
                         elif "$" in raw:
+                            if gha_mode and _GHA_EXPR_PLACEHOLDER_VAR in raw:
+                                return
                             # Variable-built path, e.g. the ubiquitous
                             # `source "${BENCH_DIR}/lib/x.sh"` idiom. The raw text
                             # bakes the unexpanded `${VAR}` into the id, which
@@ -521,7 +644,7 @@ def extract_bash(path: Path) -> dict:
                             dirname_match = _BASH_SOURCE_DIRNAME.match(raw)
                             # The script-dir idiom inline, with no variable (#5562):
                             # `. "$(cd "$(dirname "$0")/.." && pwd)/lib/x.sh"`.
-                            inline = _bash_inline_script_dir_path(raw, path.parent)
+                            inline = _bash_inline_script_dir_path(raw, base_path)
                             if inline is not None:
                                 resolved = _resolve_safe(inline, scan_root)
                                 if resolved is not None and resolved.is_file():
@@ -581,9 +704,11 @@ def extract_bash(path: Path) -> dict:
                                     # Resolve against the variable's tracked base
                                     # when we know it, else fall back to the
                                     # script's own directory as before (#2172).
-                                    base = path.parent
+                                    base = base_path
                                     if var_match:
                                         var_name = var_match.group(1) or var_match.group(2)
+                                        if gha_mode and var_name not in var_bases:
+                                            return
                                         if var_name in var_bases:
                                             base = var_bases[var_name]
                                     if var_match and var_name in var_bases:
@@ -592,14 +717,14 @@ def extract_bash(path: Path) -> dict:
                                         # `$VAR/../lib`, so the ceiling is one
                                         # level up — but `..` must not walk past
                                         # it to an arbitrary host path (#2596).
-                                        ceiling = base.parent
+                                        ceiling = base if (gha_mode and var_name in (initial_var_bases or {})) else base.parent
                                     else:
                                         resolved = (base / suffix).resolve()
                                         # Untracked base: `..` was already rejected
                                         # by _bash_source_suffix, so the target is
                                         # under base; the gate is belt-and-braces.
                                         ceiling = base
-                                    if _within_tree(ceiling, resolved) and resolved.is_file():
+                                    if _within_tree(ceiling, resolved) and _safe_to_probe(resolved, scan_root) and resolved.is_file():
                                         add_edge(file_nid, _make_id(str(resolved)),
                                                  "imports_from", line,
                                                  confidence="INFERRED", context="import",
@@ -626,13 +751,15 @@ def extract_bash(path: Path) -> dict:
                             # bash_sources entry, so nothing is fabricated.
                             sibling: Path | None = None
                             if raw:
+                                if gha_mode and _GHA_EXPR_PLACEHOLDER_VAR in raw:
+                                    return
                                 try:
                                     # _resolve_safe first: a bare `source
                                     # \\host\share\x` makes `path.parent / raw`
                                     # the absolute UNC path; refusing it before any
                                     # stat avoids coercing SMB auth on Windows
                                     # (GHSA-g6c9-j4vm-mwq4).
-                                    cand = _resolve_safe(path.parent / raw, scan_root)
+                                    cand = _resolve_safe(base_path / raw, scan_root)
                                     if cand is not None and cand.is_file():
                                         sibling = cand
                                 except OSError:
@@ -646,19 +773,19 @@ def extract_bash(path: Path) -> dict:
                                          confidence="INFERRED", context="import",
                                          target_file=str(sibling))
                                 bash_sources.append({
-                                    "target_path": raw,
+                                    "target_path": str(sibling) if base_dir is not None else raw,
                                     "source_file": str_path,
                                     "source_location": f"L{line}",
                                 })
-                            else:
+                            elif not gha_mode:
                                 tgt_nid = _make_id(raw)
                                 if tgt_nid:
                                     add_edge(file_nid, tgt_nid, "imports", line,
                                              context="import")
                 elif cmd not in defined_functions:
                     runner = cmd in _BASH_SCRIPT_RUNNERS and bool(args)
-                    operand = args[0] if runner else cmd_name_node
-                    resolved = invoked_script(operand, runner)
+                    operand = _bash_runner_target_arg(args) if runner else cmd_name_node
+                    resolved = invoked_script(operand, runner) if operand is not None else None
                     if resolved is not None:
                         target_path = resolved
                         if not path.is_absolute():
@@ -673,7 +800,7 @@ def extract_bash(path: Path) -> dict:
                         # rewritten there via the suffix-aware entry
                         # registration (#2243).
                         add_edge(caller_nid, _make_id(str(target_path)) + "__entry",
-                                 "calls", node.start_point[0] + 1,
+                                 "calls", line_of(node.start_point[0]),
                                  context="script_invocation",
                                  target_file=str(target_path))
                 # python3 scripts/stage_one.py / node build.js / "$PYTHON"
@@ -697,11 +824,12 @@ def extract_bash(path: Path) -> dict:
                 is_interpreter_variable = (
                     cmd is None and cmd_word.startswith("$")
                     and "$(" not in cmd_word and "/" not in cmd_word
+                    and not (gha_mode and _GHA_EXPR_PLACEHOLDER_VAR in cmd_word)
                 )
                 if (is_known_interpreter or is_interpreter_variable) and args:
                     invoked_raw = literal(args[0])
                     if invoked_raw and invoked_raw.endswith(_INVOKABLE_SCRIPT_EXTENSIONS):
-                        resolved = _resolve_safe(path.parent / invoked_raw, scan_root)
+                        resolved = _resolve_safe(base_path / invoked_raw, scan_root)
                         if resolved is not None and resolved.is_file():
                             target_path = resolved
                             if not path.is_absolute():
@@ -714,12 +842,14 @@ def extract_bash(path: Path) -> dict:
                             if resolved.suffix == ".sh":
                                 tgt_nid += "__entry"
                             add_edge(caller_nid, tgt_nid, "invokes",
-                                     node.start_point[0] + 1,
+                                     line_of(node.start_point[0]),
                                      confidence="INFERRED", context="script_invocation",
                                      target_file=str(target_path))
             return
 
         if t == "declaration_command":
+            if not include_declarations:
+                return
             # export/declare/readonly VAR=value at program level
             if node.parent and node.parent.type == "program":
                 for child in node.children:
@@ -729,7 +859,7 @@ def extract_bash(path: Path) -> dict:
                             var = _read_text(var_node, source).strip()
                             if var:
                                 var_nid = _make_id(stem, var)
-                                line = child.start_point[0] + 1
+                                line = line_of(child.start_point[0])
                                 add_node(var_nid, var, line)
                                 add_edge(file_nid, var_nid, "defines", line)
             return
@@ -758,8 +888,10 @@ def extract_bash(path: Path) -> dict:
     # the variable points elsewhere -- e.g. ROOT=".../scripts/.." with a same-named
     # decoy under the script dir bound to the decoy. Track top-level assignments so
     # the real base is used; untracked variables keep the script-dir guess.
-    var_bases: dict[str, Path] = {}
-    invocation_bases: dict[str, tuple[int, Path | None]] = {}
+    var_bases: dict[str, Path] = dict(initial_var_bases or {})
+    invocation_bases: dict[str, tuple[int, Path | None]] = {
+        k: (-1, v) for k, v in (initial_var_bases or {}).items()
+    }
     for _assign in root.children:
         if _assign.type != "variable_assignment":
             continue
@@ -770,12 +902,14 @@ def extract_bash(path: Path) -> dict:
         _name = _read_text(_name_node, source).strip()
         if not _name:
             continue
-        _base = (_bash_assignment_base(_read_text(_value_node, source), path.parent)
+        _base = (_bash_assignment_base(_read_text(_value_node, source), base_path)
                  if _value_node is not None else None)
         # Multiple assignments make the runtime base uncertain.
         invocation_bases[_name] = (_assign.end_byte, None if _name in invocation_bases else _base)
         if _base is not None:
             var_bases[_name] = _base
+        elif gha_mode and _name in var_bases:
+            del var_bases[_name]
 
     walk(root, file_nid)
 
