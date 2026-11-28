@@ -19,6 +19,7 @@ from pathlib import Path
 # (#1423); re-exported here as _GRAPHIFY_OUT for the existing call sites.
 from graphify.paths import GRAPHIFY_OUT as _GRAPHIFY_OUT
 from graphify.paths import os_long_path as _os_long_path
+from graphify.paths import resolve_cached as _resolve_cached
 from graphify.paths import stash_preread_bytes as _stash_preread_bytes
 from graphify.paths import os_replace_with_fallback as _os_replace_with_fallback
 
@@ -390,7 +391,7 @@ def _stat_index_file(root: Path) -> Path:
 def _ensure_stat_index(root: Path, cache_root: "Path | None" = None) -> None:
     global _stat_index, _stat_index_root, _stat_index_anchor, _stat_index_dirty
     global _stat_index_atexit_registered, _stat_index_path
-    new_root = Path(cache_root if cache_root is not None else root).resolve()
+    new_root = _resolve_cached(Path(cache_root if cache_root is not None else root))
     if _stat_index_root is not None:
         if _stat_index_root == new_root:
             return
@@ -527,7 +528,7 @@ def _resolved_key(path: Path) -> str:
     raw = str(path)
     got = _RESOLVED_KEY_MEMO.get(raw)
     if got is None:
-        got = str(_normalize_path(path.resolve()))
+        got = str(_normalize_path(_resolve_cached(path)))
         _RESOLVED_KEY_MEMO[raw] = got
     return got
 
@@ -667,7 +668,7 @@ def file_hash(
     # plain cache_root look like a second root (#3989), and no key was relative
     # to it, so every key was written absolute (#2199).
     _ensure_stat_index(_normalize_path(raw_root), cache_root=cache_root)
-    resolved = _normalize_path(src.resolve())
+    resolved = _normalize_path(_resolve_cached(src))
     abs_key = str(resolved)
     # The salt is the path component that enters the digest (relative to root, or
     # the absolute-path fallback). The stat-index memo MUST be keyed by it too:
@@ -676,7 +677,7 @@ def file_hash(
     # path served whichever was computed first — making file_hash order-dependent
     # and poisoning the persisted stat-index across runs (#1989). Store one digest
     # per salt so alternating roots don't force re-reads.
-    resolved_root = _normalize_path(root_src.resolve())
+    resolved_root = _normalize_path(_resolve_cached(root_src))
     salt = _file_salt(raw_path, raw_root, resolved, resolved_root)
 
     markdown = src.suffix.lower() == ".md"
@@ -884,8 +885,8 @@ def cached_word_count_and_hash(
     wc = len(raw.decode("utf-8", errors="ignore").split())
 
     if st is not None:
-        resolved_root = _normalize_path(Path(_os_long_path(raw_root)).resolve())
-        resolved = _normalize_path(src.resolve())
+        resolved_root = _normalize_path(_resolve_cached(Path(_os_long_path(raw_root))))
+        resolved = _normalize_path(_resolve_cached(src))
         salt = _file_salt(raw_path, raw_root, resolved, resolved_root)
         entry = _stat_entry_for(abs_key, st, observed_at_ns)
         hashes = entry.get("hashes")

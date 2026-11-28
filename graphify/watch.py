@@ -22,6 +22,7 @@ from graphify.paths import (
     is_absolute_any_platform,
     os_replace_with_fallback,
     write_text_atomic,
+    resolve_cached,
 )
 
 logger = logging.getLogger(__name__)
@@ -3454,7 +3455,7 @@ def _rebuild_code_inner(
                 failed_res = set(_failed_ast_sources)
                 for p in _failed_ast_sources:
                     try:
-                        failed_res.add(str(Path(p).resolve()))
+                        failed_res.add(str(resolve_cached(p)))
                     except (OSError, RuntimeError):
                         pass
 
@@ -3462,7 +3463,7 @@ def _rebuild_code_inner(
                     if f in failed_res:
                         return True
                     try:
-                        return str(Path(f).resolve()) in failed_res
+                        return str(resolve_cached(f)) in failed_res
                     except (OSError, RuntimeError):
                         return False
 

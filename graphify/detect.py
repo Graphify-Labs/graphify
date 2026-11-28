@@ -22,7 +22,7 @@ from graphify.google_workspace import (
     convert_google_workspace_file,
     google_workspace_enabled,
 )
-from graphify.paths import GRAPHIFY_OUT, GRAPHIFY_OUT_NAME, os_long_path, out_path
+from graphify.paths import GRAPHIFY_OUT, GRAPHIFY_OUT_NAME, _cached_realpath, os_long_path, out_path, resolve_cached
 from graphify.rcfile import activate_language_overrides, cache_salt, effective_suffix
 
 
@@ -2196,7 +2196,7 @@ def _auto_follow_symlinks(root: Path) -> bool:
 def _resolves_under_root(path: Path, root: Path) -> bool:
     """True when ``path`` resolves to a target inside ``root``."""
     try:
-        path.resolve().relative_to(_resolved_root(root))
+        resolve_cached(path).relative_to(_resolved_root(root))
     except (OSError, RuntimeError, ValueError):
         return False
     return True
@@ -2234,6 +2234,9 @@ def detect(root: Path, *, follow_symlinks: bool | None = None, google_workspace:
     # once per scanned file.
     from graphify.cache import clear_resolved_key_memo
     clear_resolved_key_memo()
+    # And for the shared Path.resolve() memo (graphify.paths.resolve_cached):
+    # keyed by path with no mtime, so a symlink repoint between rebuilds must miss.
+    _cached_realpath.cache_clear()
     # Same contract for the MD5 memo the word-count read fills and
     # save_manifest() consumes: one build's worth of raw-bytes hashes.
     from graphify.cache import clear_run_md5
@@ -2733,7 +2736,7 @@ def _to_relative_for_storage(key: str, root: Path) -> str:
     if not p.is_absolute():
         return key
     try:
-        base = _nfc(str(Path(root).resolve()))
+        base = _nfc(str(resolve_cached(root)))
         rel = os.path.relpath(_nfc(str(p)), base)
     except (ValueError, OSError):
         return key  # outside root (e.g. Windows cross-drive)
@@ -2814,7 +2817,7 @@ def _to_absolute_from_storage(key: str, root: Path) -> str:
         return _normpath_own_flavor(key)
     # NFC the joined result so an NFD-resolved root + relative key lands on
     # the same form load_manifest / detect_incremental compare against.
-    return _nfc(os.path.normpath(str(Path(root).resolve() / Path(key))))
+    return _nfc(os.path.normpath(str(resolve_cached(root) / Path(key))))
 
 
 def _collapse_manifest_duplicates(

@@ -310,7 +310,7 @@ def _python_absolute_import_alias_files(paths, root) -> tuple[dict[str, set[str]
             # _resolve_python_module_path probes .py, not a lone .pyi file.
             continue
         try:
-            p = p.resolve()
+            p = _resolve_cached(p)
             rel = p.relative_to(root)
         except (ValueError, OSError, RuntimeError):
             continue
@@ -338,7 +338,7 @@ def _python_absolute_import_alias_files(paths, root) -> tuple[dict[str, set[str]
             candidate = candidate_root.joinpath(*module_rel.parts)
             try:
                 hit = _probe_python_module_candidate(candidate)
-                if hit is None or hit.resolve() != p:
+                if hit is None or _resolve_cached(hit) != p:
                     continue
             except (OSError, RuntimeError):
                 continue
@@ -386,15 +386,15 @@ def _suppress_ambiguous_python_imports(
             source_path = Path(source_file)
             if not source_path.is_absolute():
                 source_path = root / source_path
-            source_path = source_path.resolve()
-            target_path = Path(target_file).resolve()
+            source_path = _resolve_cached(source_path)
+            target_path = _resolve_cached(target_file)
             if target_path.parent != source_path.parent:
                 return False
             if (source_path.parent / "__init__.py").is_file() or (
                 source_path.parent / "__init__.pyi"
             ).is_file():
                 return False
-            return any(Path(candidate).resolve() == target_path for candidate in candidates)
+            return any(_resolve_cached(candidate) == target_path for candidate in candidates)
         except (OSError, RuntimeError):
             return False
 
@@ -553,13 +553,13 @@ def _repoint_python_package_imports(paths, all_nodes, all_edges, root) -> None:
         if effective_suffix(p).lower() not in (".py", ".pyi"):
             continue
         try:
-            rel = Path(p).resolve().relative_to(root)
+            rel = _resolve_cached(p).relative_to(root)
         except (ValueError, OSError):
             continue
         parts = rel.parts
         if len(parts) < 2:
             continue  # top-level file: scan-root-relative id already matches
-        d = Path(p).resolve().parent
+        d = _resolve_cached(p).parent
         levels = 0
         # Bounded by the number of dirs between the file and the scan root, so a
         # pathological `/__init__.py` chain can't loop forever.
@@ -645,7 +645,7 @@ def _repoint_python_sibling_imports(paths, all_nodes, all_edges, root) -> None:
         if effective_suffix(p).lower() not in (".py", ".pyi"):
             continue
         try:
-            p_res = Path(p).resolve()
+            p_res = _resolve_cached(p)
             rel = p_res.relative_to(root)
         except (ValueError, OSError):
             continue
@@ -708,9 +708,9 @@ def _repoint_python_sibling_imports(paths, all_nodes, all_edges, root) -> None:
         try:
             sf_path = Path(sf)
             if not sf_path.is_absolute():
-                sf_path = (root / sf_path).resolve()
+                sf_path = _resolve_cached(root / sf_path)
             else:
-                sf_path = sf_path.resolve()
+                sf_path = _resolve_cached(sf_path)
         except OSError:
             continue
 
@@ -13480,7 +13480,7 @@ def extract(
         key = str(p)
         hit = _resolve_memo.get(key)
         if hit is None:
-            hit = Path(p).resolve()
+            hit = _resolve_cached(p)
             _resolve_memo[key] = hit
         return hit
 
@@ -14383,7 +14383,7 @@ def extract(
         if binding := rc.get("_python_import_binding"):
             callee, module_name, target_file = binding
             python_import_files = (
-                {Path(target_file).resolve()} if target_file is not None
+                {_resolve_cached(target_file)} if target_file is not None
                 else {Path(p) for p in python_module_alias_files.get(_make_id(module_name), ())}
             )
         if callee in _LANGUAGE_BUILTIN_GLOBALS:
@@ -14943,7 +14943,7 @@ def extract(
             canonical_id = _file_node_id(rel)
             new_sf = rel.as_posix()
         try:
-            sf_resolved = sf_path.resolve()
+            sf_resolved = _resolve_cached(sf_path)
         except (OSError, RuntimeError):
             sf_resolved = sf_path
         # Learn the STEM (extension-dropped) forms too: symbol producers mint
