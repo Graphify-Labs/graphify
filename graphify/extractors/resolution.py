@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from typing import Any, Callable
 from pathlib import Path
-from graphify.extractors.models import LanguageConfig, _JS_CACHE_BYPASS_SUFFIXES, _NamespaceExportFact, _StarExportFact, _SymbolAliasFact, _SymbolDeclarationFact, _SymbolExportFact, _SymbolImportFact, _SymbolResolutionFacts, _SymbolUseFact, _WORKSPACE_PACKAGE_CACHE  # noqa: E402,F401
+from graphify.extractors.models import LanguageConfig, _JS_CACHE_BYPASS_SUFFIXES, _NamespaceExportFact, _StarExportFact, _SymbolAliasFact, _SymbolDeclarationFact, _SymbolExportFact, _SymbolImportFact, _SymbolResolutionFacts, _SymbolUseFact, _TS_TYPE_ONLY_METHOD_KINDS, _WORKSPACE_PACKAGE_CACHE  # noqa: E402,F401
 from graphify.extractors.base import (  # noqa: F401
     _LANGUAGE_BUILTIN_GLOBALS,
     _file_stem,
@@ -1400,14 +1400,14 @@ def _apply_symbol_resolution_facts(
     # and never let a member shadow a same-named top-level symbol.
     member_symbol_keys: set[tuple[Path, str]] = set()
 
-    # Structural alias signatures and factory-local callables aren't module bindings.
+    # Structural signatures and factory-local callables aren't module bindings.
     if resolution_context_nodes:
         _fresh_node_ids = {n.get("id") for n in nodes if n.get("id")}
         _fresh_paths = {_resolve_cached(p) for p in paths}
         for node in resolution_context_nodes:
             nid = node.get("id")
-            if (not nid or nid in _fresh_node_ids
-                    or (node.get("metadata") or {}).get("kind") in ("type_alias_method", "ts_scoped_callable")):
+            kind = (node.get("metadata") or {}).get("kind")
+            if not nid or nid in _fresh_node_ids or kind in _TS_TYPE_ONLY_METHOD_KINDS or kind == "ts_scoped_callable":
                 continue
             source_path = _js_source_path(str(node.get("source_file", "")), root)
             if source_path is None or source_path in _fresh_paths:
@@ -1427,7 +1427,8 @@ def _apply_symbol_resolution_facts(
             context_symbol_ids.add(str(nid))
 
     for node in nodes:
-        if (node.get("metadata") or {}).get("kind") in ("type_alias_method", "ts_scoped_callable"):
+        kind = (node.get("metadata") or {}).get("kind")
+        if kind in _TS_TYPE_ONLY_METHOD_KINDS or kind == "ts_scoped_callable":
             continue
         source_path = _js_source_path(str(node.get("source_file", "")), root)
         if source_path is None:

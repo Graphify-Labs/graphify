@@ -109,7 +109,7 @@ from graphify.extractors.zig import extract_zig  # noqa: F401
 from graphify.security import sanitize_metadata
 from graphify.paths import disambiguate_ambiguous_candidates
 
-from graphify.extractors.models import LanguageConfig, _JS_CACHE_BYPASS_SUFFIXES, _NamespaceExportFact, _StarExportFact, _SymbolAliasFact, _SymbolDeclarationFact, _SymbolExportFact, _SymbolImportFact, _SymbolResolutionFacts, _SymbolUseFact, _WORKSPACE_PACKAGE_CACHE  # noqa: E402,F401
+from graphify.extractors.models import LanguageConfig, _JS_CACHE_BYPASS_SUFFIXES, _NamespaceExportFact, _StarExportFact, _SymbolAliasFact, _SymbolDeclarationFact, _SymbolExportFact, _SymbolImportFact, _SymbolResolutionFacts, _SymbolUseFact, _TS_INDEXED_METHOD_KIND, _TS_TYPE_ONLY_METHOD_KINDS, _WORKSPACE_PACKAGE_CACHE  # noqa: E402,F401
 
 from graphify.extractors.resolution import (  # noqa: E402,F401
     _DECLDEF_HEADER_SUFFIXES,
@@ -7051,7 +7051,7 @@ def _resolve_typescript_member_calls(
         )}
         return next(iter(candidates)) if len(candidates) == 1 else None
 
-    def property_path_receiver(property_path, caller: str):
+    def property_path_receiver(property_path, caller: str) -> str | None:
         shape, path = property_path
         file = outer_file(caller)
         for property_name, asserted in path:
@@ -7068,7 +7068,7 @@ def _resolve_typescript_member_calls(
             optional, shape = binding
             if not isinstance(optional, bool) or (optional and not asserted):
                 return None
-        return (shape, file) if exact_property_type(shape, file) else None
+        return exact_property_type(shape, file)
 
     # `class B extends A`: a field A declares is B's too. Bases are matched by
     # their node, else by a unique class of that label carrying fields.
@@ -7114,16 +7114,27 @@ def _resolve_typescript_member_calls(
         if not (receiver or property_path) or not callee or not caller:
             continue
         property_receiver = rc.get("_ts_property_receiver")
-        property_file = None
+        property_type = None
         if property_path is not None:
-            hit = property_path_receiver(property_path, caller)
-            if hit is None:
-                continue
-            property_receiver, property_file = hit
-        if property_receiver is None and not has_legacy_receiver_evidence:
+            property_type = property_path_receiver(property_path, caller)
+            if property_path[1]:
+                if property_type is None:
+                    continue
+            elif property_type is not None:
+                # A zero-hop path supplies the lexical parameter type for an
+                # indexed member only. Leave ordinary direct calls to the
+                # existing resolver.
+                method = method_exact.get((property_type, callee))
+                if method is None or (node_by_id[method].get("metadata") or {}).get("kind") != _TS_INDEXED_METHOD_KIND:
+                    property_type = None
+        typed_property = property_type is not None or property_receiver is not None
+        if not typed_property and not has_legacy_receiver_evidence:
             continue
         declaring_nid: str | None = None
-        if property_receiver is not None:
+        if property_type is not None:
+            type_name = node_by_id[property_type].get("label")
+            type_qualified = False
+        elif property_receiver is not None:
             type_name, _ = property_receiver
             type_qualified = False
         elif not receiver:
@@ -7158,7 +7169,7 @@ def _resolve_typescript_member_calls(
             # Table-typed only: an uppercase receiver also matches namespace aliases and
             # default imports, and node_modules is unscanned, so those are npm names.
             # The caller's family stands in for the `lang` tag TS raw_calls do not carry.
-            if (property_receiver is None and not type_qualified
+            if (not typed_property and not type_qualified
                     and _lang_family(rc.get("source_file")) == "jsts"):
                 _park_unresolved_member_call(
                     node_by_id.get(caller), callee, type_name, "typescript", rc,
@@ -7185,10 +7196,12 @@ def _resolve_typescript_member_calls(
                 or (type_file is not None and type_file in imported)
             )
 
-        if property_receiver is not None:
+        if property_type is not None:
+            visible = [property_type]
+        elif property_receiver is not None:
             # Nested functions have a `contains` edge from their lexical
             # owner. Imports belong to the outermost file node.
-            target = exact_property_type(property_receiver, property_file or outer_file(caller))
+            target = exact_property_type(property_receiver, outer_file(caller))
             visible = [target] if target is not None else []
         else:
             visible = [nid for nid in type_defs if _visible(nid)]
@@ -7197,7 +7210,7 @@ def _resolve_typescript_member_calls(
         type_nid = visible[0]
         method_nid = method_exact.get((type_nid, str(callee)))
         exact = method_nid is not None
-        if (property_receiver is None and not exact
+        if (not typed_property and not exact
                 and (type_nid, _key(callee)) not in method_key_ambiguous):
             method_nid = method_index.get((type_nid, _key(callee)))
         if not method_nid:
@@ -7210,7 +7223,17 @@ def _resolve_typescript_member_calls(
         # declares a public `foo` (the node is marked); otherwise its `foo` comes
         # from elsewhere and the private method is not the target.
         method_node = node_by_id.get(method_nid, {})
-        if type_qualified and (method_node.get("metadata") or {}).get("kind") == "type_alias_method":
+        metadata = method_node.get("metadata") or {}
+        kind = metadata.get("kind")
+        if type_qualified and kind in _TS_TYPE_ONLY_METHOD_KINDS:
+            continue
+        member_assertion = rc.get("_ts_member_assertion")
+        if kind == _TS_INDEXED_METHOD_KIND:
+            optional = metadata.get("ts_indexed_optional")
+            if (not exact or not typed_property or member_assertion is None
+                    or not isinstance(optional, bool) or (optional and not member_assertion)):
+                continue
+        elif member_assertion:
             continue
         if (not exact and str(method_node.get("label", "")).lstrip(".").startswith("#")
                 and not str(callee).startswith("#")
@@ -13975,8 +13998,9 @@ def extract(
         # A C# constructor is named like its type but never called by name;
         # an explicit interface implementation is called only through the interface.
         # TypeScript alias signatures require a typed receiver.
+        kind = (n.get("metadata") or {}).get("kind")
         if (is_csharp_constructor_node(n) or is_csharp_explicit_interface_node(n)
-                or (n.get("metadata") or {}).get("kind") in ("type_alias_method", "ts_scoped_callable")):
+                or kind in _TS_TYPE_ONLY_METHOD_KINDS or kind == "ts_scoped_callable"):
             continue
         raw = n.get("label", "")
         normalised = raw.strip("()").lstrip(".")

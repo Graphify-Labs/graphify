@@ -5372,6 +5372,7 @@ def dispatch_command(cmd: str) -> None:
                                     # resolves on an incremental rebuild.
                                     "language",
                                     "kind",
+                                    "ts_indexed_optional",
                                     "module",
                                     "name",
                                     "arity",

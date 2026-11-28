@@ -16,12 +16,12 @@ from graphify.extractors.base import (
     _read_text,
 )
 from graphify.ids import DeclIdRegistry, decl_salt, normalize_id
-from graphify.extractors.models import LanguageConfig
+from graphify.extractors.models import LanguageConfig, _TS_INDEXED_METHOD_KIND, _TS_TYPE_ONLY_METHOD_KINDS
 from graphify.extractors.python_scope import _python_param_names, _python_param_shadow_checker
 from graphify.extractors.resolution import _resolve_js_import_target, _walk_js_tree
 from graphify.security import sanitize_metadata
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Callable
 
 if TYPE_CHECKING:
     from tree_sitter import Node
@@ -1618,18 +1618,23 @@ _JS_PRIVATE_MEMBER_PREFIXES = ("_", "$", "#")
 _JS_MEMBER_METHOD_TYPES = ("method_definition", "method_signature", "abstract_method_signature")
 
 
-def _ts_function_property(member: Node) -> bool:
-    """Recognize a property with an explicit function type."""
+def _ts_property_annotation(member: Node) -> Node | None:
     if member.type != "property_signature":
-        return False
+        return None
     annotation = member.child_by_field_name("type")
     while annotation is not None and annotation.type in ("type_annotation", "parenthesized_type"):
         annotation = next((child for child in annotation.named_children if not child.is_extra), None)
+    return annotation
+
+
+def _ts_function_property(member: Node) -> bool:
+    """Recognize a property with an explicit function type."""
+    annotation = _ts_property_annotation(member)
     return annotation is not None and annotation.type == "function_type"
 
 
 def _js_member_nid(class_nid: str, member_node, name: str, source: bytes,
-                   groups_cache: dict, *, include_function_properties: bool = False) -> str:
+                   groups_cache: dict, *, is_callable_property: Callable[[Node], bool] | None = None) -> str:
     """Node id for a JS/TS class member, salted when a sibling collides (#4475).
 
     ``make_id`` drops ``_``, ``$`` and ``#``, so ``updateHash`` / ``_updateHash``,
@@ -1651,7 +1656,7 @@ def _js_member_nid(class_nid: str, member_node, name: str, source: bytes,
         names: dict[str, set[str]] = {}
         for c in body.children:
             if c.type in _JS_MEMBER_METHOD_TYPES or (
-                include_function_properties and _ts_function_property(c)
+                is_callable_property is not None and is_callable_property(c)
             ):
                 name_node = c.child_by_field_name("name")
             elif c.type in ("field_definition", "public_field_definition"):
@@ -4269,7 +4274,7 @@ def _ts_receiver_property_path(receiver, source: bytes) -> tuple[Node, list[list
             receiver = next((child for child in receiver.named_children if not child.is_extra), None)
         if receiver is None:
             break
-        if receiver.type == "identifier" and not asserted and properties:
+        if receiver.type == "identifier" and not asserted:
             return receiver, list(reversed(properties))
         if receiver.type != "member_expression" or receiver.child_by_field_name("optional_chain"):
             break
@@ -4302,6 +4307,63 @@ def _ts_pick_property(node, member: str, source: bytes):
             return None
         selected |= _read_text(literal, source)[1:-1] == member
     return types[0] if selected else None
+
+
+def _ts_indexed_function_property(
+    member: Node, source: bytes, config: LanguageConfig, object_literal_type,
+) -> bool:
+    """Prove `Store['run']` reaches one required direct signature in this file."""
+    annotation = _ts_property_annotation(member)
+    name = member.child_by_field_name("name")
+    if (annotation is None or annotation.type != "lookup_type" or annotation.has_error
+            or name is None or name.type != "property_identifier"):
+        return False
+    scope = _ts_enclosing_scope(member)
+    if scope is None or scope.type != "program":
+        return False
+    operands = [child for child in annotation.named_children if not child.is_extra]
+    if len(operands) != 2:
+        return False
+    origin, key_type = operands
+    if origin.type != "type_identifier" or key_type.type != "literal_type":
+        return False
+    literal = next((child for child in key_type.named_children if not child.is_extra), None)
+    if (literal is None or literal.type != "string"
+            or any(child.type == "escape_sequence" for child in literal.named_children)):
+        return False
+    key = _read_text(literal, source)[1:-1]
+
+    binding = _ts_receiver_type_binding(origin, _read_text(origin, source), source, config)
+    if binding is None or binding.child_by_field_name("type_parameters") is not None:
+        return False
+    if binding.type == "interface_declaration":
+        body = binding.child_by_field_name("body")
+    elif binding.type == "type_alias_declaration":
+        body = object_literal_type(binding.child_by_field_name("value"))
+    else:
+        return False
+    if body is None or body.has_error:
+        return False
+    matches = []
+    for candidate in body.named_children:
+        candidate_name = candidate.child_by_field_name("name")
+        if candidate_name is None:
+            continue
+        if candidate_name.type == "property_identifier" and _read_text(candidate_name, source) == key:
+            matches.append(candidate)
+        elif candidate_name.type == "string":
+            if any(child.type == "escape_sequence" for child in candidate_name.named_children):
+                return False
+            if _read_text(candidate_name, source)[1:-1] == key:
+                matches.append(candidate)
+        elif candidate_name.type == "computed_property_name":
+            return False
+    if len(matches) != 1:
+        return False
+    selected = matches[0]
+    if any(child.type in ("?", "get", "set") for child in selected.children):
+        return False
+    return selected.type == "method_signature" or _ts_function_property(selected)
 
 
 def _ts_property_receiver_type(block, name: str, source: bytes, bindings_by_scope: dict,
@@ -8913,19 +8975,52 @@ def _extract_generic(
             return None
         return body
 
+    ts_indexed_properties: dict[Node, bool] = {}
+
+    def ts_indexed_property(member: Node) -> bool:
+        if member.type != "property_signature":
+            return False
+        if member not in ts_indexed_properties:
+            ts_indexed_properties[member] = _ts_indexed_function_property(
+                member, source, config, ts_object_literal_type,
+            )
+        return ts_indexed_properties[member]
+
+    def ts_alias_callable_property(member: Node) -> bool:
+        return _ts_function_property(member) or ts_indexed_property(member)
+
+    def add_ts_signature(owner: str, member: Node, is_callable_property: Callable[[Node], bool]) -> None:
+        member_name = member.child_by_field_name("name")
+        name = _read_text(member_name, source) if member_name is not None else ""
+        if not normalize_id(name):
+            return
+        member_nid = _js_member_nid(
+            owner, member, name, source, js_member_groups, is_callable_property=is_callable_property,
+        )
+        line = member.start_point[0] + 1
+        kind = _TS_INDEXED_METHOD_KIND if ts_indexed_property(member) else "type_alias_method"
+        metadata: dict = {"kind": kind}
+        if kind == _TS_INDEXED_METHOD_KIND:
+            metadata["ts_indexed_optional"] = any(child.type == "?" for child in member.children)
+        add_node(member_nid, f".{name}()", line, metadata=metadata)
+        add_edge(owner, member_nid, "method", line)
+
     def ts_direct_property_receiver(receiver) -> list | None:
         resolved = _ts_receiver_property_path(receiver, source)
         if resolved is None:
             return None
         ident, path = resolved
         annotation = _ts_parameter_annotation(ident, source, ts_property_receiver_bindings)
-        if annotation is not None and annotation.type == "generic_type":
+        if path and annotation is not None and annotation.type == "generic_type":
             name = annotation.child_by_field_name("name")
             if name is not None and name.type == "type_identifier" and _read_text(name, source) == "Pick":
                 if ts_utility_is_shadowed(annotation, "Pick"):
                     return None
                 annotation = _ts_pick_property(annotation, path[0][0], source)
-        shape = _ts_property_shape(annotation, source, ts_object_literal_type, config)
+        shape = (
+            _ts_property_shape(annotation, source, ts_object_literal_type, config)
+            if path else _ts_named_receiver_type(annotation, source, config)
+        )
         return [shape, path] if shape else None
 
     def ts_property_receiver_at(ident, name: str) -> tuple[str, bool] | None:
@@ -9927,24 +10022,12 @@ def _extract_generic(
                 if body is None:
                     return
                 # Only direct callable members belong to the alias (direct method
-                # signatures and function-typed properties); nested object
+                # signatures and proven callable properties); nested object
                 # properties and other type expressions are left alone. The
                 # Readonly-shadow check is handled inside ts_object_literal_type.
                 for member in body.named_children:
-                    if member.type != "method_signature" and not _ts_function_property(member):
-                        continue
-                    member_name = member.child_by_field_name("name")
-                    name = _read_text(member_name, source) if member_name is not None else ""
-                    if not normalize_id(name):
-                        continue
-                    member_nid = _js_member_nid(
-                        class_nid, member, name, source, js_member_groups,
-                        include_function_properties=True,
-                    )
-                    member_line = member.start_point[0] + 1
-                    add_node(member_nid, f".{name}()", member_line,
-                             metadata={"kind": "type_alias_method"})
-                    add_edge(class_nid, member_nid, "method", member_line)
+                    if member.type == "method_signature" or ts_alias_callable_property(member):
+                        add_ts_signature(class_nid, member, ts_alias_callable_property)
                 return
 
             # Find body and recurse. Ruby pushes its scope segments so nested
@@ -9960,6 +10043,10 @@ def _extract_generic(
                     ruby_singleton_context_depth = 0
                 try:
                     for child in body.children:
+                        if (t == "interface_declaration" and config.ts_module == "tree_sitter_typescript"
+                                and ts_indexed_property(child)):
+                            add_ts_signature(class_nid, child, ts_indexed_property)
+                            continue
                         walk(child, parent_class_nid=class_nid)
                 finally:
                     ruby_singleton_context_depth = previous_singleton_depth
@@ -10778,7 +10865,13 @@ def _extract_generic(
                 elif (config.ts_module in ("tree_sitter_javascript", "tree_sitter_typescript")
                       and t in _JS_MEMBER_METHOD_TYPES):
                     func_nid = _js_member_nid(
-                        parent_class_nid, node, sanitized_name, source, js_member_groups
+                        parent_class_nid, node, sanitized_name, source, js_member_groups,
+                        is_callable_property=(
+                            ts_indexed_property
+                            if config.ts_module == "tree_sitter_typescript"
+                            and node.parent is not None and node.parent.type == "interface_body"
+                            else None
+                        ),
                     )
                 elif config.ts_module == "tree_sitter_php" and t == "method_declaration":
                     func_nid = _php_member_nid(
@@ -11766,7 +11859,7 @@ def _extract_generic(
         if n.get("type") == "namespace":
             continue
         # Alias signatures are reachable through a typed receiver, not by bare name.
-        if (n.get("metadata") or {}).get("kind") == "type_alias_method":
+        if (n.get("metadata") or {}).get("kind") in _TS_TYPE_ONLY_METHOD_KINDS:
             continue
         if n["id"] in _case_of_targets:
             continue
@@ -12320,6 +12413,7 @@ def _extract_generic(
             member_receiver: str | None = None
             ts_property_receiver: tuple[str, bool] | None = None
             ts_property_path: list | None = None
+            ts_member_assertion: bool | None = None
             kotlin_qualified_prefix: str | None = None
             kotlin_object_receiver: str | None = None
             # Kotlin `x.m()` / `this.x.m()`: the receiver variable and its declared type.
@@ -12868,6 +12962,18 @@ def _extract_generic(
                             or func_node.type != "identifier"
                             or _read_text(func_node, source)[:1].islower()):
                         func_node = None
+                if (config.ts_module == "tree_sitter_typescript" and node.type == "call_expression"
+                        and func_node is not None):
+                    if func_node.type == "non_null_expression":
+                        operand = next((child for child in func_node.named_children if not child.is_extra), None)
+                        if (operand is not None and operand.type == "member_expression"
+                                and operand.child_by_field_name("optional_chain") is None
+                                and not any(child.type == "?." for child in node.children)):
+                            func_node = operand
+                            ts_member_assertion = True
+                    elif (func_node.type == "member_expression"
+                          and func_node.child_by_field_name("optional_chain") is None):
+                        ts_member_assertion = False
                 if func_node:
                     if func_node.type == "identifier":
                         callee_name = _read_text(func_node, source)
@@ -12930,10 +13036,10 @@ def _extract_generic(
                                     if inner_prop is not None:
                                         member_receiver = _read_text(inner_prop, source)
                                         is_this_field_call = True
-                            if (config.ts_module == "tree_sitter_typescript" and node.type == "call_expression"
-                                    and obj is not None and member_receiver is None
-                                    and func_node.child_by_field_name("optional_chain") is None
-                                    and obj.type in ("member_expression", "non_null_expression")):
+                            if (ts_member_assertion is not None and ts_property_receiver is None
+                                    and obj is not None and obj.type in (
+                                        "identifier", "member_expression", "non_null_expression",
+                                    )):
                                 ts_property_path = ts_direct_property_receiver(obj)
                     else:
                         # Try reading the node directly (e.g. Java name field is the callee)
@@ -13306,6 +13412,8 @@ def _extract_generic(
                                 rc_entry["_ts_property_receiver"] = list(ts_property_receiver)
                             if ts_property_path is not None:
                                 rc_entry["_ts_property_path"] = ts_property_path
+                            if ts_member_assertion is not None:
+                                rc_entry["_ts_member_assertion"] = ts_member_assertion
                         if python_receiver_shadowed is not None and is_member_call:
                             rc_entry["_python_receiver_shadowed"] = python_receiver_shadowed(
                                 node, member_receiver or ""

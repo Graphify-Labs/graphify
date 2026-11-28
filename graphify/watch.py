@@ -3049,6 +3049,7 @@ def _rebuild_code(
                                 # on an incremental rebuild, not just a full build.
                                 "language",
                                 "kind",
+                                "ts_indexed_optional",
                                 "module",
                                 "name",
                                 "arity",

@@ -198,6 +198,14 @@ An unshadowed `Pick` with literal keys permits only selected properties.
 Computed properties, unresolved types, and ambiguous declarations leave
 the call unlinked. AST cache schema 59 refreshes these receiver facts.
 
+Module-scope TypeScript interfaces and named object aliases can also expose
+callable indexed properties such as `dispatch: Store['run']`. The key must be
+a string literal selecting one required direct method or function-typed
+property in a non-generic type from the same file. The typed receiver
+resolver links the call to `dispatch` on the receiving type. Optional indexed
+properties require a non-null assertion on the call target as well as on any
+optional receiver hop, as in `deps.api!.dispatch!()`.
+
 Java preserves package/import context for qualified receivers, typed
 locals/parameters/fields, casts, and declared factory returns. Nested member
 types inherited from resolved supertypes participate in lexical lookup; ambiguous
