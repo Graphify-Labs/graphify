@@ -1618,14 +1618,19 @@ _JS_PRIVATE_MEMBER_PREFIXES = ("_", "$", "#")
 _JS_MEMBER_METHOD_TYPES = ("method_definition", "method_signature", "abstract_method_signature")
 
 
-def _ts_function_property(member: Node) -> bool:
-    """Recognize a property with an explicit function type."""
-    if member.type != "property_signature":
-        return False
-    annotation = member.child_by_field_name("type")
-    while annotation is not None and annotation.type in ("type_annotation", "parenthesized_type"):
-        annotation = next((child for child in annotation.named_children if not child.is_extra), None)
-    return annotation is not None and annotation.type == "function_type"
+_JS_SIMPLE_ESCAPES = {
+    "b": "\b",
+    "f": "\f",
+    "n": "\n",
+    "r": "\r",
+    "t": "\t",
+    "v": "\v",
+    "0": "\0",
+    "'": "'",
+    '"': '"',
+    "\\": "\\",
+}
+_HEX_DIGITS = frozenset("0123456789abcdefABCDEF")
 
 
 def _ts_unwrap_type(node: Node | None) -> Node | None:
@@ -1635,6 +1640,68 @@ def _ts_unwrap_type(node: Node | None) -> Node | None:
     return node
 
 
+def _ts_function_property(member: Node) -> bool:
+    """Recognize a property with an explicit function type."""
+    if member.type != "property_signature":
+        return False
+    annotation = _ts_unwrap_type(member.child_by_field_name("type"))
+    return annotation is not None and annotation.type == "function_type"
+
+
+def _ts_decode_escape_sequence(esc: str) -> str | None:
+    if not esc.startswith("\\") or len(esc) < 2:
+        return None
+    body = esc[1:]
+    if body in ("\n", "\r", "\r\n", "\u2028", "\u2029"):
+        return ""
+    if body in _JS_SIMPLE_ESCAPES:
+        return _JS_SIMPLE_ESCAPES[body]
+    if body.startswith("x"):
+        if len(body) != 3 or not all(ch in _HEX_DIGITS for ch in body[1:]):
+            return None
+        return chr(int(body[1:], 16))
+    if body.startswith("u{") and body.endswith("}"):
+        hex_digits = body[2:-1]
+        if not hex_digits or not all(ch in _HEX_DIGITS for ch in hex_digits):
+            return None
+        cp = int(hex_digits, 16)
+        if cp > 0x10FFFF or 0xD800 <= cp <= 0xDFFF:
+            return None
+        return chr(cp)
+    if body.startswith("u"):
+        hex_digits = body[1:]
+        if len(hex_digits) != 4 or not all(ch in _HEX_DIGITS for ch in hex_digits):
+            return None
+        cp = int(hex_digits, 16)
+        if 0xD800 <= cp <= 0xDFFF:
+            return None
+        return chr(cp)
+    if body[0].isdigit():
+        return None
+    if len(body) == 1:
+        return body
+    return None
+
+
+def _ts_decode_string_literal(node: Node, source: bytes) -> str | None:
+    if node.type != "string" or node.has_error:
+        return None
+    parts: list[str] = []
+    for child in node.named_children:
+        if child.is_extra:
+            continue
+        if child.type == "string_fragment":
+            parts.append(_read_text(child, source))
+        elif child.type == "escape_sequence":
+            decoded = _ts_decode_escape_sequence(_read_text(child, source))
+            if decoded is None:
+                return None
+            parts.append(decoded)
+        else:
+            return None
+    return "".join(parts) or None
+
+
 def _ts_lookup_key_name(key_node: Node, source: bytes) -> str | None:
     key = _ts_unwrap_type(key_node)
     if key is None or key.type != "literal_type":
@@ -1642,11 +1709,82 @@ def _ts_lookup_key_name(key_node: Node, source: bytes) -> str | None:
     named = [child for child in key.named_children if not child.is_extra]
     if len(named) != 1 or named[0].type != "string" or named[0].has_error:
         return None
-    parts = [child for child in named[0].named_children if not child.is_extra]
-    if len(parts) != 1 or parts[0].type != "string_fragment":
-        return None
-    text = _read_text(parts[0], source)
-    return text or None
+    return _ts_decode_string_literal(named[0], source)
+
+
+def _ts_lookup_member_in_target(
+    target: Node,
+    key_name: str,
+    source: bytes,
+    object_literal_type,
+    config: LanguageConfig,
+    seen: set[int],
+) -> tuple[bool, Node | None]:
+    if target.type == "interface_declaration":
+        if target.has_error or len(seen) >= 16 or id(target) in seen:
+            return (False, None)
+        next_seen = seen | {id(target)}
+        body = target.child_by_field_name("body")
+        if body is not None:
+            found, resolved = _ts_lookup_member_in_target(
+                body, key_name, source, object_literal_type, config, next_seen,
+            )
+            if found:
+                return (True, resolved)
+        inherited_results: list[Node | None] = []
+        for child in target.children:
+            if child.type != "extends_type_clause":
+                continue
+            for base_type in child.named_children:
+                if base_type.is_extra:
+                    continue
+                base_target = _ts_resolve_indexed_target(
+                    base_type, source, object_literal_type, config, next_seen,
+                )
+                if base_target is None:
+                    continue
+                found, resolved = _ts_lookup_member_in_target(
+                    base_target, key_name, source, object_literal_type, config, next_seen,
+                )
+                if found:
+                    inherited_results.append(resolved)
+        if not inherited_results:
+            return (False, None)
+        if any(r is None for r in inherited_results):
+            return (True, None)
+        if len(inherited_results) == 1:
+            return (True, inherited_results[0])
+        if all(r is not None and r.type in ("method_signature", "function_type") for r in inherited_results):
+            return (True, inherited_results[0])
+        return (True, None)
+    if target.type in ("interface_body", "object_type"):
+        if target.has_error:
+            return (False, None)
+        matches = []
+        for m in target.named_children:
+            if m.type not in ("method_signature", "property_signature"):
+                continue
+            ident = m.child_by_field_name("name")
+            if ident is None:
+                continue
+            if ident.type == "property_identifier":
+                member_name: str | None = _read_text(ident, source)
+            elif ident.type == "string":
+                member_name = _ts_decode_string_literal(ident, source)
+            else:
+                member_name = None
+            if member_name == key_name:
+                matches.append(m)
+        if not matches:
+            return (False, None)
+        if any(m.type == "property_signature" for m in matches):
+            if len(matches) != 1:
+                return (True, None)
+            return (True, _ts_resolve_indexed_target(
+                matches[0].child_by_field_name("type"), source, object_literal_type, config, seen,
+            ))
+        return (True, matches[0])
+    return (False, None)
 
 
 def _ts_resolve_indexed_target(
@@ -1665,7 +1803,7 @@ def _ts_resolve_indexed_target(
         if decl is None or decl.child_by_field_name("type_parameters") is not None:
             return None
         if decl.type == "interface_declaration":
-            return decl.child_by_field_name("body")
+            return decl
         if decl.type == "type_alias_declaration":
             val = decl.child_by_field_name("value")
             body = object_literal_type(val)
@@ -1683,27 +1821,14 @@ def _ts_resolve_indexed_target(
     parts = [child for child in node.named_children if not child.is_extra]
     if len(parts) != 2:
         return None
-    target_body = _ts_resolve_indexed_target(parts[0], source, object_literal_type, config, next_seen)
+    target = _ts_resolve_indexed_target(parts[0], source, object_literal_type, config, next_seen)
     key_name = _ts_lookup_key_name(parts[1], source)
-    if (target_body is None or key_name is None
-            or target_body.type not in ("interface_body", "object_type") or target_body.has_error):
+    if target is None or key_name is None:
         return None
-    matches = []
-    for m in target_body.named_children:
-        if m.type not in ("method_signature", "property_signature"):
-            continue
-        ident = m.child_by_field_name("name")
-        if ident is not None and ident.type == "property_identifier" and _read_text(ident, source) == key_name:
-            matches.append(m)
-    if not matches:
-        return None
-    if any(m.type == "property_signature" for m in matches):
-        if len(matches) != 1:
-            return None
-        return _ts_resolve_indexed_target(
-            matches[0].child_by_field_name("type"), source, object_literal_type, config, next_seen,
-        )
-    return matches[0]
+    _, resolved = _ts_lookup_member_in_target(
+        target, key_name, source, object_literal_type, config, next_seen,
+    )
+    return resolved
 
 
 def _ts_indexed_callable_property(

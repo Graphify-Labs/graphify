@@ -118,3 +118,87 @@ def test_indexed_access_fail_closed_cases_and_member_salting(tmp_path):
     assert ("Colliding", "._dispatch()", "L19") in methods
     bad_methods = {m for m in methods if m[0] in {"Shadowed", "Bad", "CycleA", "CycleB"}}
     assert bad_methods == set()
+
+
+def test_indexed_access_escaped_string_literal_keys_and_fail_closed(tmp_path):
+    """Decoded single-backslash TS escapes resolve callable keys; bad escapes fail closed."""
+    ports = tmp_path / "ports.ts"
+    ports.write_text(
+        r"""interface Base {
+  run(): void;
+}
+export interface Api {
+  run: Base['\u0072un'];
+  hexRun: Base["\x72un"];
+  braceRun: Base['\u{72}un'];
+  midRun: Base['r\u0075n'];
+}
+export interface BadEscapes {
+  badSurrogate: Base['\uD800'];
+  badOctal: Base['\1'];
+  badHex: Base['\xZZ'];
+}
+""",
+        encoding="utf-8",
+    )
+    caller = tmp_path / "caller.ts"
+    caller.write_text(
+        "import type { Api } from './ports';\n"
+        "export const invokeAll = (api: Api) => {\n"
+        "  api.run();\n"
+        "  api.hexRun();\n"
+        "  api.braceRun();\n"
+        "  api.midRun();\n"
+        "};\n",
+        encoding="utf-8",
+    )
+    result = extract([ports, caller], cache_root=tmp_path / "cache", root=tmp_path, parallel=False)
+    nodes = {node["id"]: node for node in result["nodes"]}
+    api_methods = {
+        (nodes[e["source"]]["label"], nodes[e["target"]]["label"])
+        for e in result["edges"]
+        if e["relation"] == "method"
+    }
+    assert {
+        ("Api", ".run()"),
+        ("Api", ".hexRun()"),
+        ("Api", ".braceRun()"),
+        ("Api", ".midRun()"),
+    } <= api_methods
+    assert {m for m in api_methods if m[0] == "BadEscapes"} == set()
+
+    calls = _calls(result)
+    for target_method in (".run()", ".hexRun()", ".braceRun()", ".midRun()"):
+        assert ("invokeAll()", target_method, "ports.ts", "INFERRED") in calls
+
+
+def test_indexed_access_inherited_interface_members_and_shadowing(tmp_path):
+    """Inherited methods via `extends` resolve, while property overrides and cycles fail closed."""
+    ports = tmp_path / "ports.ts"
+    ports.write_text(
+        "interface Base { run(): void; }\n"
+        "interface Child extends Base { label: string; }\n"
+        "interface ShadowChild extends Base { run: string; }\n"
+        "interface CycA extends CycB {}\n"
+        "interface CycB extends CycA {}\n"
+        "export interface Runner { execute: Child['run']; }\n"
+        "export interface BadRunner { execute: ShadowChild['run']; }\n"
+        "export interface CycHolder { run: CycA['run']; }\n",
+        encoding="utf-8",
+    )
+    caller = tmp_path / "caller.ts"
+    caller.write_text(
+        "import type { Runner } from './ports';\n"
+        "export const call = (r: Runner) => r.execute();\n",
+        encoding="utf-8",
+    )
+    result = extract([ports, caller], cache_root=tmp_path / "cache", root=tmp_path, parallel=False)
+    nodes = {node["id"]: node for node in result["nodes"]}
+    methods = {
+        (nodes[e["source"]]["label"], nodes[e["target"]]["label"])
+        for e in result["edges"]
+        if e["relation"] == "method"
+    }
+    assert ("Runner", ".execute()") in methods
+    assert {m for m in methods if m[0] in {"BadRunner", "CycHolder"}} == set()
+    assert ("call()", ".execute()", "ports.ts", "INFERRED") in _calls(result)
