@@ -7160,9 +7160,9 @@ def _resolve_typescript_member_calls(
         # A builtin global receiver type (Date, Promise, Map, ...) must not resolve
         # to a user symbol. _key() casefolds, so `x: Date; x.getTime()` would bind
         # the caller to a same-named user `class DATE` in another file, inventing
-        # phantom `references[call]` edges and a false god node (#1726). The
-        # cross-file CALL resolver already skips these globals; do the same here.
-        if type_name in _LANGUAGE_BUILTIN_GLOBALS:
+        # phantom `references[call]` edges and a false god node (#1726).
+        # A typed property path already proves the declaration's lexical origin.
+        if property_type is None and type_name in _LANGUAGE_BUILTIN_GLOBALS:
             continue
         type_defs = type_def_nids.get(_key(type_name), [])
         if not type_defs:

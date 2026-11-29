@@ -186,6 +186,51 @@ def test_imported_optional_indexed_property_requires_both_nested_assertions(tmp_
     ] == [(asserted, members[0]["id"], "caller.ts", "L2", "INFERRED")]
 
 
+@pytest.mark.parametrize("incremental", [False, True], ids=["full", "unchanged-type"])
+def test_indexed_call_uses_a_named_import_that_shadows_a_builtin(tmp_path, incremental):
+    ports = tmp_path / "ports.ts"
+    ports.write_text(
+        "interface Store { run(): number }\n"
+        "export interface Date { getTime: Store['run'] }\n",
+        encoding="utf-8",
+    )
+    caller = tmp_path / "caller.ts"
+    caller.write_text(
+        "import type { Date } from './ports';\n"
+        "export function direct(port: Date) { return port.getTime(); }\n"
+        "export function nested(deps: { port: Date }) { return deps.port.getTime(); }\n",
+        encoding="utf-8",
+    )
+    builtin = tmp_path / "builtin.ts"
+    builtin.write_text(
+        "export function globalDate(date: Date) { return date.getTime(); }\n",
+        encoding="utf-8",
+    )
+
+    options = {"root": tmp_path, "cache_root": tmp_path / "cache"}
+    if incremental:
+        baseline = extract([ports], **options)
+        result = extract(
+            [caller, builtin],
+            resolution_context_nodes=baseline["nodes"],
+            resolution_context_edges=baseline["edges"],
+            **options,
+        )
+        type_nodes = baseline["nodes"]
+    else:
+        result = extract([ports, caller, builtin], **options)
+        type_nodes = result["nodes"]
+
+    member = next(node for node in type_nodes if node["label"] == ".getTime()")
+    assert member["source_file"] == "ports.ts"
+    callers = {node["id"]: node["label"] for node in result["nodes"]}
+    assert {
+        (callers[edge["source"]], edge["source_location"], edge["confidence"])
+        for edge in result["edges"]
+        if edge["relation"] == "calls" and edge["target"] == member["id"]
+    } == {("direct()", "L2", "INFERRED"), ("nested()", "L3", "INFERRED")}
+
+
 @pytest.mark.parametrize(
     ("origin", "indexed_type"),
     [
