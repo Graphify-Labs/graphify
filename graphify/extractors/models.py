@@ -77,6 +77,8 @@ class _SymbolImportFact:
     # function (#5421's second, deferred scenario). JS/TS imports are always
     # module-level, so their facts leave this None and match as before.
     scope_id: str | None = None
+    # Module-level ESM value import, used for scoped TypeScript call resolution.
+    runtime_module_binding: bool = False
 
 @dataclass(frozen=True)
 class _SymbolAliasFact:
@@ -98,6 +100,8 @@ class _SymbolExportFact:
     # (#3123). The fact itself still participates in symbol resolution - a
     # type import resolved through a type-only barrel is itself type-only.
     type_only: bool = False
+    # An inline interface or type alias never contributes a runtime binding.
+    type_declaration: bool = False
 
 @dataclass(frozen=True)
 class _StarExportFact:
@@ -133,6 +137,8 @@ class _SymbolResolutionFacts:
     star_exports: list[_StarExportFact] = field(default_factory=list)
     namespace_exports: list[_NamespaceExportFact] = field(default_factory=list)
     uses: list[_SymbolUseFact] = field(default_factory=list)
+    js_module_value_aliases: set[tuple[Path, str, str]] = field(default_factory=set)
+    js_module_function_lines: set[tuple[Path, str, int]] = field(default_factory=set)
     # File-to-file submodule imports from `from pkg import submod` (#1146).
     # Each entry is (importing_file, submodule_file, line, local_name) -- local_name
     # is the binding introduced in the importing file: the alias when `from pkg

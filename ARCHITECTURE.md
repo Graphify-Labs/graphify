@@ -185,8 +185,10 @@ uses the nearest lexical binding. The declaration must precede the call site in
 source, and the initializer must identify a module-level runtime import that
 resolves through explicit exports or re-exports to one indexed function. The
 edge retains the calling body's node and call location, even inside an anonymous
-callback. Shadowed, reassigned, and dynamic bindings stay unresolved, and the
-local alias is never registered as a module-wide alias. JS/TS symbol resolution
+callback. Re-export resolution follows module-level runtime bindings, so a
+type-only import or an alias in an unrelated function cannot supply the target.
+Shadowed, reassigned, and dynamic bindings stay unresolved, and the local alias
+is never registered as a module-wide alias. JS/TS symbol resolution
 bypasses the per-file AST cache for these caller formats. When only the target
 changes, use `graphify extract <root> --force` to refresh an unchanged caller's
 persisted call edges.
