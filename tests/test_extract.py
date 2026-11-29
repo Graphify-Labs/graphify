@@ -987,17 +987,15 @@ def test_extract_js_module_scope_require_still_single_edge(tmp_path):
     assert len(lazy_edges) == 1
 
 
-def test_extract_js_arrow_function_still_extracted():
+def test_extract_js_arrow_function_still_extracted(tmp_path):
     """Regression: arrow functions in lexical_declaration must still produce nodes."""
     from graphify.extract import extract_js
-    arrow_fixture = FIXTURES / "_arrow_only.js"
-    arrow_fixture.write_text("const greet = () => console.log('hi');\n")
-    try:
-        result = extract_js(arrow_fixture)
-        labels = [n["label"] for n in result["nodes"]]
-        assert "greet()" in labels
-    finally:
-        arrow_fixture.unlink()
+    arrow_fixture = tmp_path / "_arrow_only.js"
+    arrow_fixture.write_text("const greet = () => console.log('hi');\n", encoding="utf-8")
+
+    result = extract_js(arrow_fixture)
+    labels = [n["label"] for n in result["nodes"]]
+    assert "greet()" in labels
 
 
 def test_extract_js_this_assigned_methods(tmp_path):
@@ -2917,12 +2915,12 @@ def test_unqualified_call_binds_to_the_nearest_class_that_declares_it(tmp_path, 
     calls = _single_file_call_pairs(tmp_path, source, ext)
     assert ("svc_outer_a", "svc_outer_b") in calls
     assert ("svc_outer_a", "svc_base_ping") in calls
-    assert ("svc_inner_c", "svc_inner_b") in calls
-    assert ("svc_inner_c", "svc_outer_s") in calls
+    assert ("svc_outer_inner_c", "svc_outer_inner_b") in calls
+    assert ("svc_outer_inner_c", "svc_outer_s") in calls
     assert ("svc_child_run", "svc_child_ping") in calls
     assert not any(tgt.startswith("svc_other_") for _, tgt in calls), calls
-    assert ("svc_outer_a", "svc_inner_b") not in calls
-    assert ("svc_inner_c", "svc_outer_b") not in calls
+    assert ("svc_outer_a", "svc_outer_inner_b") not in calls
+    assert ("svc_outer_inner_c", "svc_outer_b") not in calls
     assert ("svc_child_run", "svc_base_ping") not in calls
     # the second run reads the AST cache written by the first
     assert _single_file_call_pairs(tmp_path, source, ext) == calls
@@ -2942,7 +2940,7 @@ def test_nested_class_declared_after_the_method_does_not_capture_the_call(tmp_pa
     b() in Outer.a to Inner.b."""
     calls = _single_file_call_pairs(tmp_path, _NESTED_SAME_NAME_SOURCES[ext], ext)
     assert ("svc_outer_a", "svc_outer_b") in calls
-    assert ("svc_outer_a", "svc_inner_b") not in calls
+    assert ("svc_outer_a", "svc_outer_inner_b") not in calls
 
 
 # Each fixture has a method that only one class on the caller's path declares and an
@@ -2975,8 +2973,8 @@ _TWO_LEVELS_SOURCES = {
 @pytest.mark.parametrize("ext", sorted(_TWO_LEVELS_SOURCES))
 def test_unqualified_call_walks_out_through_every_enclosing_class(tmp_path, ext):
     calls = _single_file_call_pairs(tmp_path, _TWO_LEVELS_SOURCES[ext], ext)
-    assert ("svc_inner_run", "svc_outer_b") in calls
-    assert ("svc_inner_run", "svc_later_b") not in calls
+    assert ("svc_outer_mid_inner_run", "svc_outer_b") in calls
+    assert ("svc_outer_mid_inner_run", "svc_later_b") not in calls
 
 
 _ENCLOSING_BASE_SOURCES = {
@@ -2990,8 +2988,8 @@ _ENCLOSING_BASE_SOURCES = {
 @pytest.mark.parametrize("ext", sorted(_ENCLOSING_BASE_SOURCES))
 def test_unqualified_call_reaches_a_base_of_the_enclosing_class(tmp_path, ext):
     calls = _single_file_call_pairs(tmp_path, _ENCLOSING_BASE_SOURCES[ext], ext)
-    assert ("svc_inner_run", "svc_base_ping") in calls
-    assert ("svc_inner_run", "svc_other_ping") not in calls
+    assert ("svc_outer_inner_run", "svc_base_ping") in calls
+    assert ("svc_outer_inner_run", "svc_other_ping") not in calls
 
 
 # Scala 3 rejects this shape (b is defined in Outer and inherited in Inner), so Scala has no fixture.
@@ -3006,9 +3004,9 @@ _OWN_BASE_FIRST_SOURCES = {
 def test_unqualified_call_prefers_the_callers_base_to_the_enclosing_class(tmp_path, ext):
     """Inner inherits b() from Base, which is nearer than the b() of the Outer around it."""
     calls = _single_file_call_pairs(tmp_path, _OWN_BASE_FIRST_SOURCES[ext], ext)
-    assert ("svc_inner_run", "svc_base_b") in calls
-    assert ("svc_inner_run", "svc_outer_b") not in calls
-    assert ("svc_inner_run", "svc_other_b") not in calls
+    assert ("svc_outer_inner_run", "svc_base_b") in calls
+    assert ("svc_outer_inner_run", "svc_outer_b") not in calls
+    assert ("svc_outer_inner_run", "svc_other_b") not in calls
 
 
 # A base declared further down the file used to be invisible to the lookup, which then
@@ -3054,11 +3052,11 @@ _BASE_AFTER_SOURCES = {
 @pytest.mark.parametrize("ext", sorted(_BASE_AFTER_SOURCES))
 def test_unqualified_call_reaches_a_base_declared_after_the_class(tmp_path, ext):
     calls = _single_file_call_pairs(tmp_path, _BASE_AFTER_SOURCES[ext], ext)
-    assert ("svc_inner_run", "svc_base_b") in calls
+    assert ("svc_outer_inner_run", "svc_base_b") in calls
     assert ("svc_child_run", "svc_base_ping") in calls
     assert ("svc_leaf_run", "svc_base_ping") in calls
     assert not any(tgt.startswith("svc_other_") for _, tgt in calls), calls
-    assert ("svc_inner_run", "svc_outer_b") not in calls
+    assert ("svc_outer_inner_run", "svc_outer_b") not in calls
 
 
 _ORDER_BLOCKS = {
@@ -3093,7 +3091,7 @@ def test_unqualified_call_targets_do_not_depend_on_declaration_order(tmp_path, e
 
     expected = {
         ("svc_outer_a", "svc_outer_b"), ("svc_outer_a", "svc_base_ping"), ("svc_outer_a", "svc_mid_pong"),
-        ("svc_inner_c", "svc_base_ping"), ("svc_inner_c", "svc_outer_b"),
+        ("svc_outer_inner_c", "svc_base_ping"), ("svc_outer_inner_c", "svc_outer_b"),
     }
     for i, order in enumerate(itertools.permutations(_ORDER_BLOCKS[ext])):
         src_dir = tmp_path / str(i)
@@ -3127,9 +3125,9 @@ _RELATION_SOURCES = {
 @pytest.mark.parametrize("ext", sorted(_RELATION_SOURCES))
 def test_unqualified_call_reaches_an_interface_default_method_or_a_mixed_in_trait(tmp_path, ext):
     calls = _single_file_call_pairs(tmp_path, _RELATION_SOURCES[ext], ext)
-    assert ("svc_inner_run", "svc_greeter_greet") in calls
-    assert ("svc_inner_run", "svc_outer_greet") not in calls
-    assert ("svc_inner_run", "svc_other_greet") not in calls
+    assert ("svc_outer_inner_run", "svc_greeter_greet") in calls
+    assert ("svc_outer_inner_run", "svc_outer_greet") not in calls
+    assert ("svc_outer_inner_run", "svc_other_greet") not in calls
 
 
 def test_csharp_class_does_not_inherit_the_members_of_an_interface(tmp_path):
@@ -3144,10 +3142,10 @@ def test_csharp_class_does_not_inherit_the_members_of_an_interface(tmp_path):
         "interface IThing { void b() {} }\n"
         "interface Thing { void b() {} }\n"
     ), "cs")
-    assert ("svc_inner_run", "svc_outer_b") in calls
-    assert ("svc_inner_run", "svc_ithing_b") not in calls
-    assert ("svc_inner2_run2", "svc_outer_b") in calls
-    assert ("svc_inner2_run2", "svc_thing_b") not in calls
+    assert ("svc_outer_inner_run", "svc_outer_b") in calls
+    assert ("svc_outer_inner_run", "svc_ithing_b") not in calls
+    assert ("svc_outer_inner2_run2", "svc_outer_b") in calls
+    assert ("svc_outer_inner2_run2", "svc_thing_b") not in calls
 
 
 def test_csharp_base_class_named_like_an_interface_is_a_base(tmp_path):
@@ -3161,9 +3159,9 @@ def test_csharp_base_class_named_like_an_interface_is_a_base(tmp_path):
         "class IOBase { public void b() {} }\n"
         "class Other { public void b() {} }\n"
     ), "cs")
-    assert ("svc_inner_run", "svc_iobase_b") in calls
-    assert ("svc_inner_run", "svc_outer_b") not in calls
-    assert ("svc_inner_run", "svc_other_b") not in calls
+    assert ("svc_outer_inner_run", "svc_iobase_b") in calls
+    assert ("svc_outer_inner_run", "svc_outer_b") not in calls
+    assert ("svc_outer_inner_run", "svc_other_b") not in calls
 
 
 _RECEIVER_CALL_SOURCES = {
@@ -3225,24 +3223,26 @@ def test_csharp_two_classes_of_one_name_leave_a_base_unresolved(tmp_path):
     assert ("svc_n3_child_run", "svc_n2_base_ping") not in calls, calls
 
 
-def test_java_same_named_nested_classes_end_the_walk(tmp_path):
-    """Two nested classes with one simple name are one node, so which class lies
-    around it is unknown: the walk neither chooses the first nor the last, and the
-    call keeps the file-wide lookup that applies when no class on the path has the name."""
+def test_java_same_named_nested_classes_resolve_to_their_own_owner(tmp_path):
+    """Two nested classes sharing one simple name (A.Node, B.Node) are now distinct
+    owner-qualified nodes (#5185), so a call in A.Node.run resolves out through its
+    own enclosing A to A.m, never to B.m or a collapsed shared node."""
     calls = _single_file_call_pairs(tmp_path, (
         "class A { void m() {} class Node { void run() { m(); } } }\n"
         "class B { void m() {} class Node {} }\n"
         "class C { void m() {} }\n"
     ), "java")
-    assert ("svc_node_run", "svc_a_m") not in calls
-    assert ("svc_node_run", "svc_b_m") not in calls
-    # a name the shared node itself declares is still its own
+    assert ("svc_a_node_run", "svc_a_m") in calls
+    assert ("svc_a_node_run", "svc_b_m") not in calls
+    assert ("svc_a_node_run", "svc_c_m") not in calls
+    # a name the nested class itself declares is still its own, not the enclosing one
     calls = _single_file_call_pairs(tmp_path, (
         "class A { void m() {} class Node { void m() {} void run() { m(); } } }\n"
         "class B { void m() {} class Node {} }\n"
         "class C { void m() {} }\n"
     ), "java")
-    assert ("svc_node_run", "svc_node_m") in calls
+    assert ("svc_a_node_run", "svc_a_node_m") in calls
+    assert ("svc_a_node_run", "svc_a_m") not in calls
 
 
 def test_java_anonymous_class_reads_the_in_file_type_it_extends(tmp_path):
@@ -4028,6 +4028,39 @@ def test_extract_bash_emits_script_invocation_calls(tmp_path, command):
     }]
 
 
+@pytest.mark.parametrize("command", [
+    '"$(dirname "$0")/helpers.sh" --flag',
+    'bash "$(dirname "$0")/helpers.sh" build',
+    '"$(dirname "${BASH_SOURCE[0]}")/helpers.sh"',
+])
+def test_extract_bash_script_invocation_in_own_folder_via_dirname(tmp_path, command):
+    """#5575: `"$(dirname "$0")/x.sh"` is x.sh next to the script."""
+    helpers = tmp_path / "helpers.sh"
+    helpers.write_text("#!/bin/bash\necho helper\n", encoding="utf-8")
+    script = tmp_path / "deploy.sh"
+    script.write_text(f"#!/bin/bash\n{command}\n", encoding="utf-8")
+
+    result = extract_bash(script)
+    targets = [
+        edge["target"] for edge in result["edges"]
+        if edge.get("relation") == "calls" and edge.get("context") == "script_invocation"
+    ]
+
+    assert targets == [_make_id(str(helpers.resolve())) + "__entry"], targets
+
+
+def test_extract_bash_dirname_invocation_with_dotdot_not_followed(tmp_path):
+    """#5575: a path after `$(dirname "$0")/` with `..` in it is left out."""
+    (tmp_path / "helpers.sh").write_text("#!/bin/bash\necho helper\n", encoding="utf-8")
+    (tmp_path / "bin").mkdir()
+    script = tmp_path / "bin" / "deploy.sh"
+    script.write_text('#!/bin/bash\n"$(dirname "$0")/../helpers.sh"\n', encoding="utf-8")
+
+    result = extract_bash(script)
+
+    assert not any(edge.get("context") == "script_invocation" for edge in result["edges"])
+
+
 def test_extract_bash_skips_missing_and_shadowed_script_invocations(tmp_path):
     helpers = tmp_path / "helpers.sh"
     helpers.write_text("#!/bin/bash\necho helper\n", encoding="utf-8")
@@ -4118,6 +4151,39 @@ def test_extract_bash_script_invocation_via_variable_built_path(tmp_path, invoca
         # Transient canonicalization hint (#2243); popped before persist.
         "target_file": str(helpers.resolve()),
     }]
+
+
+def test_bash_invocations_use_tracked_dir_and_shell_shebang(tmp_path):
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    lib = tmp_path / "lib"
+    lib.mkdir()
+    job = lib / "job.sh"
+    helper = bin_dir / "helper"
+    script = bin_dir / "tool"
+    job.write_text("echo job\n", encoding="utf-8")
+    helper.write_text("#!/usr/bin/env bash\necho helper\n", encoding="utf-8")
+    (bin_dir / "other").write_text("#!/usr/bin/env python\n", encoding="utf-8")
+    script.write_text(
+        '#!/bin/sh\nROOT="$(cd "$(dirname "$0")/.." && pwd)"\n'
+        'bash "$ROOT/lib/job.sh" build\n'
+        '"${ROOT}/bin/helper" --flag\n'
+        './helper\n'
+        '"$ROOT/bin/other"\n'
+        'helper\n'
+        'bash helper\n'
+        "'$ROOT/bin/helper'\n",
+        encoding="utf-8",
+    )
+    graph = extract([script, job, helper], root=tmp_path, cache_root=tmp_path)
+    labels = {node["id"]: node["label"] for node in graph["nodes"]}
+    calls = [(labels[e["source"]], labels[e["target"]], e["source_location"])
+             for e in graph["edges"] if e.get("context") == "script_invocation"]
+    assert sorted(calls) == [
+        ("tool script", "helper script", "L4"),
+        ("tool script", "helper script", "L5"),
+        ("tool script", "job.sh script", "L3"),
+    ]
 
 
 def test_extract_bash_variable_built_invocation_with_dynamic_stem_emits_no_edge(tmp_path):
@@ -4407,6 +4473,30 @@ def test_extract_bash_command_substitution_in_assignment_emits_call(tmp_path):
     assert ("neg()", "helper()") in call_pairs
 
 
+def test_extract_bash_command_substitution_in_argument_or_test_emits_call(tmp_path):
+    """#5561: `$(helper)` in a command's argument or in a test runs helper, so
+    it gets a calls edge, as `x=$(helper)` does (#2978)."""
+    script = tmp_path / "a.sh"
+    script.write_text(
+        "#!/usr/bin/env bash\n"
+        "helper() { echo ok; }\n"
+        "arg()     { echo \"at $(helper)\"; }\n"
+        "flag()    { jq -n --arg t \"$(helper)\" '$t'; }\n"
+        "test1()   { [ \"$(helper)\" != \"\" ] && echo ok; }\n"
+        "test2()   { [[ $(helper) == ok ]]; }\n",
+        encoding="utf-8",
+    )
+    result = extract_bash(script)
+    labels = {n["id"]: n["label"] for n in result["nodes"]}
+    call_pairs = [
+        (labels.get(e["source"], e["source"]), labels.get(e["target"], e["target"]))
+        for e in result["edges"]
+        if e["relation"] == "calls"
+    ]
+    for caller in ("arg()", "flag()", "test1()", "test2()"):
+        assert (caller, "helper()") in call_pairs, (caller, call_pairs)
+
+
 def test_extract_bash_process_substitution_not_recorded(tmp_path):
     """`<(helper)` (process substitution) must not be recorded as a call edge."""
     script = tmp_path / "process_substitution.sh"
@@ -4537,6 +4627,45 @@ def test_extract_bash_nested_function_calls_recorded(tmp_path):
     assert (inner_id, do_work_id) in calls, (
         f"inner→do_work call edge must be recorded; got calls={calls}"
     )
+
+
+def test_extract_bash_nested_function_defined_by_its_file(tmp_path):
+    """#5573: a function defined in another's body is its file's, so the outer
+    function's call to it is the only edge between the two and survives."""
+    script = tmp_path / "outer.sh"
+    script.write_text(
+        "outer() {\n"
+        "  inner() { echo hello; }\n"
+        "  inner\n"
+        "}\n"
+    )
+    result = extract_bash(script)
+    ids = {n["label"]: n["id"] for n in result["nodes"]}
+    pairs = {(e["source"], e["target"], e["relation"]) for e in result["edges"]}
+    assert (ids["outer.sh"], ids["inner()"], "defines") in pairs, pairs
+    assert (ids["outer()"], ids["inner()"], "calls") in pairs, pairs
+    assert (ids["outer()"], ids["inner()"], "defines") not in pairs, pairs
+def test_extract_bash_call_after_keyword_following_assignments_recorded(tmp_path):
+    """#5572: a line of assignments only, then `elif ok "$1"; then`, can parse as
+    one command named `elif`; the call to `ok` must still be recorded."""
+    script = tmp_path / "tool.sh"
+    script.write_text(
+        "#!/usr/bin/env bash\n"
+        'ok() { [ -n "$1" ]; }\n'
+        "main() {\n"
+        '  if [ -z "${1:-}" ]; then\n'
+        '    v=a w="$(echo b)"\n'
+        '  elif ok "$1"; then\n'
+        '    echo "$v$w"\n'
+        "  fi\n"
+        "}\n"
+    )
+    result = extract_bash(script)
+    node_id_by_label = {n["label"].rstrip("()"): n["id"] for n in result["nodes"]}
+    calls = {(e["source"], e["target"]) for e in result["edges"] if e.get("relation") == "calls"}
+    assert (node_id_by_label["main"], node_id_by_label["ok"]) in calls, calls
+    callees = {c["callee"] for c in result["raw_calls"]}
+    assert not callees & {"if", "then", "elif", "else", "do", "while", "until"}, callees
 
 
 def test_extract_bash_source_user_defined_emits_calls_not_imports_from(tmp_path):
@@ -4843,6 +4972,46 @@ def test_extract_bash_var_source_script_dir_idiom_still_resolves(tmp_path):
     assert (tmp_path / "lib" / "x.sh").resolve() in targets, targets
 
 
+def test_extract_bash_var_source_script_dir_idiom_keeps_literal_suffix(tmp_path):
+    """#5560: `LIB="$(cd "$(dirname "$0")/.." && pwd)/lib/x"` is lib/x, not the
+    repo root, so `. "$LIB/greet.sh"` resolves to lib/x/greet.sh."""
+    (tmp_path / "lib" / "x").mkdir(parents=True)
+    (tmp_path / "lib" / "x" / "greet.sh").write_text(
+        "greet() { echo hello; }\n", encoding="utf-8"
+    )
+    script = tmp_path / "bin" / "tool"
+    script.parent.mkdir()
+    script.write_text(
+        '#!/usr/bin/env bash\n'
+        'LIB="$(cd "$(dirname "$0")/.." && pwd)/lib/x"\n'
+        '. "$LIB/greet.sh"\n'
+        'main() { greet; }\n'
+        'main\n',
+        encoding="utf-8",
+    )
+    result = extract_bash(script)
+    targets = [Path(s["target_path"]).resolve() for s in result["bash_sources"]]
+    assert (tmp_path / "lib" / "x" / "greet.sh").resolve() in targets, targets
+
+
+def test_extract_bash_var_source_script_dir_idiom_dotdot_suffix_ignored(tmp_path):
+    """#5560: a suffix after `pwd)` with `..` in it is not followed; the base
+    stays the idiom's own folder, as before."""
+    (tmp_path / "lib").mkdir()
+    (tmp_path / "lib" / "y.sh").write_text("y() { :; }\n", encoding="utf-8")
+    (tmp_path / "bin").mkdir()
+    script = tmp_path / "bin" / "tool"
+    script.write_text(
+        '#!/usr/bin/env bash\n'
+        'LIB="$(cd "$(dirname "$0")/.." && pwd)/../outside"\n'
+        '. "$LIB/lib/y.sh"\n',
+        encoding="utf-8",
+    )
+    result = extract_bash(script)
+    targets = [Path(s["target_path"]).resolve() for s in result["bash_sources"]]
+    assert (tmp_path / "lib" / "y.sh").resolve() in targets, targets
+
+
 def test_extract_bash_var_source_untracked_var_keeps_script_dir_guess(tmp_path):
     """An untracked variable (assigned from the environment, or not assigned in
     this file at all) keeps the #2079 script-dir guess rather than binding
@@ -4884,6 +5053,46 @@ def test_extract_bash_source_dirname_cmdsubst_in_argument(tmp_path):
     result = extract_bash(script)
     targets = [Path(s["target_path"]).resolve() for s in result["bash_sources"]]
     assert (tmp_path / "lib" / "y.sh").resolve() in targets, targets
+
+
+def test_extract_bash_source_inline_script_dir_idiom(tmp_path):
+    """#5562: `. "$(cd "$(dirname "$0")/.." && pwd)/lib/greet.sh"` (the
+    script-dir idiom inline, no variable) loads lib/greet.sh."""
+    (tmp_path / "lib").mkdir()
+    (tmp_path / "lib" / "greet.sh").write_text(
+        'greet() { echo "hello $1"; }\n', encoding="utf-8"
+    )
+    (tmp_path / "bin").mkdir()
+    script = tmp_path / "bin" / "tool"
+    script.write_text(
+        '#!/usr/bin/env bash\n'
+        '. "$(cd "$(dirname "$0")/.." && pwd)/lib/greet.sh"\n'
+        'main() { greet world; }\n'
+        'main\n',
+        encoding="utf-8",
+    )
+    result = extract_bash(script)
+    targets = [Path(s["target_path"]).resolve() for s in result["bash_sources"]]
+    assert (tmp_path / "lib" / "greet.sh").resolve() in targets, targets
+    imports = [e for e in result["edges"] if e["relation"] == "imports_from"]
+    assert any(
+        Path(e["target_file"]).resolve() == (tmp_path / "lib" / "greet.sh").resolve()
+        for e in imports
+    ), imports
+
+
+def test_extract_bash_source_inline_script_dir_idiom_rejects_traversal(tmp_path):
+    """#5562: a `..` in the path after the inline idiom is not followed."""
+    (tmp_path / "secret.sh").write_text("s() { :; }\n", encoding="utf-8")
+    (tmp_path / "a" / "bin").mkdir(parents=True)
+    script = tmp_path / "a" / "bin" / "tool"
+    script.write_text(
+        '#!/usr/bin/env bash\n'
+        '. "$(cd "$(dirname "$0")/.." && pwd)/../secret.sh"\n',
+        encoding="utf-8",
+    )
+    result = extract_bash(script)
+    assert result["bash_sources"] == [], result["bash_sources"]
 
 
 def test_extract_bash_source_dirname_cmdsubst_untracked_var(tmp_path):
@@ -5148,7 +5357,9 @@ def test_extract_json_large_file_skipped(tmp_path):
     # Write a JSON file just over 1 MiB
     big.write_bytes(b'{"x": "' + b"a" * (1_048_576) + b'"}')
     result = extract_json(big)
-    assert "error" in result
+    # Declined by design (#1224 size cap), so it is a skip, not a failed source.
+    assert "error" not in result
+    assert "skipped" in result
     assert result["nodes"] == []
 
 
@@ -6311,6 +6522,57 @@ def test_3252_metadata_preservation(tmp_path):
     assert param_ref["source_location"] == "L2"
     assert node_by_id[param_ref["target"]]["label"] == "User"
     assert node_by_id[param_ref["target"]]["source_file"] == "models.py"
+
+
+def test_3252_repoint_visits_only_the_importing_files_edges(tmp_path, monkeypatch):
+    """#4980: the #3252 repoint pass must not scan every edge once per file.
+
+    It used to loop over all of ``all_edges`` for each Python file with import
+    targets, so the pass cost files x edges. Counting full passes over
+    ``all_edges`` shows the count no longer grows with the number of importing
+    files, and every consumer's reference is still repointed.
+    """
+    import graphify.extract as extract_mod
+
+    (tmp_path / "models.py").write_text("class User:\n    pass\n", encoding="utf-8")
+    consumers = [tmp_path / f"service_{i}.py" for i in range(8)]
+    for i, path in enumerate(consumers):
+        path.write_text(
+            f"from models import User\ndef get_user_{i}(u: User) -> User:\n    pass\n",
+            encoding="utf-8",
+        )
+
+    class _CountingEdges(list):
+        full_passes = 0
+
+        def __iter__(self):
+            self.full_passes += 1
+            return super().__iter__()
+
+    passes: list[int] = []
+    real_resolve = extract_mod._resolve_cross_file_imports
+
+    def counting_resolve(per_file, paths, all_nodes=None, all_edges=None, **kwargs):
+        edges = _CountingEdges(all_edges or [])
+        result = real_resolve(per_file, paths, all_nodes, edges, **kwargs)
+        passes.append(edges.full_passes)
+        return result
+
+    monkeypatch.setattr(extract_mod, "_resolve_cross_file_imports", counting_resolve)
+    res = extract([tmp_path / "models.py", *consumers], root=tmp_path, cache_root=tmp_path)
+
+    assert passes, "cross-file import resolution did not run"
+    # One pass builds the per-file index; two more collect the still-referenced ids.
+    # The old code added one full pass per importing file (8 here).
+    assert max(passes) <= 3, passes
+
+    node_by_id = {n["id"]: n for n in res["nodes"]}
+    param_refs = [
+        e for e in res["edges"]
+        if e.get("relation") == "references" and e.get("context") == "parameter_type"
+    ]
+    assert len(param_refs) == len(consumers)
+    assert all(node_by_id[e["target"]]["source_file"] == "models.py" for e in param_refs)
 
 
 def test_python_external_calls_survive_real_incremental_context(tmp_path):
