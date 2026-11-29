@@ -1470,10 +1470,30 @@ def _sed_awk_in_place(name: str, args: "list[str]") -> bool:
 # Bash commands that print a file for the agent to read. `sed` counts only with
 # -n/--quiet/--silent (it prints the lines asked for); without it, a sed run on
 # a file stays a search (see _bash_invokes_search).
-_BASH_READERS = frozenset({"cat", "head", "tail", "sed", "nl", "less", "more", "bat"})
+_BASH_READERS = frozenset({"cat", "head", "tail", "sed", "nl", "less", "more", "bat", "get-content", "gc", "type"})
 # Docs are graphed and nudge on the Read tool, but `cat README.md` in a shell is
 # orientation, not a walk through the code, so Bash reads nudge on code only.
 _BASH_READ_SKIP_EXTS = (".md", ".rst", ".txt", ".mdx")
+
+
+def _powershell_read_commands(command: str):
+    """Literal PowerShell readers for native client shell hooks (never evaluate)."""
+    import shlex
+    try:
+        lexer = shlex.shlex(command, posix=False, punctuation_chars="|;&<>")
+        lexer.whitespace_split = True
+        tokens = list(lexer)
+    except ValueError:
+        return
+    segment: list[str] = []
+    for token in [*tokens, ";"]:
+        if token in {";", "|", "&&", "||"}:
+            if segment and segment[0].lower() in {"get-content", "gc", "type"}:
+                if not any(re.search(r"[$`<>]", value) for value in segment):
+                    yield segment[0].lower(), [value.strip("'\"") for value in segment[1:]], False
+            segment = []
+        else:
+            segment.append(token)
 
 
 def _bash_read_target(cmd_str: str, cwd: str = "") -> "str | None":
@@ -1507,7 +1527,7 @@ def _bash_read_target(cmd_str: str, cwd: str = "") -> "str | None":
             outs.append((root / o if _is_cwd_relative(str(o)) else o).resolve())
     except (OSError, RuntimeError, ValueError):
         return None
-    for name, args, _piped in _bash_commands(cmd_str):
+    for name, args, _piped in [*_bash_commands(cmd_str), *_powershell_read_commands(cmd_str)]:
         if name not in _BASH_READERS:
             continue
         if name == "sed" and (_sed_awk_in_place(name, args) or not any(

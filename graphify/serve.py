@@ -12,6 +12,7 @@ from collections import OrderedDict
 from pathlib import Path
 import threading
 from typing import NamedTuple
+from urllib.parse import parse_qs, urlsplit
 import networkx as nx
 from networkx.readwrite import json_graph
 from graphify.paths import consumed, read_graph_json
@@ -41,6 +42,35 @@ class ToolError(Exception):
     client that only checks ``isError`` can tell a genuine failure — e.g. the
     ``gh`` CLI missing or a PR that cannot be resolved — from success.
     """
+
+
+def _project_graph_json(project_path: str | None = None) -> str:
+    """Resolve a plugin project without changing CWD or global configuration.
+
+    An absolute GRAPHIFY_OUT continues to select a shared output directory;
+    relative outputs are anchored in the requested project. Explicit graph
+    arguments are resolved by callers before this fallback is considered.
+    """
+    project_path = project_path or os.environ.get("GRAPHIFY_PLUGIN_PROJECT")
+    if not project_path:
+        return _default_graph_json()
+    return str((Path(project_path).expanduser() / _default_graph_json()).resolve())
+
+
+def _resource_selection(uri: str) -> tuple[str, str | None]:
+    """Parse only supported resource names and an optional project selector."""
+    parts = urlsplit(uri)
+    names = {"report", "stats", "god-nodes", "surprises", "audit", "questions"}
+    if (parts.scheme != "graphify" or parts.netloc not in names
+            or parts.path not in ("", "/") or parts.fragment):
+        raise ValueError(f"Unknown resource: {uri}")
+    query = parse_qs(parts.query, keep_blank_values=True, strict_parsing=True)
+    if set(query) - {"project_path"}:
+        raise ValueError("Only project_path is supported in resource queries")
+    project = query.get("project_path")
+    if project is not None and (len(project) != 1 or not project[0].strip()):
+        raise ValueError("project_path must be one non-empty project directory")
+    return f"graphify://{parts.netloc}", project[0] if project else None
 
 
 def _read_graph(graph_path: str) -> nx.Graph:
@@ -3295,8 +3325,6 @@ def _build_server(graph_path: str):
         # AnyUrl (pydantic is an mcp dependency, so this import cannot miss).
         from pydantic import AnyUrl
 
-    from graphify import paths as _paths
-
     # Graph contexts comprise one pinned configured default plus a bounded LRU
     # of project_path graphs. This preserves the configured graph's warm index
     # while preventing a shared server from retaining every project it serves.
@@ -3320,7 +3348,7 @@ def _build_server(graph_path: str):
         GRAPHIFY_OUT override so worktree/shared-output setups keep working."""
         if not project_path:
             return _default_graph_path
-        return str(Path(project_path) / _paths.GRAPHIFY_OUT / "graph.json")
+        return _project_graph_json(project_path)
 
     # Active per-request context, rebound by _select_graph() and read by the tool
     # handlers below. No lock needed on the hot path: _select_graph and the
@@ -3954,10 +3982,22 @@ def _build_server(graph_path: str):
             types.Resource(uri="graphify://questions", name="Suggested Questions", description="Suggested questions for this codebase", mimeType="text/plain"),
         ]
 
+    async def list_resource_templates() -> list[types.ResourceTemplate]:
+        return [
+            types.ResourceTemplate.model_validate({
+                "uriTemplate": f"{resource.uri}{{?project_path}}",
+                "name": f"{resource.name} for a project",
+                "description": f"{resource.description}. URL-encode the project directory as project_path; "
+                               "uses the same GRAPHIFY_OUT and graph context as tools.",
+                "mimeType": getattr(resource, "mime_type", None) or getattr(resource, "mimeType", None),
+            })
+            for resource in await list_resources()
+        ]
+
     async def read_resource(uri: AnyUrl) -> str:
-        await _warm_graph(None)
-        _select_graph(None)  # resources read the server's default graph
-        uri_str = str(uri)
+        uri_str, project_path = _resource_selection(str(uri))
+        await _warm_graph(project_path)
+        _select_graph(project_path)
         if uri_str == "graphify://report":
             report_path = Path(active_graph_path).parent / "GRAPH_REPORT.md"
             if report_path.exists():
@@ -4031,6 +4071,7 @@ def _build_server(graph_path: str):
         server.list_tools()(list_tools)
         server.call_tool()(call_tool)
         server.list_resources()(list_resources)
+        getattr(server, "list_resource_templates")()(list_resource_templates)
         server.read_resource()(read_resource)
     else:
         # mcp 2.x: handlers ride the Server constructor as on_* callbacks with
@@ -4052,6 +4093,9 @@ def _build_server(graph_path: str):
         async def _on_list_resources(ctx, params) -> types.ListResourcesResult:
             return types.ListResourcesResult(resources=await list_resources())
 
+        async def _on_list_resource_templates(ctx, params) -> types.ListResourceTemplatesResult:
+            return types.ListResourceTemplatesResult.model_validate({"resourceTemplates": await list_resource_templates()})
+
         async def _on_read_resource(ctx, params) -> types.ReadResourceResult:
             text = await read_resource(params.uri)
             mime = "text/markdown" if str(params.uri).startswith("graphify://report") else "text/plain"
@@ -4070,6 +4114,7 @@ def _build_server(graph_path: str):
             on_list_tools=_on_list_tools,
             on_call_tool=_on_call_tool,
             on_list_resources=_on_list_resources,
+            on_list_resource_templates=_on_list_resource_templates,
             on_read_resource=_on_read_resource,
         )
 
@@ -4078,7 +4123,7 @@ def _build_server(graph_path: str):
 
 def serve(graph_path: str | None = None) -> None:
     """Start the MCP server over stdio (the default, per-developer transport)."""
-    graph_path = graph_path or _default_graph_json()
+    graph_path = graph_path or _project_graph_json()
     try:
         from mcp.server.stdio import stdio_server
     except ImportError as e:
@@ -4258,7 +4303,7 @@ def serve_http(
     deliberate follow-up. Binding ``0.0.0.0`` exposes the server beyond
     localhost — set an api_key when you do.
     """
-    graph_path = graph_path or _default_graph_json()
+    graph_path = graph_path or _project_graph_json()
     try:
         import uvicorn
     except ImportError as e:
@@ -4317,6 +4362,13 @@ def _main(argv: list[str] | None = None) -> None:
         help="Path to graph.json — alias for the positional argument",
     )
     parser.add_argument(
+        "--project",
+        default=None,
+        metavar="PATH",
+        help="Project directory when no explicit graph is given "
+             "(otherwise GRAPHIFY_PLUGIN_PROJECT, then current directory); honors GRAPHIFY_OUT",
+    )
+    parser.add_argument(
         "--transport",
         choices=["stdio", "http"],
         default="stdio",
@@ -4347,7 +4399,7 @@ def _main(argv: list[str] | None = None) -> None:
         help="Reap stateful sessions idle this many seconds (default: 3600; 0 disables)",
     )
     args = parser.parse_args(argv)
-    graph_path = args.graph_flag or args.graph_path or _default_graph_json()
+    graph_path = args.graph_flag or args.graph_path or _project_graph_json(args.project)
 
     if args.transport == "http":
         serve_http(

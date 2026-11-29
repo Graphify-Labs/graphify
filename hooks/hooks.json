@@ -6,8 +6,13 @@
         "hooks": [
           {
             "type": "command",
-            "command": "uvx --from graphifyy[sql,mcp]==0.9.123 graphify hook-guard search",
-            "timeout": 10
+            "command": "${CLAUDE_PLUGIN_ROOT}/bin/graphify-plugin",
+            "args": [
+              "cli",
+              "hook-guard",
+              "search"
+            ],
+            "timeout": 120
           }
         ]
       },
@@ -16,8 +21,13 @@
         "hooks": [
           {
             "type": "command",
-            "command": "uvx --from graphifyy[sql,mcp]==0.9.123 graphify hook-guard read",
-            "timeout": 10
+            "command": "${CLAUDE_PLUGIN_ROOT}/bin/graphify-plugin",
+            "args": [
+              "cli",
+              "hook-guard",
+              "read"
+            ],
+            "timeout": 120
           }
         ]
       }
@@ -28,8 +38,13 @@
         "hooks": [
           {
             "type": "command",
-            "command": "uvx --from graphifyy[sql,mcp]==0.9.123 graphify hook-guard compact",
-            "timeout": 10
+            "command": "${CLAUDE_PLUGIN_ROOT}/bin/graphify-plugin",
+            "args": [
+              "cli",
+              "hook-guard",
+              "compact"
+            ],
+            "timeout": 120
           }
         ]
       }

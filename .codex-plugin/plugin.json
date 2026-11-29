@@ -9,15 +9,34 @@
   "repository": "https://github.com/Graphify-Labs/graphify",
   "license": "Apache-2.0",
   "skills": "./skills/",
-  "hooks": "./hooks/hooks.json",
+  "hooks": "./hooks/codex.json",
   "mcpServers": {
     "graphify": {
       "type": "stdio",
-      "command": "uvx",
+      "command": "./bin/graphify-plugin",
       "args": [
-        "--from",
-        "graphifyy[sql,mcp]==0.9.123",
-        "graphify-mcp"
+        "mcp"
+      ],
+      "cwd": "./",
+      "env_vars": [
+        "GRAPHIFY_PLUGIN_HOME",
+        "GRAPHIFY_PLUGIN_PROJECT",
+        "GRAPHIFY_OUT",
+        "GRAPHIFY_MAX_WORKERS",
+        "GRAPHIFY_PLUGIN_LOG_LEVEL",
+        "NEO4J_PASSWORD",
+        "FALKORDB_PASSWORD",
+        "ANTHROPIC_API_KEY",
+        "OPENAI_API_KEY",
+        "GEMINI_API_KEY",
+        "GOOGLE_API_KEY",
+        "MOONSHOT_API_KEY",
+        "AWS_PROFILE",
+        "AWS_REGION",
+        "AWS_DEFAULT_REGION",
+        "AWS_ACCESS_KEY_ID",
+        "AWS_SECRET_ACCESS_KEY",
+        "AWS_SESSION_TOKEN"
       ]
     }
   }

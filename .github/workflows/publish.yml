@@ -34,6 +34,11 @@ jobs:
       - name: Install uv
         uses: astral-sh/setup-uv@v6
 
+      - name: Guard generated plugin and skill artifacts before publication
+        run: |
+          uv run --frozen --python 3.12 python scripts/sync_plugin_manifests.py --check
+          uv run --frozen --python 3.12 python -m tools.skillgen --check
+
       - name: Build sdist + wheel
         run: uv build --sdist --wheel
 

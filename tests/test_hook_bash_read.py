@@ -99,6 +99,9 @@ def _nudges(proj):
 
 
 READERS = [
+    "Get-Content src/app.py",
+    "Get-Content -LiteralPath 'src/app.py' -TotalCount 20",
+    'Get-Content "src/app.py" | Select-Object -First 20',
     "cat src/app.py",
     "cat -n src/app.py",
     "sed -n 1,80p src/app.py",

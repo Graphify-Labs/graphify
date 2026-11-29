@@ -1,0 +1,85 @@
+#!/bin/sh
+# Bootstrap uses OS facilities only; never run an ambient Python, uv or Graphify.
+set -eu
+log() {
+    level=$1
+    shift
+    [ "$level" != DEBUG ] || [ "${GRAPHIFY_PLUGIN_LOG_LEVEL:-INFO}" = DEBUG ] || return 0
+    printf '%s %s [graphify-plugin] %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$level" "$*" >&2
+}
+fail() { log ERROR "$*"; exit 1; }
+ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd -P)
+. "$ROOT/plugin/runtime.env"
+case "$(uname -s)" in
+    Darwin) os=apple-darwin; data="${HOME}/Library/Application Support" ;;
+    Linux) os=unknown-linux-gnu; data="${XDG_DATA_HOME:-${HOME}/.local/share}" ;;
+    *) fail "Unsupported bootstrap OS; see plugin runtime support documentation" ;;
+esac
+case "$(uname -m)" in
+    x86_64|amd64) arch=x86_64 ;;
+    aarch64|arm64) arch=aarch64 ;;
+    *) fail "Unsupported CPU architecture" ;;
+esac
+PLUGIN_HOME=${GRAPHIFY_PLUGIN_HOME:-$data/graphify-plugin}
+case "$PLUGIN_HOME" in
+    /|"$HOME"|"$ROOT"|"$ROOT"/*) fail "Runtime home must be a dedicated directory outside the plugin cache" ;;
+esac
+mkdir -p "$PLUGIN_HOME"
+PLUGIN_HOME=$(CDPATH= cd -- "$PLUGIN_HOME" && pwd -P)
+owner="$PLUGIN_HOME/.graphify-plugin-owner"
+if [ -e "$owner" ]; then
+    [ "$(cat "$owner")" = graphify-managed-plugin-runtime-v1 ] || fail "Incompatible runtime ownership marker"
+elif [ -n "$(ls -A "$PLUGIN_HOME")" ]; then
+    fail "Runtime home is not empty and has no Graphify ownership marker"
+else
+    printf %s graphify-managed-plugin-runtime-v1 > "$owner"
+fi
+[ ! -L "$PLUGIN_HOME/bootstrap" ] || fail "Private bootstrap directory must not be a symbolic link"
+mkdir -p "$PLUGIN_HOME/bootstrap"
+UV="$PLUGIN_HOME/bootstrap/uv"
+asset="uv-$arch-$os.tar.gz"
+case "$arch-$os" in
+    x86_64-unknown-linux-gnu) checksum=$UV_LINUX_X64_SHA256 ;;
+    aarch64-unknown-linux-gnu) checksum=$UV_LINUX_ARM64_SHA256 ;;
+    x86_64-apple-darwin) checksum=$UV_MACOS_X64_SHA256 ;;
+    aarch64-apple-darwin) checksum=$UV_MACOS_ARM64_SHA256 ;;
+esac
+if [ ! -x "$UV" ] || [ "$("$UV" --version 2>/dev/null | cut -d ' ' -f 2)" != "$UV_VERSION" ]; then
+    log INFO "Downloading the verified private runtime installer"
+    stage=$(mktemp -d "$PLUGIN_HOME/bootstrap/.download.XXXXXX")
+    trap 'rm -rf "$stage"' EXIT HUP INT TERM
+    url="https://github.com/astral-sh/uv/releases/download/$UV_VERSION/$asset"
+    if command -v curl >/dev/null 2>&1; then
+        curl --fail --silent --show-error --location --proto '=https' --tlsv1.2 "$url" -o "$stage/$asset" || fail "Runtime installer download failed"
+    elif command -v wget >/dev/null 2>&1; then
+        wget --https-only --quiet "$url" -O "$stage/$asset" || fail "Runtime installer download failed"
+    else
+        fail "This OS image has neither curl nor wget; provide its HTTPS download utility"
+    fi
+    if command -v sha256sum >/dev/null 2>&1; then
+        actual=$(sha256sum "$stage/$asset" | cut -d ' ' -f 1)
+    elif command -v shasum >/dev/null 2>&1; then
+        actual=$(shasum -a 256 "$stage/$asset" | cut -d ' ' -f 1)
+    else
+        fail "No OS SHA-256 verification utility is available"
+    fi
+    [ "$actual" = "$checksum" ] || fail "Runtime installer checksum mismatch"
+    tar -xzf "$stage/$asset" -C "$stage" || fail "Cannot extract the verified runtime installer"
+    chmod 755 "$stage/uv-$arch-$os/uv"
+    mv -f "$stage/uv-$arch-$os/uv" "$UV"
+    rm -rf "$stage"
+    trap - EXIT HUP INT TERM
+fi
+export UV_PYTHON_INSTALL_DIR="$PLUGIN_HOME/python"
+export UV_CACHE_DIR="$PLUGIN_HOME/uv-cache"
+export UV_PYTHON_PREFERENCE=only-managed
+export UV_PYTHON_DOWNLOADS=automatic
+export GRAPHIFY_PLUGIN_HOME="$PLUGIN_HOME"
+unset PYTHONHOME PYTHONPATH VIRTUAL_ENV UV_PROJECT_ENVIRONMENT
+if ! python=$("$UV" python find --no-project "$PYTHON_VERSION" 2>/dev/null); then
+    log INFO "Installing the private Python runtime"
+    "$UV" python install "$PYTHON_VERSION" --no-bin --no-registry --no-progress >&2 || fail "Private Python installation failed"
+    python=$("$UV" python find --no-project "$PYTHON_VERSION") || fail "Private Python was not found after installation"
+fi
+log DEBUG "Starting the versioned plugin runtime manager"
+exec "$python" -I "$ROOT/graphify/plugin_runtime.py" --root "$ROOT" --home "$PLUGIN_HOME" --uv "$UV" "$@"

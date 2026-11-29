@@ -1,0 +1,12 @@
+{
+  "name": "graphify",
+  "version": "0.9.123",
+  "description": "Turn any folder of code, docs, papers, images, or videos into a queryable knowledge graph with AST parsing, Leiden community detection, and local MCP tools.",
+  "author": {
+    "name": "Graphify Labs",
+    "url": "https://github.com/Graphify-Labs/graphify"
+  },
+  "repository": "https://github.com/Graphify-Labs/graphify",
+  "license": "Apache-2.0",
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json"
+}

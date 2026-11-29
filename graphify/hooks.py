@@ -946,6 +946,15 @@ def _pinned_python() -> str:
     means callers must fall back to the `graphify` launcher on PATH — safe
     degradation.
     """
+    managed = os.environ.get("GRAPHIFY_PLUGIN_PYTHON")
+    if managed:
+        # Plugin-owned entry points follow the active private runtime, including
+        # updates/rollback. Never silently fall back to an old PATH installation.
+        home = Path(os.environ["GRAPHIFY_PLUGIN_HOME"]).resolve()
+        path = Path(managed).resolve()
+        if not path.is_relative_to(home / "bin") or not path.is_file() or re.search(r"[^\w/_.@: \\-]", managed):
+            raise RuntimeError("The managed Git-hook launcher path is unavailable or shell-unsafe")
+        return managed
     if re.search(r"[^a-zA-Z0-9/_.@: \\-]", sys.executable):
         return ""
     if _is_rotating_prefix(sys.executable):
