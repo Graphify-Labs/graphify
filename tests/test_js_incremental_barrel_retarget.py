@@ -114,3 +114,37 @@ def test_module_that_first_becomes_a_barrel_matches_full_build(tmp_path: Path, c
     got, want = _edges(incremental), _edges(full)
     assert ("app_main", "lib_z_x", "calls", "EXTRACTED") in want
     assert got == want, (sorted(got - want), sorted(want - got))
+
+
+@pytest.mark.parametrize("command", ["update", "extract"])
+@pytest.mark.parametrize(
+    "reexport",
+    ["export * from './x';", "export { x } from './x';", "export * as ns from './x';"],
+    ids=["star", "named", "namespace"],
+)
+def test_barrel_that_stops_reexporting_matches_full_build(
+    tmp_path: Path, command: str, reexport: str
+) -> None:
+    """``lib/index.ts`` re-exported ``x`` from ``./x`` and now defines its own ``x``.
+
+    Its stored ``re_exports`` edge marks it as a barrel, so ``app.ts`` must be
+    re-extracted, or it keeps its EXTRACTED edges to ``lib_x_x``.
+    """
+    def write(root: Path, index: str) -> None:
+        _write_tree(root, "x")
+        (root / "lib" / "index.ts").write_text(index + "\n", encoding="utf-8")
+
+    local = "export function x() { return 5; }"
+    incremental = tmp_path / "incremental"
+    write(incremental, reexport)
+    _run(incremental, command)
+    (incremental / "lib" / "index.ts").write_text(local + "\n", encoding="utf-8")
+    _run(incremental, command)
+
+    full = tmp_path / "full"
+    write(full, local)
+    _run(full, command)
+
+    got, want = _edges(incremental), _edges(full)
+    assert not {e for e in got if e[1] == "lib_x_x" and e[0].startswith("app")}, sorted(got - want)
+    assert got == want, (sorted(got - want), sorted(want - got))
