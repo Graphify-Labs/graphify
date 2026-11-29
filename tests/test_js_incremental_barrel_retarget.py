@@ -1,0 +1,88 @@
+"""An update that edits a barrel must re-resolve the unchanged files importing through it.
+
+``app.ts`` imports ``x`` from ``./lib``, and ``lib/index.ts`` re-exports it from
+``./x``. Re-pointing the barrel at ``./z`` changes where ``app.ts``'s import and
+call land, but ``app.ts`` itself is unchanged, so an update that re-extracted only
+the barrel kept the EXTRACTED ``imports``/``calls`` edges to ``lib/x.ts``, which a
+full build of the same tree never has. Each test compares the update's graph with
+a fresh full build.
+"""
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+_LLM_ENV_KEYS = (
+    "ANTHROPIC_API_KEY", "OPENAI_API_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY",
+    "MOONSHOT_API_KEY", "DEEPSEEK_API_KEY", "OLLAMA_BASE_URL",
+    "AWS_PROFILE", "AWS_REGION", "AWS_DEFAULT_REGION", "AWS_ACCESS_KEY_ID",
+)
+
+_COMMANDS = {
+    "update": ["update", "."],
+    "extract": ["extract", ".", "--code-only", "--no-cluster"],
+}
+
+
+def _run(project: Path, command: str) -> None:
+    env = {k: v for k, v in os.environ.items() if k not in _LLM_ENV_KEYS}
+    env["GRAPHIFY_BACKEND"] = "none"
+    result = subprocess.run(
+        [sys.executable, "-m", "graphify", *_COMMANDS[command]],
+        cwd=project, capture_output=True, text=True, env=env,
+    )
+    assert result.returncode == 0, result.stderr
+
+
+def _edges(project: Path) -> set[tuple[str, str, str, str]]:
+    graph = json.loads((project / "graphify-out" / "graph.json").read_text(encoding="utf-8"))
+    return {
+        (edge["source"], edge["target"], edge["relation"], edge.get("confidence", ""))
+        for edge in graph.get("links", graph.get("edges", []))
+    }
+
+
+def _write_tree(root: Path, barrel_target: str) -> None:
+    (root / "lib").mkdir(parents=True)
+    (root / "lib" / "x.ts").write_text("export function x() { return 1; }\n", encoding="utf-8")
+    (root / "lib" / "z.ts").write_text("export function x() { return 9; }\n", encoding="utf-8")
+    (root / "lib" / "index.ts").write_text(f"export * from './{barrel_target}';\n", encoding="utf-8")
+    (root / "app.ts").write_text(
+        "import { x } from './lib';\nexport function main() { return x(); }\n",
+        encoding="utf-8",
+    )
+
+
+def _write_nested_tree(root: Path, barrel_target: str) -> None:
+    _write_tree(root, barrel_target)
+    # app.ts now imports through a second barrel that re-exports the first.
+    (root / "api.ts").write_text("export * from './lib';\n", encoding="utf-8")
+    (root / "app.ts").write_text(
+        "import { x } from './api';\nexport function main() { return x(); }\n",
+        encoding="utf-8",
+    )
+
+
+@pytest.mark.parametrize("command", ["update", "extract"])
+@pytest.mark.parametrize("writer", [_write_tree, _write_nested_tree], ids=["direct", "nested"])
+def test_retargeted_barrel_matches_full_build(tmp_path: Path, command: str, writer) -> None:
+    incremental = tmp_path / "incremental"
+    writer(incremental, "x")
+    _run(incremental, command)
+    (incremental / "lib" / "index.ts").write_text("export * from './z';\n", encoding="utf-8")
+    _run(incremental, command)
+
+    full = tmp_path / "full"
+    writer(full, "z")
+    _run(full, command)
+
+    got, want = _edges(incremental), _edges(full)
+    assert ("app_main", "lib_z_x", "calls", "EXTRACTED") in want
+    assert not {e for e in got if e[1] == "lib_x_x" and e[0].startswith("app")}, sorted(got - want)
+    assert got == want, (sorted(got - want), sorted(want - got))
+

@@ -5305,9 +5305,11 @@ def dispatch_command(cmd: str) -> None:
                         changed_paths=[Path(p) for p in [*deleted_files, *excluded_files, *graph_stale_sources]],
                     )
                     # Files whose ids collide with a changed or deleted one are
-                    # salted apart only when extracted in one batch.
-                    from graphify.watch import _id_collision_partners
-                    code_files = list(code_files) + _id_collision_partners(
+                    # salted apart only when extracted in one batch, and the
+                    # unchanged importers of a changed JS/TS barrel re-resolve
+                    # through it only when re-extracted.
+                    from graphify.watch import _incremental_partners
+                    code_files = list(code_files) + _incremental_partners(
                         list(code_files),
                         {
                             _i for _i in (
@@ -5315,7 +5317,7 @@ def dispatch_command(cmd: str) -> None:
                             ) if _i
                         },
                         [Path(p) for p in files_by_type.get("code", [])],
-                        saved_graph.get("nodes", []),
+                        saved_graph,
                         _ctx_identity,
                         _ctx_root,
                         set(),

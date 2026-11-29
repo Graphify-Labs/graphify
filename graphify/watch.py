@@ -309,6 +309,104 @@ def _id_collision_partners(
     return [corpus[key] for key in sorted(group - have) if key in corpus]
 
 
+_BARREL_IMPORT_RELATIONS = frozenset({"imports", "imports_from", "re_exports"})
+
+
+def _js_barrel_importers(
+    targets: list[Path],
+    deleted: "set[str]",
+    code_files: list[Path],
+    stored_nodes: list[dict],
+    stored_edges: list[dict],
+    identity: "Callable[[str], str | None]",
+    exclude: "set[Path]",
+) -> list[Path]:
+    """Unchanged JS/TS files that resolved an import through a changed barrel.
+
+    ``app.ts`` importing ``x`` from ``./lib`` owns the ``imports``/``calls``
+    edges that land on the module ``lib/index.ts`` re-exports ``x`` from. When
+    the barrel is edited (``export * from './x'`` becomes ``'./z'``) or deleted,
+    those edges are still ``app.ts``'s, and only re-extracting ``app.ts``
+    re-resolves them; an update that re-extracted the barrel alone kept
+    EXTRACTED edges to ``lib/x.ts`` that a full build of the same tree never
+    has. A barrel is a target that had a ``re_exports`` edge in the stored
+    graph, and the walk continues through importers that are barrels
+    themselves (``api.ts`` re-exporting ``./lib``), since their importers
+    resolved through the whole chain.
+    """
+    from graphify.extractors.models import _JS_CACHE_BYPASS_SUFFIXES
+
+    def _is_js(source: str) -> bool:
+        return Path(source).suffix.lower() in _JS_CACHE_BYPASS_SUFFIXES
+
+    corpus: dict[str, Path] = {}
+    for path in code_files:
+        absolute = Path(os.path.abspath(path))
+        if absolute not in exclude and absolute.is_file():
+            corpus[absolute.as_posix()] = absolute
+
+    node_source: dict[str, str] = {}
+    for node in stored_nodes:
+        nid = node.get("id")
+        source = identity(node.get("source_file") or "")
+        if isinstance(nid, str) and source:
+            node_source[nid] = source
+
+    barrels: set[str] = set()
+    importers: dict[str, set[str]] = {}
+    for edge in stored_edges:
+        owner = identity(edge.get("source_file") or "")
+        relation = edge.get("relation")
+        if not owner or not _is_js(owner) or relation not in _BARREL_IMPORT_RELATIONS:
+            continue
+        if relation == "re_exports":
+            barrels.add(owner)
+        target_id = edge.get("target")
+        target = node_source.get(target_id) if isinstance(target_id, str) else None
+        if target and target != owner and _is_js(target):
+            importers.setdefault(target, set()).add(owner)
+
+    have = {Path(os.path.abspath(p)).as_posix() for p in targets}
+    pending = [source for source in (have | set(deleted)) if source in barrels]
+    seen = set(pending)
+    found: set[str] = set()
+    while pending:
+        barrel = pending.pop()
+        for importer in importers.get(barrel, ()):
+            if importer in seen:
+                continue
+            seen.add(importer)
+            found.add(importer)
+            if importer in barrels:
+                pending.append(importer)
+    return [corpus[key] for key in sorted(found - have) if key in corpus]
+
+
+
+def _incremental_partners(
+    targets: list[Path],
+    deleted: "set[str]",
+    code_files: list[Path],
+    stored_graph: dict,
+    identity: "Callable[[str], str | None]",
+    root: Path,
+    exclude: "set[Path]",
+) -> list[Path]:
+    """Unchanged files an incremental run must re-extract along with ``targets``.
+
+    Id-collision partners first, then the JS/TS importers of any barrel among
+    the widened set, so a barrel's colliding sibling is followed too.
+    """
+    nodes = stored_graph.get("nodes", [])
+    widened = targets + _id_collision_partners(
+        targets, deleted, code_files, nodes, identity, root, exclude,
+    )
+    return widened[len(targets):] + _js_barrel_importers(
+        widened, deleted, code_files, nodes,
+        stored_graph.get("links", stored_graph.get("edges", [])),
+        identity, exclude,
+    )
+
 # msvcrt.locking reports a byte range held by another handle as EACCES
 # (EDEADLOCK is the LK_LOCK flavour). Any other errno means the lock call
 # itself is unsupported on this filesystem, so waiting for it is pointless.
@@ -2972,11 +3070,11 @@ def _rebuild_code(
                     available_paths=code_files,
                     changed_paths=[Path(p) for p in deleted_source_identities],
                 )
-                extract_targets = extract_targets + _id_collision_partners(
+                extract_targets = extract_targets + _incremental_partners(
                     extract_targets,
                     deleted_source_identities,
                     code_files,
-                    ctx_graph.get("nodes", []),
+                    ctx_graph,
                     lambda sf: ctx_paths.absolute_identity(sf, project_root) if sf else None,
                     Path(watch_root).resolve(),
                     {Path(os.path.abspath(p)) for p in semantic_doc_files},
