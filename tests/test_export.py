@@ -2007,4 +2007,13 @@ def test_to_cypher_ignores_null_or_empty_src_tgt_and_preserves_zero(tmp_path):
     assert "MATCH (a {id: '0'}), (b {id: 'b'}) MERGE (a)-[:IMPORTS" in text
 
 
+def test_export_strip_diacritics_ascii_fast_path_and_unicode_folding():
+    from graphify.export import _strip_diacritics
+
+    assert _strip_diacritics("") == ""
+    assert _strip_diacritics("hello_world_123") == "hello_world_123"
+    assert _strip_diacritics(None) == ""
+    assert _strip_diacritics(123) == "123"
+    assert _strip_diacritics("café naïve résumé") == "cafe naive resume"
+
 
