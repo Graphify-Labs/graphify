@@ -132,7 +132,7 @@ def _sorted_native_edges(
     for u, v, attrs in G.edges(data=True):
         # Preserve the stable graph's argument validation and any custom
         # conversions by leaving unusual attributes on the existing path.
-        if type(attrs) is not dict and not isinstance(attrs, collections.abc.Mapping):
+        if type(attrs) is not dict:
             return None
         weight = attrs.get("weight", 1.0)
         if type(weight) not in (float, int, str, bool):
@@ -433,6 +433,17 @@ def community_member_sigs(communities: dict[int, list[str]]) -> dict[int, str]:
     return sigs
 
 
+def _has_conflicting_reciprocal_edges(G: nx.DiGraph) -> bool:
+    """Return True if any (u, v) and (v, u) edge pair has differing attributes."""
+    adj = G._adj
+    pred = G._pred
+    return any(
+        v in pred[u] and data != adj[v][u]
+        for u, nbrs in adj.items()
+        for v, data in nbrs.items()
+    )
+
+
 def cluster(
     G: nx.Graph,
     resolution: float = 1.0,
@@ -477,7 +488,7 @@ def cluster(
     if G.number_of_nodes() == 0:
         return {}
     if G.is_directed():
-        G = G.to_undirected(as_view=True)
+        G = G.to_undirected(as_view=not _has_conflicting_reciprocal_edges(G))
     if G.number_of_edges() == 0:
         return {i: [n] for i, n in enumerate(sorted(G.nodes))}
 
