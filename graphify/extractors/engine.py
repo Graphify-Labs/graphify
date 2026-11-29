@@ -13164,13 +13164,38 @@ def _extract_generic(
                                 # then the file-wide label map. Unresolved names
                                 # (imports) still reach raw_calls with the real
                                 # call-site location (#5613).
-                                curr_scope = alias_scope
-                                while curr_scope:
-                                    if curr_scope in lexical_nids_by_scope and aliased in lexical_nids_by_scope[curr_scope]:
-                                        tgt_nid = lexical_nids_by_scope[curr_scope][aliased]
+                                # Climb the AST scope chain from the alias's
+                                # own block outward. Nested declarations are
+                                # registered on the body block that lexically
+                                # contains them (`ts_scopes.bindings`, keyed by
+                                # AST node -- `lexical_nids_by_scope`/`scope_parents`
+                                # are keyed by callable nid, so a climb through
+                                # them from an AST scope never matches), so an
+                                # alias inside an inner closure whose target is
+                                # a nested function of the enclosing callable
+                                # resolves through the enclosing body (#5622
+                                # round 3); the caller-nid climb would miss it
+                                # and the file-wide label map would name an
+                                # unrelated same-named module function.
+                                shadowed = False
+                                curr_scope = alias_scope.parent
+                                while curr_scope is not None and curr_scope.type != "program":
+                                    scope_type = curr_scope.type
+                                    if (scope_type in _JS_SCOPE_BOUNDARY
+                                            and scope_type not in ("class_declaration", "class")):
+                                        if aliased in _js_local_bound_names(curr_scope, source):
+                                            shadowed = True
+                                            break
+                                    elif scope_type in ("statement_block", "for_statement"):
+                                        if aliased in _js_direct_lexical_names(curr_scope, source):
+                                            shadowed = True
+                                            break
+                                    scope_bindings = ts_callable_scopes.bindings.get(curr_scope)
+                                    if scope_bindings and aliased in scope_bindings:
+                                        tgt_nid = scope_bindings[aliased]
                                         break
-                                    curr_scope = scope_parents.get(curr_scope)
-                                if not tgt_nid:
+                                    curr_scope = curr_scope.parent
+                                if not tgt_nid and not shadowed:
                                     # The aliased name may be bound by an
                                     # intermediate scope -- a parameter or
                                     # local shadowing a same-named file-level

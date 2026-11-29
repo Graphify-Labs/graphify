@@ -161,3 +161,42 @@ def test_alias_call_inside_closure_with_same_named_nested_function(tmp_path: Pat
     # The call resolves to the module-level save() -- the alias initializer's
     # real target -- or fails closed; never to the nested inner save().
     assert all(tgt == top_save for tgt in edges_from_inner)
+
+
+def test_alias_to_enclosing_callable_nested_declaration(tmp_path: Path):
+    """An alias in an inner closure whose target is a same-named function
+    declared NESTED in the enclosing callable, with a same-named file-level
+    function also present, must resolve to the enclosing callable's nested
+    declaration (#5622 round 3): the alias's scope chain climbs out through
+    the outer callable's body, so the file-wide fallback must not win."""
+    path = tmp_path / "nested_decl.ts"
+    path.write_text(
+        "function save() {}\n"
+        "export function factory() {\n"
+        "  function save() {\n"
+        "    return 'nested';\n"
+        "  }\n"
+        "  const prepare = () => {\n"
+        "    const persist = save;\n"
+        "    return persist();\n"
+        "  };\n"
+        "  return { prepare };\n"
+        "}\n",
+        encoding="utf-8",
+    )
+
+    result = extract([path], root=tmp_path, cache_root=tmp_path / "cache")
+    labels = {node["id"]: node["label"] for node in result["nodes"]}
+    top_save = next(nid for nid, label in labels.items()
+                    if label == "save()" and "/" not in nid and "." not in nid)
+    nested_save = next(nid for nid, label in labels.items()
+                       if label == "save()" and "factory" in nid)
+    call_sites = {
+        (labels[edge["source"]], edge["target"])
+        for edge in result["edges"]
+        if edge["relation"] == "calls"
+    }
+    edges_from_prepare = [tgt for src, tgt in call_sites if src == "prepare()"]
+    assert edges_from_prepare, "the aliased call must still resolve"
+    assert all(tgt == nested_save for tgt in edges_from_prepare)
+    assert all(tgt != top_save for tgt in edges_from_prepare)
