@@ -117,6 +117,10 @@ Full AST extraction keeps co-indexed symlink aliases and their targets
 as distinct source identities. An explicit resolved import target
 uses the indexed real file when it is present.
 
+Semantic cache writes can recover the source of an unattributed edge
+when both endpoints have unique provenance in the same file. Normal
+file scope and dangling-reference checks still apply.
+
 ## Extraction output schema
 
 `extracted_sources` authorizes replacement only for successful AST extractions
