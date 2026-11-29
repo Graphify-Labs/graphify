@@ -1543,7 +1543,9 @@ def _run_node_info_harness(html_content: str, target_node_id: str) -> str:
     script = m.group(1)
 
     harness = f"""
+const location = {{ pathname: '/graph.html' }};
 const mockElem = () => ({{
+  dataset: {{}}, children: [],
   innerHTML: '',
   style: {{}},
   appendChild: () => {{}},
@@ -1675,7 +1677,9 @@ def _run_sidebar_harness(html_content: str, epilogue: str):
     m = re.search(r"<script>(.*?)</script>\s*<script>", html_content, re.DOTALL)
     assert m, "vis script block not found in html"
     harness = """
+const location = { pathname: '/graph.html' };
 const mockElem = () => ({ innerHTML: '', style: {}, classList: { add() {}, remove() {} }, children: [], listeners: {},
+  dataset: {}, setAttribute() {}, querySelector() { return {textContent: 'Community'}; },
   offsetWidth: 200, offsetHeight: 30,
   appendChild(c) { this.children.push(c); }, addEventListener(t, f) { this.listeners[t] = f; }, prepend() {} });
 const els = {};
