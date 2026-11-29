@@ -3860,6 +3860,37 @@ def _js_enclosing_bound_names(node, source: bytes) -> set[str]:
         anc = anc.parent
     return bound
 
+
+def _js_scope_shadows_name(scope, name: str, source: bytes) -> bool:
+    """True when `scope` itself binds `name` as a parameter, `var`,
+    `let`/`const`, for-in/of binding, or `catch` parameter.
+
+    These are the non-callable shadows that alias re-resolution must
+    fail closed on; function/class declarations are handled separately
+    via `ts_callable_scopes.bindings`.
+    """
+    t = scope.type
+    if t in _JS_SCOPE_BOUNDARY and t not in ("class_declaration", "class"):
+        return name in _js_local_bound_names(scope, source)
+    if t in ("statement_block", "for_statement"):
+        return name in _js_direct_lexical_names(scope, source)
+    if t == "for_in_statement":
+        left = scope.child_by_field_name("left")
+        if left is not None:
+            bound: set[str] = set()
+            _js_collect_pattern_idents(left, source, bound)
+            return name in bound
+        return False
+    if t == "catch_clause":
+        param = scope.child_by_field_name("parameter")
+        if param is not None:
+            bound = set()
+            _js_collect_pattern_idents(param, source, bound)
+            return name in bound
+        return False
+    return False
+
+
 def _js_receiver_binding_scope(node, name: str, source: bytes, bindings_by_scope: dict,
                                *, for_property_alias: bool = False):
     """Find the nearest scope binding the receiver, including across closures."""
@@ -13187,26 +13218,15 @@ def _extract_generic(
                                 # round 4). `_js_receiver_binding_scope`
                                 # may return a function-like node or the
                                 # body block itself, so mirror the exact
-                                # per-scope checks the climb uses.
-                                if (alias_scope.type in _JS_SCOPE_BOUNDARY
-                                        and alias_scope.type not in ("class_declaration", "class")):
-                                    if aliased in _js_local_bound_names(alias_scope, source):
-                                        shadowed = True
-                                elif alias_scope.type in ("statement_block", "for_statement"):
-                                    if aliased in _js_direct_lexical_names(alias_scope, source):
-                                        shadowed = True
+                                # per-scope checks the climb uses, including
+                                # catch / for-in bindings.
+                                if _js_scope_shadows_name(alias_scope, aliased, source):
+                                    shadowed = True
                                 curr_scope = alias_scope.parent
                                 while curr_scope is not None and curr_scope.type != "program":
-                                    scope_type = curr_scope.type
-                                    if (scope_type in _JS_SCOPE_BOUNDARY
-                                            and scope_type not in ("class_declaration", "class")):
-                                        if aliased in _js_local_bound_names(curr_scope, source):
-                                            shadowed = True
-                                            break
-                                    elif scope_type in ("statement_block", "for_statement"):
-                                        if aliased in _js_direct_lexical_names(curr_scope, source):
-                                            shadowed = True
-                                            break
+                                    if _js_scope_shadows_name(curr_scope, aliased, source):
+                                        shadowed = True
+                                        break
                                     scope_bindings = ts_callable_scopes.bindings.get(curr_scope)
                                     if scope_bindings and aliased in scope_bindings:
                                         # An outer scope's binding for the
@@ -13218,15 +13238,16 @@ def _extract_generic(
                                         break
                                     curr_scope = curr_scope.parent
                                 if not tgt_nid and not shadowed:
-                                    # The aliased name may be bound by an
-                                    # intermediate scope -- a parameter or
-                                    # local shadowing a same-named file-level
-                                    # callable. Only fall through to the
-                                    # file-wide label map when nothing in the
-                                    # call's own scope chain binds the name;
-                                    # a shadowed initializer is not a known
-                                    # callable, so fail closed (#5622 review).
-                                    if aliased not in _js_enclosing_bound_names(node, source):
+                                    # Fall through to the file-wide label
+                                    # map only when the alias's own scope
+                                    # chain does not bind the name. Using
+                                    # the CALL node's enclosing names was
+                                    # overly conservative: an outer alias
+                                    # called inside an inner function that
+                                    # declares a same-named param/let/const
+                                    # must still resolve to the
+                                    # initializer's target (#5622 residual).
+                                    if aliased not in _js_enclosing_bound_names(alias_scope, source):
                                         tgt_nid = label_to_nid.get(aliased)
                 elif _python_defer or _java_defer or _csharp_defer or _kotlin_member_defer or _swift_defer or _js_member_defer or _cpp_member_defer or (_builtin_member_call and not php_builtin_self_call) or _lua_member_defer or is_scoped_call or (
                     is_member_call

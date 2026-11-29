@@ -238,3 +238,108 @@ def test_alias_own_block_local_const_shadow_stays_fail_closed(tmp_path: Path):
     assert not edges_from_run, (
         f"expected fail-closed, got edges from run(): {edges_from_run}"
     )
+
+
+def test_alias_call_inside_closure_with_same_named_param(tmp_path: Path):
+    """An outer const alias called inside an inner function that has a
+    same-named parameter must still resolve to the alias initializer's
+    target (#5622 residual): the file-wide fallback must consult the
+    alias's scope chain, not the call node's enclosing bindings. A
+    parameter at the call site does not rebind `persist`.
+    """
+    path = tmp_path / "callsite_param.ts"
+    path.write_text(
+        "function save() {}\n"
+        "export function factory() {\n"
+        "  const persist = save;\n"
+        "  const inner = (save: () => void) => {\n"
+        "    return persist();\n"
+        "  };\n"
+        "  return { inner };\n"
+        "}\n",
+        encoding="utf-8",
+    )
+
+    result = extract([path], root=tmp_path, cache_root=tmp_path / "cache")
+    labels = {node["id"]: node["label"] for node in result["nodes"]}
+    top_save = next(nid for nid, label in labels.items()
+                    if label == "save()" and "/" not in nid and "." not in nid)
+    call_sites = {
+        (labels[edge["source"]], edge["target"])
+        for edge in result["edges"]
+        if edge["relation"] == "calls"
+    }
+    edges_from_inner = [tgt for src, tgt in call_sites if src == "inner()"]
+    assert edges_from_inner, "the aliased call must still resolve"
+    assert all(tgt == top_save for tgt in edges_from_inner)
+
+
+def test_alias_call_inside_closure_with_same_named_local_const(tmp_path: Path):
+    """Same as the parameter case, but the call site declares a
+    non-callable `const save` that must not suppress the outer alias.
+    """
+    path = tmp_path / "callsite_const.ts"
+    path.write_text(
+        "function save() {}\n"
+        "export function factory() {\n"
+        "  const persist = save;\n"
+        "  const inner = () => {\n"
+        "    const save = someValue;\n"
+        "    return persist();\n"
+        "  };\n"
+        "  return { inner };\n"
+        "}\n",
+        encoding="utf-8",
+    )
+
+    result = extract([path], root=tmp_path, cache_root=tmp_path / "cache")
+    labels = {node["id"]: node["label"] for node in result["nodes"]}
+    top_save = next(nid for nid, label in labels.items()
+                    if label == "save()" and "/" not in nid and "." not in nid)
+    call_sites = {
+        (labels[edge["source"]], edge["target"])
+        for edge in result["edges"]
+        if edge["relation"] == "calls"
+    }
+    edges_from_inner = [tgt for src, tgt in call_sites if src == "inner()"]
+    assert edges_from_inner, "the aliased call must still resolve"
+    assert all(tgt == top_save for tgt in edges_from_inner)
+
+
+def test_alias_of_catch_binding_stays_fail_closed(tmp_path: Path):
+    """`const persist = save` whose initializer is a `catch (save)`
+    parameter, with a same-named nested function in the enclosing
+    callable, must fail closed: the climb must treat catch bindings as
+    shadows and must not emit an edge to the nested `save`.
+    """
+    path = tmp_path / "catch_shadow.ts"
+    path.write_text(
+        "function save() {}\n"
+        "export function factory() {\n"
+        "  function save() {\n"
+        "    return 'nested';\n"
+        "  }\n"
+        "  const run = () => {\n"
+        "    try {\n"
+        "      throw 1;\n"
+        "    } catch (save) {\n"
+        "      const persist = save;\n"
+        "      return persist();\n"
+        "    }\n"
+        "  };\n"
+        "  return { run };\n"
+        "}\n",
+        encoding="utf-8",
+    )
+
+    result = extract([path], root=tmp_path, cache_root=tmp_path / "cache")
+    labels = {node["id"]: node["label"] for node in result["nodes"]}
+    call_sites = {
+        (labels[edge["source"]], edge["target"])
+        for edge in result["edges"]
+        if edge["relation"] == "calls"
+    }
+    edges_from_run = [tgt for src, tgt in call_sites if src == "run()"]
+    assert not edges_from_run, (
+        f"expected fail-closed, got edges from run(): {edges_from_run}"
+    )
