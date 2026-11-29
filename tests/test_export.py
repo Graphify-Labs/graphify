@@ -1933,3 +1933,13 @@ def test_strip_xml_illegal_fast_path_and_to_graphml_single_pass(tmp_path):
     assert {edge.attrib["source"], edge.attrib["target"]} == {"badid", "clean_id"}
 
 
+def test_export_strip_diacritics_ascii_fast_path_and_unicode_folding():
+    from graphify.export import _strip_diacritics
+
+    assert _strip_diacritics("") == ""
+    assert _strip_diacritics("hello_world_123") == "hello_world_123"
+    assert _strip_diacritics(None) == ""
+    assert _strip_diacritics(123) == "123"
+    assert _strip_diacritics("café naïve résumé") == "cafe naive resume"
+
+
