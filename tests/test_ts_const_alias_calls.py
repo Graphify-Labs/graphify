@@ -1,0 +1,86 @@
+"""Calls through an immutable local const alias inside indexed TS callables (#5613)."""
+
+from pathlib import Path
+
+from graphify.extract import extract
+
+
+def test_const_alias_call_keeps_owner_and_real_call_site(tmp_path: Path):
+    factory = tmp_path / "factory.ts"
+    factory.write_text(
+        "import { save } from './target';\n"
+        "\n"
+        "export function factory() {\n"
+        "  const prepare = () => {\n"
+        "    const persist = save;\n"
+        "    return persist();\n"
+        "  };\n"
+        "  const control = () => save();\n"
+        "  return { prepare, control };\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    target = tmp_path / "target.ts"
+    target.write_text("export function save() {}\n", encoding="utf-8")
+
+    result = extract([factory, target], root=tmp_path, cache_root=tmp_path / "cache")
+    labels = {node["id"]: node["label"] for node in result["nodes"]}
+    call_sites = {
+        (labels[edge["source"]], labels[edge["target"]], edge["source_location"])
+        for edge in result["edges"]
+        if edge["relation"] == "calls"
+    }
+    assert ("prepare()", "save()", "L6") in call_sites
+    assert ("control()", "save()", "L8") in call_sites
+
+
+def test_const_alias_to_local_callable_resolves_within_scope(tmp_path: Path):
+    path = tmp_path / "local.ts"
+    path.write_text(
+        "function save() {}\n"
+        "export function factory() {\n"
+        "  const prepare = () => {\n"
+        "    const persist = save;\n"
+        "    return persist();\n"
+        "  };\n"
+        "  return { prepare };\n"
+        "}\n",
+        encoding="utf-8",
+    )
+
+    result = extract([path], root=tmp_path, cache_root=tmp_path / "cache")
+    labels = {node["id"]: node["label"] for node in result["nodes"]}
+    call_sites = {
+        (labels[edge["source"]], labels[edge["target"]], edge["source_location"])
+        for edge in result["edges"]
+        if edge["relation"] == "calls"
+    }
+    assert ("prepare()", "save()", "L5") in call_sites
+
+
+def test_mutable_let_alias_stays_fail_closed(tmp_path: Path):
+    path = tmp_path / "mutable.ts"
+    path.write_text(
+        "function save() {}\n"
+        "export function factory() {\n"
+        "  const prepare = () => {\n"
+        "    let persist = save;\n"
+        "    persist = other;\n"
+        "    return persist();\n"
+        "  };\n"
+        "  return { prepare };\n"
+        "}\n"
+        "function other() {}\n",
+        encoding="utf-8",
+    )
+
+    result = extract([path], root=tmp_path, cache_root=tmp_path / "cache")
+    labels = {node["id"]: node["label"] for node in result["nodes"]}
+    call_sites = {
+        (labels[edge["source"]], labels[edge["target"]])
+        for edge in result["edges"]
+        if edge["relation"] == "calls"
+    }
+    # A reassigned binding is not immutable: no fabricated edge either way.
+    assert ("prepare()", "save()") not in call_sites
+    assert ("prepare()", "other()") not in call_sites

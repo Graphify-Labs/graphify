@@ -6204,6 +6204,32 @@ def _scan_js_nested_function_declarations(
     scan(container_node, parent_nid, named=True)
 
 
+def _ts_immutable_alias_target(scope, name: str, source: bytes) -> str | None:
+    """Follow `const name = <bare identifier>` one hop inside `scope` (#5613).
+
+    Returns the aliased identifier's text, or None when `name` is not bound by
+    an immutable single-identifier const in this scope. Chains through a second
+    alias and any reassigned (`let`/re-declared) binding stay unresolved: the
+    call then drops rather than guess, matching the pre-alias fail-closed rule.
+    """
+    if scope is None:
+        return None
+    for statement in scope.named_children:
+        if statement.type != "lexical_declaration":
+            continue
+        if not statement.children or statement.children[0].type != "const":
+            continue
+        for declaration in statement.named_children:
+            declared = declaration.child_by_field_name("name")
+            value = declaration.child_by_field_name("value")
+            if (declared is not None and declared.type == "identifier"
+                    and _read_text(declared, source) == name
+                    and value is not None and value.type == "identifier"):
+                aliased = _read_text(value, source)
+                return None if aliased == name else aliased
+    return None
+
+
 def _scan_python_nested_function_declarations(
     container_node, parent_nid: str, *, source: bytes, config,
     add_node, add_edge, callable_def_nids: set | None,
@@ -13115,6 +13141,31 @@ def _extract_generic(
                         ts_callable_scopes.local_call_offsets.add(node.start_byte)
                 if ts_local_binding is not None and ts_callable_scopes is not None:
                     tgt_nid = ts_callable_scopes.bindings.get(ts_local_binding, {}).get(callee_name)
+                    if tgt_nid is None:
+                        # `const persist = save; persist()` binds `persist` to a
+                        # callable one hop away. Follow the immutable alias and
+                        # re-resolve the aliased name, keeping the real call's
+                        # location (#5613). Anything non-const or reassigned
+                        # stays unresolved.
+                        aliased = _ts_immutable_alias_target(ts_local_binding, callee_name, source)
+                        if aliased is not None:
+                            tgt_nid = ts_callable_scopes.bindings.get(ts_local_binding, {}).get(aliased)
+                            if tgt_nid is None and aliased != callee_name:
+                                callee_name = aliased
+                                ts_local_binding = None
+                                # Re-resolve the aliased name exactly like the
+                                # bare-call path: nearest lexical scope first,
+                                # then the file-wide label map. Unresolved names
+                                # (imports) still reach raw_calls with the real
+                                # call-site location (#5613).
+                                curr_scope = caller_nid
+                                while curr_scope:
+                                    if curr_scope in lexical_nids_by_scope and aliased in lexical_nids_by_scope[curr_scope]:
+                                        tgt_nid = lexical_nids_by_scope[curr_scope][aliased]
+                                        break
+                                    curr_scope = scope_parents.get(curr_scope)
+                                if not tgt_nid:
+                                    tgt_nid = label_to_nid.get(aliased)
                 elif _python_defer or _java_defer or _csharp_defer or _kotlin_member_defer or _swift_defer or _js_member_defer or _cpp_member_defer or (_builtin_member_call and not php_builtin_self_call) or _lua_member_defer or is_scoped_call or (
                     is_member_call
                     and member_receiver
