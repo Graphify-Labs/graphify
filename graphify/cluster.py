@@ -369,13 +369,15 @@ def _partition(
     except ImportError:
         pass
 
-    # Fallback: networkx louvain (available since networkx 2.7).
-    # Inspect kwargs to stay compatible across NetworkX versions — max_level
-    # was added in a later release and prevents hangs on large sparse graphs.
-    kwargs: dict = {"seed": 42, "threshold": 1e-4, "resolution": resolution}
-    if "max_level" in inspect.signature(nx.community.louvain_communities).parameters:
-        kwargs["max_level"] = 10
-    communities = nx.community.louvain_communities(stable, **kwargs)
+    # Fallback: Louvain. graphify._louvain is networkx's louvain_communities
+    # step for step on integer indices, about twice as fast, and returns the
+    # same communities in the same order (tests/test_louvain_exact.py checks it
+    # against the installed networkx).
+    from graphify._louvain import louvain_communities
+
+    communities = louvain_communities(
+        stable, seed=42, threshold=1e-4, resolution=resolution, max_level=10
+    )
     return {node: cid for cid, nodes in enumerate(communities) for node in nodes}
 
 
