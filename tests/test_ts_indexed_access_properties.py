@@ -202,3 +202,84 @@ def test_indexed_access_inherited_interface_members_and_shadowing(tmp_path):
     assert ("Runner", ".execute()") in methods
     assert {m for m in methods if m[0] in {"BadRunner", "CycHolder"}} == set()
     assert ("call()", ".execute()", "ports.ts", "INFERRED") in _calls(result)
+
+
+def test_indexed_access_surrogate_pair_keys_and_lone_surrogates_fail_closed(tmp_path):
+    """Valid UTF-16 surrogate pairs decode to astral keys; lone/broken surrogates fail closed."""
+    ports = tmp_path / "ports.ts"
+    ports.write_text(
+        r"""interface Base {
+  "🚀"(): void;
+  "\uD83D\uDE80_go": () => void;
+  "\uD83D"(): void;
+}
+export interface Api {
+  rocket: Base['\uD83D\uDE80'];
+  rocketGo: Base['\uD83D\uDE80_go'];
+  rocketFromRaw: Base['🚀_go'];
+  rocketBraced: Base['\u{1F680}'];
+  rocketBracedPair: Base['\u{D83D}\u{DE80}'];
+  rocketContinued: Base['\uD83D\
+\uDE80'];
+}
+export type AliasApi = {
+  rocket: Base['\uD83D\uDE80'];
+};
+export interface BadSurrogates {
+  loneHigh: Base['\uD83D'];
+  loneLow: Base['\uDE80'];
+  reversedPair: Base['\uDE80\uD83D'];
+  doubleHigh: Base['\uD83D\uD83D\uDE80'];
+  brokenByChar: Base['\uD83Dx\uDE80'];
+  brokenByEscape: Base['\uD83D\u0041'];
+  loneBraced: Base['\u{D800}'];
+  loneHighLineCont: Base['\uD83D\
+'];
+  escapedBackslash: Base['\\uD83D\\uDE80'];
+}
+""",
+        encoding="utf-8",
+    )
+    caller = tmp_path / "caller.ts"
+    caller.write_text(
+        "import type { Api, AliasApi } from './ports';\n"
+        "export const launch = (api: Api, alias: AliasApi) => {\n"
+        "  api.rocket();\n"
+        "  api.rocketGo();\n"
+        "  api.rocketFromRaw();\n"
+        "  api.rocketBraced();\n"
+        "  api.rocketBracedPair();\n"
+        "  api.rocketContinued();\n"
+        "  alias.rocket();\n"
+        "};\n",
+        encoding="utf-8",
+    )
+    result = extract([ports, caller], cache_root=tmp_path / "cache", root=tmp_path, parallel=False)
+    nodes = {node["id"]: node for node in result["nodes"]}
+    methods = {
+        (nodes[e["source"]]["label"], nodes[e["target"]]["label"])
+        for e in result["edges"]
+        if e["relation"] == "method"
+    }
+    assert {
+        ("Api", ".rocket()"),
+        ("Api", ".rocketGo()"),
+        ("Api", ".rocketFromRaw()"),
+        ("Api", ".rocketBraced()"),
+        ("Api", ".rocketBracedPair()"),
+        ("Api", ".rocketContinued()"),
+        ("AliasApi", ".rocket()"),
+    } <= methods
+    assert {m for m in methods if m[0] == "BadSurrogates"} == set()
+
+    calls = _calls(result)
+    for target_method in (
+        ".rocket()",
+        ".rocketGo()",
+        ".rocketFromRaw()",
+        ".rocketBraced()",
+        ".rocketBracedPair()",
+        ".rocketContinued()",
+    ):
+        assert ("launch()", target_method, "ports.ts", "INFERRED") in calls
+

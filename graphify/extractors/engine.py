@@ -1648,7 +1648,7 @@ def _ts_function_property(member: Node) -> bool:
     return annotation is not None and annotation.type == "function_type"
 
 
-def _ts_decode_escape_sequence(esc: str) -> str | None:
+def _ts_decode_escape_unit(esc: str) -> str | int | None:
     if not esc.startswith("\\") or len(esc) < 2:
         return None
     body = esc[1:]
@@ -1665,8 +1665,10 @@ def _ts_decode_escape_sequence(esc: str) -> str | None:
         if not hex_digits or not all(ch in _HEX_DIGITS for ch in hex_digits):
             return None
         cp = int(hex_digits, 16)
-        if cp > 0x10FFFF or 0xD800 <= cp <= 0xDFFF:
+        if cp > 0x10FFFF:
             return None
+        if 0xD800 <= cp <= 0xDFFF:
+            return cp
         return chr(cp)
     if body.startswith("u"):
         hex_digits = body[1:]
@@ -1674,7 +1676,7 @@ def _ts_decode_escape_sequence(esc: str) -> str | None:
             return None
         cp = int(hex_digits, 16)
         if 0xD800 <= cp <= 0xDFFF:
-            return None
+            return cp
         return chr(cp)
     if body[0].isdigit():
         return None
@@ -1683,22 +1685,49 @@ def _ts_decode_escape_sequence(esc: str) -> str | None:
     return None
 
 
+def _ts_decode_escape_sequence(esc: str) -> str | None:
+    unit = _ts_decode_escape_unit(esc)
+    return unit if isinstance(unit, str) else None
+
+
 def _ts_decode_string_literal(node: Node, source: bytes) -> str | None:
     if node.type != "string" or node.has_error:
         return None
     parts: list[str] = []
+    pending_high: int | None = None
     for child in node.named_children:
         if child.is_extra:
             continue
         if child.type == "string_fragment":
-            parts.append(_read_text(child, source))
+            frag = _read_text(child, source)
+            if frag:
+                if pending_high is not None:
+                    return None
+                parts.append(frag)
         elif child.type == "escape_sequence":
-            decoded = _ts_decode_escape_sequence(_read_text(child, source))
-            if decoded is None:
+            unit = _ts_decode_escape_unit(_read_text(child, source))
+            if unit is None:
                 return None
-            parts.append(decoded)
+            if isinstance(unit, int):
+                if 0xD800 <= unit <= 0xDBFF:
+                    if pending_high is not None:
+                        return None
+                    pending_high = unit
+                else:
+                    if pending_high is None:
+                        return None
+                    cp = 0x10000 + ((pending_high - 0xD800) << 10) + (unit - 0xDC00)
+                    parts.append(chr(cp))
+                    pending_high = None
+            else:
+                if unit:
+                    if pending_high is not None:
+                        return None
+                    parts.append(unit)
         else:
             return None
+    if pending_high is not None:
+        return None
     return "".join(parts) or None
 
 
