@@ -1601,10 +1601,12 @@ def test_subgraph_to_text_truncation_notice_at_top():
 
 
 def test_budget_hint_for_document_edges_without_call_context():
-    graph = nx.complete_graph(12)
-    graph = nx.relabel_nodes(graph, lambda n: f"doc{n}")
-    nx.set_edge_attributes(graph, "references", "relation")
-    nodes, edges = set(graph), list(graph.edges)
+    from itertools import combinations
+
+    nodes = {f"doc{n}" for n in range(12)}
+    edges = list(combinations(sorted(nodes), 2))
+    graph = nx.Graph()
+    graph.add_edges_from(edges, relation="references")
     for budget, notice in [(20, "TRUNCATED"), (240, "Complete answer over budget")]:
         text = _subgraph_to_text(graph, nodes, edges, token_budget=budget)
         assert notice in text
