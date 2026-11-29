@@ -86,3 +86,31 @@ def test_retargeted_barrel_matches_full_build(tmp_path: Path, command: str, writ
     assert not {e for e in got if e[1] == "lib_x_x" and e[0].startswith("app")}, sorted(got - want)
     assert got == want, (sorted(got - want), sorted(want - got))
 
+
+
+@pytest.mark.parametrize("command", ["update", "extract"])
+def test_module_that_first_becomes_a_barrel_matches_full_build(tmp_path: Path, command: str) -> None:
+    """``lib/index.ts`` defined ``x`` itself and now re-exports it from ``./z``.
+
+    The stored graph has no ``re_exports`` edge from it yet, so it was not seen
+    as a barrel and ``app.ts`` was not re-extracted: its import and call edges
+    to the removed ``lib_index_x`` dangled and the edges to ``lib/z.ts`` a full
+    build draws were never made.
+    """
+    def plain(root: Path) -> None:
+        _write_tree(root, "x")
+        (root / "lib" / "index.ts").write_text("export function x() { return 1; }\n", encoding="utf-8")
+
+    incremental = tmp_path / "incremental"
+    plain(incremental)
+    _run(incremental, command)
+    (incremental / "lib" / "index.ts").write_text("export * from './z';\n", encoding="utf-8")
+    _run(incremental, command)
+
+    full = tmp_path / "full"
+    _write_tree(full, "z")
+    _run(full, command)
+
+    got, want = _edges(incremental), _edges(full)
+    assert ("app_main", "lib_z_x", "calls", "EXTRACTED") in want
+    assert got == want, (sorted(got - want), sorted(want - got))

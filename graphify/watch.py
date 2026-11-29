@@ -311,6 +311,21 @@ def _id_collision_partners(
 
 _BARREL_IMPORT_RELATIONS = frozenset({"imports", "imports_from", "re_exports"})
 
+# `export * from`, `export * as ns from`, `export { a, b as c } from`,
+# `export type { T } from`. Over-matching (e.g. inside a comment) only widens
+# the re-extraction; it never adds an edge.
+_JS_REEXPORT_RE = re.compile(
+    r"\bexport\s+(?:type\s+)?(?:\*(?:\s*as\s+[\w$]+)?|\{[^}]*\})\s*from\s*['\"]"
+)
+
+
+def _has_js_reexport(source: str) -> bool:
+    try:
+        text = Path(source).read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return False
+    return _JS_REEXPORT_RE.search(text) is not None
+
 
 def _js_barrel_importers(
     targets: list[Path],
@@ -330,9 +345,10 @@ def _js_barrel_importers(
     re-resolves them; an update that re-extracted the barrel alone kept
     EXTRACTED edges to ``lib/x.ts`` that a full build of the same tree never
     has. A barrel is a target that had a ``re_exports`` edge in the stored
-    graph, and the walk continues through importers that are barrels
-    themselves (``api.ts`` re-exporting ``./lib``), since their importers
-    resolved through the whole chain.
+    graph, or a changed target whose new source re-exports (a module that
+    becomes a barrel in this edit), and the walk continues through importers
+    that are barrels themselves (``api.ts`` re-exporting ``./lib``), since
+    their importers resolved through the whole chain.
     """
     from graphify.extractors.models import _JS_CACHE_BYPASS_SUFFIXES
 
@@ -367,6 +383,12 @@ def _js_barrel_importers(
             importers.setdefault(target, set()).add(owner)
 
     have = {Path(os.path.abspath(p)).as_posix() for p in targets}
+    # A changed module that re-exports for the first time has no stored
+    # `re_exports` edge, but its importers resolved through what it used to
+    # define and must re-resolve too. Its new source is the only evidence.
+    for source in have - barrels:
+        if _is_js(source) and _has_js_reexport(source):
+            barrels.add(source)
     pending = [source for source in (have | set(deleted)) if source in barrels]
     seen = set(pending)
     found: set[str] = set()
