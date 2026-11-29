@@ -246,6 +246,70 @@ interface LocalOwner { close(): void }
     }
 
 
+@pytest.mark.parametrize("visibility", ["local", "imported", "unchanged-type"])
+def test_destructured_methods_resolve_across_merged_interface_blocks(tmp_path, visibility):
+    owner = """\
+export interface Owner {
+  run(): void;
+  overloaded(): void;
+  repeated(): void;
+  computed(): void;
+}
+export interface Owner {
+  stop(): void;
+  overloaded(value: boolean): void;
+  "repeated"(value: boolean): void;
+  ["computed"](value: boolean): void;
+  [1](): void;
+  optional?(): void;
+}
+"""
+    caller = """\
+export function configure(owner: Owner) {
+  const { run, stop: finish, overloaded, repeated, computed, optional } = owner;
+  run();
+  finish();
+  overloaded();
+  repeated();
+  computed();
+  optional?.();
+}
+"""
+    sources = {"decoy.ts": "export interface Owner { run(): void; stop(): void }"}
+    if visibility == "local":
+        source = caller + owner
+        provider = "caller.ts"
+        line = 3
+    else:
+        sources.update({"owner.ts": owner, "api.ts": "export { Owner } from './owner';"})
+        source = "import type { Owner } from './api';\n" + caller
+        provider = "owner.ts"
+        line = 4
+
+    calls = _calls(
+        tmp_path, source, incremental=visibility == "unchanged-type",
+        extra_sources=sources, confidence="INFERRED",
+    )
+    assert calls == {
+        ("configure()", provider, "Owner", ".run()", f"L{line}"),
+        ("configure()", provider, "Owner", ".stop()", f"L{line + 1}"),
+    }
+
+
+def test_merged_destructured_methods_do_not_link_to_a_shadowing_interface(tmp_path):
+    calls = _calls(tmp_path, """\
+interface Owner { run(): void }
+{ interface Owner { stop(): void } } interface Owner { stop(): void }
+export function configure(owner: Owner) {
+  const { run, stop } = owner;
+  run();
+  stop();
+}
+""", confidence="INFERRED")
+    # The graph ID for stop() already belongs to the block-local declaration.
+    assert calls == {("configure()", "caller.ts", "Owner", ".run()", "L5")}
+
+
 def test_destructured_typed_methods_leave_unsupported_bindings_unlinked(tmp_path):
     calls = _calls(tmp_path, """\
 import type { ReadOwner as RenamedOwner } from './owner';
@@ -351,12 +415,14 @@ function invoke(owner: Owner, replacement: Owner) {
 
 
 @pytest.mark.parametrize("use_watch", [False, True])
-def test_changed_destructured_callers_reuse_saved_type_facts(tmp_path, monkeypatch, use_watch):
+@pytest.mark.parametrize("owner", [
+    "export type Owner = { run(): void; stop(): void };\n",
+    "export interface Owner { run(): void }\nexport interface Owner { stop(): void }\n",
+], ids=["object-alias", "merged-interface"])
+def test_changed_destructured_callers_reuse_saved_type_facts(tmp_path, monkeypatch, use_watch, owner):
     monkeypatch.setenv("GRAPHIFY_MAX_WORKERS", "1")
     monkeypatch.setattr(mainmod, "_check_skill_version", lambda _: None)
-    (tmp_path / "owner.ts").write_text(
-        "export type Owner = { run(): void; stop(): void };\n", encoding="utf-8",
-    )
+    (tmp_path / "owner.ts").write_text(owner, encoding="utf-8")
     (tmp_path / "api.ts").write_text("export { Owner } from './owner';\n", encoding="utf-8")
     caller = tmp_path / "caller.ts"
     graph_path = tmp_path / "graphify-out" / "graph.json"

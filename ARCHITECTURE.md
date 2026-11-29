@@ -204,12 +204,14 @@ TypeScript calls through local object destructuring such as
 non-generic named object alias or interface visible in the same file or via an
 unaliased named import. The binding must be an unannotated `const` declaration
 directly in a block, and the property must be a unique, directly declared
-required method or a function-typed property of an object alias. Accessors stay
-outside this resolution. Calls inside closures retain the actual caller and
-call line. Default, computed, rest and nested bindings, reassignments, and
-unresolved or ambiguous owners stay unlinked. Changed
-callers reuse these member facts from unchanged declarations in the persisted
-graph. Rebuild existing graphs with `graphify extract . --code-only --force`
+required method or a function-typed property of an object alias. Merged
+interfaces in the same file contribute methods across their module-scope
+declarations. The method needs an unambiguous spelling and its own graph node.
+Overloads and accessors stay outside this resolution. Calls inside closures
+retain the actual caller and call line. Default, computed, rest and nested
+bindings, reassignments, and unresolved or ambiguous owners stay unlinked.
+Changed callers reuse these member facts from unchanged declarations in the
+persisted graph. Rebuild existing graphs with `graphify extract . --code-only --force`
 to populate the new facts for unchanged declarations and callers, or to
 refresh unchanged callers after their owner type changes. AST cache schema 60
 invalidates cached embedded TypeScript scripts without these facts.
