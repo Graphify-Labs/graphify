@@ -361,7 +361,11 @@ def test_blade_incremental_target_addition_and_deletion(tmp_path, monkeypatch, m
     root = tmp_path / "repo"
     home = _write(root, "resources/views/home.blade.php", "<x-card/>\n")
     _write(root, "resources/views/about.blade.php", "<p>about</p>\n")
-    monkeypatch.setenv("PYTHONPATH", str(Path(__file__).resolve().parents[1]))
+    if mode == "cli":
+        # Prepend the checkout so the subprocess imports it, keeping any existing path.
+        repo = str(Path(__file__).resolve().parents[1])
+        monkeypatch.setenv(
+            "PYTHONPATH", os.pathsep.join(filter(None, [repo, os.environ.get("PYTHONPATH")])))
     monkeypatch.chdir(root)
 
     def rebuild(changed=None):
