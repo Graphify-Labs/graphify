@@ -309,6 +309,69 @@ def _id_collision_partners(
     return [corpus[key] for key in sorted(group - have) if key in corpus]
 
 
+_IMPORT_EDGE_RELATIONS = frozenset({"imports", "imports_from", "re_exports"})
+
+
+def _deleted_import_partners(
+    targets: list[Path],
+    deleted: "set[str]",
+    code_files: list[Path],
+    stored_nodes: list[dict],
+    stored_edges: list[dict],
+    identity: "Callable[[str], str | None]",
+    exclude: "set[Path]",
+) -> list[Path]:
+    """Unchanged live files that import or re-export a deleted file.
+
+    When a target module is deleted, an unchanged importer still holds edges to
+    that file's pruned nodes, so incremental merge drops the dangling edge while
+    a full build re-extracts the importer and emits an unresolved placeholder
+    node and edge. Re-extracting affected importers (including transitively
+    through barrel re-exports) keeps incremental output aligned with a full
+    build.
+    """
+    if not deleted:
+        return []
+
+    corpus: dict[str, Path] = {}
+    for path in code_files:
+        absolute = Path(os.path.abspath(path))
+        if absolute in exclude or not absolute.is_file():
+            continue
+        key = identity(str(absolute))
+        if key:
+            corpus[key] = absolute
+
+    node_source: dict[str, str] = {}
+    for node in stored_nodes:
+        nid = node.get("id")
+        sf = node.get("source_file")
+        if isinstance(nid, str) and sf:
+            key = identity(str(sf))
+            if key:
+                node_source[nid] = key
+
+    affected = set(deleted)
+    while True:
+        added: set[str] = set()
+        for edge in stored_edges:
+            if edge.get("relation") not in _IMPORT_EDGE_RELATIONS:
+                continue
+            edge_file = identity(str(edge.get("source_file") or ""))
+            if not edge_file or edge_file not in corpus or edge_file in affected:
+                continue
+            src_file = node_source.get(str(edge.get("source") or ""))
+            tgt_file = node_source.get(str(edge.get("target") or ""))
+            if src_file in affected or tgt_file in affected:
+                added.add(edge_file)
+        if not added:
+            break
+        affected |= added
+
+    have = {key for p in targets if (key := identity(str(p)))}
+    return [corpus[key] for key in sorted(affected - deleted - have) if key in corpus]
+
+
 # msvcrt.locking reports a byte range held by another handle as EACCES
 # (EDEADLOCK is the LK_LOCK flavour). Any other errno means the lock call
 # itself is unsupported on this filesystem, so waiting for it is pointless.
@@ -2979,6 +3042,15 @@ def _rebuild_code(
                     ctx_graph.get("nodes", []),
                     lambda sf: ctx_paths.absolute_identity(sf, project_root) if sf else None,
                     Path(watch_root).resolve(),
+                    {Path(os.path.abspath(p)) for p in semantic_doc_files},
+                )
+                extract_targets = extract_targets + _deleted_import_partners(
+                    extract_targets,
+                    deleted_source_identities,
+                    code_files,
+                    ctx_graph.get("nodes", []),
+                    ctx_graph.get("links", ctx_graph.get("edges", [])),
+                    lambda sf: ctx_paths.absolute_identity(sf, project_root) if sf else None,
                     {Path(os.path.abspath(p)) for p in semantic_doc_files},
                 )
                 ctx_live = {
