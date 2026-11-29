@@ -10,6 +10,7 @@ advice - dsh is deliberately never stricter than the reference host.
 """
 import io
 import json
+import shlex
 import sys
 import time
 
@@ -362,16 +363,20 @@ def test_the_installed_hook_command_produces_the_deny(tmp_path, monkeypatch):
     hooks = jsonlib.loads((dsh_home / "hooks.json").read_text(encoding="utf-8"))["hooks"]
     read_group = next(g for g in hooks["PreToolUse"] if g["matcher"] == "read|glob")
     command = read_group["hooks"][0]["command"]
-    exe = command.split(" ", 1)[0]
-    if shutil.which(exe) is None:
-        import pytest
-
-        pytest.skip(f"installed command names an unresolvable executable: {exe}")
+    # Split the command the way a host shell would, rather than on the first
+    # space: a quoted executable path with a space is one argv word. Then run it
+    # without a shell - the installer's own quoting is what the host parses, so
+    # a test-only `shell=True` would both re-parse it and be the repo's only use
+    # of a construction SECURITY.md says it never uses.
+    argv = shlex.split(command)
+    assert shutil.which(argv[0]), (
+        f"installed command names an unresolvable executable: {argv[0]}"
+    )
 
     payload = _captured_read("src/mod.py", project)
     result = subprocess.run(
-        command,
-        shell=True,
+        argv,
+        shell=False,
         cwd=project,
         input=jsonlib.dumps(payload).encode(),
         capture_output=True,

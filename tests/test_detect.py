@@ -1,3 +1,4 @@
+import json
 import os
 import shutil
 import subprocess
@@ -2511,7 +2512,22 @@ def test_detect_skips_every_file_graphify_install_writes(tmp_path, monkeypatch):
     proj = tmp_path / "proj"  # HOME is sandboxed by conftest
     proj.mkdir()
     monkeypatch.chdir(proj)
+    monkeypatch.delenv("DSH_HOME", raising=False)
     (proj / "app.py").write_text("def main():\n    return 1\n")
+
+    # dsh's install exits 2 when no dsh profile can mount the hook bridge, so
+    # give the sandboxed HOME one: this test is about the files an install
+    # writes, not about the bridge check.
+    profile = Path.home() / ".dsh" / "profiles" / "test"
+    bridge = profile / "node_modules" / "@deepseek-ai" / "dsh-hooks-claude-code"
+    bridge.mkdir(parents=True)
+    (profile / "package.json").write_text(
+        json.dumps({"dependencies": {inst._DSH_BRIDGE_PACKAGE: inst._DSH_BRIDGE_VERSION}}),
+        encoding="utf-8",
+    )
+    (bridge / "package.json").write_text(
+        json.dumps({"version": inst._DSH_BRIDGE_VERSION}), encoding="utf-8"
+    )
 
     for name in [*inst._PLATFORM_CONFIG, "gemini", "cursor"]:
         inst._project_install(name, proj)

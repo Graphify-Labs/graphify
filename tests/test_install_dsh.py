@@ -120,6 +120,15 @@ def test_project_install_writes_skill_hooks_and_overlay(scratch, capsys):
     assert BRIDGE in out
 
 
+def test_overlay_escapes_a_quote_in_the_config_path(tmp_path):
+    """$DSH_HOME decides `configPath`; an unescaped quote would rewrite the row."""
+    from graphify.install import _dsh_overlay_rows
+
+    rows = _dsh_overlay_rows(Path('/tmp/we"ird/hooks.json'), project=False)
+    assert 'configPath: "/tmp/we\\"ird/hooks.json"' in rows
+    assert "projectDir" not in rows
+
+
 def test_plain_install_is_advisory(scratch, capsys):
     """A default install writes no blocking flag - the shape a Claude Code one has."""
     project, _ = scratch
@@ -431,6 +440,13 @@ def _fake_dsh(tmp_path: Path, monkeypatch) -> None:
     monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
 
 
+# The fake dsh is a `#!/bin/sh` script, so the tests that need it cannot run on
+# Windows. Skipping is explicit rather than letting them fail on an OSError.
+requires_posix = pytest.mark.skipif(
+    sys.platform == "win32", reason="the fake dsh shim is a POSIX shell script"
+)
+
+
 def test_resolved_bridge_reports_the_installed_version(scratch, capsys):
     project, _ = scratch
     install("dsh", project=True, project_dir=project)
@@ -491,7 +507,10 @@ def test_declared_bridge_without_an_installed_copy_is_not_resolved(bare_scratch,
     assert error.value.code == 2
     out = capsys.readouterr().out
     assert "declared" in out and "no installed copy" in out
-    assert "dsh plugin --profile web install" in out
+    # The hint must name the pinned `add`, not `install`: `install` would install
+    # whatever the profile declares, possibly the stale `latest` this reports.
+    assert f"dsh plugin --profile web add {BRIDGE}" in out
+    assert "dsh plugin --profile web install" not in out
     assert "bridge resolved" not in out
 
 
@@ -503,6 +522,7 @@ def test_newer_bridge_than_the_pin_is_accepted(bare_scratch, capsys):
     assert "dsh profile 'web' (installed 0.2.4)" in out
 
 
+@requires_posix
 def test_doctor_installs_a_missing_bridge(bare_scratch, tmp_path, monkeypatch, capsys):
     """The repair doctor exists for: dsh cannot mount the overlay without it."""
     project, dsh_home = bare_scratch
@@ -519,6 +539,7 @@ def test_doctor_installs_a_missing_bridge(bare_scratch, tmp_path, monkeypatch, c
     assert "ACTIVE" in out
 
 
+@requires_posix
 def test_doctor_upgrades_a_stale_bridge(bare_scratch, tmp_path, monkeypatch, capsys):
     project, dsh_home = bare_scratch
     _add_bridge(dsh_home, version="0.0.1-rc.5")
@@ -533,6 +554,7 @@ def test_doctor_upgrades_a_stale_bridge(bare_scratch, tmp_path, monkeypatch, cap
     assert _dsh_doctor(project) == 0
 
 
+@requires_posix
 def test_doctor_repairs_every_profile(bare_scratch, tmp_path, monkeypatch, capsys):
     """dsh boots one profile per run and graphify cannot know which, so all get fixed."""
     project, dsh_home = bare_scratch
@@ -547,6 +569,79 @@ def test_doctor_repairs_every_profile(bare_scratch, tmp_path, monkeypatch, capsy
     assert log.count("web") == 1 and log.count("headless") == 1
     out = capsys.readouterr().out
     assert "bridge 'web'" in out and "bridge 'headless'" in out
+
+
+@requires_posix
+def test_doctor_upgrades_a_stale_sibling_when_another_profile_is_usable(
+    bare_scratch, tmp_path, monkeypatch, capsys
+):
+    """An `ok` profile must not mask a stale one: dsh boots one profile per run."""
+    project, dsh_home = bare_scratch
+    _add_bridge(dsh_home, "web", _DSH_BRIDGE_VERSION)
+    _add_bridge(dsh_home, "headless", "0.0.1-rc.5")
+    _fake_dsh(tmp_path, monkeypatch)
+
+    assert _dsh_doctor(project, fix=True) == 0
+
+    log = (tmp_path / "dsh-args.log").read_text(encoding="utf-8").split()
+    assert log == ["plugin", "--profile", "headless", "add", BRIDGE]
+    out = capsys.readouterr().out
+    assert "repair 'headless'" in out
+    assert "bridge 'headless'" in out and "(ok)" in out
+
+
+def test_doctor_flags_a_missing_skill(scratch, capsys):
+    """A mounted scope without the skill points the guard at an uninstructed agent."""
+    project, _ = scratch
+    install("dsh", project=True, project_dir=project)
+    (project / ".dsh" / "skills" / "graphify" / "SKILL.md").unlink()
+    capsys.readouterr()
+
+    assert _dsh_doctor(project) == 1
+    out = capsys.readouterr().out
+    assert "skill absent" in out
+    assert "NOT ACTIVE" in out
+
+
+@requires_posix
+def test_repair_refuses_an_unsafe_profile_name(bare_scratch, tmp_path, monkeypatch, capsys):
+    """A profile name is a directory name; `&` must never reach a shell word."""
+    import graphify.install as install_mod
+
+    _, dsh_home = bare_scratch
+    _declare_bridge(dsh_home, "web")
+    unsafe = dsh_home / "profiles" / "bad&name"
+    unsafe.mkdir(parents=True)
+    (unsafe / "package.json").write_text(
+        json.dumps({"dependencies": {_DSH_BRIDGE_PACKAGE: "0.0.1"}}), encoding="utf-8"
+    )
+    _fake_dsh(tmp_path, monkeypatch)
+
+    assert install_mod._dsh_repair_bridge() is False
+    captured = capsys.readouterr()
+    assert "not a plain path segment" in captured.err
+    log = tmp_path / "dsh-args.log"
+    assert log.exists()
+    assert "bad&name" not in log.read_text(encoding="utf-8")
+    assert "web" in log.read_text(encoding="utf-8")  # the safe profile is still fixed
+
+
+def test_repair_reports_an_unlaunchable_dsh(bare_scratch, monkeypatch, capsys):
+    """A shim that cannot be launched is a failed repair, not a crash."""
+    import graphify.install as install_mod
+
+    _, dsh_home = bare_scratch
+    _declare_bridge(dsh_home, "web")
+    monkeypatch.setattr(install_mod.shutil, "which", lambda name: "/opt/bin/dsh")
+
+    def _boom(*args, **kwargs):
+        raise OSError("Exec format error")
+
+    monkeypatch.setattr(install_mod.subprocess, "run", _boom)
+
+    assert install_mod._dsh_repair_bridge() is False
+    err = capsys.readouterr().err
+    assert "could not run" in err and "Exec format error" in err
 
 
 def test_doctor_writes_missing_wiring(scratch, capsys):

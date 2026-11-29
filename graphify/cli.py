@@ -1682,30 +1682,21 @@ def _run_hook_guard(kind: str, strict: bool = False) -> None:
         return
     if not isinstance(d, dict):
         return
-    # Claude Code SessionStart with matcher "compact": reset this session's
-    # nudge budget and restate the graph. Other sources (startup, resume,
-    # clear, fork) keep their counters.
-    if kind == "compact":
-        try:
-            if d.get("hook_event_name", "SessionStart") != "SessionStart" \
-                    or d.get("source") != "compact":
-                return
-            _reset_hook_session(str(d.get("session_id") or ""))
-            if out_path("graph.json").is_file():
-                sys.stdout.write(_nudge_for_out(_COMPACT_CONTEXT))
-        except Exception:
-            pass
-        return
-    # Host-neutral SessionStart guard: orient a fresh session with the same one
-    # line the Claude Code compaction hook restates, and reset the budget when the
-    # source IS a compaction. Hosts whose start event carries startup/resume/clear
-    # sources (DeepSeek Harness) use this instead of `compact`, which only fires on
-    # a compaction; Claude Code keeps `compact` so its behaviour is unchanged.
-    if kind == "session":
+    # SessionStart guards. `session` is host-neutral: orient a fresh session with
+    # the same one line the Claude Code compaction hook restates, and reset the
+    # budget when the source IS a compaction. Hosts whose start event carries
+    # startup/resume/clear sources (DeepSeek Harness) use it instead of `compact`,
+    # which only fires on a compaction; Claude Code keeps `compact` so its
+    # behaviour is unchanged. `compact` is that same policy restricted to one
+    # source, so it shares this body rather than a second copy.
+    if kind in ("compact", "session"):
         try:
             if d.get("hook_event_name", "SessionStart") != "SessionStart":
                 return
-            if d.get("source") == "compact":
+            source = d.get("source")
+            if kind == "compact" and source != "compact":
+                return
+            if source == "compact":
                 _reset_hook_session(str(d.get("session_id") or ""))
             if out_path("graph.json").is_file():
                 sys.stdout.write(_nudge_for_out(_COMPACT_CONTEXT))

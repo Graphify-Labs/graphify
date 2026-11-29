@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import subprocess
 import sys
+from pathlib import Path
 
 import pytest
 
@@ -207,6 +208,20 @@ def test_a_matching_or_unknown_version_stays_silent(probe, monkeypatch, capsys):
     monkeypatch.setattr(probe, "__version__", "unknown")
     monkeypatch.setattr(probe, "_reported_exe_version", lambda exe: "0.0.1")
     probe._warn_if_hook_exe_is_stale("/opt/bin/graphify")
+    assert capsys.readouterr().err == ""
+
+
+def test_an_exe_beside_the_running_interpreter_is_this_install(probe, monkeypatch, capsys):
+    """A console script beside sys.executable imports this package: no probe.
+
+    Probing it would spawn a subprocess on every install and make install tests
+    depend on the caller's PATH for an answer that is known by construction.
+    """
+    def _boom(exe):
+        raise AssertionError("must not probe this install's own executable")
+
+    monkeypatch.setattr(probe, "_reported_exe_version", _boom)
+    probe._warn_if_hook_exe_is_stale(str(Path(sys.executable).parent / "graphify"))
     assert capsys.readouterr().err == ""
 
 

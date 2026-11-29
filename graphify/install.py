@@ -1184,17 +1184,14 @@ def install(
     if platform == "dsh":
         # A dsh install is skill + hook config + composition overlay, or it is
         # inert: dsh reads no hook file on its own, so the wiring here is what
-        # makes the guard fire (see _dsh_wiring). Blocking follows the same
+        # makes the guard fire (see _write_dsh_wiring). Blocking follows the same
         # `--strict` opt-in Claude Code uses, never automatic.
-        dsh_active = _dsh_wiring(project_dir, project=project, strict=strict)
+        dsh_active = _write_dsh_wiring(project_dir, project=project, strict=strict)
 
     if project:
         _print_project_git_add_hint([_project_scope_root(skill_dst, project_dir)])
 
-    if not dsh_active:
-        print("dsh install is NOT active yet: run `graphify dsh doctor --fix` to add the bridge, "
-              "then relaunch dsh", file=sys.stderr)
-        sys.exit(2)
+    _dsh_require_active(dsh_active)
 
     print()
     print("Done. Open your AI coding assistant and type:")
@@ -2104,6 +2101,24 @@ def _reported_exe_version(exe: str) -> str | None:
     return reported
 
 
+def _is_this_install(exe: str) -> bool:
+    """Whether *exe* lives beside the interpreter running this install.
+
+    A console script in ``sys.executable``'s own directory imports the package
+    installed in that same environment, so it is this install by construction.
+    Probing it would spawn a subprocess on every install and make the answer
+    depend on the caller's PATH for no information.
+
+    Compare the unresolved absolute paths: a virtualenv's ``bin/python`` is a
+    symlink to the base interpreter, so resolving it would leave the venv and
+    never match the console script beside it.
+    """
+    try:
+        return Path(os.path.abspath(exe)).parent == Path(os.path.abspath(sys.executable)).parent
+    except (OSError, ValueError):
+        return False
+
+
 def _warn_if_hook_exe_is_stale(exe: str) -> None:
     """Warn when the hooks would run a graphify other than this one.
 
@@ -2121,7 +2136,7 @@ def _warn_if_hook_exe_is_stale(exe: str) -> None:
     """
     if not exe or exe == "graphify" or exe in _HOOK_EXE_WARNED:
         return
-    if not os.path.isabs(exe) or __version__ == "unknown":
+    if not os.path.isabs(exe) or __version__ == "unknown" or _is_this_install(exe):
         return
     reported = _reported_exe_version(exe)
     if reported is None or reported == __version__:
@@ -2286,16 +2301,32 @@ def _dsh_hooks_path(project: bool = False, project_dir: Path | None = None) -> P
     return _dsh_home() / "hooks.json"
 
 
+def _quote_hook_path(path: str) -> str:
+    """Quote one executable path inside a hook command string.
+
+    The hook config holds a single command string that the host runs through its
+    shell, so a path with a space word-splits unless it is quoted, and an embedded
+    quote would end the quoted word and let the rest of the path reach the shell
+    as code. Double quotes are read by POSIX shells, cmd.exe and PowerShell
+    alike; only the escape for an embedded quote differs, so pick the dialect the
+    running host will parse.
+    """
+    if not re.search(r'[\s"]', path):
+        return path
+    if sys.platform == "win32":
+        inner = path.replace('"', '""')
+    else:
+        inner = path.replace('"', '\\"')
+    return f'"{inner}"'
+
+
 def _dsh_exe(project: bool) -> str:
-    """The command prefix the hook config spells, quoted when it holds a space.
+    """The command prefix the hook config spells, quoted for the host shell.
 
     A project-scoped config is committed, so it names the bare `graphify` command
     and PATH resolves it per machine; a user-scoped one names the resolved path.
     """
-    exe = _resolve_graphify_exe(project=project)
-    if " " in exe and not exe.startswith('"'):
-        exe = f'"{exe}"'
-    return exe
+    return _quote_hook_path(_resolve_graphify_exe(project=project))
 
 
 def _dsh_pretooluse_hooks(strict: bool, project: bool) -> "list[dict]":
@@ -2406,7 +2437,10 @@ def _dsh_overlay_rows(hooks_path: Path, *, project: bool) -> str:
         f"  - id: {_DSH_OVERLAY_ID}",
         f"    name: '{_DSH_BRIDGE_PACKAGE}'",
         "    config:",
-        f'      configPath: "{config_path}"',
+        # json.dumps emits a YAML double-quoted scalar and escapes an embedded
+        # quote, backslash or newline: $DSH_HOME decides this path, and an
+        # unescaped one would rewrite the row rather than name a file.
+        f"      configPath: {json.dumps(config_path)}",
     ]
     if project:
         lines.append("      projectDir: .")
@@ -2577,12 +2611,41 @@ def _dsh_bridge_report() -> dict[str, tuple[str, str]]:
     return report
 
 
+# A profile name is read from a directory name and then becomes an argv word -
+# and, on Windows, a word cmd.exe re-parses - so anything outside a plain path
+# segment is refused rather than handed to a shell.
+_DSH_PROFILE_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*\Z")
+
+
+def _dsh_usable_profiles(report: dict[str, tuple[str, str]]) -> list[tuple[str, str]]:
+    """The profiles whose installed bridge is new enough to mount."""
+    return [(name, version) for name, (state, version) in report.items()
+            if state == _DSH_BRIDGE_OK]
+
+
+def _dsh_blocking_profiles(report: dict[str, tuple[str, str]]) -> list[str]:
+    """The profiles whose installed bridge is not `ok`, so it cannot mount."""
+    return [name for name, (state, _version) in report.items()
+            if state != _DSH_BRIDGE_OK]
+
+
+def _dsh_bridge_detail(state: str, version: str) -> str:
+    """Why a profile cannot mount the pinned bridge, in one phrase."""
+    if state == _DSH_BRIDGE_STALE:
+        return f"{version} is older than the pinned {_DSH_BRIDGE_VERSION}"
+    if state == _DSH_BRIDGE_DECLARED:
+        return "declared in package.json, not installed on disk"
+    if state == _DSH_BRIDGE_MISSING:
+        return "not declared"
+    return "usable"
+
+
 def _dsh_activation_hint(profile: str | None = None) -> str:
     """The exact command that adds the pinned bridge to a profile."""
     return f"dsh plugin --profile {profile or '<name>'} add {_DSH_BRIDGE_SPEC}"
 
 
-def _print_dsh_activation(*, project: bool, overlay: Path) -> bool:
+def _report_dsh_bridge(*, project: bool, overlay: Path) -> bool:
     """Report bridge state and how to activate; True when the overlay can mount.
 
     Profiles are named rather than left as `<name>`: dsh boots one profile per
@@ -2593,8 +2656,7 @@ def _print_dsh_activation(*, project: bool, overlay: Path) -> bool:
         print(f"  {label:<17} ->  {value}")
 
     report = _dsh_bridge_report()
-    usable = [(name, version) for name, (state, version) in report.items()
-              if state == _DSH_BRIDGE_OK]
+    usable = _dsh_usable_profiles(report)
     print()
     _line("hook bridge", f"{_DSH_BRIDGE_SPEC} (pinned)")
     for name, version in usable:
@@ -2609,7 +2671,10 @@ def _print_dsh_activation(*, project: bool, overlay: Path) -> bool:
         elif state == _DSH_BRIDGE_DECLARED:
             _line("bridge unverified", f"dsh profile '{name}' declares "
                   f"{version or 'the bridge'} but has no installed copy")
-            print(f"  {'':<21}run: dsh plugin --profile {name} install")
+            # `install` would install whatever the profile declares - possibly
+            # the stale `latest` this report just called inert - so name the
+            # pinned add that doctor uses instead.
+            print(f"  {'':<21}run: {_dsh_activation_hint(name)}")
     if not usable:
         missing = [name for name, (state, _version) in report.items()
                    if state == _DSH_BRIDGE_MISSING]
@@ -2640,16 +2705,22 @@ def _dsh_read_text(path: Path) -> str:
         return ""
 
 
-def _dsh_hook_state(hooks_path: Path) -> "tuple[int, bool]":
-    """(graphify PreToolUse groups, graphify SessionStart group present)."""
+def _dsh_hooks_map(hooks_path: Path) -> dict | None:
+    """The `hooks` object of a dsh hooks.json, or None when it is not Claude-shaped."""
     try:
         settings = json.loads(_dsh_read_text(hooks_path))
     except json.JSONDecodeError:
-        return 0, False
+        return None
     if not isinstance(settings, dict):
-        return 0, False
+        return None
     hooks = settings.get("hooks")
-    if not isinstance(hooks, dict):
+    return hooks if isinstance(hooks, dict) else None
+
+
+def _dsh_hook_state(hooks_path: Path) -> "tuple[int, bool]":
+    """(graphify PreToolUse groups, graphify SessionStart group present)."""
+    hooks = _dsh_hooks_map(hooks_path)
+    if hooks is None:
         return 0, False
 
     def _has_guard(entries: object, needle: str) -> bool:
@@ -2676,12 +2747,8 @@ def _dsh_hook_state(hooks_path: Path) -> "tuple[int, bool]":
 
 def _dsh_strict_state(hooks_path: Path) -> bool:
     """Whether an existing graphify hook setup enables the one-shot deny."""
-    try:
-        settings = json.loads(_dsh_read_text(hooks_path))
-    except json.JSONDecodeError:
-        return False
-    hooks = settings.get("hooks") if isinstance(settings, dict) else None
-    if not isinstance(hooks, dict):
+    hooks = _dsh_hooks_map(hooks_path)
+    if hooks is None:
         return False
     for groups in hooks.values():
         if not isinstance(groups, list):
@@ -2710,7 +2777,7 @@ def _dsh_repair_bridge() -> bool:
         print("  cannot repair    ->  no dsh profile exists yet; run `dsh` once, then "
               "re-run `graphify dsh doctor --fix`")
         return False
-    blocking = [name for name, (state, _version) in report.items() if state != _DSH_BRIDGE_OK]
+    blocking = _dsh_blocking_profiles(report)
     if not blocking:
         return True
     exe = shutil.which("dsh")
@@ -2720,14 +2787,14 @@ def _dsh_repair_bridge() -> bool:
             print(f"    {_dsh_activation_hint(name)}")
         return False
     repaired = True
-    for name, (state, version) in report.items():
-        if state == _DSH_BRIDGE_OK:
+    for name in blocking:
+        state, version = report[name]
+        if not _DSH_PROFILE_NAME.match(name):
+            print(f"  cannot repair    ->  profile name {name!r} is not a plain path "
+                  "segment; add the bridge to it by hand", file=sys.stderr)
+            repaired = False
             continue
-        reason = {
-            _DSH_BRIDGE_STALE: f"{version} is older than the pinned {_DSH_BRIDGE_VERSION}",
-            _DSH_BRIDGE_DECLARED: "declared but not installed on disk",
-            _DSH_BRIDGE_MISSING: "not declared",
-        }[state]
+        reason = _dsh_bridge_detail(state, version)
         label = f"repair '{name}'"
         print(f"  {label:<21} ->  {reason}; dsh plugin --profile {name} add "
               f"{_DSH_BRIDGE_SPEC}")
@@ -2735,7 +2802,15 @@ def _dsh_repair_bridge() -> bool:
         if sys.platform == "win32" and exe.lower().endswith((".cmd", ".bat")):
             # CreateProcess cannot launch a batch shim; go through the command shell.
             command = [os.environ.get("COMSPEC", "cmd.exe"), "/c", *command]
-        if subprocess.run(command).returncode != 0:
+        try:
+            completed = subprocess.run(command)
+        except OSError as error:
+            # A shim that cannot be launched (missing interpreter, permission)
+            # is a repair that failed, not a crash out of the doctor.
+            print(f"  repair failed    ->  could not run {exe}: {error}", file=sys.stderr)
+            repaired = False
+            continue
+        if completed.returncode != 0:
             print(f"  repair failed    ->  `dsh plugin add` failed for profile '{name}'",
                   file=sys.stderr)
             repaired = False
@@ -2763,8 +2838,7 @@ def _dsh_diagnose(project_dir: Path) -> dict:
     mounts: list[str] = []
     incomplete = False
     report = _dsh_bridge_report()
-    usable = [(name, version) for name, (state, version) in report.items()
-              if state == _DSH_BRIDGE_OK]
+    usable = _dsh_usable_profiles(report)
 
     rows.append(("dsh home", str(_dsh_home())))
     rows.append(("profiles", ", ".join(sorted(report)) if report
@@ -2778,9 +2852,10 @@ def _dsh_diagnose(project_dir: Path) -> dict:
             rows.append((f"bridge '{name}'", f"{version} (stale: older than pinned "
                          f"{_DSH_BRIDGE_VERSION})"))
         elif state == _DSH_BRIDGE_DECLARED:
-            rows.append((f"bridge '{name}'", "declared in package.json, not installed on disk"))
+            rows.append((f"bridge '{name}'", _dsh_bridge_detail(state, version)))
         else:
-            rows.append((f"bridge '{name}'", f"not declared; {_dsh_activation_hint(name)}"))
+            rows.append((f"bridge '{name}'", f"{_dsh_bridge_detail(state, version)}; "
+                         f"{_dsh_activation_hint(name)}"))
 
     project_overlay = project_dir / ".dsh" / _DSH_OVERLAY_NAME
     home_patch = _dsh_home() / "cordis.patch.yml"
@@ -2819,7 +2894,10 @@ def _dsh_diagnose(project_dir: Path) -> dict:
         if not has_session:
             problems.append(f"{scope} hooks at {hooks_path} lack the graphify SessionStart hook")
         if not skill.exists():
-            warnings.append(f"{scope} skill absent at {skill}")
+            # The skill is what the agent reads; a mounted overlay without it
+            # points the guard at an agent that has no instructions, so this is
+            # a problem, not a warning the verdict can carry at exit 0.
+            problems.append(f"{scope} skill absent at {skill}")
 
     exe = shutil.which("graphify")
     rows.append(("graphify on PATH", exe or "not found"))
@@ -2842,7 +2920,8 @@ def _dsh_diagnose(project_dir: Path) -> dict:
         problems.append("both scopes mount graphify-hooks, so the guard runs twice per tool call")
 
     return {"rows": rows, "problems": problems, "warnings": warnings,
-            "mounts": mounts, "incomplete": incomplete, "usable": bool(usable)}
+            "mounts": mounts, "incomplete": incomplete, "usable": bool(usable),
+            "bridge": report}
 
 
 def _print_dsh_verdict(diagnosis: dict, project_dir: Path) -> None:
@@ -2886,8 +2965,12 @@ def _dsh_doctor(project_dir: Path | None = None, *, fix: bool = False) -> int:
         return 0 if not diagnosis["problems"] else 1
 
     repaired = False
-    if not diagnosis["usable"]:
-        repaired = _dsh_repair_bridge() or repaired
+    # Every profile is repaired, not only the case where none is usable: dsh
+    # boots one profile per run, so a stale sibling is still a launch that gets
+    # no guard even when another profile resolves the bridge.
+    if _dsh_blocking_profiles(diagnosis["bridge"]) or not diagnosis["bridge"]:
+        _dsh_repair_bridge()
+        repaired = True
     if not diagnosis["mounts"]:
         print(f"  {'repair wiring':<21} ->  writing the project scope (.dsh/)")
         _dsh_repair_wiring(project_dir, project=True)
@@ -2930,7 +3013,20 @@ def _dsh_other_scope_mount(project: bool, project_dir: Path) -> Path | None:
     return overlay if overlay.exists() else None
 
 
-def _dsh_wiring(
+def _dsh_require_active(active: bool) -> None:
+    """Fail the install when the overlay cannot mount a usable bridge.
+
+    dsh reads no hook file on its own, so a successful exit here would hide an
+    inert guard from scripts and users alike.
+    """
+    if active:
+        return
+    print("dsh install is NOT active yet: run `graphify dsh doctor --fix` to add the bridge, "
+          "then relaunch dsh", file=sys.stderr)
+    sys.exit(2)
+
+
+def _write_dsh_wiring(
     project_dir: Path, *, project: bool = False, strict: bool = False
 ) -> bool:
     """Write dsh's hook config and composition overlay; the skill is copied separately.
@@ -2943,7 +3039,7 @@ def _dsh_wiring(
     hooks_path = _dsh_hooks_path(project=project, project_dir=project_dir)
     _install_dsh_hooks(hooks_path, strict=strict, project=project)
     overlay = _install_dsh_overlay(project_dir, project=project, hooks_path=hooks_path)
-    active = _print_dsh_activation(project=project, overlay=overlay)
+    active = _report_dsh_bridge(project=project, overlay=overlay)
     other = _dsh_other_scope_mount(project, project_dir)
     if other:
         print(
@@ -2967,12 +3063,9 @@ def _dsh_install(
     """
     project_dir = project_dir or Path(".")
     _copy_skill_file("dsh", project=project, project_dir=project_dir)
-    active = _dsh_wiring(project_dir, project=project, strict=strict)
+    active = _write_dsh_wiring(project_dir, project=project, strict=strict)
     print()
-    if not active:
-        print("dsh install is NOT active yet: run `graphify dsh doctor --fix` to add the bridge, "
-              "then relaunch dsh", file=sys.stderr)
-        sys.exit(2)
+    _dsh_require_active(active)
     if strict:
         print("dsh will redirect the first raw source read or grep per session to the knowledge graph.")
     else:
