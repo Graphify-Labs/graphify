@@ -514,3 +514,15 @@ def test_cluster_digraph_conflicting_reciprocal_edges_match_copy():
     G.add_edge("c", "d", weight=10.0, confidence="EXTRACTED")
     G.add_edge("d", "c", weight=10.0, confidence="EXTRACTED")
     assert cluster(G) == cluster(G.to_undirected())
+
+
+def test_cluster_digraph_reciprocal_edges_with_array_like_metadata():
+    class _ArrayLike:
+        def __ne__(self, other):
+            raise ValueError("The truth value of an array is ambiguous")
+
+    G = nx.DiGraph()
+    G.add_edge("a", "b", weight=1.0, embedding=_ArrayLike())
+    G.add_edge("b", "a", weight=1.0, embedding=_ArrayLike())
+    G.add_edge("b", "c", weight=1.0)
+    assert cluster(G) == cluster(G.to_undirected())
