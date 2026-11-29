@@ -1133,11 +1133,54 @@ def _node_disambiguation_source_key(node: dict, root: Path) -> str:
         return _source_key(source_file, root)
     return _source_key(str(node.get("origin_file", "")), root)
 
+def _retarget_imports_to_context_file_nodes(
+    nodes: list[dict],
+    edges: list[dict],
+    root: Path,
+    context_nodes: "list[dict] | None",
+) -> None:
+    """Point imports of out-of-batch files at those files' persisted file-node ids.
+
+    Only edges carrying the transient ``target_file`` stamp are touched, and
+    only when the stamped file has no node in this batch and exactly one
+    persisted file node, so nothing is guessed.
+    """
+    if not context_nodes:
+        return
+    batch_sources = {_node_disambiguation_source_key(node, root) for node in nodes}
+    file_ids: dict[str, set[str]] = {}
+    for node in context_nodes:
+        source = str(node.get("source_file") or "")
+        nid = node.get("id")
+        if not source or not isinstance(nid, str) or node.get("label") != Path(source).name:
+            continue
+        key = _source_key(source, root)
+        if key and key not in batch_sources:
+            file_ids.setdefault(key, set()).add(nid)
+    if not file_ids:
+        return
+    from graphify.extract import _file_node_id
+
+    for edge in edges:
+        target_file = edge.get("target_file")
+        if not target_file or edge.get("relation") not in ("imports", "imports_from", "re_exports", "references"):
+            continue
+        key = _source_key(str(target_file), root)
+        ids = file_ids.get(key)
+        if not ids or len(ids) != 1:
+            continue
+        # Only the file-level edge: a symbol import (`import { a } from
+        # './index'`) carries the same stamp but targets the symbol.
+        if edge.get("target") == _file_node_id(Path(key)):
+            edge["target"] = next(iter(ids))
+
+
 def _disambiguate_colliding_node_ids(
     nodes: list[dict],
     edges: list[dict],
     raw_calls: list[dict],
     root: Path,
+    context_nodes: "list[dict] | None" = None,
 ) -> None:
     """Rewrite only colliding node IDs, using source path as the disambiguator.
 
@@ -1146,7 +1189,16 @@ def _disambiguate_colliding_node_ids(
     source_files. Those are the *same* module, not distinct same-named symbols,
     so they must collapse to one shared node — disambiguating them by path would
     scatter a single module across N file-qualified duplicates.
+
+    ``context_nodes`` are the persisted nodes of files an incremental run does
+    not re-extract. A full build salts ``foo.h``'s file node to ``foo_h_foo``
+    because ``foo.c`` also yields ``foo``; when only an includer is
+    re-extracted, neither file is in this batch, so nothing collides here and
+    the include would stay on the bare ``foo`` a full build never uses. An
+    import edge whose stamped target file is outside the batch therefore takes
+    the id that file's file node already has.
     """
+    _retarget_imports_to_context_file_nodes(nodes, edges, root, context_nodes)
     by_id: dict[str, list[dict]] = {}
     # Files whose copy of a node an earlier merge folded into it (Go, #5304). Their
     # edges still name the shared pre-salt id keyed by their OWN path, so they must
