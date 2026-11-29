@@ -12757,6 +12757,7 @@ def extract(
         root = anchor_root
     elif cache_root is not None:
         root = cache_root
+    walked_root = Path(os.path.abspath(root))
     root = root.resolve()
     if resolution_context_nodes:
         expanded = _cpp_reconciliation_paths(paths, resolution_context_nodes, root)
@@ -13273,6 +13274,12 @@ def extract(
             _resolve_memo[key] = hit
         return hit
 
+    def _walked(p: str | Path) -> Path:
+        path = Path(os.path.abspath(p))
+        if walked_root != root and path.is_relative_to(walked_root):
+            return root / path.relative_to(walked_root)
+        return path
+
     _remap_seen: set[Path] = set()
     for _p in paths:
         try:
@@ -13377,25 +13384,28 @@ def extract(
         if _raw_sp != _sp:
             _remap_seen.add(_raw_sp)
             remap_paths.append(_raw_sp)
+    real_paths = {_walked(path) for path in remap_paths if _walked(path) == _resolved(path)}
     for path in remap_paths:
         old_id = _make_id(str(path))
+        walked = _walked(path)
+        path_abs = _resolved(path)
         try:
-            rel = path.relative_to(root)
+            path_abs.relative_to(root)
         except ValueError:
-            try:
-                rel = _resolved(path).relative_to(root)
-            except ValueError:
-                continue
+            continue
+        try:
+            rel = walked.relative_to(root)
+        except ValueError:
+            rel = path_abs.relative_to(root)
         new_id = _file_node_id(rel)
         if old_id != new_id:
             id_remap[old_id] = new_id
-            id_owner.setdefault(old_id, set()).add(_resolved(path))
-        # Also register the absolute-resolved form of the file-level id so
-        # alias/workspace import targets (resolved via .resolve()) remap to
-        # canonical instead of orphaning (#1529).
-        path_abs = _resolved(path)
+            id_owner.setdefault(old_id, set()).add(path_abs)
+        # A link must not claim the resolved ID or stem of an indexed target.
+        # Keep the resolved spelling when there is no separately indexed owner.
+        owns_resolved = walked == path_abs or path_abs not in real_paths
         old_id_abs = _make_id(str(path_abs))
-        if old_id_abs != new_id:
+        if owns_resolved and old_id_abs != new_id:
             id_remap[old_id_abs] = new_id
             id_owner.setdefault(old_id_abs, set()).add(path_abs)
         old_prefs: list[tuple[str, str]] = []
@@ -13403,7 +13413,12 @@ def extract(
         if old_pref != new_id:
             old_prefs.append((old_pref, new_id))
         old_pref_abs = _file_node_id(path_abs)
-        if old_pref_abs != new_id and old_pref_abs != old_pref:
+        if not owns_resolved:
+            # Cached results can retain the absolute spelling of the alias.
+            alias_pref = _file_node_id(walked)
+            if alias_pref != new_id and alias_pref != old_pref:
+                old_prefs.append((alias_pref, new_id))
+        if owns_resolved and old_pref_abs != new_id and old_pref_abs != old_pref:
             old_prefs.append((old_pref_abs, new_id))
         # An ObjC category (`Foo+Cat.h`) keys its class node and methods off the
         # BASE stem `Foo`, so they fold into `Foo.h`'s class (#1556). Those ids
@@ -13415,7 +13430,7 @@ def extract(
             base_rel = _objc_category_base_stem(rel_stem)
             if base_rel != rel_stem:
                 new_base = _make_id(base_rel)
-                for _form in (path, path_abs):
+                for _form in ((path, path_abs) if owns_resolved else (path,)):
                     old_base = _make_id(_objc_category_base_stem(_file_stem(_form)))
                     if old_base != new_base and (old_base, new_base) not in old_prefs:
                         old_prefs.append((old_base, new_base))
@@ -13427,7 +13442,10 @@ def extract(
         # (#2243). Register the suffixed forms, preserving the extension tail
         # exactly as the prefix remap yields for in-batch entry nodes
         # (`c.sh` -> `c_sh__entry`): new prefix + the tail of the minted id.
-        for _old, _pref in ((old_id, old_pref), (old_id_abs, old_pref_abs)):
+        entry_forms = [(old_id, old_pref)]
+        if owns_resolved:
+            entry_forms.append((old_id_abs, old_pref_abs))
+        for _old, _pref in entry_forms:
             if not _old.startswith(_pref):
                 continue
             _entry_new = new_id + _old[len(_pref):] + "__entry"
@@ -13435,12 +13453,13 @@ def extract(
             if _entry_old != _entry_new:
                 id_remap.setdefault(_entry_old, _entry_new)
         if old_prefs:
-            prefix_remap[path_abs] = old_prefs
-        # Absolute form first: it is the longest, so prefix decomposition can
-        # try forms in order without a shorter form shadowing it.
-        stem_forms[path_abs] = (
-            new_id, [old_pref_abs, old_pref, new_id]
-        )
+            prefix_remap[walked] = old_prefs
+            if owns_resolved:
+                prefix_remap[path_abs] = old_prefs
+        prefixes = [old_pref_abs, old_pref, new_id] if owns_resolved else [old_pref, new_id]
+        stem_forms[walked] = (new_id, prefixes)
+        if owns_resolved:
+            stem_forms[path_abs] = (new_id, prefixes)
     # A key is contested when a node of a different file carries it as one of that
     # file's OWN symbol ids (id starts with a stem prefix of its file). ``held`` lists
     # the files that carry such a node. Every other key renames exactly as before
@@ -13450,7 +13469,7 @@ def extract(
     for _n in all_nodes:
         _k, _sf = _n.get("id"), _n.get("source_file")
         if _k in id_remap and _k in id_owner and _sf and _resolved(_sf) not in id_owner[_k]:
-            _forms = stem_forms.get(_resolved(_sf))
+            _forms = stem_forms.get(_walked(_sf)) or stem_forms.get(_resolved(_sf))
             if _forms and any(_k.startswith(_f + "_") for _f in _forms[1]):
                 contested.add(_k)
                 held.setdefault(_k, set()).add(_resolved(_sf))
@@ -13535,7 +13554,9 @@ def extract(
             if n.get("type") == "package":
                 continue
             try:
-                entry = prefix_remap.get(_resolved(sf))
+                entry = prefix_remap.get(_walked(sf))
+                if entry is None and _resolved(sf) not in real_paths:
+                    entry = prefix_remap.get(_resolved(sf))
             except Exception:
                 continue
             if entry is None:
@@ -13646,7 +13667,7 @@ def extract(
 
         def _decompose(target: str, tf: str) -> "tuple[str, str] | None":
             try:
-                forms = stem_forms.get(_resolved(tf))
+                forms = stem_forms.get(_walked(tf)) or stem_forms.get(_resolved(tf))
             except (OSError, RuntimeError):
                 return None
             if not forms:
@@ -14250,6 +14271,12 @@ def extract(
                 candidate for candidate in candidates
                 if _js_source_path(nid_to_source_file.get(candidate, ""), root) in python_import_files
             ]
+            direct_matches = [
+                candidate for candidate in candidates
+                if _walked(root / nid_to_source_file.get(candidate, "")) in python_import_files
+            ]
+            if direct_matches:
+                candidates = direct_matches
         if rc.get("language") == "go":
             candidates = [candidate for candidate in candidates if candidate not in _method_nids]
         if not candidates:
@@ -14709,12 +14736,10 @@ def extract(
         # compound ids as _make_id(_file_stem(path), name), so a node-less
         # absolute-derived endpoint arrives as <stem-key>_<symbol> and only
         # the stem prefix can identify the file it came from (#2262).
-        keys = tuple({
-            _make_id(str(sf_path)),
-            _make_id(str(sf_resolved)),
-            _make_id(_file_stem(sf_path)),
-            _make_id(_file_stem(sf_resolved)),
-        })
+        key_set = {_make_id(str(sf_path)), _make_id(_file_stem(sf_path))}
+        if _walked(sf_path) == sf_resolved or sf_resolved not in real_paths:
+            key_set.update({_make_id(str(sf_resolved)), _make_id(_file_stem(sf_resolved))})
+        keys = tuple(key_set)
         entry = (new_sf, canonical_id, keys)
         _sf_forms[sf] = entry
         return entry

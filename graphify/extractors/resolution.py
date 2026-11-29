@@ -1367,8 +1367,19 @@ def _apply_symbol_resolution_facts(
             edge.pop("_require_target_file", None)
         return
 
-    path_by_resolved = {_resolve_cached(path): path for path in paths}
-    source_file_id = {_resolve_cached(path): _make_id(str(path)) for path in paths}
+    path_by_resolved: dict[Path, Path] = {}
+    real_inputs: set[Path] = set()
+    alias_targets: set[Path] = set()
+    for path in paths:
+        resolved = _resolve_cached(path)
+        if _resolve_cached(path.parent) / path.name == resolved:
+            real_inputs.add(resolved)
+            path_by_resolved[resolved] = path
+        else:
+            alias_targets.add(resolved)
+            path_by_resolved.setdefault(resolved, path)
+    coindexed_targets = alias_targets & real_inputs
+    source_file_id = {resolved: _make_id(str(path)) for resolved, path in path_by_resolved.items()}
 
     def reexport_file_target(path: Path) -> tuple[str, str]:
         resolved = _resolve_cached(path)
@@ -1429,9 +1440,14 @@ def _apply_symbol_resolution_facts(
     for node in nodes:
         if (node.get("metadata") or {}).get("kind") in ("type_alias_method", "ts_scoped_callable"):
             continue
-        source_path = _js_source_path(str(node.get("source_file", "")), root)
+        source_file = str(node.get("source_file", ""))
+        source_path = _js_source_path(source_file, root)
         if source_path is None:
             continue
+        if source_path in coindexed_targets:
+            walked_file = root / source_file
+            if _resolve_cached(walked_file.parent) / walked_file.name != source_path:
+                continue  # A co-indexed alias does not own the target's symbols.
         raw_label = str(node.get("label", "")).strip()
         label = raw_label.strip("()").lstrip(".")
         if not label or not node.get("id"):
