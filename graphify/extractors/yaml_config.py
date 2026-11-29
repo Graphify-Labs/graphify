@@ -16,6 +16,7 @@ key:value data bundle) is skipped so it does not mint up to 500 orphan nodes
 from __future__ import annotations
 
 import os
+import re
 from pathlib import Path
 from typing import Any
 
@@ -233,18 +234,46 @@ def _run_defaults(mapping_node: Any) -> tuple[object, object]:
     return shell_val, wd_val
 
 
-def _runs_on_is_windows(node: Any) -> bool:
-    """True when ``runs-on`` explicitly selects a Windows runner."""
+def _runs_on_defaults_to_bash(node: Any) -> bool:
+    """True when ``runs-on`` literally selects a non-Windows runner with no expressions."""
     import yaml  # type: ignore
 
+    _non_os_labels = frozenset({"self-hosted", "x64", "x86", "arm", "arm64"})
+
+    def _valid_non_windows_label(label_node: Any) -> str | None:
+        val = _scalar_str(label_node)
+        if not val:
+            return None
+        cleaned = val.strip().casefold()
+        if not cleaned or "$" in cleaned:
+            return None
+        if cleaned.startswith("windows") or "windows" in re.split(r"[-_/\s]+", cleaned):
+            return None
+        return cleaned
+
     if isinstance(node, yaml.ScalarNode):
-        val = _scalar_str(node)
-        return bool(val and val.strip().casefold().startswith("windows"))
+        label = _valid_non_windows_label(node)
+        return label is not None and label not in _non_os_labels
     if isinstance(node, yaml.SequenceNode):
+        if not node.value:
+            return False
+        labels: list[str] = []
         for item in node.value:
-            val = _scalar_str(item)
-            if val and val.strip().casefold().startswith("windows"):
-                return True
+            label = _valid_non_windows_label(item)
+            if label is None:
+                return False
+            labels.append(label)
+        return any(label not in _non_os_labels for label in labels)
+    if isinstance(node, yaml.MappingNode):
+        runs_map = {k: v for k, _kn, v in _mapping_pairs(node)}
+        if "group" in runs_map:
+            grp = _scalar_str(runs_map["group"])
+            if not grp or "$" in grp:
+                return False
+        labels_node = runs_map.get("labels")
+        if isinstance(labels_node, (yaml.ScalarNode, yaml.SequenceNode)):
+            return _runs_on_defaults_to_bash(labels_node)
+        return False
     return False
 
 
@@ -343,7 +372,7 @@ def _extract_workflow_run_edges(
                 job_shell, job_wd = _run_defaults(job_node)
                 eff_default_shell = wf_shell if job_shell is _UNSET else job_shell
                 eff_default_wd = wf_wd if job_wd is _UNSET else job_wd
-                default_is_bash = not _runs_on_is_windows(job_map.get("runs-on"))
+                default_is_bash = _runs_on_defaults_to_bash(job_map.get("runs-on"))
                 step_groups.append((steps_node, default_is_bash, eff_default_shell, eff_default_wd))
 
     collected_edges: list[dict] = []

@@ -759,3 +759,83 @@ def test_github_workflow_bash_shopt_flag_O(tmp_path):
         ("L7", check_sh.resolve()),
         ("L8", check_sh.resolve()),
     ]
+
+
+def test_github_workflow_unknown_or_matrix_runs_on_skips_default_bash(tmp_path):
+    """#5565: Expression-valued or unknown `runs-on` does not default `run:` to Bash."""
+    from graphify.extract import extract
+
+    wf = tmp_path / ".github" / "workflows"
+    scripts = tmp_path / "scripts"
+    wf.mkdir(parents=True)
+    scripts.mkdir()
+    check_sh = _write(scripts / "check.sh", "#!/usr/bin/env bash\necho ok\n")
+
+    ci = _write(
+        wf / "matrix.yml",
+        "name: matrix\n"
+        "on: push\n"
+        "jobs:\n"
+        "  matrix_scalar:\n"
+        "    runs-on: ${{ matrix.os }}\n"
+        "    steps:\n"
+        "      - run: bash scripts/check.sh\n"
+        "  matrix_seq:\n"
+        "    runs-on: [self-hosted, \"${{ matrix.os }}\"]\n"
+        "    steps:\n"
+        "      - run: bash scripts/check.sh\n"
+        "  matrix_explicit_bash:\n"
+        "    runs-on: ${{ matrix.os }}\n"
+        "    steps:\n"
+        "      - shell: bash\n"
+        "        run: ./scripts/check.sh\n"
+        "  matrix_default_bash:\n"
+        "    runs-on: ${{ matrix.os }}\n"
+        "    defaults:\n"
+        "      run:\n"
+        "        shell: bash\n"
+        "    steps:\n"
+        "      - run: ./scripts/check.sh\n"
+        "  matrix_obj_expr:\n"
+        "    runs-on:\n"
+        "      group: runners\n"
+        "      labels: ${{ matrix.labels }}\n"
+        "    steps:\n"
+        "      - run: bash scripts/check.sh\n"
+        "  matrix_obj_win:\n"
+        "    runs-on:\n"
+        "      group: runners\n"
+        "      labels: windows-latest\n"
+        "    steps:\n"
+        "      - run: bash scripts/check.sh\n"
+        "  matrix_obj_linux:\n"
+        "    runs-on:\n"
+        "      group: runners\n"
+        "      labels: [self-hosted, linux]\n"
+        "    steps:\n"
+        "      - run: ./scripts/check.sh\n"
+        "  bare_self_hosted:\n"
+        "    runs-on: self-hosted\n"
+        "    steps:\n"
+        "      - run: bash scripts/check.sh\n"
+        "  arch_only_self_hosted:\n"
+        "    runs-on: [self-hosted, x64]\n"
+        "    steps:\n"
+        "      - run: bash scripts/check.sh\n"
+        "  partial_expr:\n"
+        "    runs-on: ubuntu-${{ matrix.ver }}\n"
+        "    steps:\n"
+        "      - run: bash scripts/check.sh\n"
+        "  missing_runs_on:\n"
+        "    steps:\n"
+        "      - run: bash scripts/check.sh\n",
+    )
+
+    result = extract([ci, check_sh], cache_root=tmp_path, root=tmp_path, parallel=False)
+    script_calls = sorted(
+        e["source_location"]
+        for e in result["edges"]
+        if e.get("relation") == "calls" and e.get("target") == "scripts_check_sh__entry"
+    )
+    assert script_calls == ["L16", "L23", "L41"]
+
