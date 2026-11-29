@@ -77,12 +77,12 @@ def _is_file_node(G: nx.Graph, node_id: str) -> bool:
     """
     attrs = G.nodes[node_id]
     label = attrs.get("label", "")
-    if not label:
+    if not isinstance(label, str) or not label:
         return False
     # File-level hub: label matches the actual source filename — bare basename OR
     # the directory-qualified form the #2032 disambiguation pass may assign.
     source_file = attrs.get("source_file", "")
-    if source_file:
+    if isinstance(source_file, str) and source_file:
         from graphify.build import _is_file_node_label
         if _is_file_node_label(label, source_file):
             return True
@@ -110,11 +110,13 @@ _JSON_NOISE_LABELS: frozenset[str] = frozenset({
 
 def _is_json_key_node(G: nx.Graph, node_id: str) -> bool:
     attrs = G.nodes[node_id]
-    src = (attrs.get("source_file") or "").lower()
-    if not src.endswith(".json"):
+    raw_src = attrs.get("source_file")
+    if not isinstance(raw_src, str) or not raw_src.lower().endswith(".json"):
         return False
-    label = (attrs.get("label") or "").strip().lower()
-    return label in _JSON_NOISE_LABELS
+    raw_label = attrs.get("label")
+    if not isinstance(raw_label, str):
+        return False
+    return raw_label.strip().lower() in _JSON_NOISE_LABELS
 
 
 def god_nodes(G: nx.Graph, top_n: int = 10,
