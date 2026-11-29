@@ -603,9 +603,7 @@ def _claude_pretooluse_hooks(strict: bool = False, project: bool = False) -> "li
     headroom over that while still two orders of magnitude below the
     unset default.
     """
-    exe = _resolve_graphify_exe(project=project)
-    if " " in exe and not exe.startswith('"'):
-        exe = f'"{exe}"'
+    exe = _quote_hook_path(_resolve_graphify_exe(project=project))
     read_cmd = f"{exe} hook-guard read" + (" --strict" if strict else "")
     search_cmd = f"{exe} hook-guard search" + (" --strict" if strict else "")
     return [
@@ -624,32 +622,43 @@ def _claude_sessionstart_hooks(project: bool = False) -> "list[dict]":
     Same command form and timeout as _claude_pretooluse_hooks; the command
     carries "hook-guard", so the install/uninstall filters recognise it.
     """
-    exe = _resolve_graphify_exe(project=project)
-    if " " in exe and not exe.startswith('"'):
-        exe = f'"{exe}"'
+    exe = _quote_hook_path(_resolve_graphify_exe(project=project))
     return [
         {"matcher": "compact",
          "hooks": [{"type": "command", "command": f"{exe} hook-guard compact", "timeout": 10}]},
     ]
 # Tokens that only ever appear in a command graphify itself writes: its
 # `hook-guard <search|read|gemini>` and `hook-check` subcommands. Legacy
-# (pre-#522) installs shipped an inline POSIX bash guard instead, whose command
-# always gated on graphify's own output dir, so that marker identifies it too.
-_GRAPHIFY_HOOK_SUBCOMMANDS = ("hook-guard", "hook-check")
-_GRAPHIFY_LEGACY_HOOK_MARKER = "graphify-out/"
+# installs shipped inline payloads instead, and their scaffolds - the POSIX
+# `[ -f graphify-out/graph.json ]` guard, the Windows-safe `case x in *) ...
+# graphify-out/ ... esac` wrapper, and Gemini's `python -c` guard - identify
+# them. The scaffold matters: a user command that merely reads graphify's
+# output dir is not graphify's.
+_GRAPHIFY_LEGACY_HOOK = re.compile(
+    r"graphify-out/graph\.json\s*\]"
+    r"|case\s+x\s+in\s+\*\).*graphify-out/"
+    r"|pathlib\.path\(['\"]graphify-out/graph\.json"
+)
 # The kinds `graphify hook-guard` actually dispatches on (`_run_hook_guard` in
 # cli.py) - the tail match below accepts exactly these words and nothing else.
 _GRAPHIFY_HOOK_KINDS = ("read", "search", "compact", "session", "gemini")
 
 # graphify's hook commands are `<executable> hook-guard <kind>` (optionally with
-# `--strict`) or `<executable> hook-check`, so the argv TAIL identifies the entry
-# on its own. The executable cannot: it is an absolute path at user scope and may
-# be a wrapper, a renamed binary, or a directory that moved between installs
-# (`pipx` -> `uv tool` -> homebrew), and identifying by the leading path meant a
-# re-install appended a second full set of hooks instead of replacing the first
-# (PR #5443 review, finding 2). A foreign command ending in exactly this private
-# subcommand shape is not something users write; a stale duplicate graphify guard
-# running twice on every tool call is what people do end up with.
+# `--strict`) or `<executable> hook-check`, where the executable is always a
+# command named `graphify`: the bare project-scope command, or a resolved path
+# from pip, a venv, pipx, uv tool or homebrew (`graphify.exe`, or a `.cmd`/`.bat`
+# shim, on Windows). The exact path is not part of the identity - it moves
+# between install methods, and matching it meant a re-install appended a second
+# full set of hooks instead of replacing the first (PR #5443 review, finding 2)
+# - but the executable's own name is. So the first shell word, quoted or not,
+# has to end in that name: matching the tail alone deleted a user's own command
+# that happened to end in the same words (`mytool hook-check`), and a foreign
+# tool that merely lives under a directory named `graphify` stays too.
+_GRAPHIFY_HOOK_EXE = re.compile(
+    r"""^(?:"(?:\\.|""|[^"\\])*[/\\])?(?:[^\s"']*[/\\])?graphify"""
+    r"""(?:\.(?:exe|com|bat|cmd))?"?(?=\s|$)"""
+)
+
 _GRAPHIFY_HOOK_TAIL = re.compile(
     r"\b(?:hook-guard\s+(?:" + "|".join(_GRAPHIFY_HOOK_KINDS) + r")|hook-check)"
     r"(?:\s+--?[^\s]+)*\s*$"
@@ -660,20 +669,18 @@ def _is_graphify_hook_command(command: str) -> bool:
     """True when a hook ``command`` string is one graphify installed.
 
     Matches graphify's own guard/check subcommands (current installs) by their
-    argv tail, whatever the executable is called, or the ``graphify-out/`` path
-    its pre-#522 inline bash guard gated on (legacy installs). Deliberately
-    command-scoped: the old ``"graphify" in str(group)`` match also caught an
-    unrelated group whose command path merely contained the word "graphify"
-    (#4359).
+    argv tail, but only when the command's first word - quoted or not - names
+    the graphify executable, or a pre-#522 inline guard by its own scaffold
+    (legacy installs). A command ending in our subcommand shape without the
+    executable is foreign, even when it carries a legacy scaffold, so
+    ``... && mytool hook-check`` is not ours. Deliberately command-scoped: the
+    old ``"graphify" in str(group)`` match also caught an unrelated group whose
+    command path merely contained the word "graphify" (#4359).
     """
     lowered = command.lower().strip()
     if _GRAPHIFY_HOOK_TAIL.search(lowered):
-        return True
-    if _GRAPHIFY_LEGACY_HOOK_MARKER in lowered:
-        return True
-    if "graphify" not in lowered:
-        return False
-    return any(sub in lowered for sub in _GRAPHIFY_HOOK_SUBCOMMANDS)
+        return bool(_GRAPHIFY_HOOK_EXE.search(lowered))
+    return bool(_GRAPHIFY_LEGACY_HOOK.search(lowered))
 
 
 def _is_graphify_hook_entry(entry: object) -> bool:
@@ -1228,9 +1235,7 @@ def _gemini_hook(project: bool = False) -> dict:
     A project-scoped install emits the bare command, since .gemini/settings.json
     is then committed and an installing machine's path is wrong there (#3129).
     """
-    exe = _resolve_graphify_exe(project=project)
-    if " " in exe and not exe.startswith('"'):
-        exe = f'"{exe}"'
+    exe = _quote_hook_path(_resolve_graphify_exe(project=project))
     return {
         "matcher": "read_file|list_directory",
         "hooks": [{"type": "command", "command": f"{exe} hook-guard gemini"}],
@@ -2212,13 +2217,10 @@ def _install_codex_hook(project_dir: Path, project: bool = False) -> None:
 
     existing = _read_settings_for_merge(hooks_path)
 
-    graphify_exe = _resolve_graphify_exe(project=project)
-    if " " in graphify_exe and not graphify_exe.startswith('"'):
-        # Mirror _claude_pretooluse_hooks/_gemini_hook: a resolved path with
-        # spaces must be quoted, or every shell that runs the hook command
-        # (Git Bash, cmd.exe, sh) word-splits it at the first space and the
-        # hook can never fire.
-        graphify_exe = f'"{graphify_exe}"'
+    # A resolved path with spaces or shell syntax must be quoted, or every
+    # shell that runs the hook command (Git Bash, cmd.exe, sh) word-splits it
+    # or expands it before the guard can fire.
+    graphify_exe = _quote_hook_path(_resolve_graphify_exe(project=project))
     hook_entry = {
         "hooks": {
             "PreToolUse": [
@@ -2301,22 +2303,34 @@ def _dsh_hooks_path(project: bool = False, project_dir: Path | None = None) -> P
     return _dsh_home() / "hooks.json"
 
 
+# Characters safe to leave unquoted in a hook command word on the shells the
+# hosts run hooks through. Anything else - whitespace, quotes, `$`, backticks,
+# `;`, `&`, globs, `%` - is something one of those shells acts on, so the path
+# is quoted even when it would word-split fine unquoted (PR #5443 review: an
+# unquoted `$` in a path expanded before the guard ran).
+_HOOK_PATH_SAFE = re.compile(r"[A-Za-z0-9_./:@+\-,]+")
+
+
 def _quote_hook_path(path: str) -> str:
     """Quote one executable path inside a hook command string.
 
     The hook config holds a single command string that the host runs through its
-    shell, so a path with a space word-splits unless it is quoted, and an embedded
-    quote would end the quoted word and let the rest of the path reach the shell
-    as code. Double quotes are read by POSIX shells, cmd.exe and PowerShell
-    alike; only the escape for an embedded quote differs, so pick the dialect the
-    running host will parse.
+    shell, so a path with a space word-splits unless it is quoted, and a path
+    carrying shell syntax expands or splits even without one. Double quotes
+    group the word and make `;`, `&` and globs literal; POSIX shells still
+    expand `$` and a backtick inside them, so escape those (and the two
+    characters double quotes treat specially) for a POSIX host. On Windows,
+    cmd.exe and PowerShell read double quotes but have no common escape for an
+    expanding `$`/`%` inside them; a Windows install path with those characters
+    is left to the host's own quoting. Only the escape for an embedded quote
+    differs between the platforms, so pick the dialect of the running host.
     """
-    if not re.search(r'[\s"]', path):
+    if _HOOK_PATH_SAFE.fullmatch(path):
         return path
     if sys.platform == "win32":
         inner = path.replace('"', '""')
     else:
-        inner = path.replace('"', '\\"')
+        inner = re.sub(r'([\\$`"])', r"\\\1", path)
     return f'"{inner}"'
 
 

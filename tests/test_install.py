@@ -1833,6 +1833,74 @@ def test_hook_commands_quote_a_spaced_resolved_exe(tmp_path, monkeypatch):
         assert _is_graphify_hook_command(command), command
 
 
+@pytest.mark.parametrize(
+    "resolved_exe",
+    [
+        "C:/tmp/gr$aphify/graphify.EXE",
+        "C:/tmp/gr`aphify/graphify.EXE",
+        "C:/tmp/gr;aphify/graphify.EXE",
+        "C:/tmp/gr&aphify/graphify.EXE",
+        "C:/tmp/50%/graphify.EXE",
+    ],
+)
+def test_hook_commands_quote_a_resolved_exe_with_shell_syntax(
+    tmp_path, monkeypatch, resolved_exe
+):
+    """PR #5443 review: a path with `$`, a backtick, `;`, `&` or `%` is shell
+    syntax to the host that runs the hook, so every host - not only dsh - quotes
+    it. Unquoted, the shell expands or splits the path before the guard runs."""
+    import json
+
+    from graphify.install import (
+        _claude_pretooluse_hooks,
+        _claude_sessionstart_hooks,
+        _dsh_pretooluse_hooks,
+        _dsh_sessionstart_hooks,
+        _gemini_hook,
+        _install_codex_hook,
+        _is_graphify_hook_command,
+        _quote_hook_path,
+    )
+
+    monkeypatch.setattr(
+        "graphify.install._resolve_graphify_exe", lambda project=False: resolved_exe
+    )
+    _install_codex_hook(tmp_path)
+    codex_doc = json.loads((tmp_path / ".codex" / "hooks.json").read_text(encoding="utf-8"))
+    groups = (
+        _claude_pretooluse_hooks()
+        + _claude_sessionstart_hooks()
+        + [_gemini_hook()]
+        + codex_doc["hooks"]["PreToolUse"]
+        + _dsh_pretooluse_hooks(strict=False, project=False)
+        + _dsh_sessionstart_hooks(project=False)
+    )
+
+    expected = _quote_hook_path(resolved_exe)
+    commands = [hook["command"] for group in groups for hook in group["hooks"]]
+    assert commands, "no hook command resolved"
+    for command in commands:
+        assert command.startswith(f"{expected} "), command
+        assert _is_graphify_hook_command(command), command
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX double-quote escaping")
+def test_hook_path_quoting_survives_posix_expansion(tmp_path):
+    """PR #5443 review: double quotes alone still let a POSIX shell expand `$`
+    and a backtick, and split on `;`/`&`. The quoted word must reach the shell
+    literal - proven by running it, not by shlex (which performs no expansion)."""
+    import subprocess
+
+    from graphify.install import _quote_hook_path
+
+    tricky = str(tmp_path / "we$ird`x;y&z" / "graphify")
+    quoted = _quote_hook_path(tricky)
+    out = subprocess.run(
+        ["sh", "-c", f"printf %s {quoted}"], capture_output=True, text=True, check=True
+    )
+    assert out.stdout == tricky
+
+
 # --- #3129: project-scoped installs must not embed a machine-absolute path ----
 #
 # `--project` writes hook config that the installer then tells the user to
