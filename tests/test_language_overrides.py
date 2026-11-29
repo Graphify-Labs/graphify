@@ -254,10 +254,12 @@ def test_a_remap_to_an_extension_without_an_extractor_yields_none():
     assert _get_extractor(Path("a.inc")) is None
 
 
-def test_classification_follows_the_declaration():
-    assert classify_file(Path("page.tpl")) is None  # unknown extension
+def test_classification_follows_the_declaration(tmp_path):
+    template = tmp_path / "page.tpl"
+    template.write_text("<h1>{$title}</h1>", encoding="utf-8")
+    assert classify_file(template) is FileType.DOCUMENT
     set_language_overrides({".tpl": ".php", ".txt": ".md"})
-    assert classify_file(Path("page.tpl")) is FileType.CODE
+    assert classify_file(template) is FileType.CODE
     assert classify_file(Path("notes.txt")) is FileType.DOCUMENT
 
 
