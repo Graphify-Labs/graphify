@@ -4318,8 +4318,22 @@ def _ts_destructured_name(pattern, source: bytes) -> tuple[str, str] | None:
     return None
 
 
+def _ts_write_operand(target: Node) -> Node:
+    """Peel parentheses and erased type syntax without reading type names as writes."""
+    while target.type in (
+        "parenthesized_expression", "as_expression", "type_assertion",
+        "non_null_expression", "satisfies_expression",
+    ):
+        children = [child for child in target.named_children if not child.is_extra]
+        if not children:
+            break
+        target = children[-1] if target.type == "type_assertion" else children[0]
+    return target
+
+
 def _ts_written_identifiers(target):
     """Read identifiers on the left of a write, including destructuring writes."""
+    target = _ts_write_operand(target)
     if target.type in ("identifier", "shorthand_property_identifier_pattern"):
         yield target
     elif target.type == "pair_pattern":
@@ -4330,14 +4344,15 @@ def _ts_written_identifiers(target):
         left = target.child_by_field_name("left")
         if left is not None:
             yield from _ts_written_identifiers(left)
-    elif target.type in ("object_pattern", "array_pattern", "rest_pattern",
-                         "parenthesized_expression"):
+    elif target.type in ("object_pattern", "array_pattern", "rest_pattern"):
         for child in target.named_children:
             yield from _ts_written_identifiers(child)
     elif target.type in ("member_expression", "subscript_expression"):
         base = target.child_by_field_name("object")
-        if base is not None and base.type == "identifier":
-            yield base
+        if base is not None:
+            base = _ts_write_operand(base)
+            if base.type == "identifier":
+                yield base
 
 
 def _ts_destructuring_facts(root, source: bytes) -> tuple[set[str], dict[str, list[Node]]]:
@@ -4361,11 +4376,13 @@ def _ts_destructuring_facts(root, source: bytes) -> tuple[set[str], dict[str, li
             target = node.child_by_field_name("left")
         elif node.type == "update_expression":
             target = node.child_by_field_name("argument")
-        elif node.type == "for_in_statement" and node.child_by_field_name("kind") is None:
-            target = node.child_by_field_name("left")
+        elif node.type == "for_in_statement":
+            kind = node.child_by_field_name("kind")
+            if kind is None or kind.type == "var":
+                target = node.child_by_field_name("left")
         if target is not None:
-            # A bare `for (name of values)` assigns to an outer binding.
-            # Starting at its LHS would mistake it for a loop declaration.
+            # Bare loop targets and `var` can assign to an enclosing binding.
+            # Starting at the LHS would mistake it for a loop-local declaration.
             potential_writes.append((target, node if node.type == "for_in_statement" else None))
 
     writes: dict[str, list[Node]] = {}

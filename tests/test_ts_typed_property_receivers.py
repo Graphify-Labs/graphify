@@ -314,6 +314,42 @@ function annotatedBinding(owner: ReadOwner) {
     assert calls == {("imported()", "decoy.ts", None, "retire()", "L48")}
 
 
+@pytest.mark.parametrize("write", [
+    "for (var owner of [replacement]) {}",
+    "for (var { replacement: owner } of [{ replacement }]) {}",
+    "{ owner = replacement; }",
+    "{ (owner as Owner) = replacement; }",
+    "{ (owner as Owner).run = replacement.run; }",
+    "{ (<Owner>owner).run = replacement.run; }",
+    "{ owner!.run = replacement.run; }",
+    "{ (owner satisfies Owner).run = replacement.run; }",
+])
+def test_destructured_typed_method_stays_unlinked_after_receiver_write(tmp_path, write):
+    calls = _calls(tmp_path, f"""\
+interface Owner {{ run(): void }}
+function invoke(owner: Owner, replacement: Owner) {{
+  {write}
+  const {{ run }} = owner;
+  run();
+}}
+""")
+    assert calls == set()
+
+
+def test_shadowed_loop_writes_preserve_destructured_typed_method(tmp_path):
+    calls = _calls(tmp_path, """\
+interface Owner { run(): void }
+function invoke(owner: Owner, replacement: Owner) {
+  for (let owner of [replacement]) { owner = replacement; }
+  for (const owner of [replacement]) {}
+  function nested() { for (var owner of [replacement]) {} }
+  const { run } = owner;
+  run();
+}
+""", confidence="INFERRED")
+    assert calls == {("invoke()", "caller.ts", "Owner", ".run()", "L7")}
+
+
 @pytest.mark.parametrize("use_watch", [False, True])
 def test_changed_destructured_callers_reuse_saved_type_facts(tmp_path, monkeypatch, use_watch):
     monkeypatch.setenv("GRAPHIFY_MAX_WORKERS", "1")
