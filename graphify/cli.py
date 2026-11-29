@@ -581,6 +581,78 @@ def _read_graph_for_extraction(graph_path: Path) -> dict | None:
         return None
     return data if isinstance(data, dict) else None
 
+def _placeholder_stale_sources(
+    graph_path: Path,
+    manifest_path: Path,
+    root: Path,
+    stale_sources: list[str],
+    emitted_sources: "set[str]",
+    rebuilt: "list[Path]",
+) -> set[str]:
+    """Stale graph sources that are placeholders a full build keeps, not deleted files.
+
+    An unresolved dynamic import (``import('left-pad')``) mints a node whose
+    source_file is the specifier. _stale_graph_sources reads that unscanned path
+    as deleted, so the prune dropped the node and the referrer's edge to it.
+    The rules are those of watch._referenced_unscanned_identities (#4161):
+
+    - a path that produced located nodes or any edge was a real file: pruned;
+    - otherwise it stays when this run's AST pass emitted it again;
+    - or when manifest.json (the deletion evidence, #1795) never listed it and
+      an edge from a file that is neither stale nor re-extracted points at it.
+
+    The last rule needs a manifest that lists a current source. Paths compare
+    root-relative and NFC-normalized (#2210).
+    """
+    from graphify.paths import nfc
+    if not stale_sources:
+        return set()
+    try:
+        root = Path(root).resolve()
+        graph = json.loads(graph_path.read_text(encoding="utf-8"))
+    except (OSError, RuntimeError, ValueError):
+        return set()
+    if not isinstance(graph, dict):
+        return set()
+    try:
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        manifest = None
+
+    def rel(value: str) -> str:
+        p = Path(value)
+        try:
+            value = (p if p.is_absolute() else root / p).resolve().relative_to(root).as_posix()
+        except (OSError, RuntimeError, ValueError):
+            pass
+        return nfc(value)
+
+    def source(record: object) -> str:
+        # Persisted state can be corrupt: skip what _stale_graph_sources skips.
+        value = record.get("source_file") if isinstance(record, dict) else None
+        return value if isinstance(value, str) else ""
+
+    stale = set(stale_sources)
+    nodes = [n for n in graph.get("nodes") or [] if source(n)]
+    edges = [e for e in graph.get("links", graph.get("edges")) or [] if source(e)]
+    owner = {n["id"]: source(n) for n in nodes if source(n) in stale and isinstance(n.get("id"), str)}
+    produced = {source(n) for n in nodes if source(n) in stale and n.get("source_location")}
+    produced |= {source(e) for e in edges if source(e) in stale}
+    emitted = {rel(s) for s in emitted_sources if isinstance(s, str) and s}
+    keep = {s for s in stale if rel(s) in emitted}
+
+    scanned = {rel(k) for k in manifest} if isinstance(manifest, dict) else set()
+    if scanned & {rel(source(n)) for n in nodes if source(n) not in stale}:
+        rebuilt_rel = {rel(str(p)) for p in rebuilt}
+        for edge in edges:
+            if source(edge) in stale or rel(source(edge)) in rebuilt_rel:
+                continue
+            for endpoint in (edge.get("source"), edge.get("target")):
+                placeholder = owner.get(str(endpoint))
+                if placeholder and rel(placeholder) not in scanned:
+                    keep.add(placeholder)
+    return keep - produced
+
 
 def _stale_graph_sources(
     graph_path: Path,
@@ -2174,7 +2246,7 @@ def dispatch_command(cmd: str) -> None:
             print("Usage: graphify hook [install|uninstall|status]", file=sys.stderr)
             sys.exit(1)
     elif cmd == "query":
-        _query_usage = "Usage: graphify query \"<question>\" [--dfs] [--no-doc-demotion] [--context C] [--seed X] [--budget N] [--depth N] [--graph path]"
+        _query_usage = "Usage: graphify query \"<question>\" [--dfs] [--no-doc-demotion] [--context C] [--seed X] [--no-tests] [--exclude REGEX] [--budget N] [--depth N] [--graph path]"
         if len(sys.argv) < 3:
             print(_query_usage, file=sys.stderr)
             sys.exit(1)
@@ -2203,6 +2275,8 @@ def dispatch_command(cmd: str) -> None:
         graph_path = _default_graph_path()
         context_filters: list[str] = []
         seeds: list[str] = []
+        exclusions: list[re.Pattern[str]] = []
+        no_tests = False
         args = sys.argv[3:]
         i = 0
         while i < len(args):
@@ -2243,6 +2317,21 @@ def dispatch_command(cmd: str) -> None:
                 except ValueError:
                     print("error: --depth must be an integer from 1 to 6", file=sys.stderr)
                     sys.exit(1)
+            elif args[i] == "--no-tests":
+                no_tests = True
+                i += 1
+            elif args[i] == "--exclude" or args[i].startswith("--exclude="):
+                _, separator, pattern = args[i].partition("=")
+                i += 1
+                if not separator and i < len(args) and not args[i].startswith("--"):
+                    pattern = args[i]
+                    i += 1
+                if not pattern:
+                    sys.exit("error: --exclude needs a source path regex")
+                try:
+                    exclusions.append(re.compile(pattern))
+                except re.error as exc:
+                    sys.exit(f"error: invalid --exclude regex: {exc}")
             elif args[i] == "--context" and i + 1 < len(args):
                 context_filters.append(args[i + 1])
                 i += 2
@@ -2302,6 +2391,17 @@ def dispatch_command(cmd: str) -> None:
             _rows = consumed_graph_rows(dict(_raw, links=_raw.get("links", [])))
             del _raw
             G = json_graph.node_link_graph(_rows, edges="links")
+            if no_tests or exclusions:
+                from graphify.paths import _is_test_path
+
+                excluded = []
+                for nid, node in G.nodes(data=True):
+                    source = str(node.get("source_file") or "").replace("\\", "/")
+                    if (no_tests and _is_test_path(source)) or any(rx.search(source) for rx in exclusions):
+                        excluded.append(nid)
+                if excluded:
+                    G.remove_nodes_from(excluded)
+                    G.graph.pop("_trigram_index", None)  # Saved postings describe the full graph.
             try:
                 if _legacy_ids:
                     print(
@@ -2527,6 +2627,76 @@ def dispatch_command(cmd: str) -> None:
             print("God nodes (most connected):")
             for rank, n in enumerate(gods, 1):
                 print(f"  {rank}. {_sanitize_label(str(n['label']))} - {n['degree']} edges")
+    elif cmd in ("cycles", "import-cycles", "import_cycles"):
+        from graphify.affected import load_graph
+        from graphify.analyze import find_import_cycles, format_import_cycles_text
+
+        graph_path = _default_graph_path()
+        max_length = 5
+        top_n = 20
+        as_json = "--json" in sys.argv
+        args = sys.argv[2:]
+        i = 0
+        while i < len(args):
+            if args[i] == "--graph" and i + 1 < len(args):
+                graph_path = args[i + 1]
+                i += 2
+            elif args[i].startswith("--graph="):
+                graph_path = args[i].split("=", 1)[1]
+                i += 1
+            elif args[i] == "--max-length" and i + 1 < len(args):
+                try:
+                    max_length = int(args[i + 1])
+                except ValueError:
+                    print("error: --max-length must be an integer", file=sys.stderr)
+                    sys.exit(1)
+                i += 2
+            elif args[i].startswith("--max-length="):
+                try:
+                    max_length = int(args[i].split("=", 1)[1])
+                except ValueError:
+                    print("error: --max-length must be an integer", file=sys.stderr)
+                    sys.exit(1)
+                i += 1
+            elif args[i] == "--top" and i + 1 < len(args):
+                try:
+                    top_n = int(args[i + 1])
+                except ValueError:
+                    print("error: --top must be an integer", file=sys.stderr)
+                    sys.exit(1)
+                i += 2
+            elif args[i].startswith("--top="):
+                try:
+                    top_n = int(args[i].split("=", 1)[1])
+                except ValueError:
+                    print("error: --top must be an integer", file=sys.stderr)
+                    sys.exit(1)
+                i += 1
+            else:
+                i += 1
+        if max_length < 1:
+            print("error: --max-length must be >= 1", file=sys.stderr)
+            sys.exit(1)
+        if top_n < 0:
+            print("error: --top must be >= 0", file=sys.stderr)
+            sys.exit(1)
+        gp = Path(graph_path).resolve()
+        if not gp.exists():
+            print(f"error: graph file not found: {gp}", file=sys.stderr)
+            sys.exit(1)
+        if gp.suffix != ".json":
+            print("error: graph file must be a .json file", file=sys.stderr)
+            sys.exit(1)
+        try:
+            G = load_graph(gp)
+        except Exception as exc:
+            print(f"error: could not load graph: {exc}", file=sys.stderr)
+            sys.exit(1)
+        cycles = find_import_cycles(G, max_cycle_length=max_length, top_n=top_n)
+        if as_json:
+            print(json.dumps(cycles, indent=2))
+        else:
+            print(format_import_cycles_text(cycles))
     elif cmd == "save-result":
         # graphify save-result --question Q --answer A [--type T] [--nodes N1 N2 ...]
         #                      [--outcome useful|dead_end|corrected] [--correction TEXT]
@@ -5221,7 +5391,7 @@ def dispatch_command(cmd: str) -> None:
                             "_cpp_type_bindings", "_cpp_include_positions", "_cpp_include_paths",
                             "_rust_impl_key", "_rust_declaration_count",
                             "_ts_public_twin", "_py_property", "_java_ret", "_java_type",
-                            "_ts_fields", "_ts_static_fields",
+                            "_ts_fields", "_ts_static_fields", "_ts_property_shape",
                             "_py_fixture", "_py_return_type", "_go_fields",
                             "_go_package_path",
                         ):
@@ -5340,6 +5510,15 @@ def dispatch_command(cmd: str) -> None:
             # Only extract() reads the resolution context; free it before the
             # semantic pass and graph build.
             del ast_kwargs
+        # An unresolved `import()` target is a node whose source_file is the
+        # specifier; _stale_graph_sources reads that unscanned path as deleted.
+        # Keep the placeholders a full build keeps out of the prune (#4161).
+        if graph_stale_sources and existing_graph_path.exists():
+            _placeholders = _placeholder_stale_sources(
+                existing_graph_path, manifest_path, target, graph_stale_sources,
+                {n.get("source_file") for n in ast_result.get("nodes", [])}, code_files,
+            )
+            graph_stale_sources = [s for s in graph_stale_sources if s not in _placeholders]
         stages.mark("AST extract")
 
         # Semantic extraction on docs/papers/images. Check cache first.

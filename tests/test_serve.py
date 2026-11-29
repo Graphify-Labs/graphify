@@ -11,6 +11,7 @@ from networkx.readwrite import json_graph
 
 from graphify.serve import (
     _node_arg,
+    _int_arg,
     _strip_diacritics,
     _communities_from_graph,
     _score_nodes,
@@ -38,6 +39,7 @@ from graphify.serve import (
     _community_header,
     _search_tokens,
     _shortest_path_text,
+    _import_cycles_text,
 )
 
 
@@ -2394,6 +2396,25 @@ def test_who_calls_question_reaches_a_caller_in_another_repo():
     assert "Checkout" in text
 
 
+def test_int_arg_and_shortest_path_handle_null_arguments():
+    assert _int_arg({"depth": None}, "depth", 3, min_val=1, max_val=6) == 3
+    assert _int_arg({}, "depth", 3, min_val=1, max_val=6) == 3
+    assert _int_arg({"depth": 0}, "depth", 3, min_val=1, max_val=6) == 1
+    assert _int_arg({"depth": 99}, "depth", 3, min_val=1, max_val=6) == 6
+
+    out = _shortest_path_text(
+        _make_graph(),
+        {"source": "extract", "target": "build", "max_hops": None, "undirected": None},
+    )
+    assert "extract" in out and "build" in out
+def test_strip_diacritics_ascii_fast_path_and_unicode_folding():
+    assert _strip_diacritics("") == ""
+    assert _strip_diacritics("hello_world_123") == "hello_world_123"
+    assert _strip_diacritics(None) == ""
+    assert _strip_diacritics(123) == "123"
+    assert _strip_diacritics("café naïve résumé") == "cafe naive resume"
+
+
 def test_shortest_path_handles_mixed_int_and_str_node_ids():
     """Mixed int/str node IDs must not raise TypeError in _path_search_graph."""
     G = nx.DiGraph()
@@ -2412,3 +2433,33 @@ def test_shortest_path_handles_mixed_int_and_str_node_ids():
 
     undirected_out = _shortest_path_text(G, {"source": "gamma", "target": "alpha", "undirected": True})
     assert "gamma" in undirected_out and "alpha" in undirected_out
+def test_import_cycles_text_reports_cycles_and_respects_bounds():
+    G = nx.DiGraph()
+    G.add_node("a", label="a.py", source_file="a.py")
+    G.add_node("b", label="b.py", source_file="b.py")
+    G.add_node("c", label="c.py", source_file="c.py")
+    G.add_edge("a", "b", relation="imports_from", source_file="a.py")
+    G.add_edge("b", "a", relation="imports_from", source_file="b.py")
+    G.add_edge("b", "c", relation="imports_from", source_file="b.py")
+    G.add_edge("c", "a", relation="imports_from", source_file="c.py")
+
+    out = _import_cycles_text(G, {"max_cycle_length": 5, "top_n": 10})
+    assert "Import cycles (2 found):" in out
+    assert "a.py -> b.py -> a.py (length 2)" in out
+    assert "a.py -> b.py -> c.py -> a.py (length 3)" in out
+
+    bounded = _import_cycles_text(G, {"max_cycle_length": 2, "top_n": 10})
+    assert "Import cycles (1 found):" in bounded
+    assert "length 3" not in bounded
+
+    null_args = _import_cycles_text(G, {"max_cycle_length": None, "top_n": None})
+    assert "Import cycles (2 found):" in null_args
+
+    zero_top = _import_cycles_text(G, {"top_n": 0})
+    assert zero_top == "No circular import dependencies detected."
+
+    acyclic = nx.DiGraph()
+    acyclic.add_node("a", label="a.py", source_file="a.py")
+    acyclic.add_node("b", label="b.py", source_file="b.py")
+    acyclic.add_edge("a", "b", relation="imports_from", source_file="a.py")
+    assert _import_cycles_text(acyclic, {}) == "No circular import dependencies detected."

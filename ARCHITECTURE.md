@@ -12,6 +12,11 @@ Each stage lives in its own module and they communicate through plain Python dic
 
 ## Module responsibilities
 
+Bash script invocation edges can follow a single preceding top-level directory
+assignment in a path such as `bash "$ROOT/lib/job.sh"`. Extensionless targets
+need a Bash or sh shebang and a path operand. Bare commands are looked up on
+`PATH` by the shell, so Graphify does not bind them to same-named local scripts.
+
 Signatures below are the real ones - `tests/test_architecture_doc.py` imports every symbol named here, so this table cannot drift from the code.
 
 | Module | Entry point(s) | Input → Output |
@@ -122,6 +127,13 @@ sources at that point could stamp an edit made after detection even though the
 graph still describes the old bytes. A timestamp-only touch keeps the previous
 stamp, so later scans still compare content while the file has the touched mtime.
 
+JS/TS incremental symbol resolution reads export facts from live, unchanged
+modules reached by the fresh batch's imports and re-exports. It follows
+re-export chains and imports used by re-exported local bindings. Unchanged
+files supply resolver facts only, with their existing graph nodes and edges
+retaining source ownership. This lets a changed caller resolve through a
+barrel exactly as in a full build.
+
 Semantic response recovery requires one authoritative graph fragment. Multiple
 independent nonempty candidates or a top-level array of two or more fragments
 enter hollow-response retry; exhausted retries leave the files partial and
@@ -140,6 +152,16 @@ contained type IDs. Type metadata records a label-based `type_path`, including
 C# generic arity. Exported field tables use this path and namespace, not raw
 node IDs, to survive cache relocation and corpus ID remapping.
 
+Tree-sitter TypeScript 0.23 can parse generic tagged templates as comparisons
+or put their opening backtick in an error node. Extraction and import
+resolution share a compatibility pass for tags such as `sql<number>`, with
+the opening angle adjacent to an identifier or member expression. It
+verifies the type arguments against the generic-call
+grammar or against a parsed instantiation next to the error. It then blanks
+only the type arguments, preserving byte offsets and line breaks for the
+tag and its substitutions. Comparisons and unverified syntax keep their
+original source.
+
 TypeScript object type aliases own nodes for direct method signatures and
 properties with an explicit function type. This includes inline objects wrapped
 in an unqualified `Readonly` when the alias's scope does not shadow that name.
@@ -149,6 +171,15 @@ outside this extraction. These declarations can be reached through a resolved
 typed receiver and are excluded from bare call lookup. AST cache schema 58
 invalidates cached extractions that omitted function-typed properties.
 
+TypeScript named callables own directly declared function-valued `const`
+bindings. A directly returned object can also contribute methods from
+function-valued properties and method declarations with identifier keys.
+Their bodies own their call edges, including calls through imported aliases.
+Local bindings resolve in lexical scope and these nodes cannot serve as
+module imports or bare cross-file call targets. Anonymous callbacks retain
+their enclosing caller. The extractor records inline method definitions and
+leaves returned aliases and calls through factory instances to separate analysis.
+
 TypeScript also resolves a call through a local `const` initialized from one
 property of an explicitly typed parameter, including calls inside a closure.
 The parameter's annotation can be an object literal or a non-generic object
@@ -156,8 +187,16 @@ type alias in the same file, with the same unshadowed `Readonly` support.
 The property needs a direct, required signature with a simple type name that
 resolves to a same-file declaration or an unaliased named import. Receiver and
 parameter bindings follow lexical scope. The call links to the type's exact
-method as `INFERRED`. Destructuring, property chains and other type expressions
-are outside this rule. AST cache schema 58 refreshes the receiver facts.
+method as `INFERRED`.
+
+Direct calls such as `deps.port.inspect()` also follow property declarations
+from an explicitly typed parameter. The path can cross inline object types,
+named object aliases and interfaces. Each annotation resolves in the file
+that declares it, including named imports resolved through re-exports.
+Optional properties require an explicit non-null assertion at the hop.
+An unshadowed `Pick` with literal keys permits only selected properties.
+Computed properties, unresolved types, and ambiguous declarations leave
+the call unlinked. AST cache schema 59 refreshes these receiver facts.
 
 Java preserves package/import context for qualified receivers, typed
 locals/parameters/fields, casts, and declared factory returns. Nested member

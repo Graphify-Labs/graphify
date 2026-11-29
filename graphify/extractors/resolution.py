@@ -13,6 +13,7 @@ from graphify.extractors.base import (  # noqa: F401
     _read_text,
 )
 from graphify.extractors.python_scope import _python_param_shadow_checker
+from graphify.extractors.typescript_tags import _TS_TYPED_TAG_END_RE, mask_ts_tag_type_arguments
 from graphify.ids import normalize_id
 from graphify.rcfile import effective_suffix, get_language_overrides
 import functools
@@ -21,6 +22,7 @@ import json
 import os
 import re
 import sys
+from collections import deque
 
 
 _TSCONFIG_ALIAS_CACHE: dict[str, dict[str, list[str]]] = {}
@@ -1390,6 +1392,7 @@ def _apply_symbol_resolution_facts(
         return _make_id(str(stored)), str(stored)
 
     symbol_nodes: dict[tuple[Path, str], str] = {}
+    context_symbol_ids: set[str] = set()
     # Member nodes (`.method()` labels) share their bare name with top-level
     # symbols once the leading dot is stripped. A module can only re-export
     # top-level bindings, so a star-export walk must never bind an imported
@@ -1397,14 +1400,14 @@ def _apply_symbol_resolution_facts(
     # and never let a member shadow a same-named top-level symbol.
     member_symbol_keys: set[tuple[Path, str]] = set()
 
-    # Structural alias signatures are only members, never module bindings.
+    # Structural alias signatures and factory-local callables aren't module bindings.
     if resolution_context_nodes:
         _fresh_node_ids = {n.get("id") for n in nodes if n.get("id")}
         _fresh_paths = {_resolve_cached(p) for p in paths}
         for node in resolution_context_nodes:
             nid = node.get("id")
             if (not nid or nid in _fresh_node_ids
-                    or (node.get("metadata") or {}).get("kind") == "type_alias_method"):
+                    or (node.get("metadata") or {}).get("kind") in ("type_alias_method", "ts_scoped_callable")):
                 continue
             source_path = _js_source_path(str(node.get("source_file", "")), root)
             if source_path is None or source_path in _fresh_paths:
@@ -1421,9 +1424,10 @@ def _apply_symbol_resolution_facts(
             else:
                 member_symbol_keys.discard(key)
             symbol_nodes[key] = str(nid)
+            context_symbol_ids.add(str(nid))
 
     for node in nodes:
-        if (node.get("metadata") or {}).get("kind") == "type_alias_method":
+        if (node.get("metadata") or {}).get("kind") in ("type_alias_method", "ts_scoped_callable"):
             continue
         source_path = _js_source_path(str(node.get("source_file", "")), root)
         if source_path is None:
@@ -1624,16 +1628,16 @@ def _apply_symbol_resolution_facts(
     for namespace_fact in facts.namespace_exports:
         source_path = _resolve_cached(namespace_fact.file_path)
         target_path = _resolve_cached(namespace_fact.target_path)
-        namespace_id = ensure_symbol_node(
-            namespace_fact.file_path,
-            namespace_fact.exported_name,
-            namespace_fact.line,
-        )
         named_exports_by_file.setdefault(source_path, {})[
             namespace_fact.exported_name
         ] = (source_path, namespace_fact.exported_name)
         source_id = source_file_id.get(source_path)
         if source_id is not None:
+            namespace_id = ensure_symbol_node(
+                namespace_fact.file_path,
+                namespace_fact.exported_name,
+                namespace_fact.line,
+            )
             add_edge(
                 source_id,
                 namespace_id,
@@ -1766,7 +1770,7 @@ def _apply_symbol_resolution_facts(
                 _resolve_cached(export_fact.target_path),
             )
             export_sites.setdefault(site, []).append(export_fact)
-    owned_ids = {node.get("id") for node in nodes}
+    owned_ids = {node.get("id") for node in nodes} | context_symbol_ids
     for edge in edges:
         if edge.get("relation") != "re_exports" or edge.get("target") in owned_ids:
             continue
@@ -2143,19 +2147,26 @@ def _parse_js_tree(path: Path):
             import tree_sitter_javascript as tsjavascript
             language = Language(tsjavascript.language())
         parser = Parser(language)
-        return source, parser.parse(source).root_node
+        root = parser.parse(source).root_node
+        if suffix in (".ts", ".tsx", ".mts", ".cts"):
+            endings = list(_TS_TYPED_TAG_END_RE.finditer(source))
+            if endings and (normalized := mask_ts_tag_type_arguments(source, parser, root, endings)):
+                return normalized, parser.parse(normalized).root_node
+        return source, root
     except Exception:
         return None
 
-def _walk_js_tree(node):
+def _walk_js_tree(node, *, skip_ranges=()):
     # Pre-order walk with a TreeCursor, which skips building a ``.children``
     # list at every node. A cursor is bounded by the node it starts from, so
     # goto_parent() fails at ``node`` and a subtree walk never leaves it.
     cursor = node.walk()
     while True:
-        yield cursor.node
-        if cursor.goto_first_child():
-            continue
+        current = cursor.node
+        if not skip_ranges or (current.start_byte, current.end_byte) not in skip_ranges:
+            yield current
+            if cursor.goto_first_child():
+                continue
         while not cursor.goto_next_sibling():
             if not cursor.goto_parent():
                 return
@@ -2769,13 +2780,27 @@ _JS_FACT_NODE_TYPES = frozenset({
 })
 
 
-def _collect_js_symbol_resolution_facts(paths: list[Path], facts: _SymbolResolutionFacts) -> None:
+def _collect_js_symbol_resolution_facts(
+    paths: list[Path], facts: _SymbolResolutionFacts, *,
+    ts_callable_scopes: dict[Path, tuple[dict[str, tuple[int, int]], list[int]]] | None = None,
+    raw_calls: list[dict] | None = None,
+    exports_only: bool = False,
+) -> None:
     js_paths = [
         path for path in paths
         if effective_suffix(path) in _JS_CACHE_BYPASS_SUFFIXES
     ]
     if not js_paths:
         return
+    ts_callable_scopes = ts_callable_scopes or {}
+    scope_calls: dict[str, list[dict]] = {}
+    if ts_callable_scopes:
+        scoped_files = {str(path) for path in ts_callable_scopes}
+        for call in raw_calls or ():
+            source_file = call.get("source_file")
+            if (source_file in scoped_files and not call.get("is_member_call")
+                    and not call.get("indirect")):
+                scope_calls.setdefault(source_file, []).append(call)
 
     # One parse per file, dropped before the next: holding every file's source and syntax tree
     # across the passes held the whole corpus (1.9 GB on Next.js). Class-member uses still follow
@@ -2786,13 +2811,14 @@ def _collect_js_symbol_resolution_facts(paths: list[Path], facts: _SymbolResolut
         if parsed is None:
             continue
         source, root_node = parsed
+        candidates = root_node.named_children if exports_only else _walk_js_tree(root_node)
         indexed = [
-            node for node in _walk_js_tree(root_node)
+            node for node in candidates
             if node.type in _JS_FACT_NODE_TYPES
         ]
 
         for node in indexed:
-            if node.type == "export_statement":
+            if node.type == "export_statement" and not exports_only:
                 for name in _js_exported_declaration_names(node, source):
                     facts.declarations.append(
                         _SymbolDeclarationFact(path, name, node.start_point[0] + 1)
@@ -3003,10 +3029,15 @@ def _collect_js_symbol_resolution_facts(paths: list[Path], facts: _SymbolResolut
                     )
                 )
 
+        if exports_only:
+            continue
+        owned_bodies, local_offsets = ts_callable_scopes.get(path, ({}, []))
+        skip_ranges = set(owned_bodies.values())
+        skip_calls = set(local_offsets)
         for source_id, body in _js_top_level_function_bodies(path, root_node, source):
-            for node in _walk_js_tree(body):
+            for node in _walk_js_tree(body, skip_ranges=skip_ranges):
                 imported_name = _js_call_identifier(node, source)
-                if imported_name is None:
+                if imported_name is None or node.start_byte in skip_calls:
                     continue
                 facts.uses.append(
                     _SymbolUseFact(
@@ -3018,6 +3049,15 @@ def _collect_js_symbol_resolution_facts(paths: list[Path], facts: _SymbolResolut
                         node.start_point[0] + 1,
                     )
                 )
+
+        # The structural pass already walked each explicitly owned callable
+        # with its correct caller and filtered shadowed lexical bindings.
+        for call in scope_calls.get(str(path), ()):
+            if call["caller_nid"] in owned_bodies:
+                facts.uses.append(_SymbolUseFact(
+                    path, call["caller_nid"], call["callee"], "calls", "call",
+                    int(call["source_location"].removeprefix("L")),
+                ))
 
         stem = _file_stem(path)
         for node in indexed:
@@ -3622,6 +3662,67 @@ def _collect_python_symbol_resolution_facts(
                     )
                 )
 
+def _collect_js_reexport_context(
+    paths: list[Path], root: Path, nodes: list[dict], facts: _SymbolResolutionFacts,
+) -> None:
+    """Read export facts from unchanged modules reachable from the fresh batch."""
+    def export_targets(module: _SymbolResolutionFacts):
+        for export in module.exports:
+            if export.target_path is not None:
+                yield export.target_path
+        for export in (*module.star_exports, *module.namespace_exports):
+            yield export.target_path
+
+    pending = deque(import_fact.target_path for import_fact in facts.imports)
+    pending.extend(export_targets(facts))
+    if not pending:
+        return
+
+    root = _resolve_cached(root)
+    live_modules = set()
+    for node in nodes:
+        source = node.get("source_file")
+        # A file node is the live inventory entry, including barrels without
+        # any declarations of their own.
+        if not source or node.get("label") != Path(source).name:
+            continue
+        path = _js_source_path(source, root)
+        if path is not None and path.is_relative_to(root) and effective_suffix(path) in _JS_CACHE_BYPASS_SUFFIXES:
+            live_modules.add(path)
+    if not live_modules:
+        return
+
+    seen = {_resolve_cached(path) for path in paths}
+    while pending:
+        path = pending.popleft()
+        if path in seen or path not in live_modules:
+            continue
+        seen.add(path)
+        exports = _SymbolResolutionFacts()
+        _collect_js_symbol_resolution_facts([path], exports, exports_only=True)
+        pending.extend(export_targets(exports))
+
+        # A local re-export can name an imported binding, possibly through
+        # const aliases. Follow those imports without walking ordinary
+        # implementation dependencies of the unchanged module.
+        bindings = {export.local_name for export in exports.exports if export.local_name is not None}
+        aliases = {alias.alias: alias.target_name for alias in exports.aliases}
+        frontier = list(bindings)
+        for name in frontier:
+            alias_target = aliases.get(name)
+            if alias_target is not None and alias_target not in bindings:
+                bindings.add(alias_target)
+                frontier.append(alias_target)
+        imports = [entry for entry in exports.imports if entry.local_name in bindings]
+        pending.extend(entry.target_path for entry in imports)
+
+        facts.imports.extend(imports)
+        facts.aliases.extend(exports.aliases)
+        facts.exports.extend(exports.exports)
+        facts.star_exports.extend(exports.star_exports)
+        facts.namespace_exports.extend(exports.namespace_exports)
+
+
 def _augment_symbol_resolution_edges(
     paths: list[Path],
     nodes: list[dict],
@@ -3630,9 +3731,14 @@ def _augment_symbol_resolution_edges(
     ambiguous_python_modules: set[str] | None = None,
     resolution_context_nodes: list[dict] | None = None,
     raw_calls: list[dict] | None = None,
+    ts_callable_scopes: dict[Path, tuple[dict[str, tuple[int, int]], list[int]]] | None = None,
 ) -> None:
     facts = _SymbolResolutionFacts()
-    _collect_js_symbol_resolution_facts(paths, facts)
+    _collect_js_symbol_resolution_facts(
+        paths, facts, ts_callable_scopes=ts_callable_scopes, raw_calls=raw_calls,
+    )
+    if resolution_context_nodes:
+        _collect_js_reexport_context(paths, root, resolution_context_nodes, facts)
     _collect_python_symbol_resolution_facts(
         paths, root, facts,
         ambiguous_python_modules=ambiguous_python_modules,

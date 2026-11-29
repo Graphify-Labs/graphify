@@ -46,6 +46,7 @@ from graphify.rcfile import (
     set_language_overrides,
 )
 from graphify.extractors.engine import _cpp_is_header_guard, _js_import_is_type_only
+from graphify.extractors.typescript_tags import _TS_TYPED_TAG_END_RE, mask_ts_tag_type_arguments
 from graphify.extractors.base import (  # noqa: F401
     _LANGUAGE_BUILTIN_GLOBALS,
     _PYTHON_BUILTIN_NAMES,
@@ -2460,14 +2461,15 @@ _TS_QUALIFIED_IMPORT_TYPE_RE = re.compile(
 def _normalize_ts_tag_and_import_annotations(source: bytes, *, tsx: bool = False) -> bytes | None:
     """Repair two parser gaps without changing runtime expressions or byte offsets.
 
-    A typed tagged template with an object-array type and an import-qualified
-    generic type annotation are valid TypeScript, but this grammar can lose
-    later declarations. Mask only confirmed type syntax in a temporary parse;
-    the original source and line/byte positions remain untouched.
+    Typed tagged templates can be parsed as comparisons or cause a syntax
+    error. Import-qualified generic annotations can also hide later
+    declarations. Mask only confirmed type syntax for extraction, preserving
+    the original line and byte positions.
     """
+    endings = list(_TS_TYPED_TAG_END_RE.finditer(source))
     tags = list(_TS_TYPED_TAG_RE.finditer(source))
     imports = list(_TS_QUALIFIED_IMPORT_TYPE_RE.finditer(source))
-    if not tags and not imports:
+    if not endings and not tags and not imports:
         return None
     try:
         import tree_sitter_typescript as ts_typescript
@@ -2477,13 +2479,12 @@ def _normalize_ts_tag_and_import_annotations(source: bytes, *, tsx: bool = False
         original = parser.parse(source).root_node
     except Exception:
         return None
-    if not original.has_error:
-        return None
+    tagged_source = mask_ts_tag_type_arguments(source, parser, original, endings)
 
     # A missing token at the tagged template's backtick distinguishes the
     # grammar failure from a correctly parsed expression elsewhere in the file.
     missing = []
-    stack = [original]
+    stack = [original] if original.has_error and tags else []
     while stack:
         node = stack.pop()
         if node.is_missing:
@@ -2497,13 +2498,14 @@ def _normalize_ts_tag_and_import_annotations(source: bytes, *, tsx: bool = False
         if (backtick >= 0 and any(end <= pos <= backtick for pos in missing)
                 and _ts_import_is_code(original, match.start('tag'))):
             candidates.append((start, end, match.start('tag'), 'tag'))
-    for match in imports:
-        if _ts_import_is_code(original, match.start()):
-            candidates.append((match.start(), match.start('name'), match.start('name'), 'annotation'))
+    if original.has_error:
+        for match in imports:
+            if _ts_import_is_code(original, match.start()):
+                candidates.append((match.start(), match.start('name'), match.start('name'), 'annotation'))
     if not candidates:
-        return None
+        return tagged_source
 
-    masked = bytearray(source)
+    masked = bytearray(tagged_source or source)
     for start, end, _, _ in candidates:
         masked[start:end] = re.sub(rb'[^\r\n]', b' ', source[start:end])
     recovered = parser.parse(bytes(masked)).root_node
@@ -2521,8 +2523,8 @@ def _normalize_ts_tag_and_import_annotations(source: bytes, *, tsx: bool = False
                 break
             node = node.parent
     if not accepted:
-        return None
-    result = bytearray(source)
+        return tagged_source
+    result = bytearray(tagged_source or source)
     for start, end in accepted:
         result[start:end] = masked[start:end]
     return bytes(result)
@@ -3696,18 +3698,92 @@ def _blank_cpp_export_decl_macro(source: bytes, m: re.Match[bytes]) -> bytes:
     return b" " * len(m.group(0))
 
 
+def _cpp_comment_and_literal_spans(source: bytes) -> list[tuple[int, int]]:
+    """Return sorted spans occupied by C++ comments and literals."""
+    spans: list[tuple[int, int]] = []
+    pos = 0
+    while match := _CPP_CONDITIONAL_TOKEN_RE.search(source, pos):
+        pos = match.end()
+        token_text = match.group(0)
+
+        if match.group(1) is not None:
+            end = source.find(b")" + match.group(1) + b'"', pos)
+            pos = len(source) if end == -1 else end + len(match.group(1)) + 2
+            spans.append((match.start(), pos))
+            continue
+
+        if match.group(2) is not None:
+            directive_start = match.start()
+            directive_spans = []
+            for token in _CPP_DIRECTIVE_COMMENT_RE.finditer(token_text):
+                text = token.group(0)
+                if text[:1].isdigit():
+                    continue
+                start = directive_start + token.start()
+                end = directive_start + token.end()
+                directive_spans.append((token.start(), token.end()))
+                spans.append((start, end))
+
+            comment_start = token_text.find(b"/*")
+            while comment_start != -1:
+                if not any(start <= comment_start < end for start, end in directive_spans):
+                    start = directive_start + comment_start
+                    close = source.find(b"*/", start + 2)
+                    pos = len(source) if close == -1 else close + 2
+                    spans.append((start, pos))
+                    break
+                comment_start = token_text.find(b"/*", comment_start + 2)
+            continue
+
+        if token_text[:1].isdigit():
+            continue
+        if token_text.startswith((b'"', b"'")):
+            if any(
+                newline.group(0) == b"\r"
+                or newline.start() == 0
+                or token_text[newline.start() - 1] != ord(b"\\")
+                for newline in re.finditer(rb"\r\n|\r|\n", token_text)
+            ):
+                pos = match.start() + 1
+                continue
+        spans.append((match.start(), pos))
+
+    merged: list[tuple[int, int]] = []
+    for start, end in sorted(spans):
+        if merged and start <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], end))
+        else:
+            merged.append((start, end))
+    return merged
+
+
 def _normalize_cpp_export_macros(source: bytes) -> bytes:
     """Blank an export macro between ``class``/``struct`` and the type name,
-    and one leading a function or variable declaration (#5550).
+    and one leading a function or variable declaration (#5550). Matches inside
+    comments and string, char, or raw string literals are left unchanged.
 
     Single ALL-CAPS identifier macros (and stacked ones) are handled.
     Note: paren-attribute macros like ``__declspec(dllexport)`` and
     ``__attribute__((visibility("default")))`` are currently unsupported,
     as well as template specializations (e.g. ``template<> class MODULE_API Widget<int>``).
     """
+    if not (
+        _CPP_EXPORT_MACRO_RE.search(source)
+        or _CPP_EXPORT_DECL_MACRO_RE.search(source)
+    ):
+        return source
+
+    excluded_spans = _cpp_comment_and_literal_spans(source)
+    excluded_starts = [start for start, _ in excluded_spans]
+
+    def is_excluded(start: int) -> bool:
+        index = bisect_right(excluded_starts, start) - 1
+        return index >= 0 and start < excluded_spans[index][1]
 
     def repl(m: re.Match[bytes]) -> bytes:
         start = m.start()
+        if is_excluded(start):
+            return m.group(0)
 
         # Check if preceded by `(` (e.g. range-based for loop `for(class MACRO var: items)`)
         idx = start - 1
@@ -3736,10 +3812,15 @@ def _normalize_cpp_export_macros(source: bytes) -> bytes:
 
         return m.group(1) + bytes(blanked_macro) + m.group(3) + m.group(4)
 
+    # Both rewrites preserve byte lengths, so the original token spans stay valid.
     source = _CPP_EXPORT_MACRO_RE.sub(repl, source)
-    return _CPP_EXPORT_DECL_MACRO_RE.sub(
-        lambda m: _blank_cpp_export_decl_macro(source, m), source
-    )
+
+    def repl_decl(m: re.Match[bytes]) -> bytes:
+        if is_excluded(m.start()):
+            return m.group(0)
+        return _blank_cpp_export_decl_macro(source, m)
+
+    return _CPP_EXPORT_DECL_MACRO_RE.sub(repl_decl, source)
 
 
 _CPP_CONDITIONAL_TOKEN_RE = re.compile(
@@ -6884,7 +6965,7 @@ def _resolve_typescript_member_calls(
                 ts_fields_by_id.setdefault((str(n.get("id")), static), {}).setdefault(fname, ftype)
     has_legacy_receiver_evidence = bool(type_table_by_file or ts_fields_by_id)
     if not has_legacy_receiver_evidence and not any(
-        call.get("_ts_property_receiver")
+        call.get("_ts_property_receiver") or call.get("_ts_property_path")
         for result in per_file for call in result.get("raw_calls", ())
     ):
         return
@@ -6951,6 +7032,44 @@ def _resolve_typescript_member_calls(
             if isinstance(source, str) and isinstance(target, str):
                 symbol_imports_by_filenode.setdefault(source, set()).add(target)
 
+    def outer_file(nid: str) -> str | None:
+        file = file_of_node.get(nid)
+        enclosing: set[str] = set()
+        while file is not None and file in file_of_node and file not in enclosing:
+            enclosing.add(file)
+            file = file_of_node[file]
+        return file if file not in enclosing else None
+
+    def exact_property_type(reference, file: str | None) -> str | None:
+        if not isinstance(reference, (list, tuple)) or len(reference) != 2 or file is None:
+            return None
+        name, imported = reference
+        if not isinstance(name, str) or not isinstance(imported, bool):
+            return None
+        candidates = {nid for nid in type_def_nids.get(_key(name), ()) if node_by_id[nid].get("label") == name and (
+            nid in symbol_imports_by_filenode.get(file, ()) if imported else file_of_node.get(nid) == file
+        )}
+        return next(iter(candidates)) if len(candidates) == 1 else None
+
+    def property_path_receiver(property_path, caller: str):
+        shape, path = property_path
+        file = outer_file(caller)
+        for property_name, asserted in path:
+            if not isinstance(shape, dict):
+                owner = exact_property_type(shape, file)
+                if owner is None:
+                    return None
+                # Imports in a property annotation belong to its declaration's file.
+                file = outer_file(owner)
+                shape = node_by_id[owner].get("_ts_property_shape")
+            binding = shape.get(property_name) if isinstance(shape, dict) else None
+            if not isinstance(binding, list) or len(binding) != 2:
+                return None
+            optional, shape = binding
+            if not isinstance(optional, bool) or (optional and not asserted):
+                return None
+        return (shape, file) if exact_property_type(shape, file) else None
+
     # `class B extends A`: a field A declares is B's too. Bases are matched by
     # their node, else by a unique class of that label carrying fields.
     bases: dict[str, list[str]] = {}
@@ -6991,15 +7110,24 @@ def _resolve_typescript_member_calls(
         receiver = rc.get("receiver")
         callee = rc.get("callee")
         caller = rc.get("caller_nid")
-        if not receiver or not callee or not caller:
+        property_path = rc.get("_ts_property_path")
+        if not (receiver or property_path) or not callee or not caller:
             continue
         property_receiver = rc.get("_ts_property_receiver")
+        property_file = None
+        if property_path is not None:
+            hit = property_path_receiver(property_path, caller)
+            if hit is None:
+                continue
+            property_receiver, property_file = hit
         if property_receiver is None and not has_legacy_receiver_evidence:
             continue
         declaring_nid: str | None = None
         if property_receiver is not None:
-            type_name, property_type_imported = property_receiver
+            type_name, _ = property_receiver
             type_qualified = False
+        elif not receiver:
+            continue
         elif receiver[:1].isupper():
             type_name = receiver
             type_qualified = True  # the receiver names the type in source
@@ -7060,16 +7188,8 @@ def _resolve_typescript_member_calls(
         if property_receiver is not None:
             # Nested functions have a `contains` edge from their lexical
             # owner. Imports belong to the outermost file node.
-            enclosing: set[str] = set()
-            while caller_file in file_of_node and caller_file not in enclosing:
-                enclosing.add(caller_file)
-                caller_file = file_of_node[caller_file]
-            if caller_file is None:
-                continue
-            visible = [nid for nid in type_defs if node_by_id[nid].get("label") == type_name and (
-                nid in symbol_imports_by_filenode.get(caller_file, ()) if property_type_imported
-                else file_of_node.get(nid) == caller_file
-            )]
+            target = exact_property_type(property_receiver, property_file or outer_file(caller))
+            visible = [target] if target is not None else []
         else:
             visible = [nid for nid in type_defs if _visible(nid)]
         if len(visible) != 1:
@@ -12567,9 +12687,9 @@ def extract(
             `_callable_class` markers, #2438), and the member-call resolvers
             run by `run_language_resolvers` (#2437) — so a changed caller can
             still bind `foo()`, `obj.method()`, or `submit(handler)` to an
-            unchanged callee. They are never parsed, mutated, or returned;
-            raw_calls come only from `paths`, so only edges sourced by the
-            re-extracted files are emitted.
+            unchanged callee. JS/TS resolution may read unchanged modules for
+            export facts. Context nodes are never mutated or returned. Raw calls
+            come only from `paths`, so emitted edges are owned by re-extracted files.
         resolution_context_edges: structural resolver edges from the same
             unchanged corpus (#2437). These map receiver types to their methods
             and preserve inheritance evidence for language-specific resolvers.
@@ -13058,6 +13178,10 @@ def extract(
         ambiguous_python_modules=ambiguous_python_modules,
         resolution_context_nodes=resolution_context_nodes,
         raw_calls=all_raw_calls,
+        ts_callable_scopes={
+            path: (result["_ts_owned_callable_bodies"], result["_ts_local_call_offsets"])
+            for path, result in zip(paths, per_file) if result and result.get("_ts_owned_callable_bodies")
+        },
     )
 
     # Merge a header-declared class (and its methods) with its sibling-impl
@@ -13760,7 +13884,14 @@ def extract(
         sh_paths = [p for _, p in sh_pairs]
         try:
             all_edges.extend(
-                resolve_bash_source_edges(sh_results, sh_paths, root, existing_edges=all_edges)
+                resolve_bash_source_edges(
+                    sh_results,
+                    sh_paths,
+                    root,
+                    existing_edges=all_edges,
+                    context_nodes=resolution_context_nodes,
+                    context_edges=resolution_context_edges,
+                )
             )
         except Exception as exc:
             import logging
@@ -13845,7 +13976,7 @@ def extract(
         # an explicit interface implementation is called only through the interface.
         # TypeScript alias signatures require a typed receiver.
         if (is_csharp_constructor_node(n) or is_csharp_explicit_interface_node(n)
-                or (n.get("metadata") or {}).get("kind") == "type_alias_method"):
+                or (n.get("metadata") or {}).get("kind") in ("type_alias_method", "ts_scoped_callable")):
             continue
         raw = n.get("label", "")
         normalised = raw.strip("()").lstrip(".")
