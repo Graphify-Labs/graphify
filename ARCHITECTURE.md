@@ -113,6 +113,10 @@ removed, even when watchdog sends only a directory event.
 Markdown AST cache keys include frontmatter because extraction records
 page metadata and wikilinks. Semantic keys retain the body-only digest.
 
+Full AST extraction keeps co-indexed symlink aliases and their targets
+as distinct source identities. An explicit resolved import target
+uses the indexed real file when it is present.
+
 ## Extraction output schema
 
 `extracted_sources` authorizes replacement only for successful AST extractions
