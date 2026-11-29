@@ -4947,9 +4947,121 @@ def extract_lua(path: Path) -> dict:
     return _extract_generic(path, _LUA_CONFIG)
 
 
+# tree-sitter-swift 0.7.4 (the newest pin under ``>=0.7,<0.9``) reads a
+# contextual-modifier identifier used as a value after ``return`` in a
+# ``switch`` case body — ``return prefix + "a"``, ``return prefix.count`` —
+# as a declaration modifier waiting for a declaration. The ``switch``
+# collapses into ERROR nodes and the file is only partially extracted
+# (#5006). Grouping the identifier with parentheses is valid Swift and
+# restores a clean parse. The rewrite is kept only when it makes the
+# whole file parse cleanly; a file that already parses, or that still has
+# errors afterwards, is left untouched (the #3376 fail-closed contract).
+# Inserting parentheses is not byte-length preserving; reported locations
+# stay on the same line (``source_location`` is line-level).
+_SWIFT_ERROR_MODIFIER_TYPES = frozenset({
+    "function_modifier",
+    "property_modifier",
+    "inheritance_modifier",
+    "ownership_modifier",
+    "member_modifier",
+    "visibility_modifier",
+    "mutation_modifier",
+    "prefix",
+    "postfix",
+    "infix",
+    "open",
+    "final",
+    "public",
+    "private",
+    "internal",
+    "fileprivate",
+    "package",
+    "distributed",
+    "required",
+    "convenience",
+    "weak",
+    "unowned",
+    "mutating",
+    "nonmutating",
+    "override",
+    "optional",
+    "dynamic",
+    "nonisolated",
+    "isolated",
+    "static",
+    "class",
+    "inout",
+    "lazy",
+    "indirect",
+})
+
+
+def _swift_switch_modifier_ranges(root, source: bytes) -> list[tuple[int, int]]:
+    """Byte ranges of modifier tokens misread as declarations under ERROR nodes."""
+    ranges: list[tuple[int, int]] = []
+
+    def walk(node) -> None:
+        if (
+            node.parent is not None
+            and node.parent.type == "ERROR"
+            and (node.type.endswith("_modifier") or node.type in _SWIFT_ERROR_MODIFIER_TYPES)
+        ):
+            start, end = node.start_byte, node.end_byte
+            if 0 <= start < end <= len(source) and source[start:end].strip():
+                ranges.append((start, end))
+        for child in node.children:
+            walk(child)
+
+    walk(root)
+    # A wrapper node and its keyword child can share a range; keep one.
+    uniq: list[tuple[int, int]] = []
+    seen: set[tuple[int, int]] = set()
+    for span in ranges:
+        if span not in seen:
+            seen.add(span)
+            uniq.append(span)
+    return uniq
+
+
+def _normalize_swift_switch_modifier_idents(source: bytes) -> bytes | None:
+    """Wrap misread modifier identifiers in a switch case, or return None.
+
+    Returns the rewritten bytes only when the original parse has errors AND
+    the rewrite parses cleanly. Otherwise returns None so the caller uses
+    the file as-is.
+    """
+    try:
+        import tree_sitter_swift as ts_swift
+        from tree_sitter import Language, Parser
+    except ImportError:
+        return None
+    parser = Parser(Language(ts_swift.language()))
+    original = parser.parse(source)
+    if not original.root_node.has_error:
+        return None
+    spans = _swift_switch_modifier_ranges(original.root_node, source)
+    if not spans:
+        return None
+    # Insert from the end so earlier offsets stay valid.
+    rewritten = bytearray(source)
+    for start, end in sorted(spans, key=lambda s: s[0], reverse=True):
+        rewritten[start:end] = b"(" + rewritten[start:end] + b")"
+    fixed = bytes(rewritten)
+    if parser.parse(fixed).root_node.has_error:
+        return None
+    return fixed
+
+
 def extract_swift(path: Path) -> dict:
     """Extract classes, structs, protocols, functions, imports, and calls from a .swift file."""
-    return _extract_generic(path, _SWIFT_CONFIG)
+    try:
+        source = _read_source_bytes(path)
+    except OSError:
+        return _extract_generic(path, _SWIFT_CONFIG)
+    rewritten = _normalize_swift_switch_modifier_idents(source)
+    if rewritten is None:
+        return _extract_generic(path, _SWIFT_CONFIG)
+    return _extract_generic(path, _SWIFT_CONFIG, source_override=rewritten)
 
 
 # ── Julia extractor (custom walk) ────────────────────────────────────────────

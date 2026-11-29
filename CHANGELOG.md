@@ -2,6 +2,11 @@
 
 Full release notes with details on each version: [GitHub Releases](https://github.com/Graphify-Labs/graphify/releases)
 
+## Unreleased
+
+### Extractor fixes
+- **swift** a local whose name is a declaration modifier (`prefix`, `open`, `public`, …) used after `return` in a `switch` case body is no longer read as a modifier, so the file extracts fully instead of stopping at a syntax-parse error (#5006).
+
 ## 0.9.123 (2026-11-28)
 
 TypeScript, C++ and Bash extractor accuracy, incremental-extraction correctness, several new surfaces (an import-cycles tool, native plugin manifests, sharded semantic cache), and robustness/perf work across thirty community pull requests. The TypeScript, C++ and Bash changes alter extraction output, so the AST cache schema bumps (58 to 59) and those inputs re-extract on the first build after upgrading; everything else needs no rebuild.
