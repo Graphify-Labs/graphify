@@ -13149,6 +13149,12 @@ def _extract_generic(
                         # stays unresolved.
                         aliased = _ts_immutable_alias_target(ts_local_binding, callee_name, source)
                         if aliased is not None:
+                            # The alias lives in this scope; any lexical
+                            # resolution of the aliased name must start here,
+                            # not at the caller -- an inner caller with a
+                            # same-named nested function must not shadow the
+                            # initializer's real target (#5622 review).
+                            alias_scope = ts_local_binding
                             tgt_nid = ts_callable_scopes.bindings.get(ts_local_binding, {}).get(aliased)
                             if tgt_nid is None and aliased != callee_name:
                                 callee_name = aliased
@@ -13158,7 +13164,7 @@ def _extract_generic(
                                 # then the file-wide label map. Unresolved names
                                 # (imports) still reach raw_calls with the real
                                 # call-site location (#5613).
-                                curr_scope = caller_nid
+                                curr_scope = alias_scope
                                 while curr_scope:
                                     if curr_scope in lexical_nids_by_scope and aliased in lexical_nids_by_scope[curr_scope]:
                                         tgt_nid = lexical_nids_by_scope[curr_scope][aliased]

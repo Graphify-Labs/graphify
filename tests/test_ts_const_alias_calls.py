@@ -126,3 +126,38 @@ def test_alias_to_param_shadowing_same_named_function_stays_fail_closed(tmp_path
     }
     # The shadowed alias must not name the file-level function (or anything).
     assert not any(src == "prepare()" for src, _ in call_sites)
+
+
+def test_alias_call_inside_closure_with_same_named_nested_function(tmp_path: Path):
+    """An alias declared in an outer scope, called inside an inner function
+    that also declares a same-named nested function, must resolve the aliased
+    name from the alias's binding scope, not from the caller's (#5622 review,
+    round 2): the caller's lexical table would name the nested function, which
+    the alias's initializer never refers to."""
+    path = tmp_path / "closure.ts"
+    path.write_text(
+        "function save() {}\n"
+        "export function factory() {\n"
+        "  const persist = save;\n"
+        "  const inner = () => {\n"
+        "    function save() {}\n"
+        "    return persist();\n"
+        "  };\n"
+        "  return { inner };\n"
+        "}\n",
+        encoding="utf-8",
+    )
+
+    result = extract([path], root=tmp_path, cache_root=tmp_path / "cache")
+    labels = {node["id"]: node["label"] for node in result["nodes"]}
+    top_save = next(nid for nid, label in labels.items()
+                    if label == "save()" and "/" not in nid and "." not in nid)
+    call_sites = {
+        (labels[edge["source"]], edge["target"])
+        for edge in result["edges"]
+        if edge["relation"] == "calls"
+    }
+    edges_from_inner = [tgt for src, tgt in call_sites if src == "inner()"]
+    # The call resolves to the module-level save() -- the alias initializer's
+    # real target -- or fails closed; never to the nested inner save().
+    assert all(tgt == top_save for tgt in edges_from_inner)
