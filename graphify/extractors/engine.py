@@ -21,7 +21,7 @@ from graphify.extractors.python_scope import _python_param_names, _python_param_
 from graphify.extractors.resolution import _resolve_js_import_target, _walk_js_tree
 from graphify.security import sanitize_metadata
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from tree_sitter import Node
@@ -1741,6 +1741,48 @@ def _ts_lookup_key_name(key_node: Node, source: bytes) -> str | None:
     return _ts_decode_string_literal(named[0], source)
 
 
+_TsTypeEnv = dict[str, tuple["Node", dict[str, Any]]]
+
+
+def _ts_bind_type_arguments(
+    decl: Node,
+    type_args_node: Node | None,
+    caller_env: _TsTypeEnv,
+    source: bytes,
+) -> _TsTypeEnv | None:
+    """Bind supplied type arguments onto a generic TS declaration's type parameters."""
+    type_params_node = decl.child_by_field_name("type_parameters")
+    if (
+        type_params_node is None
+        or type_args_node is None
+        or type_params_node.has_error
+        or type_args_node.has_error
+    ):
+        return None
+    params = [p for p in type_params_node.named_children if p.type == "type_parameter"]
+    args = [a for a in type_args_node.named_children if not a.is_extra]
+    if not params or not args or len(args) > len(params):
+        return None
+    bound: _TsTypeEnv = {}
+    for i, param in enumerate(params):
+        name_node = param.child_by_field_name("name")
+        pname = _read_text(name_node, source) if name_node is not None else ""
+        if not pname:
+            return None
+        if i < len(args):
+            bound[pname] = (args[i], caller_env)
+        else:
+            default_node = param.child_by_field_name("value")
+            if default_node is None or default_node.has_error:
+                return None
+            default_children = [c for c in default_node.named_children if not c.is_extra]
+            if len(default_children) != 1:
+                return None
+            # Snapshot earlier bound parameters before inserting pname to avoid self-capture.
+            bound[pname] = (default_children[0], dict(bound))
+    return bound
+
+
 def _ts_lookup_member_in_target(
     target: Node,
     key_name: str,
@@ -1748,7 +1790,9 @@ def _ts_lookup_member_in_target(
     object_literal_type,
     config: LanguageConfig,
     seen: set[int],
-) -> tuple[bool, Node | None]:
+    type_env: _TsTypeEnv | None = None,
+) -> tuple[bool, tuple[Node, _TsTypeEnv] | None]:
+    env: _TsTypeEnv = type_env if type_env is not None else {}
     if target.type == "interface_declaration":
         if target.has_error or len(seen) >= 16 or id(target) in seen:
             return (False, None)
@@ -1756,24 +1800,25 @@ def _ts_lookup_member_in_target(
         body = target.child_by_field_name("body")
         if body is not None:
             found, resolved = _ts_lookup_member_in_target(
-                body, key_name, source, object_literal_type, config, next_seen,
+                body, key_name, source, object_literal_type, config, next_seen, env,
             )
             if found:
                 return (True, resolved)
-        inherited_results: list[Node | None] = []
+        inherited_results: list[tuple[Node, _TsTypeEnv] | None] = []
         for child in target.children:
             if child.type != "extends_type_clause":
                 continue
             for base_type in child.named_children:
                 if base_type.is_extra:
                     continue
-                base_target = _ts_resolve_indexed_target(
-                    base_type, source, object_literal_type, config, next_seen,
+                resolved_base = _ts_resolve_indexed_target(
+                    base_type, source, object_literal_type, config, next_seen, env,
                 )
-                if base_target is None:
+                if resolved_base is None:
                     continue
+                base_node, base_env = resolved_base
                 found, resolved = _ts_lookup_member_in_target(
-                    base_target, key_name, source, object_literal_type, config, next_seen,
+                    base_node, key_name, source, object_literal_type, config, next_seen, base_env,
                 )
                 if found:
                     inherited_results.append(resolved)
@@ -1783,7 +1828,7 @@ def _ts_lookup_member_in_target(
             return (True, None)
         if len(inherited_results) == 1:
             return (True, inherited_results[0])
-        if all(r is not None and r.type in ("method_signature", "function_type") for r in inherited_results):
+        if all(r is not None and r[0].type in ("method_signature", "function_type") for r in inherited_results):
             return (True, inherited_results[0])
         return (True, None)
     if target.type in ("interface_body", "object_type"):
@@ -1810,9 +1855,9 @@ def _ts_lookup_member_in_target(
             if len(matches) != 1:
                 return (True, None)
             return (True, _ts_resolve_indexed_target(
-                matches[0].child_by_field_name("type"), source, object_literal_type, config, seen,
+                matches[0].child_by_field_name("type"), source, object_literal_type, config, seen, env,
             ))
-        return (True, matches[0])
+        return (True, (matches[0], env))
     return (False, None)
 
 
@@ -1822,40 +1867,75 @@ def _ts_resolve_indexed_target(
     object_literal_type,
     config: LanguageConfig,
     seen: set[int],
-) -> Node | None:
+    type_env: _TsTypeEnv | None = None,
+) -> tuple[Node, _TsTypeEnv] | None:
+    env: _TsTypeEnv = type_env if type_env is not None else {}
     node = _ts_unwrap_type(type_node)
     if node is None or node.has_error or len(seen) >= 16 or id(node) in seen:
         return None
     next_seen = seen | {id(node)}
     if node.type == "type_identifier":
-        decl = _ts_receiver_type_binding(node, _read_text(node, source), source, config)
+        name = _read_text(node, source)
+        if name in env:
+            arg_node, arg_env = env[name]
+            return _ts_resolve_indexed_target(
+                arg_node, source, object_literal_type, config, next_seen, arg_env,
+            )
+        decl = _ts_receiver_type_binding(node, name, source, config)
         if decl is None or decl.child_by_field_name("type_parameters") is not None:
             return None
         if decl.type == "interface_declaration":
-            return decl
+            return (decl, {})
         if decl.type == "type_alias_declaration":
             val = decl.child_by_field_name("value")
             body = object_literal_type(val)
-            return body if body is not None else _ts_resolve_indexed_target(
-                val, source, object_literal_type, config, next_seen,
+            return (body, {}) if body is not None else _ts_resolve_indexed_target(
+                val, source, object_literal_type, config, next_seen, {},
             )
         return None
     body = object_literal_type(node)
     if body is not None:
-        return body
+        return (body, env)
+    if node.type == "generic_type":
+        name_node = node.child_by_field_name("name")
+        if name_node is None or name_node.type != "type_identifier":
+            return None
+        name = _read_text(name_node, source)
+        if name in env:
+            return None
+        decl = _ts_receiver_type_binding(name_node, name, source, config)
+        if decl is None:
+            return None
+        bound_env = _ts_bind_type_arguments(
+            decl, node.child_by_field_name("type_arguments"), env, source,
+        )
+        if bound_env is None:
+            return None
+        if decl.type == "interface_declaration":
+            return (decl, bound_env)
+        if decl.type == "type_alias_declaration":
+            val = decl.child_by_field_name("value")
+            alias_body = object_literal_type(val)
+            return (alias_body, bound_env) if alias_body is not None else _ts_resolve_indexed_target(
+                val, source, object_literal_type, config, next_seen, bound_env,
+            )
+        return None
     if node.type in ("interface_body", "function_type"):
-        return node
+        return (node, env)
     if node.type != "lookup_type":
         return None
     parts = [child for child in node.named_children if not child.is_extra]
     if len(parts) != 2:
         return None
-    target = _ts_resolve_indexed_target(parts[0], source, object_literal_type, config, next_seen)
+    resolved_target = _ts_resolve_indexed_target(
+        parts[0], source, object_literal_type, config, next_seen, env,
+    )
     key_name = _ts_lookup_key_name(parts[1], source)
-    if target is None or key_name is None:
+    if resolved_target is None or key_name is None:
         return None
+    target_node, target_env = resolved_target
     _, resolved = _ts_lookup_member_in_target(
-        target, key_name, source, object_literal_type, config, next_seen,
+        target_node, key_name, source, object_literal_type, config, next_seen, target_env,
     )
     return resolved
 
@@ -1870,7 +1950,7 @@ def _ts_indexed_callable_property(
     if type_node is None or type_node.type != "lookup_type":
         return False
     resolved = _ts_resolve_indexed_target(type_node, source, object_literal_type, config, set())
-    return resolved is not None and resolved.type in ("method_signature", "function_type")
+    return resolved is not None and resolved[0].type in ("method_signature", "function_type")
 
 
 def _js_member_nid(class_nid: str, member_node, name: str, source: bytes,

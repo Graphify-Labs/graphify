@@ -283,3 +283,100 @@ export interface BadSurrogates {
     ):
         assert ("launch()", target_method, "ports.ts", "INFERRED") in calls
 
+
+def test_indexed_access_applied_generic_inherited_interfaces_and_fail_closed(tmp_path):
+    """Applied generic bases & aliases resolve callable lookups; invalid/unapplied cases fail closed."""
+    ports = tmp_path / "ports.ts"
+    ports.write_text(
+        "interface Base<T> {\n"
+        "  run(): T;\n"
+        "  handler: T;\n"
+        "}\n"
+        "interface Pair<A, B> {\n"
+        "  first(): A;\n"
+        "  second: B;\n"
+        "}\n"
+        "interface Child extends Base<number> {}\n"
+        "interface CallableChild extends Base<() => void> {}\n"
+        "interface NonCallableChild extends Base<number> {}\n"
+        "interface Mid<U> extends Base<U> {}\n"
+        "interface Leaf extends Mid<() => void> {}\n"
+        "interface WithDefault<T, U = () => void> {\n"
+        "  fallback: U;\n"
+        "  primary: T;\n"
+        "}\n"
+        "interface DefChild extends WithDefault<number> {}\n"
+        "interface Store { run(): void; }\n"
+        "interface Outer<X> { inner: X; }\n"
+        "interface NonGen { run(): void; }\n"
+        "interface CycG<T> extends CycG<T> {}\n"
+        "type Box<T> = { fn: T };\n"
+        "export interface Runner {\n"
+        "  execute: Child['run'];\n"
+        "  handle: CallableChild['handler'];\n"
+        "  leafHandle: Leaf['handler'];\n"
+        "  defaultFallback: DefChild['fallback'];\n"
+        "  directRun: Base<number>['run'];\n"
+        "  directHandler: Base<() => void>['handler'];\n"
+        "  aliasFn: Box<() => void>['fn'];\n"
+        "  chained: Outer<Store>['inner']['run'];\n"
+        "}\n"
+        "export interface FailClosed {\n"
+        "  nonCallable: NonCallableChild['handler'];\n"
+        "  unapplied: Base['run'];\n"
+        "  tooManyArgs: Base<number, string>['run'];\n"
+        "  missingReqArg: Pair<number>['first'];\n"
+        "  nonGenWithArgs: NonGen<number>['run'];\n"
+        "  cyclicGeneric: CycG<number>['run'];\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    caller = tmp_path / "caller.ts"
+    caller.write_text(
+        "import type { Runner } from './ports';\n"
+        "export const callAll = (r: Runner) => {\n"
+        "  r.execute();\n"
+        "  r.handle();\n"
+        "  r.leafHandle();\n"
+        "  r.defaultFallback();\n"
+        "  r.directRun();\n"
+        "  r.directHandler();\n"
+        "  r.aliasFn();\n"
+        "  r.chained();\n"
+        "};\n",
+        encoding="utf-8",
+    )
+    result = extract([ports, caller], cache_root=tmp_path / "cache", root=tmp_path, parallel=False)
+    nodes = {node["id"]: node for node in result["nodes"]}
+    methods = {
+        (nodes[e["source"]]["label"], nodes[e["target"]]["label"])
+        for e in result["edges"]
+        if e["relation"] == "method"
+    }
+    expected_runner = {
+        ("Runner", ".execute()"),
+        ("Runner", ".handle()"),
+        ("Runner", ".leafHandle()"),
+        ("Runner", ".defaultFallback()"),
+        ("Runner", ".directRun()"),
+        ("Runner", ".directHandler()"),
+        ("Runner", ".aliasFn()"),
+        ("Runner", ".chained()"),
+    }
+    assert expected_runner <= methods
+    assert {m for m in methods if m[0] == "FailClosed"} == set()
+
+    calls = _calls(result)
+    for target_method in (
+        ".execute()",
+        ".handle()",
+        ".leafHandle()",
+        ".defaultFallback()",
+        ".directRun()",
+        ".directHandler()",
+        ".aliasFn()",
+        ".chained()",
+    ):
+        assert ("callAll()", target_method, "ports.ts", "INFERRED") in calls
+
+
