@@ -113,6 +113,10 @@ removed, even when watchdog sends only a directory event.
 Markdown AST cache keys include frontmatter because extraction records
 page metadata and wikilinks. Semantic keys retain the body-only digest.
 
+Semantic cache writes can recover the source of an unattributed edge
+when both endpoints have unique provenance in the same file. Normal
+file scope and dangling-reference checks still apply.
+
 ## Extraction output schema
 
 `extracted_sources` authorizes replacement only for successful AST extractions

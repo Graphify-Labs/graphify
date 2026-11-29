@@ -1826,14 +1826,28 @@ def save_semantic_cache(
         return item
 
     by_file: dict[str, dict] = defaultdict(lambda: {"nodes": [], "edges": [], "hyperedges": []})
+    owner_by_id: dict[str, str | None] = {}
+    infer_edge_owner = any(not edge.get("source_file") for edge in edges)
     for n in nodes:
         n = _normalized(n)
         src = n.get("source_file", "")
         if src:
             by_file[src]["nodes"].append(n)
+        if infer_edge_owner and isinstance(nid := n.get("id"), str) and nid:
+            owner = src or None
+            if owner_by_id.setdefault(nid, owner) != owner:
+                owner_by_id[nid] = None  # Conflicting node provenance is ambiguous.
     for e in edges:
         e = _normalized(e)
         src = e.get("source_file", "")
+        if not src:
+            left, right = e.get("source"), e.get("target")
+            if isinstance(left, str) and isinstance(right, str):
+                owner = owner_by_id.get(left)
+                if owner and owner == owner_by_id.get(right):
+                    # The normal file allowlist and endpoint checks still apply.
+                    e = {**e, "source_file": owner}
+                    src = owner
         if src:
             by_file[src]["edges"].append(e)
     for h in (hyperedges or []):
