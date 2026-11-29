@@ -13165,7 +13165,16 @@ def _extract_generic(
                                         break
                                     curr_scope = scope_parents.get(curr_scope)
                                 if not tgt_nid:
-                                    tgt_nid = label_to_nid.get(aliased)
+                                    # The aliased name may be bound by an
+                                    # intermediate scope -- a parameter or
+                                    # local shadowing a same-named file-level
+                                    # callable. Only fall through to the
+                                    # file-wide label map when nothing in the
+                                    # call's own scope chain binds the name;
+                                    # a shadowed initializer is not a known
+                                    # callable, so fail closed (#5622 review).
+                                    if aliased not in _js_enclosing_bound_names(node, source):
+                                        tgt_nid = label_to_nid.get(aliased)
                 elif _python_defer or _java_defer or _csharp_defer or _kotlin_member_defer or _swift_defer or _js_member_defer or _cpp_member_defer or (_builtin_member_call and not php_builtin_self_call) or _lua_member_defer or is_scoped_call or (
                     is_member_call
                     and member_receiver

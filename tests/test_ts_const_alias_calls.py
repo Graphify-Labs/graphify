@@ -68,7 +68,11 @@ def test_mutable_let_alias_stays_fail_closed(tmp_path: Path):
         "    persist = other;\n"
         "    return persist();\n"
         "  };\n"
-        "  return { prepare };\n"
+        "  const proof = () => {\n"
+        "    const keep = save;\n"
+        "    return keep();\n"
+        "  };\n"
+        "  return { prepare, proof };\n"
         "}\n"
         "function other() {}\n",
         encoding="utf-8",
@@ -84,3 +88,41 @@ def test_mutable_let_alias_stays_fail_closed(tmp_path: Path):
     # A reassigned binding is not immutable: no fabricated edge either way.
     assert ("prepare()", "save()") not in call_sites
     assert ("prepare()", "other()") not in call_sites
+    # Fail-closed means no edge from the reassigned call at all -- not merely
+    # "not to these two targets".
+    assert not any(src == "prepare()" for src, _ in call_sites)
+    # Positive control: an immutable alias in the same fixture still resolves,
+    # so the assertions above cannot pass merely because the extractor emits
+    # nothing for this file.
+    assert ("proof()", "save()") in call_sites
+
+
+def test_alias_to_param_shadowing_same_named_function_stays_fail_closed(tmp_path: Path):
+    """`const persist = save` where `save` names a parameter that shadows a
+    same-named file-level function must not emit an edge to the global (#5622
+    review): the initializer names the parameter, which is not a known
+    callable, so the call drops rather than guess."""
+
+    path = tmp_path / "shadow.ts"
+    path.write_text(
+        "function save() {}\n"
+        "export function factory(save: () => void) {\n"
+        "  const prepare = () => {\n"
+        "    const persist = save;\n"
+        "    return persist();\n"
+        "  };\n"
+        "  const control = () => save();\n"
+        "  return { prepare, control };\n"
+        "}\n",
+        encoding="utf-8",
+    )
+
+    result = extract([path], root=tmp_path, cache_root=tmp_path / "cache")
+    labels = {node["id"]: node["label"] for node in result["nodes"]}
+    call_sites = {
+        (labels[edge["source"]], labels[edge["target"]])
+        for edge in result["edges"]
+        if edge["relation"] == "calls"
+    }
+    # The shadowed alias must not name the file-level function (or anything).
+    assert not any(src == "prepare()" for src, _ in call_sites)
