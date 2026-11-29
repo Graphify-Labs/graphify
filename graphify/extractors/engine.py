@@ -13178,6 +13178,23 @@ def _extract_generic(
                                 # and the file-wide label map would name an
                                 # unrelated same-named module function.
                                 shadowed = False
+                                # The alias's own scope comes first: a
+                                # non-callable local (`const save =
+                                # someValue`) declared beside the alias
+                                # shadows the same-named callable for the
+                                # initializer, so the outward climb below
+                                # must not resolve through it (#5622
+                                # round 4). `_js_receiver_binding_scope`
+                                # may return a function-like node or the
+                                # body block itself, so mirror the exact
+                                # per-scope checks the climb uses.
+                                if (alias_scope.type in _JS_SCOPE_BOUNDARY
+                                        and alias_scope.type not in ("class_declaration", "class")):
+                                    if aliased in _js_local_bound_names(alias_scope, source):
+                                        shadowed = True
+                                elif alias_scope.type in ("statement_block", "for_statement"):
+                                    if aliased in _js_direct_lexical_names(alias_scope, source):
+                                        shadowed = True
                                 curr_scope = alias_scope.parent
                                 while curr_scope is not None and curr_scope.type != "program":
                                     scope_type = curr_scope.type
@@ -13192,7 +13209,12 @@ def _extract_generic(
                                             break
                                     scope_bindings = ts_callable_scopes.bindings.get(curr_scope)
                                     if scope_bindings and aliased in scope_bindings:
-                                        tgt_nid = scope_bindings[aliased]
+                                        # An outer scope's binding for the
+                                        # aliased name only applies when the
+                                        # alias's own scope did not already
+                                        # shadow it (#5622 round 4).
+                                        if not shadowed:
+                                            tgt_nid = scope_bindings[aliased]
                                         break
                                     curr_scope = curr_scope.parent
                                 if not tgt_nid and not shadowed:
