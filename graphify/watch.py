@@ -309,6 +309,118 @@ def _id_collision_partners(
     return [corpus[key] for key in sorted(group - have) if key in corpus]
 
 
+def _with_incremental_partners(
+    targets: list[Path],
+    deleted: "set[str]",
+    code_files: list[Path],
+    stored_graph: dict,
+    identity: "Callable[[str], str | None]",
+    root: Path,
+    exclude: "set[Path]",
+) -> list[Path]:
+    """``targets`` plus the unchanged files an incremental run must re-extract with them."""
+    nodes = stored_graph.get("nodes", [])
+    targets = targets + _id_collision_partners(
+        targets, deleted, code_files, nodes, identity, root, exclude,
+    )
+    return targets + _import_referrer_partners(
+        targets, deleted, code_files, nodes,
+        stored_graph.get("links", stored_graph.get("edges", [])),
+        identity, root, exclude,
+    )
+
+
+def _import_referrer_partners(
+    targets: list[Path],
+    deleted: "set[str]",
+    code_files: list[Path],
+    stored_nodes: list[dict],
+    stored_edges: list[dict],
+    identity: "Callable[[str], str | None]",
+    root: Path,
+    exclude: "set[Path]",
+) -> list[Path]:
+    """Unchanged files whose imports resolve differently once a file joins or leaves.
+
+    An incremental run re-resolves only the files it re-extracts. An unchanged
+    importer keeps the edges it was given when it was last extracted, so:
+
+    * when a file it imports is DELETED, its edges into that file's nodes dangle
+      and are dropped, while a full build gives it an unresolved-import
+      placeholder (and edge) instead;
+    * when a file it imports is ADDED, it stays on the placeholder (``a``,
+      ``ref_m``, ``go_pkg_ex_p``) a full build no longer mints, and never gains
+      the import and call edges into the new file.
+
+    Both are fixed by re-extracting such importers together with the change.
+    For a deletion they are the files with an AST edge into a node of the
+    deleted file. For an addition they are the files with an AST edge into a
+    sourceless placeholder whose id carries the new file's stem or a parent
+    directory name as whole ``_``-separated tokens. Placeholders do not record
+    whether they stand for an external package or a missing project file, so
+    the name match over-approximates; that costs re-extracting a few extra
+    files, never a wrong edge, since a re-extracted file's output is
+    authoritative.
+    """
+    from graphify.build import _is_ast_tier
+    from graphify.ids import make_id
+
+    def _rel(path: str | Path) -> "Path | None":
+        try:
+            return Path(os.path.abspath(path)).relative_to(root)
+        except ValueError:
+            return None
+
+    corpus: dict[str, Path] = {}
+    for path in code_files:
+        absolute = Path(os.path.abspath(path))
+        if absolute not in exclude and absolute.is_file():
+            corpus[absolute.as_posix()] = absolute
+    have = {Path(os.path.abspath(p)).as_posix() for p in targets}
+
+    stored_sources: set[str] = set()
+    deleted_ids: set[str] = set()
+    placeholders: set[str] = set()
+    for node in stored_nodes:
+        nid = node.get("id")
+        if not isinstance(nid, str) or not nid:
+            continue
+        source = identity(node.get("source_file") or "") if node.get("source_file") else None
+        if source:
+            stored_sources.add(source)
+            if source in deleted:
+                deleted_ids.add(nid)
+        else:
+            placeholders.add(nid)
+
+    # Name keys an added file can satisfy: its stem and each parent directory.
+    keys: set[str] = set()
+    for key in have - stored_sources:
+        rel = _rel(key)
+        if rel is None:
+            continue
+        for part in (rel.stem, *rel.parent.parts):
+            token = make_id(part)
+            if token:
+                keys.add(token)
+    matching = {
+        nid for nid in placeholders
+        if any(f"_{key}_" in f"_{nid}_" for key in keys)
+    }
+
+    wanted_ids = deleted_ids | matching
+    if not wanted_ids:
+        return []
+    partners: set[str] = set()
+    for edge in stored_edges:
+        if edge.get("target") not in wanted_ids or not _is_ast_tier(edge):
+            continue
+        owner = identity(edge.get("source_file") or "") if edge.get("source_file") else None
+        if owner and owner not in have and owner not in deleted and owner in corpus:
+            partners.add(owner)
+    return [corpus[key] for key in sorted(partners)]
+
+
 # msvcrt.locking reports a byte range held by another handle as EACCES
 # (EDEADLOCK is the LK_LOCK flavour). Any other errno means the lock call
 # itself is unsupported on this filesystem, so waiting for it is pointless.
@@ -2972,15 +3084,15 @@ def _rebuild_code(
                     available_paths=code_files,
                     changed_paths=[Path(p) for p in deleted_source_identities],
                 )
-                extract_targets = extract_targets + _id_collision_partners(
-                    extract_targets,
+                partner_args = (
                     deleted_source_identities,
                     code_files,
-                    ctx_graph.get("nodes", []),
+                    ctx_graph,
                     lambda sf: ctx_paths.absolute_identity(sf, project_root) if sf else None,
                     Path(watch_root).resolve(),
                     {Path(os.path.abspath(p)) for p in semantic_doc_files},
                 )
+                extract_targets = _with_incremental_partners(extract_targets, *partner_args)
                 ctx_live = {
                     ctx_paths.absolute_identity(str(p), project_root) for p in code_files
                 }
