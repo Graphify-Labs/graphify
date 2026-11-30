@@ -309,7 +309,9 @@ def _id_collision_partners(
     return [corpus[key] for key in sorted(group - have) if key in corpus]
 
 
-_IMPORT_EDGE_RELATIONS = frozenset({"imports", "imports_from", "re_exports"})
+# ``includes`` covers template composition (EJS ``include()``, Blade ``@include``):
+# a full build gives an include of a deleted partial a stub node, like an import.
+_IMPORT_EDGE_RELATIONS = frozenset({"imports", "imports_from", "re_exports", "includes"})
 
 
 def _deleted_import_partners(
