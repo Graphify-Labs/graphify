@@ -6236,6 +6236,13 @@ def test_multiple_ast_records_colliding_with_reviewed_semantic_id(
             },
             "foo.h",
         ),
+        (
+            {
+                "views/partials/header.ejs": "<header>Site</header>\n",
+                "views/index.ejs": "<%- include('partials/header') %>\n<h1>Home</h1>\n",
+            },
+            "views/partials/header.ejs",
+        ),
     ],
 )
 def test_incremental_update_keeps_unresolved_placeholder_after_delete(
