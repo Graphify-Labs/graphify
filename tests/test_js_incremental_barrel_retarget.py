@@ -148,3 +148,30 @@ def test_barrel_that_stops_reexporting_matches_full_build(
     got, want = _edges(incremental), _edges(full)
     assert not {e for e in got if e[1] == "lib_x_x" and e[0].startswith("app")}, sorted(got - want)
     assert got == want, (sorted(got - want), sorted(want - got))
+
+
+def test_barrel_only_the_graph_still_names_matches_full_build(tmp_path: Path) -> None:
+    """``lib/index.ts`` is gone and the manifest never listed it.
+
+    ``extract`` finds it only by reconciling the stored graph against the scan,
+    not among the manifest's deleted files, so ``app.ts`` was not re-extracted
+    and kept its EXTRACTED edges to ``lib_x_x`` through the pruned barrel.
+    """
+    incremental = tmp_path / "incremental"
+    _write_tree(incremental, "x")
+    _run(incremental, "extract")
+    manifest_path = incremental / "graphify-out" / "manifest.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    assert manifest.pop("lib/index.ts", None) is not None
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+    (incremental / "lib" / "index.ts").unlink()
+    _run(incremental, "extract")
+
+    full = tmp_path / "full"
+    _write_tree(full, "x")
+    (full / "lib" / "index.ts").unlink()
+    _run(full, "extract")
+
+    got, want = _edges(incremental), _edges(full)
+    assert not {e for e in got if e[1] == "lib_x_x" and e[0].startswith("app")}, sorted(got - want)
+    assert got == want, (sorted(got - want), sorted(want - got))

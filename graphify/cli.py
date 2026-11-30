@@ -5307,13 +5307,16 @@ def dispatch_command(cmd: str) -> None:
                     # Files whose ids collide with a changed or deleted one are
                     # salted apart only when extracted in one batch, and the
                     # unchanged importers of a changed JS/TS barrel re-resolve
-                    # through it only when re-extracted.
+                    # through it only when re-extracted. A source only the
+                    # graph still names (absent from the manifest) is gone
+                    # too, so its importers are widened like a deleted file's.
                     from graphify.watch import _incremental_partners
                     code_files = list(code_files) + _incremental_partners(
                         list(code_files),
                         {
                             _i for _i in (
-                                _ctx_identity(p) for p in [*deleted_files, *excluded_files]
+                                _ctx_identity(p)
+                                for p in [*deleted_files, *excluded_files, *graph_stale_sources]
                             ) if _i
                         },
                         [Path(p) for p in files_by_type.get("code", [])],
