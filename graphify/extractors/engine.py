@@ -1222,8 +1222,10 @@ def _php_expr_origin(node, source: bytes) -> list | None:
 
     `$this` -> ["this"]; `$x` -> ["var", "x"]; `$this->p` -> ["prop", "p"];
     `<origin>->m()` -> ["call", <origin>, "m"]; `Name::m()` / `self::m()` ->
-    ["call", ["class", "Name"], "m"]; `new Name()` -> ["new", "Name"]. Anything else
-    (a subscript, a function call, a property of a non-`$this` object) is None: the
+    ["call", ["class", "Name"], "m"]; `new Name()` -> ["new", "Name"]; a constant-key
+    slot of a `$this` property, `$this->p['k']`, is a property of its own,
+    ["prop", "p['k']"] (the memoized factory getter's cache). Anything else (another
+    subscript, a function call, a property of a non-`$this` object) is None: the
     resolver types each step from declared types, and an unknown step stops the chain.
     """
     while node is not None and node.type == "parenthesized_expression":
@@ -1243,6 +1245,16 @@ def _php_expr_origin(node, source: bytes) -> list | None:
                 and name is not None and name.type == "name"):
             return ["prop", _read_text(name, source)]
         return None
+    if t == "subscript_expression":
+        named = [c for c in node.children if c.is_named]
+        owner = _php_expr_origin(named[0], source) if len(named) == 2 else None
+        index = named[1] if len(named) == 2 else None
+        if owner is None or owner[0] != "prop" or "[" in owner[1] or index.type != "string":
+            return None
+        content = [c for c in index.children if c.is_named]
+        if len(content) != 1 or content[0].type != "string_content":
+            return None
+        return ["prop", f"{owner[1]}['{_read_text(content[0], source)}']"]
     if t in ("member_call_expression", "nullsafe_member_call_expression"):
         name = node.child_by_field_name("name")
         inner = _php_expr_origin(node.child_by_field_name("object"), source)
@@ -1262,6 +1274,28 @@ def _php_expr_origin(node, source: bytes) -> list | None:
     return None
 
 
+def _php_argument_origins(node, source: bytes) -> list | None:
+    """Each positional argument's origin (None when untyped) of a `new X(...)`, or None
+    when an argument is spread or named and positions cannot be trusted."""
+    args = next((c for c in node.children if c.type == "arguments"), None)
+    if args is None:
+        return []
+    origins: list = []
+    for arg in args.children:
+        if arg.type == "variadic_unpacking":
+            return None
+        if arg.type != "argument":
+            continue
+        if arg.child_by_field_name("name") is not None:
+            return None
+        value = next((c for c in arg.children
+                      if c.is_named and c.type not in ("reference_modifier", "name")), None)
+        if value is None or value.type == "variadic_unpacking":
+            return None
+        origins.append(_php_expr_origin(value, source))
+    return origins
+
+
 def _php_function_scopes(root, source: bytes) -> dict[str, dict]:
     """Per PHP function, keyed by its first line: typed parameters and local bindings.
 
@@ -1271,6 +1305,14 @@ def _php_function_scopes(root, source: bytes) -> dict[str, dict]:
     so a reassignment from something untyped (origin None) clears the type. An inline
     `/** @var Foo $x */` binds at the end of the statement it sits on, after that
     statement's own assignment, so it types `$x = $vars['x'];`.
+
+    `order` lists every parameter by position, typed or not, so a constructor's untyped
+    parameter can be typed from what each `new` site hands it. `props` maps a `$this`
+    property (or a constant-key slot of one) to what the function stores in it, each
+    `[end_byte, origin]`, and `returns` holds each `return` statement's
+    `[start_byte, origin]`: the resolver types a property from its stores and a function
+    with no declared return type (native or `@return`) from its returns. `news` holds each `new X(...)` as
+    `[start_byte, "X", argument origins]`, which types X's constructor parameters.
     """
     scopes: dict[str, dict] = {}
     stack = [root]
@@ -1285,15 +1327,24 @@ def _php_function_scopes(root, source: bytes) -> dict[str, dict]:
             if doc_type:
                 params.setdefault(var, doc_type)
         formal = n.child_by_field_name("parameters")
+        order: list = []
         for p in formal.children if formal is not None else ():
-            if p.type not in ("simple_parameter", "property_promotion_parameter"):
+            if p.type not in ("simple_parameter", "property_promotion_parameter",
+                              "variadic_parameter"):
                 continue
             name = next((_php_variable_text(c, source) for c in p.children
                          if c.type == "variable_name"), None)
+            order.append(None if p.type == "variadic_parameter" else name)
             native = _php_first_declared_type(p, source)
             if name and native:
                 params[name] = native
         binds: dict[str, list] = {}
+        props: dict[str, list] = {}
+        returns: list = []
+        news: list = []
+        # A declared return type, even one naming no single class, is the answer.
+        declares_return = _php_method_return_type_node(n) is not None or any(
+            tag == "return" for tag, _, _ in _php_doc_tags(_php_docblock(n, source)))
         body = n.child_by_field_name("body")
         inner = [body] if body is not None else []
         while inner:
@@ -1306,6 +1357,21 @@ def _php_function_scopes(root, source: bytes) -> dict[str, dict]:
                 if name and name != "this":
                     binds.setdefault(name, []).append(
                         [m.end_byte, 0, _php_expr_origin(m.child_by_field_name("right"), source)])
+                elif left is not None and left.type in ("member_access_expression",
+                                                        "subscript_expression"):
+                    target = _php_expr_origin(left, source)
+                    if target is not None and target[0] == "prop":
+                        props.setdefault(target[1], []).append(
+                            [m.end_byte, _php_expr_origin(m.child_by_field_name("right"), source)])
+            elif m.type == "object_creation_expression":
+                created = _php_expr_origin(m, source)
+                args = _php_argument_origins(m, source)
+                if created is not None and args and any(a is not None for a in args):
+                    news.append([m.start_byte, created[1], args])
+            elif m.type == "return_statement" and not declares_return:
+                value = next((c for c in m.children if c.is_named and c.type != "comment"), None)
+                returns.append([m.start_byte,
+                                _php_expr_origin(value, source) if value is not None else None])
             elif m.type == "comment":
                 after = m.next_named_sibling
                 for tag, type_text, var in _php_doc_tags(_read_text(m, source)):
@@ -1316,8 +1382,11 @@ def _php_function_scopes(root, source: bytes) -> dict[str, dict]:
             inner.extend(m.children)
         for entries in binds.values():
             entries.sort(key=lambda b: (b[0], b[1]))
-        if params or binds:
-            scopes.setdefault(str(n.start_point[0] + 1), {"params": params, "binds": binds})
+        if params or binds or props or returns or news or any(order):
+            scopes.setdefault(str(n.start_point[0] + 1), {
+                "params": params, "binds": binds, "order": order,
+                "props": props, "returns": returns, "news": news,
+            })
     return scopes
 
 
