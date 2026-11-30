@@ -21,12 +21,13 @@ import platform
 import re
 import shutil
 import stat
+import subprocess
 import sys
 import tempfile
 import threading
 import time
 from pathlib import Path
-from typing import NoReturn
+from typing import NamedTuple, NoReturn
 
 if sys.platform == "win32":
     import msvcrt
@@ -258,6 +259,15 @@ def _platform_skill_destination(platform_name: str, *, project: bool = False, pr
             return (project_dir or Path(".")) / ".agents" / "skills" / "graphify" / "SKILL.md"
         # Global Antigravity skill dir (all workspaces): ~/.gemini/config/skills/
         return Path.home() / ".gemini" / "config" / "skills" / "graphify" / "SKILL.md"
+
+    if platform_name == "dsh":
+        # dsh discovers project skills at ./.dsh/skills and user skills under its
+        # own home, which $DSH_HOME relocates (default ~/.dsh). Reading the env
+        # var here keeps the skill, the hook config and the patch layer in the
+        # same dsh home.
+        if project:
+            return (project_dir or Path(".")) / ".dsh" / "skills" / "graphify" / "SKILL.md"
+        return _dsh_home() / "skills" / "graphify" / "SKILL.md"
 
     cfg = _PLATFORM_CONFIG[platform_name]
     if project:
@@ -593,9 +603,7 @@ def _claude_pretooluse_hooks(strict: bool = False, project: bool = False) -> "li
     headroom over that while still two orders of magnitude below the
     unset default.
     """
-    exe = _resolve_graphify_exe(project=project)
-    if " " in exe and not exe.startswith('"'):
-        exe = f'"{exe}"'
+    exe = _quote_hook_path(_resolve_graphify_exe(project=project))
     read_cmd = f"{exe} hook-guard read" + (" --strict" if strict else "")
     search_cmd = f"{exe} hook-guard search" + (" --strict" if strict else "")
     return [
@@ -614,36 +622,65 @@ def _claude_sessionstart_hooks(project: bool = False) -> "list[dict]":
     Same command form and timeout as _claude_pretooluse_hooks; the command
     carries "hook-guard", so the install/uninstall filters recognise it.
     """
-    exe = _resolve_graphify_exe(project=project)
-    if " " in exe and not exe.startswith('"'):
-        exe = f'"{exe}"'
+    exe = _quote_hook_path(_resolve_graphify_exe(project=project))
     return [
         {"matcher": "compact",
          "hooks": [{"type": "command", "command": f"{exe} hook-guard compact", "timeout": 10}]},
     ]
 # Tokens that only ever appear in a command graphify itself writes: its
 # `hook-guard <search|read|gemini>` and `hook-check` subcommands. Legacy
-# (pre-#522) installs shipped an inline POSIX bash guard instead, whose command
-# always gated on graphify's own output dir, so that marker identifies it too.
-_GRAPHIFY_HOOK_SUBCOMMANDS = ("hook-guard", "hook-check")
-_GRAPHIFY_LEGACY_HOOK_MARKER = "graphify-out/"
+# installs shipped inline payloads instead, and their scaffolds - the POSIX
+# `[ -f graphify-out/graph.json ]` guard, the Windows-safe `case x in *) ...
+# graphify-out/ ... esac` wrapper, and Gemini's `python -c` guard - identify
+# them. The scaffold matters: a user command that merely reads graphify's
+# output dir is not graphify's.
+_GRAPHIFY_LEGACY_HOOK = re.compile(
+    r"graphify-out/graph\.json\s*\]"
+    r"|case\s+x\s+in\s+\*\).*graphify-out/"
+    r"|pathlib\.path\(['\"]graphify-out/graph\.json"
+)
+# The kinds `graphify hook-guard` actually dispatches on (`_run_hook_guard` in
+# cli.py) - the tail match below accepts exactly these words and nothing else.
+_GRAPHIFY_HOOK_KINDS = ("read", "search", "compact", "session", "gemini")
+
+# graphify's hook commands are `<executable> hook-guard <kind>` (optionally with
+# `--strict`) or `<executable> hook-check`, where the executable is always a
+# command named `graphify`: the bare project-scope command, or a resolved path
+# from pip, a venv, pipx, uv tool or homebrew (`graphify.exe`, or a `.cmd`/`.bat`
+# shim, on Windows). The exact path is not part of the identity - it moves
+# between install methods, and matching it meant a re-install appended a second
+# full set of hooks instead of replacing the first (PR #5443 review, finding 2)
+# - but the executable's own name is. So the first shell word, quoted or not,
+# has to end in that name: matching the tail alone deleted a user's own command
+# that happened to end in the same words (`mytool hook-check`), and a foreign
+# tool that merely lives under a directory named `graphify` stays too.
+_GRAPHIFY_HOOK_EXE = re.compile(
+    r"""^(?:"(?:\\.|""|[^"\\])*[/\\])?(?:[^\s"']*[/\\])?graphify"""
+    r"""(?:\.(?:exe|com|bat|cmd))?"?(?=\s|$)"""
+)
+
+_GRAPHIFY_HOOK_TAIL = re.compile(
+    r"\b(?:hook-guard\s+(?:" + "|".join(_GRAPHIFY_HOOK_KINDS) + r")|hook-check)"
+    r"(?:\s+--?[^\s]+)*\s*$"
+)
 
 
 def _is_graphify_hook_command(command: str) -> bool:
     """True when a hook ``command`` string is one graphify installed.
 
-    Matches graphify's own guard/check subcommands (current installs) or the
-    ``graphify-out/`` path its pre-#522 inline bash guard gated on (legacy
-    installs). Deliberately command-scoped: the old ``"graphify" in str(group)``
-    match also caught an unrelated group whose command path merely contained the
-    word "graphify" (#4359).
+    Matches graphify's own guard/check subcommands (current installs) by their
+    argv tail, but only when the command's first word - quoted or not - names
+    the graphify executable, or a pre-#522 inline guard by its own scaffold
+    (legacy installs). A command ending in our subcommand shape without the
+    executable is foreign, even when it carries a legacy scaffold, so
+    ``... && mytool hook-check`` is not ours. Deliberately command-scoped: the
+    old ``"graphify" in str(group)`` match also caught an unrelated group whose
+    command path merely contained the word "graphify" (#4359).
     """
-    lowered = command.lower()
-    if "graphify" not in lowered:
-        return False
-    if any(sub in lowered for sub in _GRAPHIFY_HOOK_SUBCOMMANDS):
-        return True
-    return _GRAPHIFY_LEGACY_HOOK_MARKER in lowered
+    lowered = command.lower().strip()
+    if _GRAPHIFY_HOOK_TAIL.search(lowered):
+        return bool(_GRAPHIFY_HOOK_EXE.search(lowered))
+    return bool(_GRAPHIFY_LEGACY_HOOK.search(lowered))
 
 
 def _is_graphify_hook_entry(entry: object) -> bool:
@@ -887,6 +924,17 @@ _PLATFORM_CONFIG: dict[str, dict] = {
         "claude_md": False,
         "skill_refs": "agents",
     },
+    "dsh": {
+        # DeepSeek Harness (dsh). Skills are discovered at <root>/.dsh/skills
+        # (project) and ~/.dsh/skills (user); _platform_skill_destination honours
+        # $DSH_HOME for the user scope. The skill alone is inert on dsh: the
+        # guard arrives through a mounted hook bridge, so `graphify dsh install`
+        # also writes .dsh/hooks.json and a cordis overlay (see _dsh_install).
+        "skill_file": "skill-dsh.md",
+        "skill_dst": Path(".dsh") / "skills" / "graphify" / "SKILL.md",
+        "claude_md": False,
+        "skill_refs": "dsh",
+    },
     "devin": {
         # Monolith: devin ships the full SKILL.md inline, no references/ sidecar.
         "skill_file": "skill-devin.md",
@@ -1064,8 +1112,20 @@ def _print_banner() -> None:
         print("\n" + "\n".join(lines) + "\n")
     except Exception:
         pass
-def install(platform: str = "claude", *, project: bool = False, project_dir: Path | None = None) -> None:
+def install(
+    platform: str = "claude",
+    *,
+    project: bool = False,
+    project_dir: Path | None = None,
+    strict: bool = False,
+) -> None:
+    """Install the graphify integration for *platform*.
+
+    A dsh install that cannot resolve a mountable bridge exits 2 rather than
+    claiming success; `graphify dsh doctor --fix` is the command that adds it.
+    """
     _print_banner()
+    dsh_active = True
     platform = _canonical_platform(platform)
     if platform == "gemini":
         gemini_install(project_dir=project_dir, project=project)
@@ -1135,8 +1195,17 @@ def install(platform: str = "claude", *, project: bool = False, project_dir: Pat
     if platform == "opencode":
         _install_opencode_plugin(_opencode_dir(project=project, project_dir=project_dir))
 
+    if platform == "dsh":
+        # A dsh install is skill + hook config + composition overlay, or it is
+        # inert: dsh reads no hook file on its own, so the wiring here is what
+        # makes the guard fire (see _write_dsh_wiring). Blocking follows the same
+        # `--strict` opt-in Claude Code uses, never automatic.
+        dsh_active = _write_dsh_wiring(project_dir, project=project, strict=strict)
+
     if project:
         _print_project_git_add_hint([_project_scope_root(skill_dst, project_dir)])
+
+    _dsh_require_active(dsh_active)
 
     print()
     print("Done. Open your AI coding assistant and type:")
@@ -1152,7 +1221,9 @@ def _print_install_usage() -> None:
     print(f"Platforms: {platforms}")
     print("  --strict  block the first raw Read or dedicated Grep per session "
           "unless recently oriented with `graphify query` "
-          "(Claude Code project hooks only; needs --project; Bash/Glob stay advisory)")
+          "(Claude Code project hooks only; needs --project; Bash/Glob stay advisory). "
+          "DeepSeek Harness accepts it at either scope, with the same one-shot "
+          "policy; a plain dsh install only advises.")
 _CLAUDE_MD_MARKER = "## graphify"
 _CODEBUDDY_MD_MARKER = "## graphify"
 _AGENTS_MD_MARKER = "## graphify"
@@ -1171,9 +1242,7 @@ def _gemini_hook(project: bool = False) -> dict:
     A project-scoped install emits the bare command, since .gemini/settings.json
     is then committed and an installing machine's path is wrong there (#3129).
     """
-    exe = _resolve_graphify_exe(project=project)
-    if " " in exe and not exe.startswith('"'):
-        exe = f'"{exe}"'
+    exe = _quote_hook_path(_resolve_graphify_exe(project=project))
     return {
         "matcher": "read_file|list_directory",
         "hooks": [{"type": "command", "command": f"{exe} hook-guard gemini"}],
@@ -2014,6 +2083,87 @@ def _uninstall_opencode_plugin(opencode_dir: Path) -> None:
 
     if _drop_opencode_config_entry(opencode_dir):
         print(f"  {opencode_dir / _OPENCODE_CONFIG_PATH.name}  ->  plugin deregistered")
+
+
+_HOOK_EXE_VERSION_RE = re.compile(r"\b(\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.\-]+)?)")
+# One probe and one warning per executable path per process: an install resolves
+# the exe once per artifact it writes, and a probe costs a whole interpreter start.
+_HOOK_EXE_VERSIONS: "dict[str, str | None]" = {}
+_HOOK_EXE_WARNED: "set[str]" = set()
+
+
+def _reported_exe_version(exe: str) -> str | None:
+    """The version *exe* reports for itself, or None when it cannot be asked."""
+    if exe in _HOOK_EXE_VERSIONS:
+        return _HOOK_EXE_VERSIONS[exe]
+    reported: str | None = None
+    try:
+        done = subprocess.run(
+            [exe, "--version"], capture_output=True, text=True, timeout=5
+        )
+    except (OSError, subprocess.SubprocessError, ValueError):
+        done = None
+    if done is not None and done.returncode == 0:
+        match = _HOOK_EXE_VERSION_RE.search(done.stdout or "") or _HOOK_EXE_VERSION_RE.search(
+            done.stderr or ""
+        )
+        if match:
+            reported = match.group(1)
+    _HOOK_EXE_VERSIONS[exe] = reported
+    return reported
+
+
+def _is_this_install(exe: str) -> bool:
+    """Whether *exe* lives beside the interpreter running this install.
+
+    A console script in ``sys.executable``'s own directory imports the package
+    installed in that same environment, so it is this install by construction.
+    Probing it would spawn a subprocess on every install and make the answer
+    depend on the caller's PATH for no information.
+
+    Compare the unresolved absolute paths: a virtualenv's ``bin/python`` is a
+    symlink to the base interpreter, so resolving it would leave the venv and
+    never match the console script beside it.
+    """
+    try:
+        return Path(os.path.abspath(exe)).parent == Path(os.path.abspath(sys.executable)).parent
+    except (OSError, ValueError):
+        return False
+
+
+def _warn_if_hook_exe_is_stale(exe: str) -> None:
+    """Warn when the hooks would run a graphify other than this one.
+
+    `_resolve_graphify_exe` prefers whatever `graphify` PATH resolves to, which
+    need not be the package running this install: a stale pip copy, an older
+    pipx/uv tool, or a wrapper script earlier on PATH. Such a copy predates
+    whatever this install writes, so its guard answers the way it always did -
+    or prints nothing at all for a subcommand it does not have - while the
+    install reports success. The result is a guard that fires and does nothing,
+    which is worse than no guard, because nothing tells the user.
+
+    Only a *mismatch* is reported, and only once per path: an unreachable or
+    unparsable executable, and a package whose own version is unknown, say
+    nothing, since no claim can be made about them with confidence.
+    """
+    if not exe or exe == "graphify" or exe in _HOOK_EXE_WARNED:
+        return
+    if not os.path.isabs(exe) or __version__ == "unknown" or _is_this_install(exe):
+        return
+    reported = _reported_exe_version(exe)
+    if reported is None or reported == __version__:
+        return
+    _HOOK_EXE_WARNED.add(exe)
+    print(
+        f"  warning: hooks point at {exe} (graphify {reported}), not this install "
+        f"(graphify {__version__}). That copy predates the hooks being written, so "
+        "its guard may answer nothing - or only advise - where these hooks expect it "
+        "to act; put the directory of this graphify first on PATH, or re-run the "
+        "install from the copy you want wired.",
+        file=sys.stderr,
+    )
+
+
 def _resolve_graphify_exe(project: bool = False) -> str:
     """Return the absolute path to the graphify executable, with forward slashes.
 
@@ -2039,6 +2189,12 @@ def _resolve_graphify_exe(project: bool = False) -> str:
     """
     import shutil
     if project:
+        # The committed config spells the bare `graphify` command, which resolves
+        # through PATH when the hook fires - the same trap as user scope, so name
+        # the mismatch here too rather than ship a silently inert guard.
+        offered = shutil.which("graphify")
+        if offered:
+            _warn_if_hook_exe_is_stale(offered.replace("\\", "/"))
         return "graphify"
     found = shutil.which("graphify")
     if not found:
@@ -2049,7 +2205,14 @@ def _resolve_graphify_exe(project: bool = False) -> str:
             if candidate.exists():
                 found = str(candidate)
                 break
-    return (found or "graphify").replace("\\", "/")
+    exe = (found or "graphify").replace("\\", "/")
+    if found:
+        # Whatever PATH offered is what every written hook will run; if it is not
+        # this install, say so now rather than let a silently inert guard ship.
+        _warn_if_hook_exe_is_stale(exe)
+    return exe
+
+
 def _install_codex_hook(project_dir: Path, project: bool = False) -> None:
     """Add graphify PreToolUse hook to .codex/hooks.json.
 
@@ -2061,13 +2224,10 @@ def _install_codex_hook(project_dir: Path, project: bool = False) -> None:
 
     existing = _read_settings_for_merge(hooks_path)
 
-    graphify_exe = _resolve_graphify_exe(project=project)
-    if " " in graphify_exe and not graphify_exe.startswith('"'):
-        # Mirror _claude_pretooluse_hooks/_gemini_hook: a resolved path with
-        # spaces must be quoted, or every shell that runs the hook command
-        # (Git Bash, cmd.exe, sh) word-splits it at the first space and the
-        # hook can never fire.
-        graphify_exe = f'"{graphify_exe}"'
+    # A resolved path with spaces or shell syntax must be quoted, or every
+    # shell that runs the hook command (Git Bash, cmd.exe, sh) word-splits it
+    # or expands it before the guard can fire.
+    graphify_exe = _quote_hook_path(_resolve_graphify_exe(project=project))
     hook_entry = {
         "hooks": {
             "PreToolUse": [
@@ -2113,6 +2273,1121 @@ def _uninstall_codex_hook(project_dir: Path) -> None:
     existing["hooks"]["PreToolUse"] = filtered
     _write_settings_with_backup(hooks_path, existing)
     print(f"  .codex/hooks.json  ->  PreToolUse hook removed")
+# --- DeepSeek Harness (dsh) ---------------------------------------------------
+#
+# dsh reads no hook file on its own. Its Claude-Code bridge
+# (@deepseek-ai/dsh-hooks-claude-code) must be mounted as a composition row whose
+# `configPath` points at a Claude-shaped hooks.json, so a dsh install writes three
+# things - the skill, that hooks.json, and a cordis overlay that mounts the
+# bridge - and printing the activation command is what makes them live.
+_DSH_BRIDGE_PACKAGE = "@deepseek-ai/dsh-hooks-claude-code"
+# Pinned, never `latest`: the published latest dist-tag lags the repository
+# (0.0.1-rc.5 vs 0.2.3-alpha.3), and the old bridge predates the event contract
+# these hooks rely on. dsh matches the bridge's exact peer versions and disables
+# a bridge that does not match the running dsh line at mount, so this must track
+# dsh's current line.
+_DSH_BRIDGE_VERSION = "0.2.3-alpha.3"
+_DSH_BRIDGE_SPEC = f"{_DSH_BRIDGE_PACKAGE}@{_DSH_BRIDGE_VERSION}"
+# dsh's hook parser reads `timeout` as SECONDS (it maps to timeoutSec), unlike
+# Claude Code's milliseconds.
+_DSH_HOOK_TIMEOUT_SECONDS = 10
+_DSH_OVERLAY_NAME = "graphify.cordis.yml"
+# Stable composition row id: `dsh --dump-config` and uninstall both address the
+# bridge by this id, so it must never change.
+_DSH_OVERLAY_ID = "graphify-hooks"
+_DSH_FENCE_START = "# >>> graphify"
+_DSH_FENCE_END = "# <<< graphify"
+
+
+def _dsh_home() -> Path:
+    """dsh's home (skills, sessions, machine-wide patch layer); $DSH_HOME relocates it."""
+    return Path(os.environ.get("DSH_HOME") or (Path.home() / ".dsh"))
+
+
+def _dsh_hooks_path(project: bool = False, project_dir: Path | None = None) -> Path:
+    """Where this install scope's Claude-shaped hook config lives."""
+    if project:
+        return (project_dir or Path(".")) / ".dsh" / "hooks.json"
+    return _dsh_home() / "hooks.json"
+
+
+# Characters safe to leave unquoted in a hook command word on the shells the
+# hosts run hooks through. Anything else - whitespace, quotes, `$`, backticks,
+# `;`, `&`, globs, `%` - is something one of those shells acts on, so the path
+# is quoted even when it would word-split fine unquoted (PR #5443 review: an
+# unquoted `$` in a path expanded before the guard ran).
+_HOOK_PATH_SAFE = re.compile(r"[A-Za-z0-9_./:@+\-,]+")
+
+
+def _quote_hook_path(path: str) -> str:
+    """Quote one executable path inside a hook command string.
+
+    The hook config holds a single command string that the host runs through its
+    shell, so a path with a space word-splits unless it is quoted, and a path
+    carrying shell syntax expands or splits even without one. Double quotes
+    group the word and make `;`, `&` and globs literal; POSIX shells still
+    expand `$` and a backtick inside them, so escape those (and the two
+    characters double quotes treat specially) for a POSIX host. On Windows,
+    cmd.exe and PowerShell read double quotes but have no common escape for an
+    expanding `$`/`%` inside them; a Windows install path with those characters
+    is left to the host's own quoting. Only the escape for an embedded quote
+    differs between the platforms, so pick the dialect of the running host.
+    """
+    if _HOOK_PATH_SAFE.fullmatch(path):
+        return path
+    if sys.platform == "win32":
+        inner = path.replace('"', '""')
+    else:
+        inner = re.sub(r'([\\$`"])', r"\\\1", path)
+    return f'"{inner}"'
+
+
+def _dsh_exe(project: bool) -> str:
+    """The command prefix the hook config spells, quoted for the host shell.
+
+    A project-scoped config is committed, so it names the bare `graphify` command
+    and PATH resolves it per machine; a user-scoped one names the resolved path.
+    """
+    return _quote_hook_path(_resolve_graphify_exe(project=project))
+
+
+def _dsh_pretooluse_hooks(strict: bool, project: bool) -> "list[dict]":
+    """dsh's guard hooks: lowercase matchers, seconds timeout, opt-in blocking.
+
+    Matchers are literal, case-sensitive pipe alternatives in the Claude dialect
+    (`pattern.split('|').includes(query)`), and dsh registers its tools as
+    `read`/`grep`/`glob`/`bash` - a capitalized matcher fires on nothing.
+
+    The flags mirror Claude Code exactly: a plain install writes no blocking flag
+    (advisory only) and `--strict` appends `--strict`. There is no second policy
+    for the second host, so the one-shot deny behind that flag is the whole of
+    both hosts' enforcement.
+    """
+    exe = _dsh_exe(project)
+    flags = " --strict" if strict else ""
+
+    def _group(matcher: str, kind: str) -> dict:
+        return {"matcher": matcher,
+                "hooks": [{"type": "command", "command": f"{exe} hook-guard {kind}{flags}",
+                           "timeout": _DSH_HOOK_TIMEOUT_SECONDS}]}
+
+    return [_group("bash|grep", "search"), _group("read|glob", "read")]
+
+
+def _dsh_sessionstart_hooks(project: bool = False) -> "list[dict]":
+    """dsh's SessionStart hook: orient every start source, reset after a compaction.
+
+    `hook-guard session` is host-neutral - it states the graph for any source and
+    clears the nudge/deny budget only when the source is `compact` - so dsh gets
+    the one line on startup/resume/clear as well, which Claude Code's
+    compact-only hook cannot do.
+    """
+    return [{
+        "matcher": "startup|resume|clear|compact",
+        "hooks": [{"type": "command", "command": f"{_dsh_exe(project)} hook-guard session",
+                   "timeout": _DSH_HOOK_TIMEOUT_SECONDS}],
+    }]
+
+
+def _install_dsh_hooks(hooks_path: Path, *, strict: bool, project: bool) -> None:
+    """Merge graphify's guard hooks into a dsh hooks.json, keeping user entries."""
+    hooks_path.parent.mkdir(parents=True, exist_ok=True)
+    settings = _read_settings_for_merge(hooks_path)
+    hooks = settings.setdefault("hooks", {})
+    if not isinstance(hooks, dict):
+        _refuse_to_modify(hooks_path)
+    pre_tool = hooks.setdefault("PreToolUse", [])
+    if not isinstance(pre_tool, list):
+        _refuse_to_modify(hooks_path)
+    session_start = hooks.setdefault("SessionStart", [])
+    if not isinstance(session_start, list):
+        _refuse_to_modify(hooks_path)
+    hooks["PreToolUse"] = _strip_graphify_hooks(pre_tool) + _dsh_pretooluse_hooks(strict, project)
+    hooks["SessionStart"] = _strip_graphify_hooks(session_start) + _dsh_sessionstart_hooks(project)
+    _write_settings_with_backup(hooks_path, settings)
+    state = "strict (one deny per session)" if strict else "advisory only"
+    print(f"  {hooks_path}  ->  PreToolUse hooks registered (bash|grep, read|glob; {state})")
+    print(f"  {hooks_path}  ->  SessionStart hook registered (startup|resume|clear|compact)")
+    if not strict:
+        # "No enforcement" must be a visible choice, not a surprise: name the flag
+        # that switches this install to the same one-shot deny Claude Code gets.
+        print("  advisory install: re-run with --strict to block the first raw read or grep per session")
+
+
+def _uninstall_dsh_hooks(hooks_path: Path) -> bool:
+    """Drop graphify's own hook entries from a dsh hooks.json, keeping the rest."""
+    if not hooks_path.exists():
+        return False
+    try:
+        settings = json.loads(hooks_path.read_text(encoding="utf-8-sig"))
+    except (json.JSONDecodeError, UnicodeDecodeError, OSError):
+        return False
+    hooks = settings.get("hooks") if isinstance(settings, dict) else None
+    if not isinstance(hooks, dict):
+        return False
+    removed = False
+    for event in ("PreToolUse", "SessionStart"):
+        groups = hooks.get(event)
+        if not isinstance(groups, list):
+            continue
+        filtered = _strip_graphify_hooks(groups)
+        if filtered != groups:
+            hooks[event] = filtered
+            removed = True
+    if removed:
+        _write_settings_with_backup(hooks_path, settings)
+        print(f"  {hooks_path}  ->  graphify hooks removed")
+    return removed
+
+
+def _dsh_overlay_rows(hooks_path: Path, *, project: bool) -> str:
+    """The cordis patch row that mounts the hook bridge over *hooks_path*.
+
+    `configPath` is process-level in the bridge and resolves against the launch
+    cwd, so a committed project overlay keeps it relative (it must work from a
+    clone), while a home-layer fence names the absolute path, since dsh may be
+    started anywhere. `projectDir` is set only for the project overlay: the home
+    layer leaves it unset so the bridge falls back to each session's own cwd and
+    the guard answers for whichever repo is open.
+    """
+    if project:
+        config_path = "./.dsh/hooks.json"
+    else:
+        config_path = hooks_path.as_posix()
+    lines = [
+        "- insert:",
+        f"  - id: {_DSH_OVERLAY_ID}",
+        f"    name: '{_DSH_BRIDGE_PACKAGE}'",
+        "    config:",
+        # json.dumps emits a YAML double-quoted scalar and escapes an embedded
+        # quote, backslash or newline: $DSH_HOME decides this path, and an
+        # unescaped one would rewrite the row rather than name a file.
+        f"      configPath: {json.dumps(config_path)}",
+    ]
+    if project:
+        lines.append("      projectDir: .")
+    return "\n".join(lines) + "\n"
+
+
+def _read_dsh_patch(path: Path) -> "str | None":
+    """The shared patch layer's text, or None when it cannot be read as UTF-8.
+
+    One policy for every reader: a file graphify cannot parse is not graphify's
+    to rewrite. The writers leave it untouched rather than treat a failed read
+    as an empty file and replace the user's configuration with graphify's block.
+    """
+    try:
+        return path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        return None
+
+
+def _install_dsh_overlay(
+    project_dir: Path, *, project: bool, hooks_path: Path
+) -> "tuple[Path, bool]":
+    """Write the project overlay whole, or fence graphify's block into the home layer.
+
+    The second element is whether this scope's overlay now carries graphify's
+    mount row: False when the home patch was left untouched (an incomplete fence
+    or an unreadable file), which the caller must not report as an active install.
+    """
+    rows = _dsh_overlay_rows(hooks_path, project=project)
+    if project:
+        overlay = project_dir / ".dsh" / _DSH_OVERLAY_NAME
+        overlay.parent.mkdir(parents=True, exist_ok=True)
+        _write_text_atomic(overlay, rows)
+        print(f"  overlay          ->  {overlay}")
+        return overlay, True
+    patch_path = _dsh_home() / "cordis.patch.yml"
+    fence_present = _write_dsh_fence(patch_path, rows)
+    suffix = "graphify fence" if fence_present else "graphify fence NOT written"
+    print(f"  overlay          ->  {patch_path} ({suffix})")
+    return patch_path, fence_present
+
+
+def _write_dsh_fence(patch_path: Path, rows: str) -> bool:
+    """Replace or append only graphify's fenced block in a shared patch layer.
+
+    The home patch is the user's own configuration, free to carry comments and
+    formatting a YAML round-trip would destroy, so the block is edited as text and
+    nothing outside the fence is touched. A partial or hand-mangled fence is left
+    alone and the block printed for the user to place: guessing where it ends
+    would rewrite someone's file. Returns whether the block is now in the file;
+    an unreadable patch is likewise left untouched, never replaced by the block
+    alone, and the caller fails the install rather than claim an active guard.
+    """
+    block = f"{_DSH_FENCE_START}\n{rows}{_DSH_FENCE_END}\n"
+    existing = _read_dsh_patch(patch_path) if patch_path.exists() else ""
+    if existing is None:
+        print(f"error: cannot read {patch_path}; leaving it untouched.", file=sys.stderr)
+        return False
+    lines = existing.splitlines(keepends=True)
+    starts = [i for i, line in enumerate(lines) if line.strip() == _DSH_FENCE_START]
+    ends = [i for i, line in enumerate(lines) if line.strip() == _DSH_FENCE_END]
+    if len(starts) == 1 and len(ends) == 1 and ends[0] > starts[0]:
+        content = "".join(lines[: starts[0]] + [block] + lines[ends[0] + 1:])
+    elif starts or ends:
+        print(f"note: {patch_path} carries an incomplete graphify fence; leaving it untouched.")
+        print("Add this block to that file by hand:")
+        print(block)
+        return False
+    else:
+        content = existing
+        if content and not content.endswith("\n"):
+            content += "\n"
+        content += block
+    patch_path.parent.mkdir(parents=True, exist_ok=True)
+    _write_text_atomic(patch_path, content)
+    return True
+
+
+def _remove_dsh_fence(patch_path: Path) -> bool:
+    """Remove graphify's fenced block from a shared patch layer, if well-formed."""
+    if not patch_path.exists():
+        return False
+    existing = _read_dsh_patch(patch_path)
+    if existing is None:
+        return False
+    lines = existing.splitlines(keepends=True)
+    starts = [i for i, line in enumerate(lines) if line.strip() == _DSH_FENCE_START]
+    ends = [i for i, line in enumerate(lines) if line.strip() == _DSH_FENCE_END]
+    if len(starts) != 1 or len(ends) != 1 or ends[0] < starts[0]:
+        return False
+    content = "".join(lines[: starts[0]] + lines[ends[0] + 1:])
+    if content == existing:
+        return False
+    _write_text_atomic(patch_path, content)
+    print(f"  overlay          ->  {patch_path} (graphify fence removed)")
+    return True
+
+
+# A profile can name the bridge and still be unable to mount it: `declared` means
+# package.json has the dependency but node_modules carries no copy, and only `ok`
+# is a version dsh can actually load. `stale` is a copy older than the pin, which
+# predates the event contract these hooks rely on.
+_DSH_BRIDGE_OK = "ok"
+_DSH_BRIDGE_STALE = "stale"
+_DSH_BRIDGE_DECLARED = "declared"
+_DSH_BRIDGE_MISSING = "missing"
+_DSH_BRIDGE_INCOMPATIBLE = "incompatible"
+_DSH_BRIDGE_UNVERIFIED = "unverified"
+
+
+class _DshBridgeStatus(NamedTuple):
+    """One profile's bridge state and the phrase the reports print for it."""
+    state: str
+    version: str
+    reason: str = ""
+
+
+def _dsh_version_key(version: str) -> tuple[int, int, int, int, tuple[str, ...]] | None:
+    """Sortable semver key, or None when *version* is not a comparable release.
+
+    Only releases and prereleases of the form `MAJOR.MINOR.PATCH[-pre]` compare;
+    a dist-tag, git spec or garbage returns None so the caller reports the bridge
+    as unverified instead of inventing an ordering for it.
+    """
+    match = re.fullmatch(
+        r"v?(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?",
+        version.strip(),
+    )
+    if not match:
+        return None
+    major, minor, patch, prerelease = match.groups()
+    if prerelease is None:
+        # A release outranks every prerelease of the same core (0.2.3 > 0.2.3-rc.1).
+        return (int(major), int(minor), int(patch), 1, ())
+    parts = tuple(
+        f"{int(part):010d}" if part.isdigit() else part for part in prerelease.split(".")
+    )
+    return (int(major), int(minor), int(patch), 0, parts)
+
+
+_NPM_VERSION = r"\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?"
+
+
+def _dsh_runtime_version() -> str | None:
+    """The running dsh's version, or None when `dsh --version` cannot be read.
+
+    dsh disables a plugin whose declared dsh requirements the running version
+    does not satisfy, so the bridge is only usable while its peers match this.
+    A missing or unlaunchable `dsh` is not an error: the caller then trusts the
+    pin alone.
+    """
+    exe = shutil.which("dsh")
+    if exe is None:
+        return None
+    command = [exe, "--version"]
+    if sys.platform == "win32" and exe.lower().endswith((".cmd", ".bat")):
+        command = [os.environ.get("COMSPEC", "cmd.exe"), "/c", *command]
+    try:
+        completed = subprocess.run(
+            command, capture_output=True, text=True, encoding="utf-8",
+            errors="replace", timeout=5,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if completed.returncode != 0:
+        return None
+    match = re.search(rf"\bv?({_NPM_VERSION})", completed.stdout)
+    return match.group(1) if match else None
+
+
+def _dsh_installed_bridge_manifest(profile_dir: Path) -> dict | None:
+    """The bridge manifest actually present in a profile's node_modules."""
+    manifest = (
+        profile_dir
+        / "node_modules"
+        / "@deepseek-ai"
+        / "dsh-hooks-claude-code"
+        / "package.json"
+    )
+    try:
+        data = json.loads(manifest.read_text(encoding="utf-8-sig"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _dsh_bridge_requirements(manifest: dict) -> "dict[str, str] | None":
+    """The dsh requirements dsh checks on a plugin, or None when unreadable.
+
+    Mirrors dsh's `unmetRequirements`: an own ``engines.dsh`` range decides
+    alone; otherwise every ``@deepseek-ai/dsh`` / ``@deepseek-ai/dsh-*`` peer is
+    a requirement. Malformed fields are refused rather than guessed - dsh
+    disables a plugin whose requirements it cannot validate.
+    """
+    if "engines" in manifest:
+        engines = manifest["engines"]
+        if not isinstance(engines, dict):
+            return None
+        if "dsh" in engines:
+            requirement = engines["dsh"]
+            return {"engines.dsh": requirement} if isinstance(requirement, str) else None
+    if "peerDependencies" not in manifest:
+        return {}
+    peers = manifest["peerDependencies"]
+    if not isinstance(peers, dict):
+        return None
+    requirements: dict[str, str] = {}
+    for name, requirement in peers.items():
+        if name != "@deepseek-ai/dsh" and not name.startswith("@deepseek-ai/dsh-"):
+            continue
+        if not isinstance(requirement, str):
+            return None
+        requirements[name] = requirement
+    return requirements
+
+
+def _dsh_requirement_satisfied(version: str, requirement: str) -> "bool | None":
+    """Whether *version* meets an npm range as dsh evaluates it.
+
+    dsh calls `semver.satisfies(runtime, range, {includePrerelease: true})`.
+    The forms dsh plugins declare are covered: `*`, an exact version,
+    comparators, `^`, `~`, space-separated AND and `||` alternatives. A form
+    this cannot evaluate returns None, so the caller reports the bridge as
+    unconfirmed instead of guessing either way.
+    """
+    got = _dsh_version_key(version)
+    if got is None:
+        return None
+    alternatives = [alt.strip() for alt in requirement.split("||")]
+    if not alternatives or any(not alt for alt in alternatives):
+        return None
+    answers: list[bool] = []
+    for alternative in alternatives:
+        if " - " in alternative:
+            return None
+        answer = True
+        for token in alternative.split():
+            met = _dsh_comparator_satisfied(got, token)
+            if met is None:
+                return None
+            answer = answer and met
+        answers.append(answer)
+    return any(answers)
+
+
+def _dsh_comparator_satisfied(
+    got: tuple[int, int, int, int, tuple[str, ...]], token: str
+) -> "bool | None":
+    if token in ("*", "x", "X"):
+        return True
+    if token.startswith("workspace:"):
+        # dsh substitutes the running version for peer workspace specs; any
+        # other workspace form is unmet, as dsh treats it.
+        return True if token in ("workspace:^", "workspace:~", "workspace:*") else None
+    if token.startswith("^"):
+        return _dsh_caret_satisfied(got, token[1:])
+    if token.startswith("~"):
+        return _dsh_tilde_satisfied(got, token[1:])
+    match = re.fullmatch(r"(<=|>=|<|>|=)?\s*(.+)", token)
+    if not match:
+        return None
+    operator, raw = match.groups()
+    want = _dsh_version_key(raw)
+    if want is None:
+        return None
+    if operator == ">=":
+        return got >= want
+    if operator == ">":
+        return got > want
+    if operator == "<=":
+        return got <= want
+    if operator == "<":
+        return got < want
+    return got == want  # `=x.y.z` and a bare version
+
+
+def _dsh_caret_satisfied(
+    got: tuple[int, int, int, int, tuple[str, ...]], raw: str
+) -> "bool | None":
+    if raw in ("", "*", "x", "X"):
+        return True
+    want = _dsh_version_key(raw)
+    if want is None:
+        return None
+    major, minor, patch = want[0], want[1], want[2]
+    if major > 0:
+        upper = _dsh_version_key(f"{major + 1}.0.0")
+    elif minor > 0:
+        upper = _dsh_version_key(f"0.{minor + 1}.0")
+    else:
+        upper = _dsh_version_key(f"0.0.{patch + 1}")
+    return upper is not None and want <= got < upper
+
+
+def _dsh_tilde_satisfied(
+    got: tuple[int, int, int, int, tuple[str, ...]], raw: str
+) -> "bool | None":
+    if raw in ("", "*", "x", "X"):
+        return True
+    want = _dsh_version_key(raw)
+    if want is None:
+        return None
+    upper = _dsh_version_key(f"{want[0]}.{want[1] + 1}.0")
+    return upper is not None and want <= got < upper
+
+
+def _dsh_declared_bridge_spec(manifest: Path) -> str | None:
+    """The spec a profile's package.json declares for the bridge, if any."""
+    try:
+        data = json.loads(manifest.read_text(encoding="utf-8-sig"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    for key in ("dependencies", "optionalDependencies", "devDependencies"):
+        deps = data.get(key)
+        if isinstance(deps, dict) and _DSH_BRIDGE_PACKAGE in deps:
+            spec = deps[_DSH_BRIDGE_PACKAGE]
+            return spec if isinstance(spec, str) else ""
+    return None
+
+
+def _dsh_bridge_report() -> dict[str, _DshBridgeStatus]:
+    """Per dsh profile: whether dsh can mount the bridge, and the reason.
+
+    A declared dependency is not a mounted plugin, so this reads the installed
+    `package.json` rather than trusting the declaration: an old or half-installed
+    bridge is exactly the state that makes the guard silently inert. A bridge
+    newer than the pin is not automatically usable either: dsh disables a
+    bridge whose declared dsh requirements the running version misses, so when
+    `dsh --version` answers, that is the check; when it does not, only the pin
+    itself is confirmed (#5443).
+    """
+    report: dict[str, _DshBridgeStatus] = {}
+    runtime = _dsh_runtime_version()
+    pinned_key = _dsh_version_key(_DSH_BRIDGE_VERSION)
+    for manifest in sorted((_dsh_home() / "profiles").glob("*/package.json")):
+        name = manifest.parent.name
+        spec = _dsh_declared_bridge_spec(manifest)
+        if spec is None:
+            report[name] = _DshBridgeStatus(_DSH_BRIDGE_MISSING, "", "not declared")
+            continue
+        installed_manifest = _dsh_installed_bridge_manifest(manifest.parent)
+        installed = installed_manifest.get("version") if installed_manifest else None
+        if not (isinstance(installed, str) and installed):
+            report[name] = _DshBridgeStatus(
+                _DSH_BRIDGE_DECLARED, spec,
+                "declared in package.json, not installed on disk",
+            )
+            continue
+        installed_key = _dsh_version_key(installed)
+        if installed_key is None or pinned_key is None:
+            report[name] = _DshBridgeStatus(
+                _DSH_BRIDGE_UNVERIFIED, installed,
+                f"{installed} is not a comparable version",
+            )
+            continue
+        if installed_key < pinned_key:
+            report[name] = _DshBridgeStatus(
+                _DSH_BRIDGE_STALE, installed,
+                f"{installed} is older than the pinned {_DSH_BRIDGE_VERSION}",
+            )
+            continue
+        if runtime is not None:
+            status = _dsh_compatibility_status(installed, installed_manifest, runtime)
+            report[name] = status
+            continue
+        if installed_key == pinned_key:
+            report[name] = _DshBridgeStatus(_DSH_BRIDGE_OK, installed, "usable")
+        else:
+            report[name] = _DshBridgeStatus(
+                _DSH_BRIDGE_UNVERIFIED, installed,
+                f"{installed} is newer than the pinned {_DSH_BRIDGE_VERSION}, "
+                "and the running dsh version is unknown",
+            )
+    return report
+
+
+def _dsh_compatibility_status(
+    installed: str, manifest: dict, runtime: str
+) -> _DshBridgeStatus:
+    """Apply dsh's own requirements check to one installed bridge."""
+    requirements = _dsh_bridge_requirements(manifest)
+    if requirements is None:
+        return _DshBridgeStatus(
+            _DSH_BRIDGE_UNVERIFIED, installed,
+            f"{installed} declares dsh requirements graphify cannot validate",
+        )
+    unmet: dict[str, str] = {}
+    unknown: dict[str, str] = {}
+    for dependency, requirement in requirements.items():
+        satisfied = _dsh_requirement_satisfied(runtime, requirement)
+        if satisfied is None:
+            unknown[dependency] = requirement
+        elif not satisfied:
+            unmet[dependency] = requirement
+    if unknown:
+        rendered = ", ".join(f"{dep} {req}" for dep, req in sorted(unknown.items()))
+        return _DshBridgeStatus(
+            _DSH_BRIDGE_UNVERIFIED, installed,
+            f"{installed} declares dsh requirements graphify cannot evaluate "
+            f"({rendered}) against {runtime}",
+        )
+    if unmet:
+        rendered = ", ".join(f"{dep} {req}" for dep, req in sorted(unmet.items()))
+        return _DshBridgeStatus(
+            _DSH_BRIDGE_INCOMPATIBLE, installed,
+            f"{installed} requires {rendered}, but the running dsh is {runtime}",
+        )
+    return _DshBridgeStatus(_DSH_BRIDGE_OK, installed, "usable")
+
+
+# A profile name is read from a directory name and then becomes an argv word -
+# and, on Windows, a word cmd.exe re-parses - so anything outside a plain path
+# segment is refused rather than handed to a shell.
+_DSH_PROFILE_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*\Z")
+
+
+def _dsh_usable_profiles(
+    report: dict[str, _DshBridgeStatus]
+) -> list[tuple[str, str]]:
+    """The profiles whose installed bridge dsh can mount."""
+    return [(name, status.version) for name, status in report.items()
+            if status.state == _DSH_BRIDGE_OK]
+
+
+def _dsh_blocking_profiles(report: dict[str, _DshBridgeStatus]) -> list[str]:
+    """The profiles whose installed bridge is not `ok`, so it cannot mount."""
+    return [name for name, status in report.items()
+            if status.state != _DSH_BRIDGE_OK]
+
+
+def _dsh_activation_hint(profile: str | None = None) -> str:
+    """The exact command that adds the pinned bridge to a profile."""
+    return f"dsh plugin --profile {profile or '<name>'} add {_DSH_BRIDGE_SPEC}"
+
+
+def _report_dsh_bridge(
+    *, project: bool, overlay: Path, overlay_present: bool = True
+) -> bool:
+    """Report bridge state and how to activate; True when a profile mounts the bridge.
+
+    The return covers the bridge alone: the caller combines it with whether this
+    scope's overlay was written. ``overlay_present`` only decides which home-layer
+    guidance is printed - a refused patch write must not claim the layer applies.
+    Profiles are named rather than left as `<name>`: dsh boots one profile per
+    run, and adding the bridge to a different one leaves the guard absent with no
+    visible error.
+    """
+    def _line(label: str, value: str) -> None:
+        print(f"  {label:<17} ->  {value}")
+
+    report = _dsh_bridge_report()
+    usable = _dsh_usable_profiles(report)
+    print()
+    _line("hook bridge", f"{_DSH_BRIDGE_SPEC} (pinned)")
+    for name, version in usable:
+        _line("bridge resolved", f"dsh profile '{name}' (installed {version})")
+    if not usable:
+        _line("NOT ACTIVE", "no dsh profile resolves a mountable bridge")
+    for name, status in report.items():
+        if status.state == _DSH_BRIDGE_STALE:
+            _line("bridge stale", f"dsh profile '{name}' has {status.reason}")
+            print(f"  {'':<21}run: {_dsh_activation_hint(name)}")
+        elif status.state == _DSH_BRIDGE_DECLARED:
+            _line("bridge unverified", f"dsh profile '{name}' has the bridge declared "
+                  f"({status.version or 'a spec'}), with no installed copy")
+            # `install` would install whatever the profile declares - possibly
+            # the stale `latest` this report just called inert - so name the
+            # pinned add that doctor uses instead.
+            print(f"  {'':<21}run: {_dsh_activation_hint(name)}")
+        elif status.state == _DSH_BRIDGE_INCOMPATIBLE:
+            _line("bridge incompatible", f"dsh profile '{name}' has {status.reason}")
+            print(f"  {'':<21}dsh disables it at mount; install the bridge release")
+            print(f"  {'':<21}whose @deepseek-ai/dsh peers match the running dsh.")
+        elif status.state == _DSH_BRIDGE_UNVERIFIED:
+            _line("bridge unconfirmed", f"dsh profile '{name}' has {status.reason}")
+            print(f"  {'':<21}run `dsh --version`, then install the matching bridge")
+            print(f"  {'':<21}release, or install the pinned {_DSH_BRIDGE_SPEC}.")
+    if not usable:
+        missing = [name for name, status in report.items()
+                   if status.state == _DSH_BRIDGE_MISSING]
+        if missing:
+            print("  add it to the profile you launch (`dsh --profile <name>`):")
+            for name in missing:
+                print(f"    {_dsh_activation_hint(name)}")
+        elif not report:
+            print("  no dsh profile exists yet; run `dsh` once to create one, then add the")
+            print(f"  bridge to it: {_dsh_activation_hint()}")
+        print("  a bare `latest` is older and predates the event contract these hooks use.")
+        print("  or run `graphify dsh doctor --fix` to add it and repair the rest of the wiring.")
+    print()
+    if project:
+        print("Mount the overlay from the repo root, then restart dsh:")
+        print(f"    dsh --patch {overlay.as_posix()}")
+        print("(the overlay is process-level: a session launched elsewhere will not see it).")
+    elif overlay_present:
+        print("The home patch layer applies to every dsh profile - restart dsh to load it.")
+    else:
+        print(f"The home patch at {overlay} was not updated; resolve the note above, then "
+              "re-run the install.")
+    return bool(usable)
+
+
+def _dsh_read_text(path: Path) -> str:
+    """Best-effort text read for the doctor; unreadable reads as empty."""
+    text = _read_dsh_patch(path)
+    return "" if text is None else text
+
+
+def _dsh_hooks_map(hooks_path: Path) -> dict | None:
+    """The `hooks` object of a dsh hooks.json, or None when it is not Claude-shaped."""
+    try:
+        settings = json.loads(_dsh_read_text(hooks_path))
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(settings, dict):
+        return None
+    hooks = settings.get("hooks")
+    return hooks if isinstance(hooks, dict) else None
+
+
+def _dsh_hook_state(hooks_path: Path) -> "tuple[int, bool]":
+    """(graphify PreToolUse groups, graphify SessionStart group present)."""
+    hooks = _dsh_hooks_map(hooks_path)
+    if hooks is None:
+        return 0, False
+
+    def _has_guard(entries: object, needle: str) -> bool:
+        return isinstance(entries, list) and any(
+            isinstance(entry, dict) and needle in str(entry.get("command", ""))
+            for entry in entries
+        )
+
+    groups = 0
+    pre_tool = hooks.get("PreToolUse")
+    if isinstance(pre_tool, list):
+        groups = sum(
+            1
+            for group in pre_tool
+            if isinstance(group, dict) and _has_guard(group.get("hooks"), "hook-guard")
+        )
+    session_start = hooks.get("SessionStart")
+    has_session = isinstance(session_start, list) and any(
+        isinstance(group, dict) and _has_guard(group.get("hooks"), "hook-guard session")
+        for group in session_start
+    )
+    return groups, has_session
+
+
+def _dsh_strict_state(hooks_path: Path) -> bool:
+    """Whether an existing graphify hook setup enables the one-shot deny."""
+    hooks = _dsh_hooks_map(hooks_path)
+    if hooks is None:
+        return False
+    for groups in hooks.values():
+        if not isinstance(groups, list):
+            continue
+        for group in groups:
+            entries = group.get("hooks") if isinstance(group, dict) else None
+            if not isinstance(entries, list):
+                continue
+            for entry in entries:
+                command = str(entry.get("command", "")) if isinstance(entry, dict) else ""
+                if "hook-guard" in command and command.rstrip().endswith("--strict"):
+                    return True
+    return False
+
+
+def _dsh_repair_bridge() -> bool:
+    """Add the pinned bridge to every profile that cannot mount it.
+
+    The doctor's core fix. dsh boots exactly one profile per run and graphify
+    cannot know which, so every profile present is repaired rather than guessing
+    the launched one. Returns whether every profile now resolves a mountable
+    bridge (False when no profile exists or `dsh` is unavailable).
+    """
+    report = _dsh_bridge_report()
+    if not report:
+        print("  cannot repair    ->  no dsh profile exists yet; run `dsh` once, then "
+              "re-run `graphify dsh doctor --fix`")
+        return False
+    blocking = _dsh_blocking_profiles(report)
+    if not blocking:
+        return True
+    exe = shutil.which("dsh")
+    if exe is None:
+        print("  cannot repair    ->  `dsh` is not on PATH; run:")
+        for name in blocking:
+            print(f"    {_dsh_activation_hint(name)}")
+        return False
+    repaired = True
+    for name in blocking:
+        status = report[name]
+        if not _DSH_PROFILE_NAME.match(name):
+            print(f"  cannot repair    ->  profile name {name!r} is not a plain path "
+                  "segment; add the bridge to it by hand", file=sys.stderr)
+            repaired = False
+            continue
+        if status.state in (_DSH_BRIDGE_INCOMPATIBLE, _DSH_BRIDGE_UNVERIFIED):
+            # Neither state is a fault the pin can repair: dsh would disable the
+            # pin on a different line too, and an unconfirmed newer bridge needs
+            # the runtime's own version, not a downgrade.
+            print(f"  {'cannot repair':<21} ->  profile '{name}': {status.reason}; "
+                  "install the bridge release that matches the running dsh")
+            repaired = False
+            continue
+        label = f"repair '{name}'"
+        print(f"  {label:<21} ->  {status.reason}; dsh plugin --profile {name} add "
+              f"{_DSH_BRIDGE_SPEC}")
+        command = [exe, "plugin", "--profile", name, "add", _DSH_BRIDGE_SPEC]
+        if sys.platform == "win32" and exe.lower().endswith((".cmd", ".bat")):
+            # CreateProcess cannot launch a batch shim; go through the command shell.
+            command = [os.environ.get("COMSPEC", "cmd.exe"), "/c", *command]
+        try:
+            completed = subprocess.run(command)
+        except OSError as error:
+            # A shim that cannot be launched (missing interpreter, permission)
+            # is a repair that failed, not a crash out of the doctor.
+            print(f"  repair failed    ->  could not run {exe}: {error}", file=sys.stderr)
+            repaired = False
+            continue
+        if completed.returncode != 0:
+            print(f"  repair failed    ->  `dsh plugin add` failed for profile '{name}'",
+                  file=sys.stderr)
+            repaired = False
+    return repaired
+
+
+def _dsh_repair_wiring(project_dir: Path, *, project: bool) -> None:
+    """Rewrite one scope's skill, hook config and overlay from the install writers.
+
+    Merges rather than replaces, so a user's own hook entries survive, and keeps
+    the existing `--strict` choice instead of silently changing the policy.
+    """
+    hooks_path = _dsh_hooks_path(project=project, project_dir=project_dir)
+    strict = _dsh_strict_state(hooks_path)
+    _copy_skill_file("dsh", project=project, project_dir=project_dir)
+    _install_dsh_hooks(hooks_path, strict=strict, project=project)
+    _install_dsh_overlay(project_dir, project=project, hooks_path=hooks_path)
+
+
+def _dsh_diagnose(project_dir: Path) -> dict:
+    """Collect the doctor's observations without writing anything."""
+    rows: list[tuple[str, str]] = []
+    problems: list[str] = []
+    warnings: list[str] = []
+    mounts: list[str] = []
+    incomplete = False
+    report = _dsh_bridge_report()
+    usable = _dsh_usable_profiles(report)
+
+    rows.append(("dsh home", str(_dsh_home())))
+    rows.append(("profiles", ", ".join(sorted(report)) if report
+                 else "none under $DSH_HOME/profiles"))
+    if not report:
+        problems.append("no dsh profile exists yet; run `dsh` once to create one")
+    for name, status in report.items():
+        if status.state == _DSH_BRIDGE_OK:
+            rows.append((f"bridge '{name}'", f"{status.version} (ok)"))
+        elif status.state == _DSH_BRIDGE_STALE:
+            rows.append((f"bridge '{name}'", f"{status.version} (stale: older than "
+                         f"pinned {_DSH_BRIDGE_VERSION})"))
+        elif status.state == _DSH_BRIDGE_INCOMPATIBLE:
+            rows.append((f"bridge '{name}'", f"{status.reason} (dsh disables it)"))
+        elif status.state == _DSH_BRIDGE_UNVERIFIED:
+            rows.append((f"bridge '{name}'", status.reason))
+        elif status.state == _DSH_BRIDGE_DECLARED:
+            rows.append((f"bridge '{name}'", status.reason))
+        else:
+            rows.append((f"bridge '{name}'", f"{status.reason}; "
+                         f"{_dsh_activation_hint(name)}"))
+
+    project_overlay = project_dir / ".dsh" / _DSH_OVERLAY_NAME
+    home_patch = _dsh_home() / "cordis.patch.yml"
+    overlay_text = _dsh_read_text(project_overlay) if project_overlay.exists() else ""
+    if f"id: {_DSH_OVERLAY_ID}" in overlay_text and _DSH_BRIDGE_PACKAGE in overlay_text:
+        mounts.append("project")
+        rows.append(("project overlay", f"{project_overlay.as_posix()} (mounts "
+                     f"{_DSH_OVERLAY_ID})"))
+    elif project_overlay.exists():
+        rows.append(("project overlay", f"{project_overlay.as_posix()} (no "
+                     f"{_DSH_OVERLAY_ID} row)"))
+    else:
+        rows.append(("project overlay", "absent"))
+    patch_text = _dsh_read_text(home_patch) if home_patch.exists() else ""
+    if (_DSH_FENCE_START in patch_text and f"id: {_DSH_OVERLAY_ID}" in patch_text
+            and _DSH_BRIDGE_PACKAGE in patch_text):
+        mounts.append("home")
+        rows.append(("home patch", f"{home_patch.as_posix()} (mounts {_DSH_OVERLAY_ID})"))
+    else:
+        rows.append(("home patch", "no graphify fence" if home_patch.exists()
+                     else "not mounted"))
+
+    for scope in mounts:
+        project = scope == "project"
+        hooks_path = _dsh_hooks_path(project=project, project_dir=project_dir)
+        skill = (project_dir / ".dsh" / "skills" / "graphify" / "SKILL.md") if project else (
+            _dsh_home() / "skills" / "graphify" / "SKILL.md"
+        )
+        groups, has_session = _dsh_hook_state(hooks_path)
+        rows.append((f"{scope} hooks", f"{groups} PreToolUse group(s), SessionStart "
+                     f"{'wired' if has_session else 'missing'}"))
+        if groups < 2 or not has_session or not skill.exists():
+            incomplete = True
+        if groups < 2:
+            problems.append(f"{scope} hooks at {hooks_path} lack both graphify PreToolUse groups")
+        if not has_session:
+            problems.append(f"{scope} hooks at {hooks_path} lack the graphify SessionStart hook")
+        if not skill.exists():
+            # The skill is what the agent reads; a mounted overlay without it
+            # points the guard at an agent that has no instructions, so this is
+            # a problem, not a warning the verdict can carry at exit 0.
+            problems.append(f"{scope} skill absent at {skill}")
+
+    exe = shutil.which("graphify")
+    rows.append(("graphify on PATH", exe or "not found"))
+    if "project" in mounts and exe is None:
+        problems.append("project hooks name a bare `graphify`, which resolves nowhere on PATH")
+
+    for name, status in report.items():
+        if status.state in (_DSH_BRIDGE_OK, _DSH_BRIDGE_MISSING):
+            continue
+        detail = {
+            _DSH_BRIDGE_STALE: "stale",
+            _DSH_BRIDGE_DECLARED: "declared but not installed",
+            _DSH_BRIDGE_INCOMPATIBLE: "incompatible with the running dsh",
+            _DSH_BRIDGE_UNVERIFIED: "unconfirmed",
+        }.get(status.state, "unusable")
+        if usable:
+            warnings.append(f"profile '{name}' bridge is {detail}; launching it gets no guard")
+        else:
+            problems.append(f"profile '{name}' bridge is {detail}")
+    if not usable and report:
+        problems.append("no dsh profile resolves a mountable bridge")
+    if not mounts:
+        problems.append("nothing mounts graphify-hooks")
+    elif len(mounts) > 1:
+        problems.append("both scopes mount graphify-hooks, so the guard runs twice per tool call")
+
+    return {"rows": rows, "problems": problems, "warnings": warnings,
+            "mounts": mounts, "incomplete": incomplete, "usable": bool(usable),
+            "bridge": report}
+
+
+def _print_dsh_verdict(diagnosis: dict, project_dir: Path) -> None:
+    print()
+    if not diagnosis["problems"]:
+        if diagnosis["mounts"] == ["project"]:
+            overlay = project_dir / ".dsh" / _DSH_OVERLAY_NAME
+            print(f"  verdict          ->  ACTIVE; launch `dsh --patch "
+                  f"{overlay.as_posix()}` and restart")
+        else:
+            print("  verdict          ->  ACTIVE via the home layer; restart dsh")
+    else:
+        print("  verdict          ->  NOT ACTIVE")
+        for problem in diagnosis["problems"]:
+            print(f"                      - {problem}")
+    for warning in diagnosis["warnings"]:
+        print(f"  warning          ->  {warning}")
+
+
+def _dsh_doctor(project_dir: Path | None = None, *, fix: bool = False) -> int:
+    """Diagnose the dsh wiring; repair it only when `fix` is true.
+
+    The default is read-only: it reports the wiring and writes nothing, for CI
+    and post-upgrade audits. With `fix=True` the repairs are additive and
+    idempotent: the pinned bridge is added to every profile that cannot mount
+    it, and the active scope's skill, hook config and overlay are rewritten by
+    the same writers `graphify dsh install` uses (user hook entries and the
+    existing --strict choice survive). A double mount is reported but never
+    silently removed: which scope to keep is the user's call.
+    """
+    project_dir = project_dir or Path(".")
+    diagnosis = _dsh_diagnose(project_dir)
+    print("graphify dsh doctor" + ("" if fix else " (read-only)"))
+    for label, value in diagnosis["rows"]:
+        print(f"  {label:<21} ->  {value}")
+
+    if not fix:
+        _print_dsh_verdict(diagnosis, project_dir)
+        if diagnosis["problems"]:
+            print("  next             ->  re-run `graphify dsh doctor --fix` to repair")
+        return 0 if not diagnosis["problems"] else 1
+
+    repaired = False
+    # Every profile is repaired, not only the case where none is usable: dsh
+    # boots one profile per run, so a stale sibling is still a launch that gets
+    # no guard even when another profile resolves the bridge.
+    if _dsh_blocking_profiles(diagnosis["bridge"]) or not diagnosis["bridge"]:
+        _dsh_repair_bridge()
+        repaired = True
+    if not diagnosis["mounts"]:
+        print(f"  {'repair wiring':<21} ->  writing the project scope (.dsh/)")
+        _dsh_repair_wiring(project_dir, project=True)
+        repaired = True
+    elif len(diagnosis["mounts"]) == 1 and diagnosis["incomplete"]:
+        scope = diagnosis["mounts"][0]
+        print(f"  {'repair wiring':<21} ->  rewriting the {scope} scope")
+        _dsh_repair_wiring(project_dir, project=scope == "project")
+        repaired = True
+
+    if repaired:
+        print()
+        print("  re-checking after repair ...")
+        diagnosis = _dsh_diagnose(project_dir)
+        for label, value in diagnosis["rows"]:
+            print(f"  {label:<21} ->  {value}")
+    _print_dsh_verdict(diagnosis, project_dir)
+    return 0 if not diagnosis["problems"] else 1
+
+
+def _dsh_other_scope_mount(project: bool, project_dir: Path) -> Path | None:
+    """The other scope's overlay, when it already mounts the same bridge row.
+
+    dsh applies the home patch layer to every profile, and a ``--patch`` overlay
+    composes on top of it - so installing both scopes mounts TWO bridge instances
+    with the same row id (``--dump-config`` lists both, which is also what a
+    duplicate id looks like). The guard then runs twice per tool call and the
+    orienting line is injected twice. The scopes are alternatives, not layers, so
+    a second one is worth naming.
+    """
+    if project:
+        home_patch = _dsh_home() / "cordis.patch.yml"
+        text = _read_dsh_patch(home_patch) if home_patch.exists() else None
+        if text is not None and _DSH_FENCE_START in text:
+            return home_patch
+        return None
+    overlay = (project_dir or Path(".")) / ".dsh" / _DSH_OVERLAY_NAME
+    return overlay if overlay.exists() else None
+
+
+def _dsh_require_active(active: bool) -> None:
+    """Fail the install when the wiring cannot be mounted.
+
+    dsh reads no hook file on its own, so a successful exit here would hide an
+    inert guard from scripts and users alike. ``active`` is false both when no
+    profile resolves a usable bridge and when this scope's overlay was not
+    written (an incomplete fence or an unreadable home patch).
+    """
+    if active:
+        return
+    print("dsh install is NOT active yet: resolve the problem above (or run "
+          "`graphify dsh doctor --fix`), then relaunch dsh", file=sys.stderr)
+    sys.exit(2)
+
+
+def _write_dsh_wiring(
+    project_dir: Path, *, project: bool = False, strict: bool = False
+) -> bool:
+    """Write dsh's hook config and composition overlay; the skill is copied separately.
+
+    ``strict`` is passed through verbatim: unset means the advisory install, and a
+    strict dsh install is the same one-shot deny a strict Claude Code install gets.
+    Returns whether the wiring is active: a dsh profile resolves a mountable
+    bridge AND this scope's overlay carries graphify's mount row. A bridge alone
+    is not enough - when the home patch is left untouched (an incomplete fence or
+    an unreadable file), graphify cannot vouch that dsh mounts the row, so the
+    caller must fail the install instead of reporting success over an inert guard.
+    """
+    hooks_path = _dsh_hooks_path(project=project, project_dir=project_dir)
+    _install_dsh_hooks(hooks_path, strict=strict, project=project)
+    overlay, overlay_present = _install_dsh_overlay(
+        project_dir, project=project, hooks_path=hooks_path
+    )
+    active = _report_dsh_bridge(
+        project=project, overlay=overlay, overlay_present=overlay_present
+    )
+    other = _dsh_other_scope_mount(project, project_dir)
+    if other:
+        print(
+            f"  note: {other} already mounts {_DSH_OVERLAY_ID} for the other scope, and "
+            "dsh composes a --patch overlay on top of the home layer: the guard would "
+            "run twice per tool call. Keep one scope - remove that mount, or uninstall "
+            "the other.",
+            file=sys.stderr,
+        )
+    return active and overlay_present
+
+
+def _dsh_install(
+    project_dir: Path | None = None, *, project: bool = False, strict: bool = False
+) -> None:
+    """`graphify dsh install`: skill, hook config and overlay in one run.
+
+    Exits 2 when the wiring cannot be mounted: no profile resolves the bridge,
+    or the home patch's fence was left untouched (incomplete or unreadable), in
+    which case the files are written but the guard is inert, and a success
+    status would hide that from scripts and users. `graphify dsh doctor --fix`
+    is the command that repairs it.
+    """
+    project_dir = project_dir or Path(".")
+    _copy_skill_file("dsh", project=project, project_dir=project_dir)
+    active = _write_dsh_wiring(project_dir, project=project, strict=strict)
+    print()
+    _dsh_require_active(active)
+    if strict:
+        print("dsh will redirect the first raw source read or grep per session to the knowledge graph.")
+    else:
+        print("dsh will point the agent at the knowledge graph before source reads (advisory).")
+
+
+def _dsh_uninstall(
+    project_dir: Path | None = None, *, project: bool = False, report_missing: bool = True
+) -> None:
+    """Remove the skill, graphify's hook entries and the overlay for this scope.
+
+    `report_missing=False` (``graphify uninstall``) stays silent on a machine that
+    never installed dsh, so the all-platforms sweep does not nag about it.
+    """
+    project_dir = project_dir or Path(".")
+    removed = _remove_skill_file("dsh", project=project, project_dir=project_dir)
+    removed = _uninstall_dsh_hooks(_dsh_hooks_path(project=project, project_dir=project_dir)) or removed
+    if project:
+        overlay = project_dir / ".dsh" / _DSH_OVERLAY_NAME
+        if overlay.exists():
+            overlay.unlink()
+            print(f"  overlay          ->  {overlay} removed")
+            removed = True
+    else:
+        removed = _remove_dsh_fence(_dsh_home() / "cordis.patch.yml") or removed
+    if not removed and report_missing:
+        print("nothing to remove")
+
+
 def _agents_install(project_dir: Path, platform: str, project: bool = False) -> None:
     """Write the graphify section to the local AGENTS.md for always-on platforms."""
     target = (project_dir or Path(".")) / "AGENTS.md"
@@ -2191,7 +3466,9 @@ def _agents_platform_uninstall(project_dir: Path | None = None) -> None:
     if removed:
         print("skill removed")
     _agents_uninstall(project_dir or Path("."), platform="agents")
-def _project_install(platform_name: str, project_dir: Path | None = None, strict: bool = False) -> None:
+def _project_install(
+    platform_name: str, project_dir: Path | None = None, strict: bool = False
+) -> None:
     """Install platform skill/config files in the current project."""
     project_dir = project_dir or Path(".")
     platform_name = _canonical_platform(platform_name)
@@ -2203,6 +3480,13 @@ def _project_install(platform_name: str, project_dir: Path | None = None, strict
         _print_project_git_add_hint([project_dir / ".claude", target])
     elif platform_name == "gemini":
         gemini_install(project_dir, project=True)
+    elif platform_name == "dsh":
+        # Blocking is opt-in here exactly as it is for Claude Code: `--strict`
+        # turns on the one-shot deny, and without it the guard only advises. The
+        # install itself still wires skill + hooks + overlay, so an advisory
+        # install is oriented by the SessionStart line rather than silent.
+        _dsh_install(project_dir, project=True, strict=strict)
+        _print_project_git_add_hint([project_dir / ".dsh"])
     elif platform_name == "cursor":
         _cursor_install(project_dir)
         _print_project_git_add_hint([project_dir / ".cursor"])
@@ -2245,6 +3529,8 @@ def _project_uninstall(platform_name: str, project_dir: Path | None = None) -> N
         claude_uninstall(project_dir, project=True)
     elif platform_name == "gemini":
         gemini_uninstall(project_dir, project=True)
+    elif platform_name == "dsh":
+        _dsh_uninstall(project_dir, project=True)
     elif platform_name == "cursor":
         _cursor_uninstall(project_dir)
     elif platform_name == "kiro":
@@ -2549,6 +3835,9 @@ def uninstall_all(project_dir: Path | None = None, purge: bool = False) -> None:
     # `graphify install --platform opencode` writes the plugin here (#3398).
     _uninstall_opencode_plugin(_opencode_dir(project=False))
     _uninstall_codex_hook(pd)
+    # dsh's hook config and patch-layer fence sit outside the skill dir, so the
+    # skill loop above does not reach them.
+    _dsh_uninstall(report_missing=False)
 
     # Git hook
     try:
@@ -2777,6 +4066,7 @@ _CLI_INSTALL_COMMANDS = frozenset({
     "cursor",
     "devin",
     "droid",
+    "dsh",
     "gemini",
     "hermes",
     "install",
@@ -2849,13 +4139,16 @@ def dispatch_install_cli(cmd: str) -> bool:
         if project_scope:
             _project_install(chosen_platform, Path("."), strict=strict)
         else:
-            if strict:
+            if strict and chosen_platform != "dsh":
+                # dsh's hooks honour --strict at either scope (its install has no
+                # project-only restriction), so the Claude-only advice does not
+                # apply to it; every other platform needs --project for blocking.
                 print(
                     "note: --strict applies to the project PreToolUse hook; run "
                     "`graphify install --project --strict` or `graphify claude install --strict`.",
                     file=sys.stderr,
                 )
-            install(platform=chosen_platform)
+            install(platform=chosen_platform, strict=strict)
     elif cmd == "uninstall":
         args = sys.argv[2:]
         purge = "--purge" in args
@@ -2921,6 +4214,42 @@ def dispatch_install_cli(cmd: str) -> bool:
             gemini_uninstall(project=("--project" in sys.argv[3:]))
         else:
             print("Usage: graphify gemini [install|uninstall]", file=sys.stderr)
+            sys.exit(1)
+    elif cmd == "dsh":
+        subcmd = sys.argv[2] if len(sys.argv) > 2 else ""
+        args = sys.argv[3:]
+        project_scope = "--project" in args
+        fix = "--fix" in args
+        for arg in args:
+            if arg in ("--project", "--strict", "--fix"):
+                continue
+            if arg.startswith("-"):
+                print(f"error: unknown dsh option '{arg}'", file=sys.stderr)
+                sys.exit(1)
+            print(f"error: unexpected dsh argument '{arg}'", file=sys.stderr)
+            sys.exit(1)
+        if fix and subcmd != "doctor":
+            print("error: --fix is only used by `graphify dsh doctor`", file=sys.stderr)
+            sys.exit(1)
+        if "--strict" in args and subcmd != "install":
+            print("error: --strict is only used by `graphify dsh install`", file=sys.stderr)
+            sys.exit(1)
+        if subcmd == "install":
+            # Blocking is opt-in, exactly as it is for Claude Code: without
+            # `--strict` the guard only advises, and the install output names the
+            # flag. Adding the bridge is doctor's job.
+            _dsh_install(Path("."), project=project_scope, strict=("--strict" in args))
+        elif subcmd == "uninstall":
+            _dsh_uninstall(Path("."), project=project_scope)
+        elif subcmd == "doctor":
+            # Diagnose; --fix repairs.
+            sys.exit(_dsh_doctor(Path("."), fix=fix))
+        else:
+            print(
+                "Usage: graphify dsh [install|uninstall|doctor] [--project] "
+                "[--strict] [--fix]",
+                file=sys.stderr,
+            )
             sys.exit(1)
     elif cmd == "cursor":
         subcmd = sys.argv[2] if len(sys.argv) > 2 else ""

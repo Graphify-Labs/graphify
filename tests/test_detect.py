@@ -1,3 +1,4 @@
+import json
 import os
 import shutil
 import subprocess
@@ -2495,6 +2496,7 @@ _USER_FILES_GRAPHIFY_EDITS = {
     "AGENTS.md", "CLAUDE.md", ".claude/CLAUDE.md", "GEMINI.md", "CODEBUDDY.md",
     ".github/copilot-instructions.md",
     ".claude/settings.json", ".codebuddy/settings.json", ".codex/hooks.json",
+    ".dsh/hooks.json",
     ".gemini/settings.json", ".kilo/kilo.json", ".opencode/opencode.json",
 }
 
@@ -2511,7 +2513,22 @@ def test_detect_skips_every_file_graphify_install_writes(tmp_path, monkeypatch):
     proj = tmp_path / "proj"  # HOME is sandboxed by conftest
     proj.mkdir()
     monkeypatch.chdir(proj)
+    monkeypatch.delenv("DSH_HOME", raising=False)
     (proj / "app.py").write_text("def main():\n    return 1\n")
+
+    # dsh's install exits 2 when no dsh profile can mount the hook bridge, so
+    # give the sandboxed HOME one: this test is about the files an install
+    # writes, not about the bridge check.
+    profile = Path.home() / ".dsh" / "profiles" / "test"
+    bridge = profile / "node_modules" / "@deepseek-ai" / "dsh-hooks-claude-code"
+    bridge.mkdir(parents=True)
+    (profile / "package.json").write_text(
+        json.dumps({"dependencies": {inst._DSH_BRIDGE_PACKAGE: inst._DSH_BRIDGE_VERSION}}),
+        encoding="utf-8",
+    )
+    (bridge / "package.json").write_text(
+        json.dumps({"version": inst._DSH_BRIDGE_VERSION}), encoding="utf-8"
+    )
 
     for name in [*inst._PLATFORM_CONFIG, "gemini", "cursor"]:
         inst._project_install(name, proj)
@@ -2528,13 +2545,61 @@ def test_detect_skips_every_file_graphify_install_writes(tmp_path, monkeypatch):
     assert found - {"app.py"} <= _USER_FILES_GRAPHIFY_EDITS, sorted(found)
 
     ignored = detect_mod.ignored_predicate(proj)
-    for parts in detect_mod._GRAPHIFY_INSTALLED_FILES:
+    for parts in [*detect_mod._GRAPHIFY_INSTALLED_FILES, *detect_mod._GRAPHIFY_INSTALLED_ROOT_FILES]:
         written = proj.joinpath(*parts)
         assert written.is_file(), f"no installer writes {written} any more"
         assert ignored(written), written
     collected = {p.relative_to(proj).as_posix() for p in collect_files(proj)}
     assert "app.py" in collected
     assert collected - {"app.py"} <= _USER_FILES_GRAPHIFY_EDITS, sorted(collected)
+
+
+def test_detect_keeps_a_user_authored_dsh_hooks_json(tmp_path):
+    """`.dsh/hooks.json` is merged by `graphify dsh install` (user entries are
+    preserved), not written whole, so a project's own hook config stays
+    eligible for the graph (#5443)."""
+    hooks = tmp_path / ".dsh" / "hooks.json"
+    hooks.parent.mkdir()
+    hooks.write_text(
+        '{"hooks": {"PreToolUse": [{"matcher": "Bash", "hooks": ['
+        '{"type": "command", "command": "mytool check"}]}]}}',
+        encoding="utf-8",
+    )
+
+    found = _all_detected(detect(tmp_path))
+    assert any(f.endswith("/.dsh/hooks.json") for f in found), found
+    assert not detect_mod.ignored_predicate(tmp_path)(hooks)
+
+    from graphify.extract import collect_files
+    collected = {p.relative_to(tmp_path).as_posix() for p in collect_files(tmp_path)}
+    assert ".dsh/hooks.json" in collected
+
+
+def test_detect_keeps_a_nested_dsh_overlay(tmp_path):
+    """`graphify install` writes the overlay only at the project root, so a
+    same-named file deeper in the tree is the user's and stays in the corpus
+    (#5443)."""
+    nested = tmp_path / "examples" / "site" / ".dsh" / "graphify.cordis.yml"
+    nested.parent.mkdir(parents=True)
+    nested.write_text("- insert: []\n", encoding="utf-8")
+    root_overlay = tmp_path / ".dsh" / "graphify.cordis.yml"
+    root_overlay.parent.mkdir()
+    root_overlay.write_text("- insert: []\n", encoding="utf-8")
+
+    found = _all_detected(detect(tmp_path))
+    assert any(f.endswith("/examples/site/.dsh/graphify.cordis.yml") for f in found), found
+    assert not any(
+        f.endswith("/.dsh/graphify.cordis.yml") and "/examples/" not in f for f in found
+    ), found
+
+    ignored = detect_mod.ignored_predicate(tmp_path)
+    assert not ignored(nested)
+    assert ignored(root_overlay)
+
+    from graphify.extract import collect_files
+    collected = {p.relative_to(tmp_path).as_posix() for p in collect_files(tmp_path)}
+    assert "examples/site/.dsh/graphify.cordis.yml" in collected
+    assert ".dsh/graphify.cordis.yml" not in collected
 
 
 def test_detect_keeps_files_named_like_graphify_installs(tmp_path):
