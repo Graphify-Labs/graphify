@@ -3148,6 +3148,15 @@ def _python_import_from_module(node, source: bytes) -> tuple[int, str] | None:
         return None
     return level, module_name
 
+def _python_import_in_function(node) -> bool:
+    """True when an import statement sits inside a `def`, not at module or class level."""
+    parent = node.parent
+    while parent is not None and parent.type != "module":
+        if parent.type == "function_definition":
+            return True
+        parent = parent.parent
+    return False
+
 def _python_imported_names(node, source: bytes) -> list[tuple[str, str]]:
     names: list[tuple[str, str]] = []
     past_import = False
@@ -3633,7 +3642,9 @@ def _collect_python_symbol_resolution_facts(
                         import_scope_by_node_id.get(node.id),
                     )
                 )
-                if path.stem == "__init__":
+                if path.stem == "__init__" and not _python_import_in_function(node):
+                    # A function-local import in a package __init__ binds only inside that
+                    # function; it is not a package re-export (review of #5428).
                     facts.exports.append(
                         _SymbolExportFact(
                             path,
