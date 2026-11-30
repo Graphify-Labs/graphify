@@ -73,6 +73,13 @@ pruning, recovery of manifest entries with missing output, and AST resolution
 context. Unchanged runs skip building resolver context. Removals and exclusions
 can still schedule AST work to reconcile surviving declarations and IDs.
 
+APEXlang pages in standalone exports share the application identity from the
+enclosing `application.apx`. Numeric IDs under `apps/<schema>/<id>/` keep their
+existing anchors. Nested exports use the scan root for database node IDs.
+Mirror lookups use eligible SQL sources and reuse a snapshot during extraction.
+A mirror object outside the corpus leaves an unresolved dependency. Dynamic
+ORDS arguments may prevent static route or dependency recovery.
+
 When an import target ID collides with a C-family header, an explicit target
 path takes priority. Unhinted native includes keep the header fallback. Other
 languages require a unique compatible file candidate before remapping.

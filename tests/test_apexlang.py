@@ -224,14 +224,16 @@ def test_cached_apexlang_extraction_refreshes_when_only_database_mirror_changes(
     app.write_text(SAMPLE_PAGE_APX, encoding="utf-8")
     region_id = "apex_app_130_page_10_region_active_workers"
 
+    table = tmp_path / "database/HR/tables/HR_WORKERS.sql"
+
     def reads():
-        result = extract([app], root=tmp_path, cache_root=tmp_path, parallel=False)
+        corpus = [app, table] if table.exists() else [app]
+        result = extract([app], root=tmp_path, cache_root=tmp_path, parallel=False, apexlang_corpus=corpus)
         return {e["target"] for e in result["edges"]
                 if e["source"] == region_id and e["relation"] == "reads_from"}
 
     unresolved = reads()
     assert any(target.startswith("oracle_ref_hr_workers_") for target in unresolved)
-    table = tmp_path / "database/HR/tables/HR_WORKERS.sql"
     table.parent.mkdir(parents=True)
     table.write_text('CREATE TABLE "HR"."HR_WORKERS" (ID NUMBER);\n', encoding="utf-8")
     assert "database_hr_tables_hr_workers_hr_hr_workers" in reads()
@@ -398,3 +400,104 @@ page 10 (
         "apex_app_900_page_20", "apex_app_130_page_21",
         "apex_app_901_page_22", "apex_app_902_page_23",
     }
+
+
+def test_symbolic_exports_keep_application_page_edges_in_their_own_tree(tmp_path):
+    paths = []
+    for folder in ("one", "two"):
+        application = tmp_path / folder / "application.apx"
+        page = application.parent / "pages" / "home.apx"
+        page.parent.mkdir(parents=True)
+        application.write_text("app PILOT123 (\n  name: Example\n)\n", encoding="utf-8")
+        page.write_text("page 1 (\n  name: Home\n)\n", encoding="utf-8")
+        paths.extend((application, page))
+    result = extract(paths, root=tmp_path, cache_root=tmp_path, parallel=False)
+    graph = build([result], root=tmp_path)
+    links = {
+        (graph.nodes[source]["source_file"], graph.nodes[target]["source_file"])
+        for source, target, edge in graph.edges(data=True)
+        if edge["relation"] == "contains"
+        and graph.nodes[source].get("metadata", {}).get("component_type") == "app"
+        and graph.nodes[target].get("metadata", {}).get("component_type") == "page"
+    }
+    assert links == {(f"{d}/application.apx", f"{d}/pages/home.apx") for d in ("one", "two")}
+
+
+@pytest.mark.parametrize("parallel", [False, True])
+def test_nested_mirror_uses_scan_root_ids_and_respects_the_corpus(tmp_path, monkeypatch, parallel):
+    pytest.importorskip("tree_sitter_sql")
+    from graphify import extract as extract_module
+    from graphify.detect import detect
+
+    monkeypatch.setattr(extract_module, "_PARALLEL_THRESHOLD", 1)
+
+    app = tmp_path / "nested/apps/HR/130/pages/workers.apx"
+    table = tmp_path / "nested/database/HR/tables/STAFF.sql"
+    app.parent.mkdir(parents=True)
+    table.parent.mkdir(parents=True)
+    app.write_text("page 1 (\n  region Staff (\n    tableName: STAFF\n  )\n)\n", encoding="utf-8")
+    table.write_text('CREATE TABLE "HR"."STAFF" (ID NUMBER);', encoding="utf-8")
+
+    def targets():
+        paths = [Path(p) for p in detect(tmp_path)["files"]["code"]]
+        result = extract(paths, root=tmp_path, cache_root=tmp_path, parallel=parallel, max_workers=2)
+        graph = build([result], root=tmp_path)
+        return {
+            graph.nodes[target]["source_file"]
+            for _, target, e in graph.edges(data=True)
+            if e["relation"] == "reads_from"
+        }
+
+    assert targets() == {"nested/database/HR/tables/STAFF.sql"}
+    (tmp_path / ".graphifyignore").write_text("nested/database/\n", encoding="utf-8")
+    assert targets() == {""}
+
+
+def test_apexlang_masks_oracle_alternative_quotes():
+    from graphify.extractors.apexlang import _sql_dependencies
+
+    sql = "select q'[It's FROM PHANTOM]' as description from REAL_TABLE"
+    assert _sql_dependencies(sql) == ({"REAL_TABLE"}, set(), set())
+
+
+def test_apexlang_validates_mirror_once_per_file(tmp_path, monkeypatch):
+    from graphify.extractors.apexlang import DatabaseMirror, parse_apexlang
+
+    stamp_calls = []
+    real_stamp = DatabaseMirror._mirror_stamp
+
+    def stamp(root):
+        stamp_calls.append(root)
+        return real_stamp(root)
+
+    monkeypatch.setattr(DatabaseMirror, "_mirror_stamp", staticmethod(stamp))
+    app = tmp_path / "apps/HR/130/pages/workers.apx"
+    parse_apexlang(SAMPLE_PAGE_APX, app)
+    assert stamp_calls == [tmp_path]
+
+
+def test_watch_requeues_pages_when_their_application_header_changes(tmp_path, monkeypatch):
+    from graphify.watch import _rebuild_code
+
+    monkeypatch.chdir(tmp_path)
+    application = tmp_path / "application.apx"
+    page = tmp_path / "pages" / "home.apx"
+    page.parent.mkdir()
+    page.write_text("page 1 (\n  name: Home\n)\n", encoding="utf-8")
+    graph_path = tmp_path / "graphify-out" / "graph.json"
+
+    def assert_hierarchy(app_id):
+        graph = json.loads(graph_path.read_text(encoding="utf-8"))
+        apps = [n for n in graph["nodes"] if n.get("metadata", {}).get("component_type") == "app"]
+        pages = [n for n in graph["nodes"] if n.get("metadata", {}).get("component_type") == "page"]
+        assert [n["metadata"]["application_id"] for n in apps] == [app_id]
+        assert [n["metadata"]["application_id"] for n in pages] == [app_id]
+        assert any(e["source"] == apps[0]["id"] and e["target"] == pages[0]["id"]
+                   and e["relation"] == "contains" for e in graph["links"])
+
+    application.write_text("app BEFORE (\n  name: Example\n)\n", encoding="utf-8")
+    assert _rebuild_code(tmp_path, no_cluster=True)
+    assert_hierarchy("BEFORE")
+    application.write_text("app AFTER (\n  name: Example\n)\n", encoding="utf-8")
+    assert _rebuild_code(tmp_path, changed_paths=[application], no_cluster=True)
+    assert_hierarchy("AFTER")

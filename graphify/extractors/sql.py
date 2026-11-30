@@ -1,6 +1,7 @@
 """Sql extractor. Moved verbatim from graphify/extract.py."""
 from __future__ import annotations
 
+import hashlib
 import re
 from collections.abc import Iterator
 
@@ -122,7 +123,7 @@ _ORDS_NULL_RX = re.compile(r"\s*NULL\s*", re.IGNORECASE)
 _ORDS_STATEMENT_END_RX = re.compile(r"\s*;")
 
 
-def _mask_ords_sql(text: str, *, literals: bool = False, identifiers: bool = False) -> str:
+def _mask_oracle_sql(text: str, *, literals: bool = False, identifiers: bool = False) -> str:
     """Blank PL/SQL comments and selected quoted tokens without moving offsets."""
     parts = []
     start = 0
@@ -167,8 +168,8 @@ def _ords_static_value(text: str, start: int, end: int) -> str | None:
 
 def _iter_ords_calls(src_text: str) -> Iterator[tuple[str, int, dict[str, str | None]]]:
     """Yield module and handler calls, marking nonliteral named arguments as unknown."""
-    args_text = _mask_ords_sql(src_text)
-    structure = _mask_ords_sql(args_text, literals=True, identifiers=True)
+    args_text = _mask_oracle_sql(src_text)
+    structure = _mask_oracle_sql(args_text, literals=True, identifiers=True)
     for call in _ORDS_CALL_RX.finditer(structure):
         args: dict[str, str | None] = {}
         depth = 0
@@ -1533,13 +1534,13 @@ def extract_sql(path: Path, content: str | bytes | None = None) -> dict:
             if base_path is None:
                 continue
             method = (method or "GET").upper()
-            full_route = "/" + "/".join(
-                part for part in (base_path.strip("/"), pattern.strip("/")) if part
-            )
-            handler_nid = _make_id(stem, "ords", method, full_route)
+            prefix = base_path.strip("/")
+            full_route = f"/{prefix}/{pattern.lstrip('/')}" if prefix else f"/{pattern.lstrip('/')}"
+            route_key = hashlib.sha256(full_route.encode("utf-8")).hexdigest()[:16]
+            handler_nid = _make_id(stem, "ords", method, full_route, route_key)
             _add_node(handler_nid, f"ORDS {method} {full_route}", handler_line)
             if handler_sql:
-                masked_handler = _mask_ords_sql(handler_sql, literals=True)
+                masked_handler = _mask_oracle_sql(handler_sql, literals=True)
                 seen_refs: set[tuple[str, str]] = set()
                 for relation, tbl, _pos in _routine_body_refs(masked_handler, plsql=True):
                     tbl_nid = table_nids.get(_norm_ident(tbl)) or _ref_stub(_clean_ident(tbl))

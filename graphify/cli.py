@@ -5248,12 +5248,15 @@ def dispatch_command(cmd: str) -> None:
         ast_result: dict = {"nodes": [], "edges": [], "input_tokens": 0, "output_tokens": 0}
         if code_files or saved_graph is not None:
             from graphify.extract import extract as _ast_extract
+            from graphify.rcfile import effective_suffix
             # Anchor the cache at the output root, not the scanned project:
             # with --out, a <target>/graphify-out/cache/ would leak a
             # graphify-out/ dir into a project that asked for external output.
             # `root` stays the scanned project so source_file/ids relativize
             # against it; conflating the two basenamed every node (#1941).
             ast_kwargs: dict = {"cache_root": out_root, "root": target}
+            if any(effective_suffix(p).lower() == ".apx" for p in code_files):
+                ast_kwargs["apexlang_corpus"] = [Path(p) for p in files_by_type.get("code", [])]
             if cli_max_workers is not None:
                 ast_kwargs["max_workers"] = cli_max_workers
             if _refresh_js_resolution or force:

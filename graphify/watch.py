@@ -2829,6 +2829,20 @@ def _keep_unchanged_clustered_graph(
     return True
 
 
+def _refresh_changed_dependencies(
+    wanted: list[Path],
+    code_files: list[Path],
+    changed_paths: list[Path],
+    deleted_sources: set[str],
+    root: Path,
+) -> list[Path]:
+    from graphify.extractors.apexlang import refresh_apexlang_paths
+    from graphify.extractors.terraform import refresh_terraform_paths
+
+    wanted = refresh_terraform_paths(wanted, code_files, changed_paths)
+    return refresh_apexlang_paths(wanted, code_files, list(map(Path, deleted_sources)), root=root)
+
+
 def _rebuild_code(
     watch_path: Path,
     *,
@@ -3372,11 +3386,8 @@ def _rebuild_code_inner(
                     # File was deleted or renamed away inside the watched root.
                     # Evict preserved nodes that still claim this source path.
                     _add_deleted_source(deleted_in_root)
-            from graphify.extractors.apexlang import refresh_apexlang_paths
-            from graphify.extractors.terraform import refresh_terraform_paths
-            wanted = refresh_terraform_paths(wanted, code_files, changed_paths)
-            wanted = refresh_apexlang_paths(
-                wanted, code_files, [Path(p) for p in deleted_source_identities], root=watch_root,
+            wanted = _refresh_changed_dependencies(
+                wanted, code_files, changed_paths, deleted_source_identities, watch_root,
             )
             # Ignore changes can introduce sources absent from the prior graph.
             # Cached extraction still avoids reparsing unchanged ASTs.
@@ -3614,6 +3625,7 @@ def _rebuild_code_inner(
         result = extract(
             extract_targets,
             cache_root=watch_root,
+            apexlang_corpus=code_files,
             resolution_context_nodes=resolution_context_nodes or None,
             resolution_context_edges=resolution_context_edges or None,
             refresh_paths=neighbour_partners or None,

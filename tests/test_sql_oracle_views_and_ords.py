@@ -245,3 +245,58 @@ END;
     assert [edge for edge in edges if edge[1] == "reads_from"] == [
         ("ORDS GET /static", "reads_from", "STAFF"),
     ]
+
+
+def test_distinct_ords_routes_keep_their_own_dependencies(tmp_path):
+    script = tmp_path / "ords.sql"
+    script.write_text("""BEGIN
+  ORDS.DEFINE_MODULE(p_module_name => 'test', p_base_path => '/api/');
+  ORDS.DEFINE_HANDLER(p_module_name => 'test', p_method => 'GET', p_pattern => 'a-b', p_source => 'SELECT * FROM FIRST_TABLE');
+  ORDS.DEFINE_HANDLER(p_module_name => 'test', p_method => 'GET', p_pattern => 'a/b', p_source => 'SELECT * FROM SECOND_TABLE');
+  ORDS.DEFINE_HANDLER(p_module_name => 'test', p_method => 'GET', p_pattern => 'a/b/', p_source => 'SELECT * FROM THIRD_TABLE');
+END;
+/""", encoding="utf-8")
+    result = extract_sql(script)
+    labels = {n["id"]: n["label"] for n in result["nodes"]}
+    assert {
+        (labels[e["source"]], labels[e["target"]])
+        for e in result["edges"] if e["relation"] == "reads_from"
+    } == {
+        ("ORDS GET /api/a-b", "FIRST_TABLE"),
+        ("ORDS GET /api/a/b", "SECOND_TABLE"),
+        ("ORDS GET /api/a/b/", "THIRD_TABLE"),
+    }
+
+
+@pytest.mark.parametrize("force", [False, True])
+def test_sql_extraction_upgrade_refreshes_legacy_cache_and_manifest(tmp_path, monkeypatch, force):
+    import json
+    import sys
+
+    from graphify import cli, detect, extract, rcfile
+
+    script = tmp_path / "ords.sql"
+    script.write_text("""BEGIN
+  ORDS.DEFINE_HANDLER(p_pattern => 'staff', p_source => 'SELECT * FROM STAFF');
+END;
+/""", encoding="utf-8")
+    monkeypatch.chdir(tmp_path)
+
+    def run(*args):
+        monkeypatch.setattr(sys, "argv", ["graphify", "extract", ".", "--code-only", "--no-cluster", *args])
+        with pytest.raises(SystemExit) as stopped:
+            cli.dispatch_command("extract")
+        assert stopped.value.code == 0
+        return json.loads((tmp_path / "graphify-out/graph.json").read_text(encoding="utf-8"))
+
+    with monkeypatch.context() as before:
+        for module in (detect, extract, rcfile):
+            before.setattr(module, "cache_salt", lambda path: None)
+        before.setitem(extract._DISPATCH, ".sql", lambda path: {
+            "nodes": [{"id": "ords", "label": "ords.sql", "file_type": "code",
+                       "source_file": str(path), "source_location": "L1"}], "edges": [],
+        })
+        assert not any(n["label"].startswith("ORDS ") for n in run()["nodes"])
+
+    graph = run(*(["--force"] if force else []))
+    assert any(n["label"] == "ORDS GET /staff" for n in graph["nodes"])

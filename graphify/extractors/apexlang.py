@@ -1,7 +1,10 @@
 """Oracle APEX 26.1+ APEXlang (.apx) extractor."""
 from __future__ import annotations
 
+from contextvars import ContextVar
 from dataclasses import dataclass, field
+from functools import cached_property
+import os
 import hashlib
 from pathlib import Path
 import re
@@ -11,6 +14,7 @@ import unicodedata
 from collections.abc import Sequence
 
 from graphify.extractors.base import _read_source_text, active_scan_root
+from graphify.extractors.sql import _mask_oracle_sql
 
 
 ARCHITECTURAL_TYPES = {
@@ -156,6 +160,18 @@ def make_id(*parts: object) -> str:
     return normalized
 
 
+@dataclass
+class ApexlangCorpus:
+    """Files and lazy indexes shared by the APEXlang extractors in one worker."""
+
+    files: frozenset[Path]
+    mirrors: dict[Path, dict[str, dict[str, dict]]] = field(default_factory=dict)
+    application_ids: dict[Path, str | None] = field(default_factory=dict)
+
+
+APEXLANG_CORPUS: ContextVar[ApexlangCorpus | None] = ContextVar("apexlang_corpus", default=None)
+
+
 class DatabaseMirror:
     """Resolve references to objects mirrored under ``database/<SCHEMA>/``."""
 
@@ -166,7 +182,7 @@ class DatabaseMirror:
         r'\bFOR\s+(?:"?([A-Za-z0-9_$#]+)"?\s*\.\s*)?"?([A-Za-z0-9_$#]+)"?\s*;',
         re.IGNORECASE,
     )
-    _INDEX_CACHE: dict[str, tuple[tuple[tuple[str, int, int, int], ...], dict[str, dict[str, dict]]]] = {}
+    _INDEX_CACHE: dict[tuple[Path, Path], tuple[tuple[tuple[str, int, int, int], ...], dict[str, dict[str, dict]]]] = {}
     _INDEX_LOCK = threading.Lock()
 
     def __init__(self, root: Path | None = None, schema: str | None = None) -> None:
@@ -224,56 +240,73 @@ class DatabaseMirror:
             return []
 
     @classmethod
-    def _scan_root(cls, root: Path) -> dict[str, dict[str, dict]]:
-        """Index tables, packages and synonyms of every mirrored schema."""
+    def _scan_root(cls, root: Path, id_root: Path, corpus: ApexlangCorpus | None) -> dict[str, dict[str, dict]]:
+        """Index tables, packages and synonyms in the eligible mirror sources."""
+        database = root / "database"
+        if corpus is None:
+            try:
+                files = sorted(
+                    file
+                    for schema in database.iterdir() if schema.is_dir()
+                    for folder in cls.INDEXED_FOLDERS
+                    for file in cls._sql_files(schema / folder)
+                )
+            except OSError:
+                return {}
+        else:
+            files = sorted(
+                file for file in corpus.files
+                if file.suffix.lower() == ".sql" and file.is_relative_to(database)
+                and file.parent.name in cls.INDEXED_FOLDERS
+            )
         index: dict[str, dict[str, dict]] = {}
-        try:
-            schema_dirs = sorted(path for path in (root / "database").iterdir() if path.is_dir())
-        except OSError:
-            return index
-        for schema_dir in schema_dirs:
-            entry: dict[str, dict] = {"tables": {}, "packages": {}, "synonyms": {}}
-            for folder in cls.TABLE_FOLDERS:
-                for file in cls._sql_files(schema_dir / folder):
-                    file_id = make_id(file.relative_to(root).with_suffix("").as_posix())
-                    entry["tables"].setdefault(
-                        file.stem.upper(), make_id(file_id, schema_dir.name, file.stem)
-                    )
-            for file in cls._sql_files(schema_dir / "packages"):
-                name = file.stem.upper()
-                for suffix in ("_SPEC", "_BODY"):
-                    if name.endswith(suffix):
-                        name = name[: -len(suffix)]
-                        break
-                file_id = make_id(file.relative_to(root).with_suffix("").as_posix())
-                if file.stem.upper().endswith("_SPEC") or name not in entry["packages"]:
-                    entry["packages"][name] = file_id
-            for file in cls._sql_files(schema_dir / "synonyms"):
+        for file in files:
+            parts = file.relative_to(database).parts
+            if len(parts) != 3:
+                continue
+            schema, folder, _ = parts
+            entry = index.setdefault(schema.upper(), {"tables": {}, "packages": {}, "synonyms": {}})
+            file_id = make_id(file.relative_to(id_root).with_suffix("").as_posix())
+            name = file.stem.upper()
+            if folder in cls.TABLE_FOLDERS:
+                entry["tables"].setdefault(name, make_id(file_id, schema, file.stem))
+            elif folder == "packages":
+                package = name[:-5] if name.endswith(("_SPEC", "_BODY")) else name
+                if name.endswith("_SPEC") or package not in entry["packages"]:
+                    entry["packages"][package] = file_id
+            else:
                 try:
                     text = file.read_text(encoding="utf-8", errors="replace")
                 except OSError:
                     continue
                 match = cls.SYNONYM_TARGET_RE.search(text)
                 if match:
-                    target_schema = (match.group(1) or schema_dir.name).upper()
-                    entry["synonyms"][file.stem.upper()] = (target_schema, match.group(2).upper())
-            index[schema_dir.name.upper()] = entry
+                    entry["synonyms"][name] = ((match.group(1) or schema).upper(), match.group(2).upper())
         return index
 
+    @cached_property
     def _index(self) -> dict[str, dict[str, dict]]:
         if self.root is None:
             return {}
-        key = str(self.root.resolve())
-        stamp = self._mirror_stamp(self.root)
+        root = Path(os.path.abspath(self.root))
+        scan_root = active_scan_root()
+        id_root = scan_root if scan_root is not None and root.is_relative_to(scan_root) else root
+        corpus = APEXLANG_CORPUS.get()
+        if corpus is not None:
+            if root not in corpus.mirrors:
+                corpus.mirrors[root] = self._scan_root(root, id_root, corpus)
+            return corpus.mirrors[root]
+        key = (root, id_root)
+        stamp = self._mirror_stamp(root)
         with self._INDEX_LOCK:
             cached = self._INDEX_CACHE.get(key)
             if cached is None or cached[0] != stamp:
-                cached = (stamp, self._scan_root(self.root))
+                cached = (stamp, self._scan_root(root, id_root, None))
                 self._INDEX_CACHE[key] = cached
             return cached[1]
 
     def _resolve(self, schema: str, name: str, kind: str) -> str | None:
-        index = self._index()
+        index = self._index
         entry = index.get(schema.upper())
         if entry is None:
             return None
@@ -326,20 +359,24 @@ class DatabaseMirror:
 def refresh_apexlang_paths(
     changed: list[Path], corpus: Sequence[Path], removed: Sequence[Path] = (), *, root: Path,
 ) -> list[Path]:
-    """Re-extract APEXlang files that depend on an edited or removed mirror."""
+    """Requeue the APEXlang files that depend on changed mirrors or export headers."""
+    affected = [root / path for path in (*changed, *removed)]
     changed_mirrors = {
         mirror.root
-        for path in (*changed, *removed)
+        for path in affected
         if path.suffix.lower() == ".sql" and path.parent.name in DatabaseMirror.INDEXED_FOLDERS
-        for mirror in (DatabaseMirror.for_database_file(root / path),)
+        for mirror in (DatabaseMirror.for_database_file(path),)
         if mirror.root is not None
     }
-    if not changed_mirrors:
+    changed_exports = {path.parent for path in affected if path.name == "application.apx"}
+    if not changed_mirrors and not changed_exports:
         return changed
     dependent = (
         path for path in corpus
-        if path.suffix.lower() == ".apx"
-        and DatabaseMirror.for_application_file(root / path).root in changed_mirrors
+        if path.suffix.lower() == ".apx" and (
+            DatabaseMirror.for_application_file(root / path).root in changed_mirrors
+            or any((root / path).is_relative_to(directory) for directory in changed_exports)
+        )
     )
     return list(dict.fromkeys([*changed, *dependent]))
 
@@ -353,13 +390,44 @@ def _clean_identifier(value: str | None, fallback: str) -> str:
     return value
 
 
-def _application_id(path: Path, text: str) -> str:
+_APPLICATION_HEADER = re.compile(r"(?m)^\s*app\s+([\w-]+)\s*\(\s*$")
+
+
+def _application_identity(path: Path, text: str) -> tuple[str, str]:
     parts = path.parts
-    for index, part in enumerate(parts):
-        if part == "apps" and index + 2 < len(parts) and parts[index + 2].isdigit():
-            return parts[index + 2]
-    match = re.search(r"(?m)^\s*app\s+(\d+)\s*\(\s*$", text)
-    return match.group(1) if match else "unknown"
+    for index in range(len(parts) - 3, -1, -1):
+        if parts[index] == "apps" and parts[index + 2].isdigit():
+            app_id = parts[index + 2]
+            return app_id, make_id("apex", "app", app_id)
+
+    corpus = APEXLANG_CORPUS.get()
+    scan_root = active_scan_root()
+    source = Path(os.path.abspath(path))
+    for directory in source.parents:
+        if scan_root is not None and not directory.is_relative_to(scan_root):
+            break
+        header = directory / "application.apx"
+        if directory == source.parent and (decl := _APPLICATION_HEADER.search(text)):
+            app_id = decl.group(1)
+        else:
+            if corpus is not None and header not in corpus.files:
+                continue
+            if corpus is not None and header in corpus.application_ids:
+                app_id = corpus.application_ids[header]
+            else:
+                try:
+                    declaration = _APPLICATION_HEADER.search(_read_source_text(header))
+                except OSError:
+                    declaration = None
+                app_id = declaration.group(1) if declaration else None
+                if corpus is not None:
+                    corpus.application_ids[header] = app_id
+        if app_id:
+            exported_path = directory.relative_to(scan_root).as_posix() if scan_root else "."
+            namespace = hashlib.sha256(exported_path.encode("utf-8")).hexdigest()[:16]
+            return app_id, make_id("apex", "app", app_id, namespace)
+
+    return "unknown", "apex_app_unknown"
 
 
 def _source_location(line: int) -> str:
@@ -430,13 +498,7 @@ def _navigation_application(segment: str | None, current_app_id: str) -> str | N
 
 
 def _strip_sql_comments_and_literals(text: str) -> str:
-    masked = list(text)
-    pattern = re.compile(r"--[^\n]*|/\*.*?\*/|'(?:''|[^'])*'", re.DOTALL)
-    for match in pattern.finditer(text):
-        masked[match.start():match.end()] = [
-            "\n" if char == "\n" else " " for char in match.group(0)
-        ]
-    return "".join(masked)
+    return _mask_oracle_sql(text, literals=True)
 
 
 def _reference_label(value: str) -> str:
@@ -606,8 +668,7 @@ def _strip_comments(line: str, in_block_comment: bool) -> tuple[str, bool]:
 def parse_apexlang(text: str, path: Path) -> dict[str, object]:
     """Parse architectural APEXlang declarations from *text*."""
     source_path = str(path)
-    app_id = _application_id(path, text)
-    app_node_id = make_id("apex", "app", app_id)
+    app_id, app_node_id = _application_identity(path, text)
     file_node_id = make_id(source_path)
     nodes: list[dict] = [_node(file_node_id, path.name, source_path, None)]
     node_by_id = {file_node_id: nodes[0]}
@@ -679,7 +740,8 @@ def parse_apexlang(text: str, path: Path) -> dict[str, object]:
     def add_page_link(owner: str, app: str | None, page: str, line: int) -> None:
         target_app = _navigation_application(app, app_id)
         if target_app is not None:
-            target = make_id("apex", "app", target_app, "page", page)
+            target_anchor = app_node_id if target_app == app_id else make_id("apex", "app", target_app)
+            target = make_id(target_anchor, "page", page)
             if target != owner:
                 add_edge(owner, target, "navigates_to", line)
 
@@ -737,9 +799,6 @@ def parse_apexlang(text: str, path: Path) -> dict[str, object]:
             owner = _nearest_owner(frames, app_node_id)
 
             if kind == "app":
-                if identifier.isdigit():
-                    app_id = identifier
-                    app_node_id = make_id("apex", "app", app_id)
                 node_id = app_node_id
                 add_node(
                     _node(node_id, _label(kind, app_id), source_path, line_number,
@@ -748,7 +807,7 @@ def parse_apexlang(text: str, path: Path) -> dict[str, object]:
                 add_edge(file_node_id, node_id, "contains", line_number)
                 owner = node_id
             elif kind == "page":
-                node_id = make_id("apex", "app", app_id, "page", identifier)
+                node_id = make_id(app_node_id, "page", identifier)
                 add_node(
                     _node(node_id, _label(kind, identifier), source_path, line_number,
                           component_type=kind, application_id=app_id, page_id=identifier)
