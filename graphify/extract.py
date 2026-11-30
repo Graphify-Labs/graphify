@@ -8754,10 +8754,14 @@ def _resolve_php_member_calls(
             used_traits.setdefault(edge["source"], []).append(edge["target"])
 
     type_table_by_file: dict[str, dict[str, str]] = {}
+    scopes_by_file: dict[str, dict[str, dict]] = {}
     for result in per_file:
         tt = result.get("php_type_table")
         if tt and tt.get("path"):
             type_table_by_file[str(tt["path"])] = tt.get("table", {})
+        sc = result.get("php_scopes")
+        if sc and sc.get("path"):
+            scopes_by_file[str(sc["path"])] = sc.get("functions", {})
 
     def provided_by(type_nid: str, name: str) -> set[str]:
         # PHP precedence: the class's own method, then its traits' (nearest
@@ -8789,6 +8793,57 @@ def _resolve_php_member_calls(
             level = list(dict.fromkeys(bases))
         return None
 
+    def unique_type(name: str | None, context_nid: str | None) -> str | None:
+        # A class name (or "self", the class declaring CONTEXT_NID) -> its one PHP class node.
+        if not name:
+            return None
+        if name == "self":
+            return enclosing_type.get(context_nid or "")
+        defs = type_def_nids.get(class_key(name), [])
+        return defs[0] if len(defs) == 1 else None
+
+    unbound = object()  # a local with no binding in its function: fall back to the file table
+
+    def origin_type(origin, caller: str, source_file: str, at_byte: int, depth: int = 0):
+        """The class node an origin evaluates to, None when a step is unknown, or
+        `unbound` for a variable its function never binds."""
+        if not origin or depth > 8:
+            return None
+        kind = origin[0]
+        if kind == "this":
+            return enclosing_type.get(caller)
+        if kind in ("new", "type"):
+            return unique_type(origin[1], caller)
+        if kind == "class":
+            scope = str(origin[1]).lower()
+            if scope in ("self", "static"):
+                return enclosing_type.get(caller)
+            if scope == "parent":
+                bases = inherits_bases.get(enclosing_type.get(caller), [])
+                return bases[0] if len(bases) == 1 else None
+            return unique_type(origin[1], caller)
+        if kind == "prop":
+            return unique_type(type_table_by_file.get(source_file, {}).get(origin[1]), caller)
+        if kind == "var":
+            caller_line = str(node_by_id.get(caller, {}).get("source_location", "")).lstrip("L")
+            scope = scopes_by_file.get(source_file, {}).get(caller_line, {})
+            earlier = [b for b in scope.get("binds", {}).get(origin[1], []) if b[0] <= at_byte]
+            if earlier:
+                end_byte, _, bound = earlier[-1]
+                return origin_type(bound, caller, source_file, end_byte - 1, depth + 1) if bound else None
+            if origin[1] in scope.get("params", {}):
+                return unique_type(scope["params"][origin[1]], caller)
+            return unbound
+        if kind == "call":
+            owner = origin_type(origin[1], caller, source_file, at_byte, depth + 1)
+            if owner is None or owner is unbound:
+                return None
+            method_nid = declared_from(owner, key(origin[2]))
+            if method_nid is None:
+                return None
+            return unique_type(node_by_id.get(method_nid, {}).get("_php_ret"), method_nid)
+        return None
+
     # One edge per call site, not per pair: the build folds a repeated pair into
     # `also_seen`, so a second call to the same method keeps its line.
     existing_sites = {(edge.get("source"), edge.get("target"), edge.get("source_location"))
@@ -8803,8 +8858,34 @@ def _resolve_php_member_calls(
             receiver = raw_call.get("receiver")
             callee = raw_call.get("callee")
             caller = raw_call.get("caller_nid")
-            if not receiver or not callee or not caller:
+            origin = raw_call.get("php_origin")
+            if not callee or not caller or not (receiver or origin):
                 continue
+
+            # A receiver whose object came from a local, a property or a call chain is
+            # typed from declared types step by step: a return type (native or
+            # `@return`), the local's nearest earlier assignment, an `@param`/`@var`.
+            # INFERRED, like the table rung; a step that names no one class binds nothing.
+            # `$this->m()` and a bare `$this->p->m()` keep the ladder below, which also
+            # parks a call whose declared class no PHP file defines.
+            if origin and origin[0] not in ("this", "prop") and not raw_call.get("php_scoped"):
+                typed_nid = origin_type(origin, caller, str(raw_call.get("source_file", "")),
+                                        int(raw_call.get("php_call_byte") or 0))
+                if typed_nid is None or (typed_nid is unbound and not receiver):
+                    continue
+                if typed_nid is not unbound:
+                    method_nid = declared_from(typed_nid, key(callee))
+                    site = (caller, method_nid, raw_call.get("source_location"))
+                    if method_nid is None or method_nid == caller or site in existing_sites:
+                        continue
+                    existing_sites.add(site)
+                    all_edges.append({
+                        "source": caller, "target": method_nid, "relation": "calls",
+                        "context": "call", "confidence": "INFERRED", "confidence_score": 0.85,
+                        "source_file": raw_call.get("source_file", ""),
+                        "source_location": raw_call.get("source_location"), "weight": 1.0,
+                    })
+                    continue
 
             inferred = False
             receiver_lower = receiver.lower()
