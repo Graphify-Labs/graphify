@@ -6,7 +6,8 @@ hooks.json - so an install that writes the skill alone is inert. These tests pin
 the three-artifact install, the DSH-specific hook shape (lowercase matchers,
 seconds timeout, advisory unless `--strict`), that uninstall/merge never touch a
 user's own hook entries or YAML, that the install fails loudly (exit 2) when no
-profile can actually mount the bridge, and that `graphify dsh doctor` diagnoses
+profile can actually mount the bridge or the home fence cannot be written, and
+that `graphify dsh doctor` diagnoses
 read-only by default while `--fix` repairs the bridge and the wiring.
 """
 import json
@@ -251,18 +252,76 @@ def test_user_scope_uninstall_preserves_the_rest_of_the_patch_layer(scratch):
     ).read_text(encoding="utf-8")
 
 
-def test_malformed_fence_is_left_untouched(scratch, capsys):
+def test_malformed_fence_is_left_untouched_and_fails_the_install(scratch, capsys):
+    """PR #5443 review: a refused fence write must not be reported as success.
+
+    The bridge resolves, but graphify could not update the home patch, so it
+    cannot vouch that dsh mounts the row - the install has to fail rather than
+    claim an active guard.
+    """
     _, dsh_home = scratch
     dsh_home.mkdir(parents=True, exist_ok=True)
     patch_path = dsh_home / "cordis.patch.yml"
     mangled = "# mine\n# >>> graphify\n- insert: []\n"
     patch_path.write_text(mangled, encoding="utf-8")
 
-    install("dsh", project=False)
+    with pytest.raises(SystemExit) as error:
+        install("dsh", project=False)
+
+    assert error.value.code == 2
     assert patch_path.read_text(encoding="utf-8") == mangled
-    out = capsys.readouterr().out
-    assert "incomplete graphify fence" in out
-    assert "graphify-hooks" in out  # the block is printed to paste in by hand
+    captured = capsys.readouterr()
+    assert "incomplete graphify fence" in captured.out
+    assert "graphify-hooks" in captured.out  # the block is printed to paste in by hand
+    assert "graphify fence NOT written" in captured.out
+    assert "was not updated" in captured.out
+    assert "NOT active yet" in captured.err
+
+
+def test_unreadable_home_patch_is_not_replaced(scratch, monkeypatch, capsys):
+    """PR #5443 review: a read error must stop the write, not be treated as an
+    empty file and replace the user's patch with graphify's block alone."""
+    _, dsh_home = scratch
+    dsh_home.mkdir(parents=True, exist_ok=True)
+    patch_path = dsh_home / "cordis.patch.yml"
+    original = "# my own layer\n- insert:\n  - id: my-plugin\n    name: 'x'\n"
+    patch_path.write_text(original, encoding="utf-8")
+
+    real_read_text = Path.read_text
+
+    def guarded_read_text(self, *args, **kwargs):
+        if self == patch_path:
+            raise PermissionError("denied")
+        return real_read_text(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", guarded_read_text)
+    with pytest.raises(SystemExit) as error:
+        install("dsh", project=False)
+
+    assert error.value.code == 2
+    with patch_path.open(encoding="utf-8") as handle:
+        assert handle.read() == original
+    captured = capsys.readouterr()
+    assert "cannot read" in captured.err
+    assert str(patch_path) in captured.err
+    assert "was not updated" in captured.out
+
+
+def test_non_utf8_home_patch_does_not_crash_uninstall(scratch, tmp_path):
+    """A patch graphify cannot decode is not graphify's to rewrite: uninstall
+    skips it instead of raising, and a project install does not mistake it for
+    the other scope's mount."""
+    from graphify.install import _dsh_other_scope_mount, _dsh_uninstall
+
+    _, dsh_home = scratch
+    dsh_home.mkdir(parents=True, exist_ok=True)
+    patch_path = dsh_home / "cordis.patch.yml"
+    raw = b"\xff\xfe# not utf-8\n"
+    patch_path.write_bytes(raw)
+
+    _dsh_uninstall(project=False)  # must not raise
+    assert patch_path.read_bytes() == raw
+    assert _dsh_other_scope_mount(True, tmp_path) is None
 
 
 # --- clean-machine installs and round trips -------------------------------

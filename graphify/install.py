@@ -2462,35 +2462,58 @@ def _dsh_overlay_rows(hooks_path: Path, *, project: bool) -> str:
     return "\n".join(lines) + "\n"
 
 
-def _install_dsh_overlay(project_dir: Path, *, project: bool, hooks_path: Path) -> Path:
-    """Write the project overlay whole, or fence graphify's block into the home layer."""
+def _read_dsh_patch(path: Path) -> "str | None":
+    """The shared patch layer's text, or None when it cannot be read as UTF-8.
+
+    One policy for every reader: a file graphify cannot parse is not graphify's
+    to rewrite. The writers leave it untouched rather than treat a failed read
+    as an empty file and replace the user's configuration with graphify's block.
+    """
+    try:
+        return path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        return None
+
+
+def _install_dsh_overlay(
+    project_dir: Path, *, project: bool, hooks_path: Path
+) -> "tuple[Path, bool]":
+    """Write the project overlay whole, or fence graphify's block into the home layer.
+
+    The second element is whether this scope's overlay now carries graphify's
+    mount row: False when the home patch was left untouched (an incomplete fence
+    or an unreadable file), which the caller must not report as an active install.
+    """
     rows = _dsh_overlay_rows(hooks_path, project=project)
     if project:
         overlay = project_dir / ".dsh" / _DSH_OVERLAY_NAME
         overlay.parent.mkdir(parents=True, exist_ok=True)
         _write_text_atomic(overlay, rows)
         print(f"  overlay          ->  {overlay}")
-        return overlay
+        return overlay, True
     patch_path = _dsh_home() / "cordis.patch.yml"
-    _write_dsh_fence(patch_path, rows)
-    print(f"  overlay          ->  {patch_path} (graphify fence)")
-    return patch_path
+    fence_present = _write_dsh_fence(patch_path, rows)
+    suffix = "graphify fence" if fence_present else "graphify fence NOT written"
+    print(f"  overlay          ->  {patch_path} ({suffix})")
+    return patch_path, fence_present
 
 
-def _write_dsh_fence(patch_path: Path, rows: str) -> None:
+def _write_dsh_fence(patch_path: Path, rows: str) -> bool:
     """Replace or append only graphify's fenced block in a shared patch layer.
 
     The home patch is the user's own configuration, free to carry comments and
     formatting a YAML round-trip would destroy, so the block is edited as text and
     nothing outside the fence is touched. A partial or hand-mangled fence is left
     alone and the block printed for the user to place: guessing where it ends
-    would rewrite someone's file.
+    would rewrite someone's file. Returns whether the block is now in the file;
+    an unreadable patch is likewise left untouched, never replaced by the block
+    alone, and the caller fails the install rather than claim an active guard.
     """
     block = f"{_DSH_FENCE_START}\n{rows}{_DSH_FENCE_END}\n"
-    try:
-        existing = patch_path.read_text(encoding="utf-8") if patch_path.exists() else ""
-    except OSError:
-        existing = ""
+    existing = _read_dsh_patch(patch_path) if patch_path.exists() else ""
+    if existing is None:
+        print(f"error: cannot read {patch_path}; leaving it untouched.", file=sys.stderr)
+        return False
     lines = existing.splitlines(keepends=True)
     starts = [i for i, line in enumerate(lines) if line.strip() == _DSH_FENCE_START]
     ends = [i for i, line in enumerate(lines) if line.strip() == _DSH_FENCE_END]
@@ -2500,7 +2523,7 @@ def _write_dsh_fence(patch_path: Path, rows: str) -> None:
         print(f"note: {patch_path} carries an incomplete graphify fence; leaving it untouched.")
         print("Add this block to that file by hand:")
         print(block)
-        return
+        return False
     else:
         content = existing
         if content and not content.endswith("\n"):
@@ -2508,15 +2531,15 @@ def _write_dsh_fence(patch_path: Path, rows: str) -> None:
         content += block
     patch_path.parent.mkdir(parents=True, exist_ok=True)
     _write_text_atomic(patch_path, content)
+    return True
 
 
 def _remove_dsh_fence(patch_path: Path) -> bool:
     """Remove graphify's fenced block from a shared patch layer, if well-formed."""
     if not patch_path.exists():
         return False
-    try:
-        existing = patch_path.read_text(encoding="utf-8")
-    except OSError:
+    existing = _read_dsh_patch(patch_path)
+    if existing is None:
         return False
     lines = existing.splitlines(keepends=True)
     starts = [i for i, line in enumerate(lines) if line.strip() == _DSH_FENCE_START]
@@ -2660,9 +2683,14 @@ def _dsh_activation_hint(profile: str | None = None) -> str:
     return f"dsh plugin --profile {profile or '<name>'} add {_DSH_BRIDGE_SPEC}"
 
 
-def _report_dsh_bridge(*, project: bool, overlay: Path) -> bool:
-    """Report bridge state and how to activate; True when the overlay can mount.
+def _report_dsh_bridge(
+    *, project: bool, overlay: Path, overlay_present: bool = True
+) -> bool:
+    """Report bridge state and how to activate; True when a profile mounts the bridge.
 
+    The return covers the bridge alone: the caller combines it with whether this
+    scope's overlay was written. ``overlay_present`` only decides which home-layer
+    guidance is printed - a refused patch write must not claim the layer applies.
     Profiles are named rather than left as `<name>`: dsh boots one profile per
     run, and adding the bridge to a different one leaves the guard absent with no
     visible error.
@@ -2707,17 +2735,18 @@ def _report_dsh_bridge(*, project: bool, overlay: Path) -> bool:
         print("Mount the overlay from the repo root, then restart dsh:")
         print(f"    dsh --patch {overlay.as_posix()}")
         print("(the overlay is process-level: a session launched elsewhere will not see it).")
-    else:
+    elif overlay_present:
         print("The home patch layer applies to every dsh profile - restart dsh to load it.")
+    else:
+        print(f"The home patch at {overlay} was not updated; resolve the note above, then "
+              "re-run the install.")
     return bool(usable)
 
 
 def _dsh_read_text(path: Path) -> str:
     """Best-effort text read for the doctor; unreadable reads as empty."""
-    try:
-        return path.read_text(encoding="utf-8")
-    except (OSError, UnicodeDecodeError):
-        return ""
+    text = _read_dsh_patch(path)
+    return "" if text is None else text
 
 
 def _dsh_hooks_map(hooks_path: Path) -> dict | None:
@@ -3018,26 +3047,26 @@ def _dsh_other_scope_mount(project: bool, project_dir: Path) -> Path | None:
     """
     if project:
         home_patch = _dsh_home() / "cordis.patch.yml"
-        try:
-            if home_patch.exists() and _DSH_FENCE_START in home_patch.read_text(encoding="utf-8"):
-                return home_patch
-        except OSError:
-            return None
+        text = _read_dsh_patch(home_patch) if home_patch.exists() else None
+        if text is not None and _DSH_FENCE_START in text:
+            return home_patch
         return None
     overlay = (project_dir or Path(".")) / ".dsh" / _DSH_OVERLAY_NAME
     return overlay if overlay.exists() else None
 
 
 def _dsh_require_active(active: bool) -> None:
-    """Fail the install when the overlay cannot mount a usable bridge.
+    """Fail the install when the wiring cannot be mounted.
 
     dsh reads no hook file on its own, so a successful exit here would hide an
-    inert guard from scripts and users alike.
+    inert guard from scripts and users alike. ``active`` is false both when no
+    profile resolves a usable bridge and when this scope's overlay was not
+    written (an incomplete fence or an unreadable home patch).
     """
     if active:
         return
-    print("dsh install is NOT active yet: run `graphify dsh doctor --fix` to add the bridge, "
-          "then relaunch dsh", file=sys.stderr)
+    print("dsh install is NOT active yet: resolve the problem above (or run "
+          "`graphify dsh doctor --fix`), then relaunch dsh", file=sys.stderr)
     sys.exit(2)
 
 
@@ -3048,13 +3077,20 @@ def _write_dsh_wiring(
 
     ``strict`` is passed through verbatim: unset means the advisory install, and a
     strict dsh install is the same one-shot deny a strict Claude Code install gets.
-    Returns whether a dsh profile resolves a mountable bridge, so the caller can
-    fail the install instead of reporting success over an inert guard.
+    Returns whether the wiring is active: a dsh profile resolves a mountable
+    bridge AND this scope's overlay carries graphify's mount row. A bridge alone
+    is not enough - when the home patch is left untouched (an incomplete fence or
+    an unreadable file), graphify cannot vouch that dsh mounts the row, so the
+    caller must fail the install instead of reporting success over an inert guard.
     """
     hooks_path = _dsh_hooks_path(project=project, project_dir=project_dir)
     _install_dsh_hooks(hooks_path, strict=strict, project=project)
-    overlay = _install_dsh_overlay(project_dir, project=project, hooks_path=hooks_path)
-    active = _report_dsh_bridge(project=project, overlay=overlay)
+    overlay, overlay_present = _install_dsh_overlay(
+        project_dir, project=project, hooks_path=hooks_path
+    )
+    active = _report_dsh_bridge(
+        project=project, overlay=overlay, overlay_present=overlay_present
+    )
     other = _dsh_other_scope_mount(project, project_dir)
     if other:
         print(
@@ -3064,7 +3100,7 @@ def _write_dsh_wiring(
             "the other.",
             file=sys.stderr,
         )
-    return active
+    return active and overlay_present
 
 
 def _dsh_install(
@@ -3072,9 +3108,11 @@ def _dsh_install(
 ) -> None:
     """`graphify dsh install`: skill, hook config and overlay in one run.
 
-    Exits 2 when no profile can mount the bridge: the files are written, but the
-    guard is inert, and a success status would hide that from scripts and users.
-    `graphify dsh doctor --fix` is the command that repairs it.
+    Exits 2 when the wiring cannot be mounted: no profile resolves the bridge,
+    or the home patch's fence was left untouched (incomplete or unreadable), in
+    which case the files are written but the guard is inert, and a success
+    status would hide that from scripts and users. `graphify dsh doctor --fix`
+    is the command that repairs it.
     """
     project_dir = project_dir or Path(".")
     _copy_skill_file("dsh", project=project, project_dir=project_dir)
