@@ -7200,7 +7200,7 @@ def _resolve_typescript_member_calls(
     def property_path_receiver(property_path, caller: str):
         shape, path = property_path
         file = outer_file(caller)
-        for property_name, asserted in path:
+        for property_name, guarded in path:
             if not isinstance(shape, dict):
                 owner = exact_property_type(shape, file)
                 if owner is None:
@@ -7212,7 +7212,7 @@ def _resolve_typescript_member_calls(
             if not isinstance(binding, list) or len(binding) != 2:
                 return None
             optional, shape = binding
-            if not isinstance(optional, bool) or (optional and not asserted):
+            if not isinstance(optional, bool) or (optional and not guarded):
                 return None
         return (shape, file) if exact_property_type(shape, file) else None
 

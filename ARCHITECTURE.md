@@ -214,10 +214,13 @@ Direct calls such as `deps.port.inspect()` also follow property declarations
 from an explicitly typed parameter. The path can cross inline object types,
 named object aliases and interfaces. Each annotation resolves in the file
 that declares it, including named imports resolved through re-exports.
-Optional properties require an explicit non-null assertion at the hop.
+An optional property needs a non-null assertion or optional access on that
+property's value, as in `deps.port?.inspect()` or `deps.config?.port.inspect()`.
+Optional invocation such as `deps.port.inspect?.()` guards only the method.
 An unshadowed `Pick` with literal keys permits only selected properties.
-Computed properties, unresolved types, and ambiguous declarations leave
-the call unlinked. AST cache schema 59 refreshes these receiver facts.
+Computed properties, optional access on the root parameter, unresolved types,
+and ambiguous declarations leave the call unlinked. AST cache schema 61
+refreshes cached callers with these receiver facts.
 
 TypeScript calls through local object destructuring such as
 `const { commitQueries, retire: finish } = owner; finish()` can also produce
