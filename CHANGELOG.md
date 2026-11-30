@@ -2,7 +2,7 @@
 
 Full release notes with details on each version: [GitHub Releases](https://github.com/Graphify-Labs/graphify/releases)
 
-## 0.9.124 (unreleased)
+## 0.9.125 (unreleased)
 
 - Add: **dsh** DeepSeek Harness is supported as an install target: `graphify dsh install` writes the graphify skill, a Claude-shaped `.dsh/hooks.json`, and a cordis overlay that mounts the `@deepseek-ai/dsh-hooks-claude-code` bridge, pinned to `0.2.3-alpha.3` because the published `latest` predates the events these hooks need; dsh matches the bridge's exact peer versions, so a pin that does not match the running dsh line is disabled at mount. Advisory by default; `--strict` opts into the same one-shot deny Claude Code uses. `graphify install --platform dsh` is the same installer.
 - Change: **dsh** `graphify dsh install` now checks each profile's installed bridge copy and its version instead of trusting the `package.json` declaration, names the profiles it found, and exits 2 when none of them can mount the bridge. Previously an install with no usable bridge printed the add command but still reported success, so scripts and users saw a green result over an inert guard.
