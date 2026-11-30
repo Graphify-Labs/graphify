@@ -491,6 +491,12 @@ For `graphify query`, explicit `--budget N` / `--budget=N` and `--depth N` / `--
 
 Set `demote_docs=false` (alias `query_demote_docs`; accepts `true`/`false`, `1`/`0`, `yes`/`no`, `on`/`off`) to turn off document demotion in `graphify query` by default. `--demote-docs` / `--no-doc-demotion` on the command line override it.
 
+To exclude test files and generated sources from a traversal, run
+`graphify query "transport" --no-tests --exclude '^src/generated/'`.
+`--no-tests` uses Graphify's test-path conventions. Each `--exclude` is a
+regular expression matched against the source path with forward slashes.
+Excluded nodes cannot serve as seeds or connect other results.
+
 Settings come from the project owning the selected `--graph`, even when the command runs from another directory. An existing absolute directory in the graph's sibling `.graphify_root` marker identifies that project. Otherwise a matching relative `GRAPHIFY_OUT` suffix identifies it; absolute, empty, traversal-containing or nonmatching output paths fall back to the graph file's directory. Relative markers are ignored.
 
 The query command always reads that project's `.graphifyrc`. An invalid recognized setting or an unreadable file produces one stderr warning and discards all project settings for that query; explicit options still apply. The settings parser stays strict for its other callers. Existing explicit budget values retain their behavior; persisted `query_budget` values must be positive.
@@ -515,6 +521,7 @@ Backends, API keys, hook behavior, and tuning are controlled by environment vari
 
 - **Claude API prompt caching**: `GRAPHIFY_CLAUDE_PROMPT_CACHE` controls system-prompt caching for `--backend claude`. Unset or blank keeps caching enabled; `1`, `true`, `yes`, or `on` explicitly enables it, and `0`, `false`, `no`, or `off` disables it (case-insensitive, surrounding whitespace ignored). Invalid values raise an error before sending a request. For example, run `GRAPHIFY_CLAUDE_PROMPT_CACHE=0 graphify extract . --backend claude` when an Anthropic-compatible endpoint rejects `cache_control`. Disabling sends the original plain-text system prompt. The setting applies equally to official Anthropic and custom `ANTHROPIC_BASE_URL` / `ANTHROPIC_MODEL` endpoints, including deep mode; it does not affect Bedrock, Claude CLI, or Graphify's local extraction cache. Enabling requests caching but cannot guarantee cache hits: the endpoint/model must support it and the prompt must meet its minimum length. Unsupported caching errors are not silently retried without caching.
 - **Claude CLI model**: `GRAPHIFY_CLAUDE_CLI_MODEL` overrides the model for the `claude-cli` backend (default: Opus). `haiku` or `sonnet` are usually enough for community naming; the semantic extraction pass benefits from a larger model.
+- **Claude CLI arguments** — Set `GRAPHIFY_CLAUDE_CLI_ARGS` to pass additional flags during extraction and labeling. Use shell-style quoting inside the value to keep an argument together. For example, the value `--strict-mcp-config --mcp-config '{"mcpServers":{}}'` runs with an empty MCP server list.
 
 ---
 
