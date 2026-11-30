@@ -5305,33 +5305,25 @@ def dispatch_command(cmd: str) -> None:
                         changed_paths=[Path(p) for p in [*deleted_files, *excluded_files, *graph_stale_sources]],
                     )
                     # Files whose ids collide with a changed or deleted one are
-                    # salted apart only when extracted in one batch.
-                    from graphify.watch import (
-                        _deleted_import_partners,
-                        _id_collision_partners,
-                    )
-                    _deleted_identities = {
-                        _i for _i in (
-                            _ctx_identity(p) for p in [*deleted_files, *excluded_files]
-                        ) if _i
-                    }
-                    _available_code = [Path(p) for p in files_by_type.get("code", [])]
-                    code_files = list(code_files) + _id_collision_partners(
+                    # salted apart only when extracted in one batch; the unchanged
+                    # importers of a deleted file (``includes`` partials too) or a
+                    # changed JS/TS barrel must re-extract so their placeholders
+                    # and edges match a full build. A source only the graph still
+                    # names (absent from the manifest) is gone too, so its
+                    # importers are widened like a deleted file's.
+                    from graphify.watch import _incremental_partners
+                    code_files = list(code_files) + _incremental_partners(
                         list(code_files),
-                        _deleted_identities,
-                        _available_code,
-                        saved_graph.get("nodes", []),
+                        {
+                            _i for _i in (
+                                _ctx_identity(p)
+                                for p in [*deleted_files, *excluded_files, *graph_stale_sources]
+                            ) if _i
+                        },
+                        [Path(p) for p in files_by_type.get("code", [])],
+                        saved_graph,
                         _ctx_identity,
                         _ctx_root,
-                        set(),
-                    )
-                    code_files = list(code_files) + _deleted_import_partners(
-                        list(code_files),
-                        _deleted_identities,
-                        _available_code,
-                        saved_graph.get("nodes", []),
-                        saved_graph.get("links", saved_graph.get("edges", [])),
-                        _ctx_identity,
                         set(),
                     )
                     _ctx_live.difference_update(_ctx_identity(p) for p in code_files)
