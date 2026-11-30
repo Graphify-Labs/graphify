@@ -129,9 +129,12 @@ def _mask_oracle_sql(text: str, *, literals: bool = False, identifiers: bool = F
     parts = []
     start = 0
     for match in _ORDS_LEXICAL_RX.finditer(text):
-        kind = match.lastgroup
-        if kind == "comment" or (literals and kind == "literal") or (
-            identifiers and kind == "identifier"
+        # Classify by the outer token groups. The delimiter capture only
+        # matches the opening delimiter against the closing one.
+        if (
+            match.start("comment") != -1
+            or (literals and match.start("literal") != -1)
+            or (identifiers and match.start("identifier") != -1)
         ):
             parts.append(text[start:match.start()])
             parts.append("".join("\n" if ch == "\n" else " " for ch in match.group()))
