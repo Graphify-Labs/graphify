@@ -8871,8 +8871,12 @@ def _resolve_php_member_calls(
             if origin and origin[0] not in ("this", "prop") and not raw_call.get("php_scoped"):
                 typed_nid = origin_type(origin, caller, str(raw_call.get("source_file", "")),
                                         int(raw_call.get("php_call_byte") or 0))
-                if typed_nid is None or (typed_nid is unbound and not receiver):
-                    continue
+                # A chain with an unknown step falls back to the file table below, as
+                # before this rung existed: it never loses an edge the table found.
+                if typed_nid is None or typed_nid is unbound:
+                    typed_nid = unbound
+                    if not receiver:
+                        continue
                 if typed_nid is not unbound:
                     method_nid = declared_from(typed_nid, key(callee))
                     site = (caller, method_nid, raw_call.get("source_location"))

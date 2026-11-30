@@ -211,3 +211,16 @@ def test_a_primitive_docblock_return_resolves_to_nothing(tmp_path):
                    "        $a = $f->get_actions_instance();\n        $a->is_game_over();\n    }\n}\n",
     })
     assert targets == set(), targets
+
+
+def test_an_untyped_chain_keeps_the_edge_the_older_rungs_found(tmp_path):
+    # `_factory` has no type, so the chain's type is unknown. The file's flat table types
+    # `$l` from another method, and that edge must survive, as it did before chains.
+    files = {
+        "League.php": "<?php\nclass League {\n    public function mark_changed() { return 1; }\n}\n",
+        "App.php": "<?php\nclass App {\n    var $_factory;\n    public function keep(League $l) { return $l; }\n"
+                   "    public function run() {\n"
+                   "        $l = $this->_factory->get_league();\n        $l->mark_changed();\n    }\n}\n",
+    }
+    targets, _ = _targets(tmp_path, files, callee=".mark_changed()")
+    assert targets == {"League.php"}, targets
