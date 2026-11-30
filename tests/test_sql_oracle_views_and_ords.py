@@ -212,7 +212,7 @@ END;
 
 
 @pytest.mark.parametrize("prefix", ["q", "nq", "NQ"])
-@pytest.mark.parametrize(("opener", "closer"), [("[", "]"), ("{", "}"), ("!", "!")])
+@pytest.mark.parametrize(("opener", "closer"), [("[", "]"), ("{", "}"), ("!", "!"), ("'", "'")])
 def test_ords_alternative_literals_keep_inner_parentheses(tmp_path, prefix, opener, closer):
     source = f"{prefix}'{opener}SELECT ')' AS VAL FROM STAFF{closer}'"
     ddl = f"""\
@@ -223,6 +223,23 @@ END;
 """
     labels, edges = _graph(tmp_path, "ords.sql", ddl)
     assert "ORDS GET /staff" in labels
+    assert ("ORDS GET /staff", "reads_from", "STAFF") in edges
+
+
+@pytest.mark.parametrize("delimiter", ["!", "'", "ï"])
+def test_ords_ignores_calls_in_same_delimiter_literals(tmp_path, delimiter):
+    ddl = f"""\
+DECLARE
+  doc VARCHAR2(400) := q'{delimiter}A route example:
+    ORDS.DEFINE_HANDLER(p_pattern => 'ghost', p_source => 'SELECT * FROM GHOST');
+  {delimiter}';
+BEGIN
+  ORDS.DEFINE_HANDLER(p_pattern => 'staff', p_source => 'SELECT * FROM STAFF');
+END;
+/
+"""
+    labels, edges = _graph(tmp_path, "ords.sql", ddl)
+    assert [label for label in labels if label.startswith("ORDS ")] == ["ORDS GET /staff"]
     assert ("ORDS GET /staff", "reads_from", "STAFF") in edges
 
 
@@ -269,7 +286,8 @@ END;
 
 
 @pytest.mark.parametrize("force", [False, True])
-def test_sql_extraction_upgrade_refreshes_legacy_cache_and_manifest(tmp_path, monkeypatch, force):
+@pytest.mark.parametrize("previous_salt", [None, "language=.sql;extractor=oracle-views-ords-v1"])
+def test_sql_extraction_upgrade_refreshes_legacy_cache_and_manifest(tmp_path, monkeypatch, force, previous_salt):
     import json
     import sys
 
@@ -291,7 +309,7 @@ END;
 
     with monkeypatch.context() as before:
         for module in (detect, extract, rcfile):
-            before.setattr(module, "cache_salt", lambda path: None)
+            before.setattr(module, "cache_salt", lambda path: previous_salt)
         before.setitem(extract._DISPATCH, ".sql", lambda path: {
             "nodes": [{"id": "ords", "label": "ords.sql", "file_type": "code",
                        "source_file": str(path), "source_location": "L1"}], "edges": [],

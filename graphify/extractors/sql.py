@@ -97,10 +97,11 @@ _VIEW_AS_RX = re.compile(r'(?<!")\bAS\b(?!")', re.IGNORECASE)
 
 # ORDS export scripts use PL/SQL literals, including multiline and national
 # alternative quotes. Keep this mask separate from the generic SQL recovery
-# scanner, whose line-scoped literal handling is deliberate.
+# scanner, whose line-scoped literal handling is deliberate. A single quote
+# can itself be the delimiter, with two consecutive quotes at each end.
 _ORDS_LITERAL = (
     r"(?<![\w$#])N?Q'(?:\[.*?\]'|\{.*?\}'|\(.*?\)'|<.*?>'"
-    r"|(?P<delimiter>[^\s'\[{(<]).*?(?-i:(?P=delimiter))')"
+    r"|(?P<delimiter>[^\s\[{(<]).*?(?-i:(?P=delimiter))')"
     r"|(?:(?<![\w$#])N)?'(?:''|[^'])*'"
 )
 _ORDS_LEXICAL_RX = re.compile(

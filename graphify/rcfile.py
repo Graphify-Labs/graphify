@@ -299,7 +299,7 @@ def cache_salt(path: Path | str) -> str | None:
     target = _active().get(suffix.lower())
     language = (target or suffix).lower()
     if language == ".sql":
-        return "language=.sql;extractor=oracle-views-ords-v1"
+        return "language=.sql;extractor=oracle-views-ords-v2"
     if language == ".apx":
-        return "language=.apx;extractor=apexlang-corpus-v1"
+        return "language=.apx;extractor=apexlang-corpus-v2"
     return f"language={target}" if target else None

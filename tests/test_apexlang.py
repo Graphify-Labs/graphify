@@ -453,10 +453,11 @@ def test_nested_mirror_uses_scan_root_ids_and_respects_the_corpus(tmp_path, monk
     assert targets() == {""}
 
 
-def test_apexlang_masks_oracle_alternative_quotes():
+@pytest.mark.parametrize(("opener", "closer"), [("[", "]"), ("!", "!"), ("'", "'")])
+def test_apexlang_masks_oracle_alternative_quotes(opener, closer):
     from graphify.extractors.apexlang import _sql_dependencies
 
-    sql = "select q'[It's FROM PHANTOM]' as description from REAL_TABLE"
+    sql = f"select q'{opener}FROM PHANTOM: It's only a label{closer}' as description from REAL_TABLE"
     assert _sql_dependencies(sql) == ({"REAL_TABLE"}, set(), set())
 
 
