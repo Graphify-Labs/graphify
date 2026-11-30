@@ -1,0 +1,84 @@
+{
+  "schema": 1,
+  "version": "0.9.123",
+  "python": "3.12.14",
+  "uv_version": "0.13.9",
+  "default_profiles": [
+    "core"
+  ],
+  "profiles": {
+    "core": [
+      "sql",
+      "mcp"
+    ],
+    "documents": [
+      "pdf",
+      "office",
+      "google"
+    ],
+    "media": [
+      "video",
+      "svg"
+    ],
+    "watch": [
+      "watch"
+    ],
+    "databases": [
+      "neo4j",
+      "falkordb",
+      "postgres"
+    ],
+    "providers": [
+      "kimi",
+      "ollama",
+      "bedrock",
+      "anthropic",
+      "gemini",
+      "openai"
+    ],
+    "languages": [
+      "sql",
+      "pascal",
+      "dm",
+      "terraform",
+      "ocaml",
+      "commonlisp",
+      "robot",
+      "vbnet",
+      "r",
+      "erlang",
+      "solidity",
+      "chinese"
+    ],
+    "analysis": [
+      "leiden",
+      "svg"
+    ]
+  },
+  "uv_assets": {
+    "x86_64-unknown-linux-gnu": {
+      "file": "uv-x86_64-unknown-linux-gnu.tar.gz",
+      "sha256": "a7fbaff2b9a271d85c1bdb540941090fd1ce011797b4abeb48e4dcd39c2471d5"
+    },
+    "aarch64-unknown-linux-gnu": {
+      "file": "uv-aarch64-unknown-linux-gnu.tar.gz",
+      "sha256": "0797542018e541a9288855df555c8077eed06f7a47d206362030480e8ecc9f3d"
+    },
+    "x86_64-apple-darwin": {
+      "file": "uv-x86_64-apple-darwin.tar.gz",
+      "sha256": "617a3211261b0fc739562f0071aa34e9739797c510208ede8e2977c30903d041"
+    },
+    "aarch64-apple-darwin": {
+      "file": "uv-aarch64-apple-darwin.tar.gz",
+      "sha256": "5aeca67f2283f75235de40d0bd9c0a5bbc5fce23b6d48b3bf9fa1b2db08382ca"
+    },
+    "x86_64-pc-windows-msvc": {
+      "file": "uv-x86_64-pc-windows-msvc.zip",
+      "sha256": "edd61f7f5728a56cc62455386661860bdfc7bab65872f39b0c25bdcc1d8e1beb"
+    },
+    "aarch64-pc-windows-msvc": {
+      "file": "uv-aarch64-pc-windows-msvc.zip",
+      "sha256": "72eed595983a4d7d22d79f21065b0f4479cc7e5c7a89104bb410c8f47559a878"
+    }
+  }
+}

@@ -221,6 +221,11 @@ sudo apt install python3 python3-pip pipx
 
 The official source repository is [Graphify-Labs/graphify](https://github.com/Graphify-Labs/graphify).
 
+**Native Claude Code / Codex plugin:** the [managed plugin guide](docs/plugin-runtime.md)
+describes installation, private runtime provisioning, optional features, migration,
+updates and removal. The native plugin provisions Graphify's software dependencies;
+the standalone package commands below are an alternative installation path.
+
 The two-command quickstart is at the top of this README. This section covers the install methods, project-scoped installs, and every supported platform.
 
 **Install methods** (pick one):

@@ -13,11 +13,9 @@
   "mcpServers": {
     "graphify": {
       "type": "stdio",
-      "command": "uvx",
+      "command": "${CLAUDE_PLUGIN_ROOT}/bin/graphify-plugin",
       "args": [
-        "--from",
-        "graphifyy[sql,mcp]==0.9.123",
-        "graphify-mcp"
+        "mcp"
       ]
     }
   }

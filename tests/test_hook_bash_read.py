@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import json
 import os
+import shlex
 import subprocess
 import sys
 
@@ -99,6 +100,9 @@ def _nudges(proj):
 
 
 READERS = [
+    "Get-Content src/app.py",
+    "Get-Content -LiteralPath 'src/app.py' -TotalCount 20",
+    'Get-Content "src/app.py" | Select-Object -First 20',
     "cat src/app.py",
     "cat -n src/app.py",
     "sed -n 1,80p src/app.py",
@@ -133,7 +137,37 @@ def test_bash_reader_gets_the_read_nudge_with_the_file_hint(command, tmp_path):
     assert _nudges(proj) == {f"{SID}.nudges": "1"}
 
 
+@pytest.mark.parametrize("shell", ["pwsh", "powershell.exe", r'"C:\Program Files\PowerShell\7\pwsh.exe"'])
+@pytest.mark.parametrize("command", [
+    "type src/app.py",
+    "gc -LiteralPath 'src/app.py' -TotalCount 20",
+    'Get-Content "src/app.py" | Select-Object -First 20',
+])
+def test_explicit_powershell_readers_keep_the_read_nudge(shell, command, tmp_path):
+    proj = _project(tmp_path)
+    out = _bash(f"{shell} -NoLogo -NoProfile -Command {shlex.quote(command)}", proj)
+    assert _is_read_nudge(out), out
+    assert _nudges(proj) == {f"{SID}.nudges": "1"}
+
+
 SILENT = [
+    "type src/app.py",             # Bash command lookup, not a file read
+    "type -a src/app.py",
+    "command type src/app.py",
+    "type 'src/app.py'",
+    "git status; type src/app.py",
+    "gc src/app.py",               # PowerShell aliases need explicit shell context
+    "cat <<'EOF'\nDocumentation; Get-Content src/app.py\nEOF",
+    "cat <<'EOF'\nDocumentation; Get-Content src/app.py",  # unterminated heredoc
+    "Get-Content README.md; cat <<'EOF'\nDocumentation; type src/app.py\nEOF",
+    'echo "pwsh -Command type src/app.py"',
+    "pwsh -Command 'Write-Output \"type src/app.py\"'",
+    "pwsh -Command 'type src/app.py > copy.py'",  # no console read
+    "pwsh -Command 'type $target'",               # dynamic path
+    "pwsh -Command 'Write-Output ok'; type src/app.py",  # outer Bash command
+    r"pwsh -Command type;type\ src/app.py",      # outer operator is not script data
+    "pwsh -File src/app.py",                    # script execution, not a read
+    "pwsh -EncodedCommand 'type src/app.py'",    # encoded scripts are not parsed
     "cat README.md",               # docs: orientation, not a code walk
     "cat package.json",            # not a graphed extension
     "cat logo.png",
@@ -180,13 +214,14 @@ def test_bash_reads_share_the_read_budget(tmp_path):
 
 
 @pytest.mark.parametrize("tool_name", ["Bash", None])
-def test_strict_mode_never_blocks_a_bash_read(tool_name, tmp_path):
+@pytest.mark.parametrize("command", ["cat src/app.py", "pwsh -Command 'type src/app.py'"])
+def test_strict_mode_never_blocks_a_bash_read(tool_name, command, tmp_path):
     proj = _project(tmp_path)
     (proj / "graphify-out" / "manifest.json").write_text(json.dumps({"src/app.py": {"mtime": 1}}),
                                                          encoding="utf-8")
     os.utime(proj / "src" / "app.py", (1, 1))  # older than the graph: fresh, indexed
     for env in (None, _env(proj, GRAPHIFY_HOOK_STRICT="1")):
-        out = _bash("cat src/app.py", proj, sid=f"strict-{env is None}", strict=True,
+        out = _bash(command, proj, sid=f"strict-{env is None}", strict=True,
                     tool_name=tool_name, env=env)
         assert _is_read_nudge(out), out
     assert not list((proj / "graphify-out" / "cache" / "hook_sessions").glob("*.denied"))

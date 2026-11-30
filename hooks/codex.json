@@ -1,0 +1,30 @@
+{
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "\"${PLUGIN_ROOT}/bin/graphify-plugin\" cli hook-guard search",
+            "commandWindows": "& \"$env:PLUGIN_ROOT/bin/graphify-plugin.exe\" cli hook-guard search",
+            "timeout": 120
+          }
+        ]
+      }
+    ],
+    "SessionStart": [
+      {
+        "matcher": "compact",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "\"${PLUGIN_ROOT}/bin/graphify-plugin\" cli hook-guard compact",
+            "commandWindows": "& \"$env:PLUGIN_ROOT/bin/graphify-plugin.exe\" cli hook-guard compact",
+            "timeout": 120
+          }
+        ]
+      }
+    ]
+  }
+}

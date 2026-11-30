@@ -1471,13 +1471,70 @@ def _sed_awk_in_place(name: str, args: "list[str]") -> bool:
 # -n/--quiet/--silent (it prints the lines asked for); without it, a sed run on
 # a file stays a search (see _bash_invokes_search).
 _BASH_READERS = frozenset({"cat", "head", "tail", "sed", "nl", "less", "more", "bat"})
+_POWERSHELL_READERS = frozenset({"get-content", "gc", "type", "cat"})
 # Docs are graphed and nudge on the Read tool, but `cat README.md` in a shell is
 # orientation, not a walk through the code, so Bash reads nudge on code only.
 _BASH_READ_SKIP_EXTS = (".md", ".rst", ".txt", ".mdx")
 
 
+def _powershell_read_script(command: str) -> "str | None":
+    """Recognize a literal PowerShell command without guessing from its aliases.
+
+    Native Codex hooks label shell calls ``Bash`` and pass the raw command, not
+    the selected shell. A leading Get-Content is unambiguous; type/gc alone are
+    not. Only a literal pwsh/powershell -Command wrapper enables those aliases.
+    No shell expressions, encoded scripts or additional argv are evaluated.
+    """
+    import shlex
+    if _HEREDOC_OPEN_RE.search(command):
+        return None  # Keep Bash heredoc bodies behind its sanitizer, even after Get-Content.
+    if re.match(r"^\s*Get-Content(?:\s|$)", command, re.IGNORECASE):
+        return command
+    try:
+        lexer = shlex.shlex(command, posix=True, punctuation_chars="|;&<>()")
+        lexer.whitespace_split = True
+        tokens = list(lexer)
+    except ValueError:
+        return None
+    if tokens and tokens[0] == "&":
+        tokens = tokens[1:]
+    if not tokens or re.search(r"[$`<>]", tokens[0]):
+        return None
+    name = tokens[0].replace("\\", "/").rsplit("/", 1)[-1].lower().removesuffix(".exe")
+    if name not in {"pwsh", "powershell"}:
+        return None
+    index = 1
+    while index < len(tokens) and tokens[index].lower() in {
+        "-nologo", "-noprofile", "-noninteractive", "-sta", "-mta",
+    }:
+        index += 1
+    if index + 2 == len(tokens) and tokens[index].lower() in {"-command", "-c"}:
+        return tokens[index + 1]
+    return None
+
+
+def _powershell_read_commands(command: str):
+    """Literal PowerShell readers for native client shell hooks (never evaluate)."""
+    import shlex
+    try:
+        lexer = shlex.shlex(command, posix=False, punctuation_chars="|;&<>")
+        lexer.whitespace_split = True
+        tokens = list(lexer)
+    except ValueError:
+        return
+    segment: list[str] = []
+    for token in [*tokens, ";"]:
+        if token in {";", "|", "&&", "||"}:
+            if segment and segment[0].lower() in _POWERSHELL_READERS:
+                if not any(re.search(r"[$`<>]", value) for value in segment):
+                    yield segment[0].lower(), [value.strip("'\"") for value in segment[1:]], False
+            segment = []
+        else:
+            segment.append(token)
+
+
 def _bash_read_target(cmd_str: str, cwd: str = "") -> "str | None":
-    """The in-project source file a Bash command prints, as an absolute path.
+    """The in-project source file a shell command prints, as an absolute path.
 
     The Read tool gets the read nudge; `cat src/app.py`, `sed -n 1,80p
     src/app.py`, `head -50 src/app.py` and the like read the same code through
@@ -1492,7 +1549,9 @@ def _bash_read_target(cmd_str: str, cwd: str = "") -> "str | None":
     when it is inside the project. Writes are not reads: a stdout redirect
     (`cat > x.py`, `sed -n 1p a.py > b.py`) or `sed -i` disqualifies the
     command, and a reader with no file operand (`echo x | cat`) reads stdin.
-    Paths with shell expansion are skipped. None when nothing qualifies.
+    Paths with shell expansion are skipped. Explicit PowerShell commands use
+    their own parser; its aliases never classify bare Bash type/gc or heredoc
+    content as a read. None when nothing qualifies.
     """
     from graphify.paths import out_path
     try:
@@ -1507,8 +1566,12 @@ def _bash_read_target(cmd_str: str, cwd: str = "") -> "str | None":
             outs.append((root / o if _is_cwd_relative(str(o)) else o).resolve())
     except (OSError, RuntimeError, ValueError):
         return None
-    for name, args, _piped in _bash_commands(cmd_str):
-        if name not in _BASH_READERS:
+    powershell = _powershell_read_script(cmd_str)
+    commands = (_powershell_read_commands(powershell) if powershell is not None
+                else _bash_commands(cmd_str))
+    readers = _POWERSHELL_READERS if powershell is not None else _BASH_READERS
+    for name, args, _piped in commands:
+        if name not in readers:
             continue
         if name == "sed" and (_sed_awk_in_place(name, args) or not any(
                 a in ("--quiet", "--silent") or (a.startswith("-") and not a.startswith("--") and "n" in a)
