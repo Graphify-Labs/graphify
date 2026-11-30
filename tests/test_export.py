@@ -1989,4 +1989,22 @@ def test_to_canvas_handles_null_and_non_numeric_weights(tmp_path):
     assert null_edge["label"] == "[EXTRACTED]"
 
 
+def test_to_cypher_ignores_null_or_empty_src_tgt_and_preserves_zero(tmp_path):
+    import networkx as nx
+
+    G = nx.Graph()
+    G.add_node(0, label="zero")
+    G.add_node("a", label="alpha")
+    G.add_node("b", label="beta")
+    G.add_edge("a", "b", relation="calls", _src=None, _tgt=None)
+    G.add_edge("b", 0, relation="imports", _src=0, _tgt="b")
+
+    out = tmp_path / "src_tgt.cypher"
+    to_cypher(G, str(out))
+    text = out.read_text(encoding="utf-8")
+    assert "MATCH (a {id: ''})" not in text
+    assert "MATCH (a {id: 'a'}), (b {id: 'b'}) MERGE (a)-[:CALLS" in text
+    assert "MATCH (a {id: '0'}), (b {id: 'b'}) MERGE (a)-[:IMPORTS" in text
+
+
 

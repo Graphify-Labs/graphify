@@ -665,7 +665,12 @@ def to_cypher(G: nx.Graph, output_path: str) -> None:
     lines.append("")
     parallel_counts: Counter[tuple[str, str, str]] = Counter()
     for u, v, data in G.edges(data=True):
-        u, v = data.get("_src", u), data.get("_tgt", v)
+        raw_src = data.get("_src")
+        raw_tgt = data.get("_tgt")
+        if raw_src is not None and raw_src != "":
+            u = raw_src
+        if raw_tgt is not None and raw_tgt != "":
+            v = raw_tgt
         rel = _cypher_label(
             str(data.get("relation") or "RELATES_TO").upper(),
             "RELATES_TO",
