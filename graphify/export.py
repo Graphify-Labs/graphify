@@ -381,11 +381,12 @@ def to_json(G: nx.Graph, communities: dict[int, list[str]], output_path: str, *,
                 try:
                     existing_data = json.loads(raw)
                     del raw
-                    if isinstance(existing_data, dict):
-                        _prev_hyperedges = existing_data.get("hyperedges")
-                        existing_nodes = existing_data.get("nodes", [])
-                    else:
-                        existing_nodes = []
+                    if not isinstance(existing_data, dict):
+                        raise TypeError(
+                            f"expected JSON object, got {type(existing_data).__name__}"
+                        )
+                    _prev_hyperedges = existing_data.get("hyperedges")
+                    existing_nodes = existing_data.get("nodes", [])
                     _prev_hyperedges_loaded = True
                     # Only the node list and hyperedges flag are needed; let the links go now.
                     del existing_data

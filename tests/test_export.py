@@ -1994,3 +1994,14 @@ def test_to_json_parses_existing_file_only_once_for_guards(tmp_path, monkeypatch
     assert to_json(G, communities, str(out), force=True) is True
     assert loads_calls == 1
     assert "already holds 1 hyperedge(s)" in capsys.readouterr().err
+
+
+def test_to_json_refuses_to_overwrite_non_object_json_root(tmp_path):
+    """Non-object JSON root (e.g. list/scalar) must fail safe and refuse overwrite."""
+    G = make_graph()
+    communities = cluster(G)
+    out = tmp_path / "graph.json"
+    out.write_text("[1, 2, 3]", encoding="utf-8")
+
+    assert to_json(G, communities, str(out)) is False
+    assert out.read_text(encoding="utf-8") == "[1, 2, 3]"
