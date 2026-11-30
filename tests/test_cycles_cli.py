@@ -80,6 +80,88 @@ def test_cycles_cli_json(monkeypatch, tmp_path, capsys):
     assert data[0] == {"cycle": ["a.py", "b.py"], "length": 2, "why": "circular dependency"}
 
 
+def test_cycles_cli_distinguishes_stylesheet_import_from_self_import(monkeypatch, tmp_path, capsys):
+    sources = {
+        "Card.tsx": 'import "./Card.css";\nexport const Card = () => <div />;\n',
+        "Card.css": ".card { display: block; }\n",
+        "Page.tsx": 'import "./Card.css";\n',
+        "self.ts": 'import "./self.ts";\nexport const value = 1;\n',
+        "theme/layout/theme.liquid": "{{ content_for_layout }}\n",
+        "theme/assets/Card.css": ".card {}\n",
+        "theme/assets/Card.ts": 'import "./Card.css";\n',
+        "theme/other/Card.css": ".other {}\n",
+    }
+    for name, source in sources.items():
+        path = tmp_path / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(source, encoding="utf-8")
+
+    graph_dir = tmp_path / "graphify-out"
+    monkeypatch.setenv("GRAPHIFY_OUT", str(graph_dir))
+    with pytest.raises(SystemExit) as exc:
+        _run(monkeypatch, ["graphify", "extract", str(tmp_path), "--code-only", "--no-cluster"])
+    assert exc.value.code == 0
+    capsys.readouterr()
+
+    graph_path = graph_dir / "graph.json"
+    _run(monkeypatch, ["graphify", "cycles", "--graph", str(graph_path), "--json"])
+
+    assert json.loads(capsys.readouterr().out) == [
+        {"cycle": ["self.ts"], "length": 1, "why": "circular dependency"}
+    ]
+
+    graph = json.loads(graph_path.read_text(encoding="utf-8"))
+    nodes = {node["id"]: node for node in graph["nodes"]}
+    stylesheet_imports = [
+        edge
+        for edge in graph["edges"]
+        if edge["relation"] == "imports_from" and edge["source_file"] != "self.ts"
+    ]
+    import_provenance = sorted(
+        (
+            edge["source_file"],
+            nodes[edge["source"]]["source_file"],
+            edge["source_location"],
+            nodes[edge["target"]]["source_file"],
+        )
+        for edge in stylesheet_imports
+    )
+    assert import_provenance == [
+        ("Card.tsx", "Card.tsx", "L1", ""),
+        ("Page.tsx", "Page.tsx", "L1", ""),
+        ("theme/assets/Card.ts", "theme/assets/Card.ts", "L1", "theme/assets/Card.css"),
+    ]
+    (stylesheet_target,) = {
+        edge["target"]
+        for edge in stylesheet_imports
+        if edge["source_file"] in {"Card.tsx", "Page.tsx"}
+    }
+    assert nodes[stylesheet_target]["external"] is True
+    assert str(tmp_path.resolve()) not in stylesheet_target
+    assert all("target_file" not in edge for edge in stylesheet_imports)
+    theme_target = next(
+        edge["target"]
+        for edge in stylesheet_imports
+        if edge["source_file"] == "theme/assets/Card.ts"
+    )
+
+    # Re-extract only the importer. The unchanged CSS file's qualified label
+    # and disambiguated ID now come from the persisted graph.
+    (tmp_path / "theme/assets/Card.ts").write_text('\nimport "./Card.css";\n', encoding="utf-8")
+    with pytest.raises(SystemExit) as exc:
+        _run(monkeypatch, ["graphify", "extract", str(tmp_path), "--code-only", "--no-cluster"])
+    assert exc.value.code == 0
+
+    graph = json.loads(graph_path.read_text(encoding="utf-8"))
+    (theme_import,) = [
+        edge
+        for edge in graph["edges"]
+        if edge["relation"] == "imports_from" and edge["source_file"] == "theme/assets/Card.ts"
+    ]
+    assert theme_import["source_location"] == "L2"
+    assert theme_import["target"] == theme_target
+
+
 def test_cycles_cli_missing_graph_errors(monkeypatch, tmp_path, capsys):
     with pytest.raises(SystemExit) as exc:
         _run(monkeypatch, ["graphify", "cycles", "--graph", str(tmp_path / "missing.json")])

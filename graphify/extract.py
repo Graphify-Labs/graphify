@@ -17,6 +17,7 @@ from typing import Any, Callable
 
 from .cache import load_cached, save_cached
 from .cargo_introspect import package_name
+from .ids import STYLESHEET_REFERENCE_PREFIX
 from .security import redact_secrets
 from .mcp_ingest import extract_mcp_config, is_mcp_config_path
 from .manifest_ingest import extract_package_manifest, is_package_manifest_path
@@ -13431,13 +13432,31 @@ def extract(
             return root / path.relative_to(walked_root)
         return path
 
+    def _stylesheet_file_sources(nodes: list[dict], anchor: Path) -> set[Path]:
+        from .build import _is_file_node_label
+
+        sources: set[Path] = set()
+        for node in nodes:
+            source_file = node.get("source_file")
+            if not isinstance(source_file, str) or not source_file.lower().endswith(".css"):
+                continue
+            if not _is_file_node_label(node.get("label"), source_file):
+                continue
+            try:
+                sources.add(_resolved(anchor / source_file))
+            except (OSError, RuntimeError):
+                continue
+        return sources
+
     _remap_seen: set[Path] = set()
     for _p in paths:
         try:
             _remap_seen.add(_resolved(_p))
         except (OSError, RuntimeError):
             pass
-    for _e in all_edges:
+    indexed_stylesheets: set[Path] | None = None
+    stylesheet_symbol_edges: set[int] = set()
+    for edge_index, _e in enumerate(all_edges):
         _tf = _e.get("target_file")
         if not _tf:
             continue
@@ -13446,6 +13465,38 @@ def extract(
             _tp = _resolved(_raw_tp)
         except (OSError, RuntimeError):
             continue
+        _rel = _e.get("relation")
+        is_stylesheet = _raw_tp.suffix.lower() == ".css"
+        # CSS extraction indexes selectors, not named JS exports. The
+        # file-level import preserves the dependency at the same source site.
+        if (
+            is_stylesheet
+            and _rel in ("imports", "re_exports")
+            and _e.get("context") in ("import", "re-export")
+            and _lang_family(_e.get("source_file")) == "jsts"
+            and effective_suffix(_raw_tp) == ".css"
+        ):
+            stylesheet_symbol_edges.add(edge_index)
+            continue
+        if is_stylesheet and (
+            _rel == "imports_from" or (_rel == "re_exports" and _e.get("context") == "export")
+        ):
+            # CSS extraction may decline a file. Its extensionless ID would
+            # then pick up an unrelated node, such as a same-named TSX sibling.
+            if indexed_stylesheets is None:
+                indexed_stylesheets = (
+                    _stylesheet_file_sources(all_nodes, Path())
+                    | _stylesheet_file_sources(resolution_context_nodes or [], root)
+                )
+            if _tp not in indexed_stylesheets:
+                ref_path = (
+                    _tp.relative_to(root).as_posix()
+                    if _tp.is_relative_to(root)
+                    else _portable_out_of_root_sf(_tp)
+                )
+                _e["target"] = STYLESHEET_REFERENCE_PREFIX + ref_path
+                _e.pop("target_file")
+                continue
         if _tp in _remap_seen:
             # Already covered: either the target is in this batch (its input
             # form is the same form the extractors minted ids from, and the
@@ -13508,6 +13559,8 @@ def extract(
         if _raw_tp != _tp:
             _remap_seen.add(_raw_tp)
             remap_paths.append(_raw_tp)
+    if stylesheet_symbol_edges:
+        all_edges[:] = [edge for i, edge in enumerate(all_edges) if i not in stylesheet_symbol_edges]
     # Nodes this batch emits for a file that is NOT in it, such as the
     # code-behind class a XAML file embeds from Foo.xaml.cs. In a full scan the
     # other file is in `paths` and the loop below canonicalizes that node's

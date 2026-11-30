@@ -1148,14 +1148,16 @@ def _retarget_imports_to_context_file_nodes(
     """
     if not context_nodes:
         return
+    from graphify.build import _is_file_node_label
+
     batch_sources = {_node_disambiguation_source_key(node, root) for node in nodes}
     file_ids: dict[str, set[str]] = {}
     for node in context_nodes:
         source = str(node.get("source_file") or "")
         nid = node.get("id")
-        if not source or not isinstance(nid, str) or node.get("label") != Path(source).name:
+        if not isinstance(nid, str) or not _is_file_node_label(node.get("label"), source):
             continue
-        key = _source_key(source, root)
+        key = _source_key(str(root / source), root)
         if key and key not in batch_sources:
             file_ids.setdefault(key, set()).add(nid)
     if not file_ids:

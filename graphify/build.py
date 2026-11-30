@@ -30,6 +30,7 @@ import unicodedata
 from collections.abc import Iterable
 from pathlib import Path
 import networkx as nx
+from .ids import STYLESHEET_REFERENCE_PREFIX
 from .ids import make_id, normalize_id as _normalize_id
 from .paths import default_graph_json as _default_graph_json
 from .paths import is_absolute_any_platform as _is_abs
@@ -460,7 +461,10 @@ def finalize_raw_graph_endpoints(data: dict) -> None:
         if isinstance(edge, dict):
             _fold_edge_aliases(edge)
     declared = {n.get("id") for n in nodes if isinstance(n, dict)}
-    norm_to_id = {_normalize_id(nid): nid for nid in declared if isinstance(nid, str)}
+    norm_to_id = {
+        _normalize_id(nid): nid for nid in declared
+        if isinstance(nid, str) and not nid.startswith(STYLESHEET_REFERENCE_PREFIX)
+    }
     node_by_id = {
         n.get("id"): n for n in nodes
         if isinstance(n, dict) and isinstance(n.get("id"), str)
@@ -493,6 +497,8 @@ def finalize_raw_graph_endpoints(data: dict) -> None:
                 continue
             if not isinstance(endpoint, str):
                 continue
+            if primary == "target" and endpoint.startswith(STYLESHEET_REFERENCE_PREFIX):
+                continue  # preserve the asset identity for external stubbing
             norm = _normalize_id(endpoint)
             canonical = norm_to_id.get(norm)
             if canonical is None and not (primary == "target" and _is_std_angle_include(e)):
@@ -2151,7 +2157,10 @@ def build_from_json(extraction: dict, *, directed: bool = False, root: str | Pat
     # Normalized ID map: lets edges survive when the LLM generates IDs with
     # slightly different casing or punctuation than the AST extractor.
     # e.g. "Session_ValidateToken" maps to "session_validatetoken".
-    norm_to_id: dict[str, str] = {_normalize_id(nid): nid for nid in node_set}
+    norm_to_id: dict[str, str] = {
+        _normalize_id(nid): nid for nid in node_set
+        if not nid.startswith(STYLESHEET_REFERENCE_PREFIX)
+    }
     # Also map ghost IDs to their canonical AST replacements.
     for ghost_id, canonical_id in _ghost_remap.items():
         norm_to_id[_normalize_id(ghost_id)] = canonical_id
@@ -2198,6 +2207,8 @@ def build_from_json(extraction: dict, *, directed: bool = False, root: str | Pat
     alias_to_id = _alias_index((nid, G.nodes[nid]) for nid in node_set)
 
     def _resolve_endpoint(raw_id: str, edge_source_file: object, relation: str = "", allow_alias: bool = True) -> str:
+        if raw_id.startswith(STYLESHEET_REFERENCE_PREFIX):
+            return raw_id
         norm = _normalize_id(raw_id)
         resolved = norm_to_id.get(norm)
         if resolved is not None:
