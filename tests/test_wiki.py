@@ -93,6 +93,27 @@ def test_to_wiki_respects_target_filesystem_name_max(tmp_path, monkeypatch):
             assert (tmp_path / target).exists(), (article.name, target)
 
 
+def test_to_wiki_multibyte_labels_fit_target_filesystem_name_max(tmp_path, monkeypatch):
+    """The NAME_MAX budget is in bytes, so multibyte labels must be capped in bytes."""
+    monkeypatch.setattr(os, "pathconf", lambda _path, _name: 143)
+    gods = [{"id": "n1", "label": "神" * 100, "degree": 2}]
+
+    to_wiki(
+        _make_graph(),
+        COMMUNITIES,
+        tmp_path,
+        community_labels={0: "文" * 100, 1: "Rendering Layer"},
+        god_nodes_data=gods,
+    )
+
+    article_names = [p.name for p in tmp_path.glob("*.md")]
+    assert article_names
+    assert max(len(name.encode("utf-8")) for name in article_names) <= 143
+    for article in tmp_path.glob("*.md"):
+        for _, target in _inline_links(article.read_text()):
+            assert (tmp_path / target).exists(), (article.name, target)
+
+
 def test_index_links_all_communities(tmp_path):
     G = _make_graph()
     to_wiki(G, COMMUNITIES, tmp_path, community_labels=LABELS)
@@ -585,6 +606,49 @@ def test_wiki_links_use_collision_suffixed_slug(tmp_path):
 # Regression tests for #3032 / #3033 - two articles whose labels are *identical*
 # (not merely case-variant, as above) each get their own file, so the index has
 # to link each row to the file that row's article was actually written to.
+
+
+def test_relationships_keep_same_labelled_communities_separate(tmp_path):
+    graph = nx.MultiDiGraph()
+    graph.add_edge("entry", "first")
+    graph.add_edge("entry", "second")
+    graph.add_edge("second", "entry")
+
+    to_wiki(
+        graph, {0: ["entry"], 1: ["first"], 2: ["second"]}, tmp_path,
+        community_labels={0: "Entry", 1: "Workers", 2: "Workers"},
+    )
+
+    article = (tmp_path / "Entry.md").read_text(encoding="utf-8")
+    assert "[Workers](Workers.md) (1 shared connections)" in article
+    assert "[Workers](Workers_2.md) (2 shared connections)" in article
+
+
+def test_god_node_links_use_node_and_community_ids(tmp_path):
+    graph = nx.DiGraph()
+    graph.add_nodes_from([
+        ("entry", {"label": "Entry"}),
+        ("first", {"label": "Worker"}),
+        ("second", {"label": "Worker"}),
+        ("unlisted", {"label": "Worker"}),
+    ])
+    graph.add_edge("entry", "second", relation="calls")
+    graph.add_edge("entry", "unlisted", relation="references")
+
+    to_wiki(
+        graph, {1: ["first"], 2: ["entry", "second", "unlisted"]}, tmp_path,
+        community_labels={1: "Workers", 2: "Workers"},
+        god_nodes_data=[
+            {"id": "first", "label": "Worker", "degree": 0},
+            {"id": "second", "label": "Worker", "degree": 1},
+            {"id": "entry", "label": "Entry", "degree": 2},
+        ],
+    )
+
+    article = (tmp_path / "Entry.md").read_text(encoding="utf-8")
+    assert "**Community:** [Workers](Workers_2.md)" in article
+    assert "### calls\n- [Worker](Worker_2.md)" in article
+    assert "### references\n- Worker\n" in article
 
 
 def test_index_links_same_labelled_communities_to_own_articles(tmp_path):

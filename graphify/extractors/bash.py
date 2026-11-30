@@ -6,6 +6,7 @@ import re
 from pathlib import Path
 from typing import Any
 
+from graphify.detect import _shebang_interpreter
 from graphify.extractors.base import (
     _file_stem,
     _make_id,
@@ -129,6 +130,42 @@ _BASH_LEADING_VAR = re.compile(
 # trailing `/..` hops applied to the dirname result.
 _BASH_DIRNAME_IDIOM = re.compile(r"dirname[^)]*\)((?:/\.\.)*)")
 
+# The literal path after the idiom's closing `&& pwd)`, as in
+# `"$(cd "$(dirname "$0")/.." && pwd)/lib/x"` -> `/lib/x` (#5560).
+_BASH_PWD_SUFFIX = re.compile(r"&&\s*pwd\s*\)((?:/[A-Za-z0-9._-]+)+)/?$")
+# The literal path after the idiom's closing `&& pwd)` when the idiom is written
+# inline in a `source` argument (#5562):
+# `$(cd "$(dirname "$0")/.." && pwd)/lib/x.sh` -> `lib/x.sh`.
+_BASH_INLINE_PWD_PATH = re.compile(
+    r"&&\s*pwd\s*\)/((?:[A-Za-z0-9._-]+/)*[A-Za-z0-9._-]+)$"
+)
+
+
+def _bash_inline_script_dir_path(raw: str, script_dir: Path) -> Path | None:
+    """The file a ``source`` argument names with the script-dir idiom inline, as in
+    ``. "$(cd "$(dirname "$0")/.." && pwd)/lib/x.sh"``, or None for any other form
+    (#5562). The idiom is the script's folder, up one per ``/..``; a ``..`` in the
+    literal path after it is not followed."""
+    if not raw.startswith("$(cd ") or "dirname" not in raw:
+        return None
+    if "BASH_SOURCE" not in raw and "$0" not in raw:
+        return None
+    tail = _BASH_INLINE_PWD_PATH.search(raw)
+    if not tail or ".." in tail.group(1).split("/"):
+        return None
+    hops = _BASH_DIRNAME_IDIOM.search(raw)
+    base = script_dir
+    for _ in range((hops.group(1).count("..") if hops else 0)):
+        base = base.parent
+    return base / tail.group(1)
+
+# A path in the script's own folder, as in `$(dirname "$0")/x.sh` or
+# `$(dirname "${BASH_SOURCE[0]}")/lib/x.sh`: the path after it (#5575).
+_BASH_DIRNAME_PATH = re.compile(
+    r'^\$\(dirname\s+"?\$(?:0|\{0\}|BASH_SOURCE|\{BASH_SOURCE(?:\[0\])?\})"?\s*\)'
+    r"/((?:[A-Za-z0-9._-]+/)*[A-Za-z0-9._-]+)$"
+)
+
 
 def _bash_assignment_base(value: str, script_dir: Path) -> Path | None:
     """Resolve a top-level assignment's value to a directory, or None if untracked.
@@ -152,6 +189,11 @@ def _bash_assignment_base(value: str, script_dir: Path) -> Path | None:
         base = script_dir
         for _ in range((m.group(1).count("..") if m else 0)):
             base = base.parent
+        # A literal suffix after `pwd)` names a folder below that base (#5560).
+        # A suffix with `..` is left out: the base stays the idiom's folder.
+        tail = _BASH_PWD_SUFFIX.search(val)
+        if tail and ".." not in tail.group(1).split("/"):
+            base = base / tail.group(1).lstrip("/")
         return base
     if "$" in val or "`" in val:
         return None
@@ -236,6 +278,8 @@ def extract_bash(path: Path) -> dict:
 
     _BASH_SOURCE_COMMANDS = frozenset({"source", "."})
     _BASH_SCRIPT_RUNNERS = frozenset({"bash", "sh", "zsh", "ksh", "dash"})
+    # Keywords that open a branch or loop body; never a callee (#5572).
+    _BASH_KEYWORDS = frozenset({"if", "then", "elif", "else", "do", "while", "until"})
     # Non-shell interpreters a pipeline orchestrator commonly hands a script
     # path to (#3802): `python3 scripts/stage_one.py`, `node build.js`. A
     # script run this way is most of what an orchestrator does, and none of
@@ -266,20 +310,20 @@ def extract_bash(path: Path) -> dict:
     def _bash_call_in_command_allowed(cmd_node) -> bool:
         """Whether a command node should emit call edges.
 
-        Bare ``$(fn)`` at script level and process substitutions stay suppressed
-        (#2141). Value capture via ``x=$(fn)`` is a real invocation (#2978).
+        A ``$(fn)`` used as a statement's command name (``$(build)``, #2141)
+        and process substitutions stay suppressed. Anywhere else a ``$(fn)``
+        runs fn: in an assignment (``x=$(fn)``, #2978), in an argument
+        (``echo "at $(fn)"``) or in a test (``[ "$(fn)" = x ]``) (#5561).
         """
         parent = cmd_node.parent
-        saw_command_substitution = False
         while parent is not None:
             if parent.type == "process_substitution":
                 return False
-            if parent.type == "command_substitution":
-                saw_command_substitution = True
-            if parent.type == "variable_assignment" and saw_command_substitution:
-                return True
+            if (parent.type == "command_substitution" and parent.parent is not None
+                    and parent.parent.type == "command_name"):
+                return False
             parent = parent.parent
-        return not saw_command_substitution
+        return True
 
     def literal(node) -> str | None:
         # Token-level filter: rejects names containing shell metacharacters.
@@ -292,6 +336,41 @@ def extract_bash(path: Path) -> dict:
         if any(token in raw for token in ("$", "`", "$(", "<(", ">", "|", ";", "&")):
             return None
         return raw
+
+    def invoked_script(operand, runner: bool) -> Path | None:
+        raw = literal(operand)
+        word = text(operand)
+        base = path.parent
+        if raw is None:
+            # Only plain variable expansions with a literal suffix identify a path.
+            word = word.removeprefix('"').removesuffix('"')
+            own = _BASH_DIRNAME_PATH.match(word)
+            if own and ".." not in own.group(1).split("/"):
+                # `$(dirname "$0")/x.sh` is a file in the script's own folder (#5575);
+                # base stays path.parent, so no `..` in the suffix is followed.
+                raw = own.group(1)
+            else:
+                match = re.fullmatch(r"\$(?:\{(\w+)\}|(\w+))/([\w.-]+(?:/[\w.-]+)*)", word)
+                if match and (name := match[1] or match[2]) in invocation_bases:
+                    offset, tracked = invocation_bases[name]
+                    if tracked is None or offset >= operand.start_byte or ".." in match[3].split("/"):
+                        return None
+                    base, raw = tracked, match[3]
+                elif not runner and word.startswith("$") and word.endswith(".sh"):
+                    raw = _bash_source_suffix(word)  # Legacy script-dir guess for direct runs.
+        if not raw:
+            return None
+        if not raw.endswith(".sh"):
+            # A bare command is looked up on PATH. Only inspect extensionless
+            # path operands, after applying the same scan-root gate as .sh files.
+            if Path(raw).suffix or raw.startswith("-") or "/" not in word:
+                return None
+        resolved = _resolve_safe(base / raw, scan_root)
+        if resolved is None or not resolved.is_file():
+            return None
+        if not raw.endswith(".sh") and _shebang_interpreter(resolved) not in {"bash", "sh"}:
+            return None
+        return resolved
 
     def _bash_func_name(node) -> str | None:
         """Get the name from a function_definition node."""
@@ -316,6 +395,14 @@ def extract_bash(path: Path) -> dict:
                     cmd_name_node = child.children[0]
                 if cmd_name_node:
                     name = literal(cmd_name_node)
+                    # tree-sitter-bash can read a line of assignments only and the
+                    # next line's keyword as one command, as in `v=a w="$(f)"` then
+                    # `elif fn x; then`, its name the keyword (#5572). The call is
+                    # the first word after it, a `!` aside.
+                    if name in _BASH_KEYWORDS:
+                        name = next((literal(w) for w in child.children
+                                     if w.type == "word" and text(w) != "!"),
+                                    None)
                     # Defined-functions wins. Skip-lists for external commands
                     # would create false negatives when a user defines a
                     # function shadowing an external (`install`, `find`, etc.).
@@ -355,7 +442,11 @@ def extract_bash(path: Path) -> dict:
                 fn_nid = _make_id(stem, name)
                 line = node.start_point[0] + 1
                 add_node(fn_nid, f"{name}()", line, kind="bash_function")
-                add_edge(parent_nid, fn_nid, "defines", line)
+                # Its file defines it, inside another function's body too, as
+                # bash does (#5573): an outer function's `defines` would share
+                # the pair with the outer's `calls` to it, and the graph keeps
+                # one edge per pair.
+                add_edge(file_nid, fn_nid, "defines", line)
                 defined_functions.add(name)
                 # find the compound_statement body
                 body = None
@@ -428,7 +519,22 @@ def extract_bash(path: Path) -> dict:
                             # `script_dir.parent` when VAR is untracked), then
                             # resolve the literal suffix against it.
                             dirname_match = _BASH_SOURCE_DIRNAME.match(raw)
-                            if dirname_match:
+                            # The script-dir idiom inline, with no variable (#5562):
+                            # `. "$(cd "$(dirname "$0")/.." && pwd)/lib/x.sh"`.
+                            inline = _bash_inline_script_dir_path(raw, path.parent)
+                            if inline is not None:
+                                resolved = _resolve_safe(inline, scan_root)
+                                if resolved is not None and resolved.is_file():
+                                    add_edge(file_nid, _make_id(str(resolved)),
+                                             "imports_from", line,
+                                             confidence="INFERRED", context="import",
+                                             target_file=str(resolved))
+                                    bash_sources.append({
+                                        "target_path": str(resolved),
+                                        "source_file": str_path,
+                                        "source_location": f"L{line}",
+                                    })
+                            elif dirname_match:
                                 var_name = dirname_match.group(1)
                                 if var_name in var_bases:
                                     base = var_bases[var_name].parent
@@ -550,43 +656,26 @@ def extract_bash(path: Path) -> dict:
                                     add_edge(file_nid, tgt_nid, "imports", line,
                                              context="import")
                 elif cmd not in defined_functions:
-                    raw = cmd if (cmd and cmd.endswith(".sh")) else None
-                    if cmd and cmd in _BASH_SCRIPT_RUNNERS and args:
-                        raw = literal(args[0])
-                    if raw is None:
-                        # The command name is itself an expansion, e.g.
-                        # `"$script_dir/x.sh" --flag`. `literal()` rejects any
-                        # candidate containing "$", so `cmd` is None and neither
-                        # of the two branches above can see the path. Read the
-                        # node's raw text the way the `source` branch does and
-                        # strip the leading ${VAR}/ segments -- the same
-                        # script-dir assumption already used for `source
-                        # "$DIR/lib/x.sh"` (#2079). `_bash_source_suffix`
-                        # rejects a remainder that still holds an expansion or
-                        # a `..` segment, and the `resolved.is_file()` gate
-                        # below means a wrong script-dir guess emits nothing.
-                        cand = _read_text(cmd_name_node, source).strip().strip("'\"")
-                        if cand.endswith(".sh") and "$" in cand:
-                            raw = _bash_source_suffix(cand) or None
-                    if raw and raw.endswith(".sh"):
-                        resolved = _resolve_safe(path.parent / raw, scan_root)
-                        if resolved is not None and resolved.is_file():
-                            target_path = resolved
-                            if not path.is_absolute():
-                                try:
-                                    target_path = resolved.relative_to(Path.cwd().resolve())
-                                except ValueError:
-                                    pass
-                            caller_nid = entry_nid if parent_nid == file_nid else parent_nid
-                            # target_file lets the extract() remap loop learn
-                            # this script's canonical id even when it is not in
-                            # the batch; the "__entry"-suffixed endpoint is
-                            # rewritten there via the suffix-aware entry
-                            # registration (#2243).
-                            add_edge(caller_nid, _make_id(str(target_path)) + "__entry",
-                                     "calls", node.start_point[0] + 1,
-                                     context="script_invocation",
-                                     target_file=str(target_path))
+                    runner = cmd in _BASH_SCRIPT_RUNNERS and bool(args)
+                    operand = args[0] if runner else cmd_name_node
+                    resolved = invoked_script(operand, runner)
+                    if resolved is not None:
+                        target_path = resolved
+                        if not path.is_absolute():
+                            try:
+                                target_path = resolved.relative_to(Path.cwd().resolve())
+                            except ValueError:
+                                pass
+                        caller_nid = entry_nid if parent_nid == file_nid else parent_nid
+                        # target_file lets the extract() remap loop learn
+                        # this script's canonical id even when it is not in
+                        # the batch; the "__entry"-suffixed endpoint is
+                        # rewritten there via the suffix-aware entry
+                        # registration (#2243).
+                        add_edge(caller_nid, _make_id(str(target_path)) + "__entry",
+                                 "calls", node.start_point[0] + 1,
+                                 context="script_invocation",
+                                 target_file=str(target_path))
                 # python3 scripts/stage_one.py / node build.js / "$PYTHON"
                 # scripts/stage_two.py (#3802): a script run through a
                 # non-shell interpreter, or through a bare variable standing
@@ -670,17 +759,21 @@ def extract_bash(path: Path) -> dict:
     # decoy under the script dir bound to the decoy. Track top-level assignments so
     # the real base is used; untracked variables keep the script-dir guess.
     var_bases: dict[str, Path] = {}
+    invocation_bases: dict[str, tuple[int, Path | None]] = {}
     for _assign in root.children:
         if _assign.type != "variable_assignment":
             continue
         _name_node = _assign.child_by_field_name("name")
         _value_node = _assign.child_by_field_name("value")
-        if _name_node is None or _value_node is None:
+        if _name_node is None:
             continue
         _name = _read_text(_name_node, source).strip()
         if not _name:
             continue
-        _base = _bash_assignment_base(_read_text(_value_node, source), path.parent)
+        _base = (_bash_assignment_base(_read_text(_value_node, source), path.parent)
+                 if _value_node is not None else None)
+        # Multiple assignments make the runtime base uncertain.
+        invocation_bases[_name] = (_assign.end_byte, None if _name in invocation_bases else _base)
         if _base is not None:
             var_bases[_name] = _base
 
