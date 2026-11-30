@@ -8797,18 +8797,30 @@ def _resolve_php_member_calls(
             level = list(dict.fromkeys(bases))
         return None
 
+    handed_out: set[str] = set()  # classes some non-test function returns; filled below
+    overrides_memo: dict[tuple[str, str], list[str]] = {}
+
     def overrides_below(type_nid: str, name: str) -> list[str]:
-        # Every class under TYPE_NID that provides NAME itself: the methods a
-        # factory-chosen subclass runs for a call typed to TYPE_NID.
+        # The methods a call typed to TYPE_NID can run besides its own: what NAME
+        # resolves to on each class under it that a factory hands out (some non-test
+        # function returns one). A subclass nothing returns, such as a handler built
+        # from a string or a test double, is not reached.
+        memo_key = (type_nid, name)
+        if memo_key in overrides_memo:
+            return overrides_memo[memo_key]
+        own = declared_from(type_nid, name)
         found: list[str] = []
         level, seen = [type_nid], {type_nid}
         while level:
             level = [s for nid in level for s in subclasses.get(nid, []) if s not in seen]
             level = list(dict.fromkeys(level))
             seen.update(level)
-            for nid in level:
-                found.extend(sorted(provided_by(nid, name)))
-        return list(dict.fromkeys(found))
+            for nid in sorted(n for n in level if n in handed_out):
+                runs = declared_from(nid, name)
+                if runs is not None and runs != own:
+                    found.append(runs)
+        overrides_memo[memo_key] = list(dict.fromkeys(found))
+        return overrides_memo[memo_key]
 
     def unique_type(name: str | None, context_nid: str | None) -> str | None:
         # A class name (or "self", the class declaring CONTEXT_NID) -> its one PHP class node.
@@ -8965,6 +8977,16 @@ def _resolve_php_member_calls(
         if typed_props == prop_types:
             break
         prop_types = typed_props
+    return_memo.clear()
+    for nid, path, _scope in php_functions:
+        if _is_test_path(path):
+            continue
+        # Each `return` on its own: a factory's `switch` over sports returns one
+        # subclass per arm, which their common base would hide.
+        declared = node_by_id.get(nid, {}).get("_php_ret")
+        made = {unique_type(declared, nid)} if declared else set()
+        made |= {origin_type(value, nid, path, at_byte) for at_byte, value in _scope.get("returns", []) if value}
+        handed_out.update(m for m in made if isinstance(m, str))
     return_memo.clear()
 
     # One edge per call site, not per pair: the build folds a repeated pair into
