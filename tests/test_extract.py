@@ -987,17 +987,15 @@ def test_extract_js_module_scope_require_still_single_edge(tmp_path):
     assert len(lazy_edges) == 1
 
 
-def test_extract_js_arrow_function_still_extracted():
+def test_extract_js_arrow_function_still_extracted(tmp_path):
     """Regression: arrow functions in lexical_declaration must still produce nodes."""
     from graphify.extract import extract_js
-    arrow_fixture = FIXTURES / "_arrow_only.js"
-    arrow_fixture.write_text("const greet = () => console.log('hi');\n")
-    try:
-        result = extract_js(arrow_fixture)
-        labels = [n["label"] for n in result["nodes"]]
-        assert "greet()" in labels
-    finally:
-        arrow_fixture.unlink()
+    arrow_fixture = tmp_path / "_arrow_only.js"
+    arrow_fixture.write_text("const greet = () => console.log('hi');\n", encoding="utf-8")
+
+    result = extract_js(arrow_fixture)
+    labels = [n["label"] for n in result["nodes"]]
+    assert "greet()" in labels
 
 
 def test_extract_js_this_assigned_methods(tmp_path):
@@ -4030,6 +4028,39 @@ def test_extract_bash_emits_script_invocation_calls(tmp_path, command):
     }]
 
 
+@pytest.mark.parametrize("command", [
+    '"$(dirname "$0")/helpers.sh" --flag',
+    'bash "$(dirname "$0")/helpers.sh" build',
+    '"$(dirname "${BASH_SOURCE[0]}")/helpers.sh"',
+])
+def test_extract_bash_script_invocation_in_own_folder_via_dirname(tmp_path, command):
+    """#5575: `"$(dirname "$0")/x.sh"` is x.sh next to the script."""
+    helpers = tmp_path / "helpers.sh"
+    helpers.write_text("#!/bin/bash\necho helper\n", encoding="utf-8")
+    script = tmp_path / "deploy.sh"
+    script.write_text(f"#!/bin/bash\n{command}\n", encoding="utf-8")
+
+    result = extract_bash(script)
+    targets = [
+        edge["target"] for edge in result["edges"]
+        if edge.get("relation") == "calls" and edge.get("context") == "script_invocation"
+    ]
+
+    assert targets == [_make_id(str(helpers.resolve())) + "__entry"], targets
+
+
+def test_extract_bash_dirname_invocation_with_dotdot_not_followed(tmp_path):
+    """#5575: a path after `$(dirname "$0")/` with `..` in it is left out."""
+    (tmp_path / "helpers.sh").write_text("#!/bin/bash\necho helper\n", encoding="utf-8")
+    (tmp_path / "bin").mkdir()
+    script = tmp_path / "bin" / "deploy.sh"
+    script.write_text('#!/bin/bash\n"$(dirname "$0")/../helpers.sh"\n', encoding="utf-8")
+
+    result = extract_bash(script)
+
+    assert not any(edge.get("context") == "script_invocation" for edge in result["edges"])
+
+
 def test_extract_bash_skips_missing_and_shadowed_script_invocations(tmp_path):
     helpers = tmp_path / "helpers.sh"
     helpers.write_text("#!/bin/bash\necho helper\n", encoding="utf-8")
@@ -4120,6 +4151,39 @@ def test_extract_bash_script_invocation_via_variable_built_path(tmp_path, invoca
         # Transient canonicalization hint (#2243); popped before persist.
         "target_file": str(helpers.resolve()),
     }]
+
+
+def test_bash_invocations_use_tracked_dir_and_shell_shebang(tmp_path):
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    lib = tmp_path / "lib"
+    lib.mkdir()
+    job = lib / "job.sh"
+    helper = bin_dir / "helper"
+    script = bin_dir / "tool"
+    job.write_text("echo job\n", encoding="utf-8")
+    helper.write_text("#!/usr/bin/env bash\necho helper\n", encoding="utf-8")
+    (bin_dir / "other").write_text("#!/usr/bin/env python\n", encoding="utf-8")
+    script.write_text(
+        '#!/bin/sh\nROOT="$(cd "$(dirname "$0")/.." && pwd)"\n'
+        'bash "$ROOT/lib/job.sh" build\n'
+        '"${ROOT}/bin/helper" --flag\n'
+        './helper\n'
+        '"$ROOT/bin/other"\n'
+        'helper\n'
+        'bash helper\n'
+        "'$ROOT/bin/helper'\n",
+        encoding="utf-8",
+    )
+    graph = extract([script, job, helper], root=tmp_path, cache_root=tmp_path)
+    labels = {node["id"]: node["label"] for node in graph["nodes"]}
+    calls = [(labels[e["source"]], labels[e["target"]], e["source_location"])
+             for e in graph["edges"] if e.get("context") == "script_invocation"]
+    assert sorted(calls) == [
+        ("tool script", "helper script", "L4"),
+        ("tool script", "helper script", "L5"),
+        ("tool script", "job.sh script", "L3"),
+    ]
 
 
 def test_extract_bash_variable_built_invocation_with_dynamic_stem_emits_no_edge(tmp_path):
@@ -4409,6 +4473,30 @@ def test_extract_bash_command_substitution_in_assignment_emits_call(tmp_path):
     assert ("neg()", "helper()") in call_pairs
 
 
+def test_extract_bash_command_substitution_in_argument_or_test_emits_call(tmp_path):
+    """#5561: `$(helper)` in a command's argument or in a test runs helper, so
+    it gets a calls edge, as `x=$(helper)` does (#2978)."""
+    script = tmp_path / "a.sh"
+    script.write_text(
+        "#!/usr/bin/env bash\n"
+        "helper() { echo ok; }\n"
+        "arg()     { echo \"at $(helper)\"; }\n"
+        "flag()    { jq -n --arg t \"$(helper)\" '$t'; }\n"
+        "test1()   { [ \"$(helper)\" != \"\" ] && echo ok; }\n"
+        "test2()   { [[ $(helper) == ok ]]; }\n",
+        encoding="utf-8",
+    )
+    result = extract_bash(script)
+    labels = {n["id"]: n["label"] for n in result["nodes"]}
+    call_pairs = [
+        (labels.get(e["source"], e["source"]), labels.get(e["target"], e["target"]))
+        for e in result["edges"]
+        if e["relation"] == "calls"
+    ]
+    for caller in ("arg()", "flag()", "test1()", "test2()"):
+        assert (caller, "helper()") in call_pairs, (caller, call_pairs)
+
+
 def test_extract_bash_process_substitution_not_recorded(tmp_path):
     """`<(helper)` (process substitution) must not be recorded as a call edge."""
     script = tmp_path / "process_substitution.sh"
@@ -4539,6 +4627,45 @@ def test_extract_bash_nested_function_calls_recorded(tmp_path):
     assert (inner_id, do_work_id) in calls, (
         f"inner→do_work call edge must be recorded; got calls={calls}"
     )
+
+
+def test_extract_bash_nested_function_defined_by_its_file(tmp_path):
+    """#5573: a function defined in another's body is its file's, so the outer
+    function's call to it is the only edge between the two and survives."""
+    script = tmp_path / "outer.sh"
+    script.write_text(
+        "outer() {\n"
+        "  inner() { echo hello; }\n"
+        "  inner\n"
+        "}\n"
+    )
+    result = extract_bash(script)
+    ids = {n["label"]: n["id"] for n in result["nodes"]}
+    pairs = {(e["source"], e["target"], e["relation"]) for e in result["edges"]}
+    assert (ids["outer.sh"], ids["inner()"], "defines") in pairs, pairs
+    assert (ids["outer()"], ids["inner()"], "calls") in pairs, pairs
+    assert (ids["outer()"], ids["inner()"], "defines") not in pairs, pairs
+def test_extract_bash_call_after_keyword_following_assignments_recorded(tmp_path):
+    """#5572: a line of assignments only, then `elif ok "$1"; then`, can parse as
+    one command named `elif`; the call to `ok` must still be recorded."""
+    script = tmp_path / "tool.sh"
+    script.write_text(
+        "#!/usr/bin/env bash\n"
+        'ok() { [ -n "$1" ]; }\n'
+        "main() {\n"
+        '  if [ -z "${1:-}" ]; then\n'
+        '    v=a w="$(echo b)"\n'
+        '  elif ok "$1"; then\n'
+        '    echo "$v$w"\n'
+        "  fi\n"
+        "}\n"
+    )
+    result = extract_bash(script)
+    node_id_by_label = {n["label"].rstrip("()"): n["id"] for n in result["nodes"]}
+    calls = {(e["source"], e["target"]) for e in result["edges"] if e.get("relation") == "calls"}
+    assert (node_id_by_label["main"], node_id_by_label["ok"]) in calls, calls
+    callees = {c["callee"] for c in result["raw_calls"]}
+    assert not callees & {"if", "then", "elif", "else", "do", "while", "until"}, callees
 
 
 def test_extract_bash_source_user_defined_emits_calls_not_imports_from(tmp_path):
@@ -4845,6 +4972,46 @@ def test_extract_bash_var_source_script_dir_idiom_still_resolves(tmp_path):
     assert (tmp_path / "lib" / "x.sh").resolve() in targets, targets
 
 
+def test_extract_bash_var_source_script_dir_idiom_keeps_literal_suffix(tmp_path):
+    """#5560: `LIB="$(cd "$(dirname "$0")/.." && pwd)/lib/x"` is lib/x, not the
+    repo root, so `. "$LIB/greet.sh"` resolves to lib/x/greet.sh."""
+    (tmp_path / "lib" / "x").mkdir(parents=True)
+    (tmp_path / "lib" / "x" / "greet.sh").write_text(
+        "greet() { echo hello; }\n", encoding="utf-8"
+    )
+    script = tmp_path / "bin" / "tool"
+    script.parent.mkdir()
+    script.write_text(
+        '#!/usr/bin/env bash\n'
+        'LIB="$(cd "$(dirname "$0")/.." && pwd)/lib/x"\n'
+        '. "$LIB/greet.sh"\n'
+        'main() { greet; }\n'
+        'main\n',
+        encoding="utf-8",
+    )
+    result = extract_bash(script)
+    targets = [Path(s["target_path"]).resolve() for s in result["bash_sources"]]
+    assert (tmp_path / "lib" / "x" / "greet.sh").resolve() in targets, targets
+
+
+def test_extract_bash_var_source_script_dir_idiom_dotdot_suffix_ignored(tmp_path):
+    """#5560: a suffix after `pwd)` with `..` in it is not followed; the base
+    stays the idiom's own folder, as before."""
+    (tmp_path / "lib").mkdir()
+    (tmp_path / "lib" / "y.sh").write_text("y() { :; }\n", encoding="utf-8")
+    (tmp_path / "bin").mkdir()
+    script = tmp_path / "bin" / "tool"
+    script.write_text(
+        '#!/usr/bin/env bash\n'
+        'LIB="$(cd "$(dirname "$0")/.." && pwd)/../outside"\n'
+        '. "$LIB/lib/y.sh"\n',
+        encoding="utf-8",
+    )
+    result = extract_bash(script)
+    targets = [Path(s["target_path"]).resolve() for s in result["bash_sources"]]
+    assert (tmp_path / "lib" / "y.sh").resolve() in targets, targets
+
+
 def test_extract_bash_var_source_untracked_var_keeps_script_dir_guess(tmp_path):
     """An untracked variable (assigned from the environment, or not assigned in
     this file at all) keeps the #2079 script-dir guess rather than binding
@@ -4886,6 +5053,46 @@ def test_extract_bash_source_dirname_cmdsubst_in_argument(tmp_path):
     result = extract_bash(script)
     targets = [Path(s["target_path"]).resolve() for s in result["bash_sources"]]
     assert (tmp_path / "lib" / "y.sh").resolve() in targets, targets
+
+
+def test_extract_bash_source_inline_script_dir_idiom(tmp_path):
+    """#5562: `. "$(cd "$(dirname "$0")/.." && pwd)/lib/greet.sh"` (the
+    script-dir idiom inline, no variable) loads lib/greet.sh."""
+    (tmp_path / "lib").mkdir()
+    (tmp_path / "lib" / "greet.sh").write_text(
+        'greet() { echo "hello $1"; }\n', encoding="utf-8"
+    )
+    (tmp_path / "bin").mkdir()
+    script = tmp_path / "bin" / "tool"
+    script.write_text(
+        '#!/usr/bin/env bash\n'
+        '. "$(cd "$(dirname "$0")/.." && pwd)/lib/greet.sh"\n'
+        'main() { greet world; }\n'
+        'main\n',
+        encoding="utf-8",
+    )
+    result = extract_bash(script)
+    targets = [Path(s["target_path"]).resolve() for s in result["bash_sources"]]
+    assert (tmp_path / "lib" / "greet.sh").resolve() in targets, targets
+    imports = [e for e in result["edges"] if e["relation"] == "imports_from"]
+    assert any(
+        Path(e["target_file"]).resolve() == (tmp_path / "lib" / "greet.sh").resolve()
+        for e in imports
+    ), imports
+
+
+def test_extract_bash_source_inline_script_dir_idiom_rejects_traversal(tmp_path):
+    """#5562: a `..` in the path after the inline idiom is not followed."""
+    (tmp_path / "secret.sh").write_text("s() { :; }\n", encoding="utf-8")
+    (tmp_path / "a" / "bin").mkdir(parents=True)
+    script = tmp_path / "a" / "bin" / "tool"
+    script.write_text(
+        '#!/usr/bin/env bash\n'
+        '. "$(cd "$(dirname "$0")/.." && pwd)/../secret.sh"\n',
+        encoding="utf-8",
+    )
+    result = extract_bash(script)
+    assert result["bash_sources"] == [], result["bash_sources"]
 
 
 def test_extract_bash_source_dirname_cmdsubst_untracked_var(tmp_path):
