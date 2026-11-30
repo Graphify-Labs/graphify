@@ -1071,11 +1071,12 @@ _GRAPHIFY_INSTALLED_FILES = frozenset({
     (".windsurf", "rules", "graphify.md"),    # devin
 })
 # Two-component files graphify writes whole. They cannot match the three-part
-# tail test below, so they get their own set: `.dsh/hooks.json` is the merged
-# Claude-shaped hook config and `graphify.cordis.yml` the bridge overlay, and
-# neither is source a graph should ever describe.
+# tail test below, so they get their own set. Only `.dsh/graphify.cordis.yml`
+# qualifies: the bridge overlay is written whole, while `.dsh/hooks.json` is
+# merged entry-by-entry with the user's own hooks (install.py:
+# `_install_dsh_hooks`), so it belongs to the user like `.codex/hooks.json`
+# and stays in the corpus (#5443).
 _GRAPHIFY_INSTALLED_ROOT_FILES = frozenset({
-    (".dsh", "hooks.json"),
     (".dsh", "graphify.cordis.yml"),
 })
 
