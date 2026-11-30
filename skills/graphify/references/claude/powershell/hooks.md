@@ -1,41 +1,52 @@
 <!-- Generated from canonical tools/skillgen fragments. -->
 
-# Managed lifecycle
+# graphify reference: commit hook and native CLAUDE.md integration
 
-Run these through the resolved bundled `bin/graphify-plugin` (`.exe` on Windows).
-Use `& 'absolute path'` in PowerShell and a shell-quoted path on POSIX.
+Load this when the user asked to install the post-commit hook or wire graphify into a project's CLAUDE.md.
 
-| Purpose | Arguments |
-| --- | --- |
-| Inspect software state | `manage status` |
-| List every optional software profile/extra | `manage profiles` |
-| Prepare complete software coverage | `manage prepare all` |
-| Prepare selected extras | `manage prepare documents media databases providers watch` |
-| Move to the current installed plugin source | `manage update` |
-| Pin the previous complete runtime | `manage rollback` |
-| Inspect legacy registrations without changing them | `manage migration status` |
-| Remove one reviewed legacy MCP entry with a backup | `manage migration remove-mcp --path FILE --server NAME` |
-| Remove recognized legacy Graphify hook commands with a backup | `manage migration remove-hooks --path FILE` |
-| Archive one reviewed, stamped legacy skill | `manage migration archive-skill --path DIRECTORY` |
-| Install canonical Git hooks and merge driver | `manage integrations enable git` |
-| Remove owned Git integration | `manage integrations disable git` |
-| Add a bounded project instruction block | `manage integrations enable instructions --client claude` |
-| Remove that owned instruction block | `manage integrations disable instructions --client claude` |
-| Start an owned watch worker | `manage integrations start watch` |
-| Stop that owned watch worker | `manage integrations stop watch` |
-| Inspect integration ownership | `manage integrations status` |
-| Disable runtime and remove owned integrations | `manage disable` |
-| Re-enable software after an explicit disable | `manage enable` |
-| Prepare safe removal from the client's plugin manager | `manage uninstall` |
+## For git commit hook
 
-Updates keep complete prior runtimes for rollback. Rollback changes software only;
-it does not reverse graph edits or external service actions. The stable terminal
-launchers under the managed home follow the selected runtime. Do not delete that
-home while managed integrations use it. Disable/uninstall preserves project data,
-configuration, backups and runtime history. Remove project data only as a separate,
-explicitly reviewed operation.
+Install a post-commit hook that auto-rebuilds the graph after every commit. No background process needed - triggers once per commit, works with any editor.
 
-Watch and Git integration require the relevant project permissions and Git when
-applicable. Hooks/worker errors do not authorize replacing unrelated configuration.
-Automatic plugin updates are a client/marketplace setting, not a promise made by
-Graphify. Restart/reload the plugin after a client update as required by that client.
+```powershell
+& '<PLUGIN_ROOT>/bin/graphify-plugin.exe' manage integrations enable git    # install
+& '<PLUGIN_ROOT>/bin/graphify-plugin.exe' manage integrations disable git  # remove
+& '<PLUGIN_ROOT>/bin/graphify-plugin.exe' cli hook status     # check
+```
+
+After every `git commit`, the hook detects which code files changed (via `git diff HEAD~1`), re-runs AST extraction on those files, and rebuilds `graph.json` and `GRAPH_REPORT.md`. Doc/image changes are ignored by the hook - run `/graphify --update` manually for those.
+
+If a post-commit hook already exists, graphify appends to it rather than replacing it.
+
+---
+
+## For native CLAUDE.md integration
+
+Run once per project to make graphify always-on in Claude Code sessions:
+
+```powershell
+& '<PLUGIN_ROOT>/bin/graphify-plugin.exe' manage integrations enable instructions --client claude
+```
+
+This writes a bounded `## Graphify (managed plugin)` section to the local `CLAUDE.md` that instructs Claude to check the graph before answering codebase questions and rebuild it after code changes. No manual `/graphify` needed in future sessions.
+
+```powershell
+& '<PLUGIN_ROOT>/bin/graphify-plugin.exe' manage integrations disable instructions --client claude  # remove the section
+```
+
+## Source-read freshness
+
+The source-read guard treats a file newer than `graph.json` as potentially stale,
+but a checkout can refresh timestamps without changing content. For newer files,
+the guard checks the exact project-relative path (or an exact legacy absolute
+path) in the configured output directory's extraction manifest. Every populated
+AST/semantic hash must match the current content; a matching tier cannot hide a
+stale tier. Unchanged content retains the normal graph guidance and strict-mode
+first-read deny.
+
+Missing, unreadable, malformed or oversized manifests, unknown paths, and absent
+or invalid hashes retain the conservative stale soft nudge. A `needs_update`
+marker always softens the guard, even when content matches. Older-mtime files
+are not hashed; this is a checkout-timestamp check, not a full freshness audit.
+
+For watch workers, ownership status, migration, updates, rollback and removal, see `../lifecycle.md`.

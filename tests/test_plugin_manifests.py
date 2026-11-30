@@ -75,6 +75,44 @@ def test_generated_skills_cover_both_clients_and_shells_without_manual_installs(
             assert ("spawn_agent" in workflow) == (client == "codex")
 
 
+def test_plugin_subcommands_do_not_require_legacy_interpreter_pins():
+    from tools.skillgen.plugin import render_plugin
+
+    workflows = [artifact for artifact in render_plugin() if artifact.path.endswith("/workflow.md")]
+    assert len(workflows) == 4
+    for artifact in workflows:
+        assert "## Managed runtime for subcommands" in artifact.content, artifact.path
+        assert "re-resolve the interpreter" not in artifact.content, artifact.path
+        assert "check that `.graphify_python` exists" not in artifact.content, artifact.path
+        assert "Run the managed launcher directly; it provisions its own interpreter." in artifact.content
+
+
+def test_plugin_hooks_keep_canonical_behavior_and_managed_install_commands():
+    from tools.skillgen.plugin import render_plugin
+
+    canonical = (REPO_ROOT / "tools/skillgen/fragments/references/shared/hooks.md").read_text(encoding="utf-8")
+    freshness = canonical[canonical.index("## Source-read freshness"):].strip()
+    artifacts = {artifact.path: artifact.content for artifact in render_plugin()}
+    for client, filename in (("claude", "CLAUDE.md"), ("codex", "AGENTS.md")):
+        for shell in ("posix", "powershell"):
+            path = f"skills/graphify/references/{client}/{shell}/hooks.md"
+            text = artifacts[path]
+            assert freshness in text, path
+            assert "Doc/image changes are ignored by the hook" in text, path
+            assert "If a post-commit hook already exists, graphify appends to it rather than replacing it." in text, path
+            assert f"native {filename} integration" in text, path
+            prefix = ("& '<PLUGIN_ROOT>/bin/graphify-plugin.exe'" if shell == "powershell"
+                      else '"<PLUGIN_ROOT>/bin/graphify-plugin"')
+            for arguments in ("enable git", "disable git",
+                              f"enable instructions --client {client}",
+                              f"disable instructions --client {client}"):
+                assert f"{prefix} manage integrations {arguments}" in text, path
+            assert f"{prefix} cli hook status" in text, path
+            assert "cli hook install" not in text, path
+            assert "cli claude install" not in text, path
+            assert "../lifecycle.md" in text, path
+
+
 def test_capability_inventory_and_generated_files_do_not_drift():
     inventory = read("plugin/capabilities.json")
     assert inventory == capability_inventory(REPO_ROOT)

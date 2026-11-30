@@ -96,6 +96,27 @@ def _shells(text: str, powershell: bool) -> str:
     return text
 
 
+def _managed_hooks(text: str, client: str) -> str:
+    """Retain canonical hook behavior while recording managed integration ownership."""
+    commands = {
+        "graphify hook install": "graphify-plugin manage integrations enable git",
+        "graphify hook uninstall": "graphify-plugin manage integrations disable git",
+        "graphify claude install": f"graphify-plugin manage integrations enable instructions --client {client}",
+        "graphify claude uninstall": f"graphify-plugin manage integrations disable instructions --client {client}",
+    }
+    for original, managed in commands.items():
+        text = text.replace(original, managed)
+    text = text.replace("This writes a `## graphify` section",
+                        "This writes a bounded `## Graphify (managed plugin)` section")
+    if client == "codex":
+        text = text.replace("CLAUDE.md", "AGENTS.md").replace("Claude Code", "Codex")
+        text = text.replace("instructs Claude to", "instructs Codex to")
+    return text.rstrip() + (
+        "\n\nFor watch workers, ownership status, migration, updates, rollback and removal, "
+        "see `../lifecycle.md`.\n"
+    )
+
+
 def render_plugin() -> list[RenderedArtifact]:
     platforms = load_platforms()
     output = []
@@ -119,10 +140,16 @@ def render_plugin() -> list[RenderedArtifact]:
                 if index == 0:
                     text = re.sub(r"### Step 1 - Ensure graphify is installed.*?(?=### Step 2 - Detect files)",
                                   "### Step 1 - Prepare the managed project\n\n" + _fragment("setup.md") + "\n", text, flags=re.DOTALL)
-                    guard = (FRAGMENTS_DIR / "shell" / "interpreter-guard-posix.md").read_text().strip()
-                    text = text.replace(guard, "Run the managed launcher directly; it provisions its own interpreter.")
+                    text, guard_count = re.subn(
+                        r"## Interpreter guard for subcommands\n.*?(?=\n## )",
+                        "## Managed runtime for subcommands\n\n"
+                        "Run the managed launcher directly; it provisions its own interpreter.\n",
+                        text, count=1, flags=re.DOTALL,
+                    )
+                    if guard_count != 1:
+                        raise ValueError("Canonical interpreter guard section is missing")
                 if name == "hooks.md":
-                    text = _fragment("lifecycle.md").replace("@@CLIENT@@", client)
+                    text = _managed_hooks(text, client)
                 if name == "exports.md":
                     text = re.sub(r"### Step 7d - MCP server.*?(?=### Step 8)",
                                   "### Step 7d - MCP server\n\nThe native plugin already registers its MCP server. "

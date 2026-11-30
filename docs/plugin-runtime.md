@@ -176,6 +176,17 @@ workspace's CWD or that `${CLAUDE_PLUGIN_ROOT}` is expanded by a legacy Codex MC
 configuration parser. This behavior follows Codex's
 [portable plugin normalization](https://github.com/openai/codex/blob/main/codex-rs/codex-mcp/src/agent_plugin_config.rs).
 
+**Shell-read nudges use literal command evidence.** Current Codex hooks label
+shell calls `Bash` and forward only the raw command, without the selected shell
+([payload implementation](https://github.com/openai/codex/blob/ae78265f08244e7543e783f217a8b07102653208/codex-rs/core/src/tools/handlers/unified_exec/exec_command.rs#L336-L347)).
+Bare `type` and `gc` therefore stay silent: Bash's `type` is command lookup, and
+the hook cannot safely assume a PowerShell alias. A leading `Get-Content` or a
+literal `pwsh`/`powershell -Command` invocation selects PowerShell reading;
+the latter also supports `type`/`gc`. Ordinary Bash reads retain their existing
+parser, including heredoc/prose filtering. Unsupported or dynamic commands do
+not receive a file-read nudge and remain executable. These hooks are advisory;
+the command itself and the plugin's CLI/MCP functionality are unaffected.
+
 All six resources have discoverable project templates:
 
 ```text
