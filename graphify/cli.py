@@ -5306,18 +5306,32 @@ def dispatch_command(cmd: str) -> None:
                     )
                     # Files whose ids collide with a changed or deleted one are
                     # salted apart only when extracted in one batch.
-                    from graphify.watch import _id_collision_partners
+                    from graphify.watch import (
+                        _deleted_import_partners,
+                        _id_collision_partners,
+                    )
+                    _deleted_identities = {
+                        _i for _i in (
+                            _ctx_identity(p) for p in [*deleted_files, *excluded_files]
+                        ) if _i
+                    }
+                    _available_code = [Path(p) for p in files_by_type.get("code", [])]
                     code_files = list(code_files) + _id_collision_partners(
                         list(code_files),
-                        {
-                            _i for _i in (
-                                _ctx_identity(p) for p in [*deleted_files, *excluded_files]
-                            ) if _i
-                        },
-                        [Path(p) for p in files_by_type.get("code", [])],
+                        _deleted_identities,
+                        _available_code,
                         saved_graph.get("nodes", []),
                         _ctx_identity,
                         _ctx_root,
+                        set(),
+                    )
+                    code_files = list(code_files) + _deleted_import_partners(
+                        list(code_files),
+                        _deleted_identities,
+                        _available_code,
+                        saved_graph.get("nodes", []),
+                        saved_graph.get("links", saved_graph.get("edges", [])),
+                        _ctx_identity,
                         set(),
                     )
                     _ctx_live.difference_update(_ctx_identity(p) for p in code_files)
