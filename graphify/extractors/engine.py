@@ -12741,6 +12741,9 @@ def _extract_generic(
                 csharp_overload_peers[_peer["id"]] = _java_peers
 
     seen_call_pairs: set[tuple[str, str]] = set()
+    # PHP `$this->m()` sites this file resolved itself: the override fan-out
+    # in `_resolve_php_member_calls` needs them, and they never reach raw_calls.
+    php_this_calls: list[dict] = []
     seen_indirect_pairs: set[tuple[str, str]] = set()  # Python indirect_call dedup
     seen_dyn_import_pairs: set[tuple[str, str]] = set()
     seen_static_ref_pairs: set[tuple[str, str, str]] = set()
@@ -14194,6 +14197,13 @@ def _extract_generic(
                     })
                 external_stub_target = bool(tgt_nid and not nid_to_sf.get(tgt_nid))
                 if tgt_nid and not external_stub_target:
+                    if (config.ts_module == "tree_sitter_php" and is_member_call
+                            and member_receiver == "this" and not is_scoped_call):
+                        php_this_calls.append({
+                            "caller_nid": caller_nid, "callee": callee_name,
+                            "source_file": str_path,
+                            "source_location": f"L{node.start_point[0] + 1}",
+                        })
                     pair = (caller_nid, tgt_nid)
                     if preserve_call_sites or pair not in seen_call_pairs:
                         seen_call_pairs.add(pair)
@@ -15060,6 +15070,8 @@ def _extract_generic(
         php_scopes = _php_function_scopes(root, source)
         if php_scopes:
             result["php_scopes"] = {"path": str_path, "functions": php_scopes}
+        if php_this_calls:
+            result["php_this_calls"] = php_this_calls
     if config.ts_module == "tree_sitter_swift":
         if type_table or swift_factory_bindings:
             result["swift_type_table"] = {"path": str_path, "table": type_table}

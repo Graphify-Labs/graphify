@@ -8752,6 +8752,10 @@ def _resolve_php_member_calls(
             inherits_bases.setdefault(edge["source"], []).append(edge["target"])
         elif edge.get("relation") == "mixes_in":
             used_traits.setdefault(edge["source"], []).append(edge["target"])
+    subclasses: dict[str, list[str]] = {}
+    for sub, bases in inherits_bases.items():
+        for base in bases:
+            subclasses.setdefault(base, []).append(sub)
 
     type_table_by_file: dict[str, dict[str, str]] = {}
     scopes_by_file: dict[str, dict[str, dict]] = {}
@@ -8792,6 +8796,19 @@ def _resolve_php_member_calls(
             seen.update(bases)
             level = list(dict.fromkeys(bases))
         return None
+
+    def overrides_below(type_nid: str, name: str) -> list[str]:
+        # Every class under TYPE_NID that provides NAME itself: the methods a
+        # factory-chosen subclass runs for a call typed to TYPE_NID.
+        found: list[str] = []
+        level, seen = [type_nid], {type_nid}
+        while level:
+            level = [s for nid in level for s in subclasses.get(nid, []) if s not in seen]
+            level = list(dict.fromkeys(level))
+            seen.update(level)
+            for nid in level:
+                found.extend(sorted(provided_by(nid, name)))
+        return list(dict.fromkeys(found))
 
     def unique_type(name: str | None, context_nid: str | None) -> str | None:
         # A class name (or "self", the class declaring CONTEXT_NID) -> its one PHP class node.
@@ -8954,6 +8971,41 @@ def _resolve_php_member_calls(
     # `also_seen`, so a second call to the same method keeps its line.
     existing_sites = {(edge.get("source"), edge.get("target"), edge.get("source_location"))
                       for edge in all_edges}
+
+    def add_edge(raw_call: dict, caller: str, target: str, confidence: str) -> None:
+        site = (caller, target, raw_call.get("source_location"))
+        if target == caller or site in existing_sites:
+            return
+        existing_sites.add(site)
+        all_edges.append({
+            "source": caller, "target": target, "relation": "calls", "context": "call",
+            "confidence": confidence,
+            # A table- or chain-typed receiver is the discrete INFERRED rung (0.85);
+            # a source-named class scope stays EXTRACTED (1.0).
+            "confidence_score": 1.0 if confidence == "EXTRACTED" else 0.85,
+            "source_file": raw_call.get("source_file", ""),
+            "source_location": raw_call.get("source_location"), "weight": 1.0,
+        })
+
+    def emit(raw_call: dict, caller: str, type_nid: str, name: str, confidence: str,
+             virtual: bool) -> None:
+        # The method TYPE_NID resolves NAME to, and for a virtual call every
+        # subclass override too (INFERRED: which one runs is the factory's choice).
+        method_nid = declared_from(type_nid, name)
+        if method_nid is not None:
+            add_edge(raw_call, caller, method_nid, confidence)
+        if virtual:
+            for override in overrides_below(type_nid, name):
+                add_edge(raw_call, caller, override, "INFERRED")
+    # `$this->m()` calls the file bound itself keep that edge; their subclasses'
+    # overrides are added here.
+    for result in per_file:
+        for this_call in result.get("php_this_calls", []):
+            caller = this_call.get("caller_nid")
+            type_nid = enclosing_type.get(caller)
+            if type_nid:
+                for override in overrides_below(type_nid, key(this_call.get("callee", ""))):
+                    add_edge(this_call, caller, override, "INFERRED")
     for result in per_file:
         for raw_call in result.get("raw_calls", []):
             if not raw_call.get("is_member_call"):
@@ -8988,23 +9040,17 @@ def _resolve_php_member_calls(
                     if not receiver:
                         continue
                 if typed_nid is not unbound:
-                    method_nid = declared_from(typed_nid, key(callee))
-                    site = (caller, method_nid, raw_call.get("source_location"))
-                    if method_nid is None or method_nid == caller or site in existing_sites:
-                        continue
-                    existing_sites.add(site)
-                    all_edges.append({
-                        "source": caller, "target": method_nid, "relation": "calls",
-                        "context": "call", "confidence": "INFERRED", "confidence_score": 0.85,
-                        "source_file": raw_call.get("source_file", ""),
-                        "source_location": raw_call.get("source_location"), "weight": 1.0,
-                    })
+                    emit(raw_call, caller, typed_nid, key(callee), "INFERRED", virtual=True)
                     continue
 
             inferred = False
+            # `$this->`, `static::` and an instance receiver dispatch on the object's
+            # class at run time; `self::`, `parent::` and a named class do not.
+            virtual = False
             receiver_lower = receiver.lower()
             if receiver_lower in ("self", "static"):
                 type_nid = enclosing_type.get(caller)
+                virtual = receiver_lower == "static"
                 if not type_nid:
                     continue
             elif receiver_lower == "parent":
@@ -9015,6 +9061,7 @@ def _resolve_php_member_calls(
             elif receiver_lower == "this" and not raw_call.get("php_scoped"):
                 # `$this->m()`: the enclosing class, exact like `self::`.
                 type_nid = enclosing_type.get(caller)
+                virtual = True
                 if not type_nid:
                     continue
             elif not raw_call.get("php_scoped") and not receiver.startswith("$"):
@@ -9026,7 +9073,7 @@ def _resolve_php_member_calls(
                     str(raw_call.get("source_file", "")), {}).get(receiver)
                 if typed is None:
                     continue
-                inferred = True
+                inferred = virtual = True
                 type_defs = type_def_nids.get(class_key(typed), [])
                 if not type_defs:
                     _park_unresolved_member_call(
@@ -9051,24 +9098,8 @@ def _resolve_php_member_calls(
                 # resolve against; leave unresolved rather than guess.
                 continue
 
-            method_nid = declared_from(type_nid, key(callee))
-            site = (caller, method_nid, raw_call.get("source_location"))
-            if method_nid is None or method_nid == caller or site in existing_sites:
-                continue
-            existing_sites.add(site)
-            all_edges.append({
-                "source": caller,
-                "target": method_nid,
-                "relation": "calls",
-                "context": "call",
-                "confidence": "INFERRED" if inferred else "EXTRACTED",
-                # Table-typed receiver -> the discrete INFERRED rung (0.85);
-                # a source-named class scope stays EXTRACTED (1.0).
-                "confidence_score": 0.85 if inferred else 1.0,
-                "source_file": raw_call.get("source_file", ""),
-                "source_location": raw_call.get("source_location"),
-                "weight": 1.0,
-            })
+            emit(raw_call, caller, type_nid, key(callee),
+                 "INFERRED" if inferred else "EXTRACTED", virtual=virtual)
 
 
 def _resolve_java_member_calls(
