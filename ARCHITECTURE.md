@@ -77,6 +77,11 @@ When an import target ID collides with a C-family header, an explicit target
 path takes priority. Unhinted native includes keep the header fallback. Other
 languages require a unique compatible file candidate before remapping.
 
+A resolved JS or TS stylesheet import or re-export uses the indexed CSS file
+when available. Otherwise, the dependency uses a source-less reference keyed
+by the portable stylesheet path, including its extension. Both graph writers
+preserve this identity without resolving it through code IDs or aliases.
+
 Hook rebuilds reconcile persisted sources against the current corpus even
 when no changed file is eligible for extraction. Changes to in-scope ignore
 files also refresh the eligible AST corpus so newly included files can enter
