@@ -433,6 +433,31 @@ def community_member_sigs(communities: dict[int, list[str]]) -> dict[int, str]:
     return sigs
 
 
+def _has_conflicting_reciprocal_edges(G: nx.DiGraph) -> bool:
+    """Return True if reciprocal (u, v)/(v, u) edges could differ under a view."""
+    adj = G._adj
+    pred = G._pred
+    if G.is_multigraph():
+        return any(v in pred[u] for u, nbrs in adj.items() for v in nbrs)
+    for u, nbrs in adj.items():
+        pu = pred[u]
+        for v, data in nbrs.items():
+            if v not in pu:
+                continue
+            rev = adj[v][u]
+            if data is rev:
+                continue
+            try:
+                if (
+                    data.get("weight", 1.0) != rev.get("weight", 1.0)
+                    or data.get("confidence") != rev.get("confidence")
+                ):
+                    return True
+            except (TypeError, ValueError):
+                return True
+    return False
+
+
 def cluster(
     G: nx.Graph,
     resolution: float = 1.0,
@@ -477,7 +502,7 @@ def cluster(
     if G.number_of_nodes() == 0:
         return {}
     if G.is_directed():
-        G = G.to_undirected()
+        G = G.to_undirected(as_view=not _has_conflicting_reciprocal_edges(G))
     if G.number_of_edges() == 0:
         return {i: [n] for i, n in enumerate(sorted(G.nodes))}
 

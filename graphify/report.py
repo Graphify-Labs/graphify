@@ -200,8 +200,10 @@ def generate(
     if detection_result.get("warning"):
         lines.append(f"- {detection_result['warning']}")
     else:
+        total_files = detection_result.get("total_files")
+        total_words = detection_result.get("total_words")
         lines += [
-            f"- {detection_result['total_files']} files · ~{detection_result['total_words']:,} words",
+            f"- {0 if total_files is None else total_files} files · ~{0 if total_words is None else total_words:,} words",
             "- Verdict: corpus is large enough that graph structure adds value.",
         ]
         # #3511: files detect() saw but could not classify (no supported

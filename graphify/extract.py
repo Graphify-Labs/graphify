@@ -211,7 +211,7 @@ from graphify.extractors.resolution import (  # noqa: E402,F401
 
 from graphify.symbol_resolution import resolve_bash_source_edges, rust_scoped_call_survivors  # noqa: E402
 
-from graphify.extractors.engine import PYTEST_FIXTURE_UNTYPED, REFERENCE_CONTEXTS, _CSHARP_TYPE_PARAMETER_SCOPE_DECLARATIONS, _C_PRIMITIVE_TYPE_NODES, _JAVA_BUILTIN_TYPES, _JAVA_TYPE_PARAMETER_SCOPE_DECLARATIONS, _JS_FUNCTION_VALUE_TYPES, _JS_SCOPE_BOUNDARY, _PYTHON_ANNOTATION_NOISE, _PYTHON_TYPE_CONTAINERS, _RUBY_CLASS_FACTORIES, _c_collect_type_refs, _cpp_collect_type_refs, _cpp_declarator_name, _cpp_local_var_types, _csharp_attribute_names, _csharp_classify_base, _csharp_collect_type_refs, _csharp_extra_walk, _csharp_namespace_id, _csharp_namespace_name, _csharp_pick_overload, _csharp_pre_scan_interfaces, _csharp_type_parameters_in_scope, _dynamic_import_js, _extract_generic, _find_body, _find_require_call, _get_cpp_func_name, _java_annotation_names, _java_collect_type_refs, _java_extra_walk, _java_type_parameters_in_scope, _js_collect_pattern_idents, _js_dispatch_value_idents, _js_extra_walk, _js_local_bound_names, _js_member_assignment_target, _js_module_bound_names, _kotlin_collect_type_refs, _kotlin_function_return_type_node, _kotlin_property_type_node, _kotlin_user_type_name, _php_collect_type_refs, _php_method_return_type_node, _php_name_text, _python_collect_assignment_targets, _python_collect_param_refs, _python_collect_type_refs, _python_local_bound_names, _python_module_bound_names, _python_param_names, _read_csharp_type_name, _require_imports_js, _ruby_const_last_name, _ruby_extra_walk, _ruby_local_class_bindings, _ruby_new_class_name, _scala_collect_type_refs, _semantic_reference_edge, _source_location, _swift_classify_base, _swift_collect_type_refs, _swift_constructor_type, _swift_declaration_keyword, _swift_extra_walk, _swift_local_var_types, _swift_pre_scan, _swift_property_name, _swift_property_type_node, _swift_receiver_name, _swift_user_type_name, _ts_decorator_name, _ts_descendant_decorators, _ts_emit_decorator_edges, _ts_extra_walk, _ts_method_name, _ts_receiver_type_table  # noqa: E402,F401
+from graphify.extractors.engine import PYTEST_FIXTURE_UNTYPED, REFERENCE_CONTEXTS, _CSHARP_TYPE_PARAMETER_SCOPE_DECLARATIONS, _C_PRIMITIVE_TYPE_NODES, _JAVA_BUILTIN_TYPES, _JAVA_TYPE_PARAMETER_SCOPE_DECLARATIONS, _JS_FUNCTION_VALUE_TYPES, _JS_SCOPE_BOUNDARY, _PYTHON_ANNOTATION_NOISE, _PYTHON_TYPE_CONTAINERS, _RUBY_CLASS_FACTORIES, _c_collect_type_refs, _cpp_collect_type_refs, _cpp_declarator_name, _cpp_local_var_types, _csharp_attribute_names, _csharp_classify_base, _csharp_collect_type_refs, _csharp_extra_walk, _csharp_namespace_id, _csharp_namespace_name, _csharp_pick_overload, _csharp_pre_scan_interfaces, _csharp_type_parameters_in_scope, _dynamic_import_js, _extract_generic, _get_parser, _find_body, _find_require_call, _get_cpp_func_name, _java_annotation_names, _java_collect_type_refs, _java_extra_walk, _java_type_parameters_in_scope, _js_collect_pattern_idents, _js_dispatch_value_idents, _js_extra_walk, _js_local_bound_names, _js_member_assignment_target, _js_module_bound_names, _kotlin_collect_type_refs, _kotlin_function_return_type_node, _kotlin_property_type_node, _kotlin_user_type_name, _php_collect_type_refs, _php_method_return_type_node, _php_name_text, _python_collect_assignment_targets, _python_collect_param_refs, _python_collect_type_refs, _python_local_bound_names, _python_module_bound_names, _python_param_names, _read_csharp_type_name, _require_imports_js, _ruby_const_last_name, _ruby_extra_walk, _ruby_local_class_bindings, _ruby_new_class_name, _scala_collect_type_refs, _semantic_reference_edge, _source_location, _swift_classify_base, _swift_collect_type_refs, _swift_constructor_type, _swift_declaration_keyword, _swift_extra_walk, _swift_local_var_types, _swift_pre_scan, _swift_property_name, _swift_property_type_node, _swift_receiver_name, _swift_user_type_name, _ts_decorator_name, _ts_descendant_decorators, _ts_emit_decorator_edges, _ts_extra_walk, _ts_method_name, _ts_receiver_type_table  # noqa: E402,F401
 
 from graphify.extractors.pascal import _PAS_BEGIN_END_TOKEN_RE, _PAS_CALL_RE, _PAS_END_SEMI_RE, _PAS_IMPL_HEADER_RE, _PAS_KEYWORDS, _PAS_METHOD_DECL_RE, _PAS_MODULE_RE, _PAS_TOKEN_RE, _PAS_TYPE_HEADER_RE, _PAS_USES_RE, _extract_pascal_regex, _pascal_find_body, _pascal_split_bases, _pascal_split_sections, _pascal_split_uses, _pascal_strip_comments, extract_pascal  # noqa: E402,F401
 
@@ -4947,9 +4947,155 @@ def extract_lua(path: Path) -> dict:
     return _extract_generic(path, _LUA_CONFIG)
 
 
+# tree-sitter-swift 0.7.4 (the newest pin under ``>=0.7,<0.9``) reads a
+# contextual-modifier identifier used as a value after ``return`` in a
+# ``switch`` case body — ``return prefix + "a"``, ``return prefix.count`` —
+# as a declaration modifier waiting for a declaration. The ``switch``
+# collapses into ERROR nodes and the file is only partially extracted
+# (#5006). Grouping the identifier with parentheses is valid Swift and
+# restores a clean parse. The rewrite is kept only when it makes the
+# whole file parse cleanly; a file that already parses, or that still has
+# errors afterwards, is left untouched (the #3376 fail-closed contract).
+# Inserting parentheses is not byte-length preserving; reported locations
+# stay on the same line (``source_location`` is line-level).
+_SWIFT_ERROR_MODIFIER_TYPES = frozenset({
+    "function_modifier",
+    "property_modifier",
+    "inheritance_modifier",
+    "ownership_modifier",
+    "member_modifier",
+    "visibility_modifier",
+    "mutation_modifier",
+    "prefix",
+    "postfix",
+    "infix",
+    "open",
+    "final",
+    "public",
+    "private",
+    "internal",
+    "fileprivate",
+    "package",
+    "distributed",
+    "required",
+    "convenience",
+    "weak",
+    "unowned",
+    "mutating",
+    "nonmutating",
+    "override",
+    "optional",
+    "dynamic",
+    "nonisolated",
+    "isolated",
+    "static",
+    "class",
+    "inout",
+    "lazy",
+    "indirect",
+})
+
+
+_SWIFT_SWITCH_CONTEXT_TYPES = frozenset({
+    "switch_statement",
+    "switch_entry",
+    "switch",
+})
+
+
+def _swift_in_switch_context(node) -> bool:
+    """True when ``node`` sits in a switch, including a broken switch parse."""
+    current = node
+    while current is not None:
+        if current.type in ("switch_statement", "switch_entry"):
+            return True
+        # The #5006 grammar crash collapses `switch kind { ... }` into ERROR,
+        # but the `switch` token or a `switch_entry` remains a direct child of
+        # that ERROR (or of an enclosing node). Only direct children are
+        # checked so a switch elsewhere in the file is not a match.
+        for child in current.children:
+            if child.type in _SWIFT_SWITCH_CONTEXT_TYPES:
+                return True
+        current = current.parent
+    return False
+
+
+def _swift_switch_modifier_ranges(root, source: bytes) -> list[tuple[int, int]]:
+    """Byte ranges of modifier tokens misread as declarations under ERROR nodes."""
+    ranges: list[tuple[int, int]] = []
+
+    def walk(node) -> None:
+        if (
+            node.parent is not None
+            and node.parent.type == "ERROR"
+            and (node.type.endswith("_modifier") or node.type in _SWIFT_ERROR_MODIFIER_TYPES)
+            and _swift_in_switch_context(node)
+        ):
+            start, end = node.start_byte, node.end_byte
+            if 0 <= start < end <= len(source) and source[start:end].strip():
+                ranges.append((start, end))
+        for child in node.children:
+            walk(child)
+
+    walk(root)
+    # A wrapper node and its keyword child can share a range; keep one.
+    uniq: list[tuple[int, int]] = []
+    seen: set[tuple[int, int]] = set()
+    for span in ranges:
+        if span not in seen:
+            seen.add(span)
+            uniq.append(span)
+    return uniq
+
+
+def _normalize_swift_switch_modifier_idents(source: bytes):
+    """Return ``(source, tree)`` for extraction, or None if Swift is unavailable.
+
+    When the original parse has errors and wrapping modifier idents inside
+    a switch case makes the file parse cleanly, the rewritten bytes and
+    that clean tree are returned. Otherwise the original source and its
+    already-parsed tree are returned, so a clean file is not parsed again.
+    """
+    parser, parser_error = _get_parser(
+        _SWIFT_CONFIG.ts_module, _SWIFT_CONFIG.ts_language_fn
+    )
+    if parser is None or parser_error is not None:
+        return None
+    original = parser.parse(source)
+    if not original.root_node.has_error:
+        return source, original
+    spans = _swift_switch_modifier_ranges(original.root_node, source)
+    if not spans:
+        return source, original
+    # Insert from the end so earlier offsets stay valid. Collected spans
+    # are disjoint identifier ranges (identical wrapper/keyword ranges are
+    # deduped below); nested ranges do not occur, so original offsets stay
+    # correct when inserting right-to-left.
+    rewritten = bytearray(source)
+    for start, end in sorted(spans, key=lambda s: s[0], reverse=True):
+        rewritten[start:end] = b"(" + rewritten[start:end] + b")"
+    fixed = bytes(rewritten)
+    fixed_tree = parser.parse(fixed)
+    if fixed_tree.root_node.has_error:
+        return source, original
+    return fixed, fixed_tree
+
+
 def extract_swift(path: Path) -> dict:
     """Extract classes, structs, protocols, functions, imports, and calls from a .swift file."""
-    return _extract_generic(path, _SWIFT_CONFIG)
+    try:
+        source = _read_source_bytes(path)
+    except OSError:
+        return _extract_generic(path, _SWIFT_CONFIG)
+    # Same trailing-newline pad as `_extract_generic`, so the reused tree
+    # matches the source we pass as `source_override`.
+    if source and not source.endswith(b"\n"):
+        source = source + b"\n"
+    prepared = _normalize_swift_switch_modifier_idents(source)
+    if prepared is None:
+        return _extract_generic(path, _SWIFT_CONFIG, source_override=source)
+    source, tree = prepared
+    return _extract_generic(path, _SWIFT_CONFIG, source_override=source, tree=tree)
 
 
 # ── Julia extractor (custom walk) ────────────────────────────────────────────
@@ -7111,9 +7257,9 @@ def _resolve_typescript_member_calls(
         callee = rc.get("callee")
         caller = rc.get("caller_nid")
         property_path = rc.get("_ts_property_path")
-        if not (receiver or property_path) or not callee or not caller:
-            continue
         property_receiver = rc.get("_ts_property_receiver")
+        if not (receiver or property_path or property_receiver) or not callee or not caller:
+            continue
         property_file = None
         if property_path is not None:
             hit = property_path_receiver(property_path, caller)
@@ -7195,6 +7341,9 @@ def _resolve_typescript_member_calls(
         if len(visible) != 1:
             continue
         type_nid = visible[0]
+        if (rc.get("_ts_destructured_method")
+                and callee not in node_by_id[type_nid].get("_ts_required_direct_methods", ())):
+            continue
         method_nid = method_exact.get((type_nid, str(callee)))
         exact = method_nid is not None
         if (property_receiver is None and not exact
@@ -12757,6 +12906,7 @@ def extract(
         root = anchor_root
     elif cache_root is not None:
         root = cache_root
+    walked_root = Path(os.path.abspath(root))
     root = root.resolve()
     if resolution_context_nodes:
         expanded = _cpp_reconciliation_paths(paths, resolution_context_nodes, root)
@@ -13179,8 +13329,10 @@ def extract(
         resolution_context_nodes=resolution_context_nodes,
         raw_calls=all_raw_calls,
         ts_callable_scopes={
-            path: (result["_ts_owned_callable_bodies"], result["_ts_local_call_offsets"])
-            for path, result in zip(paths, per_file) if result and result.get("_ts_owned_callable_bodies")
+            path: (result.get("_ts_owned_callable_bodies", {}), result.get("_ts_local_call_offsets", []),
+                   result.get("_ts_import_alias_calls", []))
+            for path, result in zip(paths, per_file)
+            if result and (result.get("_ts_owned_callable_bodies") or result.get("_ts_local_call_offsets"))
         },
     )
 
@@ -13272,6 +13424,12 @@ def extract(
             hit = Path(p).resolve()
             _resolve_memo[key] = hit
         return hit
+
+    def _walked(p: str | Path) -> Path:
+        path = Path(os.path.abspath(p))
+        if walked_root != root and path.is_relative_to(walked_root):
+            return root / path.relative_to(walked_root)
+        return path
 
     _remap_seen: set[Path] = set()
     for _p in paths:
@@ -13377,25 +13535,28 @@ def extract(
         if _raw_sp != _sp:
             _remap_seen.add(_raw_sp)
             remap_paths.append(_raw_sp)
+    real_paths = {_walked(path) for path in remap_paths if _walked(path) == _resolved(path)}
     for path in remap_paths:
         old_id = _make_id(str(path))
+        walked = _walked(path)
+        path_abs = _resolved(path)
         try:
-            rel = path.relative_to(root)
+            path_abs.relative_to(root)
         except ValueError:
-            try:
-                rel = _resolved(path).relative_to(root)
-            except ValueError:
-                continue
+            continue
+        try:
+            rel = walked.relative_to(root)
+        except ValueError:
+            rel = path_abs.relative_to(root)
         new_id = _file_node_id(rel)
         if old_id != new_id:
             id_remap[old_id] = new_id
-            id_owner.setdefault(old_id, set()).add(_resolved(path))
-        # Also register the absolute-resolved form of the file-level id so
-        # alias/workspace import targets (resolved via .resolve()) remap to
-        # canonical instead of orphaning (#1529).
-        path_abs = _resolved(path)
+            id_owner.setdefault(old_id, set()).add(path_abs)
+        # A link must not claim the resolved ID or stem of an indexed target.
+        # Keep the resolved spelling when there is no separately indexed owner.
+        owns_resolved = walked == path_abs or path_abs not in real_paths
         old_id_abs = _make_id(str(path_abs))
-        if old_id_abs != new_id:
+        if owns_resolved and old_id_abs != new_id:
             id_remap[old_id_abs] = new_id
             id_owner.setdefault(old_id_abs, set()).add(path_abs)
         old_prefs: list[tuple[str, str]] = []
@@ -13403,7 +13564,12 @@ def extract(
         if old_pref != new_id:
             old_prefs.append((old_pref, new_id))
         old_pref_abs = _file_node_id(path_abs)
-        if old_pref_abs != new_id and old_pref_abs != old_pref:
+        if not owns_resolved:
+            # Cached results can retain the absolute spelling of the alias.
+            alias_pref = _file_node_id(walked)
+            if alias_pref != new_id and alias_pref != old_pref:
+                old_prefs.append((alias_pref, new_id))
+        if owns_resolved and old_pref_abs != new_id and old_pref_abs != old_pref:
             old_prefs.append((old_pref_abs, new_id))
         # An ObjC category (`Foo+Cat.h`) keys its class node and methods off the
         # BASE stem `Foo`, so they fold into `Foo.h`'s class (#1556). Those ids
@@ -13415,7 +13581,7 @@ def extract(
             base_rel = _objc_category_base_stem(rel_stem)
             if base_rel != rel_stem:
                 new_base = _make_id(base_rel)
-                for _form in (path, path_abs):
+                for _form in ((path, path_abs) if owns_resolved else (path,)):
                     old_base = _make_id(_objc_category_base_stem(_file_stem(_form)))
                     if old_base != new_base and (old_base, new_base) not in old_prefs:
                         old_prefs.append((old_base, new_base))
@@ -13427,7 +13593,10 @@ def extract(
         # (#2243). Register the suffixed forms, preserving the extension tail
         # exactly as the prefix remap yields for in-batch entry nodes
         # (`c.sh` -> `c_sh__entry`): new prefix + the tail of the minted id.
-        for _old, _pref in ((old_id, old_pref), (old_id_abs, old_pref_abs)):
+        entry_forms = [(old_id, old_pref)]
+        if owns_resolved:
+            entry_forms.append((old_id_abs, old_pref_abs))
+        for _old, _pref in entry_forms:
             if not _old.startswith(_pref):
                 continue
             _entry_new = new_id + _old[len(_pref):] + "__entry"
@@ -13435,12 +13604,13 @@ def extract(
             if _entry_old != _entry_new:
                 id_remap.setdefault(_entry_old, _entry_new)
         if old_prefs:
-            prefix_remap[path_abs] = old_prefs
-        # Absolute form first: it is the longest, so prefix decomposition can
-        # try forms in order without a shorter form shadowing it.
-        stem_forms[path_abs] = (
-            new_id, [old_pref_abs, old_pref, new_id]
-        )
+            prefix_remap[walked] = old_prefs
+            if owns_resolved:
+                prefix_remap[path_abs] = old_prefs
+        prefixes = [old_pref_abs, old_pref, new_id] if owns_resolved else [old_pref, new_id]
+        stem_forms[walked] = (new_id, prefixes)
+        if owns_resolved:
+            stem_forms[path_abs] = (new_id, prefixes)
     # A key is contested when a node of a different file carries it as one of that
     # file's OWN symbol ids (id starts with a stem prefix of its file). ``held`` lists
     # the files that carry such a node. Every other key renames exactly as before
@@ -13450,7 +13620,7 @@ def extract(
     for _n in all_nodes:
         _k, _sf = _n.get("id"), _n.get("source_file")
         if _k in id_remap and _k in id_owner and _sf and _resolved(_sf) not in id_owner[_k]:
-            _forms = stem_forms.get(_resolved(_sf))
+            _forms = stem_forms.get(_walked(_sf)) or stem_forms.get(_resolved(_sf))
             if _forms and any(_k.startswith(_f + "_") for _f in _forms[1]):
                 contested.add(_k)
                 held.setdefault(_k, set()).add(_resolved(_sf))
@@ -13535,7 +13705,9 @@ def extract(
             if n.get("type") == "package":
                 continue
             try:
-                entry = prefix_remap.get(_resolved(sf))
+                entry = prefix_remap.get(_walked(sf))
+                if entry is None and _resolved(sf) not in real_paths:
+                    entry = prefix_remap.get(_resolved(sf))
             except Exception:
                 continue
             if entry is None:
@@ -13646,7 +13818,7 @@ def extract(
 
         def _decompose(target: str, tf: str) -> "tuple[str, str] | None":
             try:
-                forms = stem_forms.get(_resolved(tf))
+                forms = stem_forms.get(_walked(tf)) or stem_forms.get(_resolved(tf))
             except (OSError, RuntimeError):
                 return None
             if not forms:
@@ -13729,7 +13901,9 @@ def extract(
     # canonical half; it would miss and leave them on a dead id. Run first, it
     # splits only genuinely distinct nodes; the merge then joins the halves by
     # type path, whatever their (salted) ids.
-    _disambiguate_colliding_node_ids(all_nodes, all_edges, all_raw_calls, root)
+    _disambiguate_colliding_node_ids(
+        all_nodes, all_edges, all_raw_calls, root, context_nodes=resolution_context_nodes,
+    )
     _merge_csharp_partial_class_nodes(per_file, all_nodes, all_edges, paths, root)
     _canonicalize_csharp_namespace_nodes(all_nodes, all_edges)
     # PHP namespace/use disambiguation must run BEFORE the unique-stub rewire:
@@ -13864,6 +14038,8 @@ def extract(
     def _looks_like_bash(result: object) -> bool:
         if not isinstance(result, dict):
             return False
+        if result.get("bash_sources"):
+            return True
         nodes = result.get("nodes")
         if not isinstance(nodes, list):
             return False
@@ -14250,6 +14426,12 @@ def extract(
                 candidate for candidate in candidates
                 if _js_source_path(nid_to_source_file.get(candidate, ""), root) in python_import_files
             ]
+            direct_matches = [
+                candidate for candidate in candidates
+                if _walked(root / nid_to_source_file.get(candidate, "")) in python_import_files
+            ]
+            if direct_matches:
+                candidates = direct_matches
         if rc.get("language") == "go":
             candidates = [candidate for candidate in candidates if candidate not in _method_nids]
         if not candidates:
@@ -14709,12 +14891,10 @@ def extract(
         # compound ids as _make_id(_file_stem(path), name), so a node-less
         # absolute-derived endpoint arrives as <stem-key>_<symbol> and only
         # the stem prefix can identify the file it came from (#2262).
-        keys = tuple({
-            _make_id(str(sf_path)),
-            _make_id(str(sf_resolved)),
-            _make_id(_file_stem(sf_path)),
-            _make_id(_file_stem(sf_resolved)),
-        })
+        key_set = {_make_id(str(sf_path)), _make_id(_file_stem(sf_path))}
+        if _walked(sf_path) == sf_resolved or sf_resolved not in real_paths:
+            key_set.update({_make_id(str(sf_resolved)), _make_id(_file_stem(sf_resolved))})
+        keys = tuple(key_set)
         entry = (new_sf, canonical_id, keys)
         _sf_forms[sf] = entry
         return entry

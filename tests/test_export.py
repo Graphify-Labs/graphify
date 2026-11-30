@@ -1543,7 +1543,9 @@ def _run_node_info_harness(html_content: str, target_node_id: str) -> str:
     script = m.group(1)
 
     harness = f"""
+const location = {{ pathname: '/graph.html' }};
 const mockElem = () => ({{
+  dataset: {{}}, children: [],
   innerHTML: '',
   style: {{}},
   appendChild: () => {{}},
@@ -1675,7 +1677,9 @@ def _run_sidebar_harness(html_content: str, epilogue: str):
     m = re.search(r"<script>(.*?)</script>\s*<script>", html_content, re.DOTALL)
     assert m, "vis script block not found in html"
     harness = """
+const location = { pathname: '/graph.html' };
 const mockElem = () => ({ innerHTML: '', style: {}, classList: { add() {}, remove() {} }, children: [], listeners: {},
+  dataset: {}, setAttribute() {}, querySelector() { return {textContent: 'Community'}; },
   offsetWidth: 200, offsetHeight: 30,
   appendChild(c) { this.children.push(c); }, addEventListener(t, f) { this.listeners[t] = f; }, prepend() {} });
 const els = {};
@@ -1960,4 +1964,101 @@ def test_cypher_escape_fast_path_and_control_char_parity():
     assert _cypher_escape("a\tb\nc\rd\x00e\x1ff") == "a\tbcdef"
 
 
+def test_to_canvas_handles_null_and_non_numeric_weights(tmp_path):
+    import json
+    import networkx as nx
+    from graphify.export import to_canvas
 
+    G = nx.Graph()
+    for nid in ("a", "b", "c", "d", "e", "f", "g"):
+        G.add_node(nid, label=nid, file_type="code", source_file=f"{nid}.py")
+    G.add_edge("a", "b", weight=None, relation=None, confidence=None)
+    G.add_edge("b", "c", weight="bad", relation="calls", confidence="EXTRACTED")
+    G.add_edge("c", "d", weight=True, relation="calls", confidence="EXTRACTED")
+    G.add_edge("d", "e", weight=float("nan"), relation="calls", confidence="EXTRACTED")
+    G.add_edge("e", "f", weight=10**400, relation="calls", confidence="EXTRACTED")
+    G.add_edge("f", "g", weight="2.5", relation="calls", confidence="EXTRACTED")
+
+    out = tmp_path / "out.canvas"
+    to_canvas(G, {0: list(G.nodes)}, str(out))
+    canvas = json.loads(out.read_text(encoding="utf-8"))
+    assert len(canvas["edges"]) == 6
+    assert canvas["edges"][0]["fromNode"] == "n_f"
+    assert canvas["edges"][0]["toNode"] == "n_g"
+    null_edge = next(e for e in canvas["edges"] if e["fromNode"] == "n_a")
+    assert null_edge["label"] == "[EXTRACTED]"
+
+
+def test_to_cypher_ignores_null_or_empty_src_tgt_and_preserves_zero(tmp_path):
+    import networkx as nx
+
+    G = nx.Graph()
+    G.add_node(0, label="zero")
+    G.add_node("a", label="alpha")
+    G.add_node("b", label="beta")
+    G.add_edge("a", "b", relation="calls", _src=None, _tgt=None)
+    G.add_edge("b", 0, relation="imports", _src=0, _tgt="b")
+
+    out = tmp_path / "src_tgt.cypher"
+    to_cypher(G, str(out))
+    text = out.read_text(encoding="utf-8")
+    assert "MATCH (a {id: ''})" not in text
+    assert "MATCH (a {id: 'a'}), (b {id: 'b'}) MERGE (a)-[:CALLS" in text
+    assert "MATCH (a {id: '0'}), (b {id: 'b'}) MERGE (a)-[:IMPORTS" in text
+
+
+def test_export_strip_diacritics_ascii_fast_path_and_unicode_folding():
+    from graphify.export import _strip_diacritics
+
+    assert _strip_diacritics("") == ""
+    assert _strip_diacritics("hello_world_123") == "hello_world_123"
+    assert _strip_diacritics(None) == ""
+    assert _strip_diacritics(123) == "123"
+    assert _strip_diacritics("café naïve résumé") == "cafe naive resume"
+
+
+def test_to_json_parses_existing_file_only_once_for_guards(tmp_path, monkeypatch, capsys):
+    """Overwrite must read/parse existing graph.json at most once while still warning on hyperedge wipeout."""
+    import graphify.export as export_mod
+
+    G = make_graph()
+    communities = cluster(G)
+    out = tmp_path / "graph.json"
+    G.graph["hyperedges"] = [{"id": "he1", "label": "H1", "nodes": list(G.nodes)[:2]}]
+    assert to_json(G, communities, str(out)) is True
+
+    # Simulate a graph built without hyperedge metadata overwriting the file on disk.
+    G.graph.pop("hyperedges", None)
+
+    loads_calls = 0
+    real_loads = export_mod.json.loads
+
+    def _spy_loads(*args, **kwargs):
+        nonlocal loads_calls
+        loads_calls += 1
+        return real_loads(*args, **kwargs)
+
+    monkeypatch.setattr(export_mod.json, "loads", _spy_loads)
+    assert to_json(G, communities, str(out)) is True
+    assert loads_calls == 1
+    assert "already holds 1 hyperedge(s)" in capsys.readouterr().err
+
+    # With force=True, the shrink guard is skipped, so the hyperedge check reads once.
+    G.graph["hyperedges"] = [{"id": "he1", "label": "H1", "nodes": list(G.nodes)[:2]}]
+    to_json(G, communities, str(out), force=True)
+    G.graph.pop("hyperedges", None)
+    loads_calls = 0
+    assert to_json(G, communities, str(out), force=True) is True
+    assert loads_calls == 1
+    assert "already holds 1 hyperedge(s)" in capsys.readouterr().err
+
+
+def test_to_json_refuses_to_overwrite_non_object_json_root(tmp_path):
+    """Non-object JSON root (e.g. list/scalar) must fail safe and refuse overwrite."""
+    G = make_graph()
+    communities = cluster(G)
+    out = tmp_path / "graph.json"
+    out.write_text("[1, 2, 3]", encoding="utf-8")
+
+    assert to_json(G, communities, str(out)) is False
+    assert out.read_text(encoding="utf-8") == "[1, 2, 3]"

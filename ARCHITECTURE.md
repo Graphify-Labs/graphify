@@ -113,6 +113,14 @@ removed, even when watchdog sends only a directory event.
 Markdown AST cache keys include frontmatter because extraction records
 page metadata and wikilinks. Semantic keys retain the body-only digest.
 
+Full AST extraction keeps co-indexed symlink aliases and their targets
+as distinct source identities. An explicit resolved import target
+uses the indexed real file when it is present.
+
+Semantic cache writes can recover the source of an unattributed edge
+when both endpoints have unique provenance in the same file. Normal
+file scope and dangling-reference checks still apply.
+
 ## Extraction output schema
 
 `extracted_sources` authorizes replacement only for successful AST extractions
@@ -180,6 +188,19 @@ module imports or bare cross-file call targets. Anonymous callbacks retain
 their enclosing caller. The extractor records inline method definitions and
 leaves returned aliases and calls through factory instances to separate analysis.
 
+Inside these indexed callable bodies, a bare call through `const alias = imported`
+uses the nearest lexical binding. The declaration must precede the call site in
+source, and the initializer must identify a module-level runtime import that
+resolves through explicit exports or re-exports to one indexed function. The
+edge retains the calling body's node and call location, even inside an anonymous
+callback. Re-export resolution follows module-level runtime bindings, so a
+type-only import or an alias in an unrelated function cannot supply the target.
+Shadowed, reassigned, and dynamic bindings stay unresolved, and the local alias
+is never registered as a module-wide alias. JS/TS symbol resolution
+bypasses the per-file AST cache for these caller formats. When only the target
+changes, use `graphify extract <root> --force` to refresh an unchanged caller's
+persisted call edges.
+
 TypeScript also resolves a call through a local `const` initialized from one
 property of an explicitly typed parameter, including calls inside a closure.
 The parameter's annotation can be an object literal or a non-generic object
@@ -197,6 +218,24 @@ Optional properties require an explicit non-null assertion at the hop.
 An unshadowed `Pick` with literal keys permits only selected properties.
 Computed properties, unresolved types, and ambiguous declarations leave
 the call unlinked. AST cache schema 59 refreshes these receiver facts.
+
+TypeScript calls through local object destructuring such as
+`const { commitQueries, retire: finish } = owner; finish()` can also produce
+`INFERRED` edges. The receiver must be a required parameter annotated with a
+non-generic named object alias or interface visible in the same file or via an
+unaliased named import. The binding must be an unannotated `const` declaration
+directly in a block, and the property must be a unique, directly declared
+required method or a function-typed property of an object alias. Merged
+interfaces in the same file contribute methods across their module-scope
+declarations. The method needs an unambiguous spelling and its own graph node.
+Overloads and accessors stay outside this resolution. Calls inside closures
+retain the actual caller and call line. Default, computed, rest and nested
+bindings, reassignments, and unresolved or ambiguous owners stay unlinked.
+Changed callers reuse these member facts from unchanged declarations in the
+persisted graph. Rebuild existing graphs with `graphify extract . --code-only --force`
+to populate the new facts for unchanged declarations and callers, or to
+refresh unchanged callers after their owner type changes. AST cache schema 60
+invalidates cached embedded TypeScript scripts without these facts.
 
 Java preserves package/import context for qualified receivers, typed
 locals/parameters/fields, casts, and declared factory returns. Nested member

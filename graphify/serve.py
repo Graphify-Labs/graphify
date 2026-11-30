@@ -1820,11 +1820,10 @@ def _subgraph_to_text(G: nx.Graph, nodes: set[str], edges: list[tuple], token_bu
                 f"(~{token_budget}-token budget). The answer may be among the "
                 f"{cut_count} cut nodes — raise the token budget to {full_budget} to get "
                 f"all {total_nodes} (CLI: --budget {full_budget}, MCP: "
-                f"token_budget={full_budget}) or narrow the query (e.g. "
-                f"context_filter=['call'], or get_node for a specific symbol).\n\n"
+                f"token_budget={full_budget}). To narrow the result, lower the traversal depth "
+                f"or get_node for a specific symbol.\n\n"
                 + node_block[:cut_at]
-                + f"\n... (truncated — {cut_count} more nodes cut by ~{token_budget}-token budget."
-                f" Narrow with context_filter=['call'] or use get_node for a specific symbol)"
+                + f"\n... (truncated — {cut_count} more nodes cut by ~{token_budget}-token budget)"
             )
 
     lines = node_lines + _edge_lines()
@@ -1866,8 +1865,8 @@ def _subgraph_to_text(G: nx.Graph, nodes: set[str], edges: list[tuple], token_bu
                 f"{total_edges} edges shown (~{est_tokens} tokens vs the "
                 f"requested ~{token_budget}-token budget). Edges are never "
                 f"dropped once every node fits, so this is already the full "
-                f"answer — raising --budget further will not shrink it. Narrow "
-                f"with context_filter=['call'] or use get_node for a specific "
+                f"answer — raising --budget further will not shrink it. Use a smaller "
+                f"traversal depth or get_node for a specific "
                 f"symbol to reduce size instead.\n\n"
             ) + output
         # Prominent notice at the TOP so a truncated answer can never be mistaken
@@ -1881,11 +1880,10 @@ def _subgraph_to_text(G: nx.Graph, nodes: set[str], edges: list[tuple], token_bu
             f"(~{token_budget}-token budget). The answer may be among the "
             f"{cut_count} cut nodes — raise the token budget to {full_budget} to get "
             f"all {total_nodes} (CLI: --budget {full_budget}, MCP: "
-            f"token_budget={full_budget}) or narrow the query (e.g. "
-            f"context_filter=['call'], or get_node for a specific symbol).\n\n"
+            f"token_budget={full_budget}). To narrow the result, lower the traversal depth "
+            f"or get_node for a specific symbol.\n\n"
             + output[:cut_at]
-            + f"\n... (truncated — {cut_count} more nodes cut by ~{token_budget}-token budget."
-            f" Narrow with context_filter=['call'] or use get_node for a specific symbol)"
+            + f"\n... (truncated — {cut_count} more nodes cut by ~{token_budget}-token budget)"
         )
     return output
 

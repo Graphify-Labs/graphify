@@ -309,6 +309,204 @@ def _id_collision_partners(
     return [corpus[key] for key in sorted(group - have) if key in corpus]
 
 
+# ``includes`` covers template composition (EJS ``include()``, Blade ``@include``):
+# a full build gives an include of a deleted partial a stub node, like an import.
+_IMPORT_EDGE_RELATIONS = frozenset({"imports", "imports_from", "re_exports", "includes"})
+
+
+def _deleted_import_partners(
+    targets: list[Path],
+    deleted: "set[str]",
+    code_files: list[Path],
+    stored_nodes: list[dict],
+    stored_edges: list[dict],
+    identity: "Callable[[str], str | None]",
+    exclude: "set[Path]",
+) -> list[Path]:
+    """Unchanged live files that import or re-export a deleted file.
+
+    When a target module is deleted, an unchanged importer still holds edges to
+    that file's pruned nodes, so incremental merge drops the dangling edge while
+    a full build re-extracts the importer and emits an unresolved placeholder
+    node and edge. Re-extracting affected importers (including transitively
+    through barrel re-exports) keeps incremental output aligned with a full
+    build.
+    """
+    if not deleted:
+        return []
+
+    corpus: dict[str, Path] = {}
+    for path in code_files:
+        absolute = Path(os.path.abspath(path))
+        if absolute in exclude or not absolute.is_file():
+            continue
+        key = identity(str(absolute))
+        if key:
+            corpus[key] = absolute
+
+    node_source: dict[str, str] = {}
+    for node in stored_nodes:
+        nid = node.get("id")
+        sf = node.get("source_file")
+        if isinstance(nid, str) and sf:
+            key = identity(str(sf))
+            if key:
+                node_source[nid] = key
+
+    affected = set(deleted)
+    while True:
+        added: set[str] = set()
+        for edge in stored_edges:
+            if edge.get("relation") not in _IMPORT_EDGE_RELATIONS:
+                continue
+            edge_file = identity(str(edge.get("source_file") or ""))
+            if not edge_file or edge_file not in corpus or edge_file in affected:
+                continue
+            src_file = node_source.get(str(edge.get("source") or ""))
+            tgt_file = node_source.get(str(edge.get("target") or ""))
+            if src_file in affected or tgt_file in affected:
+                added.add(edge_file)
+        if not added:
+            break
+        affected |= added
+
+    have = {key for p in targets if (key := identity(str(p)))}
+    return [corpus[key] for key in sorted(affected - deleted - have) if key in corpus]
+
+
+_BARREL_IMPORT_RELATIONS = frozenset({"imports", "imports_from", "re_exports"})
+
+# `export * from`, `export * as ns from`, `export { a, b as c } from`,
+# `export type { T } from`. Over-matching (e.g. inside a comment) only widens
+# the re-extraction; it never adds an edge.
+_JS_REEXPORT_RE = re.compile(
+    r"\bexport\s+(?:type\s+)?(?:\*(?:\s*as\s+[\w$]+)?|\{[^}]*\})\s*from\s*['\"]"
+)
+
+
+def _has_js_reexport(source: str) -> bool:
+    try:
+        text = Path(source).read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return False
+    return _JS_REEXPORT_RE.search(text) is not None
+
+
+def _js_barrel_importers(
+    targets: list[Path],
+    deleted: "set[str]",
+    code_files: list[Path],
+    stored_nodes: list[dict],
+    stored_edges: list[dict],
+    identity: "Callable[[str], str | None]",
+    exclude: "set[Path]",
+) -> list[Path]:
+    """Unchanged JS/TS files that resolved an import through a changed barrel.
+
+    ``app.ts`` importing ``x`` from ``./lib`` owns the ``imports``/``calls``
+    edges that land on the module ``lib/index.ts`` re-exports ``x`` from. When
+    the barrel is edited (``export * from './x'`` becomes ``'./z'``) or deleted,
+    those edges are still ``app.ts``'s, and only re-extracting ``app.ts``
+    re-resolves them; an update that re-extracted the barrel alone kept
+    EXTRACTED edges to ``lib/x.ts`` that a full build of the same tree never
+    has. A barrel is a target that had a ``re_exports`` edge in the stored
+    graph, or a changed target whose new source re-exports (a module that
+    becomes a barrel in this edit), and the walk continues through importers
+    that are barrels themselves (``api.ts`` re-exporting ``./lib``), since
+    their importers resolved through the whole chain.
+    """
+    from graphify.extractors.models import _JS_CACHE_BYPASS_SUFFIXES
+
+    def _is_js(source: str) -> bool:
+        return Path(source).suffix.lower() in _JS_CACHE_BYPASS_SUFFIXES
+
+    corpus: dict[str, Path] = {}
+    for path in code_files:
+        absolute = Path(os.path.abspath(path))
+        if absolute not in exclude and absolute.is_file():
+            corpus[absolute.as_posix()] = absolute
+
+    node_source: dict[str, str] = {}
+    for node in stored_nodes:
+        nid = node.get("id")
+        source = identity(node.get("source_file") or "")
+        if isinstance(nid, str) and source:
+            node_source[nid] = source
+
+    barrels: set[str] = set()
+    importers: dict[str, set[str]] = {}
+    for edge in stored_edges:
+        owner = identity(edge.get("source_file") or "")
+        relation = edge.get("relation")
+        if not owner or not _is_js(owner) or relation not in _BARREL_IMPORT_RELATIONS:
+            continue
+        if relation == "re_exports":
+            barrels.add(owner)
+        target_id = edge.get("target")
+        target = node_source.get(target_id) if isinstance(target_id, str) else None
+        if target and target != owner and _is_js(target):
+            importers.setdefault(target, set()).add(owner)
+
+    have = {Path(os.path.abspath(p)).as_posix() for p in targets}
+    # A changed module that re-exports for the first time has no stored
+    # `re_exports` edge, but its importers resolved through what it used to
+    # define and must re-resolve too. Its new source is the only evidence.
+    for source in have - barrels:
+        if _is_js(source) and _has_js_reexport(source):
+            barrels.add(source)
+    pending = [source for source in (have | set(deleted)) if source in barrels]
+    seen = set(pending)
+    found: set[str] = set()
+    while pending:
+        barrel = pending.pop()
+        for importer in importers.get(barrel, ()):
+            if importer in seen:
+                continue
+            seen.add(importer)
+            found.add(importer)
+            if importer in barrels:
+                pending.append(importer)
+    return [corpus[key] for key in sorted(found - have) if key in corpus]
+
+
+def _incremental_partners(
+    targets: list[Path],
+    deleted: "set[str]",
+    code_files: list[Path],
+    stored_graph: dict,
+    identity: "Callable[[str], str | None]",
+    root: Path,
+    exclude: "set[Path]",
+) -> list[Path]:
+    """Unchanged files an incremental run must re-extract along with ``targets``.
+
+    Chained widening: id-collision partners first, then the importers of any
+    deleted or graph-only file (``includes`` partials too), then the JS/TS
+    importers of any barrel among the widened set, so a barrel's colliding
+    sibling and a deleted partial's importers are both followed.
+    """
+    nodes = stored_graph.get("nodes", [])
+    edges = stored_graph.get("links", stored_graph.get("edges", []))
+    collision = _id_collision_partners(
+        targets, deleted, code_files, nodes, identity, root, exclude,
+    )
+    widened = targets + collision
+    deleted_importers = _deleted_import_partners(
+        widened, deleted, code_files, nodes, edges, identity, exclude,
+    )
+    widened = widened + deleted_importers
+    barrel = _js_barrel_importers(
+        widened, deleted, code_files, nodes, edges, identity, exclude,
+    )
+    seen = {Path(os.path.abspath(p)).as_posix() for p in targets}
+    out: list[Path] = []
+    for p in (*collision, *deleted_importers, *barrel):
+        key = Path(os.path.abspath(p)).as_posix()
+        if key not in seen:
+            seen.add(key)
+            out.append(p)
+    return out
+
 # msvcrt.locking reports a byte range held by another handle as EACCES
 # (EDEADLOCK is the LK_LOCK flavour). Any other errno means the lock call
 # itself is unsupported on this filesystem, so waiting for it is pointless.
@@ -2972,13 +3170,22 @@ def _rebuild_code(
                     available_paths=code_files,
                     changed_paths=[Path(p) for p in deleted_source_identities],
                 )
-                extract_targets = extract_targets + _id_collision_partners(
+                extract_targets = extract_targets + _incremental_partners(
+                    extract_targets,
+                    deleted_source_identities,
+                    code_files,
+                    ctx_graph,
+                    lambda sf: ctx_paths.absolute_identity(sf, project_root) if sf else None,
+                    Path(watch_root).resolve(),
+                    {Path(os.path.abspath(p)) for p in semantic_doc_files},
+                )
+                extract_targets = extract_targets + _deleted_import_partners(
                     extract_targets,
                     deleted_source_identities,
                     code_files,
                     ctx_graph.get("nodes", []),
+                    ctx_graph.get("links", ctx_graph.get("edges", [])),
                     lambda sf: ctx_paths.absolute_identity(sf, project_root) if sf else None,
-                    Path(watch_root).resolve(),
                     {Path(os.path.abspath(p)) for p in semantic_doc_files},
                 )
                 ctx_live = {
@@ -3021,6 +3228,7 @@ def _rebuild_code(
                         "_rust_impl_key", "_rust_declaration_count",
                         "_ts_public_twin", "_py_property", "_java_ret", "_java_type",
                         "_ts_fields", "_ts_static_fields", "_ts_property_shape",
+                        "_ts_required_direct_methods",
                         "_py_fixture", "_py_return_type", "_go_fields",
                         "_go_package_path",
                     ):
