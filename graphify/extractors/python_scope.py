@@ -96,3 +96,189 @@ def _python_param_shadow_checker(source: bytes):
         return False
 
     return is_shadowed
+
+
+def _python_proven_module_calls(source: bytes) -> set[tuple[str, str]]:
+    """Find simple module-time calls known to run before a later rebinding.
+
+    Only a direct top-level call to a no-argument function whose entire body is
+    one direct call is modelled. Unknown effects invalidate current bindings.
+    This deliberately does not infer arbitrary interprocedural execution.
+    """
+    import ast
+
+    try:
+        root = ast.parse(source)
+    except (SyntaxError, ValueError):
+        return set()
+    functions = {}
+    evidence = set()
+    definition_counts = {}
+    for statement in root.body:
+        if isinstance(statement, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            definition_counts[statement.name] = definition_counts.get(statement.name, 0) + 1
+    for statement in root.body:
+        if isinstance(statement, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            signature = [statement.args, *([statement.returns] if statement.returns else [])]
+            has_signature_call = any(isinstance(node, ast.Call) for part in signature for node in ast.walk(part))
+            if not statement.decorator_list and not statement.args.defaults and not any(statement.args.kw_defaults) and not has_signature_call:
+                functions[statement.name] = statement
+            else:
+                functions.clear()
+            continue
+        if isinstance(statement, ast.Expr) and isinstance(statement.value, ast.Call):
+            call = statement.value
+            fn = functions.get(call.func.id) if isinstance(call.func, ast.Name) else None
+            body = fn.body if isinstance(fn, ast.FunctionDef) else []
+            if body and isinstance(body[0], ast.Expr) and isinstance(body[0].value, ast.Constant) and isinstance(body[0].value.value, str):
+                body = body[1:]
+            if (isinstance(fn, ast.FunctionDef) and definition_counts[fn.name] == 1
+                    and not call.args and not call.keywords
+                    and not fn.args.posonlyargs and not fn.args.args and not fn.args.kwonlyargs and len(body) == 1):
+                inner_stmt = body[0]
+                inner = inner_stmt.value if isinstance(inner_stmt, (ast.Expr, ast.Return)) else None
+                if (isinstance(inner, ast.Call) and isinstance(inner.func, ast.Name)
+                        and inner.func.id in functions and definition_counts.get(inner.func.id) == 1):
+                    evidence.add((fn.name, inner.func.id))
+            # Any call could rebind globals through code not modelled here.
+            functions.clear()
+            continue
+        if isinstance(statement, (ast.Assign, ast.AnnAssign, ast.AugAssign, ast.Delete)):
+            targets = (statement.targets if isinstance(statement, (ast.Assign, ast.Delete))
+                       else [statement.target])
+            for target in targets:
+                for node in ast.walk(target):
+                    if isinstance(node, ast.Name):
+                        functions.pop(node.id, None)
+            pending = [statement.value] if hasattr(statement, "value") and statement.value is not None else []
+            while pending:
+                node = pending.pop()
+                if isinstance(node, ast.Lambda):
+                    continue
+                if isinstance(node, ast.NamedExpr) and isinstance(node.target, ast.Name):
+                    functions.pop(node.target.id, None)
+                pending.extend(ast.iter_child_nodes(node))
+            if any(isinstance(n, ast.Call) for n in ast.walk(statement)):
+                functions.clear()
+            continue
+        # Imports and other unmodelled statements may execute arbitrary code.
+        functions.clear()
+    return evidence
+
+
+def _python_module_binding_kinds(source: bytes, *, include_lines: bool = False):
+    """Conservatively classify final module bindings without entering inner scopes."""
+    import ast
+
+    try:
+        root = ast.parse(source)
+    except (SyntaxError, ValueError):
+        return ({}, {}, {}) if include_lines else {}
+    bindings: dict[str, str] = {}
+    binding_lines: dict[str, int] = {}
+    binding_offsets: dict[str, int] = {}
+    lines = source.splitlines(keepends=True)
+    line_offsets = [0]
+    for line in lines:
+        line_offsets.append(line_offsets[-1] + len(line))
+
+    def names(target):
+        return {node.id for node in ast.walk(target)
+                if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store)}
+
+    def writes(statement):
+        if isinstance(statement, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            return {statement.name: "definition"}
+        if isinstance(statement, (ast.Import, ast.ImportFrom)):
+            return {alias.asname or (alias.name.split(".")[0] if isinstance(statement, ast.Import)
+                                     else alias.name):
+                    "module" if isinstance(statement, ast.Import) else "import"
+                    for alias in statement.names if alias.name != "*"}
+        if isinstance(statement, ast.AnnAssign) and statement.value is None:
+            return {}
+        if isinstance(statement, ast.Delete):
+            return {node.id: "dynamic" for target in statement.targets
+                    for node in ast.walk(target)
+                    if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Del)}
+        if isinstance(statement, (ast.Assign, ast.AnnAssign, ast.AugAssign)):
+            targets = statement.targets if isinstance(statement, ast.Assign) else [statement.target]
+            return {name: "dynamic" for target in targets for name in names(target)}
+        if isinstance(statement, ast.Expr):
+            result = set()
+            pending = [statement.value]
+            while pending:
+                node = pending.pop()
+                if isinstance(node, ast.Lambda):
+                    continue
+                if isinstance(node, ast.NamedExpr):
+                    result.update(names(node.target))
+                pending.extend(ast.iter_child_nodes(node))
+            return {name: "dynamic" for name in result}
+        return {}
+
+    def uncertain(statement):
+        result: set[str] = set()
+        if isinstance(statement, (ast.For, ast.AsyncFor)):
+            result.update(names(statement.target))
+        if isinstance(statement, (ast.With, ast.AsyncWith)):
+            for item in statement.items:
+                if item.optional_vars is not None:
+                    result.update(names(item.optional_vars))
+        for child in ast.iter_child_nodes(statement):
+            if isinstance(child, ast.stmt):
+                result.update(writes(child))
+                if not isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                    result.update(uncertain(child))
+            elif isinstance(child, ast.expr):
+                pending = [child]
+                while pending:
+                    expression = pending.pop()
+                    if isinstance(expression, ast.Lambda):
+                        continue
+                    if isinstance(expression, ast.NamedExpr):
+                        result.update(names(expression.target))
+                    pending.extend(ast.iter_child_nodes(expression))
+            else:
+                result.update(uncertain(child))
+        return result
+
+    def scan(statements):
+        for statement in statements:
+            # Assignment expressions inside evaluated conditions and values
+            # bind in this scope, but those inside lambdas are deferred.
+            pending = [child for child in ast.iter_child_nodes(statement) if isinstance(child, ast.expr)]
+            while pending:
+                expression = pending.pop()
+                if isinstance(expression, ast.Lambda):
+                    continue
+                if isinstance(expression, ast.NamedExpr):
+                    bindings.update({name: "dynamic" for name in names(expression.target)})
+                pending.extend(ast.iter_child_nodes(expression))
+            direct = writes(statement)
+            if direct:
+                bindings.update(direct)
+                binding_lines.update({name: statement.lineno for name in direct})
+                binding_offsets.update({name: line_offsets[statement.lineno - 1] + statement.col_offset
+                                        for name in direct})
+            elif isinstance(statement, ast.If) and isinstance(statement.test, ast.Constant) and isinstance(statement.test.value, bool):
+                scan(statement.body if statement.test.value else statement.orelse)
+            elif isinstance(statement, (ast.If, ast.For, ast.AsyncFor, ast.While,
+                                        ast.Try, ast.With, ast.AsyncWith, ast.Match)):
+                bindings.update({name: "ambiguous" for name in uncertain(statement)})
+
+    scan(root.body)
+    return (bindings, binding_lines, binding_offsets) if include_lines else bindings
+
+
+def _python_lambda_parameter_shadows(node, name: str, source: bytes) -> bool:
+    """A lambda parameter binds only within its body, not its defaults."""
+    from unicodedata import normalize
+    while (parent := node.parent) is not None:
+        if parent.type in ("function_definition", "class_definition", "module"):
+            return False
+        if (parent.type == "lambda" and node == parent.child_by_field_name("body")
+                and normalize("NFKC", name) in {normalize("NFKC", param) for param in
+                    _python_param_names(parent.child_by_field_name("parameters"), source)}):
+            return True
+        node = parent
+    return False

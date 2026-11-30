@@ -13,7 +13,10 @@ from graphify.extractors.base import (  # noqa: F401
     _read_source_text,
     _read_text,
 )
-from graphify.extractors.python_scope import _python_param_shadow_checker
+from graphify.extractors.python_scope import (
+    _python_lambda_parameter_shadows, _python_module_binding_kinds, _python_param_shadow_checker,
+    _python_proven_module_calls,
+)
 from graphify.extractors.typescript_tags import _TS_TYPED_TAG_END_RE, mask_ts_tag_type_arguments
 from graphify.ids import normalize_id
 from graphify.rcfile import effective_suffix, get_language_overrides, set_language_overrides
@@ -1427,6 +1430,36 @@ def _js_source_path(source_file: str, root: Path) -> Path | None:
     except Exception:
         return path
 
+def _python_scope_event_at_use(facts, file_path, scope_id, name, use_offset, child_scope=None):
+    """Return (has_binding_events, last_definite_event) for both call paths.
+
+    A missing event in a scope with bindings means the value is not established.
+    Offsets for a captured name must be measured in the enclosing activation.
+    """
+    events = facts.python_scope_events.get((file_path, scope_id, name), ())
+    if not events:
+        return False, None
+    cutoffs = [use_offset]
+    if child_scope is not None:
+        invocations = facts.python_scope_invocations.get((file_path, scope_id, child_scope), ())
+        escapes = facts.python_scope_escapes.get((file_path, scope_id, child_scope), ())
+        if escapes and any(pos > min(escapes) for pos, _ in events):
+            return True, None
+        positions = [*invocations, *escapes]
+        cutoffs = positions if positions else [None]
+    resolved = []
+    for cutoff in cutoffs:
+        preceding = [(pos, kind) for pos, kind in events
+                     if cutoff is not None and pos < cutoff and kind != "unreachable"]
+        event = max(preceding, key=lambda item: item[0]) if preceding else None
+        if event is not None and event[1] == "ambiguous" and cutoff is not None:
+            region = facts.python_import_regions.get((file_path, scope_id, name, event[0]))
+            if region is not None and region[0] <= cutoff < region[1]:
+                event = (event[0], "import")
+        resolved.append(event)
+    return True, resolved[0] if all(item == resolved[0] for item in resolved) else None
+
+
 def _apply_symbol_resolution_facts(
     paths: list[Path],
     nodes: list[dict],
@@ -1672,6 +1705,11 @@ def _apply_symbol_resolution_facts(
     local_aliases_by_file: dict[Path, dict[str, dict[str | None, tuple[Path, str]]]] = {}
     for import_fact in facts.imports:
         file_path = _resolve_cached(import_fact.file_path)
+        if import_fact.offset is not None and (file_path, import_fact.offset) in facts.python_class_import_offsets:
+            continue
+        effective_offset = facts.python_module_import_offsets.get((file_path, import_fact.local_name))
+        if import_fact.scope_id is None and effective_offset is not None and import_fact.offset != effective_offset:
+            continue
         local_aliases_by_file.setdefault(file_path, {}).setdefault(
             import_fact.local_name, {}
         )[import_fact.scope_id] = (
@@ -1679,12 +1717,36 @@ def _apply_symbol_resolution_facts(
             import_fact.imported_name,
         )
 
-    def _local_alias(file_path: Path, name: str, scope_id: str | None) -> tuple[Path, str] | None:
+    def _local_alias(file_path: Path, name: str, scope_id: str | None,
+                     use_offset: int | None = None) -> tuple[Path, str] | None:
         by_scope = local_aliases_by_file.get(file_path, {}).get(name)
         if not by_scope:
             return None
-        if scope_id is not None and scope_id in by_scope:
-            return by_scope[scope_id]
+        child_scope = None
+        while scope_id is not None:
+            if name in facts.python_scope_globals.get((file_path, scope_id), set()):
+                events = facts.python_scope_events.get((file_path, scope_id, name), ())
+                preceding = [event for event in events if use_offset is not None and event[0] < use_offset]
+                if preceding:
+                    position, kind = max(preceding, key=lambda event: event[0])
+                    if kind != "import":
+                        return None
+                    return facts.python_scope_imports.get((file_path, scope_id, name, position))
+                return by_scope.get(None)
+            has_events, event = _python_scope_event_at_use(
+                facts, file_path, scope_id, name, use_offset, child_scope)
+            if has_events:
+                if event is None:
+                    return None
+                position, kind = event
+                if kind != "import":
+                    return None
+                return facts.python_scope_imports.get((file_path, scope_id, name, position))
+            if scope_id in by_scope:
+                return by_scope[scope_id]
+            if name in facts.python_scope_definitions.get((file_path, scope_id), set()):
+                return None
+            child_scope, scope_id = scope_id, facts.python_scope_parents.get((file_path, scope_id))
         return by_scope.get(None)
 
     pending_aliases_by_file: dict[Path, list[_SymbolAliasFact]] = {}
@@ -2268,7 +2330,7 @@ def _apply_symbol_resolution_facts(
                          target_file=str(path_by_resolved.get(origin[0], origin[0])))
             continue
         target_id = None
-        unresolved_origin = _local_alias(file_path, use_fact.local_name, use_fact.source_id)
+        unresolved_origin = _local_alias(file_path, use_fact.local_name, use_fact.source_id, use_fact.offset)
         if unresolved_origin is not None:
             origin_path, origin_symbol = resolve_exported_origin(*unresolved_origin)
             target_id = symbol_nodes.get((origin_path, origin_symbol))
@@ -3820,6 +3882,100 @@ def _python_top_level_function_bodies(path: Path, root_node, source: bytes) -> l
                     bodies.append((_make_id(stem, name, _read_text(method_name, source)), method_body))
     return bodies
 
+def _walk_python_own_scope(body):
+    """Visit a body without attributing nested definitions to its owner."""
+    stack = [body]
+    while stack:
+        node = stack.pop()
+        yield node
+        if node is not body and node.type in ("function_definition", "class_definition"):
+            continue
+        if node.type == "lambda":
+            lambda_body = node.child_by_field_name("body")
+            stack.extend(reversed([child for child in node.children if child != lambda_body]))
+            continue
+        stack.extend(reversed(node.children))
+
+
+def _python_local_import_reachability(node, source: bytes) -> str:
+    """Classify bounded syntactic reachability within a single activation."""
+    child = node
+    uncertain = False
+    while (parent := child.parent) is not None:
+        if parent.type in ("function_definition", "class_definition", "module", "lambda"):
+            break
+        if parent.type == "if_statement":
+            branches = [(parent.child_by_field_name("condition"),
+                         parent.child_by_field_name("consequence"))]
+            for clause in parent.named_children:
+                if clause.type == "elif_clause":
+                    branches.append((clause.child_by_field_name("condition"),
+                                     clause.child_by_field_name("consequence")))
+                elif clause.type == "else_clause":
+                    branches.append((None, next((c for c in clause.named_children
+                                                 if c.type == "block"), None)))
+            prior_uncertain = False
+            for condition, body in branches:
+                if body is None:
+                    continue
+                value = _read_text(condition, source) if condition is not None else "True"
+                selected = body.start_byte <= node.start_byte < body.end_byte
+                if selected:
+                    if value == "False":
+                        return "unreachable"
+                    if prior_uncertain or value != "True":
+                        uncertain = True
+                    break
+                if value == "True":
+                    return "unreachable"
+                if value != "False":
+                    prior_uncertain = True
+        elif parent.type == "conditional_expression":
+            parts = parent.named_children
+            if len(parts) == 3:
+                yes, condition, no = parts
+                value = _read_text(condition, source)
+                if yes.start_byte <= node.start_byte < yes.end_byte:
+                    if value == "False":
+                        return "unreachable"
+                    uncertain |= value != "True"
+                elif no.start_byte <= node.start_byte < no.end_byte:
+                    if value == "True":
+                        return "unreachable"
+                    uncertain |= value != "False"
+        elif parent.type == "boolean_operator":
+            left = parent.child_by_field_name("left")
+            right = parent.child_by_field_name("right")
+            operator = parent.child_by_field_name("operator")
+            if left is not None and right is not None and operator is not None and right.start_byte <= node.start_byte < right.end_byte:
+                value, op = _read_text(left, source), _read_text(operator, source)
+                if (op == "and" and value == "False") or (op == "or" and value == "True"):
+                    return "unreachable"
+                if value not in ("True", "False"):
+                    uncertain = True
+        elif parent.type in ("try_statement", "for_statement", "while_statement", "match_statement"):
+            uncertain = True
+        child = parent
+    return "ambiguous" if uncertain else "certain"
+
+
+def _python_nested_function_bodies(body, parent_id: str, source: bytes):
+    """Yield nested named function bodies and their immediate lexical owner."""
+    stack = list(reversed(body.children))
+    while stack:
+        node = stack.pop()
+        if node.type == "class_definition":
+            continue
+        if node.type == "function_definition":
+            name, child_body = node.child_by_field_name("name"), node.child_by_field_name("body")
+            if name is not None and child_body is not None:
+                child_id = _make_id(parent_id, _read_text(name, source))
+                yield child_id, child_body, parent_id
+                yield from _python_nested_function_bodies(child_body, child_id, source)
+            continue
+        stack.extend(reversed(node.children))
+
+
 def _python_call_identifier(node, source: bytes) -> str | None:
     if node.type != "call":
         return None
@@ -4103,6 +4259,23 @@ def _python_facts_parallel(
         return None
 
 
+
+def _python_identifier_escapes(node, body) -> bool:
+    """Whether an identifier value leaves its scope through a supported form."""
+    if node.parent is not None and node.parent.type == "call" and node.parent.child_by_field_name("function") == node:
+        return False  # It is the call result, not this callable, that escapes.
+    ancestor = node.parent
+    while ancestor is not None and ancestor != body:
+        if ancestor.type in ("function_definition", "class_definition", "lambda"):
+            return False
+        if ancestor.type in ("argument_list", "return_statement", "yield"):
+            return True
+        if ancestor.type == "assignment":
+            right = ancestor.child_by_field_name("right")
+            return right is not None and right.start_byte <= node.start_byte < right.end_byte
+        ancestor = ancestor.parent
+    return False
+
 def _collect_python_symbol_resolution_facts(
     paths: list[Path],
     root: Path,
@@ -4118,7 +4291,7 @@ def _collect_python_symbol_resolution_facts(
     calls_by_file: dict[Path, list[dict]] = {}
     for call in raw_calls or []:
         source_file = call.get("source_file")
-        if source_file and not call.get("is_member_call") and not call.get("indirect"):
+        if source_file and not call.get("is_member_call"):
             calls_by_file.setdefault(_resolve_cached(source_file), []).append(call)
 
     root_resolved = _resolve_cached(root)
@@ -4139,19 +4312,533 @@ def _collect_python_symbol_resolution_facts(
 
     # One parse per file, dropped before the next (the same reason as the JS facts above).
     for path in py_paths:
-        per_file, imported_names, local_import_scopes = _collect_python_facts_for_path(
-            path,
-            root,
-            ambiguous_python_modules,
-        )
-        _extend_symbol_resolution_facts(facts, per_file)
-        _apply_python_import_bindings(
-            path,
-            root_resolved,
-            calls_by_file,
-            imported_names,
-            local_import_scopes,
-        )
+        parsed = _parse_python_tree(path)
+        if parsed is None:
+            continue
+        source, root_node = parsed
+        proven_module_calls = _python_proven_module_calls(source)
+        module_bindings, module_binding_lines, module_binding_offsets = _python_module_binding_kinds(source, include_lines=True)
+        for name, kind in module_bindings.items():
+            if kind == "import" and name in module_binding_offsets:
+                facts.python_module_import_offsets[(_resolve_cached(path), name)] = module_binding_offsets[name]
+        imported_names: dict[str, tuple[str, str, str | None]] = {}
+        local_import_scopes: dict[str, list[tuple[int, int]]] = {}
+        local_plain_import_scopes: dict[str, list[tuple[int, int]]] = {}
+        local_import_bindings: dict[str, list[tuple[int, int, tuple[str, str, str | None]]]] = {}
+        top_level_bodies = _python_top_level_function_bodies(path, root_node, source)
+        scope_bindings = {}
+        for owner, body in list(top_level_bodies):
+            for child, child_body, parent in _python_nested_function_bodies(body, owner, source):
+                facts.python_scope_parents[(_resolve_cached(path), child)] = parent
+                definition = child_body.parent
+                name = definition.child_by_field_name("name") if definition is not None else None
+                if name is not None:
+                    scope_bindings[(parent, child)] = (_read_text(name, source), definition.start_byte)
+                top_level_bodies.append((child, child_body))
+
+        # A function-local import binds its name only inside that function's own
+        # body, not the whole file: tag every import_from_statement found while
+        # walking each top-level def/method body with that body's own (plain,
+        # unsalted) id, the same id a bare call inside it gets as its
+        # facts.uses source_id below. _apply_symbol_resolution_facts then binds
+        # the alias only for a use whose source_id matches, so it cannot leak
+        # into an unrelated sibling function's own same-named call (#5421's
+        # second, deferred scenario -- distinct from local_import_scopes above,
+        # which guards the separate raw_calls direct-call fallback for #5229).
+        import_scope_by_node_id: dict[int, str] = {}
+        # Lambda bodies execute in a deferred scope.  Keep their activation
+        # sites separate from their textual definition sites.
+        lambda_activations: dict[tuple[str, int, int], list[int]] = {}
+        def record_event(owner: str, name: str, node, kind: str) -> None:
+            if _python_local_import_reachability(node, source) == "unreachable":
+                kind = "unreachable"
+            facts.python_scope_events.setdefault(
+                (_resolve_cached(path), owner, name), []
+            ).append((node.end_byte if kind == "dynamic" and node.type == "assignment"
+                      else node.start_byte, kind))
+        for scope_source_id, body in top_level_bodies:
+            for node in _walk_python_own_scope(body):
+                call_name = _python_call_identifier(node, source)
+                if node.type == "return_statement":
+                    returned = next((child for child in node.named_children if child.type == "identifier"), None)
+                    if returned is not None and _python_local_import_reachability(node, source) != "unreachable":
+                        returned_id = _make_id(scope_source_id, _read_text(returned, source))
+                        if facts.python_scope_parents.get((_resolve_cached(path), returned_id)) == scope_source_id:
+                            facts.python_scope_escapes.setdefault(
+                                (_resolve_cached(path), scope_source_id, returned_id), []
+                            ).append(node.start_byte)
+                if node.type == "identifier" and node.parent is not None:
+                    escaped = (_python_identifier_escapes(node, body)
+                               and _python_local_import_reachability(node, source) != "unreachable")
+                    if escaped:
+                        child_id = _make_id(scope_source_id, _read_text(node, source))
+                        if facts.python_scope_parents.get((_resolve_cached(path), child_id)) == scope_source_id:
+                            facts.python_scope_escapes.setdefault(
+                                (_resolve_cached(path), scope_source_id, child_id), []
+                            ).append(node.start_byte)
+                if call_name and _python_local_import_reachability(node, source) != "unreachable":
+                    child_id = _make_id(scope_source_id, call_name)
+                    if facts.python_scope_parents.get((_resolve_cached(path), child_id)) == scope_source_id:
+                        facts.python_scope_invocations.setdefault(
+                            (_resolve_cached(path), scope_source_id, child_id), []
+                        ).append(node.start_byte)
+                if node.type in ("function_definition", "class_definition"):
+                    name = node.child_by_field_name("name")
+                    if name is not None:
+                        facts.python_scope_definitions.setdefault(
+                            (_resolve_cached(path), scope_source_id), set()
+                        ).add(_read_text(name, source))
+                        reachability = _python_local_import_reachability(node, source)
+                        record_event(scope_source_id, _read_text(name, source), node,
+                                     "definition" if reachability == "certain" else reachability)
+                if node.type == "global_statement":
+                    facts.python_scope_globals.setdefault(
+                        (_resolve_cached(path), scope_source_id), set()
+                    ).update(_read_text(child, source) for child in node.named_children
+                             if child.type == "identifier")
+                if node.type == "nonlocal_statement":
+                    facts.python_scope_nonlocals.setdefault(
+                        (_resolve_cached(path), scope_source_id), set()
+                    ).update(_read_text(child, source) for child in node.named_children
+                             if child.type == "identifier")
+                if (node.type in ("assignment", "augmented_assignment", "for_statement", "named_expression")
+                        and not (node.type == "assignment" and node.child_by_field_name("type") is not None
+                                 and node.child_by_field_name("right") is None)):
+                    field = "name" if node.type == "named_expression" else "left"
+                    left = node.child_by_field_name(field)
+                    pending = [left] if left is not None else []
+                    while pending:
+                        target = pending.pop()
+                        if target.type == "identifier":
+                            facts.python_scope_definitions.setdefault(
+                                (_resolve_cached(path), scope_source_id), set()
+                            ).add(_read_text(target, source))
+                            record_event(scope_source_id, _read_text(target, source), node, "dynamic")
+                        elif target.type in ("pattern_list", "tuple_pattern", "list_pattern"):
+                            pending.extend(target.named_children)
+                if node.type == "delete_statement":
+                    pending = list(node.named_children)
+                    while pending:
+                        target = pending.pop()
+                        if target.type == "identifier":
+                            name = _read_text(target, source)
+                            facts.python_scope_definitions.setdefault(
+                                (_resolve_cached(path), scope_source_id), set()
+                            ).add(name)
+                            record_event(scope_source_id, name, node, "dynamic")
+                        elif target.type in ("pattern_list", "tuple_pattern", "list_pattern"):
+                            pending.extend(target.named_children)
+                if node.type == "as_pattern":
+                    alias = node.child_by_field_name("alias")
+                    if alias is not None:
+                        for target in _walk_python_tree(alias):
+                            if target.type == "identifier":
+                                name = _read_text(target, source)
+                                facts.python_scope_definitions.setdefault(
+                                    (_resolve_cached(path), scope_source_id), set()
+                                ).add(name)
+                                record_event(scope_source_id, name, node, "dynamic")
+                if node.type == "import_from_statement":
+                    import_scope_by_node_id[node.id] = scope_source_id
+                    for _, local in _python_imported_names(node, source):
+                        reachability = _python_local_import_reachability(node, source)
+                        record_event(scope_source_id, local, node,
+                                     "import" if reachability == "certain" else reachability)
+                        if reachability == "ambiguous":
+                            ancestor = node.parent
+                            while ancestor is not None and ancestor != body:
+                                if ancestor.type == "block":
+                                    facts.python_import_regions[(_resolve_cached(path), scope_source_id, local, node.start_byte)] = (
+                                        ancestor.start_byte, ancestor.end_byte)
+                                    break
+                                ancestor = ancestor.parent
+                elif node.type == "import_statement":
+                    for _, local in _python_imported_names(node, source):
+                        record_event(scope_source_id, local, node, "module")
+
+        # Resolve the bounded case of a lambda assigned once to a local name
+        # and then directly called or returned. Multiple assignments are left
+        # unknown rather than guessing which callable is active.
+        for owner, body in top_level_bodies:
+            nodes = list(_walk_python_own_scope(body))
+            assignments = {}
+            for node in nodes:
+                if node.type != "assignment":
+                    continue
+                left, right = node.child_by_field_name("left"), node.child_by_field_name("right")
+                if left is not None and left.type == "identifier":
+                    assignments.setdefault(_read_text(left, source), []).append((node, right))
+            for name, writes in assignments.items():
+                if len(writes) != 1 or writes[0][1] is None or writes[0][1].type != "lambda":
+                    continue
+                assignment, lam = writes[0]
+                lambda_body = lam.child_by_field_name("body")
+                if lambda_body is None:
+                    continue
+                aliases = {name: assignment.end_byte}
+                changed = True
+                while changed:
+                    changed = False
+                    for alias, alias_writes in assignments.items():
+                        if alias in aliases or len(alias_writes) != 1:
+                            continue
+                        alias_assignment, alias_value = alias_writes[0]
+                        alias_events = [event for event in facts.python_scope_events.get(
+                            (_resolve_cached(path), owner, alias), ()) if event[1] != "unreachable"]
+                        if (alias_assignment.start_byte > assignment.end_byte and alias_value is not None
+                                and alias_value.type == "identifier" and _read_text(alias_value, source) in aliases
+                                and alias_events == [(alias_assignment.end_byte, "dynamic")]):
+                            source_alias = _read_text(alias_value, source)
+                            previous = [event for event in facts.python_scope_events.get(
+                                (_resolve_cached(path), owner, source_alias), ())
+                                if event[0] < alias_assignment.start_byte and event[1] != "unreachable"]
+                            if previous and max(previous, key=lambda event: event[0])[0] == aliases[source_alias]:
+                                aliases[alias] = alias_assignment.end_byte
+                                changed = True
+                calls, escapes = [], []
+                def alias_active(alias, position):
+                    events = facts.python_scope_events.get((_resolve_cached(path), owner, alias), ())
+                    previous = [event for event in events if event[0] < position and event[1] != "unreachable"]
+                    return bool(previous) and max(previous, key=lambda event: event[0])[0] == aliases[alias]
+                for node in nodes:
+                    if node.start_byte <= assignment.end_byte:
+                        continue
+                    if _python_local_import_reachability(node, source) == "unreachable":
+                        continue
+                    called_alias = _python_call_identifier(node, source)
+                    if called_alias in aliases and alias_active(called_alias, node.start_byte):
+                        calls.append(node.start_byte)
+                    if node.type == "return_statement" and any(
+                            child.type == "identifier" and _read_text(child, source) in aliases
+                            and alias_active(_read_text(child, source), node.start_byte)
+                            for child in node.named_children):
+                        escapes.append(node.start_byte)
+                    if (node.type == "identifier" and _read_text(node, source) in aliases
+                            and alias_active(_read_text(node, source), node.start_byte)
+                            and _python_identifier_escapes(node, body)
+                            and not (node.parent is not None and node.parent.type == "assignment"
+                                     and node.parent.child_by_field_name("right") == node)):
+                        escapes.append(node.start_byte)
+                activations = calls + escapes
+                if not activations:
+                    continue
+                lambda_activations[(owner, lambda_body.start_byte, lambda_body.end_byte)] = activations
+                for node in _walk_python_own_scope(lambda_body):
+                    called = _python_call_identifier(node, source)
+                    if (called is None or _python_lambda_parameter_shadows(node, called, source)
+                            or _python_local_import_reachability(node, source) == "unreachable"):
+                        continue
+                    child = _make_id(owner, called)
+                    if facts.python_scope_parents.get((_resolve_cached(path), child)) != owner:
+                        continue
+                    facts.python_scope_invocations.setdefault((_resolve_cached(path), owner, child), []).extend(calls)
+                    facts.python_scope_escapes.setdefault((_resolve_cached(path), owner, child), []).extend(escapes)
+
+        # Move a nonlocal effect through each lexical activation. Source offsets
+        # from an unexecuted nested body are never events in its enclosing body.
+        # An escaped callback may be invoked by unknown code, so an escape is a
+        # possible activation and invalidates the captured value conservatively.
+        resolved_path = _resolve_cached(path)
+        for (event_path, child), names in list(facts.python_scope_nonlocals.items()):
+            if event_path != resolved_path:
+                continue
+            parent = facts.python_scope_parents.get((event_path, child))
+            if parent is None:
+                continue
+            for name in names:
+                if not any(kind in ("dynamic", "import", "module", "definition", "ambiguous") for _, kind in
+                           facts.python_scope_events.get((event_path, child, name), ())):
+                    continue
+                owner = parent
+                while owner is not None and not facts.python_scope_events.get((event_path, owner, name)):
+                    owner = facts.python_scope_parents.get((event_path, owner))
+                if owner is None:
+                    continue
+                active_child, active_parent = child, parent
+                positions = []
+                while active_parent is not None:
+                    positions = [
+                        *facts.python_scope_invocations.get((event_path, active_parent, active_child), ()),
+                        *facts.python_scope_escapes.get((event_path, active_parent, active_child), ()),
+                    ]
+                    binding = scope_bindings.get((active_parent, active_child))
+                    if binding is not None:
+                        binding_name, definition_offset = binding
+                        events = facts.python_scope_events.get((event_path, active_parent, binding_name), ())
+                        def still_bound(position):
+                            previous = [event for event in events if event[0] < position and event[1] != "unreachable"]
+                            return bool(previous) and max(previous, key=lambda event: event[0]) == (definition_offset, "definition")
+                        positions = [position for position in positions if still_bound(position)]
+                    if not positions or active_parent == owner:
+                        break
+                    active_child = active_parent
+                    active_parent = facts.python_scope_parents.get((event_path, active_parent))
+                if active_parent == owner:
+                    for position in positions:
+                        facts.python_scope_events.setdefault((event_path, owner, name), []).append((position, "dynamic"))
+
+        for node in _walk_python_tree(root_node):
+            if node.type in ("import_statement", "import_from_statement"):
+                scope = node.parent
+                while scope is not None and scope.type not in (
+                    "module", "function_definition", "class_definition", "lambda",
+                ):
+                    scope = scope.parent
+                if scope is not None and scope.type == "function_definition":
+                    for _, local in _python_imported_names(node, source):
+                        local_import_scopes.setdefault(local, []).append((scope.start_byte, scope.end_byte))
+                        if node.type == "import_statement":
+                            local_plain_import_scopes.setdefault(local, []).append((scope.start_byte, scope.end_byte))
+            if node.type != "import_from_statement":
+                continue
+            module = _python_import_from_module(node, source)
+            if module is None:
+                continue
+            level, module_name = module
+            if level == 0 and _make_id(module_name) in ambiguous_python_modules:
+                continue
+            target_path = _resolve_python_module_path(module_name, path, root, level)
+            if scope is not None and scope.type == "class_definition":
+                facts.python_class_import_offsets.add((_resolve_cached(path), node.start_byte))
+            if scope is not None and scope.type == "function_definition":
+                for imported, local in _python_imported_names(node, source):
+                    local_import_bindings.setdefault(local, []).append((
+                        scope.start_byte, scope.end_byte,
+                        (imported, module_name if level == 0 else "",
+                         str(target_path) if target_path is not None else None), node.start_byte,
+                        _python_local_import_reachability(node, source),
+                    ))
+                    scope_id = import_scope_by_node_id.get(node.id)
+                    if scope_id is not None:
+                        facts.python_scope_imports[(_resolve_cached(path), scope_id, local, node.start_byte)] = (
+                            (_resolve_cached(target_path), imported) if target_path is not None else None
+                        )
+            if scope is not None and scope.type == "module":
+                for imported, local in _python_imported_names(node, source):
+                    if (module_bindings.get(local) != "import"
+                            or module_binding_offsets.get(local) != node.start_byte):
+                        continue
+                    imported_names[local] = (
+                        imported, module_name if level == 0 else "",
+                        str(target_path) if target_path is not None else None,
+                    )
+            if target_path is not None:
+                # #1146: `from pkg import submod` — if the target is a package
+                # (__init__.py) and an imported name matches a submodule file on
+                # disk, emit a file-level import edge to that submodule rather
+                # than only to the package.
+                pkg_dir = (
+                    target_path.parent
+                    if target_path.stem == "__init__" and effective_suffix(target_path) == ".py"
+                    else None
+                )
+            else:
+                # A PEP 420 namespace package: the module names a directory with
+                # no __init__.py, so there is no module file to resolve to, but
+                # the names it imports can still be submodule files on disk.
+                # Without this branch `from . import brain` in such a package
+                # emitted nothing, and `brain.think()` never became an edge.
+                pkg_dir = _resolve_python_namespace_dir(module_name, path, root, level)
+                if pkg_dir is None:
+                    continue
+            for imported_name, local_name in _python_imported_names(node, source):
+                line = node.start_point[0] + 1
+                if pkg_dir is not None:
+                    sub_py = pkg_dir / f"{imported_name}.py"
+                    sub_pkg = pkg_dir / imported_name / "__init__.py"
+                    submodule = sub_py if sub_py.is_file() else (sub_pkg if sub_pkg.is_file() else None)
+                    if submodule is None:
+                        submodule = _probe_declared_python_module_candidate(pkg_dir / imported_name)
+                    if submodule is not None:
+                        imported_module = (
+                            f"{module_name}.{imported_name}"
+                            if module_name else imported_name
+                        )
+                        if (
+                            level == 0
+                            and _make_id(imported_module) in ambiguous_python_modules
+                        ):
+                            continue
+                        facts.module_imports.append((path, submodule, line, local_name))
+                        continue
+                if target_path is None:
+                    continue  # a namespace package owns no symbols of its own to bind
+                facts.imports.append(
+                    _SymbolImportFact(
+                        path, local_name, target_path, imported_name, line,
+                        import_scope_by_node_id.get(node.id),
+                        offset=node.start_byte,
+                    )
+                )
+                if path.stem == "__init__" and not _python_import_in_function(node):
+                    # A function-local import in a package __init__ binds only inside that
+                    # function; it is not a package re-export (review of #5428).
+                    facts.exports.append(
+                        _SymbolExportFact(
+                            path,
+                            local_name,
+                            line,
+                            target_path=target_path,
+                            target_name=imported_name,
+                        )
+                    )
+
+        # An exhaustive if/else whose branches finish with the same import has
+        # that binding on every path through the join. Limit the proof to the
+        # simple case where the import is the final statement in each branch.
+        for owner, body in top_level_bodies:
+            for branch in _walk_python_own_scope(body):
+                if branch.type != "if_statement" or _python_local_import_reachability(branch, source) != "certain":
+                    continue
+                blocks = [branch.child_by_field_name("consequence")]
+                has_else = False
+                for clause in branch.named_children:
+                    if clause.type == "elif_clause":
+                        blocks.append(clause.child_by_field_name("consequence"))
+                    elif clause.type == "else_clause":
+                        has_else = True
+                        blocks.append(next((child for child in clause.named_children if child.type == "block"), None))
+                if not has_else or any(block is None or not block.named_children for block in blocks):
+                    continue
+                last = [block.named_children[-1] for block in blocks]
+                if any(node.type != "import_from_statement" for node in last):
+                    continue
+                for imported, local in _python_imported_names(last[0], source):
+                    matches = [[item for item in local_import_bindings.get(local, ()) if item[3] == node.start_byte]
+                               for node in last]
+                    if any(len(items) != 1 for items in matches):
+                        continue
+                    binding = matches[0][0][2]
+                    if any(items[0][2] != binding for items in matches[1:]):
+                        continue
+                    offset = branch.end_byte
+                    facts.python_scope_events.setdefault((_resolve_cached(path), owner, local), []).append((offset, "import"))
+                    resolved = facts.python_scope_imports.get((_resolve_cached(path), owner, local, last[0].start_byte))
+                    facts.python_scope_imports[(_resolve_cached(path), owner, local, offset)] = resolved
+                    local_import_bindings.setdefault(local, []).append((
+                        body.start_byte, body.end_byte, binding, offset, "certain"))
+
+        # Constrain direct-call fallback to the explicitly imported name and
+        # module, including imports the fact resolver could not resolve (#5229).
+        # Only unconditional top-level imports apply file-wide. For explicitly
+        # supplied files outside the scan root, failure to resolve a module does
+        # not establish that it is external; retain their existing fallback.
+        if _resolve_cached(path).is_relative_to(_resolve_cached(root)):
+            for call in calls_by_file.get(_resolve_cached(path), []):
+                site = call.get("_python_call_site")
+                containing = [(owner, body) for owner, body in top_level_bodies
+                              if site and body.start_byte <= site[0] < body.end_byte]
+                owner = min(containing, key=lambda item: item[1].end_byte - item[1].start_byte)[0] if containing else None
+                is_global = (owner is not None and call.get("callee") in
+                             facts.python_scope_globals.get((_resolve_cached(path), owner), set()))
+                events = facts.python_scope_events.get((_resolve_cached(path), owner, call.get("callee")), ())
+                if is_global and site and events:
+                    preceding = [event for event in events if event[0] < site[0] and event[1] != "unreachable"]
+                    if preceding:
+                        position, kind = max(preceding, key=lambda event: event[0])
+                        matching = [item for item in local_import_bindings.get(call.get("callee"), ())
+                                    if item[3] == position]
+                        if kind == "import" and len(matching) == 1 and matching[0][4] == "certain":
+                            call.pop("_ambiguous_python_import", None)
+                            call["_python_import_binding"] = matching[0][2]
+                        else:
+                            call["_ambiguous_python_import"] = True
+                        continue
+                if not is_global and site and owner is not None:
+                    current_scope, child_scope = owner, None
+                    handled = False
+                    activations = next((positions for (scope, start, end), positions in lambda_activations.items()
+                                        if scope == owner and start <= site[0] < end), None)
+                    while current_scope is not None:
+                        offsets = activations if activations is not None and child_scope is None else [site[0]]
+                        decisions = [_python_scope_event_at_use(
+                            facts, _resolve_cached(path), current_scope,
+                            call.get("callee"), offset, child_scope) for offset in offsets]
+                        has_events, event = decisions[0]
+                        if any(decision != decisions[0] for decision in decisions[1:]):
+                            has_events, event = True, None
+                        if has_events:
+                            if event is None:
+                                call["_ambiguous_python_import"] = True
+                            else:
+                                position, kind = event
+                                matching = [item for item in local_import_bindings.get(call.get("callee"), ())
+                                            if item[3] == position]
+                                if kind == "import" and len(matching) == 1:
+                                    call.pop("_ambiguous_python_import", None)
+                                    call["_python_import_binding"] = matching[0][2]
+                                else:
+                                    call["_ambiguous_python_import"] = True
+                            handled = True
+                            break
+                        child_scope, current_scope = current_scope, facts.python_scope_parents.get(
+                            (_resolve_cached(path), current_scope))
+                    if handled:
+                        continue
+                if (not is_global and site and not events and any(
+                        start <= site[0] < end
+                        for start, end in local_plain_import_scopes.get(call.get("callee"), ()))):
+                    call["_ambiguous_python_import"] = True
+                    continue
+                local_matches = [item for item in local_import_bindings.get(call.get("callee"), ())
+                                 if not is_global and site and item[0] <= site[0] < item[1]
+                                 and item[3] < site[0] and item[4] != "unreachable"]
+                if local_matches:
+                    local_match = min(local_matches, key=lambda item: (item[1] - item[0], -item[3]))
+                    if local_match[4] != "certain":
+                        call["_ambiguous_python_import"] = True
+                    else:
+                        call.pop("_ambiguous_python_import", None)
+                        call["_python_import_binding"] = local_match[2]
+                    continue
+                if module_bindings.get(call.get("callee")) in ("dynamic", "ambiguous"):
+                    declaration = min(containing, key=lambda item: item[1].end_byte - item[1].start_byte)[1].parent if containing else None
+                    name = declaration.child_by_field_name("name") if declaration is not None else None
+                    source_name = _read_text(name, source) if name is not None else None
+                    if (declaration is not None and declaration.parent is not None
+                            and declaration.parent.type == "module"
+                            and (source_name, call.get("callee")) in proven_module_calls):
+                        call.pop("_ambiguous_python_import", None)
+                        continue
+                    call["_ambiguous_python_import"] = True
+                    continue
+                if call.get("callee") in imported_names:
+                    if module_bindings.get(call["callee"]) == "dynamic":
+                        call["_ambiguous_python_import"] = True
+                        continue
+                    if module_bindings.get(call["callee"]) == "definition":
+                        continue
+                    scopes = local_import_scopes.get(call["callee"], ())
+                    site = call.get("_python_call_site")
+                    if not is_global and scopes and (not site or any(start <= site[0] < end for start, end in scopes)):
+                        continue  # A nearer import shadows the module binding.
+                    call["_python_import_binding"] = imported_names[call["callee"]]
+
+        param_shadowed = _python_param_shadow_checker(source)
+        for source_id, body in top_level_bodies:
+            for node in _walk_python_own_scope(body):
+                imported_name = _python_call_identifier(node, source)
+                if imported_name is None:
+                    continue
+                # A parameter named like an import hides it (#5418).
+                if (param_shadowed(node, imported_name)
+                        or _python_lambda_parameter_shadows(node, imported_name, source)):
+                    continue
+                if module_bindings.get(imported_name) in ("definition", "dynamic", "ambiguous", "module"):
+                    scopes = local_import_scopes.get(imported_name, ())
+                    if not any(start <= node.start_byte < end for start, end in scopes):
+                        continue
+                facts.uses.append(
+                    _SymbolUseFact(
+                        path,
+                        source_id,
+                        imported_name,
+                        "calls",
+                        "call",
+                        node.start_point[0] + 1,
+                        offset=node.start_byte,
+                    )
+                )
 
 def _collect_js_reexport_context(
     paths: list[Path], root: Path, nodes: list[dict], facts: _SymbolResolutionFacts,

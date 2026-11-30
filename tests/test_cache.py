@@ -2195,3 +2195,28 @@ def test_cache_dir_is_memoized_and_recreates_a_deleted_dir(tmp_path, monkeypatch
     shutil.rmtree(first)
     assert cache.cache_dir(tmp_path, "ast").is_dir()
     assert calls == [first]
+
+
+
+def test_python_import_rebinding_schema_discards_stale_edges(tmp_path, monkeypatch):
+    import graphify.cache as cache_mod
+    from graphify.extract import extract
+
+    target = tmp_path / "caller.py"
+    target.write_text("def shadow(): pass\nfrom absent_external import actual as shadow\n"
+                      "def caller(): shadow()\n")
+    monkeypatch.setattr(cache_mod, "_EXTRACTOR_VERSION", "same-version")
+    monkeypatch.setattr(cache_mod, "_AST_CACHE_SCHEMA", 60)
+    monkeypatch.setattr(cache_mod, "_cleaned_ast_dirs", set())
+    save_cached(target, {"nodes": [{"id": "stale"}], "edges": [], "raw_calls": []},
+                root=tmp_path, kind="ast")
+    old_dir = cache_dir(tmp_path, "ast")
+    monkeypatch.setattr(cache_mod, "_AST_CACHE_SCHEMA", 61)
+    assert load_cached(target, root=tmp_path, kind="ast") is None
+    assert not old_dir.exists()
+    result = extract([target], root=tmp_path, cache_root=tmp_path, parallel=False)
+    assert all(node["id"] != "stale" for node in result["nodes"])
+    nodes = {node["id"]: node for node in result["nodes"]}
+    assert not any(nodes[edge["source"]]["label"] == "caller()"
+                   and nodes[edge["target"]]["label"] == "shadow()"
+                   for edge in result["edges"] if edge["relation"] == "calls")

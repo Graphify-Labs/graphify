@@ -17,8 +17,12 @@ from graphify.extractors.base import (
 )
 from graphify.ids import DeclIdRegistry, decl_salt, normalize_id
 from graphify.extractors.models import LanguageConfig
-from graphify.extractors.python_scope import _python_param_names, _python_param_shadow_checker
-from graphify.extractors.resolution import _resolve_js_import_target, _walk_js_tree
+from graphify.extractors.python_scope import (
+    _python_module_binding_kinds, _python_param_names, _python_param_shadow_checker,
+)
+from graphify.extractors.resolution import (
+    _python_local_import_reachability, _resolve_js_import_target, _walk_js_tree,
+)
 from graphify.security import sanitize_metadata
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -3544,8 +3548,68 @@ def _python_call_shadowed_by_local_import(node, callee_name: str, source: bytes)
         if parent.type in ("function_definition", "class_definition"):
             body = parent.child_by_field_name("body")
             if body is not None and n == body:
+                pending = list(body.named_children)
+                while pending:
+                    child = pending.pop()
+                    if child.type == "global_statement" and any(
+                            part.type == "identifier" and _read_text(part, source) == callee_name
+                            for part in child.named_children):
+                        return False
+                    if child.type not in ("function_definition", "class_definition", "lambda"):
+                        pending.extend(child.named_children)
                 if callee_name in _python_local_import_names(parent, source):
+                    import_positions = []
+                    definition_positions = []
+                    assignment_positions = []
+                    pending = list(body.named_children)
+                    while pending:
+                        child = pending.pop()
+                        if child.start_byte >= node.start_byte:
+                            continue
+                        if child.type in ("function_definition", "class_definition"):
+                            name = child.child_by_field_name("name")
+                            if name is not None and _read_text(name, source) == callee_name:
+                                definition_positions.append((child.start_byte, child))
+                            continue
+                        if child.type in ("import_statement", "import_from_statement"):
+                            if callee_name in _python_import_bound_names(child, source):
+                                import_positions.append(child.start_byte)
+                        if child.type in ("assignment", "augmented_assignment", "named_expression"):
+                            target = child.child_by_field_name("name" if child.type == "named_expression" else "left")
+                            targets = [target] if target is not None else []
+                            target_names = set()
+                            while targets:
+                                item = targets.pop()
+                                if item.type == "identifier":
+                                    target_names.add(_read_text(item, source))
+                                elif item.type in ("pattern_list", "tuple_pattern", "list_pattern", "list_splat_pattern"):
+                                    targets.extend(item.named_children)
+                            if callee_name in target_names:
+                                if _python_local_import_reachability(child, source) != "unreachable":
+                                    assignment_positions.append(child.end_byte)
+                        if child.type == "delete_statement" and any(
+                                part.type == "identifier" and _read_text(part, source) == callee_name
+                                for part in child.named_children):
+                            if _python_local_import_reachability(child, source) != "unreachable":
+                                assignment_positions.append(child.end_byte)
+                        if child.type != "lambda":
+                            pending.extend(child.named_children)
+                    if definition_positions and import_positions:
+                        position, definition = max(definition_positions, key=lambda item: item[0])
+                        if position > max(import_positions):
+                            if assignment_positions and max(assignment_positions) > position:
+                                return True
+                            return _python_local_import_reachability(definition, source) != "certain"
                     return True
+                pending = list(body.named_children)
+                while pending:
+                    child = pending.pop()
+                    if child.type in ("function_definition", "class_definition"):
+                        name = child.child_by_field_name("name")
+                        if name is not None and _read_text(name, source) == callee_name:
+                            return False
+                    elif child.type != "lambda":
+                        pending.extend(child.named_children)
                 own_scope = False
                 n = parent
                 continue
@@ -12742,6 +12806,13 @@ def _extract_generic(
             for _peer in _java_peers:
                 csharp_overload_peers[_peer["id"]] = _java_peers
 
+    python_module_bindings = (_python_module_binding_kinds(source)
+                              if config.ts_module == "tree_sitter_python" else {})
+    python_module_import_rebindings = {name for name, kind in python_module_bindings.items()
+                                       if kind in ("import", "module", "dynamic", "ambiguous")}
+    python_module_plain_import_rebindings = {name for name, kind in python_module_bindings.items()
+                                             if kind in ("module", "dynamic", "ambiguous")}
+
     seen_call_pairs: set[tuple[str, str]] = set()
     seen_indirect_pairs: set[tuple[str, str]] = set()  # Python indirect_call dedup
     seen_dyn_import_pairs: set[tuple[str, str]] = set()
@@ -12896,7 +12967,7 @@ def _extract_generic(
     }
 
     def _emit_indirect_by_name(ident_name: str, loc_node, scope_nid: str,
-                               context: str) -> None:
+                               context: str, *, defer_python_import: bool = False) -> None:
         """Resolve a name that is referenced AS A VALUE to a real callable def and emit
         one INFERRED ``indirect_call`` edge — deferring an unknown / foreign name to the
         cross-file resolver, which applies the single-definition god-node guard and the
@@ -12916,6 +12987,10 @@ def _extract_generic(
                 curr_scope = scope_parents.get(curr_scope)
         if ref_nid is None:
             ref_nid = label_to_nid.get(ident_name)
+        if (config.ts_module == "tree_sitter_python" and (
+                defer_python_import or (ident_name in python_module_import_rebindings
+                                        and ref_nid and ref_nid not in scope_parents))):
+            ref_nid = None
         # Defer to the cross-file resolver when the name is not defined in this file
         # (`from .h import fn`), or resolves to an import-surfaced FOREIGN symbol whose
         # definition (and callability) lives in another file (JS/TS named imports map
@@ -12933,6 +13008,11 @@ def _extract_generic(
                 "context": context,
                 "source_file": str_path,
                 "source_location": f"L{loc_node.start_point[0] + 1}",
+                **({"_python_call_site": [loc_node.start_byte, loc_node.end_byte]}
+                   if config.ts_module == "tree_sitter_python" else {}),
+                **({"_ambiguous_python_import": True}
+                   if config.ts_module == "tree_sitter_python"
+                   and ident_name in python_module_plain_import_rebindings else {}),
             })
             return
         if ref_nid == scope_nid or ref_nid not in callable_def_nids:
@@ -13025,7 +13105,11 @@ def _extract_generic(
             return
         if config.ts_module == "tree_sitter_python" and _python_lambda_param_shadows(ident, ident_name):
             return
-        _emit_indirect_by_name(ident_name, ident, scope_nid, context)
+        _emit_indirect_by_name(
+            ident_name, ident, scope_nid, context,
+            defer_python_import=(config.ts_module == "tree_sitter_python"
+                                 and _python_call_shadowed_by_local_import(ident, ident_name, source)),
+        )
 
     def _python_dispatch_value_idents(coll_node):
         """Yield the identifier value-nodes of a dict/list/set/tuple literal that are
@@ -14216,6 +14300,10 @@ def _extract_generic(
                         "source_file": str_path,
                         "source_location": f"L{node.start_point[0] + 1}",
                     })
+                if (config.ts_module == "tree_sitter_python" and not is_member_call
+                        and callee_name in python_module_import_rebindings
+                        and tgt_nid and tgt_nid not in scope_parents):
+                    tgt_nid = None
                 external_stub_target = bool(tgt_nid and not nid_to_sf.get(tgt_nid))
                 if tgt_nid and not external_stub_target:
                     pair = (caller_nid, tgt_nid)
@@ -14265,6 +14353,10 @@ def _extract_generic(
                             "source_location": f"L{node.start_point[0] + 1}",
                             "receiver": swift_receiver or member_receiver,
                         }
+                        if (config.ts_module == "tree_sitter_python" and not is_member_call
+                                and callee_name in python_module_plain_import_rebindings):
+                            # A module object cannot be a same-named project function.
+                            rc_entry["_ambiguous_python_import"] = True
                         if config.ts_module in (
                             "tree_sitter_javascript", "tree_sitter_typescript",
                         ) and is_member_call:

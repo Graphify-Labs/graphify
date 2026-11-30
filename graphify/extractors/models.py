@@ -79,6 +79,7 @@ class _SymbolImportFact:
     scope_id: str | None = None
     # Module-level ESM value import, used for scoped TypeScript call resolution.
     runtime_module_binding: bool = False
+    offset: int | None = None
 
 @dataclass(frozen=True)
 class _SymbolAliasFact:
@@ -130,6 +131,7 @@ class _SymbolUseFact:
     # Same-file `const alias = localFn` call, resolved against
     # js_module_function_lines instead of import bindings.
     scoped_local_function: bool = False
+    offset: int | None = None
 
 @dataclass
 class _SymbolResolutionFacts:
@@ -142,6 +144,18 @@ class _SymbolResolutionFacts:
     uses: list[_SymbolUseFact] = field(default_factory=list)
     js_module_value_aliases: set[tuple[Path, str, str]] = field(default_factory=set)
     js_module_function_lines: set[tuple[Path, str, int]] = field(default_factory=set)
+    python_scope_parents: dict[tuple[Path, str], str] = field(default_factory=dict)
+    python_scope_definitions: dict[tuple[Path, str], set[str]] = field(default_factory=dict)
+    python_scope_globals: dict[tuple[Path, str], set[str]] = field(default_factory=dict)
+    python_scope_nonlocals: dict[tuple[Path, str], set[str]] = field(default_factory=dict)
+    python_scope_events: dict[tuple[Path, str, str], list[tuple[int, str]]] = field(default_factory=dict)
+    python_scope_imports: dict[tuple[Path, str, str, int], tuple[Path, str] | None] = field(default_factory=dict)
+    python_import_regions: dict[tuple[Path, str, str, int], tuple[int, int]] = field(default_factory=dict)
+    python_scope_invocations: dict[tuple[Path, str, str], list[int]] = field(default_factory=dict)
+    python_scope_escapes: dict[tuple[Path, str, str], list[int]] = field(default_factory=dict)
+    python_module_import_offsets: dict[tuple[Path, str], int] = field(default_factory=dict)
+    python_class_import_offsets: set[tuple[Path, int]] = field(default_factory=set)
+
     # File-to-file submodule imports from `from pkg import submod` (#1146).
     # Each entry is (importing_file, submodule_file, line, local_name) -- local_name
     # is the binding introduced in the importing file: the alias when `from pkg
