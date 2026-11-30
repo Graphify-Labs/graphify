@@ -21,7 +21,7 @@ from graphify.extractors.python_scope import _python_param_names, _python_param_
 from graphify.extractors.resolution import _resolve_js_import_target, _walk_js_tree
 from graphify.security import sanitize_metadata
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from tree_sitter import Node
@@ -1618,18 +1618,344 @@ _JS_PRIVATE_MEMBER_PREFIXES = ("_", "$", "#")
 _JS_MEMBER_METHOD_TYPES = ("method_definition", "method_signature", "abstract_method_signature")
 
 
+_JS_SIMPLE_ESCAPES = {
+    "b": "\b",
+    "f": "\f",
+    "n": "\n",
+    "r": "\r",
+    "t": "\t",
+    "v": "\v",
+    "0": "\0",
+    "'": "'",
+    '"': '"',
+    "\\": "\\",
+}
+_HEX_DIGITS = frozenset("0123456789abcdefABCDEF")
+
+
+def _ts_unwrap_type(node: Node | None) -> Node | None:
+    while node is not None and node.type in ("type_annotation", "parenthesized_type"):
+        named = [child for child in node.named_children if not child.is_extra]
+        node = named[0] if len(named) == 1 else None
+    return node
+
+
 def _ts_function_property(member: Node) -> bool:
     """Recognize a property with an explicit function type."""
     if member.type != "property_signature":
         return False
-    annotation = member.child_by_field_name("type")
-    while annotation is not None and annotation.type in ("type_annotation", "parenthesized_type"):
-        annotation = next((child for child in annotation.named_children if not child.is_extra), None)
+    annotation = _ts_unwrap_type(member.child_by_field_name("type"))
     return annotation is not None and annotation.type == "function_type"
 
 
+def _ts_decode_escape_unit(esc: str) -> str | int | None:
+    if not esc.startswith("\\") or len(esc) < 2:
+        return None
+    body = esc[1:]
+    if body in ("\n", "\r", "\r\n", "\u2028", "\u2029"):
+        return ""
+    if body in _JS_SIMPLE_ESCAPES:
+        return _JS_SIMPLE_ESCAPES[body]
+    if body.startswith("x"):
+        if len(body) != 3 or not all(ch in _HEX_DIGITS for ch in body[1:]):
+            return None
+        return chr(int(body[1:], 16))
+    if body.startswith("u{") and body.endswith("}"):
+        hex_digits = body[2:-1]
+        if not hex_digits or not all(ch in _HEX_DIGITS for ch in hex_digits):
+            return None
+        cp = int(hex_digits, 16)
+        if cp > 0x10FFFF:
+            return None
+        if 0xD800 <= cp <= 0xDFFF:
+            return cp
+        return chr(cp)
+    if body.startswith("u"):
+        hex_digits = body[1:]
+        if len(hex_digits) != 4 or not all(ch in _HEX_DIGITS for ch in hex_digits):
+            return None
+        cp = int(hex_digits, 16)
+        if 0xD800 <= cp <= 0xDFFF:
+            return cp
+        return chr(cp)
+    if body[0].isdigit():
+        return None
+    if len(body) == 1:
+        return body
+    return None
+
+
+def _ts_decode_escape_sequence(esc: str) -> str | None:
+    unit = _ts_decode_escape_unit(esc)
+    return unit if isinstance(unit, str) else None
+
+
+def _ts_decode_string_literal(node: Node, source: bytes) -> str | None:
+    if node.type != "string" or node.has_error:
+        return None
+    parts: list[str] = []
+    pending_high: int | None = None
+    for child in node.named_children:
+        if child.is_extra:
+            continue
+        if child.type == "string_fragment":
+            frag = _read_text(child, source)
+            if frag:
+                if pending_high is not None:
+                    return None
+                parts.append(frag)
+        elif child.type == "escape_sequence":
+            unit = _ts_decode_escape_unit(_read_text(child, source))
+            if unit is None:
+                return None
+            if isinstance(unit, int):
+                if 0xD800 <= unit <= 0xDBFF:
+                    if pending_high is not None:
+                        return None
+                    pending_high = unit
+                else:
+                    if pending_high is None:
+                        return None
+                    cp = 0x10000 + ((pending_high - 0xD800) << 10) + (unit - 0xDC00)
+                    parts.append(chr(cp))
+                    pending_high = None
+            else:
+                if unit:
+                    if pending_high is not None:
+                        return None
+                    parts.append(unit)
+        else:
+            return None
+    if pending_high is not None:
+        return None
+    return "".join(parts) or None
+
+
+def _ts_lookup_key_name(key_node: Node, source: bytes) -> str | None:
+    key = _ts_unwrap_type(key_node)
+    if key is None or key.type != "literal_type":
+        return None
+    named = [child for child in key.named_children if not child.is_extra]
+    if len(named) != 1 or named[0].type != "string" or named[0].has_error:
+        return None
+    return _ts_decode_string_literal(named[0], source)
+
+
+_TsTypeEnv = dict[str, tuple["Node", dict[str, Any]]]
+
+
+def _ts_bind_type_arguments(
+    decl: Node,
+    type_args_node: Node | None,
+    caller_env: _TsTypeEnv,
+    source: bytes,
+) -> _TsTypeEnv | None:
+    """Bind supplied type arguments onto a generic TS declaration's type parameters."""
+    type_params_node = decl.child_by_field_name("type_parameters")
+    if (
+        type_params_node is None
+        or type_args_node is None
+        or type_params_node.has_error
+        or type_args_node.has_error
+    ):
+        return None
+    params = [p for p in type_params_node.named_children if p.type == "type_parameter"]
+    args = [a for a in type_args_node.named_children if not a.is_extra]
+    if not params or not args or len(args) > len(params):
+        return None
+    bound: _TsTypeEnv = {}
+    for i, param in enumerate(params):
+        name_node = param.child_by_field_name("name")
+        pname = _read_text(name_node, source) if name_node is not None else ""
+        if not pname:
+            return None
+        if i < len(args):
+            bound[pname] = (args[i], caller_env)
+        else:
+            default_node = param.child_by_field_name("value")
+            if default_node is None or default_node.has_error:
+                return None
+            default_children = [c for c in default_node.named_children if not c.is_extra]
+            if len(default_children) != 1:
+                return None
+            # Snapshot earlier bound parameters before inserting pname to avoid self-capture.
+            bound[pname] = (default_children[0], dict(bound))
+    return bound
+
+
+def _ts_lookup_member_in_target(
+    target: Node,
+    key_name: str,
+    source: bytes,
+    object_literal_type,
+    config: LanguageConfig,
+    seen: set[int],
+    type_env: _TsTypeEnv | None = None,
+) -> tuple[bool, tuple[Node, _TsTypeEnv] | None]:
+    env: _TsTypeEnv = type_env if type_env is not None else {}
+    if target.type == "interface_declaration":
+        if target.has_error or len(seen) >= 16 or id(target) in seen:
+            return (False, None)
+        next_seen = seen | {id(target)}
+        body = target.child_by_field_name("body")
+        if body is not None:
+            found, resolved = _ts_lookup_member_in_target(
+                body, key_name, source, object_literal_type, config, next_seen, env,
+            )
+            if found:
+                return (True, resolved)
+        inherited_results: list[tuple[Node, _TsTypeEnv] | None] = []
+        for child in target.children:
+            if child.type != "extends_type_clause":
+                continue
+            for base_type in child.named_children:
+                if base_type.is_extra:
+                    continue
+                resolved_base = _ts_resolve_indexed_target(
+                    base_type, source, object_literal_type, config, next_seen, env,
+                )
+                if resolved_base is None:
+                    continue
+                base_node, base_env = resolved_base
+                found, resolved = _ts_lookup_member_in_target(
+                    base_node, key_name, source, object_literal_type, config, next_seen, base_env,
+                )
+                if found:
+                    inherited_results.append(resolved)
+        if not inherited_results:
+            return (False, None)
+        if any(r is None for r in inherited_results):
+            return (True, None)
+        if len(inherited_results) == 1:
+            return (True, inherited_results[0])
+        if all(r is not None and r[0].type in ("method_signature", "function_type") for r in inherited_results):
+            return (True, inherited_results[0])
+        return (True, None)
+    if target.type in ("interface_body", "object_type"):
+        if target.has_error:
+            return (False, None)
+        matches = []
+        for m in target.named_children:
+            if m.type not in ("method_signature", "property_signature"):
+                continue
+            ident = m.child_by_field_name("name")
+            if ident is None:
+                continue
+            if ident.type == "property_identifier":
+                member_name: str | None = _read_text(ident, source)
+            elif ident.type == "string":
+                member_name = _ts_decode_string_literal(ident, source)
+            else:
+                member_name = None
+            if member_name == key_name:
+                matches.append(m)
+        if not matches:
+            return (False, None)
+        if any(m.type == "property_signature" for m in matches):
+            if len(matches) != 1:
+                return (True, None)
+            return (True, _ts_resolve_indexed_target(
+                matches[0].child_by_field_name("type"), source, object_literal_type, config, seen, env,
+            ))
+        return (True, (matches[0], env))
+    return (False, None)
+
+
+def _ts_resolve_indexed_target(
+    type_node: Node | None,
+    source: bytes,
+    object_literal_type,
+    config: LanguageConfig,
+    seen: set[int],
+    type_env: _TsTypeEnv | None = None,
+) -> tuple[Node, _TsTypeEnv] | None:
+    env: _TsTypeEnv = type_env if type_env is not None else {}
+    node = _ts_unwrap_type(type_node)
+    if node is None or node.has_error or len(seen) >= 16 or id(node) in seen:
+        return None
+    next_seen = seen | {id(node)}
+    if node.type == "type_identifier":
+        name = _read_text(node, source)
+        if name in env:
+            arg_node, arg_env = env[name]
+            return _ts_resolve_indexed_target(
+                arg_node, source, object_literal_type, config, next_seen, arg_env,
+            )
+        decl = _ts_receiver_type_binding(node, name, source, config)
+        if decl is None or decl.child_by_field_name("type_parameters") is not None:
+            return None
+        if decl.type == "interface_declaration":
+            return (decl, {})
+        if decl.type == "type_alias_declaration":
+            val = decl.child_by_field_name("value")
+            body = object_literal_type(val)
+            return (body, {}) if body is not None else _ts_resolve_indexed_target(
+                val, source, object_literal_type, config, next_seen, {},
+            )
+        return None
+    body = object_literal_type(node)
+    if body is not None:
+        return (body, env)
+    if node.type == "generic_type":
+        name_node = node.child_by_field_name("name")
+        if name_node is None or name_node.type != "type_identifier":
+            return None
+        name = _read_text(name_node, source)
+        if name in env:
+            return None
+        decl = _ts_receiver_type_binding(name_node, name, source, config)
+        if decl is None:
+            return None
+        bound_env = _ts_bind_type_arguments(
+            decl, node.child_by_field_name("type_arguments"), env, source,
+        )
+        if bound_env is None:
+            return None
+        if decl.type == "interface_declaration":
+            return (decl, bound_env)
+        if decl.type == "type_alias_declaration":
+            val = decl.child_by_field_name("value")
+            alias_body = object_literal_type(val)
+            return (alias_body, bound_env) if alias_body is not None else _ts_resolve_indexed_target(
+                val, source, object_literal_type, config, next_seen, bound_env,
+            )
+        return None
+    if node.type in ("interface_body", "function_type"):
+        return (node, env)
+    if node.type != "lookup_type":
+        return None
+    parts = [child for child in node.named_children if not child.is_extra]
+    if len(parts) != 2:
+        return None
+    resolved_target = _ts_resolve_indexed_target(
+        parts[0], source, object_literal_type, config, next_seen, env,
+    )
+    key_name = _ts_lookup_key_name(parts[1], source)
+    if resolved_target is None or key_name is None:
+        return None
+    target_node, target_env = resolved_target
+    _, resolved = _ts_lookup_member_in_target(
+        target_node, key_name, source, object_literal_type, config, next_seen, target_env,
+    )
+    return resolved
+
+
+def _ts_indexed_callable_property(
+    member: Node, source: bytes, object_literal_type, config: LanguageConfig,
+) -> bool:
+    """Recognize a property typed via same-file indexed access to a callable member (#5599)."""
+    if member.type != "property_signature":
+        return False
+    type_node = _ts_unwrap_type(member.child_by_field_name("type"))
+    if type_node is None or type_node.type != "lookup_type":
+        return False
+    resolved = _ts_resolve_indexed_target(type_node, source, object_literal_type, config, set())
+    return resolved is not None and resolved[0].type in ("method_signature", "function_type")
+
+
 def _js_member_nid(class_nid: str, member_node, name: str, source: bytes,
-                   groups_cache: dict, *, include_function_properties: bool = False) -> str:
+                   groups_cache: dict, *, include_function_properties: bool = False,
+                   extra_member_predicate=None) -> str:
     """Node id for a JS/TS class member, salted when a sibling collides (#4475).
 
     ``make_id`` drops ``_``, ``$`` and ``#``, so ``updateHash`` / ``_updateHash``,
@@ -1652,7 +1978,7 @@ def _js_member_nid(class_nid: str, member_node, name: str, source: bytes,
         for c in body.children:
             if c.type in _JS_MEMBER_METHOD_TYPES or (
                 include_function_properties and _ts_function_property(c)
-            ):
+            ) or (extra_member_predicate is not None and extra_member_predicate(c)):
                 name_node = c.child_by_field_name("name")
             elif c.type in ("field_definition", "public_field_definition"):
                 value = c.child_by_field_name("value")
@@ -8950,6 +9276,9 @@ def _extract_generic(
             return None
         return type_name, imported
 
+    def ts_indexed_callable_property(member: Node) -> bool:
+        return _ts_indexed_callable_property(member, source, ts_object_literal_type, config)
+
     def walk(node, parent_class_nid: str | None = None) -> None:
         nonlocal ruby_singleton_context_depth
         t = node.type
@@ -9931,7 +10260,9 @@ def _extract_generic(
                 # properties and other type expressions are left alone. The
                 # Readonly-shadow check is handled inside ts_object_literal_type.
                 for member in body.named_children:
-                    if member.type != "method_signature" and not _ts_function_property(member):
+                    if (member.type != "method_signature"
+                            and not _ts_function_property(member)
+                            and not ts_indexed_callable_property(member)):
                         continue
                     member_name = member.child_by_field_name("name")
                     name = _read_text(member_name, source) if member_name is not None else ""
@@ -9940,6 +10271,7 @@ def _extract_generic(
                     member_nid = _js_member_nid(
                         class_nid, member, name, source, js_member_groups,
                         include_function_properties=True,
+                        extra_member_predicate=ts_indexed_callable_property,
                     )
                     member_line = member.start_point[0] + 1
                     add_node(member_nid, f".{name}()", member_line,
@@ -10664,6 +10996,30 @@ def _extract_generic(
                     ruby_singleton_context_depth -= 1
                 return
 
+        if (config.ts_module == "tree_sitter_typescript"
+                and t == "property_signature"
+                and parent_class_nid
+                and node.parent is not None
+                and node.parent.type == "interface_body"
+                and ts_indexed_callable_property(node)):
+            member_name = node.child_by_field_name("name")
+            prop_name = _read_text(member_name, source) if member_name is not None else ""
+            if prop_name:
+                sanitized_prop = (
+                    config.sanitize_symbol_name_fn(prop_name)
+                    if config.sanitize_symbol_name_fn is not None
+                    else prop_name
+                )
+                if normalize_id(sanitized_prop):
+                    prop_nid = _js_member_nid(
+                        parent_class_nid, node, sanitized_prop, source, js_member_groups,
+                        extra_member_predicate=ts_indexed_callable_property,
+                    )
+                    prop_line = node.start_point[0] + 1
+                    add_node(prop_nid, f".{prop_name}()", prop_line)
+                    add_edge(parent_class_nid, prop_nid, "method", prop_line)
+            return
+
         # Function types
         if t in config.function_types:
             # Swift deinit/subscript have no name field — resolve before generic fallback
@@ -10778,7 +11134,12 @@ def _extract_generic(
                 elif (config.ts_module in ("tree_sitter_javascript", "tree_sitter_typescript")
                       and t in _JS_MEMBER_METHOD_TYPES):
                     func_nid = _js_member_nid(
-                        parent_class_nid, node, sanitized_name, source, js_member_groups
+                        parent_class_nid, node, sanitized_name, source, js_member_groups,
+                        extra_member_predicate=(
+                            ts_indexed_callable_property
+                            if config.ts_module == "tree_sitter_typescript"
+                            else None
+                        ),
                     )
                 elif config.ts_module == "tree_sitter_php" and t == "method_declaration":
                     func_nid = _php_member_nid(
