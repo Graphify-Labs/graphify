@@ -3499,9 +3499,84 @@ def extract_groovy(path: Path) -> dict:
     return result
 
 
+_C_BITFIELD_KEYWORD = rb"(?:unsigned|signed|int|char|short|long|_Bool)"
+# An unnamed bit-field (``unsigned : 1;``) is valid C (C11 6.7.2.1) but
+# tree-sitter-c requires a field name. It is padding and declares no symbol.
+_C_UNNAMED_BITFIELD_RE = re.compile(
+    rb"(?<![A-Za-z0-9_])(?:" + _C_BITFIELD_KEYWORD + rb"[ \t]+)*"
+    + _C_BITFIELD_KEYWORD + rb"[ \t]*:(?!:)[^;{}]*;"
+)
+
+
+def _c_first_branch_view(source: bytes) -> bytes | None:
+    """The file as the parser would see it after one preprocessor pass, or None.
+
+    tree-sitter-c parses directive lines inline, so a conditional inside a
+    parameter list, enum or initializer breaks the surrounding syntax (#5648).
+    This blanks every conditional and ``#define``/``#undef`` line, every branch
+    of a conditional after the first, and unnamed bit-fields. Blanking keeps
+    newlines, so every byte keeps its line and column. ``#include`` lines and
+    comments or strings are not touched. No macro is evaluated.
+    """
+    groups, problem = _cpp_conditional_groups(source)
+    if problem:
+        return None
+    out = bytearray(source)
+
+    def blank(start: int, end: int) -> None:
+        out[start:end] = re.sub(rb"[^\r\n]", b" ", source[start:end])
+
+    literals: list[tuple[int, int]] = []
+    for match, end in _cpp_conditional_tokens(source):
+        word = match.group(2)
+        if word is None:
+            literals.append((match.start(), end))
+        elif word in (b"define", b"undef") and not source[
+            max(0, match.start() - 3):match.start()
+        ].endswith((b"\\\n", b"\\\r\n")):
+            blank(match.start(), end)
+    for group in groups:
+        for start, end in group["directives"]:
+            blank(start, end)
+        for branch in group["branches"][1:]:
+            blank(branch["start_byte"], branch["end_byte"])
+    for match in _C_UNNAMED_BITFIELD_RE.finditer(source):
+        if not any(lo <= match.start() < hi for lo, hi in literals):
+            blank(match.start(), match.end())
+    view = bytes(out)
+    return None if view == source else view
+
+
 def extract_c(path: Path) -> dict:
-    """Extract functions and includes from a .c/.h file."""
-    return _extract_generic(path, _C_CONFIG)
+    """Extract functions and includes from a .c/.h file.
+
+    A file with parse errors is re-read through :func:`_c_first_branch_view`.
+    That result is used only when it keeps every node and edge of the normal
+    parse and either parses cleanly or recovers more nodes (#5648).
+    """
+    result = _extract_generic(path, _C_CONFIG)
+    if not result.get("parse_errors") or result.get("error"):
+        return result
+    try:
+        view = _c_first_branch_view(_read_source_bytes(path))
+    except OSError:
+        return result
+    if view is None:
+        return result
+    fixed = _extract_generic(path, _C_CONFIG, source_override=view)
+    if fixed.get("error"):
+        return result
+
+    def edge_key(edge: dict) -> tuple:
+        return edge.get("source"), edge.get("target"), edge.get("relation")
+
+    if {n["id"] for n in result["nodes"]} - {n["id"] for n in fixed["nodes"]}:
+        return result
+    if {edge_key(e) for e in result["edges"]} - {edge_key(e) for e in fixed["edges"]}:
+        return result
+    if fixed.get("parse_errors") and len(fixed["nodes"]) <= len(result["nodes"]):
+        return result
+    return fixed
 
 
 # doctest / Catch2 name each test case with a string literal
