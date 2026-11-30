@@ -4209,7 +4209,7 @@ def _js_receiver_binding_scope(node, name: str, source: bytes, bindings_by_scope
                 for child in scope.named_children:
                     if child.type in (
                         "function_declaration", "generator_function_declaration",
-                        "class_declaration", "abstract_class_declaration",
+                        "class_declaration", "abstract_class_declaration", "enum_declaration",
                     ):
                         declared_name = child.child_by_field_name("name")
                         if declared_name is not None:
@@ -6384,6 +6384,57 @@ class _TsCallableScopes:
     local_names: set[str] = field(default_factory=set)
     local_call_offsets: set[int] = field(default_factory=set)
     returned_arrows: set[str] = field(default_factory=set)
+    import_alias_calls: list[tuple[str, str, int]] = field(default_factory=list)
+
+
+def _ts_import_alias_initializer(block, name: str, source: bytes):
+    """Read only a unique direct `const name = identifier` declaration."""
+    if block.type != "statement_block":
+        return None
+    declarations = []
+    for statement in block.named_children:
+        if statement.type != "lexical_declaration":
+            continue
+        for declaration in statement.named_children:
+            target = declaration.child_by_field_name("name")
+            if target is None:
+                continue
+            names: set[str] = set()
+            _js_collect_pattern_idents(target, source, names)
+            if name in names:
+                declarations.append((statement, declaration, target))
+    if len(declarations) != 1:
+        return None
+    statement, declaration, target = declarations[0]
+    value = declaration.child_by_field_name("value")
+    kind = statement.child_by_field_name("kind")
+    if (kind is None or kind.type != "const"
+            or target.type != "identifier" or value is None or value.type != "identifier"):
+        return None
+    return value
+
+
+def _ts_rebound_aliases(root, source: bytes, bindings_by_scope: dict) -> set[tuple[Node | None, str]]:
+    """Ignore writes to a const even when the parser accepts the invalid code."""
+    rebound = set()
+    for node in _walk_js_tree(root):
+        if node.type in ("assignment_expression", "augmented_assignment_expression"):
+            target = node.child_by_field_name("left")
+        elif node.type == "update_expression":
+            target = node.child_by_field_name("argument")
+        elif node.type == "for_in_statement" and node.child_by_field_name("kind") is None:
+            target = node.child_by_field_name("left")
+        else:
+            continue
+        if target is None or target.type not in ("identifier", "object_pattern", "array_pattern"):
+            continue
+        names: set[str] = set()
+        _js_collect_pattern_idents(target, source, names)
+        for name in names:
+            binding = _js_receiver_binding_scope(node, name, source, bindings_by_scope,
+                                                 for_property_alias=True)
+            rebound.add((binding, name))
+    return rebound
 
 
 def _ts_direct_callables(body, source: bytes):
@@ -8925,6 +8976,22 @@ def _extract_generic(
     js_receiver_bindings: dict = {}
     ts_callable_scopes = _TsCallableScopes() if config.ts_module == "tree_sitter_typescript" else None
     ts_property_receiver_bindings: dict = {}
+    ts_rebound_aliases = None
+
+    def ts_import_alias_at(binding, name: str, call) -> str | None:
+        nonlocal ts_rebound_aliases
+        initializer = _ts_import_alias_initializer(binding, name, source)
+        if initializer is None or initializer.end_byte > call.start_byte:
+            return None
+        imported_name = _read_text(initializer, source)
+        if _js_receiver_binding_scope(initializer, imported_name, source,
+                                      ts_property_receiver_bindings, for_property_alias=True) is not None:
+            return None
+        if ts_rebound_aliases is None:
+            ts_rebound_aliases = _ts_rebound_aliases(root, source, ts_property_receiver_bindings)
+        if (binding, name) in ts_rebound_aliases or (None, imported_name) in ts_rebound_aliases:
+            return None
+        return imported_name
     ts_property_receiver_types: dict[tuple[Node, str], tuple[int, str, bool] | None] = {}
     # PHP only: ordinal counter for anonymous closures, keyed by scope id
     # (parent_class_nid or stem). Stable across line-only edits (#3409).
@@ -13482,6 +13549,12 @@ def _extract_generic(
                         ts_callable_scopes.local_call_offsets.add(node.start_byte)
                 if ts_local_binding is not None and ts_callable_scopes is not None:
                     tgt_nid = ts_callable_scopes.bindings.get(ts_local_binding, {}).get(callee_name)
+                    if (tgt_nid is None and caller_nid in ts_callable_scopes.body_owners
+                            and node.type == "call_expression"
+                            and (imported_name := ts_import_alias_at(ts_local_binding, callee_name, node))):
+                        ts_callable_scopes.import_alias_calls.append(
+                            (caller_nid, imported_name, node.start_point[0] + 1)
+                        )
                 elif _python_defer or _java_defer or _csharp_defer or _kotlin_member_defer or _swift_defer or _js_member_defer or _cpp_member_defer or (_builtin_member_call and not php_builtin_self_call) or _lua_member_defer or is_scoped_call or (
                     is_member_call
                     and member_receiver
@@ -14370,6 +14443,7 @@ def _extract_generic(
             for nid, body in ts_callable_scopes.body_owners.items()
         }
         result["_ts_local_call_offsets"] = sorted(ts_callable_scopes.local_call_offsets)
+        result["_ts_import_alias_calls"] = ts_callable_scopes.import_alias_calls
     # Export the per-file field->type tables for the corpus member-call
     # resolvers (#3151): a field declared on a superclass in ANOTHER file can
     # only be typed once the whole graph is visible. Keyed by class label +

@@ -13326,7 +13326,8 @@ def extract(
         resolution_context_nodes=resolution_context_nodes,
         raw_calls=all_raw_calls,
         ts_callable_scopes={
-            path: (result["_ts_owned_callable_bodies"], result["_ts_local_call_offsets"])
+            path: (result["_ts_owned_callable_bodies"], result["_ts_local_call_offsets"],
+                   result.get("_ts_import_alias_calls", []))
             for path, result in zip(paths, per_file) if result and result.get("_ts_owned_callable_bodies")
         },
     )

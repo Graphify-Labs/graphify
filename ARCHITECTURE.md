@@ -188,6 +188,19 @@ module imports or bare cross-file call targets. Anonymous callbacks retain
 their enclosing caller. The extractor records inline method definitions and
 leaves returned aliases and calls through factory instances to separate analysis.
 
+Inside these indexed callable bodies, a bare call through `const alias = imported`
+uses the nearest lexical binding. The declaration must precede the call site in
+source, and the initializer must identify a module-level runtime import that
+resolves through explicit exports or re-exports to one indexed function. The
+edge retains the calling body's node and call location, even inside an anonymous
+callback. Re-export resolution follows module-level runtime bindings, so a
+type-only import or an alias in an unrelated function cannot supply the target.
+Shadowed, reassigned, and dynamic bindings stay unresolved, and the local alias
+is never registered as a module-wide alias. JS/TS symbol resolution
+bypasses the per-file AST cache for these caller formats. When only the target
+changes, use `graphify extract <root> --force` to refresh an unchanged caller's
+persisted call edges.
+
 TypeScript also resolves a call through a local `const` initialized from one
 property of an explicitly typed parameter, including calls inside a closure.
 The parameter's annotation can be an object literal or a non-generic object
