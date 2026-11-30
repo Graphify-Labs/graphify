@@ -5,7 +5,7 @@ Full release notes with details on each version: [GitHub Releases](https://githu
 ## Unreleased
 
 ### Extractor fixes
-- **swift** a local whose name is a declaration modifier (`prefix`, `open`, `public`, …) used after `return` in a `switch` case body is no longer read as a modifier, so the file extracts fully instead of stopping at a syntax-parse error (#5006).
+- **swift** a local whose name is a declaration modifier (`prefix`, `open`, `public`, …) used after `return` in a `switch` case body is no longer read as a modifier, so the file extracts fully instead of stopping at a syntax-parse error (#5006). The wrap is applied only inside a `switch` case, and a file that already parses is extracted from the first tree instead of being parsed twice.
 
 ## 0.9.123 (2026-11-28)
 

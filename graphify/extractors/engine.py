@@ -8484,12 +8484,16 @@ def _extract_generic(
     path: Path, config: LanguageConfig, *, source_override: bytes | None = None,
     scan_root: Path | None = None,
     preserve_call_sites: bool = False,
+    tree=None,
 ) -> dict:
     """Generic AST extractor driven by LanguageConfig.
 
     ``source_override`` parses the given bytes instead of reading ``path``, while
     still keying nodes/edges off ``path``. Lets container formats (e.g. Vue SFCs)
     mask the wrapper and parse just the embedded ``<script>``.
+    ``tree`` reuses a tree already parsed from the exact source this function
+    would otherwise parse (after the trailing-newline pad below). Callers that
+    pass ``tree`` must pass that same padded source as ``source_override``.
     """
     parser, parser_error = _get_parser(config.ts_module, config.ts_language_fn)
     if parser_error is not None:
@@ -8505,7 +8509,9 @@ def _extract_generic(
         # char is added only if the original file does not end with it.
         if source and not source.endswith(b"\n"):
             source = source + b"\n"
-        tree = parser.parse(source)
+            tree = None
+        if tree is None:
+            tree = parser.parse(source)
         root = tree.root_node
     except Exception as e:
         return {"nodes": [], "edges": [], "error": str(e)}

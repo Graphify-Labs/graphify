@@ -12,7 +12,7 @@ from pathlib import Path
 
 import pytest
 
-from graphify.extract import extract_swift
+from graphify.extract import extract_swift, _swift_switch_modifier_ranges
 
 # Contextual modifiers that tree-sitter-swift 0.7.4 misreads after `return`
 # in a switch case when the next token is an operator or a member access.
@@ -161,3 +161,94 @@ func f(kind: Int) -> String {
 """
     result = _extract_one(tmp_path, source)
     assert result.get("parse_errors") is not None
+
+
+def test_clean_swift_file_is_parsed_once(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # A file that already parses must not pay a second tree-sitter parse
+    # just to decide that the normalizer has nothing to do.
+    from tree_sitter import Parser
+
+    calls = {"n": 0}
+    original = Parser.parse
+
+    def wrapped(self, *args, **kwargs):
+        calls["n"] += 1
+        return original(self, *args, **kwargs)
+
+    monkeypatch.setattr(Parser, "parse", wrapped)
+    source = """let prefix = "x"
+func f() -> String {
+    return prefix + "a"
+}
+"""
+    result = _extract_one(tmp_path, source)
+    assert result.get("parse_errors") is None
+    assert "f()" in _labels(result)
+    assert calls["n"] == 1
+
+
+def test_rewritten_switch_file_is_not_parsed_a_third_time(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tree_sitter import Parser
+
+    calls = {"n": 0}
+    original = Parser.parse
+
+    def wrapped(self, *args, **kwargs):
+        calls["n"] += 1
+        return original(self, *args, **kwargs)
+
+    monkeypatch.setattr(Parser, "parse", wrapped)
+    result = _extract_one(tmp_path, _switch_source("prefix", 'return prefix + "a"'))
+    assert result.get("parse_errors") is None
+    # One parse of the original (errors), one parse of the rewrite (clean);
+    # the clean tree is reused by the extractor.
+    assert calls["n"] == 2
+
+
+def test_non_switch_parse_error_with_modifier_ident_is_not_rewritten(tmp_path: Path) -> None:
+    # `prefix` under an ERROR node outside any switch must not be wrapped,
+    # even when wrapping would make this particular file parse cleanly.
+    source = """let prefix = "x"
+func f() {
+    foo(
+        return prefix + "a"
+    )
+}
+"""
+    result = _extract_one(tmp_path, source)
+    assert result.get("parse_errors") is not None
+
+
+def test_ranges_ignore_modifier_outside_switch_when_file_also_has_switch() -> None:
+    from tree_sitter import Language, Parser
+    import tree_sitter_swift as ts_swift
+
+    source = """let prefix = "x"
+func f(kind: Int) -> String {
+    switch kind {
+    case 0:
+        return prefix + "a"
+    default:
+        return "z"
+    }
+}
+func g() {
+    foo(
+        return prefix + "a"
+    )
+}
+"""
+    raw = source.encode("utf-8")
+    tree = Parser(Language(ts_swift.language())).parse(raw)
+    spans = _swift_switch_modifier_ranges(tree.root_node, raw)
+    texts = [raw[s:e].decode("utf-8") for s, e in spans]
+    assert texts == ["prefix"]
+    needle = 'return prefix + "a"'
+    switch_prefix = source.find(needle)
+    non_switch_prefix = source.find(needle, switch_prefix + 1)
+    assert len(spans) == 1
+    assert spans[0][0] == switch_prefix + len("return ")
+    assert non_switch_prefix != -1
+    assert not (spans[0][0] <= non_switch_prefix < spans[0][1])
