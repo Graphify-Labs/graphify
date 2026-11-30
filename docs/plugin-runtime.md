@@ -237,6 +237,10 @@ Existing graph output and cache/provenance artifacts can be reused. Do not delet
 project data, `.graphifyrc`, provider credentials or custom integration settings
 as part of software migration.
 
+Migration status reports malformed JSON configuration sections with their
+locations and continues inspecting valid sections and other files. It does not
+print configuration values or modify the inspected files.
+
 ## Persistent integrations
 
 Native client hooks ship with the plugin. Persistent Git hooks, project
@@ -310,6 +314,16 @@ uv run --frozen python scripts/sync_plugin_manifests.py --check
 Commit the generated results during release preparation. The publication job
 checks them before building or uploading; it must fail on drift rather than
 silently rewrite the contents of an already tagged release.
+
+The sync script records generated Markdown paths and content hashes in
+`plugin/generated-skills.json`. It removes an obsolete file only when the previous
+inventory owns that path and the content still matches, with line endings
+normalized for Windows checkouts. Custom Markdown files are preserved and do not
+count as drift; modified obsolete files are also preserved. A missing or invalid
+inventory disables cleanup for that run. Current generated files are still
+regenerated from their canonical sources. Linked generated output paths are
+refused before writing, and `--check` never writes or removes files. The updated
+inventory is saved only after cleanup succeeds, so failed removals can be retried.
 
 The public plugin tests cover failure-safe runtime activation, profile selection,
 source isolation, owned cleanup, migration preservation, multi-project MCP tools

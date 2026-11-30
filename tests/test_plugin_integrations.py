@@ -57,6 +57,76 @@ def test_migration_inventory_never_exposes_credentials(tmp_path, monkeypatch):
     assert config.read_text().count("sensitive") == 1
 
 
+@pytest.mark.parametrize("data, section, reason", [
+    (None, "hooks", "JSON root must be an object"),
+    (["private-config-value"], "hooks", "JSON root must be an object"),
+    ({"mcpServers": ["private-config-value"]}, "mcp", "mcpServers must be an object"),
+    ({"mcpServers": {"broken": None}}, "mcp", "MCP server entry must be an object"),
+    ({"hooks": ["private-config-value"]}, "hooks", "hooks must be an object"),
+    ({"hooks": {"PreToolUse": None}}, "hooks", "Hook event entries must be an array"),
+    ({"hooks": {"PreToolUse": [None]}}, "hooks", "Hook entry must be an object"),
+    ({"hooks": {"PreToolUse": [{"hooks": None}]}}, "hooks", "Hook commands must be an array"),
+    ({"hooks": {"PreToolUse": [{"hooks": [None]}]}}, "hooks", "Hook command must be an object"),
+    ({"hooks": {"PreToolUse": [{"hooks": [{"command": ["private-config-value"]}]}]}},
+     "hooks", "Hook command value must be a string"),
+])
+def test_migration_status_reports_invalid_shapes_without_crashing_or_mutating(
+    data, section, reason, tmp_path, monkeypatch, capsys,
+):
+    module = integration_module()
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    monkeypatch.setattr(module.shutil, "which", lambda name: None)
+    project = tmp_path / "project"
+    project.mkdir()
+    config = project / ".mcp.json"
+    config.write_text(json.dumps(data), encoding="utf-8")
+    sibling = project / ".claude" / "settings.json"
+    sibling.parent.mkdir()
+    sibling.write_text(json.dumps({"mcpServers": {"valid": {"command": "graphify-mcp"}}}),
+                       encoding="utf-8")
+    before = {path: path.read_bytes() for path in (config, sibling)}
+    home = tmp_path / "runtime"
+    monkeypatch.setenv("GRAPHIFY_PLUGIN_HOME", str(home))
+    monkeypatch.setenv("GRAPHIFY_PLUGIN_PROJECT", str(project))
+
+    assert module.main(["migration", "status"]) == 0
+    captured = capsys.readouterr()
+    inventory = json.loads(captured.out)
+    assert any(entry.get("path") == str(config) and entry.get("review") == reason
+               for entry in inventory[section])
+    assert {"path": str(sibling), "server": "valid"} in inventory["mcp"]
+    assert "private-config-value" not in captured.out + captured.err
+    assert {path: path.read_bytes() for path in before} == before
+    assert not home.exists()
+
+
+def test_migration_inventory_keeps_valid_siblings_inside_malformed_sections(tmp_path, monkeypatch):
+    module = integration_module()
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    monkeypatch.setattr(module.shutil, "which", lambda name: None)
+    project = tmp_path / "project"
+    project.mkdir()
+    config = project / ".mcp.json"
+    data = {
+        "mcpServers": {"broken": None, "valid": {"command": "graphify-mcp",
+                                                "env": {"API_KEY": "private-config-value"}}},
+        "hooks": {"BrokenEvent": None, "PreToolUse": [None, {"hooks": [
+            None, {"command": ["private-config-value"]},
+            {"command": "graphify hook-guard search"},
+        ]}]},
+    }
+    config.write_text(json.dumps(data), encoding="utf-8")
+    before = config.read_bytes()
+
+    inventory = module.migration_inventory(project)
+
+    assert {"path": str(config), "server": "valid"} in inventory["mcp"]
+    assert {"path": str(config), "event": "PreToolUse", "entry": 1} in inventory["hooks"]
+    assert sum("review" in item for item in inventory["hooks"]) == 4
+    assert "private-config-value" not in json.dumps(inventory)
+    assert config.read_bytes() == before
+
+
 def test_migration_removes_only_explicit_graphify_entry_and_keeps_backup(tmp_path):
     module = integration_module()
     config = tmp_path / ".mcp.json"

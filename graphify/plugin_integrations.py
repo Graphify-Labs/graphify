@@ -112,13 +112,51 @@ def migration_inventory(project: Path) -> dict:
         except (OSError, ValueError):
             result["hooks"].append({"path": str(path), "review": "unreadable JSON"})
             continue
-        for name, value in config.get("mcpServers", {}).items():
+        if not isinstance(config, dict):
+            result["hooks"].append({"path": str(path), "review": "JSON root must be an object"})
+            continue
+        servers = config.get("mcpServers", {})
+        if not isinstance(servers, dict):
+            result["mcp"].append({"path": str(path), "review": "mcpServers must be an object"})
+            servers = {}
+        for name, value in servers.items():
+            if not isinstance(value, dict):
+                result["mcp"].append({"path": str(path), "server": name,
+                                      "review": "MCP server entry must be an object"})
+                continue
             if _is_graphify_server(value):
                 result["mcp"].append({"path": str(path), "server": name})
-        for event, entries in config.get("hooks", {}).items():
+        hooks = config.get("hooks", {})
+        if not isinstance(hooks, dict):
+            result["hooks"].append({"path": str(path), "review": "hooks must be an object"})
+            continue
+        for event, entries in hooks.items():
+            event_location = {"path": str(path), "event": event}
+            if not isinstance(entries, list):
+                result["hooks"].append({**event_location, "review": "Hook event entries must be an array"})
+                continue
             for index, entry in enumerate(entries):
-                if any("graphify" in str(hook.get("command", "")) for hook in entry.get("hooks", [])):
-                    result["hooks"].append({"path": str(path), "event": event, "entry": index})
+                entry_location = {**event_location, "entry": index}
+                if not isinstance(entry, dict):
+                    result["hooks"].append({**entry_location, "review": "Hook entry must be an object"})
+                    continue
+                commands = entry.get("hooks", [])
+                if not isinstance(commands, list):
+                    result["hooks"].append({**entry_location, "review": "Hook commands must be an array"})
+                    continue
+                has_graphify = False
+                for hook_index, hook in enumerate(commands):
+                    hook_location = {**entry_location, "hook": hook_index}
+                    if not isinstance(hook, dict):
+                        result["hooks"].append({**hook_location, "review": "Hook command must be an object"})
+                        continue
+                    command = hook.get("command", "")
+                    if not isinstance(command, str):
+                        result["hooks"].append({**hook_location, "review": "Hook command value must be a string"})
+                        continue
+                    has_graphify |= "graphify" in command
+                if has_graphify:
+                    result["hooks"].append(entry_location)
     for base in (Path.home() / ".codex", project / ".codex"):
         config = base / "config.toml"
         if config.exists() and "graphify" in config.read_text(encoding="utf-8"):

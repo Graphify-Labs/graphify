@@ -3,18 +3,69 @@ from __future__ import annotations
 
 import argparse
 import ast
+import hashlib
 import json
 import logging
 import re
 import sys
 import tomllib
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 LOG = logging.getLogger("graphify.plugin.sync")
+SKILL_INVENTORY = Path("plugin/generated-skills.json")
+
+
+def _skill_digest(content: str) -> str:
+    """Match read_text's newline normalization, including Windows checkouts."""
+    normalized = content.replace("\r\n", "\n").replace("\r", "\n")
+    return hashlib.sha256(normalized.encode("utf-8")).hexdigest()
+
+
+def _unaliased_path(path: Path, repo: Path) -> bool:
+    """Reject file links, linked ancestors and Windows junction aliases."""
+    try:
+        if not path.is_relative_to(repo) or path.is_symlink():
+            return False
+        for parent in path.parents:
+            if parent == repo:
+                break
+            if parent.is_symlink():
+                return False
+        return path.resolve() == path
+    except (OSError, RuntimeError):
+        return False
+
+
+def _previous_skill_files(repo: Path) -> dict[Path, str]:
+    """A directory or generated-looking header does not establish ownership."""
+    try:
+        inventory = json.loads((repo / SKILL_INVENTORY).read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return {}
+    except (OSError, UnicodeError, json.JSONDecodeError):
+        LOG.warning("Cannot read generated-skill inventory; obsolete-file cleanup is disabled")
+        return {}
+    if not isinstance(inventory, dict) or type(inventory.get("schema")) is not int \
+            or inventory["schema"] != 1 or not isinstance(inventory.get("files"), dict):
+        LOG.warning("Invalid generated-skill inventory; obsolete-file cleanup is disabled")
+        return {}
+    owned = {}
+    for relative, digest in inventory["files"].items():
+        if not isinstance(relative, str) or "\\" in relative or ":" in relative or "\0" in relative \
+                or not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest):
+            LOG.warning("Ignoring an invalid generated-skill ownership entry")
+            continue
+        path = PurePosixPath(relative)
+        if path.parts[:2] != ("skills", "graphify") or path.suffix != ".md" \
+                or ".." in path.parts or path.as_posix() != relative:
+            LOG.warning("Ignoring an out-of-scope generated-skill ownership entry")
+            continue
+        owned[repo.joinpath(*path.parts)] = digest
+    return owned
 
 
 def read_package_version(pyproject_path: Path | None = None) -> str:
@@ -61,7 +112,7 @@ def capability_inventory(repo: Path) -> dict:
             "console_scripts": package.get("scripts", {}),
             "python_module_entry_points": executable_modules,
             "python_package_modules": modules,
-            "optional_extras": sorted(set(package["optional-dependencies"]) - {"all"}),
+            "optional_extras": sorted(set(package.get("optional-dependencies", {})) - {"all"}),
             "entry_points": ["cli", "python", "mcp", "manage"],
             "clients": ["claude", "codex"], "shells": ["posix", "powershell"]}
 
@@ -140,25 +191,54 @@ def generated_files(version: str | None = None, root: Path | None = None) -> dic
     emit("plugin/capabilities.json", inventory)
     for artifact in render_plugin():
         output[repo / artifact.path] = artifact.content
+    emit(SKILL_INVENTORY.as_posix(), {"schema": 1, "files": {
+        path.relative_to(repo).as_posix(): _skill_digest(content)
+        for path, content in sorted(output.items())
+        if path.is_relative_to(repo / "skills" / "graphify") and path.suffix == ".md"
+    }})
     return output
 
 
 def sync_manifests(version: str | None = None, root: Path | None = None, *, check: bool = False) -> list[Path]:
-    repo = root or ROOT
+    repo = (root or ROOT).resolve()
     generated = generated_files(version, repo)
+    for path in generated:
+        if not _unaliased_path(path, repo):
+            raise ValueError(f"Refusing a linked generated output: {path.relative_to(repo)}")
+    owned = _previous_skill_files(repo)
     stale = []
-    for path, content in generated.items():
-        if not path.exists() or path.read_text(encoding="utf-8") != content:
+
+    def sync_file(path: Path, content: str) -> None:
+        try:
+            current = path.read_text(encoding="utf-8")
+        except (FileNotFoundError, UnicodeError):
+            current = None
+        if current != content:
             stale.append(path)
             if not check:
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_text(content, encoding="utf-8", newline="\n")
-    expected = set(generated)
-    for path in (repo / "skills" / "graphify").rglob("*.md"):
-        if path not in expected:
-            stale.append(path)
-            if not check:
-                path.unlink()
+
+    inventory_path = repo / SKILL_INVENTORY
+    for path, content in generated.items():
+        if path != inventory_path:
+            sync_file(path, content)
+    for path, digest in owned.items():
+        if path in generated or not _unaliased_path(path, repo) or not path.is_file():
+            continue
+        try:
+            if _skill_digest(path.read_text(encoding="utf-8")) != digest:
+                LOG.warning("Preserving modified obsolete generated skill: %s", path.relative_to(repo))
+                continue
+        except (OSError, UnicodeError):
+            LOG.warning("Preserving unreadable obsolete generated skill: %s", path.relative_to(repo))
+            continue
+        stale.append(path)
+        if not check:
+            LOG.debug("Removing unchanged obsolete generated skill: %s", path.relative_to(repo))
+            path.unlink()
+    # A failed cleanup must retain its old ownership record for a later retry.
+    sync_file(inventory_path, generated[inventory_path])
     return stale
 
 
