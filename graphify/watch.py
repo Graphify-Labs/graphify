@@ -312,10 +312,14 @@ def _id_collision_partners(
 _BARREL_IMPORT_RELATIONS = frozenset({"imports", "imports_from", "re_exports"})
 
 # `export * from`, `export * as ns from`, `export { a, b as c } from`,
-# `export type { T } from`. Over-matching (e.g. inside a comment) only widens
-# the re-extraction; it never adds an edge.
+# `export type { T } from`, with whitespace or comments between the tokens.
+# Over-matching (e.g. inside a comment) only widens the re-extraction; it
+# never adds an edge.
+_JS_GAP = r"(?:\s|/\*[\s\S]*?\*/|//[^\n]*)*"
 _JS_REEXPORT_RE = re.compile(
-    r"\bexport\s+(?:type\s+)?(?:\*(?:\s*as\s+[\w$]+)?|\{[^}]*\})\s*from\s*['\"]"
+    rf"\bexport{_JS_GAP}(?:type\b{_JS_GAP})?"
+    rf"(?:\*{_JS_GAP}(?:as\b{_JS_GAP}[\w$]+{_JS_GAP})?|\{{[^}}]*\}}{_JS_GAP})"
+    rf"from{_JS_GAP}['\"]"
 )
 
 
