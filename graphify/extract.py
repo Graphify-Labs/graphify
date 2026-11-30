@@ -7257,9 +7257,9 @@ def _resolve_typescript_member_calls(
         callee = rc.get("callee")
         caller = rc.get("caller_nid")
         property_path = rc.get("_ts_property_path")
-        if not (receiver or property_path) or not callee or not caller:
-            continue
         property_receiver = rc.get("_ts_property_receiver")
+        if not (receiver or property_path or property_receiver) or not callee or not caller:
+            continue
         property_file = None
         if property_path is not None:
             hit = property_path_receiver(property_path, caller)
@@ -7341,6 +7341,9 @@ def _resolve_typescript_member_calls(
         if len(visible) != 1:
             continue
         type_nid = visible[0]
+        if (rc.get("_ts_destructured_method")
+                and callee not in node_by_id[type_nid].get("_ts_required_direct_methods", ())):
+            continue
         method_nid = method_exact.get((type_nid, str(callee)))
         exact = method_nid is not None
         if (property_receiver is None and not exact
@@ -13326,9 +13329,10 @@ def extract(
         resolution_context_nodes=resolution_context_nodes,
         raw_calls=all_raw_calls,
         ts_callable_scopes={
-            path: (result["_ts_owned_callable_bodies"], result["_ts_local_call_offsets"],
+            path: (result.get("_ts_owned_callable_bodies", {}), result.get("_ts_local_call_offsets", []),
                    result.get("_ts_import_alias_calls", []))
-            for path, result in zip(paths, per_file) if result and result.get("_ts_owned_callable_bodies")
+            for path, result in zip(paths, per_file)
+            if result and (result.get("_ts_owned_callable_bodies") or result.get("_ts_local_call_offsets"))
         },
     )
 
