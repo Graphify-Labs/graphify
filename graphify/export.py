@@ -1247,6 +1247,17 @@ def to_obsidian(
     return node_notes_written + community_notes_written
 
 
+def _valid_canvas_weight(raw: object) -> float:
+    """Coerce an edge weight to a finite float, defaulting to 1.0 on invalid input."""
+    if raw is None or isinstance(raw, bool):
+        return 1.0
+    try:
+        w = float(raw)  # type: ignore[arg-type]
+    except (TypeError, ValueError, OverflowError):
+        return 1.0
+    return w if math.isfinite(w) else 1.0
+
+
 def to_canvas(
     G: nx.Graph,
     communities: dict[int, list[str]],
@@ -1407,9 +1418,9 @@ def to_canvas(
     for u, v, edata in G.edges(data=True):
         u, v = edata.get("_src", u), edata.get("_tgt", v)
         if u in all_canvas_nodes and v in all_canvas_nodes:
-            weight = edata.get("weight", 1.0)
-            relation = edata.get("relation", "")
-            conf = edata.get("confidence", "EXTRACTED")
+            weight = _valid_canvas_weight(edata.get("weight", 1.0))
+            relation = edata.get("relation") or ""
+            conf = edata.get("confidence") or "EXTRACTED"
             label = f"{relation} [{conf}]" if relation else f"[{conf}]"
             all_edges_weighted.append((weight, u, v, label))
 
