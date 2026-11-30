@@ -1081,10 +1081,22 @@ _GRAPHIFY_INSTALLED_ROOT_FILES = frozenset({
 })
 
 
-def _is_installed_graphify_file(path: "Path") -> bool:
-    """True for a single file `graphify install` wrote into the project (#4057)."""
+def _is_installed_graphify_file(
+    path: "Path", relative_parts: "tuple[str, ...] | None" = None
+) -> bool:
+    """True for a single file `graphify install` wrote into the project (#4057).
+
+    The two-component root files are written at the project root only, so a
+    same-named file deeper in the tree is the user's, not an installed copy
+    (#5443). Callers pass *relative_parts* (the path's components below the
+    scan root) to make that distinction; without it only the suffix is matched.
+    """
     parts = path.parts
-    return parts[-3:] in _GRAPHIFY_INSTALLED_FILES or parts[-2:] in _GRAPHIFY_INSTALLED_ROOT_FILES
+    if parts[-3:] in _GRAPHIFY_INSTALLED_FILES:
+        return True
+    if parts[-2:] not in _GRAPHIFY_INSTALLED_ROOT_FILES:
+        return False
+    return relative_parts is None or tuple(relative_parts) == parts[-2:]
 
 # Files a coverage tool writes into its own output dir. Any one of them is proof
 # the directory is generated: lcov (lcov.info), nyc/Istanbul (coverage-final.json,
@@ -2097,7 +2109,7 @@ def ignored_predicate(
             rel_parts = path.relative_to(root).parts
         except ValueError:
             return False  # outside the scan root: detect() never considered it
-        if path.name in _SKIP_FILES or _is_installed_graphify_file(path):
+        if path.name in _SKIP_FILES or _is_installed_graphify_file(path, rel_parts):
             return True
         # Noise-dir pruning: os.walk never descends these, so anything beneath
         # one is excluded from the corpus regardless of ignore patterns.
@@ -2364,7 +2376,11 @@ def detect(root: Path, *, follow_symlinks: bool | None = None, google_workspace:
                 if fname in _SKIP_FILES and not is_resolution_input(fname):
                     continue
                 p = dp / fname
-                if _is_installed_graphify_file(p):
+                try:
+                    relative_parts = p.relative_to(root).parts
+                except ValueError:
+                    relative_parts = ()
+                if _is_installed_graphify_file(p, relative_parts):
                     continue
                 if p not in seen:
                     seen.add(p)

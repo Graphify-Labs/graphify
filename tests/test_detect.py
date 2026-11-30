@@ -2575,6 +2575,33 @@ def test_detect_keeps_a_user_authored_dsh_hooks_json(tmp_path):
     assert ".dsh/hooks.json" in collected
 
 
+def test_detect_keeps_a_nested_dsh_overlay(tmp_path):
+    """`graphify install` writes the overlay only at the project root, so a
+    same-named file deeper in the tree is the user's and stays in the corpus
+    (#5443)."""
+    nested = tmp_path / "examples" / "site" / ".dsh" / "graphify.cordis.yml"
+    nested.parent.mkdir(parents=True)
+    nested.write_text("- insert: []\n", encoding="utf-8")
+    root_overlay = tmp_path / ".dsh" / "graphify.cordis.yml"
+    root_overlay.parent.mkdir()
+    root_overlay.write_text("- insert: []\n", encoding="utf-8")
+
+    found = _all_detected(detect(tmp_path))
+    assert any(f.endswith("/examples/site/.dsh/graphify.cordis.yml") for f in found), found
+    assert not any(
+        f.endswith("/.dsh/graphify.cordis.yml") and "/examples/" not in f for f in found
+    ), found
+
+    ignored = detect_mod.ignored_predicate(tmp_path)
+    assert not ignored(nested)
+    assert ignored(root_overlay)
+
+    from graphify.extract import collect_files
+    collected = {p.relative_to(tmp_path).as_posix() for p in collect_files(tmp_path)}
+    assert "examples/site/.dsh/graphify.cordis.yml" in collected
+    assert ".dsh/graphify.cordis.yml" not in collected
+
+
 def test_detect_keeps_files_named_like_graphify_installs(tmp_path):
     """The single-file rule matches the holder dir plus the exact path, never a
     bare graphify.md/graphify.js, and leaves the user's other rules alone."""

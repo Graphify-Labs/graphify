@@ -17,6 +17,7 @@ from pathlib import Path
 
 import pytest
 
+import graphify.install as install_mod
 from graphify.install import (
     _DSH_BRIDGE_PACKAGE,
     _DSH_BRIDGE_VERSION,
@@ -28,7 +29,12 @@ from graphify.install import (
 BRIDGE = f"{_DSH_BRIDGE_PACKAGE}@{_DSH_BRIDGE_VERSION}"
 
 
-def _add_bridge(home: Path, profile: str = "web", version: str = _DSH_BRIDGE_VERSION) -> None:
+def _add_bridge(
+    home: Path,
+    profile: str = "web",
+    version: str = _DSH_BRIDGE_VERSION,
+    peers: "dict[str, str] | None" = None,
+) -> None:
     """Materialize a dsh profile with the bridge declared AND installed on disk."""
     base = home / "profiles" / profile
     package = base / "node_modules" / "@deepseek-ai" / "dsh-hooks-claude-code"
@@ -36,9 +42,10 @@ def _add_bridge(home: Path, profile: str = "web", version: str = _DSH_BRIDGE_VER
     (base / "package.json").write_text(
         json.dumps({"dependencies": {_DSH_BRIDGE_PACKAGE: version}}), encoding="utf-8"
     )
-    (package / "package.json").write_text(
-        json.dumps({"name": _DSH_BRIDGE_PACKAGE, "version": version}), encoding="utf-8"
-    )
+    manifest = {"name": _DSH_BRIDGE_PACKAGE, "version": version}
+    if peers is not None:
+        manifest["peerDependencies"] = peers
+    (package / "package.json").write_text(json.dumps(manifest), encoding="utf-8")
 
 
 def _add_profile(home: Path, profile: str) -> None:
@@ -56,6 +63,10 @@ def scratch(tmp_path, monkeypatch):
     project = tmp_path / "project"
     project.mkdir()
     monkeypatch.chdir(project)
+    # The host's `dsh`, if any, must not decide these tests: probe results are
+    # pinned per test, and a pinned bridge is accepted when the runtime is
+    # unknown.
+    monkeypatch.setattr(install_mod, "_dsh_runtime_version", lambda: None)
     _add_bridge(dsh_home)
     return project, dsh_home
 
@@ -68,6 +79,7 @@ def bare_scratch(tmp_path, monkeypatch):
     project = tmp_path / "project"
     project.mkdir()
     monkeypatch.chdir(project)
+    monkeypatch.setattr(install_mod, "_dsh_runtime_version", lambda: None)
     return project, dsh_home
 
 
@@ -488,6 +500,7 @@ def _fake_dsh(tmp_path: Path, monkeypatch) -> None:
     exe = bin_dir / "dsh"
     exe.write_text(
         "#!/bin/sh\n"
+        'if [ "$1" = "--version" ]; then printf "%s\\n" "$FAKE_DSH_VERSION"; exit 0; fi\n'
         'printf "%s\\n" "$@" >> "$FAKE_DSH_LOG"\n'
         'profile="$3"\n'
         'dir="$DSH_HOME/profiles/$profile/node_modules/@deepseek-ai/dsh-hooks-claude-code"\n'
@@ -496,6 +509,7 @@ def _fake_dsh(tmp_path: Path, monkeypatch) -> None:
         encoding="utf-8",
     )
     exe.chmod(0o755)
+    monkeypatch.setenv("FAKE_DSH_VERSION", _DSH_BRIDGE_VERSION)
     monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
 
 
@@ -504,6 +518,12 @@ def _fake_dsh(tmp_path: Path, monkeypatch) -> None:
 requires_posix = pytest.mark.skipif(
     sys.platform == "win32", reason="the fake dsh shim is a POSIX shell script"
 )
+
+
+@requires_posix
+def test_runtime_probe_reads_the_running_dsh_version(tmp_path, monkeypatch):
+    _fake_dsh(tmp_path, monkeypatch)
+    assert install_mod._dsh_runtime_version() == _DSH_BRIDGE_VERSION
 
 
 def test_resolved_bridge_reports_the_installed_version(scratch, capsys):
@@ -573,12 +593,121 @@ def test_declared_bridge_without_an_installed_copy_is_not_resolved(bare_scratch,
     assert "bridge resolved" not in out
 
 
-def test_newer_bridge_than_the_pin_is_accepted(bare_scratch, capsys):
+def test_newer_bridge_needs_the_running_dsh_to_confirm_it(bare_scratch, capsys):
+    """A newer bridge may target a dsh line this runtime is not, and dsh
+    disables a bridge whose exact peers miss its line. Without a probe the
+    install must not call it usable (#5443)."""
     project, dsh_home = bare_scratch
     _add_bridge(dsh_home, version="0.2.4")
+
+    with pytest.raises(SystemExit) as error:
+        install("dsh", project=True, project_dir=project)
+
+    assert error.value.code == 2
+    out = capsys.readouterr().out
+    assert "bridge unconfirmed" in out
+    assert "0.2.4 is newer than the pinned" in out
+    assert "bridge resolved" not in out
+
+
+def test_newer_bridge_is_accepted_when_the_running_dsh_matches(bare_scratch, monkeypatch, capsys):
+    project, dsh_home = bare_scratch
+    _add_bridge(dsh_home, version="0.2.4",
+                peers={"@deepseek-ai/dsh-agent": "0.2.4"})
+    monkeypatch.setattr(install_mod, "_dsh_runtime_version", lambda: "0.2.4")
+
     install("dsh", project=True, project_dir=project)
+
     out = capsys.readouterr().out
     assert "dsh profile 'web' (installed 0.2.4)" in out
+    assert "bridge incompatible" not in out
+
+
+def test_newer_bridge_is_rejected_when_the_running_dsh_is_another_line(
+    bare_scratch, monkeypatch, capsys
+):
+    project, dsh_home = bare_scratch
+    _add_bridge(dsh_home, version="0.2.4",
+                peers={"@deepseek-ai/dsh-agent": "0.2.4"})
+    monkeypatch.setattr(install_mod, "_dsh_runtime_version", lambda: "0.2.3-alpha.3")
+
+    with pytest.raises(SystemExit) as error:
+        install("dsh", project=True, project_dir=project)
+
+    assert error.value.code == 2
+    out = capsys.readouterr().out
+    assert "bridge incompatible" in out
+    assert "0.2.4 requires" in out and "running dsh is 0.2.3-alpha.3" in out
+    assert "bridge resolved" not in out
+
+
+def test_pinned_bridge_is_rejected_when_the_running_dsh_is_another_line(
+    bare_scratch, monkeypatch, capsys
+):
+    """The pin is only right for the dsh line it targets; dsh disables it on
+    any other line instead of mounting it."""
+    project, dsh_home = bare_scratch
+    _add_bridge(dsh_home, peers={"@deepseek-ai/dsh-agent": _DSH_BRIDGE_VERSION})
+    monkeypatch.setattr(install_mod, "_dsh_runtime_version", lambda: "0.2.4")
+
+    with pytest.raises(SystemExit) as error:
+        install("dsh", project=True, project_dir=project)
+
+    assert error.value.code == 2
+    out = capsys.readouterr().out
+    assert "bridge incompatible" in out and "running dsh is 0.2.4" in out
+    assert "bridge resolved" not in out
+
+
+def test_dsh_bridge_requirements_use_engines_over_peers():
+    requirements = install_mod._dsh_bridge_requirements({
+        "engines": {"dsh": "0.2.3-alpha.3"},
+        "peerDependencies": {"@deepseek-ai/dsh-agent": "9.9.9"},
+    })
+    assert requirements == {"engines.dsh": "0.2.3-alpha.3"}
+
+
+def test_dsh_bridge_requirements_select_only_dsh_peers():
+    requirements = install_mod._dsh_bridge_requirements({
+        "peerDependencies": {
+            "@deepseek-ai/dsh-agent": "0.2.4",
+            "@deepseek-ai/dsh": "0.2.4",
+            "typescript": "^5",
+        },
+    })
+    assert requirements == {
+        "@deepseek-ai/dsh-agent": "0.2.4",
+        "@deepseek-ai/dsh": "0.2.4",
+    }
+
+
+def test_dsh_bridge_requirements_refuse_a_malformed_manifest():
+    """dsh refuses requirements it cannot validate, so graphify must too."""
+    assert install_mod._dsh_bridge_requirements({"peerDependencies": []}) is None
+    assert install_mod._dsh_bridge_requirements(
+        {"peerDependencies": {"@deepseek-ai/dsh-agent": 4}}
+    ) is None
+
+
+@pytest.mark.parametrize(("requirement", "version", "expected"), [
+    ("0.2.4", "0.2.4", True),
+    ("0.2.4", "0.2.3-alpha.3", False),
+    (">=0.2.3-alpha.2", "0.2.3-alpha.3", True),
+    (">0.2.3", "0.2.3", False),
+    ("<0.3.0", "0.2.9", True),
+    ("~0.2.3", "0.2.4", True),
+    ("~0.2.3", "0.3.0", False),
+    ("^0.2.3", "0.2.4", True),
+    ("^0.2.3", "0.3.0", False),
+    ("^0.0.3", "0.0.4", False),
+    ("*", "9.9.9", True),
+    ("workspace:*", "0.2.3-alpha.3", True),
+    ("1.2.3 || 2.0.0", "2.0.0", True),
+    ("1.2.3 || 2.0.0", "3.0.0", False),
+    ("file:../bridge", "0.2.3", None),
+])
+def test_dsh_requirement_satisfied(requirement, version, expected):
+    assert install_mod._dsh_requirement_satisfied(version, requirement) == expected
 
 
 @requires_posix

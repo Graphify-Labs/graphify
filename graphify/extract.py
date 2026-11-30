@@ -14914,6 +14914,15 @@ def collect_files(target: Path, *, follow_symlinks: bool = False, root: Path | N
     def _ignored(p: Path) -> bool:
         return bool(patterns and _is_ignored(p, ignore_root, patterns, _cache=ignore_cache))
 
+    def _installed(p: Path) -> bool:
+        # Root-written files are excluded only at the scan root, never by suffix
+        # alone: a same-named nested file is the user's (#5443).
+        try:
+            relative_parts = p.relative_to(containment_root).parts
+        except ValueError:
+            relative_parts = ()
+        return _is_installed_graphify_file(p, relative_parts)
+
     if not follow_symlinks:
         # The old rglob filter rejected paths with a noise component anywhere,
         # including components of target itself — preserve that.
@@ -14934,7 +14943,7 @@ def collect_files(target: Path, *, follow_symlinks: bool = False, root: Path | N
             for fname in filenames:
                 p = dp / fname
                 suffix = p.suffix
-                if (suffix in _EXTENSIONS or suffix.lower() in _EXTENSIONS) and not _ignored(p) and not _is_installed_graphify_file(p) and _resolves_under_root(p, containment_root):
+                if (suffix in _EXTENSIONS or suffix.lower() in _EXTENSIONS) and not _ignored(p) and not _installed(p) and _resolves_under_root(p, containment_root):
                     results.append(p)
         return sorted(results)
     # Walk with symlink following + cycle detection
@@ -14955,7 +14964,7 @@ def collect_files(target: Path, *, follow_symlinks: bool = False, root: Path | N
         for fname in filenames:
             p = dp / fname
             suffix = p.suffix
-            if (suffix in _EXTENSIONS or suffix.lower() in _EXTENSIONS) and not _ignored(p) and not _is_installed_graphify_file(p) and _resolves_under_root(p, containment_root):
+            if (suffix in _EXTENSIONS or suffix.lower() in _EXTENSIONS) and not _ignored(p) and not _installed(p) and _resolves_under_root(p, containment_root):
                 results.append(p)
     return sorted(results)
 

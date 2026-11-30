@@ -27,7 +27,7 @@ import tempfile
 import threading
 import time
 from pathlib import Path
-from typing import NoReturn
+from typing import NamedTuple, NoReturn
 
 if sys.platform == "win32":
     import msvcrt
@@ -2562,6 +2562,15 @@ _DSH_BRIDGE_OK = "ok"
 _DSH_BRIDGE_STALE = "stale"
 _DSH_BRIDGE_DECLARED = "declared"
 _DSH_BRIDGE_MISSING = "missing"
+_DSH_BRIDGE_INCOMPATIBLE = "incompatible"
+_DSH_BRIDGE_UNVERIFIED = "unverified"
+
+
+class _DshBridgeStatus(NamedTuple):
+    """One profile's bridge state and the phrase the reports print for it."""
+    state: str
+    version: str
+    reason: str = ""
 
 
 def _dsh_version_key(version: str) -> tuple[int, int, int, int, tuple[str, ...]] | None:
@@ -2587,6 +2596,172 @@ def _dsh_version_key(version: str) -> tuple[int, int, int, int, tuple[str, ...]]
     return (int(major), int(minor), int(patch), 0, parts)
 
 
+_NPM_VERSION = r"\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?"
+
+
+def _dsh_runtime_version() -> str | None:
+    """The running dsh's version, or None when `dsh --version` cannot be read.
+
+    dsh disables a plugin whose declared dsh requirements the running version
+    does not satisfy, so the bridge is only usable while its peers match this.
+    A missing or unlaunchable `dsh` is not an error: the caller then trusts the
+    pin alone.
+    """
+    exe = shutil.which("dsh")
+    if exe is None:
+        return None
+    command = [exe, "--version"]
+    if sys.platform == "win32" and exe.lower().endswith((".cmd", ".bat")):
+        command = [os.environ.get("COMSPEC", "cmd.exe"), "/c", *command]
+    try:
+        completed = subprocess.run(
+            command, capture_output=True, text=True, encoding="utf-8",
+            errors="replace", timeout=5,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if completed.returncode != 0:
+        return None
+    match = re.search(rf"\bv?({_NPM_VERSION})", completed.stdout)
+    return match.group(1) if match else None
+
+
+def _dsh_installed_bridge_manifest(profile_dir: Path) -> dict | None:
+    """The bridge manifest actually present in a profile's node_modules."""
+    manifest = (
+        profile_dir
+        / "node_modules"
+        / "@deepseek-ai"
+        / "dsh-hooks-claude-code"
+        / "package.json"
+    )
+    try:
+        data = json.loads(manifest.read_text(encoding="utf-8-sig"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _dsh_bridge_requirements(manifest: dict) -> "dict[str, str] | None":
+    """The dsh requirements dsh checks on a plugin, or None when unreadable.
+
+    Mirrors dsh's `unmetRequirements`: an own ``engines.dsh`` range decides
+    alone; otherwise every ``@deepseek-ai/dsh`` / ``@deepseek-ai/dsh-*`` peer is
+    a requirement. Malformed fields are refused rather than guessed - dsh
+    disables a plugin whose requirements it cannot validate.
+    """
+    if "engines" in manifest:
+        engines = manifest["engines"]
+        if not isinstance(engines, dict):
+            return None
+        if "dsh" in engines:
+            requirement = engines["dsh"]
+            return {"engines.dsh": requirement} if isinstance(requirement, str) else None
+    if "peerDependencies" not in manifest:
+        return {}
+    peers = manifest["peerDependencies"]
+    if not isinstance(peers, dict):
+        return None
+    requirements: dict[str, str] = {}
+    for name, requirement in peers.items():
+        if name != "@deepseek-ai/dsh" and not name.startswith("@deepseek-ai/dsh-"):
+            continue
+        if not isinstance(requirement, str):
+            return None
+        requirements[name] = requirement
+    return requirements
+
+
+def _dsh_requirement_satisfied(version: str, requirement: str) -> "bool | None":
+    """Whether *version* meets an npm range as dsh evaluates it.
+
+    dsh calls `semver.satisfies(runtime, range, {includePrerelease: true})`.
+    The forms dsh plugins declare are covered: `*`, an exact version,
+    comparators, `^`, `~`, space-separated AND and `||` alternatives. A form
+    this cannot evaluate returns None, so the caller reports the bridge as
+    unconfirmed instead of guessing either way.
+    """
+    got = _dsh_version_key(version)
+    if got is None:
+        return None
+    alternatives = [alt.strip() for alt in requirement.split("||")]
+    if not alternatives or any(not alt for alt in alternatives):
+        return None
+    answers: list[bool] = []
+    for alternative in alternatives:
+        if " - " in alternative:
+            return None
+        answer = True
+        for token in alternative.split():
+            met = _dsh_comparator_satisfied(got, token)
+            if met is None:
+                return None
+            answer = answer and met
+        answers.append(answer)
+    return any(answers)
+
+
+def _dsh_comparator_satisfied(
+    got: tuple[int, int, int, int, tuple[str, ...]], token: str
+) -> "bool | None":
+    if token in ("*", "x", "X"):
+        return True
+    if token.startswith("workspace:"):
+        # dsh substitutes the running version for peer workspace specs; any
+        # other workspace form is unmet, as dsh treats it.
+        return True if token in ("workspace:^", "workspace:~", "workspace:*") else None
+    if token.startswith("^"):
+        return _dsh_caret_satisfied(got, token[1:])
+    if token.startswith("~"):
+        return _dsh_tilde_satisfied(got, token[1:])
+    match = re.fullmatch(r"(<=|>=|<|>|=)?\s*(.+)", token)
+    if not match:
+        return None
+    operator, raw = match.groups()
+    want = _dsh_version_key(raw)
+    if want is None:
+        return None
+    if operator == ">=":
+        return got >= want
+    if operator == ">":
+        return got > want
+    if operator == "<=":
+        return got <= want
+    if operator == "<":
+        return got < want
+    return got == want  # `=x.y.z` and a bare version
+
+
+def _dsh_caret_satisfied(
+    got: tuple[int, int, int, int, tuple[str, ...]], raw: str
+) -> "bool | None":
+    if raw in ("", "*", "x", "X"):
+        return True
+    want = _dsh_version_key(raw)
+    if want is None:
+        return None
+    major, minor, patch = want[0], want[1], want[2]
+    if major > 0:
+        upper = _dsh_version_key(f"{major + 1}.0.0")
+    elif minor > 0:
+        upper = _dsh_version_key(f"0.{minor + 1}.0")
+    else:
+        upper = _dsh_version_key(f"0.0.{patch + 1}")
+    return upper is not None and want <= got < upper
+
+
+def _dsh_tilde_satisfied(
+    got: tuple[int, int, int, int, tuple[str, ...]], raw: str
+) -> "bool | None":
+    if raw in ("", "*", "x", "X"):
+        return True
+    want = _dsh_version_key(raw)
+    if want is None:
+        return None
+    upper = _dsh_version_key(f"{want[0]}.{want[1] + 1}.0")
+    return upper is not None and want <= got < upper
+
+
 def _dsh_declared_bridge_spec(manifest: Path) -> str | None:
     """The spec a profile's package.json declares for the bridge, if any."""
     try:
@@ -2603,50 +2778,94 @@ def _dsh_declared_bridge_spec(manifest: Path) -> str | None:
     return None
 
 
-def _dsh_installed_bridge_version(profile_dir: Path) -> str | None:
-    """The bridge version actually present in a profile's node_modules."""
-    manifest = (
-        profile_dir
-        / "node_modules"
-        / "@deepseek-ai"
-        / "dsh-hooks-claude-code"
-        / "package.json"
-    )
-    try:
-        data = json.loads(manifest.read_text(encoding="utf-8-sig"))
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
-        return None
-    version = data.get("version") if isinstance(data, dict) else None
-    return version if isinstance(version, str) and version else None
-
-
-def _dsh_bridge_report() -> dict[str, tuple[str, str]]:
-    """Per dsh profile: (state, version) for the hook bridge.
+def _dsh_bridge_report() -> dict[str, _DshBridgeStatus]:
+    """Per dsh profile: whether dsh can mount the bridge, and the reason.
 
     A declared dependency is not a mounted plugin, so this reads the installed
     `package.json` rather than trusting the declaration: an old or half-installed
-    bridge is exactly the state that makes the guard silently inert.
+    bridge is exactly the state that makes the guard silently inert. A bridge
+    newer than the pin is not automatically usable either: dsh disables a
+    bridge whose declared dsh requirements the running version misses, so when
+    `dsh --version` answers, that is the check; when it does not, only the pin
+    itself is confirmed (#5443).
     """
-    report: dict[str, tuple[str, str]] = {}
+    report: dict[str, _DshBridgeStatus] = {}
+    runtime = _dsh_runtime_version()
+    pinned_key = _dsh_version_key(_DSH_BRIDGE_VERSION)
     for manifest in sorted((_dsh_home() / "profiles").glob("*/package.json")):
         name = manifest.parent.name
         spec = _dsh_declared_bridge_spec(manifest)
         if spec is None:
-            report[name] = (_DSH_BRIDGE_MISSING, "")
+            report[name] = _DshBridgeStatus(_DSH_BRIDGE_MISSING, "", "not declared")
             continue
-        installed = _dsh_installed_bridge_version(manifest.parent)
-        if installed is None:
-            report[name] = (_DSH_BRIDGE_DECLARED, spec)
+        installed_manifest = _dsh_installed_bridge_manifest(manifest.parent)
+        installed = installed_manifest.get("version") if installed_manifest else None
+        if not (isinstance(installed, str) and installed):
+            report[name] = _DshBridgeStatus(
+                _DSH_BRIDGE_DECLARED, spec,
+                "declared in package.json, not installed on disk",
+            )
             continue
         installed_key = _dsh_version_key(installed)
-        pinned_key = _dsh_version_key(_DSH_BRIDGE_VERSION)
         if installed_key is None or pinned_key is None:
-            report[name] = (_DSH_BRIDGE_DECLARED, installed)
-        elif installed_key < pinned_key:
-            report[name] = (_DSH_BRIDGE_STALE, installed)
+            report[name] = _DshBridgeStatus(
+                _DSH_BRIDGE_UNVERIFIED, installed,
+                f"{installed} is not a comparable version",
+            )
+            continue
+        if installed_key < pinned_key:
+            report[name] = _DshBridgeStatus(
+                _DSH_BRIDGE_STALE, installed,
+                f"{installed} is older than the pinned {_DSH_BRIDGE_VERSION}",
+            )
+            continue
+        if runtime is not None:
+            status = _dsh_compatibility_status(installed, installed_manifest, runtime)
+            report[name] = status
+            continue
+        if installed_key == pinned_key:
+            report[name] = _DshBridgeStatus(_DSH_BRIDGE_OK, installed, "usable")
         else:
-            report[name] = (_DSH_BRIDGE_OK, installed)
+            report[name] = _DshBridgeStatus(
+                _DSH_BRIDGE_UNVERIFIED, installed,
+                f"{installed} is newer than the pinned {_DSH_BRIDGE_VERSION}, "
+                "and the running dsh version is unknown",
+            )
     return report
+
+
+def _dsh_compatibility_status(
+    installed: str, manifest: dict, runtime: str
+) -> _DshBridgeStatus:
+    """Apply dsh's own requirements check to one installed bridge."""
+    requirements = _dsh_bridge_requirements(manifest)
+    if requirements is None:
+        return _DshBridgeStatus(
+            _DSH_BRIDGE_UNVERIFIED, installed,
+            f"{installed} declares dsh requirements graphify cannot validate",
+        )
+    unmet: dict[str, str] = {}
+    unknown: dict[str, str] = {}
+    for dependency, requirement in requirements.items():
+        satisfied = _dsh_requirement_satisfied(runtime, requirement)
+        if satisfied is None:
+            unknown[dependency] = requirement
+        elif not satisfied:
+            unmet[dependency] = requirement
+    if unknown:
+        rendered = ", ".join(f"{dep} {req}" for dep, req in sorted(unknown.items()))
+        return _DshBridgeStatus(
+            _DSH_BRIDGE_UNVERIFIED, installed,
+            f"{installed} declares dsh requirements graphify cannot evaluate "
+            f"({rendered}) against {runtime}",
+        )
+    if unmet:
+        rendered = ", ".join(f"{dep} {req}" for dep, req in sorted(unmet.items()))
+        return _DshBridgeStatus(
+            _DSH_BRIDGE_INCOMPATIBLE, installed,
+            f"{installed} requires {rendered}, but the running dsh is {runtime}",
+        )
+    return _DshBridgeStatus(_DSH_BRIDGE_OK, installed, "usable")
 
 
 # A profile name is read from a directory name and then becomes an argv word -
@@ -2655,27 +2874,18 @@ def _dsh_bridge_report() -> dict[str, tuple[str, str]]:
 _DSH_PROFILE_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*\Z")
 
 
-def _dsh_usable_profiles(report: dict[str, tuple[str, str]]) -> list[tuple[str, str]]:
-    """The profiles whose installed bridge is new enough to mount."""
-    return [(name, version) for name, (state, version) in report.items()
-            if state == _DSH_BRIDGE_OK]
+def _dsh_usable_profiles(
+    report: dict[str, _DshBridgeStatus]
+) -> list[tuple[str, str]]:
+    """The profiles whose installed bridge dsh can mount."""
+    return [(name, status.version) for name, status in report.items()
+            if status.state == _DSH_BRIDGE_OK]
 
 
-def _dsh_blocking_profiles(report: dict[str, tuple[str, str]]) -> list[str]:
+def _dsh_blocking_profiles(report: dict[str, _DshBridgeStatus]) -> list[str]:
     """The profiles whose installed bridge is not `ok`, so it cannot mount."""
-    return [name for name, (state, _version) in report.items()
-            if state != _DSH_BRIDGE_OK]
-
-
-def _dsh_bridge_detail(state: str, version: str) -> str:
-    """Why a profile cannot mount the pinned bridge, in one phrase."""
-    if state == _DSH_BRIDGE_STALE:
-        return f"{version} is older than the pinned {_DSH_BRIDGE_VERSION}"
-    if state == _DSH_BRIDGE_DECLARED:
-        return "declared in package.json, not installed on disk"
-    if state == _DSH_BRIDGE_MISSING:
-        return "not declared"
-    return "usable"
+    return [name for name, status in report.items()
+            if status.state != _DSH_BRIDGE_OK]
 
 
 def _dsh_activation_hint(profile: str | None = None) -> str:
@@ -2706,21 +2916,28 @@ def _report_dsh_bridge(
         _line("bridge resolved", f"dsh profile '{name}' (installed {version})")
     if not usable:
         _line("NOT ACTIVE", "no dsh profile resolves a mountable bridge")
-    for name, (state, version) in report.items():
-        if state == _DSH_BRIDGE_STALE:
-            _line("bridge stale", f"dsh profile '{name}' has {version}, older than the "
-                  f"pinned {_DSH_BRIDGE_VERSION}")
+    for name, status in report.items():
+        if status.state == _DSH_BRIDGE_STALE:
+            _line("bridge stale", f"dsh profile '{name}' has {status.reason}")
             print(f"  {'':<21}run: {_dsh_activation_hint(name)}")
-        elif state == _DSH_BRIDGE_DECLARED:
-            _line("bridge unverified", f"dsh profile '{name}' declares "
-                  f"{version or 'the bridge'} but has no installed copy")
+        elif status.state == _DSH_BRIDGE_DECLARED:
+            _line("bridge unverified", f"dsh profile '{name}' has the bridge declared "
+                  f"({status.version or 'a spec'}), with no installed copy")
             # `install` would install whatever the profile declares - possibly
             # the stale `latest` this report just called inert - so name the
             # pinned add that doctor uses instead.
             print(f"  {'':<21}run: {_dsh_activation_hint(name)}")
+        elif status.state == _DSH_BRIDGE_INCOMPATIBLE:
+            _line("bridge incompatible", f"dsh profile '{name}' has {status.reason}")
+            print(f"  {'':<21}dsh disables it at mount; install the bridge release")
+            print(f"  {'':<21}whose @deepseek-ai/dsh peers match the running dsh.")
+        elif status.state == _DSH_BRIDGE_UNVERIFIED:
+            _line("bridge unconfirmed", f"dsh profile '{name}' has {status.reason}")
+            print(f"  {'':<21}run `dsh --version`, then install the matching bridge")
+            print(f"  {'':<21}release, or install the pinned {_DSH_BRIDGE_SPEC}.")
     if not usable:
-        missing = [name for name, (state, _version) in report.items()
-                   if state == _DSH_BRIDGE_MISSING]
+        missing = [name for name, status in report.items()
+                   if status.state == _DSH_BRIDGE_MISSING]
         if missing:
             print("  add it to the profile you launch (`dsh --profile <name>`):")
             for name in missing:
@@ -2832,15 +3049,22 @@ def _dsh_repair_bridge() -> bool:
         return False
     repaired = True
     for name in blocking:
-        state, version = report[name]
+        status = report[name]
         if not _DSH_PROFILE_NAME.match(name):
             print(f"  cannot repair    ->  profile name {name!r} is not a plain path "
                   "segment; add the bridge to it by hand", file=sys.stderr)
             repaired = False
             continue
-        reason = _dsh_bridge_detail(state, version)
+        if status.state in (_DSH_BRIDGE_INCOMPATIBLE, _DSH_BRIDGE_UNVERIFIED):
+            # Neither state is a fault the pin can repair: dsh would disable the
+            # pin on a different line too, and an unconfirmed newer bridge needs
+            # the runtime's own version, not a downgrade.
+            print(f"  {'cannot repair':<21} ->  profile '{name}': {status.reason}; "
+                  "install the bridge release that matches the running dsh")
+            repaired = False
+            continue
         label = f"repair '{name}'"
-        print(f"  {label:<21} ->  {reason}; dsh plugin --profile {name} add "
+        print(f"  {label:<21} ->  {status.reason}; dsh plugin --profile {name} add "
               f"{_DSH_BRIDGE_SPEC}")
         command = [exe, "plugin", "--profile", name, "add", _DSH_BRIDGE_SPEC]
         if sys.platform == "win32" and exe.lower().endswith((".cmd", ".bat")):
@@ -2889,16 +3113,20 @@ def _dsh_diagnose(project_dir: Path) -> dict:
                  else "none under $DSH_HOME/profiles"))
     if not report:
         problems.append("no dsh profile exists yet; run `dsh` once to create one")
-    for name, (state, version) in report.items():
-        if state == _DSH_BRIDGE_OK:
-            rows.append((f"bridge '{name}'", f"{version} (ok)"))
-        elif state == _DSH_BRIDGE_STALE:
-            rows.append((f"bridge '{name}'", f"{version} (stale: older than pinned "
-                         f"{_DSH_BRIDGE_VERSION})"))
-        elif state == _DSH_BRIDGE_DECLARED:
-            rows.append((f"bridge '{name}'", _dsh_bridge_detail(state, version)))
+    for name, status in report.items():
+        if status.state == _DSH_BRIDGE_OK:
+            rows.append((f"bridge '{name}'", f"{status.version} (ok)"))
+        elif status.state == _DSH_BRIDGE_STALE:
+            rows.append((f"bridge '{name}'", f"{status.version} (stale: older than "
+                         f"pinned {_DSH_BRIDGE_VERSION})"))
+        elif status.state == _DSH_BRIDGE_INCOMPATIBLE:
+            rows.append((f"bridge '{name}'", f"{status.reason} (dsh disables it)"))
+        elif status.state == _DSH_BRIDGE_UNVERIFIED:
+            rows.append((f"bridge '{name}'", status.reason))
+        elif status.state == _DSH_BRIDGE_DECLARED:
+            rows.append((f"bridge '{name}'", status.reason))
         else:
-            rows.append((f"bridge '{name}'", f"{_dsh_bridge_detail(state, version)}; "
+            rows.append((f"bridge '{name}'", f"{status.reason}; "
                          f"{_dsh_activation_hint(name)}"))
 
     project_overlay = project_dir / ".dsh" / _DSH_OVERLAY_NAME
@@ -2948,14 +3176,19 @@ def _dsh_diagnose(project_dir: Path) -> dict:
     if "project" in mounts and exe is None:
         problems.append("project hooks name a bare `graphify`, which resolves nowhere on PATH")
 
-    for name, (state, _version) in report.items():
-        if state in (_DSH_BRIDGE_OK, _DSH_BRIDGE_MISSING):
+    for name, status in report.items():
+        if status.state in (_DSH_BRIDGE_OK, _DSH_BRIDGE_MISSING):
             continue
-        detail = "stale" if state == _DSH_BRIDGE_STALE else "declared but not installed"
+        detail = {
+            _DSH_BRIDGE_STALE: "stale",
+            _DSH_BRIDGE_DECLARED: "declared but not installed",
+            _DSH_BRIDGE_INCOMPATIBLE: "incompatible with the running dsh",
+            _DSH_BRIDGE_UNVERIFIED: "unconfirmed",
+        }.get(status.state, "unusable")
         if usable:
-            warnings.append(f"profile '{name}' has a {detail} bridge; launching it gets no guard")
+            warnings.append(f"profile '{name}' bridge is {detail}; launching it gets no guard")
         else:
-            problems.append(f"profile '{name}' has a {detail} bridge")
+            problems.append(f"profile '{name}' bridge is {detail}")
     if not usable and report:
         problems.append("no dsh profile resolves a mountable bridge")
     if not mounts:
