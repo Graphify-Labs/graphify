@@ -8506,10 +8506,21 @@ def _build_parser(ts_module: str, ts_language_fn: str):
 #   repeats until no new label is activated.
 # - A GNU computed goto (`goto *p;`) may land on any label whose address is
 #   taken (`&&label`) in the function, or on any label if none is.
-# - A C++ lambda (or nested function) has labels of its own: its labels and
-#   `&&label` addresses never count for the enclosing function. A GNU
-#   statement expression `({ ... })` shares the enclosing function's labels, so
-#   when it is reachable every `goto` inside it opens the outer label it names.
+#   An `asm goto` may land on any label it lists.
+# - A C++ lambda (or nested function) is a function of its own: it is analyzed
+#   separately and its labels and `&&label` addresses never count for the
+#   enclosing function. A GNU statement expression `({ ... })` is part of the
+#   enclosing function, so it is walked in place, in the same pass: a `return`,
+#   `goto`, `break` or `continue` in it acts on the code around it. Where an
+#   operand may not be evaluated (`&&`, `||`, `?:`, call / macro arguments,
+#   `sizeof`), not completing it does not cut the code that follows.
+# - Macros are not expanded. tree-sitter misreads the ones that carry control
+#   flow (`CHK(x, return -1;);`, `WHEN(x) return 0;`, `FOREVER { ... }`), so a
+#   statement that may sit inside or behind such a macro never ends
+#   fall-through, and the `break` / `continue` / `goto` it hides are taken. A
+#   bare `NAME;` may be a macro for `break` or `continue`. The same goes for
+#   statements split by `#if` in a way the parser cannot follow. A function-like
+#   macro that hides a jump (`BREAK_IF(x);`) looks like a call and is not seen.
 # - `switch` cases are entries whenever the switch is reachable, and each
 #   `#elif` / `#else` arm is an entry whenever its `#if` is, since it is
 #   another build configuration rather than code after the arm's `return`
@@ -8531,8 +8542,20 @@ _C_LOOP_TYPES = frozenset({
     "while_statement", "do_statement", "for_statement", "for_range_loop",
 })
 
-# Nested nodes whose labels belong to themselves, not to the enclosing function.
-_C_OWN_LABEL_SCOPE_TYPES = frozenset({"lambda_expression", "function_definition"})
+_C_NAME_TYPES = frozenset({
+    "identifier", "type_identifier", "field_identifier", "statement_identifier",
+})
+
+# Jump keywords a misread macro leaves behind as plain names or stray tokens.
+_C_JUMP_WORDS = frozenset({"break", "continue", "goto"})
+
+# Operands that are never evaluated, so nothing in them runs.
+_C_UNEVALUATED_TYPES = frozenset({
+    "sizeof_expression", "alignof_expression", "offsetof_expression", "decltype",
+})
+_C_UNEVALUATED_CALLEES = frozenset({
+    "typeof", "__typeof", "__typeof__", "typeof_unqual", "__typeof_unqual__", "decltype",
+})
 
 
 def set_c_cpp_unreachable_warnings(enabled: bool = True) -> None:
@@ -8571,10 +8594,18 @@ def _c_is_computed_goto(node) -> bool:
 
     ``goto *p;`` parses as a goto_statement holding an ERROR ``*`` before the
     operand (so the operand reads like a label name), and ``goto *t[i];`` as an
-    ERROR node that starts with the ``goto`` keyword.
+    ERROR node that starts with the ``goto`` keyword. An ERROR after the label
+    (``goto F )``, from a macro argument) does not make a goto computed.
     """
     if node.type == "goto_statement":
-        return any(child.type in ("ERROR", "*") for child in node.children)
+        for child in node.children:
+            if child.type == "statement_identifier":
+                return False
+            if child.type == "*" or (
+                child.type == "ERROR" and child.children and child.children[0].type == "*"
+            ):
+                return True
+        return False
     if node.type == "ERROR" and node.child_count:
         return node.children[0].type == "goto"
     return False
@@ -8706,6 +8737,98 @@ def _c_preproc_parse_damage(node) -> bool:
     return False
 
 
+def _c_parse_damage(node) -> tuple[int, int, bool]:
+    """(brackets left open, brackets closed too many, stray ``#if``) under ``node``.
+
+    ``CHK(x, a(); return 0;);`` parses as a call with a MISSING ``)``, then the
+    ``return`` as a statement of its own, then an ERROR ``)``.
+    """
+    if not node.has_error:
+        return 0, 0, False
+    opened = closed = 0
+    split = False
+    stack = [(node, False)]
+    while stack:
+        cur, in_error = stack.pop()
+        t = cur.type
+        if cur.is_missing:
+            opened += t in (")", "}")
+        elif in_error and t in ("(", "{"):
+            opened += 1
+        elif in_error and t in (")", "}"):
+            if opened:
+                opened -= 1
+            else:
+                closed += 1
+        elif in_error and t in ("#if", "#ifdef", "#ifndef"):
+            split = True
+        elif t == "ERROR":
+            stack.extend((ch, True) for ch in reversed(cur.children))
+        elif cur.has_error:
+            stack.extend((ch, False) for ch in reversed(cur.children))
+    return opened, closed, split
+
+
+def _c_first_error(node) -> int:
+    """Start of the first ERROR / MISSING node below ``node``."""
+    while True:
+        bad = next((ch for ch in node.children if ch.has_error or ch.is_missing), None)
+        if bad is None or bad.type == "ERROR" or bad.is_missing:
+            return node.start_byte if bad is None else bad.start_byte
+        node = bad
+
+
+def _c_stray_directive(node) -> str | None:
+    """``#else`` / ``#elif...`` / ``#endif`` left without its ``#if``."""
+    if node.type != "preproc_call":
+        return None
+    directive = node.child_by_field_name("directive")
+    text = (directive.text or b"").decode("utf-8", errors="replace") if directive else ""
+    word = text.replace(" ", "").replace("\t", "")
+    return word if word in ("#else", "#elif", "#elifdef", "#elifndef", "#endif") else None
+
+
+def _c_is_macro_prefix(node) -> bool:
+    """``NAME`` or ``NAME(...)`` without its ``;`` (an ERROR, or a statement with a
+    MISSING ``;``): an unknown macro standing in front of a statement, possibly
+    as its ``if`` / ``for`` / ``while``."""
+    if node.type == "expression_statement":
+        return bool(node.children) and node.children[-1].is_missing
+    if node.type != "ERROR" or not node.child_count:
+        return False
+    first = node.children[0]
+    return first.is_named and first.type in (
+        "identifier", "type_identifier", "call_expression", "function_declarator",
+    )
+
+
+def _c_is_nested_function(node) -> bool:
+    """A real GNU nested function / local method, as opposed to a macro loop
+    (``FOREACH(v) { ... }``) or a stranded ``else if (x) { ... }`` that
+    tree-sitter also reads as a function_definition."""
+    if node.type != "function_definition":
+        return False
+    rtype = node.child_by_field_name("type")
+    declarator = node.child_by_field_name("declarator")
+    if rtype is None or rtype.text in (b"else", b"do", b"return"):
+        return False
+    while declarator is not None and declarator.type in (
+        "pointer_declarator", "reference_declarator",
+    ):
+        declarator = declarator.child_by_field_name("declarator") or next(
+            (ch for ch in declarator.named_children if ch.type.endswith("declarator")), None
+        )
+    if declarator is None or declarator.type != "function_declarator":
+        return False
+    name = declarator.child_by_field_name("declarator")
+    return name is None or name.text not in (b"if", b"for", b"while", b"switch")
+
+
+def _c_has_own_labels(node) -> bool:
+    """Nested nodes whose labels belong to themselves, not to this function."""
+    return node.type == "lambda_expression" or _c_is_nested_function(node)
+
+
 class _CJumpTarget:
     """Where a ``break`` / ``continue`` lands: an enclosing loop or switch."""
 
@@ -8736,6 +8859,10 @@ class _CReachability:
         self._all_labels: set[str] = set()
         self._address_labels: set[str] = set()
         self._grew = False
+        # Brackets that do not pair up mean the block structure itself is wrong
+        # from the first error on: nothing after it ends fall-through.
+        opened, closed, _ = _c_parse_damage(body)
+        self._lost_from = _c_first_error(body) if opened or closed else None
         self._reset_pass()
         self._scan_labels(body)
 
@@ -8746,6 +8873,7 @@ class _CReachability:
         self._header_live: set[tuple[int, int, str]] = set()
         self._regions: dict[tuple[int, int, str], object] = {}
         self._targets: list[_CJumpTarget] = []
+        self._block_entries: list[bool] = []
 
     def _scan_labels(self, body) -> None:
         """Collect this function's labels and ``&&label`` addresses.
@@ -8766,7 +8894,7 @@ class _CReachability:
                 if name:
                     self._address_labels.add(name)
             stack.extend(
-                ch for ch in node.children if ch.type not in _C_OWN_LABEL_SCOPE_TYPES
+                ch for ch in node.children if not _c_has_own_labels(ch)
             )
 
     def run(self) -> None:
@@ -8792,12 +8920,18 @@ class _CReachability:
                     break
                 node = node.parent
         dead = {k: n for k, n in self._visited.items() if k not in live}
-        maximal = [
-            n for n in dead.values()
-            if n.parent is None or _c_node_key(n.parent) not in dead
-        ]
+        maximal = []
+        for n in dead.values():
+            up = n.parent
+            # Statements of a statement expression hang below expression nodes.
+            while up is not None and _c_node_key(up) != body_key and _c_node_key(up) not in dead:
+                up = up.parent
+            if up is None or _c_node_key(up) not in dead:
+                maximal.append(n)
         skip = set(dead)
-        skip.update(k for k in self._header_dead if k not in self._header_live)
+        skip.update(
+            k for k in self._header_dead if k not in self._header_live and k not in live
+        )
         return maximal, skip, list(self._regions.values())
 
     # -- helpers -----------------------------------------------------------
@@ -8811,12 +8945,35 @@ class _CReachability:
         for name in self._address_labels or self._all_labels:
             self._activate(name)
 
-    def _stray_computed_gotos(self, node, reachable: bool) -> None:
+    def _stray_errors(self, node, reachable: bool) -> None:
         """`if (x) goto *t[i];` leaves an ERROR `goto` beside the arm/body."""
-        if reachable and any(
-            ch.type == "ERROR" and _c_is_computed_goto(ch) for ch in node.children
-        ):
-            self._activate_computed_goto()
+        for ch in node.children:
+            if ch.type == "ERROR":
+                self._scan_expr(ch, reachable)
+                if reachable and _c_is_computed_goto(ch):
+                    self._activate_computed_goto()
+
+    @staticmethod
+    def _is_computed_goto_operand(node, prev) -> bool:
+        """The `*t[i];` that follows a lone ERROR `goto`."""
+        return (
+            node.type == "expression_statement"
+            and prev is not None
+            and prev.type == "ERROR"
+            and prev.child_count == 1
+            and _c_is_computed_goto(prev)
+            and (node.text or b"").startswith(b"*")
+        )
+
+    def _hidden_break(self, reachable: bool) -> None:
+        target = self._break_target()
+        if reachable and target is not None:
+            target.broke = True
+
+    def _hidden_continue(self, reachable: bool) -> None:
+        target = self._nearest(switch=False)
+        if reachable and target is not None:
+            target.continued = True
 
     def _const_true(self, cond) -> bool:
         return _c_is_constant_true_condition(cond, allow_true_keyword=self._allow_true)
@@ -8830,48 +8987,173 @@ class _CReachability:
                 return target
         return None
 
-    def _header(self, piece, reachable: bool) -> None:
-        """A condition / case value / for clause: reachable or skipped."""
+    def _header(self, piece, reachable: bool) -> bool:
+        """A condition / case value / for clause: reachable or skipped. Returns
+        whether evaluating it can complete."""
         if piece is None:
-            return
+            return reachable
         key = _c_node_key(piece)
         if reachable:
             self._header_live.add(key)
-            self._scan_regions(piece)
         else:
             self._header_dead[key] = piece
+        return self._expr(piece, reachable)
 
-    def _scan_regions(self, node) -> None:
-        """Queue compound bodies nested in a reachable expression (lambdas, GNU
-        statement expressions); each is analyzed as a region of its own.
+    def _loop_header(self, piece, reachable: bool, target: _CJumpTarget) -> bool:
+        """A loop / switch header, evaluated outside ``target``. A `break` or
+        `continue` of a statement expression in there leaves the enclosing
+        construct in GCC and this one in Clang, so both are taken."""
+        probe = _CJumpTarget(is_switch=target.is_switch)
+        self._targets.append(probe)
+        try:
+            done = self._header(piece, reachable)
+        finally:
+            self._targets.pop()
+        if probe.broke:
+            target.broke = True
+            self._hidden_break(True)
+        if probe.continued:
+            target.continued = True
+            self._hidden_continue(True)
+        return done
 
-        A statement expression shares this function's labels, so a ``goto``
-        inside it may leave for a label out here. Those jumps are taken as
-        reachable without modeling the flow inside the statement expression.
-        """
-        stack = list(node.children)
+    # -- expressions -------------------------------------------------------
+
+    def _scan_expr(self, node, entry: bool) -> bool:
+        """Whether an expression holds a block (statement expression, lambda,
+        nested function). When reachable, also take the jumps the parser did not
+        model: `asm goto` labels and keywords a misread macro argument leaves
+        behind (``CHK(x, break);``, ``WHEN(x) goto F;``)."""
+        blocks = False
+        want_label = False
+        stack = [node]
         while stack:
-            child = stack.pop()
-            if child.type == "compound_statement":
-                self._regions.setdefault(_c_node_key(child), child)
-                if child.parent is None or child.parent.type != "lambda_expression":
-                    self._statement_expression_jumps(child)
+            cur = stack.pop()
+            t = cur.type
+            if t in ("compound_statement", "lambda_expression", "function_definition"):
+                blocks = True
+                want_label = False
                 continue
-            if child.type == "function_definition":
+            if t in ("goto_statement", "break_statement", "continue_statement"):
                 continue
-            stack.extend(child.children)
+            if t == "gnu_asm_goto_list":
+                for ch in cur.named_children:
+                    if entry and ch.type == "identifier":
+                        self._activate((ch.text or b"").decode("utf-8", errors="replace"))
+                continue
+            if t == "gnu_asm_qualifier":
+                continue
+            if cur.child_count:
+                stack.extend(reversed(cur.children))
+                continue
+            if not entry or cur.is_missing:
+                continue
+            word = None
+            if t in _C_JUMP_WORDS:
+                word = t
+            elif t in _C_NAME_TYPES and cur.end_byte - cur.start_byte in (4, 5, 8):
+                text = (cur.text or b"").decode("utf-8", errors="replace")
+                if text in _C_JUMP_WORDS:
+                    word = text
+            if want_label:
+                want_label = False
+                if word is None and t in _C_NAME_TYPES:
+                    self._activate((cur.text or b"").decode("utf-8", errors="replace"))
+                elif t == "*":
+                    self._activate_computed_goto()
+                elif t == "(":
+                    # A misread `asm goto (...)`: its label list is lost.
+                    for name in self._all_labels:
+                        self._activate(name)
+            if word == "break":
+                self._hidden_break(True)
+            elif word == "continue":
+                self._hidden_continue(True)
+            elif word == "goto":
+                want_label = True
+        return blocks
 
-    def _statement_expression_jumps(self, region) -> None:
-        stack = [region]
-        while stack:
-            node = stack.pop()
-            if node.type == "goto_statement" and not _c_is_computed_goto(node):
-                self._activate(_c_goto_target_name(node))
-            elif _c_is_computed_goto(node):
-                self._activate_computed_goto()
-            stack.extend(
-                ch for ch in node.children if ch.type not in _C_OWN_LABEL_SCOPE_TYPES
-            )
+    def _expr(self, node, entry: bool) -> bool:
+        """Evaluate an expression: whether it can complete. Statement expressions
+        in it run in place."""
+        if not self._scan_expr(node, entry):
+            return entry
+        return self._expr_flow(node, entry)
+
+    def _operand(self, node, entry: bool) -> bool:
+        """An operand sequenced after another one."""
+        return self._header(node, entry) if node is not None else entry
+
+    def _expr_flow(self, node, entry: bool) -> bool:
+        t = node.type
+        if t == "compound_statement":
+            return self._stmt(node, entry)
+        if t == "function_definition":
+            return self._nested_function(node, entry)
+        if t == "lambda_expression":
+            body = node.child_by_field_name("body")
+            if entry and body is not None:
+                self._regions.setdefault(_c_node_key(body), body)
+            return entry
+        if t in _C_UNEVALUATED_TYPES:
+            return entry
+        if t == "call_expression":
+            callee = node.child_by_field_name("function")
+            if callee is not None and (callee.text or b"").decode(
+                "utf-8", errors="replace"
+            ) in _C_UNEVALUATED_CALLEES:
+                return entry
+        if t == "binary_expression":
+            op = node.child_by_field_name("operator")
+            if op is not None and op.type in ("&&", "||", "and", "or"):
+                left = node.child_by_field_name("left")
+                done = self._expr(left, entry) if left is not None else entry
+                right_done = self._operand(node.child_by_field_name("right"), done)
+                return done or right_done
+        if t == "conditional_expression":
+            done = self._operand(node.child_by_field_name("condition"), entry)
+            yes_done = self._operand(node.child_by_field_name("consequence"), done)
+            no_done = self._operand(node.child_by_field_name("alternative"), done)
+            return yes_done or no_done
+        if t == "comma_expression":
+            left = node.child_by_field_name("left")
+            done = self._expr(left, entry) if left is not None else entry
+            return self._operand(node.child_by_field_name("right"), done)
+        parts = [self._expr(child, entry) for child in node.named_children]
+        # An unreachable one completes only through a label inside it.
+        done = all(parts) if entry else any(parts)
+        if t in ("call_expression", "generic_expression", "ERROR") or any(
+            ch.is_missing or ch.type == "ERROR" for ch in node.children
+        ):
+            # Function-like macros look like calls and may not evaluate (or may
+            # guard) their arguments; a damaged parse proves nothing.
+            return entry or done
+        return done
+
+    def _nested_function(self, node, entry: bool) -> bool:
+        body = node.child_by_field_name("body")
+        if body is None:
+            return entry
+        if not _c_is_nested_function(node):
+            # A macro loop or a stranded `else if`: its block may or may not run.
+            for piece in self._without(node, body):
+                self._scan_expr(piece, entry)
+            self._stmt(body, entry)
+            return entry
+        if entry:
+            self._regions.setdefault(_c_node_key(body), body)
+            # GNU nested functions may jump to a label of the enclosing function.
+            own: set[str] = set()
+            wanted: set[str] = set()
+            stack = [body]
+            while stack:
+                cur = stack.pop()
+                own.add(_c_label_name(cur) or "")
+                wanted.add(_c_goto_target_name(cur) or "")
+                stack.extend(cur.children)
+            for name in sorted(wanted - own):
+                self._activate(name)
+        return entry
 
     def _seq(self, node, entry: bool, *, skip=(), skip_types=frozenset()) -> bool:
         """Walk the statements under ``node`` in order; ``skip`` / ``skip_types``
@@ -8884,27 +9166,98 @@ class _CReachability:
         / ``#else`` / ``if (b)`` / ``#endif`` followed by ``{ ...; return x; }``,
         or an ``else { return x; }`` after a ``#if``-wrapped ``else if``.
         tree-sitter then sees a bare block that always returns, while the code
-        after it still runs. Other parse errors (an unknown macro, a computed
-        goto) do not count, so a USER CODE ``return;`` next to one still cuts.
+        after it still runs. The same holds for
+
+        - statements between an unclosed bracket and the stray one closing it:
+          macro arguments (``CHK(x, a(); return 0;);``) or a lost block;
+        - the block, or the statement on the same line or indented deeper, after
+          an unknown macro (``FOREVER { ... }``, ``WHEN(x) return 0;``);
+        - the statement after a condition split by ``#if``.
+
+        A stray ``#else`` / ``#endif`` (its ``#if`` directly followed a label)
+        is reachable when the ``#if`` was. Other parse errors do not count, so a
+        USER CODE ``return;`` on a line of its own next to one still cuts.
         """
         skip_keys = {_c_node_key(n) for n in skip if n is not None}
         cur = entry
         after_error = False
-        for child in node.children:
-            if not child.is_named:
-                if child.is_missing:
-                    after_error = True
-                continue
-            if child.type == "comment":
-                continue
-            if child.type in skip_types or _c_node_key(child) in skip_keys:
-                continue
-            start = cur
-            cur = self._stmt(child, cur)
-            if after_error:
-                cur = cur or start
-            after_error = _c_preproc_parse_damage(child)
+        unclosed = 0
+        macro = None
+        prev = None
+        splits: list[bool] = []
+        ever = entry
+        self._block_entries.append(entry)
+        try:
+            for child in node.children:
+                if not child.is_named:
+                    if child.is_missing:
+                        after_error = True
+                    continue
+                if child.type == "comment":
+                    continue
+                key = _c_node_key(child)
+                if child.type in skip_types or key in skip_keys:
+                    continue
+                directive = _c_stray_directive(child)
+                if directive is not None:
+                    cur = cur or (splits[-1] if splits else ever)
+                    if directive == "#endif" and splits:
+                        splits.pop()
+                    continue
+                start = cur
+                cur = self._stmt(child, cur)
+                start = start or key in self._entered
+                ever = ever or start
+                if self._is_computed_goto_operand(child, prev):
+                    cur = False
+                prev = child
+                if (
+                    after_error
+                    or unclosed
+                    or self._lost(child)
+                    or (macro is not None and self._may_guard(macro, child))
+                ):
+                    cur = cur or start
+                opened, closed, split = _c_parse_damage(child)
+                after_error = _c_preproc_parse_damage(child) or (
+                    # The tail of a condition whose head is elsewhere.
+                    child.type == "ERROR" and closed > 0 and not unclosed
+                )
+                unclosed = max(0, unclosed - closed) + opened
+                if split:
+                    splits.append(start)
+                macro = child if _c_is_macro_prefix(child) else None
+        finally:
+            self._block_entries.pop()
         return cur
+
+    def _arm(self, stmt, entry: bool) -> bool:
+        """An `if` arm or loop body, which may follow an ERROR of its own."""
+        if stmt is None:
+            return entry
+        done = self._stmt(stmt, entry)
+        prev = stmt.prev_sibling
+        if self._is_computed_goto_operand(stmt, prev):
+            return False
+        if self._lost(stmt) or (
+            prev is not None and _c_is_macro_prefix(prev) and self._may_guard(prev, stmt)
+        ):
+            return done or entry
+        return done
+
+    def _lost(self, node) -> bool:
+        return self._lost_from is not None and node.end_byte > self._lost_from
+
+    @staticmethod
+    def _may_guard(macro, stmt) -> bool:
+        """Whether ``stmt`` may belong to the macro in front of it: a block, or a
+        statement on the same line or indented deeper than the macro's line."""
+        if stmt.type == "compound_statement" or stmt.start_point[0] == macro.end_point[0]:
+            return True
+        prev = macro.prev_sibling
+        if prev is not None and prev.end_point[0] == macro.start_point[0]:
+            return True  # not first on its line, so its indentation is unknown
+        return stmt.start_point[1] > macro.start_point[1]
 
     @staticmethod
     def _without(node, *excluded) -> list:
@@ -8919,7 +9272,11 @@ class _CReachability:
             entry = entry or _c_label_name(node) in self._activated
         elif t == "case_statement":
             switch = self._nearest(switch=True)
-            entry = entry or (switch is not None and switch.reachable)
+            if switch is not None:
+                entry = entry or switch.reachable
+            elif self._block_entries:
+                # The switch itself was lost to a macro or a parse error.
+                entry = entry or self._block_entries[-1]
         key = _c_node_key(node)
         self._visited[key] = node
         if entry:
@@ -8945,11 +9302,11 @@ class _CReachability:
             # ends in return; cutting after #endif is out of scope.
             return entry or arm_ft or alt_ft
         if t == "if_statement":
-            self._header(node.child_by_field_name("condition"), entry)
-            self._stray_computed_gotos(node, entry)
+            entry = self._header(node.child_by_field_name("condition"), entry)
+            self._stray_errors(node, entry)
             cons = node.child_by_field_name("consequence")
             alt = node.child_by_field_name("alternative")
-            cons_ft = self._stmt(cons, entry) if cons is not None else entry
+            cons_ft = self._arm(cons, entry)
             alt_ft = self._stmt(alt, entry) if alt is not None else entry
             return cons_ft or alt_ft
         if t == "switch_statement":
@@ -8975,8 +9332,7 @@ class _CReachability:
                     self._activate(_c_goto_target_name(node))
             return False
         if t == "return_statement":
-            if entry:
-                self._scan_regions(node)
+            self._expr(node, entry)
             return False
         if t == "break_statement":
             target = self._break_target()
@@ -8989,25 +9345,30 @@ class _CReachability:
                 target.continued = True
             return False
         if t == "expression_statement":
-            if entry:
-                self._scan_regions(node)
-            return entry
+            if node.named_child_count == 1 and node.named_children[0].type == "identifier":
+                # `NAME;` does nothing unless it is a macro, maybe for a jump.
+                self._hidden_break(entry)
+                self._hidden_continue(entry)
+            return self._expr(node, entry)
+        if t == "function_definition":
+            return self._nested_function(node, entry)
         if t == "ERROR" or t.endswith("_statement") or t.endswith("_clause"):
             # Unmodeled statement (throw, co_return, __try, a parse error, ...):
             # assume it falls through, and look inside for labels / jumps.
+            if t == "ERROR":
+                self._scan_expr(node, entry)
             if entry and _c_is_computed_goto(node):
                 self._activate_computed_goto()
             for ch in node.named_children:
                 self._stmt(ch, entry)
             return entry
         # Declarations, comments and other leaves.
-        if entry:
-            self._scan_regions(node)
-        return entry
+        return self._expr(node, entry)
 
     def _switch(self, node, entry: bool) -> bool:
-        self._header(node.child_by_field_name("condition"), entry)
-        target = _CJumpTarget(is_switch=True, reachable=entry)
+        target = _CJumpTarget(is_switch=True)
+        entry = self._loop_header(node.child_by_field_name("condition"), entry, target)
+        target.reachable = entry
         body = node.child_by_field_name("body")
         self._targets.append(target)
         try:
@@ -9028,44 +9389,47 @@ class _CReachability:
             infinite = cond is None or self._const_true(cond)
         else:
             infinite = self._const_true(cond)
-
-        def walk_body(head: bool) -> bool:
-            return self._stmt(body, head) if body is not None else head
-
+        infinite = infinite and not self._lost(node)
+        is_do = t == "do_statement"
         target = _CJumpTarget(is_switch=False)
-        self._targets.append(target)
-        try:
-            head = entry
-            body_ft = walk_body(head)
+
+        def walk_body(reachable: bool) -> bool:
+            self._targets.append(target)
+            try:
+                return self._arm(body, reachable)
+            finally:
+                self._targets.pop()
+
+        def once(head: bool) -> tuple[bool, bool]:
+            """(the condition completes, control comes back to the head)."""
+            if is_do:
+                back = walk_body(head) or target.continued
+                done = self._loop_header(cond, back, target)
+                return done, done
+            if t == "for_range_loop":
+                return head, walk_body(head) or target.continued
+            done = self._loop_header(cond, head, target)
+            back = walk_body(done) or target.continued
+            for piece in node.children_by_field_name("update"):
+                back = self._loop_header(piece, back, target)
+            return done, back
+
+        head = entry
+        if t == "for_statement":
+            for piece in node.children_by_field_name("initializer"):
+                head = self._loop_header(piece, head, target)
+        elif t == "for_range_loop":
+            for piece in self._without(node, body):
+                head = self._loop_header(piece, head, target)
+        done, back = once(head)
+        if back and not head:
             # Falling off the body end or `continue` runs the condition / update
             # and may loop back, so a body entered only through a label inside it
             # is reachable from its start on the next iteration.
-            back = body_ft or target.continued
-            if back and not head:
-                head = True
-                body_ft = walk_body(True)
-                back = body_ft or target.continued
-        finally:
-            self._targets.pop()
-        self._stray_computed_gotos(node, head)
-
-        if t == "do_statement":
-            cond_reachable = back
-        else:
-            cond_reachable = head
-        if t == "for_statement":
-            for piece in node.children_by_field_name("initializer"):
-                self._header(piece, entry)
-            for piece in node.children_by_field_name("condition"):
-                self._header(piece, head)
-            for piece in node.children_by_field_name("update"):
-                self._header(piece, back)
-        elif t == "for_range_loop":
-            for piece in self._without(node, body):
-                self._header(piece, entry)
-        else:
-            self._header(cond, cond_reachable)
-        return (cond_reachable and not infinite) or target.broke
+            head = True
+            done, back = once(True)
+        self._stray_errors(node, head)
+        return (done and not infinite) or target.broke
 
 
 def _c_warn_unreachable_calls(path_hint: str, skipped_nodes) -> None:
@@ -9100,9 +9464,9 @@ def _c_cpp_unreachable_keys(
 ) -> set[tuple[int, int, str]]:
     """Keys of the nodes in a C/C++ function body that no execution path enters.
 
-    Lambda bodies and GNU statement expressions nested in reachable code are
-    analyzed as regions of their own. ``seen`` dedupes regions across the
-    bodies of one file. Warns once per block that loses calls.
+    Lambda bodies and nested functions in reachable code are analyzed as regions
+    of their own. ``seen`` dedupes regions across the bodies of one file. Warns
+    once per block that loses calls.
     """
     if seen is None:
         seen = set()
