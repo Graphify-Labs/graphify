@@ -1964,4 +1964,29 @@ def test_cypher_escape_fast_path_and_control_char_parity():
     assert _cypher_escape("a\tb\nc\rd\x00e\x1ff") == "a\tbcdef"
 
 
+def test_to_canvas_handles_null_and_non_numeric_weights(tmp_path):
+    import json
+    import networkx as nx
+    from graphify.export import to_canvas
+
+    G = nx.Graph()
+    for nid in ("a", "b", "c", "d", "e", "f", "g"):
+        G.add_node(nid, label=nid, file_type="code", source_file=f"{nid}.py")
+    G.add_edge("a", "b", weight=None, relation=None, confidence=None)
+    G.add_edge("b", "c", weight="bad", relation="calls", confidence="EXTRACTED")
+    G.add_edge("c", "d", weight=True, relation="calls", confidence="EXTRACTED")
+    G.add_edge("d", "e", weight=float("nan"), relation="calls", confidence="EXTRACTED")
+    G.add_edge("e", "f", weight=10**400, relation="calls", confidence="EXTRACTED")
+    G.add_edge("f", "g", weight="2.5", relation="calls", confidence="EXTRACTED")
+
+    out = tmp_path / "out.canvas"
+    to_canvas(G, {0: list(G.nodes)}, str(out))
+    canvas = json.loads(out.read_text(encoding="utf-8"))
+    assert len(canvas["edges"]) == 6
+    assert canvas["edges"][0]["fromNode"] == "n_f"
+    assert canvas["edges"][0]["toNode"] == "n_g"
+    null_edge = next(e for e in canvas["edges"] if e["fromNode"] == "n_a")
+    assert null_edge["label"] == "[EXTRACTED]"
+
+
 
