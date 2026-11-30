@@ -2017,3 +2017,48 @@ def test_export_strip_diacritics_ascii_fast_path_and_unicode_folding():
     assert _strip_diacritics("café naïve résumé") == "cafe naive resume"
 
 
+def test_to_json_parses_existing_file_only_once_for_guards(tmp_path, monkeypatch, capsys):
+    """Overwrite must read/parse existing graph.json at most once while still warning on hyperedge wipeout."""
+    import graphify.export as export_mod
+
+    G = make_graph()
+    communities = cluster(G)
+    out = tmp_path / "graph.json"
+    G.graph["hyperedges"] = [{"id": "he1", "label": "H1", "nodes": list(G.nodes)[:2]}]
+    assert to_json(G, communities, str(out)) is True
+
+    # Simulate a graph built without hyperedge metadata overwriting the file on disk.
+    G.graph.pop("hyperedges", None)
+
+    loads_calls = 0
+    real_loads = export_mod.json.loads
+
+    def _spy_loads(*args, **kwargs):
+        nonlocal loads_calls
+        loads_calls += 1
+        return real_loads(*args, **kwargs)
+
+    monkeypatch.setattr(export_mod.json, "loads", _spy_loads)
+    assert to_json(G, communities, str(out)) is True
+    assert loads_calls == 1
+    assert "already holds 1 hyperedge(s)" in capsys.readouterr().err
+
+    # With force=True, the shrink guard is skipped, so the hyperedge check reads once.
+    G.graph["hyperedges"] = [{"id": "he1", "label": "H1", "nodes": list(G.nodes)[:2]}]
+    to_json(G, communities, str(out), force=True)
+    G.graph.pop("hyperedges", None)
+    loads_calls = 0
+    assert to_json(G, communities, str(out), force=True) is True
+    assert loads_calls == 1
+    assert "already holds 1 hyperedge(s)" in capsys.readouterr().err
+
+
+def test_to_json_refuses_to_overwrite_non_object_json_root(tmp_path):
+    """Non-object JSON root (e.g. list/scalar) must fail safe and refuse overwrite."""
+    G = make_graph()
+    communities = cluster(G)
+    out = tmp_path / "graph.json"
+    out.write_text("[1, 2, 3]", encoding="utf-8")
+
+    assert to_json(G, communities, str(out)) is False
+    assert out.read_text(encoding="utf-8") == "[1, 2, 3]"
