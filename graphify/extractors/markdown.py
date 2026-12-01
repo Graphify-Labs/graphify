@@ -350,8 +350,9 @@ def _resolve_markdown_link(raw: str, source_dir: Path,
     With ``wikilink=True``, a target whose lexically resolved path does not
     exist is retried as a vault-global lookup across the active scan root (see
     _vault_lookup) — Obsidian's own resolution order for wikilinks. Inline and
-    reference-style links keep pure relative semantics: for them a missing
-    relative target is an authoring error, not an alternate link convention.
+    reference-style links use the source directory, or the active scan root
+    for leading-slash links. Absolute paths already inside the scan root
+    retain their existing interpretation.
     """
     target = raw.strip()
     if not target:
@@ -362,11 +363,26 @@ def _resolve_markdown_link(raw: str, source_dir: Path,
         return None
     if _is_external_link(target):
         return None
+    link_root = None
     if not wikilink:
-        # Decoding can reveal a scheme or a protocol-relative prefix
-        # (%2F%2Fhost), so the external-link guard runs again.
+        if target.startswith("/") and (scan_root := _active_scan_root()) is not None:
+            if not Path(target).is_relative_to(scan_root):
+                link_root = scan_root
+                source_dir = scan_root
+                target = target[1:]
+                if not target or Path(target).anchor:
+                    return None
+                # The percent decoder may stat the literal spelling.
+                if "%" in target:
+                    literal = target if Path(target).suffix else target + ".md"
+                    try:
+                        if not (scan_root / literal).resolve().is_relative_to(scan_root):
+                            return None
+                    except (OSError, RuntimeError):
+                        return None
+        # Decoding can reveal a scheme or a protocol-relative prefix.
         target = _percent_decoded(target, source_dir)
-        if _is_external_link(target):
+        if _is_external_link(target) or (link_root is not None and Path(target).anchor):
             return None
     suffix = Path(target).suffix.lower()
     if suffix == "":
@@ -392,6 +408,12 @@ def _resolve_markdown_link(raw: str, source_dir: Path,
     if not candidate.is_absolute():
         candidate = source_dir / candidate
     resolved = Path(os.path.normpath(str(candidate)))
+    if link_root is not None:
+        try:
+            if not resolved.resolve().is_relative_to(link_root):
+                return None
+        except (OSError, RuntimeError):
+            return None
     if wikilink and not Path(target).is_absolute():
         try:
             missing = not resolved.is_file()
