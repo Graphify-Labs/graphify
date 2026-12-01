@@ -6694,6 +6694,18 @@ class _TsCallableScopes:
     local_call_offsets: set[int] = field(default_factory=set)
     returned_arrows: set[str] = field(default_factory=set)
     import_alias_calls: list[tuple[str, str, int]] = field(default_factory=list)
+    local_alias_calls: list[tuple[str, str, int]] = field(default_factory=list)
+
+
+def _ts_module_function_name(root, name: str, source: bytes) -> bool:
+    """True when exactly one module-level function declaration bears this name."""
+    declarations = [
+        child for child in root.named_children
+        if child.type in ("function_declaration", "generator_function_declaration")
+        and (declared := child.child_by_field_name("name")) is not None
+        and _read_text(declared, source) == name
+    ]
+    return len(declarations) == 1
 
 
 def _ts_import_alias_initializer(block, name: str, source: bytes):
@@ -6723,8 +6735,12 @@ def _ts_import_alias_initializer(block, name: str, source: bytes):
     return value
 
 
-def _ts_rebound_aliases(root, source: bytes, bindings_by_scope: dict) -> set[tuple[Node | None, str]]:
-    """Ignore writes to a const even when the parser accepts the invalid code."""
+def _ts_rebound_aliases(root, source: bytes, bindings_by_scope: dict) -> set[tuple[int | None, str]]:
+    """Ignore writes to a const even when the parser accepts the invalid code.
+
+    Keys use tree-sitter node ids: Node wrappers are recreated per access, so
+    identity comparisons between passes are unreliable.
+    """
     rebound = set()
     for node in _walk_js_tree(root):
         if node.type in ("assignment_expression", "augmented_assignment_expression"):
@@ -6742,7 +6758,7 @@ def _ts_rebound_aliases(root, source: bytes, bindings_by_scope: dict) -> set[tup
         for name in names:
             binding = _js_receiver_binding_scope(node, name, source, bindings_by_scope,
                                                  for_property_alias=True)
-            rebound.add((binding, name))
+            rebound.add((binding.id if binding is not None else None, name))
     return rebound
 
 
@@ -9335,9 +9351,37 @@ def _extract_generic(
             return None
         if ts_rebound_aliases is None:
             ts_rebound_aliases = _ts_rebound_aliases(root, source, ts_property_receiver_bindings)
-        if (binding, name) in ts_rebound_aliases or (None, imported_name) in ts_rebound_aliases:
+        if ((binding.id if binding is not None else None, name) in ts_rebound_aliases
+                or (None, imported_name) in ts_rebound_aliases):
             return None
         return imported_name
+
+    def ts_local_alias_at(binding, name: str, call) -> str | None:
+        """Resolve `const alias = localFn` where localFn is a module-level function."""
+        nonlocal ts_rebound_aliases
+        initializer = _ts_import_alias_initializer(binding, name, source)
+        if initializer is None or initializer.end_byte > call.start_byte:
+            return None
+        target_name = _read_text(initializer, source)
+        # The initializer must name the module scope itself: a nearest binding
+        # in any nested block or function is a shadow the index cannot model,
+        # and an unbound name is an import that the #5614 channel owns.
+        binding_scope = _js_receiver_binding_scope(initializer, target_name, source,
+                                                   ts_property_receiver_bindings,
+                                                   for_property_alias=True)
+        if binding_scope is None:
+            return None
+        if (binding_scope.start_byte, binding_scope.end_byte) != (root.start_byte, root.end_byte):
+            return None
+        if not _ts_module_function_name(root, target_name, source):
+            return None
+        if ts_rebound_aliases is None:
+            ts_rebound_aliases = _ts_rebound_aliases(root, source, ts_property_receiver_bindings)
+        if ((binding.id if binding is not None else None, name) in ts_rebound_aliases
+                or (binding_scope.id, target_name) in ts_rebound_aliases
+                or (None, target_name) in ts_rebound_aliases):
+            return None
+        return target_name
     ts_property_receiver_types: dict[tuple[Node, str], tuple[int, str, bool] | None] = {}
     # PHP only: ordinal counter for anonymous closures, keyed by scope id
     # (parent_class_nid or stem). Stable across line-only edits (#3409).
@@ -13942,14 +13986,35 @@ def _extract_generic(
                     if binding is not None and binding.type != "program":
                         ts_local_binding = binding
                         ts_callable_scopes.local_call_offsets.add(node.start_byte)
+                elif (ts_callable_scopes is not None and not is_member_call
+                      and func_node is not None and func_node.type == "identifier"
+                      and node.type == "call_expression"):
+                    # A `const alias = localFn` call outside the indexed nested
+                    # bodies: the alias binds in a nested scope, the target is a
+                    # module-level function declaration. No offsets registered -
+                    # this adds a channel without touching the #5614 machinery.
+                    binding = _js_receiver_binding_scope(
+                        func_node, callee_name, source, ts_property_receiver_bindings,
+                        for_property_alias=True,
+                    )
+                    if binding is not None and binding.type != "program":
+                        if local_target := ts_local_alias_at(binding, callee_name, node):
+                            ts_callable_scopes.local_alias_calls.append(
+                                (caller_nid, local_target, node.start_point[0] + 1)
+                            )
                 if ts_local_binding is not None and ts_callable_scopes is not None:
                     tgt_nid = ts_callable_scopes.bindings.get(ts_local_binding, {}).get(callee_name)
                     if (tgt_nid is None and caller_nid in ts_callable_scopes.body_owners
-                            and node.type == "call_expression"
-                            and (imported_name := ts_import_alias_at(ts_local_binding, callee_name, node))):
-                        ts_callable_scopes.import_alias_calls.append(
-                            (caller_nid, imported_name, node.start_point[0] + 1)
-                        )
+                            and node.type == "call_expression"):
+                        imported_name = ts_import_alias_at(ts_local_binding, callee_name, node)
+                        if imported_name:
+                            ts_callable_scopes.import_alias_calls.append(
+                                (caller_nid, imported_name, node.start_point[0] + 1)
+                            )
+                        elif local_target := ts_local_alias_at(ts_local_binding, callee_name, node):
+                            ts_callable_scopes.local_alias_calls.append(
+                                (caller_nid, local_target, node.start_point[0] + 1)
+                            )
                 elif _python_defer or _java_defer or _csharp_defer or _kotlin_member_defer or _swift_defer or _js_member_defer or _cpp_member_defer or (_builtin_member_call and not php_builtin_self_call) or _lua_member_defer or is_scoped_call or (
                     is_member_call
                     and member_receiver
@@ -14841,7 +14906,10 @@ def _extract_generic(
         }
     if ts_callable_scopes is not None and ts_callable_scopes.local_call_offsets:
         result["_ts_local_call_offsets"] = sorted(ts_callable_scopes.local_call_offsets)
+    if ts_callable_scopes is not None and (ts_callable_scopes.import_alias_calls
+                                           or ts_callable_scopes.local_alias_calls):
         result["_ts_import_alias_calls"] = ts_callable_scopes.import_alias_calls
+        result["_ts_local_alias_calls"] = ts_callable_scopes.local_alias_calls
     # Export the per-file field->type tables for the corpus member-call
     # resolvers (#3151): a field declared on a superclass in ANOTHER file can
     # only be typed once the whole graph is visible. Keyed by class label +

@@ -2152,7 +2152,8 @@ def _apply_symbol_resolution_facts(
     # canonicalizes — or drop it when no file node id is available.
     owned = {str(n.get("id")) for n in nodes}
     scoped_call_targets: set[tuple[Path, str]] = set()
-    if has_scoped_import_calls:
+    has_scoped_local_calls = any(use.scoped_local_function for use in facts.uses)
+    if has_scoped_import_calls or has_scoped_local_calls:
         for node in (*nodes, *(resolution_context_nodes or ())):
             if not node.get("_callable"):
                 continue
@@ -2225,6 +2226,20 @@ def _apply_symbol_resolution_facts(
 
     for use_fact in facts.uses:
         file_path = _resolve_cached(use_fact.file_path)
+        if use_fact.scoped_local_function:
+            # A `const alias = localFn` call: localFn must be exactly one
+            # module-level function declaration, already indexed as a callable.
+            decl_lines = {entry_line for entry_path, entry_name, entry_line
+                          in facts.js_module_function_lines
+                          if entry_path == file_path and entry_name == use_fact.local_name}
+            if len(decl_lines) != 1 or use_fact.source_id not in owned:
+                continue
+            origin = (file_path, use_fact.local_name)
+            if origin in scoped_call_targets and origin not in member_symbol_keys:
+                add_edge(use_fact.source_id, symbol_nodes[origin], use_fact.relation,
+                         use_fact.context, use_fact.line, use_fact.file_path,
+                         target_file=str(path_by_resolved.get(origin[0], origin[0])))
+            continue
         if use_fact.scoped_import is not None:
             candidates, _ = exported_candidates(use_fact.scoped_import, frozenset(), values_only=True)
             if len(candidates) != 1 or use_fact.source_id not in owned:
@@ -2989,7 +3004,10 @@ def _collect_js_symbol_resolution_facts(
     if not js_paths:
         return
     ts_callable_scopes = ts_callable_scopes or {}
-    collect_runtime_bindings |= any(import_alias_calls for _, _, import_alias_calls in ts_callable_scopes.values())
+    collect_runtime_bindings |= any(
+        import_alias_calls or local_alias_calls
+        for _, _, import_alias_calls, local_alias_calls in ts_callable_scopes.values()
+    )
     scope_calls: dict[str, list[dict]] = {}
     if ts_callable_scopes:
         scoped_files = {str(path) for path in ts_callable_scopes}
@@ -3008,7 +3026,8 @@ def _collect_js_symbol_resolution_facts(
         if parsed is None:
             continue
         source, root_node = parsed
-        owned_bodies, local_offsets, import_alias_calls = ts_callable_scopes.get(path, ({}, [], []))
+        owned_bodies, local_offsets, import_alias_calls, local_alias_calls = ts_callable_scopes.get(
+            path, ({}, [], [], []))
         scoped_imports: dict[str, list[tuple[Path, str]]] = {}
         if collect_runtime_bindings:
             _collect_js_module_value_bindings(_resolve_cached(path), root_node, source, facts)
@@ -3280,6 +3299,11 @@ def _collect_js_symbol_resolution_facts(
                 facts.uses.append(_SymbolUseFact(
                     path, caller_id, imported_name, "calls", "call", line, scoped_import=origins[0],
                 ))
+
+        for caller_id, target_name, line in local_alias_calls:
+            facts.uses.append(_SymbolUseFact(
+                path, caller_id, target_name, "calls", "call", line, scoped_local_function=True,
+            ))
 
         stem = _file_stem(path)
         for node in indexed:
