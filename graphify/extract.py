@@ -8865,7 +8865,7 @@ def _resolve_php_member_calls(
             scope = scopes_by_file.get(source_file, {}).get(caller_line, {})
             earlier = [b for b in scope.get("binds", {}).get(origin[1], []) if b[0] <= at_byte]
             if earlier:
-                end_byte, _, bound = earlier[-1]
+                end_byte, bound = earlier[-1][0], earlier[-1][2]
                 return origin_type(bound, caller, source_file, end_byte - 1, depth + 1) if bound else None
             if origin[1] in scope.get("params", {}):
                 return unique_type(scope["params"][origin[1]], caller)
@@ -8886,6 +8886,41 @@ def _resolve_php_member_calls(
                 return unique_type(declared, method_nid)
             return returned_type(method_nid, depth + 1)
         return None
+
+    def origin_types(origin, caller: str, source_file: str, at_byte: int, depth: int = 0) -> set:
+        """Every class an origin can evaluate to, where the code shows alternatives: a local
+        assigned in different arms of one `if` before the call, and an untyped parameter
+        (each class its callers pass). Anything else is the one class `origin_type` gives."""
+        if not origin or depth > 8:
+            return set()
+        if origin[0] == "var":
+            caller_line = str(node_by_id.get(caller, {}).get("source_location", "")).lstrip("L")
+            scope = scopes_by_file.get(source_file, {}).get(caller_line, {})
+            earlier = [b for b in scope.get("binds", {}).get(origin[1], []) if b[0] <= at_byte]
+            if earlier:
+                last = earlier[-1]
+                arm = last[3] if len(last) > 3 else None
+                picked = [last]
+                if arm and arm[1] <= at_byte:
+                    # The last value per arm of that `if`, the call after it.
+                    by_arm = {}
+                    for b in earlier:
+                        if len(b) > 3 and b[3] and b[3][0] == arm[0]:
+                            by_arm[b[3][2]] = b
+                    picked = list(by_arm.values())
+                found: set = set()
+                for b in picked:
+                    if not b[2]:
+                        return set()
+                    typed = origin_types(b[2], caller, source_file, b[0] - 1, depth + 1)
+                    if not typed:
+                        return set()  # one arm unknown: no alternatives claimed
+                    found |= typed
+                return found
+            if origin[1] not in scope.get("params", {}) and origin[1] in scope.get("order", []):
+                return set(param_slots.get((caller, scope["order"].index(origin[1])), set()))
+        typed = origin_type(origin, caller, source_file, at_byte, depth)
+        return {typed} if isinstance(typed, str) else set()
 
     def lineage(type_nid: str | None) -> list[str]:
         # The class, then its bases level by level.
@@ -8959,9 +8994,8 @@ def _resolve_php_member_calls(
                 if ctor is None:
                     continue
                 for index, arg in enumerate(args):
-                    typed = origin_type(arg, nid, path, at_byte) if arg else None
-                    if isinstance(typed, str):
-                        slots.setdefault((ctor, index), set()).add(typed)
+                    if arg:
+                        slots.setdefault((ctor, index), set()).update(origin_types(arg, nid, path, at_byte))
             # A method call types the called method's untyped parameters the same way:
             # `YSFRegActions::get_instance($this)` types `$factory`, which the singleton
             # then hands to `new`.
@@ -8971,9 +9005,8 @@ def _resolve_php_member_calls(
                 if method_nid is None:
                     continue
                 for index, arg in enumerate(args):
-                    typed = origin_type(arg, nid, path, at_byte) if arg else None
-                    if isinstance(typed, str):
-                        slots.setdefault((method_nid, index), set()).add(typed)
+                    if arg:
+                        slots.setdefault((method_nid, index), set()).update(origin_types(arg, nid, path, at_byte))
         slots_changed = slots != param_slots
         param_slots = slots
         stored: dict[tuple[str, str], set] = {}
@@ -9064,6 +9097,15 @@ def _resolve_php_member_calls(
             # also parks a call whose declared class no PHP file defines.
             untabled_prop = (origin and origin[0] == "prop" and origin[1] not in
                              type_table_by_file.get(str(raw_call.get("source_file", "")), {}))
+            if origin and origin[0] == "var" and not raw_call.get("php_scoped"):
+                # A receiver the code shows two or more related classes for (the arms of
+                # an `if`, the callers of an untyped parameter) calls the method on each.
+                alternatives = origin_types(origin, caller, str(raw_call.get("source_file", "")),
+                                            int(raw_call.get("php_call_byte") or 0))
+                if len(alternatives) > 1 and common_ancestor(alternatives) is not None:
+                    for type_nid in sorted(alternatives):
+                        emit(raw_call, caller, type_nid, key(callee), "INFERRED", virtual=True)
+                    continue
             if (origin and (origin[0] not in ("this", "prop") or untabled_prop)
                     and not raw_call.get("php_scoped")):
                 typed_nid = origin_type(origin, caller, str(raw_call.get("source_file", "")),

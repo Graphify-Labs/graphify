@@ -1160,6 +1160,17 @@ _PHP_SCOPE_BREAKS = frozenset({
 })
 
 
+def _php_if_arm(node):
+    """[if start, if end, arm start] of the nearest `if` whose arm holds NODE, or None.
+    Two assignments in different arms of one `if` are alternatives, not a sequence."""
+    prev, cur = node, node.parent
+    while cur is not None and cur.type not in _PHP_SCOPE_BREAKS:
+        if cur.type == "if_statement":
+            return [cur.start_byte, cur.end_byte, prev.start_byte]
+        prev, cur = cur, cur.parent
+    return None
+
+
 def _php_doc_type(text: str | None) -> str | None:
     """The one class a docblock type names, or None.
 
@@ -1360,7 +1371,8 @@ def _php_function_scopes(root, source: bytes) -> dict[str, dict]:
                 name = _php_variable_text(left, source) if left is not None else None
                 if name and name != "this":
                     binds.setdefault(name, []).append(
-                        [m.end_byte, 0, _php_expr_origin(m.child_by_field_name("right"), source)])
+                        [m.end_byte, 0, _php_expr_origin(m.child_by_field_name("right"), source),
+                         _php_if_arm(m)])
                 elif left is not None and left.type in ("member_access_expression",
                                                         "subscript_expression"):
                     target = _php_expr_origin(left, source)
