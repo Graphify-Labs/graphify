@@ -12914,6 +12914,7 @@ def _extract_generic(
         # from _csharp_method_receiver_types, resolved positionally (#2472).
         receiver_types: dict[str, str] | tuple | None = None,
         extra_locals: frozenset[str] = frozenset(),
+        py_indirect_locals: frozenset[str] = frozenset(),
     ) -> None:
         if node.type in config.function_boundary_types:
             # JS/TS: an inline/returned closure not separately tracked in
@@ -14241,7 +14242,11 @@ def _extract_generic(
             if config.ts_module == "tree_sitter_python":
                 args_node = node.child_by_field_name("arguments")
                 if args_node is not None:
-                    enclosing_locals = local_bound_names.get(caller_nid, frozenset()) | extra_locals
+                    enclosing_locals = (
+                        local_bound_names.get(caller_nid, frozenset())
+                        | extra_locals
+                        | py_indirect_locals
+                    )
                     for arg in args_node.children:
                         if arg.type == "identifier":
                             _emit_indirect_ref(arg, caller_nid, enclosing_locals, "argument")
@@ -14402,7 +14407,11 @@ def _extract_generic(
         if config.ts_module == "tree_sitter_python" and node.type in (
             "dictionary", "list", "set", "tuple"
         ):
-            enclosing_locals = local_bound_names.get(caller_nid, frozenset()) | extra_locals
+            enclosing_locals = (
+                local_bound_names.get(caller_nid, frozenset())
+                | extra_locals
+                | py_indirect_locals
+            )
             for ident in _python_dispatch_value_idents(node):
                 _emit_indirect_ref(ident, caller_nid, enclosing_locals, "collection")
             for attr in _python_dispatch_value_attrs(node):
@@ -14419,11 +14428,19 @@ def _extract_generic(
         # TARGET is a new local binding, not a reference -- so the shared shadow guard
         # still holds (a param/local named on the RHS is the local, not the module fn).
         if config.ts_module == "tree_sitter_python" and node.type == "assignment":
-            enclosing_locals = local_bound_names.get(caller_nid, frozenset()) | extra_locals
+            enclosing_locals = (
+                local_bound_names.get(caller_nid, frozenset())
+                | extra_locals
+                | py_indirect_locals
+            )
             for ident in _python_ref_value_idents(node.child_by_field_name("right")):
                 _emit_indirect_ref(ident, caller_nid, enclosing_locals, "assignment")
         elif config.ts_module == "tree_sitter_python" and node.type == "return_statement":
-            enclosing_locals = local_bound_names.get(caller_nid, frozenset()) | extra_locals
+            enclosing_locals = (
+                local_bound_names.get(caller_nid, frozenset())
+                | extra_locals
+                | py_indirect_locals
+            )
             value = next((c for c in node.children if c.is_named), None)
             for ident in _python_ref_value_idents(value):
                 _emit_indirect_ref(ident, caller_nid, enclosing_locals, "return")
@@ -14478,7 +14495,7 @@ def _extract_generic(
                     extra_locals = extra_locals | frozenset(loop_locals)
 
         for child in node.children:
-            walk_calls(child, caller_nid, receiver_types, extra_locals)
+            walk_calls(child, caller_nid, receiver_types, extra_locals, py_indirect_locals)
 
     # Python: type `self.X` per class from the bindings in its methods so
     # `self.X.m()` can resolve corpus-side (#2860). Conflicting or untypable
@@ -14584,7 +14601,29 @@ def _extract_generic(
             closure = body.parent
             if closure is not None:
                 closure_locals_by_body[id(body)] = _js_enclosing_bound_names(closure, source)
-    def _python_enclosing_bound_names(caller_nid: str) -> set[str]:
+    def _python_body_import_and_global_names(body_node) -> set[str]:
+        overrides: set[str] = set()
+
+        def _walk_overrides(n) -> None:
+            for child in n.children:
+                t = child.type
+                if t in ("function_definition", "class_definition", "lambda"):
+                    continue
+                if t in ("import_statement", "import_from_statement"):
+                    overrides.update(_python_import_bound_names(child, source))
+                elif t == "global_statement":
+                    for c in child.children:
+                        if c.type == "identifier":
+                            name = _read_text(c, source)
+                            if name:
+                                overrides.add(name)
+                _walk_overrides(child)
+
+        if body_node is not None:
+            _walk_overrides(body_node)
+        return overrides
+
+    def _python_enclosing_bound_names(caller_nid: str, body_node) -> frozenset[str]:
         bound: set[str] = set()
         seen: set[str] = set()
         anc = scope_parents.get(caller_nid)
@@ -14592,20 +14631,24 @@ def _extract_generic(
             seen.add(anc)
             bound |= local_bound_names.get(anc, set())
             anc = scope_parents.get(anc)
-        return bound
+        if not bound:
+            return frozenset()
+        bound -= _python_body_import_and_global_names(body_node)
+        return frozenset(bound)
 
     for caller_nid, body_node in function_bodies:
-        extra = (
-            frozenset(closure_locals_by_body.get(id(body_node), ()))
-            | frozenset(java_local_names_by_body.get(id(body_node), ()))
+        py_indirect = (
+            _python_enclosing_bound_names(caller_nid, body_node)
+            if config.ts_module == "tree_sitter_python" and caller_nid in scope_parents
+            else frozenset()
         )
-        if config.ts_module == "tree_sitter_python" and caller_nid in scope_parents:
-            extra = extra | frozenset(_python_enclosing_bound_names(caller_nid))
         walk_calls(
             body_node,
             caller_nid,
             receiver_types_by_body.get(id(body_node)),
-            extra,
+            frozenset(closure_locals_by_body.get(id(body_node), ()))
+            | frozenset(java_local_names_by_body.get(id(body_node), ())),
+            py_indirect,
         )
 
     # #1356: walk property/field initializers (collected above). walk_calls

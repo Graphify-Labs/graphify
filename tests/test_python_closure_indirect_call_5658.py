@@ -235,3 +235,26 @@ def test_same_file_outer_passing_own_nested_def_and_sibling_scope_isolation(
     on_ready_nid = _node_by_label(result, "on_ready()")[0]["id"]
     assert (disp_nid, local_cb_nid) in ind
     assert (inner_nid, on_ready_nid) in ind
+
+
+def test_inner_local_import_overrides_enclosing_parameter_binding(tmp_path: Path) -> None:
+    """An inner function's own import/global beats an outer param for both calls and indirect_call."""
+    result = _extract(
+        tmp_path,
+        {
+            "lib.py": "def handler(x=None):\n    return x\n",
+            "caller.py": (
+                "def outer(handler):\n"
+                "    def inner(pool):\n"
+                "        from lib import handler\n"
+                "        pool.submit(handler)\n"
+                "        return handler()\n"
+                "    return inner\n"
+            ),
+        },
+    )
+    inner_nid = _node_by_label(result, "inner()")[0]["id"]
+    handler_nid = _node_by_label(result, "handler()")[0]["id"]
+    calls = {(e["source"], e["target"]) for e in result["edges"] if e.get("relation") == "calls"}
+    assert (inner_nid, handler_nid) in calls
+    assert (inner_nid, handler_nid) in _indirect_pairs(result)
