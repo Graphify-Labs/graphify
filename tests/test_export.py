@@ -2062,3 +2062,20 @@ def test_to_json_refuses_to_overwrite_non_object_json_root(tmp_path):
 
     assert to_json(G, communities, str(out)) is False
     assert out.read_text(encoding="utf-8") == "[1, 2, 3]"
+
+
+def test_obsidian_safe_stem_uses_precompiled_regexes(monkeypatch):
+    import re
+    from graphify.export import _obsidian_safe_stem
+
+    def _forbid_re(*_args, **_kwargs):
+        raise AssertionError("_obsidian_safe_stem must not call module-level re.sub/re.search")
+
+    monkeypatch.setattr(re, "sub", _forbid_re)
+    monkeypatch.setattr(re, "search", _forbid_re)
+
+    assert _obsidian_safe_stem("CLAUDE.md") == "CLAUDE"
+    assert _obsidian_safe_stem(".env") == "dot-env"
+    assert _obsidian_safe_stem("...") == "unnamed"
+    assert _obsidian_safe_stem("@#$") == "unnamed"
+    assert _obsidian_safe_stem("auth/service:v1") == "authservicev1"
