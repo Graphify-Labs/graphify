@@ -3812,6 +3812,16 @@ def _community_label_lines(G, communities, gods, max_communities, top_k):
                         seen.add(label.lower())
                         names.append(label)
                         break
+        # A bucket whose labels repeat (or were already taken by another
+        # bucket) cannot fill its quota; hand those slots to the remaining
+        # unseen labels, largest directory first, so the sample stays at top_k.
+        for key in keys:
+            for label in buckets[key]:
+                if len(names) >= top_k:
+                    break
+                if label.lower() not in seen:
+                    seen.add(label.lower())
+                    names.append(label)
         if names:
             # Bare id key, NOT "Community {cid}: ..." — that string doubles as the
             # placeholder sentinel (_placeholder_community_labels), so a model that

@@ -1115,6 +1115,22 @@ def test_prompt_sample_size_is_exact_across_top_k():
             assert len(names) == min(k, len(communities[cid])), (k, line)
             assert len(set(n.lower() for n in names)) == len(names), f"duplicate names: {line}"
 
+def test_prompt_sample_backfills_slots_lost_to_duplicate_labels():
+    """A directory whose labels all repeat cannot fill its quota; the unused
+    slots must go to distinct labels elsewhere instead of shrinking the prompt."""
+    from graphify.llm import _community_label_lines
+
+    G = nx.Graph()
+    members = []
+    for i in range(10):
+        G.add_node(f"a{i}", label="mock", source_file="test/support/mock.ex")
+        G.add_node(f"b{i}", label=f"Adapter{i}", source_file="lib/core/adapter.ex")
+        members += [f"a{i}", f"b{i}"]
+    lines, _ = _community_label_lines(G, {0: members}, None, 10, 4)
+    names = [s.strip() for s in lines[0].split(": ", 1)[1].split(",")]
+    assert len(names) == 4, lines[0]
+    assert names.count("mock") == 1, lines[0]
+
 def test_prompt_sample_spreads_within_a_directory():
     """Within one directory bucket the picks are spread, not the first N files:
     adjacent siblings of one feature otherwise read as the whole topic."""
