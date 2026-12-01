@@ -98,6 +98,57 @@ def test_budget_ignores_extended_length_paths(monkeypatch):
     assert stem_filename_budget(r"\\?\C:\very\deep" + "\\x" * 100, reserve=4) == 200
 
 
+def _fake_name_max(monkeypatch, name_max):
+    """Make every POSIX filesystem report ``name_max`` bytes per component."""
+    monkeypatch.setattr(os, "name", "posix")
+    monkeypatch.setattr(os, "pathconf", lambda _path, _name: name_max)
+
+
+def test_budget_shrinks_to_a_low_posix_name_max(monkeypatch):
+    # #2109: eCryptfs reports NAME_MAX=143. The longest name the budget allows
+    # (stem + reserved suffix/prefix + ".md") has to fit in those 143 bytes.
+    _fake_name_max(monkeypatch, 143)
+    budget = stem_filename_budget("/home/me/vault", reserve=5)
+    assert budget + 5 + len(".md") == 143
+
+
+def test_budget_is_unchanged_at_the_conventional_name_max(monkeypatch):
+    _fake_name_max(monkeypatch, 255)
+    assert stem_filename_budget("/home/me/vault", reserve=16) == 200
+
+
+def test_budget_asks_the_nearest_existing_ancestor(tmp_path, monkeypatch):
+    # The export directory may not exist yet when the budget is computed.
+    monkeypatch.setattr(os, "name", "posix")
+
+    def pathconf(path, _name):
+        if not os.path.isdir(path):
+            raise FileNotFoundError(path)
+        return 143
+
+    monkeypatch.setattr(os, "pathconf", pathconf)
+    assert stem_filename_budget(tmp_path / "not" / "yet", reserve=5) == 135
+
+
+def test_budget_keeps_the_limit_when_name_max_is_unavailable(monkeypatch):
+    monkeypatch.setattr(os, "name", "posix")
+
+    def pathconf(_path, _name):
+        raise OSError("pathconf unsupported")
+
+    monkeypatch.setattr(os, "pathconf", pathconf)
+    assert stem_filename_budget("/home/me/vault", reserve=5) == 200
+
+
+def test_budget_never_exceeds_the_room_a_tiny_name_max_leaves(monkeypatch):
+    # The floor keeps room for _cap_filename's digest, but a filesystem that
+    # allows fewer bytes than that must still get a name it accepts.
+    _fake_name_max(monkeypatch, 14)
+    budget = stem_filename_budget("/home/me/vault", reserve=5)
+    assert budget >= 1
+    assert budget + 5 + len(".md") <= 14
+
+
 # ---------------------------------------------------------------------------
 # The stem helpers honour an explicit limit
 # ---------------------------------------------------------------------------
@@ -115,8 +166,20 @@ def test_obsidian_stem_stays_collision_safe_at_a_small_limit():
     assert len(a.encode("utf-8")) <= 40 and len(b.encode("utf-8")) <= 40
 
 
+def test_obsidian_stem_fits_a_limit_too_small_for_the_digest():
+    for limit in (1, 6, 9):
+        stem = _obsidian_safe_stem("a" * 300, limit)
+        assert stem and len(stem.encode("utf-8")) <= limit, (limit, stem)
+
+
 def test_wiki_safe_filename_honours_an_explicit_limit():
     assert len(_safe_filename("w" * 300, 60)) <= 60
+
+
+def test_wiki_safe_filename_caps_bytes_not_characters():
+    # The budget is in bytes on POSIX; a CJK character is three of them.
+    slug = _safe_filename("文" * 100, 60)
+    assert slug and len(slug.encode("utf-8")) <= 60
 
 
 # ---------------------------------------------------------------------------

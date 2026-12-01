@@ -5,6 +5,7 @@ import math
 import os
 import re
 import sys
+import unicodedata
 import warnings
 from array import array
 from collections import OrderedDict
@@ -146,6 +147,10 @@ class _GraphContextCache:
         self._entries: OrderedDict[str, dict] = OrderedDict()
         self._pinned: dict[str, dict] = {}
         self._lock = threading.Lock()
+        # One in-flight build per (resolved_path, pinned); keyed separately
+        # from `_entries`/`_pinned` so a rebuild in progress for one path
+        # never blocks a lookup for another (#5177).
+        self._loading: dict[tuple[str, bool], threading.Event] = {}
 
     def _load_entry(self, resolved_path: str, key: tuple[int, int]) -> dict:
         """Build one entry for an already-resolved path and known file key.
@@ -177,27 +182,74 @@ class _GraphContextCache:
 
         ``pinned=True`` is reserved for the server's configured default graph;
         it remains warm without consuming a project-cache slot.
+
+        The actual rebuild (``_load_entry``, which parses graph.json and builds
+        its trigram index) runs outside ``_lock`` so a slow reload of one path
+        never blocks a request for another (#5177). While a rebuild for THIS
+        path is already in flight, a caller that still has an old entry for it
+        gets that stale entry back immediately rather than queuing behind the
+        rebuild; a caller with no entry yet (the path's first ever load) has
+        nothing stale to serve and waits for the one in-flight build instead
+        of starting a redundant second one.
         """
+        entries = self._pinned if pinned else self._entries
+        loading_key = (resolved_path, pinned)
         with self._lock:
             try:
                 stat_result = Path(resolved_path).stat()
             except FileNotFoundError:
                 raise FileNotFoundError(f"graph.json not found: {resolved_path}") from None
             key = (stat_result.st_mtime_ns, stat_result.st_size)
-            entries = self._pinned if pinned else self._entries
             entry = entries.get(resolved_path)
             if entry is not None and entry["key"] == key:
                 if not pinned:
                     self._entries.move_to_end(resolved_path)
                 return entry["G"], entry["communities"]
 
-            entry = self._load_entry(resolved_path, key)
-            entries[resolved_path] = entry
+            in_flight = self._loading.get(loading_key)
+            if entry is not None and in_flight is not None:
+                if not pinned:
+                    self._entries.move_to_end(resolved_path)
+                return entry["G"], entry["communities"]
+
+            if in_flight is not None:
+                wait_event, build_here = in_flight, False
+            else:
+                wait_event = threading.Event()
+                self._loading[loading_key] = wait_event
+                build_here = True
+
+        if not build_here:
+            wait_event.wait()
+            # The build this thread waited on may belong to a key that was
+            # already superseded by a newer write; recurse to either pick up
+            # its result or (if it failed, or was already stale on arrival)
+            # take a fresh run at loading/building it.
+            return self.load(resolved_path, pinned=pinned)
+
+        try:
+            new_entry = self._load_entry(resolved_path, key)
+        except BaseException:
+            # Build failed: clear the in-flight marker and wake waiters so one
+            # of them retries. The old entry (if any) is left untouched.
+            with self._lock:
+                self._loading.pop(loading_key, None)
+                wait_event.set()
+            raise
+
+        with self._lock:
+            entries[resolved_path] = new_entry
             if not pinned:
                 self._entries.move_to_end(resolved_path)
                 while len(self._entries) > self._max_contexts:
                     self._entries.popitem(last=False)
-            return entry["G"], entry["communities"]
+            # Clear the in-flight marker and wake waiters in the SAME lock block
+            # that stores the entry. If these ran in a separate block, a woken
+            # waiter could see neither a stored entry nor an in-flight marker in
+            # the gap and start a second full rebuild, defeating single flight.
+            self._loading.pop(loading_key, None)
+            wait_event.set()
+            return new_entry["G"], new_entry["communities"]
 
 
 def _node_arg(arguments: dict) -> str:
@@ -212,10 +264,29 @@ def _node_arg(arguments: dict) -> str:
     return v if isinstance(v, str) else str(v)
 
 
+def _int_arg(
+    arguments: dict,
+    key: str,
+    default: int,
+    *,
+    min_val: int | None = None,
+    max_val: int | None = None,
+) -> int:
+    """Extract an integer argument, treating None as default and optionally clamping."""
+    raw = arguments.get(key)
+    val = int(default if raw is None else raw)
+    if min_val is not None and val < min_val:
+        val = min_val
+    if max_val is not None and val > max_val:
+        val = max_val
+    return val
+
+
 def _strip_diacritics(text: str | None) -> str:
-    import unicodedata
     if not isinstance(text, str):
         text = "" if text is None else str(text)
+    if text.isascii():
+        return text
     nfkd = unicodedata.normalize("NFKD", text)
     return "".join(c for c in nfkd if not unicodedata.combining(c))
 
@@ -461,6 +532,121 @@ def _node_attributes_text(data: dict) -> tuple[str, str]:
 
 
 
+class _NodeFields(NamedTuple):
+    """Every per-node normalized string the query path derives, computed once.
+
+    `_score_query` used to rebuild the label's token form, the diacritic fold,
+    the rationale and the attribute token form for *every visited node on every
+    query*, and `_find_node_tiers` did a second, overlapping pass. None of those
+    values depend on the query, so they are computed once per graph generation
+    and read from here. Values are identical to the per-call helpers
+    (`_strip_diacritics`, `_search_tokens`, `_node_rationale_text`,
+    `_node_attributes_text`) by construction; only the recomputation is gone.
+    The qualified-name split is *not* here: the trigram index never needs it and
+    the scorer needs it only for the nodes it visits, so it is memoized lazily
+    by `_node_qualified`.
+    """
+    norm_label: str
+    bare_label: str
+    label_tokens: str
+    source: str
+    source_tokens: str
+    nid_lower: str
+    nid_norm: str
+    rationale: str
+    attr_norm: str
+    attr_tokens: str
+    label_len: int
+
+
+def _node_fields(G: nx.Graph) -> dict[str, _NodeFields]:
+    """Per-node query fields, memoized on the graph object.
+
+    Cached exactly like `_trigram_index` / `_idf_cache`, so a hot reload that
+    swaps in a fresh graph object drops it automatically. The node-count guard
+    keeps a graph that grew after the cache was built from serving stale rows
+    (serve never mutates a loaded graph, but tests and embedders can).
+    """
+    cached = G.graph.get("_node_fields_cache")
+    n = G.number_of_nodes()
+    if cached is not None and cached[0] == n:
+        return cached[1]
+    fields: dict[str, _NodeFields] = {}
+    for nid, data in G.nodes(data=True):
+        raw_label = data.get("label") or ""
+        label = raw_label if isinstance(raw_label, str) else str(raw_label)
+        norm_label = data.get("norm_label") or _strip_diacritics(label).lower()
+        raw_source = data.get("source_file") or ""
+        source_file = raw_source if isinstance(raw_source, str) else str(raw_source)
+        nid_str = nid if isinstance(nid, str) else str(nid)
+        nid_lower = nid_str.lower()
+        attr_norm, attr_tokens = _node_attributes_text(data)
+        fields[nid] = _NodeFields(
+            norm_label=norm_label,
+            bare_label=norm_label.rstrip("()"),
+            label_tokens=" ".join(_search_tokens(label)),
+            source=source_file.lower(),
+            source_tokens=" ".join(_search_tokens(source_file)),
+            nid_lower=nid_lower,
+            nid_norm=nid_lower if nid_str.isascii() else _strip_diacritics(nid_str).lower(),
+            rationale=_node_rationale_text(data),
+            attr_norm=attr_norm,
+            attr_tokens=attr_tokens,
+            label_len=len(label or nid_str),
+        )
+    G.graph["_node_fields_cache"] = (n, fields)
+    return fields
+
+
+_QUALIFIED_UNSET = object()
+
+
+def _node_qualified(G: nx.Graph, nid: str, norm_label: str):
+    """`_qualified_tail(norm_label)`, memoized per node on the graph.
+
+    Only `_score_query`'s qualified-name tier reads this, and only for the nodes
+    it actually visits. Computing it for the whole graph during `_node_fields`
+    made a cold first query slower than v8 (the trigram index never uses it), so
+    it is filled on demand instead.
+    """
+    cache = G.graph.get("_qualified_cache")
+    if cache is None:
+        cache = {}
+        G.graph["_qualified_cache"] = cache
+    value = cache.get(nid, _QUALIFIED_UNSET)
+    if value is _QUALIFIED_UNSET:
+        value = _qualified_tail(norm_label)
+        cache[nid] = value
+    return value
+
+
+def _degree_data(G: nx.Graph) -> tuple[dict[str, int], int]:
+    """Per-node degree and the BFS/DFS hub threshold, computed once per graph.
+
+    Every query used to materialize `[G.degree(n) for n in G.nodes()]` and sort
+    it just to pick the p99 hub threshold, then call `G.degree(n)` again per
+    visited node (and again per rendered node in the sort key). The values
+    depend only on the graph, so cache them like the trigram index. The
+    node-count guard keeps a graph that grew after the cache was built from
+    serving stale degrees; serve itself never mutates a loaded graph. (The
+    guard deliberately does not call `number_of_edges()`: networkx computes it
+    in O(N), and a guard must not cost a scan.)
+    """
+    cached = G.graph.get("_degree_cache")
+    n = G.number_of_nodes()
+    if cached is not None and cached[0] == n:
+        return cached[1], cached[2]
+    degrees = dict(G.degree())
+    values = list(degrees.values())
+    if values:
+        values.sort()
+        hub_threshold = max(50, values[int(len(values) * 0.99)])
+    else:
+        hub_threshold = 50
+    G.graph["_degree_cache"] = (n, degrees, hub_threshold)
+    return degrees, hub_threshold
+
+
 def _compute_idf(G: nx.Graph, terms: list[str]) -> dict[str, float]:
     """IDF weights for query terms, cached in G.graph['_idf_cache'].
 
@@ -474,10 +660,17 @@ def _compute_idf(G: nx.Graph, terms: list[str]) -> dict[str, float]:
     uncached = [t for t in terms if t not in cache]
     if uncached:
         df: dict[str, int] = {t: 0 for t in uncached}
-        for _, data in G.nodes(data=True):
-            norm_label = (
-                data.get("norm_label") or _strip_diacritics(data.get("label") or "")
-            ).lower()
+        # Document frequency is "term appears in norm_label". The trigram index
+        # is a superset of that (it indexes every searchable field), so it can
+        # skip the nodes that cannot match; the exact `in norm_label` test below
+        # still decides. A short or common term makes `_trigram_candidates`
+        # return None and the full scan runs exactly as before. IDF stays a
+        # whole-graph statistic either way (#1431 invariant).
+        fields = _node_fields(G)
+        candidates = _trigram_candidates(G, uncached)
+        node_ids = G.nodes() if candidates is None else candidates
+        for nid in node_ids:
+            norm_label = fields[nid].norm_label
             for t in uncached:
                 if t in norm_label:
                     df[t] += 1
@@ -554,6 +747,19 @@ def _node_search_text(data: dict, nid: str) -> str:
     return "\x00".join(fields)
 
 
+def _node_search_text_from_fields(f: "_NodeFields", nid: str) -> str:
+    """`_node_search_text` fed from the per-node cache (same string, same order)."""
+    parts = [f.norm_label, f.label_tokens, f.nid_lower, f.source, f.source_tokens]
+    if f.nid_norm != f.nid_lower:
+        parts.append(f.nid_norm)
+    if f.rationale:
+        parts.append(f.rationale)
+    if f.attr_norm:
+        parts.append(f.attr_norm)
+        parts.append(f.attr_tokens)
+    return "\x00".join(parts)
+
+
 def _get_trigram_index(G: nx.Graph) -> dict:
     """Lazily build and cache a trigram -> node-position postings map on the graph.
 
@@ -565,9 +771,10 @@ def _get_trigram_index(G: nx.Graph) -> dict:
     if idx is not None:
         return idx
     ids = list(G.nodes())
+    fields = _node_fields(G)
     postings: dict[str, array] = {}
     for i, nid in enumerate(ids):
-        for g in _trigrams(_node_search_text(G.nodes[nid], nid)):
+        for g in _trigrams(_node_search_text_from_fields(fields[nid], nid)):
             bucket = postings.get(g)
             if bucket is None:
                 bucket = array("i")
@@ -648,11 +855,13 @@ class _QueryScores(NamedTuple):
     term_order: tuple[str, ...] = ()
 
 
-# Query seeding prefers source code over tests and docs. A test named after a bug
-# repeats the question's words in its own name (``UsernameValidatorsTests``), so it
-# wins the exact-label tier and takes the seed slots the source it tests should
-# get. Only `query` applies this weight; `path`, `explain` and `_score_nodes`
-# callers score exactly as before.
+# Query seeding prefers source code over tests, docs and images. A test named
+# after a bug repeats the question's words in its own name
+# (``UsernameValidatorsTests``), so it wins the exact-label tier and takes the
+# seed slots the source it tests should get; an image's own rich caption label
+# (e.g. a golden-test render whose summary mentions the same terms as the
+# question) does the same thing (#445). Only `query` applies this weight;
+# `path`, `explain` and `_score_nodes` callers score exactly as before.
 _QUERY_DEMOTE_WEIGHT = 0.3
 _QUERY_TEST_WORDS = frozenset({"test", "tests", "testing", "testcase", "unittest"})
 _QUERY_DOC_WORDS = frozenset({"doc", "docs", "documentation", "readme"})
@@ -661,24 +870,38 @@ _QUERY_DOC_DIRS = frozenset({"doc", "docs", "example", "examples"})
 
 
 def _query_path_weight(terms: list[str], demote_docs: bool = True):
-    """Score multiplier per node for `query`: tests, docs, config files and nodes
-    without a source file count `_QUERY_DEMOTE_WEIGHT`, unless the question itself
-    asks about tests (or docs); everything else counts 1.0."""
+    """Score multiplier per node for `query`: tests, docs, images, config files
+    and nodes without a source file count `_QUERY_DEMOTE_WEIGHT`, unless the
+    question itself asks about tests (or docs); everything else counts 1.0."""
     words = {tok for t in terms for tok in _search_tokens(t)}
     keep_tests = bool(words & _QUERY_TEST_WORDS)
     keep_docs = (not demote_docs) or bool(words & _QUERY_DOC_WORDS)
+    # Test/doc classification depends only on (path, file_type), and a corpus has
+    # far fewer files than nodes (`_is_test_path` builds a Path object each call).
+    # Memoize per file, not per node, inside this query's closure.
+    class_cache: dict[tuple[str, str], tuple[bool, bool]] = {}
 
     def weight(data: dict) -> float:
         path = str(data.get("source_file") or "").replace("\\", "/")
-        parts = path.lower().split("/")
-        if not keep_tests and (_is_test_path(path) or "testing" in parts[:-1] or parts[-1] == "conftest.py"):
+        file_type = data.get("file_type")
+        cls = class_cache.get((path, str(file_type or "")))
+        if cls is None:
+            parts = path.lower().split("/")
+            test_like = (
+                _is_test_path(path) or "testing" in parts[:-1] or parts[-1] == "conftest.py"
+            )
+            doc_like = (
+                not path
+                or file_type in ("document", "paper", "image")
+                or parts[-1].endswith(_QUERY_DOC_SUFFIXES)
+                or any(p in _QUERY_DOC_DIRS for p in parts[:-1])
+            )
+            cls = (test_like, doc_like)
+            class_cache[(path, str(file_type or ""))] = cls
+        test_like, doc_like = cls
+        if not keep_tests and test_like:
             return _QUERY_DEMOTE_WEIGHT
-        if not keep_docs and (
-            not path
-            or data.get("file_type") in ("document", "paper")
-            or parts[-1].endswith(_QUERY_DOC_SUFFIXES)
-            or any(p in _QUERY_DOC_DIRS for p in parts[:-1])
-        ):
+        if not keep_docs and doc_like:
             return _QUERY_DEMOTE_WEIGHT
         return 1.0
 
@@ -746,6 +969,19 @@ def _score_query(
     # identical either way — the per-node scoring below is unchanged and a
     # non-candidate node always scores 0. (IDF above stays a whole-graph statistic.)
     candidate_ids = _trigram_candidates(G, norm_terms + ([joined] if joined else []))
+    scoring_terms = norm_terms
+    if candidate_ids is None and getattr(G, "_graphify_one_shot_query", False) and (
+        index := G.graph.get("_trigram_index")
+    ) is not None:
+        # The full scan still honors the stock guard. A term with a missing
+        # trigram cannot contribute to the literal per-term tiers, which only
+        # check fields covered by this index. Keep every term in the coverage
+        # denominator and preserve the separate whole-question score.
+        postings = index["postings"]
+        scoring_terms = [
+            term for term in norm_terms
+            if len(term) < 3 or all(gram in postings for gram in _trigrams(term))
+        ]
     node_iter = (
         G.nodes(data=True) if candidate_ids is None
         else ((nid, G.nodes[nid]) for nid in candidate_ids)
@@ -760,23 +996,26 @@ def _score_query(
     best_by_term: dict[str, tuple[tuple, str]] | None = (
         {} if collect_per_term_seeds else None
     )
+    node_fields = _node_fields(G)
+    degrees, _hub = _degree_data(G)
     for nid, data in node_iter:
-        norm_label = data.get("norm_label") or _strip_diacritics(data.get("label") or "").lower()
-        bare_label = norm_label.rstrip("()")
+        f = node_fields[nid]
+        norm_label = f.norm_label
+        bare_label = f.bare_label
         # Tokenized form of the label (punctuation stripped, same transform as the
         # query). norm_label may still carry punctuation like ':' or '-', which a
         # tokenized query can never equal; comparing token-joined forms on both
         # sides makes "uoce: dehumidifier driver" match query "uoce dehumidifier
         # driver".
-        label_tokens = " ".join(_search_tokens(data.get("label") or ""))
-        source = (data.get("source_file") or "").lower()
-        rationale = _node_rationale_text(data)
-        attr_norm, attr_tokens = _node_attributes_text(data)
+        label_tokens = f.label_tokens
+        source = f.source
+        rationale = f.rationale
+        attr_norm, attr_tokens = f.attr_norm, f.attr_tokens
         # `nid_lower` is needed both by the full-query tier (`if joined`) and by
         # the per-token singleton tier (joined-singlet exact-match check). When
-        # neither runs (`joined` empty AND not collecting seeds) skip the call;
-        # this preserves the single-query-time perf where nid_lower was lazy.
-        nid_lower = nid.lower() if (joined or collect_per_term_seeds) else ""
+        # neither runs (`joined` empty AND not collecting seeds) the cached value
+        # is still free — it was computed once for the index, not per query.
+        nid_lower = f.nid_lower if (joined or collect_per_term_seeds) else ""
         # `query` passes a per-node multiplier (tests/docs below source); it scales
         # the combined score and the per-term singleton alike, so the per-term
         # seed guarantee still holds but prefers a source node for each term.
@@ -803,7 +1042,7 @@ def _score_query(
                 # below the exact tier — the label is not what was typed — but
                 # above what the per-token tiers can add up to for a node whose
                 # whole label is one query token (#5080).
-                qualified = _qualified_tail(norm_label)
+                qualified = _node_qualified(G, nid, norm_label)
                 if qualified is not None and qualified[0] <= _QUALIFIED_MAX_TOKENS:
                     qualifier_tokens, tail_key = qualified
                     if tail_key and tail_key == joined:
@@ -823,7 +1062,7 @@ def _score_query(
         # bonuses and the full-query tier above stay unscaled.
         matched = 0
         tiered = 0.0
-        for t in norm_terms:
+        for t in scoring_terms:
             w = idf.get(t, 1.0)
             # Per-tier contributions for this token, kept separate so the
             # singleton tracking below can reuse them without re-evaluating
@@ -882,7 +1121,7 @@ def _score_query(
                     # (-singleton, -degree, label_len, nid) — the minimum
                     # tuple wins, exactly matching max(tied, key=degree)
                     # over (label_len asc, nid asc)-sorted ties.
-                    key = (-singleton, -G.degree(nid), len(data.get("label") or nid), nid)
+                    key = (-singleton, -degrees[nid], f.label_len, nid)
                     cur = best_by_term.get(t)
                     if cur is None or key < cur[0]:
                         best_by_term[t] = (key, nid)
@@ -893,7 +1132,7 @@ def _score_query(
             scored.append((score, nid))
     # Sort by score desc; break ties toward the shorter label so a concise exact
     # match beats a longer superset that happens to share the same score.
-    scored.sort(key=lambda s: (-s[0], len(G.nodes[s[1]].get("label") or s[1]), s[1]))
+    scored.sort(key=lambda s: (-s[0], node_fields[s[1]].label_len, s[1]))
     best_seed_by_term: dict[str, str] = {}
     term_order: tuple[str, ...] = ()
     if collect_per_term_seeds and best_by_term:
@@ -1102,7 +1341,36 @@ _CONTEXT_FILTER_ALIASES: dict[str, str] = {
     "modules": "import",
     "exports": "export",
     "exported": "export",
+    "inherit": "inherits",
+    "inherited": "inherits",
+    "inheritance": "inherits",
+    "subclass": "inherits",
+    "subclasses": "inherits",
+    "superclass": "inherits",
+    "implements": "implements",
+    "implemented": "implements",
+    "interface": "implements",
+    "interfaces": "implements",
+    "extends": "extends",
 }
+
+# Heritage relations, which a context filter matches by relation name as well as
+# by context. They are the one structural family the extractors disagree on:
+# TypeScript tags them `context="type"`, while C#, Java and Python emit them
+# with no context at all, so a filter that only read `context` could never
+# reach inheritance in those languages (#5178). `type` deliberately stays out
+# of this set — it means the TypeScript context and nothing more, or a
+# TypeScript graph would start losing edges from its other contexts.
+_HERITAGE_RELATIONS = frozenset({"inherits", "implements", "extends"})
+
+# Relations a `call` filter matches whatever their context. A `calls` edge's
+# context says where the call was found, not whether it is one:
+# `merge-graphs` finishes a member call into another repo as a `calls` edge
+# with `context="cross_repo"` (#3152), so a filter that only read `context`
+# dropped exactly the calls that cross a repository boundary from "who calls
+# X". The shared-type links carry the same context but another relation, so
+# they stay out.
+_CONTEXT_RELATIONS: dict[str, frozenset[str]] = {"call": frozenset({"calls"})}
 
 
 def _normalize_context_filters(filters: list[str] | None) -> list[str]:
@@ -1147,15 +1415,24 @@ def _filter_graph_by_context(G: nx.Graph, context_filters: list[str] | None) -> 
     filters = set(_normalize_context_filters(context_filters))
     if not filters:
         return G
+    relations = set(filters & _HERITAGE_RELATIONS)
+    for context in filters:
+        relations |= _CONTEXT_RELATIONS.get(context, frozenset())
+
+    def keep(data: dict) -> bool:
+        if data.get("context") in filters:
+            return True
+        return data.get("relation") in relations
+
     H = G.__class__()
     H.add_nodes_from(G.nodes(data=True))
     if isinstance(G, (nx.MultiGraph, nx.MultiDiGraph)):
         for u, v, key, data in G.edges(keys=True, data=True):
-            if data.get("context") in filters:
+            if keep(data):
                 H.add_edge(u, v, key=key, **data)
     else:
         for u, v, data in G.edges(data=True):
-            if data.get("context") in filters:
+            if keep(data):
                 H.add_edge(u, v, **data)
     return H
 
@@ -1211,66 +1488,116 @@ def _complete_induced_edges(G: nx.Graph, visited: set[str], edges_seen: list[tup
         edges_seen.append((u, v))
 
 
-def _bfs(G: nx.Graph, start_nodes: list[str], depth: int) -> tuple[set[str], list[tuple]]:
-    # Compute hub threshold: nodes above this degree are not expanded as transit.
-    # p99 of degree distribution, floored at 50 to avoid over-blocking small graphs.
-    degrees = [G.degree(n) for n in G.nodes()]
-    if degrees:
-        degrees_sorted = sorted(degrees)
-        p99_idx = int(len(degrees_sorted) * 0.99)
-        hub_threshold = max(50, degrees_sorted[p99_idx])
+def _traversal_index(G: nx.Graph):
+    """Integer-indexed adjacency for BFS/DFS, cached once per graph object.
+
+    `adj[i]` is the position list for `G.neighbors(ids[i])`, in the exact order
+    networkx yields neighbours (insertion order), so traversal order — and thus
+    the rendered edge order — is unchanged. Walking ints instead of string ids
+    through networkx views removes a dict lookup and a view construction per
+    visited neighbour, which dominated BFS on the large graph. Cached like the
+    trigram index, guarded by the node count (`number_of_edges()` is O(N) in
+    networkx, so it must never appear in a cache guard).
+    """
+    cached = G.graph.get("_adj_index")
+    n = G.number_of_nodes()
+    if cached is not None and cached[0] == n:
+        return cached[1]
+    ids = list(G.nodes())
+    pos = {nid: i for i, nid in enumerate(ids)}
+    adj = [[pos[nb] for nb in G.neighbors(nid)] for nid in ids]
+    degrees, _hub = _degree_data(G)
+    deg_list = [degrees[nid] for nid in ids]
+    index = (ids, pos, adj, deg_list)
+    G.graph["_adj_index"] = (n, index)
+    return index
+
+
+def _complete_induced_edges_indexed(
+    ids: list[str],
+    adj: list[list[int]],
+    directed: bool,
+    visited: set[int],
+    edges_seen: list[tuple[int, int]],
+) -> None:
+    """`_complete_induced_edges` over integer positions.
+
+    Same scan, same order, same dedupe: nodes in `sorted(visited)` string order,
+    neighbours in insertion order, and the same ordered/unordered key set the
+    string version builds (`G.edges(nbunch)` itself does not dedupe — the key
+    set is the only filter, which is why a directed mutual edge keeps both
+    directions). Only the data structure walked is different.
+    """
+    seen: set[tuple[int, int]] = set()
+    if directed:
+        for u, v in edges_seen:
+            seen.add((u, v))
     else:
-        hub_threshold = 50
-    seed_set = set(start_nodes)
-    visited: set[str] = set(start_nodes)
+        for u, v in edges_seen:
+            seen.add((u, v) if u < v else (v, u))
+    for ui in sorted(visited, key=ids.__getitem__):
+        for vi in adj[ui]:
+            if vi == ui or vi not in visited:
+                continue
+            key = (ui, vi) if directed else ((ui, vi) if ui < vi else (vi, ui))
+            if key in seen:
+                continue
+            seen.add(key)
+            edges_seen.append((ui, vi))
+
+
+def _bfs(G: nx.Graph, start_nodes: list[str], depth: int) -> tuple[set[str], list[tuple]]:
+    # Hub threshold: nodes above this degree are not expanded as transit.
+    # p99 of degree distribution, floored at 50 to avoid over-blocking small graphs.
+    hub_threshold = _degree_data(G)[1]
+    ids, pos, adj, deg_list = _traversal_index(G)
+    start_idx = [pos[n] for n in start_nodes]
+    seed_set = set(start_idx)
+    visited: set[int] = set(start_idx)
     # Ordered, not sets: iterating a set of node ids follows the per-process
     # string-hash seed, so the EDGE lines (and which of them survive the token
     # budget) changed from run to run. Seeds go in ranked order, and each
     # level in the order it was discovered.
-    frontier = list(dict.fromkeys(start_nodes))
-    edges_seen: list[tuple] = []
+    frontier = list(dict.fromkeys(start_idx))
+    edges_seen: list[tuple[int, int]] = []
     for _ in range(depth):
-        next_frontier: dict[str, None] = {}
+        next_frontier: dict[int, None] = {}
         for n in frontier:
             # Don't expand through high-degree hubs (except seeds - a hub that
             # is the starting node should still be explored).
-            if n not in seed_set and G.degree(n) >= hub_threshold:
+            if n not in seed_set and deg_list[n] >= hub_threshold:
                 continue
-            for neighbor in G.neighbors(n):
+            for neighbor in adj[n]:
                 if neighbor not in visited:
                     next_frontier[neighbor] = None
                     edges_seen.append((n, neighbor))
         visited.update(next_frontier)
         frontier = list(next_frontier)
-    _complete_induced_edges(G, visited, edges_seen)
-    return visited, edges_seen
+    _complete_induced_edges_indexed(ids, adj, G.is_directed(), visited, edges_seen)
+    return {ids[i] for i in visited}, [(ids[u], ids[v]) for u, v in edges_seen]
 
 
 def _dfs(G: nx.Graph, start_nodes: list[str], depth: int) -> tuple[set[str], list[tuple]]:
-    degrees = [G.degree(n) for n in G.nodes()]
-    if degrees:
-        degrees_sorted = sorted(degrees)
-        p99_idx = int(len(degrees_sorted) * 0.99)
-        hub_threshold = max(50, degrees_sorted[p99_idx])
-    else:
-        hub_threshold = 50
-    seed_set = set(start_nodes)
-    visited: set[str] = set()
-    edges_seen: list[tuple] = []
-    stack = [(n, 0) for n in reversed(start_nodes)]
+    hub_threshold = _degree_data(G)[1]
+    ids, pos, adj, deg_list = _traversal_index(G)
+    start_idx = [pos[n] for n in start_nodes]
+    seed_set = set(start_idx)
+    visited: set[int] = set()
+    edges_seen: list[tuple[int, int]] = []
+    stack = [(n, 0) for n in reversed(start_idx)]
     while stack:
         node, d = stack.pop()
         if node in visited or d > depth:
             continue
         visited.add(node)
-        if node not in seed_set and G.degree(node) >= hub_threshold:
+        if node not in seed_set and deg_list[node] >= hub_threshold:
             continue
-        for neighbor in G.neighbors(node):
+        for neighbor in adj[node]:
             if neighbor not in visited:
                 stack.append((neighbor, d + 1))
                 edges_seen.append((node, neighbor))
-    _complete_induced_edges(G, visited, edges_seen)
-    return visited, edges_seen
+    _complete_induced_edges_indexed(ids, adj, G.is_directed(), visited, edges_seen)
+    return {ids[i] for i in visited}, [(ids[u], ids[v]) for u, v in edges_seen]
 
 
 def _subgraph_to_text(G: nx.Graph, nodes: set[str], edges: list[tuple], token_budget: int = 2000, *, seeds: list[str] | None = None, scores: dict[str, float] | None = None) -> str:
@@ -1283,10 +1610,10 @@ def _subgraph_to_text(G: nx.Graph, nodes: set[str], edges: list[tuple], token_bu
     and then the other nodes are grouped by file, best-scoring file first.
     """
     char_budget = token_budget * 3
-    lines = []
+    degrees, _hub = _degree_data(G)
     # Work-memory overlay (derived sidecar) stashed on the graph at load time.
     # Empty when no sidecar exists, so un-annotated output stays byte-identical.
-    overlay = getattr(G, "graph", {}).get("_learning_overlay", {}) or {}
+    overlay = getattr(G, "graph", {}).get("_learning_overlay") or None
     seed_set = set(seeds or [])
     seed_hits = [n for n in (seeds or []) if n in nodes]
     # Rank non-seed nodes by hop distance from the seeds so the node that answers
@@ -1332,16 +1659,39 @@ def _subgraph_to_text(G: nx.Graph, nodes: set[str], edges: list[tuple], token_bu
             f = str(G.nodes[n].get("source_file") or "")
             sc = scores.get(n, 0.0)
             fr = file_rank.get(f, unranked) if sc > 0 else unranked
-            return (fr, -sc, dist.get(n, 1 << 30), -G.degree(n), str(n))
+            return (fr, -sc, dist.get(n, 1 << 30), -degrees[n], str(n))
 
         seed_hits = sorted(seed_hits, key=_order)
         ordered = seed_hits + sorted(nodes - seed_set, key=_order)
     else:
         ordered = seed_hits + sorted(
             nodes - seed_set,
-            key=lambda n: (dist.get(n, 1 << 30), -G.degree(n), str(n)),
+            key=lambda n: (dist.get(n, 1 << 30), -degrees[n], str(n)),
         )
-    for nid in ordered:
+    # NODE lines depend only on the node (and the static learning overlay), never
+    # on the query, so render each once per graph generation and reuse it. A
+    # truncated query used to build a line for every visited node and discard
+    # all but the first few dozen; on the 70k-node grafana graph that was most of
+    # a warm query. The node-count guard mirrors the other per-graph caches.
+    n_nodes = G.number_of_nodes()
+    cached_lines = G.graph.get("_node_line_cache")
+    # Keyed to the overlay object as well: the sidecar is attached to G.graph
+    # after load (and tests reassign it), so a line rendered with no overlay must
+    # not be reused once one appears.
+    if (
+        cached_lines is not None
+        and cached_lines[0] == n_nodes
+        and cached_lines[1] is overlay
+    ):
+        line_cache = cached_lines[2]
+    else:
+        line_cache = {}
+        G.graph["_node_line_cache"] = (n_nodes, overlay, line_cache)
+
+    def _node_line(nid: str) -> str:
+        cached = line_cache.get(nid)
+        if cached is not None:
+            return cached
         d = G.nodes[nid]
         # Every LLM-derived field passes through sanitize_label before being
         # concatenated into MCP tool output (F-010): an attacker who controls a
@@ -1350,7 +1700,7 @@ def _subgraph_to_text(G: nx.Graph, nodes: set[str], edges: list[tuple], token_bu
         # source_file / source_location / community.
         # The learning= suffix is appended INSIDE the bracket and BEFORE the
         # budget check below, so it counts in char_budget accounting.
-        entry = overlay.get(str(nid))
+        entry = overlay.get(str(nid)) if overlay else None
         learning_suffix = ""
         if entry:
             status = sanitize_label(str(entry.get("status", "")))
@@ -1389,45 +1739,94 @@ def _subgraph_to_text(G: nx.Graph, nodes: set[str], edges: list[tuple], token_bu
             f"{learning_suffix}"
             f"{attrs_suffix}]"
         )
-        lines.append(line)
-    for u, v in edges:
-        if u in nodes and v in nodes:
-            # One EDGE line per relationship: on a multigraph a pair can
-            # carry several edges (e.g. contains + calls), each with its
-            # own metadata (#4500). The traversal records one entry per
-            # pair; expanding here keeps every relationship visible.
-            for d in edge_datas(G, u, v):
-                # (u, v) is BFS/DFS visit order, not necessarily the true edge
-                # direction: on an undirected graph G.neighbors() walks callers
-                # and callees alike, so a caller->callee edge renders backwards
-                # whenever the callee is visited first. _src/_tgt (stashed on the
-                # edge data by the `query` CLI loader) carry the real direction;
-                # fall back to (u, v) for graphs/edges that don't set them.
-                src = d.get("_src", u)
-                tgt = d.get("_tgt", v)
-                # Guard against a stray/dangling _src/_tgt (hand-edited or adversarial
-                # graph.json): only trust them when they name exactly this edge's
-                # endpoints, else fall back to (u, v). Without this, G.nodes[src]
-                # would KeyError on an unknown id (#2080 review).
-                if {src, tgt} != {u, v}:
-                    src, tgt = u, v
-                context = d.get("context")
-                context_suffix = f" context={sanitize_label(str(context))}" if context else ""
-                # The relation SITE (call/import/reference line in the source's
-                # file), not a def line — so "who calls X" cites a clickable call
-                # location, not the caller's def (#BUG1).
-                _loc = str(d.get("source_location") or "")
-                at_suffix = (
-                    f" at={sanitize_label(str(d.get('source_file') or ''))}:{sanitize_label(_loc)}"
-                    if _loc else ""
-                )
-                line = (
-                    f"EDGE {sanitize_label(G.nodes[src].get('label', src))} "
-                    f"--{sanitize_label(str(d.get('relation', '')))} "
-                    f"[{sanitize_label(str(d.get('confidence', '')))}{context_suffix}]--> "
-                    f"{sanitize_label(G.nodes[tgt].get('label', tgt))}{at_suffix}"
-                )
-                lines.append(line)
+        line_cache[nid] = line
+        return line
+
+    node_lines = [_node_line(nid) for nid in ordered]
+    node_chars = sum(len(l) + 1 for l in node_lines)
+    total_nodes = len(node_lines)
+
+    def _edge_lines() -> list[str]:
+        out: list[str] = []
+        for u, v in edges:
+            if u in nodes and v in nodes:
+                # One EDGE line per relationship: on a multigraph a pair can
+                # carry several edges (e.g. contains + calls), each with its
+                # own metadata (#4500). The traversal records one entry per
+                # pair; expanding here keeps every relationship visible.
+                for d in edge_datas(G, u, v):
+                    # (u, v) is BFS/DFS visit order, not necessarily the true edge
+                    # direction: on an undirected graph G.neighbors() walks callers
+                    # and callees alike, so a caller->callee edge renders backwards
+                    # whenever the callee is visited first. _src/_tgt (stashed on the
+                    # edge data by the `query` CLI loader) carry the real direction;
+                    # fall back to (u, v) for graphs/edges that don't set them.
+                    src = d.get("_src", u)
+                    tgt = d.get("_tgt", v)
+                    # Guard against a stray/dangling _src/_tgt (hand-edited or adversarial
+                    # graph.json): only trust them when they name exactly this edge's
+                    # endpoints, else fall back to (u, v). Without this, G.nodes[src]
+                    # would KeyError on an unknown id (#2080 review).
+                    if {src, tgt} != {u, v}:
+                        src, tgt = u, v
+                    context = d.get("context")
+                    context_suffix = f" context={sanitize_label(str(context))}" if context else ""
+                    # The relation SITE (call/import/reference line in the source's
+                    # file), not a def line — so "who calls X" cites a clickable call
+                    # location, not the caller's def (#BUG1).
+                    _loc = str(d.get("source_location") or "")
+                    at_suffix = (
+                        f" at={sanitize_label(str(d.get('source_file') or ''))}:{sanitize_label(_loc)}"
+                        if _loc else ""
+                    )
+                    line = (
+                        f"EDGE {sanitize_label(G.nodes[src].get('label', src))} "
+                        f"--{sanitize_label(str(d.get('relation', '')))} "
+                        f"[{sanitize_label(str(d.get('confidence', '')))}{context_suffix}]--> "
+                        f"{sanitize_label(G.nodes[tgt].get('label', tgt))}{at_suffix}"
+                    )
+                    out.append(line)
+        return out
+
+    if node_chars - 1 > char_budget and total_nodes:
+        # The char budget runs out inside the node block, so no EDGE line can
+        # reach the output or the shown-node count. Decide truncation from the
+        # node block alone instead of rendering every edge first (the old path
+        # built them all and then cut above them).
+        node_block = "\n".join(node_lines)
+        cut_at = node_block[:char_budget].rfind("\n")
+        cut_at = cut_at if cut_at > 0 else char_budget
+        # Never cut the seed nodes: they render first, so if the budget lands
+        # inside the seed block, extend the cut to cover it. The symbol the
+        # question named must always be in the answer (#BUG2). Seeds are bounded
+        # (_pick_seeds max_k + one per term), so the overshoot is a few lines.
+        # `min(seed_block_end, len(output))` is provably `seed_block_end` here:
+        # every seed is a node line and the node block is already longer than
+        # the budget.
+        if seed_hits:
+            seed_block_end = sum(len(node_lines[i]) + 1 for i in range(len(seed_hits))) - 1
+            cut_at = max(cut_at, seed_block_end)
+        shown_nodes = node_block[:cut_at].count("\nNODE ") + (1 if node_block.startswith("NODE ") else 0)
+        cut_count = total_nodes - shown_nodes
+        if cut_count > 0:
+            # Same notice the general path below emits, with the same numbers:
+            # `len(output)` is `node_chars - 1` when no edge line exists and at
+            # least `node_chars` otherwise, which is all `min()` needs.
+            edge_present = any(u in nodes and v in nodes for u, v in edges)
+            output_len = node_chars if edge_present else node_chars - 1
+            full_budget = (min(node_chars, output_len) + 2) // 3
+            return (
+                f"[!] TRUNCATED: showing {shown_nodes} of {total_nodes} nodes "
+                f"(~{token_budget}-token budget). The answer may be among the "
+                f"{cut_count} cut nodes — raise the token budget to {full_budget} to get "
+                f"all {total_nodes} (CLI: --budget {full_budget}, MCP: "
+                f"token_budget={full_budget}). To narrow the result, lower the traversal depth "
+                f"or get_node for a specific symbol.\n\n"
+                + node_block[:cut_at]
+                + f"\n... (truncated — {cut_count} more nodes cut by ~{token_budget}-token budget)"
+            )
+
+    lines = node_lines + _edge_lines()
     output = "\n".join(lines)
     if len(output) > char_budget:
         cut_at = output[:char_budget].rfind("\n")
@@ -1439,7 +1838,6 @@ def _subgraph_to_text(G: nx.Graph, nodes: set[str], edges: list[tuple], token_bu
         if seed_hits:
             seed_block_end = sum(len(lines[i]) + 1 for i in range(len(seed_hits))) - 1
             cut_at = max(cut_at, min(seed_block_end, len(output)))
-        total_nodes = sum(1 for l in lines if l.startswith("NODE "))
         shown_nodes = output[:cut_at].count("\nNODE ") + (1 if output.startswith("NODE ") else 0)
         cut_count = total_nodes - shown_nodes
         # Nodes render before edges, so a char-budget overflow whose cut lands
@@ -1467,8 +1865,8 @@ def _subgraph_to_text(G: nx.Graph, nodes: set[str], edges: list[tuple], token_bu
                 f"{total_edges} edges shown (~{est_tokens} tokens vs the "
                 f"requested ~{token_budget}-token budget). Edges are never "
                 f"dropped once every node fits, so this is already the full "
-                f"answer — raising --budget further will not shrink it. Narrow "
-                f"with context_filter=['call'] or use get_node for a specific "
+                f"answer — raising --budget further will not shrink it. Use a smaller "
+                f"traversal depth or get_node for a specific "
                 f"symbol to reduce size instead.\n\n"
             ) + output
         # Prominent notice at the TOP so a truncated answer can never be mistaken
@@ -1476,18 +1874,16 @@ def _subgraph_to_text(G: nx.Graph, nodes: set[str], edges: list[tuple], token_bu
         # notice + end marker sit OUTSIDE char_budget by design (two bounded
         # wrapper lines, like the existing end marker).
         # Smallest budget whose cut keeps every NODE line; past that, edges are never dropped.
-        node_chars = sum(len(l) + 1 for l in lines if l.startswith("NODE "))
         full_budget = (min(node_chars, len(output)) + 2) // 3
         output = (
             f"[!] TRUNCATED: showing {shown_nodes} of {total_nodes} nodes "
             f"(~{token_budget}-token budget). The answer may be among the "
             f"{cut_count} cut nodes — raise the token budget to {full_budget} to get "
             f"all {total_nodes} (CLI: --budget {full_budget}, MCP: "
-            f"token_budget={full_budget}) or narrow the query (e.g. "
-            f"context_filter=['call'], or get_node for a specific symbol).\n\n"
+            f"token_budget={full_budget}). To narrow the result, lower the traversal depth "
+            f"or get_node for a specific symbol.\n\n"
             + output[:cut_at]
-            + f"\n... (truncated — {cut_count} more nodes cut by ~{token_budget}-token budget."
-            f" Narrow with context_filter=['call'] or use get_node for a specific symbol)"
+            + f"\n... (truncated — {cut_count} more nodes cut by ~{token_budget}-token budget)"
         )
     return output
 
@@ -1585,6 +1981,12 @@ def _traversal_view(G: nx.Graph) -> nx.Graph:
         return cached
     H = nx.MultiGraph() if G.is_multigraph() else nx.Graph()
     H.graph.update(G.graph)
+    # Structure-dependent caches are keyed to the graph they were built from.
+    # `H` folds arc pairs into undirected edges, so its degree sequence and
+    # neighbour lists are not G's; drop the inherited ones instead of trusting
+    # the (node, edge) guard, which could match by coincidence.
+    H.graph.pop("_degree_cache", None)
+    H.graph.pop("_adj_index", None)
     H.add_nodes_from(G.nodes(data=True))
     for u, v, d in G.edges(data=True):
         H.add_edge(u, v, **{**d, "_src": d.get("_src", u), "_tgt": d.get("_tgt", v)})
@@ -1714,7 +2116,12 @@ def _render_query(
         header_parts.insert(0, f"Graph: {_display_graph_path(graph_path)} "
                                f"({G.number_of_nodes()} nodes)")
     if resolved_filters:
-        header_parts.append(f"Context: {', '.join(resolved_filters)} ({filter_source})")
+        # A filter that selects nothing used to answer with the seed alone and
+        # no hint, which reads as "these symbols are unrelated" (#5178).
+        label = f"Context: {', '.join(resolved_filters)} ({filter_source}"
+        if not traversal_graph.number_of_edges():
+            label += ", matched 0 edges"
+        header_parts.append(label + ")")
     header_parts.append(f"{len(nodes)} nodes found")
     header = " | ".join(header_parts) + "\n\n"
     # Pass the seeds so the queried symbol renders first and survives truncation
@@ -2040,15 +2447,17 @@ def _find_node_tiers(
         G.nodes(data=True) if candidate_ids is None
         else ((nid, G.nodes[nid]) for nid in candidate_ids)
     )
+    node_fields = _node_fields(G)
     for nid, d in node_iter:
-        norm_label = d.get("norm_label") or _strip_diacritics(d.get("label") or "").lower()
-        bare_label = norm_label.rstrip("()")
-        label_tokens = " ".join(_search_tokens(d.get("label") or ""))
-        source_tokens = " ".join(_search_tokens(d.get("source_file") or ""))
-        nid_lower = nid.lower()
+        f = node_fields[nid]
+        norm_label = f.norm_label
+        bare_label = f.bare_label
+        label_tokens = f.label_tokens
+        source_tokens = f.source_tokens
+        nid_lower = f.nid_lower
         # `_strip_diacritics` is the identity on ASCII, so the NFKD fold is only
         # paid for ids that actually carry non-ASCII text.
-        nid_norm = nid_lower if nid.isascii() else _strip_diacritics(nid).lower()
+        nid_norm = f.nid_norm
         if term == source_tokens:
             source_exact.append(nid)
         elif (
@@ -2206,7 +2615,13 @@ def _resolve_single_node(G: nx.Graph, label: str) -> tuple[str | None, str | Non
     in the middle of an unrelated label (`MailController` -> `EmailController`),
     which is a search hit, so it comes back as a near miss with suggestions
     instead of a different node presented as the answer (#3917).
+
+    A node id names exactly one node, so it resolves before any ranking: the
+    refusals tell the caller to retry with the id, and an id that tokenizes
+    like a source path must not lose to that file's node (#5343).
     """
+    if label in G:
+        return label, None
     source_exact, exact, prefix, substring = _find_node_tiers(G, label)
     if not (source_exact or exact or prefix):
         if not substring:
@@ -2367,10 +2782,17 @@ def _resolve_path_endpoint(
     and routing from the closest-sounding label instead prints a path through
     a symbol nobody asked about.
 
+    An exact node-id key wins outright: it cannot name another node, so the
+    tier match below must not turn it into an ambiguity with a label whose
+    tokens normalize to the same words (#5361) — the same precedence
+    `_resolve_single_node` gives an id for `explain` (#5343).
+
     Returns ``(node_id, scored, None)``, where ``scored`` is empty unless the
     score fallback picked the node; ``(None, [], message)`` when ambiguous; and
     ``(None, [], None)`` when nothing matches.
     """
+    if query in G:
+        return query, [], None
     source_exact, exact, _, _ = _find_node_tiers(G, query)
     hits = source_exact or exact
     if hits:
@@ -2441,6 +2863,28 @@ def _query_uses_known_words(G: nx.Graph, terms: list[str]) -> bool:
     return True
 
 
+def _safe_sort_nodes(nodes) -> list:
+    items = list(nodes)
+    try:
+        items.sort()
+    except TypeError:
+        items.sort(key=lambda n: (type(n).__qualname__, str(n)))
+    return items
+
+
+def _safe_sort_edges(edges: list[tuple]) -> list[tuple]:
+    try:
+        edges.sort()
+    except TypeError:
+        edges.sort(
+            key=lambda e: (
+                (type(e[0]).__qualname__, str(e[0])),
+                (type(e[1]).__qualname__, str(e[1])),
+            )
+        )
+    return edges
+
+
 def _path_search_graph(G: nx.Graph, undirected: bool) -> nx.Graph:
     """The sorted, materialized graph `_shortest_path_text` searches.
 
@@ -2459,33 +2903,46 @@ def _path_search_graph(G: nx.Graph, undirected: bool) -> nx.Graph:
     cached = cache.get(undirected)
     if cached is not None:
         return cached
+    sorted_nodes = _safe_sort_nodes(G.nodes)
     if undirected:
         H = nx.Graph()
-        H.add_nodes_from(sorted(G.nodes))
-        H.add_edges_from(sorted((min(u, v), max(u, v)) for u, v in G.edges()))
+        H.add_nodes_from(sorted_nodes)
+        edges: list[tuple] = []
+        for u, v in G.edges():
+            try:
+                pair = (u, v) if u <= v else (v, u)
+            except TypeError:
+                ku = (type(u).__qualname__, str(u))
+                kv = (type(v).__qualname__, str(v))
+                pair = (u, v) if ku <= kv else (v, u)
+            edges.append(pair)
+        H.add_edges_from(_safe_sort_edges(edges))
     else:
         # Directed by default (#2487). True direction is NOT raw arc
         # order: legacy canonicalized files persist a flipped arc with
         # _src/_tgt markers (#2309), so build the digraph from _src/_tgt
         # (falling back to the loaded arc) rather than to_directed().
         H = nx.DiGraph()
-        H.add_nodes_from(sorted(G.nodes))
-        H.add_edges_from(sorted(
-            (d.get("_src", u), d.get("_tgt", v)) for u, v, d in G.edges(data=True)
-        ))
-        # A `contains` edge only runs file -> symbol; there is no stored
-        # edge back out to the containing file, so a route that reaches a
-        # symbol (via an `imports`/`calls`/`references` hop) can never
-        # continue on to the file that defines it, and a file-to-file
-        # dependency routed through a shared symbol finds no path at all
-        # even though both halves exist (#3878). Add the implied reverse hop
-        # for traversal only — the printed segment still recovers the real
-        # stored `contains` edge and its true direction from G below.
-        H.add_edges_from(sorted(
-            (d.get("_tgt", v), d.get("_src", u))
-            for u, v, d in G.edges(data=True)
-            if d.get("relation") == "contains"
-        ))
+        H.add_nodes_from(sorted_nodes)
+        fwd_edges: list[tuple] = []
+        rev_contains: list[tuple] = []
+        for u, v, d in G.edges(data=True):
+            src = d.get("_src", u)
+            tgt = d.get("_tgt", v)
+            fwd_edges.append((src, tgt))
+            # A `contains` edge only runs file -> symbol; there is no stored
+            # edge back out to the containing file, so a route that reaches a
+            # symbol (via an `imports`/`calls`/`references` hop) can never
+            # continue on to the file that defines it, and a file-to-file
+            # dependency routed through a shared symbol finds no path at all
+            # even though both halves exist (#3878). Add the implied reverse hop
+            # for traversal only — the printed segment still recovers the real
+            # stored `contains` edge and its true direction from G below.
+            if d.get("relation") == "contains":
+                rev_contains.append((tgt, src))
+        H.add_edges_from(_safe_sort_edges(fwd_edges))
+        if rev_contains:
+            H.add_edges_from(_safe_sort_edges(rev_contains))
     cache[undirected] = H
     return H
 
@@ -2563,15 +3020,38 @@ def _path_confidence_key(hop_datas: list[list[dict]]):
     return weakest[0] if weakest is not None else (-1, True, 0.0, 0)
 
 
+def _path_hub_penalty(G: nx.Graph, path_nodes: list[str]) -> int:
+    """Count of intermediate hops this path passes through a sourceless hub
+    node (#5153): a node with no `source_file`, almost always a stdlib/
+    third-party import stub that hundreds of unrelated files import. Such a
+    node carries no semantic claim about how the two endpoints relate, so a
+    route through it is a true shortest path but not a meaningful one — the
+    weakest-hop tiebreak alone cannot tell it apart from a route of plain
+    `imports`/`contains` edges between real files, since both can carry the
+    identical EXTRACTED confidence on every hop. Endpoints are never counted:
+    the caller explicitly asked about them, hub-ness or not.
+    """
+    penalty = 0
+    for nid in path_nodes[1:-1]:
+        if not G.nodes[nid].get("source_file"):
+            penalty += 1
+    return penalty
+
+
 def _weakest_shortest_path(search_graph: nx.Graph, G: nx.Graph, src_nid: str, tgt_nid: str):
     """Among all shortest paths `src_nid` -> `tgt_nid`, the most conservative one.
 
     A path is only as sure as its weakest hop, so when several routes tie on
     length the reported confidence should reflect the weakest of them, not an
-    arbitrary route networkx happens to return first (#4881). Enumeration is
-    bounded by `_MAX_SHORTEST_PATHS`. Raises `nx.NetworkXNoPath` /
-    `nx.NodeNotFound` exactly like `nx.shortest_path`, so callers keep their
-    existing error handling. Returns `(path_nodes, n_routes, capped)`.
+    arbitrary route networkx happens to return first (#4881). A route through
+    a sourceless import hub (`_path_hub_penalty`) is preferred away from
+    first, since it is "shortest" by accident of degree rather than by
+    carrying any claim about the two endpoints (#5153); the weakest-hop rule
+    then still breaks any further tie among the remaining, equally
+    hub-free routes. Enumeration is bounded by `_MAX_SHORTEST_PATHS`. Raises
+    `nx.NetworkXNoPath` / `nx.NodeNotFound` exactly like `nx.shortest_path`,
+    so callers keep their existing error handling. Returns `(path_nodes,
+    n_routes, capped)`.
     """
     paths: list[list[str]] = []
     for p in nx.all_shortest_paths(search_graph, src_nid, tgt_nid):
@@ -2581,7 +3061,10 @@ def _weakest_shortest_path(search_graph: nx.Graph, G: nx.Graph, src_nid: str, tg
     capped = len(paths) > _MAX_SHORTEST_PATHS
     if capped:
         paths = paths[:_MAX_SHORTEST_PATHS]
-    chosen = min(paths, key=lambda p: _path_confidence_key(_path_hop_datas(G, p)))
+    chosen = min(
+        paths,
+        key=lambda p: (_path_hub_penalty(G, p), _path_confidence_key(_path_hop_datas(G, p))),
+    )
     return chosen, len(paths), capped
 
 
@@ -2601,6 +3084,19 @@ def _confidence_tag(d: dict) -> str:
     ):
         return f"{conf} {score:.2f}"
     return conf
+
+
+def _import_cycles_text(G: nx.Graph, arguments: dict) -> str:
+    """Body of the `import_cycles` MCP tool (module-level so tests can call it
+    without an mcp install)."""
+    from graphify.analyze import find_import_cycles, format_import_cycles_text
+
+    raw_max = arguments.get("max_cycle_length")
+    raw_top = arguments.get("top_n")
+    max_cycle_length = max(1, int(5 if raw_max is None else raw_max))
+    top_n = max(0, int(20 if raw_top is None else raw_top))
+    cycles = find_import_cycles(G, max_cycle_length=max_cycle_length, top_n=top_n)
+    return format_import_cycles_text(cycles)
 
 
 def _shortest_path_text(G: nx.Graph, arguments: dict) -> str:
@@ -2642,7 +3138,7 @@ def _shortest_path_text(G: nx.Graph, arguments: dict) -> str:
                     f"warning: {name} match was ambiguous "
                     f"(top score {top:g}, runner-up {runner:g})"
                 )
-    max_hops = int(arguments.get("max_hops", 8))
+    max_hops = _int_arg(arguments, "max_hops", 8, min_val=1)
     undirected = bool(arguments.get("undirected", False))
     try:
         path_nodes, n_routes, routes_capped = _weakest_shortest_path(
@@ -2844,6 +3340,25 @@ def _build_server(graph_path: str):
         G, communities = _load_ctx(path)
         active_graph_path = str(Path(path).resolve())
 
+    async def _warm_graph(project_path) -> None:
+        """Load (or reload) the target graph in a worker thread (#5371).
+
+        ``_ctx_cache.load`` parses graph.json and builds its trigram index,
+        which takes seconds on a large graph. Run on the event loop, it stops
+        every other request, so the stale entry ``load`` hands concurrent
+        callers during a rebuild (#5177) was never reachable. After this
+        returns, ``_select_graph`` is a cache hit, or gets the current
+        entry while another call's rebuild is still in flight.
+
+        Only the load leaves the loop. ``_select_graph`` and the handler still
+        run with no await between them, so the shared ``G`` cannot be rebound
+        by another call in the middle of a handler.
+        """
+        # Imported here: the CLI imports this module without the `mcp` extra.
+        import anyio
+
+        await anyio.to_thread.run_sync(_load_ctx, _resolve_graph_path(project_path))
+
     # NOTE: no decorators here — the handlers below are plain coroutines,
     # bound to the Server at the END of this function in a version-aware way:
     # mcp 1.x exposes the @server.list_tools()/... decorator API, mcp 2.x
@@ -2871,8 +3386,37 @@ def _build_server(graph_path: str):
                             "default": True,
                             "description": "Rank source code above docs/config (default). Set false for a docs-first corpus so documents are not soft-demoted.",
                         },
+                        "seeds": {
+                            "type": "array",
+                            "items": {"type": "string"},
+                            "description": (
+                                "Optional explicit start nodes (node id, unique label, or file path), "
+                                "like `graphify query --seed`. Skips keyword matching; a value that "
+                                "does not resolve to exactly one node is reported, never guessed."
+                            ),
+                        },
                     },
                     "required": ["question"],
+                },
+            ),
+            types.Tool(
+                name="affected",
+                description=(
+                    "Reverse traversal: list the nodes that would be impacted by changing a node "
+                    "(callers, importers, referencing files). Like `graphify affected`."
+                ),
+                inputSchema={
+                    "type": "object",
+                    "properties": {
+                        "target": {"type": "string", "description": "Node id, unique label, or file path"},
+                        "depth": {"type": "integer", "default": 2, "description": "Reverse traversal depth"},
+                        "relations": {
+                            "type": "array",
+                            "items": {"type": "string"},
+                            "description": "Optional relation filter; defaults to the same set as the CLI",
+                        },
+                    },
+                    "required": ["target"],
                 },
             ),
             types.Tool(
@@ -2883,6 +3427,26 @@ def _build_server(graph_path: str):
                     "properties": {
                         "label": {"type": "string", "description": "Node label or ID to look up"},
                         "node_id": {"type": "string", "description": "Alias for label (node id)"},
+                    },
+                },
+            ),
+            types.Tool(
+                name="get_section",
+                description=(
+                    "Return the text of a Markdown section (a heading node, with its "
+                    "subsections) or a whole Markdown page, read from the source "
+                    "file. Use it instead of opening the .md file after query_graph "
+                    "or get_node lands on a heading."
+                ),
+                inputSchema={
+                    "type": "object",
+                    "properties": {
+                        "label": {"type": "string",
+                                  "description": "Heading label, node ID, or 'path/file.md::Heading' "
+                                                 "when several files share the heading"},
+                        "node_id": {"type": "string", "description": "Alias for label (node id)"},
+                        "max_chars": {"type": "integer", "default": 8000,
+                                      "description": "Cap on returned characters"},
                     },
                 },
             ),
@@ -2942,6 +3506,17 @@ def _build_server(graph_path: str):
                                        "description": "Ignore stored edge direction when searching"},
                     },
                     "required": ["source", "target"],
+                },
+            ),
+            types.Tool(
+                name="import_cycles",
+                description="Detect circular import dependencies at the file level (shortest cycles first).",
+                inputSchema={
+                    "type": "object",
+                    "properties": {
+                        "max_cycle_length": {"type": "integer", "default": 5, "description": "Maximum cycle length to report"},
+                        "top_n": {"type": "integer", "default": 20, "description": "Maximum number of cycles to return"},
+                    },
                 },
             ),
             types.Tool(
@@ -3015,13 +3590,21 @@ def _build_server(graph_path: str):
         import time as _time
         from graphify import querylog
         question = arguments["question"]
-        mode = arguments.get("mode", "bfs")
-        depth = min(int(arguments.get("depth", 3)), 6)
-        budget = int(arguments.get("token_budget", 2000))
+        mode = arguments.get("mode") or "bfs"
+        depth = _int_arg(arguments, "depth", 3, min_val=1, max_val=6)
+        budget = _int_arg(arguments, "token_budget", 2000, min_val=1)
         context_filter = arguments.get("context_filter")
-        demote_docs = arguments.get("demote_docs", True)
+        raw_demote = arguments.get("demote_docs")
+        demote_docs = True if raw_demote is None else raw_demote
         if isinstance(demote_docs, str):
             demote_docs = demote_docs.lower() not in ("false", "0", "no")
+        seeds = arguments.get("seeds")
+        if isinstance(seeds, str):
+            seeds = [seeds]
+        if seeds is not None and (
+            not isinstance(seeds, list) or not all(isinstance(s, str) and s.strip() for s in seeds)
+        ):
+            return "error: seeds must be a list of non-empty strings (node id, label or file path)"
         _t0 = _time.perf_counter()
         result = _query_graph_text(
             G,
@@ -3031,6 +3614,8 @@ def _build_server(graph_path: str):
             token_budget=budget,
             context_filters=context_filter,
             graph_path=str(active_graph_path),
+            seeds=seeds or None,
+            seed_root=_graph_root(),
             demote_docs=demote_docs,
         )
         querylog.log_query(
@@ -3045,7 +3630,54 @@ def _build_server(graph_path: str):
         )
         return result
 
+    def _graph_root() -> Path:
+        # Same rule as the CLI: <root>/<GRAPHIFY_OUT_NAME>/graph.json -> <root>;
+        # a graph outside that layout falls back to its own directory. Shared
+        # with the CLI so a shared/nested GRAPHIFY_OUT or a `.graphify_root`
+        # marker resolves file-path targets and seeds the same way.
+        from graphify.paths import graph_root_for
+
+        return graph_root_for(Path(active_graph_path).resolve())
+
+    def _tool_affected(arguments: dict) -> str:
+        from graphify.affected import (
+            DEFAULT_AFFECTED_RELATIONS,
+            format_affected,
+            resolve_seed_outcome,
+        )
+
+        target = arguments.get("target")
+        if not isinstance(target, str) or not target.strip():
+            return "Provide a target (node id, label or file path)."
+        try:
+            depth = _int_arg(arguments, "depth", 2, min_val=1, max_val=6)
+        except (TypeError, ValueError):
+            return "error: depth must be an integer"
+        relations = arguments.get("relations")
+        if isinstance(relations, str):
+            relations = [relations]
+        if relations is not None and (
+            not isinstance(relations, list) or not all(isinstance(r, str) for r in relations)
+        ):
+            return "error: relations must be a list of strings"
+        root = _graph_root()
+        seed, rivals = resolve_seed_outcome(G, target, root)
+        if seed is None:
+            if rivals:
+                return _ambiguity_message(G, target, rivals)
+            return f"No unique node match for {target}"
+        return format_affected(
+            G,
+            target,
+            relations=relations or DEFAULT_AFFECTED_RELATIONS,
+            depth=depth,
+            root=root,
+            seed=seed,
+        )
+
     def _tool_get_node(arguments: dict) -> str:
+        from graphify.sections import is_section_node as _is_section_node
+
         raw = _node_arg(arguments)
         if not raw:
             return "Provide a node label or id (accepted keys: label, node_id, id)."
@@ -3072,24 +3704,48 @@ def _build_server(graph_path: str):
             *([f"  Defined in: {sanitize_label(str(d.get('definition_file', '')))} "
                f"{sanitize_label(str(d.get('definition_location', '')))}"]
               if d.get("definition_file") else []),
+            *(["  Section: get_section returns this Markdown section's text"]
+              if _is_section_node(d) else []),
             f"  Type: {sanitize_label(str(d.get('file_type', '')))}",
             f"  Community: {sanitize_label(str(d.get('community_name') or d.get('community', '')))}",
             f"  Degree: {G.degree(nid)}",
             *attrs_line,
         ])
 
+    def _tool_get_section(arguments: dict) -> str:
+        from graphify.sections import (
+            DEFAULT_MAX_CHARS,
+            format_section,
+            read_section,
+            resolve_section_query,
+            section_root,
+        )
+
+        raw = _node_arg(arguments)
+        if not raw:
+            return "Provide a node label or id (accepted keys: label, node_id, id)."
+        nid, err = resolve_section_query(G, raw)
+        if nid is None:
+            return err
+        d = G.nodes[nid]
+        max_chars = _int_arg(arguments, "max_chars", DEFAULT_MAX_CHARS, min_val=1)
+        section, reason = read_section(d, section_root(Path(active_graph_path)), max_chars)
+        if section is None:
+            return sanitize_label(reason)
+        return format_section(section, sanitize_label(d.get("label", nid)))
+
     def _tool_get_neighbors(arguments: dict) -> str:
         raw = _node_arg(arguments)
         if not raw:
             return "Provide a node label or id (accepted keys: label, node_id, id)."
         label = raw
-        rel_filter = arguments.get("relation_filter", "").lower()
+        rel_filter = (arguments.get("relation_filter") or "").lower()
         nid, err = _resolve_single_node(G, label)
         if err:
             return err
         lines = [f"Neighbors of {sanitize_label(G.nodes[nid].get('label', nid))}:"]
         lines.extend(_neighbor_lines(G, nid, rel_filter))
-        budget = int(arguments.get("token_budget", 2000))
+        budget = _int_arg(arguments, "token_budget", 2000, min_val=1)
         return _cut_lines_to_budget(
             lines, budget, "Narrow with relation_filter or use get_node for a specific symbol"
         )
@@ -3108,7 +3764,7 @@ def _build_server(graph_path: str):
                 f"  {sanitize_label(d.get('label', n))} "
                 f"[{sanitize_label(str(d.get('source_file', '')))}]"
             )
-        budget = int(arguments.get("token_budget", 2000))
+        budget = _int_arg(arguments, "token_budget", 2000, min_val=1)
         return _cut_lines_to_budget(
             lines, budget, "Raise token_budget or use get_node for specific members"
         )
@@ -3116,8 +3772,9 @@ def _build_server(graph_path: str):
     def _tool_god_nodes(arguments: dict) -> str:
         from graphify.analyze import god_nodes as _god_nodes
         _pct = arguments.get("exclude_hubs_percentile")
+        top_n = _int_arg(arguments, "top_n", 10, min_val=0)
         nodes = _god_nodes(
-            G, top_n=int(arguments.get("top_n", 10)),
+            G, top_n=top_n,
             exclude_hubs_percentile=float(_pct) if _pct is not None else None,
         )
         lines = ["God nodes (most connected):"]
@@ -3162,15 +3819,21 @@ def _build_server(graph_path: str):
     def _tool_shortest_path(arguments: dict) -> str:
         return _shortest_path_text(G, arguments)
 
+    def _tool_import_cycles(arguments: dict) -> str:
+        return _import_cycles_text(G, arguments)
+
     def _tool_list_prs(arguments: dict) -> str:
         from graphify.prs import fetch_prs, fetch_worktrees, format_prs_text, _detect_default_branch
         repo = arguments.get("repo") or None
-        base = arguments.get("base") or _detect_default_branch(repo)
+        # When the MCP server is started outside the graph's repo, gh must be
+        # pointed at that repo via cwd (or --repo). See #5535.
+        gh_cwd = None if repo else _graph_root()
+        base = arguments.get("base") or _detect_default_branch(repo, cwd=gh_cwd)
         try:
-            prs = fetch_prs(repo=repo, base=base)
+            prs = fetch_prs(repo=repo, base=base, cwd=gh_cwd)
         except RuntimeError as e:
             raise ToolError(f"Error: {e}") from e
-        worktrees = fetch_worktrees()
+        worktrees = fetch_worktrees(cwd=gh_cwd)
         for pr in prs:
             pr.worktree_path = worktrees.get(pr.branch)
         return format_prs_text(prs, base)
@@ -3179,15 +3842,16 @@ def _build_server(graph_path: str):
         from graphify.prs import fetch_pr_files, compute_pr_impact, _gh, _parse_ci
         number = int(arguments["pr_number"])
         repo = arguments.get("repo") or None
+        gh_cwd = None if repo else _graph_root()
         # Use gh pr view directly — works for any base branch, not just the default
         view_args = ["pr", "view", str(number), "--json",
                      "title,headRefName,baseRefName,author,isDraft,reviewDecision,statusCheckRollup,updatedAt"]
         if repo:
             view_args += ["--repo", repo]
-        pr_data = _gh(*view_args)
+        pr_data = _gh(*view_args, cwd=gh_cwd)
         if pr_data is None:
             raise ToolError(f"PR #{number} not found or gh not authenticated.")
-        files = fetch_pr_files(number, repo)
+        files = fetch_pr_files(number, repo, cwd=gh_cwd)
         if not files:
             return f"PR #{number}: no changed files found (may require gh auth)."
         comms, nodes = compute_pr_impact(files, G)
@@ -3209,12 +3873,13 @@ def _build_server(graph_path: str):
         from concurrent.futures import ThreadPoolExecutor, as_completed
         from graphify.prs import fetch_prs, fetch_worktrees, fetch_pr_files, compute_pr_impact, _STATUS_ORDER, _detect_default_branch
         repo = arguments.get("repo") or None
-        base = arguments.get("base") or _detect_default_branch(repo)
+        gh_cwd = None if repo else _graph_root()
+        base = arguments.get("base") or _detect_default_branch(repo, cwd=gh_cwd)
         try:
-            prs = fetch_prs(repo=repo, base=base)
+            prs = fetch_prs(repo=repo, base=base, cwd=gh_cwd)
         except RuntimeError as e:
             raise ToolError(f"Error: {e}") from e
-        worktrees = fetch_worktrees()
+        worktrees = fetch_worktrees(cwd=gh_cwd)
         for pr in prs:
             pr.worktree_path = worktrees.get(pr.branch)
         actionable = [p for p in prs if p.base_branch == base and p.status not in ("WRONG-BASE", "STALE")]
@@ -3223,7 +3888,10 @@ def _build_server(graph_path: str):
         # Fetch diffs concurrently then compute graph impact using in-memory G
         workers = min(8, len(actionable))
         with ThreadPoolExecutor(max_workers=workers) as pool:
-            future_to_pr = {pool.submit(fetch_pr_files, pr.number, repo): pr for pr in actionable}
+            future_to_pr = {
+                pool.submit(fetch_pr_files, pr.number, repo, gh_cwd): pr
+                for pr in actionable
+            }
             for fut in as_completed(future_to_pr):
                 pr = future_to_pr[fut]
                 try:
@@ -3249,12 +3917,15 @@ def _build_server(graph_path: str):
 
     _handlers = {
         "query_graph": _tool_query_graph,
+        "affected": _tool_affected,
         "get_node": _tool_get_node,
+        "get_section": _tool_get_section,
         "get_neighbors": _tool_get_neighbors,
         "get_community": _tool_get_community,
         "god_nodes": _tool_god_nodes,
         "graph_stats": _tool_graph_stats,
         "shortest_path": _tool_shortest_path,
+        "import_cycles": _tool_import_cycles,
         "list_prs": _tool_list_prs,
         "get_pr_impact": _tool_get_pr_impact,
         "triage_prs": _tool_triage_prs,
@@ -3282,6 +3953,7 @@ def _build_server(graph_path: str):
         ]
 
     async def read_resource(uri: AnyUrl) -> str:
+        await _warm_graph(None)
         _select_graph(None)  # resources read the server's default graph
         uri_str = str(uri)
         if uri_str == "graphify://report":
@@ -3339,6 +4011,7 @@ def _build_server(graph_path: str):
         if not handler:
             return [types.TextContent(type="text", text=f"Unknown tool: {name}")]
         try:
+            await _warm_graph(project_path)
             _select_graph(project_path)  # bind G/communities to the target graph
             return [types.TextContent(type="text", text=handler(arguments))]
         except ToolError:
@@ -3605,9 +4278,10 @@ def serve_http(
         session_timeout=session_timeout,
     )
 
+    display_host = f"[{host.strip('[]')}]" if ":" in host else host
     auth_note = "api-key required" if api_key else "no auth (set --api-key to require one)"
     print(
-        f"graphify MCP server (streamable-http) on http://{host}:{port}{path} - {auth_note}",
+        f"graphify MCP server (streamable-http) on http://{display_host}:{port}{path} - {auth_note}",
         file=sys.stderr,
     )
     if host in ("0.0.0.0", "::", "") and not api_key:

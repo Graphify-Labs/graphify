@@ -5,7 +5,7 @@ import tempfile
 from pathlib import Path
 from graphify.build import build_from_json
 from graphify.cluster import cluster
-from graphify.export import to_json, to_cypher, to_graphml, to_html, to_canvas, to_obsidian
+from graphify.export import to_json, to_cypher, to_graphml, to_html, to_canvas, to_obsidian, to_svg
 
 FIXTURES = Path(__file__).parent / "fixtures"
 
@@ -212,15 +212,15 @@ def test_to_cypher_contains_merge_statements():
         out = Path(tmp) / "cypher.txt"
         to_cypher(G, str(out))
         content = out.read_text()
-        assert "MERGE (n:Code {id: 'n_transformer'}) SET n.label = 'Transformer';" in content
+        assert "MERGE (n:Code {id: 'n_transformer'}) SET n.label = 'Transformer'" in content
         assert "{id: 'n_transformer', label:" not in content
 
         G.nodes["n_transformer"]["label"] = "Renamed Transformer"
         to_cypher(G, str(out))
         refreshed = out.read_text()
-        assert "MERGE (n:Code {id: 'n_transformer'}) SET n.label = 'Renamed Transformer';" in refreshed
+        assert "MERGE (n:Code {id: 'n_transformer'}) SET n.label = 'Renamed Transformer'" in refreshed
         assert "{id: 'n_transformer', label:" not in refreshed
-        assert "SET n.label = 'Transformer';" not in refreshed
+        assert "SET n.label = 'Transformer'" not in refreshed
 
 def test_to_graphml_creates_file():
     G = make_graph()
@@ -1249,6 +1249,65 @@ def test_to_html_handles_null_source_file_and_label(tmp_path):
     assert out.exists() and out.stat().st_size > 0
 
 
+def test_to_obsidian_handles_null_label(tmp_path):
+    """A node with label=None must not crash to_obsidian during stem cleaning,
+    neighbor sorting, or member listing."""
+    import networkx as nx
+    G = nx.Graph()
+    G.add_node("n1", label=None, source_file="a.py")
+    G.add_node("n2", label="auth", source_file="b.py")
+    G.add_edge("n1", "n2", relation="imports")
+    out_dir = tmp_path / "vault"
+    count = to_obsidian(G, {0: ["n1", "n2"]}, str(out_dir))
+    assert count == 3
+    assert (out_dir / "n1.md").exists()
+    assert (out_dir / "auth.md").exists()
+    n1_content = (out_dir / "n1.md").read_text(encoding="utf-8")
+    assert "# n1" in n1_content
+    assert "[[auth]]" in n1_content
+
+
+def test_to_canvas_handles_null_label(tmp_path):
+    """A node with label=None must not crash to_canvas card placement or member sorting."""
+    import networkx as nx
+    G = nx.Graph()
+    G.add_node("n1", label=None, source_file="a.py")
+    G.add_node("n2", label="auth", source_file="b.py")
+    G.add_edge("n1", "n2", relation="calls")
+    canvas_file = tmp_path / "graph.canvas"
+    to_canvas(G, {0: ["n1", "n2"]}, str(canvas_file))
+    assert canvas_file.exists()
+    data = json.loads(canvas_file.read_text(encoding="utf-8"))
+    files = {node.get("file") for node in data.get("nodes", []) if node.get("type") == "file"}
+    assert "n1.md" in files
+    assert "auth.md" in files
+
+
+def test_obsidian_safe_stem_handles_none_and_non_string():
+    from graphify.export import _obsidian_safe_stem
+    assert _obsidian_safe_stem(None) == "unnamed"
+    assert _obsidian_safe_stem(123) == "123"
+    assert _obsidian_safe_stem("") == "unnamed"
+
+
+def test_to_cypher_and_svg_handle_null_label(tmp_path):
+    import networkx as nx
+    from graphify.export import to_svg
+    G = nx.Graph()
+    G.add_node("n1", label=None)
+    G.add_node("n2", label="auth")
+    G.add_edge("n1", "n2")
+
+    cypher_file = tmp_path / "graph.cypher"
+    to_cypher(G, str(cypher_file))
+    cypher_text = cypher_file.read_text(encoding="utf-8")
+    assert "SET n.label = 'n1';" in cypher_text
+
+    svg_file = tmp_path / "graph.svg"
+    to_svg(G, {0: ["n1", "n2"]}, str(svg_file))
+    assert svg_file.exists() and svg_file.stat().st_size > 0
+
+
 def test_existing_graph_node_count(tmp_path):
     from graphify.export import existing_graph_node_count, MALFORMED_GRAPH
     p = tmp_path / "graph.json"
@@ -1484,7 +1543,9 @@ def _run_node_info_harness(html_content: str, target_node_id: str) -> str:
     script = m.group(1)
 
     harness = f"""
+const location = {{ pathname: '/graph.html' }};
 const mockElem = () => ({{
+  dataset: {{}}, children: [],
   innerHTML: '',
   style: {{}},
   appendChild: () => {{}},
@@ -1616,7 +1677,9 @@ def _run_sidebar_harness(html_content: str, epilogue: str):
     m = re.search(r"<script>(.*?)</script>\s*<script>", html_content, re.DOTALL)
     assert m, "vis script block not found in html"
     harness = """
+const location = { pathname: '/graph.html' };
 const mockElem = () => ({ innerHTML: '', style: {}, classList: { add() {}, remove() {} }, children: [], listeners: {},
+  dataset: {}, setAttribute() {}, querySelector() { return {textContent: 'Community'}; },
   offsetWidth: 200, offsetHeight: 30,
   appendChild(c) { this.children.push(c); }, addEventListener(t, f) { this.listeners[t] = f; }, prepend() {} });
 const els = {};
@@ -1809,3 +1872,193 @@ console.log(JSON.stringify({
         "shortCount": ["hidden", "visible", "1 node"],
         "shortLeave": ["hidden", "hidden", ""],
     }
+
+
+def test_exporters_create_missing_parent_directories(tmp_path):
+    """to_cypher, to_graphml, and to_svg automatically create missing parent directories."""
+    G = make_graph()
+    communities = cluster(G)
+
+    cypher_path = tmp_path / "nested" / "sub_cypher" / "out.cypher"
+    assert not cypher_path.parent.exists()
+    to_cypher(G, str(cypher_path))
+    assert cypher_path.exists()
+    assert "MERGE (n:Code" in cypher_path.read_text(encoding="utf-8")
+
+    graphml_path = tmp_path / "nested" / "sub_graphml" / "out.graphml"
+    assert not graphml_path.parent.exists()
+    to_graphml(G, communities, str(graphml_path))
+    assert graphml_path.exists()
+    assert "<graphml" in graphml_path.read_text(encoding="utf-8")
+
+    svg_path = tmp_path / "nested" / "sub_svg" / "out.svg"
+    assert not svg_path.parent.exists()
+    to_svg(G, communities, str(svg_path), community_labels={0: "Core"})
+    assert svg_path.exists()
+    assert "<svg" in svg_path.read_text(encoding="utf-8")
+
+
+def test_strip_xml_illegal_fast_path_and_to_graphml_single_pass(tmp_path):
+    """_strip_xml_illegal preserves printable ASCII and valid XML whitespace, strips C0
+    controls, and to_graphml strips _-prefixed attributes and relabels illegal node IDs."""
+    import xml.etree.ElementTree as ET
+    import networkx as nx
+    from graphify.export import _strip_xml_illegal
+
+    # Fast-path printable ASCII and empty string
+    assert _strip_xml_illegal("") == ""
+    assert _strip_xml_illegal("hello_world_123") == "hello_world_123"
+    # Valid XML whitespace (\t, \n, \r) and non-ASCII preserved; C0 controls stripped
+    assert _strip_xml_illegal("a\tb\nc\rd\x00e\x0bf\x1fg") == "a\tb\nc\rdefg"
+    assert _strip_xml_illegal("café\x00") == "café"
+
+    G = nx.Graph()
+    G.add_node("bad\x00id", label="node\x07one", _internal="drop_me", _origin="file.py")
+    G.add_node("clean_id", label="café\tline\n", _internal="also_drop")
+    G.add_edge("bad\x00id", "clean_id", relation="calls\x0c", _edge_meta="secret")
+
+    out = tmp_path / "single_pass.graphml"
+    to_graphml(G, {0: ["bad\x00id", "clean_id"]}, str(out))
+
+    xml_text = out.read_text(encoding="utf-8")
+    assert "_internal" not in xml_text
+    assert "_origin" not in xml_text
+    assert "_edge_meta" not in xml_text
+    assert "drop_me" not in xml_text
+    assert "secret" not in xml_text
+
+    # Must parse cleanly as XML and have relabeled node ID without \x00
+    root = ET.fromstring(xml_text)
+    ns = {"g": "http://graphml.graphdrawing.org/xmlns"}
+    node_ids = {el.attrib["id"] for el in root.findall(".//g:node", ns)}
+    assert node_ids == {"badid", "clean_id"}
+    edge = root.find(".//g:edge", ns)
+    assert edge is not None
+    assert {edge.attrib["source"], edge.attrib["target"]} == {"badid", "clean_id"}
+
+
+def test_to_cypher_handles_non_string_ids_labels_and_null_fields(tmp_path):
+    import networkx as nx
+
+    G = nx.Graph()
+    G.add_node(1, source_file="a.py")
+    G.add_node("n2", label=0, file_type=None, source_file=None)
+    G.add_edge(1, "n2", relation=None, confidence=None)
+
+    out = tmp_path / "non_str.cypher"
+    to_cypher(G, str(out))
+    text = out.read_text(encoding="utf-8")
+    assert "MERGE (n:Unknown {id: '1'}) SET n.label = '1'" in text
+    assert "MERGE (n:Unknown {id: 'n2'}) SET n.label = '0';" in text
+    assert "MERGE (a)-[:RELATES_TO {confidence: 'EXTRACTED'}]->(b);" in text
+def test_cypher_escape_fast_path_and_control_char_parity():
+    from graphify.export import _cypher_escape
+
+    # Printable ASCII without backslash/quote passes through unchanged
+    assert _cypher_escape("") == ""
+    assert _cypher_escape("auth_service.py") == "auth_service.py"
+    # Backslash, single quote, and non-ASCII Unicode are preserved/escaped
+    assert _cypher_escape("a\\b'c") == "a\\\\b\\'c"
+    assert _cypher_escape("café's\\path") == "café\\'s\\\\path"
+    # Tab is preserved; NUL, newline, CR, and other C0 controls are stripped
+    assert _cypher_escape("a\tb\nc\rd\x00e\x1ff") == "a\tbcdef"
+
+
+def test_to_canvas_handles_null_and_non_numeric_weights(tmp_path):
+    import json
+    import networkx as nx
+    from graphify.export import to_canvas
+
+    G = nx.Graph()
+    for nid in ("a", "b", "c", "d", "e", "f", "g"):
+        G.add_node(nid, label=nid, file_type="code", source_file=f"{nid}.py")
+    G.add_edge("a", "b", weight=None, relation=None, confidence=None)
+    G.add_edge("b", "c", weight="bad", relation="calls", confidence="EXTRACTED")
+    G.add_edge("c", "d", weight=True, relation="calls", confidence="EXTRACTED")
+    G.add_edge("d", "e", weight=float("nan"), relation="calls", confidence="EXTRACTED")
+    G.add_edge("e", "f", weight=10**400, relation="calls", confidence="EXTRACTED")
+    G.add_edge("f", "g", weight="2.5", relation="calls", confidence="EXTRACTED")
+
+    out = tmp_path / "out.canvas"
+    to_canvas(G, {0: list(G.nodes)}, str(out))
+    canvas = json.loads(out.read_text(encoding="utf-8"))
+    assert len(canvas["edges"]) == 6
+    assert canvas["edges"][0]["fromNode"] == "n_f"
+    assert canvas["edges"][0]["toNode"] == "n_g"
+    null_edge = next(e for e in canvas["edges"] if e["fromNode"] == "n_a")
+    assert null_edge["label"] == "[EXTRACTED]"
+
+
+def test_to_cypher_ignores_null_or_empty_src_tgt_and_preserves_zero(tmp_path):
+    import networkx as nx
+
+    G = nx.Graph()
+    G.add_node(0, label="zero")
+    G.add_node("a", label="alpha")
+    G.add_node("b", label="beta")
+    G.add_edge("a", "b", relation="calls", _src=None, _tgt=None)
+    G.add_edge("b", 0, relation="imports", _src=0, _tgt="b")
+
+    out = tmp_path / "src_tgt.cypher"
+    to_cypher(G, str(out))
+    text = out.read_text(encoding="utf-8")
+    assert "MATCH (a {id: ''})" not in text
+    assert "MATCH (a {id: 'a'}), (b {id: 'b'}) MERGE (a)-[:CALLS" in text
+    assert "MATCH (a {id: '0'}), (b {id: 'b'}) MERGE (a)-[:IMPORTS" in text
+
+
+def test_export_strip_diacritics_ascii_fast_path_and_unicode_folding():
+    from graphify.export import _strip_diacritics
+
+    assert _strip_diacritics("") == ""
+    assert _strip_diacritics("hello_world_123") == "hello_world_123"
+    assert _strip_diacritics(None) == ""
+    assert _strip_diacritics(123) == "123"
+    assert _strip_diacritics("café naïve résumé") == "cafe naive resume"
+
+
+def test_to_json_parses_existing_file_only_once_for_guards(tmp_path, monkeypatch, capsys):
+    """Overwrite must read/parse existing graph.json at most once while still warning on hyperedge wipeout."""
+    import graphify.export as export_mod
+
+    G = make_graph()
+    communities = cluster(G)
+    out = tmp_path / "graph.json"
+    G.graph["hyperedges"] = [{"id": "he1", "label": "H1", "nodes": list(G.nodes)[:2]}]
+    assert to_json(G, communities, str(out)) is True
+
+    # Simulate a graph built without hyperedge metadata overwriting the file on disk.
+    G.graph.pop("hyperedges", None)
+
+    loads_calls = 0
+    real_loads = export_mod.json.loads
+
+    def _spy_loads(*args, **kwargs):
+        nonlocal loads_calls
+        loads_calls += 1
+        return real_loads(*args, **kwargs)
+
+    monkeypatch.setattr(export_mod.json, "loads", _spy_loads)
+    assert to_json(G, communities, str(out)) is True
+    assert loads_calls == 1
+    assert "already holds 1 hyperedge(s)" in capsys.readouterr().err
+
+    # With force=True, the shrink guard is skipped, so the hyperedge check reads once.
+    G.graph["hyperedges"] = [{"id": "he1", "label": "H1", "nodes": list(G.nodes)[:2]}]
+    to_json(G, communities, str(out), force=True)
+    G.graph.pop("hyperedges", None)
+    loads_calls = 0
+    assert to_json(G, communities, str(out), force=True) is True
+    assert loads_calls == 1
+    assert "already holds 1 hyperedge(s)" in capsys.readouterr().err
+
+
+def test_to_json_refuses_to_overwrite_non_object_json_root(tmp_path):
+    """Non-object JSON root (e.g. list/scalar) must fail safe and refuse overwrite."""
+    G = make_graph()
+    communities = cluster(G)
+    out = tmp_path / "graph.json"
+    out.write_text("[1, 2, 3]", encoding="utf-8")
+
+    assert to_json(G, communities, str(out)) is False
+    assert out.read_text(encoding="utf-8") == "[1, 2, 3]"
