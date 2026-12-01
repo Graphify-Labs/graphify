@@ -1,8 +1,12 @@
 """Calls on explicitly typed TypeScript object properties."""
 
+import json
+
 import pytest
 
+import graphify.__main__ as mainmod
 from graphify.extract import extract
+from graphify.watch import _rebuild_code
 
 
 def _calls(tmp_path, source, *, incremental=False, extra_sources=None, confidence=None):
@@ -207,3 +211,254 @@ function shadowedParameter(ports: Ports) {
 }
 """)
     assert calls == set()
+
+
+@pytest.mark.parametrize("incremental", [False, True])
+def test_destructured_typed_methods_resolve_in_their_lexical_callers(tmp_path, incremental):
+    calls = _calls(tmp_path, """\
+import type { ReadOwner } from './api.js';
+function commitQueries() {}
+export function retirement(owner: ReadOwner) {
+  const { commitQueries, retire: finish } = owner;
+  const schedule = () => commitQueries([]);
+  useLayoutEffect(schedule);
+  useEffect(() => { void finish(); });
+  return schedule;
+}
+function local(owner: LocalOwner) {
+  const { close } = owner;
+  close();
+}
+interface LocalOwner { close(): void }
+""", incremental=incremental, confidence="INFERRED", extra_sources={
+        "owner.ts": (
+            "export type ReadOwner = Readonly<{ "
+            "commitQueries(keys: readonly string[]): void; retire: () => Promise<void> }>;"
+        ),
+        "api.ts": "export { ReadOwner } from './owner.js';",
+        "decoy.ts": "export interface ReadOwner { commitQueries(): void; retire(): void }",
+        "decoy.js": "export class ReadOwner { commitQueries() {} retire() {} }",
+    })
+    assert calls == {
+        ("schedule()", "owner.ts", "ReadOwner", ".commitQueries()", "L5"),
+        ("retirement()", "owner.ts", "ReadOwner", ".retire()", "L7"),
+        ("local()", "caller.ts", "LocalOwner", ".close()", "L12"),
+    }
+
+
+@pytest.mark.parametrize("visibility", ["local", "imported", "unchanged-type"])
+def test_destructured_methods_resolve_across_merged_interface_blocks(tmp_path, visibility):
+    owner = """\
+export interface Owner {
+  run(): void;
+  overloaded(): void;
+  repeated(): void;
+  computed(): void;
+}
+export interface Owner {
+  stop(): void;
+  overloaded(value: boolean): void;
+  "repeated"(value: boolean): void;
+  ["computed"](value: boolean): void;
+  [1](): void;
+  optional?(): void;
+}
+"""
+    caller = """\
+export function configure(owner: Owner) {
+  const { run, stop: finish, overloaded, repeated, computed, optional } = owner;
+  run();
+  finish();
+  overloaded();
+  repeated();
+  computed();
+  optional?.();
+}
+"""
+    sources = {"decoy.ts": "export interface Owner { run(): void; stop(): void }"}
+    if visibility == "local":
+        source = caller + owner
+        provider = "caller.ts"
+        line = 3
+    else:
+        sources.update({"owner.ts": owner, "api.ts": "export { Owner } from './owner';"})
+        source = "import type { Owner } from './api';\n" + caller
+        provider = "owner.ts"
+        line = 4
+
+    calls = _calls(
+        tmp_path, source, incremental=visibility == "unchanged-type",
+        extra_sources=sources, confidence="INFERRED",
+    )
+    assert calls == {
+        ("configure()", provider, "Owner", ".run()", f"L{line}"),
+        ("configure()", provider, "Owner", ".stop()", f"L{line + 1}"),
+    }
+
+
+def test_merged_destructured_methods_do_not_link_to_a_shadowing_interface(tmp_path):
+    calls = _calls(tmp_path, """\
+interface Owner { run(): void }
+{ interface Owner { stop(): void } } interface Owner { stop(): void }
+export function configure(owner: Owner) {
+  const { run, stop } = owner;
+  run();
+  stop();
+}
+""", confidence="INFERRED")
+    # The graph ID for stop() already belongs to the block-local declaration.
+    assert calls == {("configure()", "caller.ts", "Owner", ".run()", "L5")}
+
+
+def test_destructured_typed_methods_leave_unsupported_bindings_unlinked(tmp_path):
+    calls = _calls(tmp_path, """\
+import type { ReadOwner as RenamedOwner } from './owner';
+import { retire } from './decoy';
+type ReadOwner = { retire(): void; optional?(): void; data: string };
+function shadowed(owner: ReadOwner) {
+  const { retire } = owner;
+  function inside(retire: () => void) { retire(); }
+  { const retire = unknown; retire(); }
+}
+function shadowedReceiver(owner: ReadOwner) {
+  { const owner = unknown; const { retire } = owner; retire(); }
+}
+function beforeDeclaration(owner: ReadOwner) {
+  retire();
+  const { retire } = owner;
+}
+function reassigned(owner: ReadOwner) {
+  owner = unknown;
+  const { retire } = owner;
+  retire();
+}
+function reassignedAlias(owner: ReadOwner) {
+  const { retire } = owner;
+  retire = unknown;
+  retire();
+}
+function mutable(owner: ReadOwner) { let { retire } = owner; retire(); }
+function defaulted(owner: ReadOwner) { const { retire = unknown } = owner; retire(); }
+function computed(owner: ReadOwner) { const { ['retire']: retire } = owner; retire(); }
+function rest(owner: ReadOwner) { const { ...retire } = owner; retire(); }
+function optional(owner: ReadOwner) { const { optional } = owner; optional?.(); }
+function data(owner: ReadOwner) { const { data } = owner; data(); }
+function aliased(owner: RenamedOwner) { const { retire } = owner; retire(); }
+function generic<ReadOwner>(owner: ReadOwner) { const { retire } = owner; retire(); }
+function untyped(owner) { const { retire } = owner; retire(); }
+function unresolved(owner: MissingOwner) { const { retire } = owner; retire(); }
+function differentCapitalization(owner: ReadOwner) { const { Retire } = owner; Retire(); }
+function constructor(owner: ReadOwner) { const { retire } = owner; new retire(); }
+function loopWrite(owner: ReadOwner) {
+  for (owner of values) {}
+  const { retire } = owner;
+  retire();
+}
+function switchWrite(owner: ReadOwner) {
+  switch (key) { case 1: owner = unknown; }
+  const { retire } = owner;
+  retire();
+}
+function imported() { retire(); }
+function ambiguous(owner: DuplicateOwner) { const { merge } = owner; merge(); }
+interface DuplicateOwner { merge(): void }
+interface DuplicateOwner { merge(value: boolean): void }
+function optionalProperty(owner: OptionalOwner) { const { retire } = owner; retire?.(); }
+type OptionalOwner = { retire?: () => void };
+function accessor(owner: AccessorOwner) { const { getReady, setReady } = owner; getReady(); setReady(); }
+interface AccessorOwner { get getReady(): boolean; set setReady(value: boolean) }
+function annotatedBinding(owner: ReadOwner) {
+  const { retire }: { retire: unknown } = owner;
+  retire();
+}
+""", extra_sources={
+        "owner.ts": "export interface ReadOwner { retire(): void }",
+        "decoy.ts": "export function retire() {}",
+    })
+    assert calls == {("imported()", "decoy.ts", None, "retire()", "L48")}
+
+
+@pytest.mark.parametrize("write", [
+    "for (var owner of [replacement]) {}",
+    "for (var { replacement: owner } of [{ replacement }]) {}",
+    "{ owner = replacement; }",
+    "{ (owner as Owner) = replacement; }",
+    "{ (owner as Owner).run = replacement.run; }",
+    "{ (<Owner>owner).run = replacement.run; }",
+    "{ owner!.run = replacement.run; }",
+    "{ (owner satisfies Owner).run = replacement.run; }",
+])
+def test_destructured_typed_method_stays_unlinked_after_receiver_write(tmp_path, write):
+    calls = _calls(tmp_path, f"""\
+interface Owner {{ run(): void }}
+function invoke(owner: Owner, replacement: Owner) {{
+  {write}
+  const {{ run }} = owner;
+  run();
+}}
+""")
+    assert calls == set()
+
+
+def test_shadowed_loop_writes_preserve_destructured_typed_method(tmp_path):
+    calls = _calls(tmp_path, """\
+interface Owner { run(): void }
+function invoke(owner: Owner, replacement: Owner) {
+  for (let owner of [replacement]) { owner = replacement; }
+  for (const owner of [replacement]) {}
+  function nested() { for (var owner of [replacement]) {} }
+  const { run } = owner;
+  run();
+}
+""", confidence="INFERRED")
+    assert calls == {("invoke()", "caller.ts", "Owner", ".run()", "L7")}
+
+
+@pytest.mark.parametrize("use_watch", [False, True])
+@pytest.mark.parametrize("owner", [
+    "export type Owner = { run(): void; stop(): void };\n",
+    "export interface Owner { run(): void }\nexport interface Owner { stop(): void }\n",
+], ids=["object-alias", "merged-interface"])
+def test_changed_destructured_callers_reuse_saved_type_facts(tmp_path, monkeypatch, use_watch, owner):
+    monkeypatch.setenv("GRAPHIFY_MAX_WORKERS", "1")
+    monkeypatch.setattr(mainmod, "_check_skill_version", lambda _: None)
+    (tmp_path / "owner.ts").write_text(owner, encoding="utf-8")
+    (tmp_path / "api.ts").write_text("export { Owner } from './owner';\n", encoding="utf-8")
+    caller = tmp_path / "caller.ts"
+    graph_path = tmp_path / "graphify-out" / "graph.json"
+
+    def graph_call(incremental):
+        if use_watch:
+            assert _rebuild_code(tmp_path, incremental=incremental, no_cluster=True)
+        else:
+            monkeypatch.setattr(mainmod.sys, "argv", [
+                "graphify", "extract", str(tmp_path), "--code-only", "--no-cluster",
+            ])
+            try:
+                mainmod.main()
+            except SystemExit as exc:
+                assert exc.code in (None, 0)
+        graph = json.loads(graph_path.read_text(encoding="utf-8"))
+        nodes = {node["id"]: node for node in graph["nodes"]}
+        return {
+            (nodes[edge["target"]]["label"], edge["confidence"], edge["source_location"])
+            for edge in graph.get("links", graph.get("edges", []))
+            if edge["relation"] == "calls"
+            and nodes[edge["source"]]["label"] == "configure()"
+            and nodes[edge["target"]].get("source_file") == "owner.ts"
+        }
+
+    def write_caller(member):
+        caller.write_text(
+            f"import type {{ Owner }} from './api';\n"
+            f"export function configure(owner: Owner) {{\n"
+            f"  const {{ {member}: invoke }} = owner;\n"
+            f"  return () => invoke();\n"
+            f"}}\n",
+            encoding="utf-8",
+        )
+
+    write_caller("run")
+    assert graph_call(incremental=False) == {(".run()", "INFERRED", "L4")}
+    write_caller("stop")
+    assert graph_call(incremental=True) == {(".stop()", "INFERRED", "L4")}

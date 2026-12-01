@@ -343,3 +343,30 @@ def test_report_handles_null_and_non_numeric_confidence_scores():
     assert "**Overflow**" in out
     assert "[INFERRED]" in out
     assert "[EXTRACTED]" in out
+
+
+def test_report_handles_missing_or_null_corpus_stats():
+    import networkx as nx
+
+    G = nx.Graph()
+    G.add_edge("a", "b", relation="calls", confidence="EXTRACTED", confidence_score=1.0)
+    communities = {0: ["a", "b"]}
+    cohesion = {0: 1.0}
+    labels = {0: "Core"}
+    tokens = {"input": 0, "output": 0}
+
+    out_empty = generate(G, communities, cohesion, labels, [], [], {}, tokens, "./project")
+    assert "- 0 files · ~0 words" in out_empty
+
+    out_null = generate(
+        G,
+        communities,
+        cohesion,
+        labels,
+        [],
+        [],
+        {"total_files": None, "total_words": None},
+        tokens,
+        "./project",
+    )
+    assert "- 0 files · ~0 words" in out_null
