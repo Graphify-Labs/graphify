@@ -5327,12 +5327,15 @@ def _rewire_unique_stub_nodes(
     """Map unresolved no-source stubs to a unique real definition with the same label."""
     scan_root = Path(root).resolve() if root is not None else None
     crate_by_dir: dict[Path, str | None] = {}
+    crate_by_source: dict[str, str | None] = {}
 
     def crate_of(source_file: str) -> str | None:
         """The crate a Rust file belongs to: its nearest Cargo.toml with a package
         name, looking no higher than the scan root. A file under none has no crate."""
         if not source_file:
             return None
+        if source_file in crate_by_source:
+            return crate_by_source[source_file]
         path = Path(source_file)
         if not path.is_absolute() and scan_root is not None:
             path = scan_root / path
@@ -5352,6 +5355,7 @@ def _rewire_unique_stub_nodes(
             directory = directory.parent
         for seen in walked:  # every directory below a hit shares its crate
             crate_by_dir[seen] = crate
+        crate_by_source[source_file] = crate
         return crate
 
     # The crates the corpus contains: a `use` naming one of these is an edge to
@@ -5362,35 +5366,69 @@ def _rewire_unique_stub_nodes(
         if sf.endswith(".rs") and (crate := crate_of(sf)):
             workspace_crates.add(crate)
 
-    def _source_path(source_file: object) -> Path:
-        path = Path(str(source_file or ""))
-        if not path.is_absolute() and scan_root is not None:
-            path = scan_root / path
-        return path.resolve()
+    # The module-path lookups below run once per Rust `use` edge, so scanning every
+    # node and resolving its path on each lookup made this pass quadratic. Nodes are
+    # not mutated until `nodes[:]` at the end, so each index is built once, lazily,
+    # and keeps the original node order. A path whose resolve() raises is never
+    # memoized, so it raises again exactly where it did before.
+    resolved_by_source: dict[str, Path] = {}
 
-    def _module_file_for_name(source_file: object, module: str) -> bool:
-        path = Path(str(source_file or ""))
-        if path.name == "mod.rs":
-            return path.parent.name == module
-        return path.stem == module
+    def _source_path(source_file: object) -> Path:
+        key = str(source_file or "")
+        resolved = resolved_by_source.get(key)
+        if resolved is None:
+            path = Path(key)
+            if not path.is_absolute() and scan_root is not None:
+                path = scan_root / path
+            resolved = resolved_by_source[key] = path.resolve()
+        return resolved
+
+    # Rust file nodes (labelled with their own file name) keyed by the module name
+    # the file declares: `name.rs` -> name, `name/mod.rs` -> name.
+    module_file_candidates: dict[str, list[dict]] | None = None
 
     def _module_file_nodes(directory: Path, module: str) -> list[dict]:
+        nonlocal module_file_candidates
+        if module_file_candidates is None:
+            module_file_candidates = {}
+            for node in nodes:
+                source_file = str(node.get("source_file", ""))
+                if not source_file.endswith(".rs"):
+                    continue
+                path = Path(source_file)
+                if node.get("label") != path.name:
+                    continue
+                name = path.parent.name if path.name == "mod.rs" else path.stem
+                module_file_candidates.setdefault(name, []).append(node)
         expected = {
             (directory / f"{module}.rs").resolve(),
             (directory / module / "mod.rs").resolve(),
         }
         return [
-            node for node in nodes
-            if str(node.get("source_file", "")).endswith(".rs")
-            and _module_file_for_name(node.get("source_file"), module)
-            and node.get("label") == Path(str(node.get("source_file", ""))).name
-            and _source_path(node.get("source_file")) in expected
+            node for node in module_file_candidates.get(module, ())
+            if _source_path(node.get("source_file")) in expected
         ]
 
+    # Every node keyed by its resolved source path, for the lookups that match a
+    # whole file rather than a module name.
+    nodes_by_source_path: dict[Path, list[dict]] | None = None
+
+    def _nodes_with_source_path(path: Path) -> list[dict]:
+        nonlocal nodes_by_source_path
+        if nodes_by_source_path is None:
+            index: dict[Path, list[dict]] = {}
+            for node in nodes:
+                index.setdefault(_source_path(node.get("source_file")), []).append(node)
+            nodes_by_source_path = index
+        return nodes_by_source_path.get(path, [])
+
     declared_modules_by_file: dict[Path, set[str]] = {}
+    resolved_by_path: dict[Path, Path] = {}
 
     def _declared_external_modules(source_path: Path) -> set[str]:
-        source_path = source_path.resolve()
+        if source_path not in resolved_by_path:
+            resolved_by_path[source_path] = source_path.resolve()
+        source_path = resolved_by_path[source_path]
         if source_path in declared_modules_by_file:
             return declared_modules_by_file[source_path]
         try:
@@ -5416,11 +5454,11 @@ def _rewire_unique_stub_nodes(
     ) -> list[dict]:
         """Follow a full Rust module path through `name.rs`/`name/mod.rs` files."""
         if not modules:
+            if parent_file is None:
+                return []
             return [
-                node for node in nodes
-                if parent_file is not None
-                and _source_path(node.get("source_file")) == parent_file.resolve()
-                and node.get("label") == parent_file.name
+                node for node in _nodes_with_source_path(parent_file.resolve())
+                if node.get("label") == parent_file.name
             ]
         if parent_file is None:
             return []
@@ -5452,14 +5490,20 @@ def _rewire_unique_stub_nodes(
             return _source_path(parents[0].get("source_file"))
         return None
 
+    # `lib.rs` file nodes per crate, one entry per node (not per path): two nodes
+    # for one lib.rs are as ambiguous as two lib.rs files.
+    lib_sources_by_crate: dict[str | None, list[str]] | None = None
+
     def _lib_file_for_crate(crate: str, origin: str) -> Path | None:
-        libs = [
-            _source_path(node.get("source_file"))
-            for node in nodes
-            if node.get("label") == "lib.rs"
-            and str(node.get("source_file", "")).endswith(".rs")
-            and crate_of(str(node.get("source_file", ""))) == crate
-        ]
+        nonlocal lib_sources_by_crate
+        if lib_sources_by_crate is None:
+            lib_sources_by_crate = {}
+            for node in nodes:
+                source_file = str(node.get("source_file", ""))
+                if node.get("label") == "lib.rs" and source_file.endswith(".rs"):
+                    lib_crate = crate_of(source_file)
+                    lib_sources_by_crate.setdefault(lib_crate, []).append(source_file)
+        libs = [_source_path(source_file) for source_file in lib_sources_by_crate.get(crate, ())]
         if len(libs) == 1:
             return libs[0]
         own_path = _source_path(origin)
@@ -5511,9 +5555,7 @@ def _rewire_unique_stub_nodes(
                     current_file.parent if current_file.name == "mod.rs"
                     else current_file.parent / current_file.stem
                 )
-        return found if modules else [
-            node for node in nodes if _source_path(node.get("source_file")) == lib_path
-        ]
+        return found if modules else list(_nodes_with_source_path(lib_path))
 
     # A module import's final segment is not a Rust declaration label (the file
     # node is labelled `module.rs`), so symbol-name rewiring cannot reach it.
