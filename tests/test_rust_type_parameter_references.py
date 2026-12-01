@@ -8,6 +8,7 @@ a blanket ``impl<T> Trait for T``, or a real ``struct R`` in another file).
 """
 from __future__ import annotations
 
+from collections import Counter
 from pathlib import Path
 
 from graphify.build import build_from_json
@@ -149,10 +150,23 @@ def test_real_types_are_still_referenced(tmp_path: Path) -> None:
 
 
 def test_qualified_path_matching_a_type_parameter_is_kept(tmp_path: Path) -> None:
-    # `tree::Node` cannot name a generic parameter, even when one called
-    # `Node` is in scope, so the reference to the real struct must survive.
-    refs = _references(_graph(tmp_path))
+    # `tree::Node` cannot name a generic parameter, even when one called `Node`
+    # is in scope, so the reference to the real struct must survive. The built
+    # graph keeps one edge per node pair, and a leaked bare `Node` would land on
+    # the same real node, so count the raw extraction edges by role instead.
+    (tmp_path / "lib.rs").write_text(_LIB, encoding="utf-8")
+    result = extract([tmp_path / "lib.rs"], cache_root=tmp_path / "graphify-out")
+    labels = {node["id"]: node.get("label") for node in result["nodes"]}
+    counts = Counter(
+        (labels.get(edge["source"]), labels.get(edge["target"]), edge.get("context"))
+        for edge in result["edges"]
+        if edge.get("relation") == "references"
+        and labels.get(edge["source"]) in {"convert()", "Wrapper", "Msg"}
+    )
 
-    assert ("convert()", "Node", "lib.rs") in refs
-    assert ("Wrapper", "Error", "lib.rs") in refs
-    assert ("Msg", "Node", "lib.rs") in refs
+    assert counts == {
+        ("convert()", "Node", "parameter_type"): 1,
+        ("convert()", "Node", "return_type"): 1,
+        ("Wrapper", "Error", "field"): 1,
+        ("Msg", "Node", "field"): 1,
+    }
