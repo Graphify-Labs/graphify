@@ -121,6 +121,10 @@ Semantic cache writes can recover the source of an unattributed edge
 when both endpoints have unique provenance in the same file. Normal
 file scope and dangling-reference checks still apply.
 
+Markdown inline and reference links starting with a slash are anchored to the
+active scan root, while existing in-corpus absolute paths remain valid.
+AST cache schema 61 retires older Markdown link results.
+
 ## Extraction output schema
 
 `extracted_sources` authorizes replacement only for successful AST extractions
