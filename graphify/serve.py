@@ -1478,7 +1478,7 @@ def _complete_induced_edges(G: nx.Graph, visited: set[str], edges_seen: list[tup
     seen = {_key(u, v) for u, v in edges_seen}
     # sorted() so the appended order can't shift run-to-run with CPython's
     # per-process string-hash seed, the same reason the renderer sorts (#1753).
-    for u, v in G.edges(sorted(visited)):
+    for u, v in G.edges(sorted(visited, key=str)):
         if u == v or v not in visited:
             continue
         key = _key(u, v)
@@ -1535,7 +1535,7 @@ def _complete_induced_edges_indexed(
     else:
         for u, v in edges_seen:
             seen.add((u, v) if u < v else (v, u))
-    for ui in sorted(visited, key=ids.__getitem__):
+    for ui in sorted(visited, key=lambda idx: str(ids[idx])):
         for vi in adj[ui]:
             if vi == ui or vi not in visited:
                 continue
