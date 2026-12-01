@@ -13330,9 +13330,11 @@ def extract(
         raw_calls=all_raw_calls,
         ts_callable_scopes={
             path: (result.get("_ts_owned_callable_bodies", {}), result.get("_ts_local_call_offsets", []),
-                   result.get("_ts_import_alias_calls", []))
+                   result.get("_ts_import_alias_calls", []),
+                   result.get("_ts_local_alias_calls", []))
             for path, result in zip(paths, per_file)
-            if result and (result.get("_ts_owned_callable_bodies") or result.get("_ts_local_call_offsets"))
+            if result and (result.get("_ts_owned_callable_bodies") or result.get("_ts_local_call_offsets")
+                           or result.get("_ts_local_alias_calls"))
         },
     )
 
