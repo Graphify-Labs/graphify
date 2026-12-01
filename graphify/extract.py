@@ -62,7 +62,9 @@ from graphify.extractors.base import (  # noqa: F401
     set_active_scan_root,
 )
 from graphify.extractors.apex import extract_apex  # noqa: F401
-from graphify.extractors.apexlang import APEXLANG_CORPUS, ApexlangCorpus, DatabaseMirror, extract_apexlang
+from graphify.extractors.apexlang import (  # noqa: F401
+    APEXLANG_CORPUS, ApexlangCorpus, DatabaseMirror, extract_apexlang, link_mirrored_sql_references,
+)
 from graphify.extractors.bash import extract_bash  # noqa: F401
 from graphify.extractors.blade import extract_blade  # noqa: F401
 from graphify.extractors.cobol import extract_cobol, resolve_cobol_copybook_performs  # noqa: F401
@@ -14259,6 +14261,16 @@ def extract(
     }
     _rewire_view = all_nodes + list(_use_stubs.values()) + [
         n for n in resolution_context_nodes or [] if n.get("id") not in _fresh_ids]
+    # Schema-qualified database mirrors first: label matching cannot see them.
+    if any(effective_suffix(p).lower() == ".sql" for p in paths):
+        mirror_corpus = ApexlangCorpus(frozenset(
+            Path(os.path.abspath(path))
+            for path in (paths if apexlang_corpus is None else apexlang_corpus)
+            if effective_suffix(path).lower() in {".apx", ".sql"}
+        ))
+        orphaned = link_mirrored_sql_references(_rewire_view, all_edges, Path(root).resolve(), mirror_corpus)
+        if orphaned:
+            _rewire_view = [n for n in _rewire_view if n.get("source_file") or n.get("id") not in orphaned]
     _rewire_unique_stub_nodes(_rewire_view, all_edges, root)
     _kept = {id(n) for n in _rewire_view} - {id(n) for n in _use_stubs.values()}
     all_nodes[:] = [n for n in all_nodes if id(n) in _kept]

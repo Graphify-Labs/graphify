@@ -301,6 +301,86 @@ END;
     }
 
 
+@pytest.mark.parametrize("parallel", [False, True])
+def test_mirrored_sql_references_link_to_schema_qualified_definitions(tmp_path, parallel):
+    """DBMS_METADATA writes "HR"."EMP"; a view, package or ORDS handler of HR names it `emp`."""
+    pytest.importorskip("tree_sitter_sql")
+    sources = {
+        "database/HR/tables/EMP.sql": 'CREATE TABLE "HR"."EMP" ("ID" NUMBER, "D" NUMBER);\n',
+        "database/HR/tables/DEPT.sql": 'CREATE TABLE "HR"."DEPT" ("D" NUMBER);\n',
+        "database/HR/tables/AUDIT_LOG.sql": 'CREATE TABLE "HR"."AUDIT_LOG" ("ID" NUMBER);\n',
+        "database/HR/views/EMP_V.sql": (
+            'CREATE OR REPLACE FORCE EDITIONABLE VIEW "HR"."EMP_V" ("ID") AS\n'
+            "  select e.id from emp e join dept d on d.d = e.d;\n"
+        ),
+        "database/HR/packages/HR_API_BODY.sql": (
+            'CREATE OR REPLACE EDITIONABLE PACKAGE BODY "HR"."HR_API" AS\n'
+            "  PROCEDURE save_emp IS\n  BEGIN\n    INSERT INTO audit_log(id) SELECT id FROM emp;\n"
+            "  END save_emp;\nEND HR_API;\n/\n"
+        ),
+        "database/HR/ords/schema.sql": (
+            "BEGIN\n  ORDS.DEFINE_HANDLER(p_pattern => 'staff', p_source => 'select id from emp_v');\nEND;\n/\n"
+        ),
+        # OPS mirrors no EMP of its own, so its reference must not borrow HR's table.
+        "database/OPS/views/ROSTER_V.sql": (
+            'CREATE OR REPLACE FORCE VIEW "OPS"."ROSTER_V" ("ID") AS\n  select id from emp;\n'
+        ),
+    }
+    paths = [tmp_path / name for name in sources]
+    for path, sql in zip(paths, sources.values()):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(sql, encoding="utf-8")
+
+    result = extract(paths, root=tmp_path, cache_root=tmp_path, parallel=parallel)
+    nodes = {node["id"]: node for node in result["nodes"]}
+
+    def links(origin: str) -> set[tuple[str, str]]:
+        return {
+            (edge["relation"], nodes[edge["target"]]["source_file"])
+            for edge in result["edges"]
+            if edge["source_file"] == origin and edge["relation"] in {"reads_from", "writes_to"}
+        }
+
+    tables = "database/HR/tables/"
+    assert links("database/HR/views/EMP_V.sql") == {
+        ("reads_from", tables + "EMP.sql"), ("reads_from", tables + "DEPT.sql"),
+    }
+    assert links("database/HR/packages/HR_API_BODY.sql") == {
+        ("reads_from", tables + "EMP.sql"), ("writes_to", tables + "AUDIT_LOG.sql"),
+    }
+    assert links("database/HR/ords/schema.sql") == {("reads_from", "database/HR/views/EMP_V.sql")}
+    assert links("database/OPS/views/ROSTER_V.sql") == {("reads_from", "")}
+    # A reference that found its definition leaves no stray placeholder behind.
+    assert not [node for node in result["nodes"] if node["label"] in {"dept", "audit_log"} and not node["source_file"]]
+
+
+def test_graph_update_rebinds_unchanged_sql_after_mirror_add(tmp_path, monkeypatch):
+    pytest.importorskip("tree_sitter_sql")
+    from graphify.watch import _rebuild_code
+
+    monkeypatch.chdir(tmp_path)
+    view = tmp_path / "database/HR/views/EMP_V.sql"
+    view.parent.mkdir(parents=True)
+    view.write_text('CREATE VIEW "HR"."EMP_V" ("ID") AS\n  select id from emp;\n', encoding="utf-8")
+    table = tmp_path / "database/HR/tables/EMP.sql"
+    table.parent.mkdir(parents=True)
+    graph_path = tmp_path / "graphify-out/graph.json"
+
+    def targets():
+        assert _rebuild_code(tmp_path, incremental=True, no_cluster=True)
+        graph = json.loads(graph_path.read_text(encoding="utf-8"))
+        nodes = {node["id"]: node for node in graph["nodes"]}
+        return {
+            nodes[edge["target"]]["source_file"] for edge in graph["links"] if edge["relation"] == "reads_from"
+        }
+
+    assert targets() == {""}
+    table.write_text('CREATE TABLE "HR"."EMP" ("ID" NUMBER);\n', encoding="utf-8")
+    assert targets() == {"database/HR/tables/EMP.sql"}
+    table.unlink()
+    assert targets() == {""}
+
+
 def test_incremental_refresh_only_requeues_apexlang_from_affected_mirrors(tmp_path):
     from graphify.extractors.apexlang import refresh_apexlang_paths
 
@@ -313,7 +393,8 @@ def test_incremental_refresh_only_requeues_apexlang_from_affected_mirrors(tmp_pa
     corpus = [page, other_page, standalone, mirror, plain_sql]
 
     assert refresh_apexlang_paths([mirror], corpus, root=tmp_path) == [mirror, page]
-    assert refresh_apexlang_paths([], corpus, [synonym], root=tmp_path) == [page]
+    # SQL files of the same mirror depend on it too: their references are linked after extraction.
+    assert refresh_apexlang_paths([], corpus, [synonym], root=tmp_path) == [page, mirror]
     assert refresh_apexlang_paths([page, mirror], corpus, root=tmp_path) == [page, mirror]
     assert refresh_apexlang_paths([plain_sql], corpus, root=tmp_path) == [plain_sql]
 

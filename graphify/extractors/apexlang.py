@@ -374,10 +374,47 @@ class DatabaseMirror:
         return f"oracle_ref_{make_id(label)}_{digest}"
 
 
+def link_mirrored_sql_references(
+    nodes: Sequence[dict], edges: list[dict], scan_root: Path, corpus: ApexlangCorpus,
+) -> set[str]:
+    """Point a mirrored SQL file's unresolved references at the object its schema mirrors.
+
+    Stub rewiring matches labels, so a schema-qualified definition such as ``"HR"."EMP"`` never meets the
+    bare ``emp`` a view, package body or ORDS handler of that schema reads. Returns the ids of the
+    placeholders that no edge uses any more.
+    """
+    by_id = {node["id"]: node for node in nodes}
+    mirrors: dict[tuple[Path, str], DatabaseMirror] = {}
+    replaced: set[str] = set()
+    token = APEXLANG_CORPUS.set(corpus)
+    try:
+        for edge in edges:
+            relation = edge.get("relation")
+            if relation not in {"reads_from", "writes_to", "calls", "foreign_key", "references"}:
+                continue
+            stub = by_id.get(edge.get("target"))
+            origin = Path(str(edge.get("source_file", "")))
+            if stub is None or stub.get("source_file") or effective_suffix(origin).lower() != ".sql":
+                continue
+            found = DatabaseMirror.for_database_file(origin)
+            if found.root is None or found.schema is None:
+                continue
+            key = (scan_root / found.root, found.schema)
+            mirror = mirrors.setdefault(key, DatabaseMirror(*key))
+            label = _reference_label(str(stub.get("label", "")))
+            target = mirror.package(label) if relation == "calls" else mirror.table(label)
+            if target and target in by_id and target != edge.get("source"):
+                replaced.add(edge["target"])
+                edge["target"] = target
+    finally:
+        APEXLANG_CORPUS.reset(token)
+    return replaced - {edge.get(end) for edge in edges for end in ("source", "target")}
+
+
 def refresh_apexlang_paths(
     changed: list[Path], corpus: Sequence[Path], removed: Sequence[Path] = (), *, root: Path,
 ) -> list[Path]:
-    """Requeue the APEXlang files that depend on changed mirrors or export headers."""
+    """Requeue the APEXlang and SQL files that depend on changed mirrors or export headers."""
     affected = [root / path for path in (*changed, *removed)]
     # A changed file may have just lost its SQL or APEXlang override.
     # Requeue by location even when its new effective language differs.
@@ -393,9 +430,14 @@ def refresh_apexlang_paths(
         return changed
     dependent = (
         path for path in corpus
-        if effective_suffix(path).lower() == ".apx" and (
-            DatabaseMirror.for_application_file(root / path).root in changed_mirrors
-            or any((root / path).is_relative_to(directory) for directory in changed_exports)
+        if (
+            effective_suffix(path).lower() == ".apx" and (
+                DatabaseMirror.for_application_file(root / path).root in changed_mirrors
+                or any((root / path).is_relative_to(directory) for directory in changed_exports)
+            )
+        ) or (
+            effective_suffix(path).lower() == ".sql"
+            and DatabaseMirror.for_database_file(root / path).root in changed_mirrors
         )
     )
     return list(dict.fromkeys([*changed, *dependent]))
