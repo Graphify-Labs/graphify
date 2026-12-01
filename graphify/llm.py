@@ -3748,27 +3748,70 @@ def _placeholder_community_labels(communities) -> dict[int, str]:
     return {int(cid): f"Community {cid}" for cid in communities}
 
 
+def _label_sample_key(source_file) -> str:
+    """Directory bucket for stratified sampling: path segments up to
+    ``apps/<app>/<kind>/<a>/<b>/<c>``, else the first two segments.
+
+    Ranking members by degree shows the model the handful of hubs a community
+    shares with the rest of the graph (``mock``, ``EcosystemWeb``,
+    ``ecto_schema``), so a large community gets named after a minority of it
+    (#3586). Grouping by directory instead samples what the community is
+    actually made of. Stopping at ``apps/<app>/<kind>`` is too coarse: it makes
+    ``core/lib/core`` a single bucket that swallows every outbound adapter.
+    """
+    parts = str(source_file or "?").replace("\\", "/").split("/")[:-1] or ["?"]
+    if parts[0] == "apps":
+        return "/".join(parts[:6])
+    return "/".join(parts[:2]) or "?"
+
 def _community_label_lines(G, communities, gods, max_communities, top_k):
-    """One prompt line per community (largest first), sampling up to ``top_k``
-    representative node labels (god nodes first). Returns (lines, labeled_cids);
-    skips communities with no resolvable nodes."""
-    # gods may be node-id strings or god_nodes() dicts ({"id": ..., "label": ...}).
-    god_set = {g["id"] if isinstance(g, dict) else g for g in (gods or [])}
+    """One prompt line per community (largest first): up to ``top_k`` node labels
+    allocated across the community's source directories in proportion to their
+    size (largest remainder), so a directory holding most of the community fills
+    most of the sample and a negligible one gets no slots at all. Sampling by
+    degree names a large community after the hubs it shares with the graph;
+    sampling evenly by directory names it after whichever minor subtree sorts
+    first. Returns (lines, labeled_cids); skips communities with no resolvable
+    nodes."""
     ordered = sorted(communities.items(), key=lambda kv: -len(kv[1]))
     lines: list[str] = []
     labeled_cids: list[int] = []
     for cid, members in ordered[:max_communities]:
-        ranked = [m for m in members if m in god_set] + [m for m in members if m not in god_set]
+        buckets: dict[str, list[str]] = {}
+        for nid in members:
+            attrs = G.nodes[nid] if nid in G.nodes else {}
+            label = str(attrs.get("label", nid)).strip().strip("()")[:_LABEL_MAXLEN]
+            if label:
+                buckets.setdefault(_label_sample_key(attrs.get("source_file")), []).append(label)
+        keys = sorted(buckets, key=lambda k: (-len(buckets[k]), k))
+        total = len(members) or 1
+        # Largest remainder, summing to exactly top_k: floors cannot overshoot
+        # (sum of floors <= floor of sum), then leftover slots go to the largest
+        # fractional shares. A directory holding 82% of the community gets ~10 of
+        # 12 slots; one holding 2% gets none, which is the point.
+        share = {k: len(buckets[k]) * top_k / total for k in keys}
+        take = {k: int(v) for k, v in share.items()}
+        leftover = top_k - sum(take.values())
+        for k in sorted(keys, key=lambda k: (-(share[k] % 1), -share[k]))[:leftover]:
+            take[k] += 1
         names: list[str] = []
         seen: set[str] = set()
-        for nid in ranked:
-            label = str(G.nodes[nid].get("label", nid)) if nid in G.nodes else str(nid)
-            label = label.strip().strip("()")[:_LABEL_MAXLEN]
-            if label and label.lower() not in seen:
-                seen.add(label.lower())
-                names.append(label)
-            if len(names) >= top_k:
-                break
+        for key in keys:
+            want = take.get(key, 0)
+            labels = buckets[key]
+            if not want or not labels:
+                continue
+            # Even spacing over the bucket: the first N files of one folder are
+            # usually siblings of the same feature, which reads as a narrower
+            # topic than the folder really is.
+            stride = len(labels) / want
+            for j in range(want):
+                start = int(j * stride)
+                for label in labels[start:] + labels[:start]:
+                    if label.lower() not in seen:
+                        seen.add(label.lower())
+                        names.append(label)
+                        break
         if names:
             # Bare id key, NOT "Community {cid}: ..." — that string doubles as the
             # placeholder sentinel (_placeholder_community_labels), so a model that

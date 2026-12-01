@@ -1060,3 +1060,86 @@ def test_label_cli_drops_sentinel_and_bare_key_echoes(tmp_path, monkeypatch):
     assert labels["0"] == "Order Management"            # real name survives
     assert labels["5"] == "PaymentService"              # sentinel echo dropped -> hub label
     assert labels["7"] == "ShippingService"             # bare-key echo dropped -> hub label
+
+# ── #3586: the prompt sample must reflect the community's real composition ──
+
+def _hub_biased_graph():
+    """Community 0: 90 nodes under one big directory, 10 under a minor one.
+
+    Every big-directory node is a hub the model would see first under the old
+    degree ranking; every label is unique so the sample is directly readable.
+    """
+    G = nx.Graph()
+    big, small = [], []
+    for i in range(40):
+        nid = f"big_{i:02d}"
+        G.add_node(nid, label=f"Big{i:02d}", source_file=f"apps/web/lib/web/big/part{i % 4}/f{i}.ex")
+        big.append(nid)
+    for i in range(10):
+        nid = f"small_{i:02d}"
+        G.add_node(nid, label=f"Small{i:02d}", source_file=f"apps/web/lib/web/small/f{i}.ex")
+        small.append(nid)
+    for i in range(50):
+        nid = f"tail_{i:02d}"
+        G.add_node(nid, label=f"Tail{i:02d}", source_file=f"apps/web/lib/web/big/part{i % 4}/g{i}.ex")
+        big.append(nid)
+    return G, {0: big + small}, set(big)
+
+def test_prompt_sample_is_proportional_not_hub_biased():
+    """#3586: a large community must not be described by its highest-degree hubs
+    alone. The sample is allocated by directory, so the subtree holding 90% of
+    the community fills ~90% of it even when every hub lives elsewhere."""
+    from graphify.llm import _community_label_lines
+
+    G, communities, hubs = _hub_biased_graph()
+    # Pass the whole big directory as "gods": the old code showed these first.
+    lines, _ = _community_label_lines(G, communities, hubs, 10, 10)
+    sampled = [s.strip() for s in lines[0].split(": ", 1)[1].split(",")]
+    assert len(sampled) == 10
+    assert sum(1 for s in sampled if s.startswith("Big") or s.startswith("Tail")) == 9
+    assert sum(1 for s in sampled if s.startswith("Small")) == 1
+
+def test_prompt_sample_size_is_exact_across_top_k():
+    """Allocation must sum to exactly ``top_k`` whenever the community has that
+    many distinct labels: neither the old flat cap nor a per-directory floor may
+    overshoot or undershoot the prompt budget. A community smaller than ``top_k``
+    is capped by its own size."""
+    from graphify.llm import _community_label_lines
+
+    G, communities = _graph()
+    for k in (1, 2, 5, 12):
+        lines, _ = _community_label_lines(G, communities, None, 10, k)
+        for line in lines:
+            names = [s.strip() for s in line.split(": ", 1)[1].split(",")]
+            cid = int(line.split(":", 1)[0])
+            assert len(names) == min(k, len(communities[cid])), (k, line)
+            assert len(set(n.lower() for n in names)) == len(names), f"duplicate names: {line}"
+
+def test_prompt_sample_spreads_within_a_directory():
+    """Within one directory bucket the picks are spread, not the first N files:
+    adjacent siblings of one feature otherwise read as the whole topic."""
+    from graphify.llm import _community_label_lines
+
+    G = nx.Graph()
+    members = []
+    for i in range(30):
+        nid = f"n{i:02d}"
+        G.add_node(nid, label=f"Node{i:02d}", source_file="apps/svc/lib/svc/one_dir/file.ex")
+        members.append(nid)
+    lines, _ = _community_label_lines(G, {0: members}, None, 1, 4)
+    sampled = [s.strip() for s in lines[0].split(": ", 1)[1].split(",")]
+    picked = sorted(int(s.removeprefix("Node")) for s in sampled)
+    # Even spacing over 30 with 4 slots: roughly 0, 7, 15, 22.
+    assert picked == [0, 7, 15, 22], picked
+
+def test_prompt_sample_keys_bucket_by_directory():
+    """Different leaf directories must not collapse into one bucket, and a path
+    outside ``apps/`` still gets a stable key."""
+    from graphify.llm import _label_sample_key
+
+    assert _label_sample_key("apps/core/lib/core/adapters/outbound/x.ex") != \
+        _label_sample_key("apps/core/lib/core/adapters/inbound/y.ex")
+    assert _label_sample_key("apps/core/lib/core/adapters/outbound/x.ex") == \
+        _label_sample_key("apps/core/lib/core/adapters/outbound/z.ex")
+    assert _label_sample_key("docs/guide.md") == "docs"
+    assert _label_sample_key(None) == "?"
