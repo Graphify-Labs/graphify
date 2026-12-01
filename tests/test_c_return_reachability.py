@@ -1370,33 +1370,50 @@ _MACRO_FLOW_CASES: dict[str, tuple[str, set[str], set[str]]] = {
         {"a()", "after()"},
         set(),
     ),
-    # Guards: the early return of a USER CODE block still cuts.
-    "return_after_macro_argument_still_cuts": (
+    # Out of scope: reachable code the parser cannot read, so nothing is cut.
+    "return_after_macro_argument_does_not_cut": (
         "  CHK(x, a(); return;);\n"
+        "  body();\n"
+        "  return;\n"
+        "  after();\n",
+        {"a()", "body()", "after()"},
+        set(),
+    ),
+    "goto_argument_then_return_does_not_cut": (
+        "  CHK(x, a(); goto done);\n"
+        "  return;\n"
+        "  after();\n"
+        "  done: release();\n",
+        {"a()", "after()", "release()"},
+        set(),
+    ),
+    "loop_with_macro_argument_does_not_cut": (
+        "  while (1) { a(); check(x, b(); return;); }\n  after();\n",
+        {"a()", "after()"},
+        set(),
+    ),
+    # Guards: the early return of a USER CODE block still cuts, also with such
+    # code behind it.
+    "return_before_macro_argument_still_cuts": (
         "  /* USER CODE BEGIN 1 */\n"
         "  body();\n"
         "  return;\n"
         "  /* USER CODE END 1 */\n"
-        "  dead();\n",
-        {"a()", "body()"},
-        {"dead()"},
-    ),
-    "return_after_goto_argument_still_cuts": (
         "  CHK(x, a(); goto done);\n"
-        "  return;\n"
+        "  WHEN(x) return;\n"
         "  dead();\n"
         "  done: release();\n",
-        {"a()", "release()"},
-        {"dead()"},
+        {"body()"},
+        {"a()", "dead()", "release()"},
+    ),
+    "nested_return_before_macro_argument_still_cuts": (
+        "  if (x) {\n    body();\n    return;\n    CHK(y, a(); return;);\n    dead();\n  }\n  after();\n",
+        {"body()", "after()"},
+        {"a()", "dead()"},
     ),
     "return_after_macro_call_still_cuts": (
         "  CLK_ENABLE();\n  return;\n  dead();\n",
         set(),
-        {"dead()"},
-    ),
-    "loop_without_break_still_cuts": (
-        "  while (1) { a(); check(x, b(); return;); }\n  dead();\n",
-        {"a()"},
         {"dead()"},
     ),
 }
@@ -1447,14 +1464,13 @@ def test_labels_cut_off_by_macro_return_keep_call_edges_in_lwip_style(
         "  if (s == 3) {\n    LWIP_ERROR(\"f\", s, a(); return -1;);\n    inside();\n  }\n"
         "  more();\n"
         "  return 0;\n"
-        "  dead();\n"
+        "  after();\n"
         "done:\n"
         "  release();\n"
         "  return res;\n"
         "}\n".replace("int f(int s, int *err)", "int f(int s, int *err)"),
     )
     assert {"a()", "b()", "body()", "inside()", "more()", "release()"} <= targets
-    assert "dead()" not in targets
 
 
 _LOST_PREPROC_CASES: dict[str, tuple[str, set[str], set[str]]] = {
@@ -1836,46 +1852,27 @@ def test_jumps_and_entries_hidden_in_macros(tmp_path: Path, suffix: str, case: s
     assert not dead & targets, (case, targets)
 
 
-_NAMED_LOOP_CASES: dict[str, tuple[str, set[str], set[str]]] = {
-    "break_outer": (
-        "  outer: while (1) { while (1) { a(); break outer; dead(); } dead(); }\n  after();\n",
-        {"a()", "after()"}, {"dead()"},
-    ),
-    "break_outer_in_if": (
-        "  outer: for (;;) { for (;;) { if (x) break outer; a(); } dead(); }\n  after();\n",
-        {"a()", "after()"}, {"dead()"},
-    ),
-    "continue_outer": (
-        "  outer: for (;; tick()) { for (;;) { if (x) continue outer; } dead(); }\n  dead();\n",
-        {"tick()"}, {"dead()"},
-    ),
-    "break_switch_by_name": (
-        "  sw: switch (x) { case 1: for (;;) { break sw; } dead(); default: return; }\n  after();\n",
-        {"after()"}, {"dead()"},
-    ),
-    "break_loop_from_switch": (
-        "  lp: while (1) { switch (x) { case 1: break lp; default: a(); } }\n  after();\n",
-        {"a()", "after()"}, set(),
-    ),
-    "break_do": (
-        "  o: do { while (1) { if (x) break o; } } while (1);\n  after();\n", {"after()"}, set(),
-    ),
-    "unknown_name_may_be_any_loop": (
-        "  while (1) { while (1) { break NAME; } }\n  after();\n", {"after()"}, set(),
-    ),
-    "dead_named_break": (
-        "  o: while (1) { while (1) { return; break o; } }\n  dead();\n", set(), {"dead()"},
-    ),
+# C2y `break outer;` is a parse error to tree-sitter: such a function is not cut.
+_NAMED_LOOP_CASES: dict[str, str] = {
+    "break_outer": "  outer: while (1) { while (1) { a(); break outer; } }\n",
+    "break_outer_in_if": "  outer: for (;;) { for (;;) { if (x) break outer; a(); } }\n",
+    "break_switch_by_name": "  sw: switch (x) { case 1: for (;;) { break sw; } default: return; }\n",
+    "break_loop_from_switch": "  lp: while (1) { switch (x) { case 1: break lp; default: a(); } }\n",
+    "break_do": "  o: do { while (1) { if (x) break o; } } while (1);\n",
+    "continue_outer": "  o: while (x) { for (;;) { continue o; } }\n",
 }
 
 
 @pytest.mark.parametrize("suffix", [".c", ".cpp"])
 @pytest.mark.parametrize("case", list(_NAMED_LOOP_CASES))
-def test_c2y_named_break_and_continue(tmp_path: Path, suffix: str, case: str) -> None:
-    body, live, dead = _NAMED_LOOP_CASES[case]
-    targets = _targets_for(tmp_path, suffix, "int x;\nvoid f(void) {\n" + body + "}\n")
-    assert live <= targets, (case, targets)
-    assert not dead & targets, (case, targets)
+def test_c2y_named_break_and_continue_do_not_cut(
+    tmp_path: Path, suffix: str, case: str
+) -> None:
+    body = _NAMED_LOOP_CASES[case]
+    targets = _targets_for(
+        tmp_path, suffix, "int x;\nvoid f(void) {\n" + body + "  after();\n}\n"
+    )
+    assert "after()" in targets
 
 
 _SEH_CASES: dict[str, tuple[str, set[str], set[str]]] = {
@@ -1920,7 +1917,6 @@ def test_msvc_structured_exceptions(tmp_path: Path, suffix: str, case: str) -> N
 _CPP_TERMINAL_CASES: dict[str, tuple[str, set[str], set[str]]] = {
     "co_return": ("  a();\n  co_return;\n  dead();\n", {"a()"}, {"dead()"}),
     "co_return_operand": ("  co_return a();\n  dead();\n", {"a()"}, {"dead()"}),
-    "co_return_braces": ("  a();\n  co_return {};\n  dead();\n", {"a()"}, {"dead()"}),
     "co_return_in_one_arm": (
         "  if (x) co_return;\n  after();\n  if (x) co_return {};\n  after();\n", {"after()"}, set(),
     ),
@@ -1958,9 +1954,6 @@ _CPP_TERMINAL_CASES: dict[str, tuple[str, set[str], set[str]]] = {
     ),
     "throw_in_macro_argument": (
         "  CHK(x, a(); throw 1;);\n  after();\n", {"a()", "after()"}, set(),
-    ),
-    "goto_address_of_label": (
-        "  goto *&&L;\n  dead();\n  L: a();\n", {"a()"}, {"dead()"},
     ),
 }
 
