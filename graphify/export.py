@@ -898,6 +898,11 @@ def _adopt_pre_manifest_notes(out: Path) -> set[str]:
     return {p.name for p in candidates if _is_graphify_note(p)}
 
 
+_OBSIDIAN_UNSAFE_RE = re.compile(r'[\\/*?:"<>|#^[\]]')
+_OBSIDIAN_MD_EXT_RE = re.compile(r"\.(md|mdx|qmd|markdown)$", flags=re.IGNORECASE)
+_OBSIDIAN_WORD_RE = re.compile(r"\w", flags=re.UNICODE)
+
+
 def _obsidian_safe_stem(label: str, limit: int = 200) -> str:
     """Filename stem for an Obsidian note / canvas card from a node label.
 
@@ -907,8 +912,7 @@ def _obsidian_safe_stem(label: str, limit: int = 200) -> str:
     would be written but invisible in the UI (#2205). The ``dot-`` prefix keeps
     the name recognizable; H1 / frontmatter still carry the true label.
     """
-    cleaned = re.sub(
-        r'[\\/*?:"<>|#^[\]]',
+    cleaned = _OBSIDIAN_UNSAFE_RE.sub(
         "",
         # CR/LF were already folded to spaces here; every other C0 control now
         # goes the same way. They are not merely awkward in a filename — Windows
@@ -916,19 +920,19 @@ def _obsidian_safe_stem(label: str, limit: int = 200) -> str:
         # rather than spoiling one note (#2897).
         _CONTROL_TO_SPACE_RE.sub(" ", str(label or "")),
     ).strip()
-    cleaned = re.sub(r"\.(md|mdx|qmd|markdown)$", "", cleaned, flags=re.IGNORECASE)
+    cleaned = _OBSIDIAN_MD_EXT_RE.sub("", cleaned)
     # Obsidian treats a leading-dot filename as a hidden file (#2205). Only
     # prefix when something nameable remains after the dots: an all-dots label
     # like "..." would otherwise become the meaningless stem "dot-" instead of
     # falling through to the "unnamed" guard below (#1409).
-    if cleaned.startswith(".") and re.search(r"\w", cleaned.lstrip("."), flags=re.UNICODE):
+    if cleaned.startswith(".") and _OBSIDIAN_WORD_RE.search(cleaned.lstrip(".")):
         cleaned = "dot-" + cleaned.lstrip(".")
     # A stem of only punctuation (e.g. "@", "*", "#") survives the unsafe-char
     # strip above but is empty once a downstream tool re-slugs on word chars
     # (e.g. qmd's handelize() reduces "@" -> "" and raises, aborting the whole
     # `qmd update`). Require at least one word char; else fall back so we never
     # emit a "@.md"-style filename. (#1409)
-    if not re.search(r"\w", cleaned, flags=re.UNICODE):
+    if not _OBSIDIAN_WORD_RE.search(cleaned):
         return "unnamed"
     return _cap_filename(cleaned, limit)
 

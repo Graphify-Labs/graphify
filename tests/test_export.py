@@ -2081,3 +2081,20 @@ def test_obsidian_tag_and_to_obsidian_handle_null_and_non_string_values(tmp_path
     alpha_note = (obs_dir / "Alpha.md").read_text(encoding="utf-8")
     assert "graphify/EXTRACTED" in alpha_note
     assert "community/unnamed" in alpha_note
+
+
+def test_obsidian_safe_stem_uses_precompiled_regexes(monkeypatch):
+    import re
+    from graphify.export import _obsidian_safe_stem
+
+    def _forbid_re(*_args, **_kwargs):
+        raise AssertionError("_obsidian_safe_stem must not call module-level re.sub/re.search")
+
+    monkeypatch.setattr(re, "sub", _forbid_re)
+    monkeypatch.setattr(re, "search", _forbid_re)
+
+    assert _obsidian_safe_stem("CLAUDE.md") == "CLAUDE"
+    assert _obsidian_safe_stem(".env") == "dot-env"
+    assert _obsidian_safe_stem("...") == "unnamed"
+    assert _obsidian_safe_stem("@#$") == "unnamed"
+    assert _obsidian_safe_stem("auth/service:v1") == "authservicev1"
