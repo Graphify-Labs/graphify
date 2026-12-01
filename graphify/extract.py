@@ -8810,6 +8810,10 @@ def _resolve_php_member_calls(
             return overrides_memo[memo_key]
         own = declared_from(type_nid, name)
         found: list[str] = []
+        if own is not None and node_by_id.get(own, {}).get("_php_private"):
+            # A private method runs as declared from its class's own code; nothing overrides it.
+            overrides_memo[memo_key] = found
+            return found
         level, seen = [type_nid], {type_nid}
         while level:
             level = [s for nid in level for s in subclasses.get(nid, []) if s not in seen]
@@ -8998,6 +9002,9 @@ def _resolve_php_member_calls(
         return_memo.clear()
         slots: dict[tuple[str, int], set] = {}
         for nid, path, scope in php_functions:
+            if _is_test_path(path):
+                # A test passing a double must not type the production method it calls.
+                continue
             for at_byte, class_name, args in scope.get("news", []):
                 ctor = constructor_of(unique_type(class_name, nid))
                 if ctor is None:

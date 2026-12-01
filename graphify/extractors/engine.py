@@ -1228,6 +1228,12 @@ def _php_return_type(method_node, source: bytes) -> str | None:
     return None
 
 
+def _php_is_private(method_node, source: bytes) -> bool:
+    """True for a PHP method declared `private`, which no subclass method overrides."""
+    return any(child.type == "visibility_modifier" and _read_text(child, source).lower() == "private"
+               for child in method_node.children)
+
+
 def _php_expr_origin(node, source: bytes) -> list | None:
     """Where a PHP receiver expression's object comes from, as JSON-safe data.
 
@@ -9510,6 +9516,7 @@ def _extract_generic(
     java_return_types: dict[str, str] = {}
     # PHP functions' declared return class (native or `@return`), put on nodes as `_php_ret`.
     php_return_types: dict[str, str] = {}
+    php_private_methods: set[str] = set()  # put on nodes as `_php_private`
     java_method_scopes: dict[int, tuple[object, str]] = {}
     type_paths: dict[str, str] = {}
     java_package = ""
@@ -12017,6 +12024,8 @@ def _extract_generic(
                 php_ret = _php_return_type(node, source)
                 if php_ret:
                     php_return_types[func_nid] = php_ret
+                if _php_is_private(node, source):
+                    php_private_methods.add(func_nid)
                 return_node = _php_method_return_type_node(node)
                 if return_node is not None:
                     refs = []
@@ -15024,6 +15033,8 @@ def _extract_generic(
             _n["_java_ret"] = java_return_types[_n["id"]]
         if php_return_types.get(_n["id"]):
             _n["_php_ret"] = php_return_types[_n["id"]]
+        if _n["id"] in php_private_methods:
+            _n["_php_private"] = True
     # #2551: the parser recovered from syntax errors, so extraction may be
     # partial (in the worst case, nothing but the file node). Record the first
     # error's line so extract() can warn instead of reporting silent success.

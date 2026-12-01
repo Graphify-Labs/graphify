@@ -110,3 +110,10 @@ def test_a_subclass_no_factory_returns_is_not_reached(tmp_path):
                                  "    static function make() { return new FakeRoster(); }\n}\n"),
         "Page.php": "<?php\nclass Page {\n    function run(Roster $r) { $r->is_editable(); }\n}\n",
     }) == {"Roster.php": "INFERRED", "NflRoster.php": "INFERRED"}
+
+
+def test_a_private_base_method_reaches_no_override(tmp_path):
+    # PHP runs the declaring class's private method from its own code, whatever `$this` is.
+    base = ("<?php\nclass Roster {\n    private function is_editable() { return true; }\n"
+            "    function run() { $this->is_editable(); }\n}\n")
+    assert _edges(tmp_path, {"Roster.php": base}) == {"Roster.php": "EXTRACTED"}

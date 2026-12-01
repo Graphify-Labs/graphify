@@ -40,6 +40,7 @@ def _targets(tmp_path, files: dict[str, str], caller: str = "run", callee: str =
     """Source files of every `callee` that `caller` calls."""
     files = {"Actions.php": ACTIONS, "OtherActions.php": OTHER, **files}
     for name, body in files.items():
+        (tmp_path / name).parent.mkdir(parents=True, exist_ok=True)
         (tmp_path / name).write_text(body, encoding="utf-8")
     result = extract([tmp_path / n for n in files], cache_root=tmp_path / "graphify-out", parallel=False)
     node = {n["id"]: n for n in result["nodes"]}
@@ -87,3 +88,18 @@ def test_an_untyped_caller_argument_types_nothing(tmp_path):
         "Factory.php": FACTORY.replace("RegActions::get_instance($this)", "RegActions::get_instance($x)"),
         "RegActions.php": REG,
     }) == set()
+
+
+SERVICE = "<?php\nclass Service {\n    function run($actions) { $actions->is_game_over(); }\n}\n"
+SERVICE_TEST = ("<?php\nclass ServiceTest {\n    function test_it() {\n"
+                "        $s = new Service();\n        $s->run(new OtherActions());\n    }\n}\n")
+
+
+def test_a_test_caller_types_no_parameter(tmp_path):
+    assert _targets(tmp_path, {"Service.php": SERVICE, "tests/ServiceTest.php": SERVICE_TEST}) == set()
+
+
+def test_a_test_caller_does_not_widen_what_production_passes(tmp_path):
+    page = "<?php\nclass Page {\n    function show() { $s = new Service(); $s->run(new Actions()); }\n}\n"
+    assert _targets(tmp_path, {"Service.php": SERVICE, "Page.php": page,
+                               "tests/ServiceTest.php": SERVICE_TEST}) == {"Actions.php"}
