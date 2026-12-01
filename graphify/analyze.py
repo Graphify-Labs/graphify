@@ -1,5 +1,6 @@
 """Graph analysis: god nodes (most connected), surprising connections (cross-community), suggested questions."""
 from __future__ import annotations
+import itertools
 import math
 import random
 import re
@@ -495,6 +496,14 @@ def _cross_community_surprises(
 # networkx 3.5 changed how sampled betweenness scores are rescaled.
 _NETWORKX_RESCALES_SAMPLES_BY_SOURCE = tuple(int(p) for p in re.findall(r"\d+", nx.__version__)[:2]) >= (3, 5)
 
+# Each breadth-first level costs the array search a few dozen numpy calls however
+# small it is, so it only beats the scalar loop on levels that scan more neighbor
+# entries than this. Long chains, tiny graphs and deep trees fall below it.
+_MIN_ENTRIES_PER_LEVEL = 128
+# Levels seen before that average is trusted, so one source in a small component
+# cannot decide for the whole graph.
+_PROBE_LEVELS = 32
+
 
 def _betweenness_centrality(G: nx.Graph, k: int | None, seed: int) -> dict[str, float]:
     """The scores of ``nx.betweenness_centrality(G, k=k, seed=seed)``, bit for bit.
@@ -502,7 +511,9 @@ def _betweenness_centrality(G: nx.Graph, k: int | None, seed: int) -> dict[str, 
     Unweighted, normalized and without endpoints, the only form used here. networkx
     keeps the search state in dicts keyed by node id and rebuilds the path counts and
     predecessor lists over the whole graph for each source. This numbers the nodes
-    once, keeps the same state in lists, and resets only the entries a source reached.
+    once and runs each source's search one breadth-first level at a time with numpy
+    (see ``_accumulate_by_level``), falling back to a scalar loop over the same state
+    when the levels are too narrow for numpy to pay off. Both give the same bits.
     The search order, the accumulation order and the rescale for sampled sources
     follow networkx 3.5 and later. Older networkx rescaled sampled scores differently,
     so there this returns networkx's own result.
@@ -514,14 +525,159 @@ def _betweenness_centrality(G: nx.Graph, k: int | None, seed: int) -> dict[str, 
         # by k-1). Defer to networkx, which handles it. suggest_questions never
         # passes k <= 1; this only guards direct callers of the helper.
         return nx.betweenness_centrality(G, k=k, seed=seed)
+    import numpy as np
+
     nodes = list(G)
     n = len(nodes)
     if k == n:
         k = None
-    index = {node: i for i, node in enumerate(nodes)}
-    neighbors = [[index[w] for w in G[v]] for v in nodes]
-    sources = range(n) if k is None else [index[v] for v in random.Random(seed).sample(nodes, k)]
-    scores = [0.0] * n
+    index = dict(zip(nodes, range(n)))
+    # networkx searches ``for w in G[v]``; adjacency() yields those same dicts.
+    adjacency = dict(G.adjacency())
+    rows = [adjacency[v] for v in nodes]
+    # The neighbor lists as one array (CSR): v's neighbors are
+    # indices[indptr[v]:indptr[v + 1]], in G[v] order.
+    deg = np.fromiter(map(len, rows), dtype=np.intp, count=n)
+    indptr = np.zeros(n + 1, dtype=np.intp)
+    np.cumsum(deg, out=indptr[1:])
+    indices = np.fromiter(map(index.__getitem__, itertools.chain.from_iterable(rows)),
+                          dtype=np.intp, count=int(indptr[-1]))
+    sources = list(range(n)) if k is None else [index[v] for v in random.Random(seed).sample(nodes, k)]
+    level_scores, done = _accumulate_by_level(deg, indptr, indices, sources)
+    scores = level_scores.tolist()
+    if done < len(sources):
+        flat = indices.tolist()
+        bounds = indptr.tolist()
+        neighbors = [flat[bounds[v]:bounds[v + 1]] for v in range(n)]
+        _accumulate_by_node(neighbors, sources[done:], scores)
+    targets = n - 1  # a path through a node cannot end at that node
+    if targets >= 2:
+        if k is None:
+            scale = 1 / (targets * (targets - 1))
+            scores = [score * scale for score in scores]
+        else:
+            # A sampled source cannot lie on a path from itself.
+            source_scale = 1 / ((k - 1) * (targets - 1)) if k > 1 else math.nan
+            other_scale = 1 / (k * (targets - 1))
+            sampled = set(sources)
+            scores = [score * (source_scale if i in sampled else other_scale)
+                      for i, score in enumerate(scores)]
+    return dict(zip(nodes, scores))
+
+
+def _descending_order(key, size: int):
+    """The stable order of ``key`` (ints in ``[0, size)``) from largest to smallest.
+
+    numpy sorts 16-bit keys stably by radix, several times faster than its stable
+    sort of wider ints, so wider keys are sorted as two 16-bit digits, low first.
+    """
+    import numpy as np
+
+    rank = size - 1 - key
+    if size <= 1 << 16:
+        return np.argsort(rank.astype(np.uint16), kind="stable")
+    order = np.argsort((rank & 0xFFFF).astype(np.uint16), kind="stable")
+    return order[np.argsort((rank[order] >> 16).astype(np.uint16), kind="stable")]
+
+
+def _accumulate_by_level(deg, indptr, indices, sources: list[int]):
+    """Add each source's dependencies to the scores, one search level at a time.
+
+    Returns the scores and how many sources were done; it stops early once the
+    levels prove too narrow, leaving the rest to ``_accumulate_by_node``.
+
+    Each sum is taken in the order networkx takes it, so every float matches.
+    networkx visits a level's nodes in queue order and, for each, its neighbors in
+    ``G[v]`` order. Expanding the level's rows of the CSR in that order and keeping
+    each node's first appearance gives the next level in networkx's queue order.
+    The unvisited entries of that expansion are exactly the arcs into the next level
+    (a node at that depth can only be reached from this level), in the order
+    networkx adds ``sigma[v]`` into ``sigma[w]`` and appends ``v`` to ``P[w]``, and
+    ``np.bincount`` sums its weights in input order, from 0.0 as networkx does.
+    networkx then pops nodes in reverse queue order and adds ``sigma[v] * coeff[w]``
+    into ``delta[v]`` for each ``v`` in ``P[w]``. Only the order within each ``v``'s
+    sum matters, and as each ``w`` adds into a given ``v`` once, sorting the arcs by
+    descending position of ``w`` gives it. A node's delta is final once the level
+    after it is done, so it is added to the scores then, once per source in source
+    order, as networkx adds it.
+    """
+    import numpy as np
+
+    n = deg.size
+    scores = np.zeros(n)
+    dist = np.full(n, -1, dtype=np.intp)
+    pos = np.zeros(n, dtype=np.intp)  # a node's position in its level
+    unset = np.iinfo(np.intp).max
+    first = np.full(n, unset, dtype=np.intp)
+    one = np.ones(1)
+    scanned = depth = 0
+    for done, s in enumerate(sources):
+        dist[s] = 0
+        levels = [np.array([s], dtype=np.intp)]
+        sigmas: list[np.ndarray] = [one]  # path counts, per level, in level order
+        arcs = []  # per level after the first: (pred position, node position, pred sigma)
+        while True:
+            level = levels[-1]
+            counts = np.take(deg, level)
+            ends = np.cumsum(counts)
+            total = int(ends[-1])
+            scanned += total
+            depth += 1
+            if depth >= _PROBE_LEVELS and scanned < _MIN_ENTRIES_PER_LEVEL * depth:
+                dist[np.concatenate(levels)] = -1
+                return scores, done
+            if not total:
+                break
+            # Positions in ``indices`` of the level's rows, concatenated in order.
+            starts = np.take(indptr, level)
+            if level.size == 1:
+                entries = np.arange(starts[0], starts[0] + total, dtype=np.intp)
+            else:
+                nonempty = counts > 0
+                starts, row_ends, row_counts = starts[nonempty], ends[nonempty], counts[nonempty]
+                entries = np.ones(total, dtype=np.intp)
+                entries[0] = starts[0]
+                entries[row_ends[:-1]] = starts[1:] - (starts[:-1] + row_counts[:-1]) + 1
+                np.cumsum(entries, out=entries)
+            heads = np.take(indices, entries)
+            unseen = np.take(dist, heads) < 0
+            reached = heads[unseen]
+            if not reached.size:
+                break
+            # Keep each node's first appearance: the smallest index it appears at.
+            seq = np.arange(reached.size, dtype=np.intp)
+            np.minimum.at(first, reached, seq)
+            nxt = reached[np.take(first, reached) == seq]
+            first[nxt] = unset
+            dist[nxt] = len(levels)
+            pos[nxt] = np.arange(nxt.size, dtype=np.intp)
+            head_pos = np.take(pos, reached)
+            tail_pos = np.repeat(np.arange(level.size, dtype=np.intp), counts)[unseen]
+            tail_sigma = np.take(sigmas[-1], tail_pos)
+            sigmas.append(np.bincount(head_pos, weights=tail_sigma, minlength=nxt.size))
+            arcs.append((tail_pos, head_pos, tail_sigma))
+            levels.append(nxt)
+        delta = None
+        for li in range(len(levels) - 1, 0, -1):
+            if delta is None:
+                coeff = 1.0 / sigmas[li]
+            else:
+                scores[levels[li]] += delta
+                coeff = (1.0 + delta) / sigmas[li]
+            if li == 1:
+                break
+            tail_pos, head_pos, tail_sigma = arcs[li - 1]
+            order = _descending_order(head_pos, levels[li].size)
+            delta = np.bincount(np.take(tail_pos, order),
+                                weights=np.take(tail_sigma, order) * np.take(coeff, np.take(head_pos, order)),
+                                minlength=levels[li - 1].size)
+        dist[np.concatenate(levels)] = -1
+    return scores, len(sources)
+
+
+def _accumulate_by_node(neighbors: list[list[int]], sources: list[int], scores: list[float]) -> None:
+    """Add each source's dependencies to ``scores`` in place, node by node as networkx does."""
+    n = len(neighbors)
     dist = [-1] * n
     sigma = [0.0] * n  # number of shortest paths from the source
     delta = [0.0] * n
@@ -554,19 +710,6 @@ def _betweenness_centrality(G: nx.Graph, k: int | None, seed: int) -> dict[str, 
             dist[v] = -1
             sigma[v] = delta[v] = 0.0
             preds[v] = []
-    targets = n - 1  # a path through a node cannot end at that node
-    if targets >= 2:
-        if k is None:
-            scale = 1 / (targets * (targets - 1))
-            scores = [score * scale for score in scores]
-        else:
-            # A sampled source cannot lie on a path from itself.
-            source_scale = 1 / ((k - 1) * (targets - 1)) if k > 1 else math.nan
-            other_scale = 1 / (k * (targets - 1))
-            sampled = set(sources)
-            scores = [score * (source_scale if i in sampled else other_scale)
-                      for i, score in enumerate(scores)]
-    return dict(zip(nodes, scores))
 
 
 def suggest_questions(
