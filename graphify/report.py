@@ -18,6 +18,52 @@ def _valid_score(value: object) -> float | None:
     return None
 
 
+def _safe_int(value: object, default: int = 0) -> int:
+    if isinstance(value, bool) or value is None:
+        return default
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float):
+        return int(value) if math.isfinite(value) else default
+    if isinstance(value, str):
+        try:
+            return int(value.strip())
+        except ValueError:
+            return default
+    return default
+
+
+def _parse_community_labels(raw: object) -> dict[object, str]:
+    """Normalize community label map keys to int where possible, skipping blank/null values."""
+    if not isinstance(raw, dict):
+        return {}
+    parsed: dict[object, str] = {}
+    for k, v in raw.items():
+        if v is None:
+            continue
+        text = str(v).strip()
+        if not text:
+            continue
+        if isinstance(k, bool):
+            continue
+        if isinstance(k, str):
+            try:
+                parsed[int(k.strip())] = text
+            except ValueError:
+                continue
+        else:
+            parsed[k] = text
+    return parsed
+
+
+def _node_display_label(nodes_view, node_id: object) -> str:
+    raw = nodes_view[node_id].get("label") if node_id in nodes_view else None
+    if raw is None:
+        return str(node_id)
+    text = str(raw)
+    return text if text else str(node_id)
+
+
 def _portable_root_label(root: str) -> str:
     """Portable label for the report header — the project directory basename.
 
@@ -160,8 +206,7 @@ def generate(
     today = date.today().isoformat()
 
     # JSON deserialization produces string keys; normalize to int so .get(cid) works.
-    if community_labels:
-        community_labels = {int(k) if isinstance(k, str) else k: v for k, v in community_labels.items()}
+    normalized_labels = _parse_community_labels(community_labels)
 
     total_edges = 0
     ext_count = 0
@@ -200,10 +245,10 @@ def generate(
     if detection_result.get("warning"):
         lines.append(f"- {detection_result['warning']}")
     else:
-        total_files = detection_result.get("total_files")
-        total_words = detection_result.get("total_words")
+        total_files = _safe_int(detection_result.get("total_files"), 0)
+        total_words = _safe_int(detection_result.get("total_words"), 0)
         lines += [
-            f"- {0 if total_files is None else total_files} files · ~{0 if total_words is None else total_words:,} words",
+            f"- {total_files} files · ~{total_words:,} words",
             "- Verdict: corpus is large enough that graph structure adds value.",
         ]
         # #3511: files detect() saw but could not classify (no supported
@@ -212,7 +257,8 @@ def generate(
         # one that was actually extracted. Surface the count and its biggest
         # extensions so a near-total miss (e.g. a Lean/Zig/whatever repo with
         # no matching extractor) is visible here instead of silent.
-        unclassified = detection_result.get("unclassified") or []
+        raw_unclassified = detection_result.get("unclassified") or []
+        unclassified = [p for p in raw_unclassified if isinstance(p, (str, Path)) and str(p)]
         if unclassified:
             from collections import Counter as _Counter
             ext_counts = _Counter(Path(p).suffix or "(none)" for p in unclassified)
@@ -257,7 +303,7 @@ def generate(
         return res
 
     community_real = {
-        cid: [n for n in nodes if _real_node(n)]
+        cid: [n for n in nodes if n in nodes_view and _real_node(n)]
         for cid, nodes in communities.items()
     }
     non_empty_cids = [cid for cid, rnodes in community_real.items() if rnodes]
@@ -277,6 +323,8 @@ def generate(
     )
     shown_count = len(communities) - thin_count_summary
 
+    tok_in = _safe_int(token_cost.get("input") if isinstance(token_cost, dict) else 0, 0)
+    tok_out = _safe_int(token_cost.get("output") if isinstance(token_cost, dict) else 0, 0)
     lines += [
         "",
         "## Summary",
@@ -284,7 +332,7 @@ def generate(
         + (f" ({shown_count} shown, {thin_count_summary} thin omitted)" if thin_count_summary else ""),
         f"- Extraction: {ext_pct}% EXTRACTED · {inf_pct}% INFERRED · {amb_pct}% AMBIGUOUS"
         + (f" · INFERRED: {inf_count} edges (avg confidence: {inf_avg})" if inf_avg is not None else ""),
-        f"- Token cost: {token_cost.get('input', 0):,} input · {token_cost.get('output', 0):,} output",
+        f"- Token cost: {tok_in:,} input · {tok_out:,} output",
     ]
 
     if built_at_commit:
@@ -305,7 +353,7 @@ def generate(
     if non_empty_cids:
         lines += ["", "## Community Hubs (Navigation)"]
         for cid in non_empty_cids:
-            label = community_labels.get(cid, f"Community {cid}")
+            label = normalized_labels.get(cid, f"Community {cid}")
             if obsidian:
                 safe = _safe_community_name(label)
                 lines.append(f"- [[_COMMUNITY_{safe}|{label}]]")
@@ -316,16 +364,33 @@ def generate(
         "",
         "## God Nodes (most connected - your core abstractions)",
     ]
-    for i, node in enumerate(god_node_list, 1):
-        lines.append(f"{i}. `{node['label']}` - {node['degree']} edges")
+    god_entries = [node for node in (god_node_list or []) if isinstance(node, dict)]
+    for i, node in enumerate(god_entries, 1):
+        raw_glabel = node.get("label")
+        glabel = str(raw_glabel) if raw_glabel not in (None, "") else str(node.get("id") or "?")
+        gdeg = node.get("degree")
+        if gdeg is None:
+            gdeg = node.get("edges", 0)
+        lines.append(f"{i}. `{glabel}` - {_safe_int(gdeg, 0)} edges")
 
     lines += ["", "## Surprising Connections (you probably didn't know these)"]
-    if surprise_list:
-        for s in surprise_list:
-            relation = s.get("relation", "related_to")
-            note = s.get("note", "")
-            files = s.get("source_files", ["", ""])
-            conf = s.get("confidence", "EXTRACTED")
+    surprise_entries = [s for s in (surprise_list or []) if isinstance(s, dict)]
+    if surprise_entries:
+        for s in surprise_entries:
+            relation = s.get("relation") or "related_to"
+            note = s.get("note") or ""
+            raw_files = s.get("source_files")
+            if isinstance(raw_files, (list, tuple)) and len(raw_files) >= 2:
+                f0, f1 = str(raw_files[0] or ""), str(raw_files[1] or "")
+            elif isinstance(raw_files, (list, tuple)) and len(raw_files) == 1:
+                f0, f1 = str(raw_files[0] or ""), ""
+            else:
+                f0, f1 = "", ""
+            raw_src = s.get("source")
+            raw_tgt = s.get("target")
+            src_label = "?" if raw_src is None else str(raw_src)
+            tgt_label = "?" if raw_tgt is None else str(raw_tgt)
+            conf = s.get("confidence") or "EXTRACTED"
             cscore = _valid_score(s.get("confidence_score")) if conf == "INFERRED" else None
             if cscore is not None:
                 conf_tag = f"INFERRED {cscore:.2f}"
@@ -333,8 +398,8 @@ def generate(
                 conf_tag = conf
             sem_tag = " [semantically similar]" if relation == "semantically_similar_to" else ""
             lines += [
-                f"- `{s['source']}` --{relation}--> `{s['target']}`  [{conf_tag}]{sem_tag}",
-                f"  {files[0]} → {files[1]}" + (f"  _{note}_" if note else ""),
+                f"- `{src_label}` --{relation}--> `{tgt_label}`  [{conf_tag}]{sem_tag}",
+                f"  {f0} → {f1}" + (f"  _{note}_" if note else ""),
             ]
     else:
         lines.append("- None detected - all connections are within the same source files.")
@@ -376,27 +441,36 @@ def generate(
         else:
             lines.append("- None detected.")
 
-    hyperedges = G.graph.get("hyperedges", [])
+    raw_hyperedges = G.graph.get("hyperedges", [])
+    hyperedges = [h for h in raw_hyperedges if isinstance(h, dict)] if isinstance(raw_hyperedges, list) else []
     if hyperedges:
         lines += ["", "## Hyperedges (group relationships)"]
         for h in hyperedges:
-            node_labels = ", ".join(h.get("nodes", []))
-            conf = h.get("confidence", "INFERRED")
+            raw_hnodes = h.get("nodes")
+            hnodes = [str(x) for x in raw_hnodes if x is not None] if isinstance(raw_hnodes, (list, tuple, set)) else []
+            node_labels = ", ".join(hnodes)
+            conf = h.get("confidence") or "INFERRED"
             cscore = _valid_score(h.get("confidence_score"))
-            conf_tag = f"{conf} {cscore:.2f}" if cscore is not None else conf
-            lines.append(f"- **{h.get('label', h.get('id', ''))}** — {node_labels} [{conf_tag}]")
+            conf_tag = f"{conf} {cscore:.2f}" if cscore is not None else str(conf)
+            raw_hlabel = h.get("label")
+            if raw_hlabel in (None, ""):
+                raw_hlabel = h.get("id")
+            hlabel = "" if raw_hlabel is None else str(raw_hlabel)
+            lines.append(f"- **{hlabel}** — {node_labels} [{conf_tag}]")
 
     lines += ["", f"## Communities ({len(communities)} total, {thin_count_summary} thin omitted)"]
     for cid, real_nodes in community_real.items():
-        label = community_labels.get(cid, f"Community {cid}")
-        score = cohesion_scores.get(cid, 0.0)
+        label = normalized_labels.get(cid, f"Community {cid}")
+        score = _valid_score(cohesion_scores.get(cid) if isinstance(cohesion_scores, dict) else None)
+        if score is None:
+            score = 0.0
         # Filter file/concept/rationale nodes from display - they're
         # structural noise or docstring prose, not a code declaration (#3794).
         if not real_nodes:
             continue
         if len(real_nodes) < min_community_size:
             continue
-        display = [nodes_view[n].get("label", n) for n in real_nodes[:8]]
+        display = [_node_display_label(nodes_view, n) for n in real_nodes[:8]]
         suffix = f" (+{len(real_nodes)-8} more)" if len(real_nodes) > 8 else ""
         lines += [
             "",
@@ -408,8 +482,8 @@ def generate(
     if ambiguous:
         lines += ["", "## Ambiguous Edges - Review These"]
         for u, v, d in ambiguous:
-            ul = nodes_view[u].get("label", u)
-            vl = nodes_view[v].get("label", v)
+            ul = _node_display_label(nodes_view, u)
+            vl = _node_display_label(nodes_view, v)
             lines += [
                 f"- `{ul}` → `{vl}`  [AMBIGUOUS]",
                 f"  {d.get('source_file', '')} · relation: {d.get('relation', 'unknown')}",
@@ -427,7 +501,7 @@ def generate(
     if gap_count > 0 or amb_pct > 20:
         lines += ["", "## Knowledge Gaps"]
         if isolated:
-            isolated_labels = [nodes_view[n].get("label", n) for n in isolated[:5]]
+            isolated_labels = [_node_display_label(nodes_view, n) for n in isolated[:5]]
             suffix = f" (+{len(isolated)-5} more)" if len(isolated) > 5 else ""
             lines.append(f"- **{len(isolated)} isolated node(s):** {', '.join(f'`{l}`' for l in isolated_labels)}{suffix}")
             # "Undocumented components" only means anything when a semantic
@@ -458,23 +532,24 @@ def generate(
     # byte-identical to the pre-feature report.
     _learning_section(lines, learning)
 
-    if suggested_questions:
-        no_signal = len(suggested_questions) == 1 and suggested_questions[0].get("type") == "no_signal"
+    valid_questions = [q for q in (suggested_questions or []) if isinstance(q, dict)]
+    if valid_questions:
+        no_signal = len(valid_questions) == 1 and valid_questions[0].get("type") == "no_signal"
         # #4199 — split AMBIGUOUS-tagged questions out of the main list so
         # low-confidence hints do not crowd EXTRACTED/INFERRED bridges.
-        high_conf = [q for q in suggested_questions if not q.get("low_confidence")]
-        low_conf = [q for q in suggested_questions if q.get("low_confidence")]
+        high_conf = [q for q in valid_questions if not q.get("low_confidence")]
+        low_conf = [q for q in valid_questions if q.get("low_confidence")]
 
         lines += ["", "## Suggested Questions"]
         if no_signal:
-            lines.append(f"_{suggested_questions[0]['why']}_")
+            lines.append(f"_{valid_questions[0].get('why', '')}_")
         else:
             lines.append("_Questions this graph is uniquely positioned to answer:_")
             lines.append("")
             for q in high_conf:
                 if q.get("question"):
                     lines.append(f"- **{q['question']}**")
-                    lines.append(f"  _{q['why']}_")
+                    lines.append(f"  _{q.get('why', '')}_")
             if low_conf:
                 lines += ["", "### Low-confidence Hints"]
                 lines.append("_AMBIGUOUS edges — the extractor was unsure. Verify before acting on these._")
@@ -482,6 +557,6 @@ def generate(
                 for q in low_conf:
                     if q.get("question"):
                         lines.append(f"- **{q['question']}**")
-                        lines.append(f"  _{q['why']}_")
+                        lines.append(f"  _{q.get('why', '')}_")
 
     return "\n".join(lines)
