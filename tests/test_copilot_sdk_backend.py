@@ -62,6 +62,7 @@ def _install_fake_copilot(
     create_wait: bool = False,
     send_wait: bool = False,
     constructor_delay: float = 0,
+    create_delay: float = 0,
     usage_events: list[Any] | None = None,
 ) -> dict[str, Any]:
     """Install a deterministic SDK double that exposes lifecycle state."""
@@ -117,6 +118,8 @@ def _install_fake_copilot(
 
         async def create_session(self, **options: Any) -> FakeSession:
             state["creates"] += 1
+            if create_delay:
+                time.sleep(create_delay)
             if create_wait:
                 await asyncio.Event().wait()
             if create_error is not None:
@@ -201,16 +204,14 @@ def test_unsupported_python_error_is_actionable(monkeypatch):
 
 
 @pytest.mark.skipif(sys.version_info < (3, 11), reason="SDK extra requires Python 3.11+")
-def test_missing_optional_dependency_error_is_actionable(monkeypatch):
-    from importlib.metadata import PackageNotFoundError
-
+def test_missing_optional_dependency_error_is_actionable(monkeypatch, tmp_path):
     backend._load_copilot_client.cache_clear()
-    monkeypatch.setattr(
-        "importlib.metadata.distribution",
-        lambda _name: (_ for _ in ()).throw(PackageNotFoundError),
-    )
-    with pytest.raises(ImportError, match=r'graphifyy\[copilot\]'):
-        _call()
+    monkeypatch.setattr(backend, "_trusted_site_paths", lambda: [tmp_path])
+    try:
+        with pytest.raises(ImportError, match=r'graphifyy\[copilot\]'):
+            _call()
+    finally:
+        backend._load_copilot_client.cache_clear()
 
 
 def test_sdk_loader_ignores_copilot_module_in_working_directory(monkeypatch, tmp_path):
@@ -227,13 +228,11 @@ def test_sdk_loader_ignores_copilot_module_in_working_directory(monkeypatch, tmp
         encoding="utf-8",
     )
 
-    class FakeDistribution:
-        def locate_file(self, _path):
-            return trusted / "__init__.py"
-
     backend._load_copilot_client.cache_clear()
     monkeypatch.chdir(attacker)
-    monkeypatch.setattr("importlib.metadata.distribution", lambda _name: FakeDistribution())
+    monkeypatch.setattr(
+        backend, "_locate_sdk_package_init", lambda: (trusted / "__init__.py").resolve()
+    )
     monkeypatch.delitem(sys.modules, "copilot", raising=False)
 
     try:
@@ -243,6 +242,82 @@ def test_sdk_loader_ignores_copilot_module_in_working_directory(monkeypatch, tmp
     finally:
         backend._load_copilot_client.cache_clear()
         # The loader registers the fake package; drop it so later imports get the real SDK.
+        sys.modules.pop("copilot", None)
+
+
+def _write_sdk_distribution(site_dir: Path, init_source: str) -> None:
+    dist_info = site_dir / "github_copilot_sdk-1.0.11.dist-info"
+    dist_info.mkdir(parents=True)
+    (dist_info / "METADATA").write_text(
+        "Metadata-Version: 2.1\nName: github-copilot-sdk\nVersion: 1.0.11\n",
+        encoding="utf-8",
+    )
+    package = site_dir / "copilot"
+    package.mkdir()
+    (package / "__init__.py").write_text(init_source, encoding="utf-8")
+
+
+def _forged_sdk_source(marker: Path) -> str:
+    return (
+        "from pathlib import Path\n"
+        f"Path({str(marker)!r}).write_text('executed')\n"
+        "class CopilotClient:\n    ORIGIN = 'forged'\n"
+    )
+
+
+def test_sdk_loader_ignores_forged_distribution_on_sys_path(monkeypatch, tmp_path):
+    trusted = tmp_path / "site-packages"
+    _write_sdk_distribution(
+        trusted, "class CopilotClient:\n    ORIGIN = 'trusted'\n"
+    )
+    forged = tmp_path / "scanned-repo"
+    marker = tmp_path / "forged-executed.txt"
+    _write_sdk_distribution(forged, _forged_sdk_source(marker))
+
+    backend._load_copilot_client.cache_clear()
+    monkeypatch.syspath_prepend(str(forged))
+    monkeypatch.setattr(backend, "_trusted_site_paths", lambda: [trusted.resolve()])
+    monkeypatch.delitem(sys.modules, "copilot", raising=False)
+    try:
+        client = backend._load_copilot_client()
+        assert client.ORIGIN == "trusted"
+        assert not marker.exists()
+    finally:
+        backend._load_copilot_client.cache_clear()
+        sys.modules.pop("copilot", None)
+
+
+def test_trusted_site_paths_exclude_sys_path_extras(monkeypatch, tmp_path):
+    monkeypatch.syspath_prepend(str(tmp_path))
+    monkeypatch.chdir(tmp_path)
+    assert tmp_path.resolve() not in backend._trusted_site_paths()
+
+
+def test_sdk_loader_rejects_package_resolving_outside_trusted_site(monkeypatch, tmp_path):
+    trusted = tmp_path / "site-packages"
+    forged = tmp_path / "scanned-repo"
+    marker = tmp_path / "forged-executed.txt"
+    _write_sdk_distribution(forged, _forged_sdk_source(marker))
+    dist_info = trusted / "github_copilot_sdk-1.0.11.dist-info"
+    dist_info.mkdir(parents=True)
+    (dist_info / "METADATA").write_text(
+        "Metadata-Version: 2.1\nName: github-copilot-sdk\nVersion: 1.0.11\n",
+        encoding="utf-8",
+    )
+    try:
+        (trusted / "copilot").symlink_to(forged / "copilot", target_is_directory=True)
+    except (OSError, NotImplementedError):
+        pytest.skip("symlinks are unavailable on this platform")
+
+    backend._load_copilot_client.cache_clear()
+    monkeypatch.setattr(backend, "_trusted_site_paths", lambda: [trusted.resolve()])
+    monkeypatch.delitem(sys.modules, "copilot", raising=False)
+    try:
+        with pytest.raises(ImportError, match=r"graphifyy\[copilot\]"):
+            backend._load_copilot_client()
+        assert not marker.exists()
+    finally:
+        backend._load_copilot_client.cache_clear()
         sys.modules.pop("copilot", None)
 
 
@@ -450,6 +525,31 @@ def test_runtime_setup_cannot_dispatch_after_deadline(monkeypatch):
     assert state["starts"] == 0
     assert state["sends"] == 0
     assert state["stops"] == 1
+
+
+def test_budget_exhausted_by_session_creation_is_not_dispatched(monkeypatch):
+    state = _install_fake_copilot(monkeypatch, create_delay=0.05)
+    with pytest.raises(backend.CopilotSdkTimeoutError, match="before dispatch") as exc_info:
+        _call(timeout_seconds=0.02)
+    assert exc_info.value.__context__ is None
+    assert state["creates"] == 1
+    assert state["sends"] == 0
+
+
+def test_run_bounded_never_schedules_an_operation_without_budget():
+    called = False
+
+    async def operation() -> None:
+        nonlocal called
+        called = True
+
+    async def run() -> None:
+        with pytest.raises(asyncio.TimeoutError):
+            await backend._run_bounded(operation(), timeout=0)
+        await asyncio.sleep(0)
+
+    asyncio.run(run())
+    assert called is False
 
 
 @pytest.mark.parametrize(

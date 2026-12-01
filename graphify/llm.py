@@ -848,8 +848,9 @@ def _canonicalize_result_source_files(
     Models sometimes drop a leading project directory from the literal path in
     an ``<untrusted_source>`` wrapper.  Repair only against files dispatched in
     this call, and only when the reported POSIX suffix identifies exactly one
-    file.  Ambiguous and out-of-scope paths remain untouched for the existing
-    cache and scope guards to reject visibly.
+    file and the reported path does not itself name an existing file under
+    ``root``.  Ambiguous and out-of-scope paths remain untouched for the
+    existing cache and scope guards to reject visibly.
     """
     canonical: set[str] = set()
     for unit in units:
@@ -884,6 +885,10 @@ def _canonicalize_result_source_files(
                 if reported != normalized:
                     item["source_file"] = normalized
                     repaired += 1
+                continue
+            # A path naming a real corpus file is a claim about that file, not a
+            # truncation; leave it for the out-of-scope guard to judge.
+            if (root / normalized).is_file():
                 continue
             matches = [
                 candidate for candidate in canonical

@@ -43,6 +43,11 @@ Each request uses:
 - rejected permission requests;
 - disabled session storage, remote sessions, and session telemetry.
 
+Graphify loads the SDK only from this Python environment's installation
+directories (`site-packages`). It ignores `github-copilot-sdk` metadata or a
+`copilot` package found elsewhere on `sys.path`, such as the working directory
+or a scanned repository.
+
 The SDK reads the existing Copilot login from `COPILOT_HOME` or the default
 Copilot home. Graphify does not copy or persist Copilot credentials.
 
@@ -53,7 +58,8 @@ its enterprise policy.
 ## Failure behavior
 
 Graphify does not fall back to another backend. A startup failure happens
-before source data is sent and can be retried safely. A timeout or connection
+before source data is sent and can be retried safely. If startup uses the whole
+request budget, Graphify raises a timeout without sending the prompt. A timeout or connection
 failure after dispatch has an unknown outcome, so Graphify reports it and does
 not replay the request.
 

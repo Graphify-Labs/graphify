@@ -107,8 +107,7 @@ bedrock = ["boto3"]
 anthropic = ["anthropic"]
 gemini = ["openai", "tiktoken"]
 openai = ["openai", "tiktoken"]
-# The official Python SDK requires Python 3.11+. Graphify core retains its
-# Python 3.10 floor; the optional backend reports a clear error on 3.10.
+# The official Python SDK requires Python 3.11+.
 copilot = ["github-copilot-sdk>=1.0.11,<2; python_version >= '3.11'"]
 chinese = [
     "jieba; python_version < '3.12'",

@@ -44,6 +44,10 @@ class CopilotSdkUnknownOutcomeError(RuntimeError):
     """A failure after dispatch where replay could duplicate the request."""
 
 
+class _DeadlineBeforeDispatch(Exception):
+    """The request budget ran out before ``send_and_wait`` was invoked."""
+
+
 @dataclass(frozen=True)
 class CopilotImage:
     data: bytes
@@ -56,24 +60,56 @@ def _supported_python() -> None:
         raise RuntimeError(_INSTALL_HINT)
 
 
+def _trusted_site_paths() -> list[Path]:
+    """Installation directories of this interpreter, excluding ``sys.path`` extras.
+
+    ``sys.path`` can include the working directory or a scanned repository, so
+    metadata discovery there could resolve forged dist-info and package files.
+    """
+    import site
+    import sysconfig
+
+    candidates: list[str] = []
+    paths = sysconfig.get_paths()
+    candidates.extend(paths[key] for key in ("purelib", "platlib") if paths.get(key))
+    get_site_packages = getattr(site, "getsitepackages", None)
+    if get_site_packages is not None:
+        candidates.extend(get_site_packages())
+    if site.ENABLE_USER_SITE:
+        candidates.append(site.getusersitepackages())
+    roots: list[Path] = []
+    for candidate in candidates:
+        try:
+            root = Path(candidate).resolve()
+        except (OSError, RuntimeError):
+            continue
+        if root.is_dir() and root not in roots:
+            roots.append(root)
+    return roots
+
+
+def _locate_sdk_package_init() -> Path:
+    """Find the SDK's ``copilot/__init__.py`` inside a trusted installation."""
+    from importlib.metadata import Distribution
+
+    roots = _trusted_site_paths()
+    for dist in Distribution.discover(
+        name="github-copilot-sdk", path=[str(root) for root in roots]
+    ):
+        package_init = Path(str(dist.locate_file("copilot/__init__.py"))).resolve()
+        if package_init.is_file() and any(
+            package_init.is_relative_to(root) for root in roots
+        ):
+            return package_init
+    raise ImportError(_INSTALL_HINT)
+
+
 @lru_cache(maxsize=1)
 def _load_copilot_client() -> Any:
     """Load the SDK from its installed distribution, never from the corpus."""
     from importlib import util
-    from importlib.metadata import PackageNotFoundError, distribution
 
-    try:
-        package_init = Path(
-            str(
-                distribution("github-copilot-sdk").locate_file(
-                    "copilot/__init__.py"
-                )
-            )
-        ).resolve()
-    except PackageNotFoundError as exc:
-        raise ImportError(_INSTALL_HINT) from exc
-    if not package_init.is_file():
-        raise ImportError(_INSTALL_HINT)
+    package_init = _locate_sdk_package_init()
 
     existing = sys.modules.get("copilot")
     existing_path = getattr(existing, "__file__", None)
@@ -308,6 +344,13 @@ async def _run_bounded(
     """Bound one asynchronous SDK operation and its cancellation cleanup."""
     if not inspect.isawaitable(operation):
         raise TypeError("Copilot SDK operation must be awaitable")
+    if timeout <= 0:
+        # A scheduled task runs its first step before a zero-length wait
+        # expires, so an exhausted budget must never reach the event loop.
+        close = getattr(operation, "close", None)
+        if close is not None:
+            close()
+        raise asyncio.TimeoutError
     task = asyncio.ensure_future(operation)
 
     async def cancel_and_drain() -> set[asyncio.Task[Any]]:
@@ -353,7 +396,7 @@ async def _run_bounded(
         return cleanup_pending | still_pending
 
     try:
-        done, _ = await asyncio.wait({task}, timeout=max(0.0, timeout))
+        done, _ = await asyncio.wait({task}, timeout=timeout)
     except asyncio.CancelledError:
         pending = await cancel_and_drain()
         if pending:
@@ -474,18 +517,37 @@ async def _call_once(
             if system_prompt and prompt
             else prompt or _USER_INSTRUCTION
         )
+        dispatch_budget = remaining()
+        if dispatch_budget <= 0:
+            raise CopilotSdkTimeoutError(
+                "Copilot SDK request deadline expired before dispatch."
+            )
+
+        async def dispatch() -> Any:
+            send_budget = remaining()
+            if send_budget <= 0:
+                raise _DeadlineBeforeDispatch
+            return await session.send_and_wait(
+                user_prompt, attachments=attachments, timeout=send_budget
+            )
+
         unknown_outcome = False
+        expired_before_dispatch = False
         response: Any = None
         try:
             response = await _run_bounded(
-                session.send_and_wait(
-                    user_prompt, attachments=attachments, timeout=remaining()
-                ),
-                timeout=remaining(),
+                dispatch(),
+                timeout=dispatch_budget,
                 abort=force_stop if getattr(client, "force_stop", None) else None,
             )
+        except _DeadlineBeforeDispatch:
+            expired_before_dispatch = True
         except Exception:
             unknown_outcome = True
+        if expired_before_dispatch:
+            raise CopilotSdkTimeoutError(
+                "Copilot SDK request deadline expired before dispatch."
+            )
         if unknown_outcome:
             raise CopilotSdkUnknownOutcomeError(
                 "Copilot SDK request outcome is unknown; Graphify did not replay it."

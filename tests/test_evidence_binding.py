@@ -314,3 +314,33 @@ def test_source_path_repair_rejects_parent_segments(tmp_path):
 
     assert repaired == 0
     assert result["nodes"][0]["source_file"] == "../../README.md"
+
+
+def test_source_path_repair_keeps_paths_naming_an_existing_corpus_file(tmp_path):
+    dispatched = tmp_path / "project-a" / "docs" / "README.md"
+    dispatched.parent.mkdir(parents=True)
+    dispatched.write_text("# Project A\n", encoding="utf-8")
+    other = tmp_path / "docs" / "README.md"
+    other.parent.mkdir(parents=True)
+    other.write_text("# Root docs\n", encoding="utf-8")
+    result = {
+        "nodes": [
+            {"id": "root_docs", "label": "Root docs", "file_type": "document",
+             "source_file": "docs/README.md"},
+        ],
+        "edges": [
+            {"source": "root_docs", "target": "root_docs", "relation": "references",
+             "source_file": "docs/README.md"},
+        ],
+        "hyperedges": [
+            {"id": "flow", "nodes": ["root_docs"], "relation": "participates_in",
+             "source_file": "docs/README.md"},
+        ],
+    }
+
+    repaired = llm._canonicalize_result_source_files(result, [dispatched], tmp_path)
+
+    assert repaired == 0
+    assert result["nodes"][0]["source_file"] == "docs/README.md"
+    assert result["edges"][0]["source_file"] == "docs/README.md"
+    assert result["hyperedges"][0]["source_file"] == "docs/README.md"
