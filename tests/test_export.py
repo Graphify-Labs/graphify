@@ -2062,3 +2062,22 @@ def test_to_json_refuses_to_overwrite_non_object_json_root(tmp_path):
 
     assert to_json(G, communities, str(out)) is False
     assert out.read_text(encoding="utf-8") == "[1, 2, 3]"
+
+
+def test_obsidian_tag_and_to_obsidian_handle_null_and_non_string_values(tmp_path):
+    import networkx as nx
+    from graphify.export import _obsidian_tag
+
+    assert _obsidian_tag(None) == "unnamed"
+    assert _obsidian_tag(123) == "c123"
+
+    G = nx.DiGraph()
+    G.add_node("a", label="Alpha", file_type="code", source_file="a.py")
+    G.add_node("b", label="Beta", file_type=None, source_file=None)
+    G.add_edge("a", "b", relation=None, confidence=None)
+
+    obs_dir = tmp_path / "obs"
+    to_obsidian(G, {0: ["a", "b"]}, str(obs_dir), community_labels={0: None})
+    alpha_note = (obs_dir / "Alpha.md").read_text(encoding="utf-8")
+    assert "graphify/EXTRACTED" in alpha_note
+    assert "community/unnamed" in alpha_note
