@@ -301,5 +301,5 @@ def cache_salt(path: Path | str) -> str | None:
     if language == ".sql":
         return "language=.sql;extractor=oracle-views-ords-v2"
     if language == ".apx":
-        return "language=.apx;extractor=apexlang-corpus-v2"
+        return "language=.apx;extractor=apexlang-corpus-v3"
     return f"language={target}" if target else None

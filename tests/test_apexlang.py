@@ -218,8 +218,15 @@ def test_database_mirror_auto_refreshes_on_add_and_edit(tmp_path: Path):
     assert (region_id, "reads_from", "database_archive_tables_emp_v2_archive_emp_v2") in fourth_edges
 
 
-def test_cached_apexlang_extraction_refreshes_when_only_database_mirror_changes(tmp_path):
-    app = tmp_path / "apps/HR/130/pages/page.apx"
+@pytest.mark.parametrize("suffix", [".apx", ".APX", ".ApX"])
+@pytest.mark.parametrize("parallel", [False, True])
+def test_cached_apexlang_extraction_refreshes_when_only_database_mirror_changes(
+    tmp_path, monkeypatch, suffix, parallel,
+):
+    from graphify import extract as extract_module
+
+    monkeypatch.setattr(extract_module, "_PARALLEL_THRESHOLD", 1)
+    app = tmp_path / f"apps/HR/130/pages/page{suffix}"
     app.parent.mkdir(parents=True)
     app.write_text(SAMPLE_PAGE_APX, encoding="utf-8")
     region_id = "apex_app_130_page_10_region_active_workers"
@@ -228,7 +235,10 @@ def test_cached_apexlang_extraction_refreshes_when_only_database_mirror_changes(
 
     def reads():
         corpus = [app, table] if table.exists() else [app]
-        result = extract([app], root=tmp_path, cache_root=tmp_path, parallel=False, apexlang_corpus=corpus)
+        result = extract(
+            [app], root=tmp_path, cache_root=tmp_path, parallel=parallel,
+            max_workers=2, apexlang_corpus=corpus,
+        )
         return {e["target"] for e in result["edges"]
                 if e["source"] == region_id and e["relation"] == "reads_from"}
 
@@ -241,10 +251,13 @@ def test_cached_apexlang_extraction_refreshes_when_only_database_mirror_changes(
     assert reads() == unresolved
 
 
-def test_oracle_mirror_rewire_preserves_unresolved_schema_and_plain_sql_binding(tmp_path):
+@pytest.mark.parametrize(("apx_suffix", "sql_suffix"), [(".apx", ".sql"), (".page", ".ddl")])
+def test_oracle_mirror_rewire_preserves_unresolved_schema_and_plain_sql_binding(
+    tmp_path, apx_suffix, sql_suffix,
+):
     pytest.importorskip("tree_sitter_sql")
     sources = {
-        "apps/LOCAL/130/pages/page.apx": """\
+        f"apps/LOCAL/130/pages/page{apx_suffix}": """\
 page 10 (
   region Staff (
     sqlQuery: ```sql
@@ -253,7 +266,7 @@ page 10 (
   )
 )
 """,
-        "database/LOCAL/ords/schema.sql": """\
+        f"database/LOCAL/ords/schema{sql_suffix}": """\
 BEGIN
   ORDS.DEFINE_HANDLER(p_pattern => 'unknown', p_source => 'SELECT * FROM STAFF');
   ORDS.DEFINE_HANDLER(p_pattern => 'local', p_source => 'SELECT * FROM LOCAL_DATA');
@@ -261,9 +274,9 @@ BEGIN
 END;
 /
 """,
-        "database/LOCAL/tables/LOCAL_DATA.sql": "CREATE TABLE LOCAL_DATA (ID NUMBER);",
-        "database/OTHER/tables/STAFF.sql": "CREATE TABLE STAFF (ID NUMBER);",
-        "database/OTHER/tables/NAMED.sql": "CREATE TABLE OTHER.NAMED (ID NUMBER);",
+        f"database/LOCAL/tables/LOCAL_DATA{sql_suffix}": "CREATE TABLE LOCAL_DATA (ID NUMBER);",
+        f"database/OTHER/tables/STAFF{sql_suffix}": "CREATE TABLE STAFF (ID NUMBER);",
+        f"database/OTHER/tables/NAMED{sql_suffix}": "CREATE TABLE OTHER.NAMED (ID NUMBER);",
         "plain/table.sql": "CREATE TABLE EXAMPLE (ID NUMBER);",
         "plain/view.sql": "CREATE VIEW V_EXAMPLE AS SELECT * FROM EXAMPLE;",
     }
@@ -271,6 +284,7 @@ END;
     for path, sql in zip(paths, sources.values()):
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(sql, encoding="utf-8")
+    (tmp_path / ".graphifyrc").write_text("language.page=apexlang\nlanguage.ddl=sql\n", encoding="utf-8")
     result = extract(paths, root=tmp_path, cache_root=tmp_path, parallel=False)
     nodes = {n["id"]: n for n in result["nodes"]}
     reads = {
@@ -281,8 +295,8 @@ END;
     assert reads == {
         ("Region: Staff", ""),
         ("ORDS GET /unknown", ""),
-        ("ORDS GET /local", "database/LOCAL/tables/LOCAL_DATA.sql"),
-        ("ORDS GET /explicit", "database/OTHER/tables/NAMED.sql"),
+        ("ORDS GET /local", f"database/LOCAL/tables/LOCAL_DATA{sql_suffix}"),
+        ("ORDS GET /explicit", f"database/OTHER/tables/NAMED{sql_suffix}"),
         ("V_EXAMPLE", "plain/table.sql"),
     }
 
@@ -304,15 +318,25 @@ def test_incremental_refresh_only_requeues_apexlang_from_affected_mirrors(tmp_pa
     assert refresh_apexlang_paths([plain_sql], corpus, root=tmp_path) == [plain_sql]
 
 
-def test_graph_update_rebinds_unchanged_apexlang_after_mirror_add_and_remove(tmp_path, monkeypatch):
+@pytest.mark.parametrize(("apx_suffix", "sql_suffix", "overrides"), [
+    (".apx", ".sql", ""),
+    (".APX", ".SQL", ""),
+    (".page", ".ddl", "language.page=apexlang\nlanguage.ddl=sql\n"),
+])
+def test_graph_update_rebinds_unchanged_apexlang_after_mirror_add_and_remove(
+    tmp_path, monkeypatch, apx_suffix, sql_suffix, overrides,
+):
     pytest.importorskip("tree_sitter_sql")
     from graphify.watch import _rebuild_code
 
     monkeypatch.chdir(tmp_path)
-    app = tmp_path / "apps/HR/130/pages/page.apx"
+    config = tmp_path / ".graphifyrc"
+    if overrides:
+        config.write_text(overrides, encoding="utf-8")
+    app = tmp_path / f"apps/HR/130/pages/page{apx_suffix}"
     app.parent.mkdir(parents=True)
     app.write_text(SAMPLE_PAGE_APX, encoding="utf-8")
-    table = tmp_path / "database/HR/tables/HR_WORKERS.sql"
+    table = tmp_path / f"database/HR/tables/HR_WORKERS{sql_suffix}"
     table.parent.mkdir(parents=True)
     graph_path = tmp_path / "graphify-out/graph.json"
 
@@ -330,7 +354,13 @@ def test_graph_update_rebinds_unchanged_apexlang_after_mirror_add_and_remove(tmp
 
     assert worker_targets() == {""}
     table.write_text('CREATE TABLE "HR"."HR_WORKERS" (ID NUMBER);\n', encoding="utf-8")
-    assert worker_targets() == {"database/HR/tables/HR_WORKERS.sql"}
+    table_source = table.relative_to(tmp_path).as_posix()
+    assert worker_targets() == {table_source}
+    if overrides:
+        config.write_text(overrides.replace("language.ddl=sql", "language.ddl=bash"), encoding="utf-8")
+        assert worker_targets() == {""}
+        config.write_text(overrides, encoding="utf-8")
+        assert worker_targets() == {table_source}
     table.unlink()
     assert worker_targets() == {""}
 
@@ -477,12 +507,15 @@ def test_apexlang_validates_mirror_once_per_file(tmp_path, monkeypatch):
     assert stamp_calls == [tmp_path]
 
 
-def test_watch_requeues_pages_when_their_application_header_changes(tmp_path, monkeypatch):
+@pytest.mark.parametrize("suffix", [".apx", ".APX", ".page"])
+def test_watch_requeues_pages_when_their_application_header_changes(tmp_path, monkeypatch, suffix):
     from graphify.watch import _rebuild_code
 
     monkeypatch.chdir(tmp_path)
-    application = tmp_path / "application.apx"
-    page = tmp_path / "pages" / "home.apx"
+    if suffix == ".page":
+        (tmp_path / ".graphifyrc").write_text("language.page=apexlang\n", encoding="utf-8")
+    application = tmp_path / f"application{suffix}"
+    page = tmp_path / "pages" / f"home{suffix}"
     page.parent.mkdir()
     page.write_text("page 1 (\n  name: Home\n)\n", encoding="utf-8")
     graph_path = tmp_path / "graphify-out" / "graph.json"

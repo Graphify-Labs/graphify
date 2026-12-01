@@ -15,6 +15,7 @@ from collections.abc import Sequence
 
 from graphify.extractors.base import _read_source_text, active_scan_root
 from graphify.extractors.sql import _mask_oracle_sql
+from graphify.rcfile import effective_suffix
 
 
 ARCHITECTURAL_TYPES = {
@@ -160,6 +161,10 @@ def make_id(*parts: object) -> str:
     return normalized
 
 
+def _is_application_header(path: Path) -> bool:
+    return path.stem.casefold() == "application" and effective_suffix(path).lower() == ".apx"
+
+
 @dataclass
 class ApexlangCorpus:
     """Files and lazy indexes shared by the APEXlang extractors in one worker."""
@@ -167,6 +172,16 @@ class ApexlangCorpus:
     files: frozenset[Path]
     mirrors: dict[Path, dict[str, dict[str, dict]]] = field(default_factory=dict)
     application_ids: dict[Path, str | None] = field(default_factory=dict)
+
+    @cached_property
+    def application_headers(self) -> dict[Path, Path]:
+        headers: dict[Path, Path] = {}
+        for path in sorted(p for p in self.files if _is_application_header(p)):
+            if path.name == "application.apx":
+                headers[path.parent] = path
+            else:
+                headers.setdefault(path.parent, path)
+        return headers
 
 
 APEXLANG_CORPUS: ContextVar[ApexlangCorpus | None] = ContextVar("apexlang_corpus", default=None)
@@ -235,7 +250,10 @@ class DatabaseMirror:
     @staticmethod
     def _sql_files(directory: Path) -> list[Path]:
         try:
-            return sorted(directory.glob("*.sql"))
+            return sorted(
+                path for path in directory.iterdir()
+                if effective_suffix(path).lower() == ".sql" and path.is_file()
+            )
         except OSError:
             return []
 
@@ -256,7 +274,7 @@ class DatabaseMirror:
         else:
             files = sorted(
                 file for file in corpus.files
-                if file.suffix.lower() == ".sql" and file.is_relative_to(database)
+                if effective_suffix(file).lower() == ".sql" and file.is_relative_to(database)
                 and file.parent.name in cls.INDEXED_FOLDERS
             )
         index: dict[str, dict[str, dict]] = {}
@@ -361,19 +379,21 @@ def refresh_apexlang_paths(
 ) -> list[Path]:
     """Requeue the APEXlang files that depend on changed mirrors or export headers."""
     affected = [root / path for path in (*changed, *removed)]
+    # A changed file may have just lost its SQL or APEXlang override.
+    # Requeue by location even when its new effective language differs.
     changed_mirrors = {
         mirror.root
         for path in affected
-        if path.suffix.lower() == ".sql" and path.parent.name in DatabaseMirror.INDEXED_FOLDERS
+        if path.parent.name in DatabaseMirror.INDEXED_FOLDERS
         for mirror in (DatabaseMirror.for_database_file(path),)
         if mirror.root is not None
     }
-    changed_exports = {path.parent for path in affected if path.name == "application.apx"}
+    changed_exports = {path.parent for path in affected if path.stem.casefold() == "application"}
     if not changed_mirrors and not changed_exports:
         return changed
     dependent = (
         path for path in corpus
-        if path.suffix.lower() == ".apx" and (
+        if effective_suffix(path).lower() == ".apx" and (
             DatabaseMirror.for_application_file(root / path).root in changed_mirrors
             or any((root / path).is_relative_to(directory) for directory in changed_exports)
         )
@@ -393,6 +413,22 @@ def _clean_identifier(value: str | None, fallback: str) -> str:
 _APPLICATION_HEADER = re.compile(r"(?m)^\s*app\s+([\w-]+)\s*\(\s*$")
 
 
+def _application_header(directory: Path, corpus: ApexlangCorpus | None) -> Path | None:
+    if corpus is not None:
+        return corpus.application_headers.get(directory)
+
+    canonical = directory / "application.apx"
+    if _is_application_header(canonical) and canonical.is_file():
+        return canonical
+    try:
+        return min(
+            (path for path in directory.iterdir() if _is_application_header(path) and path.is_file()),
+            default=None,
+        )
+    except OSError:
+        return None
+
+
 def _application_identity(path: Path, text: str) -> tuple[str, str]:
     parts = path.parts
     for index in range(len(parts) - 3, -1, -1):
@@ -406,11 +442,11 @@ def _application_identity(path: Path, text: str) -> tuple[str, str]:
     for directory in source.parents:
         if scan_root is not None and not directory.is_relative_to(scan_root):
             break
-        header = directory / "application.apx"
         if directory == source.parent and (decl := _APPLICATION_HEADER.search(text)):
             app_id = decl.group(1)
         else:
-            if corpus is not None and header not in corpus.files:
+            header = _application_header(directory, corpus)
+            if header is None:
                 continue
             if corpus is not None and header in corpus.application_ids:
                 app_id = corpus.application_ids[header]

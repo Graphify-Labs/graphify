@@ -5354,15 +5354,19 @@ def _oracle_reference_outside_scope(
     if edge.get("relation") not in {"reads_from", "writes_to", "calls", "foreign_key", "references"}:
         return False
     origin = Path(str(edge.get("source_file", "")))
-    if origin.suffix.lower() == ".apx":
+    origin_suffix = effective_suffix(origin).lower()
+    if origin_suffix == ".apx":
         source = DatabaseMirror.for_application_file(origin)
-    elif origin.suffix.lower() == ".sql":
+    elif origin_suffix == ".sql":
         source = DatabaseMirror.for_database_file(origin)
     else:
         return False
     if source.root is None or not candidate.get("source_file"):
         return False
-    target = DatabaseMirror.for_database_file(Path(str(candidate["source_file"])))
+    target_file = Path(str(candidate["source_file"]))
+    if effective_suffix(target_file).lower() != ".sql":
+        return True
+    target = DatabaseMirror.for_database_file(target_file)
     if target.root is None or not target.schema:
         return True
     anchor = scan_root or Path()
@@ -5838,7 +5842,7 @@ def _rewire_unique_stub_nodes(
     real_by_id = {node.get("id"): node for node in nodes if node.get("source_file")}
     for stub in stubs:
         stub_id = str(stub.get("id", ""))
-        if not stub_id or not str(stub.get("origin_file", "")).lower().endswith(".sql"):
+        if not stub_id or effective_suffix(str(stub.get("origin_file", ""))).lower() != ".sql":
             continue
         if _lang_family(real_by_id.get(remap.get(stub_id), {}).get("source_file")) not in (None, "sql"):
             del remap[stub_id]  # a same-named definition in another language is not this table
@@ -12671,7 +12675,7 @@ def _extract_single_file(
     root = Path(root_str)
     cache_location = Path(cache_location_str)
     _raise_recursion_limit()
-    suffix = effective_suffix(path)
+    suffix = effective_suffix(path).lower()
     bypass_cache = suffix in _AST_CACHE_BYPASS_SUFFIXES
 
     # Check cache first (avoid re-extraction)
@@ -12955,7 +12959,7 @@ def _extract_sequential(
         if extractor is None:
             per_file[idx] = {"nodes": [], "edges": []}
             continue
-        bypass_cache = effective_suffix(path) in _AST_CACHE_BYPASS_SUFFIXES
+        bypass_cache = effective_suffix(path).lower() in _AST_CACHE_BYPASS_SUFFIXES
         # XAML boundary anchors on `root` (the corpus), not the cache location.
         result = _safe_extract_with_xaml_root(extractor, path, root)
         # See _extract_single_file: don't cache an anomalous zero-node result (#1666),
@@ -13164,7 +13168,7 @@ def extract(
             per_file[i] = {"nodes": [], "edges": []}
             no_extractor += 1
             continue
-        suffix = effective_suffix(path)
+        suffix = effective_suffix(path).lower()
         if (
             suffix not in _AST_CACHE_BYPASS_SUFFIXES
             and not (refresh_astro_cache and suffix == ".astro")
@@ -13215,7 +13219,7 @@ def extract(
             corpus_paths = paths if apexlang_corpus is None else apexlang_corpus
             corpus = ApexlangCorpus(frozenset(
                 Path(os.path.abspath(path))
-                for path in corpus_paths if path.suffix.lower() in {".apx", ".sql"}
+                for path in corpus_paths if effective_suffix(path).lower() in {".apx", ".sql"}
             ))
         token = APEXLANG_CORPUS.set(corpus)
         try:
