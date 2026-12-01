@@ -2,6 +2,10 @@
 
 Full release notes with details on each version: [GitHub Releases](https://github.com/Graphify-Labs/graphify/releases)
 
+## Unreleased
+
+- Feature: add an explicit, optional `copilot-sdk` semantic-extraction backend using the user's existing GitHub Copilot authentication. Requests use isolated no-tool sessions, support inline images, and are never replayed after an uncertain post-dispatch failure.
+
 ## 0.9.124 (2026-11-30)
 
 Extractor accuracy across Swift, Apex, Python, TypeScript and Bash, a new GitHub Actions surface, incremental-extraction correctness, and a batch of export/report hardening and performance work, landed from twenty-eight community pull requests. The Swift, Apex, Python, Bash and GitHub Actions changes alter extraction output, so the AST cache schema bumps (59 to 60) and those inputs re-extract on the first build after upgrading; everything else needs no rebuild.
