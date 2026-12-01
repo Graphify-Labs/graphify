@@ -272,15 +272,9 @@ def _int_arg(
     min_val: int | None = None,
     max_val: int | None = None,
 ) -> int:
-    """Extract an integer argument, treating None or invalid values as default and optionally clamping."""
+    """Extract an integer argument, treating None as default and optionally clamping."""
     raw = arguments.get(key)
-    if raw is None or isinstance(raw, bool):
-        val = default
-    else:
-        try:
-            val = int(raw)
-        except (TypeError, ValueError, OverflowError):
-            val = default
+    val = int(default if raw is None else raw)
     if min_val is not None and val < min_val:
         val = min_val
     if max_val is not None and val > max_val:
@@ -3097,8 +3091,17 @@ def _import_cycles_text(G: nx.Graph, arguments: dict) -> str:
     without an mcp install)."""
     from graphify.analyze import find_import_cycles, format_import_cycles_text
 
-    max_cycle_length = _int_arg(arguments, "max_cycle_length", 5, min_val=1)
-    top_n = _int_arg(arguments, "top_n", 20, min_val=0)
+    for key, default, min_val in (("max_cycle_length", 5, 1), ("top_n", 20, 0)):
+        if isinstance(arguments.get(key), bool):
+            return f"error: {key} must be an integer"
+    try:
+        max_cycle_length = _int_arg(arguments, "max_cycle_length", 5, min_val=1)
+    except (TypeError, ValueError, OverflowError):
+        return "error: max_cycle_length must be an integer"
+    try:
+        top_n = _int_arg(arguments, "top_n", 20, min_val=0)
+    except (TypeError, ValueError, OverflowError):
+        return "error: top_n must be an integer"
     cycles = find_import_cycles(G, max_cycle_length=max_cycle_length, top_n=top_n)
     return format_import_cycles_text(cycles)
 
