@@ -2477,3 +2477,22 @@ def test_import_cycles_text_reports_cycles_and_respects_bounds():
     acyclic.add_node("b", label="b.py", source_file="b.py")
     acyclic.add_edge("a", "b", relation="imports_from", source_file="a.py")
     assert _import_cycles_text(acyclic, {}) == "No circular import dependencies detected."
+
+
+def test_import_cycles_and_int_arg_handle_malformed_and_bool_values():
+    from graphify.serve import _import_cycles_text, _int_arg
+
+    assert _int_arg({"k": "bad"}, "k", 5, min_val=1) == 5
+    assert _int_arg({"k": True}, "k", 5, min_val=1) == 5
+    assert _int_arg({"k": float("inf")}, "k", 5, min_val=1) == 5
+    assert _int_arg({"k": "3"}, "k", 5, min_val=1) == 3
+
+    G = nx.DiGraph()
+    G.add_node("a", label="a.py", source_file="a.py")
+    G.add_node("b", label="b.py", source_file="b.py")
+    G.add_edge("a", "b", relation="imports_from", source_file="a.py")
+    G.add_edge("b", "a", relation="imports_from", source_file="b.py")
+
+    out = _import_cycles_text(G, {"max_cycle_length": "bad", "top_n": True})
+    assert "Import cycles (1 found):" in out
+    assert "a.py -> b.py -> a.py (length 2)" in out
