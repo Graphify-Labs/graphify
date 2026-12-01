@@ -342,6 +342,33 @@ def existing_graph_node_counts_by_source(path: "str | Path"):
     return counts
 
 
+def _sanitize_non_finite_json(value: object) -> object:
+    """Replace non-finite floats (NaN/Inf/-Inf) with None so JSON output is RFC 8259 valid."""
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
+    if isinstance(value, list):
+        out = None
+        for idx, item in enumerate(value):
+            cleaned = _sanitize_non_finite_json(item)
+            if cleaned is not item:
+                if out is None:
+                    out = list(value[:idx])
+                out.append(cleaned)
+            elif out is not None:
+                out.append(item)
+        return out if out is not None else value
+    if isinstance(value, dict):
+        out = None
+        for k, v in value.items():
+            cleaned = _sanitize_non_finite_json(v)
+            if cleaned is not v:
+                if out is None:
+                    out = dict(value)
+                out[k] = cleaned
+        return out if out is not None else value
+    return value
+
+
 def to_json(G: nx.Graph, communities: dict[int, list[str]], output_path: str, *, force: bool = False, built_at_commit: str | None = None, community_labels: dict[int, str] | None = None, original_links: "list[dict] | None" = None) -> bool:
     # Drop #3774 accounting before any write. Extract pops these first; every
     # other caller of to_json (the documented build_merge persist path) does not.
@@ -536,6 +563,8 @@ def to_json(G: nx.Graph, communities: dict[int, list[str]], output_path: str, *,
 
     _canonicalize_in_place(data["nodes"], ("id", "label"))
     _canonicalize_in_place(data["links"], ("source", "target", "relation"))
+    data["nodes"] = _sanitize_non_finite_json(data["nodes"])
+    data["links"] = _sanitize_non_finite_json(data["links"])
     data["nodes"] = _sorted_by_json_key(data["nodes"], _json_sort_key)
     data["links"] = _sorted_by_json_key(data["links"], _json_sort_key)
     if "hyperedges" not in getattr(G, "graph", {}):
@@ -569,11 +598,15 @@ def to_json(G: nx.Graph, communities: dict[int, list[str]], output_path: str, *,
                 f"extraction if this is unexpected.",
                 file=sys.stderr,
             )
-    hyperedges = sorted(getattr(G, "graph", {}).get("hyperedges", []), key=_json_sort_key)
+    raw_hyperedges = _sanitize_non_finite_json(getattr(G, "graph", {}).get("hyperedges", []))
+    hyperedges = sorted(raw_hyperedges, key=_json_sort_key) if isinstance(raw_hyperedges, list) else []
     if isinstance(data.get("graph"), dict) and "hyperedges" in data["graph"]:
         data["graph"]["hyperedges"] = hyperedges
     data["hyperedges"] = hyperedges
     graph_metadata = data.setdefault("graph", {})
+    if isinstance(graph_metadata, dict):
+        graph_metadata = _sanitize_non_finite_json(graph_metadata)
+        data["graph"] = graph_metadata
     graph_metadata["schema_version"] = GRAPH_SCHEMA_VERSION
     graphify_version = _graphify_version()
     if graphify_version is not None:
