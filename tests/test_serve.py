@@ -2496,3 +2496,18 @@ def test_query_graph_and_induced_edges_handle_mixed_int_and_str_node_ids():
     edges_seen: list[tuple] = []
     _complete_induced_edges(G, {1, "2"}, edges_seen)
     assert set(edges_seen) == {(1, "2"), ("2", 1)}
+
+
+def test_shortest_path_handles_null_empty_and_non_string_labels():
+    from graphify.serve import _shortest_path_text
+
+    G = nx.DiGraph()
+    G.add_node(1, label=None, file_type="code", source_file="a.py")
+    G.add_node("2", label=0, file_type="code", source_file="b.py")
+    G.add_node("3", label="", file_type="code", source_file="c.py")
+    G.add_edge(1, "2", relation=None, confidence=None)
+    G.add_edge("2", "3", relation="calls", confidence="EXTRACTED")
+
+    out = _shortest_path_text(G, {"source": "1", "target": "3"})
+    assert "Shortest path (2 hops):" in out
+    assert "1 --related--> 0 --calls [EXTRACTED]--> 3" in out
