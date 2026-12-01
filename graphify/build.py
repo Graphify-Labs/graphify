@@ -124,6 +124,12 @@ def _lost_saved_semantic_nodes(
         if key in new_ast_loc_nodes:
             ast_loc_collisions.add(key)
         new_ast_loc_nodes[key] = str(node.get("id"))
+    file_nodes_by_label = _file_node_label_index(new_ast_file_nodes)
+    file_nodes_by_source: dict[str, set[str]] = {}
+    for nid, sf in new_ast_file_nodes:
+        if (normalized := _norm_source_file(sf)) is not None:
+            file_nodes_by_source.setdefault(normalized, set()).add(nid)
+
     # cluster-only and build_from_json rewrite a legacy semantic id to its
     # canonical stem, then fold a bare doc id into its `_doc` twin. That id
     # is the same node. A missing rationale id has no such successor.
@@ -176,11 +182,10 @@ def _lost_saved_semantic_nodes(
         # identity, not bare filename, to avoid either silent data loss or a
         # spurious fail-closed refusal on an unrelated identically named file.
         if source and lbl and not _has_independent_semantic_evidence(node):
-            same_source_twins = {
-                nid for nid, sf in new_ast_file_nodes
-                if _norm_source_file(sf) == source
-                and _is_file_node_label(lbl, sf)
-            }
+            same_source_twins = (
+                file_nodes_by_source.get(source, set())
+                if _is_file_node_label(lbl, source) else set()
+            )
             if len(same_source_twins) == 1:
                 if folded is not None:
                     folded[str(node_id)] = next(iter(same_source_twins))
@@ -195,7 +200,7 @@ def _lost_saved_semantic_nodes(
         # Mirror build_from_json exactly; otherwise the shrink guard would
         # silently exempt a lost record that the builder no longer folds.
         file_twins = (
-            [nid for nid, sf in new_ast_file_nodes if _is_file_node_label(lbl, sf)]
+            file_nodes_by_label.get(lbl, [])
             if (
                 lbl
                 and not _has_independent_semantic_evidence(node)
@@ -1034,6 +1039,18 @@ def _is_file_node_label(label: "str | None", source_file: "str | None") -> bool:
     if lbl == sf.rsplit("/", 1)[-1]:
         return True
     return "/" in lbl and (sf == lbl or sf.endswith("/" + lbl))
+
+
+def _file_node_label_index(file_nodes: list[tuple[str, str]]) -> dict[str, list[str]]:
+    """Index exactly the basename and slash-delimited suffixes accepted as file labels."""
+    index: dict[str, list[str]] = {}
+    for node_id, source_file in file_nodes:
+        path = source_file.replace("\\", "/")
+        index.setdefault(path, []).append(node_id)
+        for offset, char in enumerate(path):
+            if char == "/" and offset + 1 < len(path):
+                index.setdefault(path[offset + 1:], []).append(node_id)
+    return index
 
 
 def _has_independent_semantic_evidence(node: dict) -> bool:
@@ -2116,14 +2133,14 @@ def build_from_json(extraction: dict, *, directed: bool = False, root: str | Pat
     # query answer, a README, an ADR) stamps the file's own name as a new
     # node's label but the DOCUMENT's path as source_file, since it has no way
     # to know the mentioned file's real path. Resolve these by label alone
-    # against every AST file-self node collected in Pass 1, reusing
-    # _is_file_node_label so "App.tsx" matches source_file ".../App.tsx" and
-    # "customer-app/index.ts" matches ".../apps/customer-app/index.ts" (a
+    # against an index of AST file-self nodes collected in Pass 1. "App.tsx"
+    # matches source_file ".../App.tsx", and "customer-app/index.ts" matches ".../apps/customer-app/index.ts" (a
     # directory-qualified suffix, e.g. the leading "apps/" the prose dropped).
     # Conservative by construction: a label matching 0 or 2+ AST files is left
     # alone (0 = no known file, 2+ = genuinely ambiguous — same "no safe
     # canonical winner" rule Pass 2's _loc_collisions already applies).
     if _ast_file_nodes:
+        file_nodes_by_label = _file_node_label_index(_ast_file_nodes)
         for nid in sorted(node_set):
             if nid in _ghost_remap:
                 continue  # already resolved by the exact (sf, label) key
@@ -2133,16 +2150,13 @@ def build_from_json(extraction: dict, *, directed: bool = False, root: str | Pat
             label = str(attrs.get("label", "")).strip()
             if not label:
                 continue
-            matches = {
-                ast_id for ast_id, ast_sf in _ast_file_nodes
-                if _is_file_node_label(label, ast_sf)
-            }
+            matches = file_nodes_by_label.get(label, [])
             if (
                 len(matches) == 1
                 and not _has_independent_semantic_evidence(attrs)
                 and not _is_file_node_label(label, attrs.get("source_file"))
             ):
-                _ghost_remap[nid] = next(iter(matches))
+                _ghost_remap[nid] = matches[0]
 
     # Remove ghost nodes from the graph; edges will be re-pointed via norm_to_id.
     for ghost_id in _ghost_remap:
