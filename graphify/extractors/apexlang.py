@@ -13,7 +13,7 @@ import threading
 import unicodedata
 from collections.abc import Sequence
 
-from graphify.extractors.base import _read_source_text, active_scan_root
+from graphify.extractors.base import _read_source_text, active_scan_root, set_active_scan_root
 from graphify.extractors.sql import _mask_oracle_sql
 from graphify.rcfile import effective_suffix
 
@@ -386,7 +386,10 @@ def link_mirrored_sql_references(
     by_id = {node["id"]: node for node in nodes}
     mirrors: dict[tuple[Path, str], DatabaseMirror] = {}
     replaced: set[str] = set()
+    mirrored: set[str] = set()
     token = APEXLANG_CORPUS.set(corpus)
+    # Mirror ids are relative to the scan root, as they were while the files were extracted.
+    previous_root = set_active_scan_root(scan_root)
     try:
         for edge in edges:
             relation = edge.get("relation")
@@ -406,8 +409,21 @@ def link_mirrored_sql_references(
             if target and target in by_id and target != edge.get("source"):
                 replaced.add(edge["target"])
                 edge["target"] = target
+                mirrored.add(target)
     finally:
+        set_active_scan_root(previous_root)
         APEXLANG_CORPUS.reset(token)
+    # Two spellings of one object (emp, hr.emp) now point at the same node: keep one edge.
+    unique: list[dict] = []
+    seen: set[tuple] = set()
+    for edge in edges:
+        if edge.get("target") in mirrored:
+            key = (edge.get("source"), edge["target"], edge.get("relation"))
+            if key in seen:
+                continue
+            seen.add(key)
+        unique.append(edge)
+    edges[:] = unique
     return replaced - {edge.get(end) for edge in edges for end in ("source", "target")}
 
 

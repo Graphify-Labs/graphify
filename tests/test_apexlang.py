@@ -301,8 +301,9 @@ END;
     }
 
 
+@pytest.mark.parametrize("prefix", ["", "services/billing/"])
 @pytest.mark.parametrize("parallel", [False, True])
-def test_mirrored_sql_references_link_to_schema_qualified_definitions(tmp_path, parallel):
+def test_mirrored_sql_references_link_to_schema_qualified_definitions(tmp_path, parallel, prefix):
     """DBMS_METADATA writes "HR"."EMP"; a view, package or ORDS handler of HR names it `emp`."""
     pytest.importorskip("tree_sitter_sql")
     sources = {
@@ -311,7 +312,7 @@ def test_mirrored_sql_references_link_to_schema_qualified_definitions(tmp_path, 
         "database/HR/tables/AUDIT_LOG.sql": 'CREATE TABLE "HR"."AUDIT_LOG" ("ID" NUMBER);\n',
         "database/HR/views/EMP_V.sql": (
             'CREATE OR REPLACE FORCE EDITIONABLE VIEW "HR"."EMP_V" ("ID") AS\n'
-            "  select e.id from emp e join dept d on d.d = e.d;\n"
+            "  select e.id from emp e join dept d on d.d = e.d join hr.emp m on m.id = e.id;\n"
         ),
         "database/HR/packages/HR_API_BODY.sql": (
             'CREATE OR REPLACE EDITIONABLE PACKAGE BODY "HR"."HR_API" AS\n'
@@ -326,7 +327,7 @@ def test_mirrored_sql_references_link_to_schema_qualified_definitions(tmp_path, 
             'CREATE OR REPLACE FORCE VIEW "OPS"."ROSTER_V" ("ID") AS\n  select id from emp;\n'
         ),
     }
-    paths = [tmp_path / name for name in sources]
+    paths = [tmp_path / prefix / name for name in sources]
     for path, sql in zip(paths, sources.values()):
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(sql, encoding="utf-8")
@@ -338,18 +339,24 @@ def test_mirrored_sql_references_link_to_schema_qualified_definitions(tmp_path, 
         return {
             (edge["relation"], nodes[edge["target"]]["source_file"])
             for edge in result["edges"]
-            if edge["source_file"] == origin and edge["relation"] in {"reads_from", "writes_to"}
+            if edge["source_file"] == prefix + origin and edge["relation"] in {"reads_from", "writes_to"}
         }
 
-    tables = "database/HR/tables/"
+    tables = prefix + "database/HR/tables/"
     assert links("database/HR/views/EMP_V.sql") == {
         ("reads_from", tables + "EMP.sql"), ("reads_from", tables + "DEPT.sql"),
     }
     assert links("database/HR/packages/HR_API_BODY.sql") == {
         ("reads_from", tables + "EMP.sql"), ("writes_to", tables + "AUDIT_LOG.sql"),
     }
-    assert links("database/HR/ords/schema.sql") == {("reads_from", "database/HR/views/EMP_V.sql")}
+    assert links("database/HR/ords/schema.sql") == {("reads_from", prefix + "database/HR/views/EMP_V.sql")}
     assert links("database/OPS/views/ROSTER_V.sql") == {("reads_from", "")}
+    # `emp` and `hr.emp` are one table, so they make one edge.
+    dependencies = [
+        (edge["source"], edge["target"], edge["relation"])
+        for edge in result["edges"] if edge["relation"] in {"reads_from", "writes_to"}
+    ]
+    assert len(dependencies) == len(set(dependencies))
     # A reference that found its definition leaves no stray placeholder behind.
     assert not [node for node in result["nodes"] if node["label"] in {"dept", "audit_log"} and not node["source_file"]]
 
