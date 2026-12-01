@@ -5272,7 +5272,7 @@ def dispatch_command(cmd: str) -> None:
                 _ctx_nodes: list[dict] = []
                 _ctx_edges: list[dict] = []
                 try:
-                    from graphify.build import _is_ast_tier as _ctx_is_ast_tier
+                    from graphify.build import _is_ast_tier as _ctx_is_ast_tier, resolver_file_labels
                     from graphify.security import (
                         check_graph_file_size_cap as _ctx_size_cap,
                     )
@@ -5332,6 +5332,7 @@ def dispatch_command(cmd: str) -> None:
                     if _neighbour_partners:
                         ast_kwargs["refresh_paths"] = _neighbour_partners
                     _ctx_live.difference_update(_ctx_identity(p) for p in code_files)
+                    _bare_file_labels = resolver_file_labels(saved_graph.get("nodes", []))
                     for _node in saved_graph.get("nodes", []):
                         if not _node.get("id") or not _ctx_is_ast_tier(_node):
                             continue
@@ -5340,7 +5341,7 @@ def dispatch_command(cmd: str) -> None:
                             continue
                         _ctx_node = {
                             "id": _node["id"],
-                            "label": _node.get("label"),
+                            "label": _bare_file_labels.get(_node["id"], _node.get("label")),
                             "source_file": _sf,
                             "file_type": _node.get("file_type"),
                             "type": _node.get("type"),

@@ -1053,6 +1053,28 @@ def _file_node_label_index(file_nodes: list[tuple[str, str]]) -> dict[str, list[
     return index
 
 
+def resolver_file_labels(nodes: "list") -> "dict[str, str]":
+    """Map each persisted file node whose label #2032 qualified to its bare basename.
+
+    graph.json stores colliding file labels as directory suffixes such as
+    ``lib/index.ts``, but extraction and resolution run on bare basenames and
+    only relabel at the end of a build. Incremental resolver context built from
+    graph.json must hand the resolvers the same bare basename, or file node
+    predicates keyed on the basename skip those files. Running the relabel
+    selection again over the persisted nodes picks exactly the nodes a full build
+    qualified, so other labels that contain a slash, such as an external
+    ``@scope/package`` module, are left alone."""
+    items = [
+        (n["id"], n.get("label"), n.get("source_file"))
+        for n in nodes if isinstance(n, dict) and n.get("id")
+    ]
+    source_by_id = {nid: sf for nid, _, sf in items}
+    return {
+        nid: str(source_by_id[nid]).replace("\\", "/").rsplit("/", 1)[-1]
+        for nid in _file_label_reassignments(items)
+    }
+
+
 def _has_independent_semantic_evidence(node: dict) -> bool:
     """Do not label-fold a semantic record with evidence of its own.
 
