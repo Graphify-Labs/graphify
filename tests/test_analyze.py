@@ -950,6 +950,23 @@ def test_god_nodes_and_surprises_return_empty_when_top_n_non_positive():
     assert _is_concept_node(G, "non_str") is True
 
 
+def test_file_and_json_key_node_checks_handle_non_string_attrs():
+    from graphify.analyze import _is_file_node, _is_json_key_node, god_nodes
+
+    G = nx.Graph()
+    G.add_node("n1", label=123, source_file="a.py")
+    G.add_node("n2", label="name", source_file=456)
+    G.add_node("n3", label=789, source_file="config.json")
+    G.add_edge("n1", "n2", relation="calls")
+    G.add_edge("n1", "n3", relation="calls")
+
+    assert _is_file_node(G, "n1") is False
+    assert _is_file_node(G, "n2") is False
+    assert _is_json_key_node(G, "n2") is False
+    assert _is_json_key_node(G, "n3") is False
+    assert [g["id"] for g in god_nodes(G, top_n=5)] == ["n1", "n3"]
+
+
 def test_graph_diff_handles_mixed_int_and_str_node_ids():
     """Undirected graph_diff must not raise TypeError when node IDs mix int and str."""
     G_old = nx.Graph()

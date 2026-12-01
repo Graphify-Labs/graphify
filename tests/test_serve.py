@@ -1600,6 +1600,20 @@ def test_subgraph_to_text_truncation_notice_at_top():
     assert "truncated" in text  # end marker still present
 
 
+def test_budget_hint_for_document_edges_without_call_context():
+    from itertools import combinations
+
+    nodes = {f"doc{n}" for n in range(12)}
+    edges = list(combinations(sorted(nodes), 2))
+    graph = nx.Graph()
+    graph.add_edges_from(edges, relation="references")
+    for budget, notice in [(20, "TRUNCATED"), (240, "Complete answer over budget")]:
+        text = _subgraph_to_text(graph, nodes, edges, token_budget=budget)
+        assert notice in text
+        assert "get_node" in text
+        assert "context_filter=['call']" not in text
+
+
 def test_subgraph_to_text_no_notice_when_under_budget():
     G = _make_graph()
     text = _subgraph_to_text(G, {"n1", "n2"}, [("n1", "n2")], token_budget=2000)

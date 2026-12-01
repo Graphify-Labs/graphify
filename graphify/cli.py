@@ -5305,17 +5305,23 @@ def dispatch_command(cmd: str) -> None:
                         changed_paths=[Path(p) for p in [*deleted_files, *excluded_files, *graph_stale_sources]],
                     )
                     # Files whose ids collide with a changed or deleted one are
-                    # salted apart only when extracted in one batch.
-                    from graphify.watch import _id_collision_partners
-                    code_files = list(code_files) + _id_collision_partners(
+                    # salted apart only when extracted in one batch; the unchanged
+                    # importers of a deleted file (``includes`` partials too) or a
+                    # changed JS/TS barrel must re-extract so their placeholders
+                    # and edges match a full build. A source only the graph still
+                    # names (absent from the manifest) is gone too, so its
+                    # importers are widened like a deleted file's.
+                    from graphify.watch import _incremental_partners
+                    code_files = list(code_files) + _incremental_partners(
                         list(code_files),
                         {
                             _i for _i in (
-                                _ctx_identity(p) for p in [*deleted_files, *excluded_files]
+                                _ctx_identity(p)
+                                for p in [*deleted_files, *excluded_files, *graph_stale_sources]
                             ) if _i
                         },
                         [Path(p) for p in files_by_type.get("code", [])],
-                        saved_graph.get("nodes", []),
+                        saved_graph,
                         _ctx_identity,
                         _ctx_root,
                         set(),
@@ -5344,6 +5350,7 @@ def dispatch_command(cmd: str) -> None:
                             "_rust_impl_key", "_rust_declaration_count",
                             "_ts_public_twin", "_py_property", "_java_ret", "_java_type",
                             "_ts_fields", "_ts_static_fields", "_ts_property_shape",
+                            "_ts_required_direct_methods",
                             "_py_fixture", "_py_return_type", "_go_fields",
                             "_go_package_path",
                         ):
