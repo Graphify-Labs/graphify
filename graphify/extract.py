@@ -8936,8 +8936,8 @@ def _resolve_php_member_calls(
         return declared_from(type_nid, "__construct") or declared_from(
             type_nid, class_key(node_by_id.get(type_nid, {}).get("label", "")))
 
-    # Untyped properties and constructor parameters, typed from what is stored in them
-    # and what each `new` site hands them. A property handed on (`new Notes($this->f)`)
+    # Untyped properties and parameters, typed from what is stored in them and what
+    # each `new` site or method call hands them. A property handed on (`new Notes($this->f)`)
     # needs another round, so this runs until nothing changes.
     prop_types: dict[tuple[str, str], str] = {}
     param_slots: dict[tuple[str, int], set] = {}
@@ -8962,6 +8962,19 @@ def _resolve_php_member_calls(
                     typed = origin_type(arg, nid, path, at_byte) if arg else None
                     if isinstance(typed, str):
                         slots.setdefault((ctor, index), set()).add(typed)
+            # A method call types the called method's untyped parameters the same way:
+            # `YSFRegActions::get_instance($this)` types `$factory`, which the singleton
+            # then hands to `new`.
+            for at_byte, called, args in scope.get("calls", []):
+                owner = origin_type(called[1], nid, path, at_byte) if called[0] == "call" else None
+                method_nid = declared_from(owner, key(called[2])) if isinstance(owner, str) else None
+                if method_nid is None:
+                    continue
+                for index, arg in enumerate(args):
+                    typed = origin_type(arg, nid, path, at_byte) if arg else None
+                    if isinstance(typed, str):
+                        slots.setdefault((method_nid, index), set()).add(typed)
+        slots_changed = slots != param_slots
         param_slots = slots
         stored: dict[tuple[str, str], set] = {}
         for nid, path, scope in php_functions:
@@ -8974,7 +8987,7 @@ def _resolve_php_member_calls(
                     if isinstance(typed, str):
                         stored.setdefault((owner, prop), set()).add(typed)
         typed_props = {k: t for k, v in stored.items() if (t := common_ancestor(v))}
-        if typed_props == prop_types:
+        if typed_props == prop_types and not slots_changed:
             break
         prop_types = typed_props
     return_memo.clear()

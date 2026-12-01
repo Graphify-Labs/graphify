@@ -1312,7 +1312,10 @@ def _php_function_scopes(root, source: bytes) -> dict[str, dict]:
     `[end_byte, origin]`, and `returns` holds each `return` statement's
     `[start_byte, origin]`: the resolver types a property from its stores and a function
     with no declared return type (native or `@return`) from its returns. `news` holds each `new X(...)` as
-    `[start_byte, "X", argument origins]`, which types X's constructor parameters.
+    `[start_byte, "X", argument origins]`, which types X's constructor parameters, and
+    `calls` holds each method call with arguments as `[start_byte, call origin, argument
+    origins]`, which types the called method's untyped parameters (a singleton's
+    `get_instance($factory)` passing `$factory` on to `new`).
     """
     scopes: dict[str, dict] = {}
     stack = [root]
@@ -1342,6 +1345,7 @@ def _php_function_scopes(root, source: bytes) -> dict[str, dict]:
         props: dict[str, list] = {}
         returns: list = []
         news: list = []
+        calls: list = []
         # A declared return type, even one naming no single class, is the answer.
         declares_return = _php_method_return_type_node(n) is not None or any(
             tag == "return" for tag, _, _ in _php_doc_tags(_php_docblock(n, source)))
@@ -1368,6 +1372,12 @@ def _php_function_scopes(root, source: bytes) -> dict[str, dict]:
                 args = _php_argument_origins(m, source)
                 if created is not None and args and any(a is not None for a in args):
                     news.append([m.start_byte, created[1], args])
+            elif m.type in ("member_call_expression", "nullsafe_member_call_expression",
+                            "scoped_call_expression"):
+                called = _php_expr_origin(m, source)
+                args = _php_argument_origins(m, source)
+                if called is not None and args and any(a is not None for a in args):
+                    calls.append([m.start_byte, called, args])
             elif m.type == "return_statement" and not declares_return:
                 value = next((c for c in m.children if c.is_named and c.type != "comment"), None)
                 returns.append([m.start_byte,
@@ -1382,10 +1392,10 @@ def _php_function_scopes(root, source: bytes) -> dict[str, dict]:
             inner.extend(m.children)
         for entries in binds.values():
             entries.sort(key=lambda b: (b[0], b[1]))
-        if params or binds or props or returns or news or any(order):
+        if params or binds or props or returns or news or calls or any(order):
             scopes.setdefault(str(n.start_point[0] + 1), {
                 "params": params, "binds": binds, "order": order,
-                "props": props, "returns": returns, "news": news,
+                "props": props, "returns": returns, "news": news, "calls": calls,
             })
     return scopes
 
