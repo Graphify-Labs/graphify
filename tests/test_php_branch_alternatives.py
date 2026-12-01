@@ -69,3 +69,10 @@ def test_an_arm_whose_value_is_unknown_claims_no_alternatives(tmp_path):
 def test_each_caller_of_an_untyped_parameter_counts(tmp_path):
     body = "        $c->add(new MultiReq());\n        $c->add(new Req());"
     assert _targets(tmp_path, body) == {"MultiReq.php"}
+
+
+def test_an_unknown_arm_keeps_the_class_the_last_value_gives(tmp_path):
+    # As before alternatives: the nearest value still types the parameter.
+    body = ("        if ($parallel) { $req = make_request(); } else { $req = new MultiReq(); }\n"
+            "        $c->add($req);")
+    assert _targets(tmp_path, body) == {"MultiReq.php"}

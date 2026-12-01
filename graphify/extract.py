@@ -8922,6 +8922,15 @@ def _resolve_php_member_calls(
         typed = origin_type(origin, caller, source_file, at_byte, depth)
         return {typed} if isinstance(typed, str) else set()
 
+    def arg_types(arg, caller: str, source_file: str, at_byte: int) -> set:
+        # What an argument hands a parameter: its alternatives, else the one class its
+        # nearest value gives, so an arm with an unknown value never drops that class.
+        found = origin_types(arg, caller, source_file, at_byte)
+        if found:
+            return found
+        typed = origin_type(arg, caller, source_file, at_byte)
+        return {typed} if isinstance(typed, str) else set()
+
     def lineage(type_nid: str | None) -> list[str]:
         # The class, then its bases level by level.
         if not type_nid:
@@ -8995,7 +9004,7 @@ def _resolve_php_member_calls(
                     continue
                 for index, arg in enumerate(args):
                     if arg:
-                        slots.setdefault((ctor, index), set()).update(origin_types(arg, nid, path, at_byte))
+                        slots.setdefault((ctor, index), set()).update(arg_types(arg, nid, path, at_byte))
             # A method call types the called method's untyped parameters the same way:
             # `YSFRegActions::get_instance($this)` types `$factory`, which the singleton
             # then hands to `new`.
@@ -9006,7 +9015,7 @@ def _resolve_php_member_calls(
                     continue
                 for index, arg in enumerate(args):
                     if arg:
-                        slots.setdefault((method_nid, index), set()).update(origin_types(arg, nid, path, at_byte))
+                        slots.setdefault((method_nid, index), set()).update(arg_types(arg, nid, path, at_byte))
         slots_changed = slots != param_slots
         param_slots = slots
         stored: dict[tuple[str, str], set] = {}
