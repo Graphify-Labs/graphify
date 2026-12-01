@@ -3318,7 +3318,7 @@ def _rebuild_code_inner(
             is_resolution_input,
             load_manifest,
         )
-        from graphify.build import build_from_json, _is_ast_tier, _norm_source_file as _nsf
+        from graphify.build import build_from_json, _is_ast_tier, _norm_source_file as _nsf, resolver_file_labels
         from graphify.cluster import cluster, remap_communities_to_previous, score_all
         from graphify.analyze import god_nodes, surprising_connections, suggest_questions
         from graphify.report import generate
@@ -3724,6 +3724,7 @@ def _rebuild_code_inner(
                     Path(watch_root).resolve(),
                     ctx_live,
                 )
+                bare_file_labels = resolver_file_labels(ctx_graph.get("nodes", []))
                 for node in ctx_graph.get("nodes", []):
                     if not node.get("id") or not _is_ast_tier(node):
                         continue
@@ -3740,7 +3741,7 @@ def _rebuild_code_inner(
                         continue
                     ctx_node = {
                         "id": node["id"],
-                        "label": node.get("label"),
+                        "label": bare_file_labels.get(node["id"], node.get("label")),
                         "source_file": source_file,
                         "file_type": node.get("file_type"),
                         "type": node.get("type"),
