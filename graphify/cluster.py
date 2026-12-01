@@ -6,6 +6,7 @@ import hashlib
 import inspect
 import io
 import json
+import math
 import os
 import sys
 from collections import Counter
@@ -16,6 +17,24 @@ import networkx as nx
 # Sidecar that caches the last computed community assignment next to graph.json,
 # keyed by a hash of the graph topology that produced it (see _topology_hash).
 _PARTITION_CACHE_NAME = ".graphify_partition_cache.json"
+
+
+def _coerce_weight_with_flag(raw: object) -> tuple[float, bool]:
+    """Return ``(finite_non_negative_weight, was_invalid)``, defaulting to ``1.0``."""
+    if raw is None or isinstance(raw, bool):
+        return 1.0, True
+    try:
+        w = float(raw)  # type: ignore[arg-type]
+    except (TypeError, ValueError, OverflowError):
+        return 1.0, True
+    if not math.isfinite(w) or w < 0.0:
+        return 1.0, True
+    return w, False
+
+
+def _safe_edge_weight(raw: object) -> float:
+    """Coerce an edge weight to a finite non-negative float, defaulting to ``1.0``."""
+    return _coerce_weight_with_flag(raw)[0]
 
 
 def _topology_hash(
@@ -48,7 +67,7 @@ def _topology_hash(
     acc_edges = 0
     for u, v, attrs in G.edges(data=True):
         a, b = sorted((str(u), str(v)))
-        w = repr(float(attrs.get("weight", 1.0)))
+        w = repr(_safe_edge_weight(attrs.get("weight", 1.0)))
         c = str(attrs.get("confidence", ""))
         payload = ("e\x00" + a + "\x01" + b + "\x01" + w + "\x01" + c).encode(
             "utf-8", "replace"
@@ -135,7 +154,7 @@ def _sorted_native_edges(
         if type(attrs) is not dict:
             return None
         weight = attrs.get("weight", 1.0)
-        if type(weight) not in (float, int, str, bool):
+        if weight is not None and type(weight) not in (float, int, str, bool):
             return None
         if (
             "self" in attrs
@@ -146,7 +165,7 @@ def _sorted_native_edges(
             return None
         if v < u:
             u, v = v, u
-        w = float(weight)
+        w = _safe_edge_weight(weight)
         if ambiguous_scale != 1.0 and attrs.get("confidence") == "AMBIGUOUS":
             w *= ambiguous_scale
         edges.append((u, v, w))
@@ -226,7 +245,7 @@ def _native_leiden(
             id_to_node[key] = node
 
         edges = [
-            (str(u), str(v), float(attrs.get("weight", 1.0)))
+            (str(u), str(v), _safe_edge_weight(attrs.get("weight", 1.0)))
             for u, v, attrs in G.edges(data=True)
         ]
 
@@ -263,7 +282,7 @@ def _native_leiden(
 
 
 def _effective_weight(attrs: dict, ambiguous_scale: float) -> float:
-    w = float(attrs.get("weight", 1.0))
+    w = _safe_edge_weight(attrs.get("weight", 1.0))
     if ambiguous_scale != 1.0 and attrs.get("confidence") == "AMBIGUOUS":
         w *= ambiguous_scale
     return w
@@ -297,17 +316,15 @@ def _stable_partition_graph(G: nx.Graph, ambiguous_scale: float = 1.0) -> nx.Gra
             _effective_weight(row[2], ambiguous_scale),
         ),
     )
-    if ambiguous_scale == 1.0:
-        for src, tgt, attrs in edge_rows:
+    for src, tgt, attrs in edge_rows:
+        clean_w, was_invalid = _coerce_weight_with_flag(attrs.get("weight", 1.0))
+        needs_scale = ambiguous_scale != 1.0 and attrs.get("confidence") == "AMBIGUOUS"
+        if was_invalid or needs_scale:
+            scaled_attrs = dict(attrs)
+            scaled_attrs["weight"] = clean_w * ambiguous_scale if needs_scale else clean_w
+            stable.add_edge(src, tgt, **scaled_attrs)
+        else:
             stable.add_edge(src, tgt, **attrs)
-    else:
-        for src, tgt, attrs in edge_rows:
-            if attrs.get("confidence") == "AMBIGUOUS":
-                scaled_attrs = dict(attrs)
-                scaled_attrs["weight"] = _effective_weight(attrs, ambiguous_scale)
-                stable.add_edge(src, tgt, **scaled_attrs)
-            else:
-                stable.add_edge(src, tgt, **attrs)
     return stable
 
 
