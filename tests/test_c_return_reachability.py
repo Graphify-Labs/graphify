@@ -1395,7 +1395,7 @@ _MACRO_FLOW_CASES: dict[str, tuple[str, set[str], set[str]]] = {
         {"dead()"},
     ),
     "loop_without_break_still_cuts": (
-        "  while (1) { a(); CHK(x, b(); return;); }\n  dead();\n",
+        "  while (1) { a(); check(x, b(); return;); }\n  dead();\n",
         {"a()"},
         {"dead()"},
     ),
@@ -1619,3 +1619,382 @@ def test_statement_expression_dead_calls_are_counted_once(tmp_path: Path, capsys
     err = capsys.readouterr().err
     assert err.count("skipped") == 1
     assert "skipped 2 call expression(s)" in err
+
+
+# How tree-sitter recovers from a macro used as a keyword depends on the macro's
+# name and arguments: `if (x) WHEN(y) return;` keeps the `return` in the arm,
+# `if (x) WHENEVER(y) return;` leaves it behind the `if`.
+_KEYWORD_MACROS = (
+    "WHEN(x)", "WHEN(x, y)", "WHENEVER(x)", "UNLESS(a->b)", "unless(x, y)",
+    "list_for_each(p, &h)", '_Pragma("x")',
+)
+_KEYWORD_MACRO_CONTEXTS = {
+    "top": "  % return;\n",
+    "if": "  if (x) % return;\n",
+    "if_indented": "  if (x)\n    %\n      return;\n",
+    "if_block": "  if (x) % { return; }\n",
+    "if_else": "  if (x) % return; else return;\n",
+    "else": "  if (x) a(); else % return;\n",
+    "else_if": "  if (x) a(); else if (y) % return;\n",
+    "while": "  while (x) % return;\n",
+    "for": "  for (; x;) % return;\n",
+    "label": "  if (x) goto L;\n  return;\n  L: % return;\n",
+    "infinite_loop_body": "  while (1) % { break; }\n",
+    "twice": "  if (x) % % return;\n",
+}
+
+
+@pytest.mark.parametrize("suffix", [".c", ".cpp"])
+@pytest.mark.parametrize("context", list(_KEYWORD_MACRO_CONTEXTS))
+@pytest.mark.parametrize("macro", _KEYWORD_MACROS)
+def test_macro_keyword_does_not_cut_wherever_it_is(
+    tmp_path: Path, suffix: str, context: str, macro: str
+) -> None:
+    body = _KEYWORD_MACRO_CONTEXTS[context].replace("%", macro)
+    targets = _targets_for(
+        tmp_path, suffix, "int x, y;\nvoid f(void) {\n" + body + "  after();\n}\n"
+    )
+    assert "after()" in targets
+
+
+_PRAGMA_CASES: dict[str, str] = {
+    "return": "  if (x)\n#pragma foo\n  return;\n",
+    "block": "  if (x)\n#pragma foo\n  { return; }\n",
+    "loop_block": "  while (1)\n#pragma foo\n  { break; }\n",
+}
+
+
+@pytest.mark.parametrize("suffix", [".c", ".cpp"])
+@pytest.mark.parametrize("case", list(_PRAGMA_CASES))
+def test_statement_after_pragma_or_attribute_belongs_to_the_condition(
+    tmp_path: Path, suffix: str, case: str
+) -> None:
+    targets = _targets_for(
+        tmp_path, suffix, "int x;\nvoid f(void) {\n" + _PRAGMA_CASES[case] + "  after();\n}\n"
+    )
+    assert "after()" in targets
+
+
+# A macro of another file may hide any jump or entry; one this file defines is
+# known. (defines, body, live, dead)
+_HIDDEN_JUMP_CASES: dict[str, tuple[str, str, set[str], set[str]]] = {
+    "goto_in_unknown_macro": (
+        "", "  CHECK(x);\n  a();\n  return;\n  fail: release();\n",
+        {"a()", "release()"}, set(),
+    ),
+    "goto_in_bare_macro": (
+        "", "  if (x) FAIL;\n  a();\n  return;\n  fail: release();\n",
+        {"a()", "release()"}, set(),
+    ),
+    "goto_in_macro_of_this_file": (
+        "#define CHECK(c) do { if (!(c)) goto fail; } while (0)\n",
+        "  CHECK(x);\n  return;\n  if (y) goto fail;\n  fail: release();\n",
+        {"release()"}, set(),
+    ),
+    "label_named_in_macro_argument": (
+        "", "  CHECK(x, fail);\n  return;\n  goto fail;\n  fail: release();\n",
+        {"release()"}, set(),
+    ),
+    "asm_goto_macro": (
+        "", '  asm_volatile_goto("" : : : : L);\n  return;\n  L: a();\n', {"a()"}, set(),
+    ),
+    "asm_block_jump": (
+        "", "  __asm {\n    CMP r0, #0\n    BEQ L\n  }\n  return;\n  L: a();\n", {"a()"}, set(),
+    ),
+    "asm_string_jump": (
+        "", '  __asm("B L");\n  return;\n  L: a();\n', {"a()"}, set(),
+    ),
+    "include_before_label": (
+        "", '#include "jump.inc"\n  return;\n  L: a();\n', {"a()"}, set(),
+    ),
+    # Guards: these cannot jump there.
+    "label_after_known_functions_stays_dead": (
+        "#define LOG(c) (void)(c)\n",
+        "  a();\n  LOG(x);\n  return;\n  fail: dead();\n",
+        {"a()"}, {"dead()"},
+    ),
+    "macro_after_return_opens_nothing": (
+        "", "  a();\n  return;\n  CHECK(x);\n  fail: dead();\n", {"a()"}, {"dead()"},
+    ),
+    "label_of_dead_goto_stays_dead": (
+        "", "  CHECK(x);\n  return;\n  goto fail;\n  fail: dead();\n", set(), {"dead()"},
+    ),
+    "break_in_unknown_macro": (
+        "", "  while (1) { a(); BREAK_IF(x); }\n  after();\n", {"a()", "after()"}, set(),
+    ),
+    "break_in_macro_of_this_file": (
+        "#define leave_if(c) if (c) break\n",
+        "  while (1) { a(); leave_if(x); }\n  after();\n",
+        {"a()", "after()"}, set(),
+    ),
+    "break_in_nested_macro_of_this_file": (
+        "#define LEAVE break\n#define leave_if(c) \\\n  if (c) LEAVE\n",
+        "  while (1) { a(); leave_if(x); }\n  after();\n",
+        {"a()", "after()"}, set(),
+    ),
+    "continue_in_unknown_macro": (
+        "", "  for (;; a()) { CONTINUE_IF(x); return; }\n", {"a()"}, set(),
+    ),
+    "break_in_bare_macro_before_parse_damage": (
+        "", "  for (;;) { BRK; { if (x) ATOMIC continue; } a(); }\n  after();\n",
+        {"a()", "after()"}, set(),
+    ),
+    "include_in_infinite_loop": (
+        "", '  while (1) {\n#include "body.inc"\n    a();\n  }\n  after();\n',
+        {"a()", "after()"}, set(),
+    ),
+    "macro_of_this_file_without_break_still_cuts": (
+        "#define LOG(c) printf(\"break %d\", (c))\n",
+        "  while (1) { a(); LOG(x); }\n  dead();\n", {"a()"}, {"dead()"},
+    ),
+    "functions_in_infinite_loop_still_cut": (
+        "", "  while (1) { a(); HAL_Delay(x); }\n  dead();\n", {"a()"}, {"dead()"},
+    ),
+    "case_macro": (
+        "", "  switch (x) { case 1: return; CASE(2) a(); break; default: b(); }\n  after();\n",
+        {"a()", "b()", "after()"}, set(),
+    ),
+    "case_macro_with_colon": (
+        "", "  switch (x) { case 1: return; CASE(2): a(); break; default: b(); }\n",
+        {"a()", "b()"}, set(),
+    ),
+    "case_macro_blocks": (
+        "", "  switch (x) { CASE(1) { a(); return; } CASE(2) { b(); break; } default: body(); }\n",
+        {"a()", "b()", "body()"}, set(),
+    ),
+    "default_macro_label": (
+        "", "  switch (x) { case 1: return; OTHERWISE: a(); }\n", {"a()"}, set(),
+    ),
+    "statement_after_default_macro": (
+        "", "  switch (x) { case 1: return; DEFAULT a(); b(); }\n", {"b()"}, set(),
+    ),
+    "include_of_cases": (
+        "", '  switch (x) { case 1: return;\n#include "cases.inc"\n  a(); break; default: b(); }\n',
+        {"a()", "b()"}, set(),
+    ),
+    "label_macro_behind_computed_goto": (
+        "#define TARGET(n) L_##n:\n",
+        "  static void *t[] = { &&L_1, &&L_2 };\n  goto *t[x];\n"
+        "  TARGET(1) a(); goto *t[x];\n  TARGET(2) b(); return;\n",
+        {"a()", "b()"}, set(),
+    ),
+    "protothread_label_macro": (
+        "#define PT_BEGIN(p) switch (p) { case 0:\n#define PT_LABEL(n) case n:\n#define PT_END(p) }\n",
+        "  PT_BEGIN(x);\n  a();\n  return;\n  PT_LABEL(9);\n  b();\n  PT_END(x);\n",
+        {"a()", "b()"}, set(),
+    ),
+    "case_macro_in_macro_switch": (
+        "", "  if (x) SWITCH(x) {\n  CASE(1)\n    a();\n    return;\n  CASE(2)\n    b();\n  }\n  after();\n",
+        {"a()", "b()", "after()"}, set(),
+    ),
+    "goto_into_macro_loop_block": (
+        "",
+        "  if (x) goto L;\n  return;\n"
+        "  while (y) REPEAT(x) { a(); if (x) { L: b(); continue; } return; }\n  after();\n",
+        {"a()", "b()", "after()"}, set(),
+    ),
+    "goto_into_macro_loop_block_after_if": (
+        "",
+        "  if (x) goto L;\n  return;\n"
+        "  if (y) REPEAT(x) { a(); if (x) { L: b(); return; } }\n  after();\n",
+        {"a()", "b()", "after()"}, set(),
+    ),
+    "dead_switch_macros_stay_dead": (
+        "", "  a();\n  return;\n  switch (x) { CASE(2) dead(); break; OTHERWISE: dead(); }\n",
+        {"a()"}, {"dead()"},
+    ),
+    "macro_after_return_is_no_entry": (
+        "", "  a();\n  return;\n  LOCK() dead();\n", {"a()"}, {"dead()"},
+    ),
+    # The motivating case: nothing after the USER CODE return comes back.
+    "cubemx_early_return_still_cuts": (
+        "",
+        "  /* USER CODE BEGIN 1 */\n"
+        "  a();\n"
+        "  return;\n"
+        "  /* USER CODE END 1 */\n"
+        "  GPIO_InitTypeDef GPIO_InitStruct = {0};\n"
+        "  __HAL_RCC_GPIOA_CLK_ENABLE();\n"
+        "  UNUSED(x);\n"
+        "  if (HAL_ETH_Init(&heth) != HAL_OK) { dead(); goto fail; }\n"
+        "  for (;;) { BREAK_IF(x); dead(); }\n"
+        "fail:\n"
+        "  dead();\n",
+        {"a()"}, {"dead()"},
+    ),
+}
+
+
+@pytest.mark.parametrize("suffix", [".c", ".cpp"])
+@pytest.mark.parametrize("case", list(_HIDDEN_JUMP_CASES))
+def test_jumps_and_entries_hidden_in_macros(tmp_path: Path, suffix: str, case: str) -> None:
+    defines, body, live, dead = _HIDDEN_JUMP_CASES[case]
+    targets = _targets_for(
+        tmp_path, suffix, defines + "int x, y;\nvoid f(void) {\n" + body + "}\n"
+    )
+    assert live <= targets, (case, targets)
+    assert not dead & targets, (case, targets)
+
+
+_NAMED_LOOP_CASES: dict[str, tuple[str, set[str], set[str]]] = {
+    "break_outer": (
+        "  outer: while (1) { while (1) { a(); break outer; dead(); } dead(); }\n  after();\n",
+        {"a()", "after()"}, {"dead()"},
+    ),
+    "break_outer_in_if": (
+        "  outer: for (;;) { for (;;) { if (x) break outer; a(); } dead(); }\n  after();\n",
+        {"a()", "after()"}, {"dead()"},
+    ),
+    "continue_outer": (
+        "  outer: for (;; tick()) { for (;;) { if (x) continue outer; } dead(); }\n  dead();\n",
+        {"tick()"}, {"dead()"},
+    ),
+    "break_switch_by_name": (
+        "  sw: switch (x) { case 1: for (;;) { break sw; } dead(); default: return; }\n  after();\n",
+        {"after()"}, {"dead()"},
+    ),
+    "break_loop_from_switch": (
+        "  lp: while (1) { switch (x) { case 1: break lp; default: a(); } }\n  after();\n",
+        {"a()", "after()"}, set(),
+    ),
+    "break_do": (
+        "  o: do { while (1) { if (x) break o; } } while (1);\n  after();\n", {"after()"}, set(),
+    ),
+    "unknown_name_may_be_any_loop": (
+        "  while (1) { while (1) { break NAME; } }\n  after();\n", {"after()"}, set(),
+    ),
+    "dead_named_break": (
+        "  o: while (1) { while (1) { return; break o; } }\n  dead();\n", set(), {"dead()"},
+    ),
+}
+
+
+@pytest.mark.parametrize("suffix", [".c", ".cpp"])
+@pytest.mark.parametrize("case", list(_NAMED_LOOP_CASES))
+def test_c2y_named_break_and_continue(tmp_path: Path, suffix: str, case: str) -> None:
+    body, live, dead = _NAMED_LOOP_CASES[case]
+    targets = _targets_for(tmp_path, suffix, "int x;\nvoid f(void) {\n" + body + "}\n")
+    assert live <= targets, (case, targets)
+    assert not dead & targets, (case, targets)
+
+
+_SEH_CASES: dict[str, tuple[str, set[str], set[str]]] = {
+    "leave": (
+        "  __try { a(); __leave; dead(); } __finally { b(); }\n  after();\n",
+        {"a()", "b()", "after()"}, {"dead()"},
+    ),
+    "leave_infinite_loop": (
+        "  __try { while (1) { if (x) __leave; } dead(); } __finally { b(); }\n  after();\n",
+        {"b()", "after()"}, {"dead()"},
+    ),
+    "return_runs_finally": (
+        "  __try { a(); return; } __finally { b(); }\n  dead();\n", {"a()", "b()"}, {"dead()"},
+    ),
+    "except_after_return": (
+        "  __try { a(); return; } __except (1) { b(); }\n  after();\n",
+        {"a()", "b()", "after()"}, set(),
+    ),
+    "except_after_infinite_loop": (
+        "  __try { while (1) { a(); } } __except (one()) { b(); return; }\n  dead();\n",
+        {"a()", "one()", "b()"}, {"dead()"},
+    ),
+    "leave_of_inner_try": (
+        "  __try { __try { __leave; } __finally { a(); } b(); } __finally { body(); }\n  after();\n",
+        {"a()", "b()", "body()", "after()"}, set(),
+    ),
+    "dead_leave": (
+        "  __try { return; __leave; } __finally { a(); }\n  dead();\n", {"a()"}, {"dead()"},
+    ),
+}
+
+
+@pytest.mark.parametrize("suffix", [".c", ".cpp"])
+@pytest.mark.parametrize("case", list(_SEH_CASES))
+def test_msvc_structured_exceptions(tmp_path: Path, suffix: str, case: str) -> None:
+    body, live, dead = _SEH_CASES[case]
+    targets = _targets_for(tmp_path, suffix, "int x;\nvoid f(void) {\n" + body + "}\n")
+    assert live <= targets, (case, targets)
+    assert not dead & targets, (case, targets)
+
+
+_CPP_TERMINAL_CASES: dict[str, tuple[str, set[str], set[str]]] = {
+    "co_return": ("  a();\n  co_return;\n  dead();\n", {"a()"}, {"dead()"}),
+    "co_return_operand": ("  co_return a();\n  dead();\n", {"a()"}, {"dead()"}),
+    "co_return_braces": ("  a();\n  co_return {};\n  dead();\n", {"a()"}, {"dead()"}),
+    "co_return_in_one_arm": (
+        "  if (x) co_return;\n  after();\n  if (x) co_return {};\n  after();\n", {"after()"}, set(),
+    ),
+    "co_return_ends_infinite_loop": (
+        "  while (true) { co_await a(); if (x) co_return; }\n  dead();\n", {"a()"}, {"dead()"},
+    ),
+    "co_yield_goes_on": ("  co_yield a();\n  after();\n  co_return;\n", {"a()", "after()"}, set()),
+    "co_return_in_macro_argument": (
+        "  CHK(x, a(); co_return;);\n  after();\n", {"a()", "after()"}, set(),
+    ),
+    "co_return_behind_macro": ("  if (x) WHENEVER(y) co_return;\n  after();\n", {"after()"}, set()),
+    "goto_after_co_return": (
+        "  co_return;\n  goto L;\n  L: dead();\n", set(), {"dead()"},
+    ),
+    "throw": ("  a();\n  throw 1;\n  dead();\n", {"a()"}, {"dead()"}),
+    "throw_in_one_arm": ("  if (x) throw 1;\n  after();\n", {"after()"}, set()),
+    "throw_both_arms": ("  if (x) throw 1; else throw a();\n  dead();\n", {"a()"}, {"dead()"}),
+    "throw_lands_in_catch": (
+        "  try { a(); throw 1; dead(); } catch (int) { b(); }\n  after();\n",
+        {"a()", "b()", "after()"}, {"dead()"},
+    ),
+    "rethrow": (
+        "  try { a(); } catch (...) { b(); throw; dead(); }\n  after();\n",
+        {"a()", "b()", "after()"}, {"dead()"},
+    ),
+    "throw_leaves_no_loop": (
+        "  while (true) { if (x) throw 1; }\n  dead();\n", set(), {"dead()"},
+    ),
+    "throw_caught_around_loop": (
+        "  try { while (true) { if (x) throw 1; } } catch (...) { }\n  after();\n", {"after()"}, set(),
+    ),
+    "throw_operand_may_not_run": (
+        "  int v = x ? throw 1 : 0;\n  after();\n  x || (throw 1, true);\n  body();\n",
+        {"after()", "body()"}, set(),
+    ),
+    "throw_in_macro_argument": (
+        "  CHK(x, a(); throw 1;);\n  after();\n", {"a()", "after()"}, set(),
+    ),
+    "goto_address_of_label": (
+        "  goto *&&L;\n  dead();\n  L: a();\n", {"a()"}, {"dead()"},
+    ),
+}
+
+
+@pytest.mark.parametrize("case", list(_CPP_TERMINAL_CASES))
+def test_cpp_throw_and_co_return_end_fall_through(tmp_path: Path, case: str) -> None:
+    body, live, dead = _CPP_TERMINAL_CASES[case]
+    targets = _targets_for(tmp_path, ".cpp", "int x, y;\nvoid f(void) {\n" + body + "}\n")
+    assert live <= targets, (case, targets)
+    assert not dead & targets, (case, targets)
+
+
+@pytest.mark.parametrize("suffix", [".c", ".cpp"])
+@pytest.mark.parametrize(
+    "macros",
+    ["GUARD UNLESS(x, y)", "REPEAT(x) UNLESS(x, y)", "GUARD WHEN(x > y)", "GUARD WHEN(x && y)"],
+)
+def test_macro_blocks_are_not_nested_functions(
+    tmp_path: Path, suffix: str, macros: str
+) -> None:
+    """Two macros in front of a block read like `TYPE name(params) { ... }`."""
+    targets = _targets_for(
+        tmp_path,
+        suffix,
+        "int x, y;\nvoid f(void) {\n  while (1) { a(); " + macros + " { break; } }\n  after();\n}\n",
+    )
+    assert "after()" in targets
+
+
+def test_c_nested_function_is_not_a_macro(tmp_path: Path) -> None:
+    """Calling a nested function does not jump to an unnamed label."""
+    targets = _targets_for(
+        tmp_path,
+        ".c",
+        "void f(void) {\n  int nf(int v) { return v; }\n  nf(1);\n  return;\n  L: dead();\n}\n",
+    )
+    assert "dead()" not in targets
