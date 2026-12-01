@@ -130,7 +130,8 @@ def _obsidian_tag(name: str) -> str:
     an ASCII-only filter collapsed every non-Latin community label to
     underscores, so every note in that community carried the same tag.
     """
-    tag = re.sub(r"[^\w\-/]", "", name.replace(" ", "_"))
+    text = "" if name is None else str(name)
+    tag = re.sub(r"[^\w\-/]", "", text.replace(" ", "_"))
     if not tag.strip("_-/"):
         return "unnamed"          # label was punctuation only
     if tag.isdigit():
@@ -1040,13 +1041,13 @@ def to_obsidian(
     # Helper: compute dominant confidence for a node across all its edges
     def _dominant_confidence(node_id: str) -> str:
         confs = Counter(
-            edata.get("confidence", "EXTRACTED")
+            edata.get("confidence") or "EXTRACTED"
             for _, _, edata in G.edges(node_id, data=True)
         )
         if isinstance(G, nx.DiGraph):
             # Outgoing edges already include this node's self-loops.
             confs.update(
-                edata.get("confidence", "EXTRACTED")
+                edata.get("confidence") or "EXTRACTED"
                 for source, _, edata in G.in_edges(node_id, data=True)
                 if source != node_id
             )
