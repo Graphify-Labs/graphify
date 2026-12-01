@@ -3357,7 +3357,7 @@ def _python_collect_assignment_targets(node, source: bytes, out: set[str]) -> No
     if node.type == "identifier":
         out.add(_read_text(node, source))
         return
-    if node.type in ("pattern_list", "tuple_pattern", "list_pattern"):
+    if node.type in ("pattern_list", "tuple_pattern", "list_pattern", "as_pattern_target"):
         for c in node.children:
             _python_collect_assignment_targets(c, source, out)
 
@@ -3644,6 +3644,17 @@ def _python_local_bound_names(func_def_node, source: bytes) -> set[str]:
                             if wi.type == "with_item":
                                 alias = wi.child_by_field_name("alias")
                                 _python_collect_assignment_targets(alias, source, bound)
+                                for sub in wi.children:
+                                    if sub.type == "as_pattern":
+                                        _python_collect_assignment_targets(
+                                            sub.child_by_field_name("alias"), source, bound
+                                        )
+            elif t == "except_clause":
+                for sub in child.children:
+                    if sub.type == "as_pattern":
+                        _python_collect_assignment_targets(
+                            sub.child_by_field_name("alias"), source, bound
+                        )
             elif t == "named_expression":  # walrus :=
                 _python_collect_assignment_targets(
                     child.child_by_field_name("name"), source, bound
@@ -12650,7 +12661,9 @@ def _extract_generic(
         the name straight through. ``loc_node`` supplies the source line.
         """
         ref_nid = None
-        if config.ts_module in ("tree_sitter_javascript", "tree_sitter_typescript"):
+        if config.ts_module in (
+            "tree_sitter_javascript", "tree_sitter_typescript", "tree_sitter_python"
+        ):
             # A nested function in scope wins over the file-wide name map, the
             # same lookup the direct-call path does.
             curr_scope = scope_nid
@@ -12658,7 +12671,11 @@ def _extract_generic(
                 ref_nid = lexical_nids_by_scope.get(curr_scope, {}).get(ident_name)
                 curr_scope = scope_parents.get(curr_scope)
         if ref_nid is None:
-            ref_nid = label_to_nid.get(ident_name)
+            candidate = label_to_nid.get(ident_name)
+            # Keep another function's lexically nested helper out of file-wide
+            # indirect lookup in Python (`label_to_nid.setdefault` seeds it).
+            if not (config.ts_module == "tree_sitter_python" and candidate in scope_parents):
+                ref_nid = candidate
         # Defer to the cross-file resolver when the name is not defined in this file
         # (`from .h import fn`), or resolves to an import-surfaced FOREIGN symbol whose
         # definition (and callability) lives in another file (JS/TS named imports map
@@ -14567,13 +14584,28 @@ def _extract_generic(
             closure = body.parent
             if closure is not None:
                 closure_locals_by_body[id(body)] = _js_enclosing_bound_names(closure, source)
+    def _python_enclosing_bound_names(caller_nid: str) -> set[str]:
+        bound: set[str] = set()
+        seen: set[str] = set()
+        anc = scope_parents.get(caller_nid)
+        while anc is not None and anc not in seen:
+            seen.add(anc)
+            bound |= local_bound_names.get(anc, set())
+            anc = scope_parents.get(anc)
+        return bound
+
     for caller_nid, body_node in function_bodies:
+        extra = (
+            frozenset(closure_locals_by_body.get(id(body_node), ()))
+            | frozenset(java_local_names_by_body.get(id(body_node), ()))
+        )
+        if config.ts_module == "tree_sitter_python" and caller_nid in scope_parents:
+            extra = extra | frozenset(_python_enclosing_bound_names(caller_nid))
         walk_calls(
             body_node,
             caller_nid,
             receiver_types_by_body.get(id(body_node)),
-            frozenset(closure_locals_by_body.get(id(body_node), ()))
-            | frozenset(java_local_names_by_body.get(id(body_node), ())),
+            extra,
         )
 
     # #1356: walk property/field initializers (collected above). walk_calls
