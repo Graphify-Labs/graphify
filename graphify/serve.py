@@ -3173,16 +3173,19 @@ def _shortest_path_text(G: nx.Graph, arguments: dict) -> str:
         datas = fwd or bwd
         hop_datas.append(datas)
         forward = bool(fwd)
-        rels = sorted({d.get("relation") for d in datas if d.get("relation")})
+        rels = sorted({str(d.get("relation")) for d in datas if d.get("relation")})
         rel = "/".join(rels) if rels else "related"
         confs = sorted({_confidence_tag(e) for d in datas for e in edge_evidence(d) if e.get("confidence")})
         conf_str = f" [{'/'.join(confs)}]" if confs else ""
         if i == 0:
-            segments.append(G.nodes[u].get("label", u))
+            raw_u = G.nodes[u].get("label")
+            segments.append(str(u) if raw_u is None or raw_u == "" else str(raw_u))
+        raw_v = G.nodes[v].get("label")
+        v_label = str(v) if raw_v is None or raw_v == "" else str(raw_v)
         if forward:
-            segments.append(f"--{rel}{conf_str}--> {G.nodes[v].get('label', v)}")
+            segments.append(f"--{rel}{conf_str}--> {v_label}")
         else:
-            segments.append(f"<--{rel}{conf_str}-- {G.nodes[v].get('label', v)}")
+            segments.append(f"<--{rel}{conf_str}-- {v_label}")
     prefix = ("\n".join(warnings) + "\n") if warnings else ""
     summary = _path_confidence_line(hop_datas)
     if n_routes > 1 and summary:
