@@ -2613,7 +2613,57 @@ def _ts_heritage_clause_entries(clause_node, source: bytes) -> list[str]:
                 out.append(text)
     return out
 
-def _ts_collect_type_refs(node, source: bytes, generic: bool, out: list[tuple[str, str]]) -> None:
+_TS_GENERIC_DECL_TYPES = frozenset({
+    "class_declaration",
+    "abstract_class_declaration",
+    "class",
+    "interface_declaration",
+    "method_definition",
+    "method_signature",
+    "abstract_method_signature",
+    "function_declaration",
+    "function_signature",
+    "function_expression",
+    "arrow_function",
+    "type_alias_declaration",
+})
+
+
+def _ts_collect_type_param_names(decl_node, source: bytes) -> set[str]:
+    names: set[str] = set()
+    for child in decl_node.children:
+        if child.type != "type_parameters":
+            continue
+        for param in child.children:
+            if param.type != "type_parameter":
+                continue
+            name_node = param.child_by_field_name("name")
+            if name_node is None:
+                name_node = next((c for c in param.children if c.type == "type_identifier"), None)
+            if name_node is not None:
+                name = _read_text(name_node, source).strip()
+                if name:
+                    names.add(name)
+    return names
+
+
+def _ts_type_parameters_in_scope(node, source: bytes) -> frozenset[str]:
+    names: set[str] = set()
+    cur = node
+    while cur is not None:
+        if cur.type in _TS_GENERIC_DECL_TYPES:
+            names.update(_ts_collect_type_param_names(cur, source))
+        cur = cur.parent
+    return frozenset(names)
+
+
+def _ts_collect_type_refs(
+    node,
+    source: bytes,
+    generic: bool,
+    out: list[tuple[str, str]],
+    skip: frozenset[str] = frozenset(),
+) -> None:
     """Walk a TS type annotation tree; append (name, role) tuples.
 
     role is 'type' for the outermost type position and 'generic_arg' for entries
@@ -2625,11 +2675,11 @@ def _ts_collect_type_refs(node, source: bytes, generic: bool, out: list[tuple[st
     if t == "type_annotation":
         for c in node.children:
             if c.is_named:
-                _ts_collect_type_refs(c, source, generic, out)
+                _ts_collect_type_refs(c, source, generic, out, skip)
         return
     if t in ("type_identifier", "identifier"):
         name = _read_text(node, source)
-        if name and name not in _JS_PRIMITIVE_TYPES:
+        if name and name not in _JS_PRIMITIVE_TYPES and name not in skip:
             out.append((name, "generic_arg" if generic else "type"))
         return
     if t == "nested_type_identifier":
@@ -2641,25 +2691,27 @@ def _ts_collect_type_refs(node, source: bytes, generic: bool, out: list[tuple[st
         name_node = node.child_by_field_name("name")
         if name_node is not None:
             text = _read_text(name_node, source).rsplit(".", 1)[-1]
-            if text and text not in _JS_PRIMITIVE_TYPES:
+            unqualified = name_node.type != "nested_type_identifier"
+            if text and text not in _JS_PRIMITIVE_TYPES and not (unqualified and text in skip):
                 out.append((text, "generic_arg" if generic else "type"))
         else:
             for c in node.children:
                 if c.type in ("type_identifier", "nested_type_identifier"):
                     text = _read_text(c, source).rsplit(".", 1)[-1]
-                    if text and text not in _JS_PRIMITIVE_TYPES:
+                    unqualified = c.type == "type_identifier"
+                    if text and text not in _JS_PRIMITIVE_TYPES and not (unqualified and text in skip):
                         out.append((text, "generic_arg" if generic else "type"))
                     break
         for c in node.children:
             if c.type == "type_arguments":
                 for sub in c.children:
                     if sub.is_named:
-                        _ts_collect_type_refs(sub, source, True, out)
+                        _ts_collect_type_refs(sub, source, True, out, skip)
         return
     if node.is_named:
         for c in node.children:
             if c.is_named:
-                _ts_collect_type_refs(c, source, generic, out)
+                _ts_collect_type_refs(c, source, generic, out, skip)
 
 def _ts_walk_class_members(class_node, source: bytes, path: Path, class_nid: str,
                             facts: _SymbolResolutionFacts) -> None:
@@ -2710,6 +2762,7 @@ def _ts_walk_class_members(class_node, source: bytes, path: Path, class_nid: str
     if body is None:
         return
 
+    class_skip = _ts_type_parameters_in_scope(class_node, source)
     for member in body.children:
         m_line = member.start_point[0] + 1
         if member.type in ("method_definition", "method_signature", "abstract_method_signature"):
@@ -2718,6 +2771,7 @@ def _ts_walk_class_members(class_node, source: bytes, path: Path, class_nid: str
                 continue
             method_name = _read_text(name_node, source)
             method_nid = _make_id(class_nid, method_name)
+            method_skip = _ts_type_parameters_in_scope(member, source)
             params = member.child_by_field_name("parameters")
             if params is not None:
                 for p in params.children:
@@ -2727,7 +2781,7 @@ def _ts_walk_class_members(class_node, source: bytes, path: Path, class_nid: str
                     if type_anno is None:
                         continue
                     refs: list[tuple[str, str]] = []
-                    _ts_collect_type_refs(type_anno, source, False, refs)
+                    _ts_collect_type_refs(type_anno, source, False, refs, method_skip)
                     for name, role in refs:
                         ctx = "generic_arg" if role == "generic_arg" else "parameter_type"
                         facts.uses.append(
@@ -2736,7 +2790,7 @@ def _ts_walk_class_members(class_node, source: bytes, path: Path, class_nid: str
             return_type = member.child_by_field_name("return_type")
             if return_type is not None:
                 refs = []
-                _ts_collect_type_refs(return_type, source, False, refs)
+                _ts_collect_type_refs(return_type, source, False, refs, method_skip)
                 for name, role in refs:
                     ctx = "generic_arg" if role == "generic_arg" else "return_type"
                     facts.uses.append(
@@ -2751,7 +2805,7 @@ def _ts_walk_class_members(class_node, source: bytes, path: Path, class_nid: str
             if type_anno is None:
                 continue
             refs = []
-            _ts_collect_type_refs(type_anno, source, False, refs)
+            _ts_collect_type_refs(type_anno, source, False, refs, class_skip)
             for name, role in refs:
                 ctx = "generic_arg" if role == "generic_arg" else "field"
                 facts.uses.append(
