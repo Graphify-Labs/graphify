@@ -418,10 +418,15 @@ def write_graph_json_atomic(path: "str | Path", obj: dict) -> None:
     and hyperedges by their canonical record, with one element per line and a
     trailing newline. Nested records stay compact.
     """
-    if not graph_json_lines_enabled():
-        write_json_atomic(path, obj, compact=True)
+    _write_configured_graph_json(path, obj)
+
+
+def _write_configured_graph_json(path: "str | Path", obj: dict) -> None:
+    """Select the configured graph layout and write it atomically."""
+    if graph_json_lines_enabled():
+        write_text_atomic(path, _graph_json_lines_text(obj))
         return
-    write_text_atomic(path, _graph_json_lines_text(obj))
+    write_json_atomic(path, obj, compact=True)
 
 # Directory segments that, when they appear as a whole path component, mark the
 # whole path as a test location. Matched against path *segments* (not raw
