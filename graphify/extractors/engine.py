@@ -14328,22 +14328,10 @@ def _extract_generic(
                         and not is_member_call
                         and callee_name in (local_bound_names.get(caller_nid, frozenset()) | extra_locals)
                     )
-                    # Shadowed by a function-local import, with a same-named
-                    # definition elsewhere in this very file: that same-file
-                    # twin cannot be the target, but nothing here knows the
-                    # import's own, so the call is dropped rather than risk
-                    # the global cross-file pass falling back to the twin's
-                    # label by coincidence (#5421). A callee with no same-file
-                    # twin has nothing to wrongly fall back to, so it is left
-                    # to resolve normally (including through a nearer import
-                    # that does name a real cross-file target, #5418).
-                    is_py_import_shadowed = (
-                        config.ts_module == "tree_sitter_python"
-                        and not is_member_call
-                        and callee_name in label_to_nid
-                        and _python_call_shadowed_by_local_import(node, callee_name, source)
-                    )
-                    if not is_py_local_data and not is_py_import_shadowed:
+                    # Preserve the raw call for the corpus binding resolver;
+                    # it constrains local imports to their actual target and
+                    # must not fall back to a same-named local definition.
+                    if not is_py_local_data:
                         # Callee not in this file — save for cross-file resolution in extract()
                         rc_entry = {
                             "caller_nid": caller_nid,

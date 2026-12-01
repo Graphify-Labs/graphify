@@ -166,6 +166,87 @@ def _python_proven_module_calls(source: bytes) -> set[tuple[str, str]]:
     return evidence
 
 
+def _python_proven_later_import_calls(source: bytes, earlier: set[tuple[str, str]]) -> dict[tuple[str, str], list[tuple[int, str, str]]]:
+    """Recognise a bounded second activation after an explicit import.
+
+    The import and calls may be separated by simple constant assignments,
+    and the previous local target must have a side-effect-free, constant body.
+    More complicated execution is left unresolved rather than guessed.
+    """
+    import ast
+
+    try:
+        root = ast.parse(source)
+    except (SyntaxError, ValueError):
+        return {}
+    definitions = {node.name: node for node in root.body if isinstance(node, ast.FunctionDef)}
+    result = {}
+    for caller, target in earlier:
+        caller_definition = definitions.get(caller)
+        if caller_definition is None:
+            continue
+        caller_body = caller_definition.body
+        if caller_body and isinstance(caller_body[0], ast.Expr) and isinstance(caller_body[0].value, ast.Constant) and isinstance(caller_body[0].value.value, str):
+            caller_body = caller_body[1:]
+        caller_expression = caller_body[0] if len(caller_body) == 1 else None
+        caller_call = caller_expression.value if isinstance(caller_expression, (ast.Expr, ast.Return)) else None
+        if (not isinstance(caller_call, ast.Call)
+                or any(not isinstance(argument, ast.Constant) for argument in caller_call.args)
+                or any(keyword.arg is None or not isinstance(keyword.value, ast.Constant)
+                       for keyword in caller_call.keywords)):
+            continue
+        def harmless(statement):
+            if isinstance(statement, ast.Pass):
+                return True
+            if isinstance(statement, ast.Expr) and isinstance(statement.value, ast.Constant):
+                return True
+            if isinstance(statement, ast.Assign) and isinstance(statement.value, ast.Constant):
+                return all(isinstance(item, ast.Name) and item.id not in (caller, target)
+                           for item in statement.targets)
+            return False
+
+        def direct_activation(statement):
+            return (isinstance(statement, ast.Expr) and isinstance(statement.value, ast.Call)
+                    and isinstance(statement.value.func, ast.Name) and statement.value.func.id == caller
+                    and not statement.value.args and not statement.value.keywords)
+
+        original = definitions.get(target)
+        if original is None or original.decorator_list or original.args.defaults or any(original.args.kw_defaults):
+            continue
+        body = original.body
+        if body and isinstance(body[0], ast.Expr) and isinstance(body[0].value, ast.Constant) and isinstance(body[0].value.value, str):
+            body = body[1:]
+        if len(body) != 1 or not (isinstance(body[0], ast.Pass) or
+                                  isinstance(body[0], ast.Return) and isinstance(body[0].value, ast.Constant)):
+            continue
+        for index, statement in enumerate(root.body[:-1]):
+            if not isinstance(statement, ast.ImportFrom) or index == 0:
+                continue
+            aliases = [alias for alias in statement.names if (alias.asname or alias.name) == target]
+            if len(aliases) != 1:
+                continue
+            if any((alias.asname or alias.name) == caller for alias in statement.names):
+                continue
+            previous_index = index - 1
+            safe_activations = 0
+            while previous_index >= 0 and (harmless(root.body[previous_index]) or direct_activation(root.body[previous_index])):
+                safe_activations += int(direct_activation(root.body[previous_index]))
+                previous_index -= 1
+            if not safe_activations:
+                continue
+            previous_calls = [node for node in root.body[:index]
+                              if isinstance(node, ast.Expr) and isinstance(node.value, ast.Call)
+                              and isinstance(node.value.func, ast.Name) and node.value.func.id == caller]
+            if len(previous_calls) != safe_activations:
+                continue
+            next_index = index + 1
+            while next_index < len(root.body) and harmless(root.body[next_index]):
+                next_index += 1
+            if next_index < len(root.body) and direct_activation(root.body[next_index]):
+                result.setdefault((caller, target), []).append((statement.level, statement.module or "", aliases[0].name))
+    return result
+
+
 def _python_module_binding_kinds(source: bytes, *, include_lines: bool = False):
     """Conservatively classify final module bindings without entering inner scopes."""
     import ast

@@ -15,7 +15,7 @@ from graphify.extractors.base import (  # noqa: F401
 )
 from graphify.extractors.python_scope import (
     _python_lambda_parameter_shadows, _python_module_binding_kinds, _python_param_shadow_checker,
-    _python_proven_module_calls,
+    _python_proven_later_import_calls, _python_proven_module_calls,
 )
 from graphify.extractors.typescript_tags import _TS_TYPED_TAG_END_RE, mask_ts_tag_type_arguments
 from graphify.ids import normalize_id
@@ -1914,6 +1914,17 @@ def _apply_symbol_resolution_facts(
             if resolved in symbol_nodes and resolved not in member_symbol_keys:
                 return resolved
         return key
+
+    # Proven Python activations bind the import active at that particular call,
+    # including imports subsequently rebound. Follow package re-exports with the
+    # same origin resolver used for ordinary imported symbol uses.
+    for call in raw_calls or ():
+        if not call.pop("_python_follow_reexports", False):
+            continue
+        imported, module, target_file = call["_python_import_binding"]
+        if target_file is not None:
+            origin_path, origin_name = resolve_exported_origin(Path(target_file), imported)
+            call["_python_import_binding"] = (origin_name, module, str(origin_path))
 
     def exported_candidates(
         key: tuple[Path, str], seen: frozenset[tuple[Path, str]], *, values_only: bool = False,
@@ -4317,6 +4328,7 @@ def _collect_python_symbol_resolution_facts(
             continue
         source, root_node = parsed
         proven_module_calls = _python_proven_module_calls(source)
+        proven_later_import_calls = _python_proven_later_import_calls(source, proven_module_calls)
         module_bindings, module_binding_lines, module_binding_offsets = _python_module_binding_kinds(source, include_lines=True)
         for name, kind in module_bindings.items():
             if kind == "import" and name in module_binding_offsets:
@@ -4729,6 +4741,24 @@ def _collect_python_symbol_resolution_facts(
                 containing = [(owner, body) for owner, body in top_level_bodies
                               if site and body.start_byte <= site[0] < body.end_byte]
                 owner = min(containing, key=lambda item: item[1].end_byte - item[1].start_byte)[0] if containing else None
+                declaration = min(containing, key=lambda item: item[1].end_byte - item[1].start_byte)[1].parent if containing else None
+                name = declaration.child_by_field_name("name") if declaration is not None else None
+                source_name = _read_text(name, source) if name is not None else None
+                proven_local = (declaration is not None and declaration.parent is not None
+                                and declaration.parent.type == "module"
+                                and (source_name, call.get("callee")) in proven_module_calls)
+                if proven_local:
+                    call.pop("_ambiguous_python_import", None)
+                    for level, module, imported in proven_later_import_calls.get((source_name, call.get("callee")), ()):
+                        target = _resolve_python_module_path(module, path, root, level)
+                        later_call = dict(call)
+                        later_call["_python_import_binding"] = (
+                            imported, module if level == 0 else "", str(target) if target is not None else None)
+                        later_call["_python_follow_reexports"] = True
+                        if raw_calls is not None:
+                            raw_calls.append(later_call)
+                    call["_python_import_binding"] = (call["callee"], "", str(_resolve_cached(path)))
+                    continue
                 is_global = (owner is not None and call.get("callee") in
                              facts.python_scope_globals.get((_resolve_cached(path), owner), set()))
                 events = facts.python_scope_events.get((_resolve_cached(path), owner, call.get("callee")), ())
@@ -4741,6 +4771,7 @@ def _collect_python_symbol_resolution_facts(
                         if kind == "import" and len(matching) == 1 and matching[0][4] == "certain":
                             call.pop("_ambiguous_python_import", None)
                             call["_python_import_binding"] = matching[0][2]
+                            call["_python_follow_reexports"] = True
                         else:
                             call["_ambiguous_python_import"] = True
                         continue
@@ -4767,6 +4798,7 @@ def _collect_python_symbol_resolution_facts(
                                 if kind == "import" and len(matching) == 1:
                                     call.pop("_ambiguous_python_import", None)
                                     call["_python_import_binding"] = matching[0][2]
+                                    call["_python_follow_reexports"] = True
                                 else:
                                     call["_ambiguous_python_import"] = True
                             handled = True
@@ -4790,6 +4822,7 @@ def _collect_python_symbol_resolution_facts(
                     else:
                         call.pop("_ambiguous_python_import", None)
                         call["_python_import_binding"] = local_match[2]
+                        call["_python_follow_reexports"] = True
                     continue
                 if module_bindings.get(call.get("callee")) in ("dynamic", "ambiguous"):
                     declaration = min(containing, key=lambda item: item[1].end_byte - item[1].start_byte)[1].parent if containing else None
@@ -4813,12 +4846,19 @@ def _collect_python_symbol_resolution_facts(
                     if not is_global and scopes and (not site or any(start <= site[0] < end for start, end in scopes)):
                         continue  # A nearer import shadows the module binding.
                     call["_python_import_binding"] = imported_names[call["callee"]]
+                    call["_python_follow_reexports"] = True
 
         param_shadowed = _python_param_shadow_checker(source)
         for source_id, body in top_level_bodies:
             for node in _walk_python_own_scope(body):
                 imported_name = _python_call_identifier(node, source)
                 if imported_name is None:
+                    continue
+                declaration = body.parent
+                name = declaration.child_by_field_name("name") if declaration is not None else None
+                if (declaration is not None and declaration.parent is not None
+                        and declaration.parent.type == "module" and name is not None
+                        and (_read_text(name, source), imported_name) in proven_module_calls):
                     continue
                 # A parameter named like an import hides it (#5418).
                 if (param_shadowed(node, imported_name)

@@ -396,6 +396,67 @@ def test_module_call_before_later_import_does_not_resolve_future_target(tmp_path
     assert not any(dst == "actual()" and source_file.endswith("helper.py") for _, dst, source_file, _ in targets)
 
 
+def test_module_activation_before_import_retains_prior_local_binding(tmp_path):
+    caller, helper = tmp_path / "caller.py", tmp_path / "helper.py"
+    caller.write_text("def shadow(): pass\ndef first(): shadow()\nfirst()\n"
+                      "from helper import actual as shadow\ndef later(): shadow()\n")
+    helper.write_text("def actual(): pass\n")
+    targets = call_targets(extract([caller, helper], root=tmp_path, cache_root=tmp_path, parallel=False))
+    assert any(src == "first()" and dst == "shadow()" and rel == "calls" for src, dst, _, rel in targets)
+    assert not any(src == "first()" and dst == "actual()" for src, dst, _, _ in targets)
+    assert any(src == "later()" and dst == "actual()" and rel == "calls" for src, dst, _, rel in targets)
+
+
+@pytest.mark.parametrize("separator", ["", "marker = 0\n"])
+def test_module_activations_on_both_sides_of_import_retain_both_targets(tmp_path, separator):
+    caller, helper = tmp_path / "caller.py", tmp_path / "helper.py"
+    caller.write_text("def shadow(): pass\ndef first(): shadow()\nfirst()\n"
+                      "from helper import actual as shadow\n" + separator + "first()\n")
+    helper.write_text("def actual(): pass\n")
+    targets = call_targets(extract([caller, helper], root=tmp_path, cache_root=tmp_path, parallel=False))
+    assert {(src, dst, rel) for src, dst, _, rel in targets if src == "first()"} >= {
+        ("first()", "shadow()", "calls"), ("first()", "actual()", "calls")}
+
+
+def test_unknown_earlier_effect_does_not_prove_later_import_activation(tmp_path):
+    caller, helper = tmp_path / "caller.py", tmp_path / "helper.py"
+    caller.write_text("def shadow():\n global first\n first = lambda: None\n"
+                      "def first(): shadow()\nfirst()\n"
+                      "from helper import actual as shadow\nfirst()\n")
+    helper.write_text("def actual(): pass\n")
+    targets = call_targets(extract([caller, helper], root=tmp_path, cache_root=tmp_path, parallel=False))
+    assert any(src == "first()" and dst == "shadow()" for src, dst, _, _ in targets)
+    assert not any(src == "first()" and dst == "actual()" for src, dst, _, _ in targets)
+
+
+def test_later_import_does_not_retarget_an_earlier_activation(tmp_path):
+    caller, helper, other = tmp_path / "caller.py", tmp_path / "helper.py", tmp_path / "other.py"
+    caller.write_text("def shadow(): pass\ndef first(): shadow()\nfirst()\n"
+                      "from helper import actual as shadow\nfirst()\n"
+                      "from other import alternate as shadow\n")
+    helper.write_text("def actual(): pass\n")
+    other.write_text("def alternate(): pass\n")
+    targets = call_targets(extract([caller, helper, other], root=tmp_path, cache_root=tmp_path, parallel=False))
+    assert {(src, dst, rel) for src, dst, _, rel in targets if src == "first()"} == {
+        ("first()", "shadow()", "calls"), ("first()", "actual()", "calls")}
+
+
+def test_module_activation_targets_survive_incremental_rebuild(tmp_path):
+    caller, helper = tmp_path / "caller.py", tmp_path / "helper.py"
+    caller.write_text("def shadow(): pass\ndef first(): shadow()\nfirst()\n"
+                      "from helper import actual as shadow\nfirst()\n")
+    helper.write_text("def actual(): pass\n")
+    for changed in (None, [helper]):
+        if changed:
+            helper.write_text("def actual():\n return 1\n")
+        assert _rebuild_code(tmp_path, changed_paths=changed, incremental=changed is not None,
+                             no_cluster=True, acquire_lock=False)
+        graph = json.loads((tmp_path / "graphify-out/graph.json").read_text())
+        targets = call_targets(graph)
+        assert {(src, dst, rel) for src, dst, _, rel in targets if src == "first()"} >= {
+            ("first()", "shadow()", "calls"), ("first()", "actual()", "calls")}
+
+
 def test_lambda_parameter_never_calls_same_named_module_import(tmp_path):
     caller, helper = tmp_path / "caller.py", tmp_path / "helper.py"
     caller.write_text("from helper import actual as cb\ndef caller(): return lambda cb: cb()\n")
@@ -739,6 +800,16 @@ def test_returned_lambda_alias_uses_binding_at_escape(tmp_path):
     assert any(src == 'outer()' and dst == 'actual()' and rel == 'calls' for src, dst, _, rel in targets)
 
 
+def test_returned_lambda_keeps_function_local_import_with_same_named_twin(tmp_path):
+    caller, helper = tmp_path / 'caller.py', tmp_path / 'helper.py'
+    caller.write_text('def shadow(): pass\ndef first():\n from helper import actual as shadow\n'
+                      ' return lambda: shadow()\n')
+    helper.write_text('def actual(): pass\n')
+    targets = call_targets(extract([caller, helper], root=tmp_path, cache_root=tmp_path, parallel=False))
+    assert any(src == 'first()' and dst == 'actual()' and rel == 'calls' for src, dst, _, rel in targets)
+    assert not any(src == 'first()' and dst == 'shadow()' for src, dst, _, _ in targets)
+
+
 def test_different_branch_imports_do_not_create_certain_join(tmp_path):
     caller, helper, other = tmp_path / 'caller.py', tmp_path / 'helper.py', tmp_path / 'other.py'
     caller.write_text('def caller(flag):\n if flag:\n  from helper import actual as cb\n'
@@ -784,3 +855,108 @@ def test_returned_lambda_alias_survives_deletion_of_original(tmp_path):
     helper.write_text('def actual(): pass\n')
     targets = call_targets(extract([caller, helper], root=tmp_path, cache_root=tmp_path, parallel=False))
     assert any(src == 'outer()' and dst == 'actual()' and rel == 'calls' for src, dst, _, rel in targets)
+
+
+def test_later_dynamic_binding_preserves_prior_import_activation(tmp_path):
+    caller, helper = tmp_path / 'caller.py', tmp_path / 'helper.py'
+    caller.write_text('def shadow(): pass\ndef first(): shadow()\nfirst()\n'
+                      'from helper import actual as shadow\nfirst()\nshadow = None\n')
+    helper.write_text('def actual(): pass\n')
+    targets = call_targets(extract([caller, helper], root=tmp_path, cache_root=tmp_path, parallel=False))
+    assert any(src == 'first()' and dst == 'shadow()' for src, dst, _, _ in targets)
+    assert any(src == 'first()' and dst == 'actual()' for src, dst, _, _ in targets)
+
+
+def test_later_import_activation_follows_package_reexport(tmp_path):
+    caller = tmp_path / 'caller.py'
+    package = tmp_path / 'pkg'
+    package.mkdir()
+    init, implementation = package / '__init__.py', package / 'impl.py'
+    caller.write_text('def shadow(): pass\ndef first(): shadow()\nfirst()\n'
+                      'from pkg import actual as shadow\nfirst()\n')
+    init.write_text('from .impl import actual\n')
+    implementation.write_text('def actual(): pass\n')
+    targets = call_targets(extract([caller, init, implementation], root=tmp_path, cache_root=tmp_path, parallel=False))
+    assert any(src == 'first()' and dst == 'shadow()' for src, dst, _, _ in targets)
+    assert any(src == 'first()' and dst == 'actual()' and file.endswith('impl.py')
+               for src, dst, file, _ in targets)
+
+
+def test_import_rebinding_caller_does_not_invent_later_activation(tmp_path):
+    caller, helper = tmp_path / 'caller.py', tmp_path / 'helper.py'
+    caller.write_text('def shadow(): pass\ndef first(): shadow()\nfirst()\n'
+                      'from helper import actual as shadow, replacement as first\nfirst()\n')
+    helper.write_text('def actual(): pass\ndef replacement(): pass\n')
+    targets = call_targets(extract([caller, helper], root=tmp_path, cache_root=tmp_path, parallel=False))
+    assert any(src == 'first()' and dst == 'shadow()' for src, dst, _, _ in targets)
+    assert not any(src == 'first()' and dst == 'actual()' for src, dst, _, _ in targets)
+
+
+def test_function_local_relative_import_resolves_actual_target(tmp_path):
+    package = tmp_path / 'pkg'
+    package.mkdir()
+    init, caller, helper = package / '__init__.py', package / 'caller.py', package / 'helper.py'
+    init.write_text('')
+    caller.write_text('def shadow(): pass\ndef caller():\n from .helper import actual as shadow\n shadow()\n')
+    helper.write_text('def actual(): pass\n')
+    targets = call_targets(extract([init, caller, helper], root=tmp_path, cache_root=tmp_path, parallel=False))
+    assert any(src == 'caller()' and dst == 'actual()' for src, dst, _, _ in targets)
+    assert not any(src == 'caller()' and dst == 'shadow()' for src, dst, _, _ in targets)
+
+
+def test_lambda_default_calls_validator_in_enclosing_scope(tmp_path):
+    caller = tmp_path / 'caller.py'
+    caller.write_text('def validator(): pass\ndef factory():\n return lambda value=validator(): value\n')
+    targets = call_targets(extract([caller], root=tmp_path, cache_root=tmp_path, parallel=False))
+    assert any(src == 'factory()' and dst == 'validator()' and rel == 'calls' for src, dst, _, rel in targets)
+
+
+def test_returned_lambda_local_import_follows_package_reexport(tmp_path):
+    caller = tmp_path / 'caller.py'
+    package = tmp_path / 'pkg'
+    package.mkdir()
+    init, implementation = package / '__init__.py', package / 'impl.py'
+    caller.write_text('def shadow(): pass\ndef first():\n from pkg import actual as shadow\n return lambda: shadow()\n')
+    init.write_text('from .impl import actual\n')
+    implementation.write_text('def actual(): pass\n')
+    targets = call_targets(extract([caller, init, implementation], root=tmp_path, cache_root=tmp_path, parallel=False))
+    assert any(src == 'first()' and dst == 'actual()' and file.endswith('impl.py')
+               for src, dst, file, _ in targets)
+    assert not any(src == 'first()' and dst == 'shadow()' for src, dst, _, _ in targets)
+
+
+def test_repeated_safe_local_activations_preserve_later_import(tmp_path):
+    caller, helper = tmp_path / 'caller.py', tmp_path / 'helper.py'
+    caller.write_text('def shadow(): pass\ndef first(): shadow()\nfirst()\nfirst()\n'
+                      'from helper import actual as shadow\nfirst()\n')
+    helper.write_text('def actual(): pass\n')
+    targets = call_targets(extract([caller, helper], root=tmp_path, cache_root=tmp_path, parallel=False))
+    assert any(src == 'first()' and dst == 'shadow()' for src, dst, _, _ in targets)
+    assert any(src == 'first()' and dst == 'actual()' for src, dst, _, _ in targets)
+
+
+def test_argument_effect_does_not_prove_later_import_activation(tmp_path):
+    caller, helper = tmp_path / 'caller.py', tmp_path / 'helper.py'
+    caller.write_text('def shadow(value): pass\ndef rebind():\n global first\n first = lambda: None\n'
+                      'def first(): shadow(rebind())\nfirst()\nfrom helper import actual as shadow\nfirst()\n')
+    helper.write_text('def actual(value): pass\n')
+    targets = call_targets(extract([caller, helper], root=tmp_path, cache_root=tmp_path, parallel=False))
+    assert not any(src == 'first()' and dst == 'actual()' for src, dst, _, _ in targets)
+
+
+def test_literal_arguments_preserve_later_import_activation(tmp_path):
+    caller, helper = tmp_path / 'caller.py', tmp_path / 'helper.py'
+    caller.write_text('def shadow(value): pass\ndef first(): shadow(1)\nfirst()\n'
+                      'from helper import actual as shadow\nfirst()\n')
+    helper.write_text('def actual(value): pass\n')
+    targets = call_targets(extract([caller, helper], root=tmp_path, cache_root=tmp_path, parallel=False))
+    assert any(src == 'first()' and dst == 'shadow()' for src, dst, _, _ in targets)
+    assert any(src == 'first()' and dst == 'actual()' for src, dst, _, _ in targets)
+
+
+def test_returned_lambda_import_alias_named_like_builtin(tmp_path):
+    caller, helper = tmp_path / 'caller.py', tmp_path / 'helper.py'
+    caller.write_text('from helper import open as callback\ndef factory(): return lambda: callback()\n')
+    helper.write_text('def open(): pass\n')
+    targets = call_targets(extract([caller, helper], root=tmp_path, cache_root=tmp_path, parallel=False))
+    assert any(src == 'factory()' and dst == 'open()' for src, dst, _, _ in targets)
