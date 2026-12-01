@@ -377,6 +377,7 @@ def _deleted_import_partners(
 # A file with one of these stems is imported by its directory (`./lib` for
 # `lib/index.ts`, `pkg.mod` for `pkg/mod/__init__.py`, `mod m` for `m/mod.rs`).
 _DIRECTORY_MODULE_STEMS = frozenset({"index", "__init__", "mod"})
+_TS_DECLARATION_SUFFIXES = frozenset({".ts", ".mts", ".cts"})
 
 
 def _added_import_partners(
@@ -432,8 +433,12 @@ def _added_import_partners(
     names: set[str] = set()
     for key in have - stored_sources:
         path = Path(key)
-        directory = path.suffix.lower() == ".go" or path.stem in _DIRECTORY_MODULE_STEMS
-        for part in ((path.stem, path.parent.name) if directory else (path.stem,)):
+        stem = path.stem
+        # `./api` resolves to `api.d.ts` too: its module name is `api`, not `api.d`.
+        if path.suffix.lower() in _TS_DECLARATION_SUFFIXES and stem.lower().endswith(".d"):
+            stem = stem[:-2]
+        directory = path.suffix.lower() == ".go" or stem in _DIRECTORY_MODULE_STEMS
+        for part in ((stem, path.parent.name) if directory else (stem,)):
             name = make_id(part)
             if name:
                 names.add(name)

@@ -69,6 +69,14 @@ _CASES = {
         },
         {"app/m.ts": "export function m() { return 1; }\n"},
     ),
+    "typescript-declaration": (
+        {"app.ts": "import { A } from './api';\nexport function main(): A { return { x: 1 }; }\n"},
+        {"api.d.ts": "export interface A { x: number }\n"},
+    ),
+    "typescript-declaration-index": (
+        {"app.ts": "import { A } from './types';\nexport function main(): A { return { x: 1 }; }\n"},
+        {"types/index.d.ts": "export interface A { x: number }\n"},
+    ),
     "typescript-index": (
         {"app.ts": "import { x } from './lib';\nexport function main() { return x(); }\n"},
         {"lib/index.ts": "export function x() { return 1; }\n"},
