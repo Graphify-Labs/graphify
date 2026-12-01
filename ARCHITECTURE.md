@@ -121,6 +121,9 @@ Semantic cache writes can recover the source of an unattributed edge
 when both endpoints have unique provenance in the same file. Normal
 file scope and dangling-reference checks still apply.
 
+Semantic file-mention folding and saved-graph loss checks use a basename
+and path-suffix index. Ambiguous labels remain unresolved.
+
 ## Extraction output schema
 
 `extracted_sources` authorizes replacement only for successful AST extractions
