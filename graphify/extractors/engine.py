@@ -113,7 +113,64 @@ _PYTHON_DECORATOR_NOISE = frozenset({
 # read-semantics; the decorator-edge path mirrors it here.
 _PYTHON_PROPERTY_ACCESSOR_SUFFIXES = (".setter", ".getter", ".deleter")
 
-def _python_collect_type_refs(node, source: bytes, generic: bool, out: list[tuple[str, str]]) -> None:
+def _collect_python_type_param_names(tp_node, source: bytes, names: set[str]) -> None:
+    """Extract declared PEP 695 type-parameter identifiers from a `type_parameter` list."""
+    if tp_node is None:
+        return
+    for child in tp_node.children:
+        node = child
+        if node.type == "type":
+            node = next((c for c in node.children if c.is_named), None)
+            if node is None:
+                continue
+        nt = node.type
+        if nt == "identifier":
+            name = _read_text(node, source)
+            if name:
+                names.add(name)
+        elif nt in ("constrained_type", "default_type"):
+            first = next((c for c in node.children if c.is_named), None)
+            if first is not None and first.type == "type":
+                first = next((c for c in first.children if c.is_named), None)
+            if first is not None and first.type == "identifier":
+                name = _read_text(first, source)
+                if name:
+                    names.add(name)
+        elif nt in ("splat_type", "dictionary_splat_type"):
+            ident = next((c for c in node.children if c.type == "identifier"), None)
+            if ident is not None:
+                name = _read_text(ident, source)
+                if name:
+                    names.add(name)
+
+
+def _python_type_parameters_in_scope(node, source: bytes) -> frozenset[str]:
+    """Return PEP 695 generic type-parameter names lexically visible at ``node``."""
+    names: set[str] = set()
+    scope = node
+    while scope is not None:
+        if scope.type in ("function_definition", "class_definition"):
+            tp = scope.child_by_field_name("type_parameters")
+            if tp is None:
+                tp = next((c for c in scope.children if c.type == "type_parameter"), None)
+            _collect_python_type_param_names(tp, source, names)
+        elif scope.type == "type_alias_statement":
+            left = scope.child_by_field_name("left")
+            if left is not None:
+                inner = next((c for c in left.children if c.type == "generic_type"), left)
+                tp = next((c for c in inner.children if c.type == "type_parameter"), None)
+                _collect_python_type_param_names(tp, source, names)
+        scope = scope.parent
+    return frozenset(names)
+
+
+def _python_collect_type_refs(
+    node,
+    source: bytes,
+    generic: bool,
+    out: list[tuple[str, str]],
+    skip: frozenset[str] | None = None,
+) -> None:
     """Walk a Python type annotation; append (name, role) where role is 'type' or 'generic_arg'.
 
     Builtin/typing containers (list, dict, Optional, Union, …) are not emitted as refs themselves,
@@ -121,15 +178,17 @@ def _python_collect_type_refs(node, source: bytes, generic: bool, out: list[tupl
     """
     if node is None:
         return
+    if skip is None:
+        skip = _python_type_parameters_in_scope(node, source)
     t = node.type
     if t == "type":
         for c in node.children:
             if c.is_named:
-                _python_collect_type_refs(c, source, generic, out)
+                _python_collect_type_refs(c, source, generic, out, skip)
         return
     if t == "identifier":
         name = _read_text(node, source)
-        if name and name not in _PYTHON_TYPE_CONTAINERS and name not in _PYTHON_ANNOTATION_NOISE:
+        if name and name not in _PYTHON_TYPE_CONTAINERS and name not in _PYTHON_ANNOTATION_NOISE and name not in skip:
             out.append((name, "generic_arg" if generic else "type"))
         return
     if t == "attribute":
@@ -141,29 +200,34 @@ def _python_collect_type_refs(node, source: bytes, generic: bool, out: list[tupl
         for c in node.children:
             if c.type == "identifier":
                 container = _read_text(c, source)
-                if container and container not in _PYTHON_TYPE_CONTAINERS and container not in _PYTHON_ANNOTATION_NOISE:
+                if (
+                    container
+                    and container not in _PYTHON_TYPE_CONTAINERS
+                    and container not in _PYTHON_ANNOTATION_NOISE
+                    and container not in skip
+                ):
                     out.append((container, "generic_arg" if generic else "type"))
             elif c.type == "type_parameter":
                 for sub in c.children:
                     if sub.is_named:
-                        _python_collect_type_refs(sub, source, True, out)
+                        _python_collect_type_refs(sub, source, True, out, skip)
         return
     if t == "subscript":
         value = node.child_by_field_name("value")
         if value is not None:
-            _python_collect_type_refs(value, source, generic, out)
+            _python_collect_type_refs(value, source, generic, out, skip)
         for c in node.children:
             # `==`, not `is`: py-tree-sitter hands back a new Node object on
             # every access, so `is` never matched and the value was walked a
             # second time as one of its own generic arguments.
             if c == value or not c.is_named:
                 continue
-            _python_collect_type_refs(c, source, True, out)
+            _python_collect_type_refs(c, source, True, out, skip)
         return
     if node.is_named:
         for c in node.children:
             if c.is_named:
-                _python_collect_type_refs(c, source, generic, out)
+                _python_collect_type_refs(c, source, generic, out, skip)
 
 def _csharp_pre_scan_interfaces(root_node, source: bytes) -> set[str]:
     """Return names declared as `interface` in this C# compilation unit."""
@@ -3197,10 +3261,11 @@ def _python_collect_param_refs(params_node, source: bytes) -> list[tuple[str, st
     out: list[tuple[str, str]] = []
     if params_node is None:
         return out
+    skip = _python_type_parameters_in_scope(params_node, source)
     for child in params_node.children:
         if child.type in ("typed_parameter", "typed_default_parameter"):
             type_node = child.child_by_field_name("type")
-            _python_collect_type_refs(type_node, source, False, out)
+            _python_collect_type_refs(type_node, source, False, out, skip)
     return out
 
 # pytest fixtures (#ISSUE). A test or fixture names a fixture as a parameter:
