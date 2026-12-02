@@ -535,8 +535,8 @@ def to_json(G: nx.Graph, communities: dict[int, list[str]], output_path: str, *,
 
     _canonicalize_in_place(data["nodes"], ("id", "label"))
     _canonicalize_in_place(data["links"], ("source", "target", "relation"))
-    data["nodes"].sort(key=_json_sort_key)
-    data["links"].sort(key=_json_sort_key)
+    data["nodes"] = _sorted_by_json_key(data["nodes"], _json_sort_key)
+    data["links"] = _sorted_by_json_key(data["links"], _json_sort_key)
     if "hyperedges" not in getattr(G, "graph", {}):
         # Hardening (#2485): a graph with NO hyperedges key at all was built by
         # a path that never engaged hyperedge metadata — distinct from an
@@ -583,10 +583,80 @@ def to_json(G: nx.Graph, communities: dict[int, list[str]], output_path: str, *,
     commit = built_at_commit if built_at_commit is not None else _git_head(Path(output_path).resolve().parent)
     if commit:
         data["built_at_commit"] = commit
-    from graphify.paths import write_json_atomic
-    # Atomic write: a crash/ENOSPC mid-write must not truncate a good graph.json.
-    write_json_atomic(output_path, data, compact=True)
+    # Atomic write, but with the two big item lists serialised one item at a time
+    # by the C one-shot encoder: json.dump() streams through the pure-Python
+    # _make_iterencode (it is not a one-shot encode), which is ~2x slower per byte
+    # and is the single largest cost of this phase on a 367 MB graph. The bytes are
+    # identical — same encoder settings, same insertion order, same item objects.
+    _write_graph_json_atomic(output_path, data)
     return True
+
+
+def _sorted_by_json_key(items: list[dict], key) -> list[dict]:
+    """``items.sort(key=key)`` without keeping a second full copy.
+
+    The key list is what the sort needs anyway; reordering by index keeps the
+    peak at one key list plus one index list instead of a tuple per item.
+    """
+    keys = [key(item) for item in items]
+    order = sorted(range(len(keys)), key=keys.__getitem__)
+    return [items[i] for i in order]
+
+
+# Items per write() call when streaming a graph's node/link arrays. Small enough
+# that the transient JSON text stays a few MB on a 367 MB graph.
+_JSON_WRITE_CHUNK = 2048
+
+
+def _write_graph_json_atomic(output_path: str, data: dict) -> None:
+    """Byte-identical replacement for ``write_json_atomic(..., compact=True)``.
+
+    ``json.dump(obj, f, separators=(",", ":"))`` cannot use the C encoder (the
+    one-shot path is only taken by ``dumps``/``encode``), so a large graph pays
+    the pure-Python iterator for every node and edge. Here the two item lists are
+    written with ``json.dumps`` per item, which is the same encoders
+    (``encode_basestring_ascii`` for ``ensure_ascii=True``), the same separators
+    and the same insertion order, so the file's bytes are unchanged.
+    """
+    from graphify.paths import _atomic_replace
+
+    def _dump_item(item: dict) -> str:
+        return json.dumps(item, ensure_ascii=True, separators=(",", ":"))
+
+    def _write_items(f, items: list[dict]) -> None:
+        f.write("[")
+        first = True
+        chunk: list[str] = []
+        for item in items:
+            chunk.append(_dump_item(item))
+            if len(chunk) >= _JSON_WRITE_CHUNK:
+                text = ",".join(chunk)
+                f.write(text if first else "," + text)
+                first = False
+                chunk.clear()
+        if chunk:
+            text = ",".join(chunk)
+            f.write(text if first else "," + text)
+        f.write("]")
+
+    def _write(f) -> None:
+        f.write("{")
+        first = True
+        for key, value in data.items():
+            if not first:
+                f.write(",")
+            first = False
+            f.write(json.dumps(key, ensure_ascii=True))
+            f.write(":")
+            if key == "nodes" and isinstance(value, list):
+                _write_items(f, value)
+            elif key == "links" and isinstance(value, list):
+                _write_items(f, value)
+            else:
+                f.write(json.dumps(value, ensure_ascii=True, separators=(",", ":")))
+        f.write("}")
+
+    _atomic_replace(output_path, _write)
 
 
 def prune_dangling_edges(graph_data: dict) -> tuple[dict, int]:

@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 import re
+import stat
 import tempfile
 import time
 import warnings
@@ -18,6 +19,7 @@ from pathlib import Path
 # (#1423); re-exported here as _GRAPHIFY_OUT for the existing call sites.
 from graphify.paths import GRAPHIFY_OUT as _GRAPHIFY_OUT
 from graphify.paths import os_long_path as _os_long_path
+from graphify.paths import resolve_cached as _resolve_cached
 from graphify.paths import stash_preread_bytes as _stash_preread_bytes
 from graphify.paths import os_replace_with_fallback as _os_replace_with_fallback
 
@@ -82,6 +84,15 @@ def _grammar_fingerprint() -> str:
 
 # Version dirs already swept this process — cleanup runs once per (base, version).
 _cleaned_ast_dirs: set[str] = set()
+
+# Cache directory already computed+created this process, keyed by (cwd,
+# GRAPHIFY_OUT, root, kind, namespace). Every load_cached()/save_cached() call
+# asks for it; before this memo each call paid Path(root).resolve() plus a
+# mkdir, which on Windows was most of a cold load_cached() pass once the
+# content read itself had been eliminated. The key carries every input
+# (including the AST version/schema/grammar namespace), so a cwd, output-dir or
+# version switch in a long-lived process cannot reuse a stale path.
+_CACHE_DIR_MEMO: dict[tuple[str, str, str, str, str], Path] = {}
 
 
 def _cleanup_stale_ast_entries(ast_base: Path, current_dir: Path) -> None:
@@ -380,7 +391,7 @@ def _stat_index_file(root: Path) -> Path:
 def _ensure_stat_index(root: Path, cache_root: "Path | None" = None) -> None:
     global _stat_index, _stat_index_root, _stat_index_anchor, _stat_index_dirty
     global _stat_index_atexit_registered, _stat_index_path
-    new_root = Path(cache_root if cache_root is not None else root).resolve()
+    new_root = _resolve_cached(Path(cache_root if cache_root is not None else root))
     if _stat_index_root is not None:
         if _stat_index_root == new_root:
             return
@@ -502,6 +513,26 @@ def _flush_stat_index() -> None:
     _stat_index_dirty = False
 
 
+# str(path) -> resolved, normalized key (the stat index's identity for a file).
+# detect() asks for it once per scanned file and each answer is a
+# `Path.resolve()` syscall pair on Windows; the memo is cleared at the start of
+# every scan so a symlink repoint is still seen.
+_RESOLVED_KEY_MEMO: dict[str, str] = {}
+
+
+def clear_resolved_key_memo() -> None:
+    _RESOLVED_KEY_MEMO.clear()
+
+
+def _resolved_key(path: Path) -> str:
+    raw = str(path)
+    got = _RESOLVED_KEY_MEMO.get(raw)
+    if got is None:
+        got = str(_normalize_path(_resolve_cached(path)))
+        _RESOLVED_KEY_MEMO[raw] = got
+    return got
+
+
 def _normalize_path(path: Path) -> Path:
     """Normalize a path for cache identity without folding case.
 
@@ -519,6 +550,55 @@ def _normalize_path(path: Path) -> Path:
     elif s.startswith("\\\\?\\"):
         s = s[4:]  # strip extended-length prefix \\?\
     return Path(os.path.normpath(s))
+
+
+def _file_salt(
+    raw_path: Path, raw_root: Path, resolved: Path, resolved_root: Path
+) -> str:
+    """The path component that enters :func:`file_hash`'s digest.
+
+    Split out of ``file_hash`` so :func:`cached_word_count_and_hash` can prime
+    the stat index with the exact digest a later ``file_hash`` call would
+    compute: both must agree on the salt or the primed entry is never served.
+    Keep the two call sites sharing this one implementation.
+    """
+    try:
+        resolved_rel = resolved.relative_to(resolved_root)
+    except ValueError:
+        # Preserve the existing fallback for a target outside the corpus. An
+        # in-root symlink to such a target is excluded by collect_files(), but
+        # direct cache callers still rely on the resolved external identity.
+        return resolved.as_posix()
+    walked = Path(os.path.abspath(raw_path))
+    walked_root = Path(os.path.abspath(raw_root))
+    try:
+        walked_rel = walked.relative_to(walked_root)
+    except ValueError:
+        # extract() resolves its operational root, while paths collected
+        # through a symlinked scan root retain that walked spelling. Find
+        # the lexical ancestor representing the resolved corpus root so a
+        # leaf symlink still contributes its own relative path to the key.
+        walked_rel = None
+        for parent in walked.parents:
+            try:
+                if _normalize_path(parent.resolve()) == resolved_root:
+                    walked_rel = walked.relative_to(parent)
+                    break
+            except OSError:
+                continue
+        if walked_rel is None:
+            walked_rel = resolved_rel
+    return walked_rel.as_posix()
+
+
+def _content_digest(raw: bytes, salt: str, suffix: str) -> str:
+    """SHA256 of ``raw`` (frontmatter-stripped for Markdown) plus the salt."""
+    content = _body_content(raw) if suffix == ".md" else raw
+    h = hashlib.sha256()
+    h.update(content)
+    h.update(b"\x00")
+    h.update(salt.encode())
+    return h.hexdigest()
 
 
 def file_hash(
@@ -550,6 +630,31 @@ def file_hash(
     raw_root = Path(root)
     src = Path(_os_long_path(raw_path))
     root_src = Path(_os_long_path(raw_root))
+    # The build's earlier word-count read already computed this exact digest and
+    # parked it here keyed by the same (path, root): serving it skips the two
+    # Path.resolve() calls below, which dominate a cold load_cached() pass once
+    # the content read is gone. Same stat + racily-clean proof as the stat index.
+    # The memo holds the plain-slot digest (Markdown frontmatter stripped), so an
+    # AST caller asking for a Markdown hash with its frontmatter skips it.
+    memo = (
+        None
+        if include_frontmatter and raw_path.suffix.lower() == ".md"
+        else _RUN_HASH.get((str(raw_path), _root_key(raw_root)))
+    )
+    if memo is not None:
+        size, mtime_ns, indexed_at_ns, digest = memo
+        try:
+            st_memo: "os.stat_result | None" = os.stat(src)
+        except OSError:
+            st_memo = None
+        if (
+            st_memo is not None
+            and stat.S_ISREG(st_memo.st_mode)
+            and st_memo.st_size == size
+            and st_memo.st_mtime_ns == mtime_ns
+            and mtime_ns + _mtime_granularity_ns() <= indexed_at_ns
+        ):
+            return digest
     if not src.is_file():
         raise IsADirectoryError(f"file_hash requires a file, got: {src}")
 
@@ -563,7 +668,7 @@ def file_hash(
     # plain cache_root look like a second root (#3989), and no key was relative
     # to it, so every key was written absolute (#2199).
     _ensure_stat_index(_normalize_path(raw_root), cache_root=cache_root)
-    resolved = _normalize_path(src.resolve())
+    resolved = _normalize_path(_resolve_cached(src))
     abs_key = str(resolved)
     # The salt is the path component that enters the digest (relative to root, or
     # the absolute-path fallback). The stat-index memo MUST be keyed by it too:
@@ -572,35 +677,8 @@ def file_hash(
     # path served whichever was computed first — making file_hash order-dependent
     # and poisoning the persisted stat-index across runs (#1989). Store one digest
     # per salt so alternating roots don't force re-reads.
-    resolved_root = _normalize_path(root_src.resolve())
-    try:
-        resolved_rel = resolved.relative_to(resolved_root)
-    except ValueError:
-        # Preserve the existing fallback for a target outside the corpus. An
-        # in-root symlink to such a target is excluded by collect_files(), but
-        # direct cache callers still rely on the resolved external identity.
-        salt = resolved.as_posix()
-    else:
-        walked = Path(os.path.abspath(raw_path))
-        walked_root = Path(os.path.abspath(raw_root))
-        try:
-            walked_rel = walked.relative_to(walked_root)
-        except ValueError:
-            # extract() resolves its operational root, while paths collected
-            # through a symlinked scan root retain that walked spelling. Find
-            # the lexical ancestor representing the resolved corpus root so a
-            # leaf symlink still contributes its own relative path to the key.
-            walked_rel = None
-            for parent in walked.parents:
-                try:
-                    if _normalize_path(parent.resolve()) == resolved_root:
-                        walked_rel = walked.relative_to(parent)
-                        break
-                except OSError:
-                    continue
-            if walked_rel is None:
-                walked_rel = resolved_rel
-        salt = walked_rel.as_posix()
+    resolved_root = _normalize_path(_resolve_cached(root_src))
+    salt = _file_salt(raw_path, raw_root, resolved, resolved_root)
 
     markdown = src.suffix.lower() == ".md"
     # Keep the two Markdown modes separate in the shared stat fastpath.
@@ -629,12 +707,9 @@ def file_hash(
     # the extractor; the \\?\ long-path form is for I/O only. The cache key below
     # is still the SHA256 of these same raw bytes, unchanged.
     _stash_preread_bytes(raw_path, raw)
-    content = _body_content(raw) if markdown and not include_frontmatter else raw
-    h = hashlib.sha256()
-    h.update(content)
-    h.update(b"\x00")
-    h.update(salt.encode())
-    digest = h.hexdigest()
+    # The plain slot strips Markdown frontmatter, the AST slot keeps it; the
+    # shared helper is what cached_word_count_and_hash() primes the plain slot with.
+    digest = _content_digest(raw, salt, ".md" if markdown and not include_frontmatter else "")
 
     if st is not None:
         entry = _stat_entry_for(abs_key, st, observed_at_ns)
@@ -667,12 +742,12 @@ def cached_word_count(path: Path, root: Path, compute, cache_root: "Path | None"
     raw_root = Path(root)
     src = Path(_os_long_path(raw_path))
     _ensure_stat_index(_normalize_path(raw_root), cache_root=cache_root)
-    abs_key = str(_normalize_path(src.resolve()))
+    abs_key = _resolved_key(src)
     st: "os.stat_result | None" = None
     try:
         st = src.stat()
         entry = _stat_index.get(abs_key)
-        if _stat_sig_fresh(entry, st) and "word_count" in entry:
+        if entry is not None and _stat_sig_fresh(entry, st) and "word_count" in entry:
             return entry["word_count"]
     except OSError:
         pass
@@ -684,6 +759,156 @@ def cached_word_count(path: Path, root: Path, compute, cache_root: "Path | None"
 
     if st is not None:
         _stat_entry_for(abs_key, st, observed_at_ns)["word_count"] = wc
+        _stat_index_dirty = True
+
+    return wc
+
+
+# MD5 of each file's raw bytes, recorded by the one build-time read that
+# detect()'s word count already performs and consumed by save_manifest(), which
+# used to open and MD5 every corpus file a second time. The manifest stores MD5
+# (not the extraction cache's salted SHA256), so the two cannot be derived from
+# each other; deriving both from the same read is the point.
+#
+# Keyed by the caller's path with the stat signature and the pre-read clock
+# reading stored alongside, and served only when the current stat still matches
+# AND the file's mtime tick had already closed before that read (the same
+# racily-clean rule as _stat_sig_fresh). That makes the lookup a pure function
+# of the file's observable state: a long-lived watch/MCP process can never be
+# served a hash from a previous rebuild for a changed file. Entries are also
+# cleared at the start of each detect() run and consumed (popped) by
+# save_manifest(), so memory stays bounded to one build.
+_RUN_MD5: dict[str, tuple[int, int, int, str]] = {}
+
+# Same build-scoped idea for the salted cache-key digest detect() primes. The
+# stat index already serves it, but reaching that entry in file_hash() costs two
+# Path.resolve() calls per file (the file and the root) before the lookup — on
+# Windows roughly half of a cold load_cached() pass. Keyed by (caller path,
+# resolved root) so a digest hashed under one root is never served under
+# another, and validated against the current stat with the same racily-clean
+# rule as the stat index.
+_RUN_HASH: dict[tuple[str, str], tuple[int, int, int, str]] = {}
+_ROOT_KEY_MEMO: dict[str, str] = {}
+
+
+def _root_key(root: Path) -> str:
+    """Resolved identity of a cache-key root, memoized per detect() run."""
+    raw = str(root)
+    got = _ROOT_KEY_MEMO.get(raw)
+    if got is None:
+        long_root = Path(_os_long_path(raw))
+        try:
+            got = str(_normalize_path(long_root.resolve()))
+        except OSError:
+            got = str(_normalize_path(long_root))
+        _ROOT_KEY_MEMO[raw] = got
+    return got
+
+
+def clear_run_md5() -> None:
+    """Drop the build-scoped file memos (detect() clears them per scan)."""
+    _RUN_MD5.clear()
+    _RUN_HASH.clear()
+    _ROOT_KEY_MEMO.clear()
+
+
+def run_file_md5(path: Path, st: "os.stat_result | None" = None) -> "str | None":
+    """Return this build's recorded raw-bytes MD5 of ``path``, or None.
+
+    Only served while ``st`` matches the signature recorded at read time and
+    the file is provably not racily clean (see module comment above). Pops the
+    entry so a single manifest pass consumes it.
+    """
+    got = _RUN_MD5.pop(str(path), None)
+    if got is None:
+        return None
+    size, mtime_ns, indexed_at_ns, digest = got
+    if st is None:
+        try:
+            st = Path(_os_long_path(path)).stat()
+        except OSError:
+            return None
+    if st.st_size != size or st.st_mtime_ns != mtime_ns:
+        return None
+    if st.st_mtime_ns + _mtime_granularity_ns() > indexed_at_ns:
+        return None
+    return digest
+
+
+def cached_word_count_and_hash(
+    path: Path, root: Path, cache_root: "Path | None" = None
+) -> int:
+    """Word count for a text corpus file, read once per build.
+
+    ``detect()`` counts words in every source file to size the corpus, and a
+    cold build then read the same bytes again three more times: once here for
+    the count, once in ``load_cached()``'s ``file_hash()`` for the cache key,
+    and once in ``save_manifest()`` for the MD5. This is the fused path for
+    files whose count is ``count_words()``'s plain-text branch: one
+    ``read_bytes()`` produces the count, primes the stat index with the exact
+    salted digest ``file_hash()`` would return (so ``load_cached()`` becomes a
+    pure stat lookup), and records the MD5 for ``save_manifest()``.
+
+    A warm file whose entry is fresh still returns its cached count without any
+    read, exactly like :func:`cached_word_count`; the digest is only primed
+    while we are reading anyway. Non-text formats (PDF/docx/xlsx) and binary
+    media keep the parser-based :func:`cached_word_count` path.
+    """
+    global _stat_index_dirty
+    raw_path = Path(path)
+    raw_root = Path(root)
+    src = Path(_os_long_path(raw_path))
+    _ensure_stat_index(_normalize_path(raw_root), cache_root=cache_root)
+    abs_key = _resolved_key(src)
+    st: "os.stat_result | None" = None
+    try:
+        st = src.stat()
+        entry = _stat_index.get(abs_key)
+        if entry is not None and _stat_sig_fresh(entry, st) and "word_count" in entry:
+            return entry["word_count"]
+    except OSError:
+        pass
+
+    # Captured BEFORE the read so the stamp can never post-date content that
+    # changed while we were reading it (see _stat_sig_fresh).
+    observed_at_ns = time.time_ns()
+    try:
+        raw = src.read_bytes()
+    except OSError:
+        # count_words() reports 0 for an unreadable file; keep that contract
+        # and leave nothing cached (the stat may have been an earlier success).
+        return 0
+
+    # Same tokens count_words() produces: text mode with errors="ignore" and
+    # str.split() (which treats \n and \r alike, so newline translation is
+    # irrelevant), just decoded from the bytes we already have in hand.
+    wc = len(raw.decode("utf-8", errors="ignore").split())
+
+    if st is not None:
+        resolved_root = _normalize_path(_resolve_cached(Path(_os_long_path(raw_root))))
+        resolved = _normalize_path(_resolve_cached(src))
+        salt = _file_salt(raw_path, raw_root, resolved, resolved_root)
+        entry = _stat_entry_for(abs_key, st, observed_at_ns)
+        hashes = entry.get("hashes")
+        if not isinstance(hashes, dict):
+            hashes = {}
+            entry["hashes"] = hashes
+        digest = _content_digest(raw, salt, src.suffix.lower())
+        hashes[salt] = digest
+        entry.pop("hash", None)  # retire any un-salted legacy digest
+        entry["word_count"] = wc
+        _RUN_HASH[(str(raw_path), _root_key(raw_root))] = (
+            st.st_size,
+            st.st_mtime_ns,
+            observed_at_ns,
+            digest,
+        )
+        _RUN_MD5[str(raw_path)] = (
+            st.st_size,
+            st.st_mtime_ns,
+            observed_at_ns,
+            hashlib.md5(raw, usedforsecurity=False).hexdigest(),
+        )
         _stat_index_dirty = True
 
     return wc
@@ -729,6 +954,7 @@ def _relativize_source_files_in(payload: dict, root: Path) -> None:
     # definition_file (#2990) is a path into the scanned tree exactly like
     # source_file; a cache entry keeping it absolute replayed the build host's
     # layout on every warm hit (#3223).
+    relativized = _source_value_relativizer(root_resolved)
     for bucket in ("nodes", "edges", "hyperedges", "raw_calls"):
         for item in payload.get(bucket, []):
             if not isinstance(item, dict):
@@ -737,9 +963,31 @@ def _relativize_source_files_in(payload: dict, root: Path) -> None:
                 source = item.get(key)
                 if not source:
                     continue
-                rel = _relativized_source_value(source, root_resolved)
+                rel = relativized(source)
                 if rel is not None:
                     item[key] = rel
+
+
+def _source_value_relativizer(root_resolved: Path):
+    """:func:`_relativized_source_value` memoized for ONE payload traversal.
+
+    Every node, edge and raw_call an extractor produces for a file carries that
+    file's own ``source_file`` string, so a single cold-build cache write asked
+    for the same answer once per item — 126k ``os.path.relpath`` calls, 8% of
+    the per-file extraction CPU, for 849 distinct answers. The memo is local to
+    the traversal, so it never outlives the filesystem state
+    :func:`_relativized_source_value` probes for a relative value.
+    """
+    memo: dict[str, "str | None"] = {}
+
+    def relativized(source: str) -> "str | None":
+        try:
+            return memo[source]
+        except KeyError:
+            value = memo[source] = _relativized_source_value(source, root_resolved)
+            return value
+
+    return relativized
 
 
 def _relativized_source_value(source: str, root_resolved: Path) -> "str | None":
@@ -1071,6 +1319,103 @@ def _absolutize_source_files_in(payload: dict, root: Path) -> None:
                     continue
 
 
+# Top-level buckets whose items carry a re-anchorable source path (mirrors the
+# relativize side, `_relativize_source_files_in`).
+_SOURCE_FILE_BUCKETS = frozenset({"nodes", "edges", "hyperedges", "raw_calls"})
+
+
+def _reanchor_payload_in_place(payload: dict, path: "str | Path", root: Path) -> None:
+    """One traversal for both re-anchor passes of a warm cache hit.
+
+    Replaces calling :func:`_absolutize_source_files_in` and then
+    :func:`_absolutize_ids_in`. The former touches only ``source_file`` /
+    ``definition_file`` inside the four source buckets; the latter restores any
+    marker-prefixed id or path anywhere in the payload plus the one id-keyed ObjC
+    table. The two are disjoint — a bare relative source path never carries the
+    marker, and a marker value is never a source_file — so applying both in one
+    walk yields the same payload, and the walk itself (two full traversals of
+    nodes/edges per hit) was a large part of a warm hit's cost.
+    """
+    try:
+        root_resolved = Path(root).resolve()
+    except OSError:
+        root_resolved = None
+    _, id_restore, _, path_restore = _portability_anchors(path, root)
+    marker = _ROOT_MARKER
+    abs_cache: dict[str, "str | None"] = {}
+
+    def _absolutized(source: str) -> "str | None":
+        sp = Path(source)
+        if sp.is_absolute():
+            return None  # legacy absolute entry — leave unchanged
+        if root_resolved is None:
+            return None
+        try:
+            return str(root_resolved / sp)
+        except (TypeError, OSError):
+            return None
+
+    def _restore(value: str) -> str:
+        if not value.startswith(marker):
+            return value
+        rest = value[len(marker):]
+        if not rest:
+            return path_restore
+        if rest[0] == "/":
+            tail = rest[1:]
+            return str(Path(path_restore) / tail) if tail else path_restore
+        if rest[0] == "_":
+            return (id_restore + rest) if id_restore else rest[1:]
+        return value
+
+    stack: list[tuple[object, str, bool]] = [(payload, "", False)]
+    while stack:
+        cur, bucket, item_level = stack.pop()
+        if isinstance(cur, dict):
+            for key, value in cur.items():
+                if isinstance(value, str):
+                    if item_level and key in ("source_file", "definition_file"):
+                        if not value:
+                            # Mirrors the original pass: an empty source_file is
+                            # left alone (and carries no marker to restore).
+                            continue
+                        cached = abs_cache.get(value, "")
+                        if cached == "":
+                            cached = _absolutized(value)
+                            abs_cache[value] = cached
+                        if cached is not None:
+                            cur[key] = cached
+                        continue
+                    new = _restore(value)
+                    if new != value:
+                        cur[key] = new
+                elif isinstance(value, (dict, list)):
+                    # The payload's own keys name the bucket; anything deeper keeps
+                    # it, so a list under "nodes" stays a nodes bucket.
+                    stack.append((value, key if not bucket else bucket, False))
+        elif isinstance(cur, list):
+            # Only the direct dict items of a source bucket get the source_file
+            # transform — the original pass never looked inside an item.
+            items_of_source_bucket = bucket in _SOURCE_FILE_BUCKETS
+            for i, value in enumerate(cur):
+                if isinstance(value, str):
+                    new = _restore(value)
+                    if new != value:
+                        cur[i] = new
+                elif isinstance(value, dict):
+                    stack.append((value, bucket, items_of_source_bucket))
+                elif isinstance(value, list):
+                    stack.append((value, bucket, False))
+    # The one id-keyed bucket (`objc_field_types["tables"]`) re-anchors its keys
+    # too (#3150); `_rewrite_strings` deliberately never touches keys.
+    ft = payload.get("objc_field_types") if isinstance(payload, dict) else None
+    tables = ft.get("tables") if isinstance(ft, dict) else None
+    if isinstance(tables, dict):
+        ft["tables"] = {
+            (_restore(k) if isinstance(k, str) else k): v for k, v in tables.items()
+        }
+
+
 def cache_dir(root: Path = Path("."), kind: str = "ast",
               prompt_fp: str | None = None) -> Path:
     """Returns the cache directory for ``kind`` - creates it if needed.
@@ -1091,15 +1436,32 @@ def cache_dir(root: Path = Path("."), kind: str = "ast",
     Omitting it yields the historical flat layout, where entries of unknown
     vintage live.
     """
+    try:
+        cwd = os.getcwd()
+    except OSError:
+        cwd = ""
+    if kind == "ast":
+        namespace = f"v{_EXTRACTOR_VERSION}-s{_AST_CACHE_SCHEMA}-g{_grammar_fingerprint()}"
+    else:
+        namespace = f"p{prompt_fp}" if prompt_fp else ""
+    key = (cwd, _GRAPHIFY_OUT, str(root), kind, namespace)
+    got = _CACHE_DIR_MEMO.get(key)
+    if got is not None:
+        # A caller may have deleted graphify-out between rebuilds; recreating
+        # the directory is a stat on the common path, instead of the
+        # Path.resolve() + mkdir this used to do per file.
+        if not got.is_dir():
+            got.mkdir(parents=True, exist_ok=True)
+        return got
     _out = Path(_GRAPHIFY_OUT)
     base = _out if _out.is_absolute() else Path(root).resolve() / _out
     d = base / "cache" / kind
+    if namespace:
+        d = d / namespace
     if kind == "ast":
-        d = d / f"v{_EXTRACTOR_VERSION}-s{_AST_CACHE_SCHEMA}-g{_grammar_fingerprint()}"
         _cleanup_stale_ast_entries(d.parent, d)
-    elif prompt_fp:
-        d = d / f"p{prompt_fp}"
     d.mkdir(parents=True, exist_ok=True)
+    _CACHE_DIR_MEMO[key] = d
     return d
 
 
@@ -1224,13 +1586,12 @@ def load_cached(path: Path, root: Path = Path("."), kind: str = "ast",
         # absolute-path shape that a fresh in-process extraction produces
         # (#777). Legacy entries with absolute source_file pass through.
         if isinstance(result, dict):
-            _absolutize_source_files_in(result, root)
-            # Same contract for the ids and remaining paths the entry embeds
-            # (#2257): without this a warm hit under a different absolute root
-            # replays ids minted from the ORIGINAL root, which extract()'s
-            # id-remap cannot fix because they match none of its current-path
-            # keys. Order is free — source_file never carries the marker.
-            _absolutize_ids_in(result, path, root)
+            # Both re-anchor passes in one traversal: bare-relative source paths
+            # (#777) and marker-prefixed ids/paths minted under the ORIGINAL root
+            # (#2257) — without the latter a warm hit under a different absolute
+            # root replays ids extract()'s id-remap cannot fix, because they match
+            # none of its current-path keys.
+            _reanchor_payload_in_place(result, path, root)
             targets = result.pop(_CACHED_TARGETS_KEY, None)
             if isinstance(targets, list) and not all(
                 _target_file_present(t, root) for t in targets if isinstance(t, str)
@@ -1332,6 +1693,7 @@ def _relativize_source_files_cow(payload: dict, root: Path) -> dict:
         root_resolved = Path(root).resolve()
     except OSError:
         return payload
+    relativized = _source_value_relativizer(root_resolved)
     new_payload: "dict | None" = None
     for bucket in ("nodes", "edges", "hyperedges", "raw_calls"):
         items = payload.get(bucket)
@@ -1346,7 +1708,7 @@ def _relativize_source_files_cow(payload: dict, root: Path) -> dict:
                 source = item.get(key)
                 if not source:
                     continue
-                rel = _relativized_source_value(source, root_resolved)
+                rel = relativized(source)
                 if rel is not None and rel != source:
                     if new_item is None:
                         new_item = dict(item)

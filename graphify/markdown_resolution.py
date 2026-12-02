@@ -309,6 +309,17 @@ def resolve_markdown_mentions(
         for e in all_edges if e.get("relation") == "references"
     }
 
+    # _evidence is a pure function of the node id here: nodes_by_id and parents
+    # are fixed for the rest of this call. A bare mention is checked against
+    # every same-named callable, so the same ids recur across mentions.
+    evidence_memo: dict[str, set[str]] = {}
+
+    def _evidence_of(node_id: str) -> set[str]:
+        got = evidence_memo.get(node_id)
+        if got is None:
+            got = evidence_memo[node_id] = _evidence(node_id, nodes_by_id, parents)
+        return got
+
     def _resolve_chain(file_labels: dict[str, list[str]], names: list[str]) -> str | None:
         candidates = list(file_labels.get(names[-1], []))
         for depth, owner_name in enumerate(reversed(names[:-1]), start=1):
@@ -346,7 +357,7 @@ def resolve_markdown_mentions(
         by_name = by_label.get(callee, [])
         candidates = [
             c for c in by_name
-            if qualifiers <= _evidence(c, nodes_by_id, parents)
+            if not qualifiers or qualifiers <= _evidence_of(c)
         ]
         if not candidates and ns_chain:
             # A PSR-4 namespace root (`App\`) maps to the scan directory and has
@@ -355,7 +366,7 @@ def resolve_markdown_mentions(
             # (#4610). Only then: a qualifier that does match a candidate keeps
             # discriminating (`Mailer::send()` still picks the right `send`).
             def _dropped(c: str) -> bool:
-                evidence = _evidence(c, nodes_by_id, parents)
+                evidence = _evidence_of(c)
                 wanted = list(names[:-1])
                 while wanted and wanted[0] not in evidence:
                     wanted.pop(0)

@@ -269,9 +269,37 @@ def _effective_weight(attrs: dict, ambiguous_scale: float) -> float:
     return w
 
 
-def _stable_partition_graph(G: nx.Graph, ambiguous_scale: float = 1.0) -> nx.Graph:
+def _induced_rows(G: nx.Graph, nodes) -> "tuple[list, list] | None":
+    """Nodes and edge rows of ``G.subgraph(nodes)``, read straight off ``G._adj``.
+
+    The same nodes and the same (u, v, attrs) edges the subgraph view yields,
+    each edge once, without the view's per-neighbour filter calls. Orientation
+    and order may differ from the view's; _stable_partition_graph sorts both
+    away. Only for a plain ``nx.Graph`` (not a view, directed graph or
+    multigraph); None otherwise.
+    """
+    if type(G) is not nx.Graph:
+        return None
+    adj = G._adj  # pyright: ignore[reportAttributeAccessIssue]
+    keep = {n for n in nodes if n in adj}
+    rows = []
+    done: set = set()
+    for u in keep:
+        for v, attrs in adj[u].items():
+            if v in keep and v not in done:
+                rows.append((u, v, attrs))
+        done.add(u)
+    return list(keep), rows
+
+
+def _stable_partition_graph(
+    G: nx.Graph, ambiguous_scale: float = 1.0, induced: "tuple[list, list] | None" = None
+) -> nx.Graph:
+    # ``induced``: G's nodes and edge rows already read off the base graph's
+    # adjacency (see _induced_rows); used instead of iterating G's edge view.
+    node_list, all_rows = induced if induced is not None else (G.nodes(), G.edges(data=True))
     stable = nx.Graph()
-    stable.add_nodes_from(sorted(G.nodes(), key=str))
+    stable.add_nodes_from(sorted(node_list, key=str))
     # Canonicalise the endpoint pair before sorting. On an undirected graph the
     # (u, v) orientation each edge is yielded with comes from adjacency
     # iteration, which follows CPython's per-process string-hash order - so the
@@ -284,7 +312,7 @@ def _stable_partition_graph(G: nx.Graph, ambiguous_scale: float = 1.0) -> nx.Gra
     # under PYTHONHASHSEED=1 and 69 under =2. Sorting the pair itself removes
     # the dependency; for nx.Graph the orientation carries no meaning anyway.
     edge_rows = sorted(
-        G.edges(data=True),
+        all_rows,
         key=lambda row: (
             *sorted((str(row[0]), str(row[1]))),
             # Tie-break only. On a non-multigraph nx.Graph the unordered endpoint
@@ -315,6 +343,9 @@ def _partition(
     G: nx.Graph,
     resolution: float = 1.0,
     ambiguous_scale: float = 1.0,
+    *,
+    nodes=None,
+    _induced: "tuple[list, list] | None" = None,
 ) -> dict[str, int]:
     """Run community detection. Returns {node_id: community_id}.
 
@@ -328,12 +359,22 @@ def _partition(
     Output from graspologic is suppressed to prevent ANSI escape codes
     from corrupting terminal scroll buffers on Windows PowerShell 5.1.
     """
+    # ``nodes``: partition G.subgraph(nodes). The partition graph is then read
+    # straight off G's adjacency when G is a plain nx.Graph; anything that needs
+    # the subgraph itself (native Leiden) still gets the view.
+    induced = _induced
+    if nodes is not None:
+        if induced is None:
+            induced = _induced_rows(G, nodes)
+        G = G.subgraph(nodes)
     stable = None
 
     def get_stable_graph() -> nx.Graph:
         nonlocal stable
         if stable is None:
-            stable = _stable_partition_graph(G, ambiguous_scale=ambiguous_scale)
+            stable = _stable_partition_graph(
+                G, ambiguous_scale=ambiguous_scale, induced=induced
+            )
         return stable
 
     native_result = _native_leiden(
@@ -369,13 +410,15 @@ def _partition(
     except ImportError:
         pass
 
-    # Fallback: networkx louvain (available since networkx 2.7).
-    # Inspect kwargs to stay compatible across NetworkX versions — max_level
-    # was added in a later release and prevents hangs on large sparse graphs.
-    kwargs: dict = {"seed": 42, "threshold": 1e-4, "resolution": resolution}
-    if "max_level" in inspect.signature(nx.community.louvain_communities).parameters:
-        kwargs["max_level"] = 10
-    communities = nx.community.louvain_communities(stable, **kwargs)
+    # Fallback: Louvain. graphify._louvain is networkx's louvain_communities
+    # step for step on integer indices, about twice as fast, and returns the
+    # same communities in the same order (tests/test_louvain_exact.py checks it
+    # against the installed networkx).
+    from graphify._louvain import louvain_communities
+
+    communities = louvain_communities(
+        stable, seed=42, threshold=1e-4, resolution=resolution, max_level=10
+    )
     return {node: cid for cid, nodes in enumerate(communities) for node in nodes}
 
 
@@ -570,11 +613,12 @@ def cluster(
         if stranded:
             _stranded = set(stranded)
             connected_nodes = [n for n in connected_nodes if n not in _stranded]
-    connected = G.subgraph(connected_nodes)
 
     raw: dict[int, list[str]] = {}
-    if connected.number_of_nodes() > 0:
-        partition = _partition(connected, resolution=resolution, ambiguous_scale=ambiguous_scale)
+    if connected_nodes:
+        partition = _partition(
+            G, resolution=resolution, ambiguous_scale=ambiguous_scale, nodes=connected_nodes
+        )
         for node, cid in partition.items():
             raw.setdefault(cid, []).append(node)
 
@@ -660,12 +704,18 @@ def _split_community(
     ambiguous_scale: float = 1.0,
 ) -> list[list[str]]:
     """Run a second Leiden pass on a community subgraph to split it further."""
-    subgraph = G.subgraph(nodes)
-    if subgraph.number_of_edges() == 0:
+    induced = _induced_rows(G, nodes)
+    if induced is None:
+        has_edges = G.subgraph(nodes).number_of_edges() > 0
+    else:
+        has_edges = bool(induced[1])
+    if not has_edges:
         # No edges - split into individual nodes
         return [[n] for n in sorted(nodes)]
     try:
-        sub_partition = _partition(subgraph, ambiguous_scale=ambiguous_scale)
+        sub_partition = _partition(
+            G, ambiguous_scale=ambiguous_scale, nodes=nodes, _induced=induced
+        )
         sub_communities: dict[int, list[str]] = {}
         for node, cid in sub_partition.items():
             sub_communities.setdefault(cid, []).append(node)
