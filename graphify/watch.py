@@ -375,6 +375,93 @@ def _deleted_import_partners(
     return [corpus[key] for key in sorted(affected - deleted - have) if key in corpus]
 
 
+# A file with one of these stems is imported by its directory (`./lib` for
+# `lib/index.ts`, `pkg.mod` for `pkg/mod/__init__.py`, `mod m` for `m/mod.rs`).
+_DIRECTORY_MODULE_STEMS = frozenset({"index", "__init__", "mod"})
+_TS_DECLARATION_SUFFIXES = frozenset({".ts", ".mts", ".cts"})
+
+
+def _added_import_partners(
+    targets: list[Path],
+    code_files: list[Path],
+    stored_nodes: list[dict],
+    stored_edges: list[dict],
+    identity: "Callable[[str], str | None]",
+    exclude: "set[Path]",
+) -> list[Path]:
+    """Unchanged files waiting on an unresolved import that an added file may satisfy.
+
+    An importer extracted before the file it imports existed holds an
+    unresolved-import placeholder (``a``, ``ref_m``, ``pkg_sub_a``,
+    ``go_pkg_ex_p``) and none of the import/call edges a full build draws into
+    the file once it exists. Only re-extracting the importer re-resolves it.
+
+    A placeholder names the import, so its id ends with the module the import
+    resolves to: the added file's stem, or its directory for a directory module
+    (an ``index`` / ``__init__`` / ``mod`` file, or any Go file, since Go
+    imports a package directory). Only placeholders whose id ends with one of
+    those names, as whole ``_``-separated tokens, are followed; a directory
+    name elsewhere in an id (``src``, ``lib``) matches nothing. Placeholders do
+    not say whether they stand for an external package or a missing project
+    file, so a same-named package can still widen the run: that only costs a
+    re-extraction, never a wrong edge.
+    """
+    from graphify.build import _is_ast_tier
+    from graphify.ids import make_id
+
+    corpus: dict[str, Path] = {}
+    for path in code_files:
+        absolute = Path(os.path.abspath(path))
+        if absolute in exclude or not absolute.is_file():
+            continue
+        key = identity(str(absolute))
+        if key:
+            corpus[key] = absolute
+
+    stored_sources: set[str] = set()
+    placeholders: set[str] = set()
+    for node in stored_nodes:
+        nid = node.get("id")
+        if not isinstance(nid, str) or not nid:
+            continue
+        source = identity(str(node.get("source_file"))) if node.get("source_file") else None
+        if source:
+            stored_sources.add(source)
+        else:
+            placeholders.add(nid)
+
+    have = {key for p in targets if (key := identity(str(p)))}
+    names: set[str] = set()
+    for key in have - stored_sources:
+        path = Path(key)
+        stem = path.stem
+        # `./api` resolves to `api.d.ts` too: its module name is `api`, not `api.d`.
+        if path.suffix.lower() in _TS_DECLARATION_SUFFIXES and stem.lower().endswith(".d"):
+            stem = stem[:-2]
+        directory = path.suffix.lower() == ".go" or stem in _DIRECTORY_MODULE_STEMS
+        for part in ((stem, path.parent.name) if directory else (stem,)):
+            name = make_id(part)
+            if name:
+                names.add(name)
+    if not names:
+        return []
+    waiting = {
+        nid for nid in placeholders
+        if any(nid == name or nid.endswith(f"_{name}") for name in names)
+    }
+    if not waiting:
+        return []
+
+    partners: set[str] = set()
+    for edge in stored_edges:
+        if edge.get("target") not in waiting or not _is_ast_tier(edge):
+            continue
+        owner = identity(str(edge.get("source_file"))) if edge.get("source_file") else None
+        if owner and owner not in have and owner in corpus:
+            partners.add(owner)
+    return [corpus[key] for key in sorted(partners)]
+
+
 _BARREL_IMPORT_RELATIONS = frozenset({"imports", "imports_from", "re_exports"})
 
 # `export * from`, `export * as ns from`, `export { a, b as c } from`,
@@ -482,7 +569,8 @@ def _incremental_partners(
     """Unchanged files an incremental run must re-extract along with ``targets``.
 
     Chained widening: id-collision partners first, then the importers of any
-    deleted or graph-only file (``includes`` partials too), then the JS/TS
+    deleted or graph-only file (``includes`` partials too), then the importers
+    waiting on a placeholder an added file may satisfy, then the JS/TS
     importers of any barrel among the widened set, so a barrel's colliding
     sibling and a deleted partial's importers are both followed.
     """
@@ -496,12 +584,16 @@ def _incremental_partners(
         widened, deleted, code_files, nodes, edges, identity, exclude,
     )
     widened = widened + deleted_importers
+    added_importers = _added_import_partners(
+        widened, code_files, nodes, edges, identity, exclude,
+    )
+    widened = widened + added_importers
     barrel = _js_barrel_importers(
         widened, deleted, code_files, nodes, edges, identity, exclude,
     )
     seen = {Path(os.path.abspath(p)).as_posix() for p in targets}
     out: list[Path] = []
-    for p in (*collision, *deleted_importers, *barrel):
+    for p in (*collision, *deleted_importers, *added_importers, *barrel):
         key = Path(os.path.abspath(p)).as_posix()
         if key not in seen:
             seen.add(key)
