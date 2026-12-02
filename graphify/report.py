@@ -388,7 +388,9 @@ def generate(
             cscore = _valid_score(h.get("confidence_score"))
             conf_tag = f"{conf} {cscore:.2f}" if cscore is not None else conf
             raw_label = h.get("label")
-            h_label = h.get("id") or "" if raw_label is None or raw_label == "" else raw_label
+            raw_id = h.get("id")
+            fallback_id = "" if raw_id is None else raw_id
+            h_label = fallback_id if raw_label is None or raw_label == "" else raw_label
             lines.append(f"- **{h_label}** — {node_labels} [{conf_tag}]")
 
     lines += ["", f"## Communities ({len(communities)} total, {thin_count_summary} thin omitted)"]

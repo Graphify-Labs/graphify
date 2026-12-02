@@ -380,6 +380,7 @@ def test_report_handles_null_and_non_string_hyperedge_fields():
     G.graph["hyperedges"] = [
         {"id": "h1", "label": None, "nodes": None, "confidence": None},
         {"id": "h2", "label": 0, "nodes": [1, "b"], "confidence": "INFERRED"},
+        {"id": 0, "label": None, "nodes": ["a"], "confidence": "INFERRED"},
     ]
     out = generate(
         G,
@@ -394,3 +395,4 @@ def test_report_handles_null_and_non_string_hyperedge_fields():
     )
     assert "- **h1** —  [INFERRED]" in out
     assert "- **0** — 1, b [INFERRED]" in out
+    assert "- **0** — a [INFERRED]" in out
