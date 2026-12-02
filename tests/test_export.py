@@ -2098,3 +2098,44 @@ def test_obsidian_safe_stem_uses_precompiled_regexes(monkeypatch):
     assert _obsidian_safe_stem("...") == "unnamed"
     assert _obsidian_safe_stem("@#$") == "unnamed"
     assert _obsidian_safe_stem("auth/service:v1") == "authservicev1"
+
+
+def test_to_json_sort_key_reuses_prebuilt_encoder_without_json_dumps(tmp_path, monkeypatch):
+    import graphify.export as export_mod
+
+    G = make_graph()
+    for nid in list(G.nodes)[:1]:
+        G.nodes[nid]["label"] = "Café_α"
+    G.graph["hyperedges"] = [
+        {"id": "h2", "label": "Beta", "nodes": list(G.nodes)[:2]},
+        {"id": "h1", "label": "Alpha", "nodes": list(G.nodes)[:2]},
+    ]
+    communities = cluster(G)
+    out_expected = tmp_path / "expected.json"
+    to_json(G, communities, str(out_expected), built_at_commit="deadbeef")
+
+    # The prebuilt sort encoder must produce the exact string the old
+    # per-item ``json.dumps(..., sort_keys=True, ensure_ascii=False,
+    # separators=(",", ":"))`` closure produced, and must not route through
+    # json.dumps itself (the whole point: reuse one encoder, skip per-item
+    # json.dumps setup).
+    real_dumps = export_mod.json.dumps
+    dumps_calls = 0
+
+    def _spy_dumps(*args, **kwargs):
+        nonlocal dumps_calls
+        dumps_calls += 1
+        return real_dumps(*args, **kwargs)
+
+    sample = {"b": 1, "a": 2, "label": "Café_α"}
+    canonical = real_dumps(
+        sample, sort_keys=True, ensure_ascii=False, separators=(",", ":")
+    )
+    monkeypatch.setattr(export_mod.json, "dumps", _spy_dumps)
+    assert export_mod._JSON_SORT_ENCODER.encode(sample) == canonical
+    assert dumps_calls == 0  # the encoder must not route through json.dumps
+
+    # End-to-end the optimized sort must not change graph.json at all.
+    out_fast = tmp_path / "fast.json"
+    assert to_json(G, communities, str(out_fast), built_at_commit="deadbeef") is True
+    assert out_fast.read_text(encoding="utf-8") == out_expected.read_text(encoding="utf-8")
