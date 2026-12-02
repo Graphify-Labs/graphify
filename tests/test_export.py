@@ -2139,3 +2139,47 @@ def test_to_json_sort_key_reuses_prebuilt_encoder_without_json_dumps(tmp_path, m
     out_fast = tmp_path / "fast.json"
     assert to_json(G, communities, str(out_fast), built_at_commit="deadbeef") is True
     assert out_fast.read_text(encoding="utf-8") == out_expected.read_text(encoding="utf-8")
+
+
+def test_backup_if_protected_streams_hashes_and_prechecks_size_and_artifacts(tmp_path, monkeypatch):
+    import hashlib
+    from datetime import date
+    from pathlib import Path
+    from graphify.export import backup_if_protected
+
+    out = tmp_path / "graphify-out"
+    out.mkdir()
+    (out / ".graphify_semantic_marker").touch()
+    (out / "graph.json").write_text('{"nodes": []}', encoding="utf-8")
+    (out / "GRAPH_REPORT.md").write_text("# Report", encoding="utf-8")
+
+    bdir = backup_if_protected(out)
+    assert bdir == out / date.today().isoformat()
+
+    def _forbid_read_bytes(self):
+        raise AssertionError("backup_if_protected must stream hashes instead of calling read_bytes()")
+
+    monkeypatch.setattr(Path, "read_bytes", _forbid_read_bytes)
+
+    # Identical backup skips copy without calling read_bytes()
+    assert backup_if_protected(out) == bdir
+
+    # Missing sidecar or size mismatch skips file_digest() and refreshes backup
+    digest_calls = 0
+    real_file_digest = hashlib.file_digest
+
+    def _spy_digest(*args, **kwargs):
+        nonlocal digest_calls
+        digest_calls += 1
+        return real_file_digest(*args, **kwargs)
+
+    monkeypatch.setattr(hashlib, "file_digest", _spy_digest)
+    (bdir / "GRAPH_REPORT.md").unlink()
+    backup_if_protected(out)
+    assert (bdir / "GRAPH_REPORT.md").exists()
+    assert digest_calls == 0
+
+    (out / "graph.json").write_text('{"nodes": [{"id": "a"}]}', encoding="utf-8")
+    backup_if_protected(out)
+    assert (bdir / "graph.json").read_text(encoding="utf-8") == '{"nodes": [{"id": "a"}]}'
+    assert digest_calls == 0

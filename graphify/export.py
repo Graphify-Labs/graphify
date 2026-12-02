@@ -83,15 +83,22 @@ def backup_if_protected(out_dir: Path) -> "Path | None":
         # must fall through and retry the copy instead of reporting itself
         # complete forever (#3769). If content differs, overwrite the backup in
         # place — one folder per day, always the latest pre-overwrite state.
-        if backup_dir.exists() and (backup_dir / "graph.json").exists():
-            src_hash = hashlib.sha256(graph_src.read_bytes()).hexdigest()
-            bak_hash = hashlib.sha256((backup_dir / "graph.json").read_bytes()).hexdigest()
-            if src_hash == bak_hash and all(
-                (backup_dir / name).exists()
-                for name in _BACKUP_ARTIFACTS
-                if (out / name).exists()
+        bak_graph = backup_dir / "graph.json"
+        if backup_dir.exists() and bak_graph.exists():
+            if (
+                all(
+                    (backup_dir / name).exists()
+                    for name in _BACKUP_ARTIFACTS
+                    if (out / name).exists()
+                )
+                and graph_src.stat().st_size == bak_graph.stat().st_size
             ):
-                return backup_dir  # identical content, nothing to do
+                with graph_src.open("rb") as f_src, bak_graph.open("rb") as f_bak:
+                    if (
+                        hashlib.file_digest(f_src, "sha256").digest()
+                        == hashlib.file_digest(f_bak, "sha256").digest()
+                    ):
+                        return backup_dir  # identical content, nothing to do
         backup_dir.mkdir(parents=True, exist_ok=True)
         copied = 0
         failed: list[str] = []
