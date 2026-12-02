@@ -5385,11 +5385,31 @@ def _rewire_unique_stub_nodes(
         if sf.endswith(".rs") and (crate := crate_of(sf)):
             workspace_crates.add(crate)
 
+    resolved_by_source: dict[str, Path] = {}
+
     def _source_path(source_file: object) -> Path:
-        path = Path(str(source_file or ""))
-        if not path.is_absolute() and scan_root is not None:
-            path = scan_root / path
-        return path.resolve()
+        key = str(source_file or "")
+        resolved = resolved_by_source.get(key)
+        if resolved is None:
+            path = Path(key)
+            if not path.is_absolute() and scan_root is not None:
+                path = scan_root / path
+            resolved = resolved_by_source[key] = path.resolve()
+        return resolved
+
+    # The rewiring below only retargets edges; `nodes` never changes, so the
+    # nodes at each resolved path can be found once instead of per edge (#5710).
+    nodes_by_path: dict[Path, list[tuple[int, dict]]] | None = None
+
+    def _nodes_at(*paths: Path) -> list[dict]:
+        nonlocal nodes_by_path
+        if nodes_by_path is None:
+            nodes_by_path = {}
+            for position, node in enumerate(nodes):
+                nodes_by_path.setdefault(
+                    _source_path(node.get("source_file")), []).append((position, node))
+        hits = [hit for path in dict.fromkeys(paths) for hit in nodes_by_path.get(path, ())]
+        return [node for _, node in sorted(hits, key=lambda hit: hit[0])]
 
     def _module_file_for_name(source_file: object, module: str) -> bool:
         path = Path(str(source_file or ""))
@@ -5403,7 +5423,7 @@ def _rewire_unique_stub_nodes(
             (directory / module / "mod.rs").resolve(),
         }
         return [
-            node for node in nodes
+            node for node in _nodes_at(*expected)
             if str(node.get("source_file", "")).endswith(".rs")
             and _module_file_for_name(node.get("source_file"), module)
             and node.get("label") == Path(str(node.get("source_file", ""))).name
@@ -5439,11 +5459,11 @@ def _rewire_unique_stub_nodes(
     ) -> list[dict]:
         """Follow a full Rust module path through `name.rs`/`name/mod.rs` files."""
         if not modules:
+            if parent_file is None:
+                return []
             return [
-                node for node in nodes
-                if parent_file is not None
-                and _source_path(node.get("source_file")) == parent_file.resolve()
-                and node.get("label") == parent_file.name
+                node for node in _nodes_at(parent_file.resolve())
+                if node.get("label") == parent_file.name
             ]
         if parent_file is None:
             return []
@@ -5475,14 +5495,18 @@ def _rewire_unique_stub_nodes(
             return _source_path(parents[0].get("source_file"))
         return None
 
+    libs_by_crate: dict[str, list[Path]] = {}
+
     def _lib_file_for_crate(crate: str, origin: str) -> Path | None:
-        libs = [
-            _source_path(node.get("source_file"))
-            for node in nodes
-            if node.get("label") == "lib.rs"
-            and str(node.get("source_file", "")).endswith(".rs")
-            and crate_of(str(node.get("source_file", ""))) == crate
-        ]
+        if crate not in libs_by_crate:
+            libs_by_crate[crate] = [
+                _source_path(node.get("source_file"))
+                for node in nodes
+                if node.get("label") == "lib.rs"
+                and str(node.get("source_file", "")).endswith(".rs")
+                and crate_of(str(node.get("source_file", ""))) == crate
+            ]
+        libs = libs_by_crate[crate]
         if len(libs) == 1:
             return libs[0]
         own_path = _source_path(origin)
@@ -5535,7 +5559,7 @@ def _rewire_unique_stub_nodes(
                     else current_file.parent / current_file.stem
                 )
         return found if modules else [
-            node for node in nodes if _source_path(node.get("source_file")) == lib_path
+            node for node in _nodes_at(lib_path)
         ]
 
     # A module import's final segment is not a Rust declaration label (the file
