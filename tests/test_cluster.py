@@ -526,3 +526,27 @@ def test_cluster_digraph_reciprocal_edges_with_array_like_metadata():
     G.add_edge("b", "a", weight=1.0, embedding=_ArrayLike())
     G.add_edge("b", "c", weight=1.0)
     assert cluster(G) == cluster(G.to_undirected())
+
+
+def test_cluster_handles_null_and_non_numeric_edge_weights(tmp_path):
+    from graphify.cluster import _stable_partition_graph
+
+    G = nx.Graph()
+    G.add_edge("a", "b", weight=None, confidence="EXTRACTED")
+    G.add_edge("b", "c", weight="bad", confidence="AMBIGUOUS")
+    G.add_edge("c", "d", weight=True, confidence="EXTRACTED")
+    G.add_edge("d", "e", weight=float("nan"), confidence="EXTRACTED")
+    G.add_edge("e", "f", weight=10**400, confidence="EXTRACTED")
+    G.add_edge("f", "g", weight="2.5", confidence="EXTRACTED")
+
+    result = cluster(G, cache_dir=tmp_path)
+    assert sorted(n for nodes in result.values() for n in nodes) == ["a", "b", "c", "d", "e", "f", "g"]
+
+    G_louvain = nx.Graph()
+    G_louvain.add_edge("a", "b", weight=None, confidence="EXTRACTED")
+    G_louvain.add_edge("b", "c", weight="bad", confidence="AMBIGUOUS")
+    G_louvain.add_edge("c", "d", weight=True, confidence="EXTRACTED")
+    G_louvain.add_edge("d", "e", weight=float("nan"), confidence="EXTRACTED")
+    G_louvain.add_edge("e", "f", weight=10**400, confidence="EXTRACTED")
+    stable = _stable_partition_graph(G_louvain, ambiguous_scale=1.0)
+    assert nx.community.louvain_communities(stable, weight="weight", seed=42)
