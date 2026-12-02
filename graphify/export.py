@@ -341,6 +341,13 @@ def existing_graph_node_counts_by_source(path: "str | Path"):
     return counts
 
 
+_JSON_SORT_ENCODER = json.JSONEncoder(
+    ensure_ascii=False,
+    sort_keys=True,
+    separators=(",", ":"),
+)
+
+
 def to_json(G: nx.Graph, communities: dict[int, list[str]], output_path: str, *, force: bool = False, built_at_commit: str | None = None, community_labels: dict[int, str] | None = None, original_links: "list[dict] | None" = None) -> bool:
     # Drop #3774 accounting before any write. Extract pops these first; every
     # other caller of to_json (the documented build_merge persist path) does not.
@@ -462,8 +469,7 @@ def to_json(G: nx.Graph, communities: dict[int, list[str]], output_path: str, *,
     except TypeError:
         data = json_graph.node_link_data(G)
 
-    def _json_sort_key(item: dict) -> str:
-        return json.dumps(item, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    _json_sort_key = _JSON_SORT_ENCODER.encode
 
     for node in data["nodes"]:
         cid = node_community.get(node["id"])

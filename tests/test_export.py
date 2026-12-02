@@ -2062,3 +2062,32 @@ def test_to_json_refuses_to_overwrite_non_object_json_root(tmp_path):
 
     assert to_json(G, communities, str(out)) is False
     assert out.read_text(encoding="utf-8") == "[1, 2, 3]"
+
+
+def test_to_json_sort_key_reuses_prebuilt_encoder_without_json_dumps(tmp_path, monkeypatch):
+    import graphify.export as export_mod
+
+    G = make_graph()
+    for nid in list(G.nodes)[:1]:
+        G.nodes[nid]["label"] = "Café_α"
+    G.graph["hyperedges"] = [
+        {"id": "h2", "label": "Beta", "nodes": list(G.nodes)[:2]},
+        {"id": "h1", "label": "Alpha", "nodes": list(G.nodes)[:2]},
+    ]
+    communities = cluster(G)
+    out_expected = tmp_path / "expected.json"
+    to_json(G, communities, str(out_expected), built_at_commit="deadbeef")
+
+    real_dumps = export_mod.json.dumps
+    dumps_calls = 0
+
+    def _spy_dumps(*args, **kwargs):
+        nonlocal dumps_calls
+        dumps_calls += 1
+        return real_dumps(*args, **kwargs)
+
+    monkeypatch.setattr(export_mod.json, "dumps", _spy_dumps)
+    out_fast = tmp_path / "fast.json"
+    assert to_json(G, communities, str(out_fast), built_at_commit="deadbeef") is True
+    assert dumps_calls == 1
+    assert out_fast.read_text(encoding="utf-8") == out_expected.read_text(encoding="utf-8")
