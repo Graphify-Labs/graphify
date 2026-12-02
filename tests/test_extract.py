@@ -4186,6 +4186,72 @@ def test_bash_invocations_use_tracked_dir_and_shell_shebang(tmp_path):
     ]
 
 
+def test_bash_script_invocations_inside_command_substitutions(tmp_path):
+    helper = tmp_path / "b.sh"
+    tool = tmp_path / "tool.py"
+    script = tmp_path / "a.sh"
+    helper.write_text("#!/usr/bin/env bash\necho helper\n", encoding="utf-8")
+    tool.write_text("print('tool')\n", encoding="utf-8")
+    script.write_text(
+        "#!/usr/bin/env bash\n"
+        'here=$(cd "$(dirname "$0")" && pwd)\n'
+        'out=$("$here/b.sh" x)\n'
+        'out=$("$here/b.sh" x) || true\n'
+        'echo "$("$here/b.sh" x)"\n'
+        "out=$(./b.sh x)\n"
+        "out=`./b.sh x`\n"
+        "out=$(bash ./b.sh x)\n"
+        "f() { v=$(./b.sh x); }\n"
+        "diff <(./b.sh) /dev/null\n"
+        "while read -r line; do :; done < <(./b.sh)\n"
+        "$(./b.sh x)\n"
+        "g() { local v=$(./b.sh x); }\n"
+        "export OUT=$(./b.sh x)\n"
+        "readonly R=\"$(./b.sh)\"\n"
+        "declare D=$(./b.sh)\n"
+        "unset $(./b.sh)\n"
+        "v=$(python3 tool.py)\n"
+        "cat <<'EOF'\n"
+        "$(./b.sh x)\n"
+        "EOF\n",
+        encoding="utf-8",
+    )
+
+    graph = extract([script, helper, tool], root=tmp_path, cache_root=tmp_path, parallel=False)
+    labels = {node["id"]: node["label"] for node in graph["nodes"]}
+    invocations = [
+        (
+            labels[edge["source"]],
+            edge["relation"],
+            labels[edge["target"]],
+            edge["confidence"],
+            edge["source_location"],
+        )
+        for edge in graph["edges"]
+        if edge.get("context") == "script_invocation"
+    ]
+    invocations.sort(key=lambda item: (*item[:4], int(item[4][1:])))
+
+    assert invocations == [
+        ("a.sh script", "calls", "b.sh script", "EXTRACTED", "L3"),
+        ("a.sh script", "calls", "b.sh script", "EXTRACTED", "L4"),
+        ("a.sh script", "calls", "b.sh script", "EXTRACTED", "L5"),
+        ("a.sh script", "calls", "b.sh script", "EXTRACTED", "L6"),
+        ("a.sh script", "calls", "b.sh script", "EXTRACTED", "L7"),
+        ("a.sh script", "calls", "b.sh script", "EXTRACTED", "L8"),
+        ("a.sh script", "calls", "b.sh script", "EXTRACTED", "L10"),
+        ("a.sh script", "calls", "b.sh script", "EXTRACTED", "L11"),
+        ("a.sh script", "calls", "b.sh script", "EXTRACTED", "L12"),
+        ("a.sh script", "calls", "b.sh script", "EXTRACTED", "L14"),
+        ("a.sh script", "calls", "b.sh script", "EXTRACTED", "L15"),
+        ("a.sh script", "calls", "b.sh script", "EXTRACTED", "L16"),
+        ("a.sh script", "calls", "b.sh script", "EXTRACTED", "L17"),
+        ("a.sh script", "invokes", "tool.py", "INFERRED", "L18"),
+        ("f()", "calls", "b.sh script", "EXTRACTED", "L9"),
+        ("g()", "calls", "b.sh script", "EXTRACTED", "L13"),
+    ]
+
+
 def test_extract_bash_variable_built_invocation_with_dynamic_stem_emits_no_edge(tmp_path):
     helpers = tmp_path / "helpers.sh"
     helpers.write_text("#!/bin/bash\necho helper\n", encoding="utf-8")
