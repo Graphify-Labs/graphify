@@ -2,9 +2,13 @@
 
 ``louvain_communities(G, ...)`` gives the same communities, in the same order,
 as ``nx.community.louvain_communities(G, weight="weight", ...)`` with an int
-seed, for an undirected, non-multigraph ``nx.Graph``. It is the networkx 3.x
-algorithm step for step, on integer node indices and plain dicts instead of
-building a networkx graph per level:
+seed, for an undirected, non-multigraph ``nx.Graph``. It mirrors the networkx
+>= 3.7 algorithm step for step (the gh-8739 modularity-gain formula), on
+integer node indices and plain dicts instead of building a networkx graph per
+level. networkx 3.4-3.6 use the older, algebraically-equivalent-but-
+differently-rounding gain formula, so on those versions this module defers to
+stock ``nx.community.louvain_communities`` to stay byte-identical with what
+that install produces:
 
 - the same ``random.Random(seed)`` shuffle per level (a shuffle's permutation
   depends only on the list length, so shuffling indices matches shuffling nodes);
@@ -23,6 +27,35 @@ import random
 from typing import Any, Sequence
 
 
+def _nx_version_tuple(version: str) -> "tuple[int, int]":
+    """``(major, minor)`` from a networkx version string, leading digits only."""
+    parts: list[int] = []
+    for comp in version.split(".")[:2]:
+        digits = ""
+        for ch in comp:
+            if ch.isdigit():
+                digits += ch
+            else:
+                break
+        parts.append(int(digits) if digits else 0)
+    while len(parts) < 2:
+        parts.append(0)
+    return parts[0], parts[1]
+
+
+def _nx_matches_port(version: str) -> bool:
+    """True when the installed networkx uses the gain formula this port mirrors.
+
+    The integer-index port reproduces networkx >= 3.7's modularity-gain
+    arithmetic (gh-8739). On an unrecognizable version string, return False so
+    the caller falls back to stock networkx rather than risk a divergence.
+    """
+    try:
+        return _nx_version_tuple(version) >= (3, 7)
+    except Exception:
+        return False
+
+
 def louvain_communities(
     G,
     *,
@@ -34,7 +67,8 @@ def louvain_communities(
     """Drop-in for ``nx.community.louvain_communities`` on an undirected nx.Graph.
 
     ``seed`` must be an int (or None, which falls back to networkx). Directed
-    graphs and multigraphs also go to networkx.
+    graphs, multigraphs, and installs whose networkx predates the gain formula
+    this port mirrors (< 3.7) also go to networkx.
     """
     import networkx as nx
 
@@ -43,6 +77,7 @@ def louvain_communities(
         or isinstance(seed, bool)
         or G.is_directed()
         or G.is_multigraph()
+        or not _nx_matches_port(nx.__version__)
     ):
         return nx.community.louvain_communities(
             G, weight="weight", resolution=resolution, threshold=threshold,

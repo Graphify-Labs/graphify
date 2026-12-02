@@ -53,7 +53,11 @@ def test_is_absolute_memo_matches_pathlib():
 
 
 def test_memo_cwd_is_empty_absolute_and_cwd_relative():
-    assert _memo_cwd("C:/x/y.py") == ""
+    # An absolute path memoizes to "" (no cwd needed). Use a path that is
+    # absolute on the running platform: a drive-rooted path is absolute only
+    # under the nt flavor, a slash-rooted one only under posix.
+    abs_path = "C:/x/y.py" if os.name == "nt" else "/x/y.py"
+    assert _memo_cwd(abs_path) == ""
     before = _memo_cwd("relative/y.py")
     assert before == os.getcwd()
     # A chdir must be observed: only the is_absolute answer is cached.

@@ -223,7 +223,11 @@ def test_primed_digest_is_not_served_after_the_file_changes(tmp_path, monkeypatc
     f.write_text("x = 2\n")            # same size, new content
     newer = f.stat().st_mtime_ns - 30_000_000_000
     os.utime(f, ns=(newer, newer))
-    expected = hashlib.sha256(b"x = 2\r\n" + b"\x00" + b"m.py").hexdigest()
+    # Hash the bytes actually on disk (LF on POSIX, CRLF on Windows after
+    # write_text's newline translation) so the digest is correct on any
+    # platform: the point is that the FRESH content is served, not the stale
+    # primed "x = 1" digest.
+    expected = hashlib.sha256(f.read_bytes() + b"\x00" + b"m.py").hexdigest()
     assert cache.file_hash(f, tmp_path) == expected
 
 
