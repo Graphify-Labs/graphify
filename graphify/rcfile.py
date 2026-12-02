@@ -31,6 +31,8 @@ typos from silently disabling classification.
 """
 from __future__ import annotations
 
+import functools
+import os
 import sys
 import threading
 from pathlib import Path
@@ -258,6 +260,19 @@ def activate_language_overrides(root: Path) -> dict[str, str]:
     return get_language_overrides()
 
 
+@functools.lru_cache(maxsize=65536)
+def _raw_suffix(path_str: str) -> str:
+    """``Path(path_str).suffix`` memoized.
+
+    ``effective_suffix`` is called ~830k times in a build of graphify's own
+    source (``_is_cs_file`` alone accounts for 485k of those in a corpus with no
+    C# files), always on a few thousand distinct path strings. pathlib's suffix
+    builds a Path and walks its parts on every call; the result is a pure
+    function of the string, so cache it.
+    """
+    return Path(path_str).suffix
+
+
 def effective_suffix(path: Path | str) -> str:
     """The suffix graphify should treat ``path`` as having.
 
@@ -265,7 +280,7 @@ def effective_suffix(path: Path | str) -> str:
     the real suffix untouched (case preserved, so callers that distinguish
     ``.F90`` from ``.f90`` keep doing so).
     """
-    suffix = Path(path).suffix
+    suffix = _raw_suffix(os.fspath(path))
     active = _active()
     if not active:
         return suffix

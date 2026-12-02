@@ -2062,3 +2062,80 @@ def test_to_json_refuses_to_overwrite_non_object_json_root(tmp_path):
 
     assert to_json(G, communities, str(out)) is False
     assert out.read_text(encoding="utf-8") == "[1, 2, 3]"
+
+
+def test_obsidian_tag_and_to_obsidian_handle_null_and_non_string_values(tmp_path):
+    import networkx as nx
+    from graphify.export import _obsidian_tag
+
+    assert _obsidian_tag(None) == "unnamed"
+    assert _obsidian_tag(123) == "c123"
+
+    G = nx.DiGraph()
+    G.add_node("a", label="Alpha", file_type="code", source_file="a.py")
+    G.add_node("b", label="Beta", file_type=None, source_file=None)
+    G.add_edge("a", "b", relation=None, confidence=None)
+
+    obs_dir = tmp_path / "obs"
+    to_obsidian(G, {0: ["a", "b"]}, str(obs_dir), community_labels={0: None})
+    alpha_note = (obs_dir / "Alpha.md").read_text(encoding="utf-8")
+    assert "graphify/EXTRACTED" in alpha_note
+    assert "community/unnamed" in alpha_note
+
+
+def test_obsidian_safe_stem_uses_precompiled_regexes(monkeypatch):
+    import re
+    from graphify.export import _obsidian_safe_stem
+
+    def _forbid_re(*_args, **_kwargs):
+        raise AssertionError("_obsidian_safe_stem must not call module-level re.sub/re.search")
+
+    monkeypatch.setattr(re, "sub", _forbid_re)
+    monkeypatch.setattr(re, "search", _forbid_re)
+
+    assert _obsidian_safe_stem("CLAUDE.md") == "CLAUDE"
+    assert _obsidian_safe_stem(".env") == "dot-env"
+    assert _obsidian_safe_stem("...") == "unnamed"
+    assert _obsidian_safe_stem("@#$") == "unnamed"
+    assert _obsidian_safe_stem("auth/service:v1") == "authservicev1"
+
+
+def test_to_json_sort_key_reuses_prebuilt_encoder_without_json_dumps(tmp_path, monkeypatch):
+    import graphify.export as export_mod
+
+    G = make_graph()
+    for nid in list(G.nodes)[:1]:
+        G.nodes[nid]["label"] = "Café_α"
+    G.graph["hyperedges"] = [
+        {"id": "h2", "label": "Beta", "nodes": list(G.nodes)[:2]},
+        {"id": "h1", "label": "Alpha", "nodes": list(G.nodes)[:2]},
+    ]
+    communities = cluster(G)
+    out_expected = tmp_path / "expected.json"
+    to_json(G, communities, str(out_expected), built_at_commit="deadbeef")
+
+    # The prebuilt sort encoder must produce the exact string the old
+    # per-item ``json.dumps(..., sort_keys=True, ensure_ascii=False,
+    # separators=(",", ":"))`` closure produced, and must not route through
+    # json.dumps itself (the whole point: reuse one encoder, skip per-item
+    # json.dumps setup).
+    real_dumps = export_mod.json.dumps
+    dumps_calls = 0
+
+    def _spy_dumps(*args, **kwargs):
+        nonlocal dumps_calls
+        dumps_calls += 1
+        return real_dumps(*args, **kwargs)
+
+    sample = {"b": 1, "a": 2, "label": "Café_α"}
+    canonical = real_dumps(
+        sample, sort_keys=True, ensure_ascii=False, separators=(",", ":")
+    )
+    monkeypatch.setattr(export_mod.json, "dumps", _spy_dumps)
+    assert export_mod._JSON_SORT_ENCODER.encode(sample) == canonical
+    assert dumps_calls == 0  # the encoder must not route through json.dumps
+
+    # End-to-end the optimized sort must not change graph.json at all.
+    out_fast = tmp_path / "fast.json"
+    assert to_json(G, communities, str(out_fast), built_at_commit="deadbeef") is True
+    assert out_fast.read_text(encoding="utf-8") == out_expected.read_text(encoding="utf-8")

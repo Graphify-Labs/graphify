@@ -2169,3 +2169,29 @@ def test_mark_semantic_cache_partial_skips_missing_and_already_partial(tmp_path)
     assert mark_semantic_cache_partial(["doc.md"], root=tmp_path) == []
     assert mark_semantic_cache_partial(["absent.md"], root=tmp_path) == []
     assert load_cached(doc, root=tmp_path, kind="semantic") is None
+
+def test_cache_dir_is_memoized_and_recreates_a_deleted_dir(tmp_path, monkeypatch):
+    """load_cached()/save_cached() ask for the cache dir once per file; the
+    resolved path is memoized instead of resolving + mkdir-ing every time, but a
+    directory removed between rebuilds is still recreated."""
+    import shutil
+
+    from graphify import cache
+
+    first = cache.cache_dir(tmp_path, "ast")
+    assert first.is_dir()
+
+    calls: list[Path] = []
+    real_mkdir = Path.mkdir
+
+    def counting_mkdir(self, *a, **k):
+        calls.append(self)
+        return real_mkdir(self, *a, **k)
+
+    monkeypatch.setattr(Path, "mkdir", counting_mkdir)
+    assert cache.cache_dir(tmp_path, "ast") == first
+    assert calls == []
+
+    shutil.rmtree(first)
+    assert cache.cache_dir(tmp_path, "ast").is_dir()
+    assert calls == [first]

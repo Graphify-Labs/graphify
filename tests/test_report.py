@@ -370,3 +370,29 @@ def test_report_handles_missing_or_null_corpus_stats():
         "./project",
     )
     assert "- 0 files · ~0 words" in out_null
+
+
+def test_report_handles_null_and_non_string_hyperedge_fields():
+    import networkx as nx
+
+    G = nx.Graph()
+    G.add_edge("a", "b", relation="calls", confidence="EXTRACTED", confidence_score=1.0)
+    G.graph["hyperedges"] = [
+        {"id": "h1", "label": None, "nodes": None, "confidence": None},
+        {"id": "h2", "label": 0, "nodes": [1, "b"], "confidence": "INFERRED"},
+        {"id": 0, "label": None, "nodes": ["a"], "confidence": "INFERRED"},
+    ]
+    out = generate(
+        G,
+        {0: ["a", "b"]},
+        {0: 1.0},
+        {0: "Core"},
+        [],
+        [],
+        {"total_files": 1, "total_words": 10},
+        {"input": 0, "output": 0},
+        "./project",
+    )
+    assert "- **h1** —  [INFERRED]" in out
+    assert "- **0** — 1, b [INFERRED]" in out
+    assert "- **0** — a [INFERRED]" in out
