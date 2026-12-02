@@ -3108,10 +3108,17 @@ def _import_cycles_text(G: nx.Graph, arguments: dict) -> str:
     without an mcp install)."""
     from graphify.analyze import find_import_cycles, format_import_cycles_text
 
-    raw_max = arguments.get("max_cycle_length")
-    raw_top = arguments.get("top_n")
-    max_cycle_length = max(1, int(5 if raw_max is None else raw_max))
-    top_n = max(0, int(20 if raw_top is None else raw_top))
+    for key, default, min_val in (("max_cycle_length", 5, 1), ("top_n", 20, 0)):
+        if isinstance(arguments.get(key), bool):
+            return f"error: {key} must be an integer"
+    try:
+        max_cycle_length = _int_arg(arguments, "max_cycle_length", 5, min_val=1)
+    except (TypeError, ValueError, OverflowError):
+        return "error: max_cycle_length must be an integer"
+    try:
+        top_n = _int_arg(arguments, "top_n", 20, min_val=0)
+    except (TypeError, ValueError, OverflowError):
+        return "error: top_n must be an integer"
     cycles = find_import_cycles(G, max_cycle_length=max_cycle_length, top_n=top_n)
     return format_import_cycles_text(cycles)
 

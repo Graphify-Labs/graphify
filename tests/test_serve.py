@@ -2511,3 +2511,21 @@ def test_shortest_path_handles_null_empty_and_non_string_labels():
     out = _shortest_path_text(G, {"source": "1", "target": "3"})
     assert "Shortest path (2 hops):" in out
     assert "1 --related--> 0 --calls [EXTRACTED]--> 3" in out
+
+
+def test_import_cycles_rejects_malformed_and_bool_values():
+    from graphify.serve import _import_cycles_text
+
+    G = nx.DiGraph()
+    G.add_node("a", label="a.py", source_file="a.py")
+    G.add_node("b", label="b.py", source_file="b.py")
+    G.add_edge("a", "b", relation="imports_from", source_file="a.py")
+    G.add_edge("b", "a", relation="imports_from", source_file="b.py")
+
+    assert _import_cycles_text(G, {"max_cycle_length": "bad"}) == "error: max_cycle_length must be an integer"
+    assert _import_cycles_text(G, {"top_n": True}) == "error: top_n must be an integer"
+    assert _import_cycles_text(G, {"max_cycle_length": float("inf")}) == "error: max_cycle_length must be an integer"
+
+    out = _import_cycles_text(G, {"max_cycle_length": "3", "top_n": "5"})
+    assert "Import cycles (1 found):" in out
+    assert "a.py -> b.py -> a.py (length 2)" in out
