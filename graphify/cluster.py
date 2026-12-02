@@ -433,6 +433,16 @@ def _partition(
     # against the installed networkx).
     from graphify._louvain import louvain_communities
 
+    # networkx's louvain reads edge ``weight`` straight into modularity()'s
+    # G.degree(weight="weight") sum. A numeric STRING weight (e.g. "2.5") is
+    # preserved on the stable graph because graspologic / native Leiden coerce
+    # their own edge list and tolerate it — but networkx would do ``int + "2.5"``
+    # and crash. Coerce only the non-(int/float) weights here, on the fallback
+    # path, so the graspologic path still sees the raw attrs unchanged.
+    for _u, _v, _attrs in stable.edges(data=True):
+        _w = _attrs.get("weight", 1.0)
+        if type(_w) is not int and type(_w) is not float:
+            _attrs["weight"] = _safe_edge_weight(_w)
     communities = louvain_communities(
         stable, seed=42, threshold=1e-4, resolution=resolution, max_level=10
     )
