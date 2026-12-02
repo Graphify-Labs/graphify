@@ -282,6 +282,23 @@ def _int_arg(
     return val
 
 
+def _safe_int_arg(
+    arguments: dict,
+    key: str,
+    default: int,
+    *,
+    min_val: int | None = None,
+    max_val: int | None = None,
+) -> tuple[int | None, str | None]:
+    """Like _int_arg(), but rejects bool and returns (None, error) on invalid values."""
+    if isinstance(arguments.get(key), bool):
+        return None, f"error: {key} must be an integer"
+    try:
+        return _int_arg(arguments, key, default, min_val=min_val, max_val=max_val), None
+    except (TypeError, ValueError, OverflowError):
+        return None, f"error: {key} must be an integer"
+
+
 def _strip_diacritics(text: str | None) -> str:
     if not isinstance(text, str):
         text = "" if text is None else str(text)
@@ -3591,8 +3608,12 @@ def _build_server(graph_path: str):
         from graphify import querylog
         question = arguments["question"]
         mode = arguments.get("mode") or "bfs"
-        depth = _int_arg(arguments, "depth", 3, min_val=1, max_val=6)
-        budget = _int_arg(arguments, "token_budget", 2000, min_val=1)
+        depth, err = _safe_int_arg(arguments, "depth", 3, min_val=1, max_val=6)
+        if err is not None:
+            return err
+        budget, err = _safe_int_arg(arguments, "token_budget", 2000, min_val=1)
+        if err is not None:
+            return err
         context_filter = arguments.get("context_filter")
         raw_demote = arguments.get("demote_docs")
         demote_docs = True if raw_demote is None else raw_demote
@@ -3728,7 +3749,9 @@ def _build_server(graph_path: str):
         if nid is None:
             return err
         d = G.nodes[nid]
-        max_chars = _int_arg(arguments, "max_chars", DEFAULT_MAX_CHARS, min_val=1)
+        max_chars, err = _safe_int_arg(arguments, "max_chars", DEFAULT_MAX_CHARS, min_val=1)
+        if err is not None:
+            return err
         section, reason = read_section(d, section_root(Path(active_graph_path)), max_chars)
         if section is None:
             return sanitize_label(reason)
@@ -3745,13 +3768,21 @@ def _build_server(graph_path: str):
             return err
         lines = [f"Neighbors of {sanitize_label(G.nodes[nid].get('label', nid))}:"]
         lines.extend(_neighbor_lines(G, nid, rel_filter))
-        budget = _int_arg(arguments, "token_budget", 2000, min_val=1)
+        budget, err = _safe_int_arg(arguments, "token_budget", 2000, min_val=1)
+        if err is not None:
+            return err
         return _cut_lines_to_budget(
             lines, budget, "Narrow with relation_filter or use get_node for a specific symbol"
         )
 
     def _tool_get_community(arguments: dict) -> str:
-        cid = int(arguments["community_id"])
+        raw_cid = arguments.get("community_id")
+        if raw_cid is None or isinstance(raw_cid, bool):
+            return "error: community_id must be an integer"
+        try:
+            cid = int(raw_cid)
+        except (TypeError, ValueError, OverflowError):
+            return "error: community_id must be an integer"
         nodes = communities.get(cid, [])
         if not nodes:
             return f"Community {cid} not found."
@@ -3764,7 +3795,9 @@ def _build_server(graph_path: str):
                 f"  {sanitize_label(d.get('label', n))} "
                 f"[{sanitize_label(str(d.get('source_file', '')))}]"
             )
-        budget = _int_arg(arguments, "token_budget", 2000, min_val=1)
+        budget, err = _safe_int_arg(arguments, "token_budget", 2000, min_val=1)
+        if err is not None:
+            return err
         return _cut_lines_to_budget(
             lines, budget, "Raise token_budget or use get_node for specific members"
         )
@@ -3772,10 +3805,22 @@ def _build_server(graph_path: str):
     def _tool_god_nodes(arguments: dict) -> str:
         from graphify.analyze import god_nodes as _god_nodes
         _pct = arguments.get("exclude_hubs_percentile")
-        top_n = _int_arg(arguments, "top_n", 10, min_val=0)
+        pct_val: float | None = None
+        if _pct is not None:
+            if isinstance(_pct, bool):
+                return "error: exclude_hubs_percentile must be a number"
+            try:
+                pct_val = float(_pct)
+            except (TypeError, ValueError, OverflowError):
+                return "error: exclude_hubs_percentile must be a number"
+            if not math.isfinite(pct_val):
+                return "error: exclude_hubs_percentile must be a finite number"
+        top_n, err = _safe_int_arg(arguments, "top_n", 10, min_val=0)
+        if err is not None:
+            return err
         nodes = _god_nodes(
             G, top_n=top_n,
-            exclude_hubs_percentile=float(_pct) if _pct is not None else None,
+            exclude_hubs_percentile=pct_val,
         )
         lines = ["God nodes (most connected):"]
         lines += [f"  {i}. {n['label']} - {n['degree']} edges" for i, n in enumerate(nodes, 1)]
