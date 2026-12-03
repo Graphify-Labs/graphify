@@ -15,11 +15,22 @@ Video and audio files are transcribed with faster-whisper. To focus the transcri
 **Pass 3 — Docs, papers, images (LLM subagents, costs tokens)**
 Your assistant's subagents (or, with `graphify extract --backend`, a model such as Gemini, Kimi, OpenAI, DeepSeek or a local Ollama model) run in parallel over markdown, PDFs, images, and transcripts. Each subagent reads a batch of files and outputs a JSON fragment: nodes, edges, and any group relationships. The fragments are merged into a single graph.
 
-Before Pass 3, optional converters turn supported pointer/binary formats into
-Markdown sidecars under `graphify-out/converted/`. Office files (`.docx`,
-`.xlsx`) use the `[office]` extra. Google Workspace shortcuts (`.gdoc`,
-`.gsheet`, `.gslides`) are opt-in with `--google-workspace` or
-`GRAPHIFY_GOOGLE_WORKSPACE=1` and require an authenticated `gws` CLI.
+Before Pass 3, converters turn supported pointer/binary/notebook formats into
+Markdown sidecars under `graphify-out/converted/`. Jupyter notebooks (`.ipynb`)
+are converted with the stdlib (code cells as fenced blocks using the kernel
+language, markdown cells verbatim, outputs stripped) — no extra install.
+The notebook path emits one document sidecar in source-cell order. Fenced code
+is input to the document pass; it is not automatically extracted as per-language
+AST code. Kernel metadata supplies the fence label, with a generic fallback;
+cell-level Databricks magics are not language-routed. Output stripping reduces
+noise but does not redact secrets in source or Markdown. Review inputs before
+semantic extraction. Sidecars are compared by content so output-only reruns do
+not rewrite them. These properties do not establish runtime data lineage or a
+measured token saving.
+
+Office files (`.docx`, `.xlsx`) use the `[office]` extra. Google Workspace
+shortcuts (`.gdoc`, `.gsheet`, `.gslides`) are opt-in with `--google-workspace`
+or `GRAPHIFY_GOOGLE_WORKSPACE=1` and require an authenticated `gws` CLI.
 
 ---
 
