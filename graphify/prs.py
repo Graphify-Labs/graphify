@@ -323,37 +323,67 @@ def _path_match(graph_src: str, pr_file: str) -> bool:
     return graph_src.endswith("/" + pr_file) or pr_file.endswith("/" + graph_src)
 
 
+def _parse_community_id(value: object) -> int | None:
+    """Parse an integer community id while rejecting booleans and invalid strings."""
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, str):
+        try:
+            return int(value.strip())
+        except ValueError:
+            return None
+    return None
+
+
+def _index_file_communities(node_dicts) -> tuple[dict[str, set[int]], dict[str, int]]:
+    """Index {source_file: set[community_id]} and {source_file: node_count}."""
+    file_comms: dict[str, set[int]] = {}
+    file_count: dict[str, int] = {}
+    for data in node_dicts:
+        if not isinstance(data, dict):
+            continue
+        src = data.get("source_file")
+        if not isinstance(src, str) or not src:
+            continue
+        if src not in file_comms:
+            file_comms[src] = set()
+            file_count[src] = 0
+        cid = _parse_community_id(data.get("community"))
+        if cid is not None:
+            file_comms[src].add(cid)
+        file_count[src] += 1
+    return file_comms, file_count
+
+
+def _match_file_impact(
+    files: list[str],
+    file_comms: dict[str, set[int]],
+    file_count: dict[str, int],
+) -> tuple[list[int], int]:
+    comms: set[int] = set()
+    nodes = 0
+    matched: set[str] = set()
+    for f in files:
+        if not isinstance(f, str) or not f:
+            continue
+        for src, src_comms in file_comms.items():
+            if src not in matched and _path_match(src, f):
+                comms |= src_comms
+                nodes += file_count.get(src, 0)
+                matched.add(src)
+    return sorted(comms), nodes
+
+
 def compute_pr_impact(files: list[str], G: "nx.Graph") -> tuple[list[int], int]:
     """Return (communities_touched, nodes_affected) for a set of changed files.
 
     Builds a file→(communities, count) index first so lookup is O(nodes + files)
     rather than O(nodes × files).
     """
-    # Build index once
-    file_comms: dict[str, set[int]] = {}
-    file_count: dict[str, int] = {}
-    for _, data in G.nodes(data=True):
-        src = data.get("source_file") or ""
-        if not src:
-            continue
-        if src not in file_comms:
-            file_comms[src] = set()
-            file_count[src] = 0
-        c = data.get("community")
-        if c is not None:
-            file_comms[src].add(int(c))
-        file_count[src] += 1
-
-    comms: set[int] = set()
-    nodes = 0
-    matched: set[str] = set()
-    for f in files:
-        for src, src_comms in file_comms.items():
-            if src not in matched and _path_match(src, f):
-                comms |= src_comms
-                nodes += file_count[src]
-                matched.add(src)
-    return sorted(comms), nodes
+    file_comms, file_count = _index_file_communities(data for _, data in G.nodes(data=True))
+    return _match_file_impact(files, file_comms, file_count)
 
 
 def format_prs_text(prs: list["PRInfo"], base: str) -> str:
@@ -417,14 +447,24 @@ def _load_graph_json(graph_path: Path) -> dict | None:
 
 def build_community_labels(data: dict, top_n: int = 4) -> dict[int, list[str]]:
     """Return {community_id: [top_labels]} extracted from graph node data."""
+    if not isinstance(data, dict):
+        return {}
+    raw_nodes = data.get("nodes", [])
+    if not isinstance(raw_nodes, list):
+        return {}
     comm_labels: dict[int, list[str]] = defaultdict(list)
-    for node in data.get("nodes", []):
-        c = node.get("community")
-        if c is None:
+    for node in raw_nodes:
+        if not isinstance(node, dict):
             continue
-        label = node.get("label") or node.get("id") or ""
+        cid = _parse_community_id(node.get("community"))
+        if cid is None:
+            continue
+        raw_label = node.get("label")
+        if raw_label in (None, ""):
+            raw_label = node.get("id")
+        label = "" if raw_label is None else str(raw_label).strip()
         if label:
-            comm_labels[int(c)].append(label)
+            comm_labels[cid].append(label)
     return {c: labels[:top_n] for c, labels in comm_labels.items()}
 
 
@@ -436,23 +476,13 @@ def attach_graph_impact(
 ) -> dict[int, list[str]]:
     """Fetch PR file lists concurrently, compute graph impact, return community labels."""
     data = _load_graph_json(graph_path)
-    if not data:
+    if not isinstance(data, dict) or not data:
         return {}
 
+    raw_nodes = data.get("nodes", [])
+    node_list = raw_nodes if isinstance(raw_nodes, list) else []
     # Build file → {community, node_count} index
-    file_to_communities: dict[str, set[int]] = {}
-    file_to_nodes: dict[str, int] = {}
-    for node in data.get("nodes", []):
-        src = node.get("source_file") or ""
-        if not src:
-            continue
-        comm = node.get("community")
-        if src not in file_to_communities:
-            file_to_communities[src] = set()
-            file_to_nodes[src] = 0
-        if comm is not None:
-            file_to_communities[src].add(int(comm))
-        file_to_nodes[src] += 1
+    file_to_communities, file_to_nodes = _index_file_communities(node_list)
 
     # Fetch diffs concurrently — gh pr diff is the bottleneck (network I/O)
     actionable = [pr for pr in prs if include_wrong_base or pr.status != "WRONG-BASE"]
@@ -470,17 +500,9 @@ def attach_graph_impact(
                 files = []
             pr.files_changed = files
 
-            comms: set[int] = set()
-            nodes = 0
-            matched: set[str] = set()
-            for f in files:
-                for gf, gcomms in file_to_communities.items():
-                    if gf not in matched and _path_match(gf, f):
-                        comms |= gcomms
-                        nodes += file_to_nodes.get(gf, 0)
-                        matched.add(gf)
-            pr.communities_touched = sorted(comms)
-            pr.nodes_affected = nodes
+            pr.communities_touched, pr.nodes_affected = _match_file_impact(
+                files, file_to_communities, file_to_nodes
+            )
 
     return build_community_labels(data)
 

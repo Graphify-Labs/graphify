@@ -9,7 +9,7 @@ from dataclasses import dataclass, field
 _WORKSPACE_PACKAGE_CACHE: dict[str, dict[str, Path]] = {}
 
 _JS_CACHE_BYPASS_SUFFIXES = {".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx", ".mts", ".cts", ".vue", ".svelte", ".ejs"}
-_TsCallableScopeFacts = tuple[dict[str, tuple[int, int]], list[int], list[tuple[str, str, int]]]
+_TsCallableScopeFacts = tuple[dict[str, tuple[int, int]], list[int], list[tuple[str, str, int]], list[tuple[str, str, int]]]
 
 @dataclass
 class LanguageConfig:
@@ -127,6 +127,9 @@ class _SymbolUseFact:
     context: str
     line: int
     scoped_import: tuple[Path, str] | None = None
+    # Same-file `const alias = localFn` call, resolved against
+    # js_module_function_lines instead of import bindings.
+    scoped_local_function: bool = False
 
 @dataclass
 class _SymbolResolutionFacts:

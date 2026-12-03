@@ -9,6 +9,7 @@ import posixpath
 import re
 import sys
 import textwrap
+import functools
 from bisect import bisect_right
 from collections import Counter
 from dataclasses import dataclass, field
@@ -120,6 +121,7 @@ from graphify.extractors.resolution import (  # noqa: E402,F401
     _JS_PRIMITIVE_TYPES,
     _JS_RESOLVE_EXTS,
     _NON_JS_SCRIPT_TYPE_RE,
+    _JS_CONFIG_DIR_CACHE,
     _PACKAGE_IMPORTS_CACHE,
     _SCAN_ROOT_NAMESPACE_CACHE,
     _TSCONFIG_ALIAS_CACHE,
@@ -127,6 +129,8 @@ from graphify.extractors.resolution import (  # noqa: E402,F401
     _VUE_SCRIPT_LANG_RE,
     _VUE_SCRIPT_RE,
     _WORKSPACE_MANIFEST_NAMES,
+    _WORKSPACE_ROOT_DIR_CACHE,
+    _GO_MODULE_DIR_CACHE,
     _apply_symbol_resolution_facts,
     _augment_symbol_resolution_edges,
     _cached_realpath,
@@ -140,6 +144,7 @@ from graphify.extractors.resolution import (  # noqa: E402,F401
     _go_import_path_for_file,
     _is_python_package_dir,
     _is_type_like_definition,
+    _is_absolute_path_str,
     _js_call_identifier,
     _js_default_export_name,
     _js_default_import_name,
@@ -190,6 +195,7 @@ from graphify.extractors.resolution import (  # noqa: E402,F401
     _resolve_js_import_target,
     _resolve_js_module_path,
     _resolve_lua_import_target,
+    _resolve_cached,
     _probe_python_module_candidate,
     _PYTHON_STDLIB_MODULE_NAMES,
     _resolve_python_module_path,
@@ -211,7 +217,7 @@ from graphify.extractors.resolution import (  # noqa: E402,F401
 
 from graphify.symbol_resolution import resolve_bash_source_edges, rust_scoped_call_survivors  # noqa: E402
 
-from graphify.extractors.engine import PYTEST_FIXTURE_UNTYPED, REFERENCE_CONTEXTS, _CSHARP_TYPE_PARAMETER_SCOPE_DECLARATIONS, _C_PRIMITIVE_TYPE_NODES, _JAVA_BUILTIN_TYPES, _JAVA_TYPE_PARAMETER_SCOPE_DECLARATIONS, _JS_FUNCTION_VALUE_TYPES, _JS_SCOPE_BOUNDARY, _PYTHON_ANNOTATION_NOISE, _PYTHON_TYPE_CONTAINERS, _RUBY_CLASS_FACTORIES, _c_collect_type_refs, _cpp_collect_type_refs, _cpp_declarator_name, _cpp_local_var_types, _csharp_attribute_names, _csharp_classify_base, _csharp_collect_type_refs, _csharp_extra_walk, _csharp_namespace_id, _csharp_namespace_name, _csharp_pick_overload, _csharp_pre_scan_interfaces, _csharp_type_parameters_in_scope, _dynamic_import_js, _extract_generic, _get_parser, _find_body, _find_require_call, _get_cpp_func_name, _java_annotation_names, _java_collect_type_refs, _java_extra_walk, _java_type_parameters_in_scope, _js_collect_pattern_idents, _js_dispatch_value_idents, _js_extra_walk, _js_local_bound_names, _js_member_assignment_target, _js_module_bound_names, _kotlin_collect_type_refs, _kotlin_function_return_type_node, _kotlin_property_type_node, _kotlin_user_type_name, _php_collect_type_refs, _php_method_return_type_node, _php_name_text, _python_collect_assignment_targets, _python_collect_param_refs, _python_collect_type_refs, _python_local_bound_names, _python_module_bound_names, _python_param_names, _read_csharp_type_name, _require_imports_js, _ruby_const_last_name, _ruby_extra_walk, _ruby_local_class_bindings, _ruby_new_class_name, _scala_collect_type_refs, _semantic_reference_edge, _source_location, _swift_classify_base, _swift_collect_type_refs, _swift_constructor_type, _swift_declaration_keyword, _swift_extra_walk, _swift_local_var_types, _swift_pre_scan, _swift_property_name, _swift_property_type_node, _swift_receiver_name, _swift_user_type_name, _ts_decorator_name, _ts_descendant_decorators, _ts_emit_decorator_edges, _ts_extra_walk, _ts_method_name, _ts_receiver_type_table  # noqa: E402,F401
+from graphify.extractors.engine import PYTEST_FIXTURE_UNTYPED, REFERENCE_CONTEXTS, _CSHARP_TYPE_PARAMETER_SCOPE_DECLARATIONS, _C_PRIMITIVE_TYPE_NODES, _JAVA_BUILTIN_TYPES, _JAVA_TYPE_PARAMETER_SCOPE_DECLARATIONS, _JS_FUNCTION_VALUE_TYPES, _JS_SCOPE_BOUNDARY, _PYTHON_ANNOTATION_NOISE, _PYTHON_TYPE_CONTAINERS, _RUBY_CLASS_FACTORIES, _c_collect_type_refs, _cpp_collect_type_refs, _cpp_declarator_name, _cpp_local_var_types, _csharp_attribute_names, _csharp_classify_base, _csharp_collect_type_refs, _csharp_extra_walk, _csharp_namespace_id, _csharp_namespace_name, _csharp_pick_overload, _csharp_pre_scan_interfaces, _csharp_type_parameters_in_scope, _dynamic_import_js, _extract_generic, _get_parser, _find_body, _find_require_call, _get_cpp_func_name, _java_annotation_names, _java_collect_type_refs, _java_extra_walk, _java_type_parameters_in_scope, _js_collect_pattern_idents, _js_dispatch_value_idents, _js_extra_walk, _js_local_bound_names, _js_member_assignment_target, _js_module_bound_names, _kotlin_collect_type_refs, _kotlin_function_return_type_node, _kotlin_property_type_node, _kotlin_user_type_name, _php_collect_type_refs, _php_method_return_type_node, _php_name_text, _python_collect_assignment_targets, _python_collect_param_refs, _python_collect_type_refs, _python_local_bound_names, _python_module_bound_names, _python_param_names, _read_csharp_type_name, _require_imports_js, _ruby_const_last_name, _ruby_extra_walk, _ruby_local_class_bindings, _ruby_new_class_name, _scala_collect_type_refs, _semantic_reference_edge, _source_location, _swift_classify_base, _swift_collect_type_refs, _swift_constructor_type, _swift_declaration_keyword, _swift_extra_walk, _swift_local_var_types, _swift_pre_scan, _swift_property_name, _swift_property_type_node, _swift_receiver_name, _swift_user_type_name, _ts_decorator_name, _ts_descendant_decorators, _ts_emit_decorator_edges, _ts_extra_walk, _ts_method_name, _ts_receiver_type_table, take_python_parse  # noqa: E402,F401
 
 from graphify.extractors.pascal import _PAS_BEGIN_END_TOKEN_RE, _PAS_CALL_RE, _PAS_END_SEMI_RE, _PAS_IMPL_HEADER_RE, _PAS_KEYWORDS, _PAS_METHOD_DECL_RE, _PAS_MODULE_RE, _PAS_TOKEN_RE, _PAS_TYPE_HEADER_RE, _PAS_USES_RE, _extract_pascal_regex, _pascal_find_body, _pascal_split_bases, _pascal_split_sections, _pascal_split_uses, _pascal_strip_comments, extract_pascal  # noqa: E402,F401
 
@@ -304,7 +310,7 @@ def _python_absolute_import_alias_files(paths, root) -> tuple[dict[str, set[str]
             # _resolve_python_module_path probes .py, not a lone .pyi file.
             continue
         try:
-            p = p.resolve()
+            p = _resolve_cached(p)
             rel = p.relative_to(root)
         except (ValueError, OSError, RuntimeError):
             continue
@@ -332,7 +338,7 @@ def _python_absolute_import_alias_files(paths, root) -> tuple[dict[str, set[str]
             candidate = candidate_root.joinpath(*module_rel.parts)
             try:
                 hit = _probe_python_module_candidate(candidate)
-                if hit is None or hit.resolve() != p:
+                if hit is None or _resolve_cached(hit) != p:
                     continue
             except (OSError, RuntimeError):
                 continue
@@ -380,15 +386,15 @@ def _suppress_ambiguous_python_imports(
             source_path = Path(source_file)
             if not source_path.is_absolute():
                 source_path = root / source_path
-            source_path = source_path.resolve()
-            target_path = Path(target_file).resolve()
+            source_path = _resolve_cached(source_path)
+            target_path = _resolve_cached(target_file)
             if target_path.parent != source_path.parent:
                 return False
             if (source_path.parent / "__init__.py").is_file() or (
                 source_path.parent / "__init__.pyi"
             ).is_file():
                 return False
-            return any(Path(candidate).resolve() == target_path for candidate in candidates)
+            return any(_resolve_cached(candidate) == target_path for candidate in candidates)
         except (OSError, RuntimeError):
             return False
 
@@ -547,13 +553,13 @@ def _repoint_python_package_imports(paths, all_nodes, all_edges, root) -> None:
         if effective_suffix(p).lower() not in (".py", ".pyi"):
             continue
         try:
-            rel = Path(p).resolve().relative_to(root)
+            rel = _resolve_cached(p).relative_to(root)
         except (ValueError, OSError):
             continue
         parts = rel.parts
         if len(parts) < 2:
             continue  # top-level file: scan-root-relative id already matches
-        d = Path(p).resolve().parent
+        d = _resolve_cached(p).parent
         levels = 0
         # Bounded by the number of dirs between the file and the scan root, so a
         # pathological `/__init__.py` chain can't loop forever.
@@ -639,7 +645,7 @@ def _repoint_python_sibling_imports(paths, all_nodes, all_edges, root) -> None:
         if effective_suffix(p).lower() not in (".py", ".pyi"):
             continue
         try:
-            p_res = Path(p).resolve()
+            p_res = _resolve_cached(p)
             rel = p_res.relative_to(root)
         except (ValueError, OSError):
             continue
@@ -702,9 +708,9 @@ def _repoint_python_sibling_imports(paths, all_nodes, all_edges, root) -> None:
         try:
             sf_path = Path(sf)
             if not sf_path.is_absolute():
-                sf_path = (root / sf_path).resolve()
+                sf_path = _resolve_cached(root / sf_path)
             else:
-                sf_path = sf_path.resolve()
+                sf_path = _resolve_cached(sf_path)
         except OSError:
             continue
 
@@ -968,14 +974,20 @@ def _import_python(
     scope_stack: list[str] | None = None, scan_root: Path | None = None,
 ) -> None:
     t = node.type
+    # _resolve_cached, not Path.resolve(): both of these are per-FILE constants
+    # asked for once per import statement, and on Windows each one is an
+    # nt._getfinalpathname walk -- 7,413 resolves, 8.5 s of a 384.5 s cold
+    # in-process extraction of graphify's own source. Same per-run memo (keyed
+    # by path plus cwd, cleared at the top of extract()) the symbol-resolution
+    # passes use, and it raises exactly like Path.resolve().
     current_path = Path(str_path)
     try:
-        current_path = current_path.resolve()
+        current_path = _resolve_cached(current_path)
     except OSError:
         pass
     root = Path(scan_root) if scan_root is not None else current_path.parent
     try:
-        root = root.resolve()
+        root = _resolve_cached(root)
     except OSError:
         pass
     # Imports under `if TYPE_CHECKING:` never run, so they are stamped `type_only`
@@ -2014,20 +2026,29 @@ def _is_autogenerated_python(source: bytes) -> bool:
     return False
 
 
-def _extract_python_rationale(path: Path, result: dict) -> None:
+def _extract_python_rationale(path: Path, result: dict, parsed=None) -> None:
     """Post-pass: extract docstrings and rationale comments from Python source.
     Mutates result in-place by appending to result['nodes'] and result['edges'].
+
+    ``parsed`` is the ``(source, tree)`` ``extract_python`` already has for this
+    file; see ``engine.take_python_parse``. Without it this re-reads and
+    re-parses the file, which made every .py in the corpus parse twice (6.6 s of
+    a 102.6 s profiled extraction of graphify's own source, for 748 files).
     """
-    try:
-        import tree_sitter_python as tspython
-        from tree_sitter import Language, Parser
-        language = Language(tspython.language())
-        parser = Parser(language)
-        source = _read_source_bytes(path, warn=False)
-        tree = parser.parse(source)
+    if parsed is not None:
+        source, tree = parsed
         root = tree.root_node
-    except Exception:
-        return
+    else:
+        try:
+            import tree_sitter_python as tspython
+            from tree_sitter import Language, Parser
+            language = Language(tspython.language())
+            parser = Parser(language)
+            source = _read_source_bytes(path, warn=False)
+            tree = parser.parse(source)
+            root = tree.root_node
+        except Exception:
+            return
 
     # Extract dynamic sys.path modifications (#5253): sys.path.insert / sys.path.append
     sys_path_entries: list[str] = []
@@ -2443,8 +2464,10 @@ def _normalize_ts_import_types(source: bytes, *, tsx: bool = False) -> bytes | N
 def extract_python(path: Path, *, root: Path | None = None) -> dict:
     """Extract classes, functions, and imports from a .py file via tree-sitter AST."""
     result = _extract_generic(path, _PYTHON_CONFIG, scan_root=root)
+    # Taken unconditionally: the slot must not outlive the call that filled it.
+    parsed = take_python_parse(str(path))
     if "error" not in result:
-        _extract_python_rationale(path, result)
+        _extract_python_rationale(path, result, parsed)
     return result
 
 
@@ -5598,8 +5621,13 @@ def _rewire_unique_stub_nodes(
     reexports: dict[tuple[str, str], set[str]] = {}
     for edge in edges:
         info = edge.get("_rust_pub_use")
+        if not isinstance(info, dict):
+            # Nothing to do for a non-Rust edge; resolving its crate used to
+            # happen first and cost a Path build + a walk-up probe per edge on
+            # every corpus, Rust or not.
+            continue
         owner = crate_of(str(edge.get("source_file", "")))
-        if not isinstance(info, dict) or owner is None:
+        if owner is None:
             continue
         root = str(info.get("root", ""))
         if root != "crate":
@@ -6553,20 +6581,39 @@ def _resolve_swift_member_calls(
         })
 
 
+@functools.lru_cache(maxsize=131072)
+def _source_file_stem(source_file: str) -> str:
+    """``Path(source_file).stem`` memoized.
+
+    ``_module_stem_key`` runs this once per edge endpoint (176k calls on the
+    graphify corpus) over a few thousand distinct source paths. Pure string
+    transform; no invalidation needed.
+    """
+    return Path(source_file).stem
+
+
 def _stamp_python_fixture_paths(per_file: "list[dict | None]", root: Path) -> None:
     """Repo-relative locations for the pytest-fixture arm of
     _resolve_python_member_calls. A re-extracted file carries absolute paths while
     an unchanged file's context node (changed-files rebuild) is repo-relative; the
     arm walks directories, so it gets one form. In memory only: results were cached
     before resolution."""
+    memo: dict[str, str] = {}
+
     def rel(source_file: str) -> str:
+        cached = memo.get(source_file)
+        if cached is not None:
+            return cached
         path = Path(source_file)
-        if not path.is_absolute():
-            return path.as_posix()
-        try:
-            return path.resolve().relative_to(root).as_posix()
-        except (OSError, ValueError):
-            return path.as_posix()
+        if not _is_absolute_path_str(source_file):
+            result = path.as_posix()
+        else:
+            try:
+                result = path.resolve().relative_to(root).as_posix()
+            except (OSError, ValueError):
+                result = path.as_posix()
+        memo[source_file] = result
+        return result
 
     for result in per_file:
         if not result:
@@ -6708,7 +6755,7 @@ def _resolve_python_member_calls(
         if not n:
             return ""
         sf = n.get("source_file") or ""
-        stem = Path(sf).stem if sf else ""
+        stem = _source_file_stem(sf) if sf else ""
         return _key(stem or n.get("label", ""))
 
     existing_pairs = {(e.get("source"), e.get("target")) for e in all_edges}
@@ -12477,7 +12524,12 @@ def _safe_extract_with_xaml_root(extractor, path: Path, root: Path) -> dict:
     # direction) so root-dependent extractors — Markdown link resolution, the
     # XAML C# project clamp — can read it without reaching back into this module
     # (#3666). Despite the XAML-era name this wraps every extractor.
-    previous_root = set_active_scan_root(root.resolve())
+    #
+    # One scan root per run, but this runs per FILE, and on Windows resolve() is
+    # an nt._getfinalpathname walk every time: 1,804 resolves and 3.6 s of a
+    # 168.6 s cold in-process extraction of grafana-slice. Same per-run memo as
+    # the rest of extract(), so the answer is still recomputed once per run.
+    previous_root = set_active_scan_root(_resolve_cached(root))
     try:
         return _safe_extract(extractor, path, scan_root=root)
     finally:
@@ -12870,6 +12922,13 @@ def extract(
     _TSCONFIG_ALIAS_CACHE.clear()
     _TSCONFIG_BASEURL_CACHE.clear()
     _PACKAGE_IMPORTS_CACHE.clear()
+    # Directory-keyed probes: nearest tsconfig/jsconfig, nearest
+    # workspace root, nearest go.mod. Each is a pure function of the directory
+    # and the tree within a run, so clearing per run keeps watch/MCP honest
+    # while collapsing the per-file ancestor walks to one per directory.
+    _JS_CONFIG_DIR_CACHE.clear()
+    _WORKSPACE_ROOT_DIR_CACHE.clear()
+    _GO_MODULE_DIR_CACHE.clear()
     _XAML_CSHARP_CLASS_CACHE.clear()
     _MD_LINK_INDEX_CACHE.clear()
     _SCAN_ROOT_NAMESPACE_CACHE.clear()
@@ -13330,9 +13389,11 @@ def extract(
         raw_calls=all_raw_calls,
         ts_callable_scopes={
             path: (result.get("_ts_owned_callable_bodies", {}), result.get("_ts_local_call_offsets", []),
-                   result.get("_ts_import_alias_calls", []))
+                   result.get("_ts_import_alias_calls", []),
+                   result.get("_ts_local_alias_calls", []))
             for path, result in zip(paths, per_file)
-            if result and (result.get("_ts_owned_callable_bodies") or result.get("_ts_local_call_offsets"))
+            if result and (result.get("_ts_owned_callable_bodies") or result.get("_ts_local_call_offsets")
+                           or result.get("_ts_local_alias_calls"))
         },
     )
 
@@ -13421,7 +13482,7 @@ def extract(
         key = str(p)
         hit = _resolve_memo.get(key)
         if hit is None:
-            hit = Path(p).resolve()
+            hit = _resolve_cached(p)
             _resolve_memo[key] = hit
         return hit
 
@@ -14324,7 +14385,7 @@ def extract(
         if binding := rc.get("_python_import_binding"):
             callee, module_name, target_file = binding
             python_import_files = (
-                {Path(target_file).resolve()} if target_file is not None
+                {_resolve_cached(target_file)} if target_file is not None
                 else {Path(p) for p in python_module_alias_files.get(_make_id(module_name), ())}
             )
         if callee in _LANGUAGE_BUILTIN_GLOBALS:
@@ -14884,7 +14945,7 @@ def extract(
             canonical_id = _file_node_id(rel)
             new_sf = rel.as_posix()
         try:
-            sf_resolved = sf_path.resolve()
+            sf_resolved = _resolve_cached(sf_path)
         except (OSError, RuntimeError):
             sf_resolved = sf_path
         # Learn the STEM (extension-dropped) forms too: symbol producers mint
