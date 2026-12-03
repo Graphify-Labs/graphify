@@ -484,8 +484,10 @@ def test_collect_files_from_dir():
     from graphify.extract import _DISPATCH
     files = collect_files(FIXTURES)
     supported = set(_DISPATCH.keys())
-    assert all(f.suffix in supported for f in files)
-    assert len(files) > 0
+    assert all(f.suffix in supported for f in files if f.suffix != ".xml")
+    assert [f for f in files if f.suffix == ".xml"] == [
+        FIXTURES / "d365_xpp" / "AxClass" / "Calculator.xml"
+    ]
 
 
 def test_collect_files_skips_hidden():
@@ -561,7 +563,8 @@ def _legacy_collect_files(target, *, root=None):
 
 
 def test_collect_files_parity_with_legacy_on_fixtures():
-    assert collect_files(FIXTURES) == _legacy_collect_files(FIXTURES)
+    detections = [f for f in collect_files(FIXTURES) if f.suffix != ".xml"]
+    assert detections == _legacy_collect_files(FIXTURES)
 
 
 def test_collect_files_parity_with_legacy_synthetic(tmp_path):
