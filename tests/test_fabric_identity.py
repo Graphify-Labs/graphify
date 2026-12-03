@@ -10,7 +10,7 @@ import pytest
 
 from graphify import golden, serve
 from graphify.extractors.repo_config import _find_repo_root, _load_config, fabric_identity_for
-from graphify.extractors.sql import extract_sql
+from graphify.extractors.sql import _extract_sql_deterministic
 from graphify.fabric_identity import IdentityConfig, canonicalize_graph, object_key
 
 CFG = IdentityConfig(["stg", "ods", "dm", "dbo"], ["SI_SQLandia", "Final_Final_V4"])
@@ -188,13 +188,24 @@ def test_folded_label_still_resolves_through_aliases():
 
 
 # ── SQL: CREATE PROC ──────────────────────────────────────────────────────────
+#
+# These fixes live in the T-SQL (regex) path. extract_sql() only takes it when
+# tree_sitter_sql is NOT installed; with the [sql] extra (CI runs --all-extras)
+# it uses the tree-sitter grammar, which targets PostgreSQL/Firebird and does
+# not parse T-SQL procedures. Call the T-SQL path directly so the tests check
+# the code they are about whatever extras are installed.
+
+def _tsql(f: Path) -> dict:
+    return _extract_sql_deterministic(f, f.read_text(encoding="utf-8"))
+
+
 
 def test_create_proc_abbreviation_is_extracted(tmp_path):
     f = tmp_path / "sp_x.sql"
     f.write_text("-- cabecera\n-- [SI-802] cambios\nCREATE   PROC [ods].[sp_x]\nAS\nBEGIN\n"
                  "TRUNCATE TABLE [ods].[Destino];\nINSERT INTO [ods].[Destino] SELECT * FROM [stg].[Origen];\nEND\n",
                  encoding="utf-8")
-    r = extract_sql(f)
+    r = _tsql(f)
     labels = {n["label"] for n in r["nodes"]}
     assert "ods.sp_x()" in labels
     rels = {(e["relation"]) for e in r["edges"]}
@@ -205,7 +216,7 @@ def test_update_alias_is_not_a_write_target(tmp_path):
     f = tmp_path / "sp_upd.sql"
     f.write_text("CREATE PROCEDURE ods.sp_upd AS BEGIN\n"
                  "UPDATE m SET m.x = 1 FROM ods.Mapa m;\nUPDATE ods.Otra SET y = 2;\nEND\n", encoding="utf-8")
-    r = extract_sql(f)
+    r = _tsql(f)
     by_id = {n["id"]: n["label"] for n in r["nodes"]}
     writes = {by_id[e["target"]] for e in r["edges"] if e["relation"] == "writes_to"}
     assert writes == {"ods.Otra"}
@@ -215,7 +226,7 @@ def test_unrecognised_create_is_logged(tmp_path, caplog):
     f = tmp_path / "odd.sql"
     f.write_text("CREATE VIEW\n-- nombre en otra línea generada a mano\n", encoding="utf-8")
     with caplog.at_level(logging.WARNING):
-        r = extract_sql(f)
+        r = _tsql(f)
     assert len(r["nodes"]) == 1  # just the file node
     assert "produced no object node" in caplog.text
 
@@ -224,7 +235,7 @@ def test_recognised_create_does_not_warn(tmp_path, caplog):
     f = tmp_path / "ok.sql"
     f.write_text("CREATE TABLE ods.T (a INT, b VARCHAR(10));\n", encoding="utf-8")
     with caplog.at_level(logging.WARNING):
-        extract_sql(f)
+        _tsql(f)
     assert "produced no object node" not in caplog.text
 
 
