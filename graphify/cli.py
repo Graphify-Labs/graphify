@@ -5312,7 +5312,7 @@ def dispatch_command(cmd: str) -> None:
                     # names (absent from the manifest) is gone too, so its
                     # importers are widened like a deleted file's.
                     from graphify.watch import _incremental_partners
-                    code_files = list(code_files) + _incremental_partners(
+                    _neighbour_partners = _incremental_partners(
                         list(code_files),
                         {
                             _i for _i in (
@@ -5326,6 +5326,11 @@ def dispatch_command(cmd: str) -> None:
                         _ctx_root,
                         set(),
                     )
+                    code_files = list(code_files) + _neighbour_partners
+                    # Unchanged files re-extracted because a neighbour changed:
+                    # their AST cache entry replays the old resolution.
+                    if _neighbour_partners:
+                        ast_kwargs["refresh_paths"] = _neighbour_partners
                     _ctx_live.difference_update(_ctx_identity(p) for p in code_files)
                     for _node in saved_graph.get("nodes", []):
                         if not _node.get("id") or not _ctx_is_ast_tier(_node):

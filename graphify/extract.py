@@ -14,7 +14,7 @@ from bisect import bisect_right
 from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path, PurePath
-from typing import Any, Callable
+from typing import Any, Callable, Iterable
 
 from .cache import load_cached, save_cached
 from .cargo_introspect import package_name
@@ -12543,7 +12543,12 @@ def _worker_init(language_overrides: dict[str, str]) -> None:
     set_language_overrides(language_overrides)
 
 
-def _extract_single_file(args: tuple, *, refresh_astro_cache: bool = False) -> tuple[int, dict]:
+def _extract_single_file(
+    args: tuple,
+    *,
+    refresh_astro_cache: bool = False,
+    refresh_paths: "frozenset[str]" = frozenset(),
+) -> tuple[int, dict]:
     """Worker function for parallel extraction. Runs in a subprocess.
 
     Must be at module level (not a closure) so it can be pickled by
@@ -12571,7 +12576,11 @@ def _extract_single_file(args: tuple, *, refresh_astro_cache: bool = False) -> t
     bypass_cache = suffix in _JS_CACHE_BYPASS_SUFFIXES
 
     # Check cache first (avoid re-extraction)
-    if not bypass_cache and not (refresh_astro_cache and suffix == ".astro"):
+    if (
+        not bypass_cache
+        and not (refresh_astro_cache and suffix == ".astro")
+        and os.path.abspath(path_str) not in refresh_paths
+    ):
         cached = load_cached(path, root, cache_root=cache_location, salt=cache_salt(path))
         if cached is not None:
             return idx, cached
@@ -12677,6 +12686,7 @@ def _extract_parallel(
     cache_location: Path | None = None,
     *,
     refresh_astro_cache: bool = False,
+    refresh_paths: "frozenset[str]" = frozenset(),
 ) -> bool:
     """Extract uncached files in parallel using ProcessPoolExecutor.
 
@@ -12713,9 +12723,13 @@ def _extract_parallel(
     cache_loc_str = str(cache_location if cache_location is not None else root)
     work_items = [(idx, str(path), root_str, cache_loc_str) for idx, path in uncached_work]
     extract_file: Callable[[tuple], tuple[int, dict]] = _extract_single_file
-    if refresh_astro_cache:
+    if refresh_astro_cache or refresh_paths:
         from functools import partial
-        extract_file = partial(_extract_single_file, refresh_astro_cache=True)
+        extract_file = partial(
+            _extract_single_file,
+            refresh_astro_cache=refresh_astro_cache,
+            refresh_paths=refresh_paths,
+        )
 
     done_count = 0
     failed: list[int] = []  # positions into uncached_work whose future failed
@@ -12857,6 +12871,7 @@ def extract(
     resolution_context_edges: list[dict] | None = None,
     release_parse_memo: bool = False,
     refresh_astro_cache: bool = False,
+    refresh_paths: "Iterable[Path] | None" = None,
 ) -> dict:
     """Extract AST nodes and edges from a list of code files.
 
@@ -12902,8 +12917,15 @@ def extract(
             nothing to release.
         refresh_astro_cache: reparse Astro files after a JS/TS resolver input
             changes. Fresh results replace the ordinary per-file AST cache.
+        refresh_paths: files to parse even on an AST cache hit. An incremental
+            run passes the unchanged files it re-extracts because a neighbour
+            changed: a cache entry is keyed on the file's own content, so a hit
+            would replay how its imports resolved before that change (an import
+            of a module added since stays on its placeholder). Fresh results
+            replace the cached ones.
     """
     paths = [Path(p) for p in paths]
+    _refresh = frozenset(os.path.abspath(p) for p in (refresh_paths or ()))
     if resolution_context_nodes:
         # Persisted C# method labels carry their owner (#4883); the resolvers
         # match the bare `.Name()` form a fresh extraction produces.
@@ -13027,7 +13049,11 @@ def extract(
             no_extractor += 1
             continue
         suffix = effective_suffix(path)
-        if suffix not in _JS_CACHE_BYPASS_SUFFIXES and not (refresh_astro_cache and suffix == ".astro"):
+        if (
+            suffix not in _JS_CACHE_BYPASS_SUFFIXES
+            and not (refresh_astro_cache and suffix == ".astro")
+            and os.path.abspath(path) not in _refresh
+        ):
             cached = load_cached(path, root, cache_root=cache_location, salt=cache_salt(path))
             if cached is not None:
                 per_file[i] = cached
@@ -13070,7 +13096,9 @@ def extract(
             parallel = False
         ran_parallel = False
         if parallel and len(uncached_work) >= _PARALLEL_THRESHOLD:
-            refresh_options = {"refresh_astro_cache": True} if refresh_astro_cache else {}
+            refresh_options: dict = {"refresh_astro_cache": True} if refresh_astro_cache else {}
+            if _refresh:
+                refresh_options["refresh_paths"] = _refresh
             ran_parallel = _extract_parallel(
                 uncached_work, per_file, root, max_workers, total, cache_location, **refresh_options
             )

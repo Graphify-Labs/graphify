@@ -3325,6 +3325,10 @@ def _rebuild_code_inner(
         # their original ownership in the existing graph.
         resolution_context_nodes: list[dict] = []
         resolution_context_edges: list[dict] = []
+        # Unchanged files re-extracted only because a neighbour changed. Their
+        # AST cache entry replays how their imports resolved before the change,
+        # so they are parsed again rather than served from it.
+        neighbour_partners: list[Path] = []
         if changed_paths is not None and existing_graph.exists():
             try:
                 check_graph_file_size_cap(existing_graph)
@@ -3342,7 +3346,7 @@ def _rebuild_code_inner(
                     available_paths=code_files,
                     changed_paths=[Path(p) for p in deleted_source_identities],
                 )
-                extract_targets = extract_targets + _incremental_partners(
+                neighbour_partners = _incremental_partners(
                     extract_targets,
                     deleted_source_identities,
                     code_files,
@@ -3351,7 +3355,8 @@ def _rebuild_code_inner(
                     Path(watch_root).resolve(),
                     {Path(os.path.abspath(p)) for p in semantic_doc_files},
                 )
-                extract_targets = extract_targets + _deleted_import_partners(
+                extract_targets = extract_targets + neighbour_partners
+                deleted_partners = _deleted_import_partners(
                     extract_targets,
                     deleted_source_identities,
                     code_files,
@@ -3360,6 +3365,8 @@ def _rebuild_code_inner(
                     lambda sf: ctx_paths.absolute_identity(sf, project_root) if sf else None,
                     {Path(os.path.abspath(p)) for p in semantic_doc_files},
                 )
+                extract_targets = extract_targets + deleted_partners
+                neighbour_partners = neighbour_partners + deleted_partners
                 ctx_live = {
                     ctx_paths.absolute_identity(str(p), project_root) for p in code_files
                 }
@@ -3511,6 +3518,7 @@ def _rebuild_code_inner(
             cache_root=watch_root,
             resolution_context_nodes=resolution_context_nodes or None,
             resolution_context_edges=resolution_context_edges or None,
+            refresh_paths=neighbour_partners or None,
         ) if extract_targets else {
             "nodes": [], "edges": [], "hyperedges": [],
             "input_tokens": 0, "output_tokens": 0,
