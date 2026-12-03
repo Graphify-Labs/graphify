@@ -6652,103 +6652,194 @@ def _js_require_resolves_locally(value_node, source: bytes, str_path: str) -> bo
     return resolved is not None and resolved[1] is not None
 
 
-def _require_imports_js(node, source: bytes, importer_nid: str, stem: str, edges: list, str_path: str) -> bool:
+def _js_static_require_specifier(call_node, source: bytes) -> str | None:
+    """Return the static string literal specifier of a bare `require(...)` call, else None."""
+    if call_node is None or call_node.type != "call_expression":
+        return None
+    if any(c.type == "optional_chain" for c in call_node.children):
+        return None
+    fn = call_node.child_by_field_name("function")
+    if fn is None or fn.type != "identifier" or _read_text(fn, source) != "require":
+        return None
+    args = call_node.child_by_field_name("arguments")
+    if args is None:
+        return None
+    real_args = [c for c in args.named_children if not c.is_extra and c.type != "comment"]
+    if len(real_args) != 1:
+        return None
+    arg = real_args[0]
+    if arg.type == "string":
+        raw = _read_text(arg, source).strip("'\"` ")
+        return raw or None
+    if arg.type == "template_string":
+        if any(c.type == "template_substitution" for c in arg.children):
+            return None
+        raw = _read_text(arg, source).strip("` ")
+        return raw or None
+    return None
+
+
+def _iter_static_require_calls(expression_node, source: bytes):
+    """Yield `(call_node, raw_specifier)` for static bare `require(...)` calls within
+    `expression_node` in source order without crossing JS/TS scope boundaries."""
+    if expression_node is None:
+        return
+    stack = [expression_node]
+    while stack:
+        cur = stack.pop()
+        if cur.type in _JS_SCOPE_BOUNDARY or cur.is_extra or cur.type == "comment":
+            continue
+        if cur.type == "call_expression":
+            raw = _js_static_require_specifier(cur, source)
+            if raw is not None:
+                yield cur, raw
+                continue
+        for child in reversed(cur.children):
+            stack.append(child)
+
+
+def _emit_js_require_edge(
+    call_node,
+    raw: str,
+    importer_nid: str,
+    edges: list,
+    str_path: str,
+    line: int,
+    seen_require_spans: set[tuple[int, int]] | None = None,
+) -> tuple[bool, "Path | None"]:
+    """Resolve `raw` through the shared JS resolver and emit an `imports_from` edge."""
+    span = (call_node.start_byte, call_node.end_byte)
+    if seen_require_spans is not None and span in seen_require_spans:
+        return False, None
+    resolved = _resolve_js_import_target(raw, str_path)
+    if resolved is None:
+        return False, None
+    if seen_require_spans is not None:
+        seen_require_spans.add(span)
+    tgt_nid, resolved_path = resolved
+    # A relative specifier with no file behind it resolves to the attempted
+    # absolute path. Minting an id from that bakes the checkout location
+    # (and the OS username) into the graph, so treat it as unresolved, the
+    # same as static imports do (#2457).
+    if resolved_path is not None and not resolved_path.is_file():
+        tgt_nid = _make_id("ref", raw)
+        resolved_path = None
+    edge = {
+        "source": importer_nid,
+        "target": tgt_nid,
+        "relation": "imports_from",
+        "context": "import",
+        "confidence": "EXTRACTED",
+        "source_file": str_path,
+        "source_location": f"L{line}",
+        "weight": 1.0,
+    }
+    # Key the target salt by the resolved target file so a same-basename
+    # cross-extension sibling isn't mis-salted onto the importer (#1814).
+    if resolved_path is not None:
+        edge["target_file"] = str(resolved_path)
+    edges.append(edge)
+    return True, resolved_path
+
+
+def _require_imports_js(
+    node,
+    source: bytes,
+    importer_nid: str,
+    stem: str,
+    edges: list,
+    str_path: str,
+    seen_require_spans: set[tuple[int, int]] | None = None,
+) -> bool:
     """Detect CommonJS require imports inside lexical_declaration / variable_declaration.
 
-    Handles three patterns:
-      const { foo, bar } = require('./mod')   → file → mod (imports_from), file → foo, file → bar
-      const mod         = require('./mod')   → file → mod (imports_from)
-      const x           = require('./mod').y → file → mod (imports_from), file → y
+    Handles direct bindings (`const mod = require('./mod')`, destructuring,
+    property access) as well as static bare `require()` calls nested inside
+    initializer expressions without fabricating symbol bindings for the latter.
 
     Returns True if any require import was found.
     """
     if node.type not in ("lexical_declaration", "variable_declaration"):
         return False
+    if seen_require_spans is None:
+        seen_require_spans = set()
     found = False
     for child in node.children:
         if child.type != "variable_declarator":
             continue
         value = child.child_by_field_name("value")
         call = _find_require_call(value)
-        if call is None:
-            continue
-        fn = call.child_by_field_name("function")
-        if fn is None or _read_text(fn, source) != "require":
-            continue
-        args = call.child_by_field_name("arguments")
-        if args is None:
-            continue
-        raw = None
-        for arg in args.children:
-            if arg.type == "string":
-                raw = _read_text(arg, source).strip("'\"` ")
-                break
-        if not raw:
-            continue
-        resolved = _resolve_js_import_target(raw, str_path)
-        if resolved is None:
-            continue
-        tgt_nid, resolved_path = resolved
-        # A relative specifier with no file behind it resolves to the attempted
-        # absolute path. Minting an id from that bakes the checkout location
-        # (and the OS username) into the graph, so treat it as unresolved, the
-        # same as static imports do (#2457).
-        if resolved_path is not None and not resolved_path.is_file():
-            tgt_nid = _make_id("ref", raw)
-            resolved_path = None
-        line = node.start_point[0] + 1
-        edge = {
-            "source": importer_nid,
-            "target": tgt_nid,
-            "relation": "imports_from",
-            "context": "import",
-            "confidence": "EXTRACTED",
-            "source_file": str_path,
-            "source_location": f"L{line}",
-            "weight": 1.0,
-        }
-        # Key the target salt by the resolved target file so a same-basename
-        # cross-extension sibling isn't mis-salted onto the importer (#1814).
-        if resolved_path is not None:
-            edge["target_file"] = str(resolved_path)
-        edges.append(edge)
-        found = True
-
-        # Symbol-level edges for destructured / accessor binders.
-        target_stem = _file_stem(resolved_path) if resolved_path is not None else None
-        name_node = child.child_by_field_name("name")
-        sym_names: list[str] = []
-        if name_node is not None and name_node.type == "object_pattern":
-            # `const { a, b: alias } = require('./m')` — emit edges for each property key
-            for prop in name_node.children:
-                if prop.type == "shorthand_property_identifier_pattern":
-                    sym_names.append(_read_text(prop, source))
-                elif prop.type == "pair_pattern":
-                    key = prop.child_by_field_name("key")
-                    if key is not None:
-                        sym_names.append(_read_text(key, source))
-        elif value is not None and value.type == "member_expression":
-            # `const x = require('./m').y` — symbol is the property accessed
-            prop = value.child_by_field_name("property")
-            if prop is not None:
-                sym_names.append(_read_text(prop, source))
-        if target_stem is not None:
-            for sym in sym_names:
-                edges.append({
-                    "source": importer_nid,
-                    "target": _make_id(target_stem, sym),
-                    "relation": "imports",
-                    "context": "import",
-                    "confidence": "EXTRACTED",
-                    "source_file": str_path,
-                    "source_location": f"L{line}",
-                    "weight": 1.0,
-                    "_require_target_file": str(resolved_path),
-                    "_require_imported_name": sym,
-                })
+        raw = _js_static_require_specifier(call, source) if call is not None else None
+        if call is not None and raw is not None:
+            decl_line = node.start_point[0] + 1
+            emitted, resolved_path = _emit_js_require_edge(
+                call, raw, importer_nid, edges, str_path, decl_line,
+                seen_require_spans=seen_require_spans,
+            )
+            if emitted:
+                found = True
+                # Symbol-level edges for destructured / accessor binders.
+                target_stem = _file_stem(resolved_path) if resolved_path is not None else None
+                name_node = child.child_by_field_name("name")
+                sym_names: list[str] = []
+                if name_node is not None and name_node.type == "object_pattern":
+                    # `const { a, b: alias } = require('./m')` — emit edges for each property key
+                    for prop in name_node.children:
+                        if prop.type == "shorthand_property_identifier_pattern":
+                            sym_names.append(_read_text(prop, source))
+                        elif prop.type == "pair_pattern":
+                            key = prop.child_by_field_name("key")
+                            if key is not None:
+                                sym_names.append(_read_text(key, source))
+                elif value is not None and value.type == "member_expression":
+                    # `const x = require('./m').y` — symbol is the property accessed
+                    prop = value.child_by_field_name("property")
+                    if prop is not None:
+                        sym_names.append(_read_text(prop, source))
+                if target_stem is not None:
+                    for sym in sym_names:
+                        edges.append({
+                            "source": importer_nid,
+                            "target": _make_id(target_stem, sym),
+                            "relation": "imports",
+                            "context": "import",
+                            "confidence": "EXTRACTED",
+                            "source_file": str_path,
+                            "source_location": f"L{decl_line}",
+                            "weight": 1.0,
+                            "_require_target_file": str(resolved_path),
+                            "_require_imported_name": sym,
+                        })
+        for nested_call, nested_raw in _iter_static_require_calls(child, source):
+            emitted, _ = _emit_js_require_edge(
+                nested_call,
+                nested_raw,
+                importer_nid,
+                edges,
+                str_path,
+                nested_call.start_point[0] + 1,
+                seen_require_spans=seen_require_spans,
+            )
+            if emitted:
+                found = True
     return found
 
 _JS_FUNCTION_VALUE_TYPES = frozenset({"arrow_function", "function_expression", "function", "generator_function"})
+_JS_CALLABLE_SCOPE_BOUNDARIES = _JS_FUNCTION_VALUE_TYPES | frozenset({
+    "function_declaration",
+    "generator_function_declaration",
+    "method_definition",
+})
+
+
+def _has_js_callable_ancestor(node) -> bool:
+    """True when `node` sits inside a JS/TS function, method, or closure body."""
+    cur = node.parent
+    while cur is not None:
+        if cur.type in _JS_CALLABLE_SCOPE_BOUNDARIES:
+            return True
+        cur = cur.parent
+    return False
 
 
 @dataclass
@@ -7257,7 +7348,8 @@ def _js_extra_walk(node, source: bytes, file_nid: str, stem: str, str_path: str,
                    scope_parents: dict | None = None,
                    lexical_nids_by_scope: dict | None = None,
                    ts_scopes: _TsCallableScopes | None = None,
-                   decl_node_fn=None, decl_lookup_fn=None) -> bool:
+                   decl_node_fn=None, decl_lookup_fn=None,
+                   seen_require_spans: set[tuple[int, int]] | None = None) -> bool:
     """Handle lexical_declaration (arrow functions, CJS requires, module-level const literals) for JS/TS. Returns True if handled."""
     def _decl(nid, name, kind, label, line):
         if decl_node_fn is not None:
@@ -7427,7 +7519,10 @@ def _js_extra_walk(node, source: bytes, file_nid: str, stem: str, str_path: str,
 
     if node.type in ("lexical_declaration", "variable_declaration"):
         # CJS require imports — emit edges, do not block other lexical_declaration handling
-        require_found = _require_imports_js(node, source, file_nid, stem, edges, str_path)
+        require_found = _require_imports_js(
+            node, source, file_nid, stem, edges, str_path,
+            seen_require_spans=seen_require_spans,
+        )
 
         # Scope guard (#1077): only emit nodes for module-level declarations.
         # Without this, `const x = ...` inside an arrow callback (e.g. inside
@@ -9353,6 +9448,7 @@ def _extract_generic(
     nodes: list[dict] = []
     edges: list[dict] = []
     seen_ids: set[str] = set()
+    seen_require_spans: set[tuple[int, int]] = set()
     namespace_stack: list[str] = []
     # Ruby only: enclosing module/class segments, so `module Foo::Bar` (compact)
     # and `module Foo; module Bar` (nested) label the same node `Foo::Bar` and
@@ -12404,7 +12500,24 @@ def _extract_generic(
                               js_member_groups=js_member_groups,
                               scope_parents=scope_parents,
                               lexical_nids_by_scope=lexical_nids_by_scope,
-                              ts_scopes=ts_callable_scopes):
+                              ts_scopes=ts_callable_scopes,
+                              seen_require_spans=seen_require_spans):
+                return
+
+        if (config.ts_module in ("tree_sitter_javascript", "tree_sitter_typescript")
+                and t == "call_expression"
+                and not _has_js_callable_ancestor(node)):
+            raw_req = _js_static_require_specifier(node, source)
+            if raw_req is not None:
+                _emit_js_require_edge(
+                    node,
+                    raw_req,
+                    file_nid,
+                    edges,
+                    str_path,
+                    node.start_point[0] + 1,
+                    seen_require_spans=seen_require_spans,
+                )
                 return
 
         # TS enum members, and namespace / module containers
@@ -13180,7 +13293,10 @@ def _extract_generic(
         # dependency to the enclosing callable rather than silently dropping it.
         if (config.ts_module in ("tree_sitter_javascript", "tree_sitter_typescript")
                 and node.type in ("lexical_declaration", "variable_declaration")):
-            _require_imports_js(node, source, caller_nid, stem, edges, str_path)
+            _require_imports_js(
+                node, source, caller_nid, stem, edges, str_path,
+                seen_require_spans=seen_require_spans,
+            )
 
         # Ruby paren-less self-send: `build` (no args, no parens) parses as a bare
         # `identifier`, indistinguishable in the grammar from a local read `x`.
@@ -13218,6 +13334,18 @@ def _extract_generic(
                     # Still recurse into children (import().then(...) may have calls)
                     for child in node.children:
                         walk_calls(child, caller_nid, receiver_types, extra_locals)
+                    return
+                raw_req = _js_static_require_specifier(node, source)
+                if raw_req is not None:
+                    _emit_js_require_edge(
+                        node,
+                        raw_req,
+                        caller_nid,
+                        edges,
+                        str_path,
+                        node.start_point[0] + 1,
+                        seen_require_spans=seen_require_spans,
+                    )
                     return
 
             callee_name: str | None = None
