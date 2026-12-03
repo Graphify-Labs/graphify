@@ -11756,6 +11756,8 @@ def _extract_generic(
                     method_metadata = {**csharp_sig_meta, "signature": csharp_sig}
                 elif config.ts_module == "tree_sitter_java" and t == "method_declaration":
                     method_metadata = {**java_sig_meta, "signature": java_sig}
+                elif config.ts_module == "tree_sitter_java" and t == "constructor_declaration":
+                    method_metadata = {"kind": "constructor"}
                 if ts_merged_methods and func_nid not in seen_ids and node in ts_merged_methods:
                     # A member must own the emitted node. A same-named method
                     # from a nested type can already have claimed its graph ID.
