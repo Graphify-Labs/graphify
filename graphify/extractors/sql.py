@@ -120,9 +120,13 @@ def _extract_sql_deterministic(path: Path, text: str) -> dict:
     # Regex for SQL identifier: [schema].[(Dim)_Name] or schema.name or [name]
     _IDENT_RE = r"((?:\[[^\]]+\]|[a-zA-Z0-9_#$]+)(?:\.(?:\[[^\]]+\]|[a-zA-Z0-9_#$]+))*)"
 
-    # 1. Stored Procedures: CREATE (OR ALTER) PROCEDURE [schema].[proc_name]
+    # 1. Stored Procedures: CREATE (OR ALTER) PROC[EDURE] [schema].[proc_name]
+    # T-SQL accepts the `PROC` abbreviation, and Fabric's own scripted DDL
+    # (sys.sql_modules -> sql-sync) keeps whatever the author typed. Requiring
+    # the full keyword silently dropped every `CREATE PROC` file to a bare
+    # file node with zero edges.
     sp_matches = list(re.finditer(
-        rf"CREATE\s+(?:OR\s+(?:ALTER|REPLACE)\s+)?PROCEDURE\s+{_IDENT_RE}",
+        rf"CREATE\s+(?:OR\s+(?:ALTER|REPLACE)\s+)?PROC(?:EDURE)?\s+{_IDENT_RE}",
         clean_text, re.IGNORECASE,
     ))
 
@@ -146,8 +150,12 @@ def _extract_sql_deterministic(path: Path, text: str) -> dict:
             sp_nid = _add_node(_make_id(stem, sp_name), f"{sp_name}()", line_num)
 
             # Analyze writes (INSERT, UPDATE, TRUNCATE, DELETE, MERGE)
-            for wm in re.finditer(rf"\b(?:INSERT\s+INTO|TRUNCATE\s+TABLE|UPDATE|MERGE\s+INTO)\s+{_IDENT_RE}", clean_text, re.IGNORECASE):
-                target_raw = wm.group(1).strip()
+            for wm in re.finditer(rf"\b(INSERT\s+INTO|TRUNCATE\s+TABLE|UPDATE|MERGE\s+INTO)\s+{_IDENT_RE}", clean_text, re.IGNORECASE):
+                target_raw = wm.group(2).strip()
+                # `UPDATE m SET ... FROM ods.T m` names an alias, not a table:
+                # an unqualified UPDATE target would mint a bogus node `m`.
+                if wm.group(1).upper() == "UPDATE" and "." not in target_raw:
+                    continue
                 if target_raw.upper() not in ("TOP", "OUTPUT", "SET", "DEFAULT"):
                     target_tbl = _clean_sql_ident(target_raw, default_catalog)
                     if target_tbl and target_tbl.lower() != sp_name.lower() and not target_tbl.startswith("@"):
@@ -210,13 +218,22 @@ def _extract_sql_deterministic(path: Path, text: str) -> dict:
                     _add_edge(tbl_nid, ref_nid, "references", line_num)
     else:
         # Fallback table / procedure regex for script files
-        for fm in re.finditer(rf"\b(?:CREATE|ALTER)\s+(TABLE|VIEW|PROCEDURE|FUNCTION)\s+{_IDENT_RE}", clean_text, re.IGNORECASE):
+        for fm in re.finditer(rf"\b(?:CREATE|ALTER)\s+(TABLE|VIEW|PROCEDURE|PROC|FUNCTION)\s+{_IDENT_RE}", clean_text, re.IGNORECASE):
             kind = fm.group(1).upper()
             raw_name = fm.group(2).strip()
             obj_name = _clean_sql_ident(raw_name, default_catalog)
             line_num = text[: fm.start()].count("\n") + 1
-            label = f"{obj_name}()" if kind in ("PROCEDURE", "FUNCTION") else obj_name
+            label = f"{obj_name}()" if kind in ("PROCEDURE", "PROC", "FUNCTION") else obj_name
             _add_node(_make_id(stem, obj_name), label, line_num)
+
+    if len(nodes) == 1 and re.search(r"\bCREATE\s+(?:OR\s+(?:ALTER|REPLACE)\s+)?(?:TABLE|VIEW|PROC|PROCEDURE|FUNCTION)\b",
+                                     clean_text, re.IGNORECASE):
+        # A CREATE statement is there but nothing above recognised it: the file
+        # would land in the graph as an isolated file node and every question
+        # about its object would silently answer "nothing". Say so in the build log.
+        import logging
+        logging.getLogger(__name__).warning(
+            "SQL extractor: %s has a CREATE statement but produced no object node", path)
 
     return {"nodes": nodes, "edges": edges}
 

@@ -4149,6 +4149,29 @@ def dispatch_command(cmd: str) -> None:
                 sys.exit(1)
         else:
             G = _build([merged], dedup=not no_dedup, dedup_llm_backend=dedup_backend, root=target)
+        # Opt-in (.graphifyconfig.json "fabric_identity"): fold every node that
+        # names the same warehouse object / Fabric item into one. Runs on the
+        # whole graph — incremental runs included — and before clustering, so
+        # communities are computed on the merged nodes. See fabric_identity.py.
+        try:
+            from graphify.extractors.repo_config import fabric_identity_for as _fid_for
+            _fid_cfg = _fid_for(Path(target))
+            if _fid_cfg is not None:
+                from graphify.fabric_identity import canonicalize_graph as _fid_canon
+                _fid_stats = _fid_canon(G, _fid_cfg)
+                print(
+                    "[graphify extract] fabric identity: "
+                    f"{_fid_stats['groups_merged']}/{_fid_stats['groups_split']} split objects merged, "
+                    f"{_fid_stats['nodes_removed']} nodes folded, "
+                    f"{_fid_stats['edges_rewired']} edges rewired, "
+                    f"{_fid_stats['ambiguous']} ambiguous",
+                    file=sys.stderr,
+                )
+                for _amb in _fid_stats["ambiguous_examples"]:
+                    print(f"  ambiguous: {_amb['key']} ({_amb['reason']}, {_amb['nodes']} nodes)",
+                          file=sys.stderr)
+        except Exception as exc:  # never fail a build over the identity pass
+            print(f"[graphify extract] warning: fabric identity pass skipped: {exc}", file=sys.stderr)
         stages.mark("build")
         if G.number_of_nodes() == 0:
             print(

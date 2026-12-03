@@ -1246,6 +1246,25 @@ def _query_graph_text(
     return header + _subgraph_to_text(traversal_graph, nodes, edges, token_budget, seeds=start_nodes)
 
 
+def _alias_index(G: nx.Graph) -> dict[str, list[str]]:
+    """normalized alias -> node ids, for nodes carrying an `aliases` list.
+
+    Cached on `G.graph` like the trigram index, so a hot-reload drops it.
+    """
+    idx = G.graph.get("_alias_index")
+    if idx is not None:
+        return idx
+    idx = {}
+    for nid, d in G.nodes(data=True):
+        for alias in d.get("aliases") or ():
+            if isinstance(alias, str) and alias:
+                key = _strip_diacritics(alias).lower().strip()
+                idx.setdefault(key, []).append(nid)
+                idx.setdefault(" ".join(_search_tokens(alias)), []).append(nid)
+    G.graph["_alias_index"] = idx
+    return idx
+
+
 def _find_node_tiers(
     G: nx.Graph, label: str
 ) -> tuple[list[str], list[str], list[str], list[str]]:
@@ -1306,6 +1325,16 @@ def _find_node_tiers(
             prefix.append(nid)
         elif term in norm_label or term in label_tokens or norm_query in norm_label:
             substring.append(nid)
+
+    if not source_exact and not exact:
+        # A label folded away by the Fabric identity pass (fabric_identity.py)
+        # survives as an `aliases` entry on the merged node: an exact alias hit
+        # resolves to that node instead of falling through to prefix/substring
+        # noise. Only consulted when nothing matched exactly, so it can never
+        # outrank a real label.
+        alias_hits = _alias_index(G).get(norm_query) or _alias_index(G).get(term)
+        if alias_hits:
+            exact = list(alias_hits)
 
     if source_exact:
         query_basename = _strip_diacritics(Path(label).name).lower()

@@ -74,6 +74,20 @@ def _find_repo_root(start: Path) -> Path | None:
     return git_root
 
 
+def fabric_identity_for(path: Path):
+    """The repo's opt-in ``fabric_identity`` settings as an IdentityConfig, or None.
+
+    See `graphify.fabric_identity`. None for every repo without the key, so the
+    post-build identity pass is a no-op unless a repo asks for it.
+    """
+    from graphify.fabric_identity import IdentityConfig
+
+    root = _find_repo_root(path.resolve())
+    if root is None:
+        return None
+    return IdentityConfig.from_repo_config(_load_config(root))
+
+
 def default_catalog_for(path: Path) -> str | None:
     """The configured `default_catalog` for the repo containing `path`, or None.
 
