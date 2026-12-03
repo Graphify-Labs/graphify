@@ -238,6 +238,35 @@ def _extract_sql_deterministic(path: Path, text: str) -> dict:
     return {"nodes": nodes, "edges": edges}
 
 
+_GRAMMAR_LOAD_WARNED: set[str] = set()
+
+
+def _warn_grammar_load_failure(exc: Exception) -> None:
+    """Report an installed-but-broken tree_sitter_sql once per distinct cause.
+
+    An absent grammar (find_spec is None) is the expected T-SQL setup and is
+    not reported.
+    """
+    import importlib.util
+    import sys
+
+    try:
+        installed = importlib.util.find_spec("tree_sitter_sql") is not None
+    except (ImportError, ValueError):
+        installed = False
+    if not installed:
+        return
+    cause = f"{type(exc).__name__}: {exc}"
+    if cause in _GRAMMAR_LOAD_WARNED:
+        return
+    _GRAMMAR_LOAD_WARNED.add(cause)
+    print(
+        f"  warning: tree_sitter_sql is installed but failed to load ({cause}); "
+        f".sql files are parsed with the T-SQL regex parser instead (#2602)",
+        file=sys.stderr, flush=True,
+    )
+
+
 def extract_sql(path: Path, content: str | bytes | None = None) -> dict:
     """Extract tables, views, functions, and relationships from .sql files."""
     try:
@@ -258,8 +287,14 @@ def extract_sql(path: Path, content: str | bytes | None = None) -> dict:
         source = raw_text.encode("utf-8")
         tree = parser.parse(source)
         root = tree.root_node
-    except Exception:
-        # Graceful fallback to deterministic regex parser for T-SQL / Stored Procedures / DDL
+    except Exception as exc:
+        # Fork behaviour (unlike upstream, which returns an error here and
+        # drops the file, #1745): without tree-sitter-sql the deterministic
+        # T-SQL parser handles the file. That is the normal path for T-SQL
+        # repos installed without the [sql] extra, so it stays silent. A
+        # grammar that IS installed but fails to load (#2602) is reported
+        # once per cause, so a broken wheel does not go unnoticed.
+        _warn_grammar_load_failure(exc)
         return _extract_sql_deterministic(path, raw_text)
 
 

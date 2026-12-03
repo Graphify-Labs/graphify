@@ -3645,11 +3645,11 @@ def test_extract_no_warning_when_all_code_has_extractors(tmp_path, capsys):
     assert "no AST extractor" not in err
 
 
-def test_extract_warns_when_sql_extra_missing(tmp_path, capsys, monkeypatch):
-    # #1745: .sql HAS a dispatch entry, so the #1689 warning can't fire, and
-    # extract_sql returns an "error" result when tree-sitter-sql is absent, so
-    # the #1666 warning skips it too. The files must not vanish silently:
-    # extract() surfaces them with the [sql] extra named.
+def test_extract_sql_without_extra_uses_tsql_parser(tmp_path, capsys, monkeypatch):
+    # Fork behaviour (upstream #1745 returns an error and drops the files):
+    # without tree-sitter-sql, .sql files go through the deterministic T-SQL
+    # parser, the normal path for T-SQL repos installed without the [sql] extra.
+    # They must extract, stay out of failed_sources and raise no #1745 warning.
     monkeypatch.setitem(sys.modules, "tree_sitter_sql", None)  # import -> ImportError
     s1 = tmp_path / "schema.sql"; s1.write_text("CREATE TABLE users (id INT);\n")
     s2 = tmp_path / "views.sql"; s2.write_text("CREATE VIEW v AS SELECT * FROM users;\n")
@@ -3658,18 +3658,12 @@ def test_extract_warns_when_sql_extra_missing(tmp_path, capsys, monkeypatch):
     result = extract([s1, s2, py], cache_root=tmp_path)
     err = capsys.readouterr().err
 
-    assert "2 .sql file(s)" in err
-    assert "tree_sitter_sql not installed" in err
-    assert 'graphifyy[sql]' in err
-    assert "#1745" in err
-    # the Python file still extracts normally
-    labels = [n.get("label") for n in result["nodes"]]
-    assert any(str(l).startswith("main") for l in labels)
-    # #2543: failed sql sources must be surfaced so the CLI can leave them
-    # unstamped in the incremental manifest.
-    failed = {Path(p).name for p in result.get("failed_sources", [])}
-    assert failed == {"schema.sql", "views.sql"}
-    assert "main.py" not in failed
+    labels = {str(n.get("label")) for n in result["nodes"]}
+    assert {"users", "v"} <= labels
+    assert any(l.startswith("main") for l in labels)
+    assert "#1745" not in err
+    assert "#2602" not in err  # absent grammar is the expected setup, not a failure
+    assert result.get("failed_sources") == []
 
 
 def test_extract_failed_sources_empty_when_sql_installed(tmp_path):
@@ -3689,14 +3683,16 @@ def test_extract_no_missing_dep_warning_when_sql_installed(tmp_path, capsys):
     assert "#1745" not in err
 
 
-def test_extract_sql_reports_load_failure_not_missing(tmp_path, monkeypatch):
+def test_extract_sql_reports_load_failure_not_missing(tmp_path, monkeypatch, capsys):
     # #2602: an installed-but-broken grammar (e.g. a wheel built for a different
     # Python ABI) raises ImportError at import time just like an absent one. The
-    # extractor must NOT claim "not installed" — that sends the user to a no-op
-    # `pip install` — but surface the real load exception instead.
+    # fork still extracts the file with the T-SQL parser, but must say the
+    # grammar failed to load (with the real cause) and never claim "not
+    # installed", which would send the user to a no-op `pip install`.
     import builtins
-    from graphify.extractors.sql import extract_sql
+    from graphify.extractors import sql as sql_mod
     pytest.importorskip("tree_sitter_sql")  # find_spec must see it as installed
+    monkeypatch.setattr(sql_mod, "_GRAMMAR_LOAD_WARNED", set())
 
     _orig_import = builtins.__import__
 
@@ -3706,18 +3702,24 @@ def test_extract_sql_reports_load_failure_not_missing(tmp_path, monkeypatch):
         return _orig_import(name, *args, **kwargs)
 
     monkeypatch.setattr(builtins, "__import__", _broken_import)
-    err = extract_sql(tmp_path / "schema.sql", "SELECT 1;").get("error") or ""
+    result = sql_mod.extract_sql(tmp_path / "schema.sql", "CREATE TABLE users (id INT);")
+    err = capsys.readouterr().err
+    assert not result.get("error")
+    assert "users" in {n["label"] for n in result["nodes"]}
     assert "failed to load" in err
     assert "dynamic module does not define module export function" in err
     assert "pip install" not in err
+    assert "not installed" not in err
 
 
 def test_extract_warns_sql_grammar_failed_to_load(tmp_path, capsys, monkeypatch):
-    # #2602: the aggregated #1745 warning must surface a present-but-broken
-    # grammar with the real cause and WITHOUT the misleading "install the extra"
-    # hint, so the files are neither silently dropped nor sent to a no-op fix.
+    # #2602 across a whole extract(): every file still extracts through the
+    # T-SQL parser, the broken grammar is reported ONCE (not per file), and the
+    # no-op "install the extra" fix is never suggested.
     import builtins
+    from graphify.extractors import sql as sql_mod
     pytest.importorskip("tree_sitter_sql")
+    monkeypatch.setattr(sql_mod, "_GRAMMAR_LOAD_WARNED", set())
 
     _orig_import = builtins.__import__
 
@@ -3733,15 +3735,12 @@ def test_extract_warns_sql_grammar_failed_to_load(tmp_path, capsys, monkeypatch)
     result = extract([s1, s2], cache_root=tmp_path)
     err = capsys.readouterr().err
 
-    assert "2 .sql file(s)" in err
-    assert "failed to load" in err
-    assert "#1745" in err
-    # the no-op fix must NOT be suggested for a present-but-broken grammar
+    assert {"users", "v"} <= {str(n.get("label")) for n in result["nodes"]}
+    assert result.get("failed_sources") == []
+    assert err.count("failed to load") == 1
+    assert "#2602" in err
     assert "graphifyy[sql]" not in err
     assert "pip install" not in err
-    # #2543: still surfaced as failed so the incremental manifest retries them
-    failed = {Path(p).name for p in result.get("failed_sources", [])}
-    assert failed == {"schema.sql", "views.sql"}
 
 
 def test_extract_progress_final_line_uses_consistent_denominator(tmp_path, capsys):

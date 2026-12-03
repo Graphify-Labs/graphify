@@ -1433,7 +1433,14 @@ def test_rebuild_refuses_loss_from_failed_source(tmp_path, monkeypatch, no_clust
     )
     existing = {"nodes": existing_nodes, "links": []}
     graph_path.write_text(json.dumps(existing), encoding="utf-8")
-    monkeypatch.setitem(sys.modules, "tree_sitter_sql", None)
+    # Make the .sql extractor fail. Removing tree_sitter_sql no longer does it:
+    # in this fork extract_sql falls back to the T-SQL regex parser.
+    import graphify.extract as extract_mod
+
+    def _failing_sql(path, *args, **kwargs):
+        return {"nodes": [], "edges": [], "error": "simulated extractor failure"}
+
+    monkeypatch.setitem(extract_mod._DISPATCH, ".sql", _failing_sql)
 
     ok = _rebuild_code(tmp_path, force=False, no_cluster=no_cluster)
 
