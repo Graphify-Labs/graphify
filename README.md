@@ -447,6 +447,7 @@ See the [full command reference](#full-command-reference) below.
 - **`--missing-only`**: `label --missing-only` keeps existing labels and names only unnamed / `Community N` entries. Use `label` (full relabel) to refresh names after the community set changes.
 - **`.graphify_labels.json.sig`**: records the community membership signature; labels survive a re-cluster only while it matches.
 - **`export html`**: 5,000-node default; above it graphify renders an aggregated community view. Use `--node-limit N`. `GRAPHIFY_VIZ_NODE_LIMIT` / `.graphifyrc` `viz_node_limit=N` apply to `cluster-only`, `update`, `watch`, and hooks, not `export html`.
+- **`export html3d`**: opt-in WebGL 3D view written to `graph3d.html` (never replaces `graph.html`). Colors by community, sizes by degree, with search, community filter, click-to-focus and auto-rotate. Loads a pinned, SRI-checked `3d-force-graph` from jsDelivr, so it needs network access. Same 5,000-node default limit via `--node-limit N`; above it the command exits 1 (no aggregated fallback).
 - **Leiden fallback**: without the `leiden` extra, clustering silently uses networkx Louvain. Switching later reshuffles every community, so plan a full relabel.
 
 ---

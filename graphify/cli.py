@@ -4131,9 +4131,10 @@ def dispatch_command(cmd: str) -> None:
 
     elif cmd == "export":
         subcmd = sys.argv[2] if len(sys.argv) > 2 else ""
-        if subcmd not in ("html", "callflow-html", "obsidian", "wiki", "svg", "graphml", "neo4j", "falkordb"):
+        if subcmd not in ("html", "html3d", "callflow-html", "obsidian", "wiki", "svg", "graphml", "neo4j", "falkordb"):
             print("Usage: graphify export <format>", file=sys.stderr)
             print("  html      [--graph PATH] [--labels PATH] [--node-limit N] [--no-viz]", file=sys.stderr)
+            print("  html3d    [--graph PATH] [--labels PATH] [--node-limit N]   (WebGL 3D view -> graph3d.html)", file=sys.stderr)
             print("  callflow-html [GRAPH|DIR] [--graph PATH] [--labels PATH] [--report PATH] [--sections PATH] [--output HTML]", file=sys.stderr)
             print("            [--lang auto|zh-CN|en] [--max-sections N] [--diagram-scale N]", file=sys.stderr)
             print("  obsidian  [--graph PATH] [--labels PATH] [--dir PATH]", file=sys.stderr)
@@ -4415,6 +4416,16 @@ def dispatch_command(cmd: str) -> None:
                     print(f"graph.html written - open in any browser, no server needed")
                 if _over_cap:
                     sys.exit(0)
+
+        elif subcmd == "html3d":
+            from graphify.exporters.html3d import to_html3d as _to_html3d
+            try:
+                _to_html3d(G, communities, str(out_dir / "graph3d.html"),
+                           community_labels=labels or None, node_limit=node_limit)
+            except ValueError as _e:
+                print(f"error: {_e}", file=sys.stderr)
+                sys.exit(1)
+            print("graph3d.html written - open in any browser (loads 3d-force-graph from a CDN)")
 
         elif subcmd == "obsidian":
             from graphify.export import to_obsidian as _to_obsidian, to_canvas as _to_canvas
