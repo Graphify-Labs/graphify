@@ -19,6 +19,15 @@ Before Pass 3, converters turn supported pointer/binary/notebook formats into
 Markdown sidecars under `graphify-out/converted/`. Jupyter notebooks (`.ipynb`)
 are converted with the stdlib (code cells as fenced blocks using the kernel
 language, markdown cells verbatim, outputs stripped) — no extra install.
+The notebook path emits one document sidecar in source-cell order. Fenced code
+is input to the document pass; it is not automatically extracted as per-language
+AST code. Kernel metadata supplies the fence label, with a generic fallback;
+cell-level Databricks magics are not language-routed. Output stripping reduces
+noise but does not redact secrets in source or Markdown. Review inputs before
+semantic extraction. Sidecars are compared by content so output-only reruns do
+not rewrite them. These properties do not establish runtime data lineage or a
+measured token saving.
+
 Office files (`.docx`, `.xlsx`) use the `[office]` extra. Google Workspace
 shortcuts (`.gdoc`, `.gsheet`, `.gslides`) are opt-in with `--google-workspace`
 or `GRAPHIFY_GOOGLE_WORKSPACE=1` and require an authenticated `gws` CLI.
