@@ -5,6 +5,7 @@ import math
 import os
 import re
 import sys
+import unicodedata
 import warnings
 from array import array
 from collections import OrderedDict
@@ -263,10 +264,46 @@ def _node_arg(arguments: dict) -> str:
     return v if isinstance(v, str) else str(v)
 
 
+def _int_arg(
+    arguments: dict,
+    key: str,
+    default: int,
+    *,
+    min_val: int | None = None,
+    max_val: int | None = None,
+) -> int:
+    """Extract an integer argument, treating None as default and optionally clamping."""
+    raw = arguments.get(key)
+    val = int(default if raw is None else raw)
+    if min_val is not None and val < min_val:
+        val = min_val
+    if max_val is not None and val > max_val:
+        val = max_val
+    return val
+
+
+def _safe_int_arg(
+    arguments: dict,
+    key: str,
+    default: int,
+    *,
+    min_val: int | None = None,
+    max_val: int | None = None,
+) -> tuple[int | None, str | None]:
+    """Like _int_arg(), but rejects bool and returns (None, error) on invalid values."""
+    if isinstance(arguments.get(key), bool):
+        return None, f"error: {key} must be an integer"
+    try:
+        return _int_arg(arguments, key, default, min_val=min_val, max_val=max_val), None
+    except (TypeError, ValueError, OverflowError):
+        return None, f"error: {key} must be an integer"
+
+
 def _strip_diacritics(text: str | None) -> str:
-    import unicodedata
     if not isinstance(text, str):
         text = "" if text is None else str(text)
+    if text.isascii():
+        return text
     nfkd = unicodedata.normalize("NFKD", text)
     return "".join(c for c in nfkd if not unicodedata.combining(c))
 
@@ -553,10 +590,13 @@ def _node_fields(G: nx.Graph) -> dict[str, _NodeFields]:
         return cached[1]
     fields: dict[str, _NodeFields] = {}
     for nid, data in G.nodes(data=True):
-        label = data.get("label") or ""
+        raw_label = data.get("label") or ""
+        label = raw_label if isinstance(raw_label, str) else str(raw_label)
         norm_label = data.get("norm_label") or _strip_diacritics(label).lower()
-        source_file = data.get("source_file") or ""
-        nid_lower = nid.lower()
+        raw_source = data.get("source_file") or ""
+        source_file = raw_source if isinstance(raw_source, str) else str(raw_source)
+        nid_str = nid if isinstance(nid, str) else str(nid)
+        nid_lower = nid_str.lower()
         attr_norm, attr_tokens = _node_attributes_text(data)
         fields[nid] = _NodeFields(
             norm_label=norm_label,
@@ -565,11 +605,11 @@ def _node_fields(G: nx.Graph) -> dict[str, _NodeFields]:
             source=source_file.lower(),
             source_tokens=" ".join(_search_tokens(source_file)),
             nid_lower=nid_lower,
-            nid_norm=nid_lower if nid.isascii() else _strip_diacritics(nid).lower(),
+            nid_norm=nid_lower if nid_str.isascii() else _strip_diacritics(nid_str).lower(),
             rationale=_node_rationale_text(data),
             attr_norm=attr_norm,
             attr_tokens=attr_tokens,
-            label_len=len(label or nid),
+            label_len=len(label or nid_str),
         )
     G.graph["_node_fields_cache"] = (n, fields)
     return fields
@@ -1455,7 +1495,7 @@ def _complete_induced_edges(G: nx.Graph, visited: set[str], edges_seen: list[tup
     seen = {_key(u, v) for u, v in edges_seen}
     # sorted() so the appended order can't shift run-to-run with CPython's
     # per-process string-hash seed, the same reason the renderer sorts (#1753).
-    for u, v in G.edges(sorted(visited)):
+    for u, v in G.edges(sorted(visited, key=str)):
         if u == v or v not in visited:
             continue
         key = _key(u, v)
@@ -1512,7 +1552,7 @@ def _complete_induced_edges_indexed(
     else:
         for u, v in edges_seen:
             seen.add((u, v) if u < v else (v, u))
-    for ui in sorted(visited, key=ids.__getitem__):
+    for ui in sorted(visited, key=lambda idx: str(ids[idx])):
         for vi in adj[ui]:
             if vi == ui or vi not in visited:
                 continue
@@ -1797,11 +1837,10 @@ def _subgraph_to_text(G: nx.Graph, nodes: set[str], edges: list[tuple], token_bu
                 f"(~{token_budget}-token budget). The answer may be among the "
                 f"{cut_count} cut nodes — raise the token budget to {full_budget} to get "
                 f"all {total_nodes} (CLI: --budget {full_budget}, MCP: "
-                f"token_budget={full_budget}) or narrow the query (e.g. "
-                f"context_filter=['call'], or get_node for a specific symbol).\n\n"
+                f"token_budget={full_budget}). To narrow the result, lower the traversal depth "
+                f"or get_node for a specific symbol.\n\n"
                 + node_block[:cut_at]
-                + f"\n... (truncated — {cut_count} more nodes cut by ~{token_budget}-token budget."
-                f" Narrow with context_filter=['call'] or use get_node for a specific symbol)"
+                + f"\n... (truncated — {cut_count} more nodes cut by ~{token_budget}-token budget)"
             )
 
     lines = node_lines + _edge_lines()
@@ -1843,8 +1882,8 @@ def _subgraph_to_text(G: nx.Graph, nodes: set[str], edges: list[tuple], token_bu
                 f"{total_edges} edges shown (~{est_tokens} tokens vs the "
                 f"requested ~{token_budget}-token budget). Edges are never "
                 f"dropped once every node fits, so this is already the full "
-                f"answer — raising --budget further will not shrink it. Narrow "
-                f"with context_filter=['call'] or use get_node for a specific "
+                f"answer — raising --budget further will not shrink it. Use a smaller "
+                f"traversal depth or get_node for a specific "
                 f"symbol to reduce size instead.\n\n"
             ) + output
         # Prominent notice at the TOP so a truncated answer can never be mistaken
@@ -1858,11 +1897,10 @@ def _subgraph_to_text(G: nx.Graph, nodes: set[str], edges: list[tuple], token_bu
             f"(~{token_budget}-token budget). The answer may be among the "
             f"{cut_count} cut nodes — raise the token budget to {full_budget} to get "
             f"all {total_nodes} (CLI: --budget {full_budget}, MCP: "
-            f"token_budget={full_budget}) or narrow the query (e.g. "
-            f"context_filter=['call'], or get_node for a specific symbol).\n\n"
+            f"token_budget={full_budget}). To narrow the result, lower the traversal depth "
+            f"or get_node for a specific symbol.\n\n"
             + output[:cut_at]
-            + f"\n... (truncated — {cut_count} more nodes cut by ~{token_budget}-token budget."
-            f" Narrow with context_filter=['call'] or use get_node for a specific symbol)"
+            + f"\n... (truncated — {cut_count} more nodes cut by ~{token_budget}-token budget)"
         )
     return output
 
@@ -2842,6 +2880,28 @@ def _query_uses_known_words(G: nx.Graph, terms: list[str]) -> bool:
     return True
 
 
+def _safe_sort_nodes(nodes) -> list:
+    items = list(nodes)
+    try:
+        items.sort()
+    except TypeError:
+        items.sort(key=lambda n: (type(n).__qualname__, str(n)))
+    return items
+
+
+def _safe_sort_edges(edges: list[tuple]) -> list[tuple]:
+    try:
+        edges.sort()
+    except TypeError:
+        edges.sort(
+            key=lambda e: (
+                (type(e[0]).__qualname__, str(e[0])),
+                (type(e[1]).__qualname__, str(e[1])),
+            )
+        )
+    return edges
+
+
 def _path_search_graph(G: nx.Graph, undirected: bool) -> nx.Graph:
     """The sorted, materialized graph `_shortest_path_text` searches.
 
@@ -2860,33 +2920,46 @@ def _path_search_graph(G: nx.Graph, undirected: bool) -> nx.Graph:
     cached = cache.get(undirected)
     if cached is not None:
         return cached
+    sorted_nodes = _safe_sort_nodes(G.nodes)
     if undirected:
         H = nx.Graph()
-        H.add_nodes_from(sorted(G.nodes))
-        H.add_edges_from(sorted((min(u, v), max(u, v)) for u, v in G.edges()))
+        H.add_nodes_from(sorted_nodes)
+        edges: list[tuple] = []
+        for u, v in G.edges():
+            try:
+                pair = (u, v) if u <= v else (v, u)
+            except TypeError:
+                ku = (type(u).__qualname__, str(u))
+                kv = (type(v).__qualname__, str(v))
+                pair = (u, v) if ku <= kv else (v, u)
+            edges.append(pair)
+        H.add_edges_from(_safe_sort_edges(edges))
     else:
         # Directed by default (#2487). True direction is NOT raw arc
         # order: legacy canonicalized files persist a flipped arc with
         # _src/_tgt markers (#2309), so build the digraph from _src/_tgt
         # (falling back to the loaded arc) rather than to_directed().
         H = nx.DiGraph()
-        H.add_nodes_from(sorted(G.nodes))
-        H.add_edges_from(sorted(
-            (d.get("_src", u), d.get("_tgt", v)) for u, v, d in G.edges(data=True)
-        ))
-        # A `contains` edge only runs file -> symbol; there is no stored
-        # edge back out to the containing file, so a route that reaches a
-        # symbol (via an `imports`/`calls`/`references` hop) can never
-        # continue on to the file that defines it, and a file-to-file
-        # dependency routed through a shared symbol finds no path at all
-        # even though both halves exist (#3878). Add the implied reverse hop
-        # for traversal only — the printed segment still recovers the real
-        # stored `contains` edge and its true direction from G below.
-        H.add_edges_from(sorted(
-            (d.get("_tgt", v), d.get("_src", u))
-            for u, v, d in G.edges(data=True)
-            if d.get("relation") == "contains"
-        ))
+        H.add_nodes_from(sorted_nodes)
+        fwd_edges: list[tuple] = []
+        rev_contains: list[tuple] = []
+        for u, v, d in G.edges(data=True):
+            src = d.get("_src", u)
+            tgt = d.get("_tgt", v)
+            fwd_edges.append((src, tgt))
+            # A `contains` edge only runs file -> symbol; there is no stored
+            # edge back out to the containing file, so a route that reaches a
+            # symbol (via an `imports`/`calls`/`references` hop) can never
+            # continue on to the file that defines it, and a file-to-file
+            # dependency routed through a shared symbol finds no path at all
+            # even though both halves exist (#3878). Add the implied reverse hop
+            # for traversal only — the printed segment still recovers the real
+            # stored `contains` edge and its true direction from G below.
+            if d.get("relation") == "contains":
+                rev_contains.append((tgt, src))
+        H.add_edges_from(_safe_sort_edges(fwd_edges))
+        if rev_contains:
+            H.add_edges_from(_safe_sort_edges(rev_contains))
     cache[undirected] = H
     return H
 
@@ -3030,6 +3103,26 @@ def _confidence_tag(d: dict) -> str:
     return conf
 
 
+def _import_cycles_text(G: nx.Graph, arguments: dict) -> str:
+    """Body of the `import_cycles` MCP tool (module-level so tests can call it
+    without an mcp install)."""
+    from graphify.analyze import find_import_cycles, format_import_cycles_text
+
+    for key, default, min_val in (("max_cycle_length", 5, 1), ("top_n", 20, 0)):
+        if isinstance(arguments.get(key), bool):
+            return f"error: {key} must be an integer"
+    try:
+        max_cycle_length = _int_arg(arguments, "max_cycle_length", 5, min_val=1)
+    except (TypeError, ValueError, OverflowError):
+        return "error: max_cycle_length must be an integer"
+    try:
+        top_n = _int_arg(arguments, "top_n", 20, min_val=0)
+    except (TypeError, ValueError, OverflowError):
+        return "error: top_n must be an integer"
+    cycles = find_import_cycles(G, max_cycle_length=max_cycle_length, top_n=top_n)
+    return format_import_cycles_text(cycles)
+
+
 def _shortest_path_text(G: nx.Graph, arguments: dict) -> str:
     """Body of the `shortest_path` MCP tool (module-level so tests can call it
     without an mcp install).
@@ -3069,7 +3162,7 @@ def _shortest_path_text(G: nx.Graph, arguments: dict) -> str:
                     f"warning: {name} match was ambiguous "
                     f"(top score {top:g}, runner-up {runner:g})"
                 )
-    max_hops = int(arguments.get("max_hops", 8))
+    max_hops = _int_arg(arguments, "max_hops", 8, min_val=1)
     undirected = bool(arguments.get("undirected", False))
     try:
         path_nodes, n_routes, routes_capped = _weakest_shortest_path(
@@ -3104,16 +3197,19 @@ def _shortest_path_text(G: nx.Graph, arguments: dict) -> str:
         datas = fwd or bwd
         hop_datas.append(datas)
         forward = bool(fwd)
-        rels = sorted({d.get("relation") for d in datas if d.get("relation")})
+        rels = sorted({str(d.get("relation")) for d in datas if d.get("relation")})
         rel = "/".join(rels) if rels else "related"
         confs = sorted({_confidence_tag(e) for d in datas for e in edge_evidence(d) if e.get("confidence")})
         conf_str = f" [{'/'.join(confs)}]" if confs else ""
         if i == 0:
-            segments.append(G.nodes[u].get("label", u))
+            raw_u = G.nodes[u].get("label")
+            segments.append(str(u) if raw_u is None or raw_u == "" else str(raw_u))
+        raw_v = G.nodes[v].get("label")
+        v_label = str(v) if raw_v is None or raw_v == "" else str(raw_v)
         if forward:
-            segments.append(f"--{rel}{conf_str}--> {G.nodes[v].get('label', v)}")
+            segments.append(f"--{rel}{conf_str}--> {v_label}")
         else:
-            segments.append(f"<--{rel}{conf_str}-- {G.nodes[v].get('label', v)}")
+            segments.append(f"<--{rel}{conf_str}-- {v_label}")
     prefix = ("\n".join(warnings) + "\n") if warnings else ""
     summary = _path_confidence_line(hop_datas)
     if n_routes > 1 and summary:
@@ -3440,6 +3536,17 @@ def _build_server(graph_path: str):
                 },
             ),
             types.Tool(
+                name="import_cycles",
+                description="Detect circular import dependencies at the file level (shortest cycles first).",
+                inputSchema={
+                    "type": "object",
+                    "properties": {
+                        "max_cycle_length": {"type": "integer", "default": 5, "description": "Maximum cycle length to report"},
+                        "top_n": {"type": "integer", "default": 20, "description": "Maximum number of cycles to return"},
+                    },
+                },
+            ),
+            types.Tool(
                 name="list_prs",
                 description=(
                     "List open GitHub PRs with CI status, review state, and graph impact "
@@ -3510,11 +3617,16 @@ def _build_server(graph_path: str):
         import time as _time
         from graphify import querylog
         question = arguments["question"]
-        mode = arguments.get("mode", "bfs")
-        depth = min(int(arguments.get("depth", 3)), 6)
-        budget = int(arguments.get("token_budget", 2000))
+        mode = arguments.get("mode") or "bfs"
+        depth, err = _safe_int_arg(arguments, "depth", 3, min_val=1, max_val=6)
+        if err is not None:
+            return err
+        budget, err = _safe_int_arg(arguments, "token_budget", 2000, min_val=1)
+        if err is not None:
+            return err
         context_filter = arguments.get("context_filter")
-        demote_docs = arguments.get("demote_docs", True)
+        raw_demote = arguments.get("demote_docs")
+        demote_docs = True if raw_demote is None else raw_demote
         if isinstance(demote_docs, str):
             demote_docs = demote_docs.lower() not in ("false", "0", "no")
         seeds = arguments.get("seeds")
@@ -3569,10 +3681,9 @@ def _build_server(graph_path: str):
         if not isinstance(target, str) or not target.strip():
             return "Provide a target (node id, label or file path)."
         try:
-            depth = int(arguments.get("depth", 2))
+            depth = _int_arg(arguments, "depth", 2, min_val=1, max_val=6)
         except (TypeError, ValueError):
             return "error: depth must be an integer"
-        depth = max(1, min(depth, 6))
         relations = arguments.get("relations")
         if isinstance(relations, str):
             relations = [relations]
@@ -3648,7 +3759,9 @@ def _build_server(graph_path: str):
         if nid is None:
             return err
         d = G.nodes[nid]
-        max_chars = max(1, int(arguments.get("max_chars", DEFAULT_MAX_CHARS)))
+        max_chars, err = _safe_int_arg(arguments, "max_chars", DEFAULT_MAX_CHARS, min_val=1)
+        if err is not None:
+            return err
         section, reason = read_section(d, section_root(Path(active_graph_path)), max_chars)
         if section is None:
             return sanitize_label(reason)
@@ -3659,19 +3772,27 @@ def _build_server(graph_path: str):
         if not raw:
             return "Provide a node label or id (accepted keys: label, node_id, id)."
         label = raw
-        rel_filter = arguments.get("relation_filter", "").lower()
+        rel_filter = (arguments.get("relation_filter") or "").lower()
         nid, err = _resolve_single_node(G, label)
         if err:
             return err
         lines = [f"Neighbors of {sanitize_label(G.nodes[nid].get('label', nid))}:"]
         lines.extend(_neighbor_lines(G, nid, rel_filter))
-        budget = int(arguments.get("token_budget", 2000))
+        budget, err = _safe_int_arg(arguments, "token_budget", 2000, min_val=1)
+        if err is not None:
+            return err
         return _cut_lines_to_budget(
             lines, budget, "Narrow with relation_filter or use get_node for a specific symbol"
         )
 
     def _tool_get_community(arguments: dict) -> str:
-        cid = int(arguments["community_id"])
+        raw_cid = arguments.get("community_id")
+        if raw_cid is None or isinstance(raw_cid, bool):
+            return "error: community_id must be an integer"
+        try:
+            cid = int(raw_cid)
+        except (TypeError, ValueError, OverflowError):
+            return "error: community_id must be an integer"
         nodes = communities.get(cid, [])
         if not nodes:
             return f"Community {cid} not found."
@@ -3684,7 +3805,9 @@ def _build_server(graph_path: str):
                 f"  {sanitize_label(d.get('label', n))} "
                 f"[{sanitize_label(str(d.get('source_file', '')))}]"
             )
-        budget = int(arguments.get("token_budget", 2000))
+        budget, err = _safe_int_arg(arguments, "token_budget", 2000, min_val=1)
+        if err is not None:
+            return err
         return _cut_lines_to_budget(
             lines, budget, "Raise token_budget or use get_node for specific members"
         )
@@ -3692,9 +3815,22 @@ def _build_server(graph_path: str):
     def _tool_god_nodes(arguments: dict) -> str:
         from graphify.analyze import god_nodes as _god_nodes
         _pct = arguments.get("exclude_hubs_percentile")
+        pct_val: float | None = None
+        if _pct is not None:
+            if isinstance(_pct, bool):
+                return "error: exclude_hubs_percentile must be a number"
+            try:
+                pct_val = float(_pct)
+            except (TypeError, ValueError, OverflowError):
+                return "error: exclude_hubs_percentile must be a number"
+            if not math.isfinite(pct_val):
+                return "error: exclude_hubs_percentile must be a finite number"
+        top_n, err = _safe_int_arg(arguments, "top_n", 10, min_val=0)
+        if err is not None:
+            return err
         nodes = _god_nodes(
-            G, top_n=int(arguments.get("top_n", 10)),
-            exclude_hubs_percentile=float(_pct) if _pct is not None else None,
+            G, top_n=top_n,
+            exclude_hubs_percentile=pct_val,
         )
         lines = ["God nodes (most connected):"]
         lines += [f"  {i}. {n['label']} - {n['degree']} edges" for i, n in enumerate(nodes, 1)]
@@ -3738,15 +3874,21 @@ def _build_server(graph_path: str):
     def _tool_shortest_path(arguments: dict) -> str:
         return _shortest_path_text(G, arguments)
 
+    def _tool_import_cycles(arguments: dict) -> str:
+        return _import_cycles_text(G, arguments)
+
     def _tool_list_prs(arguments: dict) -> str:
         from graphify.prs import fetch_prs, fetch_worktrees, format_prs_text, _detect_default_branch
         repo = arguments.get("repo") or None
-        base = arguments.get("base") or _detect_default_branch(repo)
+        # When the MCP server is started outside the graph's repo, gh must be
+        # pointed at that repo via cwd (or --repo). See #5535.
+        gh_cwd = None if repo else _graph_root()
+        base = arguments.get("base") or _detect_default_branch(repo, cwd=gh_cwd)
         try:
-            prs = fetch_prs(repo=repo, base=base)
+            prs = fetch_prs(repo=repo, base=base, cwd=gh_cwd)
         except RuntimeError as e:
             raise ToolError(f"Error: {e}") from e
-        worktrees = fetch_worktrees()
+        worktrees = fetch_worktrees(cwd=gh_cwd)
         for pr in prs:
             pr.worktree_path = worktrees.get(pr.branch)
         return format_prs_text(prs, base)
@@ -3755,15 +3897,16 @@ def _build_server(graph_path: str):
         from graphify.prs import fetch_pr_files, compute_pr_impact, _gh, _parse_ci
         number = int(arguments["pr_number"])
         repo = arguments.get("repo") or None
+        gh_cwd = None if repo else _graph_root()
         # Use gh pr view directly — works for any base branch, not just the default
         view_args = ["pr", "view", str(number), "--json",
                      "title,headRefName,baseRefName,author,isDraft,reviewDecision,statusCheckRollup,updatedAt"]
         if repo:
             view_args += ["--repo", repo]
-        pr_data = _gh(*view_args)
+        pr_data = _gh(*view_args, cwd=gh_cwd)
         if pr_data is None:
             raise ToolError(f"PR #{number} not found or gh not authenticated.")
-        files = fetch_pr_files(number, repo)
+        files = fetch_pr_files(number, repo, cwd=gh_cwd)
         if not files:
             return f"PR #{number}: no changed files found (may require gh auth)."
         comms, nodes = compute_pr_impact(files, G)
@@ -3785,12 +3928,13 @@ def _build_server(graph_path: str):
         from concurrent.futures import ThreadPoolExecutor, as_completed
         from graphify.prs import fetch_prs, fetch_worktrees, fetch_pr_files, compute_pr_impact, _STATUS_ORDER, _detect_default_branch
         repo = arguments.get("repo") or None
-        base = arguments.get("base") or _detect_default_branch(repo)
+        gh_cwd = None if repo else _graph_root()
+        base = arguments.get("base") or _detect_default_branch(repo, cwd=gh_cwd)
         try:
-            prs = fetch_prs(repo=repo, base=base)
+            prs = fetch_prs(repo=repo, base=base, cwd=gh_cwd)
         except RuntimeError as e:
             raise ToolError(f"Error: {e}") from e
-        worktrees = fetch_worktrees()
+        worktrees = fetch_worktrees(cwd=gh_cwd)
         for pr in prs:
             pr.worktree_path = worktrees.get(pr.branch)
         actionable = [p for p in prs if p.base_branch == base and p.status not in ("WRONG-BASE", "STALE")]
@@ -3799,7 +3943,10 @@ def _build_server(graph_path: str):
         # Fetch diffs concurrently then compute graph impact using in-memory G
         workers = min(8, len(actionable))
         with ThreadPoolExecutor(max_workers=workers) as pool:
-            future_to_pr = {pool.submit(fetch_pr_files, pr.number, repo): pr for pr in actionable}
+            future_to_pr = {
+                pool.submit(fetch_pr_files, pr.number, repo, gh_cwd): pr
+                for pr in actionable
+            }
             for fut in as_completed(future_to_pr):
                 pr = future_to_pr[fut]
                 try:
@@ -3833,6 +3980,7 @@ def _build_server(graph_path: str):
         "god_nodes": _tool_god_nodes,
         "graph_stats": _tool_graph_stats,
         "shortest_path": _tool_shortest_path,
+        "import_cycles": _tool_import_cycles,
         "list_prs": _tool_list_prs,
         "get_pr_impact": _tool_get_pr_impact,
         "triage_prs": _tool_triage_prs,

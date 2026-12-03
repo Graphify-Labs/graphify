@@ -932,6 +932,41 @@ def test_betweenness_matches_networkx_bit_for_bit(G, k):
     assert list(_betweenness_centrality(G, k, seed=42).items()) == list(expected.items())
 
 
+def test_god_nodes_and_surprises_return_empty_when_top_n_non_positive():
+    from graphify.analyze import god_nodes, surprising_connections, _is_concept_node
+
+    G = nx.Graph()
+    G.add_node("hub", label="Auth", source_file="auth.py")
+    G.add_node("caller", label="login", source_file="routes.py")
+    G.add_node("non_str", label="weird", source_file=123)
+    G.add_edge("caller", "hub", relation="calls", confidence="INFERRED")
+    G.add_edge("non_str", "hub", relation="calls", confidence="AMBIGUOUS")
+
+    assert god_nodes(G, top_n=0) == []
+    assert god_nodes(G, top_n=-1) == []
+    assert surprising_connections(G, communities={0: ["hub"], 1: ["caller"]}, top_n=0) == []
+    assert surprising_connections(G, communities={0: ["hub"], 1: ["caller"]}, top_n=-1) == []
+    assert surprising_connections(G, communities=None, top_n=0) == []
+    assert _is_concept_node(G, "non_str") is True
+
+
+def test_file_and_json_key_node_checks_handle_non_string_attrs():
+    from graphify.analyze import _is_file_node, _is_json_key_node, god_nodes
+
+    G = nx.Graph()
+    G.add_node("n1", label=123, source_file="a.py")
+    G.add_node("n2", label="name", source_file=456)
+    G.add_node("n3", label=789, source_file="config.json")
+    G.add_edge("n1", "n2", relation="calls")
+    G.add_edge("n1", "n3", relation="calls")
+
+    assert _is_file_node(G, "n1") is False
+    assert _is_file_node(G, "n2") is False
+    assert _is_json_key_node(G, "n2") is False
+    assert _is_json_key_node(G, "n3") is False
+    assert [g["id"] for g in god_nodes(G, top_n=5)] == ["n1", "n3"]
+
+
 def test_graph_diff_handles_mixed_int_and_str_node_ids():
     """Undirected graph_diff must not raise TypeError when node IDs mix int and str."""
     G_old = nx.Graph()
@@ -963,3 +998,14 @@ def test_graph_diff_preserves_multigraph_parallel_edges_same_relation():
     diff = graph_diff(G_old, G_new)
     assert len(diff["new_edges"]) == 2
     assert {e["confidence"] for e in diff["new_edges"]} == {"EXTRACTED", "INFERRED"}
+def test_find_import_cycles_zero_top_n_returns_empty():
+    from graphify.analyze import find_import_cycles
+
+    G = nx.DiGraph()
+    G.add_node("a", source_file="a.py")
+    G.add_node("b", source_file="b.py")
+    G.add_edge("a", "b", relation="imports_from", source_file="a.py")
+    G.add_edge("b", "a", relation="imports_from", source_file="b.py")
+    assert find_import_cycles(G, top_n=0) == []
+    assert find_import_cycles(G, top_n=-1) == []
+    assert find_import_cycles(G, max_cycle_length=0) == []

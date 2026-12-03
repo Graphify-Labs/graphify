@@ -2,8 +2,20 @@
 from __future__ import annotations
 from datetime import date
 import json
+import math
 from pathlib import Path
 import networkx as nx
+
+
+def _valid_score(value: object) -> float | None:
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        try:
+            val = float(value)
+        except OverflowError:
+            return None
+        if math.isfinite(val):
+            return val
+    return None
 
 
 def _portable_root_label(root: str) -> str:
@@ -166,7 +178,8 @@ def generate(
             ext_count += 1
         elif conf == "INFERRED":
             inf_count += 1
-            inf_score_sum += d.get("confidence_score", 0.5)
+            score = _valid_score(d.get("confidence_score"))
+            inf_score_sum += score if score is not None else 0.5
         elif conf == "AMBIGUOUS":
             amb_count += 1
             ambiguous.append((u, v, d))
@@ -187,8 +200,10 @@ def generate(
     if detection_result.get("warning"):
         lines.append(f"- {detection_result['warning']}")
     else:
+        total_files = detection_result.get("total_files")
+        total_words = detection_result.get("total_words")
         lines += [
-            f"- {detection_result['total_files']} files · ~{detection_result['total_words']:,} words",
+            f"- {0 if total_files is None else total_files} files · ~{0 if total_words is None else total_words:,} words",
             "- Verdict: corpus is large enough that graph structure adds value.",
         ]
         # #3511: files detect() saw but could not classify (no supported
@@ -311,8 +326,8 @@ def generate(
             note = s.get("note", "")
             files = s.get("source_files", ["", ""])
             conf = s.get("confidence", "EXTRACTED")
-            cscore = s.get("confidence_score")
-            if conf == "INFERRED" and cscore is not None:
+            cscore = _valid_score(s.get("confidence_score")) if conf == "INFERRED" else None
+            if cscore is not None:
                 conf_tag = f"INFERRED {cscore:.2f}"
             else:
                 conf_tag = conf
@@ -365,11 +380,18 @@ def generate(
     if hyperedges:
         lines += ["", "## Hyperedges (group relationships)"]
         for h in hyperedges:
-            node_labels = ", ".join(h.get("nodes", []))
-            conf = h.get("confidence", "INFERRED")
-            cscore = h.get("confidence_score")
+            if not isinstance(h, dict):
+                continue
+            raw_nodes = h.get("nodes")
+            node_labels = ", ".join(str(n) for n in raw_nodes) if isinstance(raw_nodes, (list, tuple, set)) else ""
+            conf = h.get("confidence") or "INFERRED"
+            cscore = _valid_score(h.get("confidence_score"))
             conf_tag = f"{conf} {cscore:.2f}" if cscore is not None else conf
-            lines.append(f"- **{h.get('label', h.get('id', ''))}** — {node_labels} [{conf_tag}]")
+            raw_label = h.get("label")
+            raw_id = h.get("id")
+            fallback_id = "" if raw_id is None else raw_id
+            h_label = fallback_id if raw_label is None or raw_label == "" else raw_label
+            lines.append(f"- **{h_label}** — {node_labels} [{conf_tag}]")
 
     lines += ["", f"## Communities ({len(communities)} total, {thin_count_summary} thin omitted)"]
     for cid, real_nodes in community_real.items():
