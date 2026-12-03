@@ -89,9 +89,8 @@ def _save_global_graph(G: nx.Graph) -> None:
 
 
 def _file_hash(path: Path) -> str:
-    h = hashlib.sha256()
-    h.update(path.read_bytes())
-    return h.hexdigest()[:16]
+    with path.open("rb") as f:
+        return hashlib.file_digest(f, "sha256").hexdigest()[:16]
 
 
 def global_add(source_path: Path, repo_tag: str) -> dict:
