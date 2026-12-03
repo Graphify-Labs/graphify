@@ -12595,14 +12595,22 @@ def _extract_single_file(args: tuple, *, refresh_astro_cache: bool = False) -> t
 
 def _spawn_cannot_reimport_main() -> bool:
     """True when a spawn-based process pool cannot bootstrap because the caller's
-    ``__main__`` has no importable file — stdin (``… | python -``), ``python -c``,
-    or a REPL.
+    ``__main__`` names a file that does not exist — stdin (``… | python -``),
+    whose ``__file__`` is ``<stdin>``.
 
     Under the spawn start method (the Windows default, and macOS since 3.8) each
     worker re-imports the parent's ``__main__`` by its ``__file__`` path. For a
-    stdin/-c/REPL caller that path is missing or bogus (``<stdin>``), so every
-    worker dies during bootstrap and the pool raises ``BrokenProcessPool`` before
-    any work is done. The shipped SKILL.md pipes a heredoc into the interpreter,
+    stdin caller that path is bogus (``<stdin>``), so every worker dies during
+    bootstrap and the pool raises ``BrokenProcessPool`` before any work is done.
+    A ``python -c`` or REPL ``__main__`` has no ``__file__`` at all, and spawn
+    then imports nothing in the worker (``multiprocessing.spawn.
+    get_preparation_data`` only sets ``init_main_from_path`` when ``__file__``
+    is present), so the pool works there and must not be skipped.
+
+    Until a pool or ``set_start_method`` fixes it, ``get_start_method(
+    allow_none=True)`` is ``None`` even where the default is spawn (macOS), so
+    the platform default is read without fixing it in place: otherwise the first
+    extraction of a stdin caller on macOS starts the pool it should skip. The shipped SKILL.md pipes a heredoc into the interpreter,
     so on Windows this is the common path, not an edge case — detecting it up
     front lets the caller run sequentially without a wall of worker tracebacks
     (#3669). A script WITH a real ``__main__`` file but no ``if __name__ ==
@@ -12618,17 +12626,20 @@ def _spawn_cannot_reimport_main() -> bool:
     extraction on one core."""
     import multiprocessing
 
-    if (
-        multiprocessing.get_start_method(allow_none=True) != "spawn"
-        and sys.platform != "win32"
-    ):
+    method = multiprocessing.get_start_method(allow_none=True)
+    if method is None:
+        # The default context's method, the one a new pool will use. The first
+        # entry of get_all_start_methods() is the platform default; reading it
+        # leaves the start method unset for the caller.
+        method = multiprocessing.get_all_start_methods()[0]
+    if method != "spawn" and sys.platform != "win32":
         return False
     import __main__
 
     if getattr(getattr(__main__, "__spec__", None), "name", None) is not None:
         return False
     main_file = getattr(__main__, "__file__", None)
-    return main_file is None or not os.path.isfile(main_file)
+    return main_file is not None and not os.path.isfile(main_file)
 
 
 # Uncached source bytes that make one more extraction worker worth starting.
@@ -13049,7 +13060,7 @@ def extract(
     # Phase 2: extract uncached files (parallel or sequential)
     if uncached_work:
         # Skip the pool up front when spawn workers could not re-import our
-        # __main__ (stdin/-c/REPL) — otherwise every worker dies on bootstrap and
+        # __main__ (stdin's `<stdin>`) — otherwise every worker dies on bootstrap and
         # the run is a wall of BrokenProcessPool tracebacks before falling back to
         # the same sequential path anyway. This is exactly what SKILL.md's stdin
         # invocation triggers on Windows (#3669).
@@ -13061,7 +13072,7 @@ def extract(
             print(
                 "  note: running AST extraction sequentially — a parallel pool "
                 "needs an importable __main__ to relaunch workers, which a stdin "
-                "(`… | python -`), `python -c`, or REPL invocation does not have. "
+                "(`… | python -`) invocation does not have. "
                 "Write the step to a .py file (or pass parallel=False) to silence "
                 "this.",
                 file=sys.stderr,
