@@ -224,7 +224,7 @@ property's value, as in `deps.port?.inspect()` or `deps.config?.port.inspect()`.
 Optional invocation such as `deps.port.inspect?.()` guards only the method.
 An unshadowed `Pick` with literal keys permits only selected properties.
 Computed properties, optional access on the root parameter, unresolved types,
-and ambiguous declarations leave the call unlinked. AST cache schema 61
+and ambiguous declarations leave the call unlinked. AST cache schema 62
 refreshes cached callers with these receiver facts.
 
 TypeScript calls through local object destructuring such as
