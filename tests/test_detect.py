@@ -5168,6 +5168,68 @@ def test_notebook_unicode_name_and_payload_stable_across_checkouts(tmp_path):
     assert outputs[0] == outputs[1]
 
 
+@pytest.mark.parametrize("names", [("caf\u00e9", "cafe\u0301"), ("K", "\u212a")])
+@pytest.mark.parametrize("in_directory", [False, True])
+def test_detect_notebook_canonical_peers_keep_both_contents(tmp_path, names, in_directory):
+    """Distinct canonical-equivalent paths must not share a converted file."""
+    snapshots = []
+    for checkout, order in [("a", (0, 1)), ("b", (1, 0))]:
+        root = tmp_path / checkout
+        root.mkdir()
+        sources = [
+            root / name / "analysis.ipynb" if in_directory else root / (name + ".ipynb")
+            for name in names
+        ]
+        for index in order:
+            source = sources[index]
+            source.parent.mkdir(parents=True, exist_ok=True)
+            if source.exists():
+                pytest.skip("filesystem aliases canonical-equivalent names")
+            source.write_text(_minimal_ipynb([
+                {"cell_type": "code", "source": f"print('source {index}')"},
+            ]), encoding="utf-8")
+
+        result = detect(root)
+        paths = [Path(p) for p in result["files"]["document"]]
+        assert len(paths) == len(set(paths)) == 2
+        payloads = {p.name: p.read_bytes() for p in paths}
+        for index in range(2):
+            assert sum(f"print('source {index}')".encode() in data for data in payloads.values()) == 1
+        mtimes = {p: p.stat().st_mtime_ns for p in paths}
+        assert detect(root)["files"]["document"] == result["files"]["document"]
+        assert {p: p.stat().st_mtime_ns for p in paths} == mtimes
+        snapshots.append(payloads)
+
+        # Old disambiguated sidecars must not be admitted after a peer disappears.
+        sources[1].unlink()
+        if in_directory:
+            sources[1].parent.rmdir()
+        remaining = detect(root)["files"]["document"]
+        assert len(remaining) == 1
+        assert "print('source 0')" in Path(remaining[0]).read_text(encoding="utf-8")
+    assert snapshots[0] == snapshots[1]
+
+
+def test_notebook_sidecar_refuses_write_when_peers_cannot_be_checked(tmp_path, monkeypatch):
+    source = tmp_path / "note.ipynb"
+    source.write_text(_minimal_ipynb([
+        {"cell_type": "code", "source": "print('original')"},
+    ]), encoding="utf-8")
+    output = tmp_path / "converted"
+    sidecar = detect_mod.convert_notebook_file(source, output, root=tmp_path)
+    original = sidecar.read_bytes()
+    source.write_text(_minimal_ipynb([
+        {"cell_type": "code", "source": "print('updated')"},
+    ]), encoding="utf-8")
+
+    def denied(_path):
+        raise PermissionError("cannot enumerate source siblings")
+
+    monkeypatch.setattr(detect_mod.os, "scandir", denied)
+    assert detect_mod.convert_notebook_file(source, output, root=tmp_path) is None
+    assert sidecar.read_bytes() == original
+
+
 def test_notebook_sidecar_hardlink_does_not_mutate_other_file(tmp_path):
     source = tmp_path / "note.ipynb"
     source.write_text(_minimal_ipynb([{"cell_type": "code", "source": "print(1)"}]), encoding="utf-8")

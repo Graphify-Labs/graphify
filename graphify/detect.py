@@ -948,19 +948,40 @@ def _notebook_sidecar_path(path: Path, out_dir: Path, root: "Path | None" = None
     the scan-root-RELATIVE, NFC-normalized path. An absolute key would salt the
     name with the checkout location, so one tracked notebook in two clones emits
     two byte-identical sidecars when graphify-out/ is committed (#2059); NFC
-    guards macOS NFD path drift (#1226). Sources outside the scan root keep the
-    absolute form.
+    guards macOS NFD path drift (#1226). If distinct canonical-equivalent names
+    coexist, retain their spelling in the key to avoid overwriting a peer's
+    sidecar. Check parent components too: the collision can be in a directory
+    name. Sources outside the scan root keep the absolute form.
     """
     import hashlib
     import unicodedata
     if root is None:
         # Default layout: out_dir is <root>/<graphify-out>/converted.
         root = out_dir.parent.parent
+    resolved = path.resolve()
+    base = Path(root).resolve()
     try:
-        key = path.resolve().relative_to(Path(root).resolve()).as_posix()
-    except (ValueError, OSError):
-        key = str(path.resolve())
-    name_hash = hashlib.sha256(unicodedata.normalize("NFC", key).encode()).hexdigest()[:8]
+        relative = resolved.relative_to(base)
+        key = relative.as_posix()
+    except ValueError:
+        base = Path(resolved.anchor)
+        relative = resolved.relative_to(base)
+        key = str(resolved)
+    normalized_key = unicodedata.normalize("NFC", key)
+    disambiguators = []
+    for index, component in enumerate(relative.parts):
+        normalized = unicodedata.normalize("NFC", component)
+        # Count directory entries, not exists()/samefile() probes: normalizing
+        # filesystems can accept both spellings for just one stored entry.
+        with os.scandir(_os_path(base)) as entries:
+            peers = [entry.name for entry in entries
+                     if unicodedata.normalize("NFC", entry.name) == normalized]
+        if len(peers) > 1:
+            disambiguators.append(f"\0{index}:{component}")
+        base /= component
+    # NUL cannot occur in a source pathname; it separates this extra identity
+    # from the legacy key. Unambiguous components stay normalization-stable.
+    name_hash = hashlib.sha256((normalized_key + "".join(disambiguators)).encode()).hexdigest()[:8]
     return out_dir / f"{unicodedata.normalize('NFC', path.stem)}_{name_hash}.md"
 
 
@@ -1070,7 +1091,12 @@ def convert_notebook_file(path: Path, out_dir: Path, root: "Path | None" = None)
     # symlink), but a corpus-provided sidecar must never redirect a write.
     import tempfile
     out_dir.mkdir(parents=True, exist_ok=True)
-    out_path = _notebook_sidecar_path(path, out_dir, root=root)
+    try:
+        out_path = _notebook_sidecar_path(path, out_dir, root=root)
+    except OSError:
+        # If sibling enumeration is denied or races with removal, do not guess
+        # a name that could overwrite another notebook's converted content.
+        return None
     if out_path.is_symlink():
         return None
     payload = f"<!-- converted from {unicodedata.normalize('NFC', path.name)} -->\n\n{text}"
