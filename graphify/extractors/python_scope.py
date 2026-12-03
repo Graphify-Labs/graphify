@@ -98,7 +98,7 @@ def _python_param_shadow_checker(source: bytes):
     return is_shadowed
 
 
-def _python_proven_module_calls(source: bytes) -> set[tuple[str, str]]:
+def _python_proven_module_calls(source: bytes, *, parsed_module=None) -> set[tuple[str, str]]:
     """Find simple module-time calls known to run before a later rebinding.
 
     Only a direct top-level call to a no-argument function whose entire body is
@@ -108,7 +108,9 @@ def _python_proven_module_calls(source: bytes) -> set[tuple[str, str]]:
     import ast
 
     try:
-        root = ast.parse(source)
+        if parsed_module is False:
+            raise SyntaxError("host parser rejected source")
+        root = parsed_module if parsed_module is not None else ast.parse(source)
     except (SyntaxError, ValueError):
         return set()
     functions = {}
@@ -166,7 +168,7 @@ def _python_proven_module_calls(source: bytes) -> set[tuple[str, str]]:
     return evidence
 
 
-def _python_proven_later_import_calls(source: bytes, earlier: set[tuple[str, str]]) -> dict[tuple[str, str], list[tuple[int, str, str]]]:
+def _python_proven_later_import_calls(source: bytes, earlier: set[tuple[str, str]], *, parsed_module=None) -> dict[tuple[str, str], list[tuple[int, str, str]]]:
     """Recognise a bounded second activation after an explicit import.
 
     The import and calls may be separated by simple constant assignments,
@@ -176,7 +178,9 @@ def _python_proven_later_import_calls(source: bytes, earlier: set[tuple[str, str
     import ast
 
     try:
-        root = ast.parse(source)
+        if parsed_module is False:
+            raise SyntaxError("host parser rejected source")
+        root = parsed_module if parsed_module is not None else ast.parse(source)
     except (SyntaxError, ValueError):
         return {}
     definitions = {node.name: node for node in root.body if isinstance(node, ast.FunctionDef)}
@@ -247,14 +251,39 @@ def _python_proven_later_import_calls(source: bytes, earlier: set[tuple[str, str
     return result
 
 
-def _python_module_binding_kinds(source: bytes, *, include_lines: bool = False):
+def _python_module_binding_kinds(source: bytes, *, include_lines: bool = False, parsed_module=None, fallback_node=None):
     """Conservatively classify final module bindings without entering inner scopes."""
     import ast
 
     try:
-        root = ast.parse(source)
+        if parsed_module is False:
+            raise SyntaxError("host parser rejected source")
+        root = parsed_module if parsed_module is not None else ast.parse(source)
     except (SyntaxError, ValueError):
-        return ({}, {}, {}) if include_lines else {}
+        # The host interpreter may not support syntax parsed by tree-sitter.
+        # Do not let an unanalysed module import fall through to a project
+        # callable. Other names remain available to the ordinary resolver.
+        bindings = {}
+        pending = list(fallback_node.named_children) if fallback_node is not None else []
+        while pending:
+            node = pending.pop()
+            if node.type in ("function_definition", "class_definition", "lambda"):
+                continue
+            if node.type in ("import_statement", "import_from_statement"):
+                past_import = False
+                for child in node.children:
+                    if child.type == "import":
+                        past_import = True
+                    elif past_import and child.type == "aliased_import":
+                        alias = child.child_by_field_name("alias")
+                        if alias is not None:
+                            bindings[_read_text(alias, source)] = "ambiguous"
+                    elif past_import and child.type == "dotted_name":
+                        name = _read_text(child, source)
+                        bindings[name.split(".")[0 if node.type == "import_statement" else -1]] = "ambiguous"
+                continue
+            pending.extend(node.named_children)
+        return (bindings, {}, {}) if include_lines else bindings
     bindings: dict[str, str] = {}
     binding_lines: dict[str, int] = {}
     binding_offsets: dict[str, int] = {}
@@ -299,6 +328,12 @@ def _python_module_binding_kinds(source: bytes, *, include_lines: bool = False):
 
     def uncertain(statement):
         result: set[str] = set()
+        if isinstance(statement, (ast.MatchAs, ast.MatchStar)) and statement.name:
+            result.add(statement.name)
+        if isinstance(statement, ast.MatchMapping) and statement.rest:
+            result.add(statement.rest)
+        if isinstance(statement, ast.ExceptHandler) and statement.name:
+            result.add(statement.name)
         if isinstance(statement, (ast.For, ast.AsyncFor)):
             result.update(names(statement.target))
         if isinstance(statement, (ast.With, ast.AsyncWith)):
@@ -344,7 +379,7 @@ def _python_module_binding_kinds(source: bytes, *, include_lines: bool = False):
             elif isinstance(statement, ast.If) and isinstance(statement.test, ast.Constant) and isinstance(statement.test.value, bool):
                 scan(statement.body if statement.test.value else statement.orelse)
             elif isinstance(statement, (ast.If, ast.For, ast.AsyncFor, ast.While,
-                                        ast.Try, ast.With, ast.AsyncWith, ast.Match)):
+                                        ast.Try, ast.TryStar, ast.With, ast.AsyncWith, ast.Match)):
                 bindings.update({name: "ambiguous" for name in uncertain(statement)})
 
     scan(root.body)

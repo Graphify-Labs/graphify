@@ -960,3 +960,77 @@ def test_returned_lambda_import_alias_named_like_builtin(tmp_path):
     helper.write_text('def open(): pass\n')
     targets = call_targets(extract([caller, helper], root=tmp_path, cache_root=tmp_path, parallel=False))
     assert any(src == 'factory()' and dst == 'open()' for src, dst, _, _ in targets)
+
+
+def test_match_capture_does_not_keep_stale_module_import(tmp_path):
+    caller, helper = tmp_path / 'caller.py', tmp_path / 'helper.py'
+    caller.write_text('from helper import actual as shadow\nmatch None:\n case shadow: pass\ndef caller(): shadow()\n')
+    helper.write_text('def actual(): pass\n')
+    targets = call_targets(extract([caller, helper], root=tmp_path, cache_root=tmp_path, parallel=False))
+    assert not any(src == 'caller()' and dst == 'actual()' for src, dst, _, _ in targets)
+
+
+def test_unsupported_python_syntax_does_not_guess_prior_definition(tmp_path, monkeypatch):
+    import ast
+    real_parse = ast.parse
+
+    def python_311_parse(source, *args, **kwargs):
+        kwargs['feature_version'] = (3, 11)
+        return real_parse(source, *args, **kwargs)
+
+    monkeypatch.setattr(ast, 'parse', python_311_parse)
+    caller = tmp_path / 'caller.py'
+    caller.write_text('type Alias[T] = list[T]\ndef shadow(): pass\n'
+                      'from absent_external import actual as shadow\ndef caller(): shadow()\n')
+    targets = call_targets(extract([caller], root=tmp_path, cache_root=tmp_path, parallel=False))
+    assert not any(src == 'caller()' and dst == 'shadow()' for src, dst, _, _ in targets)
+
+
+def test_unsupported_python_syntax_preserves_unrelated_local_calls(tmp_path, monkeypatch):
+    import ast
+    real_parse = ast.parse
+
+    def python_311_parse(source, *args, **kwargs):
+        kwargs['feature_version'] = (3, 11)
+        return real_parse(source, *args, **kwargs)
+
+    monkeypatch.setattr(ast, 'parse', python_311_parse)
+    caller = tmp_path / 'caller.py'
+    caller.write_text('type Alias[T] = list[T]\nfrom absent_external import actual as shadow\n'
+                      'def helper(): pass\ndef caller(): helper()\n')
+    targets = call_targets(extract([caller], root=tmp_path, cache_root=tmp_path, parallel=False))
+    assert any(src == 'caller()' and dst == 'helper()' and rel == 'calls' for src, dst, _, rel in targets)
+
+
+def test_exception_target_does_not_keep_stale_module_import(tmp_path):
+    caller, helper = tmp_path / 'caller.py', tmp_path / 'helper.py'
+    caller.write_text('from helper import actual as shadow\ntry: pass\nexcept Exception as shadow: pass\n'
+                      'def caller(): shadow()\n')
+    helper.write_text('def actual(): pass\n')
+    targets = call_targets(extract([caller, helper], root=tmp_path, cache_root=tmp_path, parallel=False))
+    assert not any(src == 'caller()' and dst == 'actual()' for src, dst, _, _ in targets)
+
+
+def test_exception_group_target_does_not_keep_stale_module_import(tmp_path):
+    caller, helper = tmp_path / 'caller.py', tmp_path / 'helper.py'
+    caller.write_text('from helper import actual as shadow\ntry:\n raise ExceptionGroup("x", [ValueError()])\n'
+                      'except* ValueError as shadow:\n pass\ndef caller(): shadow()\n')
+    helper.write_text('def actual(): pass\n')
+    targets = call_targets(extract([caller, helper], root=tmp_path, cache_root=tmp_path, parallel=False))
+    assert not any(src == 'caller()' and dst == 'actual()' for src, dst, _, _ in targets)
+
+
+def test_unsupported_python_syntax_blocks_local_external_import_collision(tmp_path, monkeypatch):
+    import ast
+    real_parse = ast.parse
+
+    def python_311_parse(source, *args, **kwargs):
+        kwargs['feature_version'] = (3, 11)
+        return real_parse(source, *args, **kwargs)
+
+    monkeypatch.setattr(ast, 'parse', python_311_parse)
+    caller = tmp_path / 'caller.py'
+    caller.write_text('type Alias = int\ndef shadow(): pass\ndef caller():\n'
+                      ' from absent_external import shadow\n shadow()\n')
+    targets = call_targets(extract([caller], root=tmp_path, cache_root=tmp_path, parallel=False))
+    assert not any(src == 'caller()' and dst == 'shadow()' for src, dst, _, _ in targets)

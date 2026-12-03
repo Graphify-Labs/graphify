@@ -4010,174 +4010,12 @@ def _extend_symbol_resolution_facts(
     facts.namespace_exports.extend(per_file.namespace_exports)
     facts.uses.extend(per_file.uses)
     facts.module_imports.extend(per_file.module_imports)
-
-
-def _collect_python_facts_for_path(
-    path: Path,
-    root: Path,
-    ambiguous_python_modules: set[str] | frozenset[str],
-) -> tuple[_SymbolResolutionFacts, dict[str, _PythonImportBinding], _PythonImportScopes]:
-    facts = _SymbolResolutionFacts()
-    parsed = _parse_python_tree(path)
-    if parsed is None:
-        return facts, {}, {}
-    source, root_node = parsed
-    imported_names: dict[str, _PythonImportBinding] = {}
-    local_import_scopes: dict[str, list[tuple[int, int]]] = {}
-    top_level_bodies = _python_top_level_function_bodies(path, root_node, source)
-
-    # A function-local import binds its name only inside that function's own
-    # body, not the whole file: tag every import_from_statement found while
-    # walking each top-level def/method body with that body's own (plain,
-    # unsalted) id, the same id a bare call inside it gets as its
-    # facts.uses source_id below. _apply_symbol_resolution_facts then binds
-    # the alias only for a use whose source_id matches, so it cannot leak
-    # into an unrelated sibling function's own same-named call (#5421's
-    # second, deferred scenario -- distinct from local_import_scopes above,
-    # which guards the separate raw_calls direct-call fallback for #5229).
-    import_scope_by_node_id: dict[int, str] = {}
-    for scope_source_id, body in top_level_bodies:
-        for node in _walk_python_tree(body):
-            if node.type == "import_from_statement":
-                import_scope_by_node_id[node.id] = scope_source_id
-
-    for node in _walk_python_tree(root_node):
-        imported_pairs: list[tuple[str, str]] = []
-        if node.type in ("import_statement", "import_from_statement"):
-            imported_pairs = _python_imported_names(node, source)
-            scope = node.parent
-            while scope is not None and scope.type not in (
-                "module", "function_definition", "class_definition", "lambda",
-            ):
-                scope = scope.parent
-            if scope is not None and scope.type == "function_definition":
-                for _, local in imported_pairs:
-                    local_import_scopes.setdefault(local, []).append(
-                        (scope.start_byte, scope.end_byte)
-                    )
-        if node.type != "import_from_statement":
-            continue
-        module = _python_import_from_module(node, source)
-        if module is None:
-            continue
-        level, module_name = module
-        if level == 0 and _make_id(module_name) in ambiguous_python_modules:
-            continue
-        target_path = _resolve_python_module_path(module_name, path, root, level)
-        if node.parent is not None and node.parent.type == "module":
-            for imported, local in imported_pairs:
-                imported_names[local] = (
-                    imported,
-                    module_name if level == 0 else "",
-                    str(target_path) if target_path is not None else None,
-                )
-        if target_path is not None:
-            # #1146: `from pkg import submod` — if the target is a package
-            # (__init__.py) and an imported name matches a submodule file on
-            # disk, emit a file-level import edge to that submodule rather
-            # than only to the package.
-            pkg_dir = (
-                target_path.parent
-                if target_path.stem == "__init__" and effective_suffix(target_path) == ".py"
-                else None
-            )
-        else:
-            # A PEP 420 namespace package: the module names a directory with
-            # no __init__.py, so there is no module file to resolve to, but
-            # the names it imports can still be submodule files on disk.
-            # Without this branch `from . import brain` in such a package
-            # emitted nothing, and `brain.think()` never became an edge.
-            pkg_dir = _resolve_python_namespace_dir(module_name, path, root, level)
-            if pkg_dir is None:
-                continue
-        for imported_name, local_name in imported_pairs:
-            line = node.start_point[0] + 1
-            if pkg_dir is not None:
-                sub_py = pkg_dir / f"{imported_name}.py"
-                sub_pkg = pkg_dir / imported_name / "__init__.py"
-                submodule = sub_py if sub_py.is_file() else (sub_pkg if sub_pkg.is_file() else None)
-                if submodule is None:
-                    submodule = _probe_declared_python_module_candidate(pkg_dir / imported_name)
-                if submodule is not None:
-                    imported_module = (
-                        f"{module_name}.{imported_name}"
-                        if module_name else imported_name
-                    )
-                    if (
-                        level == 0
-                        and _make_id(imported_module) in ambiguous_python_modules
-                    ):
-                        continue
-                    facts.module_imports.append((path, submodule, line, local_name))
-                    continue
-            if target_path is None:
-                continue  # a namespace package owns no symbols of its own to bind
-            facts.imports.append(
-                _SymbolImportFact(
-                    path, local_name, target_path, imported_name, line,
-                    import_scope_by_node_id.get(node.id),
-                )
-            )
-            if path.stem == "__init__" and not _python_import_in_function(node):
-                # A function-local import in a package __init__ binds only inside that
-                # function; it is not a package re-export (review of #5428).
-                facts.exports.append(
-                    _SymbolExportFact(
-                        path,
-                        local_name,
-                        line,
-                        target_path=target_path,
-                        target_name=imported_name,
-                    )
-                )
-
-    param_shadowed = _python_param_shadow_checker(source)
-    for source_id, body in top_level_bodies:
-        for node in _walk_python_tree(body):
-            imported_name = _python_call_identifier(node, source)
-            if imported_name is None:
-                continue
-            # A parameter named like an import hides it (#5418).
-            if param_shadowed(node, imported_name):
-                continue
-            facts.uses.append(
-                _SymbolUseFact(
-                    path,
-                    source_id,
-                    imported_name,
-                    "calls",
-                    "call",
-                    node.start_point[0] + 1,
-                )
-            )
-    frozen_scopes: _PythonImportScopes = {
-        local: tuple(ranges) for local, ranges in local_import_scopes.items()
-    }
-    return facts, imported_names, frozen_scopes
-
-
-def _apply_python_import_bindings(
-    path: Path,
-    root_resolved: Path,
-    calls_by_file: dict[Path, list[dict]],
-    imported_names: dict[str, _PythonImportBinding],
-    local_import_scopes: _PythonImportScopes,
-) -> None:
-    # Constrain direct-call fallback to the explicitly imported name and
-    # module, including imports the fact resolver could not resolve (#5229).
-    # Only unconditional top-level imports apply file-wide. For explicitly
-    # supplied files outside the scan root, failure to resolve a module does
-    # not establish that it is external; retain their existing fallback.
-    resolved_path = _resolve_cached(path)
-    if not resolved_path.is_relative_to(root_resolved):
-        return
-    for call in calls_by_file.get(resolved_path, []):
-        if call.get("callee") in imported_names:
-            scopes = local_import_scopes.get(call["callee"], ())
-            site = call.get("_python_call_site")
-            if scopes and (not site or any(start <= site[0] < end for start, end in scopes)):
-                continue  # A nearer import shadows the module binding.
-            call["_python_import_binding"] = imported_names[call["callee"]]
+    for name in ("python_scope_parents", "python_scope_definitions", "python_scope_globals",
+                 "python_scope_nonlocals", "python_scope_events", "python_scope_imports",
+                 "python_import_regions", "python_scope_invocations", "python_scope_escapes",
+                 "python_module_import_offsets"):
+        getattr(facts, name).update(getattr(per_file, name))
+    facts.python_class_import_offsets.update(per_file.python_class_import_offsets)
 
 
 # A spawn pool start is ~1-3 s on Windows (spawn + grammar import), so this
@@ -4219,53 +4057,32 @@ def _python_facts_worker_init(
     _PY_FACT_WORKER_AMBIGUOUS = ambiguous_python_modules
 
 
-def _python_facts_for_file_task(
-    path_str: str,
-) -> tuple[_SymbolResolutionFacts, dict[str, _PythonImportBinding], _PythonImportScopes]:
-    """Pool task: one file's Python facts plus raw-call binding metadata."""
+def _python_facts_for_file_task(task):
+    path_str, calls = task
     root = _PY_FACT_WORKER_ROOT or Path(".")
-    return _collect_python_facts_for_path(
-        Path(path_str),
-        root,
-        _PY_FACT_WORKER_AMBIGUOUS,
-    )
+    return _collect_python_facts_for_path(Path(path_str), root, _PY_FACT_WORKER_AMBIGUOUS, calls)
 
 
-def _python_facts_parallel(
-    py_paths: list[Path],
-    root: Path,
-    ambiguous_python_modules: set[str],
-    workers: int,
-) -> list[tuple[_SymbolResolutionFacts, dict[str, _PythonImportBinding], _PythonImportScopes]] | None:
-    """Per-file Python facts via a spawn pool, in ``py_paths`` order."""
+def _python_facts_parallel(py_paths, root, ambiguous_python_modules, workers, calls_by_file):
+    """Gather per-file facts and call updates via the existing ordered spawn pool."""
     import concurrent.futures
 
     try:
         from graphify.extract import _spawn_cannot_reimport_main
-
         if _spawn_cannot_reimport_main():
             return None
     except Exception:
-        # Import not available (or raised): the serial pass is always correct.
         pass
     try:
         with concurrent.futures.ProcessPoolExecutor(
             max_workers=workers,
             initializer=_python_facts_worker_init,
-            initargs=(
-                get_language_overrides(),
-                str(root),
-                frozenset(ambiguous_python_modules),
-            ),
+            initargs=(get_language_overrides(), str(root), frozenset(ambiguous_python_modules)),
         ) as pool:
             chunksize = max(1, len(py_paths) // (workers * 4))
-            return list(
-                pool.map(
-                    _python_facts_for_file_task,
-                    [str(p) for p in py_paths],
-                    chunksize=chunksize,
-                )
-            )
+            tasks = [(str(path), [dict(call) for call in calls_by_file.get(_resolve_cached(path), ())])
+                     for path in py_paths]
+            return list(pool.map(_python_facts_for_file_task, tasks, chunksize=chunksize))
     except Exception:
         return None
 
@@ -4287,49 +4104,25 @@ def _python_identifier_escapes(node, body) -> bool:
         ancestor = ancestor.parent
     return False
 
-def _collect_python_symbol_resolution_facts(
-    paths: list[Path],
-    root: Path,
-    facts: _SymbolResolutionFacts,
-    ambiguous_python_modules: set[str] | None = None,
-    raw_calls: list[dict] | None = None,
-) -> None:
-    ambiguous_python_modules = ambiguous_python_modules or set()
-    py_paths = [path for path in paths if effective_suffix(path) == ".py"]
-    if not py_paths:
-        return
-
-    calls_by_file: dict[Path, list[dict]] = {}
-    for call in raw_calls or []:
-        source_file = call.get("source_file")
-        if source_file and not call.get("is_member_call"):
-            calls_by_file.setdefault(_resolve_cached(source_file), []).append(call)
-
-    root_resolved = _resolve_cached(root)
-    workers = _python_fact_workers(len(py_paths))
-    if workers > 1:
-        results = _python_facts_parallel(py_paths, root, ambiguous_python_modules, workers)
-        if results is not None:
-            for path, (per_file, imported_names, local_import_scopes) in zip(py_paths, results):
-                _extend_symbol_resolution_facts(facts, per_file)
-                _apply_python_import_bindings(
-                    path,
-                    root_resolved,
-                    calls_by_file,
-                    imported_names,
-                    local_import_scopes,
-                )
-            return
-
+def _collect_python_facts_for_path(path, root, ambiguous_python_modules, raw_calls=None):
+    facts = _SymbolResolutionFacts()
+    raw_calls = raw_calls if raw_calls is not None else []
+    py_paths = [path]
+    calls_by_file = {_resolve_cached(path): list(raw_calls)}
     # One parse per file, dropped before the next (the same reason as the JS facts above).
     for path in py_paths:
         parsed = _parse_python_tree(path)
         if parsed is None:
             continue
         source, root_node = parsed
-        proven_module_calls = _python_proven_module_calls(source)
-        proven_later_import_calls = _python_proven_later_import_calls(source, proven_module_calls)
-        module_bindings, module_binding_lines, module_binding_offsets = _python_module_binding_kinds(source, include_lines=True)
+        import ast
+        try:
+            parsed_module = ast.parse(source)
+        except (SyntaxError, ValueError):
+            parsed_module = False
+        proven_module_calls = _python_proven_module_calls(source, parsed_module=parsed_module)
+        proven_later_import_calls = _python_proven_later_import_calls(source, proven_module_calls, parsed_module=parsed_module)
+        module_bindings, module_binding_lines, module_binding_offsets = _python_module_binding_kinds(source, include_lines=True, parsed_module=parsed_module, fallback_node=root_node)
         for name, kind in module_bindings.items():
             if kind == "import" and name in module_binding_offsets:
                 facts.python_module_import_offsets[(_resolve_cached(path), name)] = module_binding_offsets[name]
@@ -4879,6 +4672,34 @@ def _collect_python_symbol_resolution_facts(
                         offset=node.start_byte,
                     )
                 )
+
+    return facts, raw_calls
+
+
+def _collect_python_symbol_resolution_facts(paths, root, facts, ambiguous_python_modules=None, raw_calls=None):
+    ambiguous_python_modules = ambiguous_python_modules or set()
+    py_paths = [path for path in paths if effective_suffix(path) == ".py"]
+    if not py_paths:
+        return
+    calls_by_file = {}
+    for call in raw_calls or []:
+        source_file = call.get("source_file")
+        if source_file and not call.get("is_member_call"):
+            calls_by_file.setdefault(_resolve_cached(source_file), []).append(call)
+    workers = _python_fact_workers(len(py_paths))
+    results = (_python_facts_parallel(py_paths, root, ambiguous_python_modules, workers, calls_by_file)
+               if workers > 1 else None)
+    if results is None:
+        results = [_collect_python_facts_for_path(path, root, ambiguous_python_modules,
+                   [dict(call) for call in calls_by_file.get(_resolve_cached(path), ())]) for path in py_paths]
+    for path, (per_file, updated_calls) in zip(py_paths, results):
+        _extend_symbol_resolution_facts(facts, per_file)
+        originals = calls_by_file.get(_resolve_cached(path), ())
+        for original, updated in zip(originals, updated_calls):
+            original.clear()
+            original.update(updated)
+        if raw_calls is not None:
+            raw_calls.extend(updated_calls[len(originals):])
 
 def _collect_js_reexport_context(
     paths: list[Path], root: Path, nodes: list[dict], facts: _SymbolResolutionFacts,

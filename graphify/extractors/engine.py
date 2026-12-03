@@ -12806,7 +12806,7 @@ def _extract_generic(
             for _peer in _java_peers:
                 csharp_overload_peers[_peer["id"]] = _java_peers
 
-    python_module_bindings = (_python_module_binding_kinds(source)
+    python_module_bindings = (_python_module_binding_kinds(source, fallback_node=root)
                               if config.ts_module == "tree_sitter_python" else {})
     python_module_import_rebindings = {name for name, kind in python_module_bindings.items()
                                        if kind in ("import", "module", "dynamic", "ambiguous")}
