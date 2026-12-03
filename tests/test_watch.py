@@ -6209,3 +6209,76 @@ def test_multiple_ast_records_colliding_with_reviewed_semantic_id(
     assert len(aliases) == 2 and aliases[0] == aliases[1]
     assert aliases[0].startswith("shared_registry__ast_")
     assert result["edges"][0]["source"] == aliases[0]
+
+
+@pytest.mark.parametrize(
+    "files,deleted_rel",
+    [
+        (
+            {
+                "a.py": "def f():\n    return 1\n",
+                "b.py": "from a import f\n\ndef g():\n    return f()\n",
+            },
+            "a.py",
+        ),
+        (
+            {
+                "lib/x.ts": "export function x() { return 1; }\n",
+                "lib/index.ts": 'export * from "./x";\n',
+                "app.ts": 'import { x } from "./lib";\nexport function run() { return x(); }\n',
+            },
+            "lib/x.ts",
+        ),
+        (
+            {
+                "foo.h": "int foo(void);\n",
+                "main.c": '#include "foo.h"\nint main(void) { return 0; }\n',
+            },
+            "foo.h",
+        ),
+        (
+            {
+                "views/partials/header.ejs": "<header>Site</header>\n",
+                "views/index.ejs": "<%- include('partials/header') %>\n<h1>Home</h1>\n",
+            },
+            "views/partials/header.ejs",
+        ),
+    ],
+)
+def test_incremental_update_keeps_unresolved_placeholder_after_delete(
+    tmp_path, files, deleted_rel,
+):
+    import json
+    import shutil
+    import subprocess
+    import sys
+
+    for rel, content in files.items():
+        path = tmp_path / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(content, encoding="utf-8")
+
+    subprocess.run(
+        [sys.executable, "-m", "graphify", "update", str(tmp_path)],
+        check=True,
+    )
+    (tmp_path / deleted_rel).unlink()
+    subprocess.run(
+        [sys.executable, "-m", "graphify", "update", str(tmp_path)],
+        check=True,
+    )
+    inc = json.loads((tmp_path / "graphify-out" / "graph.json").read_text(encoding="utf-8"))
+
+    shutil.rmtree(tmp_path / "graphify-out")
+    subprocess.run(
+        [sys.executable, "-m", "graphify", "update", str(tmp_path)],
+        check=True,
+    )
+    full = json.loads((tmp_path / "graphify-out" / "graph.json").read_text(encoding="utf-8"))
+
+    assert sorted(n["id"] for n in inc["nodes"]) == sorted(n["id"] for n in full["nodes"])
+    assert sorted(
+        (e["source"], e["target"], e["relation"]) for e in inc["links"]
+    ) == sorted(
+        (e["source"], e["target"], e["relation"]) for e in full["links"]
+    )

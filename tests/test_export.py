@@ -1543,7 +1543,9 @@ def _run_node_info_harness(html_content: str, target_node_id: str) -> str:
     script = m.group(1)
 
     harness = f"""
+const location = {{ pathname: '/graph.html' }};
 const mockElem = () => ({{
+  dataset: {{}}, children: [],
   innerHTML: '',
   style: {{}},
   appendChild: () => {{}},
@@ -1675,7 +1677,9 @@ def _run_sidebar_harness(html_content: str, epilogue: str):
     m = re.search(r"<script>(.*?)</script>\s*<script>", html_content, re.DOTALL)
     assert m, "vis script block not found in html"
     harness = """
+const location = { pathname: '/graph.html' };
 const mockElem = () => ({ innerHTML: '', style: {}, classList: { add() {}, remove() {} }, children: [], listeners: {},
+  dataset: {}, setAttribute() {}, querySelector() { return {textContent: 'Community'}; },
   offsetWidth: 200, offsetHeight: 30,
   appendChild(c) { this.children.push(c); }, addEventListener(t, f) { this.listeners[t] = f; }, prepend() {} });
 const els = {};
@@ -1960,4 +1964,178 @@ def test_cypher_escape_fast_path_and_control_char_parity():
     assert _cypher_escape("a\tb\nc\rd\x00e\x1ff") == "a\tbcdef"
 
 
+def test_to_canvas_handles_null_and_non_numeric_weights(tmp_path):
+    import json
+    import networkx as nx
+    from graphify.export import to_canvas
 
+    G = nx.Graph()
+    for nid in ("a", "b", "c", "d", "e", "f", "g"):
+        G.add_node(nid, label=nid, file_type="code", source_file=f"{nid}.py")
+    G.add_edge("a", "b", weight=None, relation=None, confidence=None)
+    G.add_edge("b", "c", weight="bad", relation="calls", confidence="EXTRACTED")
+    G.add_edge("c", "d", weight=True, relation="calls", confidence="EXTRACTED")
+    G.add_edge("d", "e", weight=float("nan"), relation="calls", confidence="EXTRACTED")
+    G.add_edge("e", "f", weight=10**400, relation="calls", confidence="EXTRACTED")
+    G.add_edge("f", "g", weight="2.5", relation="calls", confidence="EXTRACTED")
+
+    out = tmp_path / "out.canvas"
+    to_canvas(G, {0: list(G.nodes)}, str(out))
+    canvas = json.loads(out.read_text(encoding="utf-8"))
+    assert len(canvas["edges"]) == 6
+    assert canvas["edges"][0]["fromNode"] == "n_f"
+    assert canvas["edges"][0]["toNode"] == "n_g"
+    null_edge = next(e for e in canvas["edges"] if e["fromNode"] == "n_a")
+    assert null_edge["label"] == "[EXTRACTED]"
+
+
+def test_to_cypher_ignores_null_or_empty_src_tgt_and_preserves_zero(tmp_path):
+    import networkx as nx
+
+    G = nx.Graph()
+    G.add_node(0, label="zero")
+    G.add_node("a", label="alpha")
+    G.add_node("b", label="beta")
+    G.add_edge("a", "b", relation="calls", _src=None, _tgt=None)
+    G.add_edge("b", 0, relation="imports", _src=0, _tgt="b")
+
+    out = tmp_path / "src_tgt.cypher"
+    to_cypher(G, str(out))
+    text = out.read_text(encoding="utf-8")
+    assert "MATCH (a {id: ''})" not in text
+    assert "MATCH (a {id: 'a'}), (b {id: 'b'}) MERGE (a)-[:CALLS" in text
+    assert "MATCH (a {id: '0'}), (b {id: 'b'}) MERGE (a)-[:IMPORTS" in text
+
+
+def test_export_strip_diacritics_ascii_fast_path_and_unicode_folding():
+    from graphify.export import _strip_diacritics
+
+    assert _strip_diacritics("") == ""
+    assert _strip_diacritics("hello_world_123") == "hello_world_123"
+    assert _strip_diacritics(None) == ""
+    assert _strip_diacritics(123) == "123"
+    assert _strip_diacritics("café naïve résumé") == "cafe naive resume"
+
+
+def test_to_json_parses_existing_file_only_once_for_guards(tmp_path, monkeypatch, capsys):
+    """Overwrite must read/parse existing graph.json at most once while still warning on hyperedge wipeout."""
+    import graphify.export as export_mod
+
+    G = make_graph()
+    communities = cluster(G)
+    out = tmp_path / "graph.json"
+    G.graph["hyperedges"] = [{"id": "he1", "label": "H1", "nodes": list(G.nodes)[:2]}]
+    assert to_json(G, communities, str(out)) is True
+
+    # Simulate a graph built without hyperedge metadata overwriting the file on disk.
+    G.graph.pop("hyperedges", None)
+
+    loads_calls = 0
+    real_loads = export_mod.json.loads
+
+    def _spy_loads(*args, **kwargs):
+        nonlocal loads_calls
+        loads_calls += 1
+        return real_loads(*args, **kwargs)
+
+    monkeypatch.setattr(export_mod.json, "loads", _spy_loads)
+    assert to_json(G, communities, str(out)) is True
+    assert loads_calls == 1
+    assert "already holds 1 hyperedge(s)" in capsys.readouterr().err
+
+    # With force=True, the shrink guard is skipped, so the hyperedge check reads once.
+    G.graph["hyperedges"] = [{"id": "he1", "label": "H1", "nodes": list(G.nodes)[:2]}]
+    to_json(G, communities, str(out), force=True)
+    G.graph.pop("hyperedges", None)
+    loads_calls = 0
+    assert to_json(G, communities, str(out), force=True) is True
+    assert loads_calls == 1
+    assert "already holds 1 hyperedge(s)" in capsys.readouterr().err
+
+
+def test_to_json_refuses_to_overwrite_non_object_json_root(tmp_path):
+    """Non-object JSON root (e.g. list/scalar) must fail safe and refuse overwrite."""
+    G = make_graph()
+    communities = cluster(G)
+    out = tmp_path / "graph.json"
+    out.write_text("[1, 2, 3]", encoding="utf-8")
+
+    assert to_json(G, communities, str(out)) is False
+    assert out.read_text(encoding="utf-8") == "[1, 2, 3]"
+
+
+def test_obsidian_tag_and_to_obsidian_handle_null_and_non_string_values(tmp_path):
+    import networkx as nx
+    from graphify.export import _obsidian_tag
+
+    assert _obsidian_tag(None) == "unnamed"
+    assert _obsidian_tag(123) == "c123"
+
+    G = nx.DiGraph()
+    G.add_node("a", label="Alpha", file_type="code", source_file="a.py")
+    G.add_node("b", label="Beta", file_type=None, source_file=None)
+    G.add_edge("a", "b", relation=None, confidence=None)
+
+    obs_dir = tmp_path / "obs"
+    to_obsidian(G, {0: ["a", "b"]}, str(obs_dir), community_labels={0: None})
+    alpha_note = (obs_dir / "Alpha.md").read_text(encoding="utf-8")
+    assert "graphify/EXTRACTED" in alpha_note
+    assert "community/unnamed" in alpha_note
+
+
+def test_obsidian_safe_stem_uses_precompiled_regexes(monkeypatch):
+    import re
+    from graphify.export import _obsidian_safe_stem
+
+    def _forbid_re(*_args, **_kwargs):
+        raise AssertionError("_obsidian_safe_stem must not call module-level re.sub/re.search")
+
+    monkeypatch.setattr(re, "sub", _forbid_re)
+    monkeypatch.setattr(re, "search", _forbid_re)
+
+    assert _obsidian_safe_stem("CLAUDE.md") == "CLAUDE"
+    assert _obsidian_safe_stem(".env") == "dot-env"
+    assert _obsidian_safe_stem("...") == "unnamed"
+    assert _obsidian_safe_stem("@#$") == "unnamed"
+    assert _obsidian_safe_stem("auth/service:v1") == "authservicev1"
+
+
+def test_to_json_sort_key_reuses_prebuilt_encoder_without_json_dumps(tmp_path, monkeypatch):
+    import graphify.export as export_mod
+
+    G = make_graph()
+    for nid in list(G.nodes)[:1]:
+        G.nodes[nid]["label"] = "Café_α"
+    G.graph["hyperedges"] = [
+        {"id": "h2", "label": "Beta", "nodes": list(G.nodes)[:2]},
+        {"id": "h1", "label": "Alpha", "nodes": list(G.nodes)[:2]},
+    ]
+    communities = cluster(G)
+    out_expected = tmp_path / "expected.json"
+    to_json(G, communities, str(out_expected), built_at_commit="deadbeef")
+
+    # The prebuilt sort encoder must produce the exact string the old
+    # per-item ``json.dumps(..., sort_keys=True, ensure_ascii=False,
+    # separators=(",", ":"))`` closure produced, and must not route through
+    # json.dumps itself (the whole point: reuse one encoder, skip per-item
+    # json.dumps setup).
+    real_dumps = export_mod.json.dumps
+    dumps_calls = 0
+
+    def _spy_dumps(*args, **kwargs):
+        nonlocal dumps_calls
+        dumps_calls += 1
+        return real_dumps(*args, **kwargs)
+
+    sample = {"b": 1, "a": 2, "label": "Café_α"}
+    canonical = real_dumps(
+        sample, sort_keys=True, ensure_ascii=False, separators=(",", ":")
+    )
+    monkeypatch.setattr(export_mod.json, "dumps", _spy_dumps)
+    assert export_mod._JSON_SORT_ENCODER.encode(sample) == canonical
+    assert dumps_calls == 0  # the encoder must not route through json.dumps
+
+    # End-to-end the optimized sort must not change graph.json at all.
+    out_fast = tmp_path / "fast.json"
+    assert to_json(G, communities, str(out_fast), built_at_commit="deadbeef") is True
+    assert out_fast.read_text(encoding="utf-8") == out_expected.read_text(encoding="utf-8")

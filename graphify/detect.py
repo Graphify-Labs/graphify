@@ -15,14 +15,14 @@ import unicodedata
 from concurrent.futures import ThreadPoolExecutor
 from enum import Enum
 from pathlib import Path
-from typing import Any, Callable, Iterable
+from typing import Any, Callable, Iterable, cast
 
 from graphify.google_workspace import (
     GOOGLE_WORKSPACE_EXTENSIONS,
     convert_google_workspace_file,
     google_workspace_enabled,
 )
-from graphify.paths import GRAPHIFY_OUT, GRAPHIFY_OUT_NAME, os_long_path, out_path
+from graphify.paths import GRAPHIFY_OUT, GRAPHIFY_OUT_NAME, _cached_realpath, os_long_path, out_path, resolve_cached
 from graphify.rcfile import activate_language_overrides, cache_salt, effective_suffix
 
 
@@ -46,12 +46,14 @@ _MTIME_COARSE_S = 2.0
 _MTIME_SUBSECOND_S = 0.05
 
 CODE_EXTENSIONS = {'.py', '.ts', '.tsx', '.mts', '.cts', '.js', '.jsx', '.mjs', '.cjs', '.ejs', '.ets', '.go', '.rs', '.vb', '.liquid', '.css', '.cbl', '.cob', '.cobol', '.cpy', '.java', '.groovy', '.gradle', '.cpp', '.cc', '.cxx', '.c', '.h', '.hpp', '.cu', '.cuh', '.metal', '.rb', '.rake', '.swift', '.kt', '.kts', '.cs', '.scala', '.php', '.lua', '.luau', '.toc', '.zig', '.ps1', '.psm1', '.psd1', '.ex', '.exs', '.m', '.mm', '.ml', '.mli', '.jl', '.vue', '.svelte', '.astro', '.dart', '.v', '.sv', '.svh', '.vh', '.sql', '.r', '.f', '.F', '.f90', '.F90', '.f95', '.F95', '.f03', '.F03', '.f08', '.F08', '.pas', '.pp', '.dpr', '.dpk', '.lpr', '.inc', '.dfm', '.lfm', '.lpk', '.sh', '.bash', '.json', '.yaml', '.yml', '.tf', '.tfvars', '.hcl', '.dm', '.dme', '.dmi', '.dmm', '.dmf', '.sln', '.slnx', '.csproj', '.fsproj', '.vbproj', '.xaml', '.razor', '.cshtml', '.cls', '.trigger', '.lisp', '.cl', '.lsp', '.asd', '.robot', '.resource', '.sol', '.erl', '.hrl', '.escript'}
-DOC_EXTENSIONS = {'.md', '.mdx', '.qmd', '.skill', '.txt', '.rst', '.html', '.j2', '.jinja', '.jinja2'}
+DOC_EXTENSIONS = {'.md', '.mdx', '.qmd', '.skill', '.txt', '.rst', '.html', '.j2', '.jinja', '.jinja2', '.tpl'}
 PAPER_EXTENSIONS = {'.pdf'}
 IMAGE_EXTENSIONS = {'.png', '.jpg', '.jpeg', '.gif', '.webp', '.svg'}
 OFFICE_EXTENSIONS = {'.docx', '.xlsx'}
 VIDEO_EXTENSIONS = {'.mp4', '.mov', '.webm', '.mkv', '.avi', '.m4v', '.mp3', '.wav', '.m4a', '.ogg'}
 _BINARY_MEDIA_EXTENSIONS = (IMAGE_EXTENSIONS - {'.svg'}) | VIDEO_EXTENSIONS
+# Formats whose word count needs a parser rather than a text read (detect._wc).
+_PARSED_WORD_SUFFIXES = {'.pdf', '.docx', '.xlsx'}
 
 CORPUS_WARN_THRESHOLD = 50_000    # words - below this, warn "you may not need a graph"
 CORPUS_UPPER_THRESHOLD = 500_000  # words - above this, warn about token cost
@@ -1754,6 +1756,7 @@ def _load_graphifyignore(root: Path, *, gitignore: bool = True) -> list[tuple[Pa
 # time, so cap it and clear wholesale on overflow (parsing is cheap, so a rare
 # full re-fill costs nothing that matters).
 _PARSED_PATTERN_CACHE: dict[str, tuple[bool, bool, bool, str]] = {}
+_MISSING = object()
 _PARSED_PATTERN_CACHE_MAX = 100_000
 
 
@@ -1804,7 +1807,8 @@ def _relative_parts(path: Path, root: Path) -> tuple[str, ...] | None:
 
 
 def _lexical_relative(
-    target: Path, target_parts: tuple[str, ...], anchor: Path
+    target: Path, target_parts: tuple[str, ...], anchor: Path,
+    folded_parts: tuple[str, ...] | None = None,
 ) -> str | None:
     """String-space equivalent of ``_nfc(str(target.relative_to(anchor)).replace(os.sep, "/"))``.
 
@@ -1814,6 +1818,10 @@ def _lexical_relative(
     of constructing a Path object (and, on 3.12+, walking ``parents``
     quadratically) per pattern per scanned entry. That construction was the
     dominant cost of large scans (see CHANGELOG: 76k-file vault, 50+ min).
+
+    ``folded_parts`` is the same tuple casefolded by the caller once per target;
+    recomputing it per anchor was millions of ``os.path.normcase`` calls (each a
+    ``LCMapStringEx`` on Windows) on a corpus with many nested ignore files.
     """
     anchor_parts = anchor.parts
     if not anchor_parts:
@@ -1828,16 +1836,30 @@ def _lexical_relative(
     if len(target_parts) < n:
         return None
     head = target_parts[:n]
-    if head != anchor_parts and (
-        not _CASEFOLD_PATHS
-        or tuple(map(os.path.normcase, head))
-        != tuple(map(os.path.normcase, anchor_parts))
-    ):
-        return None
+    if head != anchor_parts:
+        if not _CASEFOLD_PATHS:
+            return None
+        if folded_parts is None:
+            folded_parts = tuple(map(os.path.normcase, target_parts))
+        if folded_parts[:n] != _folded_anchor_parts(anchor):
+            return None
     tail = target_parts[n:]
     if not tail:
         return "."
     return _nfc("/".join(tail))
+
+
+# Anchor -> its casefolded parts, per detect() run. Casefolded once instead of
+# once per scanned file (see _lexical_relative); cleared on detect() entry.
+_FOLDED_ANCHOR_PARTS: dict[Path, tuple[str, ...]] = {}
+
+
+def _folded_anchor_parts(anchor: Path) -> tuple[str, ...]:
+    got = _FOLDED_ANCHOR_PARTS.get(anchor)
+    if got is None:
+        got = tuple(map(os.path.normcase, anchor.parts))
+        _FOLDED_ANCHOR_PARTS[anchor] = got
+    return got
 
 
 def _match_globstar_parts(
@@ -1887,10 +1909,27 @@ def _match_globstar_parts(
     return result
 
 
+# Anchored pattern -> its "/"-split parts, per detect() run: the same handful of
+# patterns is matched against every scanned entry, and splitting the pattern for
+# each of them was millions of str.split calls on a large corpus.
+_PATTERN_PARTS_CACHE: dict[str, tuple[str, ...]] = {}
+_PATTERN_PARTS_CACHE_MAX = 20_000
+
+
+def _pattern_parts(pattern: str) -> tuple[str, ...]:
+    got = _PATTERN_PARTS_CACHE.get(pattern)
+    if got is None:
+        got = tuple(pattern.split("/"))
+        if len(_PATTERN_PARTS_CACHE) >= _PATTERN_PARTS_CACHE_MAX:
+            _PATTERN_PARTS_CACHE.clear()
+        _PATTERN_PARTS_CACHE[pattern] = got
+    return got
+
+
 def _match_anchored_ignore_pattern(path: str, pattern: str) -> bool:
     """Match an anchored gitignore pattern without letting ``*`` cross ``/``."""
     path_parts = tuple(path.split("/"))
-    pattern_parts = tuple(pattern.split("/"))
+    pattern_parts = _pattern_parts(pattern)
     # Fast path: with no ``**`` the match is a straight segment-wise fnmatch of
     # equal-length paths, so skip the recursive matcher and its memo entirely.
     if "**" not in pattern_parts:
@@ -1944,6 +1983,18 @@ def _is_ignored(
         # rel string (or None = outside anchor) per distinct anchor; patterns
         # overwhelmingly share a handful of anchors.
         rel_by_anchor: dict[Path, str | None] = {}
+        # Casefolded parts computed at most once per target, on the first anchor
+        # whose prefix differs in case (Windows only).
+        folded: list[tuple[str, ...] | None] = [None]
+
+        def _rel_for(anchor: Path) -> str | None:
+            got = rel_by_anchor.get(anchor, _MISSING)
+            if got is _MISSING:
+                if folded[0] is None and _CASEFOLD_PATHS:
+                    folded[0] = tuple(map(os.path.normcase, target_parts))
+                got = _lexical_relative(target, target_parts, anchor, folded[0])
+                rel_by_anchor[anchor] = got
+            return cast("str | None", got)
 
         def _matches(rel: str, p: str, path_relative: bool) -> bool:
             nonlocal target_name_nfc
@@ -1971,9 +2022,7 @@ def _is_ignored(
             # let e.g. .hypothesis/.gitignore's bare "*" ignore the ENTIRE repo
             # (detect() returned 0 files). The anchor dir itself is exempt — an
             # ignore file governs its directory's contents, not the directory.
-            if anchor not in rel_by_anchor:
-                rel_by_anchor[anchor] = _lexical_relative(target, target_parts, anchor)
-            rel_anchor = rel_by_anchor[anchor]
+            rel_anchor = _rel_for(anchor)
             if rel_anchor is None:
                 continue  # target outside this pattern's anchor: cannot match
             matched = False
@@ -2147,14 +2196,51 @@ def _auto_follow_symlinks(root: Path) -> bool:
 def _resolves_under_root(path: Path, root: Path) -> bool:
     """True when ``path`` resolves to a target inside ``root``."""
     try:
-        path.resolve().relative_to(root.resolve())
+        resolve_cached(path).relative_to(_resolved_root(root))
     except (OSError, RuntimeError, ValueError):
         return False
     return True
 
 
+# Root -> its resolved form, per detect() run. detect() resolves the same root
+# once per scanned file otherwise (one ``nt._getfinalpathname`` per call), and
+# the root cannot move under a single scan: detect() resolves it up front and
+# clears this cache on entry, so a symlinked scan root is re-read every run.
+_RESOLVED_ROOT_CACHE: dict[str, Path] = {}
+
+
+def _resolved_root(root: Path) -> Path:
+    key = str(root)
+    got = _RESOLVED_ROOT_CACHE.get(key)
+    if got is None:
+        try:
+            got = root.resolve()
+        except (OSError, RuntimeError):
+            got = root
+        _RESOLVED_ROOT_CACHE[key] = got
+    return got
+
+
 def detect(root: Path, *, follow_symlinks: bool | None = None, google_workspace: bool | None = None, extra_excludes: list[str] | None = None, cache_root: Path | None = None, gitignore: bool = True) -> dict:
     root = root.resolve()
+    # Path-space memos below are pure functions of the paths/patterns this scan
+    # sees, so they are cleared per run: a long-lived `graphify watch`/MCP
+    # process must re-read a symlinked root or a new nested .gitignore instead of
+    # replaying a previous scan's answer.
+    _RESOLVED_ROOT_CACHE.clear()
+    _FOLDED_ANCHOR_PARTS.clear()
+    _PATTERN_PARTS_CACHE.clear()
+    # Same contract for the stat index's path identity, which detect() asks for
+    # once per scanned file.
+    from graphify.cache import clear_resolved_key_memo
+    clear_resolved_key_memo()
+    # And for the shared Path.resolve() memo (graphify.paths.resolve_cached):
+    # keyed by path with no mtime, so a symlink repoint between rebuilds must miss.
+    _cached_realpath.cache_clear()
+    # Same contract for the MD5 memo the word-count read fills and
+    # save_manifest() consumes: one build's worth of raw-bytes hashes.
+    from graphify.cache import clear_run_md5
+    clear_run_md5()
     # The project's extension->language declarations (#2961) shape
     # classification for this scan.
     activate_language_overrides(root)
@@ -2196,7 +2282,12 @@ def detect(root: Path, *, follow_symlinks: bool | None = None, google_workspace:
         # cache_root (when given, e.g. from `extract --out`) keeps this cache out
         # of the scanned corpus (#1747).
         from graphify import cache as _cache
-        return _cache.cached_word_count(path, root, count_words, cache_root=cache_root)
+        if path.suffix.lower() in _PARSED_WORD_SUFFIXES:
+            return _cache.cached_word_count(path, root, count_words, cache_root=cache_root)
+        # Plain-text files: the count needs the bytes anyway, so that one read
+        # also primes the extraction cache key and the manifest MD5 the cold
+        # build would otherwise read the same file for twice more.
+        return _cache.cached_word_count_and_hash(path, root, cache_root=cache_root)
 
     skipped_sensitive: list[str] = []
     unclassified: list[str] = []
@@ -2230,12 +2321,44 @@ def detect(root: Path, *, follow_symlinks: bool | None = None, google_workspace:
                 ignore_patterns.append((root, line))
                 explicit_ignore_patterns.append((root, line))
 
-    def _ignored_for_scan(path: Path) -> bool:
+    def _active_patterns(
+        directory: Path, patterns: list[tuple[Path, str]]
+    ) -> list[tuple[Path, str]]:
+        """``patterns`` restricted to those that can match an entry in ``directory``.
+
+        A pattern applies only to paths under its own anchor (gitignore
+        semantics), so a rule loaded from a sibling subtree can never match here —
+        but the accumulated list is re-scanned for every scanned entry, which is
+        the single largest cost of a build on a tree with many nested ignore
+        files. Pre-filtering per directory keeps last-match-wins order (the
+        subset is a stable subsequence of the original list) and is exact: a
+        pattern whose anchor is not an ancestor of ``directory`` (or
+        ``directory`` itself) cannot match an entry inside it, nor one of its
+        ancestors, since those are outside the anchor as well.
+
+        Keyed on the list identity and length because both lists only ever grow
+        during the walk, so a longer list forces a recompute.
+        """
+        key = (id(patterns), len(patterns), directory)
+        got = _active_patterns_cache.get(key)
+        if got is None:
+            parts = directory.parts
+            got = [pat for pat in patterns if _lexical_relative(directory, parts, pat[0]) is not None]
+            _active_patterns_cache[key] = got
+        return got
+
+    _active_patterns_cache: dict[tuple[int, int, Path], list[tuple[Path, str]]] = {}
+
+    def _ignored_for_scan(path: Path, directory: Path | None = None) -> bool:
+        # `directory` is the scanned directory the entry was found in. Resolution
+        # inputs (memory/ files, sidecars) are passed explicitly; every other
+        # caller lets it default to the entry's own parent.
+        where = directory if directory is not None else path.parent
         return _is_scan_ignored(
             path,
             root,
-            ignore_patterns,
-            explicit_ignore_patterns,
+            _active_patterns(where, ignore_patterns),
+            _active_patterns(where, explicit_ignore_patterns),
             tracked_files,
             tracked_dirs,
             cache=ignore_cache,
@@ -2538,13 +2661,43 @@ def _md5_file(path: Path) -> str:
     return h.hexdigest()
 
 
-def _stat_and_hash(path_str: str) -> tuple[str, float, str] | None:
-    """Stat + MD5 a single file; returns None on OSError (e.g. deleted mid-run)."""
+def _stat_and_hash(
+    path_str: str, prior: "dict[str, Any] | None" = None
+) -> tuple[str, float, str] | None:
+    """Stat + MD5 a single file; returns None on OSError (e.g. deleted mid-run).
+
+    Most of the build's MD5s come from earlier phases: :func:`graphify.cache.run_file_md5`
+    returns the hash detect()'s word-count read already computed for this build,
+    and for a row the previous build stamped, an unchanged mtime (and a row not
+    written in the file's own mtime tick — the same racily-clean rule
+    :func:`classify_manifest_files` uses) proves that stored ``ast_hash`` still
+    describes the content. Only files that neither covers are read here.
+    """
     try:
         p = Path(path_str)
-        return path_str, os.stat(_os_path(p)).st_mtime, _md5_file(p)
+        st = os.stat(_os_path(p))
     except OSError:
         return None
+    from graphify.cache import run_file_md5
+    digest = run_file_md5(p, st)
+    if digest is None and prior:
+        entry = prior.get(path_str)
+        if entry is None:
+            entry = prior.get(_nfc(path_str))
+        if isinstance(entry, dict):
+            stored = entry.get("ast_hash")
+            stored_mtime = entry.get("mtime")
+            if (
+                isinstance(stored, str)
+                and stored
+                and isinstance(stored_mtime, (int, float))
+                and stored_mtime == st.st_mtime
+                and not _mtime_may_hide_a_rewrite(st.st_mtime, entry)
+            ):
+                digest = stored
+    if digest is None:
+        digest = _md5_file(p)
+    return path_str, st.st_mtime, digest
 
 
 def _nfc(s: str) -> str:
@@ -2583,7 +2736,7 @@ def _to_relative_for_storage(key: str, root: Path) -> str:
     if not p.is_absolute():
         return key
     try:
-        base = _nfc(str(Path(root).resolve()))
+        base = _nfc(str(resolve_cached(root)))
         rel = os.path.relpath(_nfc(str(p)), base)
     except (ValueError, OSError):
         return key  # outside root (e.g. Windows cross-drive)
@@ -2664,7 +2817,7 @@ def _to_absolute_from_storage(key: str, root: Path) -> str:
         return _normpath_own_flavor(key)
     # NFC the joined result so an NFD-resolved root + relative key lands on
     # the same form load_manifest / detect_incremental compare against.
-    return _nfc(os.path.normpath(str(Path(root).resolve() / Path(key))))
+    return _nfc(os.path.normpath(str(resolve_cached(root) / Path(key))))
 
 
 def _collapse_manifest_duplicates(
@@ -3028,7 +3181,7 @@ def save_manifest(
     hashed: dict[str, tuple[float, str]] = {}
     if stamp_files:
         with ThreadPoolExecutor() as pool:
-            raw = pool.map(_stat_and_hash, stamp_files)
+            raw = pool.map(lambda p: _stat_and_hash(p, existing), stamp_files)
         hashed = {r[0]: (r[1], r[2]) for r in raw if r is not None}
 
     for f in stamp_files:

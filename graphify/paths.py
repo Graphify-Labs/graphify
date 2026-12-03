@@ -795,3 +795,50 @@ def load_node_link_graph(path_or_data):
     if isinstance(data, dict):
         data = consumed_graph_rows(data) if owned and isinstance(data.get("links"), list) else restore_arc_direction(data)
     return json_graph.node_link_graph(data, edges="links")
+
+
+# Path.resolve() memo shared by detect(), the cache layer and extract() (#perf).
+# Cleared at the start of every detect() and extract() run.
+@functools.lru_cache(maxsize=65536)
+def _is_absolute_path_str(path_str: str) -> bool:
+    """``Path(path_str).is_absolute()`` memoized.
+
+    ``_memo_cwd`` ran this on 418k calls in a build of graphify's own source,
+    over a few thousand distinct source paths. Host path rules are fixed for
+    the process, so the answer is a pure function of the string.
+    """
+    return Path(path_str).is_absolute()
+
+
+def _memo_cwd(path_str: str) -> str:
+    """The cwd part of a path-memo key: empty for an absolute path (#perf).
+
+    An absolute path resolves the same from any working directory, so only a
+    relative one keys on the cwd. That saves an ``os.getcwd()`` syscall on
+    every memo hit. Host rules are the right ones here: a driveless ``\\x``
+    on Windows depends on the current drive, and ``Path.is_absolute()``
+    keeps it keyed on the cwd.
+    """
+    return "" if _is_absolute_path_str(path_str) else os.getcwd()
+
+
+@functools.lru_cache(maxsize=65536)
+def _cached_realpath(path_str: str, _cwd: str) -> Path:
+    return Path(path_str).resolve()
+
+
+def resolve_cached(path: "Path | str") -> Path:
+    """``Path.resolve()`` with a per-path memo, cwd-keyed when relative (#perf).
+
+    The symbol-resolution passes resolve the same few hundred corpus paths
+    once per FACT — per import, per export, per use, per node — which on
+    Windows walks ``nt._getfinalpathname`` every time: 44k resolve calls and
+    ~15s of a sequential 364-file extract after the source-key memo alone.
+    Results are stable within a run (files do not move mid-extract); the cwd
+    is part of the key so a relative path resolved after a chdir misses the
+    cache instead of replaying a stale answer. Raises exactly like
+    ``Path.resolve()`` — callers keep their own try/except — and an
+    exception is never cached.
+    """
+    path_str = str(path)
+    return _cached_realpath(path_str, _memo_cwd(path_str))
