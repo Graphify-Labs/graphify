@@ -934,8 +934,20 @@ def _resolve_js_module_path(raw: str | Path, start_dir: Path | None = None) -> P
     aliases = _load_tsconfig_aliases(start_dir)
     hit = _resolve_tsconfig_alias(raw, aliases,
                                   base_url=_load_tsconfig_base_url(start_dir))
+    # A matching alias whose targets all miss on disk yields a phantom
+    # candidate. tsc then falls back to normal module resolution, so keep
+    # the phantom only as a last resort and let package imports and workspace
+    # packages resolve first: a catch-all `"*": ["./*"]` alias must not cut an
+    # app off from its workspace packages (#5714).
+    alias_fallback: Path | None = None
     if hit is not None:
-        return _resolve_js_import_path(hit)
+        alias_path = _resolve_js_import_path(hit)
+        try:
+            if alias_path.is_file():
+                return alias_path
+        except OSError:
+            pass
+        alias_fallback = alias_path
 
     # Node subpath imports (`#services/foo` via package.json `imports`). Tried
     # after tsconfig `paths` so an explicit alias keeps precedence (#1269).
@@ -947,6 +959,9 @@ def _resolve_js_module_path(raw: str | Path, start_dir: Path | None = None) -> P
     workspace_hit = _resolve_workspace_import(raw, start_dir)
     if workspace_hit is not None:
         return workspace_hit
+
+    if alias_fallback is not None:
+        return alias_fallback
 
     # Unmapped `@/` project-root convention fallback (#3357).
     # Active ONLY when NO tsconfig.json or jsconfig.json exists anywhere in the upward tree.
