@@ -566,6 +566,10 @@ def classify_file(path: Path) -> FileType | None:
     ext = effective_suffix(path).lower()
     if not ext:
         return _shebang_file_type(path)
+    if ext == ".xml":
+        from graphify.extractors.d365_xpp import is_d365_xpp_metadata
+        if is_d365_xpp_metadata(path):
+            return FileType.CODE
     if ext in CODE_EXTENSIONS:
         return FileType.CODE
     if ext in PAPER_EXTENSIONS:

@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<AxClass>
+  <Name>Calculator</Name>
+  <SourceCode>
+    <Declaration><![CDATA[public final class Calculator {}]]></Declaration>
+    <Methods>
+      <Method>
+        <Name>add</Name>
+        <Source><![CDATA[
+public static int add(int left, int right)
+{
+    return left + right;
+}
+        ]]></Source>
+      </Method>
+    </Methods>
+  </SourceCode>
+</AxClass>

@@ -15,6 +15,16 @@ from graphify.extract import (
 
 FIXTURES = Path(__file__).parent / "fixtures"
 
+
+def test_d365_xpp_embedded_method():
+    from graphify.extractors.d365_xpp import extract_d365_xpp
+
+    result = extract_d365_xpp(FIXTURES / "d365_xpp" / "AxClass" / "Calculator.xml")
+    method = next(node for node in result["nodes"] if node["label"] == "Calculator.add()")
+    assert method["source_location"] == "L10"
+    assert method["metadata"]["language"] == "xpp"
+    assert method["metadata"]["static"] is True
+
 # tree-sitter-dm is an optional extra (#1104) - it ships no Linux/Mac wheel, so it
 # is not installed by a default `uv sync`. Skip the .dm/.dme grammar tests when the
 # grammar is absent (.dmi/.dmm/.dmf use no tree-sitter and are always tested).

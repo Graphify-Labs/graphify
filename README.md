@@ -548,6 +548,22 @@ Backends, API keys, hook behavior, and tuning are controlled by environment vari
 
 ---
 
+## Dynamics 365 Finance and Operations
+
+Run `graphify extract <metadata-dir> --code-only` to index D365 F&O XML
+metadata and embedded X++ locally. Graphify recognizes `AxClass`, `AxTable`,
+`AxView`, `AxMap`, table and view extensions, `AxService`, and
+`AxServiceGroup` by their XML roots. Symbols and references retain their
+original XML line numbers.
+
+Cross-file references require a unique target in the selected metadata. X++
+resolution covers direct static calls, calls and field accesses on declared
+receivers, and selected metadata intrinsics such as `fieldStr`. Expression
+type inference, macro expansion, and runtime extension dispatch are outside
+the scope of this extractor.
+
+---
+
 ## Troubleshooting
 
 Common install and extraction issues and their fixes: **[Troubleshooting](https://docs.graphify.com/troubleshooting)**.

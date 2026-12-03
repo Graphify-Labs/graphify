@@ -106,6 +106,11 @@ from graphify.extractors.sql import _norm_ident as _sql_norm_ident, extract_sql 
 from graphify.extractors.terraform import extract_terraform, prepare_terraform, resolve_terraform_modules  # noqa: F401
 from graphify.extractors.verilog import extract_verilog  # noqa: F401
 from graphify.extractors.vbnet import extract_vbnet, resolve_vbnet_partial_calls  # noqa: F401
+from graphify.extractors.d365_xpp import (
+    extract_d365_xpp,
+    is_d365_xpp_metadata,
+    resolve_d365_xpp,
+)
 from graphify.extractors.zig import extract_zig  # noqa: F401
 from graphify.security import sanitize_metadata
 from graphify.paths import disambiguate_ambiguous_candidates
@@ -10987,6 +10992,10 @@ register_language_resolver(
     LanguageResolver("vbnet_partial_calls", frozenset({".vb"}), resolve_vbnet_partial_calls)
 )
 register_language_resolver(
+    LanguageResolver("d365_xpp", frozenset({".xml", ".Xml", ".xMl", ".xmL",
+                                          ".XMl", ".XmL", ".xML", ".XML"}), resolve_d365_xpp)
+)
+register_language_resolver(
     LanguageResolver("r_sourced_calls", frozenset({".r", ".R"}), resolve_r_sourced_calls)
 )
 register_language_resolver(
@@ -12482,6 +12491,8 @@ def _get_extractor(path: Path, *, sniff_headers: bool = True) -> Any | None:
     remapped = effective_suffix(path)
     if remapped != path.suffix:
         return _DISPATCH.get(remapped) or _DISPATCH.get(remapped.lower())
+    if path.suffix.lower() == ".xml" and is_d365_xpp_metadata(path):
+        return extract_d365_xpp
     # `.h` is C/C++/ObjC-ambiguous; route Objective-C headers to extract_objc
     # (the suffix map sends `.h` to extract_c, which can't read @interface etc.).
     # ObjC sniffing has priority over the C++ sniff: an Objective-C++ header can
@@ -15155,6 +15166,18 @@ def collect_files(target: Path, *, follow_symlinks: bool = False, root: Path | N
     def _ignored(p: Path) -> bool:
         return bool(patterns and _is_ignored(p, ignore_root, patterns, _cache=ignore_cache))
 
+    def _should_collect(p: Path) -> bool:
+        suffix = p.suffix
+        known_suffix = suffix in _EXTENSIONS or suffix.lower() in _EXTENSIONS
+        if not known_suffix and suffix.lower() != ".xml":
+            return False
+        return (
+            not _ignored(p)
+            and not _is_installed_graphify_file(p)
+            and _resolves_under_root(p, containment_root)
+            and (known_suffix or is_d365_xpp_metadata(p))
+        )
+
     if not follow_symlinks:
         # The old rglob filter rejected paths with a noise component anywhere,
         # including components of target itself — preserve that.
@@ -15174,8 +15197,7 @@ def collect_files(target: Path, *, follow_symlinks: bool = False, root: Path | N
             ]
             for fname in filenames:
                 p = dp / fname
-                suffix = p.suffix
-                if (suffix in _EXTENSIONS or suffix.lower() in _EXTENSIONS) and not _ignored(p) and not _is_installed_graphify_file(p) and _resolves_under_root(p, containment_root):
+                if _should_collect(p):
                     results.append(p)
         return sorted(results)
     # Walk with symlink following + cycle detection
@@ -15195,8 +15217,7 @@ def collect_files(target: Path, *, follow_symlinks: bool = False, root: Path | N
         ]
         for fname in filenames:
             p = dp / fname
-            suffix = p.suffix
-            if (suffix in _EXTENSIONS or suffix.lower() in _EXTENSIONS) and not _ignored(p) and not _is_installed_graphify_file(p) and _resolves_under_root(p, containment_root):
+            if _should_collect(p):
                 results.append(p)
     return sorted(results)
 

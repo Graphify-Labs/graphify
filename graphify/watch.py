@@ -3440,6 +3440,14 @@ def _rebuild_code_inner(
                             )
                             if key in metadata
                         }
+                        if metadata.get("language") == "xpp":
+                            # Resolve changed callers against unchanged AX XML
+                            # using the same owner and dispatch kind as a full run.
+                            fwd_metadata.update({
+                                key: metadata[key]
+                                for key in ("owner", "static", "extension_base")
+                                if key in metadata
+                            })
                         if fwd_metadata:
                             ctx_node["metadata"] = fwd_metadata
                     resolution_context_nodes.append(ctx_node)
