@@ -396,3 +396,41 @@ def test_report_handles_null_and_non_string_hyperedge_fields():
     assert "- **h1** —  [INFERRED]" in out
     assert "- **0** — 1, b [INFERRED]" in out
     assert "- **0** — a [INFERRED]" in out
+
+
+def test_report_handles_null_and_short_surprise_source_files():
+    import networkx as nx
+
+    G = nx.Graph()
+    G.add_edge("a", "b", relation="calls", confidence="EXTRACTED", confidence_score=1.0)
+    surprises = [
+        {
+            "source": 0,
+            "target": "b",
+            "relation": None,
+            "confidence": None,
+            "source_files": None,
+            "note": None,
+        },
+        {
+            "source": "a",
+            "target": "b",
+            "relation": "calls",
+            "confidence": "EXTRACTED",
+            "source_files": ["only_one.py"],
+            "note": "",
+        },
+    ]
+    out = generate(
+        G,
+        {0: ["a", "b"]},
+        {0: 1.0},
+        {0: "Core"},
+        [],
+        surprises,
+        {"total_files": 1, "total_words": 10},
+        {"input": 0, "output": 0},
+        "./project",
+    )
+    assert "- `0` --related_to--> `b`  [EXTRACTED]" in out
+    assert "  only_one.py → " in out
