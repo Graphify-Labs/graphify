@@ -961,7 +961,7 @@ def _notebook_sidecar_path(path: Path, out_dir: Path, root: "Path | None" = None
     except (ValueError, OSError):
         key = str(path.resolve())
     name_hash = hashlib.sha256(unicodedata.normalize("NFC", key).encode()).hexdigest()[:8]
-    return out_dir / f"{path.stem}_{name_hash}.md"
+    return out_dir / f"{unicodedata.normalize('NFC', path.stem)}_{name_hash}.md"
 
 
 # CommonMark interpolates the fence info string right after the opening
@@ -1066,20 +1066,39 @@ def convert_notebook_file(path: Path, out_dir: Path, root: "Path | None" = None)
     if not text.strip():
         return None
 
+    # The configured output directory is trusted (it may intentionally be a
+    # symlink), but a corpus-provided sidecar must never redirect a write.
+    import tempfile
     out_dir.mkdir(parents=True, exist_ok=True)
     out_path = _notebook_sidecar_path(path, out_dir, root=root)
-    try:
-        out_path.resolve().relative_to(out_dir.resolve())
-    except ValueError:
+    if out_path.is_symlink():
         return None
-    payload = f"<!-- converted from {path.name} -->\n\n{text}"
+    payload = f"<!-- converted from {unicodedata.normalize('NFC', path.name)} -->\n\n{text}"
+    fd = None
     try:
-        with open(_os_path(out_path), encoding="utf-8") as f:
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+        fd = os.open(_os_path(out_path), flags)
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return None
+        with os.fdopen(fd, encoding="utf-8") as f:
+            fd = None
             if f.read() == payload:
                 return out_path
-    except OSError:
+    except (OSError, UnicodeDecodeError):
         pass
-    out_path.write_text(payload, encoding="utf-8")
+    finally:
+        if fd is not None:
+            os.close(fd)
+    # Rename replaces the directory entry, not its symlink/hardlink target,
+    # including if a link appears after the comparison above.
+    fd, temporary = tempfile.mkstemp(prefix=".notebook-", suffix=".tmp", dir=_os_path(out_dir))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(payload)
+        os.replace(temporary, _os_path(out_path))
+    finally:
+        if os.path.exists(temporary):
+            os.unlink(temporary)
     return out_path
 
 

@@ -2,6 +2,11 @@
 
 Full release notes with details on each version: [GitHub Releases](https://github.com/Graphify-Labs/graphify/releases)
 
+## Unreleased — notebook review follow-up
+
+- Notebook sidecars refuse existing symlinks and replace their own directory entry atomically, so a final-component symlink or hardlink cannot redirect a write. The configured output directory remains trusted; this is not protection against concurrent replacement of its ancestors.
+- Normalize the notebook filename stem and provenance header to NFC as well as the path hash, keeping names and payloads stable across NFC/NFD checkouts.
+
 ## 0.9.104 (2026-11-07)
 
 - Security: **skill** the `/graphify` runbook no longer substitutes the scan path into Python code. Every generated code block (detect, AST and semantic extraction, build, diagnose, label, manifest, and `--update`) now reads the resolved scan root from the trusted `graphify-out/.graphify_root` sidecar that Step 1 writes through a quoted heredoc, instead of pasting the agent-supplied path into a string literal. A directory whose name carried a quote or `$(...)` could previously break out of `Path('INPUT_PATH')` and run as code; it is now read as inert data. Covers the assembled hosts and the Aider/Devin monoliths (#4762, thanks @danikdanik).

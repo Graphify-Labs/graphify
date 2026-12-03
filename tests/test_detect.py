@@ -5116,3 +5116,67 @@ def test_unreadable_git_file_is_skipped(tmp_path, monkeypatch):
         return real_open(self, *a, **k)
     monkeypatch.setattr(Path, "open", deny)
     assert detect_mod._is_valid_git_marker(tmp_path / ".git") is False
+
+
+@pytest.mark.parametrize("target_inside", [True, False])
+def test_notebook_refuses_preexisting_sidecar_symlink(tmp_path, target_inside):
+    source = tmp_path / "note.ipynb"
+    source.write_text(_minimal_ipynb([{"cell_type": "code", "source": "print(1)"}]), encoding="utf-8")
+    output = tmp_path / "graphify-out" / "converted"
+    output.mkdir(parents=True)
+    target = (output if target_inside else tmp_path) / "sentinel.md"
+    target.write_text("do not overwrite", encoding="utf-8")
+    link = detect_mod._notebook_sidecar_path(source, output, root=tmp_path)
+    try:
+        link.symlink_to(target)
+    except OSError:
+        pytest.skip("symlink creation unavailable")
+    assert detect_mod.convert_notebook_file(source, output, root=tmp_path) is None
+    assert target.read_text(encoding="utf-8") == "do not overwrite"
+
+
+def test_notebook_link_swapped_before_replace_cannot_overwrite_target(tmp_path, monkeypatch):
+    source = tmp_path / "note.ipynb"
+    source.write_text(_minimal_ipynb([{"cell_type": "code", "source": "print(1)"}]), encoding="utf-8")
+    output = tmp_path / "converted"
+    target = tmp_path / "sentinel.md"
+    target.write_text("do not overwrite", encoding="utf-8")
+    real_replace = os.replace
+    def swap_link(src, dst):
+        try:
+            Path(dst).symlink_to(target)
+        except OSError:
+            pytest.skip("symlink creation unavailable")
+        real_replace(src, dst)
+    monkeypatch.setattr(os, "replace", swap_link)
+    result = detect_mod.convert_notebook_file(source, output, root=tmp_path)
+    assert target.read_text(encoding="utf-8") == "do not overwrite"
+    assert not result.is_symlink()
+    assert "print(1)" in result.read_text(encoding="utf-8")
+    assert not list(output.glob(".notebook-*.tmp"))
+
+
+def test_notebook_unicode_name_and_payload_stable_across_checkouts(tmp_path):
+    outputs = []
+    for checkout, form in [("a", "NFC"), ("b", "NFD")]:
+        root = tmp_path / checkout
+        root.mkdir()
+        source = root / (unicodedata.normalize(form, "caf\u00e9") + ".ipynb")
+        source.write_text(_minimal_ipynb([{"cell_type": "code", "source": "print(1)"}]), encoding="utf-8")
+        sidecar = detect_mod.convert_notebook_file(source, root / "converted", root=root)
+        outputs.append((sidecar.name, sidecar.read_bytes()))
+    assert outputs[0] == outputs[1]
+
+
+def test_notebook_sidecar_hardlink_does_not_mutate_other_file(tmp_path):
+    source = tmp_path / "note.ipynb"
+    source.write_text(_minimal_ipynb([{"cell_type": "code", "source": "print(1)"}]), encoding="utf-8")
+    output = tmp_path / "converted"
+    output.mkdir()
+    target = tmp_path / "sentinel.md"
+    target.write_text("do not overwrite", encoding="utf-8")
+    sidecar = detect_mod._notebook_sidecar_path(source, output, root=tmp_path)
+    os.link(target, sidecar)
+    assert detect_mod.convert_notebook_file(source, output, root=tmp_path) == sidecar
+    assert target.read_text(encoding="utf-8") == "do not overwrite"
+    assert "print(1)" in sidecar.read_text(encoding="utf-8")
