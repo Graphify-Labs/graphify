@@ -380,11 +380,18 @@ def generate(
     if hyperedges:
         lines += ["", "## Hyperedges (group relationships)"]
         for h in hyperedges:
-            node_labels = ", ".join(h.get("nodes", []))
-            conf = h.get("confidence", "INFERRED")
+            if not isinstance(h, dict):
+                continue
+            raw_nodes = h.get("nodes")
+            node_labels = ", ".join(str(n) for n in raw_nodes) if isinstance(raw_nodes, (list, tuple, set)) else ""
+            conf = h.get("confidence") or "INFERRED"
             cscore = _valid_score(h.get("confidence_score"))
             conf_tag = f"{conf} {cscore:.2f}" if cscore is not None else conf
-            lines.append(f"- **{h.get('label', h.get('id', ''))}** — {node_labels} [{conf_tag}]")
+            raw_label = h.get("label")
+            raw_id = h.get("id")
+            fallback_id = "" if raw_id is None else raw_id
+            h_label = fallback_id if raw_label is None or raw_label == "" else raw_label
+            lines.append(f"- **{h_label}** — {node_labels} [{conf_tag}]")
 
     lines += ["", f"## Communities ({len(communities)} total, {thin_count_summary} thin omitted)"]
     for cid, real_nodes in community_real.items():

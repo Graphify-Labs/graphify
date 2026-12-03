@@ -526,3 +526,31 @@ def test_cluster_digraph_reciprocal_edges_with_array_like_metadata():
     G.add_edge("b", "a", weight=1.0, embedding=_ArrayLike())
     G.add_edge("b", "c", weight=1.0)
     assert cluster(G) == cluster(G.to_undirected())
+
+
+def test_cluster_string_weight_survives_louvain_fallback(monkeypatch):
+    """A numeric-STRING weight ("2.5") must not crash the networkx-Louvain
+    fallback. graspologic/native Leiden coerce their own edge list, so the bug
+    is invisible wherever they are installed (including CI) — this test forces
+    the fallback so the regression is actually exercised. See _stable_partition_graph.
+    """
+    import sys
+    import graphify.cluster as cluster_mod
+
+    monkeypatch.setattr(cluster_mod, "_native_leiden", lambda *a, **k: None)
+    monkeypatch.setitem(sys.modules, "graspologic", None)
+    monkeypatch.setitem(sys.modules, "graspologic.partition", None)
+
+    G = nx.Graph()
+    for n in "abcdef":
+        G.add_node(n, label=n)
+    G.add_edge("a", "b", weight="2.5", confidence="EXTRACTED")
+    G.add_edge("b", "c", weight=3.0, confidence="EXTRACTED")
+    G.add_edge("c", "d", weight=None, confidence="EXTRACTED")
+    G.add_edge("d", "e", weight="bad", confidence="EXTRACTED")
+    G.add_edge("e", "f", weight=float("nan"), confidence="EXTRACTED")
+    G.add_edge("a", "f", weight=2, confidence="AMBIGUOUS")
+
+    # Must not raise TypeError: int + str in networkx modularity().
+    part = cluster_mod._partition(G, resolution=1.0, ambiguous_scale=0.5)
+    assert set(part) == set(G.nodes)

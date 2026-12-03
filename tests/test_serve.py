@@ -2477,3 +2477,55 @@ def test_import_cycles_text_reports_cycles_and_respects_bounds():
     acyclic.add_node("b", label="b.py", source_file="b.py")
     acyclic.add_edge("a", "b", relation="imports_from", source_file="a.py")
     assert _import_cycles_text(acyclic, {}) == "No circular import dependencies detected."
+
+
+def test_query_graph_and_induced_edges_handle_mixed_int_and_str_node_ids():
+    from graphify.serve import _complete_induced_edges, _query_graph_text
+
+    G = nx.DiGraph()
+    G.add_node(1, label="alpha", file_type="code", source_file="a.py")
+    G.add_node("2", label="beta", file_type="code", source_file="b.py")
+    G.add_edge(1, "2", relation="calls", confidence="EXTRACTED")
+    G.add_edge("2", 1, relation="calls", confidence="EXTRACTED")
+
+    bfs_out = _query_graph_text(G, "alpha", mode="bfs", depth=2)
+    dfs_out = _query_graph_text(G, "alpha", mode="dfs", depth=2)
+    assert "beta" in bfs_out
+    assert "beta" in dfs_out
+
+    edges_seen: list[tuple] = []
+    _complete_induced_edges(G, {1, "2"}, edges_seen)
+    assert set(edges_seen) == {(1, "2"), ("2", 1)}
+
+
+def test_shortest_path_handles_null_empty_and_non_string_labels():
+    from graphify.serve import _shortest_path_text
+
+    G = nx.DiGraph()
+    G.add_node(1, label=None, file_type="code", source_file="a.py")
+    G.add_node("2", label=0, file_type="code", source_file="b.py")
+    G.add_node("3", label="", file_type="code", source_file="c.py")
+    G.add_edge(1, "2", relation=None, confidence=None)
+    G.add_edge("2", "3", relation="calls", confidence="EXTRACTED")
+
+    out = _shortest_path_text(G, {"source": "1", "target": "3"})
+    assert "Shortest path (2 hops):" in out
+    assert "1 --related--> 0 --calls [EXTRACTED]--> 3" in out
+
+
+def test_import_cycles_rejects_malformed_and_bool_values():
+    from graphify.serve import _import_cycles_text
+
+    G = nx.DiGraph()
+    G.add_node("a", label="a.py", source_file="a.py")
+    G.add_node("b", label="b.py", source_file="b.py")
+    G.add_edge("a", "b", relation="imports_from", source_file="a.py")
+    G.add_edge("b", "a", relation="imports_from", source_file="b.py")
+
+    assert _import_cycles_text(G, {"max_cycle_length": "bad"}) == "error: max_cycle_length must be an integer"
+    assert _import_cycles_text(G, {"top_n": True}) == "error: top_n must be an integer"
+    assert _import_cycles_text(G, {"max_cycle_length": float("inf")}) == "error: max_cycle_length must be an integer"
+
+    out = _import_cycles_text(G, {"max_cycle_length": "3", "top_n": "5"})
+    assert "Import cycles (1 found):" in out
+    assert "a.py -> b.py -> a.py (length 2)" in out
