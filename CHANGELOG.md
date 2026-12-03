@@ -2,6 +2,34 @@
 
 Full release notes with details on each version: [GitHub Releases](https://github.com/Graphify-Labs/graphify/releases)
 
+## 0.9.126 (2026-12-03)
+
+Legacy-language resolution (Java interface dispatch, VB.NET cross-file calls), generic-type-parameter accuracy for Dart and Rust, more TypeScript and incremental-extraction correctness, and a batch of same-output performance work, from twenty community pull requests. The Dart, Rust, Java, VB.NET and TypeScript extractor changes alter extraction output, so the AST cache schema bumps (61 to 62) and those inputs re-extract on the first build after upgrading; everything else needs no rebuild.
+
+### Extractor fixes
+- **java** an interface method call additively dispatches to its implementers, arity-matched and constructor-excluded, matching the C#/Kotlin/Go/Swift dispatch passes (#5323, thanks @livingforelvis).
+- **vbnet** a call resolves cross-file to a Module member, a typed local's member, or a C# static, fail-closed on ambiguity, with a cross-language guard so a bare C# name never falsely reaches a VB Module member (#4573, thanks @Deepjyoti-Sarmah).
+- **dart** a generic type parameter (`class Box<T extends Base>`) is no longer emitted as a spurious type reference (#5683, thanks @m3lonxd).
+- **rust** a generic type parameter (`struct Box<T: Trait>`, including associated items under an `impl`/`trait`) is skipped when collecting type references, leaving lifetimes and const generics alone (#5680, thanks @Max17190).
+- **csharp** a simple type name resolves to an enclosing type's nested type before namespace lookup, and a `new X()` call is no longer suppressed by a sibling `references` edge (#5249, thanks @JensD-git).
+- **typescript** a call binds through an optional typed property (`deps.port?.inspect()`), requiring a guard or assertion for each optional hop (#5655, thanks @rvitaliy).
+- **js** a tsconfig `paths` alias whose target file is missing falls through to a workspace package instead of a dangling stub (#5717, thanks @Yi-111-a).
+- **extract** a same-stem stylesheet import (`Card.tsx` importing `./Card.css`) no longer creates a false self-cycle (#5653, thanks @rvitaliy).
+
+### Incremental correctness
+- **watch** an unchanged importer whose import an added file now takes over is re-extracted (#5729), a neighbour-re-extracted file is parsed fresh rather than replayed from a stale cache hit (#5728), and a JS/TS re-export with comments between its tokens is seen (#5650). Thanks @0xkaushik-ai.
+
+### Performance (same output)
+- **analyze** sampled betweenness is vectorized with numpy, bit-identical to the scalar path even where path counts exceed 2^53 (#5670, thanks @Max17190).
+- **rust** file nodes are indexed by path once per rewiring pass instead of rescanned per `use` (#5711, thanks @Deepjyoti-Sarmah).
+- **build** AST file labels are indexed during mention deduplication (#5673, thanks @sdivyanshu90).
+- **hashing** SHA-256 is streamed instead of reading whole files in `_content_hash` (#5715), `_file_hash` (#5713), and the protected-backup check (#5712); all byte-identical. Thanks @Gaurav-meena95.
+- **extract** the spawn-pool guard judges by the platform default start method, fixing a stdin-caller `BrokenProcessPool` on macOS while keeping the serial fallback (#5721, thanks @imsoumya18).
+
+### Robustness
+- **report** null and short surprise `source_files` are handled safely (#5716, thanks @Gaurav-meena95).
+- **export** null, non-numeric and non-finite edge weights are handled in `to_svg` (#5684, thanks @m3lonxd).
+
 ## 0.9.125 (2026-12-02)
 
 A faster cold build with byte-identical output, two TypeScript/incremental resolution reworks, generic-type-parameter accuracy, and a wide robustness pass that hardens the export, report, serve and post-processing paths against malformed graph data. The TypeScript and Python generic-parameter changes alter extraction output, so the AST cache schema bumps (60 to 61) and those inputs re-extract on the first build after upgrading; everything else needs no rebuild.
