@@ -14377,6 +14377,22 @@ def extract(
             if _lang_is_case_insensitive(n.get("source_file")):
                 global_label_to_nids_ci.setdefault(normalised.lower(), []).append(n["id"])
 
+    # Function-nested definitions (`a.<locals>.b`) have a `contains` edge from
+    # another non-class callable and cannot be imported or named cross-file.
+    function_nested_owner: dict[str, str] = {}
+    for e in all_edges:
+        if e.get("relation") == "contains":
+            src = e.get("source")
+            tgt = e.get("target")
+            if src in callable_nids and src not in class_nids and tgt:
+                function_nested_owner[str(tgt)] = str(src)
+    for e in resolution_context_edges or ():
+        if isinstance(e, dict) and e.get("relation") == "contains":
+            src = e.get("source")
+            tgt = e.get("target")
+            if src in callable_nids and src not in class_nids and tgt:
+                function_nested_owner.setdefault(str(tgt), str(src))
+
     # JVM name resolution: Java and Kotlin share one package/type namespace.
     # Run before the Kotlin-only resolver and before call evidence is built.
     _resolve_jvm_references(per_file, paths, all_nodes, all_edges)
@@ -14767,6 +14783,26 @@ def extract(
             candidates = _jvm_reachable_candidates(
                 candidates, caller, callee, _jvm_index, imported_symbols
             )
+            if not candidates:
+                continue
+
+        if rc.get("indirect") and function_nested_owner:
+            caller_sf = str(rc.get("source_file", ""))
+
+            def _nested_target_reachable(target_nid: str) -> bool:
+                owner = function_nested_owner.get(target_nid)
+                if owner is None:
+                    return True
+                if not caller_sf or nid_to_source_file.get(target_nid) != caller_sf:
+                    return False
+                ancestors: set[str] = {caller}
+                curr = caller
+                while (parent := function_nested_owner.get(curr)) is not None and parent not in ancestors:
+                    ancestors.add(parent)
+                    curr = parent
+                return owner in ancestors
+
+            candidates = [c for c in candidates if _nested_target_reachable(c)]
             if not candidates:
                 continue
 
