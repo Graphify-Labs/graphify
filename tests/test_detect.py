@@ -5242,3 +5242,30 @@ def test_notebook_sidecar_hardlink_does_not_mutate_other_file(tmp_path):
     assert detect_mod.convert_notebook_file(source, output, root=tmp_path) == sidecar
     assert target.read_text(encoding="utf-8") == "do not overwrite"
     assert "print(1)" in sidecar.read_text(encoding="utf-8")
+
+
+@pytest.mark.skipif(os.name != "posix", reason="undecodable byte filenames require POSIX")
+@pytest.mark.parametrize("in_directory", [False, True])
+def test_detect_notebook_undecodable_path_is_reported_without_aborting(tmp_path, in_directory):
+    """A raw byte filename must not abort conversion of healthy notebooks."""
+    bad_name = os.fsdecode(b"bad_\xff")
+    source = tmp_path / bad_name / "note.ipynb" if in_directory else tmp_path / (bad_name + ".ipynb")
+    source.parent.mkdir(parents=True, exist_ok=True)
+    source.write_text(_minimal_ipynb([
+        {"cell_type": "code", "source": "print('unrepresentable source')"},
+    ]), encoding="utf-8")
+    healthy = tmp_path / "healthy.ipynb"
+    healthy.write_text(_minimal_ipynb([
+        {"cell_type": "code", "source": "print('healthy')"},
+    ]), encoding="utf-8")
+    output = tmp_path / "graphify-out" / "converted"
+    sidecar = detect_mod.convert_notebook_file(healthy, output, root=tmp_path)
+    original = (sidecar.read_bytes(), sidecar.stat().st_mtime_ns)
+
+    assert detect_mod.convert_notebook_file(source, output, root=tmp_path) is None
+    for _ in range(2):
+        result = detect(tmp_path)
+        assert result["files"]["document"] == [str(sidecar)]
+        assert str(source) + " [notebook conversion failed]" in result["skipped_sensitive"]
+        assert (sidecar.read_bytes(), sidecar.stat().st_mtime_ns) == original
+        assert list(output.iterdir()) == [sidecar]

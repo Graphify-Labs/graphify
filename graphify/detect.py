@@ -1093,9 +1093,13 @@ def convert_notebook_file(path: Path, out_dir: Path, root: "Path | None" = None)
     out_dir.mkdir(parents=True, exist_ok=True)
     try:
         out_path = _notebook_sidecar_path(path, out_dir, root=root)
-    except OSError:
+    except (OSError, UnicodeEncodeError):
         # If sibling enumeration is denied or races with removal, do not guess
         # a name that could overwrite another notebook's converted content.
+        # POSIX can expose undecodable filename bytes as surrogate characters.
+        # The UTF-8 sidecar identity/provenance cannot represent those paths;
+        # refuse this notebook so detect() reports it and continues the scan.
+        # Lossy replacement could alias distinct source names.
         return None
     if out_path.is_symlink():
         return None
