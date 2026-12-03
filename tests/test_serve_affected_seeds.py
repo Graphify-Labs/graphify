@@ -33,11 +33,15 @@ _GRAPH = {
     "nodes": [
         {"id": "app_main", "label": "run_app()", "source_file": "app.py", "source_location": "L3", "community": 0},
         {"id": "lib_helper", "label": "helper()", "source_file": "lib.py", "source_location": "L1", "community": 0},
+        {"id": "test_caller", "label": "testCaller()", "source_file": r"C:\work\TeStS\bridge.py"},
+        {"id": "test_indirect", "label": "viaTestOnly()", "source_file": "indirect.py"},
         {"id": "a_dup", "label": "dup()", "source_file": "a.py", "source_location": "L1", "community": 1},
         {"id": "b_dup", "label": "dup()", "source_file": "b.py", "source_location": "L1", "community": 1},
     ],
     "edges": [
         {"source": "app_main", "target": "lib_helper", "relation": "calls", "confidence": "EXTRACTED"},
+        {"source": "test_caller", "target": "lib_helper", "relation": "calls", "confidence": "EXTRACTED"},
+        {"source": "test_indirect", "target": "test_caller", "relation": "calls", "confidence": "EXTRACTED"},
     ],
 }
 
@@ -86,6 +90,8 @@ def test_tools_list_exposes_affected_and_seeds(mcp):
     tools = {t["name"]: t for t in _rpc(client, headers, "tools/list", {}, 2)["tools"]}
     assert "affected" in tools
     assert "target" in tools["affected"]["inputSchema"]["required"]
+    no_tests = tools["affected"]["inputSchema"]["properties"]["no_tests"]
+    assert no_tests["type"] == "boolean" and no_tests["default"] is False
     assert tools["query_graph"]["inputSchema"]["properties"]["seeds"]["type"] == "array"
 
 
@@ -94,6 +100,31 @@ def test_affected_lists_callers_of_a_symbol(mcp):
     text = _call(client, headers, "affected", {"target": "helper()"}, 2)
     assert text.startswith("Affected nodes for helper()")
     assert "run_app()" in text
+
+
+def test_affected_no_tests_filters_without_changing_cached_graph(mcp):
+    client, headers = mcp
+    target = {"target": "helper()"}
+    default = _call(client, headers, "affected", target, 2)
+    assert "testCaller()" in default
+    assert "viaTestOnly()" in default
+
+    filtered = _call(client, headers, "affected", {**target, "no_tests": True}, 3)
+    assert "run_app()" in filtered
+    assert "testCaller()" not in filtered
+    assert "viaTestOnly()" not in filtered
+
+    test_target = {"target": "test_caller", "no_tests": True}
+    assert _call(client, headers, "affected", test_target, 4) == "No unique node match for test_caller"
+    assert _call(client, headers, "affected", target, 5) == default
+    assert _call(client, headers, "affected", {**target, "no_tests": False}, 6) == default
+
+
+@pytest.mark.parametrize("value", ["true", 0, 1, None])
+def test_affected_no_tests_requires_a_boolean(mcp, value):
+    client, headers = mcp
+    text = _call(client, headers, "affected", {"target": "helper()", "no_tests": value}, 2)
+    assert text == "error: no_tests must be a boolean"
 
 
 def test_affected_accepts_a_repo_relative_file_path(mcp):
