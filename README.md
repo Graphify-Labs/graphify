@@ -212,6 +212,14 @@ curl -LsSf https://astral.sh/uv/install.sh | sh
 sudo apt install python3 python3-pip pipx
 ```
 
+**openSUSE:**
+```bash
+# uv manages its own Python, so this is the only step you need:
+curl -LsSf https://astral.sh/uv/install.sh | sh
+# or use the system Python with pipx:
+sudo zypper install python3 python3-pip python3-pipx
+```
+
 ---
 
 ## Install
