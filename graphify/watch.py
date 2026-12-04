@@ -405,6 +405,13 @@ def _added_import_partners(
     not say whether they stand for an external package or a missing project
     file, so a same-named package can still widen the run: that only costs a
     re-extraction, never a wrong edge.
+
+    A Rust `use crate::m::f;` placeholders on the ITEM it binds (`f`, the name
+    later calls in the file reference), not the module (`m`), so an added
+    `m.rs` never satisfies the id check above (#5725). Such an edge carries
+    its own path segments in `_rust_use_module_path` regardless of what its
+    target id is; an edge whose segments name an added file's module, between
+    the path's root and its final (item) segment, widens the run the same way.
     """
     from graphify.build import _is_ast_tier
     from graphify.ids import make_id
@@ -449,12 +456,21 @@ def _added_import_partners(
         nid for nid in placeholders
         if any(nid == name or nid.endswith(f"_{name}") for name in names)
     }
-    if not waiting:
-        return []
 
     partners: set[str] = set()
     for edge in stored_edges:
-        if edge.get("target") not in waiting or not _is_ast_tier(edge):
+        if not _is_ast_tier(edge):
+            continue
+        target = edge.get("target")
+        hit = target in waiting
+        if not hit and target in placeholders:
+            path_info = edge.get("_rust_use_module_path")
+            segments = path_info.get("segments") if isinstance(path_info, dict) else None
+            if isinstance(segments, list) and len(segments) > 2:
+                hit = any(
+                    make_id(str(segment)) in names for segment in segments[1:-1]
+                )
+        if not hit:
             continue
         owner = identity(str(edge.get("source_file"))) if edge.get("source_file") else None
         if owner and owner not in have and owner in corpus:
