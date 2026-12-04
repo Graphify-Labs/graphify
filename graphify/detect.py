@@ -1070,6 +1070,7 @@ _GRAPHIFY_INSTALLED_FILES = frozenset({
     (".kilo", "plugins", "graphify.js"),      # kilo
     (".kiro", "steering", "graphify.md"),     # kiro
     (".opencode", "plugins", "graphify.js"),  # opencode
+    (".opencode", "commands", "graphify.md"), # opencode slash command
     (".windsurf", "rules", "graphify.md"),    # devin
 })
 

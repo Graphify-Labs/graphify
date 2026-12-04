@@ -1134,6 +1134,7 @@ def install(platform: str = "claude", *, project: bool = False, project_dir: Pat
 
     if platform == "opencode":
         _install_opencode_plugin(_opencode_dir(project=project, project_dir=project_dir))
+        _install_opencode_command(_opencode_dir(project=project, project_dir=project_dir))
 
     if project:
         _print_project_git_add_hint([_project_scope_root(skill_dst, project_dir)])
@@ -2014,6 +2015,34 @@ def _uninstall_opencode_plugin(opencode_dir: Path) -> None:
 
     if _drop_opencode_config_entry(opencode_dir):
         print(f"  {opencode_dir / _OPENCODE_CONFIG_PATH.name}  ->  plugin deregistered")
+_OPENCODE_COMMAND_PATH = Path(".opencode") / "commands" / "graphify.md"
+def _install_opencode_command(opencode_dir: Path) -> None:
+    """Write the native OpenCode /graphify slash command.
+
+    OpenCode skills are not slash commands, they are loaded on demand by the
+    agent via the skill tool based on description matching. Only a markdown
+    file under <opencode_dir>/commands/ becomes a `/` menu entry, so
+    installing only the plugin left /graphify absent from the TUI command
+    menu even though the skill loaded correctly and the docs told users to
+    type it (#2709).
+    """
+    command_src = Path(__file__).parent / "command-opencode.md"
+    if not command_src.exists():
+        print(
+            "error: command-opencode.md not found in package, reinstall graphify",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+    command_file = opencode_dir / _OPENCODE_COMMAND_PATH.relative_to(".opencode")
+    command_file.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy(command_src, command_file)
+    print(f"  {command_file}  ->  /graphify command installed")
+def _uninstall_opencode_command(opencode_dir: Path) -> None:
+    """Remove the native OpenCode /graphify slash command."""
+    command_file = opencode_dir / _OPENCODE_COMMAND_PATH.relative_to(".opencode")
+    if command_file.exists():
+        command_file.unlink()
+        print(f"  {command_file}  ->  removed")
 def _resolve_graphify_exe(project: bool = False) -> str:
     """Return the absolute path to the graphify executable, with forward slashes.
 
@@ -2136,6 +2165,7 @@ def _agents_install(project_dir: Path, platform: str, project: bool = False) -> 
         _install_codex_hook(project_dir or Path("."), project=project)
     elif platform == "opencode":
         _install_opencode_plugin(_opencode_dir(project=True, project_dir=project_dir))
+        _install_opencode_command(_opencode_dir(project=True, project_dir=project_dir))
     elif platform == "kilo":
         _install_kilo_plugin(project_dir or Path("."))
 
@@ -2288,6 +2318,7 @@ def _agents_uninstall(project_dir: Path, platform: str = "") -> None:
         print("No AGENTS.md found in current directory - nothing to do")
         if platform == "opencode":
             _uninstall_opencode_plugin(_opencode_dir(project=True, project_dir=project_dir))
+            _uninstall_opencode_command(_opencode_dir(project=True, project_dir=project_dir))
         elif platform == "kilo":
             _uninstall_kilo_plugin(project_dir or Path("."))
         return
@@ -2298,6 +2329,7 @@ def _agents_uninstall(project_dir: Path, platform: str = "") -> None:
         print("graphify section not found in AGENTS.md - nothing to do")
         if platform == "opencode":
             _uninstall_opencode_plugin(_opencode_dir(project=True, project_dir=project_dir))
+            _uninstall_opencode_command(_opencode_dir(project=True, project_dir=project_dir))
         elif platform == "kilo":
             _uninstall_kilo_plugin(project_dir or Path("."))
         return
@@ -2312,6 +2344,7 @@ def _agents_uninstall(project_dir: Path, platform: str = "") -> None:
 
     if platform == "opencode":
         _uninstall_opencode_plugin(_opencode_dir(project=True, project_dir=project_dir))
+        _uninstall_opencode_command(_opencode_dir(project=True, project_dir=project_dir))
     elif platform == "kilo":
         _uninstall_kilo_plugin(project_dir or Path("."))
 def _kilo_uninstall_global() -> list[str]:
@@ -2546,8 +2579,10 @@ def uninstall_all(project_dir: Path | None = None, purge: bool = False) -> None:
     for line in _kilo_uninstall_global():
         print(f"  {line}")
     _uninstall_opencode_plugin(_opencode_dir(project=True, project_dir=pd))
+    _uninstall_opencode_command(_opencode_dir(project=True, project_dir=pd))
     # `graphify install --platform opencode` writes the plugin here (#3398).
     _uninstall_opencode_plugin(_opencode_dir(project=False))
+    _uninstall_opencode_command(_opencode_dir(project=False))
     _uninstall_codex_hook(pd)
 
     # Git hook
