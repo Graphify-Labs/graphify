@@ -13675,6 +13675,15 @@ def _extract_generic(
                         _oce_text = _read_text(_oce_child, source).rsplit("\\", 1)[-1]
                         if _oce_text.lower() not in ("self", "static", "parent"):
                             callee_name = _oce_text
+                        # The site also runs the class's constructor, or the nearest
+                        # one it inherits: resolved like `X::__construct()`, so
+                        # `self`/`static`/`parent` name the enclosing class's.
+                        raw_calls.append({
+                            "caller_nid": caller_nid, "callee": "__construct",
+                            "is_member_call": True, "source_file": str_path,
+                            "source_location": f"L{node.start_point[0] + 1}",
+                            "receiver": _oce_text, "php_scoped": True,
+                        })
                         break
             elif config.ts_module == "tree_sitter_c_sharp" and node.type == "object_creation_expression":
                 # `new Foo(...)` keeps the constructed type in the `type` field, so
