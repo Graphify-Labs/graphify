@@ -188,3 +188,25 @@ def test_affected_without_any_graph_is_an_error_not_a_crash(tmp_path):
         ok = _call(client, headers, "affected", {"target": "helper()", "project_path": str(project)}, 3)
         assert ok.startswith("Affected nodes for helper()")
         assert "run_app()" in ok
+
+
+def test_mcp_tools_reject_malformed_numeric_arguments(mcp):
+    client, headers = mcp
+    assert "error: depth must be an integer" in _call(
+        client, headers, "query_graph", {"question": "helper", "depth": "bad"}, 2
+    )
+    assert "error: token_budget must be an integer" in _call(
+        client, headers, "query_graph", {"question": "helper", "token_budget": True}, 3
+    )
+    assert "error: community_id must be an integer" in _call(
+        client, headers, "get_community", {}, 4
+    )
+    assert "error: community_id must be an integer" in _call(
+        client, headers, "get_community", {"community_id": "bad"}, 5
+    )
+    assert "error: top_n must be an integer" in _call(
+        client, headers, "god_nodes", {"top_n": "bad"}, 6
+    )
+    assert "error: exclude_hubs_percentile must be a number" in _call(
+        client, headers, "god_nodes", {"exclude_hubs_percentile": "bad"}, 7
+    )

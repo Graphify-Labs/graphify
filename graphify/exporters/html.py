@@ -29,6 +29,21 @@ def _viz_node_limit() -> int:
     except ValueError:
         return MAX_NODES_FOR_VIZ
 
+def _load_learning_overlay(output_path: str, learning_overlay: dict | None) -> dict:
+    """Return the explicit overlay, or best-effort load the work-memory sidecar.
+
+    ``.graphify_learning.json`` lives next to ``graph.json`` and therefore next
+    to ``graph.html``.  Missing or unreadable sidecars yield ``{}`` so an
+    un-annotated render stays byte-identical to the pre-feature output.
+    """
+    if learning_overlay is not None:
+        return learning_overlay
+    try:
+        from graphify.reflect import load_learning_overlay as _llo
+        return _llo(Path(output_path))
+    except Exception:
+        return {}
+
 def _html_styles() -> str:
     return """<style>
   :root {
@@ -65,6 +80,7 @@ def _html_styles() -> str:
   .legend-item { display: flex; align-items: center; gap: 8px; padding: 4px 0; cursor: pointer; border-radius: 4px; font-size: 12px; }
   .legend-item:hover { background: var(--border); padding-left: 4px; }
   .legend-item.dimmed { opacity: 0.35; }
+  .legend-grip { cursor: grab; color: inherit; background: transparent; border: 0; }
   .legend-dot { width: 12px; height: 12px; border-radius: 50%; flex-shrink: 0; }
   .legend-label { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .legend-count { color: var(--count); font-size: 11px; }
@@ -153,8 +169,66 @@ network.on('afterDrawing', function(ctx) {{
 }});
 </script>"""
 
+_LEGEND_ORDER_JS = """
+function enableLegendReordering(legend) {
+  const rows = Array.from(legend.children);
+  const key = 'graphify-legend-order:' + location.pathname;
+  try {
+    const saved = JSON.parse(localStorage.getItem(key));
+    if (Array.isArray(saved)) {
+      const remaining = new Map(rows.map(row => [row.dataset.community, row]));
+      for (const id of saved) {
+        if (remaining.has(id)) { legend.append(remaining.get(id)); remaining.delete(id); }
+      }
+      for (const row of remaining.values()) legend.append(row);
+    }
+  } catch (_) { /* Storage is optional for local HTML files. */ }
+  function move(row, before) {
+    legend.insertBefore(row, before);
+    const ids = Array.from(legend.children, item => item.dataset.community);
+    try { localStorage.setItem(key, JSON.stringify(ids)); } catch (_) {}
+  }
+  let dragged = null;
+  for (const row of rows) {
+    const grip = document.createElement('button');
+    grip.type = 'button';
+    grip.className = 'legend-grip';
+    grip.title = 'Drag to reorder, or use the up and down arrow keys';
+    grip.setAttribute('aria-label', 'Move ' + row.querySelector('.legend-label').textContent);
+    grip.textContent = '↕';
+    grip.draggable = true;
+    grip.addEventListener('click', event => event.stopPropagation());
+    grip.addEventListener('keydown', event => {
+      const up = event.key === 'ArrowUp', down = event.key === 'ArrowDown';
+      if (!up && !down) return;
+      event.preventDefault();
+      if (up && row.previousElementSibling) move(row, row.previousElementSibling);
+      if (down && row.nextElementSibling) move(row, row.nextElementSibling.nextElementSibling);
+      grip.focus();
+    });
+    grip.addEventListener('dragstart', event => {
+      dragged = row;
+      event.dataTransfer.effectAllowed = 'move';
+      event.dataTransfer.setData('text/plain', row.dataset.community);
+    });
+    grip.addEventListener('dragend', () => { dragged = null; });
+    row.addEventListener('dragover', event => { if (dragged) event.preventDefault(); });
+    row.addEventListener('drop', event => {
+      if (!dragged || dragged === row) return;
+      event.preventDefault();
+      const rect = row.getBoundingClientRect();
+      move(dragged, event.clientY < rect.top + rect.height / 2 ? row : row.nextElementSibling);
+      dragged = null;
+    });
+    row.prepend(grip);
+  }
+}
+"""
+
+
 def _html_script(nodes_json: str, edges_json: str, legend_json: str) -> str:
     return f"""<script>
+{_LEGEND_ORDER_JS}
 const RAW_NODES = {nodes_json};
 const RAW_EDGES = {edges_json};
 const LEGEND = {legend_json};
@@ -432,6 +506,7 @@ const legendEl = document.getElementById('legend');
 LEGEND.forEach(c => {{
   const item = document.createElement('div');
   item.className = 'legend-item';
+  item.dataset.community = String(c.cid);
   const cb = document.createElement('input');
   cb.type = 'checkbox';
   cb.className = 'legend-cb';
@@ -462,6 +537,7 @@ LEGEND.forEach(c => {{
   }};
   legendEl.appendChild(item);
 }});
+enableLegendReordering(legendEl);
 </script>"""
 
 
@@ -528,6 +604,11 @@ def to_html(
 
     If node_limit is set and the graph exceeds it, automatically builds an
     aggregated community-level meta-graph instead of raising ValueError.
+    Without an explicit node_limit, a graph above the effective limit (the
+    env override or MAX_NODES_FOR_VIZ) raises ValueError instead.
+    When the graph is above the vis-network comfort threshold but still within
+    the requested limit, a self-contained Canvas renderer is used instead of
+    the force-simulation view (see ``html_large``).
 
     Returns True when the output was written. Returns False when an aggregated
     view would contain fewer than two communities and is intentionally skipped.
@@ -593,6 +674,25 @@ def to_html(
             f"or reduce input size."
         )
 
+    # Above the vis-network comfort zone, use the Canvas renderer instead of
+    # feeding 20k+ nodes and 50k edges into a browser-side force simulation.
+    # This branch is reached when the effective limit allows node-level output:
+    # an explicit --node-limit from the CLI (its default of 5000 aggregates
+    # instead) or a larger GRAPHIFY_VIZ_NODE_LIMIT.  A bare node_limit=None
+    # above the effective limit raises earlier rather than aggregating.
+    if G.number_of_nodes() > MAX_NODES_FOR_VIZ:
+        from graphify.exporters.html_large import to_large_html
+        written = to_large_html(
+            G,
+            communities,
+            output_path,
+            community_labels=community_labels,
+            member_counts=member_counts,
+            learning_overlay=_load_learning_overlay(output_path, learning_overlay),
+            title=_html_document_title(output_path),
+        )
+        return bool(written)
+
     node_community = _node_community_map(communities)
     degree = dict(G.degree())
     max_deg = max(degree.values(), default=1) or 1
@@ -602,13 +702,7 @@ def to_html(
     # best-effort from the sibling .graphify_learning.json next to the output
     # graph.html (which lives beside graph.json). Empty/missing => no learning
     # fields, so the un-annotated render is byte-identical to pre-feature.
-    if learning_overlay is None:
-        learning_overlay = {}
-        try:
-            from graphify.reflect import load_learning_overlay as _llo
-            learning_overlay = _llo(Path(output_path))
-        except Exception:
-            learning_overlay = {}
+    learning_overlay = _load_learning_overlay(output_path, learning_overlay)
     # Status -> ring color. preferred=green, contested=amber. Tentative gets no
     # ring (it's not yet trustworthy enough to highlight in the map).
     _RING = {"preferred": "#22c55e", "contested": "#f59e0b"}
