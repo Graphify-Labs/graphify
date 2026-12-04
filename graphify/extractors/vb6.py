@@ -42,7 +42,7 @@ _CALL_PAREN = re.compile(r"(?<![.\w])([A-Za-z_]\w*)\s*\(")
 _CALL_BARE = re.compile(
     r"^\s*(?:Call\s+)?([A-Za-z_]\w*)\s+([^=].*)$", re.I
 )
-_CALL_BARE_NOARGS = re.compile(r"^\\s*(?:Call\\s+)?([A-Za-z_]\\w*)\\s*$", re.I)
+_CALL_BARE_NOARGS = re.compile(r"^\s*(?:Call\s+)?([A-Za-z_]\w*)\s*$", re.I)
 _KEYWORDS = {
     "if", "elseif", "while", "wend", "for", "each", "next", "do", "loop",
     "select", "case", "with", "end", "exit", "on", "error", "resume",
