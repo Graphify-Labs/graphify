@@ -1827,6 +1827,10 @@ def build_from_json(extraction: dict, *, directed: bool = False, root: str | Pat
 
     # Numeric ids from a loose backend become str before anything keys on them
     # (#2326) — after the links remap so aliased edges are covered too.
+    for _key in ("nodes", "edges", "hyperedges"):
+        _val = extraction.get(_key)
+        if not isinstance(_val, list):
+            extraction = {**extraction, _key: list(_val) if isinstance(_val, tuple) else []}
     _coerce_non_string_ids(extraction)
 
     # Canonicalize legacy node/edge schema before validation.

@@ -2394,3 +2394,17 @@ def test_has_parallel_links_antiparallel_is_not_parallel_when_directed():
     ]
     assert has_parallel_links(links, directed=True) is False
     assert has_parallel_links(links, directed=False) is True
+
+
+def test_build_from_json_handles_null_and_non_list_collections():
+    from graphify.build import build_from_json
+
+    payload = {"nodes": None, "edges": None, "hyperedges": None}
+    G = build_from_json(payload)
+    assert G.number_of_nodes() == 0
+    assert G.number_of_edges() == 0
+    assert payload == {"nodes": None, "edges": None, "hyperedges": None}
+
+    G_links = build_from_json({"nodes": None, "links": None})
+    assert G_links.number_of_nodes() == 0
+    assert G_links.number_of_edges() == 0
