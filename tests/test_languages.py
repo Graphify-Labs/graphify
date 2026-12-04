@@ -6619,3 +6619,24 @@ def test_vb6_module_and_form_extensions_are_code():
 
     assert classify_file(FIXTURES / "sample.bas") == FileType.CODE
     assert classify_file(FIXTURES / "issue_5735_form.frm") == FileType.CODE
+
+
+def test_vb6_ambiguous_cross_module_call_is_not_guessed(tmp_path):
+    caller_path = tmp_path / "caller.bas"
+    first_path = tmp_path / "first.bas"
+    second_path = tmp_path / "second.bas"
+    caller_path.write_text(
+        'Attribute VB_Name = "Caller"\nPublic Sub RunTask()\n SharedRoutine\nEnd Sub\n',
+        encoding="utf-8",
+    )
+    first_path.write_text(
+        'Attribute VB_Name = "First"\nPublic Sub SharedRoutine()\nEnd Sub\n',
+        encoding="utf-8",
+    )
+    second_path.write_text(
+        'Attribute VB_Name = "Second"\nPublic Sub SharedRoutine()\nEnd Sub\n',
+        encoding="utf-8",
+    )
+    results = [extract_vb6(path) for path in (caller_path, first_path, second_path)]
+    calls = _resolved_vb6_calls(results)
+    assert ("RunTask()", "SharedRoutine()") not in calls
