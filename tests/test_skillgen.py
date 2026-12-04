@@ -1811,3 +1811,60 @@ def test_no_unquoted_interpreter_cat_substitution_anywhere():
         assert not unquoted_pattern.search(art.content), (
             f"{art.path}: found an unquoted $(cat graphify-out/.graphify_python) substitution"
         )
+
+
+def _first_interpreter_fence(content):
+    lines = content.splitlines()
+    fence_start = None
+    for i, line in enumerate(lines):
+        if line.strip().startswith("```"):
+            if fence_start is None:
+                fence_start = i
+                continue
+            block = lines[fence_start + 1 : i]
+            fence_start = None
+            if any("cat graphify-out/.graphify_python" in bline for bline in block):
+                return "\n".join(block)
+    return None
+
+
+def test_interpreter_substitution_runs_through_a_space_in_the_path(tmp_path):
+    """#1619 B5 runtime check: the quoted substitution must actually exec when
+    the saved interpreter path contains a space, not just satisfy the static
+    quoting regex above (a reviewer reproduced the unquoted failure on a real
+    venv path with a space in it).
+    """
+    import stat
+    import subprocess
+
+    stub_dir = tmp_path / "my env" / "bin"
+    stub_dir.mkdir(parents=True)
+    stub = stub_dir / "python"
+    stub.write_text("#!/bin/sh\necho STUB_RAN\n", encoding="utf-8")
+    stub.chmod(stub.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+
+    platforms = gen.load_platforms()
+    checked = 0
+    for i, art in enumerate(gen.render_all(platforms)):
+        block = _first_interpreter_fence(art.content)
+        if block is None:
+            continue
+        workdir = tmp_path / f"work{i}"
+        (workdir / "graphify-out").mkdir(parents=True)
+        (workdir / "graphify-out" / ".graphify_python").write_text(str(stub), encoding="utf-8")
+        result = subprocess.run(
+            ["bash", "-c", block],
+            cwd=workdir,
+            capture_output=True,
+            text=True,
+        )
+        produced = result.stdout
+        for written in workdir.rglob("*"):
+            if written.is_file() and written != stub:
+                produced += written.read_text(encoding="utf-8", errors="replace")
+        assert "STUB_RAN" in produced, (
+            f"{art.path}: interpreter substitution did not survive a space in the path "
+            f"(stdout={result.stdout!r} stderr={result.stderr!r})"
+        )
+        checked += 1
+    assert checked > 0, "no rendered artifact contained an interpreter substitution block"
