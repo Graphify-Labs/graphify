@@ -1210,3 +1210,51 @@ def test_unicode_call_parameter_does_not_bind_same_file_twin(tmp_path):
     caller.write_text('def handler(): pass\ndef caller(handler):\n ℎandler()\n')
     targets = call_targets(extract([caller], root=tmp_path, cache_root=tmp_path, parallel=False))
     assert not any(src == 'caller()' and dst == 'handler()' for src, dst, _, _ in targets)
+
+
+@pytest.mark.parametrize('container', ['[inner]', '(inner,)', "{'callback': inner}"])
+@pytest.mark.parametrize('rebind', [False, True])
+def test_container_escape_tracks_closure_and_later_rebinding(tmp_path, container, rebind):
+    from graphify.extractors.resolution import _collect_python_facts_for_path
+
+    caller, helper = tmp_path / 'caller.py', tmp_path / 'helper.py'
+    source = ('def outer():\n from helper import actual as cb\n def inner(): cb()\n'
+              f' handlers = {container}\n' + (' cb = None\n' if rebind else '')
+              + ' return handlers\n')
+    caller.write_text(source)
+    helper.write_text('def actual(): pass\n')
+    facts, _ = _collect_python_facts_for_path(caller, tmp_path, set())
+    escape_offset = source.encode().index(b'inner', source.encode().index(b'handlers ='))
+    assert any(path == caller.resolve() and escape_offset in offsets
+               and facts.python_scope_parents.get((path, child)) == parent
+               for (path, parent, child), offsets in facts.python_scope_escapes.items())
+
+    targets = call_targets(extract([caller, helper], root=tmp_path, cache_root=tmp_path, parallel=False))
+    actual = {(src, dst, relation) for src, dst, _, relation in targets
+              if src == 'inner()' and dst == 'actual()'}
+    assert actual == (set() if rebind else {('inner()', 'actual()', 'calls')})
+
+
+def test_for_iterable_call_precedes_loop_target_rebinding(tmp_path):
+    caller, helper = tmp_path / 'caller.py', tmp_path / 'helper.py'
+    caller.write_text('def caller():\n from helper import actual as cb\n'
+                      ' for cb in cb():\n  pass\n cb()\n')
+    helper.write_text('def actual(): return []\n')
+    graph = extract([caller, helper], root=tmp_path, cache_root=tmp_path, parallel=False)
+    nodes = {node['id']: node for node in graph['nodes']}
+    edges = [edge for edge in graph.get('edges', graph.get('links', []))
+             if edge['relation'] == 'calls' and nodes[edge['source']]['label'] == 'caller()'
+             and nodes[edge['target']]['label'] == 'actual()']
+    assert len(edges) == 1
+    assert edges[0]['source_location'] == 'L3'
+
+
+@pytest.mark.parametrize('call_site', ['body', 'after'])
+def test_for_target_hides_import_in_body_and_after_loop(tmp_path, call_site):
+    caller, helper = tmp_path / 'caller.py', tmp_path / 'helper.py'
+    loop = (' for cb in [None]:\n  cb()\n' if call_site == 'body'
+            else ' for cb in [None]:\n  pass\n cb()\n')
+    caller.write_text('def caller():\n from helper import actual as cb\n' + loop)
+    helper.write_text('def actual(): pass\n')
+    targets = call_targets(extract([caller, helper], root=tmp_path, cache_root=tmp_path, parallel=False))
+    assert not any(src == 'caller()' and dst == 'actual()' for src, dst, _, _ in targets)

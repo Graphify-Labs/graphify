@@ -4158,10 +4158,16 @@ def _collect_python_facts_for_path(path, root, ambiguous_python_modules, raw_cal
         def record_event(owner: str, name: str, node, kind: str) -> None:
             if _python_local_import_reachability(node, source) == "unreachable":
                 kind = "unreachable"
+            position = node.start_byte
+            if kind == "dynamic" and node.type == "assignment":
+                position = node.end_byte
+            elif kind == "dynamic" and node.type == "for_statement":
+                iterable = node.child_by_field_name("right")
+                if iterable is not None:
+                    position = iterable.end_byte
             facts.python_scope_events.setdefault(
                 (_resolve_cached(path), owner, name), []
-            ).append((node.end_byte if kind == "dynamic" and node.type == "assignment"
-                      else node.start_byte, kind))
+            ).append((position, kind))
         for scope_source_id, body in top_level_bodies:
             for node in _walk_python_own_scope(body):
                 call_name = _python_call_identifier(node, source)
