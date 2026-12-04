@@ -83,15 +83,22 @@ def backup_if_protected(out_dir: Path) -> "Path | None":
         # must fall through and retry the copy instead of reporting itself
         # complete forever (#3769). If content differs, overwrite the backup in
         # place — one folder per day, always the latest pre-overwrite state.
-        if backup_dir.exists() and (backup_dir / "graph.json").exists():
-            src_hash = hashlib.sha256(graph_src.read_bytes()).hexdigest()
-            bak_hash = hashlib.sha256((backup_dir / "graph.json").read_bytes()).hexdigest()
-            if src_hash == bak_hash and all(
-                (backup_dir / name).exists()
-                for name in _BACKUP_ARTIFACTS
-                if (out / name).exists()
+        bak_graph = backup_dir / "graph.json"
+        if backup_dir.exists() and bak_graph.exists():
+            if (
+                all(
+                    (backup_dir / name).exists()
+                    for name in _BACKUP_ARTIFACTS
+                    if (out / name).exists()
+                )
+                and graph_src.stat().st_size == bak_graph.stat().st_size
             ):
-                return backup_dir  # identical content, nothing to do
+                with graph_src.open("rb") as f_src, bak_graph.open("rb") as f_bak:
+                    if (
+                        hashlib.file_digest(f_src, "sha256").digest()
+                        == hashlib.file_digest(f_bak, "sha256").digest()
+                    ):
+                        return backup_dir  # identical content, nothing to do
         backup_dir.mkdir(parents=True, exist_ok=True)
         copied = 0
         failed: list[str] = []
@@ -1651,6 +1658,32 @@ def to_graphml(
                 pass
 
 
+def _layout_graph_for_svg(G: nx.Graph) -> nx.Graph:
+    """Return *G* untouched when edge weights are valid finite numbers, else a weighted copy."""
+    needs_copy = False
+    for _, _, data in G.edges(data=True):
+        if "weight" not in data:
+            continue
+        raw = data["weight"]
+        if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+            needs_copy = True
+            break
+        try:
+            if not math.isfinite(float(raw)):
+                needs_copy = True
+                break
+        except (TypeError, ValueError, OverflowError):
+            needs_copy = True
+            break
+    if not needs_copy:
+        return G
+    safe = nx.MultiGraph() if G.is_multigraph() else (nx.DiGraph() if G.is_directed() else nx.Graph())
+    safe.add_nodes_from(G.nodes())
+    for u, v, data in G.edges(data=True):
+        safe.add_edge(u, v, weight=_valid_canvas_weight(data.get("weight", 1.0)))
+    return safe
+
+
 def to_svg(
     G: nx.Graph,
     communities: dict[int, list[str]],
@@ -1679,7 +1712,8 @@ def to_svg(
     ax.set_facecolor("#1a1a2e")
     ax.axis("off")
 
-    pos = nx.spring_layout(G, seed=42, k=2.0 / (G.number_of_nodes() ** 0.5 + 1))
+    layout_g = _layout_graph_for_svg(G)
+    pos = nx.spring_layout(layout_g, seed=42, k=2.0 / (G.number_of_nodes() ** 0.5 + 1))
 
     degree = dict(G.degree())
     max_deg = max(degree.values(), default=1) or 1
@@ -1706,13 +1740,18 @@ def to_svg(
 
     # Legend
     if community_labels:
-        patches = [
-            mpatches.Patch(
-                color=COMMUNITY_COLORS[cid % len(COMMUNITY_COLORS)],
-                label=_strip_xml_illegal(f"{label} ({len(communities.get(cid, []))})"),
+        patches = []
+        for cid, label in sorted(community_labels.items(), key=lambda kv: str(kv[0])):
+            color_idx = cid if isinstance(cid, int) else 0
+            label_text = label if isinstance(label, str) and label else str(label if label is not None else cid)
+            members = communities.get(cid, [])
+            count = len(members) if isinstance(members, (list, tuple, set)) else 0
+            patches.append(
+                mpatches.Patch(
+                    color=COMMUNITY_COLORS[color_idx % len(COMMUNITY_COLORS)],
+                    label=_strip_xml_illegal(f"{label_text} ({count})"),
+                )
             )
-            for cid, label in sorted(community_labels.items())
-        ]
         ax.legend(handles=patches, loc="upper left", framealpha=0.7,
                   facecolor="#2a2a4e", labelcolor="white", fontsize=8)
 

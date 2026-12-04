@@ -934,8 +934,20 @@ def _resolve_js_module_path(raw: str | Path, start_dir: Path | None = None) -> P
     aliases = _load_tsconfig_aliases(start_dir)
     hit = _resolve_tsconfig_alias(raw, aliases,
                                   base_url=_load_tsconfig_base_url(start_dir))
+    # A matching alias whose targets all miss on disk yields a phantom
+    # candidate. tsc then falls back to normal module resolution, so keep
+    # the phantom only as a last resort and let package imports and workspace
+    # packages resolve first: a catch-all `"*": ["./*"]` alias must not cut an
+    # app off from its workspace packages (#5714).
+    alias_fallback: Path | None = None
     if hit is not None:
-        return _resolve_js_import_path(hit)
+        alias_path = _resolve_js_import_path(hit)
+        try:
+            if alias_path.is_file():
+                return alias_path
+        except OSError:
+            pass
+        alias_fallback = alias_path
 
     # Node subpath imports (`#services/foo` via package.json `imports`). Tried
     # after tsconfig `paths` so an explicit alias keeps precedence (#1269).
@@ -947,6 +959,9 @@ def _resolve_js_module_path(raw: str | Path, start_dir: Path | None = None) -> P
     workspace_hit = _resolve_workspace_import(raw, start_dir)
     if workspace_hit is not None:
         return workspace_hit
+
+    if alias_fallback is not None:
+        return alias_fallback
 
     # Unmapped `@/` project-root convention fallback (#3357).
     # Active ONLY when NO tsconfig.json or jsconfig.json exists anywhere in the upward tree.
@@ -1185,14 +1200,16 @@ def _retarget_imports_to_context_file_nodes(
     """
     if not context_nodes:
         return
+    from graphify.build import _is_file_node_label
+
     batch_sources = {_node_disambiguation_source_key(node, root) for node in nodes}
     file_ids: dict[str, set[str]] = {}
     for node in context_nodes:
         source = str(node.get("source_file") or "")
         nid = node.get("id")
-        if not source or not isinstance(nid, str) or node.get("label") != Path(source).name:
+        if not isinstance(nid, str) or not _is_file_node_label(node.get("label"), source):
             continue
-        key = _source_key(source, root)
+        key = _source_key(str(root / source), root)
         if key and key not in batch_sources:
             file_ids.setdefault(key, set()).add(nid)
     if not file_ids:
