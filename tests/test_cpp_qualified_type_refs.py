@@ -1,0 +1,100 @@
+"""A project-qualified C++ type keeps its qualifier when it binds (#5219).
+
+`_cpp_collect_type_refs` kept only the tail of a qualified name, so
+`Clock::duration` became the bare stub `duration`, and the corpus-wide rewire
+mapped that stub onto the only node labelled `duration`: here a field of an
+unrelated struct in another file. A same-file lookup by tail had the same
+problem (`Clock::duration` bound to a local `a::duration`).
+
+The `std::` half of the issue is covered in `test_cpp_std_stubs.py`. A
+qualified name now binds only to a definition whose qualified name ends with
+what was written (`Clock::duration`, or `net::Conn` for `outer::net::Conn`);
+otherwise it keeps a sourceless stub of its own.
+"""
+from __future__ import annotations
+
+from pathlib import Path
+
+from graphify.extract import extract
+
+
+def _run(tmp_path: Path, files: dict[str, str]) -> dict:
+    paths = []
+    for name, body in files.items():
+        p = tmp_path / name
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(body, encoding="utf-8")
+        paths.append(p)
+    return extract(paths, root=tmp_path, cache_root=tmp_path / "graphify-out", parallel=False)
+
+
+def _targets(result: dict, source_label: str) -> set[str]:
+    source = next(n["id"] for n in result["nodes"] if n["label"] == source_label and n.get("source_file"))
+    return {e["target"] for e in result["edges"]
+            if e["relation"] == "references" and e["source"] == source}
+
+
+def _real(result: dict, label: str, source_file: str) -> str:
+    return next(n["id"] for n in result["nodes"]
+                if n["label"] == label and n.get("source_file") == source_file)
+
+
+def test_class_qualified_alias_does_not_bind_to_an_unrelated_field(tmp_path):
+    """The issue's `Clock::duration` -> field `duration` of a test stub."""
+    r = _run(tmp_path, {
+        "base/clock.h": "struct Clock { using duration = long; };\n"
+                        "struct W { Clock::duration d; };\n",
+        "tests/stub.cc": "namespace stub { struct S { int duration; }; }\n",
+    })
+    field = _real(r, "duration", "tests/stub.cc")
+    targets = _targets(r, "W")
+    assert field not in targets, "Clock::duration bound to an unrelated field"
+    stubs = [n for n in r["nodes"] if n["id"] in targets and n["label"] == "duration"]
+    assert len(stubs) == 1 and not stubs[0].get("source_file"), targets
+
+
+def test_qualified_name_does_not_bind_to_a_type_under_another_namespace(tmp_path):
+    r = _run(tmp_path, {
+        "a.cc": "namespace other { struct Conn { int fd; }; }\n",
+        "b.cc": "struct Use { net::Conn c; };\n",
+    })
+    assert _real(r, "Conn", "a.cc") not in _targets(r, "Use")
+
+
+def test_same_file_type_with_the_same_tail_under_another_qualifier_is_not_bound(tmp_path):
+    r = _run(tmp_path, {
+        "one.cc": "namespace a { struct duration { int x; }; }\n"
+                  "struct Clock { using duration = int; };\n"
+                  "struct W { Clock::duration d; a::duration e; };\n",
+    })
+    targets = _targets(r, "W")
+    local = _real(r, "duration", "one.cc")
+    # `a::duration` is still the local struct; `Clock::duration` is not it.
+    assert local in targets, targets
+    assert any(t != local for t in targets), "Clock::duration collapsed onto a::duration"
+
+
+def test_qualified_name_still_binds_to_its_own_definition_across_files(tmp_path):
+    r = _run(tmp_path, {
+        "net/conn.cc": "namespace outer { namespace net { struct Conn { int fd; }; } }\n",
+        "use.cc": "struct Use { net::Conn c; };\n"
+                  "struct Full { outer::net::Conn c; };\n",
+    })
+    conn = _real(r, "Conn", "net/conn.cc")
+    assert conn in _targets(r, "Use")
+    assert conn in _targets(r, "Full")
+
+
+def test_qualified_name_still_binds_in_the_same_file(tmp_path):
+    r = _run(tmp_path, {
+        "ns.cc": "namespace net { struct Conn { int fd; }; }\nstruct Use { net::Conn c; };\n",
+    })
+    assert _real(r, "Conn", "ns.cc") in _targets(r, "Use")
+
+
+def test_template_arguments_of_a_qualified_type_are_still_references(tmp_path):
+    r = _run(tmp_path, {
+        "a.cc": "struct HttpClient { int x; };\n",
+        "b.cc": "struct Pool { lib::Box<HttpClient> clients; };\n",
+    })
+    assert _real(r, "HttpClient", "a.cc") in _targets(r, "Pool")
