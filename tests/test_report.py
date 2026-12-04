@@ -434,3 +434,31 @@ def test_report_handles_null_and_short_surprise_source_files():
     )
     assert "- `0` --related_to--> `b`  [EXTRACTED]" in out
     assert "  only_one.py → " in out
+
+
+def test_report_handles_missing_or_null_god_nodes_and_token_cost():
+    import networkx as nx
+
+    G = nx.Graph()
+    G.add_edge("a", "b", relation="calls", confidence="EXTRACTED", confidence_score=1.0)
+    gods = [
+        None,
+        {"id": 0, "label": None, "degree": None},
+        {"id": "b", "degree": 3},
+        {"id": "c", "label": 0, "degree": 2},
+    ]
+    out = generate(
+        G,
+        {0: ["a", "b"]},
+        {0: 1.0},
+        {0: "Core"},
+        gods,
+        [],
+        {"total_files": 1, "total_words": 10},
+        {"input": None, "output": "bad"},
+        "./project",
+    )
+    assert "- Token cost: 0 input · 0 output" in out
+    assert "1. `0` - 0 edges" in out
+    assert "2. `b` - 3 edges" in out
+    assert "3. `0` - 2 edges" in out
