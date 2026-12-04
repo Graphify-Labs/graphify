@@ -3061,12 +3061,80 @@ def _collect_js_module_value_bindings(path: Path, root_node, source: bytes, fact
                     facts.js_module_value_aliases.add((path, alias, target))
 
 
+def _js_facts_for_chunk_task(
+    task: tuple[list[Path], dict[Path, _TsCallableScopeFacts], list[dict], bool],
+) -> tuple[_SymbolResolutionFacts, list[_SymbolUseFact]]:
+    """Pool task: the serial collector over one contiguous run of files."""
+    paths, ts_callable_scopes, raw_calls, collect_runtime_bindings = task
+    facts, member_facts = _SymbolResolutionFacts(), _SymbolResolutionFacts()
+    _collect_js_symbol_resolution_facts(
+        paths, facts, ts_callable_scopes=ts_callable_scopes, raw_calls=raw_calls,
+        collect_runtime_bindings=collect_runtime_bindings, member_facts=member_facts,
+    )
+    return facts, member_facts.uses
+
+
+def _js_facts_worker_init(language_overrides: dict[str, str]) -> None:
+    """Pool initializer: spawned workers start with no overrides or raised recursion limit."""
+    import gc
+
+    from graphify.extract import _raise_recursion_limit
+
+    set_language_overrides(language_overrides)
+    _raise_recursion_limit()
+    # A forked worker shares the parent's whole extraction heap. A cyclic
+    # collection walking it would write to every inherited object and copy
+    # those pages into the worker; none of it is garbage here.
+    gc.freeze()
+
+
+def _js_facts_parallel(
+    js_paths: list[Path],
+    ts_callable_scopes: dict[Path, _TsCallableScopeFacts],
+    scope_calls: dict[str, list[dict]],
+    collect_runtime_bindings: bool,
+    workers: int,
+) -> list[tuple[_SymbolResolutionFacts, list[_SymbolUseFact]]] | None:
+    """Per-chunk JS/TS facts via a process pool, in ``js_paths`` order."""
+    import concurrent.futures
+
+    try:
+        from graphify.extract import _spawn_cannot_reimport_main
+
+        if _spawn_cannot_reimport_main():
+            return None
+    except Exception:
+        pass
+    # Each task ships only its own files' scopes and scoped calls. The corpus-wide
+    # runtime-binding switch is decided here, not from a chunk's own scopes.
+    size = max(1, -(-len(js_paths) // (workers * 4)))
+    tasks = []
+    for start in range(0, len(js_paths), size):
+        chunk = js_paths[start:start + size]
+        tasks.append((
+            chunk,
+            {path: ts_callable_scopes[path] for path in chunk if path in ts_callable_scopes},
+            [call for name in dict.fromkeys(map(str, chunk)) for call in scope_calls.get(name, ())],
+            collect_runtime_bindings,
+        ))
+    try:
+        with concurrent.futures.ProcessPoolExecutor(
+            max_workers=workers,
+            initializer=_js_facts_worker_init,
+            initargs=(get_language_overrides(),),
+        ) as pool:
+            return list(pool.map(_js_facts_for_chunk_task, tasks))
+    except Exception:
+        return None
+
+
 def _collect_js_symbol_resolution_facts(
     paths: list[Path], facts: _SymbolResolutionFacts, *,
     ts_callable_scopes: dict[Path, _TsCallableScopeFacts] | None = None,
     raw_calls: list[dict] | None = None,
     exports_only: bool = False,
     collect_runtime_bindings: bool = False,
+    member_facts: _SymbolResolutionFacts | None = None,
 ) -> None:
     js_paths = [
         path for path in paths
@@ -3088,10 +3156,27 @@ def _collect_js_symbol_resolution_facts(
                     and not call.get("indirect")):
                 scope_calls.setdefault(source_file, []).append(call)
 
+    # Class-member uses follow all call uses, so every fact list keeps the serial order:
+    # chunks merge in path order, and the member uses of every chunk go last.
+    workers = 1
+    if not exports_only and member_facts is None:
+        workers = _fact_workers(len(js_paths), "GRAPHIFY_JS_FACT_WORKERS")
+    if workers > 1:
+        results = _js_facts_parallel(
+            js_paths, ts_callable_scopes, scope_calls, collect_runtime_bindings, workers,
+        )
+        if results is not None:
+            member_uses: list[_SymbolUseFact] = []
+            for chunk_facts, chunk_member_uses in results:
+                _extend_symbol_resolution_facts(facts, chunk_facts)
+                member_uses.extend(chunk_member_uses)
+            facts.uses.extend(member_uses)
+            return
+
     # One parse per file, dropped before the next: holding every file's source and syntax tree
-    # across the passes held the whole corpus (1.9 GB on Next.js). Class-member uses still follow
-    # all call uses, so every fact list keeps its order.
-    member_facts = _SymbolResolutionFacts()
+    # across the passes held the whole corpus (1.9 GB on Next.js).
+    defer_member_uses = member_facts is not None
+    member_facts = member_facts if member_facts is not None else _SymbolResolutionFacts()
     for path in js_paths:
         parsed = _parse_js_tree(path)
         if parsed is None:
@@ -3392,7 +3477,8 @@ def _collect_js_symbol_resolution_facts(
                 continue
             class_nid = _make_id(stem, class_name)
             _ts_walk_class_members(node, source, path, class_nid, member_facts)
-    facts.uses.extend(member_facts.uses)
+    if not defer_member_uses:
+        facts.uses.extend(member_facts.uses)
 
 def _parse_python_tree(path: Path):
     """Parse one Python file to ``(source, root_node)``, or ``None`` on any error.
@@ -3843,6 +3929,8 @@ def _extend_symbol_resolution_facts(
     facts.namespace_exports.extend(per_file.namespace_exports)
     facts.uses.extend(per_file.uses)
     facts.module_imports.extend(per_file.module_imports)
+    facts.js_module_value_aliases.update(per_file.js_module_value_aliases)
+    facts.js_module_function_lines.update(per_file.js_module_function_lines)
 
 
 def _collect_python_facts_for_path(
@@ -4017,12 +4105,19 @@ def _apply_python_import_bindings(
 # fan-out only pays for itself above a few hundred Python files. Below that the
 # serial pass is usually as fast or faster; measure with
 # GRAPHIFY_PY_FACT_WORKERS=<n> to force a worker count on a smaller corpus.
+# The JS/TS fan-out costs about the same per file, and shares this threshold
+# (GRAPHIFY_JS_FACT_WORKERS forces its count).
 _PY_FACTS_PARALLEL_MIN_FILES = 400
 
 
 def _python_fact_workers(n_files: int) -> int:
     """Worker count for the Python fact fan-out; 1 means "stay in this process"."""
-    raw = os.environ.get("GRAPHIFY_PY_FACT_WORKERS", "").strip()
+    return _fact_workers(n_files, "GRAPHIFY_PY_FACT_WORKERS")
+
+
+def _fact_workers(n_files: int, env_var: str) -> int:
+    """Worker count for a per-file fact fan-out; ``env_var`` forces a count."""
+    raw = os.environ.get(env_var, "").strip()
     if raw:
         try:
             forced = int(raw)
@@ -4033,6 +4128,10 @@ def _python_fact_workers(n_files: int) -> int:
     if n_files < _PY_FACTS_PARALLEL_MIN_FILES:
         return 1
     cpu = os.cpu_count() or 4
+    # The Windows git hooks export GRAPHIFY_MAX_WORKERS=1 to keep rebuilds in one process.
+    cap = os.environ.get("GRAPHIFY_MAX_WORKERS", "").strip()
+    if cap.isdigit() and int(cap) > 0:
+        cpu = min(cpu, int(cap))
     return max(1, min(cpu, n_files // 120))
 
 
