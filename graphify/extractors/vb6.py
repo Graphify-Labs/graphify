@@ -10,7 +10,7 @@ import re
 from pathlib import Path
 from typing import Any
 
-from graphify.extractors.base import _file_stem, _make_id, _read_text
+from graphify.extractors.base import _file_stem, _make_id, _read_source_bytes
 
 
 _NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
@@ -144,7 +144,7 @@ def extract_vb6(path: Path) -> dict:
     """Extract VB6 modules/classes and the code section of form files."""
     suffix = path.suffix.lower()
     try:
-        source = _read_text(path)
+        source = _read_source_bytes(path).decode("utf-8", errors="replace")
     except (OSError, UnicodeError) as exc:
         return {"nodes": [], "edges": [], "error": f"VB6 source read failed: {exc}"}
 
@@ -283,16 +283,22 @@ def extract_vb6(path: Path) -> dict:
                 add_edge(owner_id, member_id, "contains", line_number)
             continue
 
+        # Ignore quoted string contents so text such as "Foo(" is not a call.
+        scan_text = re.sub(r'"(?:[^"]|"")*"', '""', text)
         candidates: list[tuple[str, int]] = []
-        for match in _CALL_PAREN.finditer(text):
+        for match in _CALL_PAREN.finditer(scan_text):
             name = match.group(1)
             if name.casefold() not in _KEYWORDS:
                 candidates.append((name, 0))
-        bare = _CALL_BARE.match(text)
+        bare = _CALL_BARE.match(scan_text)
         if bare:
             name = bare.group(1)
-            if name.casefold() not in _KEYWORDS and "." not in text.split()[0]:
+            if name.casefold() not in _KEYWORDS and "." not in scan_text.split()[0]:
                 candidates.append((name, 1))
+        elif (bare_noargs := _CALL_BARE_NOARGS.match(scan_text)):
+            name = bare_noargs.group(1)
+            if name.casefold() not in _KEYWORDS and "." not in scan_text.split()[0]:
+                candidates.append((name, 0))
         seen_call_names: set[str] = set()
         for name, arity_hint in candidates:
             folded = name.casefold()
