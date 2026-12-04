@@ -3017,7 +3017,23 @@ def merge_raw_extraction(
                     prune_sources, _prune_root, new_sources
                 )
 
-    def _dropped(item: dict) -> bool:
+    def _isolated_sourceless(nodes_list: list, edges_list: list) -> set[str]:
+        linked_eps = {
+            norm
+            for e in edges_list if isinstance(e, dict)
+            for k in ("source", "from", "target", "to")
+            if isinstance(e.get(k), str)
+            for norm in (e[k], _normalize_id(e[k]))
+        }
+        return {
+            n["id"] for n in nodes_list
+            if isinstance(n, dict) and isinstance(n.get("id"), str)
+            and not n.get("source_file")
+            and n["id"] not in linked_eps
+            and _normalize_id(n["id"]) not in linked_eps
+        }
+
+    def _dropped(item: dict, *, apply_prune: bool = True) -> bool:
         if not isinstance(item, dict):
             return True
         sf = item.get("source_file")
@@ -3028,8 +3044,8 @@ def merge_raw_extraction(
         own = new_ast_sources if _is_ast_tier(item) else new_sem_sources
         if sf in own or _norm_source_file(sf, _eff_root) in own:
             return True  # re-extracted this run — replaced by the new chunk
-        if not sf:
-            return False  # unowned — carry forward
+        if not sf or not apply_prune:
+            return False  # unowned (or checking pre-prune tier state) — keep
         return _prune_hit(sf)
 
     # #3203: Check for unverified semantic shrink on re-extracted sources.
@@ -3056,11 +3072,51 @@ def merge_raw_extraction(
             if prior_count > 1 and fresh_count < prior_count:
                 unverified_semantic_shrink[canon_sf] = (prior_count, fresh_count)
 
-    new["nodes"] = [n for n in existing_nodes if not _dropped(n)] + list(new.get("nodes", []))
-    new["edges"] = [e for e in existing_edges if not _dropped(e)] + list(new.get("edges", []))
+    # Mirror build_merge's #4399 / #2807 orphan sweep: collect source-less stubs
+    # stranded by this re-extract or prune, while sparing nodes already isolated
+    # on disk, fresh isolated nodes emitted by new chunks, and hyperedge members.
+    spare_isolated = _isolated_sourceless(existing_nodes, existing_edges) | _isolated_sourceless(
+        list(new.get("nodes", [])), list(new.get("edges", []))
+    )
+    isolated_before_prune: set[str] = set()
+    if prune_sources:
+        pre_prune_nodes = [n for n in existing_nodes if not _dropped(n, apply_prune=False)]
+        pre_prune_edges = [e for e in existing_edges if not _dropped(e, apply_prune=False)]
+        isolated_before_prune = _isolated_sourceless(
+            pre_prune_nodes + list(new.get("nodes", [])),
+            pre_prune_edges + list(new.get("edges", [])),
+        )
+
+    merged_nodes = [n for n in existing_nodes if not _dropped(n)] + list(new.get("nodes", []))
+    merged_edges = [e for e in existing_edges if not _dropped(e)] + list(new.get("edges", []))
     carried_hyper = [he for he in existing_hyperedges if not _dropped(he)]
     if carried_hyper or new.get("hyperedges"):
         new["hyperedges"] = carried_hyper + list(new.get("hyperedges", []))
+
+    he_members = {
+        m for he in (new.get("hyperedges") or []) if isinstance(he, dict)
+        for m in (he.get("nodes") or he.get("members") or he.get("node_ids") or [])
+        if isinstance(m, str)
+    }
+    stranded = _isolated_sourceless(merged_nodes, merged_edges)
+    merged_nodes = [
+        n for n in merged_nodes
+        if not (
+            isinstance(n, dict)
+            and isinstance(n.get("id"), str)
+            and not n.get("source_file")
+            and n["id"] in stranded
+            and n["id"] not in spare_isolated
+            and n["id"] not in he_members
+            and (
+                n.get("file_type") == "code"
+                or _is_external_stub(n)
+                or (bool(prune_sources) and n["id"] not in isolated_before_prune)
+            )
+        )
+    ]
+    new["nodes"] = merged_nodes
+    new["edges"] = merged_edges
     if unverified_semantic_shrink:
         new["_unverified_semantic_shrink"] = unverified_semantic_shrink
     return new

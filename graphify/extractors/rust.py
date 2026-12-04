@@ -270,6 +270,173 @@ def _rust_use_bindings(
     return []
 
 
+def _parse_rust_source(source_path: Path):
+    """Parse ``source_path`` with tree-sitter-rust; return ``(root_node, source)`` or None."""
+    source = _read_source_bytes(source_path)
+    if source is None:
+        return None
+    try:
+        import tree_sitter_rust as tsrust
+        from tree_sitter import Language, Parser
+    except ImportError:
+        return None
+    tree = Parser(Language(tsrust.language())).parse(source)
+    return tree.root_node, source
+
+
+def _rust_ident_name(raw: str) -> str:
+    """Normalize a Rust identifier by stripping a leading ``r#`` raw-identifier prefix."""
+    text = raw.strip()
+    return text[2:] if text.startswith("r#") and len(text) > 2 else text
+
+
+def _rust_path_attr_value(attr_item, source: bytes) -> str | None:
+    """Return the string value of a ``#[path = "..."]`` attribute item, else None."""
+    attr = next((c for c in attr_item.named_children if c.type == "attribute"), None)
+    if attr is None:
+        return None
+    parts = [c for c in attr.named_children if not c.is_extra and c.type != "comment"]
+    if len(parts) != 2 or parts[0].type != "identifier" or _read_text(parts[0], source) != "path":
+        return None
+    val = parts[1]
+    if val.type not in ("string_literal", "raw_string_literal"):
+        return None
+    content = next((c for c in val.children if c.type == "string_content"), None)
+    if content is None:
+        return None
+    raw = _read_text(content, source).strip()
+    return raw or None
+
+
+def _external_mod_map(scope_node, source: bytes) -> dict[str, str | None]:
+    """Map external ``mod <name>;`` declarations directly in ``scope_node`` to ``#[path]`` values."""
+    declared: dict[str, str | None] = {}
+    pending_path: str | None = None
+    for child in scope_node.children:
+        if child.type == "attribute_item":
+            attr_path = _rust_path_attr_value(child, source)
+            if attr_path is not None:
+                pending_path = attr_path
+            continue
+        if child.is_extra or child.type in ("line_comment", "block_comment"):
+            continue
+        if child.type == "mod_item":
+            body = child.child_by_field_name("body")
+            name_node = child.child_by_field_name("name")
+            if body is None and name_node is not None:
+                name = _rust_ident_name(_read_text(name_node, source))
+                if name:
+                    declared[name] = pending_path
+            pending_path = None
+            continue
+        pending_path = None
+    return declared
+
+
+def _rust_declared_external_module_paths(source_path: Path) -> dict[str, str | None]:
+    """Return top-level external ``mod <name>;`` names mapped to optional ``#[path]`` values."""
+    parsed = _parse_rust_source(source_path)
+    if parsed is None:
+        return {}
+    root_node, source = parsed
+    return _external_mod_map(root_node, source)
+
+
+def _rust_declared_external_modules(source_path: Path) -> set[str]:
+    """Return top-level external ``mod <name>;`` names declared in a Rust file."""
+    return set(_rust_declared_external_module_paths(source_path))
+
+
+def _rust_use_path_facts(source_path: Path) -> list[dict]:
+    """Return path-resolution facts for each ``use`` binding in ``source_path``."""
+    parsed = _parse_rust_source(source_path)
+    if parsed is None:
+        return []
+    root_node, source = parsed
+    facts: list[dict] = []
+
+    def _emit_fact(
+        written: str,
+        path_info: dict | None,
+        scope_map: dict[str, str | None],
+        inline_chain: tuple[tuple[str, dict[str, str | None]], ...],
+    ) -> None:
+        if path_info is None:
+            return
+        module_name = _rust_use_module(written)
+        if not module_name:
+            return
+        placeholder_id = _make_id(module_name)
+        if not placeholder_id:
+            return
+        segments = list(path_info["segments"])
+        raw_path = path_info["written"].split(" as ", 1)[0].strip()
+        is_glob = raw_path == "*" or raw_path.endswith("::*")
+        is_self_binding = len(segments) > 1 and segments[-1] == "self"
+        if is_self_binding:
+            segments.pop()
+        facts.append({
+            "placeholder_id": placeholder_id,
+            "root": segments[0],
+            "segments": segments,
+            "absolute": path_info["absolute"],
+            "is_glob": is_glob,
+            "is_self_binding": is_self_binding,
+            "external_scope_mods": frozenset(scope_map),
+            "inline_mod_depth": len(inline_chain),
+            "inline_scope_chain": inline_chain,
+        })
+
+    def _visit(
+        node,
+        scope_map: dict[str, str | None],
+        inline_chain: tuple[tuple[str, dict[str, str | None]], ...],
+    ) -> None:
+        pending_path: str | None = None
+        for child in node.children:
+            if child.type == "attribute_item":
+                attr_path = _rust_path_attr_value(child, source)
+                if attr_path is not None:
+                    pending_path = attr_path
+                continue
+            if child.is_extra or child.type in ("line_comment", "block_comment"):
+                continue
+            cur_path = pending_path
+            pending_path = None
+            if child.type == "mod_item":
+                body = child.child_by_field_name("body")
+                name_node = child.child_by_field_name("name")
+                if body is not None and name_node is not None:
+                    dir_seg = (
+                        cur_path
+                        if cur_path is not None
+                        else _rust_ident_name(_read_text(name_node, source))
+                    )
+                    if dir_seg:
+                        inner_map = _external_mod_map(body, source)
+                        _visit(body, inner_map, (*inline_chain, (dir_seg, inner_map)))
+                continue
+            if child.type == "use_declaration":
+                arg = child.child_by_field_name("argument")
+                if arg is None:
+                    continue
+                if arg.type in ("use_list", "scoped_use_list"):
+                    for binding, _line in _rust_use_bindings(arg, source):
+                        info = _rust_use_path_info(binding)
+                        written = info["written"] if info is not None else binding
+                        _emit_fact(written, info, scope_map, inline_chain)
+                else:
+                    raw_use = _read_text(arg, source)
+                    info = _rust_use_path_info(raw_use)
+                    written = raw_use if info is None else info["written"]
+                    _emit_fact(written, info, scope_map, inline_chain)
+                continue
+            _visit(child, scope_map, inline_chain)
+
+    _visit(root_node, _external_mod_map(root_node, source), ())
+    return facts
+
+
 _RUST_TRAIT_METHOD_BLOCKLIST: frozenset[str] = frozenset({
     "new", "default", "parse", "from_str", "now", "clone", "into", "from",
     "to_string", "to_owned", "len", "is_empty", "iter", "next", "build",
