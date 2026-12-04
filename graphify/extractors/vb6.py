@@ -50,7 +50,10 @@ _KEYWORDS = {
     "erase", "open", "close", "print", "put", "get", "input", "line",
     "option", "attribute", "public", "private", "friend", "static",
     "function", "sub", "property", "declare", "type", "enum", "event",
-    "raiseevent", "implements", "event", "addressof", "call",
+    "raiseevent", "implements", "event", "addressof", "call", "else", "then",
+    "until", "to", "step", "as", "is", "not", "and", "or", "xor", "mod",
+    "byval", "byref", "optional", "paramarray", "nothing", "true", "false",
+    "me", "mybase", "myclass", "new", "stop",
 }
 
 
