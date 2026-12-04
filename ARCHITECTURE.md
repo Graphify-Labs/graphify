@@ -77,6 +77,11 @@ When an import target ID collides with a C-family header, an explicit target
 path takes priority. Unhinted native includes keep the header fallback. Other
 languages require a unique compatible file candidate before remapping.
 
+A resolved JS or TS stylesheet import or re-export uses the indexed CSS file
+when available. Otherwise, the dependency uses a source-less reference keyed
+by the portable stylesheet path, including its extension. Both graph writers
+preserve this identity without resolving it through code IDs or aliases.
+
 Hook rebuilds reconcile persisted sources against the current corpus even
 when no changed file is eligible for extraction. Changes to in-scope ignore
 files also refresh the eligible AST corpus so newly included files can enter
@@ -120,6 +125,9 @@ uses the indexed real file when it is present.
 Semantic cache writes can recover the source of an unattributed edge
 when both endpoints have unique provenance in the same file. Normal
 file scope and dangling-reference checks still apply.
+
+Semantic file-mention folding and saved-graph loss checks use a basename
+and path-suffix index. Ambiguous labels remain unresolved.
 
 ## Extraction output schema
 
@@ -214,10 +222,13 @@ Direct calls such as `deps.port.inspect()` also follow property declarations
 from an explicitly typed parameter. The path can cross inline object types,
 named object aliases and interfaces. Each annotation resolves in the file
 that declares it, including named imports resolved through re-exports.
-Optional properties require an explicit non-null assertion at the hop.
+An optional property needs a non-null assertion or optional access on that
+property's value, as in `deps.port?.inspect()` or `deps.config?.port.inspect()`.
+Optional invocation such as `deps.port.inspect?.()` guards only the method.
 An unshadowed `Pick` with literal keys permits only selected properties.
-Computed properties, unresolved types, and ambiguous declarations leave
-the call unlinked. AST cache schema 59 refreshes these receiver facts.
+Computed properties, optional access on the root parameter, unresolved types,
+and ambiguous declarations leave the call unlinked. AST cache schema 62
+refreshes cached callers with these receiver facts.
 
 TypeScript calls through local object destructuring such as
 `const { commitQueries, retire: finish } = owner; finish()` can also produce

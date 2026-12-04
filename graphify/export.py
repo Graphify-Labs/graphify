@@ -83,15 +83,22 @@ def backup_if_protected(out_dir: Path) -> "Path | None":
         # must fall through and retry the copy instead of reporting itself
         # complete forever (#3769). If content differs, overwrite the backup in
         # place — one folder per day, always the latest pre-overwrite state.
-        if backup_dir.exists() and (backup_dir / "graph.json").exists():
-            src_hash = hashlib.sha256(graph_src.read_bytes()).hexdigest()
-            bak_hash = hashlib.sha256((backup_dir / "graph.json").read_bytes()).hexdigest()
-            if src_hash == bak_hash and all(
-                (backup_dir / name).exists()
-                for name in _BACKUP_ARTIFACTS
-                if (out / name).exists()
+        bak_graph = backup_dir / "graph.json"
+        if backup_dir.exists() and bak_graph.exists():
+            if (
+                all(
+                    (backup_dir / name).exists()
+                    for name in _BACKUP_ARTIFACTS
+                    if (out / name).exists()
+                )
+                and graph_src.stat().st_size == bak_graph.stat().st_size
             ):
-                return backup_dir  # identical content, nothing to do
+                with graph_src.open("rb") as f_src, bak_graph.open("rb") as f_bak:
+                    if (
+                        hashlib.file_digest(f_src, "sha256").digest()
+                        == hashlib.file_digest(f_bak, "sha256").digest()
+                    ):
+                        return backup_dir  # identical content, nothing to do
         backup_dir.mkdir(parents=True, exist_ok=True)
         copied = 0
         failed: list[str] = []
@@ -130,7 +137,8 @@ def _obsidian_tag(name: str) -> str:
     an ASCII-only filter collapsed every non-Latin community label to
     underscores, so every note in that community carried the same tag.
     """
-    tag = re.sub(r"[^\w\-/]", "", name.replace(" ", "_"))
+    text = "" if name is None else str(name)
+    tag = re.sub(r"[^\w\-/]", "", text.replace(" ", "_"))
     if not tag.strip("_-/"):
         return "unnamed"          # label was punctuation only
     if tag.isdigit():
@@ -341,6 +349,40 @@ def existing_graph_node_counts_by_source(path: "str | Path"):
     return counts
 
 
+def _sanitize_non_finite_json(value: object) -> object:
+    """Replace non-finite floats (NaN/Inf/-Inf) with None so JSON output is RFC 8259 valid."""
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
+    if isinstance(value, list):
+        out = None
+        for idx, item in enumerate(value):
+            cleaned = _sanitize_non_finite_json(item)
+            if cleaned is not item:
+                if out is None:
+                    out = list(value[:idx])
+                out.append(cleaned)
+            elif out is not None:
+                out.append(item)
+        return out if out is not None else value
+    if isinstance(value, dict):
+        out = None
+        for k, v in value.items():
+            cleaned = _sanitize_non_finite_json(v)
+            if cleaned is not v:
+                if out is None:
+                    out = dict(value)
+                out[k] = cleaned
+        return out if out is not None else value
+    return value
+
+
+_JSON_SORT_ENCODER = json.JSONEncoder(
+    ensure_ascii=False,
+    sort_keys=True,
+    separators=(",", ":"),
+)
+
+
 def to_json(G: nx.Graph, communities: dict[int, list[str]], output_path: str, *, force: bool = False, built_at_commit: str | None = None, community_labels: dict[int, str] | None = None, original_links: "list[dict] | None" = None) -> bool:
     # Drop #3774 accounting before any write. Extract pops these first; every
     # other caller of to_json (the documented build_merge persist path) does not.
@@ -462,8 +504,7 @@ def to_json(G: nx.Graph, communities: dict[int, list[str]], output_path: str, *,
     except TypeError:
         data = json_graph.node_link_data(G)
 
-    def _json_sort_key(item: dict) -> str:
-        return json.dumps(item, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    _json_sort_key = _JSON_SORT_ENCODER.encode
 
     for node in data["nodes"]:
         cid = node_community.get(node["id"])
@@ -535,8 +576,10 @@ def to_json(G: nx.Graph, communities: dict[int, list[str]], output_path: str, *,
 
     _canonicalize_in_place(data["nodes"], ("id", "label"))
     _canonicalize_in_place(data["links"], ("source", "target", "relation"))
-    data["nodes"].sort(key=_json_sort_key)
-    data["links"].sort(key=_json_sort_key)
+    data["nodes"] = _sanitize_non_finite_json(data["nodes"])
+    data["links"] = _sanitize_non_finite_json(data["links"])
+    data["nodes"] = _sorted_by_json_key(data["nodes"], _json_sort_key)
+    data["links"] = _sorted_by_json_key(data["links"], _json_sort_key)
     if "hyperedges" not in getattr(G, "graph", {}):
         # Hardening (#2485): a graph with NO hyperedges key at all was built by
         # a path that never engaged hyperedge metadata — distinct from an
@@ -568,11 +611,15 @@ def to_json(G: nx.Graph, communities: dict[int, list[str]], output_path: str, *,
                 f"extraction if this is unexpected.",
                 file=sys.stderr,
             )
-    hyperedges = sorted(getattr(G, "graph", {}).get("hyperedges", []), key=_json_sort_key)
+    raw_hyperedges = _sanitize_non_finite_json(getattr(G, "graph", {}).get("hyperedges", []))
+    hyperedges = sorted(raw_hyperedges, key=_json_sort_key) if isinstance(raw_hyperedges, list) else []
     if isinstance(data.get("graph"), dict) and "hyperedges" in data["graph"]:
         data["graph"]["hyperedges"] = hyperedges
     data["hyperedges"] = hyperedges
     graph_metadata = data.setdefault("graph", {})
+    if isinstance(graph_metadata, dict):
+        graph_metadata = _sanitize_non_finite_json(graph_metadata)
+        data["graph"] = graph_metadata
     graph_metadata["schema_version"] = GRAPH_SCHEMA_VERSION
     graphify_version = _graphify_version()
     if graphify_version is not None:
@@ -583,10 +630,80 @@ def to_json(G: nx.Graph, communities: dict[int, list[str]], output_path: str, *,
     commit = built_at_commit if built_at_commit is not None else _git_head(Path(output_path).resolve().parent)
     if commit:
         data["built_at_commit"] = commit
-    from graphify.paths import write_json_atomic
-    # Atomic write: a crash/ENOSPC mid-write must not truncate a good graph.json.
-    write_json_atomic(output_path, data, compact=True)
+    # Atomic write, but with the two big item lists serialised one item at a time
+    # by the C one-shot encoder: json.dump() streams through the pure-Python
+    # _make_iterencode (it is not a one-shot encode), which is ~2x slower per byte
+    # and is the single largest cost of this phase on a 367 MB graph. The bytes are
+    # identical — same encoder settings, same insertion order, same item objects.
+    _write_graph_json_atomic(output_path, data)
     return True
+
+
+def _sorted_by_json_key(items: list[dict], key) -> list[dict]:
+    """``items.sort(key=key)`` without keeping a second full copy.
+
+    The key list is what the sort needs anyway; reordering by index keeps the
+    peak at one key list plus one index list instead of a tuple per item.
+    """
+    keys = [key(item) for item in items]
+    order = sorted(range(len(keys)), key=keys.__getitem__)
+    return [items[i] for i in order]
+
+
+# Items per write() call when streaming a graph's node/link arrays. Small enough
+# that the transient JSON text stays a few MB on a 367 MB graph.
+_JSON_WRITE_CHUNK = 2048
+
+
+def _write_graph_json_atomic(output_path: str, data: dict) -> None:
+    """Byte-identical replacement for ``write_json_atomic(..., compact=True)``.
+
+    ``json.dump(obj, f, separators=(",", ":"))`` cannot use the C encoder (the
+    one-shot path is only taken by ``dumps``/``encode``), so a large graph pays
+    the pure-Python iterator for every node and edge. Here the two item lists are
+    written with ``json.dumps`` per item, which is the same encoders
+    (``encode_basestring_ascii`` for ``ensure_ascii=True``), the same separators
+    and the same insertion order, so the file's bytes are unchanged.
+    """
+    from graphify.paths import _atomic_replace
+
+    def _dump_item(item: dict) -> str:
+        return json.dumps(item, ensure_ascii=True, separators=(",", ":"))
+
+    def _write_items(f, items: list[dict]) -> None:
+        f.write("[")
+        first = True
+        chunk: list[str] = []
+        for item in items:
+            chunk.append(_dump_item(item))
+            if len(chunk) >= _JSON_WRITE_CHUNK:
+                text = ",".join(chunk)
+                f.write(text if first else "," + text)
+                first = False
+                chunk.clear()
+        if chunk:
+            text = ",".join(chunk)
+            f.write(text if first else "," + text)
+        f.write("]")
+
+    def _write(f) -> None:
+        f.write("{")
+        first = True
+        for key, value in data.items():
+            if not first:
+                f.write(",")
+            first = False
+            f.write(json.dumps(key, ensure_ascii=True))
+            f.write(":")
+            if key == "nodes" and isinstance(value, list):
+                _write_items(f, value)
+            elif key == "links" and isinstance(value, list):
+                _write_items(f, value)
+            else:
+                f.write(json.dumps(value, ensure_ascii=True, separators=(",", ":")))
+        f.write("}")
+
+    _atomic_replace(output_path, _write)
 
 
 def prune_dangling_edges(graph_data: dict) -> tuple[dict, int]:
@@ -827,6 +944,11 @@ def _adopt_pre_manifest_notes(out: Path) -> set[str]:
     return {p.name for p in candidates if _is_graphify_note(p)}
 
 
+_OBSIDIAN_UNSAFE_RE = re.compile(r'[\\/*?:"<>|#^[\]]')
+_OBSIDIAN_MD_EXT_RE = re.compile(r"\.(md|mdx|qmd|markdown)$", flags=re.IGNORECASE)
+_OBSIDIAN_WORD_RE = re.compile(r"\w", flags=re.UNICODE)
+
+
 def _obsidian_safe_stem(label: str, limit: int = 200) -> str:
     """Filename stem for an Obsidian note / canvas card from a node label.
 
@@ -836,8 +958,7 @@ def _obsidian_safe_stem(label: str, limit: int = 200) -> str:
     would be written but invisible in the UI (#2205). The ``dot-`` prefix keeps
     the name recognizable; H1 / frontmatter still carry the true label.
     """
-    cleaned = re.sub(
-        r'[\\/*?:"<>|#^[\]]',
+    cleaned = _OBSIDIAN_UNSAFE_RE.sub(
         "",
         # CR/LF were already folded to spaces here; every other C0 control now
         # goes the same way. They are not merely awkward in a filename — Windows
@@ -845,19 +966,19 @@ def _obsidian_safe_stem(label: str, limit: int = 200) -> str:
         # rather than spoiling one note (#2897).
         _CONTROL_TO_SPACE_RE.sub(" ", str(label or "")),
     ).strip()
-    cleaned = re.sub(r"\.(md|mdx|qmd|markdown)$", "", cleaned, flags=re.IGNORECASE)
+    cleaned = _OBSIDIAN_MD_EXT_RE.sub("", cleaned)
     # Obsidian treats a leading-dot filename as a hidden file (#2205). Only
     # prefix when something nameable remains after the dots: an all-dots label
     # like "..." would otherwise become the meaningless stem "dot-" instead of
     # falling through to the "unnamed" guard below (#1409).
-    if cleaned.startswith(".") and re.search(r"\w", cleaned.lstrip("."), flags=re.UNICODE):
+    if cleaned.startswith(".") and _OBSIDIAN_WORD_RE.search(cleaned.lstrip(".")):
         cleaned = "dot-" + cleaned.lstrip(".")
     # A stem of only punctuation (e.g. "@", "*", "#") survives the unsafe-char
     # strip above but is empty once a downstream tool re-slugs on word chars
     # (e.g. qmd's handelize() reduces "@" -> "" and raises, aborting the whole
     # `qmd update`). Require at least one word char; else fall back so we never
     # emit a "@.md"-style filename. (#1409)
-    if not re.search(r"\w", cleaned, flags=re.UNICODE):
+    if not _OBSIDIAN_WORD_RE.search(cleaned):
         return "unnamed"
     return _cap_filename(cleaned, limit)
 
@@ -970,13 +1091,13 @@ def to_obsidian(
     # Helper: compute dominant confidence for a node across all its edges
     def _dominant_confidence(node_id: str) -> str:
         confs = Counter(
-            edata.get("confidence", "EXTRACTED")
+            edata.get("confidence") or "EXTRACTED"
             for _, _, edata in G.edges(node_id, data=True)
         )
         if isinstance(G, nx.DiGraph):
             # Outgoing edges already include this node's self-loops.
             confs.update(
-                edata.get("confidence", "EXTRACTED")
+                edata.get("confidence") or "EXTRACTED"
                 for source, _, edata in G.in_edges(node_id, data=True)
                 if source != node_id
             )
@@ -1537,6 +1658,32 @@ def to_graphml(
                 pass
 
 
+def _layout_graph_for_svg(G: nx.Graph) -> nx.Graph:
+    """Return *G* untouched when edge weights are valid finite numbers, else a weighted copy."""
+    needs_copy = False
+    for _, _, data in G.edges(data=True):
+        if "weight" not in data:
+            continue
+        raw = data["weight"]
+        if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+            needs_copy = True
+            break
+        try:
+            if not math.isfinite(float(raw)):
+                needs_copy = True
+                break
+        except (TypeError, ValueError, OverflowError):
+            needs_copy = True
+            break
+    if not needs_copy:
+        return G
+    safe = nx.MultiGraph() if G.is_multigraph() else (nx.DiGraph() if G.is_directed() else nx.Graph())
+    safe.add_nodes_from(G.nodes())
+    for u, v, data in G.edges(data=True):
+        safe.add_edge(u, v, weight=_valid_canvas_weight(data.get("weight", 1.0)))
+    return safe
+
+
 def to_svg(
     G: nx.Graph,
     communities: dict[int, list[str]],
@@ -1565,7 +1712,8 @@ def to_svg(
     ax.set_facecolor("#1a1a2e")
     ax.axis("off")
 
-    pos = nx.spring_layout(G, seed=42, k=2.0 / (G.number_of_nodes() ** 0.5 + 1))
+    layout_g = _layout_graph_for_svg(G)
+    pos = nx.spring_layout(layout_g, seed=42, k=2.0 / (G.number_of_nodes() ** 0.5 + 1))
 
     degree = dict(G.degree())
     max_deg = max(degree.values(), default=1) or 1
@@ -1592,13 +1740,18 @@ def to_svg(
 
     # Legend
     if community_labels:
-        patches = [
-            mpatches.Patch(
-                color=COMMUNITY_COLORS[cid % len(COMMUNITY_COLORS)],
-                label=_strip_xml_illegal(f"{label} ({len(communities.get(cid, []))})"),
+        patches = []
+        for cid, label in sorted(community_labels.items(), key=lambda kv: str(kv[0])):
+            color_idx = cid if isinstance(cid, int) else 0
+            label_text = label if isinstance(label, str) and label else str(label if label is not None else cid)
+            members = communities.get(cid, [])
+            count = len(members) if isinstance(members, (list, tuple, set)) else 0
+            patches.append(
+                mpatches.Patch(
+                    color=COMMUNITY_COLORS[color_idx % len(COMMUNITY_COLORS)],
+                    label=_strip_xml_illegal(f"{label_text} ({count})"),
+                )
             )
-            for cid, label in sorted(community_labels.items())
-        ]
         ax.legend(handles=patches, loc="upper left", framealpha=0.7,
                   facecolor="#2a2a4e", labelcolor="white", fontsize=8)
 
