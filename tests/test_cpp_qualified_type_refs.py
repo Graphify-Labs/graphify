@@ -98,3 +98,25 @@ def test_template_arguments_of_a_qualified_type_are_still_references(tmp_path):
         "b.cc": "struct Pool { lib::Box<HttpClient> clients; };\n",
     })
     assert _real(r, "HttpClient", "a.cc") in _targets(r, "Pool")
+
+
+def test_qualifiers_that_slug_alike_keep_separate_stubs(tmp_path):
+    """`a_b::X` and `a::b::X` (and `A::x` / `a::X`) slug to the same id; each
+    reference must still bind to its own definition, not share one stub."""
+    r = _run(tmp_path, {
+        "flat.cc": "namespace a_b { struct X { int i; }; }\n",
+        "nested.cc": "namespace a { namespace b { struct X { int j; }; } }\n",
+        "use.cc": "struct U1 { a_b::X x; };\nstruct U2 { a::b::X y; };\n",
+    })
+    by_qualified = {n.get("_cpp_qualified"): n["id"] for n in r["nodes"] if n.get("label") == "X" and n.get("source_file")}
+    assert by_qualified["a_b::X"] in _targets(r, "U1")
+    assert by_qualified["a::b::X"] in _targets(r, "U2")
+    assert by_qualified["a::b::X"] not in _targets(r, "U1")
+    assert by_qualified["a_b::X"] not in _targets(r, "U2")
+
+
+def test_qualified_stubs_differing_only_in_case_stay_apart(tmp_path):
+    r = _run(tmp_path, {
+        "use.cc": "struct U1 { Lib::item a; };\nstruct U2 { lib::Item b; };\n",
+    })
+    assert _targets(r, "U1").isdisjoint(_targets(r, "U2"))

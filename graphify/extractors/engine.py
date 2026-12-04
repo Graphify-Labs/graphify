@@ -9695,7 +9695,14 @@ def _extract_generic(
             # Not declared in this file: a stub of its own that remembers the
             # qualifier, so the rewire only binds it to `...::Clock::duration`,
             # never to an unrelated bare `duration` (#5219).
-            q_nid = _make_id("cpp_qualified", name.qualifier.replace("::", "_"), str(name))
+            # The slug alone folds `::`, `_` and case (`a::b::X`, `a_b::X` and
+            # `A::B::x` all slug alike), so a digest of the exact written path
+            # keeps each qualified name on a stub of its own.
+            exact = f"{name.qualifier}::{name}"
+            q_nid = _make_id(
+                "cpp_qualified", name.qualifier.replace("::", "_"), str(name),
+                hashlib.sha1(exact.encode("utf-8")).hexdigest()[:8],
+            )
             if q_nid not in seen_ids:
                 seen_ids.add(q_nid)
                 nodes.append({
