@@ -3372,8 +3372,10 @@ def _rebuild_code_inner(
                     # File was deleted or renamed away inside the watched root.
                     # Evict preserved nodes that still claim this source path.
                     _add_deleted_source(deleted_in_root)
+            from graphify.extractors.blade import refresh_blade_paths
             from graphify.extractors.terraform import refresh_terraform_paths
             wanted = refresh_terraform_paths(wanted, code_files, changed_paths)
+            wanted = refresh_blade_paths(wanted, code_files, changed_paths)
             # Ignore changes can introduce sources absent from the prior graph.
             # Cached extraction still avoids reparsing unchanged ASTs.
             if ignore_rules_changed:
