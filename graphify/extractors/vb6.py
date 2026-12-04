@@ -60,7 +60,8 @@ _KEYWORDS = {
 def is_vb6_class_file(data: bytes) -> bool:
     """High-confidence .cls discriminator; Apex/ObjectScript remain untouched."""
     head = data[:256 * 1024].decode("latin-1", errors="ignore").lstrip("\ufeffï»¿")
-    return bool(_CLASS_HEADER.search(head) and _VB_NAME.search(head))
+    first_line = next((line.strip() for line in head.splitlines() if line.strip()), "")
+    return first_line.casefold() == "version 1.0 class" and bool(_VB_NAME.search(head))
 
 
 def _logical_lines(source: str) -> list[tuple[int, str]]:
