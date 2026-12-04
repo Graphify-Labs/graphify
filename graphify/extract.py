@@ -15039,11 +15039,25 @@ def extract(
 
     # A Rust `use` group keeps one edge per binding; its v8 edge only served the calls above.
     all_edges[:] = [e for e in all_edges if not e.pop("_rust_use_group", False)]
+    # A `use crate::m::f;` edge still pointing at its bare item placeholder
+    # (`f`) after the resolution pass above never found `m`'s file this run.
+    # An incremental rebuild later that adds exactly that file needs this
+    # path to widen out to this edge's own importer (#5725), since a bare
+    # item placeholder never otherwise carries its module name. Keep
+    # `_rust_use_module_path` on such an edge instead of stripping it
+    # unconditionally; a RESOLVED edge (real node id as its target) has
+    # nothing left to widen toward, so it is stripped as before.
+    # resolution_nodes, not all_nodes: on an incremental run the latter holds
+    # only this run's changed files, so a target already resolved to a node
+    # from the UNCHANGED corpus would otherwise look unresolved and keep the
+    # path info forever.
+    resolved_ids = {n["id"] for n in resolution_nodes if isinstance(n.get("id"), str) and n.get("source_file")}
     for e in all_edges:
         e.pop("_rust_use_binding", None)
         e.pop("_rust_use_name", None)
         e.pop("_rust_pub_use", None)
-        e.pop("_rust_use_module_path", None)
+        if e.get("target") in resolved_ids:
+            e.pop("_rust_use_module_path", None)
     for n in all_nodes:
         n.pop("_rust_use_roots", None)
 
