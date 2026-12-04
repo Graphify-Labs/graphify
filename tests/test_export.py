@@ -2183,3 +2183,30 @@ def test_backup_if_protected_streams_hashes_and_prechecks_size_and_artifacts(tmp
     backup_if_protected(out)
     assert (bdir / "graph.json").read_text(encoding="utf-8") == '{"nodes": [{"id": "a"}]}'
     assert digest_calls == 0
+
+
+def test_to_json_fuses_non_finite_sanitization_into_canonicalize(tmp_path, monkeypatch):
+    import json
+    import graphify.export as export_mod
+
+    G = make_graph()
+    for u, v, d in G.edges(data=True):
+        d["weight"] = float("nan")
+        break
+    communities = cluster(G)
+
+    sanitize_calls = 0
+    real_sanitize = export_mod._sanitize_non_finite_json
+
+    def _spy_sanitize(val):
+        nonlocal sanitize_calls
+        sanitize_calls += 1
+        return real_sanitize(val)
+
+    monkeypatch.setattr(export_mod, "_sanitize_non_finite_json", _spy_sanitize)
+    out = tmp_path / "fused.json"
+    assert to_json(G, communities, str(out)) is True
+    # Only the top-level hyperedges and graph metadata calls should remain (nodes/links are sanitized inline).
+    assert sanitize_calls == 2
+    parsed = json.loads(out.read_text(encoding="utf-8"))
+    assert any(link["weight"] is None for link in parsed["links"])
