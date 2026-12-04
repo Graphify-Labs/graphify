@@ -102,13 +102,62 @@ Then:
 $(cat graphify-out/.graphify_python) -c "
 import json
 from pathlib import Path
-from graphify.build import build_merge
+from graphify.build import build_merge, _fold_node_aliases
 from graphify.detect import save_manifest
 
 # Load new extraction and incremental state
 new_extraction = json.loads(Path('graphify-out/.graphify_extract.json').read_text(encoding=\"utf-8\"))
 incremental = json.loads(Path('graphify-out/.graphify_incremental.json').read_text(encoding=\"utf-8\"))
 INPUT_PATH = Path('graphify-out/.graphify_root').read_text(encoding=\"utf-8-sig\").strip()
+
+# Heal legacy node field aliases (name -> label, file/path/filepath/src ->
+# source_file) up front, explicitly, rather than relying on build_merge()'s own
+# dedup-path fold as a side effect. build_merge mutates new_extraction's node
+# dicts in place as part of its dedup pass (ids coerced to str, source_file
+# aliases folded, paths relativized), and the manifest stamping below used to
+# run after that call specifically to read the healed source_file values —
+# which only worked by accident, and would silently stop stamping alias-only
+# nodes if dedup were ever skipped. Folding here makes the healing this run
+# depends on explicit, so stamping no longer depends on build_merge's internal
+# behavior at all (#2865).
+for _n in new_extraction.get('nodes', []):
+    if isinstance(_n, dict):
+        _fold_node_aliases(_n)
+
+# Save manifest so next --update diffs against today's state, not the prior
+# run's baseline (prevents ghost-node reports on subsequent updates). Computed
+# from new_extraction BEFORE build_merge() runs below, now that the alias fold
+# above means this no longer needs build_merge's own in-place mutation to see
+# a healed source_file. root= matches the build_merge call below so the
+# manifest keys stay relative to the scan root — portable across
+# clones/machines, so --update keeps matching cached files instead of missing
+# every one after a move (#1417).
+#
+# Only stamp semantic files (docs/papers/images) that ACTUALLY produced output
+# THIS run: a changed doc whose chunk failed must stay unstamped so the next
+# --update re-queues it, otherwise it is marked done and its content is lost
+# forever (#2015). Mirrors the library extract path (cli._stamped_manifest_files
+# + clear_semantic + scan_corpus).
+from graphify.cli import _stamped_manifest_files
+# A file a subagent only partly read (Step B3.5 lists it) DID produce output, so the
+# filter alone would stamp it and the next --update would never re-queue it. Pass the
+# list as Step 9 does after a full build, so it stays unstamped and is retried (#2225, #4807).
+# Leave the list on disk: Step 9 reads it too if it runs after the update.
+_pf = Path('graphify-out/.graphify_partial.txt')
+_partial = {l.strip() for l in _pf.read_text(encoding='utf-8').splitlines() if l.strip()} if _pf.exists() else set()
+_manifest_files = _stamped_manifest_files(incremental['files'], new_extraction, Path(INPUT_PATH), partial_source_files=_partial)
+# Changed semantic files dispatched this run but NOT stamped had their chunk fail
+# or be omitted; clear any stale semantic_hash so they are re-queued (#1948).
+_sem_types = ('document', 'paper', 'image')
+_dispatched = {f for t, fl in incremental.get('new_files', {}).items() if t in _sem_types for f in fl}
+_stamped = {f for fl in _manifest_files.values() for f in fl}
+_cleared = _dispatched - _stamped
+# scan_corpus = the RAW full corpus so in-root files newly excluded since last run
+# are dropped rather than masquerading as deletions; untouched rows preserved (#1908).
+_scan = {f for fl in incremental['files'].values() for f in fl}
+save_manifest(_manifest_files, root=INPUT_PATH, scan_corpus=_scan, clear_semantic=_cleared or None)
+print('[graphify update] Manifest saved.')
+
 deleted = list(incremental.get('deleted_files', []))
 # prune_sources is ONLY for genuinely DELETED files. Changed/re-extracted files are
 # handled by build_merge's replace-on-re-extract (#1344): every source_file in
@@ -153,38 +202,6 @@ merged_out = {
 }
 Path('graphify-out/.graphify_extract.json').write_text(json.dumps(merged_out, ensure_ascii=False), encoding=\"utf-8\")
 print(f'[graphify update] Merged extraction written ({len(merged_out[\"nodes\"])} nodes, {len(merged_out[\"edges\"])} edges)')
-
-# Save manifest so next --update diffs against today's state, not the
-# prior run's baseline (prevents ghost-node reports on subsequent updates).
-# root= matches the build_merge call above so the manifest keys stay relative to
-# the scan root — portable across clones/machines, so --update keeps matching
-# cached files instead of missing every one after a move (#1417).
-#
-# Only stamp semantic files (docs/papers/images) that ACTUALLY produced output
-# THIS run (new_extraction is this run's fresh extraction, read above before the
-# merge overwrote the file): a changed doc whose chunk failed must stay unstamped
-# so the next --update re-queues it, otherwise it is marked done and its content
-# is lost forever (#2015). Mirrors the library extract path
-# (cli._stamped_manifest_files + clear_semantic + scan_corpus).
-from graphify.cli import _stamped_manifest_files
-# A file a subagent only partly read (Step B3.5 lists it) DID produce output, so the
-# filter alone would stamp it and the next --update would never re-queue it. Pass the
-# list as Step 9 does after a full build, so it stays unstamped and is retried (#2225, #4807).
-# Leave the list on disk: Step 9 reads it too if it runs after the update.
-_pf = Path('graphify-out/.graphify_partial.txt')
-_partial = {l.strip() for l in _pf.read_text(encoding='utf-8').splitlines() if l.strip()} if _pf.exists() else set()
-_manifest_files = _stamped_manifest_files(incremental['files'], new_extraction, Path(INPUT_PATH), partial_source_files=_partial)
-# Changed semantic files dispatched this run but NOT stamped had their chunk fail
-# or be omitted; clear any stale semantic_hash so they are re-queued (#1948).
-_sem_types = ('document', 'paper', 'image')
-_dispatched = {f for t, fl in incremental.get('new_files', {}).items() if t in _sem_types for f in fl}
-_stamped = {f for fl in _manifest_files.values() for f in fl}
-_cleared = _dispatched - _stamped
-# scan_corpus = the RAW full corpus so in-root files newly excluded since last run
-# are dropped rather than masquerading as deletions; untouched rows preserved (#1908).
-_scan = {f for fl in incremental['files'].values() for f in fl}
-save_manifest(_manifest_files, root=INPUT_PATH, scan_corpus=_scan, clear_semantic=_cleared or None)
-print('[graphify update] Manifest saved.')
 "
 ```
 
