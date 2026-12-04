@@ -35,7 +35,7 @@ _MODULE_DECL = re.compile(
     re.I,
 )
 _MODULE_VAR = re.compile(
-    r"^\s*(Public|Private|Friend|Global)\s+([A-Za-z_]\w*)\s*(?:\([^)]*\))?\s+As\b",
+    r"^\s*(Public|Private|Friend|Global)\s+([A-Za-z_]\w*)\s*(?:\([^)]*\))?(?:\s+As\b.*)?$",
     re.I,
 )
 _CALL_PAREN = re.compile(r"(?<![.\w])([A-Za-z_]\w*)\s*\(")
