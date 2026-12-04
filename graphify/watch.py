@@ -381,6 +381,39 @@ _DIRECTORY_MODULE_STEMS = frozenset({"index", "__init__", "mod"})
 _TS_DECLARATION_SUFFIXES = frozenset({".ts", ".mts", ".cts"})
 
 
+def _corpus_and_placeholders(
+    targets: list[Path],
+    code_files: list[Path],
+    stored_nodes: list[dict],
+    identity: "Callable[[str], str | None]",
+    exclude: "set[Path]",
+) -> tuple[dict[str, Path], set[str], set[str], set[str]]:
+    """Return ``(corpus, stored_sources, placeholders, target_keys)`` keyed by identity."""
+    corpus: dict[str, Path] = {}
+    for path in code_files:
+        absolute = Path(os.path.abspath(path))
+        if absolute in exclude or not absolute.is_file():
+            continue
+        key = identity(str(absolute))
+        if key:
+            corpus[key] = absolute
+
+    stored_sources: set[str] = set()
+    placeholders: set[str] = set()
+    for node in stored_nodes:
+        nid = node.get("id")
+        if not isinstance(nid, str) or not nid:
+            continue
+        source = identity(str(node.get("source_file"))) if node.get("source_file") else None
+        if source:
+            stored_sources.add(source)
+        else:
+            placeholders.add(nid)
+
+    have = {key for p in targets if (key := identity(str(p)))}
+    return corpus, stored_sources, placeholders, have
+
+
 def _added_import_partners(
     targets: list[Path],
     code_files: list[Path],
@@ -409,28 +442,9 @@ def _added_import_partners(
     from graphify.build import _is_ast_tier
     from graphify.ids import make_id
 
-    corpus: dict[str, Path] = {}
-    for path in code_files:
-        absolute = Path(os.path.abspath(path))
-        if absolute in exclude or not absolute.is_file():
-            continue
-        key = identity(str(absolute))
-        if key:
-            corpus[key] = absolute
-
-    stored_sources: set[str] = set()
-    placeholders: set[str] = set()
-    for node in stored_nodes:
-        nid = node.get("id")
-        if not isinstance(nid, str) or not nid:
-            continue
-        source = identity(str(node.get("source_file"))) if node.get("source_file") else None
-        if source:
-            stored_sources.add(source)
-        else:
-            placeholders.add(nid)
-
-    have = {key for p in targets if (key := identity(str(p)))}
+    corpus, stored_sources, placeholders, have = _corpus_and_placeholders(
+        targets, code_files, stored_nodes, identity, exclude,
+    )
     names: set[str] = set()
     for key in have - stored_sources:
         path = Path(key)
@@ -460,6 +474,346 @@ def _added_import_partners(
         if owner and owner not in have and owner in corpus:
             partners.add(owner)
     return [corpus[key] for key in sorted(partners)]
+
+
+def _is_under_root(path: Path, root_abs: Path) -> bool:
+    """Return True when ``path`` is ``root_abs`` or nested beneath it."""
+    try:
+        path.relative_to(root_abs)
+        return True
+    except ValueError:
+        return False
+
+
+def _join_safe_rel(base: Path, segments: list[str]) -> Path | None:
+    """Resolve safe relative ``#[path]`` or inline-mod path segments under ``base``."""
+    parts: list[str] = []
+    for seg in segments:
+        if is_absolute_any_platform(seg):
+            return None
+        for piece in seg.replace("\\", "/").split("/"):
+            if piece and piece != ".":
+                parts.append(piece)
+    return base.joinpath(*parts) if parts else None
+
+
+class _RustModuleResolver:
+    """Resolve Rust ``use`` module chains strictly against workspace files and declared mods."""
+
+    def __init__(
+        self,
+        rust_corpus: dict[str, Path],
+        identity: "Callable[[str], str | None]",
+        root_abs: Path,
+        package_name_fn: "Callable[[Path], str | None]",
+        declared_fn: "Callable[[Path], dict[str, str | None]]",
+        ident_fn: "Callable[[str], str]",
+    ) -> None:
+        self._corpus = rust_corpus
+        self._identity = identity
+        self._root_abs = root_abs
+        self._package_name = package_name_fn
+        self._declared_fn = declared_fn
+        self._ident = ident_fn
+        self._manifest_pkg: dict[Path, str | None] = {}
+        self._declared_cache: dict[Path, dict[str, str | None]] = {}
+        self._parent_cache: dict[Path, Path | None] = {}
+        self._workspace_crates = self._build_workspace_crates()
+
+    @staticmethod
+    def _mod_base(parent: Path) -> Path:
+        if parent.name in ("lib.rs", "main.rs", "mod.rs"):
+            return parent.parent
+        return parent.parent / parent.stem
+
+    def crate_of(self, path: Path) -> tuple[Path | None, str | None]:
+        """Return ``(pkg_dir, normalized_package_name)`` for the enclosing ``Cargo.toml``."""
+        cur = path.parent
+        while _is_under_root(cur, self._root_abs):
+            manifest = cur / "Cargo.toml"
+            if manifest.is_file():
+                if manifest not in self._manifest_pkg:
+                    self._manifest_pkg[manifest] = self._package_name(manifest)
+                pkg = self._manifest_pkg[manifest]
+                if pkg is not None:
+                    return cur, pkg
+            if cur == self._root_abs or cur.parent == cur:
+                break
+            cur = cur.parent
+        return None, None
+
+    def _build_workspace_crates(self) -> dict[str, Path]:
+        crates: dict[str, Path] = {}
+        ambiguous: set[str] = set()
+        for rs_path in self._corpus.values():
+            if rs_path.name != "lib.rs":
+                continue
+            pkg_dir, pkg_name = self.crate_of(rs_path)
+            if not pkg_name or pkg_dir is None:
+                continue
+            if rs_path not in (pkg_dir / "src" / "lib.rs", pkg_dir / "lib.rs"):
+                continue
+            if pkg_name in crates and crates[pkg_name] != rs_path:
+                ambiguous.add(pkg_name)
+            else:
+                crates[pkg_name] = rs_path
+        for name in ambiguous:
+            crates.pop(name, None)
+        return crates
+
+    def _declared_map(self, path: Path) -> dict[str, str | None]:
+        if path not in self._declared_cache:
+            self._declared_cache[path] = self._declared_fn(path)
+        return self._declared_cache[path]
+
+    def _resolve_from_dir(
+        self,
+        base: Path,
+        mod_name: str,
+        declared_map: dict[str, str | None],
+    ) -> tuple[str, Path] | None:
+        clean_mod = self._ident(mod_name)
+        if clean_mod in declared_map:
+            path_override = declared_map[clean_mod]
+        elif mod_name in declared_map:
+            path_override = declared_map[mod_name]
+        else:
+            return None
+        if path_override is not None:
+            cand = _join_safe_rel(base, [path_override])
+            if cand is None:
+                return None
+            key = self._identity(str(cand))
+            return (key, self._corpus[key]) if key and key in self._corpus else None
+        hits: list[tuple[str, Path]] = []
+        for cand in (base / f"{clean_mod}.rs", base / clean_mod / "mod.rs"):
+            key = self._identity(str(cand))
+            if key and key in self._corpus:
+                hits.append((key, self._corpus[key]))
+        return hits[0] if len(hits) == 1 else None
+
+    def _resolve_child(self, parent: Path, mod_name: str) -> tuple[str, Path] | None:
+        return self._resolve_from_dir(
+            self._mod_base(parent), mod_name, self._declared_map(parent),
+        )
+
+    def _super_parent(self, path: Path) -> Path | None:
+        if path in self._parent_cache:
+            return self._parent_cache[path]
+        if path.name in ("lib.rs", "main.rs"):
+            self._parent_cache[path] = None
+            return None
+        own_pkg, _ = self.crate_of(path)
+        if path.name == "mod.rs":
+            mod_name, search_dir = path.parent.name, path.parent.parent
+        else:
+            mod_name, search_dir = path.stem, path.parent
+        candidates = [search_dir / "lib.rs", search_dir / "main.rs", search_dir / "mod.rs"]
+        if search_dir.parent != search_dir:
+            candidates.append(search_dir.parent / f"{search_dir.name}.rs")
+        matches: list[Path] = []
+        seen_keys: set[str] = set()
+        for cand in candidates:
+            key = self._identity(str(cand))
+            if not key or key in seen_keys or key not in self._corpus:
+                continue
+            seen_keys.add(key)
+            cand_path = self._corpus[key]
+            if self.crate_of(cand_path)[0] != own_pkg:
+                continue
+            decl_map = self._declared_map(cand_path)
+            if mod_name in decl_map and decl_map[mod_name] is None:
+                matches.append(cand_path)
+        res = matches[0] if len(matches) == 1 else None
+        self._parent_cache[path] = res
+        return res
+
+    def _crate_root(self, path: Path) -> Path | None:
+        if path.name in ("lib.rs", "main.rs"):
+            return path
+        cur: Path | None = path
+        seen_up: set[Path] = set()
+        while cur is not None and cur not in seen_up:
+            seen_up.add(cur)
+            parent = self._super_parent(cur)
+            if parent is None:
+                break
+            if parent.name in ("lib.rs", "main.rs"):
+                return parent
+            cur = parent
+        pkg_dir, _ = self.crate_of(path)
+        if pkg_dir is not None:
+            roots = [
+                pkg_dir / "src" / "lib.rs",
+                pkg_dir / "lib.rs",
+                pkg_dir / "src" / "main.rs",
+                pkg_dir / "main.rs",
+            ]
+        else:
+            roots = []
+            walk_dir = path.parent
+            while _is_under_root(walk_dir, self._root_abs):
+                roots.extend((walk_dir / "lib.rs", walk_dir / "main.rs"))
+                if walk_dir == self._root_abs or walk_dir.parent == walk_dir:
+                    break
+                walk_dir = walk_dir.parent
+        for cand in roots:
+            key = self._identity(str(cand))
+            if key and key in self._corpus and self.crate_of(self._corpus[key])[0] == pkg_dir:
+                return self._corpus[key]
+        return None
+
+    def _walk_from_dir(
+        self,
+        start_dir: Path,
+        declared_map: dict[str, str | None],
+        chain: list[str],
+    ) -> str | None:
+        if not chain:
+            return None
+        resolved = self._resolve_from_dir(start_dir, chain[0], declared_map)
+        if resolved is None:
+            return None
+        last_key, cur = resolved
+        for seg in chain[1:]:
+            resolved = self._resolve_child(cur, seg)
+            if resolved is None:
+                return None
+            last_key, cur = resolved
+        return last_key
+
+    def _file_origin(self, path: Path | None) -> tuple[Path, dict[str, str | None]] | None:
+        return (self._mod_base(path), self._declared_map(path)) if path is not None else None
+
+    def _inline_origin(
+        self,
+        importer_file: Path,
+        chain_prefix: tuple[tuple[str, dict[str, str | None]], ...],
+    ) -> tuple[Path, dict[str, str | None]] | None:
+        if not chain_prefix:
+            return self._file_origin(importer_file)
+        inline_dir = _join_safe_rel(
+            self._mod_base(importer_file), [seg for seg, _ in chain_prefix],
+        )
+        if inline_dir is None:
+            return None
+        return inline_dir, chain_prefix[-1][1]
+
+    def fact_matches_added(
+        self, importer_file: Path, fact: dict, added_rust_keys: set[str],
+    ) -> bool:
+        """Return True when ``fact`` resolves along declared ``mod`` steps to an added file."""
+        root_seg: str = fact["root"]
+        segments: list[str] = list(fact["segments"])
+        absolute: bool = fact["absolute"]
+        scope_mods: set[str] | frozenset[str] = fact["external_scope_mods"]
+        inline_depth: int = fact["inline_mod_depth"]
+        inline_chain: tuple[tuple[str, dict[str, str | None]], ...] = tuple(
+            fact.get("inline_scope_chain") or ()
+        )
+
+        clean_root = self._ident(root_seg)
+        origin: tuple[Path, dict[str, str | None]] | None = None
+        tail = segments[1:]
+        if not absolute and root_seg == "crate":
+            origin = self._file_origin(self._crate_root(importer_file))
+        elif not absolute and root_seg == "self":
+            origin = self._inline_origin(importer_file, inline_chain) if inline_depth else self._file_origin(importer_file)
+        elif not absolute and root_seg == "super":
+            steps = 1
+            while tail and tail[0] == "super":
+                steps += 1
+                tail.pop(0)
+            if steps <= inline_depth:
+                origin = self._inline_origin(importer_file, inline_chain[: inline_depth - steps])
+            else:
+                steps -= inline_depth
+                cur: Path | None = importer_file
+                while steps > 0 and cur is not None:
+                    cur = self._super_parent(cur)
+                    steps -= 1
+                origin = self._file_origin(cur)
+        elif not absolute and (clean_root in scope_mods or root_seg in scope_mods):
+            origin = self._inline_origin(importer_file, inline_chain) if inline_depth else self._file_origin(importer_file)
+            tail = segments
+        elif clean_root in self._workspace_crates:
+            origin = self._file_origin(self._workspace_crates[clean_root])
+
+        if origin is None or not tail:
+            return False
+
+        origin_dir, origin_map = origin
+        chains: list[list[str]] = []
+        if len(tail) > 1:
+            chains.append(tail[:-1])
+        chains.append(tail)
+        return any(self._walk_from_dir(origin_dir, origin_map, chain) in added_rust_keys for chain in chains)
+
+
+def _rust_added_import_partners(
+    targets: list[Path],
+    code_files: list[Path],
+    stored_nodes: list[dict],
+    stored_edges: list[dict],
+    identity: "Callable[[str], str | None]",
+    root: Path,
+    exclude: "set[Path]",
+) -> list[Path]:
+    """Unchanged Rust files whose ``use`` paths resolve through declared mods to added ``.rs`` files.
+
+    Unlike JS/Python module imports, a Rust item import ``use crate::m::f;`` creates a
+    placeholder keyed by the item (``f``), not the module file stem (``m``). Resolve each
+    candidate importer's ``use`` paths along declared external ``mod`` boundaries and
+    workspace crates, failing closed on external crates, undeclared mods, or ambiguous paths.
+    """
+    from graphify.build import _is_ast_tier
+
+    corpus, stored_sources, placeholders, have = _corpus_and_placeholders(
+        targets, code_files, stored_nodes, identity, exclude,
+    )
+    rust_corpus = {key: path for key, path in corpus.items() if path.suffix.lower() == ".rs"}
+    added_rust_keys = (have - stored_sources) & rust_corpus.keys()
+    if not added_rust_keys:
+        return []
+
+    waiting_by_owner: dict[str, set[str]] = {}
+    for edge in stored_edges:
+        if edge.get("relation") != "imports_from" or not _is_ast_tier(edge):
+            continue
+        tgt = edge.get("target")
+        if not isinstance(tgt, str) or tgt not in placeholders:
+            continue
+        owner = identity(str(edge.get("source_file"))) if edge.get("source_file") else None
+        if owner and owner not in have and owner in rust_corpus:
+            waiting_by_owner.setdefault(owner, set()).add(tgt)
+    if not waiting_by_owner:
+        return []
+
+    from graphify.cargo_introspect import package_name
+    from graphify.extractors.rust import (
+        _rust_declared_external_module_paths,
+        _rust_ident_name,
+        _rust_use_path_facts,
+    )
+
+    resolver = _RustModuleResolver(
+        rust_corpus,
+        identity,
+        Path(os.path.abspath(root)),
+        package_name,
+        _rust_declared_external_module_paths,
+        _rust_ident_name,
+    )
+    partners: set[str] = set()
+    for owner, waiting_ids in waiting_by_owner.items():
+        importer_file = rust_corpus[owner]
+        for fact in _rust_use_path_facts(importer_file):
+            if fact["placeholder_id"] not in waiting_ids:
+                continue
+            if resolver.fact_matches_added(importer_file, fact, added_rust_keys):
+                partners.add(owner)
+                break
+    return [rust_corpus[key] for key in sorted(partners)]
 
 
 _BARREL_IMPORT_RELATIONS = frozenset({"imports", "imports_from", "re_exports"})
@@ -652,10 +1006,11 @@ def _incremental_partners(
 
     Chained widening: id-collision partners first, then the importers of any
     deleted or graph-only file (``includes`` partials too), then the importers
-    waiting on a placeholder an added file may satisfy, then the JS/TS
-    importers whose import an added file now resolves instead, then the JS/TS
-    importers of any barrel among the widened set, so a barrel's colliding
-    sibling and a deleted partial's importers are both followed.
+    waiting on a placeholder an added file may satisfy (including Rust ``use``
+    paths resolved to added modules), then the JS/TS importers whose import an
+    added file now resolves instead, then the JS/TS importers of any barrel
+    among the widened set, so a barrel's colliding sibling and a deleted
+    partial's importers are both followed.
     """
     nodes = stored_graph.get("nodes", [])
     edges = stored_graph.get("links", stored_graph.get("edges", []))
@@ -671,6 +1026,10 @@ def _incremental_partners(
         widened, code_files, nodes, edges, identity, exclude,
     )
     widened = widened + added_importers
+    rust_added_importers = _rust_added_import_partners(
+        widened, code_files, nodes, edges, identity, root, exclude,
+    )
+    widened = widened + rust_added_importers
     shadowed = _js_shadowed_importers(
         widened, code_files, nodes, edges, identity, exclude,
     )
@@ -680,7 +1039,7 @@ def _incremental_partners(
     )
     seen = {Path(os.path.abspath(p)).as_posix() for p in targets}
     out: list[Path] = []
-    for p in (*collision, *deleted_importers, *added_importers, *shadowed, *barrel):
+    for p in (*collision, *deleted_importers, *added_importers, *rust_added_importers, *shadowed, *barrel):
         key = Path(os.path.abspath(p)).as_posix()
         if key not in seen:
             seen.add(key)
