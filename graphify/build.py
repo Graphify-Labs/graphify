@@ -2925,6 +2925,35 @@ def _tier_replacement_sources(
     return new_ast_sources, new_sem_sources
 
 
+
+def _isolated_sourceless_ids(nodes: "Iterable[dict]", edges: "Iterable[dict]") -> set:
+    """Return hashable ids of source-less nodes that have zero incident edges."""
+    linked = {
+        e.get(k) for e in edges if isinstance(e, dict)
+        for k in ("source", "from", "target", "to") if _hashable(e.get(k))
+    }
+    return {
+        n.get("id") for n in nodes
+        if isinstance(n, dict) and _hashable(n.get("id"))
+        and not n.get("source_file") and n.get("id") not in linked
+    }
+
+
+def _is_sweepable_orphan_attrs(
+    attrs: dict,
+    nid: object,
+    *,
+    prune_sources: "list[str] | None",
+    isolated_before: set,
+) -> bool:
+    """True when a degree-0 source-less placeholder should be swept on merge."""
+    return (
+        attrs.get("file_type") == "code"
+        or _is_external_stub(attrs)
+        or (bool(prune_sources) and nid not in isolated_before)
+    )
+
+
 def merge_raw_extraction(
     new: dict,
     graph_path: str | Path,
@@ -3017,7 +3046,7 @@ def merge_raw_extraction(
                     prune_sources, _prune_root, new_sources
                 )
 
-    def _dropped(item: dict) -> bool:
+    def _tier_replaced(item: dict) -> bool:
         if not isinstance(item, dict):
             return True
         sf = item.get("source_file")
@@ -3026,11 +3055,31 @@ def merge_raw_extraction(
         # null source_location), so an AST-only re-extract carries them.
         # Deletion pruning below stays tier-blind.
         own = new_ast_sources if _is_ast_tier(item) else new_sem_sources
-        if sf in own or _norm_source_file(sf, _eff_root) in own:
+        return sf in own or _norm_source_file(sf, _eff_root) in own
+
+    def _dropped(item: dict) -> bool:
+        if _tier_replaced(item):
             return True  # re-extracted this run — replaced by the new chunk
+        sf = item.get("source_file")
         if not sf:
             return False  # unowned — carry forward
         return _prune_hit(sf)
+
+    fresh_nodes = list(new.get("nodes", []))
+    fresh_edges = list(new.get("edges", []))
+    fresh_hyper = list(new.get("hyperedges", []))
+
+    # Spare source-less nodes that were already isolated on disk or emitted
+    # isolated by this run, matching build_merge (#4399/#2807).
+    _spare_isolated = (
+        _isolated_sourceless_ids(existing_nodes, existing_edges)
+        | _isolated_sourceless_ids(fresh_nodes, fresh_edges)
+    )
+    _isolated_before: set = set()
+    if prune_sources:
+        _post_replace_nodes = [n for n in existing_nodes if not _tier_replaced(n)] + fresh_nodes
+        _post_replace_edges = [e for e in existing_edges if not _tier_replaced(e)] + fresh_edges
+        _isolated_before = _isolated_sourceless_ids(_post_replace_nodes, _post_replace_edges)
 
     # #3203: Check for unverified semantic shrink on re-extracted sources.
     unverified_semantic_shrink: dict[str, tuple[int, int]] = {}
@@ -3044,7 +3093,7 @@ def merge_raw_extraction(
                     prior_sem_counts[canon] = prior_sem_counts.get(canon, 0) + 1
 
         fresh_sem_counts: dict[str, int] = {}
-        for n in new.get("nodes", []):
+        for n in fresh_nodes:
             if isinstance(n, dict) and not _is_ast_tier(n):
                 sf = n.get("source_file")
                 if sf:
@@ -3056,11 +3105,58 @@ def merge_raw_extraction(
             if prior_count > 1 and fresh_count < prior_count:
                 unverified_semantic_shrink[canon_sf] = (prior_count, fresh_count)
 
-    new["nodes"] = [n for n in existing_nodes if not _dropped(n)] + list(new.get("nodes", []))
-    new["edges"] = [e for e in existing_edges if not _dropped(e)] + list(new.get("edges", []))
+    carried_nodes = [n for n in existing_nodes if not _dropped(n)]
+    carried_edges = [e for e in existing_edges if not _dropped(e)]
     carried_hyper = [he for he in existing_hyperedges if not _dropped(he)]
-    if carried_hyper or new.get("hyperedges"):
-        new["hyperedges"] = carried_hyper + list(new.get("hyperedges", []))
+
+    merged_nodes = carried_nodes + fresh_nodes
+    merged_edges = carried_edges + fresh_edges
+    merged_hyper = carried_hyper + fresh_hyper
+
+    # Sweep source-less placeholders stranded at degree 0 by re-extraction or
+    # pruning (#4399/#5726) — e.g. an unresolved base-class stub left behind
+    # when its referrer is re-extracted after the base file is added.
+    _norm_to_id = {
+        _normalize_id(nid): nid
+        for n in merged_nodes
+        if isinstance(n, dict)
+        for nid in (n.get("id"),)
+        if isinstance(nid, str) and not nid.startswith(STYLESHEET_REFERENCE_PREFIX)
+    }
+    _linked: set = set()
+    for _e in merged_edges:
+        if not isinstance(_e, dict):
+            continue
+        for _k in ("source", "from", "target", "to"):
+            _ep = _e.get(_k)
+            if _hashable(_ep):
+                _linked.add(_ep)
+            if isinstance(_ep, str):
+                _canon = _norm_to_id.get(_normalize_id(_ep))
+                if _canon is not None:
+                    _linked.add(_canon)
+    _he_members = {
+        m for he in merged_hyper if isinstance(he, dict)
+        for m in (he.get("nodes") or he.get("members") or he.get("node_ids") or [])
+        if _hashable(m)
+    }
+
+    def _keep_post_sweep(n: dict) -> bool:
+        if not isinstance(n, dict) or n.get("source_file"):
+            return True
+        nid = n.get("id")
+        if not _hashable(nid):
+            return True
+        if nid in _linked or nid in _spare_isolated or nid in _he_members:
+            return True
+        return not _is_sweepable_orphan_attrs(
+            n, nid, prune_sources=prune_sources, isolated_before=_isolated_before
+        )
+
+    new["nodes"] = [n for n in merged_nodes if _keep_post_sweep(n)]
+    new["edges"] = merged_edges
+    if carried_hyper or fresh_hyper:
+        new["hyperedges"] = merged_hyper
     if unverified_semantic_shrink:
         new["_unverified_semantic_shrink"] = unverified_semantic_shrink
     return new
@@ -3169,15 +3265,9 @@ def build_merge(
     # isolate by the orphan sweep after the build. Nodes the fresh chunks
     # themselves emit without an edge are spared too: a from-scratch build
     # would keep them.
-    def _isolated_sourceless(nodes, edges) -> set:
-        linked = {e.get(k) for e in edges if isinstance(e, dict)
-                  for k in ("source", "target") if _hashable(e.get(k))}
-        return {n.get("id") for n in nodes
-                if isinstance(n, dict) and _hashable(n.get("id"))
-                and not n.get("source_file") and n.get("id") not in linked}
-    _spare_isolated = _isolated_sourceless(existing_nodes, existing_edges) | {
+    _spare_isolated = _isolated_sourceless_ids(existing_nodes, existing_edges) | {
         nid for ch in new_chunks
-        for nid in _isolated_sourceless(ch.get("nodes", []), ch.get("edges", []))
+        for nid in _isolated_sourceless_ids(ch.get("nodes", []), ch.get("edges", []))
     }
 
     # #3203: Check for unverified semantic shrink on re-extracted sources.
@@ -3399,8 +3489,9 @@ def build_merge(
             # them. A source-less semantic/curated node goes only when THIS
             # prune isolated it, as before #4399 (_isolated_before is empty
             # off the prune path).
-            and (d.get("file_type") == "code" or _is_external_stub(d)
-                 or (prune_sources and n not in _isolated_before))
+            and _is_sweepable_orphan_attrs(
+                d, n, prune_sources=prune_sources, isolated_before=_isolated_before
+            )
         ]
         G.remove_nodes_from(orphaned)
         return orphaned
