@@ -2426,10 +2426,14 @@ def build_from_json(extraction: dict, *, directed: bool = False, root: str | Pat
         # `_EXTERNAL_STUB_RELATIONS` is the import family (imports, imports_from, re_exports).
         if _edge_rel in _EXTERNAL_STUB_RELATIONS and G.has_edge(src, tgt):
             _prior = G[src][tgt]  # G is a plain Graph/DiGraph here, one dict per pair
+            _prior_rel = _prior.get("relation")
             _reverse_dup = (
                 not G.is_directed()
-                and _prior.get("relation") == attrs.get("relation")
                 and _prior.get("_src") == tgt and _prior.get("_tgt") == src
+                and (
+                    _prior_rel == _edge_rel
+                    or {_prior_rel, _edge_rel} <= {"imports_from", "re_exports"}
+                )
             )
             if _prior.get("relation") in _EXTERNAL_STUB_RELATIONS and not _reverse_dup:
                 _execution_wins(_prior, attrs)
@@ -2445,16 +2449,39 @@ def build_from_json(extraction: dict, *, directed: bool = False, root: str | Pat
             existing_rel = existing.get("relation")
             incoming_rel = attrs.get("relation")
             reverse = existing.get("_src") == tgt and existing.get("_tgt") == src
-            if reverse and existing_rel == incoming_rel:
-                # For an import the dropped leg is the other half of a two-file
-                # cycle. Stamp the kept edge so find_import_cycles still sees it
-                # (#4839); a type-only or deferred import closes no cycle.
+            if reverse and (
+                existing_rel == incoming_rel
+                or {existing_rel, incoming_rel} <= {"imports_from", "re_exports"}
+            ):
+                # For an import/re-export the dropped leg is the other half of a
+                # two-file cycle or barrel collision (#4839/#5730). Stamp
+                # `reverse_import` only when the dropped leg is runtime (never
+                # type-only or deferred), and preserve its relation/location so
+                # `affected` still traverses the opposite direction.
                 if (
                     incoming_rel in ("imports_from", "re_exports")
                     and not attrs.get("type_only")
                     and not attrs.get("deferred")
                 ):
                     existing["reverse_import"] = True
+                if (
+                    incoming_rel in ("imports_from", "re_exports")
+                    and (incoming_rel == "re_exports" or not existing.get("reverse_relation"))
+                ):
+                    existing["reverse_relation"] = incoming_rel
+                    if attrs.get("source_file"):
+                        existing["reverse_source_file"] = attrs["source_file"]
+                    else:
+                        existing.pop("reverse_source_file", None)
+                    if attrs.get("source_location"):
+                        existing["reverse_source_location"] = attrs["source_location"]
+                    else:
+                        existing.pop("reverse_source_location", None)
+                    rev_lines = edge_lines(attrs)
+                    if rev_lines:
+                        existing["reverse_also_seen"] = rev_lines
+                    else:
+                        existing.pop("reverse_also_seen", None)
                 continue
             # Different relations in opposite directions are two facts that only
             # share a pair because the graph is undirected. A type's
