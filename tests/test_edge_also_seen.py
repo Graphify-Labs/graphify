@@ -245,3 +245,88 @@ def test_different_relation_replacing_an_edge_does_not_inherit_its_score_or_loca
     assert d["relation"] == "re_exports"
     assert "confidence_score" not in d
     assert "source_location" not in d
+
+
+def _fold_reference(winner, loser):
+    """The fold as it was before #5743, kept to pin the new one to it."""
+    from graphify.build import _evidence, _evidence_sort_key, edge_evidence
+    own = _evidence(winner)
+    kept = []
+    for raw in (*edge_evidence(winner)[1:], loser, *edge_evidence(loser)[1:]):
+        ev = _evidence(raw)
+        if ev and not ev.items() <= own.items() and ev not in kept:
+            kept.append(ev)
+    if kept:
+        winner["also_seen"] = sorted(kept, key=_evidence_sort_key)
+    else:
+        winner.pop("also_seen", None)
+
+
+def test_fold_keeps_the_same_entries_as_the_list_scan():
+    import random
+
+    from graphify.build import _fold_also_seen
+
+    rng = random.Random(4881)
+
+    def ev():
+        out = {}
+        if rng.random() < 0.8:
+            out["confidence"] = rng.choice(["EXTRACTED", "INFERRED", "AMBIGUOUS"])
+        if rng.random() < 0.6:
+            out["confidence_score"] = rng.choice([0.5, 0.75, 1, 1.0, "0.75", "nan", True])
+        if rng.random() < 0.9:
+            out["source_file"] = rng.choice(["a.go", "b.go", ""])
+        if rng.random() < 0.9:
+            out["source_location"] = rng.choice(["L1", "L2", "L3", 3, 3.0, None])
+        return out
+
+    for _ in range(3000):
+        winner = ev()
+        if rng.random() < 0.5:
+            winner["also_seen"] = [ev() for _ in range(rng.randrange(6))]
+        loser = ev()
+        if rng.random() < 0.5:
+            loser["also_seen"] = [ev() for _ in range(rng.randrange(6))]
+        new, old = json.loads(json.dumps(winner)), json.loads(json.dumps(winner))
+        _fold_also_seen(new, json.loads(json.dumps(loser)))
+        _fold_reference(old, json.loads(json.dumps(loser)))
+        assert new == old
+
+
+def test_edge_seen_at_many_sites_folds_without_rescanning_its_history(monkeypatch):
+    """One symbol referenced from k lines of a file is folded k times (#5743).
+
+    Each fold used to check every entry against the kept list, which is cubic in
+    k overall: 35 s for one table-test edge on kubernetes. Count the evidence
+    comparisons instead of timing them.
+    """
+    import graphify.build as build_mod
+
+    compares = 0
+
+    class CountingEvidence(dict):
+        __hash__ = None
+
+        def __eq__(self, other):
+            nonlocal compares
+            compares += 1
+            return dict.__eq__(self, other)
+
+    real_evidence = build_mod._evidence
+    monkeypatch.setattr(build_mod, "_evidence", lambda attrs: CountingEvidence(real_evidence(attrs)))
+
+    k = 150
+    sites = [
+        {"source": "report_exporter_run", "target": "report_ireport_build",
+         "relation": "calls", "confidence": "INFERRED", "confidence_score": 0.85,
+         "source_file": "Report.cs", "source_location": f"L{100 + i}"}
+        for i in range(k)
+    ]
+    d = edge_data(build_from_json(_report_extraction(sites + sites[:10])),
+                  "report_exporter_run", "report_ireport_build")
+
+    lines = {d["source_location"], *(e["source_location"] for e in d["also_seen"])}
+    assert lines == {"L7", *(f"L{100 + i}" for i in range(k))}
+    assert len(d["also_seen"]) == k
+    assert compares <= 2 * k, compares
