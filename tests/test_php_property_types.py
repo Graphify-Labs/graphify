@@ -121,3 +121,50 @@ def test_returns_of_two_unrelated_classes_type_nothing(tmp_path):
                        "        if ($k) { return new Actions(); }\n        return new OtherActions();\n    }\n}\n",
         "App.php": "<?php\nclass App {\n    function run(Factory $f) { $f->make(1)->is_game_over(); }\n}\n",
     }) == set()
+
+
+# A static property is typed the same way from what its class stores in it, and a slot
+# with a variable key (or an appended one) shares one type: the per-key singleton cache,
+# `self::$_instance[$k] = new X(...)` then `self::$_instance[$k]->m()`.
+
+def test_a_static_singleton_cache_with_a_variable_key_types_its_slot(tmp_path):
+    assert _targets(tmp_path, {
+        "User.php": "<?php\nclass User extends Actions {\n"
+                    "    protected static $_instance = array();\n"
+                    "    public static function run($k) {\n"
+                    "        if (!isset(self::$_instance[$k])) { self::$_instance[$k] = new User(); }\n"
+                    "        self::$_instance[$k]->is_game_over();\n"
+                    "        return self::$_instance[$k];\n    }\n}\n",
+    }) == {"Actions.php"}
+
+
+def test_static_scope_and_a_plain_static_property_are_typed(tmp_path):
+    assert _targets(tmp_path, {
+        "Holder.php": "<?php\nclass Holder {\n    private static $one;\n"
+                      "    public static function set() { static::$one = new Actions(); }\n"
+                      "    public static function run() { static::$one->is_game_over(); }\n}\n",
+    }) == {"Actions.php"}
+
+
+def test_a_declared_static_property_type_is_used(tmp_path):
+    assert _targets(tmp_path, {
+        "Holder.php": "<?php\nclass Holder {\n    private static ?Actions $one = null;\n"
+                      "    public static function run() { self::$one->is_game_over(); }\n}\n",
+    }) == {"Actions.php"}
+
+
+def test_an_appended_registry_types_its_slots(tmp_path):
+    assert _targets(tmp_path, {
+        "Registry.php": "<?php\nclass Registry {\n    private $items = [];\n"
+                        "    function add() { $this->items[] = new Actions(); }\n"
+                        "    function run($i) { $this->items[$i]->is_game_over(); }\n}\n",
+    }) == {"Actions.php"}
+
+
+def test_a_slot_holding_two_unrelated_classes_types_nothing(tmp_path):
+    assert _targets(tmp_path, {
+        "Registry.php": "<?php\nclass Registry {\n    private static $items = [];\n"
+                        "    static function add($k) { self::$items[$k] = new Actions(); }\n"
+                        "    static function more($k) { self::$items[$k] = new OtherActions(); }\n"
+                        "    static function run($k) { self::$items[$k]->is_game_over(); }\n}\n",
+    }) == set()

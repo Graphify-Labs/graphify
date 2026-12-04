@@ -9221,7 +9221,8 @@ def _resolve_php_member_calls(
                     for type_nid in sorted(alternatives):
                         emit(raw_call, caller, type_nid, key(callee), "INFERRED", virtual=True)
                     continue
-            if (origin and (origin[0] not in ("this", "prop") or untabled_prop)
+            # `self::$p->m()` names no receiver the table could key, only its origin.
+            if (origin and (origin[0] not in ("this", "prop") or untabled_prop or not receiver)
                     and not raw_call.get("php_scoped")):
                 typed_nid = origin_type(origin, caller, str(raw_call.get("source_file", "")),
                                         int(raw_call.get("php_call_byte") or 0))

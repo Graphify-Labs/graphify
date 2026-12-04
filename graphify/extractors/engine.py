@@ -1305,9 +1305,12 @@ def _php_expr_origin(node, source: bytes) -> list | None:
     `<origin>->m()` -> ["call", <origin>, "m"]; `Name::m()` / `self::m()` ->
     ["call", ["class", "Name"], "m"]; `new Name()` -> ["new", "Name"]; a constant-key
     slot of a `$this` property, `$this->p['k']`, is a property of its own,
-    ["prop", "p['k']"] (the memoized factory getter's cache). Anything else (another
-    subscript, a function call, a property of a non-`$this` object) is None: the
-    resolver types each step from declared types, and an unknown step stops the chain.
+    ["prop", "p['k']"] (the memoized factory getter's cache), and every other slot,
+    `$this->p[$k]` or an appended `$this->p[]`, shares ["prop", "p[]"]. A static
+    property of the class, `self::$p` / `static::$p`, is ["prop", "p"] the same way
+    (`self::$_instance[$k]`, the per-key singleton cache, is ["prop", "_instance[]"]).
+    Anything else (a function call, a property of another object or class) is None:
+    the resolver types each step from declared types, and an unknown step stops the chain.
     """
     while node is not None and node.type == "parenthesized_expression":
         node = next((c for c in node.children if c.is_named), None)
@@ -1326,16 +1329,27 @@ def _php_expr_origin(node, source: bytes) -> list | None:
                 and name is not None and name.type == "name"):
             return ["prop", _read_text(name, source)]
         return None
+    if t == "scoped_property_access_expression":
+        scope, name = node.child_by_field_name("scope"), node.child_by_field_name("name")
+        if (scope is not None and scope.type == "relative_scope"
+                and _read_text(scope, source).lower() in ("self", "static")
+                and name is not None and name.type == "variable_name"):
+            prop = _php_variable_text(name, source)
+            return ["prop", prop] if prop else None
+        return None
     if t == "subscript_expression":
         named = [c for c in node.children if c.is_named]
-        owner = _php_expr_origin(named[0], source) if len(named) == 2 else None
+        owner = _php_expr_origin(named[0], source) if named and len(named) <= 2 else None
+        if owner is None or owner[0] != "prop" or "[" in owner[1]:
+            return None
         index = named[1] if len(named) == 2 else None
-        if owner is None or owner[0] != "prop" or "[" in owner[1] or index.type != "string":
+        content = [c for c in index.children if c.is_named] if index is not None else []
+        if (index is not None and index.type == "string"
+                and len(content) == 1 and content[0].type == "string_content"):
+            return ["prop", f"{owner[1]}['{_read_text(content[0], source)}']"]
+        if index is not None and index.type in ("string", "encapsed_string"):
             return None
-        content = [c for c in index.children if c.is_named]
-        if len(content) != 1 or content[0].type != "string_content":
-            return None
-        return ["prop", f"{owner[1]}['{_read_text(content[0], source)}']"]
+        return ["prop", f"{owner[1]}[]"]
     if t in ("member_call_expression", "nullsafe_member_call_expression"):
         name = node.child_by_field_name("name")
         inner = _php_expr_origin(node.child_by_field_name("object"), source)
@@ -1444,6 +1458,7 @@ def _php_function_scopes(root, source: bytes) -> dict[str, dict]:
                         [m.end_byte, 0, _php_expr_origin(m.child_by_field_name("right"), source),
                          _php_if_arm(m)])
                 elif left is not None and left.type in ("member_access_expression",
+                                                        "scoped_property_access_expression",
                                                         "subscript_expression"):
                     target = _php_expr_origin(left, source)
                     if target is not None and target[0] == "prop":
