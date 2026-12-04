@@ -427,7 +427,7 @@ graphify prs --triage              # AI ranks your review queue (uses whatever b
 graphify prs --conflicts           # PRs sharing graph subsystems: merge-order risk
 ```
 
-Quyida [to'liq buyruqlar ma'lumotnomasi](#full-command-reference) ga qarang.
+Quyida [to'liq buyruqlar ma'lumotnomasi](#toliq-buyruqlar-malumotnomasi) ga qarang.
 
 ---
 

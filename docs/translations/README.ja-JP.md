@@ -419,7 +419,7 @@ graphify prs --triage              # AI ranks your review queue (uses whatever b
 graphify prs --conflicts           # グラフのサブシステムを共有する PR: マージ順序のリスク
 ```
 
-下記の[完全なコマンドリファレンス](#full-command-reference)を参照してください。
+下記の[完全なコマンドリファレンス](#完全なコマンドリファレンス)を参照してください。
 
 ---
 

@@ -419,7 +419,7 @@ graphify prs --triage              # AI ranks your review queue (uses whatever b
 graphify prs --conflicts           # 共享圖譜子系統的 PR：合併順序風險
 ```
 
-見下方的[完整命令參考](#full-command-reference)。
+見下方的[完整命令參考](#完整指令參考)。
 
 ---
 

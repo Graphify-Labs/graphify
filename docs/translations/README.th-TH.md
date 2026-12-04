@@ -419,7 +419,7 @@ graphify prs --triage              # AI ranks your review queue (uses whatever b
 graphify prs --conflicts           # PRs sharing graph subsystems: merge-order risk
 ```
 
-ดู [การอ้างอิงคำสั่งฉบับเต็ม](#full-command-reference) ด้านล่าง
+ดู [การอ้างอิงคำสั่งฉบับเต็ม](#การอ้างอิงคำสั่งฉบับเต็ม) ด้านล่าง
 
 ---
 

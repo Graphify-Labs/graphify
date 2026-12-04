@@ -427,7 +427,7 @@ graphify prs --triage              # AI ranks your review queue (uses whatever b
 graphify prs --conflicts           # PRs sharing graph subsystems: merge-order risk
 ```
 
-Дивіться [повний довідник команд](#full-command-reference) нижче.
+Дивіться [повний довідник команд](#повний-довідник-команд) нижче.
 
 ---
 

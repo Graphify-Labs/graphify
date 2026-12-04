@@ -427,7 +427,7 @@ graphify prs --triage              # AI ranks your review queue (uses whatever b
 graphify prs --conflicts           # PRs sharing graph subsystems: merge-order risk
 ```
 
-Se den [fullständiga kommandoreferensen](#full-command-reference) nedan.
+Se den [fullständiga kommandoreferensen](#fullständig-kommandoreferens) nedan.
 
 ---
 
