@@ -138,3 +138,112 @@ def test_prune_spares_semantic_node_stranded_by_reextraction(tmp_path):
     G = build_merge([_x([_n("a", "A.md", "document")], [])],
                     graph_path=gp, root=".", prune_sources=["D.cs"])
     assert "concept" in G and "d" not in G
+
+
+def _save_raw(extraction, tmp_path) -> str:
+    gp = Path(tmp_path) / "graph.json"
+    gp.write_text(json.dumps({
+        "directed": False,
+        "multigraph": False,
+        "nodes": extraction.get("nodes", []),
+        "links": extraction.get("edges", []),
+        "hyperedges": extraction.get("hyperedges", []),
+    }), encoding="utf-8")
+    return str(gp)
+
+
+def test_raw_merge_sweeps_reextracted_base_stub_and_spares_others(tmp_path):
+    """merge_raw_extraction mirrors build_merge's #4399/#5726 orphan sweep."""
+    from graphify.build import merge_raw_extraction
+
+    stub_a = {"id": "a", "label": "A", "file_type": "code", "source_file": ""}
+    ext_stub = {
+        "id": "ext_pkg", "label": "ext_pkg",
+        "file_type": "concept", "type": "external", "external": True, "source_file": "",
+    }
+    gp = _save_raw({
+        "nodes": [
+            _n("b", "b.py"), _n("b_b", "b.py"), _n("c", "c.py"),
+            stub_a, ext_stub,
+            _n("shared", None), _n("lonely", None), _n("concept", None, "concept"),
+        ],
+        "edges": [
+            _e("b_b", "a", "b.py", "inherits"),
+            _e("b", "ext_pkg", "b.py", "imports_from"),
+            _e("b", "shared", "b.py"),
+            _e("c", "shared", "c.py"),
+            _e("b", "concept", "b.py", "mentions"),
+        ],
+    }, tmp_path)
+
+    merged = merge_raw_extraction({
+        "nodes": [_n("a_py_a", "a.py"), _n("a_a", "a.py"), _n("b", "b.py"), _n("b_b", "b.py"), _n("solo", None)],
+        "edges": [_e("b_b", "a_a", "b.py", "inherits")],
+    }, graph_path=gp, root=str(tmp_path))
+
+    node_ids = {n["id"] for n in merged["nodes"]}
+    assert "a" not in node_ids
+    assert "ext_pkg" not in node_ids
+    assert {"a_py_a", "a_a", "b", "b_b", "c", "shared", "lonely", "solo", "concept"} <= node_ids
+
+
+def test_raw_merge_spares_hyperedge_member_and_prune_stranded_semantic_node(tmp_path):
+    """Raw merge preserves hyperedge members and semantic nodes stranded prior to prune."""
+    from graphify.build import merge_raw_extraction
+
+    he = {"id": "h1", "label": "grp", "nodes": ["c", "list"], "relation": "participate_in", "source_file": "C.md"}
+    gp = _save_raw({
+        "nodes": [_n("a", "A.md", "document"), _n("c", "C.md", "document"), _n("d", "D.cs"), _n("list", None), _n("concept", None, "document")],
+        "edges": [_e("a", "concept", "A.md"), _e("d", "list", "D.cs")],
+        "hyperedges": [he],
+    }, tmp_path)
+
+    merged = merge_raw_extraction(
+        _x([_n("a", "A.md", "document")], []),
+        graph_path=gp,
+        prune_sources=["D.cs"],
+        root=str(tmp_path),
+    )
+    node_ids = {n["id"] for n in merged["nodes"]}
+    assert "concept" in node_ids
+    assert "list" in node_ids
+    assert "d" not in node_ids
+
+
+def test_incremental_no_cluster_extract_matches_fresh_after_base_file_added(tmp_path):
+    """#5726: repeated `graphify extract --code-only --no-cluster` drops resolved base stub."""
+    import shutil
+    import subprocess
+    import sys
+
+    proj = tmp_path / "proj"
+    proj.mkdir()
+    (proj / "b.py").write_text(
+        "from a import A\n\nclass B(A):\n    def m(self):\n        return self.n()\n",
+        encoding="utf-8",
+    )
+    subprocess.run(
+        [sys.executable, "-m", "graphify", "extract", ".", "--code-only", "--no-cluster"],
+        cwd=proj, check=True, capture_output=True,
+    )
+
+    (proj / "a.py").write_text("class A:\n    def n(self):\n        return 1\n", encoding="utf-8")
+    shutil.rmtree(proj / "graphify-out" / "cache", ignore_errors=True)
+    subprocess.run(
+        [sys.executable, "-m", "graphify", "extract", ".", "--code-only", "--no-cluster"],
+        cwd=proj, check=True, capture_output=True,
+    )
+    inc = json.loads((proj / "graphify-out" / "graph.json").read_text(encoding="utf-8"))
+
+    shutil.rmtree(proj / "graphify-out")
+    subprocess.run(
+        [sys.executable, "-m", "graphify", "extract", ".", "--code-only", "--no-cluster"],
+        cwd=proj, check=True, capture_output=True,
+    )
+    fresh = json.loads((proj / "graphify-out" / "graph.json").read_text(encoding="utf-8"))
+
+    assert {n["id"] for n in inc["nodes"]} == {n["id"] for n in fresh["nodes"]}
+    assert "a" not in {n["id"] for n in inc["nodes"]}
+    inc_edges = {(e["source"], e["target"], e["relation"]) for e in inc.get("links", inc.get("edges", []))}
+    fresh_edges = {(e["source"], e["target"], e["relation"]) for e in fresh.get("links", fresh.get("edges", []))}
+    assert inc_edges == fresh_edges
