@@ -987,6 +987,68 @@ def test_extract_js_module_scope_require_still_single_edge(tmp_path):
     assert len(lazy_edges) == 1
 
 
+def test_extract_js_require_inside_array_and_expressions(tmp_path):
+    """require('...') inside array literals, object literals, call args, and bare
+    statements must emit file-level imports_from edges without duplicating
+    top-level declarator requires (#5731)."""
+    mods = []
+    for name in ("a", "b", "c", "d", "e", "f"):
+        mod = tmp_path / f"{name}.cjs"
+        mod.write_text(f"module.exports = {{ name: '{name}', rule: {{}} }};\n", encoding="utf-8")
+        mods.append(mod)
+    main = tmp_path / "main.cjs"
+    main.write_text(
+        "const one = require('./a.cjs');\n"
+        "const rules = [require('./b.cjs')];\n"
+        "const map = { item: require('./c.cjs') };\n"
+        "require('./d.cjs');\n"
+        "const picked = [require('./e.cjs').rule];\n"
+        "function register(x) { return x; }\n"
+        "register(require('./f.cjs'));\n"
+        "module.exports = { one, rules, map, picked };\n",
+        encoding="utf-8",
+    )
+
+    result = extract([main, *mods], cache_root=tmp_path, root=tmp_path, parallel=False)
+    labels = {n["id"]: n["label"] for n in result["nodes"]}
+    assert "rules" in labels.values()
+
+    imports_from = [
+        edge for edge in result["edges"]
+        if edge["relation"] == "imports_from"
+        and edge.get("source_file", "").endswith("main.cjs")
+    ]
+    for target in ("a", "b", "c", "d", "e", "f"):
+        matching = [edge for edge in imports_from if edge["target"] == target]
+        assert len(matching) == 1, f"Expected single imports_from edge to {target}, got {matching}"
+        assert matching[0]["source"] == "main"
+        assert matching[0]["confidence"] == "EXTRACTED"
+
+
+def test_extract_js_function_scoped_require_in_array_and_negative_controls(tmp_path):
+    """Function-scoped nested require() attributes to the enclosing callable, while
+    member calls (`obj.require(...)`) and dynamic requires produce no import edges (#5731)."""
+    b = tmp_path / "b.cjs"
+    b.write_text("module.exports = { name: 'b' };\n", encoding="utf-8")
+    mod = tmp_path / "worker.cjs"
+    mod.write_text(
+        "function loadRules(obj, name) {\n"
+        "  obj.require('./b.cjs');\n"
+        "  const dyn = [require(name)];\n"
+        "  return [require('./b.cjs'), dyn];\n"
+        "}\n"
+        "module.exports = { loadRules };\n",
+        encoding="utf-8",
+    )
+
+    result = extract([mod, b], cache_root=tmp_path, root=tmp_path, parallel=False)
+    labels = {n["id"]: n["label"] for n in result["nodes"]}
+    imports_from = [edge for edge in result["edges"] if edge["relation"] == "imports_from"]
+    assert len(imports_from) == 1
+    assert imports_from[0]["target"] == "b"
+    assert labels[imports_from[0]["source"]] == "loadRules()"
+
+
 def test_extract_js_arrow_function_still_extracted(tmp_path):
     """Regression: arrow functions in lexical_declaration must still produce nodes."""
     from graphify.extract import extract_js
