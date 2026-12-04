@@ -59,7 +59,7 @@ _KEYWORDS = {
 
 def is_vb6_class_file(data: bytes) -> bool:
     """High-confidence .cls discriminator; Apex/ObjectScript remain untouched."""
-    head = data[:256 * 1024].decode("latin-1", errors="ignore")
+    head = data[:256 * 1024].decode("latin-1", errors="ignore").lstrip("\ufeffï»¿")
     return bool(_CLASS_HEADER.search(head) and _VB_NAME.search(head))
 
 
@@ -148,7 +148,7 @@ def extract_vb6(path: Path) -> dict:
     """Extract VB6 modules/classes and the code section of form files."""
     suffix = path.suffix.lower()
     try:
-        source = _read_source_bytes(path).decode("utf-8", errors="replace")
+        source = _read_source_bytes(path).decode("utf-8", errors="replace").lstrip("\ufeff")
     except (OSError, UnicodeError) as exc:
         return {"nodes": [], "edges": [], "error": f"VB6 source read failed: {exc}"}
 
