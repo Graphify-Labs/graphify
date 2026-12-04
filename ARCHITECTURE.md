@@ -57,6 +57,10 @@ Cold file hashing streams raw-content files larger than 1 MiB into the same
 salted SHA-256 key. Smaller files can share their read buffer with extraction.
 Semantic Markdown still reads the file before stripping frontmatter for hashing.
 
+Affected-node walks lazily index each visited supertype's method edges by label
+for the duration of the walk. Override resolution applies the existing overload
+checks to matching methods in edge order.
+
 ### Calling `extract()` from your own code
 
 `extract()` takes a **list** of paths, and `root` is keyword-only and optional:
