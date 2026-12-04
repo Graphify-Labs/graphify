@@ -5109,6 +5109,7 @@ def _merge_go_package_types(
 def _resolve_cross_file_java_imports(
     per_file: list[dict],
     paths: list[Path],
+    all_edges: list[dict] | None = None,
 ) -> list[dict]:
     """Two-pass Java import resolution.
 
@@ -5120,6 +5121,19 @@ def _resolve_cross_file_java_imports(
     package — an external `org.springframework.stereotype.Component` must not
     link to a local `com.example.model.Component` (#2504). Wildcard and stdlib
     imports produce no edge.
+
+    ``all_edges``, when given, has the bare placeholder edge each resolved
+    import supersedes removed in place (#5723). `_import_java` always mints an
+    unresolved `imports` edge to a bare, sourceless id derived from the
+    import's own simple name, before this corpus wide pass ever runs; once a
+    real target is found here, that placeholder edge is no longer wanted
+    alongside the resolved one. A from scratch build already reaches this
+    point with every file's placeholder edge still present too, so the same
+    coexistence happened there, just one write ahead of the final graph; an
+    incremental `graphify update` that widens into the importer once the file
+    it imports is finally added makes it directly observable, since the
+    placeholder edge from the run before that file existed is still on disk
+    right next to the freshly resolved one once both are written out.
     """
     try:
         import tree_sitter_java as tsjava
@@ -5185,6 +5199,7 @@ def _resolve_cross_file_java_imports(
     # Pass 2: resolve imports to real node IDs
     new_edges: list[dict] = []
     seen_pairs: set[tuple[str, str]] = set()
+    superseded: set[tuple[str, str]] = set()
     for path in paths:
         file_nid = _make_id(str(path))
         for last, imp_pkg, at_line in imports_by_path.get(str(path), ()):
@@ -5207,6 +5222,21 @@ def _resolve_cross_file_java_imports(
                     "source_location": f"L{at_line}",
                     "weight": 1.0,
                 })
+                # `_import_java` always minted a bare, sourceless placeholder
+                # edge for this same import before this pass ever ran (#5723),
+                # keyed by the importing file's own source_file string (not by
+                # a re-derived node id here, which would need the same root
+                # relativizing _file_stem applies elsewhere to agree with the
+                # id the placeholder edge actually carries). Now that a real
+                # target is found, that placeholder is superseded.
+                superseded.add((str(path), _make_id(last)))
+
+    if all_edges is not None and superseded:
+        all_edges[:] = [
+            e for e in all_edges
+            if e.get("relation") != "imports"
+            or (e.get("source_file"), e.get("target")) not in superseded
+        ]
 
     return new_edges
 

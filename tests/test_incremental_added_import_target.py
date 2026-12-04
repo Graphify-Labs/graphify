@@ -88,6 +88,16 @@ _CASES = {
         },
         {"p/p.go": "package p\n\nfunc P() int { return 1 }\n"},
     ),
+    "java": (
+        {
+            "src/app/A.java": "package app;\nimport app.util.B;\n"
+                               "class A { int a() { return new B().b(); } }\n",
+        },
+        {
+            "src/app/util/B.java": "package app.util;\n"
+                                    "public class B { public int b() { return 1; } }\n",
+        },
+    ),
 }
 
 

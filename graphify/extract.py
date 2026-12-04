@@ -14208,7 +14208,7 @@ def extract(
     if java_paths:
         java_results = [r for r, p in zip(per_file, paths) if effective_suffix(p) == ".java"]
         try:
-            all_edges.extend(_resolve_cross_file_java_imports(java_results, java_paths))
+            all_edges.extend(_resolve_cross_file_java_imports(java_results, java_paths, all_edges))
         except Exception as exc:
             import logging
             logging.getLogger(__name__).warning("Java cross-file import resolution failed, skipping: %s", exc)
