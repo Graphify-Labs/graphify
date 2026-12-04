@@ -17,6 +17,7 @@ from graphify.extractors.python_scope import _python_param_shadow_checker
 from graphify.extractors.typescript_tags import _TS_TYPED_TAG_END_RE, mask_ts_tag_type_arguments
 from graphify.ids import normalize_id
 from graphify.rcfile import effective_suffix, get_language_overrides, set_language_overrides
+import bisect
 import functools
 import hashlib
 import json
@@ -3437,6 +3438,22 @@ def _walk_python_tree(node):
         yield current
         stack.extend(reversed(current.children))
 
+@functools.cache
+def _python_reference_queries():
+    """Compiled once: the nodes ``_resolve_cross_file_imports`` acts on.
+
+    Capturing them in C replaces a Python walk over every node of every file.
+    Captures are not returned in document order, so callers sort them.
+    """
+    import tree_sitter_python as tspython
+    from tree_sitter import Language, Query
+    language = Language(tspython.language())
+    structure = Query(
+        language,
+        "(import_from_statement) @import (class_definition) @definition (function_definition) @definition",
+    )
+    return structure, Query(language, "(identifier) @identifier")
+
 def _python_import_from_module(node, source: bytes) -> tuple[int, str] | None:
     level = 0
     module_name = ""
@@ -4290,6 +4307,7 @@ def _resolve_cross_file_imports(
     """
     try:
         import tree_sitter_python  # noqa: F401  (availability check only)
+        from tree_sitter import QueryCursor
     except ImportError:
         return []
     ambiguous_python_modules = ambiguous_python_modules or set()
@@ -4324,6 +4342,13 @@ def _resolve_cross_file_imports(
                 stem_to_entities.setdefault(fq_stem, {})[label] = nid
                 if src_path.stem not in bare_to_qualified:
                     bare_to_qualified[src_path.stem] = fq_stem
+    # Every stem under each path suffix that follows a separator, so an
+    # absolute import's suffix lookup is one dict hit instead of a scan of
+    # every stem per import. Lists keep stem_to_entities order.
+    stems_by_suffix: dict[str, list[str]] = {}
+    for fq in stem_to_entities:
+        for match in re.finditer(r"[/\\]", fq):
+            stems_by_suffix.setdefault(fq[match.end():], []).append(fq)
 
     # Pass 2: for each file, find `from .X import A, B, C`, then attribute the
     # `uses` edge to the specific local symbol (class OR function) whose body
@@ -4419,10 +4444,7 @@ def _resolve_cross_file_imports(
                     if dotted_as_path in stem_to_entities:
                         target_fq = dotted_as_path
                     else:
-                        suffix_matches = [
-                            fq for fq in stem_to_entities
-                            if fq.endswith(f"/{dotted_as_path}") or fq.endswith(f"\\{dotted_as_path}")
-                        ]
+                        suffix_matches = stems_by_suffix.get(dotted_as_path, [])
                         if len(suffix_matches) == 1:
                             target_fq = suffix_matches[0]
                         else:
@@ -4469,30 +4491,59 @@ def _resolve_cross_file_imports(
                 if tgt_nid:
                     import_targets[local_name] = tgt_nid
 
-        def visit(node, current_nid: str | None) -> None:
-            # Identifiers inside an import statement are the import itself, not a
-            # real use — resolve the import here and don't descend into it.
-            if node.type == "import_from_statement":
-                resolve_import(node)
-                return
-            # Attribute references to the top-level symbol that contains them: a
-            # class is a unit (a reference inside one of its methods counts for
-            # the class, matching the documented DigestAuth->Response edge), and
-            # a module-level function is its own source. Only set at module scope
-            # (current_nid is None) so nested defs never override the container.
-            if current_nid is None and node.type in ("class_definition", "function_definition"):
-                name_node = node.child_by_field_name("name")
-                if name_node is not None:
-                    mapped = name_to_nid.get(_text(name_node))
-                    if mapped is not None:
-                        current_nid = mapped
-            if node.type == "identifier" and current_nid is not None:
-                slot = ref_sources.setdefault(_text(node), {})
-                slot.setdefault(current_nid, node.start_point[0] + 1)
-            for child in node.children:
-                visit(child, current_nid)
+        structure_query, identifier_query = _python_reference_queries()
+        structure = QueryCursor(structure_query).captures(root_node)
+        # Imports never nest, so start order is the preorder a full walk visits
+        # them in, which keeps import_targets' insertion and overwrite order.
+        import_nodes = sorted(structure.get("import", ()), key=lambda n: n.start_byte)
+        for node in import_nodes:
+            resolve_import(node)
 
-        visit(root_node, None)
+        # ref_sources is only read for imported names, so a file that imports
+        # nothing resolvable needs no identifier pass at all.
+        if import_targets:
+            # Attribute a reference to the outermost definition that maps to a
+            # local symbol: a class is a unit (a reference inside one of its
+            # methods counts for the class, matching the documented
+            # DigestAuth->Response edge), and a module-level function is its own
+            # source. Definitions nested in an owner never override it; ones
+            # nested in an unmapped definition still can. Trees nest properly,
+            # so a start before the current owner's end means "inside it".
+            owner_starts: list[int] = []
+            owners: list[tuple[int, str]] = []
+            for node in sorted(structure.get("definition", ()), key=lambda n: n.start_byte):
+                if owners and node.start_byte < owners[-1][0]:
+                    continue
+                name_node = node.child_by_field_name("name")
+                if name_node is None:
+                    continue
+                mapped = name_to_nid.get(_text(name_node))
+                if mapped is not None:
+                    owner_starts.append(node.start_byte)
+                    owners.append((node.end_byte, mapped))
+            # Identifiers inside an import statement are the import itself, not
+            # a real use.
+            import_starts = [node.start_byte for node in import_nodes]
+            import_ends = [node.end_byte for node in import_nodes]
+            references = []
+            if owners:
+                for node in QueryCursor(identifier_query).captures(root_node).get("identifier", ()):
+                    name = _text(node)
+                    if name not in import_targets:
+                        continue
+                    start = node.start_byte
+                    owner = bisect.bisect_right(owner_starts, start) - 1
+                    if owner < 0 or start >= owners[owner][0]:
+                        continue
+                    imp = bisect.bisect_right(import_starts, start) - 1
+                    if imp >= 0 and start < import_ends[imp]:
+                        continue
+                    references.append((start, name, owners[owner][1], node.start_point[0] + 1))
+            # Document order is the preorder of these leaves, so the first
+            # reference per (name, owner) keeps its line and owner order.
+            references.sort()
+            for _, name, owner_nid, line in references:
+                ref_sources.setdefault(name, {}).setdefault(owner_nid, line)
 
         for name, tgt_nid in import_targets.items():
             for src_nid, line in ref_sources.get(name, {}).items():
