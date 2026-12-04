@@ -89,13 +89,26 @@ def test_retargeted_barrel_matches_full_build(tmp_path: Path, command: str, writ
 
 
 @pytest.mark.parametrize("command", ["update", "extract"])
-def test_module_that_first_becomes_a_barrel_matches_full_build(tmp_path: Path, command: str) -> None:
+@pytest.mark.parametrize(
+    "reexport",
+    [
+        "export * from './z';",
+        "export /* barrel */ * from './z';",
+        "export // barrel\n* from './z';",
+        "export { x } /* from z */ from './z';",
+    ],
+    ids=["plain", "block-comment", "line-comment", "comment-before-from"],
+)
+def test_module_that_first_becomes_a_barrel_matches_full_build(
+    tmp_path: Path, command: str, reexport: str
+) -> None:
     """``lib/index.ts`` defined ``x`` itself and now re-exports it from ``./z``.
 
     The stored graph has no ``re_exports`` edge from it yet, so it was not seen
     as a barrel and ``app.ts`` was not re-extracted: its import and call edges
     to the removed ``lib_index_x`` dangled and the edges to ``lib/z.ts`` a full
-    build draws were never made.
+    build draws were never made. Comments between the re-export's tokens
+    must not hide it.
     """
     def plain(root: Path) -> None:
         _write_tree(root, "x")
@@ -104,11 +117,12 @@ def test_module_that_first_becomes_a_barrel_matches_full_build(tmp_path: Path, c
     incremental = tmp_path / "incremental"
     plain(incremental)
     _run(incremental, command)
-    (incremental / "lib" / "index.ts").write_text("export * from './z';\n", encoding="utf-8")
+    (incremental / "lib" / "index.ts").write_text(reexport + "\n", encoding="utf-8")
     _run(incremental, command)
 
     full = tmp_path / "full"
     _write_tree(full, "z")
+    (full / "lib" / "index.ts").write_text(reexport + "\n", encoding="utf-8")
     _run(full, command)
 
     got, want = _edges(incremental), _edges(full)

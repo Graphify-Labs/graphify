@@ -3483,8 +3483,11 @@ def test_spawn_cannot_reimport_main_true_for_stdin_caller(monkeypatch):
     assert extract_mod._spawn_cannot_reimport_main() is True
 
 
-def test_spawn_cannot_reimport_main_true_for_repl_without_file(monkeypatch):
-    """A REPL / `python -c` __main__ has no __file__ attribute at all."""
+def test_spawn_cannot_reimport_main_false_for_repl_without_file(monkeypatch):
+    """A REPL / `python -c` __main__ has no __file__ attribute at all, so spawn
+    imports nothing in the worker (get_preparation_data only sets
+    init_main_from_path when __file__ exists) and the pool works: it must not be
+    skipped, or every `python -c` skill step extracts on one core."""
     import multiprocessing
     import __main__
     from graphify import extract as extract_mod
@@ -3492,7 +3495,69 @@ def test_spawn_cannot_reimport_main_true_for_repl_without_file(monkeypatch):
     monkeypatch.setattr(multiprocessing, "get_start_method", lambda allow_none=True: "spawn")
     monkeypatch.setattr(__main__, "__spec__", None, raising=False)
     monkeypatch.delattr(__main__, "__file__", raising=False)
-    assert extract_mod._spawn_cannot_reimport_main() is True
+    assert extract_mod._spawn_cannot_reimport_main() is False
+
+
+@pytest.mark.parametrize(
+    ("platform", "methods", "expected"),
+    [
+        ("darwin", ["spawn", "fork", "forkserver"], True),
+        ("linux", ["fork", "spawn", "forkserver"], False),
+    ],
+    ids=["darwin_default_spawn", "linux_default_fork"],
+)
+def test_spawn_cannot_reimport_main_reads_default_when_start_method_unset(
+    monkeypatch, platform, methods, expected,
+):
+    """Before any pool or set_start_method, get_start_method(allow_none=True) is
+    None even where the default is spawn. The guard must judge the default the
+    pool is about to use; reading None as "not spawn" let the first extraction of
+    a stdin caller on macOS start a pool whose workers all die re-importing
+    `<stdin>`."""
+    import multiprocessing
+    import __main__
+    from graphify import extract as extract_mod
+
+    monkeypatch.setattr(sys, "platform", platform)
+    monkeypatch.setattr(multiprocessing, "get_start_method", lambda allow_none=True: None)
+    monkeypatch.setattr(multiprocessing, "get_all_start_methods", lambda: list(methods))
+    monkeypatch.setattr(__main__, "__spec__", None, raising=False)
+    monkeypatch.setattr(__main__, "__file__", "<stdin>", raising=False)
+    assert extract_mod._spawn_cannot_reimport_main() is expected
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="spawn is the default start method on macOS")
+def test_stdin_caller_first_extraction_skips_the_pool(tmp_path):
+    """End to end: a fresh `python -` process (start method still unset) runs
+    extract() over enough files to want a pool. It must go sequential up front,
+    not start a pool whose workers crash on `<stdin>` and fall back after a
+    BrokenProcessPool, and it must leave the start method unset for the caller."""
+    import subprocess
+
+    from graphify import extract as extract_mod
+
+    src = tmp_path / "src"
+    src.mkdir()
+    for i in range(extract_mod._PARALLEL_THRESHOLD + 1):
+        (src / f"m{i}.py").write_text(f"def f{i}():\n    return {i}\n", encoding="utf-8")
+    program = (
+        "import multiprocessing\n"
+        "from pathlib import Path\n"
+        "from graphify.extract import extract\n"
+        "r = extract(sorted(Path('src').glob('*.py')), root=Path('.'), parallel=True, max_workers=2)\n"
+        "print('NODES', len(r['nodes']))\n"
+        "print('METHOD', multiprocessing.get_start_method(allow_none=True))\n"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-"], input=program, cwd=tmp_path,
+        capture_output=True, text=True, timeout=300,
+    )
+    out = proc.stdout + proc.stderr
+    assert proc.returncode == 0, out
+    assert "BrokenProcessPool" not in out and "Traceback" not in out, out
+    assert "note: running AST extraction sequentially" in out, out
+    assert f"NODES {2 * (extract_mod._PARALLEL_THRESHOLD + 1)}" in out, out
+    assert "METHOD None" in out, out
 
 
 def test_spawn_cannot_reimport_main_false_for_real_script(tmp_path, monkeypatch):

@@ -1,5 +1,6 @@
 """Tests for analyze.py."""
 import json
+import random
 import networkx as nx
 import pytest
 from pathlib import Path
@@ -925,11 +926,97 @@ def _betweenness_case(n: int, m: int, *, directed: bool = False, extras: bool = 
         (_betweenness_case(1500, 1900, extras=True), 100),
     ],
 )
-def test_betweenness_matches_networkx_bit_for_bit(G, k):
-    from graphify.analyze import _betweenness_centrality
+@pytest.mark.parametrize("by_level", [False, True], ids=["auto", "by_level"])
+def test_betweenness_matches_networkx_bit_for_bit(G, k, by_level, monkeypatch):
+    from graphify import analyze
 
+    if by_level:
+        # Run every level through numpy, however narrow.
+        monkeypatch.setattr(analyze, "_MIN_ENTRIES_PER_LEVEL", 0)
     expected = nx.betweenness_centrality(G, k=k, seed=42)
-    assert list(_betweenness_centrality(G, k, seed=42).items()) == list(expected.items())
+    assert list(analyze._betweenness_centrality(G, k, seed=42).items()) == list(expected.items())
+
+
+def _layered_case(width: int, depth: int, p: float, *, seed: int, directed: bool = False) -> nx.Graph:
+    """Layers of nodes with random links between neighboring layers, nodes and edges
+    added in shuffled order. Most nodes have several shortest-path predecessors and
+    the path counts pass 2**53, so a sum taken in another order than networkx's
+    changes the last bits of the scores."""
+    rng = random.Random(seed)
+    layers = [[f"l{d:02d}_{i:02d}" for i in range(width)] for d in range(depth)]
+    edges = [(u, v) for a, b in zip(layers, layers[1:]) for u in a for v in b if rng.random() < p]
+    if directed:
+        # Some links back up the layers, so the reverse search differs.
+        edges += [(v, u) for u, v in edges if rng.random() < 0.2]
+    nodes = [v for layer in layers for v in layer]
+    rng.shuffle(nodes)
+    rng.shuffle(edges)
+    G = nx.DiGraph() if directed else nx.Graph()
+    G.add_nodes_from(nodes)
+    G.add_edges_from(edges)
+    return G
+
+
+def _multi_case(directed: bool) -> nx.Graph:
+    """A multigraph with parallel edges, self-loops, isolated nodes and two components."""
+    G = nx.MultiDiGraph() if directed else nx.MultiGraph()
+    G.add_edges_from(_betweenness_case(150, 400, directed=directed, extras=True).edges())
+    G.add_edges_from(list(G.edges())[::7])
+    G.add_edges_from(_layered_case(8, 12, 0.5, seed=3, directed=directed).edges())
+    return G
+
+
+@pytest.mark.parametrize(
+    ("G", "k"),
+    [
+        (_layered_case(12, 25, 0.5, seed=1), None),
+        (_layered_case(30, 30, 0.25, seed=2), 40),
+        (_layered_case(12, 25, 0.5, seed=4, directed=True), None),
+        (_layered_case(30, 30, 0.25, seed=5, directed=True), 40),
+        (_multi_case(directed=False), None),
+        (_multi_case(directed=False), 50),
+        (_multi_case(directed=True), None),
+        (_multi_case(directed=True), 50),
+    ],
+)
+@pytest.mark.parametrize("by_level", [False, True], ids=["auto", "by_level"])
+def test_betweenness_sums_in_networkx_order(G, k, by_level, monkeypatch):
+    """Exact equality on graphs where the order of every sum shows in the result."""
+    from graphify import analyze
+
+    if by_level:
+        monkeypatch.setattr(analyze, "_MIN_ENTRIES_PER_LEVEL", 0)
+    expected = nx.betweenness_centrality(G, k=k, seed=42)
+    assert list(analyze._betweenness_centrality(G, k, seed=42).items()) == list(expected.items())
+
+
+def test_betweenness_hands_narrow_searches_to_the_scalar_loop(monkeypatch):
+    """Wide sources run by level; once a long chain drags the levels below the
+    threshold, the remaining sources go node by node into the same scores."""
+    from graphify import analyze
+
+    G = _layered_case(30, 8, 0.3, seed=6)
+    nx.add_path(G, [f"chain{i:03d}" for i in range(400)])
+    handed_off = []
+    by_node = analyze._accumulate_by_node
+
+    def spy(neighbors, sources, scores):
+        handed_off.append(len(sources))
+        by_node(neighbors, sources, scores)
+
+    monkeypatch.setattr(analyze, "_accumulate_by_node", spy)
+    expected = nx.betweenness_centrality(G, seed=42)
+    assert list(analyze._betweenness_centrality(G, None, seed=42).items()) == list(expected.items())
+    assert len(handed_off) == 1 and 0 < handed_off[0] < G.number_of_nodes()
+
+
+@pytest.mark.parametrize("size", [1, 300, 1 << 16, (1 << 16) + 1, 200_000])
+def test_descending_order_is_a_stable_descending_sort(size):
+    import numpy as np
+    from graphify.analyze import _descending_order
+
+    key = np.random.default_rng(size).integers(0, size, 3 * size + 5).astype(np.intp)
+    assert np.array_equal(_descending_order(key, size), np.argsort(-key, kind="stable"))
 
 
 def test_god_nodes_and_surprises_return_empty_when_top_n_non_positive():

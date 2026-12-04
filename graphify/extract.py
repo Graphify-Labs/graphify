@@ -14,10 +14,11 @@ from bisect import bisect_right
 from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path, PurePath
-from typing import Any, Callable
+from typing import Any, Callable, Iterable
 
 from .cache import load_cached, save_cached
 from .cargo_introspect import package_name
+from .ids import STYLESHEET_REFERENCE_PREFIX
 from .security import redact_secrets
 from .mcp_ingest import extract_mcp_config, is_mcp_config_path
 from .manifest_ingest import extract_package_manifest, is_package_manifest_path
@@ -30,6 +31,7 @@ from .ruby_resolution import resolve_ruby_member_calls
 from .csharp_dispatch import resolve_csharp_interface_dispatch
 from .go_dispatch import resolve_go_interface_dispatch
 from .kotlin_dispatch import resolve_kotlin_interface_dispatch
+from .java_dispatch import resolve_java_interface_dispatch
 from .swift_dispatch import resolve_swift_protocol_dispatch
 from .pascal_class_resolution import resolve_pascal_base_classes
 from .dfm_resolution import resolve_dfm_handlers
@@ -105,7 +107,7 @@ from graphify.extractors.solidity import (  # noqa: F401
 from graphify.extractors.sql import _norm_ident as _sql_norm_ident, extract_sql  # noqa: F401
 from graphify.extractors.terraform import extract_terraform, prepare_terraform, resolve_terraform_modules  # noqa: F401
 from graphify.extractors.verilog import extract_verilog  # noqa: F401
-from graphify.extractors.vbnet import extract_vbnet, resolve_vbnet_partial_calls  # noqa: F401
+from graphify.extractors.vbnet import extract_vbnet, resolve_vbnet_calls, resolve_vbnet_partial_calls  # noqa: F401
 from graphify.extractors.zig import extract_zig  # noqa: F401
 from graphify.security import sanitize_metadata
 from graphify.paths import disambiguate_ambiguous_candidates
@@ -5385,11 +5387,31 @@ def _rewire_unique_stub_nodes(
         if sf.endswith(".rs") and (crate := crate_of(sf)):
             workspace_crates.add(crate)
 
+    resolved_by_source: dict[str, Path] = {}
+
     def _source_path(source_file: object) -> Path:
-        path = Path(str(source_file or ""))
-        if not path.is_absolute() and scan_root is not None:
-            path = scan_root / path
-        return path.resolve()
+        key = str(source_file or "")
+        resolved = resolved_by_source.get(key)
+        if resolved is None:
+            path = Path(key)
+            if not path.is_absolute() and scan_root is not None:
+                path = scan_root / path
+            resolved = resolved_by_source[key] = path.resolve()
+        return resolved
+
+    # The rewiring below only retargets edges; `nodes` never changes, so the
+    # nodes at each resolved path can be found once instead of per edge (#5710).
+    nodes_by_path: dict[Path, list[tuple[int, dict]]] | None = None
+
+    def _nodes_at(*paths: Path) -> list[dict]:
+        nonlocal nodes_by_path
+        if nodes_by_path is None:
+            nodes_by_path = {}
+            for position, node in enumerate(nodes):
+                nodes_by_path.setdefault(
+                    _source_path(node.get("source_file")), []).append((position, node))
+        hits = [hit for path in dict.fromkeys(paths) for hit in nodes_by_path.get(path, ())]
+        return [node for _, node in sorted(hits, key=lambda hit: hit[0])]
 
     def _module_file_for_name(source_file: object, module: str) -> bool:
         path = Path(str(source_file or ""))
@@ -5403,7 +5425,7 @@ def _rewire_unique_stub_nodes(
             (directory / module / "mod.rs").resolve(),
         }
         return [
-            node for node in nodes
+            node for node in _nodes_at(*expected)
             if str(node.get("source_file", "")).endswith(".rs")
             and _module_file_for_name(node.get("source_file"), module)
             and node.get("label") == Path(str(node.get("source_file", ""))).name
@@ -5439,11 +5461,11 @@ def _rewire_unique_stub_nodes(
     ) -> list[dict]:
         """Follow a full Rust module path through `name.rs`/`name/mod.rs` files."""
         if not modules:
+            if parent_file is None:
+                return []
             return [
-                node for node in nodes
-                if parent_file is not None
-                and _source_path(node.get("source_file")) == parent_file.resolve()
-                and node.get("label") == parent_file.name
+                node for node in _nodes_at(parent_file.resolve())
+                if node.get("label") == parent_file.name
             ]
         if parent_file is None:
             return []
@@ -5475,14 +5497,18 @@ def _rewire_unique_stub_nodes(
             return _source_path(parents[0].get("source_file"))
         return None
 
+    libs_by_crate: dict[str, list[Path]] = {}
+
     def _lib_file_for_crate(crate: str, origin: str) -> Path | None:
-        libs = [
-            _source_path(node.get("source_file"))
-            for node in nodes
-            if node.get("label") == "lib.rs"
-            and str(node.get("source_file", "")).endswith(".rs")
-            and crate_of(str(node.get("source_file", ""))) == crate
-        ]
+        if crate not in libs_by_crate:
+            libs_by_crate[crate] = [
+                _source_path(node.get("source_file"))
+                for node in nodes
+                if node.get("label") == "lib.rs"
+                and str(node.get("source_file", "")).endswith(".rs")
+                and crate_of(str(node.get("source_file", ""))) == crate
+            ]
+        libs = libs_by_crate[crate]
         if len(libs) == 1:
             return libs[0]
         own_path = _source_path(origin)
@@ -5535,7 +5561,7 @@ def _rewire_unique_stub_nodes(
                     else current_file.parent / current_file.stem
                 )
         return found if modules else [
-            node for node in nodes if _source_path(node.get("source_file")) == lib_path
+            node for node in _nodes_at(lib_path)
         ]
 
     # A module import's final segment is not a Rust declaration label (the file
@@ -6245,7 +6271,8 @@ def _drop_shadowed_csharp_partial_bases(all_nodes: list[dict], all_edges: list[d
     bail as ambiguous. A placeholder spelled with the bare name is the
     unresolved spelling of the resolved base, so it goes. One written
     qualified (`Other.IFoo`) or through a `using` alias of that name can be a
-    different type that only shares the simple name, so it stays.
+    different type that only shares the simple name, so it stays. When several
+    halves resolve the same real base, their edges collapse into one.
     """
     nodes_by_id = {str(n.get("id", "")): n for n in all_nodes}
 
@@ -6296,7 +6323,23 @@ def _drop_shadowed_csharp_partial_bases(all_nodes: list[dict], all_edges: list[d
             return False
         return label not in aliases_by_file.get(str(e.get("source_file", "")), set())
 
-    all_edges[:] = [e for e in all_edges if not _shadowed(e)]
+    # Halves that both resolve the base leave one edge each to the same real
+    # type; after the merge that is one base, so keep one edge.
+    seen_bases: set[tuple[str, str, str]] = set()
+
+    def _repeated(e: dict) -> bool:
+        if e.get("relation") not in ("inherits", "implements"):
+            return False
+        src = str(e.get("source", ""))
+        if src not in real_bases:
+            return False
+        key = (str(e.get("relation")), src, str(e.get("target", "")))
+        if key in seen_bases:
+            return True
+        seen_bases.add(key)
+        return False
+
+    all_edges[:] = [e for e in all_edges if not _shadowed(e) and not _repeated(e)]
 
 
 UNRESOLVED_CALLS_KEY = "unresolved_calls"
@@ -7247,7 +7290,7 @@ def _resolve_typescript_member_calls(
     def property_path_receiver(property_path, caller: str):
         shape, path = property_path
         file = outer_file(caller)
-        for property_name, asserted in path:
+        for property_name, guarded in path:
             if not isinstance(shape, dict):
                 owner = exact_property_type(shape, file)
                 if owner is None:
@@ -7259,7 +7302,7 @@ def _resolve_typescript_member_calls(
             if not isinstance(binding, list) or len(binding) != 2:
                 return None
             optional, shape = binding
-            if not isinstance(optional, bool) or (optional and not asserted):
+            if not isinstance(optional, bool) or (optional and not guarded):
                 return None
         return (shape, file) if exact_property_type(shape, file) else None
 
@@ -8316,10 +8359,19 @@ def _resolve_csharp_member_calls(
             # like `Type.M()` above, only not Pascal-cased. Bind only when it
             # resolves to exactly one declared type; never park it, since an
             # undeclared lowercase name is as likely a namespace or alias.
-            type_nid = _resolve_type_name_nid(receiver, caller_node, src_file)
-            if not type_nid:
-                continue
-            type_qualified = True
+            # A field or property inherited from a base class is not in this
+            # type's own table either (`_store.Write()` with `_store` declared
+            # on the base); member lookup comes before type lookup, so try the
+            # base chain first.
+            enclosing = enclosing_type.get(caller) or (caller if caller in type_nids else None)
+            type_nid = _field_type_nid(enclosing, receiver) if enclosing else None
+            if type_nid:
+                type_qualified = False
+            else:
+                type_nid = _resolve_type_name_nid(receiver, caller_node, src_file)
+                if not type_nid:
+                    continue
+                type_qualified = True
         else:
             continue
         method_nid = _method_on_type_or_bases(type_nid, _key(callee))
@@ -10984,7 +11036,7 @@ register_language_resolver(
     LanguageResolver("rust_self_member_calls", frozenset({".rs"}), _resolve_rust_self_member_calls)
 )
 register_language_resolver(
-    LanguageResolver("vbnet_partial_calls", frozenset({".vb"}), resolve_vbnet_partial_calls)
+    LanguageResolver("vbnet_partial_calls", frozenset({".vb"}), resolve_vbnet_calls)
 )
 register_language_resolver(
     LanguageResolver("r_sourced_calls", frozenset({".r", ".R"}), resolve_r_sourced_calls)
@@ -11153,6 +11205,14 @@ register_language_resolver(
 register_language_resolver(
     LanguageResolver(
         "kotlin_interface_dispatch", frozenset({".kt", ".kts"}), resolve_kotlin_interface_dispatch
+    )
+)
+# Java member-level interface dispatch: the C# pass's edge for `.java`. The Java
+# extractor already emits `implements` and interface `method` edges, so
+# graphify.java_dispatch only fixes the suffix gate over graphify.interface_dispatch.
+register_language_resolver(
+    LanguageResolver(
+        "java_interface_dispatch", frozenset({".java"}), resolve_java_interface_dispatch
     )
 )
 # Markdown code-span mentions (`Widget`, `mod.py::Widget::render`) become
@@ -12543,7 +12603,12 @@ def _worker_init(language_overrides: dict[str, str]) -> None:
     set_language_overrides(language_overrides)
 
 
-def _extract_single_file(args: tuple, *, refresh_astro_cache: bool = False) -> tuple[int, dict]:
+def _extract_single_file(
+    args: tuple,
+    *,
+    refresh_astro_cache: bool = False,
+    refresh_paths: "frozenset[str]" = frozenset(),
+) -> tuple[int, dict]:
     """Worker function for parallel extraction. Runs in a subprocess.
 
     Must be at module level (not a closure) so it can be pickled by
@@ -12571,7 +12636,11 @@ def _extract_single_file(args: tuple, *, refresh_astro_cache: bool = False) -> t
     bypass_cache = suffix in _JS_CACHE_BYPASS_SUFFIXES
 
     # Check cache first (avoid re-extraction)
-    if not bypass_cache and not (refresh_astro_cache and suffix == ".astro"):
+    if (
+        not bypass_cache
+        and not (refresh_astro_cache and suffix == ".astro")
+        and os.path.abspath(path_str) not in refresh_paths
+    ):
         cached = load_cached(path, root, cache_root=cache_location, salt=cache_salt(path))
         if cached is not None:
             return idx, cached
@@ -12595,14 +12664,22 @@ def _extract_single_file(args: tuple, *, refresh_astro_cache: bool = False) -> t
 
 def _spawn_cannot_reimport_main() -> bool:
     """True when a spawn-based process pool cannot bootstrap because the caller's
-    ``__main__`` has no importable file — stdin (``… | python -``), ``python -c``,
-    or a REPL.
+    ``__main__`` names a file that does not exist — stdin (``… | python -``),
+    whose ``__file__`` is ``<stdin>``.
 
     Under the spawn start method (the Windows default, and macOS since 3.8) each
     worker re-imports the parent's ``__main__`` by its ``__file__`` path. For a
-    stdin/-c/REPL caller that path is missing or bogus (``<stdin>``), so every
-    worker dies during bootstrap and the pool raises ``BrokenProcessPool`` before
-    any work is done. The shipped SKILL.md pipes a heredoc into the interpreter,
+    stdin caller that path is bogus (``<stdin>``), so every worker dies during
+    bootstrap and the pool raises ``BrokenProcessPool`` before any work is done.
+    A ``python -c`` or REPL ``__main__`` has no ``__file__`` at all, and spawn
+    then imports nothing in the worker (``multiprocessing.spawn.
+    get_preparation_data`` only sets ``init_main_from_path`` when ``__file__``
+    is present), so the pool works there and must not be skipped.
+
+    Until a pool or ``set_start_method`` fixes it, ``get_start_method(
+    allow_none=True)`` is ``None`` even where the default is spawn (macOS), so
+    the platform default is read without fixing it in place: otherwise the first
+    extraction of a stdin caller on macOS starts the pool it should skip. The shipped SKILL.md pipes a heredoc into the interpreter,
     so on Windows this is the common path, not an edge case — detecting it up
     front lets the caller run sequentially without a wall of worker tracebacks
     (#3669). A script WITH a real ``__main__`` file but no ``if __name__ ==
@@ -12618,17 +12695,20 @@ def _spawn_cannot_reimport_main() -> bool:
     extraction on one core."""
     import multiprocessing
 
-    if (
-        multiprocessing.get_start_method(allow_none=True) != "spawn"
-        and sys.platform != "win32"
-    ):
+    method = multiprocessing.get_start_method(allow_none=True)
+    if method is None:
+        # The default context's method, the one a new pool will use. The first
+        # entry of get_all_start_methods() is the platform default; reading it
+        # leaves the start method unset for the caller.
+        method = multiprocessing.get_all_start_methods()[0]
+    if method != "spawn" and sys.platform != "win32":
         return False
     import __main__
 
     if getattr(getattr(__main__, "__spec__", None), "name", None) is not None:
         return False
     main_file = getattr(__main__, "__file__", None)
-    return main_file is None or not os.path.isfile(main_file)
+    return main_file is not None and not os.path.isfile(main_file)
 
 
 # Uncached source bytes that make one more extraction worker worth starting.
@@ -12677,6 +12757,7 @@ def _extract_parallel(
     cache_location: Path | None = None,
     *,
     refresh_astro_cache: bool = False,
+    refresh_paths: "frozenset[str]" = frozenset(),
 ) -> bool:
     """Extract uncached files in parallel using ProcessPoolExecutor.
 
@@ -12713,9 +12794,13 @@ def _extract_parallel(
     cache_loc_str = str(cache_location if cache_location is not None else root)
     work_items = [(idx, str(path), root_str, cache_loc_str) for idx, path in uncached_work]
     extract_file: Callable[[tuple], tuple[int, dict]] = _extract_single_file
-    if refresh_astro_cache:
+    if refresh_astro_cache or refresh_paths:
         from functools import partial
-        extract_file = partial(_extract_single_file, refresh_astro_cache=True)
+        extract_file = partial(
+            _extract_single_file,
+            refresh_astro_cache=refresh_astro_cache,
+            refresh_paths=refresh_paths,
+        )
 
     done_count = 0
     failed: list[int] = []  # positions into uncached_work whose future failed
@@ -12857,6 +12942,7 @@ def extract(
     resolution_context_edges: list[dict] | None = None,
     release_parse_memo: bool = False,
     refresh_astro_cache: bool = False,
+    refresh_paths: "Iterable[Path] | None" = None,
 ) -> dict:
     """Extract AST nodes and edges from a list of code files.
 
@@ -12902,8 +12988,15 @@ def extract(
             nothing to release.
         refresh_astro_cache: reparse Astro files after a JS/TS resolver input
             changes. Fresh results replace the ordinary per-file AST cache.
+        refresh_paths: files to parse even on an AST cache hit. An incremental
+            run passes the unchanged files it re-extracts because a neighbour
+            changed: a cache entry is keyed on the file's own content, so a hit
+            would replay how its imports resolved before that change (an import
+            of a module added since stays on its placeholder). Fresh results
+            replace the cached ones.
     """
     paths = [Path(p) for p in paths]
+    _refresh = frozenset(os.path.abspath(p) for p in (refresh_paths or ()))
     if resolution_context_nodes:
         # Persisted C# method labels carry their owner (#4883); the resolvers
         # match the bare `.Name()` form a fresh extraction produces.
@@ -13027,7 +13120,11 @@ def extract(
             no_extractor += 1
             continue
         suffix = effective_suffix(path)
-        if suffix not in _JS_CACHE_BYPASS_SUFFIXES and not (refresh_astro_cache and suffix == ".astro"):
+        if (
+            suffix not in _JS_CACHE_BYPASS_SUFFIXES
+            and not (refresh_astro_cache and suffix == ".astro")
+            and os.path.abspath(path) not in _refresh
+        ):
             cached = load_cached(path, root, cache_root=cache_location, salt=cache_salt(path))
             if cached is not None:
                 per_file[i] = cached
@@ -13049,7 +13146,7 @@ def extract(
     # Phase 2: extract uncached files (parallel or sequential)
     if uncached_work:
         # Skip the pool up front when spawn workers could not re-import our
-        # __main__ (stdin/-c/REPL) — otherwise every worker dies on bootstrap and
+        # __main__ (stdin's `<stdin>`) — otherwise every worker dies on bootstrap and
         # the run is a wall of BrokenProcessPool tracebacks before falling back to
         # the same sequential path anyway. This is exactly what SKILL.md's stdin
         # invocation triggers on Windows (#3669).
@@ -13061,7 +13158,7 @@ def extract(
             print(
                 "  note: running AST extraction sequentially — a parallel pool "
                 "needs an importable __main__ to relaunch workers, which a stdin "
-                "(`… | python -`), `python -c`, or REPL invocation does not have. "
+                "(`… | python -`) invocation does not have. "
                 "Write the step to a .py file (or pass parallel=False) to silence "
                 "this.",
                 file=sys.stderr,
@@ -13070,7 +13167,9 @@ def extract(
             parallel = False
         ran_parallel = False
         if parallel and len(uncached_work) >= _PARALLEL_THRESHOLD:
-            refresh_options = {"refresh_astro_cache": True} if refresh_astro_cache else {}
+            refresh_options: dict = {"refresh_astro_cache": True} if refresh_astro_cache else {}
+            if _refresh:
+                refresh_options["refresh_paths"] = _refresh
             ran_parallel = _extract_parallel(
                 uncached_work, per_file, root, max_workers, total, cache_location, **refresh_options
             )
@@ -13492,13 +13591,31 @@ def extract(
             return root / path.relative_to(walked_root)
         return path
 
+    def _stylesheet_file_sources(nodes: list[dict], anchor: Path) -> set[Path]:
+        from .build import _is_file_node_label
+
+        sources: set[Path] = set()
+        for node in nodes:
+            source_file = node.get("source_file")
+            if not isinstance(source_file, str) or not source_file.lower().endswith(".css"):
+                continue
+            if not _is_file_node_label(node.get("label"), source_file):
+                continue
+            try:
+                sources.add(_resolved(anchor / source_file))
+            except (OSError, RuntimeError):
+                continue
+        return sources
+
     _remap_seen: set[Path] = set()
     for _p in paths:
         try:
             _remap_seen.add(_resolved(_p))
         except (OSError, RuntimeError):
             pass
-    for _e in all_edges:
+    indexed_stylesheets: set[Path] | None = None
+    stylesheet_symbol_edges: set[int] = set()
+    for edge_index, _e in enumerate(all_edges):
         _tf = _e.get("target_file")
         if not _tf:
             continue
@@ -13507,6 +13624,38 @@ def extract(
             _tp = _resolved(_raw_tp)
         except (OSError, RuntimeError):
             continue
+        _rel = _e.get("relation")
+        is_stylesheet = _raw_tp.suffix.lower() == ".css"
+        # CSS extraction indexes selectors, not named JS exports. The
+        # file-level import preserves the dependency at the same source site.
+        if (
+            is_stylesheet
+            and _rel in ("imports", "re_exports")
+            and _e.get("context") in ("import", "re-export")
+            and _lang_family(_e.get("source_file")) == "jsts"
+            and effective_suffix(_raw_tp) == ".css"
+        ):
+            stylesheet_symbol_edges.add(edge_index)
+            continue
+        if is_stylesheet and (
+            _rel == "imports_from" or (_rel == "re_exports" and _e.get("context") == "export")
+        ):
+            # CSS extraction may decline a file. Its extensionless ID would
+            # then pick up an unrelated node, such as a same-named TSX sibling.
+            if indexed_stylesheets is None:
+                indexed_stylesheets = (
+                    _stylesheet_file_sources(all_nodes, Path())
+                    | _stylesheet_file_sources(resolution_context_nodes or [], root)
+                )
+            if _tp not in indexed_stylesheets:
+                ref_path = (
+                    _tp.relative_to(root).as_posix()
+                    if _tp.is_relative_to(root)
+                    else _portable_out_of_root_sf(_tp)
+                )
+                _e["target"] = STYLESHEET_REFERENCE_PREFIX + ref_path
+                _e.pop("target_file")
+                continue
         if _tp in _remap_seen:
             # Already covered: either the target is in this batch (its input
             # form is the same form the extractors minted ids from, and the
@@ -13569,6 +13718,8 @@ def extract(
         if _raw_tp != _tp:
             _remap_seen.add(_raw_tp)
             remap_paths.append(_raw_tp)
+    if stylesheet_symbol_edges:
+        all_edges[:] = [edge for i, edge in enumerate(all_edges) if i not in stylesheet_symbol_edges]
     # Nodes this batch emits for a file that is NOT in it, such as the
     # code-behind class a XAML file embeds from Foo.xaml.cs. In a full scan the
     # other file is in `paths` and the loop below canonicalizes that node's
@@ -14267,7 +14418,8 @@ def extract(
     #   - call_like_pairs: call-like pairs only, for the indirect_call dedup — an
     #     `imports` edge from a file to the symbol it imports is EXPECTED and must
     #     not suppress an indirect_call to that same symbol (JS/TS named imports
-    #     create such an edge).
+    #     create such an edge). A C# `new X()` uses it too: a `references` edge
+    #     from the caller's signature to X is no call and must not suppress it.
     existing_pairs: set[tuple] = set()
     call_like_pairs: set[tuple] = set()
     for e in all_edges:
@@ -14786,8 +14938,13 @@ def extract(
             continue
         if rc.get("via_stub") and not (has_import_evidence or stub_scope_hit):
             continue
-        if tgt != caller and (caller, tgt) not in existing_pairs:
+        # A C# `new X()` from a method that also names X in its signature
+        # already has a `references` edge to X; only a call-like edge makes
+        # this one redundant.
+        taken = call_like_pairs if rc.get("csharp_new") else existing_pairs
+        if tgt != caller and (caller, tgt) not in taken:
             existing_pairs.add((caller, tgt))
+            call_like_pairs.add((caller, tgt))
             # Promote to EXTRACTED when there's a direct import edge from the
             # caller's file pointing at either the callee symbol itself or the
             # file the callee lives in.

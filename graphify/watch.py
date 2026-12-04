@@ -465,10 +465,14 @@ def _added_import_partners(
 _BARREL_IMPORT_RELATIONS = frozenset({"imports", "imports_from", "re_exports"})
 
 # `export * from`, `export * as ns from`, `export { a, b as c } from`,
-# `export type { T } from`. Over-matching (e.g. inside a comment) only widens
-# the re-extraction; it never adds an edge.
+# `export type { T } from`, with whitespace or comments between the tokens.
+# Over-matching (e.g. inside a comment) only widens the re-extraction; it
+# never adds an edge.
+_JS_GAP = r"(?:\s|/\*[\s\S]*?\*/|//[^\n]*)*"
 _JS_REEXPORT_RE = re.compile(
-    r"\bexport\s+(?:type\s+)?(?:\*(?:\s*as\s+[\w$]+)?|\{[^}]*\})\s*from\s*['\"]"
+    rf"\bexport{_JS_GAP}(?:type\b{_JS_GAP})?"
+    rf"(?:\*{_JS_GAP}(?:as\b{_JS_GAP}[\w$]+{_JS_GAP})?|\{{[^}}]*\}}{_JS_GAP})"
+    rf"from{_JS_GAP}['\"]"
 )
 
 
@@ -557,6 +561,84 @@ def _js_barrel_importers(
     return [corpus[key] for key in sorted(found - have) if key in corpus]
 
 
+def _js_module_keys(source: str) -> set[str]:
+    """Import paths a JS/TS file answers to, without the extension.
+
+    ``lib/m.ts`` answers ``./lib/m``; ``lib/index.ts`` also answers ``./lib``;
+    ``api.d.ts`` answers ``./api``.
+    """
+    path = Path(source)
+    stem = path.stem
+    if stem.lower().endswith(".d"):
+        stem = stem[:-2]
+    keys = {(path.parent / stem).as_posix()}
+    if stem == "index":
+        keys.add(path.parent.as_posix())
+    return keys
+
+
+def _js_shadowed_importers(
+    targets: list[Path],
+    code_files: list[Path],
+    stored_nodes: list[dict],
+    stored_edges: list[dict],
+    identity: "Callable[[str], str | None]",
+    exclude: "set[Path]",
+) -> list[Path]:
+    """Unchanged JS/TS files whose import an added file now resolves instead.
+
+    ``./index`` resolves to ``index.js`` until ``index.ts`` is added next to it,
+    and ``./lib`` to ``lib/index.ts`` until ``lib.ts`` is added, since a file
+    with a higher-precedence extension (and a file over a directory index)
+    wins. The importer is unchanged and kept its edges to the old target, so it
+    is re-extracted when an added JS/TS file answers to the same import path as
+    a file it imports. Matching on the path can over-select (an import spelled
+    with an explicit extension); that only costs a re-extraction.
+    """
+    from graphify.extractors.models import _JS_CACHE_BYPASS_SUFFIXES
+
+    def _is_js(source: str) -> bool:
+        return Path(source).suffix.lower() in _JS_CACHE_BYPASS_SUFFIXES
+
+    corpus: dict[str, Path] = {}
+    for path in code_files:
+        absolute = Path(os.path.abspath(path))
+        if absolute in exclude or not absolute.is_file():
+            continue
+        key = identity(str(absolute))
+        if key:
+            corpus[key] = absolute
+
+    node_source: dict[str, str] = {}
+    for node in stored_nodes:
+        nid = node.get("id")
+        source = identity(str(node.get("source_file"))) if node.get("source_file") else None
+        if isinstance(nid, str) and source:
+            node_source[nid] = source
+    stored_sources = set(node_source.values())
+
+    have = {key for p in targets if (key := identity(str(p)))}
+    added_keys: set[str] = set()
+    for source in have - stored_sources:
+        if _is_js(source):
+            added_keys |= _js_module_keys(source)
+    if not added_keys:
+        return []
+
+    partners: set[str] = set()
+    for edge in stored_edges:
+        if edge.get("relation") not in _BARREL_IMPORT_RELATIONS:
+            continue
+        owner = identity(str(edge.get("source_file"))) if edge.get("source_file") else None
+        if not owner or owner in have or owner not in corpus or not _is_js(owner):
+            continue
+        target_id = edge.get("target")
+        target = node_source.get(target_id) if isinstance(target_id, str) else None
+        if target and target != owner and _is_js(target) and _js_module_keys(target) & added_keys:
+            partners.add(owner)
+    return [corpus[key] for key in sorted(partners)]
+
+
 def _incremental_partners(
     targets: list[Path],
     deleted: "set[str]",
@@ -571,6 +653,7 @@ def _incremental_partners(
     Chained widening: id-collision partners first, then the importers of any
     deleted or graph-only file (``includes`` partials too), then the importers
     waiting on a placeholder an added file may satisfy, then the JS/TS
+    importers whose import an added file now resolves instead, then the JS/TS
     importers of any barrel among the widened set, so a barrel's colliding
     sibling and a deleted partial's importers are both followed.
     """
@@ -588,12 +671,16 @@ def _incremental_partners(
         widened, code_files, nodes, edges, identity, exclude,
     )
     widened = widened + added_importers
+    shadowed = _js_shadowed_importers(
+        widened, code_files, nodes, edges, identity, exclude,
+    )
+    widened = widened + shadowed
     barrel = _js_barrel_importers(
         widened, deleted, code_files, nodes, edges, identity, exclude,
     )
     seen = {Path(os.path.abspath(p)).as_posix() for p in targets}
     out: list[Path] = []
-    for p in (*collision, *deleted_importers, *added_importers, *barrel):
+    for p in (*collision, *deleted_importers, *added_importers, *shadowed, *barrel):
         key = Path(os.path.abspath(p)).as_posix()
         if key not in seen:
             seen.add(key)
@@ -3325,6 +3412,10 @@ def _rebuild_code_inner(
         # their original ownership in the existing graph.
         resolution_context_nodes: list[dict] = []
         resolution_context_edges: list[dict] = []
+        # Unchanged files re-extracted only because a neighbour changed. Their
+        # AST cache entry replays how their imports resolved before the change,
+        # so they are parsed again rather than served from it.
+        neighbour_partners: list[Path] = []
         if changed_paths is not None and existing_graph.exists():
             try:
                 check_graph_file_size_cap(existing_graph)
@@ -3342,7 +3433,7 @@ def _rebuild_code_inner(
                     available_paths=code_files,
                     changed_paths=[Path(p) for p in deleted_source_identities],
                 )
-                extract_targets = extract_targets + _incremental_partners(
+                neighbour_partners = _incremental_partners(
                     extract_targets,
                     deleted_source_identities,
                     code_files,
@@ -3351,7 +3442,8 @@ def _rebuild_code_inner(
                     Path(watch_root).resolve(),
                     {Path(os.path.abspath(p)) for p in semantic_doc_files},
                 )
-                extract_targets = extract_targets + _deleted_import_partners(
+                extract_targets = extract_targets + neighbour_partners
+                deleted_partners = _deleted_import_partners(
                     extract_targets,
                     deleted_source_identities,
                     code_files,
@@ -3360,6 +3452,8 @@ def _rebuild_code_inner(
                     lambda sf: ctx_paths.absolute_identity(sf, project_root) if sf else None,
                     {Path(os.path.abspath(p)) for p in semantic_doc_files},
                 )
+                extract_targets = extract_targets + deleted_partners
+                neighbour_partners = neighbour_partners + deleted_partners
                 ctx_live = {
                     ctx_paths.absolute_identity(str(p), project_root) for p in code_files
                 }
@@ -3437,6 +3531,13 @@ def _rebuild_code_inner(
                                 "min_arity",
                                 "variadic",
                                 "signature",
+                                # VB cross-file call resolution (#4570): a unchanged
+                                # type keeps its owner, namespace and overload
+                                # arities, and a C# type its namespace.
+                                "owner",
+                                "full_name",
+                                "accepted_arities",
+                                "namespace",
                             )
                             if key in metadata
                         }
@@ -3511,6 +3612,7 @@ def _rebuild_code_inner(
             cache_root=watch_root,
             resolution_context_nodes=resolution_context_nodes or None,
             resolution_context_edges=resolution_context_edges or None,
+            refresh_paths=neighbour_partners or None,
         ) if extract_targets else {
             "nodes": [], "edges": [], "hyperedges": [],
             "input_tokens": 0, "output_tokens": 0,

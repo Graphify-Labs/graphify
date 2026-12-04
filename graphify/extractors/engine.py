@@ -4748,8 +4748,10 @@ def _ts_property_shape(node, source: bytes, object_literal_type, config: Languag
     return properties or None
 
 
-def _ts_receiver_property_path(receiver, source: bytes) -> tuple[Node, list[list]] | None:
-    """Read a dotted path and its explicit non-null assertions from the AST."""
+def _ts_receiver_property_path(
+    receiver, source: bytes, *, guarded: bool,
+) -> tuple[Node, list[list]] | None:
+    """Read a dotted path with explicit non-null assertions and optional receiver guards."""
     properties = []
     while receiver is not None and len(properties) < 8:
         asserted = receiver.type == "non_null_expression"
@@ -4757,14 +4759,16 @@ def _ts_receiver_property_path(receiver, source: bytes) -> tuple[Node, list[list
             receiver = next((child for child in receiver.named_children if not child.is_extra), None)
         if receiver is None:
             break
-        if receiver.type == "identifier" and not asserted and properties:
+        if receiver.type == "identifier" and not (asserted or guarded) and properties:
             return receiver, list(reversed(properties))
-        if receiver.type != "member_expression" or receiver.child_by_field_name("optional_chain"):
+        if receiver.type != "member_expression":
             break
         name = receiver.child_by_field_name("property")
         if name is None or name.type != "property_identifier":
             break
-        properties.append([_read_text(name, source), asserted])
+        properties.append([_read_text(name, source), asserted or guarded])
+        # `obj?.prop` guards `obj`, the next receiver in this reverse walk.
+        guarded = receiver.child_by_field_name("optional_chain") is not None
         receiver = receiver.child_by_field_name("object")
     return None
 
@@ -9768,8 +9772,8 @@ def _extract_generic(
             return None
         return body
 
-    def ts_direct_property_receiver(receiver) -> list | None:
-        resolved = _ts_receiver_property_path(receiver, source)
+    def ts_direct_property_receiver(receiver, *, guarded: bool) -> list | None:
+        resolved = _ts_receiver_property_path(receiver, source, guarded=guarded)
         if resolved is None:
             return None
         ident, path = resolved
@@ -11752,6 +11756,8 @@ def _extract_generic(
                     method_metadata = {**csharp_sig_meta, "signature": csharp_sig}
                 elif config.ts_module == "tree_sitter_java" and t == "method_declaration":
                     method_metadata = {**java_sig_meta, "signature": java_sig}
+                elif config.ts_module == "tree_sitter_java" and t == "constructor_declaration":
+                    method_metadata = {"kind": "constructor"}
                 if ts_merged_methods and func_nid not in seen_ids and node in ts_merged_methods:
                     # A member must own the emitted node. A same-named method
                     # from a nested type can already have claimed its graph ID.
@@ -13867,9 +13873,10 @@ def _extract_generic(
                                         is_this_field_call = True
                             if (config.ts_module == "tree_sitter_typescript" and node.type == "call_expression"
                                     and obj is not None and member_receiver is None
-                                    and func_node.child_by_field_name("optional_chain") is None
                                     and obj.type in ("member_expression", "non_null_expression")):
-                                ts_property_path = ts_direct_property_receiver(obj)
+                                ts_property_path = ts_direct_property_receiver(
+                                    obj, guarded=func_node.child_by_field_name("optional_chain") is not None,
+                                )
                     else:
                         # Try reading the node directly (e.g. Java name field is the callee)
                         callee_name = _read_text(func_node, source)
