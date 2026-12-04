@@ -5257,6 +5257,11 @@ _LANG_FAMILY_BY_EXT: dict[str, str] = {
 }
 
 
+def _is_yaml_source(source_file: object) -> bool:
+    """Whether a node comes from a YAML file, whose keys the YAML extractor emits."""
+    return bool(source_file) and effective_suffix(str(source_file)).lower() in (".yaml", ".yml")
+
+
 def _lang_family(source_file: object) -> str | None:
     """Interop family of the file's language, or None when unknown/not code."""
     if not source_file:
@@ -5761,6 +5766,11 @@ def _rewire_unique_stub_nodes(
         if not stub_id:
             continue
         candidates = in_stub_crate(stub, real_by_label.get(_node_label_key(stub), []))
+        if stub_families.get(stub_id):
+            # A YAML mapping key (`command:` in a docker-compose file) is data,
+            # not a definition code can name: a stub referenced from code never
+            # binds to one, so a Typer `@app.command()` no longer lands on it.
+            candidates = [c for c in candidates if not _is_yaml_source(c.get("source_file"))]
         if len(candidates) > 1 and all(
             _lang_family(c.get("source_file")) == "rust" for c in candidates
         ):

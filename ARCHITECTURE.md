@@ -126,6 +126,10 @@ Semantic cache writes can recover the source of an unattributed edge
 when both endpoints have unique provenance in the same file. Normal
 file scope and dangling-reference checks still apply.
 
+The corpus-wide stub rewire never binds a name referenced from code to a YAML
+mapping-key node (`command:` in a docker-compose file): keys are data, not
+definitions. A stub referenced only from YAML files keeps the previous rule.
+
 Semantic file-mention folding and saved-graph loss checks use a basename
 and path-suffix index. Ambiguous labels remain unresolved.
 
