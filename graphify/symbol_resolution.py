@@ -722,7 +722,10 @@ def _propagate_bash_var_sources(
         concrete_loads: dict[str, list[tuple[int, str]]] = {}
         for src_nid, tgt_nid, src_obj, _ in concrete_source_items:
             line = _bash_site_line(src_obj)
-            if line is not None and src_nid != tgt_nid and not src_obj.get("in_function"):
+            if (
+                line is not None and src_nid != tgt_nid
+                and not src_obj.get("in_function") and not src_obj.get("conditional")
+            ):
                 concrete_loads.setdefault(src_nid, []).append((line, tgt_nid))
         for _ in range(max(len(file_nid_by_path), 1) + 2):
             active: dict[str, list[tuple[str, dict[str, str], set[str]]]] = {}
@@ -767,7 +770,10 @@ def _propagate_bash_var_sources(
                     for (r_src, r_idx), r_tgt in resolved_var_targets.items():
                         r_vs = var_sources_by_file[r_src][r_idx]
                         r_line = _bash_site_line(r_vs)
-                        if r_src == src_nid and r_tgt != src_nid and r_line is not None:
+                        if (
+                            r_src == src_nid and r_tgt != src_nid and r_line is not None
+                            and not r_vs.get("in_function") and not r_vs.get("conditional")
+                        ):
                             loads.append((r_line, r_tgt))
                     decided, loaded_base = _bash_loaded_file_base(
                         var_name, vs, loads, exported_by_nid, _identity

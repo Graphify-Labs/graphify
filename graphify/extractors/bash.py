@@ -353,6 +353,9 @@ def extract_bash_source(
     # Set while the sources inside function bodies are processed: their line
     # says nothing about when they run, so the resolver must not order by it.
     in_function_body = [False]
+    # Set while a top-level source that may not run is processed: one inside an
+    # `if`, a loop, a `case` or an `&&`/`||` list (#5574).
+    conditional_site = [False]
 
     from graphify.security import sanitize_metadata  # module-level cached import
 
@@ -690,6 +693,8 @@ def extract_bash_source(
                 entry["blocked_vars"] = list(site_blocked)
             if in_function_body[0]:
                 entry["in_function"] = True
+            if conditional_site[0]:
+                entry["conditional"] = True
             bash_sources.append(entry)
 
         def _record_var_source(
@@ -708,6 +713,10 @@ def extract_bash_source(
                 var_entry["blocked_vars"] = list(site_blocked)
             if fallback is not None:
                 var_entry["fallback_target_path"] = str(fallback)
+            if in_function_body[0]:
+                var_entry["in_function"] = True
+            if conditional_site[0]:
+                var_entry["conditional"] = True
             bash_var_sources.append(var_entry)
 
         if raw.startswith((".", "/")):
@@ -871,7 +880,12 @@ def extract_bash_source(
                         raw = _read_text(args[0], source).strip().strip("'\"")
                         line = line_of(node.start_point[0])
                         if parent_nid == file_nid:
+                            stmt = node.parent
+                            while stmt is not None and stmt.type == "redirected_statement":
+                                stmt = stmt.parent
+                            conditional_site[0] = stmt is None or stmt.type != "program"
                             _process_source_command(raw, line)
+                            conditional_site[0] = False
                         else:
                             deferred_fn_sources.append((raw, line))
                 elif (
@@ -1019,6 +1033,18 @@ def extract_bash_source(
             name_node = node.child_by_field_name("name")
             if name_node is not None and (name := _read_text(name_node, source).strip()):
                 nested_assigned.add(name)
+        elif not top_level and node.type in ("unset_command", "command"):
+            # An `unset` that may or may not run leaves the variable unknown.
+            words = [_read_text(c, source).strip() for c in node.children
+                     if c.type in ("word", "variable_name", "command_name")]
+            if node.type == "command":
+                words = words[1:] if words[:1] == ["unset"] else []
+            elif words[:1] == ["unset"]:
+                words = words[1:]
+            if "-f" not in words:
+                nested_assigned.update(
+                    w for w in words if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", w)
+                )
         for child in node.children:
             child_top = top_level and node.type in ("program", "variable_assignments", "declaration_command")
             _collect_nested_assignments(child, child_top)

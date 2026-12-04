@@ -20,9 +20,10 @@ need a Bash or sh shebang and a path operand. Bare commands are looked up on
 A Bash `source "$VAR/x.sh"` whose script never sets `VAR` takes its folder from
 a file that script sourced on an earlier top-level line and that sets `VAR` at
 its own top level; the last such load decides, ahead of a value passed down by
-a loading script. An assignment in a branch, loop or function body of the
-loaded file, a load inside a function body, or an unknown value leaves the
-source unresolved. Only directly sourced files carry their variables back.
+a loading script. An assignment or `unset` in a branch, loop, `&&`/`||` list
+or function body of the loaded file, a load inside a function body or one
+that may not run (in an `if`, a loop or an `&&`/`||` list), or an unknown
+value leaves the source unresolved. Only directly sourced files carry their variables back.
 
 Signatures below are the real ones - `tests/test_architecture_doc.py` imports every symbol named here, so this table cannot drift from the code.
 

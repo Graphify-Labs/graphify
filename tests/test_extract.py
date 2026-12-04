@@ -5585,6 +5585,32 @@ def test_bash_loaded_file_var_overrides_the_loaders_value_5574(tmp_path):
     assert ("lib_mid", "other_greet") not in imports, imports
 
 
+@pytest.mark.parametrize("tool_body", [
+    'if [ -f "$HERE/lib/env.sh" ]; then . "$HERE/lib/env.sh"; fi\n. "$ROOT/lib/greet.sh"\n',
+    '[ -f "$HERE/lib/env.sh" ] && . "$HERE/lib/env.sh"\n. "$ROOT/lib/greet.sh"\n',
+    'while false; do . "$HERE/lib/env.sh"; done\n. "$ROOT/lib/greet.sh"\n',
+], ids=["if", "and-list", "loop"])
+def test_bash_a_conditional_load_does_not_set_vars_5574(tmp_path, tool_body):
+    """A load that may not run cannot decide what a later source sees."""
+    imports, _ = _bash_5574_theme(tmp_path, tool_body, _ENV_SETS_ROOT_5574)
+    assert not any(t in ("lib_greet", "other_greet") for _, t in imports), imports
+
+
+@pytest.mark.parametrize("unset_line", [
+    'if [ -n "$X" ]; then unset ROOT; fi\n',
+    '[ -n "$X" ] && unset ROOT\n',
+    'reset() { unset ROOT; }\n',
+], ids=["if", "and-list", "in-function"])
+def test_bash_a_conditional_unset_in_a_loaded_file_blocks_the_var_5574(tmp_path, unset_line):
+    """ROOT may be unset when env.sh returns, so its earlier value is not known."""
+    imports, _ = _bash_5574_theme(
+        tmp_path,
+        '. "$HERE/lib/env.sh"\n. "$ROOT/lib/greet.sh"\n',
+        _ENV_SETS_ROOT_5574 + unset_line,
+    )
+    assert not any(t in ("lib_greet", "other_greet") for _, t in imports), imports
+
+
 def test_bash_a_load_inside_a_function_does_not_set_vars_by_line_5574(tmp_path):
     """A source in a function body runs when the function is called, not on its line."""
     imports, _ = _bash_5574_theme(
