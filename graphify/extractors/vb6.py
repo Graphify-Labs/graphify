@@ -34,6 +34,10 @@ _MODULE_DECL = re.compile(
     r"(Const|Dim|Static|Type|Enum|Event|WithEvents)\s+([A-Za-z_]\w*)\b",
     re.I,
 )
+_MODULE_VAR = re.compile(
+    r"^\s*(Public|Private|Friend|Global)\s+([A-Za-z_]\w*)\s*(?:\([^)]*\))?\s+As\b",
+    re.I,
+)
 _CALL_PAREN = re.compile(r"(?<![.\w])([A-Za-z_]\w*)\s*\(")
 _CALL_BARE = re.compile(
     r"^\s*(?:Call\s+)?([A-Za-z_]\w*)\s+([^=].*)$", re.I
