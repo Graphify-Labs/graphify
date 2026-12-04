@@ -5211,18 +5211,43 @@ def _resolve_cross_file_java_imports(
     return new_edges
 
 
+@functools.cache
+def _java_declaration_query():
+    import tree_sitter_java as tsjava
+    from tree_sitter import Language, Query
+
+    return Query(Language(tsjava.language()), "[(package_declaration) (import_declaration)] @decl")
+
+
+def _java_declarations(root_node) -> list:
+    """Every package and import declaration in a Java tree, in preorder.
+
+    They are normally children of the root, but the grammar also accepts them as
+    block statements and error recovery can leave them under an ERROR node, so
+    the whole tree is searched. A query does that search in C: walking every node
+    in Python cost seconds per pass on a large corpus.
+    """
+    from tree_sitter import QueryCursor
+
+    nodes = [match[1]["decl"][0] for match in QueryCursor(_java_declaration_query()).matches(root_node)]
+    return sorted(nodes, key=lambda n: (n.start_byte, -n.end_byte))
+
+
 def _java_import_rows(root_node, source: bytes) -> list[tuple[str, str, int]]:
     """Each non-wildcard import in a Java tree as (name, package, line), in source order."""
     rows: list[tuple[str, str, int]] = []
-
-    def walk(n) -> None:
+    skip_end = 0  # nothing inside a skipped import is read
+    for n in _java_declarations(root_node):
+        if n.start_byte < skip_end:
+            continue
         if n.type == "import_declaration":
             raw = _read_text(n, source).strip()
             body = raw[len("import"):].strip().rstrip(";").strip()
             if body.startswith("static "):
                 body = body[len("static "):].strip()
             if body.endswith(".*"):
-                return
+                skip_end = n.end_byte
+                continue
             parts = body.split(".")
             last = parts[-1]
             imp_pkg = ".".join(parts[:-1])
@@ -5230,10 +5255,6 @@ def _java_import_rows(root_node, source: bytes) -> list[tuple[str, str, int]]:
                 last = parts[-2]
                 imp_pkg = ".".join(parts[:-2])
             rows.append((last, imp_pkg, n.start_point[0] + 1))
-        for child in n.children:
-            walk(child)
-
-    walk(root_node)
     return rows
 
 
@@ -5443,9 +5464,10 @@ def _resolve_java_type_references(
             continue
         pkg = ""
         imps: dict[str, str] = {}
-
-        def walk(n) -> None:
-            nonlocal pkg
+        skip_end = 0  # nothing inside a skipped import is read
+        for n in _java_declarations(tree.root_node):
+            if n.start_byte < skip_end:
+                continue
             if n.type == "package_declaration":
                 pkg = _read_text(n, source).strip()[len("package"):].strip().rstrip(";").strip()
             elif n.type == "import_declaration":
@@ -5453,14 +5475,11 @@ def _resolve_java_type_references(
                 if body.startswith("static "):
                     body = body[len("static "):].strip()
                 if body.endswith(".*") or "." not in body:
-                    return
+                    skip_end = n.end_byte
+                    continue
                 simple = body.split(".")[-1]
                 if simple and simple[0].isupper():
                     imps[simple] = body
-            for child in n.children:
-                walk(child)
-
-        walk(tree.root_node)
         for s in srcs:
             pkg_by_file[s] = pkg
             imports_by_file[s] = imps
