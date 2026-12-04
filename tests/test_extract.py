@@ -4276,6 +4276,8 @@ def test_bash_script_invocations_inside_command_substitutions(tmp_path):
         "declare D=$(./b.sh)\n"
         "unset $(./b.sh)\n"
         "v=$(python3 tool.py)\n"
+        "h=$($SHASUM tool.py)\n"
+        'p=$("$PYTHON" tool.py)\n'
         "cat <<'EOF'\n"
         "$(./b.sh x)\n"
         "EOF\n",

@@ -435,9 +435,9 @@ def extract_bash_source(
     _SCRIPT_INVOKERS = frozenset({"python", "python3", "python2", "node", "nodejs", "ruby", "perl"})
     _INVOKABLE_SCRIPT_EXTENSIONS = (".py", ".js", ".mjs", ".cjs", ".rb", ".pl", ".sh")
     # Parent node types that mean a contained command is part of a substitution
-    # or expansion. Function-call extraction uses this context through
-    # `_bash_call_in_command_allowed` in `walk_calls`; script invocations still
-    # run in these positions, while `source`/`.` and `unset` handling is skipped.
+    # or expansion. `is_inside_expansion` uses this set; `source`/`.` handling
+    # and the bare-`$VAR` interpreter heuristic are skipped inside expansions,
+    # while other script invocations still run there.
     _BASH_EXPANSION_PARENTS = frozenset({
         "command_substitution",
         "process_substitution",
@@ -922,6 +922,8 @@ def extract_bash_source(
                 # `calls` edge the .sh runner path already emits.
                 is_interpreter_variable = (
                     cmd is None and cmd_word.startswith("$")
+                    # In substitutions, bare $VAR usually wraps an output-capturing tool.
+                    and not inside_expansion
                     and "$(" not in cmd_word and "/" not in cmd_word
                     and not (gha_mode and _GHA_EXPR_PLACEHOLDER_VAR in cmd_word)
                 )
