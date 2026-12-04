@@ -2206,9 +2206,9 @@ def test_python_import_rebinding_schema_discards_stale_edges(tmp_path, monkeypat
     target.write_text("def shadow(): pass\nfrom absent_external import actual as shadow\n"
                       "def caller(): shadow()\n")
     current_schema = cache_mod._AST_CACHE_SCHEMA
-    assert current_schema > 61
+    assert current_schema > 62
     monkeypatch.setattr(cache_mod, "_EXTRACTOR_VERSION", "same-version")
-    monkeypatch.setattr(cache_mod, "_AST_CACHE_SCHEMA", 61)
+    monkeypatch.setattr(cache_mod, "_AST_CACHE_SCHEMA", 62)
     monkeypatch.setattr(cache_mod, "_cleaned_ast_dirs", set())
     save_cached(target, {"nodes": [{"id": "stale"}], "edges": [], "raw_calls": []},
                 root=tmp_path, kind="ast")

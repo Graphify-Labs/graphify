@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from typing import Any, Callable, cast
 from pathlib import Path
+from unicodedata import normalize
 from graphify.extractors.models import LanguageConfig, _JS_CACHE_BYPASS_SUFFIXES, _NamespaceExportFact, _StarExportFact, _SymbolAliasFact, _SymbolDeclarationFact, _SymbolExportFact, _SymbolImportFact, _SymbolResolutionFacts, _SymbolUseFact, _WORKSPACE_PACKAGE_CACHE  # noqa: E402,F401
 from graphify.extractors.models import _TsCallableScopeFacts
 from graphify.extractors.base import (  # noqa: F401
@@ -3541,16 +3542,16 @@ def _python_imported_names(node, source: bytes) -> list[tuple[str, str]]:
         if not past_import:
             continue
         if child.type == "dotted_name":
-            name = _read_text(child, source)
+            name = normalize("NFKC", _read_text(child, source))
             names.append((name, name.split(".")[0 if node.type == "import_statement" else -1]))
         elif child.type == "aliased_import":
             name_node = child.child_by_field_name("name")
             alias_node = child.child_by_field_name("alias")
             if name_node is None:
                 continue
-            name = _read_text(name_node, source)
+            name = normalize("NFKC", _read_text(name_node, source))
             local = _read_text(alias_node, source) if alias_node is not None else name.split(".")[-1]
-            names.append((name, local))
+            names.append((name, normalize("NFKC", local)))
     return names
 
 def _is_python_package_dir(directory: Path, suffixes: tuple[str, ...] = (".py",)) -> bool:
@@ -3992,7 +3993,7 @@ def _python_call_identifier(node, source: bytes) -> str | None:
         return None
     function_node = node.child_by_field_name("function")
     if function_node is not None and function_node.type == "identifier":
-        return _read_text(function_node, source)
+        return normalize("NFKC", _read_text(function_node, source))
     return None
 
 _PythonImportBinding = tuple[str, str, str | None]
@@ -4138,7 +4139,7 @@ def _collect_python_facts_for_path(path, root, ambiguous_python_modules, raw_cal
                 definition = child_body.parent
                 name = definition.child_by_field_name("name") if definition is not None else None
                 if name is not None:
-                    scope_bindings[(parent, child)] = (_read_text(name, source), definition.start_byte)
+                    scope_bindings[(parent, child)] = (normalize("NFKC", _read_text(name, source)), definition.start_byte)
                 top_level_bodies.append((child, child_body))
 
         # A function-local import binds its name only inside that function's own
@@ -4192,19 +4193,19 @@ def _collect_python_facts_for_path(path, root, ambiguous_python_modules, raw_cal
                     if name is not None:
                         facts.python_scope_definitions.setdefault(
                             (_resolve_cached(path), scope_source_id), set()
-                        ).add(_read_text(name, source))
+                        ).add(normalize("NFKC", _read_text(name, source)))
                         reachability = _python_local_import_reachability(node, source)
-                        record_event(scope_source_id, _read_text(name, source), node,
+                        record_event(scope_source_id, normalize("NFKC", _read_text(name, source)), node,
                                      "definition" if reachability == "certain" else reachability)
                 if node.type == "global_statement":
                     facts.python_scope_globals.setdefault(
                         (_resolve_cached(path), scope_source_id), set()
-                    ).update(_read_text(child, source) for child in node.named_children
+                    ).update(normalize("NFKC", _read_text(child, source)) for child in node.named_children
                              if child.type == "identifier")
                 if node.type == "nonlocal_statement":
                     facts.python_scope_nonlocals.setdefault(
                         (_resolve_cached(path), scope_source_id), set()
-                    ).update(_read_text(child, source) for child in node.named_children
+                    ).update(normalize("NFKC", _read_text(child, source)) for child in node.named_children
                              if child.type == "identifier")
                 if (node.type in ("assignment", "augmented_assignment", "for_statement", "named_expression")
                         and not (node.type == "assignment" and node.child_by_field_name("type") is not None
@@ -4217,8 +4218,8 @@ def _collect_python_facts_for_path(path, root, ambiguous_python_modules, raw_cal
                         if target.type == "identifier":
                             facts.python_scope_definitions.setdefault(
                                 (_resolve_cached(path), scope_source_id), set()
-                            ).add(_read_text(target, source))
-                            record_event(scope_source_id, _read_text(target, source), node, "dynamic")
+                            ).add(normalize("NFKC", _read_text(target, source)))
+                            record_event(scope_source_id, normalize("NFKC", _read_text(target, source)), node, "dynamic")
                         elif target.type in ("pattern_list", "tuple_pattern", "list_pattern"):
                             pending.extend(target.named_children)
                 if node.type == "delete_statement":
@@ -4226,7 +4227,7 @@ def _collect_python_facts_for_path(path, root, ambiguous_python_modules, raw_cal
                     while pending:
                         target = pending.pop()
                         if target.type == "identifier":
-                            name = _read_text(target, source)
+                            name = normalize("NFKC", _read_text(target, source))
                             facts.python_scope_definitions.setdefault(
                                 (_resolve_cached(path), scope_source_id), set()
                             ).add(name)
@@ -4238,7 +4239,7 @@ def _collect_python_facts_for_path(path, root, ambiguous_python_modules, raw_cal
                     if alias is not None:
                         for target in _walk_python_tree(alias):
                             if target.type == "identifier":
-                                name = _read_text(target, source)
+                                name = normalize("NFKC", _read_text(target, source))
                                 facts.python_scope_definitions.setdefault(
                                     (_resolve_cached(path), scope_source_id), set()
                                 ).add(name)
@@ -4272,7 +4273,7 @@ def _collect_python_facts_for_path(path, root, ambiguous_python_modules, raw_cal
                     continue
                 left, right = node.child_by_field_name("left"), node.child_by_field_name("right")
                 if left is not None and left.type == "identifier":
-                    assignments.setdefault(_read_text(left, source), []).append((node, right))
+                    assignments.setdefault(normalize("NFKC", _read_text(left, source)), []).append((node, right))
             for name, writes in assignments.items():
                 if len(writes) != 1 or writes[0][1] is None or writes[0][1].type != "lambda":
                     continue
@@ -4291,9 +4292,9 @@ def _collect_python_facts_for_path(path, root, ambiguous_python_modules, raw_cal
                         alias_events = [event for event in facts.python_scope_events.get(
                             (_resolve_cached(path), owner, alias), ()) if event[1] != "unreachable"]
                         if (alias_assignment.start_byte > assignment.end_byte and alias_value is not None
-                                and alias_value.type == "identifier" and _read_text(alias_value, source) in aliases
+                                and alias_value.type == "identifier" and normalize("NFKC", _read_text(alias_value, source)) in aliases
                                 and alias_events == [(alias_assignment.end_byte, "dynamic")]):
-                            source_alias = _read_text(alias_value, source)
+                            source_alias = normalize("NFKC", _read_text(alias_value, source))
                             previous = [event for event in facts.python_scope_events.get(
                                 (_resolve_cached(path), owner, source_alias), ())
                                 if event[0] < alias_assignment.start_byte and event[1] != "unreachable"]
@@ -4314,12 +4315,12 @@ def _collect_python_facts_for_path(path, root, ambiguous_python_modules, raw_cal
                     if called_alias in aliases and alias_active(called_alias, node.start_byte):
                         calls.append(node.start_byte)
                     if node.type == "return_statement" and any(
-                            child.type == "identifier" and _read_text(child, source) in aliases
-                            and alias_active(_read_text(child, source), node.start_byte)
+                            child.type == "identifier" and normalize("NFKC", _read_text(child, source)) in aliases
+                            and alias_active(normalize("NFKC", _read_text(child, source)), node.start_byte)
                             for child in node.named_children):
                         escapes.append(node.start_byte)
-                    if (node.type == "identifier" and _read_text(node, source) in aliases
-                            and alias_active(_read_text(node, source), node.start_byte)
+                    if (node.type == "identifier" and normalize("NFKC", _read_text(node, source)) in aliases
+                            and alias_active(normalize("NFKC", _read_text(node, source)), node.start_byte)
                             and _python_identifier_escapes(node, body)
                             and not (node.parent is not None and node.parent.type == "assignment"
                                      and node.parent.child_by_field_name("right") == node)):
@@ -4530,13 +4531,15 @@ def _collect_python_facts_for_path(path, root, ambiguous_python_modules, raw_cal
         # not establish that it is external; retain their existing fallback.
         if _resolve_cached(path).is_relative_to(_resolve_cached(root)):
             for call in calls_by_file.get(_resolve_cached(path), []):
+                if isinstance(call.get("callee"), str):
+                    call["callee"] = normalize("NFKC", call["callee"])
                 site = call.get("_python_call_site")
                 containing = [(owner, body) for owner, body in top_level_bodies
                               if site and body.start_byte <= site[0] < body.end_byte]
                 owner = min(containing, key=lambda item: item[1].end_byte - item[1].start_byte)[0] if containing else None
                 declaration = min(containing, key=lambda item: item[1].end_byte - item[1].start_byte)[1].parent if containing else None
                 name = declaration.child_by_field_name("name") if declaration is not None else None
-                source_name = _read_text(name, source) if name is not None else None
+                source_name = normalize("NFKC", _read_text(name, source)) if name is not None else None
                 proven_local = (declaration is not None and declaration.parent is not None
                                 and declaration.parent.type == "module"
                                 and (source_name, call.get("callee")) in proven_module_calls)
@@ -4620,7 +4623,7 @@ def _collect_python_facts_for_path(path, root, ambiguous_python_modules, raw_cal
                 if module_bindings.get(call.get("callee")) in ("dynamic", "ambiguous"):
                     declaration = min(containing, key=lambda item: item[1].end_byte - item[1].start_byte)[1].parent if containing else None
                     name = declaration.child_by_field_name("name") if declaration is not None else None
-                    source_name = _read_text(name, source) if name is not None else None
+                    source_name = normalize("NFKC", _read_text(name, source)) if name is not None else None
                     if (declaration is not None and declaration.parent is not None
                             and declaration.parent.type == "module"
                             and (source_name, call.get("callee")) in proven_module_calls):
@@ -4651,7 +4654,7 @@ def _collect_python_facts_for_path(path, root, ambiguous_python_modules, raw_cal
                 name = declaration.child_by_field_name("name") if declaration is not None else None
                 if (declaration is not None and declaration.parent is not None
                         and declaration.parent.type == "module" and name is not None
-                        and (_read_text(name, source), imported_name) in proven_module_calls):
+                        and (normalize("NFKC", _read_text(name, source)), imported_name) in proven_module_calls):
                     continue
                 # A parameter named like an import hides it (#5418).
                 if (param_shadowed(node, imported_name)

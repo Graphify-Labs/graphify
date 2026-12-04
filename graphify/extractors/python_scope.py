@@ -1,6 +1,8 @@
 """Python parameter scoping shared by the AST extractor and the import resolver."""
 from __future__ import annotations
 
+from unicodedata import normalize
+
 from graphify.extractors.base import _read_text
 
 
@@ -57,13 +59,13 @@ def _python_param_shadow_checker(source: bytes):
             if kind in ("function_definition", "class_definition"):
                 name = node.child_by_field_name("name")
                 if name is not None:
-                    names.add(_read_text(name, source))
+                    names.add(normalize("NFKC", _read_text(name, source)))
             elif kind == "global_statement":
-                names.update(_read_text(c, source) for c in node.named_children)
+                names.update(normalize("NFKC", _read_text(c, source)) for c in node.named_children)
             elif kind in ("import_statement", "import_from_statement"):
                 for item in node.children_by_field_name("name"):
                     alias = item.child_by_field_name("alias")
-                    text = _read_text(item if alias is None else alias, source)
+                    text = normalize("NFKC", _read_text(item if alias is None else alias, source))
                     names.add(text.split(".")[0] if kind == "import_statement" else text)
             elif kind != "lambda":
                 pending.extend(node.named_children)
@@ -73,11 +75,12 @@ def _python_param_shadow_checker(source: bytes):
         if scope.id not in scopes:
             params = scope.child_by_field_name("parameters")
             scopes[scope.id] = (
-                _python_param_names(params, source), rebound_names(body),
+                {normalize("NFKC", name) for name in _python_param_names(params, source)}, rebound_names(body),
             )
         return scopes[scope.id]
 
     def is_shadowed(call, name: str) -> bool:
+        name = normalize("NFKC", name)
         node = call
         nearest = True
         while (parent := node.parent) is not None:
@@ -155,7 +158,12 @@ def _python_proven_module_calls(source: bytes, *, parsed_module=None) -> set[tup
             pending = [statement.value] if hasattr(statement, "value") and statement.value is not None else []
             while pending:
                 node = pending.pop()
+                if isinstance(node, ast.GeneratorExp):
+                    pending.append(node.generators[0].iter)
+                    continue
                 if isinstance(node, ast.Lambda):
+                    pending.extend(node.args.defaults)
+                    pending.extend(default for default in node.args.kw_defaults if default is not None)
                     continue
                 if isinstance(node, ast.NamedExpr) and isinstance(node.target, ast.Name):
                     functions.pop(node.target.id, None)
@@ -277,10 +285,10 @@ def _python_module_binding_kinds(source: bytes, *, include_lines: bool = False, 
                     elif past_import and child.type == "aliased_import":
                         alias = child.child_by_field_name("alias")
                         if alias is not None:
-                            bindings[_read_text(alias, source)] = "ambiguous"
+                            bindings[normalize("NFKC", _read_text(alias, source))] = "ambiguous"
                     elif past_import and child.type == "dotted_name":
                         name = _read_text(child, source)
-                        bindings[name.split(".")[0 if node.type == "import_statement" else -1]] = "ambiguous"
+                        bindings[normalize("NFKC", name.split(".")[0 if node.type == "import_statement" else -1])] = "ambiguous"
                 continue
             pending.extend(node.named_children)
         return (bindings, {}, {}) if include_lines else bindings
@@ -318,7 +326,12 @@ def _python_module_binding_kinds(source: bytes, *, include_lines: bool = False, 
             pending = [statement.value]
             while pending:
                 node = pending.pop()
+                if isinstance(node, ast.GeneratorExp):
+                    pending.append(node.generators[0].iter)
+                    continue
                 if isinstance(node, ast.Lambda):
+                    pending.extend(node.args.defaults)
+                    pending.extend(default for default in node.args.kw_defaults if default is not None)
                     continue
                 if isinstance(node, ast.NamedExpr):
                     result.update(names(node.target))
@@ -349,7 +362,12 @@ def _python_module_binding_kinds(source: bytes, *, include_lines: bool = False, 
                 pending = [child]
                 while pending:
                     expression = pending.pop()
+                    if isinstance(expression, ast.GeneratorExp):
+                        pending.append(expression.generators[0].iter)
+                        continue
                     if isinstance(expression, ast.Lambda):
+                        pending.extend(expression.args.defaults)
+                        pending.extend(default for default in expression.args.kw_defaults if default is not None)
                         continue
                     if isinstance(expression, ast.NamedExpr):
                         result.update(names(expression.target))
@@ -363,9 +381,22 @@ def _python_module_binding_kinds(source: bytes, *, include_lines: bool = False, 
             # Assignment expressions inside evaluated conditions and values
             # bind in this scope, but those inside lambdas are deferred.
             pending = [child for child in ast.iter_child_nodes(statement) if isinstance(child, ast.expr)]
+            if isinstance(statement, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                pending.extend(statement.args.defaults)
+                pending.extend(default for default in statement.args.kw_defaults if default is not None)
+                arguments = [*statement.args.posonlyargs, *statement.args.args, *statement.args.kwonlyargs]
+                arguments.extend(arg for arg in (statement.args.vararg, statement.args.kwarg) if arg is not None)
+                pending.extend(arg.annotation for arg in arguments if arg.annotation is not None)
+            elif isinstance(statement, ast.ClassDef):
+                pending.extend(keyword.value for keyword in statement.keywords)
             while pending:
                 expression = pending.pop()
+                if isinstance(expression, ast.GeneratorExp):
+                    pending.append(expression.generators[0].iter)
+                    continue
                 if isinstance(expression, ast.Lambda):
+                    pending.extend(expression.args.defaults)
+                    pending.extend(default for default in expression.args.kw_defaults if default is not None)
                     continue
                 if isinstance(expression, ast.NamedExpr):
                     bindings.update({name: "dynamic" for name in names(expression.target)})
@@ -388,7 +419,6 @@ def _python_module_binding_kinds(source: bytes, *, include_lines: bool = False, 
 
 def _python_lambda_parameter_shadows(node, name: str, source: bytes) -> bool:
     """A lambda parameter binds only within its body, not its defaults."""
-    from unicodedata import normalize
     while (parent := node.parent) is not None:
         if parent.type in ("function_definition", "class_definition", "module"):
             return False

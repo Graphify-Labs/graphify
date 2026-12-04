@@ -3451,9 +3451,9 @@ def _python_import_bound_names(node, source: bytes) -> list[str]:
         if item.type == "aliased_import":
             alias = item.child_by_field_name("alias")
             if alias is not None:
-                names.append(_read_text(alias, source))
+                names.append(normalize("NFKC", _read_text(alias, source)))
         elif item.type == "dotted_name":
-            names.append(_read_text(item, source).split(".")[0])
+            names.append(normalize("NFKC", _read_text(item, source).split(".")[0]))
     return names
 
 
@@ -3534,6 +3534,7 @@ def _python_call_shadowed_by_local_import(node, callee_name: str, source: bytes)
     walk stops there rather than climbing further, a narrow gap this
     conservative check accepts rather than risk suppressing a real edge.
     """
+    callee_name = normalize("NFKC", callee_name)
     n = node
     own_scope = True
     while (parent := n.parent) is not None:
@@ -3552,7 +3553,7 @@ def _python_call_shadowed_by_local_import(node, callee_name: str, source: bytes)
                 while pending:
                     child = pending.pop()
                     if child.type == "global_statement" and any(
-                            part.type == "identifier" and _read_text(part, source) == callee_name
+                            part.type == "identifier" and normalize("NFKC", _read_text(part, source)) == callee_name
                             for part in child.named_children):
                         return False
                     if child.type not in ("function_definition", "class_definition", "lambda"):
@@ -3568,7 +3569,7 @@ def _python_call_shadowed_by_local_import(node, callee_name: str, source: bytes)
                             continue
                         if child.type in ("function_definition", "class_definition"):
                             name = child.child_by_field_name("name")
-                            if name is not None and _read_text(name, source) == callee_name:
+                            if name is not None and normalize("NFKC", _read_text(name, source)) == callee_name:
                                 definition_positions.append((child.start_byte, child))
                             continue
                         if child.type in ("import_statement", "import_from_statement"):
@@ -3581,14 +3582,14 @@ def _python_call_shadowed_by_local_import(node, callee_name: str, source: bytes)
                             while targets:
                                 item = targets.pop()
                                 if item.type == "identifier":
-                                    target_names.add(_read_text(item, source))
+                                    target_names.add(normalize("NFKC", _read_text(item, source)))
                                 elif item.type in ("pattern_list", "tuple_pattern", "list_pattern", "list_splat_pattern"):
                                     targets.extend(item.named_children)
                             if callee_name in target_names:
                                 if _python_local_import_reachability(child, source) != "unreachable":
                                     assignment_positions.append(child.end_byte)
                         if child.type == "delete_statement" and any(
-                                part.type == "identifier" and _read_text(part, source) == callee_name
+                                part.type == "identifier" and normalize("NFKC", _read_text(part, source)) == callee_name
                                 for part in child.named_children):
                             if _python_local_import_reachability(child, source) != "unreachable":
                                 assignment_positions.append(child.end_byte)
@@ -3606,7 +3607,7 @@ def _python_call_shadowed_by_local_import(node, callee_name: str, source: bytes)
                     child = pending.pop()
                     if child.type in ("function_definition", "class_definition"):
                         name = child.child_by_field_name("name")
-                        if name is not None and _read_text(name, source) == callee_name:
+                        if name is not None and normalize("NFKC", _read_text(name, source)) == callee_name:
                             return False
                     elif child.type != "lambda":
                         pending.extend(child.named_children)
@@ -12988,7 +12989,7 @@ def _extract_generic(
         if ref_nid is None:
             ref_nid = label_to_nid.get(ident_name)
         if (config.ts_module == "tree_sitter_python" and (
-                defer_python_import or (ident_name in python_module_import_rebindings
+                defer_python_import or (normalize("NFKC", ident_name) in python_module_import_rebindings
                                         and ref_nid and ref_nid not in scope_parents))):
             ref_nid = None
         # Defer to the cross-file resolver when the name is not defined in this file
@@ -13012,7 +13013,7 @@ def _extract_generic(
                    if config.ts_module == "tree_sitter_python" else {}),
                 **({"_ambiguous_python_import": True}
                    if config.ts_module == "tree_sitter_python"
-                   and ident_name in python_module_plain_import_rebindings else {}),
+                   and normalize("NFKC", ident_name) in python_module_plain_import_rebindings else {}),
             })
             return
         if ref_nid == scope_nid or ref_nid not in callable_def_nids:
@@ -14301,7 +14302,7 @@ def _extract_generic(
                         "source_location": f"L{node.start_point[0] + 1}",
                     })
                 if (config.ts_module == "tree_sitter_python" and not is_member_call
-                        and callee_name in python_module_import_rebindings
+                        and normalize("NFKC", callee_name) in python_module_import_rebindings
                         and tgt_nid and tgt_nid not in scope_parents):
                     tgt_nid = None
                 external_stub_target = bool(tgt_nid and not nid_to_sf.get(tgt_nid))
@@ -14342,7 +14343,7 @@ def _extract_generic(
                             "receiver": swift_receiver or member_receiver,
                         }
                         if (config.ts_module == "tree_sitter_python" and not is_member_call
-                                and callee_name in python_module_plain_import_rebindings):
+                                and normalize("NFKC", callee_name) in python_module_plain_import_rebindings):
                             # A module object cannot be a same-named project function.
                             rc_entry["_ambiguous_python_import"] = True
                         if config.ts_module in (

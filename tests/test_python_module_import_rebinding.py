@@ -1034,3 +1034,179 @@ def test_unsupported_python_syntax_blocks_local_external_import_collision(tmp_pa
                       ' from absent_external import shadow\n shadow()\n')
     targets = call_targets(extract([caller], root=tmp_path, cache_root=tmp_path, parallel=False))
     assert not any(src == 'caller()' and dst == 'shadow()' for src, dst, _, _ in targets)
+
+
+def test_definition_default_rebinding_invalidates_module_import(tmp_path):
+    caller, helper = tmp_path / 'caller.py', tmp_path / 'helper.py'
+    caller.write_text('from helper import actual as cb\ndef configure(value=(cb := None)): pass\ndef caller(): cb()\n')
+    helper.write_text('def actual(): pass\n')
+    targets = call_targets(extract([caller, helper], root=tmp_path, cache_root=tmp_path, parallel=False))
+    assert not any(src == 'caller()' and dst == 'actual()' for src, dst, _, _ in targets)
+
+
+def test_unicode_normalized_module_import_shadows_local_definition(tmp_path):
+    caller = tmp_path / 'caller.py'
+    caller.write_text('def handler(): pass\nfrom math import sqrt as ℎandler\ndef caller(): return handler(4)\n')
+    targets = call_targets(extract([caller], root=tmp_path, cache_root=tmp_path, parallel=False))
+    assert not any(src == 'caller()' and dst == 'handler()' for src, dst, _, _ in targets)
+
+
+def test_unicode_normalized_call_uses_explicit_import(tmp_path):
+    caller, helper = tmp_path / 'caller.py', tmp_path / 'helper.py'
+    caller.write_text('from helper import actual as handler\ndef caller(): return ℎandler()\n')
+    helper.write_text('def actual(): pass\n')
+    targets = call_targets(extract([caller, helper], root=tmp_path, cache_root=tmp_path, parallel=False))
+    assert any(src == 'caller()' and dst == 'actual()' and rel == 'calls' for src, dst, _, rel in targets)
+
+
+def test_parameter_annotation_rebinding_invalidates_module_import(tmp_path):
+    caller, helper = tmp_path / 'caller.py', tmp_path / 'helper.py'
+    caller.write_text('from helper import actual as cb\ndef configure(value: (cb := None)): pass\ndef caller(): cb()\n')
+    helper.write_text('def actual(): pass\n')
+    targets = call_targets(extract([caller, helper], root=tmp_path, cache_root=tmp_path, parallel=False))
+    assert not any(src == 'caller()' and dst == 'actual()' for src, dst, _, _ in targets)
+
+
+def test_unicode_normalized_unaliased_import_never_binds_local_twin(tmp_path):
+    caller = tmp_path / 'caller.py'
+    caller.write_text('def handler(): pass\nfrom math import ℎandler\ndef caller(): ℎandler()\n')
+    targets = call_targets(extract([caller], root=tmp_path, cache_root=tmp_path, parallel=False))
+    assert not any(src == 'caller()' and dst == 'handler()' for src, dst, _, _ in targets)
+
+
+def test_unsupported_syntax_unicode_import_does_not_bind_local_twin(tmp_path, monkeypatch):
+    import ast
+    real_parse = ast.parse
+
+    def python_311_parse(source, *args, **kwargs):
+        kwargs['feature_version'] = (3, 11)
+        return real_parse(source, *args, **kwargs)
+
+    monkeypatch.setattr(ast, 'parse', python_311_parse)
+    caller = tmp_path / 'caller.py'
+    caller.write_text('type Alias = int\ndef handler(): pass\nfrom math import sqrt as ℎandler\n'
+                      'def caller(): handler(4)\n')
+    targets = call_targets(extract([caller], root=tmp_path, cache_root=tmp_path, parallel=False))
+    assert not any(src == 'caller()' and dst == 'handler()' for src, dst, _, _ in targets)
+
+
+def test_deferred_default_lambda_does_not_invalidate_module_import(tmp_path):
+    caller, helper = tmp_path / 'caller.py', tmp_path / 'helper.py'
+    caller.write_text('from helper import actual as cb\ndef configure(value=lambda: (cb := None)): pass\n'
+                      'def caller(): cb()\n')
+    helper.write_text('def actual(): pass\n')
+    targets = call_targets(extract([caller, helper], root=tmp_path, cache_root=tmp_path, parallel=False))
+    assert any(src == 'caller()' and dst == 'actual()' and rel == 'calls' for src, dst, _, rel in targets)
+
+
+def test_lambda_default_rebinding_invalidates_module_import(tmp_path):
+    caller, helper = tmp_path / 'caller.py', tmp_path / 'helper.py'
+    caller.write_text('from helper import actual as cb\nf = lambda value=(cb := None): value\ndef caller(): cb()\n')
+    helper.write_text('def actual(): pass\n')
+    targets = call_targets(extract([caller, helper], root=tmp_path, cache_root=tmp_path, parallel=False))
+    assert not any(src == 'caller()' and dst == 'actual()' for src, dst, _, _ in targets)
+
+
+def test_unicode_normalized_plain_external_import_has_no_local_call_target(tmp_path):
+    caller, helper = tmp_path / 'caller.py', tmp_path / 'helper.py'
+    caller.write_text('import absent_external as ℎandler\ndef caller(): return handler()\n')
+    helper.write_text('def handler(): pass\n')
+    targets = call_targets(extract([caller, helper], root=tmp_path, cache_root=tmp_path, parallel=False))
+    assert not any(src == 'caller()' and dst == 'handler()' for src, dst, _, _ in targets)
+
+
+def test_unicode_normalized_call_to_plain_external_import_has_no_local_target(tmp_path):
+    caller, helper = tmp_path / 'caller.py', tmp_path / 'helper.py'
+    caller.write_text('import absent_external as handler\ndef caller(): return ℎandler()\n')
+    helper.write_text('def handler(): pass\n')
+    targets = call_targets(extract([caller, helper], root=tmp_path, cache_root=tmp_path, parallel=False))
+    assert not any(src == 'caller()' and dst == 'handler()' for src, dst, _, _ in targets)
+
+
+def test_unicode_normalized_local_external_import_has_no_local_call_target(tmp_path):
+    caller, helper = tmp_path / 'caller.py', tmp_path / 'helper.py'
+    caller.write_text('def caller():\n from math import sqrt as ℎandler\n return handler(4)\n')
+    helper.write_text('def handler(): pass\n')
+    targets = call_targets(extract([caller, helper], root=tmp_path, cache_root=tmp_path, parallel=False))
+    assert not any(src == 'caller()' and dst == 'handler()' for src, dst, _, _ in targets)
+
+
+def test_unicode_normalized_local_import_resolves_actual_target(tmp_path):
+    caller, helper = tmp_path / 'caller.py', tmp_path / 'helper.py'
+    caller.write_text('def caller():\n from helper import actual as ℎandler\n return handler()\n')
+    helper.write_text('def actual(): pass\n')
+    targets = call_targets(extract([caller, helper], root=tmp_path, cache_root=tmp_path, parallel=False))
+    assert any(src == 'caller()' and dst == 'actual()' and rel == 'calls' for src, dst, _, rel in targets)
+
+
+def test_unicode_normalized_local_import_never_binds_same_file_twin(tmp_path):
+    caller = tmp_path / 'caller.py'
+    caller.write_text('def handler(): pass\ndef caller():\n from math import sqrt as ℎandler\n return handler(4)\n')
+    targets = call_targets(extract([caller], root=tmp_path, cache_root=tmp_path, parallel=False))
+    assert not any(src == 'caller()' and dst == 'handler()' for src, dst, _, _ in targets)
+
+
+def test_deferred_generator_walrus_does_not_invalidate_module_import(tmp_path):
+    caller, helper = tmp_path / 'caller.py', tmp_path / 'helper.py'
+    caller.write_text('from helper import actual as cb\ng = ((cb := None) for x in ())\ndef caller(): cb()\n')
+    helper.write_text('def actual(): pass\n')
+    targets = call_targets(extract([caller, helper], root=tmp_path, cache_root=tmp_path, parallel=False))
+    assert any(src == 'caller()' and dst == 'actual()' and rel == 'calls' for src, dst, _, rel in targets)
+
+
+def test_deferred_generator_lambda_default_preserves_module_import(tmp_path):
+    caller, helper = tmp_path / 'caller.py', tmp_path / 'helper.py'
+    caller.write_text('from helper import actual as cb\ng = (lambda value=(cb := None): value for x in ())\n'
+                      'def caller(): cb()\n')
+    helper.write_text('def actual(): pass\n')
+    targets = call_targets(extract([caller, helper], root=tmp_path, cache_root=tmp_path, parallel=False))
+    assert any(src == 'caller()' and dst == 'actual()' and rel == 'calls' for src, dst, _, rel in targets)
+
+
+def test_generator_default_walrus_is_deferred(tmp_path):
+    caller, helper = tmp_path / 'caller.py', tmp_path / 'helper.py'
+    caller.write_text('from helper import actual as cb\ndef configure(value=((cb := None) for _ in ())): pass\n'
+                      'def caller(): cb()\n')
+    helper.write_text('def actual(): pass\n')
+    targets = call_targets(extract([caller, helper], root=tmp_path, cache_root=tmp_path, parallel=False))
+    assert any(src == 'caller()' and dst == 'actual()' and rel == 'calls' for src, dst, _, rel in targets)
+
+
+def test_unicode_local_definition_shadows_module_import(tmp_path):
+    caller, helper = tmp_path / 'caller.py', tmp_path / 'helper.py'
+    caller.write_text('from helper import actual as handler\ndef caller():\n def ℎandler(): pass\n handler()\n')
+    helper.write_text('def actual(): pass\n')
+    targets = call_targets(extract([caller, helper], root=tmp_path, cache_root=tmp_path, parallel=False))
+    assert not any(src == 'caller()' and dst == 'actual()' for src, dst, _, _ in targets)
+
+
+def test_unicode_local_assignment_shadows_import(tmp_path):
+    caller, helper = tmp_path / 'caller.py', tmp_path / 'helper.py'
+    caller.write_text('from helper import actual as handler\ndef caller():\n ℎandler = None\n handler()\n')
+    helper.write_text('def actual(): pass\n')
+    targets = call_targets(extract([caller, helper], root=tmp_path, cache_root=tmp_path, parallel=False))
+    assert not any(src == 'caller()' and dst == 'actual()' for src, dst, _, _ in targets)
+
+
+def test_unicode_nonlocal_rebinding_invalidates_import(tmp_path):
+    caller, helper = tmp_path / 'caller.py', tmp_path / 'helper.py'
+    caller.write_text('def outer():\n from helper import actual as handler\n def inner():\n'
+                      '  nonlocal ℎandler\n  ℎandler = None\n  handler()\n inner()\n')
+    helper.write_text('def actual(): pass\n')
+    targets = call_targets(extract([caller, helper], root=tmp_path, cache_root=tmp_path, parallel=False))
+    assert not any(src == 'inner()' and dst == 'actual()' for src, dst, _, _ in targets)
+
+
+def test_unicode_function_parameter_shadows_module_import(tmp_path):
+    caller, helper = tmp_path / 'caller.py', tmp_path / 'helper.py'
+    caller.write_text('from helper import actual as handler\ndef caller(ℎandler):\n handler()\n')
+    helper.write_text('def actual(): pass\n')
+    targets = call_targets(extract([caller, helper], root=tmp_path, cache_root=tmp_path, parallel=False))
+    assert not any(src == 'caller()' and dst == 'actual()' for src, dst, _, _ in targets)
+
+
+def test_unicode_call_parameter_does_not_bind_same_file_twin(tmp_path):
+    caller = tmp_path / 'caller.py'
+    caller.write_text('def handler(): pass\ndef caller(handler):\n ℎandler()\n')
+    targets = call_targets(extract([caller], root=tmp_path, cache_root=tmp_path, parallel=False))
+    assert not any(src == 'caller()' and dst == 'handler()' for src, dst, _, _ in targets)
