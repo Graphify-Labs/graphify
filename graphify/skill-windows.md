@@ -615,7 +615,7 @@ Substitute `IS_DIRECTED` as in Step 4 (INPUT_PATH is read from `graphify-out/.gr
 
 ### Step 5 - Label communities
 
-Read `graphify-out/.graphify_analysis.json`. For each community key, look at its node labels and write a 2-5 word plain-language name (e.g. "Attention Mechanism", "Training Pipeline", "Data Loading").
+Read `graphify-out/.graphify_analysis.json`. For each community key, read its FULL node-label list before naming it, never a head slice: member order reflects extraction order, not relevance, so a partial read of a large community (30+ members) routinely lands on a minority theme and misses the majority. Write a 2-5 word plain-language name (e.g. "Attention Mechanism", "Training Pipeline", "Data Loading"). When the full list shows a genuine mix of unrelated topics rather than one theme, use a compound name ("Topic A + Topic B") instead of forcing a single one - common on journal/session-log corpora, where a single dated entry links everything touched that day and pulls unrelated topics into one community through narrative adjacency, not real similarity.
 
 Then regenerate the report and save the labels for the visualizer:
 

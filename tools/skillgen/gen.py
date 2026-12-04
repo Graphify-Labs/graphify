@@ -1432,6 +1432,27 @@ def _is_hub_bypass_check_fix_line(line: str) -> bool:
     return line.strip().startswith("**Bypass check (hub/bridge questions only, #4426).**")
 
 
+def _is_step5_full_member_read_fix_line(line: str) -> bool:
+    """Whether a line is part of the #2101 Step 5 full member list fix.
+
+    A head slice of a large community's node labels routinely names only its
+    minority theme, since member order is extraction order, not relevance.
+    The old one sentence instruction is replaced with one that requires a
+    full read and allows a compound name for a genuine topic mix.
+    """
+    stripped = line.strip()
+    return (
+        stripped.endswith(
+            'look at its node labels and write a 2-5 word plain-language name '
+            '(e.g. "Attention Mechanism", "Training Pipeline", "Data Loading").'
+        )
+        or stripped.endswith(
+            "pulls unrelated topics into one community through narrative "
+            "adjacency, not real similarity."
+        )
+    )
+
+
 def _is_cloud_cta_section_line(line: str) -> bool:
     """Whether a line is part of the added Graphify Cloud (hosted) section (A1).
 
@@ -1481,6 +1502,7 @@ _SANCTIONED_MONOLITH_DIFFS = (
     _is_chunk_cleanup_line,
     _is_directed_fix_line,
     _is_cloud_cta_section_line,
+    _is_step5_full_member_read_fix_line,
     _is_content_scope_fix_line,
     _is_cache_unlink_fix_line,
     _is_zero_node_guard_fix_line,
