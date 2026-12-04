@@ -167,6 +167,103 @@ def test_extract_no_cluster_incremental_changed_file_preserves_unchanged_files(t
             assert e.get("target") in after_ids, f"dangling target: {e}"
 
 
+def test_update_preserves_generic_rust_self_call_to_unchanged_impl(tmp_path):
+    """The CLI incremental context carries Rust impl-family identity."""
+    proj = tmp_path / "proj"
+    proj.mkdir()
+    (proj / "state.rs").write_text(
+        "pub struct Bucket<T> { value: T }\n", encoding="utf-8"
+    )
+    (proj / "method.rs").write_text(
+        "impl<T> Bucket<T> {\n"
+        "    pub fn fetch_value(&self) {}\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    caller = proj / "caller.rs"
+    caller.write_text(
+        "impl<U> Bucket<U> {\n"
+        "    pub fn run(&self) { self.fetch_value(); }\n"
+        "}\n",
+        encoding="utf-8",
+    )
+
+    first = _run(
+        ["extract", str(proj), "--code-only", "--no-cluster"], tmp_path
+    )
+    assert first.returncode == 0, first.stderr
+
+    def has_call() -> bool:
+        graph = json.loads(
+            (proj / "graphify-out" / "graph.json").read_text(encoding="utf-8")
+        )
+        nodes = {
+            (node.get("label"), node.get("source_file")): node["id"]
+            for node in graph.get("nodes", [])
+        }
+        pair = (
+            nodes[(".run()", "caller.rs")],
+            nodes[(".fetch_value()", "method.rs")],
+        )
+        return any(
+            edge.get("relation") == "calls"
+            and (edge.get("source"), edge.get("target")) == pair
+            for edge in graph.get("links", graph.get("edges", []))
+        )
+
+    assert has_call()
+    caller.write_text(
+        "impl<U> Bucket<U> {\n"
+        "    pub fn run(&self) { let marker = 1; self.fetch_value(); }\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    second = _run(["update", str(proj), "--no-cluster"], tmp_path)
+    assert second.returncode == 0, second.stderr
+    assert has_call()
+
+
+@pytest.mark.parametrize("incremental", [False, True], ids=["fresh", "incremental"])
+def test_svelte_imports_resolve_through_star_barrel(tmp_path, monkeypatch, incremental):
+    monkeypatch.setenv("GRAPHIFY_BACKEND", "none")
+    flags = ["--code-only", "--no-cluster"]
+    if incremental:
+        (tmp_path / "existing.ts").write_text("export const existing = 1;\n", encoding="utf-8")
+        initial = _run(["extract", ".", *flags], tmp_path)
+        assert initial.returncode == 0, initial.stderr
+
+    (tmp_path / "types").mkdir()
+    (tmp_path / "types" / "index.ts").write_text('export * from "./a";\n', encoding="utf-8")
+    (tmp_path / "types" / "a.ts").write_text(
+        "export type Foo = { id: string };\nexport const BAR = 1;\n", encoding="utf-8"
+    )
+    component = tmp_path / "Use.svelte"
+    component.write_text(
+        '<script lang="ts">\n'
+        '  import type { Foo } from "./types";\n'
+        '  import { BAR } from "./types";\n'
+        "  export let x: Foo;\n"
+        "</script>\n"
+        "<p>{x.id} {BAR}</p>\n",
+        encoding="utf-8",
+    )
+    result = _run(["extract", ".", *flags], tmp_path)
+    assert result.returncode == 0, result.stderr
+    if incremental:
+        assert "incremental scan" in result.stdout
+        assert "AST extraction on 3 code files" in result.stdout
+
+    graph = json.loads((tmp_path / "graphify-out" / "graph.json").read_text(encoding="utf-8"))
+    nodes = {node["id"]: node for node in graph["nodes"]}
+    if incremental:
+        assert any(node.get("source_file") == "existing.ts" for node in nodes.values())
+    assert {
+        (edge["source_location"], edge["target"], nodes[edge["target"]]["source_file"])
+        for edge in graph.get("links", graph.get("edges", []))
+        if edge["relation"] == "imports" and edge["source_file"] == component.name
+    } == {("L2", "types_a_foo", "types/a.ts"), ("L3", "types_a_bar", "types/a.ts")}
+
+
 def test_extract_no_cluster_incremental_code_only_preserves_doc_nodes(tmp_path):
     """#2169: an incremental --code-only --no-cluster run over a mixed corpus
     must carry forward doc-sourced nodes it did not re-extract."""
@@ -338,6 +435,121 @@ def test_update_prunes_a_removed_imports_edge(tmp_path):
              if e.get("relation") in ("imports", "imports_from")
              and str(e.get("source_file", "")).endswith("a.py")]
     assert not stale, f"removed import's edge survived update (stale): {stale}"
+
+
+def test_update_preserves_cross_file_imports_and_calls_to_unchanged_file(tmp_path):
+    """#3776: incremental update must resolve symbols defined in unchanged files."""
+    proj = tmp_path / "proj"
+    proj.mkdir()
+    (proj / "b.py").write_text("def helper():\n    return 1\n", encoding="utf-8")
+    a = proj / "a.py"
+    a.write_text(
+        "from b import helper\n\n"
+        "def use():\n"
+        "    return helper()\n",
+        encoding="utf-8",
+    )
+
+    r1 = _run(["extract", str(proj), "--no-cluster"], tmp_path)
+    assert r1.returncode == 0, r1.stderr
+    gj = proj / "graphify-out" / "graph.json"
+    before = _edges(gj)
+
+    # Initial build must contain both the imports edge and the calls edge
+    has_import_before = any(
+        e.get("relation") == "imports"
+        and e.get("source") == "a"
+        and e.get("target") == "b_helper"
+        for e in before
+    )
+    assert has_import_before, f"expected initial imports edge a -> b_helper: {before}"
+
+    has_call_before = any(
+        e.get("relation") == "calls"
+        and e.get("source") == "a_use"
+        and e.get("target") == "b_helper"
+        for e in before
+    )
+    assert has_call_before, f"expected initial calls edge a_use -> b_helper: {before}"
+
+    # Modify only a.py with an unrelated change
+    a.write_text(
+        "from b import helper\n\n"
+        "def use():\n"
+        "    # unrelated change\n"
+        "    return helper()\n",
+        encoding="utf-8",
+    )
+
+    r2 = _run(["extract", str(proj), "--code-only", "--no-cluster"], tmp_path)
+    assert r2.returncode == 0, r2.stderr
+    after = _edges(gj)
+
+    # Incremental update must preserve the imports edge to the unchanged file
+    has_import_after = any(
+        e.get("relation") == "imports"
+        and e.get("source") == "a"
+        and e.get("target") == "b_helper"
+        for e in after
+    )
+    assert has_import_after, f"imports edge a -> b_helper lost after incremental update: {after}"
+
+    # Incremental update must preserve the calls edge to the unchanged file
+    has_call_after = any(
+        e.get("relation") == "calls"
+        and e.get("source") == "a_use"
+        and e.get("target") == "b_helper"
+        for e in after
+    )
+    assert has_call_after, f"calls edge a_use -> b_helper lost after incremental update: {after}"
+
+
+def test_update_does_not_resurrect_a_dropped_cross_file_edge_via_context(tmp_path):
+    """#3776 negative: the resolution-context index widens the *target* view with
+    unchanged files, so it must not resurrect an edge the edited file no longer
+    warrants. Here b.py (with `helper`) stays unchanged and a.py drops its import
+    and call — the a -> b_helper edges must NOT survive just because b_helper is
+    still visible through the context index."""
+    proj = tmp_path / "proj"
+    proj.mkdir()
+    (proj / "b.py").write_text("def helper():\n    return 1\n", encoding="utf-8")
+    a = proj / "a.py"
+    a.write_text(
+        "from b import helper\n\n"
+        "def use():\n"
+        "    return helper()\n",
+        encoding="utf-8",
+    )
+
+    r1 = _run(["extract", str(proj), "--no-cluster"], tmp_path)
+    assert r1.returncode == 0, r1.stderr
+    gj = proj / "graphify-out" / "graph.json"
+    before = _edges(gj)
+    assert any(
+        e.get("relation") == "imports"
+        and e.get("source") == "a"
+        and e.get("target") == "b_helper"
+        for e in before
+    ), f"expected initial imports edge a -> b_helper: {before}"
+
+    # Edit ONLY a.py to drop the import and the call; b.py (and b_helper) unchanged.
+    a.write_text(
+        "def use():\n"
+        "    return 1\n",
+        encoding="utf-8",
+    )
+
+    r2 = _run(["extract", str(proj), "--code-only", "--no-cluster"], tmp_path)
+    assert r2.returncode == 0, r2.stderr
+    after = _edges(gj)
+
+    stale = [
+        e for e in after
+        if e.get("source") in ("a", "a_use")
+        and e.get("target") == "b_helper"
+        and e.get("relation") in ("imports", "calls")
+    ]
+    assert not stale, f"dropped cross-file edge resurrected via context index: {stale}"
 
 
 def test_advpl_update_replaces_changed_symbols(tmp_path):

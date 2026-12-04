@@ -16,14 +16,180 @@ flow) and every reader honours it.
 
 from __future__ import annotations
 
+import errno
+import functools
 import json
 import os
 import re
 import stat
+import sys
 import tempfile
 from pathlib import Path, PurePosixPath, PureWindowsPath
 
-GRAPHIFY_OUT = os.environ.get("GRAPHIFY_OUT", "graphify-out")
+
+def _out_from_env() -> str:
+    """``GRAPHIFY_OUT``, or ``"graphify-out"`` when it is unset, empty, or names
+    the project itself / a parent of it.
+
+    ``os.environ.get(key, default)`` only applies the default when the variable
+    is missing, so ``GRAPHIFY_OUT=`` (a blank ``.env`` entry) used to yield
+    ``""``: output landed in the project root and ``uninstall --purge`` deleted
+    the whole project. ``.`` and ``..`` are never a valid output dir either.
+    """
+    value = (os.environ.get("GRAPHIFY_OUT") or "").strip()
+    if not value:
+        return "graphify-out"
+    norm = os.path.normpath(value)
+    if norm == "." or all(part == ".." for part in Path(norm).parts):
+        print(
+            f"warning: GRAPHIFY_OUT={value!r} points at the project or a parent "
+            "of it; using 'graphify-out' instead",
+            file=sys.stderr,
+        )
+        return "graphify-out"
+    return value
+
+
+GRAPHIFY_OUT = _out_from_env()
+
+
+# --- Per-file raw-bytes handoff between the cache-key hash and the parse read ---
+#
+# On a cold build each source file was read from disk twice: once by
+# cache.file_hash() to compute the SHA256 cache key, and again by
+# extractors.base._read_source_bytes() to parse it. The two live in different
+# call scopes (load_cached() runs before the extractor), so the bytes are passed
+# between them through this one-slot, context-local handoff: file_hash() stashes
+# the raw bytes it just read, and _read_source_bytes() consumes them for the same
+# path, halving cold-build file I/O. The cache-key value is unchanged — it is the
+# SHA256 of exactly these raw bytes, as before.
+#
+# A ContextVar, not a module global: extraction runs concurrently — a
+# ThreadPoolExecutor in tests, process pools in production — and each thread
+# starts with its own empty context, so a value stashed on one thread is never
+# visible to another (mirrors extractors.base._ACTIVE_SCAN_ROOT). Single slot and
+# keyed by path string: the last writer wins so memory stays bounded to one
+# file's bytes, and a key mismatch simply re-reads from disk — another file's
+# bytes can never be returned. On a warm build file_hash() takes its stat
+# fastpath and never reads, so nothing is stashed and no eager read is forced.
+from contextvars import ContextVar as _ContextVar
+
+_PREREAD_RAW: "_ContextVar[tuple[str, bytes] | None]" = _ContextVar(
+    "_PREREAD_RAW", default=None
+)
+
+
+def stash_preread_bytes(path: "str | Path", raw: bytes) -> None:
+    """Record ``raw`` as the just-read raw bytes of ``path`` for this context."""
+    _PREREAD_RAW.set((str(path), raw))
+
+
+def take_preread_bytes(path: "str | Path") -> "bytes | None":
+    """Return raw bytes stashed for ``path`` in this context, else ``None``."""
+    slot = _PREREAD_RAW.get()
+    if slot is not None and slot[0] == str(path):
+        return slot[1]
+    return None
+
+
+def os_long_path(path: "str | Path") -> str:
+    r"""Return an OS path string safe for open()/stat() on Windows long paths.
+
+    On win32, paths longer than the legacy MAX_PATH (260 chars) are rejected by
+    the plain file APIs unless prefixed with the extended-length marker ``\\?\``
+    (which also requires a fully-qualified path). Without it, _md5_file /
+    save_manifest / count_words silently fail to hash deeply-nested files, so
+    their manifest entry never stabilizes and detect_incremental re-flags them
+    as changed on every run (#1655), and cache entries under a deep root cannot
+    be written at all. cache._normalize_path strips this prefix for stable
+    KEYS; this adds it for I/O. Non-win32 and already-prefixed paths pass
+    through unchanged.
+    """
+    if sys.platform != "win32":
+        return str(path)
+    s = str(path)
+    if s.startswith("\\\\?\\"):
+        return s
+    try:
+        s = os.path.abspath(s)  # \\?\ requires a fully-qualified path
+    except Exception:
+        return str(path)
+    if s.startswith("\\\\"):
+        # UNC share \\server\share -> \\?\UNC\server\share
+        return "\\\\?\\UNC\\" + s[2:]
+    return "\\\\?\\" + s
+
+
+def os_replace_with_fallback(src: "str | Path", dst: "str | Path") -> None:
+    """``os.replace(src, dst)``, falling back to a copy for a known set of
+    Windows quirks (#3508) that raise even when ``src``/``dst`` are the same
+    directory on the same drive: ``PermissionError`` (WinError 5/32 --
+    destination briefly locked by another handle, antivirus, an open reader)
+    and WinError 17 ("cannot move to a different disk drive", observed on some
+    Windows/filesystem combinations despite textbook same-volume semantics).
+    WinError 17 maps to a plain ``OSError`` in Python, not ``PermissionError``,
+    so it's checked via ``winerror`` rather than the exception type. Any other
+    failure is a real one and is re-raised.
+
+    ``os.replace`` atomically swaps whatever sits at ``dst`` -- including a
+    symlink, which it REPLACES in place rather than following (some callers,
+    e.g. install.py's managed skill symlinks, #3286, rely on exactly this).
+    A naive ``shutil.copy2(src, dst)`` does the opposite when ``dst`` is a
+    symlink: opening it for writing follows the link and overwrites its
+    TARGET's content instead. So the fallback copies to a fresh temp file in
+    ``dst``'s directory first, renames whatever is currently at ``dst`` (link
+    or file) aside as a backup rather than deleting it outright, and only
+    then renames the temp copy into ``dst``'s place -- matching replace's
+    "whatever was there is gone, a plain file replaces it" semantics. If that
+    final rename fails, the backup is renamed straight back so a mid-swap
+    failure leaves the original in place rather than leaving ``dst`` missing.
+    """
+    try:
+        os.replace(src, dst)
+        return
+    except OSError as exc:
+        if not isinstance(exc, PermissionError) and getattr(exc, "winerror", None) != 17:
+            raise
+    import shutil
+    dst = os.fspath(dst)
+    if os.path.normcase(os.path.abspath(os.fspath(src))) == os.path.normcase(os.path.abspath(dst)):
+        # Replacing a path with itself needs no swap at all; the rename-aside-
+        # then-back sequence below would rename src out from under itself via
+        # the "back up dst" step and then crash unlinking a path that no
+        # longer exists at the end.
+        return
+    dst_dir = os.path.dirname(dst) or "."
+    fd, tmp_copy = tempfile.mkstemp(dir=dst_dir, prefix=".gfy-replace-", suffix=".tmp")
+    os.close(fd)
+    try:
+        shutil.copy2(src, tmp_copy)
+        backup = None
+        if os.path.lexists(dst):
+            bfd, backup = tempfile.mkstemp(dir=dst_dir, prefix=".gfy-replace-bak-", suffix=".tmp")
+            os.close(bfd)
+            os.unlink(backup)  # reserve the name only; rename needs it free on Windows
+            os.rename(dst, backup)  # a plain rename moves a symlink itself, never its target
+        try:
+            os.rename(tmp_copy, dst)
+        except BaseException:
+            if backup is not None:
+                try:
+                    os.rename(backup, dst)
+                except OSError:
+                    pass  # best-effort restore; the swap failure below still propagates
+            raise
+        if backup is not None:
+            try:
+                os.unlink(backup)
+            except OSError:
+                pass
+    except BaseException:
+        try:
+            os.unlink(tmp_copy)
+        except OSError:
+            pass
+        raise
+    os.unlink(src)
 
 
 def _atomic_replace(path: "str | Path", write_fn) -> None:
@@ -63,15 +229,13 @@ def _atomic_replace(path: "str | Path", write_fn) -> None:
             os.chmod(tmp, mode)
         except OSError:
             pass
-        try:
-            os.replace(tmp, str(real))
-        except PermissionError:
-            # Windows: os.replace fails (WinError 5/32) when the destination is
-            # briefly locked by another handle (antivirus, an open reader). Fall
-            # back to copy-then-delete, matching graphify.cache's atomic writer.
-            import shutil
-            shutil.copy2(tmp, str(real))
-            os.unlink(tmp)
+        # On Windows os.replace refuses a read-only destination and the fallback
+        # would rename it aside and clobber it. Refuse here instead, for this
+        # generic write path only: install/cache callers of the fallback must
+        # still be able to replace their own (possibly read-only) copies.
+        if os.name == "nt" and real.is_file() and not os.access(real, os.W_OK):
+            raise PermissionError(errno.EACCES, "destination is read-only", str(real))
+        os_replace_with_fallback(tmp, str(real))
     except BaseException:
         try:
             os.unlink(tmp)
@@ -93,12 +257,90 @@ def write_text_atomic(path: "str | Path", text: str) -> None:
     _atomic_replace(path, lambda f: f.write(text))
 
 
-def write_json_atomic(path: "str | Path", obj, *, indent: "int | None" = None, ensure_ascii: bool = True) -> None:
-    """Atomically write ``obj`` as JSON to ``path``, streaming the encode into the
-    temp file rather than materializing the whole string first (matters for very
-    large graphs). ``ensure_ascii`` mirrors ``json.dump`` so callers that emit raw
-    UTF-8 (non-ASCII labels/paths) keep byte-for-byte output. See :func:`_atomic_replace`."""
-    _atomic_replace(path, lambda f: json.dump(obj, f, indent=indent, ensure_ascii=ensure_ascii))
+def write_text_atomic_if_changed(path: "str | Path", text: str) -> bool:
+    """Atomically write ``text`` only if it differs from what is already on disk;
+    return ``True`` if a write happened, ``False`` if the file was left untouched.
+
+    Exporters regenerate their whole page set on every ``graph.json`` change and
+    used to rewrite every file unconditionally — tens of thousands of identical
+    pages per run, which also fires inotify / re-index / sync on unchanged
+    content (#3060). Skipping the atomic replace when nothing changed avoids the
+    rename entirely, so mtime and inode are preserved.
+
+    The comparison is on DECODED text, never bytes: :func:`write_text_atomic`
+    writes in text mode and (on Windows) translates ``\\n`` to ``\\r\\n`` while
+    :func:`Path.read_text` translates it back, so a byte compare would report
+    every file as changed. A missing or non-UTF-8 destination counts as changed."""
+    try:
+        if Path(os.path.realpath(str(path))).read_text(encoding="utf-8") == text:
+            return False
+    except (OSError, UnicodeDecodeError):
+        pass
+    write_text_atomic(path, text)
+    return True
+
+
+_JSON_STREAM_THRESHOLD = 1024
+_JSON_STREAM_CHUNK = 2048
+
+
+def _write_json_payload(
+    f,
+    obj,
+    *,
+    indent: "int | None",
+    ensure_ascii: bool,
+    separators: "tuple[str, str] | None",
+) -> None:
+    """Encode ``obj`` using C-backed ``json.dumps`` while chunking large top-level lists."""
+    if (
+        indent is None
+        and isinstance(obj, dict)
+        and all(isinstance(k, str) for k in obj)
+        and any(isinstance(v, list) and len(v) >= _JSON_STREAM_THRESHOLD for v in obj.values())
+    ):
+        item_sep, kv_sep = separators if separators is not None else (", ", ": ")
+        f.write("{")
+        for idx, (k, v) in enumerate(obj.items()):
+            if idx:
+                f.write(item_sep)
+            f.write(json.dumps(k, ensure_ascii=ensure_ascii))
+            f.write(kv_sep)
+            if isinstance(v, list) and len(v) >= _JSON_STREAM_THRESHOLD:
+                f.write("[")
+                for start in range(0, len(v), _JSON_STREAM_CHUNK):
+                    if start:
+                        f.write(item_sep)
+                    encoded = json.dumps(
+                        v[start : start + _JSON_STREAM_CHUNK],
+                        ensure_ascii=ensure_ascii,
+                        separators=(item_sep, kv_sep),
+                    )
+                    f.write(encoded[1:-1])
+                f.write("]")
+            else:
+                f.write(json.dumps(v, ensure_ascii=ensure_ascii, separators=separators))
+        f.write("}")
+        return
+    f.write(json.dumps(obj, indent=indent, ensure_ascii=ensure_ascii, separators=separators))
+
+
+def write_json_atomic(
+    path: "str | Path", obj, *, indent: "int | None" = None, ensure_ascii: bool = True, compact: bool = False
+) -> None:
+    """Atomically write ``obj`` as JSON to ``path``, streaming large top-level lists
+    in C-encoded chunks rather than materializing the whole string first (matters
+    for very large graphs). ``ensure_ascii`` mirrors ``json.dump`` so callers that
+    emit raw UTF-8 (non-ASCII labels/paths) keep byte-for-byte output. ``compact``
+    writes one line with no padding after ``,``/``:`` (graph.json, #3413). See
+    :func:`_atomic_replace`."""
+    separators = (",", ":") if compact else None
+    _atomic_replace(
+        path,
+        lambda f: _write_json_payload(
+            f, obj, indent=indent, ensure_ascii=ensure_ascii, separators=separators
+        ),
+    )
 
 # Directory segments that, when they appear as a whole path component, mark the
 # whole path as a test location. Matched against path *segments* (not raw
@@ -166,6 +408,18 @@ def _is_test_path(path: str) -> bool:
     return False
 
 
+@functools.lru_cache(maxsize=65536)
+def _parent_parts(source_file: str) -> tuple[str, ...]:
+    """Segments of ``source_file``'s parent directory, POSIX-normalized.
+
+    `_path_proximity_winner` compares every candidate's directory against the
+    call site's, and an ambiguous name (``run``, ``get``) brings the same
+    candidate files back on every call site, so the parse is memoized. Equal
+    tuples here mean equal ``PurePosixPath(...).parent`` values.
+    """
+    return PurePosixPath(source_file.replace("\\", "/")).parent.parts
+
+
 def _path_proximity_winner(call_site_file: str, candidate_files: dict[str, str]) -> str | None:
     """Pick the candidate whose source file is closest to the call site.
 
@@ -183,7 +437,7 @@ def _path_proximity_winner(call_site_file: str, candidate_files: dict[str, str])
     if not call_site_file:
         return None
     call_norm = str(call_site_file).replace("\\", "/")
-    call_dir = PurePosixPath(call_norm).parent
+    call_parts = _parent_parts(call_norm)
 
     # Tier 1: exact same file.
     same_file = [cid for cid, f in candidate_files.items()
@@ -195,7 +449,7 @@ def _path_proximity_winner(call_site_file: str, candidate_files: dict[str, str])
 
     # Tier 2: same directory.
     same_dir = [cid for cid, f in candidate_files.items()
-                if PurePosixPath(str(f).replace("\\", "/")).parent == call_dir]
+                if _parent_parts(str(f)) == call_parts]
     if len(same_dir) == 1:
         return same_dir[0]
     if len(same_dir) > 1:
@@ -203,10 +457,8 @@ def _path_proximity_winner(call_site_file: str, candidate_files: dict[str, str])
 
     # Tier 3: longest common path-prefix, computed over path segments. The
     # winner must be a strict unique maximum, else we bail (guard holds).
-    call_parts = call_dir.parts
-
     def _common_prefix_len(f: str) -> int:
-        parts = PurePosixPath(str(f).replace("\\", "/")).parent.parts
+        parts = _parent_parts(str(f))
         n = 0
         for a, b in zip(call_parts, parts):
             if a != b:
@@ -301,6 +553,33 @@ def out_path(*parts: str) -> Path:
     return Path(GRAPHIFY_OUT, *parts)
 
 
+def graph_root_for(gp: Path) -> Path:
+    """Resolve the selected graph's project without interpreting paths via CWD."""
+    try:
+        text = (gp.parent / ".graphify_root").read_text(encoding="utf-8-sig").strip()
+        if text:
+            root = Path(text)
+            if root.is_absolute():
+                try:
+                    resolved = root.resolve()
+                except RuntimeError:
+                    pass  # Path resolution can report a symlink loop this way.
+                else:
+                    if resolved.is_dir():
+                        return resolved
+    except (OSError, UnicodeError, ValueError):
+        pass
+
+    # CLI-written absolute markers cover shared output. Otherwise strip only
+    # an exact, traversal-free relative output suffix, never a CWD-resolved one.
+    output = Path(GRAPHIFY_OUT)
+    parts = output.parts
+    if (parts and not output.is_absolute() and ".." not in parts
+            and gp.parent.parts[-len(parts):] == parts):
+        return gp.parent.parents[len(parts) - 1]
+    return gp.parent
+
+
 def default_graph_json() -> str:
     """Default ``graph.json`` path under the configured output dir.
 
@@ -360,6 +639,26 @@ _WINDOWS_MAX_PATH = 260
 _MIN_STEM_BUDGET = 16
 
 
+def _component_name_max(directory: "str | Path") -> int | None:
+    """``PC_NAME_MAX`` (bytes per path component) of the filesystem holding
+    ``directory``, or ``None`` when it cannot be determined.
+
+    The export directory may not exist yet, so ask its nearest existing
+    ancestor, which is on the same filesystem unless something is mounted in
+    between.
+    """
+    path = Path(directory)
+    for candidate in (path, *path.parents):
+        try:
+            name_max = os.pathconf(str(candidate), "PC_NAME_MAX")
+        except FileNotFoundError:
+            continue
+        except (AttributeError, OSError, ValueError):
+            return None
+        return name_max if name_max > 0 else None
+    return None
+
+
 def stem_filename_budget(output_dir: "str | Path", *, reserve: int = 0, limit: int = 200) -> int:
     """Largest filename stem an exporter may write directly into ``output_dir``.
 
@@ -371,18 +670,32 @@ def stem_filename_budget(output_dir: "str | Path", *, reserve: int = 0, limit: i
     ``C:\\Users\\me\\projects\\svc\\graphify-out\\obsidian`` exceeds MAX_PATH and
     the write dies with ``FileNotFoundError``, aborting the export mid-vault.
 
-    Returns ``limit`` unchanged on POSIX, so existing output is byte-for-byte
-    stable there. On Windows it returns the smaller of ``limit`` and whatever
-    still fits inside MAX_PATH once ``output_dir``, the separator, ``reserve``
-    (room for caller-added prefixes/collision suffixes) and the ``.md``
-    extension are accounted for.
+    On POSIX it returns the smaller of ``limit`` and the target filesystem's
+    real ``PC_NAME_MAX`` less ``reserve`` and the ``.md`` extension. Under the
+    conventional 255 that is still ``limit``, so existing output is
+    byte-for-byte stable; it only shrinks where the filesystem reports less,
+    e.g. eCryptfs, whose filename encryption leaves ~143 bytes (#2109). On
+    Windows it returns the smaller of ``limit`` and whatever still fits inside
+    MAX_PATH once ``output_dir``, the separator, ``reserve`` (room for
+    caller-added prefixes/collision suffixes) and the ``.md`` extension are
+    accounted for.
 
-    The budget is a CHARACTER count, but callers that cap UTF-8 BYTES may pass
-    it straight through: a string's UTF-8 length is never below its character
-    length, so a byte-capped stem always satisfies the character ceiling too.
+    The Windows budget is a CHARACTER count, but callers that cap UTF-8 BYTES
+    may pass it straight through: a string's UTF-8 length is never below its
+    character length, so a byte-capped stem always satisfies the character
+    ceiling too. The POSIX NAME_MAX budget is in BYTES, which a byte-capping
+    caller meets exactly.
     """
     if os.name != "nt":
-        return limit
+        name_max = _component_name_max(output_dir)
+        if name_max is None:
+            return limit
+        room = name_max - reserve - len(".md")
+        # The floor only applies where the filesystem has room for it; past
+        # that, a shorter stem beats a name the filesystem rejects.
+        if room < _MIN_STEM_BUDGET:
+            return max(1, room)
+        return max(_MIN_STEM_BUDGET, min(limit, room))
     try:
         base = os.path.abspath(str(output_dir))
     except (OSError, ValueError):
@@ -407,6 +720,54 @@ def nfc(s: str) -> str:
     return unicodedata.normalize("NFC", s)
 
 
+def read_graph_json(path) -> dict:
+    """A graph file's data with one copy of each string its rows repeat."""
+    shared: dict[str, str] = {}
+
+    def share(row: dict) -> dict:
+        for field, value in row.items():
+            if type(value) is str:
+                row[field] = shared.setdefault(value, value)
+        return row
+
+    return json.loads(Path(path).read_text(encoding="utf-8"), object_hook=share)
+
+
+def consumed(rows: list):
+    """Each row in order, let go as it is taken, so a graph built from them never holds both."""
+    rows.reverse()
+    while rows:
+        yield rows.pop()
+
+
+def consumed_graph_rows(data: dict) -> dict:
+    """``data`` for networkx to build a graph from once, stamped as ``restore_arc_direction`` stamps it."""
+    for link in data["links"]:
+        if isinstance(link, dict):
+            link["_src"] = link.get("_src", link.get("source"))
+            link["_tgt"] = link.get("_tgt", link.get("target"))
+    return dict(data, nodes=consumed(data["nodes"]), links=consumed(data["links"]))
+
+
+def restore_arc_direction(data: dict) -> dict:
+    """Stamp each link's stored direction as ``_src``/``_tgt`` before loading.
+
+    graph.json is written ``directed: false`` but carries true direction in arc
+    order (#563), or in ``_src``/``_tgt`` markers on legacy canonicalized files.
+    An undirected ``node_link_graph`` load re-orders endpoints by node-list
+    position, so readers recover direction from these markers. Existing markers
+    win (#2309). Same idiom as the query and merge-graphs loaders (#2261).
+    """
+    links = data.get("links")
+    if not isinstance(links, list):
+        return data
+    return dict(data, links=[
+        {**link, "_src": link.get("_src", link.get("source")), "_tgt": link.get("_tgt", link.get("target"))}
+        if isinstance(link, dict) else link
+        for link in links
+    ])
+
+
 def load_node_link_graph(path_or_data):
     """Load a graphify graph.json into a networkx graph, accepting both writers.
 
@@ -423,14 +784,61 @@ def load_node_link_graph(path_or_data):
     """
     from networkx.readwrite import json_graph
     data = path_or_data
-    if not isinstance(data, dict):
+    owned = not isinstance(data, dict)
+    if owned:
         p = Path(data)
         from graphify.security import check_graph_file_size_cap  # lazy: security imports paths
         check_graph_file_size_cap(p)
-        data = json.loads(p.read_text(encoding="utf-8"))
+        data = read_graph_json(p)
     if isinstance(data, dict) and "links" not in data and "edges" in data:
         data = dict(data, links=data["edges"])
-    try:
-        return json_graph.node_link_graph(data, edges="links")
-    except TypeError:  # networkx too old for the edges kwarg; default is "links"
-        return json_graph.node_link_graph(data)
+    if isinstance(data, dict):
+        data = consumed_graph_rows(data) if owned and isinstance(data.get("links"), list) else restore_arc_direction(data)
+    return json_graph.node_link_graph(data, edges="links")
+
+
+# Path.resolve() memo shared by detect(), the cache layer and extract() (#perf).
+# Cleared at the start of every detect() and extract() run.
+@functools.lru_cache(maxsize=65536)
+def _is_absolute_path_str(path_str: str) -> bool:
+    """``Path(path_str).is_absolute()`` memoized.
+
+    ``_memo_cwd`` ran this on 418k calls in a build of graphify's own source,
+    over a few thousand distinct source paths. Host path rules are fixed for
+    the process, so the answer is a pure function of the string.
+    """
+    return Path(path_str).is_absolute()
+
+
+def _memo_cwd(path_str: str) -> str:
+    """The cwd part of a path-memo key: empty for an absolute path (#perf).
+
+    An absolute path resolves the same from any working directory, so only a
+    relative one keys on the cwd. That saves an ``os.getcwd()`` syscall on
+    every memo hit. Host rules are the right ones here: a driveless ``\\x``
+    on Windows depends on the current drive, and ``Path.is_absolute()``
+    keeps it keyed on the cwd.
+    """
+    return "" if _is_absolute_path_str(path_str) else os.getcwd()
+
+
+@functools.lru_cache(maxsize=65536)
+def _cached_realpath(path_str: str, _cwd: str) -> Path:
+    return Path(path_str).resolve()
+
+
+def resolve_cached(path: "Path | str") -> Path:
+    """``Path.resolve()`` with a per-path memo, cwd-keyed when relative (#perf).
+
+    The symbol-resolution passes resolve the same few hundred corpus paths
+    once per FACT — per import, per export, per use, per node — which on
+    Windows walks ``nt._getfinalpathname`` every time: 44k resolve calls and
+    ~15s of a sequential 364-file extract after the source-key memo alone.
+    Results are stable within a run (files do not move mid-extract); the cwd
+    is part of the key so a relative path resolved after a chdir misses the
+    cache instead of replaying a stale answer. Raises exactly like
+    ``Path.resolve()`` — callers keep their own try/except — and an
+    exception is never cached.
+    """
+    path_str = str(path)
+    return _cached_realpath(path_str, _memo_cwd(path_str))

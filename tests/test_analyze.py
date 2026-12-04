@@ -1,5 +1,6 @@
 """Tests for analyze.py."""
 import json
+import random
 import networkx as nx
 import pytest
 from pathlib import Path
@@ -347,6 +348,39 @@ def test_graph_diff_empty_diff():
     assert diff["summary"] == "no changes"
 
 
+def _make_marked_graph(src, tgt):
+    """Helper: undirected graph whose one edge stores its direction in _src/_tgt."""
+    G = nx.Graph()
+    G.add_node("n1", label="Alpha")
+    G.add_node("n2", label="Beta")
+    G.add_edge(src, tgt, relation="calls", confidence="EXTRACTED", _src=src, _tgt=tgt)
+    return G
+
+
+def test_graph_diff_reversed_edge_reported():
+    # #4067: n1 calls n2 becoming n2 calls n1 must not vanish from the diff.
+    diff = graph_diff(_make_marked_graph("n1", "n2"), _make_marked_graph("n2", "n1"))
+    assert [(e["source"], e["target"]) for e in diff["new_edges"]] == [("n2", "n1")]
+    assert [(e["source"], e["target"]) for e in diff["removed_edges"]] == [("n1", "n2")]
+    assert diff["summary"] == "1 new edge, 1 edge removed"
+
+
+def test_graph_diff_unchanged_direction_no_changes():
+    diff = graph_diff(_make_marked_graph("n2", "n1"), _make_marked_graph("n2", "n1"))
+    assert diff["new_edges"] == []
+    assert diff["removed_edges"] == []
+    assert diff["summary"] == "no changes"
+
+
+def test_graph_diff_reversed_edge_without_markers_unchanged():
+    # Without _src/_tgt on both sides the edge is keyed by its endpoints, as before.
+    nodes = [("n1", "Alpha"), ("n2", "Beta")]
+    G_old = _make_simple_graph(nodes, [("n1", "n2", "calls", "EXTRACTED")])
+    G_new = _make_simple_graph(nodes, [("n2", "n1", "calls", "EXTRACTED")])
+    assert graph_diff(G_old, G_new)["summary"] == "no changes"
+    assert graph_diff(G_old, _make_marked_graph("n2", "n1"))["summary"] == "no changes"
+
+
 # --- code↔doc INFERRED suppression tests ---
 
 def _make_code_doc_graph():
@@ -603,6 +637,66 @@ def test_god_nodes_filter_is_case_insensitive():
         assert variant not in labels, f"`{variant}` should be filtered as JSON-key noise"
 
 
+def _question_diversity_graph():
+    G = nx.Graph()
+    ambiguous = [f"uncertain_{i}" for i in range(10)]
+    inferred = ["inferred_a", "inferred_b"]
+    disconnected = [f"disconnected_{i}" for i in range(5)]
+    for node in ["hub", *ambiguous, *inferred, *disconnected]:
+        G.add_node(node, label=node, source_file="src/example.py", file_type="code")
+    for node in ambiguous:
+        G.add_edge("hub", node, confidence="AMBIGUOUS", relation="uses")
+    for node in inferred:
+        G.add_edge("hub", node, confidence="INFERRED", relation="uses")
+    communities = {0: ["hub"], 1: ambiguous + inferred, 2: disconnected}
+    return G, communities
+
+
+def test_suggest_questions_does_not_starve_later_categories():
+    """#3849: ten ambiguous edges must not hide all other question types."""
+    G, communities = _question_diversity_graph()
+    questions = suggest_questions(G, communities, {})
+    assert len(questions) == 7
+    assert [q["type"] for q in questions[:5]] == [
+        "ambiguous_edge", "bridge_node", "verify_inferred", "isolated_nodes", "low_cohesion",
+    ]
+    assert questions == suggest_questions(G, communities, {})
+
+
+@pytest.mark.parametrize("top_n", [1, 3, 7, 100])
+def test_suggest_questions_diversity_preserves_limit_and_candidates(top_n):
+    G, communities = _question_diversity_graph()
+    all_questions = suggest_questions(G, communities, {}, top_n=100)
+    limited = suggest_questions(G, communities, {}, top_n=top_n)
+    assert limited == all_questions[:top_n]
+    assert sum(q["type"] == "ambiguous_edge" for q in all_questions) == 10
+    # #4199 allows an optional ``low_confidence`` tag on AMBIGUOUS entries;
+    # all other required keys must still be present on every question.
+    required = {"type", "question", "why"}
+    for q in all_questions:
+        assert required <= set(q), f"missing required keys in {set(q)}"
+        extra = set(q) - required
+        assert extra <= {"low_confidence"}, f"unexpected key(s) in {extra}"
+
+
+def test_suggest_questions_single_category_uses_available_slots():
+    G = nx.complete_graph(5)
+    for node in G:
+        G.nodes[node].update(label=str(node), source_file="example.py", file_type="code")
+    for u, v in G.edges:
+        G.edges[u, v].update(confidence="AMBIGUOUS", relation="uses")
+    questions = suggest_questions(G, {0: list(G)}, {})
+    assert len(questions) == 7
+    assert all(q["type"] == "ambiguous_edge" for q in questions)
+
+
+def test_suggest_questions_empty_graph_keeps_no_signal():
+    questions = suggest_questions(nx.Graph(), {}, {})
+    assert len(questions) == 1
+    assert questions[0]["type"] == "no_signal"
+    assert questions[0]["question"] is None
+
+
 def test_suggest_questions_excludes_rationale_nodes_from_isolated_count():
     G = nx.Graph()
     G.add_node("service", label="Service", file_type="code", source_file="service.py")
@@ -734,3 +828,271 @@ def test_find_import_cycles_no_cycles():
     G.add_node(y_id, **y)
     G.add_edge(x_id, y_id, relation="imports_from", source_file="x.ts", confidence="EXTRACTED")
     assert find_import_cycles(G) == []
+
+
+def test_surprise_score_flat_directory_is_not_cross_directory():
+    """Two files in the same (flat) scan root share a directory.
+
+    _top_level_dir() used to return the whole filename when the path had no
+    "/", so every pair of root-level files looked like it crossed repos and
+    got +2 with the reason "connects across different repos/directories".
+    """
+    G = nx.Graph()
+    G.add_node("a", label="handle", source_file="service.py", file_type="code")
+    G.add_node("b", label="Store", source_file="store.py", file_type="code")
+    G.add_edge("a", "b", relation="calls", confidence="EXTRACTED", weight=1.0, source_file="service.py")
+    nc = {"a": 0, "b": 0}
+    score_flat, reasons_flat = _surprise_score(G, "a", "b", G.edges["a", "b"], nc, "service.py", "store.py")
+    score_nested, reasons_nested = _surprise_score(G, "a", "b", G.edges["a", "b"], nc, "pkg/service.py", "pkg/store.py")
+    assert "connects across different repos/directories" not in reasons_flat
+    assert score_flat == score_nested
+
+
+def test_surprise_score_root_file_vs_subdirectory_still_crosses():
+    """A root-level file and a file under a subdirectory are in different top-level dirs."""
+    G = nx.Graph()
+    G.add_node("a", label="main", source_file="main.py", file_type="code")
+    G.add_node("b", label="Store", source_file="pkg/store.py", file_type="code")
+    G.add_edge("a", "b", relation="calls", confidence="EXTRACTED", weight=1.0, source_file="main.py")
+    nc = {"a": 0, "b": 0}
+    _, reasons = _surprise_score(G, "a", "b", G.edges["a", "b"], nc, "main.py", "pkg/store.py")
+    assert "connects across different repos/directories" in reasons
+
+
+def test_surprise_score_root_file_vs_out_of_root_absolute_path_still_crosses():
+    """_norm_source_file leaves a path outside the scan root absolute; its
+    first component is "". A root-level file must not collapse onto it."""
+    G = nx.Graph()
+    G.add_node("a", label="main", source_file="main.py", file_type="code")
+    G.add_node("b", label="Ext", source_file="/opt/vendor/ext.py", file_type="code")
+    G.add_edge("a", "b", relation="calls", confidence="EXTRACTED", weight=1.0, source_file="main.py")
+    nc = {"a": 0, "b": 0}
+    _, reasons = _surprise_score(G, "a", "b", G.edges["a", "b"], nc, "main.py", "/opt/vendor/ext.py")
+    assert "connects across different repos/directories" in reasons
+
+
+def _cross_reasons(src_u, src_v, repo_u=None, repo_v=None):
+    G = nx.Graph()
+    G.add_node("a", label="A", source_file=src_u, file_type="code", **({"repo": repo_u} if repo_u else {}))
+    G.add_node("b", label="B", source_file=src_v, file_type="code", **({"repo": repo_v} if repo_v else {}))
+    G.add_edge("a", "b", relation="calls", confidence="EXTRACTED", weight=1.0, source_file=src_u)
+    _, reasons = _surprise_score(G, "a", "b", G.edges["a", "b"], {"a": 0, "b": 0}, src_u, src_v)
+    return "connects across different repos/directories" in reasons
+
+
+def test_surprise_score_merged_graph_counts_different_repos_as_crossing():
+    """merge-graphs / global add keep source_file repo-relative and tag each
+    node with `repo`, so two repos can share top-level directory names."""
+    assert _cross_reasons("server.py", "client.py", "svcA", "svcB")
+    assert _cross_reasons("src/x.py", "src/y.py", "svcA", "svcB")
+    assert not _cross_reasons("src/x.py", "src/y.py", "svcA", "svcA")
+
+
+def test_surprise_score_normalizes_backslash_paths():
+    assert _cross_reasons("pkg\\a.py", "lib\\b.py")
+    assert not _cross_reasons("pkg\\a.py", "pkg\\b.py")
+
+
+def test_surprise_score_ignores_leading_dot_slash():
+    assert _cross_reasons("./pkg/a.py", "b.py")
+    assert not _cross_reasons("./a.py", "b.py")
+
+
+def _betweenness_case(n: int, m: int, *, directed: bool = False, extras: bool = False) -> nx.Graph:
+    """A random graph keyed by string ids, optionally with self-loops and isolated nodes."""
+    G = nx.gnm_random_graph(n, m, seed=n + m, directed=directed)
+    G = nx.relabel_nodes(G, {i: f"n{i:04d}" for i in G})
+    if extras:
+        G.add_edges_from([("n0003", "n0003"), ("n0010", "n0010")])
+        G.add_nodes_from(["lone_a", "lone_b"])
+    return G
+
+
+@pytest.mark.parametrize(
+    ("G", "k"),
+    [
+        (nx.Graph(), None),
+        (nx.path_graph(["a"]), None),
+        (nx.path_graph(["a", "b"]), None),
+        (nx.path_graph(["a", "b", "c", "d"]), None),
+        (nx.star_graph(6), None),
+        (nx.cycle_graph(9), None),
+        (nx.complete_graph(5), None),
+        (_betweenness_case(60, 70, extras=True), None),
+        (_betweenness_case(60, 140, directed=True, extras=True), None),
+        (_betweenness_case(300, 420, extras=True), 40),
+        (_betweenness_case(200, 500, directed=True), 30),
+        # suggest_questions samples 100 sources once a graph has more than 1000 nodes.
+        (_betweenness_case(1500, 1900, extras=True), 100),
+    ],
+)
+@pytest.mark.parametrize("by_level", [False, True], ids=["auto", "by_level"])
+def test_betweenness_matches_networkx_bit_for_bit(G, k, by_level, monkeypatch):
+    from graphify import analyze
+
+    if by_level:
+        # Run every level through numpy, however narrow.
+        monkeypatch.setattr(analyze, "_MIN_ENTRIES_PER_LEVEL", 0)
+    expected = nx.betweenness_centrality(G, k=k, seed=42)
+    assert list(analyze._betweenness_centrality(G, k, seed=42).items()) == list(expected.items())
+
+
+def _layered_case(width: int, depth: int, p: float, *, seed: int, directed: bool = False) -> nx.Graph:
+    """Layers of nodes with random links between neighboring layers, nodes and edges
+    added in shuffled order. Most nodes have several shortest-path predecessors and
+    the path counts pass 2**53, so a sum taken in another order than networkx's
+    changes the last bits of the scores."""
+    rng = random.Random(seed)
+    layers = [[f"l{d:02d}_{i:02d}" for i in range(width)] for d in range(depth)]
+    edges = [(u, v) for a, b in zip(layers, layers[1:]) for u in a for v in b if rng.random() < p]
+    if directed:
+        # Some links back up the layers, so the reverse search differs.
+        edges += [(v, u) for u, v in edges if rng.random() < 0.2]
+    nodes = [v for layer in layers for v in layer]
+    rng.shuffle(nodes)
+    rng.shuffle(edges)
+    G = nx.DiGraph() if directed else nx.Graph()
+    G.add_nodes_from(nodes)
+    G.add_edges_from(edges)
+    return G
+
+
+def _multi_case(directed: bool) -> nx.Graph:
+    """A multigraph with parallel edges, self-loops, isolated nodes and two components."""
+    G = nx.MultiDiGraph() if directed else nx.MultiGraph()
+    G.add_edges_from(_betweenness_case(150, 400, directed=directed, extras=True).edges())
+    G.add_edges_from(list(G.edges())[::7])
+    G.add_edges_from(_layered_case(8, 12, 0.5, seed=3, directed=directed).edges())
+    return G
+
+
+@pytest.mark.parametrize(
+    ("G", "k"),
+    [
+        (_layered_case(12, 25, 0.5, seed=1), None),
+        (_layered_case(30, 30, 0.25, seed=2), 40),
+        (_layered_case(12, 25, 0.5, seed=4, directed=True), None),
+        (_layered_case(30, 30, 0.25, seed=5, directed=True), 40),
+        (_multi_case(directed=False), None),
+        (_multi_case(directed=False), 50),
+        (_multi_case(directed=True), None),
+        (_multi_case(directed=True), 50),
+    ],
+)
+@pytest.mark.parametrize("by_level", [False, True], ids=["auto", "by_level"])
+def test_betweenness_sums_in_networkx_order(G, k, by_level, monkeypatch):
+    """Exact equality on graphs where the order of every sum shows in the result."""
+    from graphify import analyze
+
+    if by_level:
+        monkeypatch.setattr(analyze, "_MIN_ENTRIES_PER_LEVEL", 0)
+    expected = nx.betweenness_centrality(G, k=k, seed=42)
+    assert list(analyze._betweenness_centrality(G, k, seed=42).items()) == list(expected.items())
+
+
+def test_betweenness_hands_narrow_searches_to_the_scalar_loop(monkeypatch):
+    """Wide sources run by level; once a long chain drags the levels below the
+    threshold, the remaining sources go node by node into the same scores."""
+    from graphify import analyze
+
+    G = _layered_case(30, 8, 0.3, seed=6)
+    nx.add_path(G, [f"chain{i:03d}" for i in range(400)])
+    handed_off = []
+    by_node = analyze._accumulate_by_node
+
+    def spy(neighbors, sources, scores):
+        handed_off.append(len(sources))
+        by_node(neighbors, sources, scores)
+
+    monkeypatch.setattr(analyze, "_accumulate_by_node", spy)
+    expected = nx.betweenness_centrality(G, seed=42)
+    assert list(analyze._betweenness_centrality(G, None, seed=42).items()) == list(expected.items())
+    assert len(handed_off) == 1 and 0 < handed_off[0] < G.number_of_nodes()
+
+
+@pytest.mark.parametrize("size", [1, 300, 1 << 16, (1 << 16) + 1, 200_000])
+def test_descending_order_is_a_stable_descending_sort(size):
+    import numpy as np
+    from graphify.analyze import _descending_order
+
+    key = np.random.default_rng(size).integers(0, size, 3 * size + 5).astype(np.intp)
+    assert np.array_equal(_descending_order(key, size), np.argsort(-key, kind="stable"))
+
+
+def test_god_nodes_and_surprises_return_empty_when_top_n_non_positive():
+    from graphify.analyze import god_nodes, surprising_connections, _is_concept_node
+
+    G = nx.Graph()
+    G.add_node("hub", label="Auth", source_file="auth.py")
+    G.add_node("caller", label="login", source_file="routes.py")
+    G.add_node("non_str", label="weird", source_file=123)
+    G.add_edge("caller", "hub", relation="calls", confidence="INFERRED")
+    G.add_edge("non_str", "hub", relation="calls", confidence="AMBIGUOUS")
+
+    assert god_nodes(G, top_n=0) == []
+    assert god_nodes(G, top_n=-1) == []
+    assert surprising_connections(G, communities={0: ["hub"], 1: ["caller"]}, top_n=0) == []
+    assert surprising_connections(G, communities={0: ["hub"], 1: ["caller"]}, top_n=-1) == []
+    assert surprising_connections(G, communities=None, top_n=0) == []
+    assert _is_concept_node(G, "non_str") is True
+
+
+def test_file_and_json_key_node_checks_handle_non_string_attrs():
+    from graphify.analyze import _is_file_node, _is_json_key_node, god_nodes
+
+    G = nx.Graph()
+    G.add_node("n1", label=123, source_file="a.py")
+    G.add_node("n2", label="name", source_file=456)
+    G.add_node("n3", label=789, source_file="config.json")
+    G.add_edge("n1", "n2", relation="calls")
+    G.add_edge("n1", "n3", relation="calls")
+
+    assert _is_file_node(G, "n1") is False
+    assert _is_file_node(G, "n2") is False
+    assert _is_json_key_node(G, "n2") is False
+    assert _is_json_key_node(G, "n3") is False
+    assert [g["id"] for g in god_nodes(G, top_n=5)] == ["n1", "n3"]
+
+
+def test_graph_diff_handles_mixed_int_and_str_node_ids():
+    """Undirected graph_diff must not raise TypeError when node IDs mix int and str."""
+    G_old = nx.Graph()
+    G_old.add_node(1, label="One")
+    G_old.add_node("1", label="StrOne")
+    G_old.add_node("target", label="Target")
+    G_old.add_edge(1, "target", relation="calls", confidence="EXTRACTED")
+
+    G_new = G_old.copy()
+    G_new.add_edge("1", "target", relation="uses", confidence="INFERRED")
+
+    diff = graph_diff(G_old, G_new)
+    assert diff["removed_edges"] == []
+    assert len(diff["new_edges"]) == 1
+    assert diff["new_edges"][0]["relation"] == "uses"
+    assert diff["summary"] == "1 new edge"
+
+
+def test_graph_diff_preserves_multigraph_parallel_edges_same_relation():
+    """Parallel edges sharing (u, v, relation) on a MultiGraph must all appear in diff."""
+    G_old = nx.MultiGraph()
+    G_old.add_node("a", label="A")
+    G_old.add_node("b", label="B")
+
+    G_new = G_old.copy()
+    G_new.add_edge("a", "b", relation="calls", confidence="EXTRACTED")
+    G_new.add_edge("a", "b", relation="calls", confidence="INFERRED")
+
+    diff = graph_diff(G_old, G_new)
+    assert len(diff["new_edges"]) == 2
+    assert {e["confidence"] for e in diff["new_edges"]} == {"EXTRACTED", "INFERRED"}
+def test_find_import_cycles_zero_top_n_returns_empty():
+    from graphify.analyze import find_import_cycles
+
+    G = nx.DiGraph()
+    G.add_node("a", source_file="a.py")
+    G.add_node("b", source_file="b.py")
+    G.add_edge("a", "b", relation="imports_from", source_file="a.py")
+    G.add_edge("b", "a", relation="imports_from", source_file="b.py")
+    assert find_import_cycles(G, top_n=0) == []
+    assert find_import_cycles(G, top_n=-1) == []
+    assert find_import_cycles(G, max_cycle_length=0) == []
