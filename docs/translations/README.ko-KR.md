@@ -419,7 +419,7 @@ graphify prs --triage              # AI ranks your review queue (uses whatever b
 graphify prs --conflicts           # 그래프 서브시스템을 공유하는 PR: 병합 순서 위험
 ```
 
-아래의 [전체 명령 레퍼런스](#full-command-reference)를 참고하세요.
+아래의 [전체 명령 레퍼런스](#전체-명령어-레퍼런스)를 참고하세요.
 
 ---
 

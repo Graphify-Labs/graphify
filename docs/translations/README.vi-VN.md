@@ -419,7 +419,7 @@ graphify prs --triage              # AI ranks your review queue (uses whatever b
 graphify prs --conflicts           # các PR dùng chung hệ thống con của đồ thị: rủi ro thứ tự merge
 ```
 
-Xem [tham khảo lệnh đầy đủ](#full-command-reference) bên dưới.
+Xem [tham khảo lệnh đầy đủ](#tham-khảo-lệnh-đầy-đủ) bên dưới.
 
 ---
 
