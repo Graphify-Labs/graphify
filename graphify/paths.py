@@ -343,7 +343,7 @@ def write_json_atomic(
     )
 
 
-_GRAPH_JSON_ARRAY_KEYS = ("nodes", "links", "hyperedges")
+_GRAPH_JSON_ARRAY_KEYS = ("nodes", "links", "edges", "hyperedges")
 
 
 def graph_json_lines_enabled() -> bool:
@@ -375,7 +375,12 @@ def _graph_json_lines_text(obj: dict) -> str:
         separator = "," if index < len(keys) - 1 else ""
         value = obj[key]
         if key in _GRAPH_JSON_ARRAY_KEYS and isinstance(value, list):
-            fields = {"nodes": ("id",), "links": ("source", "target", "relation")}.get(key, ())
+            if key == "nodes":
+                fields = ("id",)
+            elif key in ("links", "edges"):
+                fields = ("source", "target", "relation")
+            else:
+                fields = ()
 
             def record_order(item):
                 record = item if isinstance(item, dict) else {}
