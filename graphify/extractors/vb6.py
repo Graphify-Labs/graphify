@@ -259,9 +259,15 @@ def extract_vb6(path: Path) -> dict:
 
         if current_method is None:
             declaration = _MODULE_DECL.match(text)
-            if declaration:
-                visibility, declaration_kind, name = declaration.groups()
-                kind = "constant" if declaration_kind.lower() == "const" else "declaration"
+            variable = _MODULE_VAR.match(text) if declaration is None else None
+            if declaration or variable:
+                if declaration:
+                    visibility, declaration_kind, name = declaration.groups()
+                    kind = "constant" if declaration_kind.lower() == "const" else "declaration"
+                else:
+                    visibility, name = variable.groups()
+                    declaration_kind = "variable"
+                    kind = "declaration"
                 member_id = _make_id(owner_id, kind, name.casefold(), str(line_number))
                 member_id = add_node(
                     member_id, name, line_number, kind,
