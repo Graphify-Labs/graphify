@@ -1452,6 +1452,10 @@ def _apply_symbol_resolution_facts(
             edge.pop("_require_target_file", None)
         return
 
+    # Every node, edge and new edge maps its source_file to a resolved path. A
+    # corpus has far fewer files than nodes and edges, so resolve each string once.
+    js_source_path = functools.cache(functools.partial(_js_source_path, root=root))
+
     path_by_resolved: dict[Path, Path] = {}
     real_inputs: set[Path] = set()
     alias_targets: set[Path] = set()
@@ -1505,7 +1509,7 @@ def _apply_symbol_resolution_facts(
             if (not nid or nid in _fresh_node_ids
                     or (node.get("metadata") or {}).get("kind") in ("type_alias_method", "ts_scoped_callable")):
                 continue
-            source_path = _js_source_path(str(node.get("source_file", "")), root)
+            source_path = js_source_path(str(node.get("source_file", "")))
             if source_path is None or source_path in _fresh_paths:
                 continue
             raw_label = str(node.get("label", "")).strip()
@@ -1526,7 +1530,7 @@ def _apply_symbol_resolution_facts(
         if (node.get("metadata") or {}).get("kind") in ("type_alias_method", "ts_scoped_callable"):
             continue
         source_file = str(node.get("source_file", ""))
-        source_path = _js_source_path(source_file, root)
+        source_path = js_source_path(source_file)
         if source_path is None:
             continue
         if source_path in coindexed_targets:
@@ -1569,7 +1573,7 @@ def _apply_symbol_resolution_facts(
     if facts.imports:
         declared: dict[tuple[Path, str], str] = {}
         for node in nodes:
-            node_path = _js_source_path(str(node.get("source_file") or ""), root)
+            node_path = js_source_path(str(node.get("source_file") or ""))
             if node_path is None:
                 continue
             label = str(node.get("label") or "").strip()
@@ -1584,7 +1588,7 @@ def _apply_symbol_resolution_facts(
         for edge in edges:
             if edge.get("relation") != "references":
                 continue
-            edge_source = _js_source_path(str(edge.get("source_file") or ""), root)
+            edge_source = js_source_path(str(edge.get("source_file") or ""))
             if edge_source is not None:
                 refs_by_source.setdefault(edge_source, []).append(edge)
         for fact in facts.imports:
@@ -1625,13 +1629,13 @@ def _apply_symbol_resolution_facts(
             str(edge.get("target")),
             str(edge.get("relation")),
             str(edge.get("context") or ""),
-            _js_source_path(str(edge.get("source_file") or ""), root),
+            js_source_path(str(edge.get("source_file") or "")),
         )
         for edge in edges
     }
 
     def add_edge(source: str, target: str, relation: str, context: str, line: int, source_path: Path, target_file: str | None = None, local_alias: str | None = None, type_only: bool = False) -> None:
-        key = (source, target, relation, context or "", _js_source_path(str(source_path), root))
+        key = (source, target, relation, context or "", js_source_path(str(source_path)))
         if key in existing_edges:
             return
         existing_edges.add(key)
@@ -1919,7 +1923,7 @@ def _apply_symbol_resolution_facts(
         if edge.get("relation") != "re_exports" or edge.get("target") in owned_ids:
             continue
         target_file = edge.get("target_file")
-        source_path = _js_source_path(str(edge.get("source_file", "")), root)
+        source_path = js_source_path(str(edge.get("source_file", "")))
         if not target_file or source_path is None:
             continue
         target_path = Path(target_file)
@@ -1985,12 +1989,12 @@ def _apply_symbol_resolution_facts(
         fresh_paths = {_resolve_cached(path) for path in paths}
         for node in nodes + [
             node for node in resolution_context_nodes or []
-            if _js_source_path(str(node.get("source_file", "")), root) not in fresh_paths
+            if js_source_path(str(node.get("source_file", ""))) not in fresh_paths
         ]:
             if not node.get("_callable"):
                 continue
             callable_node_ids.add(str(node["id"]))
-            source_path = _js_source_path(str(node.get("source_file", "")), root)
+            source_path = js_source_path(str(node.get("source_file", "")))
             if source_path is None:
                 continue
             key = (source_path, str(node.get("label", "")), str(node.get("source_location", "")))
@@ -1999,7 +2003,7 @@ def _apply_symbol_resolution_facts(
         for call in raw_calls:
             if (not call.get("is_member_call") or call.get("_js_construct") or call.get("ts_this_field")):
                 continue
-            source_path = _js_source_path(str(call.get("source_file", "")), root)
+            source_path = js_source_path(str(call.get("source_file", "")))
             if source_path is None:
                 continue
             receiver = str(call.get("receiver") or "")
@@ -2058,7 +2062,7 @@ def _apply_symbol_resolution_facts(
         if edge.get("relation") != "imports" or edge.get("target") in owned_ids:
             continue
         target_file = edge.get("target_file")
-        source_path = _js_source_path(str(edge.get("source_file", "")), root)
+        source_path = js_source_path(str(edge.get("source_file", "")))
         if not target_file or source_path is None:
             continue
         target_path = Path(target_file)
@@ -2085,7 +2089,7 @@ def _apply_symbol_resolution_facts(
     provisional_by_loc: dict[tuple[Path, str], list[dict]] = {}
     for edge in edges:
         if edge.get("relation") == "imports_from" and edge.get("context") == "import":
-            src = _js_source_path(str(edge.get("source_file", "")), root)
+            src = js_source_path(str(edge.get("source_file", "")))
             loc = edge.get("source_location")
             if src is not None and loc:
                 provisional_by_loc.setdefault((src, loc), []).append(edge)
@@ -2174,7 +2178,7 @@ def _apply_symbol_resolution_facts(
         for node in (*nodes, *(resolution_context_nodes or ())):
             if not node.get("_callable"):
                 continue
-            path = _js_source_path(str(node.get("source_file") or ""), root)
+            path = js_source_path(str(node.get("source_file") or ""))
             label = str(node.get("label") or "").strip().strip("()").lstrip(".")
             if node.get("_callable_class"):
                 # A same-named TypeScript type and function share an id. The
@@ -2225,7 +2229,7 @@ def _apply_symbol_resolution_facts(
             # alphanumeric suffix is a child node id (`classid_methodname`), so
             # matching it would wrongly steal a class member's edge (e.g. a
             # type-annotated field's reference) onto a preceding method.
-            _js_source_path(str(n.get("source_file") or ""), root) == file_path
+            js_source_path(str(n.get("source_file") or "")) == file_path
         )]
         if len(candidates) < 2:
             return source_id

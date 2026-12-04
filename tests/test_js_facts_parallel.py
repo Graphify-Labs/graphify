@@ -112,3 +112,21 @@ def test_fact_worker_count_respects_threshold_and_hook_cap(monkeypatch) -> None:
     assert resolution._fact_workers(50_000, env) == 1
     monkeypatch.setenv(env, "3")
     assert resolution._fact_workers(50_000, env) == 3
+
+
+def test_apply_resolves_each_source_file_once(tmp_path: Path, monkeypatch) -> None:
+    paths = _write_corpus(tmp_path)
+    monkeypatch.setenv("GRAPHIFY_JS_FACT_WORKERS", "1")
+    resolved: list[str] = []
+    real = resolution._js_source_path
+
+    def counting(source_file, root):
+        resolved.append(source_file)
+        return real(source_file, root)
+
+    monkeypatch.setattr(resolution, "_js_source_path", counting)
+    result = extract(paths, root=tmp_path, cache_root=tmp_path / "cache", parallel=False)
+
+    assert any(edge["relation"] == "inherits" for edge in result["edges"])
+    # One lookup per distinct source_file string, not one per node, edge and new edge.
+    assert len(resolved) == len(set(resolved))
