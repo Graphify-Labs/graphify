@@ -44,6 +44,10 @@ for word counting; detection also bypasses any older cached counts for them. SVG
 remains text-readable, and PDF/Office files retain their existing text converters.
 This avoids reading and splitting entire binary media files just to size the corpus.
 
+Affected-node walks lazily index each visited supertype's method edges by label
+for the duration of the walk. Override resolution applies the existing overload
+checks to matching methods in edge order.
+
 ### Calling `extract()` from your own code
 
 `extract()` takes a **list** of paths, and `root` is keyword-only and optional:
