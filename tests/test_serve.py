@@ -2529,3 +2529,12 @@ def test_import_cycles_rejects_malformed_and_bool_values():
     out = _import_cycles_text(G, {"max_cycle_length": "3", "top_n": "5"})
     assert "Import cycles (1 found):" in out
     assert "a.py -> b.py -> a.py (length 2)" in out
+
+
+def test_shortest_path_rejects_missing_null_and_malformed_arguments():
+    G = _directed_chain()
+    assert _shortest_path_text(G, {}) == "Provide a non-empty source node label or id."
+    assert _shortest_path_text(G, {"source": None, "target": "gamma"}) == "Provide a non-empty source node label or id."
+    assert _shortest_path_text(G, {"source": "alpha", "target": "   "}) == "Provide a non-empty target node label or id."
+    assert _shortest_path_text(G, {"source": "alpha", "target": "gamma", "max_hops": "bad"}) == "error: max_hops must be an integer"
+    assert _shortest_path_text(G, {"source": "alpha", "target": "gamma", "max_hops": True}) == "error: max_hops must be an integer"
