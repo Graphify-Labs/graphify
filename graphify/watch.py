@@ -3129,6 +3129,19 @@ def _rebuild_code_inner(
             code_only=_code_only,
         )
 
+        # A changed extractor epoch invalidates the entire previous graph, not
+        # just cached fragments. Incremental carry-forward would preserve stale
+        # edges for every source that has not changed since the old extraction.
+        if (incremental or changed_paths is not None) and (out / "graph.json").is_file():
+            try:
+                previous_state = json.loads((out / _BUILD_STATE_NAME).read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                previous_state = None
+            if not isinstance(previous_state, dict) or previous_state.get("epoch") != _build_state_now["epoch"]:
+                print("[graphify watch] Extractor epoch changed; rebuilding the full code graph.")
+                changed_paths = None
+                incremental = False
+
         report_path = out / "GRAPH_REPORT.md"
         report_missing = not no_cluster and not report_path.exists()
         if changed_paths is None and not force:

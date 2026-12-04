@@ -73,7 +73,7 @@ def test_parallel_python_facts_match_serial_and_raw_bindings(
     parallel_bindings = [call.get("_python_import_binding") for call in parallel_calls]
     assert parallel_bindings == serial_bindings
     assert serial_bindings[0] == ("ping", "pkg", str(pkg))
-    assert serial_bindings[1] is None
+    assert serial_bindings[1] == ("local", "pkg", str(pkg))
 
 
 # Spawns a real process pool; under xdist the spawn guard routes it to the
@@ -94,7 +94,7 @@ def test_parallel_python_path_is_used_when_requested(
     monkeypatch.setattr(
         resolution,
         "_collect_python_facts_for_path",
-        lambda path, root, ambiguous: (calls.append(path), real(path, root, ambiguous))[1],
+        lambda path, root, ambiguous, *args: (calls.append(path), real(path, root, ambiguous, *args))[1],
     )
     monkeypatch.setenv("GRAPHIFY_PY_FACT_WORKERS", "2")
     facts = resolution._SymbolResolutionFacts()
@@ -137,3 +137,79 @@ def test_parallel_python_facts_honour_language_overrides(
         set_language_overrides(previous)
 
     assert _facts(parallel) == _facts(serial)
+
+
+@pytest.mark.serial
+def test_parallel_preserves_multiple_proven_targets_and_fallback(tmp_path, monkeypatch):
+    from graphify.extract import extract
+
+    app, helper = tmp_path / 'app.py', tmp_path / 'helper.py'
+    app.write_text('def shadow(): pass\ndef first(): shadow()\nfirst()\n'
+                   'from helper import actual as shadow\nfirst()\n')
+    helper.write_text('def actual(): pass\n')
+    paths = [app, helper]
+
+    def relationships(workers):
+        monkeypatch.setenv('GRAPHIFY_PY_FACT_WORKERS', str(workers))
+        graph = extract(paths, root=tmp_path, cache_root=tmp_path, parallel=False)
+        nodes = {node['id']: node for node in graph['nodes']}
+        import json
+        targets = {(nodes[e['source']]['label'], nodes[e['target']]['label'], e['relation'])
+                   for e in graph['edges'] if e['relation'] == 'calls'}
+        return targets, json.dumps(graph, sort_keys=True, separators=(',', ':'))
+
+    serial, serial_json = relationships(1)
+    real_parallel = resolution._python_facts_parallel
+    parallel_results = []
+
+    def observed_parallel(*args):
+        result = real_parallel(*args)
+        parallel_results.append(result is not None)
+        return result
+
+    monkeypatch.setattr(resolution, '_python_facts_parallel', observed_parallel)
+    parallel, parallel_json = relationships(2)
+    assert parallel_json == serial_json
+    assert parallel_results == [True]
+    assert ('first()', 'shadow()', 'calls') in serial
+    assert ('first()', 'actual()', 'calls') in serial
+    assert parallel == serial
+    monkeypatch.setattr(resolution, '_python_facts_parallel', lambda *args: None)
+    fallback, fallback_json = relationships(2)
+    assert fallback == serial
+    assert fallback_json == serial_json
+
+
+def test_binding_facts_share_one_python_ast_parse(tmp_path, monkeypatch):
+    import ast
+
+    source = tmp_path / 'caller.py'
+    source.write_text('from helper import actual as callback\ndef caller(): return callback()\n')
+    real_parse = ast.parse
+    parsed = []
+
+    def record_parse(*args, **kwargs):
+        parsed.append(1)
+        return real_parse(*args, **kwargs)
+
+    monkeypatch.setattr(ast, 'parse', record_parse)
+    resolution._collect_python_facts_for_path(source, tmp_path, set())
+    assert len(parsed) == 1
+
+
+def test_unsupported_syntax_does_not_repeat_python_ast_parse(tmp_path, monkeypatch):
+    import ast
+
+    source = tmp_path / 'caller.py'
+    source.write_text('type Alias = int\nfrom helper import actual as callback\n')
+    real_parse = ast.parse
+    parsed = []
+
+    def python_311_parse(*args, **kwargs):
+        parsed.append(1)
+        kwargs['feature_version'] = (3, 11)
+        return real_parse(*args, **kwargs)
+
+    monkeypatch.setattr(ast, 'parse', python_311_parse)
+    resolution._collect_python_facts_for_path(source, tmp_path, set())
+    assert len(parsed) == 1
