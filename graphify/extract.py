@@ -108,6 +108,7 @@ from graphify.extractors.sql import _norm_ident as _sql_norm_ident, extract_sql 
 from graphify.extractors.terraform import extract_terraform, prepare_terraform, resolve_terraform_modules  # noqa: F401
 from graphify.extractors.verilog import extract_verilog  # noqa: F401
 from graphify.extractors.vbnet import extract_vbnet, resolve_vbnet_calls, resolve_vbnet_partial_calls  # noqa: F401
+from graphify.extractors.vb6 import extract_vb6, is_vb6_class_file, resolve_vb6_calls  # noqa: F401
 from graphify.extractors.zig import extract_zig  # noqa: F401
 from graphify.security import sanitize_metadata
 from graphify.paths import disambiguate_ambiguous_candidates
@@ -5201,7 +5202,7 @@ _CASE_INSENSITIVE_EXTS = frozenset({
     ".sql",                                                          # SQL identifiers
     ".nim", ".nims", ".nimble",                                      # Nim (style-insensitive)
     ".cbl", ".cob", ".cobol", ".cpy",
-    ".vb",
+    ".vb", ".bas", ".frm", ".cls",
 })
 
 
@@ -5246,6 +5247,7 @@ _LANG_FAMILY_BY_EXT: dict[str, str] = {
     ".php": "php", ".phtml": "php", ".php3": "php", ".php4": "php",
     ".php5": "php", ".php7": "php", ".phps": "php",
     ".cs": "dotnet", ".vb": "dotnet", ".razor": "dotnet", ".cshtml": "dotnet", ".xaml": "dotnet",
+    ".bas": "vb6", ".frm": "vb6", ".cls": "vb6",
     ".lua": "lua", ".luau": "lua",
     ".zig": "zig",
     ".ex": "elixir", ".exs": "elixir",
@@ -11039,6 +11041,9 @@ register_language_resolver(
     LanguageResolver("vbnet_partial_calls", frozenset({".vb"}), resolve_vbnet_calls)
 )
 register_language_resolver(
+    LanguageResolver("vb6_calls", frozenset({".bas", ".cls", ".frm"}), resolve_vb6_calls)
+)
+register_language_resolver(
     LanguageResolver("r_sourced_calls", frozenset({".r", ".R"}), resolve_r_sourced_calls)
 )
 register_language_resolver(
@@ -12279,6 +12284,8 @@ _DISPATCH: dict[str, Any] = {
     ".liquid": extract_liquid,
     ".css": extract_css,
     ".vb": extract_vbnet,
+    ".bas": extract_vb6,
+    ".frm": extract_vb6,
     ".kt": extract_kotlin,
     ".kts": extract_kotlin,
     ".scala": extract_scala,
@@ -12568,6 +12575,10 @@ def _get_extractor(path: Path, *, sniff_headers: bool = True) -> Any | None:
     # mis-parsed. `.mm` is unambiguously Objective-C++ and stays on extract_objc.
     if suffix == ".m" and not _is_objc_source(path):
         return None
+    # `.cls` is shared by VB6 class modules, Salesforce Apex, and other formats.
+    # Only the classic VB6 class header plus Attribute VB_Name is authoritative.
+    if suffix == ".cls" and sniff_headers and is_vb6_class_file(_sniff_head(path)):
+        return extract_vb6
     # Extensionless files: resolve by shebang, mirroring detect.classify_file.
     # Without this, detect labels e.g. `#!/usr/bin/env bash` CLIs as code but
     # extraction returns no extractor and the file silently contributes nothing.
