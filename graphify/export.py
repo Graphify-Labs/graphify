@@ -563,10 +563,22 @@ def to_json(G: nx.Graph, communities: dict[int, list[str]], output_path: str, *,
     # sees a spurious change on every round-trip. Emit a stable order — the
     # identity keys first, then the remaining keys sorted — so the serialized
     # form is invariant regardless of how the attribute was stored in memory.
+    _isfinite = math.isfinite
+
     def _canonical(item: dict, lead: tuple[str, ...]) -> dict:
         leading = [k for k in lead if k in item]
         rest = sorted(k for k in item if k not in leading)
-        return {k: item[k] for k in (*leading, *rest)}
+        out: dict = {}
+        for k in (*leading, *rest):
+            v = item[k]
+            tv = type(v)
+            if tv is float:
+                out[k] = v if _isfinite(v) else None
+            elif tv is dict or tv is list or isinstance(v, (dict, list, float)):
+                out[k] = _sanitize_non_finite_json(v)
+            else:
+                out[k] = v
+        return out
 
     def _canonicalize_in_place(items: list, lead: tuple[str, ...]) -> None:
         # Replace each dict in place so the old one is freed at once, instead
@@ -576,8 +588,6 @@ def to_json(G: nx.Graph, communities: dict[int, list[str]], output_path: str, *,
 
     _canonicalize_in_place(data["nodes"], ("id", "label"))
     _canonicalize_in_place(data["links"], ("source", "target", "relation"))
-    data["nodes"] = _sanitize_non_finite_json(data["nodes"])
-    data["links"] = _sanitize_non_finite_json(data["links"])
     data["nodes"] = _sorted_by_json_key(data["nodes"], _json_sort_key)
     data["links"] = _sorted_by_json_key(data["links"], _json_sort_key)
     if "hyperedges" not in getattr(G, "graph", {}):
