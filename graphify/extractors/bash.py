@@ -435,9 +435,9 @@ def extract_bash_source(
     _SCRIPT_INVOKERS = frozenset({"python", "python3", "python2", "node", "nodejs", "ruby", "perl"})
     _INVOKABLE_SCRIPT_EXTENSIONS = (".py", ".js", ".mjs", ".cjs", ".rb", ".pl", ".sh")
     # Parent node types that mean a contained command is part of a substitution
-    # or expansion, not a real function call. Token-level filtering misses
-    # these because `$(build)` exposes `build` as a child command whose name
-    # token has no metacharacters — only the parent does.
+    # or expansion. `is_inside_expansion` uses this set; `source`/`.` handling
+    # and the bare-`$VAR` interpreter heuristic are skipped inside expansions,
+    # while other script invocations still run there.
     _BASH_EXPANSION_PARENTS = frozenset({
         "command_substitution",
         "process_substitution",
@@ -474,7 +474,7 @@ def extract_bash_source(
 
     def literal(node) -> str | None:
         # Token-level filter: rejects names containing shell metacharacters.
-        # Combined with `is_inside_expansion` for parent-context rejection.
+        # Parent-context rules are applied separately by each command consumer.
         raw = text(node).strip()
         if not raw:
             return None
@@ -845,11 +845,12 @@ def extract_bash_source(
                     for c in node.children
                     if c.type in ("word", "variable_name")
                 ])
+            for child in node.children:
+                walk(child, parent_nid)
             return
 
         if t == "command":
-            if is_inside_expansion(node):
-                return
+            inside_expansion = is_inside_expansion(node)
             if gha_mode and any(c.type == "ERROR" or c.is_error for c in node.children):
                 return
             cmd_name_node = node.child_by_field_name("name")
@@ -860,7 +861,11 @@ def extract_bash_source(
                 args = [c for c in node.children
                         if c.type in ("word", "string", "concatenation")
                         and c != cmd_name_node]
-                if cmd in _BASH_SOURCE_COMMANDS and cmd not in defined_functions:
+                if (
+                    not inside_expansion
+                    and cmd in _BASH_SOURCE_COMMANDS
+                    and cmd not in defined_functions
+                ):
                     # find the path argument (first word after command name)
                     if args:
                         raw = _read_text(args[0], source).strip().strip("'\"")
@@ -917,6 +922,8 @@ def extract_bash_source(
                 # `calls` edge the .sh runner path already emits.
                 is_interpreter_variable = (
                     cmd is None and cmd_word.startswith("$")
+                    # In substitutions, bare $VAR usually wraps an output-capturing tool.
+                    and not inside_expansion
                     and "$(" not in cmd_word and "/" not in cmd_word
                     and not (gha_mode and _GHA_EXPR_PLACEHOLDER_VAR in cmd_word)
                 )
@@ -939,13 +946,13 @@ def extract_bash_source(
                                      line_of(node.start_point[0]),
                                      confidence="INFERRED", context="script_invocation",
                                      target_file=str(target_path))
+            for child in node.children:
+                walk(child, parent_nid)
             return
 
         if t == "declaration_command":
-            if not include_declarations:
-                return
             # export/declare/readonly VAR=value at program level
-            if node.parent and node.parent.type == "program":
+            if include_declarations and node.parent and node.parent.type == "program":
                 for child in node.children:
                     if child.type == "variable_assignment":
                         var_node = child.child_by_field_name("name")
@@ -957,6 +964,8 @@ def extract_bash_source(
                                 add_node(var_nid, var, line)
                                 add_edge(file_nid, var_nid, "defines", line)
                         _record_top_level_assignment(child)
+            for child in node.children:
+                walk(child, parent_nid)
             return
 
         for child in node.children:
