@@ -68,17 +68,58 @@ def _safe_filename(name: str, limit: int = 200) -> str:
     return s.encode("utf-8")[:limit].decode("utf-8", "ignore") or "_"
 
 
-def _display_label(label: object) -> str:
-    """Render a label in article text, with the same 'unnamed' fallback as the slug."""
-    return "unnamed" if label is None or str(label) == "" else str(label)
+def _escape_md_brackets(text: object) -> str:
+    r"""Render a label in article text: 'unnamed' fallback, brackets escaped.
+
+    Falls back to 'unnamed' for a missing label, the same fallback
+    ``_safe_filename`` uses, so an unlabelled article still links to a
+    non-empty destination with matching display text (#5462). Callers also
+    fall back to a node's own id when it has no ``label`` attribute, and a
+    networkx node id is not always a string (an int or a tuple id is legal);
+    ``str()`` first so that fallback stringifies exactly like the plain
+    f-interpolation this call replaced, instead of raising.
+
+    Escapes `[`/`]` so raw text embedded in a generated article can never be
+    misread as markdown/Obsidian link syntax (#3547). A node's own label is
+    source content (an extracted heading, identifier, or doc excerpt) and
+    occasionally contains a literal ``[[...]]`` substring — e.g. a doc that
+    itself explains or demonstrates wikilink syntax. Printed unescaped, that
+    string renders as a real (and always dead — the wiki export never writes
+    bracket-style links, see ``_md_link_to``) wikilink instead of the plain
+    text it actually is.
+
+    A RUN of one or more backslashes immediately before a bracket in the
+    SOURCE text is doubled first, before the bracket is escaped. Source
+    content occasionally already contains one or more literal backslashes
+    right before a bracket (a doc excerpt showing a regex character class,
+    ``\]+``, or an escaped backslash inside one, ``[\\]``, for example).
+    Doubling only the LAST backslash of a run, rather than every backslash
+    in the run, still leaves the earlier ones unpaired: two source
+    backslashes before a bracket produced four backslashes then a bare
+    bracket, and CommonMark reads two backslash pairs as two literal
+    backslashes with nothing left to escape the bracket, un-escaping it
+    right back into live link syntax. The whole run must double, then get
+    one more backslash for the bracket's own escape, in a single pass —
+    two separate ``.replace()`` calls for the brackets can't do this, since
+    the second call has no way to know which backslashes a previous
+    replacement result already produced versus which were in the run.
+    Matching (and touching) only a run that actually precedes a bracket
+    keeps an unrelated pre-existing escape elsewhere in the source intact
+    (``\*`` meaning a literal asterisk, doubled unconditionally, would
+    itself un-escape into a bare, newly-live ``*``).
+    """
+    if text is None or str(text) == "":
+        return "unnamed"
+
+    def _double_and_escape(m: "re.Match[str]") -> str:
+        return m.group(1) * 2 + "\\" + m.group(2)
+
+    return re.sub(r"(\\*)([\[\]])", _double_and_escape, str(text))
 
 
 def _md_link_to(label: str, slug: str | None) -> str:
     """Link to the exact on-disk filename (#2597), or render plain text."""
-    # Same fallback as _safe_filename, so an unlabelled article links to a
-    # non-empty destination with matching display text (#5462).
-    text = str(label) if label is not None else ""
-    text = (text or "unnamed").replace("[", r"\[").replace("]", r"\]")
+    text = _escape_md_brackets(label)
     if slug is None:
         return text
     return f"[{text}]({slug}.md)"
@@ -126,7 +167,7 @@ def _community_article(
     sources = sorted({G.nodes[n].get("source_file") or "" for n in nodes} - {""})
 
     lines: list[str] = []
-    lines += [f"# {_display_label(label)}", ""]
+    lines += [f"# {_escape_md_brackets(label)}", ""]
 
     meta_parts = [f"{len(nodes)} nodes"]
     if cohesion is not None:
@@ -136,7 +177,7 @@ def _community_article(
     lines += ["## Key Concepts", ""]
     for nid in top_nodes:
         d = G.nodes[nid]
-        node_label = _display_label(d.get("label", nid))
+        node_label = _escape_md_brackets(d.get("label", nid))
         src = d.get("source_file", "")
         degree = G.degree(nid)
         src_str = f" — `{src}`" if src else ""
@@ -184,7 +225,7 @@ def _god_node_article(
     community_slugs = community_slugs or {}
     god_slugs = god_slugs or {}
     d = G.nodes[nid]
-    node_label = _display_label(d.get("label", nid))
+    node_label = _escape_md_brackets(d.get("label", nid))
     src = d.get("source_file", "")
     cid = (node_community or {}).get(nid)
     community_name = labels.get(cid, f"Community {cid}") if cid is not None else None
