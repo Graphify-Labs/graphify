@@ -13,8 +13,6 @@ from typing import Any
 from graphify.extractors.base import _file_stem, _make_id, _read_source_bytes
 
 
-_NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
-_CLASS_HEADER = re.compile(r"^\s*VERSION\s+1\.0\s+CLASS\s*$", re.I | re.M)
 _VB_NAME = re.compile(r'^\s*Attribute\s+VB_Name\s*=\s*"[^"]+"', re.I | re.M)
 _ATTRIBUTE_NAME = re.compile(r'^\s*Attribute\s+VB_Name\s*=\s*"([^"]+)"', re.I)
 _FORM_HEADER = re.compile(r"^\s*Begin\s+VB\.Form\s+([A-Za-z_]\w*)", re.I | re.M)
@@ -178,7 +176,6 @@ def extract_vb6(path: Path) -> dict:
     raw_calls: list[dict[str, Any]] = []
     seen_nodes: set[str] = set()
     seen_edges: set[tuple[str, str, str]] = set()
-    methods: dict[str, list[str]] = {}
     current_method: str | None = None
 
     def add_node(
@@ -258,7 +255,6 @@ def extract_vb6(path: Path) -> dict:
                 },
             )
             add_edge(owner_id, method_id, "method", line_number)
-            methods.setdefault(name.casefold(), []).append(method_id)
             current_method = method_id
             continue
 
