@@ -110,7 +110,7 @@ from graphify.extractors.verilog import extract_verilog  # noqa: F401
 from graphify.extractors.vbnet import extract_vbnet, resolve_vbnet_calls, resolve_vbnet_partial_calls  # noqa: F401
 from graphify.extractors.zig import extract_zig  # noqa: F401
 from graphify.security import sanitize_metadata
-from graphify.paths import disambiguate_ambiguous_candidates
+from graphify.paths import _is_test_path, disambiguate_ambiguous_candidates
 
 from graphify.extractors.models import LanguageConfig, _JS_CACHE_BYPASS_SUFFIXES, _NamespaceExportFact, _StarExportFact, _SymbolAliasFact, _SymbolDeclarationFact, _SymbolExportFact, _SymbolImportFact, _SymbolResolutionFacts, _SymbolUseFact, _WORKSPACE_PACKAGE_CACHE  # noqa: E402,F401
 
@@ -8851,12 +8851,20 @@ def _resolve_php_member_calls(
             inherits_bases.setdefault(edge["source"], []).append(edge["target"])
         elif edge.get("relation") == "mixes_in":
             used_traits.setdefault(edge["source"], []).append(edge["target"])
+    subclasses: dict[str, list[str]] = {}
+    for sub, bases in inherits_bases.items():
+        for base in bases:
+            subclasses.setdefault(base, []).append(sub)
 
     type_table_by_file: dict[str, dict[str, str]] = {}
+    scopes_by_file: dict[str, dict[str, dict]] = {}
     for result in per_file:
         tt = result.get("php_type_table")
         if tt and tt.get("path"):
             type_table_by_file[str(tt["path"])] = tt.get("table", {})
+        sc = result.get("php_scopes")
+        if sc and sc.get("path"):
+            scopes_by_file[str(sc["path"])] = sc.get("functions", {})
 
     def provided_by(type_nid: str, name: str) -> set[str]:
         # PHP precedence: the class's own method, then its traits' (nearest
@@ -8888,10 +8896,299 @@ def _resolve_php_member_calls(
             level = list(dict.fromkeys(bases))
         return None
 
+    handed_out: set[str] = set()  # classes some non-test function returns; filled below
+    overrides_memo: dict[tuple[str, str], list[str]] = {}
+
+    def overrides_below(type_nid: str, name: str) -> list[str]:
+        # The methods a call typed to TYPE_NID can run besides its own: what NAME
+        # resolves to on each class under it that a factory hands out (some non-test
+        # function returns one). A subclass nothing returns, such as a handler built
+        # from a string or a test double, is not reached.
+        memo_key = (type_nid, name)
+        if memo_key in overrides_memo:
+            return overrides_memo[memo_key]
+        own = declared_from(type_nid, name)
+        found: list[str] = []
+        if own is not None and node_by_id.get(own, {}).get("_php_private"):
+            # A private method runs as declared from its class's own code; nothing overrides it.
+            overrides_memo[memo_key] = found
+            return found
+        level, seen = [type_nid], {type_nid}
+        while level:
+            level = [s for nid in level for s in subclasses.get(nid, []) if s not in seen]
+            level = list(dict.fromkeys(level))
+            seen.update(level)
+            for nid in sorted(n for n in level if n in handed_out):
+                runs = declared_from(nid, name)
+                if runs is not None and runs != own:
+                    found.append(runs)
+        overrides_memo[memo_key] = list(dict.fromkeys(found))
+        return overrides_memo[memo_key]
+
+    def unique_type(name: str | None, context_nid: str | None) -> str | None:
+        # A class name (or "self", the class declaring CONTEXT_NID) -> its one PHP class node.
+        if not name:
+            return None
+        if name == "self":
+            return enclosing_type.get(context_nid or "")
+        defs = type_def_nids.get(class_key(name), [])
+        return defs[0] if len(defs) == 1 else None
+
+    unbound = object()  # a local with no binding in its function: fall back to the file table
+
+    def origin_type(origin, caller: str, source_file: str, at_byte: int, depth: int = 0):
+        """The class node an origin evaluates to, None when a step is unknown, or
+        `unbound` for a variable its function never binds."""
+        if not origin or depth > 8:
+            return None
+        kind = origin[0]
+        if kind == "this":
+            return enclosing_type.get(caller)
+        if kind in ("new", "type"):
+            return unique_type(origin[1], caller)
+        if kind == "class":
+            scope = str(origin[1]).lower()
+            if scope in ("self", "static"):
+                return enclosing_type.get(caller)
+            if scope == "parent":
+                bases = inherits_bases.get(enclosing_type.get(caller), [])
+                return bases[0] if len(bases) == 1 else None
+            return unique_type(origin[1], caller)
+        if kind == "prop":
+            declared = type_table_by_file.get(source_file, {}).get(origin[1])
+            if declared:
+                return unique_type(declared, caller)
+            # Untyped: what the class (or the nearest base) stores in it.
+            for type_nid in lineage(enclosing_type.get(caller)):
+                if (type_nid, origin[1]) in prop_types:
+                    return prop_types[(type_nid, origin[1])]
+            return None
+        if kind == "var":
+            caller_line = str(node_by_id.get(caller, {}).get("source_location", "")).lstrip("L")
+            scope = scopes_by_file.get(source_file, {}).get(caller_line, {})
+            earlier = [b for b in scope.get("binds", {}).get(origin[1], []) if b[0] <= at_byte]
+            if earlier:
+                end_byte, bound = earlier[-1][0], earlier[-1][2]
+                return origin_type(bound, caller, source_file, end_byte - 1, depth + 1) if bound else None
+            if origin[1] in scope.get("params", {}):
+                return unique_type(scope["params"][origin[1]], caller)
+            # An untyped parameter: what the `new` sites hand the constructor there.
+            order = scope.get("order", [])
+            if origin[1] in order:
+                return common_ancestor(param_slots.get((caller, order.index(origin[1])), set()))
+            return unbound
+        if kind == "call":
+            owner = origin_type(origin[1], caller, source_file, at_byte, depth + 1)
+            if owner is None or owner is unbound:
+                return None
+            method_nid = declared_from(owner, key(origin[2]))
+            if method_nid is None:
+                return None
+            declared = node_by_id.get(method_nid, {}).get("_php_ret")
+            if declared:
+                return unique_type(declared, method_nid)
+            return returned_type(method_nid, depth + 1)
+        return None
+
+    def origin_types(origin, caller: str, source_file: str, at_byte: int, depth: int = 0) -> set:
+        """Every class an origin can evaluate to, where the code shows alternatives: a local
+        assigned in different arms of one `if` before the call, and an untyped parameter
+        (each class its callers pass). Anything else is the one class `origin_type` gives."""
+        if not origin or depth > 8:
+            return set()
+        if origin[0] == "var":
+            caller_line = str(node_by_id.get(caller, {}).get("source_location", "")).lstrip("L")
+            scope = scopes_by_file.get(source_file, {}).get(caller_line, {})
+            earlier = [b for b in scope.get("binds", {}).get(origin[1], []) if b[0] <= at_byte]
+            if earlier:
+                last = earlier[-1]
+                arm = last[3] if len(last) > 3 else None
+                picked = [last]
+                if arm and arm[1] <= at_byte:
+                    # The last value per arm of that `if`, the call after it.
+                    by_arm = {}
+                    for b in earlier:
+                        if len(b) > 3 and b[3] and b[3][0] == arm[0]:
+                            by_arm[b[3][2]] = b
+                    picked = list(by_arm.values())
+                found: set = set()
+                for b in picked:
+                    if not b[2]:
+                        return set()
+                    typed = origin_types(b[2], caller, source_file, b[0] - 1, depth + 1)
+                    if not typed:
+                        return set()  # one arm unknown: no alternatives claimed
+                    found |= typed
+                return found
+            if origin[1] not in scope.get("params", {}) and origin[1] in scope.get("order", []):
+                return set(param_slots.get((caller, scope["order"].index(origin[1])), set()))
+        typed = origin_type(origin, caller, source_file, at_byte, depth)
+        return {typed} if isinstance(typed, str) else set()
+
+    def arg_types(arg, caller: str, source_file: str, at_byte: int) -> set:
+        # What an argument hands a parameter: its alternatives, else the one class its
+        # nearest value gives, so an arm with an unknown value never drops that class.
+        found = origin_types(arg, caller, source_file, at_byte)
+        if found:
+            return found
+        typed = origin_type(arg, caller, source_file, at_byte)
+        return {typed} if isinstance(typed, str) else set()
+
+    def lineage(type_nid: str | None) -> list[str]:
+        # The class, then its bases level by level.
+        if not type_nid:
+            return []
+        order, level, seen = [type_nid], [type_nid], {type_nid}
+        while level:
+            level = [b for nid in level for b in inherits_bases.get(nid, []) if b not in seen]
+            level = list(dict.fromkeys(level))
+            seen.update(level)
+            order.extend(level)
+        return order
+
+    def common_ancestor(types: set) -> str | None:
+        # One class is that class; several meet at their nearest shared base, or nothing.
+        if not types:
+            return None
+        if len(types) == 1:
+            return next(iter(types))
+        chains = [lineage(t) for t in sorted(types)]
+        rest = [set(chain) for chain in chains[1:]]
+        return next((t for t in chains[0] if all(t in other for other in rest)), None)
+
+    def scope_of(nid: str) -> tuple[str, dict]:
+        node = node_by_id.get(nid, {})
+        path = str(node.get("source_file", ""))
+        line = str(node.get("source_location", "")).lstrip("L")
+        return path, scopes_by_file.get(path, {}).get(line, {})
+
+    def returned_type(method_nid: str, depth: int):
+        # No declared return type: what every typed `return` evaluates to; two
+        # unrelated classes give nothing.
+        if method_nid in return_memo:
+            return return_memo[method_nid]
+        return_memo[method_nid] = None  # a recursive return types nothing
+        path, scope = scope_of(method_nid)
+        types = set()
+        for at_byte, value in scope.get("returns", []):
+            typed = origin_type(value, method_nid, path, at_byte, depth) if value else None
+            if isinstance(typed, str):
+                types.add(typed)
+        return_memo[method_nid] = common_ancestor(types)
+        return return_memo[method_nid]
+
+    def constructor_of(type_nid: str | None) -> str | None:
+        if not type_nid:
+            return None
+        return declared_from(type_nid, "__construct") or declared_from(
+            type_nid, class_key(node_by_id.get(type_nid, {}).get("label", "")))
+
+    # Untyped properties and parameters, typed from what is stored in them and what
+    # each `new` site or method call hands them. A property handed on (`new Notes($this->f)`)
+    # needs another round, so this runs until nothing changes.
+    prop_types: dict[tuple[str, str], str] = {}
+    param_slots: dict[tuple[str, int], set] = {}
+    return_memo: dict[str, str | None] = {}
+    php_functions: list[tuple[str, str, dict]] = []
+    for nid, node in node_by_id.items():
+        path = str(node.get("source_file", ""))
+        if path not in scopes_by_file:
+            continue
+        scope = scopes_by_file[path].get(str(node.get("source_location", "")).lstrip("L"))
+        if scope and (nid in enclosing_type or str(node.get("label", "")).endswith(")")):
+            php_functions.append((nid, path, scope))
+    for _round in range(6):
+        return_memo.clear()
+        slots: dict[tuple[str, int], set] = {}
+        for nid, path, scope in php_functions:
+            if _is_test_path(path):
+                # A test passing a double must not type the production method it calls.
+                continue
+            for at_byte, class_name, args in scope.get("news", []):
+                ctor = constructor_of(unique_type(class_name, nid))
+                if ctor is None:
+                    continue
+                for index, arg in enumerate(args):
+                    if arg:
+                        slots.setdefault((ctor, index), set()).update(arg_types(arg, nid, path, at_byte))
+            # A method call types the called method's untyped parameters the same way:
+            # `YSFRegActions::get_instance($this)` types `$factory`, which the singleton
+            # then hands to `new`.
+            for at_byte, called, args in scope.get("calls", []):
+                owner = origin_type(called[1], nid, path, at_byte) if called[0] == "call" else None
+                method_nid = declared_from(owner, key(called[2])) if isinstance(owner, str) else None
+                if method_nid is None:
+                    continue
+                for index, arg in enumerate(args):
+                    if arg:
+                        slots.setdefault((method_nid, index), set()).update(arg_types(arg, nid, path, at_byte))
+        slots_changed = slots != param_slots
+        param_slots = slots
+        stored: dict[tuple[str, str], set] = {}
+        for nid, path, scope in php_functions:
+            owner = enclosing_type.get(nid)
+            if owner is None:
+                continue
+            for prop, entries in scope.get("props", {}).items():
+                for end_byte, value in entries:
+                    typed = origin_type(value, nid, path, end_byte - 1) if value else None
+                    if isinstance(typed, str):
+                        stored.setdefault((owner, prop), set()).add(typed)
+        typed_props = {k: t for k, v in stored.items() if (t := common_ancestor(v))}
+        if typed_props == prop_types and not slots_changed:
+            break
+        prop_types = typed_props
+    return_memo.clear()
+    for nid, path, _scope in php_functions:
+        if _is_test_path(path):
+            continue
+        # Each `return` on its own: a factory's `switch` over sports returns one
+        # subclass per arm, which their common base would hide.
+        declared = node_by_id.get(nid, {}).get("_php_ret")
+        made = {unique_type(declared, nid)} if declared else set()
+        made |= {origin_type(value, nid, path, at_byte) for at_byte, value in _scope.get("returns", []) if value}
+        handed_out.update(m for m in made if isinstance(m, str))
+    return_memo.clear()
+
     # One edge per call site, not per pair: the build folds a repeated pair into
     # `also_seen`, so a second call to the same method keeps its line.
     existing_sites = {(edge.get("source"), edge.get("target"), edge.get("source_location"))
                       for edge in all_edges}
+
+    def add_edge(raw_call: dict, caller: str, target: str, confidence: str) -> None:
+        site = (caller, target, raw_call.get("source_location"))
+        if target == caller or site in existing_sites:
+            return
+        existing_sites.add(site)
+        all_edges.append({
+            "source": caller, "target": target, "relation": "calls", "context": "call",
+            "confidence": confidence,
+            # A table- or chain-typed receiver is the discrete INFERRED rung (0.85);
+            # a source-named class scope stays EXTRACTED (1.0).
+            "confidence_score": 1.0 if confidence == "EXTRACTED" else 0.85,
+            "source_file": raw_call.get("source_file", ""),
+            "source_location": raw_call.get("source_location"), "weight": 1.0,
+        })
+
+    def emit(raw_call: dict, caller: str, type_nid: str, name: str, confidence: str,
+             virtual: bool) -> None:
+        # The method TYPE_NID resolves NAME to, and for a virtual call every
+        # subclass override too (INFERRED: which one runs is the factory's choice).
+        method_nid = declared_from(type_nid, name)
+        if method_nid is not None:
+            add_edge(raw_call, caller, method_nid, confidence)
+        if virtual:
+            for override in overrides_below(type_nid, name):
+                add_edge(raw_call, caller, override, "INFERRED")
+    # `$this->m()` calls the file bound itself keep that edge; their subclasses'
+    # overrides are added here.
+    for result in per_file:
+        for this_call in result.get("php_this_calls", []):
+            caller = this_call.get("caller_nid")
+            type_nid = enclosing_type.get(caller)
+            if type_nid:
+                for override in overrides_below(type_nid, key(this_call.get("callee", ""))):
+                    add_edge(this_call, caller, override, "INFERRED")
     for result in per_file:
         for raw_call in result.get("raw_calls", []):
             if not raw_call.get("is_member_call"):
@@ -8902,13 +9199,51 @@ def _resolve_php_member_calls(
             receiver = raw_call.get("receiver")
             callee = raw_call.get("callee")
             caller = raw_call.get("caller_nid")
-            if not receiver or not callee or not caller:
+            origin = raw_call.get("php_origin")
+            if not callee or not caller or not (receiver or origin):
                 continue
 
+            # A receiver whose object came from a local, a property or a call chain is
+            # typed from declared types step by step: a return type (native or
+            # `@return`), the local's nearest earlier assignment, an `@param`/`@var`.
+            # INFERRED, like the table rung; a step that names no one class binds nothing.
+            # An untyped property is typed from what its class stores in it. `$this->m()`
+            # and a `$this->p->m()` the file table types keep the ladder below, which
+            # also parks a call whose declared class no PHP file defines.
+            untabled_prop = (origin and origin[0] == "prop" and origin[1] not in
+                             type_table_by_file.get(str(raw_call.get("source_file", "")), {}))
+            if origin and origin[0] == "var" and not raw_call.get("php_scoped"):
+                # A receiver the code shows two or more related classes for (the arms of
+                # an `if`, the callers of an untyped parameter) calls the method on each.
+                alternatives = origin_types(origin, caller, str(raw_call.get("source_file", "")),
+                                            int(raw_call.get("php_call_byte") or 0))
+                if len(alternatives) > 1 and common_ancestor(alternatives) is not None:
+                    for type_nid in sorted(alternatives):
+                        emit(raw_call, caller, type_nid, key(callee), "INFERRED", virtual=True)
+                    continue
+            # `self::$p->m()` names no receiver the table could key, only its origin.
+            if (origin and (origin[0] not in ("this", "prop") or untabled_prop or not receiver)
+                    and not raw_call.get("php_scoped")):
+                typed_nid = origin_type(origin, caller, str(raw_call.get("source_file", "")),
+                                        int(raw_call.get("php_call_byte") or 0))
+                # A chain with an unknown step falls back to the file table below, as
+                # before this rung existed: it never loses an edge the table found.
+                if typed_nid is None or typed_nid is unbound:
+                    typed_nid = unbound
+                    if not receiver:
+                        continue
+                if typed_nid is not unbound:
+                    emit(raw_call, caller, typed_nid, key(callee), "INFERRED", virtual=True)
+                    continue
+
             inferred = False
+            # `$this->`, `static::` and an instance receiver dispatch on the object's
+            # class at run time; `self::`, `parent::` and a named class do not.
+            virtual = False
             receiver_lower = receiver.lower()
             if receiver_lower in ("self", "static"):
                 type_nid = enclosing_type.get(caller)
+                virtual = receiver_lower == "static"
                 if not type_nid:
                     continue
             elif receiver_lower == "parent":
@@ -8919,6 +9254,7 @@ def _resolve_php_member_calls(
             elif receiver_lower == "this" and not raw_call.get("php_scoped"):
                 # `$this->m()`: the enclosing class, exact like `self::`.
                 type_nid = enclosing_type.get(caller)
+                virtual = True
                 if not type_nid:
                     continue
             elif not raw_call.get("php_scoped") and not receiver.startswith("$"):
@@ -8930,7 +9266,7 @@ def _resolve_php_member_calls(
                     str(raw_call.get("source_file", "")), {}).get(receiver)
                 if typed is None:
                     continue
-                inferred = True
+                inferred = virtual = True
                 type_defs = type_def_nids.get(class_key(typed), [])
                 if not type_defs:
                     _park_unresolved_member_call(
@@ -8955,24 +9291,8 @@ def _resolve_php_member_calls(
                 # resolve against; leave unresolved rather than guess.
                 continue
 
-            method_nid = declared_from(type_nid, key(callee))
-            site = (caller, method_nid, raw_call.get("source_location"))
-            if method_nid is None or method_nid == caller or site in existing_sites:
-                continue
-            existing_sites.add(site)
-            all_edges.append({
-                "source": caller,
-                "target": method_nid,
-                "relation": "calls",
-                "context": "call",
-                "confidence": "INFERRED" if inferred else "EXTRACTED",
-                # Table-typed receiver -> the discrete INFERRED rung (0.85);
-                # a source-named class scope stays EXTRACTED (1.0).
-                "confidence_score": 0.85 if inferred else 1.0,
-                "source_file": raw_call.get("source_file", ""),
-                "source_location": raw_call.get("source_location"),
-                "weight": 1.0,
-            })
+            emit(raw_call, caller, type_nid, key(callee),
+                 "INFERRED" if inferred else "EXTRACTED", virtual=virtual)
 
 
 def _resolve_java_member_calls(

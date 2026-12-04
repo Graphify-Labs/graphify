@@ -1209,10 +1209,299 @@ def _php_first_declared_type(node, source: bytes) -> str | None:
                  if name), None)
 
 
+# A docblock type that names no class: never a receiver type.
+_PHP_DOC_SCALARS = frozenset({
+    "array", "bool", "boolean", "callable", "double", "false", "float", "int", "integer",
+    "iterable", "mixed", "never", "null", "number", "object", "resource", "scalar",
+    "string", "true", "void",
+})
+_PHP_DOC_TAG = re.compile(r"@(return|var|param)\s+(\S+)(?:\s+\$(\w+))?")
+# Where a function's locals stop: a nested function or class has its own.
+_PHP_SCOPE_BREAKS = frozenset({
+    "function_definition", "method_declaration", "anonymous_function",
+    "anonymous_function_creation_expression", "arrow_function", "class_declaration",
+    "interface_declaration", "trait_declaration", "enum_declaration",
+})
+
+
+def _php_if_arm(node):
+    """[if start, if end, arm start] of the nearest `if` whose arm holds NODE, or None.
+    Two assignments in different arms of one `if` are alternatives, not a sequence."""
+    prev, cur = node, node.parent
+    while cur is not None and cur.type not in _PHP_SCOPE_BREAKS:
+        if cur.type == "if_statement":
+            return [cur.start_byte, cur.end_byte, prev.start_byte]
+        prev, cur = cur, cur.parent
+    return None
+
+
+def _php_doc_type(text: str | None) -> str | None:
+    """The one class a docblock type names, or None.
+
+    `Foo`, `?Foo`, `Foo|null` and `\\App\\Foo` name `Foo`; `self`, `static` and `$this`
+    name the declaring class (returned as "self"). A union of two classes, a scalar, an
+    array (`Foo[]`) or a generic names no one class, so it types nothing.
+    """
+    if not text:
+        return None
+    arms = [a.strip().lstrip("?") for a in text.strip().split("|")]
+    arms = [a for a in arms if a and a.lower() != "null"]
+    if len(arms) != 1:
+        return None
+    arm = arms[0]
+    if arm.lower() in ("self", "static", "$this"):
+        return "self"
+    if not re.fullmatch(r"\\?[A-Za-z_]\w*(?:\\[A-Za-z_]\w*)*", arm) or arm.lower() in _PHP_DOC_SCALARS:
+        return None
+    return arm.rsplit("\\", 1)[-1]
+
+
+def _php_doc_tags(text: str) -> list[tuple[str, str, str | None]]:
+    """(tag, type, variable) for each `@return`/`@var`/`@param` in a `/** */` comment."""
+    if not text.startswith("/**"):
+        return []
+    return [(m.group(1), m.group(2), m.group(3)) for m in _PHP_DOC_TAG.finditer(text)]
+
+
+def _php_docblock(node, source: bytes) -> str:
+    """The `/** */` comment written directly above a declaration, or ""."""
+    prev = node.prev_named_sibling
+    if prev is not None and prev.type == "comment":
+        text = _read_text(prev, source)
+        if text.startswith("/**"):
+            return text
+    return ""
+
+
+def _php_return_type(method_node, source: bytes) -> str | None:
+    """The class a PHP function returns: its native type, else its `@return` docblock.
+
+    `self`/`static` come back as "self" (the declaring class, settled by the resolver).
+    """
+    return_node = _php_method_return_type_node(method_node)
+    if return_node is not None:
+        text = _read_text(return_node, source).lstrip("?").strip().lower()
+        if text in ("self", "static"):
+            return "self"
+        native = _php_declared_type_name(return_node, source)
+        if native:
+            return native
+    for tag, type_text, _ in _php_doc_tags(_php_docblock(method_node, source)):
+        if tag == "return":
+            return _php_doc_type(type_text)
+    return None
+
+
+def _php_is_private(method_node, source: bytes) -> bool:
+    """True for a PHP method declared `private`, which no subclass method overrides."""
+    return any(child.type == "visibility_modifier" and _read_text(child, source).lower() == "private"
+               for child in method_node.children)
+
+
+def _php_expr_origin(node, source: bytes) -> list | None:
+    """Where a PHP receiver expression's object comes from, as JSON-safe data.
+
+    `$this` -> ["this"]; `$x` -> ["var", "x"]; `$this->p` -> ["prop", "p"];
+    `<origin>->m()` -> ["call", <origin>, "m"]; `Name::m()` / `self::m()` ->
+    ["call", ["class", "Name"], "m"]; `new Name()` -> ["new", "Name"]; a constant-key
+    slot of a `$this` property, `$this->p['k']`, is a property of its own,
+    ["prop", "p['k']"] (the memoized factory getter's cache), and every other slot,
+    `$this->p[$k]` or an appended `$this->p[]`, shares ["prop", "p[]"]. A static
+    property of the class, `self::$p` / `static::$p`, is ["prop", "p"] the same way
+    (`self::$_instance[$k]`, the per-key singleton cache, is ["prop", "_instance[]"]).
+    Anything else (a function call, a property of another object or class) is None:
+    the resolver types each step from declared types, and an unknown step stops the chain.
+    """
+    while node is not None and node.type == "parenthesized_expression":
+        node = next((c for c in node.children if c.is_named), None)
+    if node is None:
+        return None
+    t = node.type
+    if t == "variable_name":
+        name = _php_variable_text(node, source)
+        if not name:
+            return None
+        return ["this"] if name == "this" else ["var", name]
+    if t == "member_access_expression":
+        obj, name = node.child_by_field_name("object"), node.child_by_field_name("name")
+        if (obj is not None and obj.type == "variable_name"
+                and _php_variable_text(obj, source) == "this"
+                and name is not None and name.type == "name"):
+            return ["prop", _read_text(name, source)]
+        return None
+    if t == "scoped_property_access_expression":
+        scope, name = node.child_by_field_name("scope"), node.child_by_field_name("name")
+        if (scope is not None and scope.type == "relative_scope"
+                and _read_text(scope, source).lower() in ("self", "static")
+                and name is not None and name.type == "variable_name"):
+            prop = _php_variable_text(name, source)
+            return ["prop", prop] if prop else None
+        return None
+    if t == "subscript_expression":
+        named = [c for c in node.children if c.is_named]
+        owner = _php_expr_origin(named[0], source) if named and len(named) <= 2 else None
+        if owner is None or owner[0] != "prop" or "[" in owner[1]:
+            return None
+        index = named[1] if len(named) == 2 else None
+        content = [c for c in index.children if c.is_named] if index is not None else []
+        if (index is not None and index.type == "string"
+                and len(content) == 1 and content[0].type == "string_content"):
+            return ["prop", f"{owner[1]}['{_read_text(content[0], source)}']"]
+        if index is not None and index.type in ("string", "encapsed_string"):
+            return None
+        return ["prop", f"{owner[1]}[]"]
+    if t in ("member_call_expression", "nullsafe_member_call_expression"):
+        name = node.child_by_field_name("name")
+        inner = _php_expr_origin(node.child_by_field_name("object"), source)
+        if inner is None or name is None or name.type != "name":
+            return None
+        return ["call", inner, _read_text(name, source)]
+    if t == "scoped_call_expression":
+        scope, name = node.child_by_field_name("scope"), node.child_by_field_name("name")
+        if (scope is None or name is None or name.type != "name"
+                or scope.type not in ("name", "qualified_name", "relative_scope")):
+            return None
+        return ["call", ["class", _read_text(scope, source)], _read_text(name, source)]
+    if t == "object_creation_expression":
+        cls = next((_php_name_text(c, source) for c in node.children
+                    if c.type in ("name", "qualified_name")), None)
+        return ["new", cls] if cls else None
+    return None
+
+
+def _php_argument_origins(node, source: bytes) -> list | None:
+    """Each positional argument's origin (None when untyped) of a `new X(...)`, or None
+    when an argument is spread or named and positions cannot be trusted."""
+    args = next((c for c in node.children if c.type == "arguments"), None)
+    if args is None:
+        return []
+    origins: list = []
+    for arg in args.children:
+        if arg.type == "variadic_unpacking":
+            return None
+        if arg.type != "argument":
+            continue
+        if arg.child_by_field_name("name") is not None:
+            return None
+        value = next((c for c in arg.children
+                      if c.is_named and c.type not in ("reference_modifier", "name")), None)
+        if value is None or value.type == "variadic_unpacking":
+            return None
+        origins.append(_php_expr_origin(value, source))
+    return origins
+
+
+def _php_function_scopes(root, source: bytes) -> dict[str, dict]:
+    """Per PHP function, keyed by its first line: typed parameters and local bindings.
+
+    `params` maps a parameter to its class, from the native type or an `@param`
+    docblock. `binds` maps a local to its assignments in source order, each
+    `[end_byte, order, origin]`: the resolver takes the last one ending before the call,
+    so a reassignment from something untyped (origin None) clears the type. An inline
+    `/** @var Foo $x */` binds at the end of the statement it sits on, after that
+    statement's own assignment, so it types `$x = $vars['x'];`.
+
+    `order` lists every parameter by position, typed or not, so a constructor's untyped
+    parameter can be typed from what each `new` site hands it. `props` maps a `$this`
+    property (or a constant-key slot of one) to what the function stores in it, each
+    `[end_byte, origin]`, and `returns` holds each `return` statement's
+    `[start_byte, origin]`: the resolver types a property from its stores and a function
+    with no declared return type (native or `@return`) from its returns. `news` holds each `new X(...)` as
+    `[start_byte, "X", argument origins]`, which types X's constructor parameters, and
+    `calls` holds each method call with arguments as `[start_byte, call origin, argument
+    origins]`, which types the called method's untyped parameters (a singleton's
+    `get_instance($factory)` passing `$factory` on to `new`).
+    """
+    scopes: dict[str, dict] = {}
+    stack = [root]
+    while stack:
+        n = stack.pop()
+        stack.extend(n.children)
+        if n.type not in ("function_definition", "method_declaration"):
+            continue
+        params: dict[str, str] = {}
+        for tag, type_text, var in _php_doc_tags(_php_docblock(n, source)):
+            doc_type = _php_doc_type(type_text) if tag == "param" and var else None
+            if doc_type:
+                params.setdefault(var, doc_type)
+        formal = n.child_by_field_name("parameters")
+        order: list = []
+        for p in formal.children if formal is not None else ():
+            if p.type not in ("simple_parameter", "property_promotion_parameter",
+                              "variadic_parameter"):
+                continue
+            name = next((_php_variable_text(c, source) for c in p.children
+                         if c.type == "variable_name"), None)
+            order.append(None if p.type == "variadic_parameter" else name)
+            native = _php_first_declared_type(p, source)
+            if name and native:
+                params[name] = native
+        binds: dict[str, list] = {}
+        props: dict[str, list] = {}
+        returns: list = []
+        news: list = []
+        calls: list = []
+        # A declared return type, even one naming no single class, is the answer.
+        declares_return = _php_method_return_type_node(n) is not None or any(
+            tag == "return" for tag, _, _ in _php_doc_tags(_php_docblock(n, source)))
+        body = n.child_by_field_name("body")
+        inner = [body] if body is not None else []
+        while inner:
+            m = inner.pop()
+            if m.type in _PHP_SCOPE_BREAKS:
+                continue
+            if m.type == "assignment_expression":
+                left = m.child_by_field_name("left")
+                name = _php_variable_text(left, source) if left is not None else None
+                if name and name != "this":
+                    binds.setdefault(name, []).append(
+                        [m.end_byte, 0, _php_expr_origin(m.child_by_field_name("right"), source),
+                         _php_if_arm(m)])
+                elif left is not None and left.type in ("member_access_expression",
+                                                        "scoped_property_access_expression",
+                                                        "subscript_expression"):
+                    target = _php_expr_origin(left, source)
+                    if target is not None and target[0] == "prop":
+                        props.setdefault(target[1], []).append(
+                            [m.end_byte, _php_expr_origin(m.child_by_field_name("right"), source)])
+            elif m.type == "object_creation_expression":
+                created = _php_expr_origin(m, source)
+                args = _php_argument_origins(m, source)
+                if created is not None and args and any(a is not None for a in args):
+                    news.append([m.start_byte, created[1], args])
+            elif m.type in ("member_call_expression", "nullsafe_member_call_expression",
+                            "scoped_call_expression"):
+                called = _php_expr_origin(m, source)
+                args = _php_argument_origins(m, source)
+                if called is not None and args and any(a is not None for a in args):
+                    calls.append([m.start_byte, called, args])
+            elif m.type == "return_statement" and not declares_return:
+                value = next((c for c in m.children if c.is_named and c.type != "comment"), None)
+                returns.append([m.start_byte,
+                                _php_expr_origin(value, source) if value is not None else None])
+            elif m.type == "comment":
+                after = m.next_named_sibling
+                for tag, type_text, var in _php_doc_tags(_read_text(m, source)):
+                    doc_type = _php_doc_type(type_text) if tag == "var" and var else None
+                    if doc_type:
+                        at = after.end_byte if after is not None else m.end_byte
+                        binds.setdefault(var, []).append([at, 1, ["type", doc_type]])
+            inner.extend(m.children)
+        for entries in binds.values():
+            entries.sort(key=lambda b: (b[0], b[1]))
+        if params or binds or props or returns or news or calls or any(order):
+            scopes.setdefault(str(n.start_point[0] + 1), {
+                "params": params, "binds": binds, "order": order,
+                "props": props, "returns": returns, "news": news, "calls": calls,
+            })
+    return scopes
+
+
 def _php_receiver_type_table(root, source: bytes, table: dict[str, str]) -> None:
     """Collect ``name -> TypeName`` for every PHP receiver whose type is written down.
 
-    Four sources, all needed: a typed property (`private Greeter $g;`), a constructor
+    Four sources, all needed: a typed property (`private Greeter $g;`, or an untyped one
+    with a `/** @var Greeter */` docblock), a constructor
     promotion (`__construct(private Greeter $g)`), a typed parameter, and
     `$g = new Greeter()`. File-scoped and flat, first binding wins — a parameter
     shadowing a property in another method must not retype the property's own calls.
@@ -1224,7 +1513,11 @@ def _php_receiver_type_table(root, source: bytes, table: dict[str, str]) -> None
         n = stack.pop()
         t = n.type
         if t == "property_declaration":
-            type_name = _php_first_declared_type(n, source)
+            # An untyped `var $p;` is often typed only by its `/** @var Foo */`.
+            type_name = _php_first_declared_type(n, source) or next(
+                (doc for tag, type_text, _ in _php_doc_tags(_php_docblock(n, source))
+                 if tag == "var" for doc in (_php_doc_type(type_text),) if doc and doc != "self"),
+                None)
             for element in n.children if type_name else ():
                 if element.type != "property_element":
                     continue
@@ -9491,6 +9784,9 @@ def _extract_generic(
     java_static_field_types: dict[str, dict[str, str]] = {}
     java_field_names: dict[str, set[str]] = {}
     java_return_types: dict[str, str] = {}
+    # PHP functions' declared return class (native or `@return`), put on nodes as `_php_ret`.
+    php_return_types: dict[str, str] = {}
+    php_private_methods: set[str] = set()  # put on nodes as `_php_private`
     java_method_scopes: dict[int, tuple[object, str]] = {}
     type_paths: dict[str, str] = {}
     java_package = ""
@@ -11997,6 +12293,11 @@ def _extract_generic(
                                     add_edge(const_src, ptgt, "references_constant",
                                              psub.start_point[0] + 1)
                             pstack.extend(psub.children)
+                php_ret = _php_return_type(node, source)
+                if php_ret:
+                    php_return_types[func_nid] = php_ret
+                if _php_is_private(node, source):
+                    php_private_methods.add(func_nid)
                 return_node = _php_method_return_type_node(node)
                 if return_node is not None:
                     refs = []
@@ -12743,6 +13044,9 @@ def _extract_generic(
                 csharp_overload_peers[_peer["id"]] = _java_peers
 
     seen_call_pairs: set[tuple[str, str]] = set()
+    # PHP `$this->m()` sites this file resolved itself: the override fan-out
+    # in `_resolve_php_member_calls` needs them, and they never reach raw_calls.
+    php_this_calls: list[dict] = []
     seen_indirect_pairs: set[tuple[str, str]] = set()  # Python indirect_call dedup
     seen_dyn_import_pairs: set[tuple[str, str]] = set()
     seen_static_ref_pairs: set[tuple[str, str, str]] = set()
@@ -13386,6 +13690,15 @@ def _extract_generic(
                         _oce_text = _read_text(_oce_child, source).rsplit("\\", 1)[-1]
                         if _oce_text.lower() not in ("self", "static", "parent"):
                             callee_name = _oce_text
+                        # The site also runs the class's constructor, or the nearest
+                        # one it inherits: resolved like `X::__construct()`, so
+                        # `self`/`static`/`parent` name the enclosing class's.
+                        raw_calls.append({
+                            "caller_nid": caller_nid, "callee": "__construct",
+                            "is_member_call": True, "source_file": str_path,
+                            "source_location": f"L{node.start_point[0] + 1}",
+                            "receiver": _oce_text, "php_scoped": True,
+                        })
                         break
             elif config.ts_module == "tree_sitter_c_sharp" and node.type == "object_creation_expression":
                 # `new Foo(...)` keeps the constructed type in the `type` field, so
@@ -14218,6 +14531,13 @@ def _extract_generic(
                     })
                 external_stub_target = bool(tgt_nid and not nid_to_sf.get(tgt_nid))
                 if tgt_nid and not external_stub_target:
+                    if (config.ts_module == "tree_sitter_php" and is_member_call
+                            and member_receiver == "this" and not is_scoped_call):
+                        php_this_calls.append({
+                            "caller_nid": caller_nid, "callee": callee_name,
+                            "source_file": str_path,
+                            "source_location": f"L{node.start_point[0] + 1}",
+                        })
                     pair = (caller_nid, tgt_nid)
                     if preserve_call_sites or pair not in seen_call_pairs:
                         seen_call_pairs.add(pair)
@@ -14359,6 +14679,14 @@ def _extract_generic(
                         # per-file table instead of reading it as a class name.
                         if config.ts_module == "tree_sitter_php":
                             rc_entry["php_scoped"] = is_scoped_call
+                            # Where the receiver's object came from (`$a`, `$this->p`, a
+                            # call chain), typed corpus-side step by step; the byte picks
+                            # the local's nearest earlier assignment.
+                            if node.type in ("member_call_expression", "nullsafe_member_call_expression"):
+                                php_origin = _php_expr_origin(node.child_by_field_name("object"), source)
+                                if php_origin is not None:
+                                    rc_entry["php_origin"] = php_origin
+                                    rc_entry["php_call_byte"] = node.start_byte
                         # C#: tag the raw_call so _resolve_csharp_member_calls claims
                         # it, and stamp the receiver's type from the method's SCOPED
                         # bindings by the call's byte offset (#1609, per-method since
@@ -15009,6 +15337,10 @@ def _extract_generic(
     for _n in nodes:
         if java_return_types.get(_n["id"]):
             _n["_java_ret"] = java_return_types[_n["id"]]
+        if php_return_types.get(_n["id"]):
+            _n["_php_ret"] = php_return_types[_n["id"]]
+        if _n["id"] in php_private_methods:
+            _n["_php_private"] = True
     # #2551: the parser recovered from syntax errors, so extraction may be
     # partial (in the worst case, nothing but the file node). Record the first
     # error's line so extract() can warn instead of reporting silent success.
@@ -15074,6 +15406,11 @@ def _extract_generic(
          file_node["_cpp_include_paths"]) = _cpp_resolution_facts(root, source)
     if config.ts_module == "tree_sitter_php":
         _php_receiver_type_table(root, source, type_table)
+        php_scopes = _php_function_scopes(root, source)
+        if php_scopes:
+            result["php_scopes"] = {"path": str_path, "functions": php_scopes}
+        if php_this_calls:
+            result["php_this_calls"] = php_this_calls
     if config.ts_module == "tree_sitter_swift":
         if type_table or swift_factory_bindings:
             result["swift_type_table"] = {"path": str_path, "table": type_table}

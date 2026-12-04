@@ -1,0 +1,78 @@
+"""PHP receivers that can hold one of several related classes the code itself shows.
+
+An `if`/`else` builds a subclass in one arm and the base in the other, and the object is
+handed through untyped parameters to a method that calls `$request->getName()`, a method only
+the subclass has. Typing the receiver as the two classes' common base loses the call; each
+class actually passed is kept instead, and the call binds on each one that has the method. A
+sibling subclass nobody passes there, and an unrelated class with the same method name, are
+never reached.
+"""
+from __future__ import annotations
+
+import importlib
+
+import pytest
+
+from graphify.extract import extract
+
+pytestmark = pytest.mark.skipif(
+    importlib.util.find_spec("tree_sitter_php") is None,
+    reason="tree_sitter_php not installed",
+)
+
+REQ = "<?php\nclass Req {\n    public function send() { return 1; }\n}\n"
+MULTI = "<?php\nclass MultiReq extends Req {\n    public function getName() { return 'm'; }\n}\n"
+SIBLING = "<?php\nclass StreamReq extends Req {\n    public function getName() { return 's'; }\n}\n"
+OTHER = "<?php\nclass Unrelated {\n    public function getName() { return 'u'; }\n}\n"
+CLIENT = ("<?php\nclass Client {\n    public function add($req) { $this->queue($req); }\n"
+          "    public function queue($request) { $request->getName(); }\n}\n")
+
+
+def _targets(tmp_path, json_body: str, caller: str = "queue", callee: str = ".getName()"):
+    files = {"Req.php": REQ, "MultiReq.php": MULTI, "StreamReq.php": SIBLING, "Unrelated.php": OTHER,
+             "Client.php": CLIENT,
+             "Json.php": "<?php\nclass Json {\n    public function fetch($parallel, Client $c) {\n"
+                         + json_body + "\n    }\n}\n"}
+    for name, body in files.items():
+        (tmp_path / name).write_text(body, encoding="utf-8")
+    result = extract([tmp_path / n for n in files], cache_root=tmp_path / "graphify-out", parallel=False)
+    node = {n["id"]: n for n in result["nodes"]}
+    edges = [e for e in result["edges"] if e["relation"] == "calls"
+             and str(node[e["source"]]["label"]) == f".{caller}()" and node[e["target"]]["label"] == callee]
+    assert all(e["confidence"] == "INFERRED" for e in edges), edges
+    return {str(node[e["target"]].get("source_file", "")).rsplit("/", 1)[-1] for e in edges}
+
+
+def test_a_subclass_built_in_one_arm_is_reached_through_untyped_parameters(tmp_path):
+    body = ("        if ($parallel) { $req = new MultiReq(); } else { $req = new Req(); }\n"
+            "        $c->add($req);")
+    assert _targets(tmp_path, body) == {"MultiReq.php"}
+
+
+def test_a_reassigned_local_keeps_only_its_last_value(tmp_path):
+    body = "        $req = new MultiReq();\n        $req = new Req();\n        $c->add($req);"
+    assert _targets(tmp_path, body) == set()
+
+
+def test_a_call_inside_an_arm_sees_only_that_arm(tmp_path):
+    body = ("        if ($parallel) { $req = new Req(); $c->add($req); }\n"
+            "        else { $req = new MultiReq(); }")
+    assert _targets(tmp_path, body) == set()
+
+
+def test_an_arm_whose_value_is_unknown_claims_no_alternatives(tmp_path):
+    body = ("        if ($parallel) { $req = new MultiReq(); } else { $req = make_request(); }\n"
+            "        $c->add($req);")
+    assert _targets(tmp_path, body) == set()
+
+
+def test_each_caller_of_an_untyped_parameter_counts(tmp_path):
+    body = "        $c->add(new MultiReq());\n        $c->add(new Req());"
+    assert _targets(tmp_path, body) == {"MultiReq.php"}
+
+
+def test_an_unknown_arm_keeps_the_class_the_last_value_gives(tmp_path):
+    # As before alternatives: the nearest value still types the parameter.
+    body = ("        if ($parallel) { $req = make_request(); } else { $req = new MultiReq(); }\n"
+            "        $c->add($req);")
+    assert _targets(tmp_path, body) == {"MultiReq.php"}

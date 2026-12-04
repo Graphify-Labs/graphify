@@ -1,0 +1,226 @@
+"""PHP receivers typed from what produced them: return types, docblocks and call chains.
+
+Legacy PHP rarely types a receiver where it is used. The object comes out of a factory
+method whose class is written only as its return type (`: Actions` or `@return Actions`),
+sits in a local, and is called a few lines later: `$a = $f->get_actions(); $a->go();`.
+The flat per-file table never saw that local, so the call stayed unresolved. Each case
+below has two classes that both define the called method, in different files, so a match
+on the method name alone cannot pass: only the right class's method may be the target.
+"""
+from __future__ import annotations
+
+import importlib
+
+import pytest
+
+from graphify.extract import extract
+
+pytestmark = pytest.mark.skipif(
+    importlib.util.find_spec("tree_sitter_php") is None,
+    reason="tree_sitter_php not installed",
+)
+
+ACTIONS = "<?php\nclass Actions {\n    public function is_game_over() { return false; }\n}\n"
+OTHER = "<?php\nclass OtherActions {\n    public function is_game_over() { return true; }\n}\n"
+
+
+def _targets(tmp_path, files: dict[str, str], caller: str = "run", callee: str = ".is_game_over()"):
+    """Source files of every `callee` that `caller` calls, and the edges themselves."""
+    files = {"Actions.php": ACTIONS, "OtherActions.php": OTHER, **files}
+    for name, body in files.items():
+        path = tmp_path / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(body, encoding="utf-8")
+    result = extract([tmp_path / n for n in files], cache_root=tmp_path / "graphify-out", parallel=False)
+    node = {n["id"]: n for n in result["nodes"]}
+    edges = [e for e in result["edges"] if e["relation"] == "calls"
+             and caller in str(node[e["source"]]["label"]) and node[e["target"]]["label"] == callee]
+    return {str(node[e["target"]].get("source_file", "")).rsplit("/", 1)[-1] for e in edges}, edges
+
+
+FACTORY_DOC = ("<?php\nclass Factory {\n    /**\n     * @return Actions\n     */\n"
+               "    public function get_actions_instance() { return new Actions(); }\n}\n")
+
+
+def test_a_docblock_return_types_a_local_assigned_from_a_typed_receiver(tmp_path):
+    targets, edges = _targets(tmp_path, {
+        "Factory.php": FACTORY_DOC,
+        "App.php": "<?php\nclass App {\n    public function run(Factory $f) {\n"
+                   "        $a = $f->get_actions_instance();\n        $a->is_game_over();\n    }\n}\n",
+    })
+    assert targets == {"Actions.php"}, targets
+    assert all(e["confidence"] == "INFERRED" for e in edges)
+
+
+def test_a_native_return_type_types_the_local(tmp_path):
+    targets, _ = _targets(tmp_path, {
+        "Factory.php": "<?php\nclass Factory {\n"
+                       "    public function get_actions_instance(): Actions { return new Actions(); }\n}\n",
+        "App.php": "<?php\nclass App {\n    public function run(Factory $f) {\n"
+                   "        $a = $f->get_actions_instance();\n        $a->is_game_over();\n    }\n}\n",
+    })
+    assert targets == {"Actions.php"}, targets
+
+
+def test_a_this_call_types_the_local_through_the_enclosing_class(tmp_path):
+    # `$this->get_actions_instance()` names the enclosing class, then its return type.
+    targets, _ = _targets(tmp_path, {
+        "App.php": "<?php\nclass App {\n    /** @return Actions */\n"
+                   "    public function get_actions_instance() { return new Actions(); }\n"
+                   "    public function run() {\n        $a = $this->get_actions_instance();\n"
+                   "        $a->is_game_over();\n    }\n}\n",
+    })
+    assert targets == {"Actions.php"}, targets
+
+
+def test_an_inherited_factory_method_types_the_local(tmp_path):
+    # The validator calls a factory method its base class declares: the inherits walk
+    # finds the method, and its docblock gives the type.
+    targets, _ = _targets(tmp_path, {
+        "Base.php": "<?php\nclass Base {\n    /** @return Actions */\n"
+                    "    public function get_actions_instance() { return new Actions(); }\n}\n",
+        "App.php": "<?php\nclass App extends Base {\n    public function run() {\n"
+                   "        $a = $this->get_actions_instance();\n        $a->is_game_over();\n    }\n}\n",
+    })
+    assert targets == {"Actions.php"}, targets
+
+
+def test_a_static_factory_types_the_local(tmp_path):
+    targets, _ = _targets(tmp_path, {
+        "Factory.php": "<?php\nclass Factory {\n    /** @return Actions */\n"
+                       "    public static function make() { return new Actions(); }\n}\n",
+        "App.php": "<?php\nclass App {\n    public function run() {\n"
+                   "        $a = Factory::make();\n        $a->is_game_over();\n    }\n}\n",
+    })
+    assert targets == {"Actions.php"}, targets
+
+
+def test_return_self_names_the_declaring_class(tmp_path):
+    targets, _ = _targets(tmp_path, {
+        "Actions.php": "<?php\nclass Actions {\n    /** @return self */\n"
+                       "    public static function instance() { return new Actions(); }\n"
+                       "    public function is_game_over() { return false; }\n}\n",
+        "App.php": "<?php\nclass App {\n    public function run() {\n"
+                   "        $a = Actions::instance();\n        $a->is_game_over();\n    }\n}\n",
+    })
+    assert targets == {"Actions.php"}, targets
+
+
+def test_a_call_chain_is_typed_step_by_step(tmp_path):
+    targets, _ = _targets(tmp_path, {
+        "Factory.php": FACTORY_DOC,
+        "App.php": "<?php\nclass App {\n    public function run(Factory $f) {\n"
+                   "        $f->get_actions_instance()->is_game_over();\n    }\n}\n",
+    })
+    assert targets == {"Actions.php"}, targets
+
+
+def test_a_local_assigned_from_another_local_is_followed(tmp_path):
+    targets, _ = _targets(tmp_path, {
+        "Factory.php": FACTORY_DOC,
+        "App.php": "<?php\nclass App {\n    public function run() {\n        $f = new Factory();\n"
+                   "        $a = $f->get_actions_instance();\n        $a->is_game_over();\n    }\n}\n",
+    })
+    assert targets == {"Actions.php"}, targets
+
+
+def test_an_inline_var_docblock_types_an_untyped_local(tmp_path):
+    # The value comes out of an array, so only the `@var` comment names its class.
+    targets, _ = _targets(tmp_path, {
+        "App.php": "<?php\nclass App {\n    public function run($vars) {\n"
+                   "        /** @var Actions $a */\n        $a = $vars['actions'];\n"
+                   "        $a->is_game_over();\n    }\n}\n",
+    })
+    assert targets == {"Actions.php"}, targets
+
+
+def test_a_param_docblock_types_an_untyped_parameter(tmp_path):
+    targets, _ = _targets(tmp_path, {
+        "App.php": "<?php\nclass App {\n    /**\n     * @param Actions $a the actions\n     */\n"
+                   "    public function run($a) {\n        $a->is_game_over();\n    }\n}\n",
+    })
+    assert targets == {"Actions.php"}, targets
+
+
+def test_a_property_var_docblock_types_this_property(tmp_path):
+    targets, _ = _targets(tmp_path, {
+        "Factory.php": FACTORY_DOC,
+        "App.php": "<?php\nclass App {\n    /** @var Factory */\n    var $_factory;\n"
+                   "    public function run() {\n        $a = $this->_factory->get_actions_instance();\n"
+                   "        $a->is_game_over();\n    }\n}\n",
+    })
+    assert targets == {"Actions.php"}, targets
+
+
+def test_a_nullable_docblock_return_still_names_one_class(tmp_path):
+    targets, _ = _targets(tmp_path, {
+        "Factory.php": "<?php\nclass Factory {\n    /** @return Actions|null */\n"
+                       "    public function get_actions_instance() { return null; }\n}\n",
+        "App.php": "<?php\nclass App {\n    public function run(Factory $f) {\n"
+                   "        $a = $f->get_actions_instance();\n        $a->is_game_over();\n    }\n}\n",
+    })
+    assert targets == {"Actions.php"}, targets
+
+
+def test_a_union_docblock_return_resolves_to_nothing(tmp_path):
+    targets, _ = _targets(tmp_path, {
+        "Factory.php": "<?php\nclass Factory {\n    /** @return Actions|OtherActions */\n"
+                       "    public function get_actions_instance() { return new Actions(); }\n}\n",
+        "App.php": "<?php\nclass App {\n    public function run(Factory $f) {\n"
+                   "        $a = $f->get_actions_instance();\n        $a->is_game_over();\n    }\n}\n",
+    })
+    assert targets == set(), targets
+
+
+def test_a_reassigned_local_loses_its_type(tmp_path):
+    # The nearest earlier assignment wins: once `$a` holds an untyped value, the
+    # factory's type no longer applies.
+    targets, _ = _targets(tmp_path, {
+        "Factory.php": FACTORY_DOC,
+        "App.php": "<?php\nclass App {\n    public function run(Factory $f, $vars) {\n"
+                   "        $a = $f->get_actions_instance();\n        $a = $vars['other'];\n"
+                   "        $a->is_game_over();\n    }\n}\n",
+    })
+    assert targets == set(), targets
+
+
+def test_the_nearest_assignment_before_the_call_wins(tmp_path):
+    targets, _ = _targets(tmp_path, {
+        "App.php": "<?php\nclass App {\n    public function run() {\n"
+                   "        $a = new OtherActions();\n        $a = new Actions();\n"
+                   "        $a->is_game_over();\n    }\n}\n",
+    })
+    assert targets == {"Actions.php"}, targets
+
+
+def test_a_local_does_not_leak_into_another_method(tmp_path):
+    targets, _ = _targets(tmp_path, {
+        "Factory.php": FACTORY_DOC,
+        "App.php": "<?php\nclass App {\n    public function setup(Factory $f) {\n"
+                   "        $a = $f->get_actions_instance();\n    }\n"
+                   "    public function run($a) {\n        $a->is_game_over();\n    }\n}\n",
+    })
+    assert targets == set(), targets
+
+
+def test_a_primitive_docblock_return_resolves_to_nothing(tmp_path):
+    targets, _ = _targets(tmp_path, {
+        "Factory.php": "<?php\nclass Factory {\n    /** @return array */\n"
+                       "    public function get_actions_instance() { return []; }\n}\n",
+        "App.php": "<?php\nclass App {\n    public function run(Factory $f) {\n"
+                   "        $a = $f->get_actions_instance();\n        $a->is_game_over();\n    }\n}\n",
+    })
+    assert targets == set(), targets
+
+
+def test_an_untyped_chain_keeps_the_edge_the_older_rungs_found(tmp_path):
+    # `_factory` has no type, so the chain's type is unknown. The file's flat table types
+    # `$l` from another method, and that edge must survive, as it did before chains.
+    files = {
+        "League.php": "<?php\nclass League {\n    public function mark_changed() { return 1; }\n}\n",
+        "App.php": "<?php\nclass App {\n    var $_factory;\n    public function keep(League $l) { return $l; }\n"
+                   "    public function run() {\n"
+                   "        $l = $this->_factory->get_league();\n        $l->mark_changed();\n    }\n}\n",
+    }
+    targets, _ = _targets(tmp_path, files, callee=".mark_changed()")
+    assert targets == {"League.php"}, targets
