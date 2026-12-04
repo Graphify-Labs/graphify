@@ -79,9 +79,9 @@ _PREREAD_RAW: "_ContextVar[tuple[str, bytes] | None]" = _ContextVar(
 )
 
 
-def stash_preread_bytes(path: "str | Path", raw: bytes) -> None:
-    """Record ``raw`` as the just-read raw bytes of ``path`` for this context."""
-    _PREREAD_RAW.set((str(path), raw))
+def stash_preread_bytes(path: "str | Path", raw: "bytes | None") -> None:
+    """Record just-read bytes of ``path`` or clear the slot for a streamed file."""
+    _PREREAD_RAW.set(None if raw is None else (str(path), raw))
 
 
 def take_preread_bytes(path: "str | Path") -> "bytes | None":

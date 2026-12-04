@@ -44,6 +44,10 @@ for word counting; detection also bypasses any older cached counts for them. SVG
 remains text-readable, and PDF/Office files retain their existing text converters.
 This avoids reading and splitting entire binary media files just to size the corpus.
 
+Cold file hashing streams raw-content files larger than 1 MiB into the same
+salted SHA-256 key. Smaller files can share their read buffer with extraction.
+Semantic Markdown still reads the file before stripping frontmatter for hashing.
+
 ### Calling `extract()` from your own code
 
 `extract()` takes a **list** of paths, and `root` is keyword-only and optional:

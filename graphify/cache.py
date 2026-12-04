@@ -594,11 +594,16 @@ def _file_salt(
 def _content_digest(raw: bytes, salt: str, suffix: str) -> str:
     """SHA256 of ``raw`` (frontmatter-stripped for Markdown) plus the salt."""
     content = _body_content(raw) if suffix == ".md" else raw
-    h = hashlib.sha256()
-    h.update(content)
-    h.update(b"\x00")
-    h.update(salt.encode())
-    return h.hexdigest()
+    return _salted_hexdigest(hashlib.sha256(content), salt)
+
+
+def _salted_hexdigest(digest, salt: str) -> str:
+    digest.update(b"\x00")
+    digest.update(salt.encode())
+    return digest.hexdigest()
+
+
+_PREREAD_MAX_BYTES = 1024 * 1024
 
 
 def file_hash(
@@ -700,16 +705,18 @@ def file_hash(
     # Captured BEFORE the read so the stamp can never post-date content that
     # changed while we were reading it (see _stat_sig_fresh).
     observed_at_ns = time.time_ns()
-    raw = src.read_bytes()
-    # Hand these exact bytes to the extractor's _read_source_bytes() so a cold
-    # build reads each file once, not once here and again to parse (#perf). Keyed
-    # by the caller's path (raw_path), which the extraction worker also passes to
-    # the extractor; the \\?\ long-path form is for I/O only. The cache key below
-    # is still the SHA256 of these same raw bytes, unchanged.
-    _stash_preread_bytes(raw_path, raw)
-    # The plain slot strips Markdown frontmatter, the AST slot keeps it; the
-    # shared helper is what cached_word_count_and_hash() primes the plain slot with.
-    digest = _content_digest(raw, salt, ".md" if markdown and not include_frontmatter else "")
+    body_only = markdown and not include_frontmatter
+    if not body_only and (st is None or st.st_size > _PREREAD_MAX_BYTES):
+        with src.open("rb") as stream:
+            digest = _salted_hexdigest(hashlib.file_digest(stream, "sha256"), salt)
+        # Discard a preread from an earlier hash of this path.
+        _stash_preread_bytes(raw_path, None)
+    else:
+        raw = src.read_bytes()
+        # Reuse the buffer for parsing when possible. Semantic Markdown uses
+        # the same frontmatter-stripping digest as cached_word_count_and_hash.
+        _stash_preread_bytes(raw_path, raw)
+        digest = _content_digest(raw, salt, ".md" if body_only else "")
 
     if st is not None:
         entry = _stat_entry_for(abs_key, st, observed_at_ns)
