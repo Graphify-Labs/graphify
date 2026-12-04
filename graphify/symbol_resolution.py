@@ -637,6 +637,49 @@ def _site_var_state(entry: dict[str, Any]) -> tuple[dict[str, str], set[str]]:
     return sv, sb
 
 
+def _bash_site_line(entry: dict[str, Any]) -> int | None:
+    """Line number of a source site (``"L12"`` -> 12), or None when unknown."""
+    loc = entry.get("source_location")
+    if isinstance(loc, str) and loc.startswith("L") and loc[1:].isdigit():
+        return int(loc[1:])
+    return None
+
+
+def _bash_loaded_file_base(
+    var_name: str,
+    site: dict[str, Any],
+    loads: list[tuple[int, str]],
+    exported_by_nid: dict[str, tuple[dict[str, str], set[str]]],
+    identity: Any,
+) -> tuple[bool, Path | None]:
+    """Base a file sourced earlier in the same script leaves in *var_name* (#5574).
+
+    *loads* holds ``(line, target_nid)`` for the top-level sources of the site's
+    file. The last earlier line whose target sets or clears the variable decides
+    it, as in bash. Returns ``(decided, base)``: ``decided`` is False when no
+    earlier load touches the variable; ``base`` is None when the deciding load
+    clears it, leaves it unknown, or disagrees with another load on that line.
+    """
+    site_line = _bash_site_line(site)
+    if site_line is None:
+        return False, None
+    by_line: dict[int, list[str]] = {}
+    for line, tgt_nid in loads:
+        if line < site_line:
+            by_line.setdefault(line, []).append(tgt_nid)
+    for line in sorted(by_line, reverse=True):
+        found: set[Path | None] = set()
+        for tgt_nid in by_line[line]:
+            bases, blocked = exported_by_nid.get(tgt_nid, ({}, set()))
+            if var_name in bases:
+                found.add(identity(bases[var_name]))
+            elif var_name in blocked:
+                found.add(None)
+        if found:
+            return True, (next(iter(found)) if len(found) == 1 else None)
+    return False, None
+
+
 def _propagate_bash_var_sources(
     var_sources_by_file: dict[str, list[dict[str, Any]]],
     concrete_source_items: list[tuple[str, str, dict[str, Any], str]],
@@ -644,8 +687,15 @@ def _propagate_bash_var_sources(
     safe_roots: tuple[Path, ...],
     resolved_root: Path,
     file_nid_by_path: dict[Path, str],
+    exported_by_nid: dict[str, tuple[dict[str, str], set[str]]] | None = None,
 ) -> tuple[dict[tuple[str, int], str], set[tuple[str, str, str]]]:
-    """Fixed-point propagation of caller-defined variable bases across bash sources."""
+    """Fixed-point propagation of caller-defined variable bases across bash sources.
+
+    A variable a site leaves unset can come from the scripts that source its
+    file (#5563) or, taking precedence since it runs later, from a file its own
+    script sourced on an earlier top-level line (#5574).
+    """
+    exported_by_nid = exported_by_nid or {}
     concrete_states = [_site_var_state(src_obj) for _, _, src_obj, _ in concrete_source_items]
     var_source_states = {
         (src_nid, idx): _site_var_state(vs)
@@ -659,8 +709,21 @@ def _propagate_bash_var_sources(
         if isinstance(vs.get("var_name"), str) and vs["var_name"]
     }
     resolved_var_targets: dict[tuple[str, int], str] = {}
-    if needed_vars and any(sv for sv, _ in (*concrete_states, *var_source_states.values())):
+    if needed_vars and (
+        exported_by_nid or any(sv for sv, _ in (*concrete_states, *var_source_states.values()))
+    ):
         ident_cache: dict[str, Path | None] = {}
+
+        def _identity(vb_str: str) -> Path | None:
+            if vb_str not in ident_cache:
+                ident_cache[vb_str] = _safe_bash_base_identity(vb_str, safe_roots, resolved_root)
+            return ident_cache[vb_str]
+
+        concrete_loads: dict[str, list[tuple[int, str]]] = {}
+        for src_nid, tgt_nid, src_obj, _ in concrete_source_items:
+            line = _bash_site_line(src_obj)
+            if line is not None and src_nid != tgt_nid and not src_obj.get("in_function"):
+                concrete_loads.setdefault(src_nid, []).append((line, tgt_nid))
         for _ in range(max(len(file_nid_by_path), 1) + 2):
             active: dict[str, list[tuple[str, dict[str, str], set[str]]]] = {}
             for (src_nid, tgt_nid, _, _), (sv, sb) in zip(concrete_source_items, concrete_states):
@@ -683,10 +746,7 @@ def _propagate_bash_var_sources(
                         before = len(cur)
                         for loader_nid, sv, sb in active[tgt_nid]:
                             if var_name in sv:
-                                vb_str = sv[var_name]
-                                if vb_str not in ident_cache:
-                                    ident_cache[vb_str] = _safe_bash_base_identity(vb_str, safe_roots, resolved_root)
-                                cur.add(ident_cache[vb_str])
+                                cur.add(_identity(sv[var_name]))
                             elif var_name in sb:
                                 cur.add(None)
                             else:
@@ -703,7 +763,19 @@ def _propagate_bash_var_sources(
                     sv, sb = var_source_states[(src_nid, idx)]
                     if var_name in sv or var_name in sb:
                         continue
-                    candidates = incoming_vars.get(src_nid, {}).get(var_name, set())
+                    loads = list(concrete_loads.get(src_nid, ()))
+                    for (r_src, r_idx), r_tgt in resolved_var_targets.items():
+                        r_vs = var_sources_by_file[r_src][r_idx]
+                        r_line = _bash_site_line(r_vs)
+                        if r_src == src_nid and r_tgt != src_nid and r_line is not None:
+                            loads.append((r_line, r_tgt))
+                    decided, loaded_base = _bash_loaded_file_base(
+                        var_name, vs, loads, exported_by_nid, _identity
+                    )
+                    candidates = (
+                        {loaded_base} if decided
+                        else incoming_vars.get(src_nid, {}).get(var_name, set())
+                    )
                     if len(candidates) == 1 and (chosen_base := next(iter(candidates))) is not None:
                         target_nid = _resolve_bash_var_source_target(
                             vs, chosen_base, safe_roots, resolved_root, file_nid_by_path
@@ -772,6 +844,7 @@ def resolve_bash_source_edges(
 
     functions_by_file: dict[str, dict[str, str]] = {}
     var_sources_by_file: dict[str, list[dict[str, Any]]] = {}
+    exported_by_nid: dict[str, tuple[dict[str, str], set[str]]] = {}
     fallback_for_entry: dict[tuple[str, int], str] = {}
     fallback_counts: Counter[tuple[str, str, str]] = Counter()
 
@@ -792,6 +865,12 @@ def resolve_bash_source_edges(
                 if not name or not node_id:
                     continue
                 functions_by_file.setdefault(file_nid, {})[name] = str(node_id)
+
+        exported = result.get("bash_exported_vars")
+        if isinstance(exported, dict):
+            ev, eb = _site_var_state(exported)
+            if ev or eb:
+                exported_by_nid[file_nid] = (ev, eb)
 
         raw_var_sources = result.get("bash_var_sources", [])
         if isinstance(raw_var_sources, list):
@@ -877,7 +956,7 @@ def resolve_bash_source_edges(
         concrete_items = [item[:4] for item in source_items if not item[4]]
         resolved_var_targets, superseded_to_drop = _propagate_bash_var_sources(
             var_sources_by_file, concrete_items, fallback_for_entry,
-            safe_roots, resolved_root, file_nid_by_path,
+            safe_roots, resolved_root, file_nid_by_path, exported_by_nid,
         )
     if superseded_to_drop and isinstance(existing_edges, list):
         existing_edges[:] = [

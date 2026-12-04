@@ -350,6 +350,9 @@ def extract_bash_source(
     blocked_vars: set[str] = set()
     unsafe_vars: set[str] = set()
     deferred_fn_sources: list[tuple[str, int]] = []
+    # Set while the sources inside function bodies are processed: their line
+    # says nothing about when they run, so the resolver must not order by it.
+    in_function_body = [False]
 
     from graphify.security import sanitize_metadata  # module-level cached import
 
@@ -685,6 +688,8 @@ def extract_bash_source(
                 entry["var_bases"] = dict(site_bases)
             if site_blocked:
                 entry["blocked_vars"] = list(site_blocked)
+            if in_function_body[0]:
+                entry["in_function"] = True
             bash_sources.append(entry)
 
         def _record_var_source(
@@ -1002,8 +1007,32 @@ def extract_bash_source(
         invocation_bases[_name] = (_assign.end_byte, None if _name in invocation_bases else _base)
 
     walk(root, file_nid)
+    # What this file leaves set for a script that sources it (#5574): the
+    # top-level state once the file has run. A variable assigned anywhere below
+    # the top level (a branch, a loop, a function body) may or may not be set
+    # when control returns, so it is exported as blocked, never as a base.
+    exported_bases, exported_blocked = _snapshot_var_state()
+    nested_assigned: set[str] = set()
+
+    def _collect_nested_assignments(node, top_level: bool) -> None:
+        if node.type == "variable_assignment" and not top_level:
+            name_node = node.child_by_field_name("name")
+            if name_node is not None and (name := _read_text(name_node, source).strip()):
+                nested_assigned.add(name)
+        for child in node.children:
+            child_top = top_level and node.type in ("program", "variable_assignments", "declaration_command")
+            _collect_nested_assignments(child, child_top)
+
+    for child in root.children:
+        _collect_nested_assignments(child, True)
+    for name in nested_assigned:
+        exported_bases.pop(name, None)
+    exported_blocked = sorted(set(exported_blocked) | nested_assigned)
+
+    in_function_body[0] = True
     for fn_raw, fn_line in deferred_fn_sources:
         _process_source_command(fn_raw, fn_line)
+    in_function_body[0] = False
 
     # Second pass: cross-function calls
     top_seen: set = set()
@@ -1011,6 +1040,12 @@ def extract_bash_source(
     for fn_nid, body in function_bodies:
         walk_calls(body, fn_nid, set())
 
-    return {"nodes": nodes, "edges": edges,
-            "raw_calls": raw_calls, "bash_sources": bash_sources,
-            "bash_var_sources": bash_var_sources}
+    result: dict[str, Any] = {"nodes": nodes, "edges": edges,
+                              "raw_calls": raw_calls, "bash_sources": bash_sources,
+                              "bash_var_sources": bash_var_sources}
+    if exported_bases or exported_blocked:
+        result["bash_exported_vars"] = {
+            "var_bases": exported_bases,
+            "blocked_vars": exported_blocked,
+        }
+    return result

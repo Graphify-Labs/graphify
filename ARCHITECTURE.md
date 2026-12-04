@@ -17,6 +17,13 @@ assignment in a path such as `bash "$ROOT/lib/job.sh"`. Extensionless targets
 need a Bash or sh shebang and a path operand. Bare commands are looked up on
 `PATH` by the shell, so Graphify does not bind them to same-named local scripts.
 
+A Bash `source "$VAR/x.sh"` whose script never sets `VAR` takes its folder from
+a file that script sourced on an earlier top-level line and that sets `VAR` at
+its own top level; the last such load decides, ahead of a value passed down by
+a loading script. An assignment in a branch, loop or function body of the
+loaded file, a load inside a function body, or an unknown value leaves the
+source unresolved. Only directly sourced files carry their variables back.
+
 Signatures below are the real ones - `tests/test_architecture_doc.py` imports every symbol named here, so this table cannot drift from the code.
 
 | Module | Entry point(s) | Input → Output |
