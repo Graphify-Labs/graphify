@@ -2400,9 +2400,12 @@ def build_from_json(extraction: dict, *, directed: bool = False, root: str | Pat
                 # (unknown ext, e.g. a manifest) is never mistaken for a phantom.
                 # A .liquid file legitimately references assets of other languages
                 # (assets/x.js); the Liquid extractor only emits file-verified edges.
+                # Shell/PowerShell wrappers similarly invoke scripts/targets in
+                # other languages (e.g. exec python3 job.py).
                 if (
                     src_fam is not None and tgt_fam is not None and src_fam != tgt_fam
                     and src_fam != "liquid"
+                    and not (_edge_rel == "references" and src_fam in ("shell", "powershell"))
                 ):
                     continue
         # A file-level import or re-export cannot carry useful connectivity when
