@@ -784,10 +784,12 @@ def to_html(
     # for `calls` and `rationale_for` in the rendered graph (#563).
     vis_edges = []
     for u, v, data in G.edges(data=True):
-        confidence = data.get("confidence", "EXTRACTED")
-        relation = data.get("relation", "")
-        true_src = data.get("_src", u)
-        true_tgt = data.get("_tgt", v)
+        confidence = data.get("confidence") or "EXTRACTED"
+        relation = data.get("relation") or ""
+        raw_src = data.get("_src")
+        raw_tgt = data.get("_tgt")
+        true_src = u if raw_src is None or raw_src == "" else raw_src
+        true_tgt = v if raw_tgt is None or raw_tgt == "" else raw_tgt
         vis_edges.append({
             "from": true_src,
             "to": true_tgt,
