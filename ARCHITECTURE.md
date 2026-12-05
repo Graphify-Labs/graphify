@@ -297,6 +297,12 @@ parameters do not shadow names in its default expressions.
 AST cache schema 54 invalidates fragments built before this rule. For an
 existing graph, run `graphify update . --force` to refresh unchanged callers.
 
+A nested Python function also sees the parameters and locals of every enclosing
+function (class bodies are skipped, as in Python). A captured variable passed
+as a callback, listed in a collection or called bare is a value, so it never
+binds to a same-named function in the corpus. A `def` in an enclosing function
+is not such a binding and still resolves through the lexical scope map.
+
 Maven manifest ingestion parses XML namespace declarations before normalizing
 tags in the root namespace for package and dependency lookups. Default and
 prefixed declarations share the same package identity; foreign namespaces and

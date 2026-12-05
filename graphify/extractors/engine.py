@@ -14846,13 +14846,49 @@ def _extract_generic(
             closure = body.parent
             if closure is not None:
                 closure_locals_by_body[id(body)] = _js_enclosing_bound_names(closure, source)
+    # Python: a nested function sees its enclosing functions' parameters and
+    # locals (LEGB). Without them a captured variable (`source` bound in
+    # `extract_file`, read in its nested `walk`) passed as an argument reads
+    # as a free name and binds to any same-named function in the corpus
+    # (#5658). Class scopes are skipped, as Python skips them. Walking outward,
+    # a name a nearer scope imports or defines with `def` hides the same name
+    # further out (`def outer(h): def inner(): from lib import h; h()` still
+    # calls lib's h), and a nested def is not a variable binding here
+    # (`_python_local_bound_names` stops at it), so it still resolves through
+    # the lexical scope map.
+    python_enclosing_locals: dict[str, frozenset[str]] = {}
+    if config.ts_module == "tree_sitter_python":
+        python_body_by_nid = {nid: body for nid, body in function_bodies}
+
+        def _python_scope_claims(scope_nid: str) -> set[str]:
+            claims = set(lexical_nids_by_scope.get(scope_nid, {}))
+            body = python_body_by_nid.get(scope_nid)
+            func = getattr(body, "parent", None)
+            if func is not None and func.type == "function_definition":
+                claims |= _python_local_import_names(func, source)
+            return claims
+
+        for caller_nid, _body in function_bodies:
+            bound: set[str] = set()
+            claimed = _python_scope_claims(caller_nid)
+            seen_scopes = {caller_nid}
+            scope = scope_parents.get(caller_nid)
+            while scope and scope not in seen_scopes:
+                seen_scopes.add(scope)
+                scope_locals = local_bound_names.get(scope, frozenset())
+                bound |= scope_locals - claimed
+                claimed |= scope_locals | _python_scope_claims(scope)
+                scope = scope_parents.get(scope)
+            if bound:
+                python_enclosing_locals[caller_nid] = frozenset(bound)
     for caller_nid, body_node in function_bodies:
         walk_calls(
             body_node,
             caller_nid,
             receiver_types_by_body.get(id(body_node)),
             frozenset(closure_locals_by_body.get(id(body_node), ()))
-            | frozenset(java_local_names_by_body.get(id(body_node), ())),
+            | frozenset(java_local_names_by_body.get(id(body_node), ()))
+            | python_enclosing_locals.get(caller_nid, frozenset()),
         )
 
     # #1356: walk property/field initializers (collected above). walk_calls
