@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
+from graphify.build import build_from_json
 from graphify.detect import classify_file, detect
 from graphify.extract import _get_extractor, extract
 from graphify.extractors.apex import extract_apex
@@ -254,3 +255,55 @@ def test_resolve_vb6_calls_ignores_non_vb6_callables(tmp_path):
     ]
     resolved = resolve_vb6_calls([caller_ext], all_nodes=non_vb6_nodes)
     assert resolved == []
+
+
+def test_private_procedures_not_resolved_across_modules(tmp_path):
+    (tmp_path / "ModSecret.bas").write_text(
+        'Attribute VB_Name = "ModSecret"\n'
+        "Private Sub SecretOnly()\n"
+        "End Sub\n"
+        "Public Sub Entry()\n"
+        "    SecretOnly\n"
+        "End Sub\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "Caller.bas").write_text(
+        'Attribute VB_Name = "Caller"\n'
+        "Public Sub Run()\n"
+        "    SecretOnly\n"
+        "    ModSecret.SecretOnly\n"
+        "End Sub\n",
+        encoding="utf-8",
+    )
+    secret_ext = extract_vb6(tmp_path / "ModSecret.bas")
+    caller_ext = extract_vb6(tmp_path / "Caller.bas")
+
+    # Local call inside ModSecret to Private Sub SecretOnly still resolves locally
+    local_calls = {(e["source"], e["target"]) for e in secret_ext["edges"] if e["relation"] == "calls"}
+    entry_id = next(n["id"] for n in secret_ext["nodes"] if n["label"] == "Entry")
+    secret_id = next(n["id"] for n in secret_ext["nodes"] if n["label"] == "SecretOnly")
+    assert (entry_id, secret_id) in local_calls
+
+    # Cross-module calls from Caller.bas must NOT resolve to Private Sub SecretOnly
+    assert resolve_vb6_calls([secret_ext, caller_ext]) == []
+
+
+def test_build_from_json_preserves_vb6_cross_module_cls_and_bas_calls(tmp_path, monkeypatch):
+    (tmp_path / "Account.cls").write_text(
+        (FIXTURES / "Account.cls").read_text(encoding="utf-8"),
+        encoding="utf-8",
+    )
+    (tmp_path / "Runner.bas").write_text(
+        'Attribute VB_Name = "Runner"\n'
+        "Public Sub RunAccount()\n"
+        "    Account.Deposit 10\n"
+        "End Sub\n",
+        encoding="utf-8",
+    )
+    monkeypatch.chdir(tmp_path)
+    extraction = extract([tmp_path / "Account.cls", tmp_path / "Runner.bas"])
+    G = build_from_json(extraction)
+    id_by_label = {data.get("label"): nid for nid, data in G.nodes(data=True)}
+    assert "RunAccount" in id_by_label
+    assert "Deposit" in id_by_label
+    assert G.has_edge(id_by_label["RunAccount"], id_by_label["Deposit"])

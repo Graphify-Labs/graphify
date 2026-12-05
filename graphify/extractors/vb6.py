@@ -272,6 +272,7 @@ def extract_vb6(path: Path) -> dict[str, Any]:
         lineno = line_offset + rel_line
         m_decl = _DECLARE_RE.match(stmt_raw) if current_proc_id is None and not in_type_or_enum else None
         if m_decl:
+            decl_vis = (m_decl.group(1) or "public").lower()
             decl_name = m_decl.group(3)
             lib_name = m_decl.group(4)
             decl_id = add_node(
@@ -280,7 +281,7 @@ def extract_vb6(path: Path) -> dict[str, Any]:
                 lineno,
                 kind="declare",
                 callable_node=True,
-                extra_meta={"lib": lib_name, "module": module_name, "vb6_kind": "declare"},
+                extra_meta={"lib": lib_name, "module": module_name, "vb6_kind": "declare", "visibility": decl_vis},
             )
             add_edge(container_id, decl_id, "contains", lineno)
             local_callables.setdefault(decl_name.lower(), decl_id)
@@ -312,6 +313,7 @@ def extract_vb6(path: Path) -> dict[str, Any]:
 
         m_proc = _PROC_START_RE.match(stmt)
         if m_proc:
+            proc_vis = (m_proc.group(1) or "public").lower()
             proc_kind_raw = " ".join(m_proc.group(2).lower().split())
             proc_name = m_proc.group(3)
             kind = "property" if proc_kind_raw.startswith("property") else proc_kind_raw
@@ -321,7 +323,7 @@ def extract_vb6(path: Path) -> dict[str, Any]:
                 lineno,
                 kind=kind,
                 callable_node=True,
-                extra_meta={"module": module_name, "vb6_kind": proc_kind_raw},
+                extra_meta={"module": module_name, "vb6_kind": proc_kind_raw, "visibility": proc_vis},
             )
             add_edge(container_id, proc_id, "contains", lineno)
             local_callables.setdefault(proc_name.lower(), proc_id)
@@ -383,6 +385,9 @@ def resolve_vb6_calls(
     indexed_nids: set[str] = set()
 
     def _index_callable(node: dict[str, Any], mod_name: str | None) -> None:
+        meta = node.get("metadata") or {}
+        if isinstance(meta, dict) and str(meta.get("visibility", "")).lower() == "private":
+            return
         label = node.get("label")
         nid = node.get("id")
         if not label or not nid or nid in indexed_nids:
@@ -467,6 +472,7 @@ def resolve_vb6_calls(
                 "confidence": "INFERRED",
                 "source_file": source_file,
                 "source_location": f"L{call['line']}",
+                "_vb6_resolved": True,
             }
             new_edges.append(edge)
             if all_edges is not None:
