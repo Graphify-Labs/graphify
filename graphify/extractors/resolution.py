@@ -1,7 +1,7 @@
 """resolution — moved verbatim from graphify/extract.py."""
 from __future__ import annotations
 
-from typing import Any, Callable, cast
+from typing import Any, Callable, Iterable, cast
 from pathlib import Path
 from graphify.extractors.models import LanguageConfig, _JS_CACHE_BYPASS_SUFFIXES, _NamespaceExportFact, _StarExportFact, _SymbolAliasFact, _SymbolDeclarationFact, _SymbolExportFact, _SymbolImportFact, _SymbolResolutionFacts, _SymbolUseFact, _WORKSPACE_PACKAGE_CACHE  # noqa: E402,F401
 from graphify.extractors.models import _TsCallableScopeFacts
@@ -1236,6 +1236,7 @@ def _disambiguate_colliding_node_ids(
     raw_calls: list[dict],
     root: Path,
     context_nodes: "list[dict] | None" = None,
+    context_stub_ids: "Iterable[str] | None" = None,
 ) -> None:
     """Rewrite only colliding node IDs, using source path as the disambiguator.
 
@@ -1252,6 +1253,11 @@ def _disambiguate_colliding_node_ids(
     the include would stay on the bare ``foo`` a full build never uses. An
     import edge whose stamped target file is outside the batch therefore takes
     the id that file's file node already has.
+
+    ``context_stub_ids`` are the bare ids of sourceless stubs such a file holds
+    salted (``b_swift_int`` for a type ``Int`` two files reference). A batch
+    stub with one of these ids collides with it just as it would in a full
+    build, so it is salted with its own path even when it is alone in the batch.
     """
     _retarget_imports_to_context_file_nodes(nodes, edges, root, context_nodes)
     by_id: dict[str, list[dict]] = {}
@@ -1271,10 +1277,13 @@ def _disambiguate_colliding_node_ids(
 
     remap: dict[tuple[str, str], str] = {}
     ambiguous_ids: set[str] = set()
+    taken_stub_ids = frozenset(context_stub_ids or ())
     for old_id, group in by_id.items():
         source_keys = {_node_disambiguation_source_key(node, root) for node in group}
         if len(group) < 2 or len(source_keys) < 2:
-            continue
+            # Alone in this batch, but a file outside it holds the same stub.
+            if old_id not in taken_stub_ids or any(n.get("source_file") for n in group):
+                continue
         ambiguous_ids.add(old_id)
         # Salt the colliding id with the *path* it came from. The naive salt is
         # ``_make_id(source_key, old_id)`` — source_key is the raw repo-relative

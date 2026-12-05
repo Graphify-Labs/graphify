@@ -240,6 +240,88 @@ def _merge_changed_paths(*sources: "list[Path] | None") -> list[Path]:
     return out
 
 
+def _salted_stub_holders(
+    stored_nodes: list[dict],
+    stored_edges: list[dict],
+    identity: "Callable[[str], str | None]",
+    root: Path,
+) -> "dict[str, set[str]]":
+    """Bare id -> the files that hold a path-salted sourceless stub of it.
+
+    A type no file defines (Swift ``Int``, Scala ``String``) is a sourceless
+    stub. When two files of one batch reference it, extract() salts a copy per
+    file: ``a_swift_int``, ``b_swift_int``. The stored stub has no
+    ``source_file`` (and its ``origin_file`` hint is not persisted), so its
+    owner is read from its edges: a salted copy is referenced from one file
+    only, its id starts with that file's ``make_id(<path>)`` prefix, and the
+    rest of the id is the id of its label. The label check keeps out a bare
+    stub whose own name merely starts like the path (a type ``A_Swift_Int``
+    in ``A.swift``). Anything else is not a salted stub and is left out.
+    """
+    from graphify.ids import make_id
+
+    stubs = {
+        node["id"]: node.get("label") for node in stored_nodes
+        if isinstance(node.get("id"), str) and node["id"] and not node.get("source_file")
+    }
+    if not stubs:
+        return {}
+    referrers: dict[str, set[str]] = {}
+    for edge in stored_edges:
+        source_file = edge.get("source_file")
+        if not isinstance(source_file, str) or not source_file:
+            continue
+        for end in (edge.get("target"), edge.get("source")):
+            if isinstance(end, str) and end in stubs:
+                referrers.setdefault(end, set()).add(source_file)
+
+    owners: dict[str, "tuple[str, str] | None"] = {}
+    holders: dict[str, set[str]] = {}
+    for nid, files in referrers.items():
+        if len(files) != 1:
+            continue
+        raw = next(iter(files))
+        if raw not in owners:
+            owner = None
+            source = identity(raw)
+            if source:
+                try:
+                    rel = Path(os.path.abspath(source)).relative_to(root)
+                except ValueError:
+                    rel = None
+                if rel is not None:
+                    owner = (source, make_id(rel.as_posix()) + "_")
+            owners[raw] = owner
+        owner = owners[raw]
+        if owner is None:
+            continue
+        source, prefix = owner
+        if not nid.startswith(prefix) or len(nid) == len(prefix):
+            continue
+        bare = nid[len(prefix):]
+        label = stubs[nid]
+        if isinstance(label, str) and make_id(label) == bare:
+            holders.setdefault(bare, set()).add(source)
+    return holders
+
+
+def _context_salted_stub_ids(
+    stored_nodes: list[dict],
+    stored_edges: list[dict],
+    identity: "Callable[[str], str | None]",
+    root: Path,
+    live: "set[str | None]",
+) -> "set[str]":
+    """Bare stub ids a live file outside this run's batch already holds salted.
+
+    A re-extracted file that references the same type must salt its copy too,
+    as a full build would: the collision is with a file the batch does not
+    contain. ``live`` holds the identities of the unchanged, still-scanned files.
+    """
+    holders = _salted_stub_holders(stored_nodes, stored_edges, identity, root)
+    return {bare for bare, files in holders.items() if files & live}
+
+
 def _id_collision_partners(
     targets: list[Path],
     deleted: "set[str]",
@@ -248,6 +330,7 @@ def _id_collision_partners(
     identity: "Callable[[str], str | None]",
     root: Path,
     exclude: "set[Path]",
+    stored_edges: "list[dict] | None" = None,
 ) -> list[Path]:
     """Corpus files that must be re-extracted together with ``targets``.
 
@@ -264,6 +347,12 @@ def _id_collision_partners(
     id a target's or deleted file's salted node also carries. The second is
     repeated until no new file joins, because a partner can collide with yet
     another file on a different id.
+
+    A salted sourceless stub (``stored_edges`` given) needs no such partner
+    while another unchanged file holds it: extract() is told the id is taken
+    (``_context_salted_stub_ids``). Only the last other holder is joined, when a
+    target or deleted file shared the stub with exactly one unchanged file:
+    that file returns to the bare id if it ends up the only one referencing it.
     """
     from graphify.extract import _file_node_id
     from graphify.ids import make_id
@@ -298,6 +387,17 @@ def _id_collision_partners(
         rel = _rel(absolute)
         if rel is not None and _file_node_id(rel) in stems:
             group.add(key)
+
+    if stored_edges:
+        changed = set(group)
+        for bare, files in sorted(
+            _salted_stub_holders(stored_nodes, stored_edges, identity, root).items()
+        ):
+            if not files & changed:
+                continue
+            others = sorted(f for f in files - changed if f in corpus)
+            if len(others) == 1:
+                group.add(others[0])
 
     while True:
         bare = {raw for source, raw in salted if source in group}
@@ -791,7 +891,7 @@ def _incremental_partners(
     nodes = stored_graph.get("nodes", [])
     edges = stored_graph.get("links", stored_graph.get("edges", []))
     collision = _id_collision_partners(
-        targets, deleted, code_files, nodes, identity, root, exclude,
+        targets, deleted, code_files, nodes, identity, root, exclude, edges,
     )
     widened = targets + collision
     deleted_importers = _deleted_import_partners(
@@ -3547,6 +3647,9 @@ def _rebuild_code_inner(
         # their original ownership in the existing graph.
         resolution_context_nodes: list[dict] = []
         resolution_context_edges: list[dict] = []
+        # Sourceless stub ids an unchanged file holds salted with its path: a
+        # re-extracted file referencing the same type salts its copy as well.
+        resolution_context_stub_ids: set[str] = set()
         # Unchanged files re-extracted only because a neighbour changed. Their
         # AST cache entry replays how their imports resolved before the change,
         # so they are parsed again rather than served from it.
@@ -3597,6 +3700,13 @@ def _rebuild_code_inner(
                 }
                 ctx_live -= deleted_source_identities
                 ctx_live.discard(None)
+                resolution_context_stub_ids = _context_salted_stub_ids(
+                    ctx_graph.get("nodes", []),
+                    ctx_graph.get("links", ctx_graph.get("edges", [])),
+                    lambda sf: ctx_paths.absolute_identity(sf, project_root) if sf else None,
+                    Path(watch_root).resolve(),
+                    ctx_live,
+                )
                 for node in ctx_graph.get("nodes", []):
                     if not node.get("id") or not _is_ast_tier(node):
                         continue
@@ -3740,6 +3850,7 @@ def _rebuild_code_inner(
                 # (pre-#2406 behavior). Reconcile below still fails closed on it.
                 resolution_context_nodes = []
                 resolution_context_edges = []
+                resolution_context_stub_ids = set()
 
         commit = _git_head(cwd=watch_root)
         result = extract(
@@ -3747,6 +3858,7 @@ def _rebuild_code_inner(
             cache_root=watch_root,
             resolution_context_nodes=resolution_context_nodes or None,
             resolution_context_edges=resolution_context_edges or None,
+            resolution_context_stub_ids=resolution_context_stub_ids or None,
             refresh_paths=neighbour_partners or None,
         ) if extract_targets else {
             "nodes": [], "edges": [], "hyperedges": [],
