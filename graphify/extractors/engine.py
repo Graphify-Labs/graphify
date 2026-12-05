@@ -3703,7 +3703,9 @@ def _lexical_call_target(
         cls = method_owner.get(outer, outer) if outer else None
     return label_to_nid.get(callee)
 
-def _python_local_bound_names(func_def_node, source: bytes) -> set[str]:
+def _python_local_bound_names(
+    func_def_node, source: bytes, *, comprehension_targets: bool = True
+) -> set[str]:
     """Names bound LOCALLY inside a Python function: parameters plus assignment,
     `for`, `with ... as`, and comprehension targets.
 
@@ -3712,9 +3714,14 @@ def _python_local_bound_names(func_def_node, source: bytes) -> set[str]:
     level function/class that happens to share the name. Nested `function_definition`
     and `class_definition` subtrees are NOT descended into: their bindings belong
     to a different scope.
+
+    `comprehension_targets=False` leaves out comprehension `for` targets, which
+    Python binds in the comprehension's own scope: a function nested in this one
+    does not see them (#5658).
     """
     bound: set[str] = set()
     bound |= _python_param_names(func_def_node.child_by_field_name("parameters"), source)
+    loop_types = ("for_statement", "for_in_clause") if comprehension_targets else ("for_statement",)
 
     def walk(n) -> None:
         for child in n.children:
@@ -3725,7 +3732,7 @@ def _python_local_bound_names(func_def_node, source: bytes) -> set[str]:
                 _python_collect_assignment_targets(
                     child.child_by_field_name("left"), source, bound
                 )
-            elif t in ("for_statement", "for_in_clause"):
+            elif t in loop_types:
                 _python_collect_assignment_targets(
                     child.child_by_field_name("left"), source, bound
                 )
@@ -3746,6 +3753,28 @@ def _python_local_bound_names(func_def_node, source: bytes) -> set[str]:
     if body is not None:
         walk(body)
     return bound
+
+
+def _python_global_names(func_def_node, source: bytes) -> set[str]:
+    """Names a Python function declares `global` (not in nested scopes)."""
+    names: set[str] = set()
+
+    def walk(n) -> None:
+        for child in n.children:
+            t = child.type
+            if t in ("function_definition", "class_definition", "lambda"):
+                continue
+            if t == "global_statement":
+                names.update(
+                    _read_text(c, source) for c in child.children if c.type == "identifier"
+                )
+                continue
+            walk(child)
+
+    body = func_def_node.child_by_field_name("body")
+    if body is not None:
+        walk(body)
+    return names
 
 def _python_module_bound_names(root, source: bytes) -> set[str]:
     """Names rebound by assignment at MODULE scope (top-level `x = ...`, `for`, walrus).
@@ -14855,27 +14884,51 @@ def _extract_generic(
     # further out (`def outer(h): def inner(): from lib import h; h()` still
     # calls lib's h), and a nested def is not a variable binding here
     # (`_python_local_bound_names` stops at it), so it still resolves through
-    # the lexical scope map.
+    # the lexical scope map. A name a scope declares `global` names the module
+    # binding, so it hides the same name further out, and a comprehension
+    # target is bound in the comprehension, not visible to a nested function.
     python_enclosing_locals: dict[str, frozenset[str]] = {}
     if config.ts_module == "tree_sitter_python":
         python_body_by_nid = {nid: body for nid, body in function_bodies}
 
-        def _python_scope_claims(scope_nid: str) -> set[str]:
-            claims = set(lexical_nids_by_scope.get(scope_nid, {}))
-            body = python_body_by_nid.get(scope_nid)
-            func = getattr(body, "parent", None)
-            if func is not None and func.type == "function_definition":
-                claims |= _python_local_import_names(func, source)
-            return claims
+        def _python_scope_func(scope_nid: str):
+            func = getattr(python_body_by_nid.get(scope_nid), "parent", None)
+            return func if func is not None and func.type == "function_definition" else None
+
+        python_claims_cache: dict[str, frozenset[str]] = {}
+        python_visible_cache: dict[str, frozenset[str]] = {}
+
+        def _python_scope_claims(scope_nid: str) -> frozenset[str]:
+            if scope_nid not in python_claims_cache:
+                claims = set(lexical_nids_by_scope.get(scope_nid, {}))
+                func = _python_scope_func(scope_nid)
+                if func is not None:
+                    claims |= _python_local_import_names(func, source)
+                    claims |= _python_global_names(func, source)
+                python_claims_cache[scope_nid] = frozenset(claims)
+            return python_claims_cache[scope_nid]
+
+        def _python_visible_locals(scope_nid: str) -> frozenset[str]:
+            if scope_nid not in python_visible_cache:
+                func = _python_scope_func(scope_nid)
+                if func is None:
+                    visible = frozenset(local_bound_names.get(scope_nid, frozenset()))
+                else:
+                    visible = frozenset(
+                        _python_local_bound_names(func, source, comprehension_targets=False)
+                        - _python_global_names(func, source)
+                    )
+                python_visible_cache[scope_nid] = visible
+            return python_visible_cache[scope_nid]
 
         for caller_nid, _body in function_bodies:
             bound: set[str] = set()
-            claimed = _python_scope_claims(caller_nid)
+            claimed = set(_python_scope_claims(caller_nid))
             seen_scopes = {caller_nid}
             scope = scope_parents.get(caller_nid)
             while scope and scope not in seen_scopes:
                 seen_scopes.add(scope)
-                scope_locals = local_bound_names.get(scope, frozenset())
+                scope_locals = _python_visible_locals(scope)
                 bound |= scope_locals - claimed
                 claimed |= scope_locals | _python_scope_claims(scope)
                 scope = scope_parents.get(scope)

@@ -230,3 +230,87 @@ def test_nearer_def_wins_over_a_farther_variable_5658(tmp_path: Path):
     inner = _nid(result, "inner()", "main.py")
     helper = _nid(result, "helper()", "main.py")
     assert (inner, helper) in _indirect(result)
+
+
+def test_global_declaration_in_the_nested_function_reaches_the_module_5658(tmp_path: Path):
+    # `global handler` in `inner` names the module binding (lib's handler),
+    # so `outer`'s local of the same name must not hide it.
+    lib = _write(tmp_path / "pkg/lib.py", "def handler():\n    return 1\n")
+    main = _write(
+        tmp_path / "pkg/main.py",
+        "from lib import handler\n"
+        "\n"
+        "def run(fn):\n"
+        "    return fn()\n"
+        "\n"
+        "def outer():\n"
+        "    handler = 1\n"
+        "\n"
+        "    def inner():\n"
+        "        global handler\n"
+        "        return run(handler)\n"
+        "\n"
+        "    return inner, handler\n",
+    )
+
+    result = extract([main, lib], cache_root=tmp_path)
+
+    inner = _nid(result, "inner()", "main.py")
+    assert (inner, _nid(result, "handler()", "lib.py")) in _indirect(result)
+
+
+def test_global_declaration_in_a_middle_function_hides_an_outer_local_5658(tmp_path: Path):
+    # `middle` declares `handler` global, so from `inner` the free name skips
+    # `outer`'s local and means the module binding, as CPython resolves it.
+    lib = _write(tmp_path / "pkg/lib.py", "def handler():\n    return 1\n")
+    main = _write(
+        tmp_path / "pkg/main.py",
+        "from lib import handler\n"
+        "\n"
+        "def run(fn):\n"
+        "    return fn()\n"
+        "\n"
+        "def outer():\n"
+        "    handler = 1\n"
+        "\n"
+        "    def middle():\n"
+        "        global handler\n"
+        "\n"
+        "        def inner():\n"
+        "            return run(handler)\n"
+        "\n"
+        "        return inner\n"
+        "\n"
+        "    return middle, handler\n",
+    )
+
+    result = extract([main, lib], cache_root=tmp_path)
+
+    inner = _nid(result, "inner()", "main.py")
+    assert (inner, _nid(result, "handler()", "lib.py")) in _indirect(result)
+
+
+def test_comprehension_target_does_not_shadow_in_a_nested_function_5658(tmp_path: Path):
+    # A comprehension binds its target in its own scope; `inner` cannot see
+    # it, so `handler` there is still lib's function.
+    lib = _write(tmp_path / "pkg/lib.py", "def handler():\n    return 1\n")
+    main = _write(
+        tmp_path / "pkg/main.py",
+        "from lib import handler\n"
+        "\n"
+        "def run(fn):\n"
+        "    return fn()\n"
+        "\n"
+        "def outer(items):\n"
+        "    names = [handler for handler in items]\n"
+        "\n"
+        "    def inner():\n"
+        "        return run(handler)\n"
+        "\n"
+        "    return inner, names\n",
+    )
+
+    result = extract([main, lib], cache_root=tmp_path)
+
+    inner = _nid(result, "inner()", "main.py")
+    assert (inner, _nid(result, "handler()", "lib.py")) in _indirect(result)

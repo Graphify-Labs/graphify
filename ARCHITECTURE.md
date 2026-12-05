@@ -301,7 +301,10 @@ A nested Python function also sees the parameters and locals of every enclosing
 function (class bodies are skipped, as in Python). A captured variable passed
 as a callback, listed in a collection or called bare is a value, so it never
 binds to a same-named function in the corpus. A `def` in an enclosing function
-is not such a binding and still resolves through the lexical scope map.
+is not such a binding and still resolves through the lexical scope map. A name
+declared `global` in the nested function or a function between it and the
+binding names the module binding, and a comprehension target stays inside its
+comprehension, so neither hides a module-level callable.
 
 Maven manifest ingestion parses XML namespace declarations before normalizing
 tags in the root namespace for package and dependency lookups. Default and
