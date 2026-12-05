@@ -5450,13 +5450,17 @@ def dispatch_command(cmd: str) -> None:
                         _ctx_nodes.append(_ctx_node)
                     # Import edges come too: a TS field inherited from an unchanged file
                     # is typed by that file's imports, as in a full build.
+                    # Go `embeds` edges and type-set constraints complete an unchanged
+                    # interface's method set, which interface dispatch matches against.
                     for _edge in saved_graph.get(
                         "links", saved_graph.get("edges", [])
                     ):
                         if _edge.get("relation") not in (
-                            "contains", "method", "inherits", "imports", "imports_from"
+                            "contains", "method", "inherits", "imports", "imports_from",
+                            "embeds",
                         ):
-                            if not (_edge.get("relation") == "references" and _edge.get("context") == "return_type"):
+                            if not (_edge.get("relation") == "references"
+                                    and _edge.get("context") in ("return_type", "type_constraint")):
                                 continue
                         if not _ctx_is_ast_tier(_edge):
                             continue
@@ -5474,8 +5478,8 @@ def dispatch_command(cmd: str) -> None:
                             _ctx_edge["_cpp_include_proof"] = True
                         if _edge.get("relation") == "imports" and isinstance(_edge.get("source_location"), str):
                             _ctx_edge["source_location"] = _edge["source_location"]
-                        if _edge.get("context") == "return_type":
-                            _ctx_edge["context"] = "return_type"
+                        if _edge.get("context") in ("return_type", "type_constraint"):
+                            _ctx_edge["context"] = _edge["context"]
                         _edge_metadata = _edge.get("metadata")
                         if (
                             isinstance(_edge_metadata, dict)
