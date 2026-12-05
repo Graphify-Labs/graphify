@@ -11,7 +11,7 @@ import unicodedata
 from collections import defaultdict
 from pathlib import Path
 
-from graphify._minhash import MinHash, MinHashLSH
+from graphify._minhash import MinHash, MinHashLSH, make_minhashes_batch
 from graphify.ids import normalize_id
 from rapidfuzz.distance import DamerauLevenshtein, Jaro, JaroWinkler
 
@@ -1409,12 +1409,17 @@ def deduplicate_entities(
         candidates_by_id: dict[str, dict] = {}
         norm_cache: dict[str, str] = {}
 
+        norm_labels: list[str] = []
         for node in candidates:
             node_id = node["id"]
             candidates_by_id[node_id] = node
             nl = _norm(node.get("label", node.get("id", "")))
             norm_cache[node_id] = nl
-            m = _make_minhash(nl)
+            norm_labels.append(nl)
+
+        batch_sketches = make_minhashes_batch(norm_labels, num_perm=_NUM_PERM)
+        for node, m in zip(candidates, batch_sketches):
+            node_id = node["id"]
             minhashes[node_id] = m
             try:
                 lsh.insert(node_id, m)
