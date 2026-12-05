@@ -5506,7 +5506,9 @@ def _resolve_go_type_references(
         source_file = str(node.get("source_file") or "")
         label = str(node.get("label") or "")
         nid = node.get("id")
-        if (not source_file or not label or not nid or nid not in contained
+        # Only a Go declaration can answer a Go import: a `.mockery.yaml` in the
+        # same directory names the interfaces it mocks, which made them ambiguous.
+        if (not source_file.endswith(".go") or not label or not nid or nid not in contained
                 or not _is_type_like_definition(node)):
             continue
         actual_path = actual_path_by_file.get(source_file, Path(source_file))
