@@ -387,6 +387,17 @@ carry `INFERRED` confidence. Bare calls to package-level functions remain `EXTRA
 unknown or ambiguous receivers do not bind by method name alone. AST cache schema 37
 retires Go entries created before these receiver-binding rules.
 
+A C++ type reference written with a project qualifier (`Clock::duration`,
+`net::Conn`) binds only to a definition whose qualified name ends with what was
+written, in the same file or across files. A same-tail declaration under
+another qualifier, a field, or a definition without a recorded qualified name
+(such as a class-scoped alias) is not a match; the reference then keeps a
+sourceless stub of its own. `std::` names keep their own stubs (#5219).
+A qualifier that is a namespace alias declared in the same file
+(`namespace N = outer::net; N::Conn`) is expanded to the namespace it stands
+for first, and a namespace- or file-scope `using`/`typedef` alias records its
+qualified name, so `Clock::duration` binds to `namespace Clock { using duration = ...; }`.
+
 C++ member chains such as `client.actions->Execute()` use lexical local/parameter
 bindings and class-scoped field declarations, including fields in unchanged headers.
 Raw pointers and single-type-argument `std::unique_ptr<T>` / `std::shared_ptr<T>`
