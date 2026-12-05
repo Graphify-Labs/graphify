@@ -659,7 +659,7 @@ def cmd_importers(graph: TerseGraph, target: str, out, err) -> int:
     # pull in every other index.ts and report its importers as this file's.
     target_path = target.replace("\\", "/")
     if "/" in target_path.strip("/"):
-        target_path = posixpath.normpath(target_path).lstrip("/")
+        target_path = _qualifier_path(graph.root, target)
         target_ids = {
             nid for nid, n in graph.nodes.items()
             if _path_matches(str(n.get("source_file") or ""), target_path)
@@ -746,7 +746,7 @@ def cmd_outline(graph: TerseGraph, target: str, out, err) -> int:
     if "/" in target_path.strip("/"):
         # A path names one file: by basename, `web/x/index.ts` would merge in
         # every other index.ts's symbols.
-        target_path = posixpath.normpath(target_path).lstrip("/")
+        target_path = _qualifier_path(graph.root, target)
         source_files = {
             str(n.get("source_file") or "")
             for n in graph.nodes.values()

@@ -564,3 +564,14 @@ def test_outline_basename_target_still_lists_every_file(two_index_graph):
 def test_outline_unknown_path_not_found(two_index_graph):
     code, out, err = run("outline", "web/z/index.ts", graph=two_index_graph)
     assert code == terse.EXIT_NOT_FOUND
+
+
+@pytest.mark.parametrize("cmd", ["importers", "outline"])
+def test_absolute_path_target_under_the_root(two_index_graph, cmd):
+    """An absolute path to a file under the graph root is made root-relative,
+    so it finds the file instead of "not found"."""
+    src = Path(two_index_graph).parent.parent / "src"
+    code, out, err = run(cmd, str(src / "web" / "x" / "index.ts"), graph=two_index_graph)
+    assert code == terse.EXIT_OK, err
+    expected = ["web/ax.ts:1"] if cmd == "importers" else ["web/x/index.ts:1", "X"]
+    assert out.split() == expected
