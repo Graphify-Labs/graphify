@@ -612,6 +612,7 @@ _EDGE_LANG_FAMILY: dict[str, str] = {
     ".dart": "dart", ".sql": "sql",
     ".sh": "shell", ".bash": "shell",
     ".ps1": "powershell", ".psm1": "powershell", ".psd1": "powershell",
+    ".frm": "vb6", ".bas": "vb6",
 }
 
 
