@@ -2183,3 +2183,32 @@ def test_backup_if_protected_streams_hashes_and_prechecks_size_and_artifacts(tmp
     backup_if_protected(out)
     assert (bdir / "graph.json").read_text(encoding="utf-8") == '{"nodes": [{"id": "a"}]}'
     assert digest_calls == 0
+
+
+def test_to_canvas_and_to_html_ignore_null_or_empty_src_tgt_and_preserve_zero(tmp_path):
+    import json
+    import networkx as nx
+    from graphify.export import to_canvas, to_html
+
+    G = nx.Graph()
+    G.add_node(0, label="Zero", file_type="code", source_file="z.py")
+    G.add_node("a", label="Alpha", file_type="code", source_file="a.py")
+    G.add_node("b", label="Beta", file_type="code", source_file="b.py")
+    G.add_edge("a", "b", relation="calls", confidence="EXTRACTED", _src=None, _tgt=None)
+    G.add_edge("b", 0, relation="imports", confidence="EXTRACTED", _src=0, _tgt="b")
+    comm = {0: [0, "a", "b"]}
+
+    canvas_out = tmp_path / "out.canvas"
+    to_canvas(G, comm, str(canvas_out))
+    canvas = json.loads(canvas_out.read_text(encoding="utf-8"))
+    edge_pairs = {(e["fromNode"], e["toNode"]) for e in canvas["edges"]}
+    assert ("n_a", "n_b") in edge_pairs
+    assert ("n_0", "n_b") in edge_pairs
+
+    html_out = tmp_path / "out.html"
+    to_html(G, comm, str(html_out))
+    html_text = html_out.read_text(encoding="utf-8")
+    assert '"from": null' not in html_text
+    assert '"to": null' not in html_text
+    assert '"from": "a"' in html_text and '"to": "b"' in html_text
+    assert '"from": 0' in html_text
