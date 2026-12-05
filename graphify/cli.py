@@ -5311,7 +5311,10 @@ def dispatch_command(cmd: str) -> None:
                     # and edges match a full build. A source only the graph still
                     # names (absent from the manifest) is gone too, so its
                     # importers are widened like a deleted file's.
-                    from graphify.watch import _incremental_partners
+                    from graphify.watch import (
+                        _context_salted_stub_ids,
+                        _incremental_partners,
+                    )
                     _neighbour_partners = _incremental_partners(
                         list(code_files),
                         {
@@ -5332,6 +5335,18 @@ def dispatch_command(cmd: str) -> None:
                     if _neighbour_partners:
                         ast_kwargs["refresh_paths"] = _neighbour_partners
                     _ctx_live.difference_update(_ctx_identity(p) for p in code_files)
+                    # Sourceless stub ids an unchanged file holds salted with its
+                    # path: a re-extracted file referencing the same type salts
+                    # its copy as well, as a full build would.
+                    _ctx_stub_ids = _context_salted_stub_ids(
+                        saved_graph.get("nodes", []),
+                        saved_graph.get("links", saved_graph.get("edges", [])),
+                        _ctx_identity,
+                        _ctx_root,
+                        _ctx_live,
+                    )
+                    if _ctx_stub_ids:
+                        ast_kwargs["resolution_context_stub_ids"] = _ctx_stub_ids
                     for _node in saved_graph.get("nodes", []):
                         if not _node.get("id") or not _ctx_is_ast_tier(_node):
                             continue
@@ -5449,6 +5464,7 @@ def dispatch_command(cmd: str) -> None:
                         _ctx_edges.append(_ctx_edge)
                 except Exception:
                     _ctx_nodes, _ctx_edges = [], []
+                    ast_kwargs.pop("resolution_context_stub_ids", None)
                 # Only the context lists are needed; free the full parse.
                 saved_graph = None
                 if _ctx_nodes:
