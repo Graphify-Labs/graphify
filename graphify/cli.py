@@ -838,10 +838,15 @@ def _stale_graph_sources(
             continue  # still part of the scan corpus
         # Fail-closed liveness guard (#2210): absence from the corpus is
         # only deletion evidence when the file is actually gone from disk.
+        # Only a FILE counts as alive: the scan corpus holds files, so a
+        # directory never "left" it. A virtual source_file (a .sln solution
+        # folder, an unresolved import placeholder) that happens to name a
+        # directory under the root was read as a live excluded file: the
+        # warning fired on every run and the node outlived its source (#5809).
         alive = []
         for c in in_root:
             try:
-                if c.exists():
+                if c.is_file():
                     alive.append(c)
             except OSError:
                 pass
