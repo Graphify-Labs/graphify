@@ -13245,12 +13245,26 @@ def _extract_generic(
                         walk_calls(child, caller_nid, receiver_types, closure_locals)
             return
 
+        def _js_require_is_local(ref_node, nid: str) -> bool:
+            free_req = label_to_nid.get("require")
+            if free_req and free_req not in method_owner:
+                return True
+            if "require" in local_bound_names.get(nid, frozenset()) or "require" in extra_locals:
+                return True
+            curr_scope = nid
+            while curr_scope:
+                if "require" in lexical_nids_by_scope.get(curr_scope, ()):
+                    return True
+                curr_scope = scope_parents.get(curr_scope, "")
+            return _js_receiver_binding_scope(ref_node, "require", source, js_receiver_bindings) is not None
+
         # CommonJS imports are valid at any lexical depth.  The module-level
         # pass records top-level require() declarations; this pass owns function
         # bodies, so detect lazy/cycle-breaking requires here and attribute the
         # dependency to the enclosing callable rather than silently dropping it.
         if (config.ts_module in ("tree_sitter_javascript", "tree_sitter_typescript")
-                and node.type in ("lexical_declaration", "variable_declaration")):
+                and node.type in ("lexical_declaration", "variable_declaration")
+                and not _js_require_is_local(node, caller_nid)):
             _require_imports_js(
                 node, source, caller_nid, stem, edges, str_path,
                 seen_require_calls=seen_require_calls,
@@ -13294,7 +13308,12 @@ def _extract_generic(
                         walk_calls(child, caller_nid, receiver_types, extra_locals)
                     return
                 fn = node.child_by_field_name("function") if node.type == "call_expression" else None
-                if fn is not None and fn.type == "identifier" and _read_text(fn, source) == "require":
+                if (
+                    fn is not None
+                    and fn.type == "identifier"
+                    and _read_text(fn, source) == "require"
+                    and not _js_require_is_local(fn, caller_nid)
+                ):
                     _require_call_import_js(
                         node, source, caller_nid, edges, str_path,
                         seen_require_calls=seen_require_calls,

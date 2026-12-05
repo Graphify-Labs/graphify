@@ -1049,6 +1049,33 @@ def test_extract_js_function_scoped_require_in_array_and_negative_controls(tmp_p
     assert labels[imports_from[0]["source"]] == "loadRules()"
 
 
+def test_extract_js_locally_bound_require_is_not_treated_as_import(tmp_path):
+    """Calling a locally defined/shadowed `require` must emit calls, not imports_from (#5739)."""
+    dep = tmp_path / "dep.js"
+    dep.write_text("export const x = 1;\n", encoding="utf-8")
+
+    local_helper = tmp_path / "local_helper.js"
+    local_helper.write_text(
+        "function require(id) { return id; }\n"
+        "function run() { return require('./dep'); }\n"
+        "function shadowed(require) { const v = require('./dep'); return v; }\n"
+        "function innerArrow() { const require = (id) => id; return [require('./dep')]; }\n",
+        encoding="utf-8",
+    )
+
+    result = extract([local_helper, dep], cache_root=tmp_path, root=tmp_path, parallel=False)
+    labels = {n["id"]: n["label"] for n in result["nodes"]}
+    imports_from = [edge for edge in result["edges"] if edge["relation"] == "imports_from"]
+    assert imports_from == []
+
+    calls = [
+        (labels.get(edge["source"]), labels.get(edge["target"]))
+        for edge in result["edges"]
+        if edge["relation"] == "calls"
+    ]
+    assert ("run()", "require()") in calls
+
+
 def test_extract_js_arrow_function_still_extracted(tmp_path):
     """Regression: arrow functions in lexical_declaration must still produce nodes."""
     from graphify.extract import extract_js
