@@ -1462,6 +1462,10 @@ def _apply_symbol_resolution_facts(
             edge.pop("_require_target_file", None)
         return
 
+    # Every node, edge and new edge maps its source_file to a resolved path. A
+    # corpus has far fewer files than nodes and edges, so resolve each string once.
+    js_source_path = functools.cache(functools.partial(_js_source_path, root=root))
+
     path_by_resolved: dict[Path, Path] = {}
     real_inputs: set[Path] = set()
     alias_targets: set[Path] = set()
@@ -1515,7 +1519,7 @@ def _apply_symbol_resolution_facts(
             if (not nid or nid in _fresh_node_ids
                     or (node.get("metadata") or {}).get("kind") in ("type_alias_method", "ts_scoped_callable")):
                 continue
-            source_path = _js_source_path(str(node.get("source_file", "")), root)
+            source_path = js_source_path(str(node.get("source_file", "")))
             if source_path is None or source_path in _fresh_paths:
                 continue
             raw_label = str(node.get("label", "")).strip()
@@ -1536,7 +1540,7 @@ def _apply_symbol_resolution_facts(
         if (node.get("metadata") or {}).get("kind") in ("type_alias_method", "ts_scoped_callable"):
             continue
         source_file = str(node.get("source_file", ""))
-        source_path = _js_source_path(source_file, root)
+        source_path = js_source_path(source_file)
         if source_path is None:
             continue
         if source_path in coindexed_targets:
@@ -1579,7 +1583,7 @@ def _apply_symbol_resolution_facts(
     if facts.imports:
         declared: dict[tuple[Path, str], str] = {}
         for node in nodes:
-            node_path = _js_source_path(str(node.get("source_file") or ""), root)
+            node_path = js_source_path(str(node.get("source_file") or ""))
             if node_path is None:
                 continue
             label = str(node.get("label") or "").strip()
@@ -1594,7 +1598,7 @@ def _apply_symbol_resolution_facts(
         for edge in edges:
             if edge.get("relation") != "references":
                 continue
-            edge_source = _js_source_path(str(edge.get("source_file") or ""), root)
+            edge_source = js_source_path(str(edge.get("source_file") or ""))
             if edge_source is not None:
                 refs_by_source.setdefault(edge_source, []).append(edge)
         for fact in facts.imports:
@@ -1635,13 +1639,13 @@ def _apply_symbol_resolution_facts(
             str(edge.get("target")),
             str(edge.get("relation")),
             str(edge.get("context") or ""),
-            _js_source_path(str(edge.get("source_file") or ""), root),
+            js_source_path(str(edge.get("source_file") or "")),
         )
         for edge in edges
     }
 
     def add_edge(source: str, target: str, relation: str, context: str, line: int, source_path: Path, target_file: str | None = None, local_alias: str | None = None, type_only: bool = False) -> None:
-        key = (source, target, relation, context or "", _js_source_path(str(source_path), root))
+        key = (source, target, relation, context or "", js_source_path(str(source_path)))
         if key in existing_edges:
             return
         existing_edges.add(key)
@@ -1929,7 +1933,7 @@ def _apply_symbol_resolution_facts(
         if edge.get("relation") != "re_exports" or edge.get("target") in owned_ids:
             continue
         target_file = edge.get("target_file")
-        source_path = _js_source_path(str(edge.get("source_file", "")), root)
+        source_path = js_source_path(str(edge.get("source_file", "")))
         if not target_file or source_path is None:
             continue
         target_path = Path(target_file)
@@ -1995,12 +1999,12 @@ def _apply_symbol_resolution_facts(
         fresh_paths = {_resolve_cached(path) for path in paths}
         for node in nodes + [
             node for node in resolution_context_nodes or []
-            if _js_source_path(str(node.get("source_file", "")), root) not in fresh_paths
+            if js_source_path(str(node.get("source_file", ""))) not in fresh_paths
         ]:
             if not node.get("_callable"):
                 continue
             callable_node_ids.add(str(node["id"]))
-            source_path = _js_source_path(str(node.get("source_file", "")), root)
+            source_path = js_source_path(str(node.get("source_file", "")))
             if source_path is None:
                 continue
             key = (source_path, str(node.get("label", "")), str(node.get("source_location", "")))
@@ -2009,7 +2013,7 @@ def _apply_symbol_resolution_facts(
         for call in raw_calls:
             if (not call.get("is_member_call") or call.get("_js_construct") or call.get("ts_this_field")):
                 continue
-            source_path = _js_source_path(str(call.get("source_file", "")), root)
+            source_path = js_source_path(str(call.get("source_file", "")))
             if source_path is None:
                 continue
             receiver = str(call.get("receiver") or "")
@@ -2068,7 +2072,7 @@ def _apply_symbol_resolution_facts(
         if edge.get("relation") != "imports" or edge.get("target") in owned_ids:
             continue
         target_file = edge.get("target_file")
-        source_path = _js_source_path(str(edge.get("source_file", "")), root)
+        source_path = js_source_path(str(edge.get("source_file", "")))
         if not target_file or source_path is None:
             continue
         target_path = Path(target_file)
@@ -2095,7 +2099,7 @@ def _apply_symbol_resolution_facts(
     provisional_by_loc: dict[tuple[Path, str], list[dict]] = {}
     for edge in edges:
         if edge.get("relation") == "imports_from" and edge.get("context") == "import":
-            src = _js_source_path(str(edge.get("source_file", "")), root)
+            src = js_source_path(str(edge.get("source_file", "")))
             loc = edge.get("source_location")
             if src is not None and loc:
                 provisional_by_loc.setdefault((src, loc), []).append(edge)
@@ -2184,7 +2188,7 @@ def _apply_symbol_resolution_facts(
         for node in (*nodes, *(resolution_context_nodes or ())):
             if not node.get("_callable"):
                 continue
-            path = _js_source_path(str(node.get("source_file") or ""), root)
+            path = js_source_path(str(node.get("source_file") or ""))
             label = str(node.get("label") or "").strip().strip("()").lstrip(".")
             if node.get("_callable_class"):
                 # A same-named TypeScript type and function share an id. The
@@ -2235,7 +2239,7 @@ def _apply_symbol_resolution_facts(
             # alphanumeric suffix is a child node id (`classid_methodname`), so
             # matching it would wrongly steal a class member's edge (e.g. a
             # type-annotated field's reference) onto a preceding method.
-            _js_source_path(str(n.get("source_file") or ""), root) == file_path
+            js_source_path(str(n.get("source_file") or "")) == file_path
         )]
         if len(candidates) < 2:
             return source_id
@@ -3071,12 +3075,80 @@ def _collect_js_module_value_bindings(path: Path, root_node, source: bytes, fact
                     facts.js_module_value_aliases.add((path, alias, target))
 
 
+def _js_facts_for_chunk_task(
+    task: tuple[list[Path], dict[Path, _TsCallableScopeFacts], list[dict], bool],
+) -> tuple[_SymbolResolutionFacts, list[_SymbolUseFact]]:
+    """Pool task: the serial collector over one contiguous run of files."""
+    paths, ts_callable_scopes, raw_calls, collect_runtime_bindings = task
+    facts, member_facts = _SymbolResolutionFacts(), _SymbolResolutionFacts()
+    _collect_js_symbol_resolution_facts(
+        paths, facts, ts_callable_scopes=ts_callable_scopes, raw_calls=raw_calls,
+        collect_runtime_bindings=collect_runtime_bindings, member_facts=member_facts,
+    )
+    return facts, member_facts.uses
+
+
+def _js_facts_worker_init(language_overrides: dict[str, str]) -> None:
+    """Pool initializer: spawned workers start with no overrides or raised recursion limit."""
+    import gc
+
+    from graphify.extract import _raise_recursion_limit
+
+    set_language_overrides(language_overrides)
+    _raise_recursion_limit()
+    # A forked worker shares the parent's whole extraction heap. A cyclic
+    # collection walking it would write to every inherited object and copy
+    # those pages into the worker; none of it is garbage here.
+    gc.freeze()
+
+
+def _js_facts_parallel(
+    js_paths: list[Path],
+    ts_callable_scopes: dict[Path, _TsCallableScopeFacts],
+    scope_calls: dict[str, list[dict]],
+    collect_runtime_bindings: bool,
+    workers: int,
+) -> list[tuple[_SymbolResolutionFacts, list[_SymbolUseFact]]] | None:
+    """Per-chunk JS/TS facts via a process pool, in ``js_paths`` order."""
+    import concurrent.futures
+
+    try:
+        from graphify.extract import _spawn_cannot_reimport_main
+
+        if _spawn_cannot_reimport_main():
+            return None
+    except Exception:
+        pass
+    # Each task ships only its own files' scopes and scoped calls. The corpus-wide
+    # runtime-binding switch is decided here, not from a chunk's own scopes.
+    size = max(1, -(-len(js_paths) // (workers * 4)))
+    tasks = []
+    for start in range(0, len(js_paths), size):
+        chunk = js_paths[start:start + size]
+        tasks.append((
+            chunk,
+            {path: ts_callable_scopes[path] for path in chunk if path in ts_callable_scopes},
+            [call for name in dict.fromkeys(map(str, chunk)) for call in scope_calls.get(name, ())],
+            collect_runtime_bindings,
+        ))
+    try:
+        with concurrent.futures.ProcessPoolExecutor(
+            max_workers=workers,
+            initializer=_js_facts_worker_init,
+            initargs=(get_language_overrides(),),
+        ) as pool:
+            return list(pool.map(_js_facts_for_chunk_task, tasks))
+    except Exception:
+        return None
+
+
 def _collect_js_symbol_resolution_facts(
     paths: list[Path], facts: _SymbolResolutionFacts, *,
     ts_callable_scopes: dict[Path, _TsCallableScopeFacts] | None = None,
     raw_calls: list[dict] | None = None,
     exports_only: bool = False,
     collect_runtime_bindings: bool = False,
+    member_facts: _SymbolResolutionFacts | None = None,
 ) -> None:
     js_paths = [
         path for path in paths
@@ -3098,10 +3170,27 @@ def _collect_js_symbol_resolution_facts(
                     and not call.get("indirect")):
                 scope_calls.setdefault(source_file, []).append(call)
 
+    # Class-member uses follow all call uses, so every fact list keeps the serial order:
+    # chunks merge in path order, and the member uses of every chunk go last.
+    workers = 1
+    if not exports_only and member_facts is None:
+        workers = _fact_workers(len(js_paths), "GRAPHIFY_JS_FACT_WORKERS")
+    if workers > 1:
+        results = _js_facts_parallel(
+            js_paths, ts_callable_scopes, scope_calls, collect_runtime_bindings, workers,
+        )
+        if results is not None:
+            member_uses: list[_SymbolUseFact] = []
+            for chunk_facts, chunk_member_uses in results:
+                _extend_symbol_resolution_facts(facts, chunk_facts)
+                member_uses.extend(chunk_member_uses)
+            facts.uses.extend(member_uses)
+            return
+
     # One parse per file, dropped before the next: holding every file's source and syntax tree
-    # across the passes held the whole corpus (1.9 GB on Next.js). Class-member uses still follow
-    # all call uses, so every fact list keeps its order.
-    member_facts = _SymbolResolutionFacts()
+    # across the passes held the whole corpus (1.9 GB on Next.js).
+    defer_member_uses = member_facts is not None
+    member_facts = member_facts if member_facts is not None else _SymbolResolutionFacts()
     for path in js_paths:
         parsed = _parse_js_tree(path)
         if parsed is None:
@@ -3402,7 +3491,8 @@ def _collect_js_symbol_resolution_facts(
                 continue
             class_nid = _make_id(stem, class_name)
             _ts_walk_class_members(node, source, path, class_nid, member_facts)
-    facts.uses.extend(member_facts.uses)
+    if not defer_member_uses:
+        facts.uses.extend(member_facts.uses)
 
 def _parse_python_tree(path: Path):
     """Parse one Python file to ``(source, root_node)``, or ``None`` on any error.
@@ -3869,6 +3959,8 @@ def _extend_symbol_resolution_facts(
     facts.namespace_exports.extend(per_file.namespace_exports)
     facts.uses.extend(per_file.uses)
     facts.module_imports.extend(per_file.module_imports)
+    facts.js_module_value_aliases.update(per_file.js_module_value_aliases)
+    facts.js_module_function_lines.update(per_file.js_module_function_lines)
 
 
 def _collect_python_facts_for_path(
@@ -4043,12 +4135,19 @@ def _apply_python_import_bindings(
 # fan-out only pays for itself above a few hundred Python files. Below that the
 # serial pass is usually as fast or faster; measure with
 # GRAPHIFY_PY_FACT_WORKERS=<n> to force a worker count on a smaller corpus.
+# The JS/TS fan-out costs about the same per file, and shares this threshold
+# (GRAPHIFY_JS_FACT_WORKERS forces its count).
 _PY_FACTS_PARALLEL_MIN_FILES = 400
 
 
 def _python_fact_workers(n_files: int) -> int:
     """Worker count for the Python fact fan-out; 1 means "stay in this process"."""
-    raw = os.environ.get("GRAPHIFY_PY_FACT_WORKERS", "").strip()
+    return _fact_workers(n_files, "GRAPHIFY_PY_FACT_WORKERS")
+
+
+def _fact_workers(n_files: int, env_var: str) -> int:
+    """Worker count for a per-file fact fan-out; ``env_var`` forces a count."""
+    raw = os.environ.get(env_var, "").strip()
     if raw:
         try:
             forced = int(raw)
@@ -4059,6 +4158,10 @@ def _python_fact_workers(n_files: int) -> int:
     if n_files < _PY_FACTS_PARALLEL_MIN_FILES:
         return 1
     cpu = os.cpu_count() or 4
+    # The Windows git hooks export GRAPHIFY_MAX_WORKERS=1 to keep rebuilds in one process.
+    cap = os.environ.get("GRAPHIFY_MAX_WORKERS", "").strip()
+    if cap.isdigit() and int(cap) > 0:
+        cpu = min(cpu, int(cap))
     return max(1, min(cpu, n_files // 120))
 
 
