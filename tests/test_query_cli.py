@@ -304,6 +304,22 @@ def test_query_cli_doc_demotion_flags(monkeypatch, tmp_path, flags, expected_dem
     assert captured["log"]["demote_docs"] is expected_demote
 
 
+@pytest.mark.parametrize("flags, rc_text, expected_file_first", [
+    ([], "", True),
+    (["--no-file-first"], "", False),
+    (["--file-first"], "file_first=false\n", True),
+    ([], "file_first=false\n", False),
+    ([], "query_file_first=false\n", False),
+])
+def test_query_cli_file_first_flags_and_rc(monkeypatch, tmp_path, flags, rc_text, expected_file_first):
+    if rc_text:
+        (tmp_path / ".graphifyrc").write_text(rc_text, encoding="utf-8")
+    graph_path = _write_graph(tmp_path)
+    captured = _capture_query_settings(monkeypatch, graph_path, flags)
+    assert captured["execution"]["file_first"] is expected_file_first
+    assert captured["log"]["file_first"] is expected_file_first
+
+
 @pytest.mark.parametrize("flags", [
     ["--depth"], ["--depth="], ["--depth", "no"], ["--depth=0"],
     ["--depth=-1"], ["--depth=7"], ["--depth", "1.5"],

@@ -125,10 +125,10 @@ def load_graphifyrc(root: Path) -> dict:
     """Parse ``<root>/.graphifyrc``. Returns ``{}`` when absent.
 
     Returned keys: ``viz_node_limit``, ``query_budget``, ``query_depth`` (ints),
-    ``demote_docs`` / ``query_demote_docs`` (bools), and ``languages``
-    (``{".inc": ".php", ...}``) — each present only when the file sets it.
-    Unknown keys are ignored so a newer graphify's options do not break an
-    older one. Malformed lines raise ``ValueError`` naming the line.
+    ``demote_docs`` / ``query_demote_docs``, ``file_first`` / ``query_file_first``
+    (bools), and ``languages`` (``{".inc": ".php", ...}``) — each present only
+    when the file sets it. Unknown keys are ignored so a newer graphify's options
+    do not break an older one. Malformed lines raise ``ValueError`` naming the line.
     """
     rc_path = Path(root) / RC_FILENAME
     if not rc_path.is_file():
@@ -172,7 +172,7 @@ def load_graphifyrc(root: Path) -> dict:
                     f"Invalid {key} in {rc_path} at line {line_num}: {val!r}. "
                     f"Must be {requirement}."
                 ) from exc
-        elif key in {"demote_docs", "query_demote_docs"}:
+        elif key in {"demote_docs", "query_demote_docs", "file_first", "query_file_first"}:
             flag = _BOOL_VALUES.get(val.lower())
             if flag is None:
                 raise ValueError(

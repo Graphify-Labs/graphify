@@ -2199,7 +2199,7 @@ def dispatch_command(cmd: str) -> None:
             print("Usage: graphify hook [install|uninstall|status]", file=sys.stderr)
             sys.exit(1)
     elif cmd == "query":
-        _query_usage = "Usage: graphify query \"<question>\" [--dfs] [--no-doc-demotion] [--context C] [--seed X] [--no-tests] [--exclude REGEX] [--budget N] [--depth N] [--graph path]"
+        _query_usage = "Usage: graphify query \"<question>\" [--dfs] [--no-doc-demotion] [--no-file-first] [--context C] [--seed X] [--no-tests] [--exclude REGEX] [--budget N] [--depth N] [--graph path]"
         if len(sys.argv) < 3:
             print(_query_usage, file=sys.stderr)
             sys.exit(1)
@@ -2223,6 +2223,11 @@ def dispatch_command(cmd: str) -> None:
             demote_docs_flag = False
         elif "--demote-docs" in sys.argv or "--doc-demotion" in sys.argv:
             demote_docs_flag = True
+        file_first_flag: bool | None = None
+        if "--no-file-first" in sys.argv:
+            file_first_flag = False
+        elif "--file-first" in sys.argv:
+            file_first_flag = True
         budget: int | None = None
         depth: int | None = None
         graph_path = _default_graph_path()
@@ -2238,6 +2243,12 @@ def dispatch_command(cmd: str) -> None:
                 i += 1
             elif args[i] in ("--demote-docs", "--doc-demotion"):
                 demote_docs_flag = True
+                i += 1
+            elif args[i] == "--no-file-first":
+                file_first_flag = False
+                i += 1
+            elif args[i] == "--file-first":
+                file_first_flag = True
                 i += 1
             elif args[i] == "--budget" and i + 1 < len(args):
                 try:
@@ -2383,6 +2394,11 @@ def dispatch_command(cmd: str) -> None:
             if demote_docs_flag is not None
             else project_settings.get("demote_docs", project_settings.get("query_demote_docs", True))
         )
+        effective_file_first = (
+            file_first_flag
+            if file_first_flag is not None
+            else project_settings.get("file_first", project_settings.get("query_file_first", True))
+        )
 
         import time as _time
         _t0 = _time.perf_counter()
@@ -2400,6 +2416,7 @@ def dispatch_command(cmd: str) -> None:
             seeds=seeds or None,
             seed_root=graph_root,
             demote_docs=effective_demote_docs,
+            file_first=effective_file_first,
         )
         querylog.log_query(
             kind="query",
@@ -2412,6 +2429,7 @@ def dispatch_command(cmd: str) -> None:
             duration_ms=(_time.perf_counter() - _t0) * 1000,
             seeds=seeds or None,
             demote_docs=effective_demote_docs,
+            file_first=effective_file_first,
         )
         _touch_query_stamp(gp)
         print(_result)

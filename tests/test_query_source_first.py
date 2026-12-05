@@ -191,3 +191,60 @@ def test_seed_block_is_ordered_file_first():
     G.add_node("s2", label="strong()", source_file="pkg/b.py", source_location="L1")
     text = _subgraph_to_text(G, {"s1", "s2"}, [], 2000, seeds=["s1", "s2"], scores={"s1": 1.0, "s2": 9.0})
     assert _nodes_in_order(text) == ["pkg/b.py", "pkg/a.py"]
+
+
+def test_query_file_first_false_preserves_one_hop_markdown_answer():
+    """#5804: file-first pushes 1-hop linked answer pages behind matched headings; file_first=False keeps hop order."""
+    G = nx.Graph()
+    G.add_node(
+        "seed_doc",
+        label="streaming-pipeline-design.md",
+        file_type="document",
+        source_file="notes/streaming-pipeline-design.md",
+        source_location="L1",
+    )
+    G.add_node(
+        "notes_root",
+        label="Notes",
+        file_type="document",
+        source_file="notes/streaming-pipeline-design.md",
+        source_location="L1",
+    )
+    G.add_node(
+        "answer_doc",
+        label="answer.md",
+        file_type="document",
+        source_file="pages/answer.md",
+        source_location="L1",
+    )
+    G.add_edge("seed_doc", "notes_root", relation="contains")
+    G.add_edge("seed_doc", "answer_doc", relation="references")
+    for i in range(40):
+        hid = f"heading_{i}"
+        G.add_node(
+            hid,
+            label=f"Streaming pipeline checklist item {i}: decide partition count, retention window",
+            file_type="document",
+            source_file="notes/streaming-pipeline-design.md",
+            source_location=f"L{i + 5}",
+        )
+        G.add_edge("notes_root", hid, relation="contains")
+
+    default_text = _query_graph_text(
+        G,
+        "streaming pipeline design",
+        depth=2,
+        token_budget=1500,
+        demote_docs=False,
+    )
+    assert "src=pages/answer.md" not in default_text
+
+    hop_first_text = _query_graph_text(
+        G,
+        "streaming pipeline design",
+        depth=2,
+        token_budget=1500,
+        demote_docs=False,
+        file_first=False,
+    )
+    assert "src=pages/answer.md" in hop_first_text
