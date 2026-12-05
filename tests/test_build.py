@@ -1729,6 +1729,38 @@ def test_cross_language_imports_references_are_dropped():
     assert G.has_edge("src_time_ts", "src_util_ts"), "same-family (TS->TS) import must survive"
 
 
+def test_shell_to_python_references_survives_build_merge(tmp_path):
+    """#5805: shell/powershell wrapper scripts legitimately reference targets in other languages."""
+    nodes = [
+        {"id": "scripts_run_job", "label": "run_job.sh", "file_type": "code",
+         "source_file": "scripts/run_job.sh", "source_location": "L1", "_origin": "ast"},
+        {"id": "scripts_job_py", "label": "job.py", "file_type": "code",
+         "source_file": "scripts/job.py", "source_location": "L1", "_origin": "ast"},
+        {"id": "scripts_job_main", "label": "main()", "file_type": "code",
+         "source_file": "scripts/job.py", "source_location": "L10", "_origin": "ast"},
+        {"id": "scripts_ps_wrap", "label": "wrap.ps1", "file_type": "code",
+         "source_file": "scripts/wrap.ps1", "source_location": "L1", "_origin": "ast"},
+    ]
+    links = [
+        {"source": "scripts_run_job", "target": "scripts_job_main", "relation": "references",
+         "confidence": "EXTRACTED", "source_file": "scripts/run_job.sh", "weight": 1.0},
+        {"source": "scripts_ps_wrap", "target": "scripts_job_py", "relation": "references",
+         "confidence": "EXTRACTED", "source_file": "scripts/wrap.ps1", "weight": 1.0},
+        {"source": "scripts_run_job", "target": "scripts_job_py", "relation": "imports",
+         "confidence": "EXTRACTED", "source_file": "scripts/run_job.sh", "weight": 1.0},
+    ]
+    gp = tmp_path / "graphify-out" / "graph.json"
+    gp.parent.mkdir()
+    gp.write_text(
+        json.dumps({"directed": False, "multigraph": False, "graph": {}, "nodes": nodes, "links": links}),
+        encoding="utf-8",
+    )
+    G = build_merge([], graph_path=gp, dedup=False, root=tmp_path)
+    assert G.has_edge("scripts_run_job", "scripts_job_main"), "shell -> python references must survive"
+    assert G.has_edge("scripts_ps_wrap", "scripts_job_py"), "powershell -> python references must survive"
+    assert not G.has_edge("scripts_run_job", "scripts_job_py"), "cross-language shell -> python imports still dropped"
+
+
 def test_edge_lang_family_mirrors_lang_family_by_ext():
     """#5247: build's phantom-edge guard table must not drift from
     extract._LANG_FAMILY_BY_EXT. An extension missing from _EDGE_LANG_FAMILY has
