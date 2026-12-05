@@ -3073,6 +3073,41 @@ def _cpp_scope_path(scope_node, source: bytes) -> str | None:
     return None
 
 
+def _cpp_namespace_aliases(root, source: bytes) -> dict[str, str]:
+    """`namespace N = outer::net;` declared anywhere in a file -> ``{"N": "outer::net"}``.
+    An alias bound to different targets within the file is left out: which one a
+    use means depends on scope, so it stays unresolved rather than guessed (#5219)."""
+    found: dict[str, set[str]] = {}
+    stack = [root]
+    while stack:
+        node = stack.pop()
+        if node.type == "namespace_alias_definition":
+            name = node.child_by_field_name("name")
+            target = next((c for c in node.named_children
+                           if c.start_byte > name.end_byte and c.type in (
+                               "namespace_identifier", "nested_namespace_specifier")),
+                          None) if name is not None else None
+            if name is not None and target is not None:
+                text = re.sub(r"\s+", "", _read_text(target, source)).lstrip(":")
+                if text:
+                    found.setdefault(_read_text(name, source), set()).add(text)
+            continue
+        stack.extend(node.children)
+    return {alias: next(iter(targets)) for alias, targets in found.items() if len(targets) == 1}
+
+
+def _cpp_expand_namespace_alias(qualifier: str, aliases: dict[str, str]) -> str:
+    """`N::sub` with ``N`` an alias of ``outer::net`` -> ``outer::net::sub``. Chained
+    aliases expand in turn; a cycle stops after a bounded number of steps."""
+    for _ in range(8):
+        head, sep, rest = qualifier.partition("::")
+        target = aliases.get(head)
+        if target is None:
+            break
+        qualifier = target + sep + rest
+    return qualifier
+
+
 def _cpp_collect_type_refs(node, source: bytes, generic: bool, out: list[tuple[str, str]],
                            skip: frozenset[str] | None = None,
                            dialect_quals: frozenset[str] = frozenset()) -> None:
@@ -8098,7 +8133,7 @@ def _cpp_alias_names(node, source: bytes) -> list[str]:
 def _cpp_extra_walk(node, source: bytes, file_nid: str, stem: str, str_path: str,
                     nodes: list, edges: list, seen_ids: set, function_bodies: list,
                     parent_class_nid: str | None, add_node_fn, add_edge_fn,
-                    decl_node_fn=None) -> bool:
+                    decl_node_fn=None, qualify_fn=None) -> bool:
     """Emit a node per C++ enumerator with a case_of edge. Returns True if handled.
 
     An `enum` / `enum class` is now a class-like container, so its body
@@ -8113,6 +8148,9 @@ def _cpp_extra_walk(node, source: bytes, file_nid: str, stem: str, str_path: str
     the walk goes on, so a typedef'd struct body still gets its own node.
     C++ never populates namespace_stack, so the id is the one
     ensure_named_node looks up for a name declared in this file.
+    qualify_fn, when given, records the alias's written qualified name
+    (`Clock::duration` for `namespace Clock { using duration = ...; }`), so a
+    qualified reference in another file can bind to it (#5219).
     """
     if node.type in ("alias_declaration", "type_definition"):
         line = node.start_point[0] + 1
@@ -8128,6 +8166,8 @@ def _cpp_extra_walk(node, source: bytes, file_nid: str, stem: str, str_path: str
                 add_node_fn(alias_nid, alias_name, line)
             if len(seen_ids) > known:
                 add_edge_fn(file_nid, alias_nid, "contains", line)
+            if qualify_fn is not None:
+                qualify_fn(alias_nid, _cpp_qualified_name(node, alias_name, source))
         return False
     if node.type == "enumerator" and parent_class_nid:
         name_node = node.child_by_field_name("name")
@@ -9663,7 +9703,21 @@ def _extract_generic(
             edge["metadata"] = sanitize_metadata(metadata)
         edges.append(edge)
 
+    cpp_namespace_aliases: dict[str, str] | None = None
+
     def ensure_named_node(name: str, line: int) -> str:
+        nonlocal cpp_namespace_aliases
+        if isinstance(name, _CppQualifiedName):
+            # `namespace N = outer::net; N::Conn` names `outer::net::Conn`: the
+            # qualifier the reference keeps is the one the alias stands for, so
+            # it can bind to that definition (#5219).
+            if cpp_namespace_aliases is None:
+                cpp_namespace_aliases = _cpp_namespace_aliases(root, source)
+            expanded = _cpp_expand_namespace_alias(name.qualifier, cpp_namespace_aliases)
+            if expanded == "std" or expanded.startswith("std::"):
+                name = _CppStdName(str(name))
+            elif expanded != name.qualifier:
+                name = _CppQualifiedName(str(name), expanded)
         if isinstance(name, _CppStdName):
             # A `std::`-qualified C++ type is the standard library's, not a name
             # this file or the corpus declares: its own stub, which the rewire
@@ -9772,6 +9826,13 @@ def _extract_generic(
         resolved = decl_registry.resolve(nid, name, kind, seen_ids)
         add_node(resolved, label, line, **kwargs)
         return resolved
+
+    def cpp_record_qualified(nid: str, qualified: str) -> None:
+        # Two declarations folding onto one id under different qualifiers
+        # leave it unknown (""), which matches no qualified reference.
+        cpp_qualified_names[nid] = (
+            qualified if cpp_qualified_names.get(nid, qualified) == qualified else ""
+        )
     if not source:
         # #4041: a zero-byte file has no line 1. Keep the node (an empty
         # __init__.py is still a module others import) but leave it unanchored.
@@ -12562,7 +12623,8 @@ def _extract_generic(
             if _cpp_extra_walk(node, source, file_nid, stem, str_path,
                                nodes, edges, seen_ids, function_bodies,
                                parent_class_nid, add_node, add_edge,
-                               decl_node_fn=decl_node):
+                               decl_node_fn=decl_node,
+                               qualify_fn=cpp_record_qualified):
                 return
 
         if config.ts_module == "tree_sitter_ruby":
@@ -15128,6 +15190,12 @@ def _extract_generic(
                     })
             for entry in result.get("member_field_tables", []):
                 entry["namespace"] = _pkg
+    if cpp_qualified_names:
+        # The qualified identity rides on every node that has one, callable or
+        # not: a namespace-scope alias is a type, never a callable (#5219).
+        for n in nodes:
+            if n["id"] in cpp_qualified_names:
+                n["_cpp_qualified"] = cpp_qualified_names[n["id"]]
     if callable_def_nids:
         # Mark function / method / class defs with a `_callable` attribute so the
         # cross-file indirect_call pass can resolve a by-name callback only to a real
@@ -15136,8 +15204,6 @@ def _extract_generic(
         # id set would go stale and silently drop every cross-file indirect edge when
         # ids are relativized (#1566 regression). Stripped before output, like origin_file.
         for n in nodes:
-            if n["id"] in cpp_qualified_names:
-                n["_cpp_qualified"] = cpp_qualified_names[n["id"]]
             if n["id"] in callable_def_nids:
                 n["_callable"] = True
                 if n["id"] in callable_class_nids:

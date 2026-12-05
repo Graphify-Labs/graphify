@@ -120,3 +120,45 @@ def test_qualified_stubs_differing_only_in_case_stay_apart(tmp_path):
         "use.cc": "struct U1 { Lib::item a; };\nstruct U2 { lib::Item b; };\n",
     })
     assert _targets(r, "U1").isdisjoint(_targets(r, "U2"))
+
+
+def test_namespace_alias_qualifier_binds_to_the_aliased_definition(tmp_path):
+    """`namespace N = outer::net; N::Conn` names `outer::net::Conn`."""
+    r = _run(tmp_path, {
+        "net.h": "namespace outer { namespace net { struct Conn { int fd; }; } }\n",
+        "use.cc": "namespace N = outer::net;\nstruct Use { N::Conn c; };\n",
+    })
+    assert _real(r, "Conn", "net.h") in _targets(r, "Use")
+
+
+def test_namespace_alias_to_another_namespace_stays_unbound(tmp_path):
+    r = _run(tmp_path, {
+        "net.h": "namespace outer { namespace net { struct Conn { int fd; }; } }\n",
+        "use.cc": "namespace N = outer::db;\nstruct Use { N::Conn c; };\n",
+    })
+    assert _real(r, "Conn", "net.h") not in _targets(r, "Use")
+
+
+def test_namespace_alias_of_std_is_a_std_reference(tmp_path):
+    r = _run(tmp_path, {
+        "mine.h": "namespace chrono { struct seconds { long n; }; }\n",
+        "use.cc": "namespace chr = std::chrono;\nstruct Use { chr::seconds s; };\n",
+    })
+    assert _real(r, "seconds", "mine.h") not in _targets(r, "Use")
+
+
+def test_qualified_reference_binds_to_a_namespace_alias_in_another_file(tmp_path):
+    """`Clock::duration` reaches `namespace Clock { using duration = long; }`."""
+    r = _run(tmp_path, {
+        "clock.h": "namespace Clock { using duration = long; }\n",
+        "use.cc": "struct W { Clock::duration d; };\n",
+    })
+    assert _real(r, "duration", "clock.h") in _targets(r, "W")
+
+
+def test_qualified_reference_skips_an_alias_under_another_namespace(tmp_path):
+    r = _run(tmp_path, {
+        "clock.h": "namespace Timer { using duration = long; }\n",
+        "use.cc": "struct W { Clock::duration d; };\n",
+    })
+    assert _real(r, "duration", "clock.h") not in _targets(r, "W")
