@@ -602,6 +602,13 @@ dynamic namespace mutation leave these calls unresolved. Qualified constructors
 and decorated classes are not inferred by this pass. Edges remain `INFERRED`;
 AST cache schema 37 retires Python entries without the instance marker.
 
+A Python class-method call written through an imported module (`mod.Cls.m()`,
+with `from pkg import mod`, `import pkg.mod as mod` or another `as` alias) is an
+`EXTRACTED` call to the method `m` of the class `Cls` that module defines. The
+module must be the only one imported into the caller's file under that name,
+the class must be that module's own, and `m` the class's own method; otherwise
+no edge. A longer chain (`pkg.mod.Cls.m()`) is not resolved by this rule.
+
 C# partial types merge across files by their path inside the namespace,
 enclosing types first and each with its arity (`` Outer`1.Inner ``), within one
 assembly. Nested halves merge only under the same enclosing chain, and `Foo` and

@@ -13460,6 +13460,9 @@ def _extract_generic(
             is_scoped_call: bool = False
             swift_receiver: str | None = None
             member_receiver: str | None = None
+            # Python `mod.Cls.m()`: the module and class names of a two-segment
+            # receiver, for the cross-file member-call pass.
+            python_module_class: tuple[str, str] | None = None
             ts_property_receiver: tuple[str, bool] | None = None
             ts_property_path: list | None = None
             ts_destructured_method = False
@@ -14095,6 +14098,16 @@ def _extract_generic(
                                     if inner_prop is not None:
                                         member_receiver = _read_text(inner_prop, source)
                                         is_this_field_call = True
+                                elif (config.ts_module == "tree_sitter_python"
+                                      and inner_obj is not None and inner_obj.type == "identifier"):
+                                    # `mod.Cls.m()`: a class reached through an
+                                    # imported module. member_receiver stays unset so
+                                    # no other arm reads `mod.Cls` as one name.
+                                    inner_prop = obj.child_by_field_name(config.call_accessor_field)
+                                    inner_name = _read_text(inner_obj, source)
+                                    if (inner_prop is not None and inner_prop.type == "identifier"
+                                            and inner_name not in ("self", "cls")):
+                                        python_module_class = (inner_name, _read_text(inner_prop, source))
                             if (config.ts_module == "tree_sitter_typescript" and node.type == "call_expression"
                                     and obj is not None and member_receiver is None
                                     and obj.type in ("member_expression", "non_null_expression")):
@@ -14489,6 +14502,8 @@ def _extract_generic(
                             "source_location": f"L{node.start_point[0] + 1}",
                             "receiver": swift_receiver or member_receiver,
                         }
+                        if python_module_class is not None and is_member_call:
+                            rc_entry["_python_module_class"] = list(python_module_class)
                         if config.ts_module in (
                             "tree_sitter_javascript", "tree_sitter_typescript",
                         ) and is_member_call:
