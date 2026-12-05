@@ -186,6 +186,38 @@ def _path_matches(source_file: str, qualifier: str) -> bool:
     )
 
 
+_DRIVE_RE = re.compile(r"^[A-Za-z]:[\\/]")
+
+
+def _qualifier_path(root: Path, raw: str) -> str:
+    """A path qualifier as a root-relative POSIX path for :func:`_path_matches`.
+
+    An absolute path (POSIX, or a Windows drive-letter path) under the graph
+    root is made relative to it; symlinks are resolved first, so ``/tmp/x`` and
+    ``/private/tmp/x`` agree. Any other path is normalized as given.
+    """
+    q = raw.replace("\\", "/")
+    drive = bool(_DRIVE_RE.match(q))
+    if q.startswith("/") or drive:
+        if not drive:
+            try:
+                q = Path(q).resolve().as_posix()
+            except (OSError, RuntimeError):
+                pass
+        bases = {Path(root).as_posix().rstrip("/")}
+        try:
+            bases.add(Path(root).resolve().as_posix().rstrip("/"))
+        except (OSError, RuntimeError):
+            pass
+        for base in bases:
+            # Drive-letter paths compare case-insensitively, as Windows does.
+            head, prefix = (q.lower(), base.lower() + "/") if drive else (q, base + "/")
+            if head.startswith(prefix):
+                q = q[len(prefix):]
+                break
+    return posixpath.normpath(q).lstrip("/")
+
+
 def _parse_name(name: str) -> tuple[str | None, str]:
     """Split a ``FILE:NAME`` qualifier. Returns (file_or_None, symbol).
 
@@ -193,13 +225,18 @@ def _parse_name(name: str) -> tuple[str | None, str]:
     or ``ids:normalize_id``). ``Class.method`` carries no colon, so it is left
     whole as the symbol.
     """
+    # A Windows drive letter (``C:\\src\\util.py:helper``) is part of FILE: split
+    # the rest, then put the drive back.
+    drive = ""
+    if _DRIVE_RE.match(name):
+        drive, name = name[:2], name[2:]
     # Only treat as FILE:NAME when there is exactly one colon and both sides are
     # non-empty; this keeps ``Class.method`` and bare names intact.
     if name.count(":") == 1:
         left, right = name.split(":", 1)
         if left and right:
-            return left, right
-    return None, name
+            return drive + left, right
+    return None, drive + name
 
 
 def resolve(graph: TerseGraph, name: str) -> list[dict]:
@@ -225,7 +262,7 @@ def resolve(graph: TerseGraph, name: str) -> list[dict]:
         if "/" in ff.strip("/"):
             # A path qualifier: the basename alone cannot tell a/util.py from
             # b/util.py, which is exactly the ambiguity it is meant to settle.
-            file_filter_path = posixpath.normpath(ff).lstrip("/")
+            file_filter_path = _qualifier_path(graph.root, file_filter)
         else:
             bn = _basename(file_filter)
             file_filter_norm = {bn, bn.rsplit(".", 1)[0]}

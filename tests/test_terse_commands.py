@@ -444,3 +444,31 @@ def test_path_qualifier_matches_only_whole_components(same_basename_graph):
     # `til.py` is a suffix of `util.py` but not a path component.
     code, out, err = run("def", "a/til.py:helper", graph=same_basename_graph)
     assert code == terse.EXIT_NOT_FOUND
+
+
+def test_def_absolute_path_qualifier(same_basename_graph):
+    """An absolute FILE under the graph root selects that file (it is made
+    root-relative before matching), as a basename qualifier always could."""
+    src = Path(same_basename_graph).parent.parent / "src"
+    code, out, err = run("def", f"{src / 'b' / 'util.py'}:helper", graph=same_basename_graph)
+    assert code == terse.EXIT_OK, err
+    assert out.strip() == "b/util.py:1  def helper(x):"
+
+
+@pytest.mark.parametrize(
+    ("name", "expected"),
+    [
+        ("C:\\proj\\a\\util.py:helper", ("C:\\proj\\a\\util.py", "helper")),
+        ("c:/proj/a/util.py:helper", ("c:/proj/a/util.py", "helper")),
+        ("C:\\proj\\a\\util.py", (None, "C:\\proj\\a\\util.py")),
+        ("ns::f", (None, "ns::f")),
+    ],
+)
+def test_parse_name_keeps_a_drive_letter_in_the_file_part(name, expected):
+    assert terse._parse_name(name) == expected
+
+
+def test_drive_letter_qualifier_is_made_root_relative():
+    root = Path("C:/proj")
+    assert terse._qualifier_path(root, "C:\\proj\\a\\util.py") == "a/util.py"
+    assert terse._qualifier_path(root, "c:/PROJ/a/util.py") == "a/util.py"
