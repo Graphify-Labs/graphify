@@ -1510,6 +1510,14 @@ def test_graphifyrc_parsing(tmp_path):
     with pytest.raises(ValueError, match="Invalid viz_node_limit"):
         _load_graphifyrc(tmp_path)
 
+    rc.write_text("viz_hulls=false\n", encoding="utf-8")
+    assert _load_graphifyrc(tmp_path).get("viz_hulls") is False
+    rc.write_text("viz_hulls=true\n", encoding="utf-8")
+    assert _load_graphifyrc(tmp_path).get("viz_hulls") is True
+    rc.write_text("viz_hulls=maybe\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="Invalid viz_hulls"):
+        _load_graphifyrc(tmp_path)
+
 
 def test_no_config_preserves_existing_hook(tmp_path):
     """Test 2: Without .graphifyrc, generated hooks omit GRAPHIFY_VIZ_NODE_LIMIT export."""
