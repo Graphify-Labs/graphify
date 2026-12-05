@@ -140,3 +140,57 @@ def test_anonymous_class_expression_in_a_function_adds_no_node_3349(tmp_path: Pa
 
     make = _nid(result, "make()", "main.js")
     assert not any(src == make for src, _ in _edges(result, "contains"))
+
+
+def test_value_parameter_does_not_hide_an_implemented_interface_3349(tmp_path: Path):
+    # `implements` names a type; a same-named value parameter lives in the value
+    # namespace and cannot shadow it, while `extends Base` reads the parameter.
+    root = _write(
+        tmp_path / "root.ts",
+        "export class Base { b(): number { return 0; } }\n"
+        "export interface Shape { area(): number; }\n",
+    )
+    use = _write(
+        tmp_path / "use.ts",
+        "import { Base, Shape } from './root';\n"
+        "export function make(Shape: unknown, Base: any) {\n"
+        "    class Impl extends Base implements Shape {\n"
+        "        area(): number { return 1; }\n"
+        "    }\n"
+        "    return Impl;\n"
+        "}\n",
+    )
+
+    result = extract([root, use], cache_root=tmp_path)
+
+    impl = _nid(result, "Impl", "use.ts")
+    assert (impl, _nid(result, "Shape", "root.ts")) in _edges(result, "implements")
+    assert not any(src == impl for src, _ in _edges(result, "inherits"))
+
+
+def test_block_scoped_base_binding_is_not_a_class_3349(tmp_path: Path):
+    # A `let`/`const` in the function body or an enclosing block binds the base
+    # to a value, so neither class inherits the module-level `Base`.
+    use = _write(
+        tmp_path / "use.ts",
+        "export class Base { b(): number { return 0; } }\n"
+        "export function make(flag: boolean) {\n"
+        "    const Base = flag ? Object : Array;\n"
+        "    class Direct extends Base {}\n"
+        "    return Direct;\n"
+        "}\n"
+        "export function nested(flag: boolean) {\n"
+        "    if (flag) {\n"
+        "        let Base = Object;\n"
+        "        class Inner extends Base {}\n"
+        "        return Inner;\n"
+        "    }\n"
+        "    return null;\n"
+        "}\n",
+    )
+
+    result = extract([use], cache_root=tmp_path)
+
+    base = _nid(result, "Base", "use.ts")
+    for name in ("Direct", "Inner"):
+        assert (_nid(result, name, "use.ts"), base) not in _edges(result, "inherits")

@@ -10337,11 +10337,13 @@ def _extract_generic(
                     # function means this class, as for a nested function
                     # declaration. Symbol resolution keys heritage by a
                     # file-level id and skips these classes, so their
-                    # `inherits`/`implements` edges come from here. A base the
-                    # function binds as a parameter or local (the mixin's
-                    # `extends Base`) is a value, not a class to bind by name.
+                    # `inherits`/`implements` edges come from here. An `extends`
+                    # base bound by an enclosing parameter or local, including a
+                    # block's `let`/`const` (the mixin's `extends Base`), is a
+                    # value, not a class to bind by name. `implements` names a
+                    # type, which a value binding cannot shadow.
                     lexical_nids_by_scope.setdefault(parent_class_nid, {})[class_name] = class_nid
-                    shadowed = _js_local_bound_names(local_scope, source)
+                    shadowed = _js_enclosing_bound_names(node, source)
                     for heritage in node.children:
                         if heritage.type != "class_heritage":
                             continue
@@ -10351,7 +10353,7 @@ def _extract_generic(
                             relation = ("implements" if clause.type == "implements_clause"
                                         else "inherits")
                             for base in _ts_heritage_clause_entries(clause, source):
-                                if base in shadowed:
+                                if relation == "inherits" and base in shadowed:
                                     continue
                                 add_edge(class_nid, ensure_named_node(base, line),
                                          relation, clause.start_point[0] + 1)
