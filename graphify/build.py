@@ -466,9 +466,16 @@ def finalize_raw_graph_endpoints(data: dict) -> None:
         if isinstance(edge, dict):
             _fold_edge_aliases(edge)
     declared = {n.get("id") for n in nodes if isinstance(n, dict)}
+    # A carried-over external stub is the last resort, as in build_from_json
+    # (#5723): a cold build has no such node and resolves through the aliases.
+    stub_ids = {
+        n.get("id") for n in nodes
+        if isinstance(n, dict) and isinstance(n.get("id"), str) and _is_external_stub(n)
+    }
+    stub_norm = {_normalize_id(nid): nid for nid in stub_ids}
     norm_to_id = {
         _normalize_id(nid): nid for nid in declared
-        if isinstance(nid, str) and not nid.startswith(STYLESHEET_REFERENCE_PREFIX)
+        if isinstance(nid, str) and not nid.startswith(STYLESHEET_REFERENCE_PREFIX) and nid not in stub_ids
     }
     node_by_id = {
         n.get("id"): n for n in nodes
@@ -498,7 +505,7 @@ def finalize_raw_graph_endpoints(data: dict) -> None:
         for primary, alias in (("source", "from"), ("target", "to")):
             field = primary if primary in e else alias
             endpoint = e.get(field)
-            if isinstance(endpoint, str) and endpoint in declared:
+            if isinstance(endpoint, str) and endpoint in declared and endpoint not in stub_ids:
                 continue
             if not isinstance(endpoint, str):
                 continue
@@ -520,6 +527,8 @@ def finalize_raw_graph_endpoints(data: dict) -> None:
                     )
                     if not (e.get("relation") in ("calls", "indirect_call") and is_file_node):
                         canonical = alias_target
+            if canonical is None:
+                canonical = stub_norm.get(norm)
             if canonical is not None:
                 e[field] = canonical
 
@@ -2171,9 +2180,16 @@ def build_from_json(extraction: dict, *, directed: bool = False, root: str | Pat
     # Normalized ID map: lets edges survive when the LLM generates IDs with
     # slightly different casing or punctuation than the AST extractor.
     # e.g. "Session_ValidateToken" maps to "session_validatetoken".
+    # An external stub carried over from an earlier graph is derived data: a
+    # cold build of the same tree has no such node and resolves the endpoint
+    # through the alias index below. Letting the stub match first kept an
+    # incremental import on it after the file it names was added (#5723), so
+    # stubs are only the last resort.
+    stub_ids = {nid for nid in node_set if _is_external_stub(G.nodes[nid])}
+    stub_norm = {_normalize_id(nid): nid for nid in stub_ids}
     norm_to_id: dict[str, str] = {
         _normalize_id(nid): nid for nid in node_set
-        if not nid.startswith(STYLESHEET_REFERENCE_PREFIX)
+        if not nid.startswith(STYLESHEET_REFERENCE_PREFIX) and nid not in stub_ids
     }
     # Also map ghost IDs to their canonical AST replacements.
     for ghost_id, canonical_id in _ghost_remap.items():
@@ -2228,7 +2244,7 @@ def build_from_json(extraction: dict, *, directed: bool = False, root: str | Pat
         if resolved is not None:
             return resolved
         if not allow_alias:
-            return raw_id
+            return stub_norm.get(norm, raw_id)
         alias_target = alias_to_id.get(norm)
         if alias_target is not None and _alias_lang_compatible(
             edge_source_file, G.nodes[alias_target].get("source_file")
@@ -2241,7 +2257,7 @@ def build_from_json(extraction: dict, *, directed: bool = False, root: str | Pat
             )
             if not (relation in ("calls", "indirect_call") and is_file_node):
                 return alias_target
-        return raw_id
+        return stub_norm.get(norm, raw_id)
 
     # Iterate edges in a deterministic order. The graph is undirected and stores
     # direction in _src/_tgt; when two edges collapse onto the same node pair the
@@ -2288,9 +2304,9 @@ def build_from_json(extraction: dict, *, directed: bool = False, root: str | Pat
             continue
         # Remap mismatched IDs via normalization before dropping the edge.
         _edge_rel = str(edge.get("relation", ""))
-        if src not in node_set:
+        if src not in node_set or src in stub_ids:
             src = _resolve_endpoint(src, edge.get("source_file"), _edge_rel)
-        if tgt not in node_set:
+        if tgt not in node_set or tgt in stub_ids:
             tgt = _resolve_endpoint(
                 tgt, edge.get("source_file"), _edge_rel,
                 allow_alias=not _is_std_angle_include(edge),
@@ -2540,6 +2556,19 @@ def build_from_json(extraction: dict, *, directed: bool = False, root: str | Pat
             "missing required field 'relation'.",
             file=sys.stderr,
         )
+    # A carried-over stub whose edges now resolve elsewhere is referenced by
+    # nothing; a cold build never mints it, and the raw write path drops it too.
+    if stub_ids:
+        _he_members: set = set()
+        for _he in extraction.get("hyperedges", []) or []:
+            if isinstance(_he, dict):
+                for _key in ("nodes", "members", "node_ids"):
+                    _members = _he.get(_key)
+                    if isinstance(_members, list):
+                        _he_members.update(m for m in _members if isinstance(m, str))
+        for _stub in sorted(stub_ids):
+            if _stub in G and G.degree(_stub) == 0 and _stub not in _he_members:
+                G.remove_node(_stub)
     hyperedges = extraction.get("hyperedges", [])
     if hyperedges:
         # Relativize hyperedge source_file the same way nodes and edges are
