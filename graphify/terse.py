@@ -654,22 +654,32 @@ def cmd_chain(graph: TerseGraph, from_name: str, to_name: str, out, err) -> int:
 
 def cmd_importers(graph: TerseGraph, target: str, out, err) -> int:
     # Match the imported file/module node(s): by id, label, label stem, or
-    # source_file basename/stem.
-    bn = _basename(target)
-    wanted = {target, bn, bn.rsplit(".", 1)[0]}
-    target_ids: set[str] = set()
-    for nid, n in graph.nodes.items():
-        label = str(n.get("label") or "")
-        sf = str(n.get("source_file") or "")
-        cands = {
-            nid,
-            label,
-            label.rsplit(".", 1)[0],
-            _basename(sf),
-            _basename(sf).rsplit(".", 1)[0],
+    # source_file basename/stem. A target with a directory part is a path and
+    # matches only nodes of that file: by basename, `web/x/index.ts` would also
+    # pull in every other index.ts and report its importers as this file's.
+    target_path = target.replace("\\", "/")
+    if "/" in target_path.strip("/"):
+        target_path = posixpath.normpath(target_path).lstrip("/")
+        target_ids = {
+            nid for nid, n in graph.nodes.items()
+            if _path_matches(str(n.get("source_file") or ""), target_path)
         }
-        if cands & wanted:
-            target_ids.add(nid)
+    else:
+        bn = _basename(target)
+        wanted = {target, bn, bn.rsplit(".", 1)[0]}
+        target_ids = set()
+        for nid, n in graph.nodes.items():
+            label = str(n.get("label") or "")
+            sf = str(n.get("source_file") or "")
+            cands = {
+                nid,
+                label,
+                label.rsplit(".", 1)[0],
+                _basename(sf),
+                _basename(sf).rsplit(".", 1)[0],
+            }
+            if cands & wanted:
+                target_ids.add(nid)
     if not target_ids:
         print(f"not found: no file or module matching '{target}'", file=err)
         return EXIT_NOT_FOUND

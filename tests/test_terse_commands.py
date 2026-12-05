@@ -472,3 +472,64 @@ def test_drive_letter_qualifier_is_made_root_relative():
     root = Path("C:/proj")
     assert terse._qualifier_path(root, "C:\\proj\\a\\util.py") == "a/util.py"
     assert terse._qualifier_path(root, "c:/PROJ/a/util.py") == "a/util.py"
+
+
+# --------------------------------------------------------------------------- #
+# importers with a path target (same basename in two directories)
+# --------------------------------------------------------------------------- #
+@pytest.fixture()
+def two_index_graph(tmp_path: Path) -> str:
+    """`web/x/index.ts` and `web/y/index.ts`, each imported by its own file."""
+    src = tmp_path / "src"
+    for d, sym in (("x", "X"), ("y", "Y")):
+        (src / "web" / d).mkdir(parents=True)
+        (src / "web" / d / "index.ts").write_text(f"export const {sym} = 1;\n", encoding="utf-8")
+        (src / "web" / f"a{d}.ts").write_text(
+            f'import {{ {sym} }} from "./{d}";\nexport const a{d} = {sym};\n', encoding="utf-8")
+    out = tmp_path / "graphify-out"
+    out.mkdir()
+    (out / ".graphify_root").write_text(str(src), encoding="utf-8")
+    nodes, links = [], []
+    for d, sym in (("x", "X"), ("y", "Y")):
+        nodes += [
+            {"id": f"web_{d}_index", "label": "index.ts", "source_file": f"web/{d}/index.ts",
+             "source_location": "L1", "file_type": "code"},
+            {"id": f"web_{d}_index_{d}", "label": sym, "source_file": f"web/{d}/index.ts",
+             "source_location": "L1", "file_type": "code"},
+            {"id": f"web_a{d}", "label": f"a{d}.ts", "source_file": f"web/a{d}.ts",
+             "source_location": "L1", "file_type": "code"},
+        ]
+        links.append({"source": f"web_a{d}", "target": f"web_{d}_index_{d}", "relation": "imports",
+                      "source_file": f"web/a{d}.ts", "source_location": "L1"})
+    gp = out / "graph.json"
+    gp.write_text(json.dumps({"directed": True, "multigraph": False,
+                              "nodes": nodes, "links": links}), encoding="utf-8")
+    return str(gp)
+
+
+@pytest.mark.parametrize(
+    ("target", "expected"),
+    [
+        ("web/x/index.ts", "web/ax.ts:1"),
+        ("web/y/index.ts", "web/ay.ts:1"),
+        ("./web/x/index.ts", "web/ax.ts:1"),
+        ("web/x/index", "web/ax.ts:1"),
+        ("x/index.ts", "web/ax.ts:1"),
+        ("web\\y\\index.ts", "web/ay.ts:1"),
+    ],
+)
+def test_importers_path_target_reports_only_that_file(two_index_graph, target, expected):
+    code, out, err = run("importers", target, graph=two_index_graph)
+    assert code == terse.EXIT_OK, err
+    assert out.split() == [expected]
+
+
+def test_importers_basename_target_still_matches_every_file(two_index_graph):
+    code, out, err = run("importers", "index.ts", graph=two_index_graph)
+    assert code == terse.EXIT_OK
+    assert out.split() == ["web/ax.ts:1", "web/ay.ts:1"]
+
+
+def test_importers_unknown_path_not_found(two_index_graph):
+    code, out, err = run("importers", "web/z/index.ts", graph=two_index_graph)
+    assert code == terse.EXIT_NOT_FOUND
