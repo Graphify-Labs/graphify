@@ -2025,6 +2025,7 @@ def _query_graph_text(
     seeds: list[str] | None = None,
     seed_root: Path | None = None,
     demote_docs: bool = True,
+    file_first: bool = True,
 ) -> str:
     # Explicit start nodes: an external ranker -- embeddings, a learned
     # retriever, grep -- can choose where the traversal begins instead of the
@@ -2095,7 +2096,7 @@ def _query_graph_text(
         return _QUERY_NO_MATCH
     return _render_query(G, question, start_nodes, mode=mode, depth=depth, token_budget=token_budget,
                          context_filters=context_filters, graph_path=graph_path,
-                         scores={nid: sc for sc, nid in qs.ranked})
+                         scores={nid: sc for sc, nid in qs.ranked} if file_first else None)
 
 
 def _render_query(
@@ -3413,6 +3414,11 @@ def _build_server(graph_path: str):
                             "default": True,
                             "description": "Rank source code above docs/config (default). Set false for a docs-first corpus so documents are not soft-demoted.",
                         },
+                        "file_first": {
+                            "type": "boolean",
+                            "default": True,
+                            "description": "Group results file-first by best-scoring node (default). Set false for docs/markdown corpora so 1-hop linked pages are ordered by hop distance before lower-hop headings.",
+                        },
                         "seeds": {
                             "type": "array",
                             "items": {"type": "string"},
@@ -3629,6 +3635,10 @@ def _build_server(graph_path: str):
         demote_docs = True if raw_demote is None else raw_demote
         if isinstance(demote_docs, str):
             demote_docs = demote_docs.lower() not in ("false", "0", "no")
+        raw_file_first = arguments.get("file_first")
+        file_first = True if raw_file_first is None else raw_file_first
+        if isinstance(file_first, str):
+            file_first = file_first.lower() not in ("false", "0", "no")
         seeds = arguments.get("seeds")
         if isinstance(seeds, str):
             seeds = [seeds]
@@ -3648,6 +3658,7 @@ def _build_server(graph_path: str):
             seeds=seeds or None,
             seed_root=_graph_root(),
             demote_docs=demote_docs,
+            file_first=file_first,
         )
         querylog.log_query(
             kind="mcp_query",

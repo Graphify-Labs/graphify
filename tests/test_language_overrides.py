@@ -195,7 +195,7 @@ def test_demote_docs_is_a_project_setting(tmp_path, content, expected):
     assert load_graphifyrc(tmp_path) == expected
 
 
-@pytest.mark.parametrize("key", ["demote_docs", "query_demote_docs"])
+@pytest.mark.parametrize("key", ["demote_docs", "query_demote_docs", "file_first", "query_file_first"])
 @pytest.mark.parametrize("value", ["maybe", ""])
 def test_invalid_demote_docs_reports_key_path_and_line(tmp_path, key, value):
     rc = tmp_path / ".graphifyrc"
@@ -204,6 +204,17 @@ def test_invalid_demote_docs_reports_key_path_and_line(tmp_path, key, value):
         load_graphifyrc(tmp_path)
     assert key in str(error.value) and str(rc) in str(error.value)
     assert "line 2" in str(error.value)
+
+
+@pytest.mark.parametrize("content, expected", [
+    ("file_first=false\n", {"file_first": False}),
+    ("file_first=True\n", {"file_first": True}),
+    ("query_file_first=0\n", {"query_file_first": False}),
+    ("file_first=yes\nquery_file_first=off\n", {"file_first": True, "query_file_first": False}),
+])
+def test_file_first_is_a_project_setting(tmp_path, content, expected):
+    (tmp_path / ".graphifyrc").write_text(content, encoding="utf-8")
+    assert load_graphifyrc(tmp_path) == expected
 
 
 def test_hooks_still_reads_the_same_file_through_its_old_name(tmp_path):
