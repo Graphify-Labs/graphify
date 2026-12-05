@@ -1,7 +1,9 @@
 """engine — moved verbatim from graphify/extract.py."""
 from __future__ import annotations
 
+from bisect import bisect_left
 from dataclasses import dataclass, field
+import functools
 import hashlib
 import importlib
 import json
@@ -4280,6 +4282,7 @@ _JS_SCOPE_BOUNDARY = frozenset({
     "method_definition", "class_declaration", "class", "generator_function",
     "generator_function_declaration",
 })
+_JS_SCOPE_BOUNDARY_TYPES = tuple(sorted(_JS_SCOPE_BOUNDARY))
 
 def _js_collect_pattern_idents(node, source: bytes, bound: set) -> None:
     """Collect binding identifier names from a JS/TS pattern (a parameter, or a
@@ -4364,31 +4367,161 @@ def _js_local_bound_names_uncached(func_node, source: bytes) -> set[str]:
     if solo is not None:
         _js_collect_pattern_idents(solo, source, bound)
 
-    def walk(n) -> None:
-        for c in n.children:
-            if c.type in _JS_SCOPE_BOUNDARY:
-                continue  # inner scope — its bindings are not this function's locals
-            if c.type == "variable_declarator" and n.type == "variable_declaration":
-                # n.type distinguishes `var` (variable_declaration) from
-                # `let`/`const` (lexical_declaration) — only var belongs in
-                # the function-wide set, see the docstring above (#2822).
-                name = c.child_by_field_name("name")
-                if name is not None:
-                    _js_collect_pattern_idents(name, source, bound)
-            elif c.type == "for_in_statement" and any(gc.type == "var" for gc in c.children):
-                # `for (var entry of xs)`: var is still function-scoped/hoisted
-                # here too, unlike the let/const form (#2822) -- the loop
-                # binding is the `left` pattern, NOT wrapped in a
-                # variable_declarator, so the branch above misses it.
-                left = c.child_by_field_name("left")
-                if left is not None:
-                    _js_collect_pattern_idents(left, source, bound)
-            walk(c)
-
     body = func_node.child_by_field_name("body")
-    if body is not None:
-        walk(body)
+    if body is None:
+        return bound
+    # Inner scopes are pruned: their bindings are not this function's locals.
+    # A declarator counts only under `var` (variable_declaration), not under
+    # `let`/`const` (lexical_declaration): only var belongs in the
+    # function-wide set, see the docstring above (#2822).
+    for c in _js_scan(body, ("variable_declarator", "for_in_statement"), _JS_SCOPE_BOUNDARY_TYPES):
+        if c.type == "variable_declarator":
+            if c.parent.type != "variable_declaration":
+                continue
+            name = c.child_by_field_name("name")
+            if name is not None:
+                _js_collect_pattern_idents(name, source, bound)
+        elif any(gc.type == "var" for gc in c.children):
+            # `for (var entry of xs)`: var is still function-scoped/hoisted
+            # here too, unlike the let/const form (#2822): the loop
+            # binding is the `left` pattern, NOT wrapped in a
+            # variable_declarator, so the branch above misses it.
+            left = c.child_by_field_name("left")
+            if left is not None:
+                _js_collect_pattern_idents(left, source, bound)
     return bound
+
+
+@functools.cache
+def _js_query(language, types: tuple[str, ...]):
+    """A query capturing every node whose type is in ``types``. Types the
+    grammar lacks are left out, as a query naming one does not compile:
+    javascript has no parameter types and typescript calls a field
+    public_field_definition."""
+    from tree_sitter import Query
+
+    kinds = " ".join(f"({t})" for t in types if language.id_for_node_kind(t, True) is not None)
+    return Query(language, f"[{kinds}] @n")
+
+
+# The tree of the file `_extract_generic` is extracting on this thread, and the
+# scan indexes built from it. A Node does not expose its tree or Language, and
+# a query must be compiled for the grammar of the tree it runs on: javascript,
+# typescript and tsx number their node types differently, so a query compiled
+# for another one matches unrelated nodes. Like the per-file memos
+# `_extract_generic` clears, this makes the JS/TS scans below valid only
+# inside that function.
+_JS_SCAN_FILE = threading.local()
+
+
+def _js_scan_file_reset(tree) -> None:
+    _JS_SCAN_FILE.tree = tree
+    _JS_SCAN_FILE.indexes = {}
+
+
+def _js_scan_index(types: tuple[str, ...], keep: bool) -> tuple[list, list[int], list[int]]:
+    """The nodes of the current file whose type is in ``types``, in preorder,
+    their start bytes, and for each the index just past its subtree.
+
+    One query per file finds them in C, and every scan reads its slice, so
+    scans of nested functions do not search the same nodes again. Query
+    matches come in preorder, the order a recursive walk visits. Ranges nest,
+    so a later node is inside an earlier one exactly when it ends no later,
+    except a zero-width node at the very end, which may follow it instead;
+    the parent chain settles that case.
+
+    With ``keep`` the index stays cached for the rest of the file. A scan run
+    once per file does not keep it: the cached nodes stay alive for the
+    garbage collector to traverse, which slows the rest of the extraction.
+    """
+    from tree_sitter import QueryCursor
+
+    index = _JS_SCAN_FILE.indexes.get(types)
+    if index is not None:
+        return index
+    tree = _JS_SCAN_FILE.tree
+    query = _js_query(tree.language, types)
+    nodes = [captures["n"][0] for _, captures in QueryCursor(query).matches(tree.root_node)]
+    ends = [len(nodes)] * len(nodes)
+    open_: list[tuple[int, int]] = []  # (index, end byte) of the subtrees still open
+    for i, node in enumerate(nodes):
+        start, end = node.start_byte, node.end_byte
+        while open_:
+            outer, outer_end = open_[-1]
+            if end < outer_end or (end == outer_end and (
+                    start < end or _js_is_descendant(node, nodes[outer]))):
+                break
+            ends[outer] = i
+            open_.pop()
+        open_.append((i, end))
+    index = (nodes, [n.start_byte for n in nodes], ends)
+    if keep:
+        _JS_SCAN_FILE.indexes[types] = index
+    return index
+
+
+def _js_scan(top, targets: tuple[str, ...], prune: tuple[str, ...] = (), *,
+             include_top: bool = False, once: bool = False) -> list:
+    """The nodes with a type in ``targets`` that a walk down from ``top``
+    reaches without entering a node with a type in ``prune``, in preorder.
+    ``top`` itself is never pruned, and is returned only with ``include_top``.
+    ``once`` marks a scan that runs once per file, whose index is not kept.
+
+    The scans this replaces walked every node of the subtree in Python. This
+    reads the subtree's slice of the file index and steps over each pruned
+    subtree at once. Nodes that start inside ``top``'s range are its
+    descendants. At its start, a node of nonzero width that ends earlier is
+    a descendant and one that ends later an ancestor; at its end, one of
+    nonzero width follows it. The parent chain decides the rest: zero-width
+    nodes and nodes with top's own range.
+    """
+    nodes, starts, ends = _js_scan_index(targets + prune, keep=not once)
+    top_start, top_end = top.start_byte, top.end_byte
+    found = []
+    i = bisect_left(starts, top_start)
+    while i < len(nodes):
+        node, start = nodes[i], starts[i]
+        if start > top_end:
+            break
+        if node == top:
+            if include_top and node.type in targets:
+                found.append(node)
+            i += 1
+            continue
+        if not top_start < start < top_end:
+            end = node.end_byte
+            if start == top_start and start < end and end != top_end:
+                if end > top_end:
+                    i += 1  # an ancestor of top
+                    continue
+            elif start == top_end and start < end:
+                break  # past the end of top's subtree
+            elif not _js_is_descendant(node, top):
+                if start == top_start:
+                    i += 1  # an empty node before top, or an ancestor with its range
+                    continue
+                break
+        if node.type in targets:
+            found.append(node)
+        i = ends[i] if node.type in prune else i + 1
+    return found
+
+
+def _js_is_descendant(node, ancestor) -> bool:
+    start, end = ancestor.start_byte, ancestor.end_byte
+    node = node.parent
+    while node is not None and node.start_byte >= start and node.end_byte <= end:
+        if node == ancestor:
+            return True
+        node = node.parent
+    return False
+
+
+def _js_stack_order(node) -> tuple[int, int]:
+    """Sort key putting query results in the order a stack walk (pop the last,
+    push the children) visits them: preorder, last child first. Exact for nodes
+    of nonzero width that do not share a range with an ancestor."""
+    return (-node.end_byte, node.start_byte)
 
 
 def _js_direct_lexical_names(node, source: bytes, *, ignore_require: bool = True) -> frozenset[str]:
@@ -4571,20 +4704,14 @@ def _js_external_import_names(root, source: bytes, str_path: str) -> set[str]:
                     if idents:
                         bound.add(_read_text(idents[-1], source))
 
-    def walk(n) -> None:
-        for c in n.children:
-            if c.type == "import_statement":
-                src_node = c.child_by_field_name("source")
-                if src_node is not None:
-                    raw = _read_text(src_node, source).strip("\"'`")
-                    if _js_import_binds_external(raw, str_path):
-                        for child in c.children:
-                            if child.type == "import_clause":
-                                _clause_names(child)
-                continue
-            walk(c)
-
-    walk(root)
+    for c in _js_scan(root, ("import_statement",), ("import_statement",), once=True):
+        src_node = c.child_by_field_name("source")
+        if src_node is not None:
+            raw = _read_text(src_node, source).strip("\"'`")
+            if _js_import_binds_external(raw, str_path):
+                for child in c.children:
+                    if child.type == "import_clause":
+                        _clause_names(child)
     return bound
 
 
@@ -6413,6 +6540,13 @@ def _csharp_receiver_is_declared(
     return any(start <= call_byte < end for start, end, _ in bindings.get(name, ()))
 
 
+# Functions that bind their own `this` (arrows keep the enclosing one).
+_JS_OWN_THIS_FUNCTION_TYPES = (
+    "method_definition", "function_declaration", "function_expression",
+    "generator_function_declaration", "generator_function",
+)
+
+
 def _ts_receiver_type_table(
     root, source: bytes, table: dict[str, str],
     field_table: "dict[str, dict[str, str]] | None" = None,
@@ -6462,9 +6596,11 @@ def _ts_receiver_type_table(
 
     constructor_assigned: dict[str, dict[str, set[str]]] = {}
     method_assigned: dict[str, dict[str, set[str]]] = {}
-    stack = [root]
-    while stack:
-        n = stack.pop()
+    types = ("variable_declarator", "required_parameter", "optional_parameter")
+    if field_table is not None:
+        types += ("public_field_definition", "field_definition", "method_definition")
+    # First binding wins, so keep the visit order of the stack walk this replaces.
+    for n in sorted(_js_scan(root, types, include_top=True, once=True), key=_js_stack_order):
         t = n.type
         if t == "variable_declarator":
             name_n = n.child_by_field_name("name")
@@ -6562,34 +6698,25 @@ def _ts_receiver_type_table(
                 # blocks and arrows (which preserve `this`). A plain nested function
                 # has its own `this`, so stop at that boundary.
                 body = n.child_by_field_name("body")
-                pending = [body] if body is not None else []
-                while pending:
-                    item = pending.pop()
-                    if item is not body and item.type in (
-                        "method_definition", "function_declaration", "function_expression",
-                        "generator_function_declaration", "generator_function",
-                    ):
-                        continue
-                    if item.type == "assignment_expression":
-                        left = item.child_by_field_name("left")
-                        right = item.child_by_field_name("right")
-                        if left is not None and right is not None and left.type == "member_expression":
-                            obj = left.child_by_field_name("object")
-                            prop = left.child_by_field_name("property")
-                            if obj is not None and obj.type == "this" and prop is not None:
-                                field_name = _read_text(prop, source)
-                                tname = (
-                                    typed.get(_read_text(right, source))
-                                    if right.type == "identifier"
-                                    else _new_type(right) if right.type == "new_expression"
-                                    else None
-                                )
-                                if field_name and tname:
-                                    assignments = constructor_assigned if is_constructor else method_assigned
-                                    assignments.setdefault(field_owner, {}).setdefault(field_name, set()).add(tname)
-                    pending.extend(item.children)
-        for c in n.children:
-            stack.append(c)
+                items = (_js_scan(body, ("assignment_expression",), _JS_OWN_THIS_FUNCTION_TYPES,
+                                  include_top=True) if body is not None else [])
+                for item in sorted(items, key=_js_stack_order):
+                    left = item.child_by_field_name("left")
+                    right = item.child_by_field_name("right")
+                    if left is not None and right is not None and left.type == "member_expression":
+                        obj = left.child_by_field_name("object")
+                        prop = left.child_by_field_name("property")
+                        if obj is not None and obj.type == "this" and prop is not None:
+                            field_name = _read_text(prop, source)
+                            tname = (
+                                typed.get(_read_text(right, source))
+                                if right.type == "identifier"
+                                else _new_type(right) if right.type == "new_expression"
+                                else None
+                            )
+                            if field_name and tname:
+                                assignments = constructor_assigned if is_constructor else method_assigned
+                                assignments.setdefault(field_owner, {}).setdefault(field_name, set()).add(tname)
     if field_table is not None:
         # Declared field/accessor/parameter-property types were inserted directly
         # into field_table during the walk. Constructor assignments are next, and
@@ -6656,6 +6783,7 @@ _TS_FUNCTION_NODES = frozenset({
     "arrow_function", "method_definition", "function_declaration", "function_expression",
     "generator_function_declaration", "generator_function",
 })
+_TS_FUNCTION_NODE_TYPES = tuple(sorted(_TS_FUNCTION_NODES))
 
 
 def _ts_field_destructured_from_this(ident, name: str, source: bytes) -> str | None:
@@ -6667,21 +6795,21 @@ def _ts_field_destructured_from_this(ident, name: str, source: bytes) -> str | N
     the first function that binds its own `this`, and only reads declarations of
     that function itself, not of functions nested in it.
 
-    A function body is scanned at most once per (body, name) per file: the walk
-    below is a full subtree visit, and a file that calls `x.m()` a hundred times
-    inside one long method used to re-walk that method a hundred times.
+    A function body is scanned at most once per file, for every name at once: a
+    file that calls `x.m()`, `y.n()` and so on a hundred times inside one long
+    method used to re-scan that method for each call or each distinct name.
     """
     node = ident.parent
     while node is not None:
         if node.type in _TS_FUNCTION_NODES:
             body = node.child_by_field_name("body")
             if body is not None:
-                key = (body.start_byte, body.end_byte, name)
-                if key in _TS_THIS_FIELD_CACHE:
-                    found = _TS_THIS_FIELD_CACHE[key]
-                else:
-                    found = _ts_field_destructured_scan(body, name, source)
-                    _TS_THIS_FIELD_CACHE[key] = found
+                key = (body.start_byte, body.end_byte)
+                fields = _TS_THIS_FIELD_CACHE.get(key)
+                if fields is None:
+                    fields = _ts_field_destructured_scan(body, source)
+                    _TS_THIS_FIELD_CACHE[key] = fields
+                found = fields.get(name)
                 if found is not None:
                     return found
             if node.type != "arrow_function":
@@ -6690,39 +6818,43 @@ def _ts_field_destructured_from_this(ident, name: str, source: bytes) -> str | N
     return None
 
 
-# (body start, body end, name) -> this-field name or None, for the file currently
+# (body start, body end) -> {local name: this-field name}, for the file currently
 # being extracted. Byte ranges are only unique within one source file, so
 # _extract_generic clears this before parsing the next one.
-_TS_THIS_FIELD_CACHE: dict[tuple[int, int, str], "str | None"] = {}
+_TS_THIS_FIELD_CACHE: dict[tuple[int, int], dict[str, str]] = {}
 
 
 def _ts_this_field_cache_clear() -> None:
     _TS_THIS_FIELD_CACHE.clear()
 
 
-def _ts_field_destructured_scan(body, name: str, source: bytes) -> str | None:
-    """One function body's `const {x} = this` bindings (see the caller)."""
-    # Cheap necessary condition in C before the node walk: no `this` token in the
+def _ts_field_destructured_scan(body, source: bytes) -> dict[str, str]:
+    """One function body's `const {x} = this` bindings, local name -> field name
+    (see the caller). Declarations inside nested functions are not this body's."""
+    # Cheap necessary condition in C before the query: no `this` token in the
     # body means no `= this` declaration to find.
     if b"this" not in source[body.start_byte:body.end_byte]:
-        return None
-    stack = [body]
-    while stack:
-        n = stack.pop()
-        if n.type == "variable_declarator":
-            pattern, value = n.child_by_field_name("name"), n.child_by_field_name("value")
-            if (pattern is not None and pattern.type == "object_pattern"
-                    and value is not None and value.type == "this"):
-                for p in pattern.named_children:
-                    if p.type == "shorthand_property_identifier_pattern" and _read_text(p, source) == name:
-                        return name
-                    if p.type == "pair_pattern":
-                        key, val = p.child_by_field_name("key"), p.child_by_field_name("value")
-                        if (key is not None and val is not None and val.type == "identifier"
-                                and _read_text(val, source) == name):
-                            return _read_text(key, source)
-        stack.extend(c for c in n.children if c.type not in _TS_FUNCTION_NODES)
-    return None
+        return {}
+    declarators = []
+    for n in _js_scan(body, ("variable_declarator",), _TS_FUNCTION_NODE_TYPES, include_top=True):
+        pattern, value = n.child_by_field_name("name"), n.child_by_field_name("value")
+        if (pattern is not None and pattern.type == "object_pattern"
+                and value is not None and value.type == "this"):
+            declarators.append((n, pattern))
+    # When a name is bound twice, the first declarator the former stack walk
+    # visited wins.
+    declarators.sort(key=lambda d: _js_stack_order(d[0]))
+    fields: dict[str, str] = {}
+    for _, pattern in declarators:
+        for p in pattern.named_children:
+            if p.type == "shorthand_property_identifier_pattern":
+                name = _read_text(p, source)
+                fields.setdefault(name, name)
+            elif p.type == "pair_pattern":
+                key, val = p.child_by_field_name("key"), p.child_by_field_name("value")
+                if key is not None and val is not None and val.type == "identifier":
+                    fields.setdefault(_read_text(val, source), _read_text(key, source))
+    return fields
 
 
 def _find_require_call(value_node):
@@ -9482,6 +9614,8 @@ def _extract_generic(
         if tree is None:
             tree = parser.parse(source)
         root = tree.root_node
+        # The JS/TS helper scans index this tree.
+        _js_scan_file_reset(tree)
         if (config.ts_module == "tree_sitter_python" and source_override is None
                 and source is source_as_read):
             _stash_python_parse(str(path), source, tree)
