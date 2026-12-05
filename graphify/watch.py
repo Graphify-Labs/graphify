@@ -357,11 +357,18 @@ def _id_collision_partners(
     from graphify.extract import _file_node_id
     from graphify.ids import make_id
 
+    # The corpus scan and the stored sources ask for the same paths, and
+    # pathlib's relative_to walks every parent of root, so each is resolved once.
+    rels: dict[str, Path | None] = {}
+
     def _rel(path: str | Path) -> "Path | None":
-        try:
-            return Path(os.path.abspath(path)).relative_to(root)
-        except ValueError:
-            return None
+        key = os.fspath(path)
+        if key not in rels:
+            try:
+                rels[key] = Path(os.path.abspath(key)).relative_to(root)
+            except ValueError:
+                rels[key] = None
+        return rels[key]
 
     corpus: dict[str, Path] = {}
     for path in code_files:
@@ -369,22 +376,26 @@ def _id_collision_partners(
         if absolute not in exclude and absolute.is_file():
             corpus[absolute.as_posix()] = absolute
 
-    # Salted nodes per stored source: (source identity, bare id).
+    # Salted nodes per stored source: (source identity, bare id). A source
+    # holds many nodes, so its salt prefix is derived once, not per node.
     salted: list[tuple[str, str]] = []
+    prefixes: dict[str, str | None] = {}
     for node in stored_nodes:
         nid = node.get("id")
         source = identity(node.get("source_file") or "")
-        rel = _rel(source) if source else None
-        if not isinstance(nid, str) or rel is None:
+        if not isinstance(nid, str) or not source:
             continue
-        prefix = make_id(rel.as_posix()) + "_"
-        if nid.startswith(prefix) and len(nid) > len(prefix):
+        if source not in prefixes:
+            rel = _rel(source)
+            prefixes[source] = None if rel is None else make_id(rel.as_posix()) + "_"
+        prefix = prefixes[source]
+        if prefix is not None and nid.startswith(prefix) and len(nid) > len(prefix):
             salted.append((source, nid[len(prefix):]))
 
     group = {Path(os.path.abspath(p)).as_posix() for p in targets} | set(deleted)
     stems = {_file_node_id(r) for r in map(_rel, group) if r is not None}
-    for key, absolute in corpus.items():
-        rel = _rel(absolute)
+    for key in corpus:
+        rel = _rel(key)
         if rel is not None and _file_node_id(rel) in stems:
             group.add(key)
 
@@ -625,8 +636,14 @@ def _js_barrel_importers(
     """
     from graphify.extractors.models import _JS_CACHE_BYPASS_SUFFIXES
 
+    # Asked once per stored edge, so answered once per source file.
+    js_sources: dict[str, bool] = {}
+
     def _is_js(source: str) -> bool:
-        return Path(source).suffix.lower() in _JS_CACHE_BYPASS_SUFFIXES
+        js = js_sources.get(source)
+        if js is None:
+            js = js_sources[source] = Path(source).suffix.lower() in _JS_CACHE_BYPASS_SUFFIXES
+        return js
 
     corpus: dict[str, Path] = {}
     for path in code_files:
