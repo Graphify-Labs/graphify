@@ -5146,6 +5146,59 @@ def _go_package_clause(path: Path) -> str | None:
     return m.group(1).decode("ascii") if m else None
 
 
+def _fold_go_types_into_context(
+    all_nodes: list[dict],
+    all_edges: list[dict],
+    root: Path,
+    context_nodes: list[dict],
+    context_edges: list[dict],
+) -> None:
+    """Drop a re-extracted copy of a Go type declared in an unchanged file.
+
+    The incremental twin of :func:`_merge_go_package_types`: a file that only
+    declares methods on a type mints the type's id again. In a full build the fold
+    keeps the declaring file's node, salted by its path when another package
+    declares the same name, and moves the copy's edges onto it. Re-extracted without
+    that file, the copy took the declaration's place. A ``_test.go`` copy is left
+    alone, as the fold reads its package clause before merging it.
+    """
+    from graphify.ids import make_id
+
+    declared = {str(e.get("target", "")) for e in context_edges if e.get("relation") == "contains"}
+    homes: dict[tuple[str, Path], str] = {}
+    for n in context_nodes:
+        nid, source = n.get("id"), str(n.get("source_file") or "")
+        if nid not in declared or not source.endswith(".go"):
+            continue
+        prefix = make_id(Path(source).as_posix()) + "_"
+        bare = nid[len(prefix):] if nid.startswith(prefix) and len(nid) > len(prefix) else nid
+        homes[(bare, Path(os.path.abspath(root / source)).parent)] = nid
+    if not homes:
+        return
+    fresh_declared = {str(e.get("target", "")) for e in all_edges if e.get("relation") == "contains"}
+
+    moved: dict[tuple[str, str], str] = {}
+    kept: list[dict] = []
+    for n in all_nodes:
+        source = str(n.get("source_file") or "")
+        label = str(n.get("label", ""))
+        home = None
+        if (source.endswith(".go") and not source.endswith("_test.go") and label
+                and "." not in label and "(" not in label and n.get("id") not in fresh_declared):
+            home = homes.get((str(n.get("id")), Path(os.path.abspath(root / source)).parent))
+        if home is None:
+            kept.append(n)
+        elif home != n.get("id"):
+            moved[(n["id"], source)] = home
+    all_nodes[:] = kept
+    for e in all_edges:
+        source = str(e.get("source_file") or "")
+        for end in ("source", "target"):
+            home = moved.get((str(e.get(end, "")), source))
+            if home is not None:
+                e[end] = home
+
+
 def _merge_go_package_types(
     all_nodes: list[dict],
     all_edges: list[dict],
