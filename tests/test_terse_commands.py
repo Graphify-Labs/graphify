@@ -374,3 +374,73 @@ def test_usage_on_missing_arg(graph_path):
     code, out, err = run("chain", "onlyone", graph=graph_path)
     assert code == 1
     assert "Usage: graphify chain" in err
+
+
+# --------------------------------------------------------------------------- #
+# FILE:NAME with a path qualifier (same basename in two directories)
+# --------------------------------------------------------------------------- #
+@pytest.fixture()
+def same_basename_graph(tmp_path: Path) -> str:
+    """Two `helper()` definitions in `a/util.py` and `b/util.py`, and a caller of
+    the first. The basename `util.py` cannot tell them apart; the path can."""
+    src = tmp_path / "src"
+    for d, body in (("a", "    return x\n"), ("b", "    return -x\n")):
+        (src / d).mkdir(parents=True)
+        (src / d / "util.py").write_text("def helper(x):\n" + body, encoding="utf-8")
+    (src / "a" / "main.py").write_text(
+        "from a.util import helper\n\ndef go():\n    return helper(1)\n", encoding="utf-8")
+    out = tmp_path / "graphify-out"
+    out.mkdir()
+    (out / ".graphify_root").write_text(str(src), encoding="utf-8")
+    nodes = [
+        {"id": "a_util_helper", "label": "helper()", "source_file": "a/util.py",
+         "source_location": "L1", "file_type": "code", "_callable": True},
+        {"id": "b_util_helper", "label": "helper()", "source_file": "b/util.py",
+         "source_location": "L1", "file_type": "code", "_callable": True},
+        {"id": "a_main_go", "label": "go()", "source_file": "a/main.py",
+         "source_location": "L3", "file_type": "code", "_callable": True},
+    ]
+    links = [{"source": "a_main_go", "target": "a_util_helper", "relation": "calls",
+              "source_file": "a/main.py", "source_location": "L4"}]
+    gp = out / "graph.json"
+    gp.write_text(json.dumps({"directed": True, "multigraph": False,
+                              "nodes": nodes, "links": links}), encoding="utf-8")
+    return str(gp)
+
+
+@pytest.mark.parametrize(
+    ("qualifier", "expected"),
+    [
+        ("a/util.py:helper", "a/util.py:1  def helper(x):"),
+        ("b/util.py:helper", "b/util.py:1  def helper(x):"),
+        ("b/util:helper", "b/util.py:1  def helper(x):"),
+        ("./a/util.py:helper", "a/util.py:1  def helper(x):"),
+        ("a\\util.py:helper", "a/util.py:1  def helper(x):"),
+    ],
+)
+def test_def_path_qualifier_picks_one_of_same_basename(same_basename_graph, qualifier, expected):
+    code, out, err = run("def", qualifier, graph=same_basename_graph)
+    assert code == terse.EXIT_OK, err
+    assert out.strip() == expected
+
+
+def test_basename_qualifier_still_lists_both(same_basename_graph):
+    code, out, err = run("def", "util.py:helper", graph=same_basename_graph)
+    assert code == terse.EXIT_OK
+    assert len(out.strip().splitlines()) == 2
+
+
+def test_callers_path_qualifier_is_not_ambiguous(same_basename_graph, monkeypatch):
+    """The ambiguity message offers FILE:NAME; the path it prints must work."""
+    monkeypatch.setattr(terse, "_run_rg", lambda *a, **k: [])
+    code, out, err = run("callers", "helper", graph=same_basename_graph)
+    assert code != terse.EXIT_OK and "ambiguous" in err
+    code, out, err = run("callers", "a/util.py:helper", graph=same_basename_graph)
+    assert code == terse.EXIT_OK, err
+    assert out.splitlines()[0] == "a/main.py:4  go()"
+
+
+def test_path_qualifier_matches_only_whole_components(same_basename_graph):
+    # `til.py` is a suffix of `util.py` but not a path component.
+    code, out, err = run("def", "a/til.py:helper", graph=same_basename_graph)
+    assert code == terse.EXIT_NOT_FOUND
