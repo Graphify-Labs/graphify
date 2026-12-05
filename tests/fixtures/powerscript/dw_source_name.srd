@@ -1,0 +1,11 @@
+$PBExportHeader$d_test.srd
+$PBExportComments$Unit test datawindow with two columns on one table.
+release 3;
+datawindow(units=0 timer_interval=0 color=1073741824 processing=0 )
+header(height=13 color="-1")
+detail(height=89 color="-1")
+table(column=(type=number update=yes key=yes name=id dbname="person.id" )
+ column=(type=char(30) update=yes key=no name=full_name dbname="person.full_name" )
+ retrieve="PBSELECT(TABLE(NAME=~"person~" ) COLUMN(NAME=~"person.id~") COLUMN(NAME=~"person.full_name~") ) " update="person" updatewhere=1 updatekeyinplace=yes )
+column(band=detail id=1 name=id height="61" width="279" x="2908" y="248")
+column(band=detail id=2 name=full_name height="61" width="691" x="3187" y="244")

@@ -28,6 +28,7 @@ from .resolver_registry import (
     run_language_resolvers,
 )
 from .ruby_resolution import resolve_ruby_member_calls
+from .powerscript_resolution import resolve_powerscript_calls
 from .csharp_dispatch import resolve_csharp_interface_dispatch
 from .go_dispatch import resolve_go_interface_dispatch
 from .kotlin_dispatch import resolve_kotlin_interface_dispatch
@@ -65,6 +66,7 @@ from graphify.extractors.apex import extract_apex  # noqa: F401
 from graphify.extractors.bash import extract_bash  # noqa: F401
 from graphify.extractors.blade import extract_blade  # noqa: F401
 from graphify.extractors.cobol import extract_cobol, resolve_cobol_copybook_performs  # noqa: F401
+from graphify.extractors.datawindow import extract_datawindow  # noqa: F401
 from graphify.extractors.liquid import extract_liquid  # noqa: F401
 from graphify.extractors.css import extract_css  # noqa: F401
 from graphify.extractors.shopify_theme_json import (  # noqa: F401
@@ -93,6 +95,7 @@ from graphify.extractors.commonlisp import extract_commonlisp  # noqa: F401
 from graphify.extractors.markdown import extract_markdown, _MD_LINK_INDEX_CACHE  # noqa: F401
 from graphify.extractors.ocaml import extract_ocaml  # noqa: F401
 from graphify.extractors.pascal_forms import extract_delphi_form, extract_lazarus_form  # noqa: F401
+from graphify.extractors.powerscript import extract_powerscript  # noqa: F401
 from graphify.extractors.powershell import extract_powershell, extract_powershell_manifest  # noqa: F401
 from graphify.extractors.r import extract_r, resolve_r_sourced_calls  # noqa: F401
 from graphify.extractors.razor import extract_razor  # noqa: F401
@@ -10989,6 +10992,17 @@ register_language_resolver(
 register_language_resolver(
     LanguageResolver("python_member_calls", frozenset({".py"}), _resolve_python_member_calls)
 )
+# PowerBuilder: bare calls bind only when the name is unique in the corpus;
+# `super::x` follows the inherits chain. Both suffix cases, because this gate
+# compares raw suffixes while dispatch lower-cases.
+register_language_resolver(
+    LanguageResolver(
+        "powerscript_calls",
+        frozenset({".srw", ".sru", ".srf", ".srm", ".sra", ".srs",
+                   ".SRW", ".SRU", ".SRF", ".SRM", ".SRA", ".SRS"}),
+        resolve_powerscript_calls,
+    )
+)
 # Ruby type-aware member-call resolution (Class.new + typed var.method). Lives in
 # graphify.ruby_resolution; registered here as a second consumer of the framework.
 register_language_resolver(
@@ -12336,6 +12350,13 @@ _DISPATCH: dict[str, Any] = {
     ".lpr": extract_pascal,
     ".inc": extract_pascal,
     ".dfm": extract_delphi_form,
+    ".srw": extract_powerscript,
+    ".sru": extract_powerscript,
+    ".srf": extract_powerscript,
+    ".srm": extract_powerscript,
+    ".sra": extract_powerscript,
+    ".srs": extract_powerscript,
+    ".srd": extract_datawindow,
     ".lfm": extract_lazarus_form,
     ".lpk": extract_lazarus_package,
     ".sh": extract_bash,
