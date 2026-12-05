@@ -450,20 +450,26 @@ def affected_nodes(
                     # front of the queue: same depth as `current`, so it must be
                     # walked before the deeper nodes already queued
                     queue.appendleft((overridden, current_depth))
+        def _append_stored_edge(data: dict) -> bool:
+            if "_src" not in data or "_tgt" not in data:
+                return False
+            if data["_tgt"] == current:
+                incoming.append((data["_src"], current, data))
+            elif data["_src"] == current and data.get("reverse_relation"):
+                incoming.append((data["_tgt"], current, _reverse_edge_data(data)))
+            return True
+
+        incoming = []
         if hasattr(graph, "in_edges"):
-            incoming = list(graph.in_edges(current, data=True))
-            for _s, neighbor, data in graph.out_edges(current, data=True):
-                if data.get("reverse_relation"):
+            for source, _target, data in graph.in_edges(current, data=True):
+                if not _append_stored_edge(data):
+                    incoming.append((source, current, data))
+            for _source, neighbor, data in graph.out_edges(current, data=True):
+                if not _append_stored_edge(data) and data.get("reverse_relation"):
                     incoming.append((neighbor, current, _reverse_edge_data(data)))
         else:
-            incoming = []
             for _, neighbor, data in graph.edges(current, data=True):
-                if "_src" in data and "_tgt" in data:
-                    if data["_tgt"] == current:
-                        incoming.append((data["_src"], current, data))
-                    elif data["_src"] == current and data.get("reverse_relation"):
-                        incoming.append((data["_tgt"], current, _reverse_edge_data(data)))
-                else:
+                if not _append_stored_edge(data):
                     incoming.append((neighbor, current, data))
         for source, _target, data in incoming:
             relation = str(data.get("relation", ""))

@@ -5,6 +5,8 @@ import json
 import tempfile
 from pathlib import Path
 
+import networkx as nx
+
 from graphify.affected import affected_nodes, load_graph
 from graphify.analyze import find_import_cycles
 from graphify.build import build_from_json
@@ -127,3 +129,40 @@ def test_incremental_watch_clears_reverse_relation_when_reverse_leg_removed(tmp_
         assert not link.get("reverse_relation")
     G2 = load_graph(gp)
     assert not any(h.node_id == "src_lib_index" for h in affected_nodes(G2, "src_lib_thing", depth=2))
+
+
+
+def test_directed_reverse_relation_respects_stored_edge_direction():
+    """Filtering for reverse_relation on directed views must not emit reverse endpoints."""
+    edge_attrs = {
+        "_src": "A",
+        "_tgt": "B",
+        "relation": "imports_from",
+        "source_file": "a.ts",
+        "source_location": "L1",
+        "reverse_relation": "re_exports",
+        "reverse_source_file": "b.ts",
+        "reverse_source_location": "L2",
+    }
+
+    undir = nx.Graph()
+    undir.add_node("A", label="a.ts", source_file="a.ts")
+    undir.add_node("B", label="b.ts", source_file="b.ts")
+    undir.add_edge("A", "B", **edge_attrs)
+    directed_view = undir.to_directed()
+
+    multidir = nx.MultiDiGraph()
+    multidir.add_node("A", label="a.ts", source_file="a.ts")
+    multidir.add_node("B", label="b.ts", source_file="b.ts")
+    multidir.add_edge("B", "A", **edge_attrs)
+
+    for G in (directed_view, multidir):
+        # B -> A carries reverse_relation="re_exports", so only B depends on A via re_exports.
+        assert affected_nodes(G, "B", depth=1, relations={"re_exports"}) == []
+        rev_hits = affected_nodes(G, "A", depth=1, relations={"re_exports"})
+        assert [(h.node_id, h.via_relation, h.via_file) for h in rev_hits] == [("B", "re_exports", "b.ts")]
+
+        # A -> B carries forward relation="imports_from", so only A depends on B via imports_from.
+        fwd_hits = affected_nodes(G, "B", depth=1, relations={"imports_from"})
+        assert [(h.node_id, h.via_relation, h.via_file) for h in fwd_hits] == [("A", "imports_from", "a.ts")]
+        assert affected_nodes(G, "A", depth=1, relations={"imports_from"}) == []
