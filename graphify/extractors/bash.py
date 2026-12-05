@@ -668,7 +668,7 @@ def extract_bash_source(
                 blocked_vars.add(vn)
                 unsafe_vars.add(vn)
 
-    def _process_source_command(raw: str, line: int) -> None:
+    def _process_source_command(raw: str, line: int, order: int | None = None) -> None:
         # A source target containing a neutralized GHA `${{ ... }}` expression
         # cannot be resolved statically; skip it (#5565).
         if gha_mode and _GHA_EXPR_PLACEHOLDER_VAR in raw:
@@ -695,6 +695,8 @@ def extract_bash_source(
                 entry["in_function"] = True
             if conditional_site[0]:
                 entry["conditional"] = True
+            if order is not None:
+                entry["source_order"] = order
             bash_sources.append(entry)
 
         def _record_var_source(
@@ -717,6 +719,8 @@ def extract_bash_source(
                 var_entry["in_function"] = True
             if conditional_site[0]:
                 var_entry["conditional"] = True
+            if order is not None:
+                var_entry["source_order"] = order
             bash_var_sources.append(var_entry)
 
         if raw.startswith((".", "/")):
@@ -884,7 +888,9 @@ def extract_bash_source(
                             while stmt is not None and stmt.type == "redirected_statement":
                                 stmt = stmt.parent
                             conditional_site[0] = stmt is None or stmt.type != "program"
-                            _process_source_command(raw, line)
+                            # The byte offset orders two sources on one line
+                            # (`source a.sh; source "$X/b.sh"`) as bash runs them.
+                            _process_source_command(raw, line, node.start_byte)
                             conditional_site[0] = False
                         else:
                             deferred_fn_sources.append((raw, line))

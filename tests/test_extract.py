@@ -5543,6 +5543,40 @@ def test_bash_the_last_loaded_file_to_set_a_var_wins_5574(tmp_path):
     assert ("bin_tool", "lib_greet") not in imports, imports
 
 
+def test_bash_a_load_earlier_on_the_same_line_sets_the_var_5574(tmp_path):
+    """`. env.sh; . "$ROOT/..."` on one line: env.sh runs first, so ROOT is set."""
+    imports, _ = _bash_5574_theme(
+        tmp_path,
+        '. "$HERE/lib/env.sh"; . "$ROOT/lib/greet.sh"\n',
+        _ENV_SETS_ROOT_5574,
+    )
+    assert ("bin_tool", "lib_greet") in imports, imports
+    assert ("bin_tool", "other_greet") not in imports, imports
+
+
+def test_bash_a_load_later_on_the_same_line_does_not_set_the_var_5574(tmp_path):
+    """`. "$ROOT/..."; . env.sh` on one line: the site runs before env.sh."""
+    imports, _ = _bash_5574_theme(
+        tmp_path,
+        '. "$ROOT/lib/greet.sh"; . "$HERE/lib/env.sh"\n',
+        _ENV_SETS_ROOT_5574,
+    )
+    assert ("bin_tool", "lib_env") in imports, imports
+    assert not any(t in ("lib_greet", "other_greet") for _, t in imports), imports
+
+
+def test_bash_the_later_of_two_loads_on_one_line_wins_5574(tmp_path):
+    """`. env.sh; . env2.sh` on one line: env2.sh runs last and decides ROOT."""
+    imports, _ = _bash_5574_theme(
+        tmp_path,
+        '. "$HERE/lib/env.sh"; . "$HERE/lib/env2.sh"\n. "$ROOT/greet.sh"\n',
+        _ENV_SETS_ROOT_5574,
+        env2_body='ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/other"\n',
+    )
+    assert ("bin_tool", "other_greet") in imports, imports
+    assert ("bin_tool", "lib_greet") not in imports, imports
+
+
 def test_bash_a_later_load_with_an_unknown_value_blocks_the_var_5574(tmp_path):
     """A later load sets ROOT to a value we cannot know: no edge, not env.sh's."""
     imports, _ = _bash_5574_theme(
