@@ -124,6 +124,15 @@ _CASES: "dict[str, tuple[dict[str, str], dict[str, str | None]]]" = {
         },
         {"A.swift": None},
     ),
+    # A.swift's own stub is the bare id of a type named `A_Swift_Int`, which only
+    # looks like a salted `Int`: B.swift is the single holder of `Int`, so bare.
+    "swift-type-name-that-looks-salted": (
+        {
+            "A.swift": "class A { func a() -> A_Swift_Int { fatalError() } }\n",
+            "B.swift": "class B { func b() -> Int { return 2 } }\n",
+        },
+        {"B.swift": "class B { func b() -> Int { return 2 } }\n// edited\n"},
+    ),
     # A type the project does not define, in languages whose built-ins are not stubs.
     "rust-edit-one-of-two": (
         {
@@ -201,11 +210,13 @@ def test_salted_stub_holders_reads_the_owner_from_the_stubs_edges(tmp_path: Path
 
     root = tmp_path.resolve()
     nodes, edges = _stored("A.swift", "sub/B.swift")
-    # A bare stub two files reference, and a sourceless node whose id merely
-    # looks prefixed but is referenced from another file: neither is salted.
+    # A bare stub two files reference, a sourceless node whose id looks prefixed
+    # but is referenced from another file, and a bare stub of a type whose own
+    # name starts like its file's path: none of them is salted.
     nodes += [
         {"id": "string", "label": "String", "source_file": ""},
         {"id": "a_swift_other", "label": "Other", "source_file": ""},
+        {"id": "a_swift_widget", "label": "A_Swift_Widget", "source_file": ""},
     ]
     edges += [
         {"source": "fn_of_a_swift", "target": "string", "relation": "references",
@@ -214,6 +225,8 @@ def test_salted_stub_holders_reads_the_owner_from_the_stubs_edges(tmp_path: Path
          "source_file": "sub/B.swift"},
         {"source": "fn_of_sub_b_swift", "target": "a_swift_other", "relation": "references",
          "source_file": "sub/B.swift"},
+        {"source": "fn_of_a_swift", "target": "a_swift_widget", "relation": "references",
+         "source_file": "A.swift"},
     ]
 
     holders = _salted_stub_holders(nodes, edges, _identity(root), root)

@@ -253,13 +253,15 @@ def _salted_stub_holders(
     file: ``a_swift_int``, ``b_swift_int``. The stored stub has no
     ``source_file`` (and its ``origin_file`` hint is not persisted), so its
     owner is read from its edges: a salted copy is referenced from one file
-    only, and its id starts with that file's ``make_id(<path>)`` prefix.
-    Anything else is not a salted stub and is left out.
+    only, its id starts with that file's ``make_id(<path>)`` prefix, and the
+    rest of the id is the id of its label. The label check keeps out a bare
+    stub whose own name merely starts like the path (a type ``A_Swift_Int``
+    in ``A.swift``). Anything else is not a salted stub and is left out.
     """
     from graphify.ids import make_id
 
     stubs = {
-        node["id"] for node in stored_nodes
+        node["id"]: node.get("label") for node in stored_nodes
         if isinstance(node.get("id"), str) and node["id"] and not node.get("source_file")
     }
     if not stubs:
@@ -294,8 +296,12 @@ def _salted_stub_holders(
         if owner is None:
             continue
         source, prefix = owner
-        if nid.startswith(prefix) and len(nid) > len(prefix):
-            holders.setdefault(nid[len(prefix):], set()).add(source)
+        if not nid.startswith(prefix) or len(nid) == len(prefix):
+            continue
+        bare = nid[len(prefix):]
+        label = stubs[nid]
+        if isinstance(label, str) and make_id(label) == bare:
+            holders.setdefault(bare, set()).add(source)
     return holders
 
 
