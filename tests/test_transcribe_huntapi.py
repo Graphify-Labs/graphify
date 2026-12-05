@@ -184,8 +184,9 @@ def test_job_timeout(tmp_path, monkeypatch):
         transcribe.download_audio(VIDEO_URL, tmp_path)
 
 
-def test_invalid_timeout_env(monkeypatch):
-    monkeypatch.setenv("GRAPHIFY_HUNTAPI_TIMEOUT", "soon")
+@pytest.mark.parametrize("value", ["soon", "0", "-5", "nan", "inf", "-inf"])
+def test_invalid_timeout_env(monkeypatch, value):
+    monkeypatch.setenv("GRAPHIFY_HUNTAPI_TIMEOUT", value)
     with pytest.raises(ValueError, match="GRAPHIFY_HUNTAPI_TIMEOUT"):
         transcribe._huntapi_timeout()
 

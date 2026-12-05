@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import time
 import urllib.error
@@ -133,8 +134,8 @@ def _huntapi_timeout() -> float:
         value = float(raw)
     except ValueError as exc:
         raise ValueError(f"GRAPHIFY_HUNTAPI_TIMEOUT must be a number of seconds, got {raw!r}") from exc
-    if value <= 0:
-        raise ValueError(f"GRAPHIFY_HUNTAPI_TIMEOUT must be positive, got {raw!r}")
+    if not math.isfinite(value) or value <= 0:
+        raise ValueError(f"GRAPHIFY_HUNTAPI_TIMEOUT must be a positive, finite number of seconds, got {raw!r}")
     return value
 
 
