@@ -6752,6 +6752,71 @@ def _js_require_resolves_locally(value_node, source: bytes, str_path: str) -> bo
     return resolved is not None and resolved[1] is not None
 
 
+def _js_require_import_edge(call, source: bytes, importer_nid: str, str_path: str, line: int):
+    """The `imports_from` edge for a `require('<string>')` call, with the
+    resolved target path (None when unresolved), or None when the call has no
+    string-literal specifier or the specifier cannot be resolved at all."""
+    args = call.child_by_field_name("arguments")
+    if args is None:
+        return None
+    raw = None
+    for arg in args.children:
+        if arg.type == "string":
+            raw = _read_text(arg, source).strip("'\"` ")
+            break
+    if not raw:
+        return None
+    resolved = _resolve_js_import_target(raw, str_path)
+    if resolved is None:
+        return None
+    tgt_nid, resolved_path = resolved
+    # A relative specifier with no file behind it resolves to the attempted
+    # absolute path. Minting an id from that bakes the checkout location
+    # (and the OS username) into the graph, so treat it as unresolved, the
+    # same as static imports do (#2457).
+    if resolved_path is not None and not resolved_path.is_file():
+        tgt_nid = _make_id("ref", raw)
+        resolved_path = None
+    edge = {
+        "source": importer_nid,
+        "target": tgt_nid,
+        "relation": "imports_from",
+        "context": "import",
+        "confidence": "EXTRACTED",
+        "source_file": str_path,
+        "source_location": f"L{line}",
+        "weight": 1.0,
+    }
+    # Key the target salt by the resolved target file so a same-basename
+    # cross-extension sibling isn't mis-salted onto the importer (#1814).
+    if resolved_path is not None:
+        edge["target_file"] = str(resolved_path)
+    return edge, resolved_path
+
+
+def _js_free_require_call(node, source: bytes) -> bool:
+    """True for a `require(...)` call that `_require_imports_js` does not see:
+    one that is not the value of a `const`/`let`/`var` declarator (optionally
+    under `.x` accessors), e.g. an array element, a call argument, an object
+    value, an assignment's right side or a bare statement (#5731)."""
+    if node.type != "call_expression":
+        return False
+    fn = node.child_by_field_name("function")
+    if fn is None or fn.type != "identifier" or _read_text(fn, source) != "require":
+        return False
+    top = node
+    while (top.parent is not None and top.parent.type == "member_expression"
+           and top.parent.child_by_field_name("object") == top):
+        top = top.parent
+    decl = top.parent
+    return not (
+        decl is not None and decl.type == "variable_declarator"
+        and decl.child_by_field_name("value") == top
+        and decl.parent is not None
+        and decl.parent.type in ("lexical_declaration", "variable_declaration")
+    )
+
+
 def _require_imports_js(node, source: bytes, importer_nid: str, stem: str, edges: list, str_path: str) -> bool:
     """Detect CommonJS require imports inside lexical_declaration / variable_declaration.
 
@@ -6775,42 +6840,11 @@ def _require_imports_js(node, source: bytes, importer_nid: str, stem: str, edges
         fn = call.child_by_field_name("function")
         if fn is None or _read_text(fn, source) != "require":
             continue
-        args = call.child_by_field_name("arguments")
-        if args is None:
-            continue
-        raw = None
-        for arg in args.children:
-            if arg.type == "string":
-                raw = _read_text(arg, source).strip("'\"` ")
-                break
-        if not raw:
-            continue
-        resolved = _resolve_js_import_target(raw, str_path)
-        if resolved is None:
-            continue
-        tgt_nid, resolved_path = resolved
-        # A relative specifier with no file behind it resolves to the attempted
-        # absolute path. Minting an id from that bakes the checkout location
-        # (and the OS username) into the graph, so treat it as unresolved, the
-        # same as static imports do (#2457).
-        if resolved_path is not None and not resolved_path.is_file():
-            tgt_nid = _make_id("ref", raw)
-            resolved_path = None
         line = node.start_point[0] + 1
-        edge = {
-            "source": importer_nid,
-            "target": tgt_nid,
-            "relation": "imports_from",
-            "context": "import",
-            "confidence": "EXTRACTED",
-            "source_file": str_path,
-            "source_location": f"L{line}",
-            "weight": 1.0,
-        }
-        # Key the target salt by the resolved target file so a same-basename
-        # cross-extension sibling isn't mis-salted onto the importer (#1814).
-        if resolved_path is not None:
-            edge["target_file"] = str(resolved_path)
+        made = _js_require_import_edge(call, source, importer_nid, str_path, line)
+        if made is None:
+            continue
+        edge, resolved_path = made
         edges.append(edge)
         found = True
 
@@ -13372,6 +13406,14 @@ def _extract_generic(
         if node.type in config.call_types or _ruby_bare_self_send:
             # JS/TS dynamic imports: await import('./foo.js')
             if config.ts_module in ("tree_sitter_javascript", "tree_sitter_typescript"):
+                # #5731: a require() inside a body that is not a declaration's
+                # value (`return require('./a')`, `[require('./a')]`) belongs to
+                # the enclosing callable, like the declared form above.
+                if _js_free_require_call(node, source):
+                    made = _js_require_import_edge(
+                        node, source, caller_nid, str_path, node.start_point[0] + 1)
+                    if made is not None:
+                        edges.append(made[0])
                 if _dynamic_import_js(node, source, caller_nid, str_path,
                                       edges, seen_dyn_import_pairs):
                     # Still recurse into children (import().then(...) may have calls)
@@ -15078,6 +15120,14 @@ def _extract_generic(
                 for ident in _js_dispatch_value_idents(n):
                     _emit_indirect_ref(ident, file_nid, js_module_bound, "collection")
             elif n.type in ("call_expression", "new_expression"):
+                # #5731: a module-level require() outside a declaration
+                # (`[require('./a')]`, `use(require('./a'))`, `require('./a');`)
+                # is as much a dependency of the file as `const a = require(...)`.
+                if _js_free_require_call(n, source):
+                    made = _js_require_import_edge(
+                        n, source, file_nid, str_path, n.start_point[0] + 1)
+                    if made is not None:
+                        edges.append(made[0])
                 # Module-level callback registration is idiomatic in JS — Express
                 # routes (`app.get("/", handler)`), event wiring (`emitter.on("e",
                 # handler)`), `setTimeout(fn)`. Capture identifier args as indirect

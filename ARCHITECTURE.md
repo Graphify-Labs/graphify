@@ -358,6 +358,11 @@ Members match the imported module path, exact label and source line. Lexically s
 spread, computed keys, accessors, duplicate keys and dynamic aliases are not inferred. These files bypass the per-file
 AST cache, so resolving these cross-file calls does not require an AST cache schema bump.
 
+A CommonJS `require('<string>')` is an `imports_from` edge wherever it appears, not only as a declarator's value:
+an array element, a call argument, an object value, an assignment, a bare statement or a return value. At module
+level the edge comes from the file; inside a function body it comes from that callable, as a declared require there
+does. A computed specifier, `require.resolve(...)` and `obj.require(...)` name no known module and give no edge.
+
 
 ## Semantic provenance during file-node folding
 
