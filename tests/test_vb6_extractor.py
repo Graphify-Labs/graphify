@@ -106,3 +106,99 @@ def test_extract_end_to_end_and_ambiguous_bare_call_fails_closed(tmp_path, monke
     edge_triples = {(e["source"], e["target"], e["relation"]) for e in full["edges"]}
     assert (id_by_label["cmdRun_Click"], id_by_label["RunWorker"], "calls") in edge_triples
     assert (id_by_label["cmdRun_Click"], id_by_label["Compute"], "calls") in edge_triples
+
+
+def test_parameterless_procedures_without_parentheses_are_extracted(tmp_path):
+    bas = tmp_path / "NoParens.bas"
+    bas.write_text(
+        'Attribute VB_Name = "NoParens"\n'
+        "Public Sub Entry\n"
+        "    HelperNoArgs\n"
+        "    CalcValue\n"
+        "End Sub\n"
+        "Private Sub HelperNoArgs\n"
+        "End Sub\n"
+        "Public Function CalcValue As Long\n"
+        "    CalcValue = 42\n"
+        "End Function\n",
+        encoding="utf-8",
+    )
+    res = extract_vb6(bas)
+    by_label = {n["label"]: n["id"] for n in res["nodes"]}
+    assert {"Entry", "HelperNoArgs", "CalcValue"}.issubset(by_label)
+    calls = {(e["source"], e["target"]) for e in res["edges"] if e["relation"] == "calls"}
+    assert (by_label["Entry"], by_label["HelperNoArgs"]) in calls
+    assert (by_label["Entry"], by_label["CalcValue"]) in calls
+
+
+def test_incremental_resolve_vb6_calls_indexes_all_nodes(tmp_path):
+    (tmp_path / "UnchangedMod.bas").write_text(
+        'Attribute VB_Name = "UnchangedMod"\n'
+        "Public Sub UnchangedTarget()\n"
+        "End Sub\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "ChangedCaller.bas").write_text(
+        'Attribute VB_Name = "ChangedCaller"\n'
+        "Public Sub DoWork()\n"
+        "    UnchangedMod.UnchangedTarget\n"
+        "End Sub\n",
+        encoding="utf-8",
+    )
+    unchanged_ext = extract_vb6(tmp_path / "UnchangedMod.bas")
+    changed_ext = extract_vb6(tmp_path / "ChangedCaller.bas")
+
+    # Simulate incremental build: only ChangedCaller is in extractions; UnchangedMod is in all_nodes.
+    all_edges: list[dict] = []
+    resolved = resolve_vb6_calls([changed_ext], all_nodes=unchanged_ext["nodes"], all_edges=all_edges)
+    assert len(resolved) == 1
+    target_id = next(n["id"] for n in unchanged_ext["nodes"] if n["label"] == "UnchangedTarget")
+    caller_id = next(n["id"] for n in changed_ext["nodes"] if n["label"] == "DoWork")
+    assert resolved[0]["source"] == caller_id
+    assert resolved[0]["target"] == target_id
+    assert len(all_edges) == 1
+
+
+def test_property_accessor_calls_attributed_to_exact_accessor(tmp_path):
+    (tmp_path / "Audit.bas").write_text(
+        'Attribute VB_Name = "Audit"\n'
+        "Public Sub ReadAudit()\n"
+        "End Sub\n"
+        "Public Sub WriteAudit()\n"
+        "End Sub\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "Wallet.cls").write_text(
+        "VERSION 1.0 CLASS\n"
+        "BEGIN\n"
+        "  MultiUse = -1  'True\n"
+        "END\n"
+        'Attribute VB_Name = "Wallet"\n'
+        "Public Property Get Balance() As Long\n"
+        "    Audit.ReadAudit\n"
+        "End Property\n"
+        "Public Property Let Balance(ByVal v As Long)\n"
+        "    Audit.WriteAudit\n"
+        "End Property\n",
+        encoding="utf-8",
+    )
+    audit_ext = extract_vb6(tmp_path / "Audit.bas")
+    wallet_ext = extract_vb6(tmp_path / "Wallet.cls")
+
+    resolved = resolve_vb6_calls([audit_ext, wallet_ext])
+    prop_get_id = next(
+        n["id"]
+        for n in wallet_ext["nodes"]
+        if n["label"] == "Balance" and n["metadata"]["vb6_kind"] == "property get"
+    )
+    prop_let_id = next(
+        n["id"]
+        for n in wallet_ext["nodes"]
+        if n["label"] == "Balance" and n["metadata"]["vb6_kind"] == "property let"
+    )
+    read_id = next(n["id"] for n in audit_ext["nodes"] if n["label"] == "ReadAudit")
+    write_id = next(n["id"] for n in audit_ext["nodes"] if n["label"] == "WriteAudit")
+    triples = {(e["source"], e["target"]) for e in resolved}
+    assert (prop_get_id, read_id) in triples
+    assert (prop_let_id, write_id) in triples
+    assert (prop_get_id, write_id) not in triples

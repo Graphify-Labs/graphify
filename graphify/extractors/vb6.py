@@ -12,7 +12,8 @@ _BEGIN_FORM_RE = re.compile(r"^\s*Begin\s+(VB\.\w+|\w+\.\w+)\s+(\w+)\s*$", re.IG
 _END_BLOCK_RE = re.compile(r"^\s*End\s*$", re.IGNORECASE)
 _PROC_START_RE = re.compile(
     r"^\s*(?:(Public|Private|Friend)\s+)?(?:Static\s+)?"
-    r"(Sub|Function|Property\s+Get|Property\s+Let|Property\s+Set)\s+([A-Za-z_]\w*)\s*\(",
+    r"(Sub|Function|Property\s+Get|Property\s+Let|Property\s+Set)\s+([A-Za-z_]\w*)"
+    r"(?:\s*\(|\s+As\b|\s*$)",
     re.IGNORECASE,
 )
 _PROC_END_RE = re.compile(r"^\s*End\s+(Sub|Function|Property)\b", re.IGNORECASE)
@@ -257,9 +258,10 @@ def extract_vb6(path: Path) -> dict[str, Any]:
 
     # Phase 2: Collect procedures, declares, and module-level declarations
     local_callables: dict[str, str] = {}
-    proc_bodies: list[tuple[str, str, int, str]] = []
+    proc_bodies: list[tuple[str, str, str, int, str]] = []
     current_proc_id: str | None = None
     current_proc_name: str = ""
+    current_proc_kind: str = ""
     in_type_or_enum = False
 
     for rel_line, stmt_raw in logical_lines:
@@ -274,7 +276,7 @@ def extract_vb6(path: Path) -> dict[str, Any]:
                 lineno,
                 kind="declare",
                 callable_node=True,
-                extra_meta={"lib": lib_name},
+                extra_meta={"lib": lib_name, "module": module_name, "vb6_kind": "declare"},
             )
             add_edge(container_id, decl_id, "contains", lineno)
             local_callables.setdefault(decl_name.lower(), decl_id)
@@ -296,16 +298,17 @@ def extract_vb6(path: Path) -> dict[str, Any]:
             if _PROC_END_RE.match(stmt):
                 current_proc_id = None
                 current_proc_name = ""
+                current_proc_kind = ""
             else:
                 for sub_stmt in stmt.split(":"):
                     sub_stmt = sub_stmt.strip()
                     if sub_stmt:
-                        proc_bodies.append((current_proc_id, current_proc_name, lineno, sub_stmt))
+                        proc_bodies.append((current_proc_id, current_proc_name, current_proc_kind, lineno, sub_stmt))
             continue
 
         m_proc = _PROC_START_RE.match(stmt)
         if m_proc:
-            proc_kind_raw = m_proc.group(2).lower()
+            proc_kind_raw = " ".join(m_proc.group(2).lower().split())
             proc_name = m_proc.group(3)
             kind = "property" if proc_kind_raw.startswith("property") else proc_kind_raw
             proc_id = add_node(
@@ -314,12 +317,13 @@ def extract_vb6(path: Path) -> dict[str, Any]:
                 lineno,
                 kind=kind,
                 callable_node=True,
-                extra_meta={"module": module_name},
+                extra_meta={"module": module_name, "vb6_kind": proc_kind_raw},
             )
             add_edge(container_id, proc_id, "contains", lineno)
             local_callables.setdefault(proc_name.lower(), proc_id)
             current_proc_id = proc_id
             current_proc_name = proc_name
+            current_proc_kind = proc_kind_raw
             continue
 
         m_mod = _MODULE_DECL_RE.match(stmt)
@@ -337,7 +341,7 @@ def extract_vb6(path: Path) -> dict[str, Any]:
                 in_type_or_enum = True
 
     # Phase 3: Extract local calls and defer cross-module calls
-    for proc_id, proc_name, lineno, sub_stmt in proc_bodies:
+    for proc_id, proc_name, proc_kind_raw, lineno, sub_stmt in proc_bodies:
         for target in _extract_call_targets(sub_stmt):
             t_lower = target.lower()
             if "." not in target:
@@ -350,6 +354,7 @@ def extract_vb6(path: Path) -> dict[str, Any]:
             raw_calls.append({
                 "caller_id": proc_id,
                 "caller_name": proc_name,
+                "caller_kind": proc_kind_raw,
                 "target": target,
                 "source_file": source_file,
                 "line": lineno,
@@ -371,21 +376,39 @@ def resolve_vb6_calls(
     """Resolve cross-module VB6 calls, failing closed on ambiguous bare names."""
     qualified_index: dict[tuple[str, str], list[str]] = {}
     bare_index: dict[str, list[str]] = {}
+    indexed_nids: set[str] = set()
+
+    def _index_callable(node: dict[str, Any], mod_name: str | None) -> None:
+        label = node.get("label")
+        nid = node.get("id")
+        if not label or not nid or nid in indexed_nids:
+            return
+        indexed_nids.add(nid)
+        bare_index.setdefault(str(label).lower(), []).append(nid)
+        if mod_name:
+            qualified_index.setdefault((str(mod_name).lower(), str(label).lower()), []).append(nid)
 
     for ext in extractions:
         mod_name = ext.get("vb6_module")
         if not mod_name:
             continue
-        mod_key = str(mod_name).lower()
         for node in ext.get("nodes", []):
-            if not node.get("_callable"):
+            if node.get("_callable"):
+                _index_callable(node, str(mod_name))
+
+    if all_nodes:
+        for node in all_nodes:
+            meta = node.get("metadata") or {}
+            if not isinstance(meta, dict):
                 continue
-            label = node.get("label")
-            nid = node.get("id")
-            if not label or not nid:
-                continue
-            bare_index.setdefault(str(label).lower(), []).append(nid)
-            qualified_index.setdefault((mod_key, str(label).lower()), []).append(nid)
+            mod_name = meta.get("module")
+            is_vb6_callable = bool(node.get("_callable")) or (
+                meta.get("kind") in {"sub", "function", "property", "declare"}
+                and bool(mod_name)
+                and str(node.get("source_file", "")).lower().endswith((".frm", ".bas", ".cls"))
+            )
+            if is_vb6_callable:
+                _index_callable(node, str(mod_name) if mod_name else None)
 
     new_edges: list[dict[str, Any]] = []
     seen: set[tuple[str, str, str]] = {
@@ -394,13 +417,25 @@ def resolve_vb6_calls(
         if isinstance(e, dict) and "source" in e and "target" in e and "relation" in e
     }
     for ext in extractions:
-        local_callers: dict[str, dict[str, Any]] = {}
+        local_callers_by_kind: dict[tuple[str, str], dict[str, Any]] = {}
+        local_callers_by_name: dict[str, dict[str, Any]] = {}
         for node in ext.get("nodes", []):
-            if node.get("_callable") and node.get("label") and node.get("id"):
-                local_callers.setdefault(str(node["label"]).lower(), node)
+            if not (node.get("_callable") and node.get("label") and node.get("id")):
+                continue
+            lname = str(node["label"]).lower()
+            vb6_kind = str((node.get("metadata") or {}).get("vb6_kind", "")).lower()
+            if vb6_kind:
+                local_callers_by_kind.setdefault((lname, vb6_kind), node)
+            local_callers_by_name.setdefault(lname, node)
 
         for call in ext.get("vb6_calls", []):
-            caller_node = local_callers.get(str(call.get("caller_name", "")).lower())
+            cname = str(call.get("caller_name", "")).lower()
+            ckind = str(call.get("caller_kind", "")).lower()
+            caller_node = (
+                local_callers_by_kind.get((cname, ckind))
+                if ckind
+                else None
+            ) or local_callers_by_name.get(cname)
             caller_id = caller_node["id"] if caller_node is not None else call["caller_id"]
             source_file = caller_node.get("source_file", call["source_file"]) if caller_node is not None else call["source_file"]
             target = str(call["target"])
