@@ -639,6 +639,120 @@ def _js_shadowed_importers(
     return [corpus[key] for key in sorted(partners)]
 
 
+_PY_SHADOW_SUFFIXES = frozenset({".py", ".pyi"})
+_PY_IMPORT_STMT_RE = re.compile(r"(?:^|\n)\s*(?:from\b|import\b)")
+
+
+def _has_py_import(source: str) -> bool:
+    try:
+        text = Path(source).read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return False
+    return _PY_IMPORT_STMT_RE.search(text) is not None
+
+
+def _py_shadowed_targets(source: str) -> tuple[set[str], set[str]]:
+    """Existing Python files whose importers may re-resolve when ``source`` is added.
+
+    Returns ``(shadowed_targets, enclosing_inits)`` as POSIX paths in the same
+    coordinate space as ``source``:
+    - ``pkg/mod.py`` (or ``.pyi``): importers of ``pkg/__init__.py``/``.pyi``
+      (``from pkg import mod``, ``from . import mod``) and any sibling ``.py``/``.pyi``.
+    - ``pkg/sub/__init__.py`` (or ``.pyi``): importers of parent
+      ``pkg/__init__.py``/``.pyi`` (``from pkg import sub``), sibling module
+      ``pkg/sub.py``/``.pyi`` shadowed by the new package, and sibling ``__init__.py``/``.pyi``.
+    ``enclosing_inits`` are also checked directly because a package ``__init__.py``
+    containing ``from . import mod`` holds no self-import edge in the stored graph.
+    """
+    path = Path(source)
+    stem = path.stem
+    targets: set[str] = set()
+    enclosing_inits: set[str] = set()
+
+    if stem == "__init__":
+        pkg_dir = path.parent
+        for suffix in _PY_SHADOW_SUFFIXES:
+            sibling_init = (pkg_dir / f"__init__{suffix}").as_posix()
+            if sibling_init != source:
+                targets.add(sibling_init)
+        if pkg_dir.name and pkg_dir.parent != pkg_dir:
+            parent_dir = pkg_dir.parent
+            for suffix in _PY_SHADOW_SUFFIXES:
+                targets.add((parent_dir / f"{pkg_dir.name}{suffix}").as_posix())
+                parent_init = (parent_dir / f"__init__{suffix}").as_posix()
+                targets.add(parent_init)
+                enclosing_inits.add(parent_init)
+    else:
+        for suffix in _PY_SHADOW_SUFFIXES:
+            sibling = path.with_suffix(suffix).as_posix()
+            if sibling != source:
+                targets.add(sibling)
+            parent_init = (path.parent / f"__init__{suffix}").as_posix()
+            targets.add(parent_init)
+            enclosing_inits.add(parent_init)
+
+    return targets, enclosing_inits
+
+
+def _py_shadowed_importers(
+    targets: list[Path],
+    code_files: list[Path],
+    stored_nodes: list[dict],
+    stored_edges: list[dict],
+    identity: "Callable[[str], str | None]",
+    exclude: "set[Path]",
+) -> list[Path]:
+    """Unchanged Python files whose import can now bind to an added module or package."""
+    def _is_py(source: str) -> bool:
+        return Path(source).suffix.lower() in _PY_SHADOW_SUFFIXES
+
+    corpus: dict[str, Path] = {}
+    for path in code_files:
+        absolute = Path(os.path.abspath(path))
+        if absolute in exclude or not absolute.is_file():
+            continue
+        key = identity(str(absolute))
+        if key:
+            corpus[key] = absolute
+
+    node_source: dict[str, str] = {}
+    for node in stored_nodes:
+        nid = node.get("id")
+        source = identity(str(node.get("source_file"))) if node.get("source_file") else None
+        if isinstance(nid, str) and source:
+            node_source[nid] = source
+    stored_sources = set(node_source.values())
+
+    have = {key for p in targets if (key := identity(str(p)))}
+    shadowed_targets: set[str] = set()
+    enclosing_inits: set[str] = set()
+    for source in have - stored_sources:
+        if _is_py(source):
+            t_set, init_set = _py_shadowed_targets(source)
+            shadowed_targets |= t_set
+            enclosing_inits |= init_set
+    if not shadowed_targets:
+        return []
+
+    partners: set[str] = set()
+    for edge in stored_edges:
+        if edge.get("relation") not in _BARREL_IMPORT_RELATIONS:
+            continue
+        owner = identity(str(edge.get("source_file"))) if edge.get("source_file") else None
+        if not owner or owner in have or owner not in corpus or not _is_py(owner):
+            continue
+        target_id = edge.get("target")
+        target = node_source.get(target_id) if isinstance(target_id, str) else None
+        if target and target != owner and target in shadowed_targets:
+            partners.add(owner)
+
+    for init_key in enclosing_inits:
+        if init_key not in have and init_key in corpus and _has_py_import(str(corpus[init_key])):
+            partners.add(init_key)
+
+    return [corpus[key] for key in sorted(partners)]
+
+
 def _incremental_partners(
     targets: list[Path],
     deleted: "set[str]",
@@ -652,10 +766,11 @@ def _incremental_partners(
 
     Chained widening: id-collision partners first, then the importers of any
     deleted or graph-only file (``includes`` partials too), then the importers
-    waiting on a placeholder an added file may satisfy, then the JS/TS
-    importers whose import an added file now resolves instead, then the JS/TS
-    importers of any barrel among the widened set, so a barrel's colliding
-    sibling and a deleted partial's importers are both followed.
+    waiting on a placeholder an added file may satisfy, then the JS/TS and
+    Python importers whose import an added file now resolves or shadows
+    (including package ``__init__.py`` submodules), then the JS/TS importers of
+    any barrel among the widened set, so a barrel's colliding sibling and a
+    deleted partial's importers are both followed.
     """
     nodes = stored_graph.get("nodes", [])
     edges = stored_graph.get("links", stored_graph.get("edges", []))
@@ -675,12 +790,16 @@ def _incremental_partners(
         widened, code_files, nodes, edges, identity, exclude,
     )
     widened = widened + shadowed
+    py_shadowed = _py_shadowed_importers(
+        widened, code_files, nodes, edges, identity, exclude,
+    )
+    widened = widened + py_shadowed
     barrel = _js_barrel_importers(
         widened, deleted, code_files, nodes, edges, identity, exclude,
     )
     seen = {Path(os.path.abspath(p)).as_posix() for p in targets}
     out: list[Path] = []
-    for p in (*collision, *deleted_importers, *added_importers, *shadowed, *barrel):
+    for p in (*collision, *deleted_importers, *added_importers, *shadowed, *py_shadowed, *barrel):
         key = Path(os.path.abspath(p)).as_posix()
         if key not in seen:
             seen.add(key)
