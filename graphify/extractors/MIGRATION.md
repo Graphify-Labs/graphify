@@ -47,6 +47,9 @@ must move first as its own coordinated batch. Pick a bespoke extractor.
 4. **Never import from `graphify.extract` inside this package.** Import
    direction is strictly extract.py -> extractors/. If you need a helper that
    lives in extract.py, classify it (below) and move it.
+   `tests/test_extractors_import_direction.py` enforces this for every module
+   here, including function-local imports; its `ALLOWED_REVERSE_IMPORTS` lists
+   the remaining known exceptions and may only shrink.
 5. **Zero test edits** outside `tests/test_extractors_registry.py`. The
    untouched language tests passing IS the proof of behavior preservation.
 
