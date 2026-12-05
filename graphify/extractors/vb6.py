@@ -58,9 +58,13 @@ _VB6_KEYWORDS = frozenset({
 
 def is_vb6_class_bytes(data: bytes) -> bool:
     """Return True when raw header bytes match a classic VB6 .cls module."""
+    # Ignore C/Apex-style block and line comments so documented Apex .cls files
+    # mentioning VB6 headers are not misrouted to the VB6 extractor.
+    cleaned = re.sub(rb"/\*.*?\*/", b" ", data, flags=re.DOTALL)
+    cleaned = re.sub(rb"(?m)^\s*//.*$", b"", cleaned)
     return (
-        re.search(rb"(?im)^\s*VERSION\s+1\.0\s+CLASS\b", data) is not None
-        and b"Attribute VB_Name" in data
+        re.search(rb"(?im)^\s*VERSION\s+1\.0\s+CLASS\b", cleaned) is not None
+        and re.search(rb'(?im)^\s*Attribute\s+VB_Name\s*=\s*"[^"]+"', cleaned) is not None
     )
 
 
@@ -402,10 +406,13 @@ def resolve_vb6_calls(
             if not isinstance(meta, dict):
                 continue
             mod_name = meta.get("module")
-            is_vb6_callable = bool(node.get("_callable")) or (
-                meta.get("kind") in {"sub", "function", "property", "declare"}
-                and bool(mod_name)
-                and str(node.get("source_file", "")).lower().endswith((".frm", ".bas", ".cls"))
+            source_file_lower = str(node.get("source_file", "")).lower()
+            is_vb6_callable = source_file_lower.endswith((".frm", ".bas", ".cls")) and (
+                "vb6_kind" in meta
+                or (
+                    meta.get("kind") in {"sub", "function", "property", "declare"}
+                    and bool(mod_name)
+                )
             )
             if is_vb6_callable:
                 _index_callable(node, str(mod_name) if mod_name else None)

@@ -6,7 +6,7 @@ from pathlib import Path
 from graphify.detect import classify_file, detect
 from graphify.extract import _get_extractor, extract
 from graphify.extractors.apex import extract_apex
-from graphify.extractors.vb6 import extract_vb6, resolve_vb6_calls
+from graphify.extractors.vb6 import extract_vb6, is_vb6_class_bytes, resolve_vb6_calls
 
 FIXTURES = Path(__file__).parent / "fixtures" / "vb6"
 
@@ -202,3 +202,55 @@ def test_property_accessor_calls_attributed_to_exact_accessor(tmp_path):
     assert (prop_get_id, read_id) in triples
     assert (prop_let_id, write_id) in triples
     assert (prop_get_id, write_id) not in triples
+
+
+def test_apex_cls_with_vb6_header_in_comments_routes_to_apex(tmp_path, monkeypatch):
+    apex_doc = tmp_path / "DocumentedApex.cls"
+    apex_doc.write_text(
+        "/*\n"
+        "VERSION 1.0 CLASS\n"
+        'Attribute VB_Name = "NotActuallyVB6"\n'
+        "*/\n"
+        '// VERSION 1.0 CLASS\n'
+        '// Attribute VB_Name = "StillComment"\n'
+        "public class DocumentedApex {\n"
+        "    public void runBatch() {}\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    assert not is_vb6_class_bytes(apex_doc.read_bytes())
+    monkeypatch.chdir(tmp_path)
+    res = extract([apex_doc])
+    labels = {n["label"] for n in res["nodes"]}
+    assert "DocumentedApex" in labels
+    assert ".runBatch()" in labels
+
+
+def test_resolve_vb6_calls_ignores_non_vb6_callables(tmp_path):
+    caller = tmp_path / "Caller.bas"
+    caller.write_text(
+        'Attribute VB_Name = "Caller"\n'
+        "Public Sub Run()\n"
+        "    SharedHelper\n"
+        "End Sub\n",
+        encoding="utf-8",
+    )
+    caller_ext = extract_vb6(caller)
+    non_vb6_nodes = [
+        {
+            "id": "app_py_sharedhelper",
+            "label": "SharedHelper",
+            "source_file": "app.py",
+            "_callable": True,
+            "metadata": {"kind": "function"},
+        },
+        {
+            "id": "apex_cls_sharedhelper",
+            "label": "SharedHelper",
+            "source_file": "Service.cls",
+            "_callable": True,
+            "metadata": {"kind": "method"},
+        },
+    ]
+    resolved = resolve_vb6_calls([caller_ext], all_nodes=non_vb6_nodes)
+    assert resolved == []
