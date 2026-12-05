@@ -3812,11 +3812,15 @@ def _rebuild_code_inner(
                 # deleted/re-extracted file's edges can never resurrect. Import
                 # edges come too: a TS field inherited from an unchanged file is
                 # typed by that file's imports, as in a full build.
+                # Go `embeds` edges and type-set constraints complete an unchanged
+                # interface's method set, which interface dispatch matches against.
                 for edge in ctx_graph.get("links", ctx_graph.get("edges", [])):
                     if edge.get("relation") not in (
-                        "contains", "method", "inherits", "imports", "imports_from"
+                        "contains", "method", "inherits", "imports", "imports_from",
+                        "embeds",
                     ):
-                        if not (edge.get("relation") == "references" and edge.get("context") == "return_type"):
+                        if not (edge.get("relation") == "references"
+                                and edge.get("context") in ("return_type", "type_constraint")):
                             continue
                     if not _is_ast_tier(edge):
                         continue
@@ -3838,8 +3842,8 @@ def _rebuild_code_inner(
                         context_edge["_cpp_include_proof"] = True
                     if edge.get("relation") == "imports" and isinstance(edge.get("source_location"), str):
                         context_edge["source_location"] = edge["source_location"]
-                    if edge.get("context") == "return_type":
-                        context_edge["context"] = "return_type"
+                    if edge.get("context") in ("return_type", "type_constraint"):
+                        context_edge["context"] = edge["context"]
                     edge_metadata = edge.get("metadata")
                     if (
                         isinstance(edge_metadata, dict)
