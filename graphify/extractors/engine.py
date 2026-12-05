@@ -1,7 +1,9 @@
 """engine — moved verbatim from graphify/extract.py."""
 from __future__ import annotations
 
+from bisect import bisect_left
 from dataclasses import dataclass, field
+import functools
 import hashlib
 import importlib
 import json
@@ -9439,6 +9441,55 @@ def take_python_parse(path_str: str) -> "tuple[bytes, object] | None":
     return stashed[0][1], stashed[0][2]
 
 
+# The node types `walk` in _extract_generic acts on when it reaches them with
+# no enclosing class (parent_class_nid None), beyond a config's import, class
+# and function types. Every other node, walked that way, only walks its
+# children the same way, so a subtree holding none of these types is a no-op.
+# Branches gated on a class (field_definition, enum members) never fire there,
+# and ERROR then behaves as the default recurse. Only JS/TS is listed: their
+# top-level closures (test suites, module factories) make the walk reach most
+# of a file, while elsewhere it stays on declarations. A new walk branch that
+# fires without a class must list its type here.
+_DEFINITION_WALK_TYPES = {
+    "tree_sitter_javascript": frozenset({
+        "expression_statement", "lexical_declaration", "variable_declaration",
+    }),
+    "tree_sitter_typescript": frozenset({
+        "expression_statement", "lexical_declaration", "variable_declaration",
+        "internal_module", "module",
+    }),
+}
+
+
+@functools.cache
+def _definition_walk_query(language, types: frozenset):
+    """A query matching every node of *types*, named or anonymous, in *language*."""
+    from tree_sitter import Query
+
+    patterns = []
+    for name in sorted(types):
+        if language.id_for_node_kind(name, True) is not None:
+            patterns.append(f"({name})")
+        if language.id_for_node_kind(name, False) is not None:
+            patterns.append(f'"{name}"')
+    return Query(language, "[" + " ".join(patterns) + "] @node")
+
+
+def _definition_walk_spans(root, language, types: frozenset) -> tuple[list[int], list[int]]:
+    """Start bytes of every node of *types* under *root*, ascending, with the
+    smallest end byte of any node starting at or after each one."""
+    from tree_sitter import QueryCursor
+
+    captures = QueryCursor(_definition_walk_query(language, types)).captures(root)
+    spans = sorted((n.start_byte, n.end_byte) for n in captures.get("node", ()))
+    starts = [start for start, _ in spans]
+    min_ends = [end for _, end in spans]
+    for i in range(len(min_ends) - 2, -1, -1):
+        if min_ends[i + 1] < min_ends[i]:
+            min_ends[i] = min_ends[i + 1]
+    return starts, min_ends
+
+
 def _extract_generic(
     path: Path, config: LanguageConfig, *, source_override: bytes | None = None,
     scan_root: Path | None = None,
@@ -10026,6 +10077,31 @@ def _extract_generic(
 
     def ts_indexed_callable_property(member: Node) -> bool:
         return _ts_indexed_callable_property(member, source, ts_object_literal_type, config)
+
+    # JS/TS: walking every node in Python was the cost of this pass, while it
+    # acts on few node types. A query finds where they sit, and the default
+    # recurse below skips any subtree that cannot hold one.
+    walk_types = None
+    if config.ts_module in _DEFINITION_WALK_TYPES:
+        walk_types = (config.import_types | config.class_types | config.function_types
+                      | _DEFINITION_WALK_TYPES[config.ts_module])
+        walk_starts, walk_min_ends = _definition_walk_spans(root, tree.language, walk_types)
+
+    def may_hold_walk_type(node) -> bool:
+        """Whether *node*'s byte range may contain a walk_types node."""
+        i = bisect_left(walk_starts, node.start_byte)
+        return i < len(walk_starts) and walk_min_ends[i] <= node.end_byte
+
+    def walk_plain_children(node) -> None:
+        """walk(child, None) for each child of *node*, skipping no-op subtrees.
+
+        A node outside walk_types only recurses, so this stands in for walk on
+        it, one stack frame per level as walk would use."""
+        for child in node.children:
+            if child.type in walk_types:
+                walk(child, parent_class_nid=None)
+            elif may_hold_walk_type(child):
+                walk_plain_children(child)
 
     def walk(node, parent_class_nid: str | None = None) -> None:
         nonlocal ruby_singleton_context_depth
@@ -12839,9 +12915,13 @@ def _extract_generic(
                         walk(child, parent_class_nid=None)
                 return
 
-        # Default: recurse
+        # Default: recurse. The loop stays inline so each walk call sits at the
+        # same stack depth as before, keeping RecursionError on deep files.
         for child in node.children:
-            walk(child, parent_class_nid=None)
+            if walk_types is None or child.type in walk_types:
+                walk(child, parent_class_nid=None)
+            elif may_hold_walk_type(child):
+                walk_plain_children(child)
 
     walk(root)
 
