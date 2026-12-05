@@ -612,6 +612,7 @@ _EDGE_LANG_FAMILY: dict[str, str] = {
     ".dart": "dart", ".sql": "sql",
     ".sh": "shell", ".bash": "shell",
     ".ps1": "powershell", ".psm1": "powershell", ".psd1": "powershell",
+    ".frm": "vb6", ".bas": "vb6",
 }
 
 
@@ -2392,6 +2393,7 @@ def build_from_json(extraction: dict, *, directed: bool = False, root: str | Pat
                     attrs.get("confidence") == "INFERRED"
                     and src_ext and tgt_ext and src_call_fam != tgt_call_fam
                     and not attrs.get("_vbnet_resolved")
+                    and not attrs.get("_vb6_resolved")
                 ):
                     continue
             else:
