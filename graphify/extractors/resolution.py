@@ -5469,6 +5469,9 @@ def _go_import_path_for_file(
         relative_dir = directory.relative_to(module_dir)
     except ValueError:
         return None
+    # A package vendored at `<module>/vendor/<path>` is imported as `<path>`.
+    if relative_dir.parts[:1] == ("vendor",) and len(relative_dir.parts) > 1:
+        return "/".join(relative_dir.parts[1:])
     suffix = relative_dir.as_posix()
     return module_path if suffix == "." else f"{module_path}/{suffix}"
 
