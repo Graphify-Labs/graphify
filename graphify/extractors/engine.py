@@ -3040,6 +3040,74 @@ class _CppStdName(str):
     __slots__ = ()
 
 
+class _CppQualifiedName(str):
+    """A type name written with a project qualifier (`Clock::duration` ->
+    ``duration``, qualifier ``Clock``). The reference keeps its tail as its label;
+    when no local declaration matches, ``ensure_named_node`` gives it a stub
+    carrying the qualifier, and the corpus-wide rewire binds that stub only to a
+    definition whose qualified name ends with ``Clock::duration`` (#5219)."""
+
+    qualifier: str
+
+    def __new__(cls, text: str, qualifier: str) -> "_CppQualifiedName":
+        obj = super().__new__(cls, text)
+        obj.qualifier = qualifier
+        return obj
+
+
+def _cpp_qualified_matches(qualified: str, qualifier: str, name: str) -> bool:
+    """Whether a definition's qualified name `ns::Clock::duration` is what
+    `Clock::duration` names: equal, or ending with it at a `::` boundary."""
+    wanted = f"{qualifier}::{name}"
+    return qualified == wanted or qualified.endswith("::" + wanted)
+
+
+def _cpp_scope_path(scope_node, source: bytes) -> str | None:
+    """`a::b` for the plain identifier scopes of a qualified name; a template scope
+    contributes its base name (`Box<T>::item` -> ``Box``). None for any other form."""
+    if scope_node.type in ("namespace_identifier", "type_identifier"):
+        return _read_text(scope_node, source) or None
+    if scope_node.type == "template_type":
+        base = scope_node.child_by_field_name("name")
+        return (_read_text(base, source) or None) if base is not None else None
+    return None
+
+
+def _cpp_namespace_aliases(root, source: bytes) -> dict[str, str]:
+    """`namespace N = outer::net;` declared anywhere in a file -> ``{"N": "outer::net"}``.
+    An alias bound to different targets within the file is left out: which one a
+    use means depends on scope, so it stays unresolved rather than guessed (#5219)."""
+    found: dict[str, set[str]] = {}
+    stack = [root]
+    while stack:
+        node = stack.pop()
+        if node.type == "namespace_alias_definition":
+            name = node.child_by_field_name("name")
+            target = next((c for c in node.named_children
+                           if c.start_byte > name.end_byte and c.type in (
+                               "namespace_identifier", "nested_namespace_specifier")),
+                          None) if name is not None else None
+            if name is not None and target is not None:
+                text = re.sub(r"\s+", "", _read_text(target, source)).lstrip(":")
+                if text:
+                    found.setdefault(_read_text(name, source), set()).add(text)
+            continue
+        stack.extend(node.children)
+    return {alias: next(iter(targets)) for alias, targets in found.items() if len(targets) == 1}
+
+
+def _cpp_expand_namespace_alias(qualifier: str, aliases: dict[str, str]) -> str:
+    """`N::sub` with ``N`` an alias of ``outer::net`` -> ``outer::net::sub``. Chained
+    aliases expand in turn; a cycle stops after a bounded number of steps."""
+    for _ in range(8):
+        head, sep, rest = qualifier.partition("::")
+        target = aliases.get(head)
+        if target is None:
+            break
+        qualifier = target + sep + rest
+    return qualifier
+
+
 def _cpp_collect_type_refs(node, source: bytes, generic: bool, out: list[tuple[str, str]],
                            skip: frozenset[str] | None = None,
                            dialect_quals: frozenset[str] = frozenset()) -> None:
@@ -3091,6 +3159,34 @@ def _cpp_collect_type_refs(node, source: bytes, generic: bool, out: list[tuple[s
                         if c.is_named:
                             _cpp_collect_type_refs(c, source, True, out, skip, dialect_quals)
             return
+        # `Clock::duration`, `net::Conn`, `a::b::C<int>`: keep the written
+        # qualifier with the tail, so a bare-name match elsewhere in the corpus
+        # (a field `duration` in an unrelated struct) cannot claim it (#5219).
+        scopes: list[str] = []
+        while scope_node is not None and name_node is not None:
+            part = _cpp_scope_path(scope_node, source)
+            if part is None or part in skip:
+                scopes = []
+                break
+            scopes.append(part)
+            if name_node.type != "qualified_identifier":
+                break
+            scope_node = name_node.child_by_field_name("scope")
+            name_node = name_node.child_by_field_name("name")
+        if scopes and name_node is not None and name_node.type in ("type_identifier", "template_type"):
+            role = "generic_arg" if generic else "type"
+            qualifier = "::".join(scopes)
+            base = name_node if name_node.type == "type_identifier" else name_node.child_by_field_name("name")
+            text = _read_text(base, source) if base is not None else ""
+            if text and text not in dialect_quals:
+                out.append((_CppQualifiedName(text, qualifier), role))
+            args_node = name_node.child_by_field_name("arguments") if name_node.type == "template_type" else None
+            if args_node is not None:
+                for c in args_node.children:
+                    if c.is_named:
+                        _cpp_collect_type_refs(c, source, True, out, skip, dialect_quals)
+            return
+        name_node = node.child_by_field_name("name")
         if name_node is not None:
             _cpp_collect_type_refs(name_node, source, generic, out, skip, dialect_quals)
         return
@@ -3703,7 +3799,9 @@ def _lexical_call_target(
         cls = method_owner.get(outer, outer) if outer else None
     return label_to_nid.get(callee)
 
-def _python_local_bound_names(func_def_node, source: bytes) -> set[str]:
+def _python_local_bound_names(
+    func_def_node, source: bytes, *, comprehension_targets: bool = True
+) -> set[str]:
     """Names bound LOCALLY inside a Python function: parameters plus assignment,
     `for`, `with ... as`, and comprehension targets.
 
@@ -3712,9 +3810,14 @@ def _python_local_bound_names(func_def_node, source: bytes) -> set[str]:
     level function/class that happens to share the name. Nested `function_definition`
     and `class_definition` subtrees are NOT descended into: their bindings belong
     to a different scope.
+
+    `comprehension_targets=False` leaves out comprehension `for` targets, which
+    Python binds in the comprehension's own scope: a function nested in this one
+    does not see them (#5658).
     """
     bound: set[str] = set()
     bound |= _python_param_names(func_def_node.child_by_field_name("parameters"), source)
+    loop_types = ("for_statement", "for_in_clause") if comprehension_targets else ("for_statement",)
 
     def walk(n) -> None:
         for child in n.children:
@@ -3725,7 +3828,7 @@ def _python_local_bound_names(func_def_node, source: bytes) -> set[str]:
                 _python_collect_assignment_targets(
                     child.child_by_field_name("left"), source, bound
                 )
-            elif t in ("for_statement", "for_in_clause"):
+            elif t in loop_types:
                 _python_collect_assignment_targets(
                     child.child_by_field_name("left"), source, bound
                 )
@@ -3746,6 +3849,28 @@ def _python_local_bound_names(func_def_node, source: bytes) -> set[str]:
     if body is not None:
         walk(body)
     return bound
+
+
+def _python_global_names(func_def_node, source: bytes) -> set[str]:
+    """Names a Python function declares `global` (not in nested scopes)."""
+    names: set[str] = set()
+
+    def walk(n) -> None:
+        for child in n.children:
+            t = child.type
+            if t in ("function_definition", "class_definition", "lambda"):
+                continue
+            if t == "global_statement":
+                names.update(
+                    _read_text(c, source) for c in child.children if c.type == "identifier"
+                )
+                continue
+            walk(child)
+
+    body = func_def_node.child_by_field_name("body")
+    if body is not None:
+        walk(body)
+    return names
 
 def _python_module_bound_names(root, source: bytes) -> set[str]:
     """Names rebound by assignment at MODULE scope (top-level `x = ...`, `for`, walrus).
@@ -6656,6 +6781,71 @@ def _js_require_resolves_locally(value_node, source: bytes, str_path: str) -> bo
     return resolved is not None and resolved[1] is not None
 
 
+def _js_require_import_edge(call, source: bytes, importer_nid: str, str_path: str, line: int):
+    """The `imports_from` edge for a `require('<string>')` call, with the
+    resolved target path (None when unresolved), or None when the call has no
+    string-literal specifier or the specifier cannot be resolved at all."""
+    args = call.child_by_field_name("arguments")
+    if args is None:
+        return None
+    raw = None
+    for arg in args.children:
+        if arg.type == "string":
+            raw = _read_text(arg, source).strip("'\"` ")
+            break
+    if not raw:
+        return None
+    resolved = _resolve_js_import_target(raw, str_path)
+    if resolved is None:
+        return None
+    tgt_nid, resolved_path = resolved
+    # A relative specifier with no file behind it resolves to the attempted
+    # absolute path. Minting an id from that bakes the checkout location
+    # (and the OS username) into the graph, so treat it as unresolved, the
+    # same as static imports do (#2457).
+    if resolved_path is not None and not resolved_path.is_file():
+        tgt_nid = _make_id("ref", raw)
+        resolved_path = None
+    edge = {
+        "source": importer_nid,
+        "target": tgt_nid,
+        "relation": "imports_from",
+        "context": "import",
+        "confidence": "EXTRACTED",
+        "source_file": str_path,
+        "source_location": f"L{line}",
+        "weight": 1.0,
+    }
+    # Key the target salt by the resolved target file so a same-basename
+    # cross-extension sibling isn't mis-salted onto the importer (#1814).
+    if resolved_path is not None:
+        edge["target_file"] = str(resolved_path)
+    return edge, resolved_path
+
+
+def _js_free_require_call(node, source: bytes) -> bool:
+    """True for a `require(...)` call that `_require_imports_js` does not see:
+    one that is not the value of a `const`/`let`/`var` declarator (optionally
+    under `.x` accessors), e.g. an array element, a call argument, an object
+    value, an assignment's right side or a bare statement (#5731)."""
+    if node.type != "call_expression":
+        return False
+    fn = node.child_by_field_name("function")
+    if fn is None or fn.type != "identifier" or _read_text(fn, source) != "require":
+        return False
+    top = node
+    while (top.parent is not None and top.parent.type == "member_expression"
+           and top.parent.child_by_field_name("object") == top):
+        top = top.parent
+    decl = top.parent
+    return not (
+        decl is not None and decl.type == "variable_declarator"
+        and decl.child_by_field_name("value") == top
+        and decl.parent is not None
+        and decl.parent.type in ("lexical_declaration", "variable_declaration")
+    )
+
+
 def _require_imports_js(node, source: bytes, importer_nid: str, stem: str, edges: list, str_path: str) -> bool:
     """Detect CommonJS require imports inside lexical_declaration / variable_declaration.
 
@@ -6679,42 +6869,11 @@ def _require_imports_js(node, source: bytes, importer_nid: str, stem: str, edges
         fn = call.child_by_field_name("function")
         if fn is None or _read_text(fn, source) != "require":
             continue
-        args = call.child_by_field_name("arguments")
-        if args is None:
-            continue
-        raw = None
-        for arg in args.children:
-            if arg.type == "string":
-                raw = _read_text(arg, source).strip("'\"` ")
-                break
-        if not raw:
-            continue
-        resolved = _resolve_js_import_target(raw, str_path)
-        if resolved is None:
-            continue
-        tgt_nid, resolved_path = resolved
-        # A relative specifier with no file behind it resolves to the attempted
-        # absolute path. Minting an id from that bakes the checkout location
-        # (and the OS username) into the graph, so treat it as unresolved, the
-        # same as static imports do (#2457).
-        if resolved_path is not None and not resolved_path.is_file():
-            tgt_nid = _make_id("ref", raw)
-            resolved_path = None
         line = node.start_point[0] + 1
-        edge = {
-            "source": importer_nid,
-            "target": tgt_nid,
-            "relation": "imports_from",
-            "context": "import",
-            "confidence": "EXTRACTED",
-            "source_file": str_path,
-            "source_location": f"L{line}",
-            "weight": 1.0,
-        }
-        # Key the target salt by the resolved target file so a same-basename
-        # cross-extension sibling isn't mis-salted onto the importer (#1814).
-        if resolved_path is not None:
-            edge["target_file"] = str(resolved_path)
+        made = _js_require_import_edge(call, source, importer_nid, str_path, line)
+        if made is None:
+            continue
+        edge, resolved_path = made
         edges.append(edge)
         found = True
 
@@ -8037,7 +8196,7 @@ def _cpp_alias_names(node, source: bytes) -> list[str]:
 def _cpp_extra_walk(node, source: bytes, file_nid: str, stem: str, str_path: str,
                     nodes: list, edges: list, seen_ids: set, function_bodies: list,
                     parent_class_nid: str | None, add_node_fn, add_edge_fn,
-                    decl_node_fn=None) -> bool:
+                    decl_node_fn=None, qualify_fn=None) -> bool:
     """Emit a node per C++ enumerator with a case_of edge. Returns True if handled.
 
     An `enum` / `enum class` is now a class-like container, so its body
@@ -8052,6 +8211,9 @@ def _cpp_extra_walk(node, source: bytes, file_nid: str, stem: str, str_path: str
     the walk goes on, so a typedef'd struct body still gets its own node.
     C++ never populates namespace_stack, so the id is the one
     ensure_named_node looks up for a name declared in this file.
+    qualify_fn, when given, records the alias's written qualified name
+    (`Clock::duration` for `namespace Clock { using duration = ...; }`), so a
+    qualified reference in another file can bind to it (#5219).
     """
     if node.type in ("alias_declaration", "type_definition"):
         line = node.start_point[0] + 1
@@ -8067,6 +8229,8 @@ def _cpp_extra_walk(node, source: bytes, file_nid: str, stem: str, str_path: str
                 add_node_fn(alias_nid, alias_name, line)
             if len(seen_ids) > known:
                 add_edge_fn(file_nid, alias_nid, "contains", line)
+            if qualify_fn is not None:
+                qualify_fn(alias_nid, _cpp_qualified_name(node, alias_name, source))
         return False
     if node.type == "enumerator" and parent_class_nid:
         name_node = node.child_by_field_name("name")
@@ -9602,7 +9766,21 @@ def _extract_generic(
             edge["metadata"] = sanitize_metadata(metadata)
         edges.append(edge)
 
+    cpp_namespace_aliases: dict[str, str] | None = None
+
     def ensure_named_node(name: str, line: int) -> str:
+        nonlocal cpp_namespace_aliases
+        if isinstance(name, _CppQualifiedName):
+            # `namespace N = outer::net; N::Conn` names `outer::net::Conn`: the
+            # qualifier the reference keeps is the one the alias stands for, so
+            # it can bind to that definition (#5219).
+            if cpp_namespace_aliases is None:
+                cpp_namespace_aliases = _cpp_namespace_aliases(root, source)
+            expanded = _cpp_expand_namespace_alias(name.qualifier, cpp_namespace_aliases)
+            if expanded == "std" or expanded.startswith("std::"):
+                name = _CppStdName(str(name))
+            elif expanded != name.qualifier:
+                name = _CppQualifiedName(str(name), expanded)
         if isinstance(name, _CppStdName):
             # A `std::`-qualified C++ type is the standard library's, not a name
             # this file or the corpus declares: its own stub, which the rewire
@@ -9622,8 +9800,38 @@ def _extract_generic(
                 })
             return std_nid
         declared = decl_registry.lookup(name)
+        if declared is not None and isinstance(name, _CppQualifiedName):
+            # A local declaration of the same tail under another qualifier
+            # (`a::duration` for `Clock::duration`) is not this type (#5219).
+            known = cpp_qualified_names.get(declared)
+            if known and not _cpp_qualified_matches(known, name.qualifier, str(name)):
+                declared = None
         if declared is not None:
             return declared
+        if isinstance(name, _CppQualifiedName):
+            # Not declared in this file: a stub of its own that remembers the
+            # qualifier, so the rewire only binds it to `...::Clock::duration`,
+            # never to an unrelated bare `duration` (#5219).
+            # The slug alone folds `::`, `_` and case (`a::b::X`, `a_b::X` and
+            # `A::B::x` all slug alike), so a digest of the exact written path
+            # keeps each qualified name on a stub of its own.
+            exact = f"{name.qualifier}::{name}"
+            q_nid = _make_id(
+                "cpp_qualified", name.qualifier.replace("::", "_"), str(name),
+                hashlib.sha1(exact.encode("utf-8")).hexdigest()[:8],
+            )
+            if q_nid not in seen_ids:
+                seen_ids.add(q_nid)
+                nodes.append({
+                    "id": q_nid,
+                    "label": str(name),
+                    "file_type": "code",
+                    "source_file": "",
+                    "source_location": "",
+                    "origin_file": str_path,
+                    "_cpp_qualifier": name.qualifier,
+                })
+            return q_nid
         nid = _make_id(stem, ".".join(namespace_stack), name)
         if config.ts_module == "tree_sitter_c_sharp":
             nid = _underscore_salted_nid(nid, name, csharp_type_groups)
@@ -9681,6 +9889,13 @@ def _extract_generic(
         resolved = decl_registry.resolve(nid, name, kind, seen_ids)
         add_node(resolved, label, line, **kwargs)
         return resolved
+
+    def cpp_record_qualified(nid: str, qualified: str) -> None:
+        # Two declarations folding onto one id under different qualifiers
+        # leave it unknown (""), which matches no qualified reference.
+        cpp_qualified_names[nid] = (
+            qualified if cpp_qualified_names.get(nid, qualified) == qualified else ""
+        )
     if not source:
         # #4041: a zero-byte file has no line 1. Keep the node (an empty
         # __init__.py is still a module others import) but leave it unanchored.
@@ -12471,7 +12686,8 @@ def _extract_generic(
             if _cpp_extra_walk(node, source, file_nid, stem, str_path,
                                nodes, edges, seen_ids, function_bodies,
                                parent_class_nid, add_node, add_edge,
-                               decl_node_fn=decl_node):
+                               decl_node_fn=decl_node,
+                               qualify_fn=cpp_record_qualified):
                 return
 
         if config.ts_module == "tree_sitter_ruby":
@@ -13219,6 +13435,14 @@ def _extract_generic(
         if node.type in config.call_types or _ruby_bare_self_send:
             # JS/TS dynamic imports: await import('./foo.js')
             if config.ts_module in ("tree_sitter_javascript", "tree_sitter_typescript"):
+                # #5731: a require() inside a body that is not a declaration's
+                # value (`return require('./a')`, `[require('./a')]`) belongs to
+                # the enclosing callable, like the declared form above.
+                if _js_free_require_call(node, source):
+                    made = _js_require_import_edge(
+                        node, source, caller_nid, str_path, node.start_point[0] + 1)
+                    if made is not None:
+                        edges.append(made[0])
                 if _dynamic_import_js(node, source, caller_nid, str_path,
                                       edges, seen_dyn_import_pairs):
                     # Still recurse into children (import().then(...) may have calls)
@@ -14846,13 +15070,73 @@ def _extract_generic(
             closure = body.parent
             if closure is not None:
                 closure_locals_by_body[id(body)] = _js_enclosing_bound_names(closure, source)
+    # Python: a nested function sees its enclosing functions' parameters and
+    # locals (LEGB). Without them a captured variable (`source` bound in
+    # `extract_file`, read in its nested `walk`) passed as an argument reads
+    # as a free name and binds to any same-named function in the corpus
+    # (#5658). Class scopes are skipped, as Python skips them. Walking outward,
+    # a name a nearer scope imports or defines with `def` hides the same name
+    # further out (`def outer(h): def inner(): from lib import h; h()` still
+    # calls lib's h), and a nested def is not a variable binding here
+    # (`_python_local_bound_names` stops at it), so it still resolves through
+    # the lexical scope map. A name a scope declares `global` names the module
+    # binding, so it hides the same name further out, and a comprehension
+    # target is bound in the comprehension, not visible to a nested function.
+    python_enclosing_locals: dict[str, frozenset[str]] = {}
+    if config.ts_module == "tree_sitter_python":
+        python_body_by_nid = {nid: body for nid, body in function_bodies}
+
+        def _python_scope_func(scope_nid: str):
+            func = getattr(python_body_by_nid.get(scope_nid), "parent", None)
+            return func if func is not None and func.type == "function_definition" else None
+
+        python_claims_cache: dict[str, frozenset[str]] = {}
+        python_visible_cache: dict[str, frozenset[str]] = {}
+
+        def _python_scope_claims(scope_nid: str) -> frozenset[str]:
+            if scope_nid not in python_claims_cache:
+                claims = set(lexical_nids_by_scope.get(scope_nid, {}))
+                func = _python_scope_func(scope_nid)
+                if func is not None:
+                    claims |= _python_local_import_names(func, source)
+                    claims |= _python_global_names(func, source)
+                python_claims_cache[scope_nid] = frozenset(claims)
+            return python_claims_cache[scope_nid]
+
+        def _python_visible_locals(scope_nid: str) -> frozenset[str]:
+            if scope_nid not in python_visible_cache:
+                func = _python_scope_func(scope_nid)
+                if func is None:
+                    visible = frozenset(local_bound_names.get(scope_nid, frozenset()))
+                else:
+                    visible = frozenset(
+                        _python_local_bound_names(func, source, comprehension_targets=False)
+                        - _python_global_names(func, source)
+                    )
+                python_visible_cache[scope_nid] = visible
+            return python_visible_cache[scope_nid]
+
+        for caller_nid, _body in function_bodies:
+            bound: set[str] = set()
+            claimed = set(_python_scope_claims(caller_nid))
+            seen_scopes = {caller_nid}
+            scope = scope_parents.get(caller_nid)
+            while scope and scope not in seen_scopes:
+                seen_scopes.add(scope)
+                scope_locals = _python_visible_locals(scope)
+                bound |= scope_locals - claimed
+                claimed |= scope_locals | _python_scope_claims(scope)
+                scope = scope_parents.get(scope)
+            if bound:
+                python_enclosing_locals[caller_nid] = frozenset(bound)
     for caller_nid, body_node in function_bodies:
         walk_calls(
             body_node,
             caller_nid,
             receiver_types_by_body.get(id(body_node)),
             frozenset(closure_locals_by_body.get(id(body_node), ()))
-            | frozenset(java_local_names_by_body.get(id(body_node), ())),
+            | frozenset(java_local_names_by_body.get(id(body_node), ()))
+            | python_enclosing_locals.get(caller_nid, frozenset()),
         )
 
     # #1356: walk property/field initializers (collected above). walk_calls
@@ -14925,6 +15209,14 @@ def _extract_generic(
                 for ident in _js_dispatch_value_idents(n):
                     _emit_indirect_ref(ident, file_nid, js_module_bound, "collection")
             elif n.type in ("call_expression", "new_expression"):
+                # #5731: a module-level require() outside a declaration
+                # (`[require('./a')]`, `use(require('./a'))`, `require('./a');`)
+                # is as much a dependency of the file as `const a = require(...)`.
+                if _js_free_require_call(n, source):
+                    made = _js_require_import_edge(
+                        n, source, file_nid, str_path, n.start_point[0] + 1)
+                    if made is not None:
+                        edges.append(made[0])
                 # Module-level callback registration is idiomatic in JS — Express
                 # routes (`app.get("/", handler)`), event wiring (`emitter.on("e",
                 # handler)`), `setTimeout(fn)`. Capture identifier args as indirect
@@ -15037,6 +15329,12 @@ def _extract_generic(
                     })
             for entry in result.get("member_field_tables", []):
                 entry["namespace"] = _pkg
+    if cpp_qualified_names:
+        # The qualified identity rides on every node that has one, callable or
+        # not: a namespace-scope alias is a type, never a callable (#5219).
+        for n in nodes:
+            if n["id"] in cpp_qualified_names:
+                n["_cpp_qualified"] = cpp_qualified_names[n["id"]]
     if callable_def_nids:
         # Mark function / method / class defs with a `_callable` attribute so the
         # cross-file indirect_call pass can resolve a by-name callback only to a real
@@ -15045,8 +15343,6 @@ def _extract_generic(
         # id set would go stale and silently drop every cross-file indirect edge when
         # ids are relativized (#1566 regression). Stripped before output, like origin_file.
         for n in nodes:
-            if n["id"] in cpp_qualified_names:
-                n["_cpp_qualified"] = cpp_qualified_names[n["id"]]
             if n["id"] in callable_def_nids:
                 n["_callable"] = True
                 if n["id"] in callable_class_nids:

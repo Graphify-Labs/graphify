@@ -1606,19 +1606,26 @@ alwaysApply: true
 
 This project has a graphify knowledge graph at graphify-out/.
 
-**MANDATORY: Before using Read, Grep, Glob, or Bash to explore the codebase, you MUST run graphify first:**
-- `graphify query "<question>"` — scoped subgraph for any codebase or architecture question
-- `graphify path "<A>" "<B>"` — dependency path between two symbols
-- `graphify explain "<concept>"` — all nodes related to a concept
+**When `graphify-out/graph.json` exists, use the graph before exploring the codebase with Read, Grep, Glob, or Bash.** This applies to YOU and to every subagent you spawn; include this rule explicitly in every subagent prompt that involves code exploration.
 
-This applies to YOU and to every subagent you spawn. Include this rule explicitly in every subagent prompt that involves code exploration. Do not skip graphify because files are "already known" or because you are executing a plan — the graph surfaces cross-file dependencies and INFERRED edges that grep and Read cannot find.
+For a precise structural lookup, run a terse command — each prints a few `file:line` lines (tens of tokens), like rg:
+- `graphify def NAME` — where NAME is defined
+- `graphify callers NAME` / `graphify callees NAME` — call sites into / out of NAME (add `--depth 3` for callers of callers)
+- `graphify chain FROM TO` — the call path from FROM down to TO
+- `graphify importers FILE` — files that import it
+- `graphify tests NAME` — test files that exercise NAME
+- `graphify outline FILE` — a file's symbols with line numbers
+
+`graphify callers` already runs an rg cross-check, so do not grep again to confirm it.
+
+For a broad question about how a feature spans many files, run `graphify query "<question>"` (or `graphify path "<A>" "<B>"` / `graphify explain "<concept>"`) — it returns a scoped subgraph. Then read only the lines these commands point to.
 
 Only use Read/Grep/Glob directly when:
-1. graphify has already oriented you and you need to modify or debug specific lines
-2. `graphify-out/graph.json` does not exist yet
+1. `graphify-out/graph.json` does not exist yet
+2. you are reading the specific lines graphify pointed you to, or searching for literal strings, config values, or comments
 
 - If `graphify-out/wiki/index.md` exists, navigate it instead of reading raw files
-- Read `graphify-out/GRAPH_REPORT.md` only for broad architecture review when query/path/explain do not surface enough context
+- Read `graphify-out/GRAPH_REPORT.md` only for broad architecture review when the commands above do not surface enough context
 - After modifying code files, run `graphify update .` to keep the graph current (AST-only, no API cost)
 """
 def _cursor_install(project_dir: Path) -> None:
@@ -1653,7 +1660,7 @@ _DEVIN_RULES = """\
 This project has a graphify knowledge graph at graphify-out/.
 
 Rules:
-- For codebase or architecture questions, when `graphify-out/graph.json` exists, first run `graphify query "<question>"` (or `graphify path "<A>" "<B>"` / `graphify explain "<concept>"`). These return a scoped subgraph, usually much smaller than `GRAPH_REPORT.md` or raw grep output.
+- When `graphify-out/graph.json` exists, use the graph for codebase or architecture questions. For a precise structural lookup, run a terse `file:line` command — `graphify def NAME`, `graphify callers NAME` / `graphify callees NAME` (add `--depth 3` for callers of callers), `graphify chain FROM TO`, `graphify importers FILE`, `graphify tests NAME`, or `graphify outline FILE`; `graphify callers` already cross-checks with rg, so do not grep again to confirm. For a broad question about how a feature spans files, run `graphify query "<question>"` (or `graphify path "<A>" "<B>"` / `graphify explain "<concept>"`). These return a scoped subgraph, usually much smaller than `GRAPH_REPORT.md` or raw grep output.
 - If graphify-out/wiki/index.md exists, navigate it instead of reading raw files
 - Read graphify-out/GRAPH_REPORT.md only for broad architecture review or when query/path/explain do not surface enough context
 - After modifying code files in this session, run `graphify update .` to keep the graph current (AST-only, no API cost)

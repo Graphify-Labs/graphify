@@ -903,10 +903,19 @@ def graph_diff(G_old: nx.Graph, G_new: nx.Graph) -> dict:
             return (u, v, rel)
         return (v, u, rel)
 
+    def _edge_endpoints(u, v, data: dict) -> tuple:
+        raw_src = data.get("_src")
+        raw_tgt = data.get("_tgt")
+        src = u if raw_src is None or raw_src == "" else raw_src
+        tgt = v if raw_tgt is None or raw_tgt == "" else raw_tgt
+        return src, tgt
+
     def edge_dir(data: dict) -> tuple | None:
         # Stored direction of an undirected edge (build_from_json, load_node_link_graph).
-        if "_src" in data and "_tgt" in data:
-            return (data["_src"], data["_tgt"])
+        src = data.get("_src")
+        tgt = data.get("_tgt")
+        if src is not None and src != "" and tgt is not None and tgt != "":
+            return (src, tgt)
         return None
 
     def _collect_edges(G: nx.Graph) -> tuple[dict[tuple, tuple | None], dict[tuple, list[tuple]]]:
@@ -935,8 +944,8 @@ def graph_diff(G_old: nx.Graph, G_new: nx.Graph) -> dict:
 
     new_edges_list = [
         {
-            "source": d.get("_src", u),
-            "target": d.get("_tgt", v),
+            "source": _edge_endpoints(u, v, d)[0],
+            "target": _edge_endpoints(u, v, d)[1],
             "relation": d.get("relation", ""),
             "confidence": d.get("confidence", ""),
         }
@@ -946,8 +955,8 @@ def graph_diff(G_old: nx.Graph, G_new: nx.Graph) -> dict:
 
     removed_edges_list = [
         {
-            "source": d.get("_src", u),
-            "target": d.get("_tgt", v),
+            "source": _edge_endpoints(u, v, d)[0],
+            "target": _edge_endpoints(u, v, d)[1],
             "relation": d.get("relation", ""),
             "confidence": d.get("confidence", ""),
         }

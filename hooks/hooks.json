@@ -6,7 +6,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "uvx --from graphifyy[sql,mcp]==0.9.126 graphify hook-guard search",
+            "command": "uvx --from graphifyy[sql,mcp]==0.9.127 graphify hook-guard search",
             "timeout": 10
           }
         ]
@@ -16,7 +16,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "uvx --from graphifyy[sql,mcp]==0.9.126 graphify hook-guard read",
+            "command": "uvx --from graphifyy[sql,mcp]==0.9.127 graphify hook-guard read",
             "timeout": 10
           }
         ]
@@ -28,7 +28,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "uvx --from graphifyy[sql,mcp]==0.9.126 graphify hook-guard compact",
+            "command": "uvx --from graphifyy[sql,mcp]==0.9.127 graphify hook-guard compact",
             "timeout": 10
           }
         ]
