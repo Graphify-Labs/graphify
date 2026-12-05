@@ -741,15 +741,28 @@ def cmd_tests(graph: TerseGraph, name: str, out, err) -> int:
 def cmd_outline(graph: TerseGraph, target: str, out, err) -> int:
     bn = _basename(target)
     wanted = {target, bn, bn.rsplit(".", 1)[0]}
+    source_files: set[str] = set()
+    target_path = target.replace("\\", "/")
+    if "/" in target_path.strip("/"):
+        # A path names one file: by basename, `web/x/index.ts` would merge in
+        # every other index.ts's symbols.
+        target_path = posixpath.normpath(target_path).lstrip("/")
+        source_files = {
+            str(n.get("source_file") or "")
+            for n in graph.nodes.values()
+            if _path_matches(str(n.get("source_file") or ""), target_path)
+        }
+        if not source_files:
+            print(f"not found: no file matching '{target}'", file=err)
+            return EXIT_NOT_FOUND
     # Find the file node to resolve its canonical source_file string.
-    file_nodes = [
+    file_nodes = [] if source_files else [
         n
         for n in graph.nodes.values()
         if {str(n.get("label") or ""), _basename(str(n.get("source_file") or ""))}
         & wanted
     ]
     # Resolve the target source_file path the outline is about.
-    source_files: set[str] = set()
     for n in file_nodes:
         sf = str(n.get("source_file") or "")
         if _basename(sf) in wanted or str(n.get("label") or "") in wanted:
@@ -775,8 +788,11 @@ def cmd_outline(graph: TerseGraph, target: str, out, err) -> int:
         if n.get("file_type") in _NON_SYMBOL_FILE_TYPES:
             continue  # prose/evidence node, not a symbol
         label = str(n.get("label") or "")
-        if label == _basename(sf):
-            continue  # the file node, not a symbol
+        sf_posix = sf.replace("\\", "/")
+        if label in (_basename(sf), sf_posix) or sf_posix.endswith("/" + label):
+            # The file node, not a symbol. Same-named files get a disambiguated
+            # label (`x/index.ts`), which a basename comparison misses.
+            continue
         line = _loc_to_int(n.get("source_location")) or 0
         nid = str(n.get("id"))
         if nid in seen:

@@ -533,3 +533,34 @@ def test_importers_basename_target_still_matches_every_file(two_index_graph):
 def test_importers_unknown_path_not_found(two_index_graph):
     code, out, err = run("importers", "web/z/index.ts", graph=two_index_graph)
     assert code == terse.EXIT_NOT_FOUND
+
+
+def _relabel_file_nodes(graph_path: str) -> None:
+    """Give the two index.ts file nodes the disambiguated labels the extractor
+    writes for same-named files (`x/index.ts`, `y/index.ts`)."""
+    gp = Path(graph_path)
+    g = json.loads(gp.read_text(encoding="utf-8"))
+    for n in g["nodes"]:
+        if n["id"] in ("web_x_index", "web_y_index"):
+            n["label"] = n["source_file"].split("/", 1)[1]
+    gp.write_text(json.dumps(g), encoding="utf-8")
+
+
+@pytest.mark.parametrize("target", ["web/x/index.ts", "./web/x/index.ts", "x/index.ts"])
+def test_outline_path_target_lists_only_that_file(two_index_graph, target):
+    _relabel_file_nodes(two_index_graph)
+    code, out, err = run("outline", target, graph=two_index_graph)
+    assert code == terse.EXIT_OK, err
+    assert out.strip().splitlines() == ["web/x/index.ts:1  X"]
+
+
+def test_outline_basename_target_still_lists_every_file(two_index_graph):
+    _relabel_file_nodes(two_index_graph)
+    code, out, err = run("outline", "index.ts", graph=two_index_graph)
+    assert code == terse.EXIT_OK
+    assert out.strip().splitlines() == ["web/x/index.ts:1  X", "web/y/index.ts:1  Y"]
+
+
+def test_outline_unknown_path_not_found(two_index_graph):
+    code, out, err = run("outline", "web/z/index.ts", graph=two_index_graph)
+    assert code == terse.EXIT_NOT_FOUND
