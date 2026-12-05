@@ -142,6 +142,13 @@ _DEFAULT_NUDGE_GRAPH = "graphify-out/graph.json"
 EXIT_AMBIGUOUS = 3
 EXIT_NOT_FOUND = 4
 
+# Terse `file:line` lookup subcommands handled by graphify/terse.py (dispatched
+# at the end of dispatch_command). Kept as a module constant so the dispatcher
+# and any future caller agree on the set.
+_TERSE_COMMANDS = frozenset(
+    {"def", "callers", "callees", "chain", "importers", "tests", "outline"}
+)
+
 
 def _nudge_for_out(nudge: str) -> str:
     """Name the effective graph.json in a hook-guard reminder (#4040).
@@ -6560,6 +6567,14 @@ def dispatch_command(cmd: str) -> None:
         from graphify.paths import write_json_atomic as _wja
         _wja(out_path2, merged2, ensure_ascii=False)
         print(f"Merged: {len(merged2['nodes'])} nodes, {len(merged2['edges'])} edges")
+
+    elif cmd in _TERSE_COMMANDS:
+        # Terse `file:line` lookups (def/callers/callees/chain/importers/tests/
+        # outline): a token-cheap alternative to `query` for precise structural
+        # answers. Reads graph.json only; `callers` additionally cross-checks rg
+        # because the graph under-reports call sites. See graphify/terse.py.
+        from graphify.terse import dispatch_terse
+        sys.exit(dispatch_terse(cmd, sys.argv[2:]))
 
     elif Path(cmd).exists() or cmd in (".", "..") or cmd.startswith(("./", "../", "/", "~")):
         # User ran `graphify <path>` directly — treat as `graphify extract <path>`.
