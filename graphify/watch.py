@@ -930,6 +930,13 @@ def _incremental_partners(
     barrel = _js_barrel_importers(
         widened, deleted, code_files, nodes, edges, identity, exclude,
     )
+    # A file the chain adds after the collision pass needs its own collision
+    # partners, or it is re-extracted alone and loses the salt a full build gives.
+    later = [*deleted_importers, *added_importers, *shadowed, *py_shadowed, *barrel]
+    if later:
+        collision += _id_collision_partners(
+            widened + barrel, deleted, code_files, nodes, identity, root, exclude, edges,
+        )
     seen = {Path(os.path.abspath(p)).as_posix() for p in targets}
     out: list[Path] = []
     for p in (*collision, *deleted_importers, *added_importers, *shadowed, *py_shadowed, *barrel):
