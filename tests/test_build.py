@@ -2394,3 +2394,44 @@ def test_has_parallel_links_antiparallel_is_not_parallel_when_directed():
     ]
     assert has_parallel_links(links, directed=True) is False
     assert has_parallel_links(links, directed=False) is True
+
+
+def test_build_and_merge_raw_extraction_handle_null_collections(tmp_path):
+    from graphify.build import merge_raw_extraction
+
+    ext_null = {
+        "nodes": None,
+        "edges": None,
+        "hyperedges": None,
+        "input_tokens": None,
+        "output_tokens": None,
+    }
+    ext_valid = {
+        "nodes": [{"id": "a_py", "label": "a.py", "file_type": "code", "source_file": "a.py", "_origin": "ast"}],
+        "edges": [],
+        "hyperedges": None,
+        "input_tokens": 5,
+        "output_tokens": None,
+    }
+    G = build([ext_null, ext_valid], dedup=False)
+    assert "a_py" in G.nodes
+
+    gp = tmp_path / "graphify-out" / "graph.json"
+    gp.parent.mkdir()
+    gp.write_text(
+        json.dumps({
+            "directed": False,
+            "multigraph": False,
+            "graph": {},
+            "nodes": [{"id": "old_py", "label": "old.py", "file_type": "code", "source_file": "old.py", "_origin": "ast"}],
+            "links": [],
+        }),
+        encoding="utf-8",
+    )
+    merged = merge_raw_extraction(
+        {"nodes": None, "edges": None, "hyperedges": None},
+        gp,
+        root=tmp_path,
+    )
+    assert [n["id"] for n in merged["nodes"]] == ["old_py"]
+    assert merged["edges"] == []
