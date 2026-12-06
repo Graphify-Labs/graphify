@@ -1546,6 +1546,18 @@ def _reconcile_markdown_links(
     from graphify.extractors.markdown import extract_markdown
     from graphify.markdown_resolution import MARKDOWN_MENTION_SUFFIXES, _is_file_node
 
+    markdown_files = code_files if full_rebuild else extract_targets
+    markdown_files = [
+        path
+        for path in markdown_files
+        if path.suffix.lower() in MARKDOWN_MENTION_SUFFIXES
+    ]
+    if not markdown_files:
+        # Nothing was parsed, so every edge passes _keep_edge on its
+        # "owner not in parsed_sources" check and no edge is added. Skip the
+        # whole-graph indexes below.
+        return preserved_edges
+
     all_nodes = result.get("nodes", []) + preserved_nodes
     nodes_by_id = {node["id"]: node for node in all_nodes if node.get("id")}
     nodes_by_source: dict[str, list[dict]] = {}
@@ -1573,12 +1585,6 @@ def _reconcile_markdown_links(
         else:
             representatives[source_file] = None
 
-    markdown_files = code_files if full_rebuild else extract_targets
-    markdown_files = [
-        path
-        for path in markdown_files
-        if path.suffix.lower() in MARKDOWN_MENTION_SUFFIXES
-    ]
     parsed_sources: set[str] = set()
     authored_links: set[tuple[str, str]] = set()
     authored_raw_pairs: set[frozenset[str]] = set()
