@@ -74,3 +74,18 @@ def test_the_module_decides_between_same_named_classes(tmp_path: Path):
 ])
 def test_an_unproven_module_class_or_method_gets_no_edge(tmp_path: Path, body: str):
     assert _calls(tmp_path, body) == []
+
+
+@pytest.mark.parametrize("body", [
+    "def run(mod):\n    return mod.Cls.static()\n",
+    "def run(mod=None):\n    return mod.Cls.static()\n",
+    "def run():\n    mod = object()\n    return mod.Cls.static()\n",
+    "def run():\n    try:\n        pass\n    except Exception as mod:\n        return mod.Cls.static()\n",
+    "def run():\n    return [mod.Cls.static() for mod in ()]\n",
+    "def run():\n    return lambda mod: mod.Cls.static()\n",
+    "def run():\n    def mod():\n        pass\n    return mod.Cls.static()\n",
+    "mod = None\n\n\ndef run():\n    return mod.Cls.static()\n",
+])
+def test_a_local_that_shadows_the_imported_module_gets_no_edge(tmp_path: Path, body: str):
+    # The file does import `mod`, but at the call `mod` names something else.
+    assert _calls(tmp_path, f"from pkg import mod\n\n\n{body}") == []
