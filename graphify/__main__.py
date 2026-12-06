@@ -794,6 +794,16 @@ def _reexec(argv: list[str], env: dict[str, str], windows: bool | None = None) -
     detached, and the exiting parent intermittently dies with an access
     violation (exit 139 / 0xC0000005) instead (#3799). There the child is
     run with subprocess and waited for, and its exit status is propagated.
+
+    A console subsystem launcher started from a console less (GUI) host --
+    an agent plugin, a desktop app, a shortcut -- gets a console allocated
+    for it by Windows the moment it starts, and a plain subprocess.run here
+    would let this child allocate a second one of its own: a visible, empty
+    window that steals focus and sits on screen for the whole rebuild, since
+    stdout/stderr are already redirected to pipes and show nothing in it
+    (#5734). CREATE_NO_WINDOW keeps this child from popping that window, the
+    same treatment already applied to the post commit hook launcher in
+    hooks.py and to each `claude -p` batch spawn in llm.py.
     """
     if windows is None:
         windows = os.name == "nt"
@@ -801,7 +811,13 @@ def _reexec(argv: list[str], env: dict[str, str], windows: bool | None = None) -
         import subprocess
         sys.stdout.flush()
         sys.stderr.flush()
-        raise SystemExit(subprocess.run(argv, env=env).returncode)
+        # The literal value, not subprocess.CREATE_NO_WINDOW: that attribute
+        # only exists on Windows, and a test exercising this branch with
+        # `windows=True` still runs on whatever POSIX box CI uses.
+        _CREATE_NO_WINDOW = 0x08000000
+        raise SystemExit(
+            subprocess.run(argv, env=env, creationflags=_CREATE_NO_WINDOW).returncode
+        )
     os.execvpe(argv[0], argv, env)
 
 
