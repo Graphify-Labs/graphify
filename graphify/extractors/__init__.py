@@ -15,6 +15,7 @@ from graphify.extractors.bash import extract_bash
 from graphify.extractors.blade import extract_blade
 from graphify.extractors.cobol import extract_cobol
 from graphify.extractors.commonlisp import extract_commonlisp
+from graphify.extractors.csproj import extract_csproj
 from graphify.extractors.dart import extract_dart
 from graphify.extractors.dm import extract_dm, extract_dmf, extract_dmi, extract_dmm
 from graphify.extractors.elixir import extract_elixir
@@ -50,6 +51,7 @@ LANGUAGE_EXTRACTORS: dict[str, Callable[[Path], dict]] = {
     "liquid": extract_liquid,
     "shopify_theme_json": extract_shopify_theme_json,
     "commonlisp": extract_commonlisp,
+    "csproj": extract_csproj,
     "dart": extract_dart,
     "delphi_form": extract_delphi_form,
     "dm": extract_dm,
