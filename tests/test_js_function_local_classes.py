@@ -10,6 +10,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
+
 from graphify.extract import extract
 
 
@@ -194,3 +196,71 @@ def test_block_scoped_base_binding_is_not_a_class_3349(tmp_path: Path):
     base = _nid(result, "Base", "use.ts")
     for name in ("Direct", "Inner"):
         assert (_nid(result, name, "use.ts"), base) not in _edges(result, "inherits")
+
+
+@pytest.mark.parametrize("body", [
+    "    if (flag) { class Inner {} }\n    return new Inner();\n",
+    "    switch (flag) { case 1: class Inner {} }\n    return new Inner();\n",
+    "    const Kind = class Inner {};\n    return new Inner();\n",
+    "    if (flag) { class Inner {} }\n"
+    "    function later() { return new Inner(); }\n    return later;\n",
+])
+@pytest.mark.parametrize("module_class", ["", "export class Inner {}\n"])
+def test_call_outside_the_declaring_block_is_not_the_local_class_3349(
+    tmp_path: Path, body: str, module_class: str,
+):
+    # Out of the block the name means the module's class, or nothing at all.
+    main = _write(
+        tmp_path / "main.js",
+        module_class + "export function make(flag) {\n" + body + "}\n",
+    )
+
+    result = extract([main], cache_root=tmp_path)
+
+    make = _nid(result, "make()", "main.js")
+    inners = _nids(result, "Inner", "main.js")
+    (local,) = [i for i in inners if (make, i) in _edges(result, "contains")]
+    targets = {dst for _, dst in _edges(result, "calls")}
+    assert local not in targets
+    assert targets >= set(inners) - {local}
+
+
+def test_local_class_does_not_take_another_functions_imported_class_3349(tmp_path: Path):
+    lib = _write(tmp_path / "lib.js", "export class Inner {}\n")
+    main = _write(
+        tmp_path / "main.js",
+        "import { Inner } from './lib.js';\n"
+        "export function own() { class Inner {}\n    return 1; }\n"
+        "export function use() { return new Inner(); }\n",
+    )
+
+    result = extract([lib, main], cache_root=tmp_path)
+
+    use = _nid(result, "use()", "main.js")
+    targets = {dst for src, dst in _edges(result, "calls") if src == use}
+    assert targets == {_nid(result, "Inner", "lib.js")}
+
+
+def test_call_inside_the_declaring_block_is_the_local_class_3349(tmp_path: Path):
+    # Guard: the block itself, a sibling class's method and a nested function
+    # in the block all still see the class.
+    main = _write(
+        tmp_path / "main.js",
+        "export class Inner {}\n"
+        "export function make(flag) {\n"
+        "    if (flag) {\n"
+        "        class Inner {}\n"
+        "        class Sibling { build() { return new Inner(); } }\n"
+        "        function nested() { return new Inner(); }\n"
+        "        return new Inner();\n"
+        "    }\n"
+        "}\n",
+    )
+
+    result = extract([main], cache_root=tmp_path)
+
+    make = _nid(result, "make()", "main.js")
+    (local,) = [i for i in _nids(result, "Inner", "main.js")
+                if (make, i) in _edges(result, "contains")]
+    callers = {make, _nid(result, ".build()", "main.js"), _nid(result, "nested()", "main.js")}
+    assert {src for src, dst in _edges(result, "calls") if dst == local} == callers

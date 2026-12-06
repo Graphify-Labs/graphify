@@ -223,8 +223,10 @@ declaration or a named class expression such as a mixin factory's
 scoped to it. The extractor emits its `inherits` and `implements` edges, except
 an `extends` base an enclosing scope binds as a parameter or local, a block's
 `let`/`const` included; `implements` names a type, which no value binding
-shadows. Symbol resolution skips
-these classes, since its ids are file-level. Classes in callbacks or nested
+shadows. A bare call resolves to such a class only where its name is visible:
+the block that declares it, or the class expression itself. Symbol resolution
+skips these classes, since its ids are file-level. Two same-named classes in
+different blocks of one function share a node. Classes in callbacks or nested
 function declarations, and anonymous class expressions, are outside this.
 
 Inside these indexed callable bodies, a bare call through `const alias = imported`

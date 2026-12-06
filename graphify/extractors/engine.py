@@ -7067,6 +7067,19 @@ def _js_function_local_classes(body) -> list:
     return found
 
 
+def _js_local_class_visibility(class_node) -> tuple[int, int]:
+    """Byte range in which a function-local class's name is bound (#3349).
+
+    A declaration is visible in the block (or `switch` body) that holds it; a
+    class expression's name only inside the expression itself.
+    """
+    scope = class_node
+    if class_node.type != "class":
+        while scope.parent is not None and scope.type not in ("statement_block", "switch_body"):
+            scope = scope.parent
+    return scope.start_byte, scope.end_byte
+
+
 def _scan_js_nested_function_declarations(
     container_node, parent_nid: str, *, source: bytes, config,
     add_node, add_edge, callable_def_nids: set | None,
@@ -10060,6 +10073,30 @@ def _extract_generic(
     # function's syntax node. They are walked like module-level classes, owned
     # by the function (`contains`, and an id scoped to it).
     js_local_class_scopes: dict = {}
+    # name -> [(visible from byte, to byte, owning function nid, class nid)]
+    js_local_classes: dict[str, list[tuple[int, int, str, str]]] = {}
+
+    def js_local_class_at(name: str, node, owner_nid: str | None = None) -> str | None:
+        """The innermost local class `name` means at `node`, optionally only
+        among those `owner_nid` declares."""
+        visible = [
+            (end - start, nid)
+            for start, end, owner, nid in js_local_classes.get(name, ())
+            if start <= node.start_byte < end and owner_nid in (None, owner)
+        ]
+        return min(visible)[1] if visible else None
+
+    def js_lexical_target(name: str, node, scope_nid: str) -> str | None:
+        """The nested function or local class a bare JS/TS `name` means at `node`."""
+        curr_scope: str | None = scope_nid
+        while curr_scope:
+            found = (js_local_class_at(name, node, curr_scope)
+                     or lexical_nids_by_scope.get(curr_scope, {}).get(name))
+            if found:
+                return found
+            curr_scope = scope_parents.get(curr_scope)
+        # A method of a local class has no scope parent; go by position.
+        return js_local_class_at(name, node)
 
     def walk(node, parent_class_nid: str | None = None) -> None:
         nonlocal ruby_singleton_context_depth
@@ -10333,16 +10370,17 @@ def _extract_generic(
                                          ensure_named_node, add_edge)
                 local_scope = js_local_class_scopes.get(node) if js_local_class_scopes else None
                 if local_scope is not None and parent_class_nid:
-                    # A class owned by a function (#3349). `new Impl()` in that
-                    # function means this class, as for a nested function
-                    # declaration. Symbol resolution keys heritage by a
+                    # A class owned by a function (#3349). `new Impl()` means
+                    # this class only where its block makes the name visible.
+                    # Symbol resolution keys heritage by a
                     # file-level id and skips these classes, so their
                     # `inherits`/`implements` edges come from here. An `extends`
                     # base bound by an enclosing parameter or local, including a
                     # block's `let`/`const` (the mixin's `extends Base`), is a
                     # value, not a class to bind by name. `implements` names a
                     # type, which a value binding cannot shadow.
-                    lexical_nids_by_scope.setdefault(parent_class_nid, {})[class_name] = class_nid
+                    js_local_classes.setdefault(class_name, []).append(
+                        (*_js_local_class_visibility(node), parent_class_nid, class_nid))
                     shadowed = _js_enclosing_bound_names(node, source)
                     for heritage in node.children:
                         if heritage.type != "class_heritage":
@@ -12960,9 +12998,13 @@ def _extract_generic(
         {e["target"] for e in edges if e.get("relation") == "method"}
         if config.ts_module == "tree_sitter_python" else set()
     )
+    js_local_class_nids = {entry[3] for group in js_local_classes.values() for entry in group}
     for n in nodes:
         nid_to_sf[n["id"]] = str(n.get("source_file") or "")
         if n.get("type") == "namespace":
+            continue
+        # Visible only in its own block, where js_lexical_target finds it (#3349).
+        if n["id"] in js_local_class_nids:
             continue
         # Alias signatures are reachable through a typed receiver, not by bare name.
         if (n.get("metadata") or {}).get("kind") == "type_alias_method":
@@ -13191,10 +13233,7 @@ def _extract_generic(
         if config.ts_module in ("tree_sitter_javascript", "tree_sitter_typescript"):
             # A nested function in scope wins over the file-wide name map, the
             # same lookup the direct-call path does.
-            curr_scope = scope_nid
-            while curr_scope and ref_nid is None:
-                ref_nid = lexical_nids_by_scope.get(curr_scope, {}).get(ident_name)
-                curr_scope = scope_parents.get(curr_scope)
+            ref_nid = js_lexical_target(ident_name, loc_node, scope_nid)
         if ref_nid is None:
             ref_nid = label_to_nid.get(ident_name)
         # Defer to the cross-file resolver when the name is not defined in this file
@@ -14407,7 +14446,11 @@ def _extract_generic(
                             config.ts_module == "tree_sitter_python"
                             and _python_call_shadowed_by_local_import(node, callee_name, source)
                         ):
-                            curr_scope = caller_nid
+                            curr_scope = None
+                            if config.ts_module == "tree_sitter_python":
+                                curr_scope = caller_nid
+                            else:
+                                tgt_nid = js_lexical_target(callee_name, node, caller_nid)
                             while curr_scope:
                                 if curr_scope in lexical_nids_by_scope and callee_name in lexical_nids_by_scope[curr_scope]:
                                     tgt_nid = lexical_nids_by_scope[curr_scope][callee_name]
