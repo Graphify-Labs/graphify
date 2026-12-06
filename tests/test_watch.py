@@ -6316,3 +6316,42 @@ def test_incremental_update_keeps_unresolved_placeholder_after_delete(
     ) == sorted(
         (e["source"], e["target"], e["relation"]) for e in full["links"]
     )
+
+
+def test_markdown_reconcile_code_only_update_keeps_links(tmp_path):
+    """A code-only incremental update leaves reconciled Markdown links as they were."""
+    corpus, graph_path = _markdown_reconcile_fixture(
+        tmp_path,
+        {
+            "a.md": "[link](b.md)\n",
+            "b.md": "target\n",
+            "util.py": "def helper():\n    return 1\n",
+        },
+        [_semantic_doc("b_sem", "b.md")],
+        [],
+    )
+    assert _rebuild_code(corpus, no_cluster=True, acquire_lock=False) is True
+    before = json.loads(graph_path.read_text(encoding="utf-8"))["links"]
+    assert any(
+        {edge["source"], edge["target"]} == {"a", "b_sem"}
+        for edge in before
+        if edge.get("relation") == "references"
+    )
+
+    (corpus / "util.py").write_text("def helper():\n    return 2\n", encoding="utf-8")
+    assert _rebuild_code(
+        corpus,
+        changed_paths=[corpus / "util.py"],
+        no_cluster=True,
+        acquire_lock=False,
+    ) is True
+    after = json.loads(graph_path.read_text(encoding="utf-8"))["links"]
+
+    def _refs(links):
+        return sorted(
+            json.dumps(edge, sort_keys=True)
+            for edge in links
+            if edge.get("relation") == "references"
+        )
+
+    assert _refs(after) == _refs(before)
