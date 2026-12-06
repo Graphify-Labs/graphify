@@ -460,6 +460,15 @@ def extract_bash_source(
             parent = parent.parent
         return False
 
+    def is_inside_heredoc_body(node) -> bool:
+        """Whether *node* is content parsed inside any heredoc body."""
+        parent = node.parent
+        while parent is not None:
+            if parent.type == "heredoc_body":
+                return True
+            parent = parent.parent
+        return False
+
     def _bash_call_in_command_allowed(cmd_node) -> bool:
         """Whether a command node should emit call edges.
 
@@ -868,6 +877,8 @@ def extract_bash_source(
             return
 
         if t == "command":
+            if is_inside_heredoc_body(node):
+                return
             inside_expansion = is_inside_expansion(node)
             if gha_mode and any(c.type == "ERROR" or c.is_error for c in node.children):
                 return

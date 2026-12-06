@@ -4280,7 +4280,32 @@ def test_bash_script_invocations_inside_command_substitutions(tmp_path):
         'p=$("$PYTHON" tool.py)\n'
         "cat <<'EOF'\n"
         "$(./b.sh x)\n"
-        "EOF\n",
+        "EOF\n"
+        "cat <<EOF\n"
+        "$(./b.sh x)\n"
+        "EOF\n"
+        "cat <<E'OF'\n"
+        "$(./b.sh x)\n"
+        "EOF\n"
+        'cat <<"E"OF\n'
+        "$(./b.sh x)\n"
+        "EOF\n"
+        "cat <<\\EOF\n"
+        "$(./b.sh x)\n"
+        "EOF\n"
+        "cat <<-EOF\n"
+        "\t$(./b.sh x)\n"
+        "\tEOF\n"
+        "cat <<A <<'B'\n"
+        "$(./b.sh x)\n"
+        "A\n"
+        "$(./b.sh x)\n"
+        "B\n"
+        "hdoc() {\n"
+        "cat <<EOF\n"
+        "$(./b.sh x)\n"
+        "EOF\n"
+        "}\n",
         encoding="utf-8",
     )
 
