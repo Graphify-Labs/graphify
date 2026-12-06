@@ -12,6 +12,20 @@ Each stage lives in its own module and they communicate through plain Python dic
 
 ## Module responsibilities
 
+Bash script invocation edges can follow a single preceding top-level directory
+assignment in a path such as `bash "$ROOT/lib/job.sh"`. Extensionless targets
+need a Bash or sh shebang and a path operand. Bare commands are looked up on
+`PATH` by the shell, so Graphify does not bind them to same-named local scripts.
+
+A Bash `source "$VAR/x.sh"` whose script never sets `VAR` takes its folder from
+a file that script sourced earlier at top level (on an earlier line, or before
+it on the same line, as in `. env.sh; . "$VAR/x.sh"`) and that sets `VAR` at
+its own top level; the last such load in execution order decides, ahead of a value passed down by
+a loading script. An assignment or `unset` in a branch, loop, `&&`/`||` list
+or function body of the loaded file, a load inside a function body or one
+that may not run (in an `if`, a loop or an `&&`/`||` list), or an unknown
+value leaves the source unresolved. Only directly sourced files carry their variables back.
+
 Signatures below are the real ones - `tests/test_architecture_doc.py` imports every symbol named here, so this table cannot drift from the code.
 
 | Module | Entry point(s) | Input → Output |
@@ -39,6 +53,14 @@ for word counting; detection also bypasses any older cached counts for them. SVG
 remains text-readable, and PDF/Office files retain their existing text converters.
 This avoids reading and splitting entire binary media files just to size the corpus.
 
+Cold file hashing streams raw-content files larger than 1 MiB into the same
+salted SHA-256 key. Smaller files can share their read buffer with extraction.
+Semantic Markdown still reads the file before stripping frontmatter for hashing.
+
+Affected-node walks lazily index each visited supertype's method edges by label
+for the duration of the walk. Override resolution applies the existing overload
+checks to matching methods in edge order.
+
 ### Calling `extract()` from your own code
 
 `extract()` takes a **list** of paths, and `root` is keyword-only and optional:
@@ -63,14 +85,31 @@ Absolute and relative spellings and symlinked scan roots identify the same
 corpus entry; distinct symlink aliases inside that root remain separate entries.
 Excluding one alias must preserve any still-included target or sibling alias.
 
+Incremental CLI extraction shares one read of the saved graph for source
+pruning, recovery of manifest entries with missing output, and AST resolution
+context. Unchanged runs skip building resolver context. Removals and exclusions
+can still schedule AST work to reconcile surviving declarations and IDs.
+
 When an import target ID collides with a C-family header, an explicit target
 path takes priority. Unhinted native includes keep the header fallback. Other
 languages require a unique compatible file candidate before remapping.
+
+A resolved JS or TS stylesheet import or re-export uses the indexed CSS file
+when available. Otherwise, the dependency uses a source-less reference keyed
+by the portable stylesheet path, including its extension. Both graph writers
+preserve this identity without resolving it through code IDs or aliases.
 
 Hook rebuilds reconcile persisted sources against the current corpus even
 when no changed file is eligible for extraction. Changes to in-scope ignore
 files also refresh the eligible AST corpus so newly included files can enter
 the graph.
+
+`graphify extract` re-extracts all in-scope code when a tracked JS/TS resolver
+input is added, edited, deleted or leaves the scan. The resolvers read the
+fresh AST batch without context from the saved graph, and the usual merge
+preserves existing semantic records. Recognized lockfiles are tracked in the
+manifest and stay outside the extraction corpus. An incomplete AST refresh
+leaves the previous manifest in place so the refresh can retry.
 
 Wiki community audits and relationships on directed graphs include incoming
 and outgoing edges. Each incident edge contributes once per community,
@@ -84,6 +123,33 @@ Go resolves a selector against its visible lexical binding before considering
 a same-named import. An unknown local receiver does not resolve as a package.
 AST cache schema 54 retires older call facts.
 
+Required extraction fields use string IDs, labels, relations and source paths.
+Assembly retains numeric-ID compatibility, skips malformed identities or
+relations and uses existing fallback rules for missing display and source data.
+Cypher file export preserves node and relationship source attribution.
+Parallel relationships receive distinct ordinals within each directed
+endpoint pair and relationship type, so the same script can be replayed.
+The ordinals apply to that exported snapshot.
+Linux watch reconciles the corpus after a watched subtree moves or is
+removed, even when watchdog sends only a directory event.
+Markdown AST cache keys include frontmatter because extraction records
+page metadata and wikilinks. Semantic keys retain the body-only digest.
+
+Full AST extraction keeps co-indexed symlink aliases and their targets
+as distinct source identities. An explicit resolved import target
+uses the indexed real file when it is present.
+
+Semantic cache writes can recover the source of an unattributed edge
+when both endpoints have unique provenance in the same file. Normal
+file scope and dangling-reference checks still apply.
+
+The corpus-wide stub rewire never binds a name referenced from code to a YAML
+mapping-key node (`command:` in a docker-compose file): keys are data, not
+definitions. A stub referenced only from YAML files keeps the previous rule.
+
+Semantic file-mention folding and saved-graph loss checks use a basename
+and path-suffix index. Ambiguous labels remain unresolved.
+
 ## Extraction output schema
 
 `extracted_sources` authorizes replacement only for successful AST extractions
@@ -91,6 +157,19 @@ and deliberate declines. `failed_sources` overrides that authority in both raw
 and clustered incremental merges, preserving the source's last good AST records.
 The CLI reports incompleteness and clears failed sources' manifest hashes so a
 later successful extraction can replace those records normally.
+
+When incremental `extract --no-cluster` dispatches no files, the manifest
+still drops stale rows but retains the existing content stamps. Re-reading
+sources at that point could stamp an edit made after detection even though the
+graph still describes the old bytes. A timestamp-only touch keeps the previous
+stamp, so later scans still compare content while the file has the touched mtime.
+
+JS/TS incremental symbol resolution reads export facts from live, unchanged
+modules reached by the fresh batch's imports and re-exports. It follows
+re-export chains and imports used by re-exported local bindings. Unchanged
+files supply resolver facts only, with their existing graph nodes and edges
+retaining source ownership. This lets a changed caller resolve through a
+barrel exactly as in a full build.
 
 Semantic response recovery requires one authoritative graph fragment. Multiple
 independent nonempty candidates or a top-level array of two or more fragments
@@ -109,6 +188,86 @@ its already-qualified class labels; TypeScript namespace paths qualify their
 contained type IDs. Type metadata records a label-based `type_path`, including
 C# generic arity. Exported field tables use this path and namespace, not raw
 node IDs, to survive cache relocation and corpus ID remapping.
+
+Tree-sitter TypeScript 0.23 can parse generic tagged templates as comparisons
+or put their opening backtick in an error node. Extraction and import
+resolution share a compatibility pass for tags such as `sql<number>`, with
+the opening angle adjacent to an identifier or member expression. It
+verifies the type arguments against the generic-call
+grammar or against a parsed instantiation next to the error. It then blanks
+only the type arguments, preserving byte offsets and line breaks for the
+tag and its substitutions. Comparisons and unverified syntax keep their
+original source.
+
+TypeScript object type aliases own nodes for direct method signatures and
+properties with an explicit function type. This includes inline objects wrapped
+in an unqualified `Readonly` when the alias's scope does not shadow that name.
+The extractor retains each member's source location. Nested object members,
+other wrappers, and properties whose callability requires type resolution stay
+outside this extraction. These declarations can be reached through a resolved
+typed receiver and are excluded from bare call lookup. AST cache schema 58
+invalidates cached extractions that omitted function-typed properties.
+
+TypeScript named callables own directly declared function-valued `const`
+bindings. A directly returned object can also contribute methods from
+function-valued properties and method declarations with identifier keys.
+Their bodies own their call edges, including calls through imported aliases.
+Local bindings resolve in lexical scope and these nodes cannot serve as
+module imports or bare cross-file call targets. Anonymous callbacks retain
+their enclosing caller. The extractor records inline method definitions and
+leaves returned aliases and calls through factory instances to separate analysis.
+
+Inside these indexed callable bodies, a bare call through `const alias = imported`
+uses the nearest lexical binding. The declaration must precede the call site in
+source, and the initializer must identify a module-level runtime import that
+resolves through explicit exports or re-exports to one indexed function. The
+edge retains the calling body's node and call location, even inside an anonymous
+callback. Re-export resolution follows module-level runtime bindings, so a
+type-only import or an alias in an unrelated function cannot supply the target.
+Shadowed, reassigned, and dynamic bindings stay unresolved, and the local alias
+is never registered as a module-wide alias. JS/TS symbol resolution
+bypasses the per-file AST cache for these caller formats. When only the target
+changes, use `graphify extract <root> --force` to refresh an unchanged caller's
+persisted call edges.
+
+TypeScript also resolves a call through a local `const` initialized from one
+property of an explicitly typed parameter, including calls inside a closure.
+The parameter's annotation can be an object literal or a non-generic object
+type alias in the same file, with the same unshadowed `Readonly` support.
+The property needs a direct, required signature with a simple type name that
+resolves to a same-file declaration or an unaliased named import. Receiver and
+parameter bindings follow lexical scope. The call links to the type's exact
+method as `INFERRED`.
+
+Direct calls such as `deps.port.inspect()` also follow property declarations
+from an explicitly typed parameter. The path can cross inline object types,
+named object aliases and interfaces. Each annotation resolves in the file
+that declares it, including named imports resolved through re-exports.
+An optional property needs a non-null assertion or optional access on that
+property's value, as in `deps.port?.inspect()` or `deps.config?.port.inspect()`.
+Optional invocation such as `deps.port.inspect?.()` guards only the method.
+An unshadowed `Pick` with literal keys permits only selected properties.
+Computed properties, optional access on the root parameter, unresolved types,
+and ambiguous declarations leave the call unlinked. AST cache schema 62
+refreshes cached callers with these receiver facts.
+
+TypeScript calls through local object destructuring such as
+`const { commitQueries, retire: finish } = owner; finish()` can also produce
+`INFERRED` edges. The receiver must be a required parameter annotated with a
+non-generic named object alias or interface visible in the same file or via an
+unaliased named import. The binding must be an unannotated `const` declaration
+directly in a block, and the property must be a unique, directly declared
+required method or a function-typed property of an object alias. Merged
+interfaces in the same file contribute methods across their module-scope
+declarations. The method needs an unambiguous spelling and its own graph node.
+Overloads and accessors stay outside this resolution. Calls inside closures
+retain the actual caller and call line. Default, computed, rest and nested
+bindings, reassignments, and unresolved or ambiguous owners stay unlinked.
+Changed callers reuse these member facts from unchanged declarations in the
+persisted graph. Rebuild existing graphs with `graphify extract . --code-only --force`
+to populate the new facts for unchanged declarations and callers, or to
+refresh unchanged callers after their owner type changes. AST cache schema 60
+invalidates cached embedded TypeScript scripts without these facts.
 
 Java preserves package/import context for qualified receivers, typed
 locals/parameters/fields, casts, and declared factory returns. Nested member
@@ -159,6 +318,15 @@ parameters do not shadow names in its default expressions.
 AST cache schema 54 invalidates fragments built before this rule. For an
 existing graph, run `graphify update . --force` to refresh unchanged callers.
 
+A nested Python function also sees the parameters and locals of every enclosing
+function (class bodies are skipped, as in Python). A captured variable passed
+as a callback, listed in a collection or called bare is a value, so it never
+binds to a same-named function in the corpus. A `def` in an enclosing function
+is not such a binding and still resolves through the lexical scope map. A name
+declared `global` in the nested function or a function between it and the
+binding names the module binding, and a comprehension target stays inside its
+comprehension, so neither hides a module-level callable.
+
 Maven manifest ingestion parses XML namespace declarations before normalizing
 tags in the root namespace for package and dependency lookups. Default and
 prefixed declarations share the same package identity; foreign namespaces and
@@ -207,6 +375,11 @@ Members match the imported module path, exact label and source line. Lexically s
 spread, computed keys, accessors, duplicate keys and dynamic aliases are not inferred. These files bypass the per-file
 AST cache, so resolving these cross-file calls does not require an AST cache schema bump.
 
+A CommonJS `require('<string>')` is an `imports_from` edge wherever it appears, not only as a declarator's value:
+an array element, a call argument, an object value, an assignment, a bare statement or a return value. At module
+level the edge comes from the file; inside a function body it comes from that callable, as a declared require there
+does. A computed specifier, `require.resolve(...)` and `obj.require(...)` name no known module and give no edge.
+
 
 ## Semantic provenance during file-node folding
 
@@ -251,6 +424,17 @@ edge's `context` attribute, and also its `relation` when the graph has no matchi
 in the question (`modules`, `template`, `return`, …) is discarded when it would
 leave the seed nodes with no remaining edges, and the header records that
 discard. An explicit `--context` is never discarded.
+
+A C++ type reference written with a project qualifier (`Clock::duration`,
+`net::Conn`) binds only to a definition whose qualified name ends with what was
+written, in the same file or across files. A same-tail declaration under
+another qualifier, a field, or a definition without a recorded qualified name
+(such as a class-scoped alias) is not a match; the reference then keeps a
+sourceless stub of its own. `std::` names keep their own stubs (#5219).
+A qualifier that is a namespace alias declared in the same file
+(`namespace N = outer::net; N::Conn`) is expanded to the namespace it stands
+for first, and a namespace- or file-scope `using`/`typedef` alias records its
+qualified name, so `Clock::duration` binds to `namespace Clock { using duration = ...; }`.
 
 C++ member chains such as `client.actions->Execute()` use lexical local/parameter
 bindings and class-scoped field declarations, including fields in unchanged headers.
@@ -456,6 +640,25 @@ from a member spelled `This`. A user-defined operator or conversion is a
 `.operator +()` / `.operator int()` node owned through `method`, with id
 `_make_id(type_id, "operator", sha1(signature)[:6])`, since several conversions
 share one parameter list. Existing ids do not move. AST cache schema 40.
+
+A C# call receiver written as a dotted path of identifiers
+(`Acme.Audio.Mixer.Reset()`, `Audio.Mixer.Instance.Play()`, `?.` forms, or a
+`var` initialized from such a path) is read as a type path when no local,
+parameter, or field/property visible through the caller's type, its bases,
+enclosing types or `using static` is named like its head. A type or alias head
+follows the qualified-name rules above; any other head is a namespace, bound at
+the innermost enclosing namespace that declares it, with no fallback outward.
+The whole path naming a type is a static call (`EXTRACTED`); a type path plus
+one static member types the receiver by that member's declared type
+(`INFERRED`), as `T.P.M()` does. A head that is both a type and a namespace,
+a head that any nested type in the corpus is named like (whether it would read
+as a type or as a namespace), and a path whose two readings both resolve stay
+unlinked. `global::` receivers and longer static-member chains are not read.
+The head check shares the limits of the receiver table it reuses: a name bound
+only by a `catch` clause, a pattern, a `using`/`for` declaration, a query range
+variable or a primary-constructor parameter, a member inherited from a base
+type outside the corpus, and a type brought in by a `using` directive inside a
+namespace block from outside the corpus are not seen as hiding a namespace.
 
 R extraction preserves symbol-only bindings such as `%||%` as separate nodes.
 When normal ID normalization removes an entire binding name, its UTF-8 bytes

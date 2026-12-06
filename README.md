@@ -2,6 +2,8 @@
   <a href="https://graphify.com"><img src="https://raw.githubusercontent.com/Graphify-Labs/graphify/v8/docs/graphify-logo.png" width="360" height="189" alt="Graphify"/></a>
 </p>
 
+<p align="center"><b>Website:</b> <a href="https://graphify.com">graphify.com</a> &nbsp;&middot;&nbsp; <b>Docs:</b> <a href="https://docs.graphify.com">docs.graphify.com</a></p>
+
 <p align="center">
   <a href="https://trendshift.io/repositories/25296?utm_source=repository-badge&amp;utm_medium=badge&amp;utm_campaign=badge-repository-25296" target="_blank" rel="noopener noreferrer"><img src="https://trendshift.io/api/badge/repositories/25296" alt="Graphify-Labs%2Fgraphify | Trendshift" width="250" height="55"/></a>
   <a href="https://runacap.com/ross-index/q3-2026/"><img src="https://runacap.com/wp-content/uploads/2026/02/ROSS_badge_black_Q3_2026.svg" width="260" height="55" alt="ROSS Index Q3 2026, #2 fastest-growing open-source startup"/></a>
@@ -21,7 +23,7 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache%202.0-blue" alt="License: Apache-2.0"/></a>
   <a href="https://pepy.tech/project/graphifyy"><img src="https://img.shields.io/pepy/dt/graphifyy?color=blue&label=downloads" alt="Downloads"/></a>
   <a href="https://docs.graphify.com"><img src="https://img.shields.io/badge/Docs-docs.graphify.com-0b7285?style=flat&logo=readthedocs&logoColor=white" alt="Docs"/></a>
-  <a href="https://app.graphify.com/signup?utm_source=github&utm_medium=readme&utm_campaign=oss"><img src="https://img.shields.io/badge/Graphify%20Cloud-app.graphify.com-118d4f?style=flat&logoColor=white" alt="Graphify Cloud"/></a>
+  <a href="https://app.graphify.com/signup?utm_source=github&utm_medium=readme&utm_campaign=oss"><img src="https://img.shields.io/badge/Graphify-app.graphify.com-118d4f?style=flat&logoColor=white" alt="Graphify"/></a>
   <a href="https://discord.gg/graphify"><img src="https://img.shields.io/badge/Discord-Join-5865F2?style=flat&logo=discord&logoColor=white" alt="Discord"/></a>
   <a href="https://www.youtube.com/@graphifylabs"><img src="https://img.shields.io/badge/YouTube-Graphify%20Labs-FF0000?style=flat&logo=youtube&logoColor=white" alt="YouTube"/></a>
   <a href="https://www.linkedin.com/company/graphify-labs"><img src="https://img.shields.io/badge/LinkedIn-Graphify%20Labs-0077B5?logo=linkedin" alt="LinkedIn"/></a>
@@ -35,7 +37,7 @@
 </p>
 
 <p align="center">
-  <a href="https://app.graphify.com/signup?utm_source=github&utm_medium=readme&utm_campaign=oss"><b>Start free, no card required &rarr;</b></a> &nbsp;&middot;&nbsp; <b>Graphify Cloud</b> keeps that graph always-on across your whole SDLC.
+  <a href="https://app.graphify.com/signup?utm_source=github&utm_medium=readme&utm_campaign=oss"><b>Start free, no card required &rarr;</b></a> &nbsp;&middot;&nbsp; <b>Graphify</b> keeps that graph always-on across your whole SDLC.
 </p>
 
 Type `/graphify` in your AI coding assistant and it maps your entire project (code, docs, PDFs, images, videos) into a **knowledge graph** you can **query instead of grepping** through files.
@@ -45,7 +47,7 @@ Type `/graphify` in your AI coding assistant and it maps your entire project (co
 - **Not a vector index.** No embeddings, no vector store: a real graph you traverse. Ask a question, trace the path between two things, or explain one concept.
 
 > [!NOTE]
-> **Want this always-on?** [Graphify Cloud](https://app.graphify.com/signup?utm_source=github&utm_medium=readme&utm_campaign=oss) keeps the graph live across your entire SDLC: monorepo and cross-repo support, formal verification, and code review with a bird's-eye view of your SDLC, plus connectors for Sentry, Jira, and more so incidents and tickets sit in the same graph as your code. **[Start free, no card required](https://app.graphify.com/signup?utm_source=github&utm_medium=readme&utm_campaign=oss)**.
+> **Want this always-on?** [Graphify](https://app.graphify.com/signup?utm_source=github&utm_medium=readme&utm_campaign=oss) keeps the graph live across your entire SDLC: monorepo and cross-repo support, formal verification, and code review with a bird's-eye view of your SDLC, plus connectors for Sentry, Jira, and more so incidents and tickets sit in the same graph as your code. **[Start free, no card required](https://app.graphify.com/signup?utm_source=github&utm_medium=readme&utm_campaign=oss)**.
 
 <p align="center">
   <img src="https://raw.githubusercontent.com/Graphify-Labs/graphify/v8/docs/graph-hero.png" alt="graphify's interactive graph.html showing the FastAPI codebase as a force-directed knowledge graph with a legend of detected subsystems" width="900">
@@ -139,7 +141,7 @@ What you get out of the box:
 | **Local-first** | Code is parsed locally with tree-sitter (no LLM, nothing leaves your machine); only the semantic pass over docs/media calls a backend, and only if you configure one |
 
 > [!TIP]
-> Running this across many repos or a monorepo? [Graphify Cloud](https://app.graphify.com/signup?utm_source=github&utm_medium=readme&utm_campaign=oss) does it continuously, with cross-repo links, SDLC-wide code review, formal verification, and Sentry/Jira connectors. [Start free, no card required &rarr;](https://app.graphify.com/signup?utm_source=github&utm_medium=readme&utm_campaign=oss)
+> Running this across many repos or a monorepo? [Graphify](https://app.graphify.com/signup?utm_source=github&utm_medium=readme&utm_campaign=oss) does it continuously, with cross-repo links, SDLC-wide code review, formal verification, and Sentry/Jira connectors. [Start free, no card required &rarr;](https://app.graphify.com/signup?utm_source=github&utm_medium=readme&utm_campaign=oss)
 
 ---
 
@@ -270,6 +272,7 @@ for example `graphify claude install --project` or `graphify codex install --pro
 | Gemini CLI | `graphify install --platform gemini` |
 | Hermes | `graphify install --platform hermes` |
 | Kimi Code | `graphify install --platform kimi` |
+| MiniMax Code | `graphify install --platform minimax` |
 | Amp | `graphify amp install` |
 | Agent Skills (cross-framework) | `graphify install --platform agents` (alias `--platform skills`) |
 | Kiro IDE/CLI | `graphify kiro install` |
@@ -361,7 +364,7 @@ Both encourage scoped graph queries before broad source searches. Choose the ins
 
 ## Connect your agent over MCP
 
-Point any MCP-capable agent at a Graphify graph and it queries the graph directly instead of grepping files. Connect to the hosted graph (Graphify Cloud, free plan, no card):
+Point any MCP-capable agent at a Graphify graph and it queries the graph directly instead of grepping files. Connect to the hosted graph (Graphify, free plan, no card):
 
 ```bash
 # Claude Code
@@ -382,7 +385,8 @@ Once connected, your agent gets these tools:
 
 | Tool | What it does |
 |---|---|
-| `query_graph` | Ask a question in natural language, get back the relevant subgraph |
+| `query_graph` | Ask a question in natural language, get back the relevant subgraph; pass `seeds` to start from known nodes |
+| `affected` | Reverse traversal: what breaks if you change a node, symbol, or file |
 | `shortest_path` | Trace how two nodes connect |
 | `get_node` / `get_neighbors` | Look up a node and what it touches |
 | `get_community` / `god_nodes` | Detected clusters and the most-connected hubs |
@@ -457,10 +461,21 @@ directories such as `node_modules` are excluded from this summary. If source is 
 ignore rules. `--no-gitignore` bypasses VCS ignore rules only; `.graphifyignore` and `--exclude`
 remain effective.
 
+In an npm monorepo, each scanned `package.json` can contribute dependency nodes
+to the graph, including in code-only mode. To leave those manifests out of the
+graph while keeping workspace source files, run
+`graphify extract . --code-only --exclude 'package.json'`. For a shared project
+rule, add `package.json` on its own line in the root `.graphifyignore`.
+The basename matches both the root manifest and manifests in nested packages.
+Graphify already skips `package-lock.json`, `pnpm-lock.yaml`, and `yarn.lock` as graph inputs.
+
 
 ## Project configuration
 
 Create a `.graphifyrc` in the scan root for settings that belong to the project rather than to one run. One `key=value` per line; lines beginning with `#` are comments.
+
+Smarty templates (`.tpl`) enter the document pipeline by default. If your project
+uses that suffix for source code, set its language as shown below.
 
 **Ambiguous extensions.** Some extensions mean different languages in different projects: `.inc` is PHP on pfSense, Pascal in a Delphi tree, SQL or assembly elsewhere; `.h` is C or C++; `.m` is Objective-C or MATLAB. graphify has to pick one global default, and when it picks wrong the file does not fail: it parses as the wrong language and yields a handful of incidental nodes, so the graph looks populated while the real symbols are missing. Declare what the extension means in your repo:
 
@@ -488,6 +503,12 @@ For `graphify query`, explicit `--budget N` / `--budget=N` and `--depth N` / `--
 
 Set `demote_docs=false` (alias `query_demote_docs`; accepts `true`/`false`, `1`/`0`, `yes`/`no`, `on`/`off`) to turn off document demotion in `graphify query` by default. `--demote-docs` / `--no-doc-demotion` on the command line override it.
 
+To exclude test files and generated sources from a traversal, run
+`graphify query "transport" --no-tests --exclude '^src/generated/'`.
+`--no-tests` uses Graphify's test-path conventions. Each `--exclude` is a
+regular expression matched against the source path with forward slashes.
+Excluded nodes cannot serve as seeds or connect other results.
+
 Settings come from the project owning the selected `--graph`, even when the command runs from another directory. An existing absolute directory in the graph's sibling `.graphify_root` marker identifies that project. Otherwise a matching relative `GRAPHIFY_OUT` suffix identifies it; absolute, empty, traversal-containing or nonmatching output paths fall back to the graph file's directory. Relative markers are ignored.
 
 The query command always reads that project's `.graphifyrc`. An invalid recognized setting or an unreadable file produces one stderr warning and discards all project settings for that query; explicit options still apply. The settings parser stays strict for its other callers. Existing explicit budget values retain their behavior; persisted `query_budget` values must be positive.
@@ -512,6 +533,7 @@ Backends, API keys, hook behavior, and tuning are controlled by environment vari
 
 - **Claude API prompt caching**: `GRAPHIFY_CLAUDE_PROMPT_CACHE` controls system-prompt caching for `--backend claude`. Unset or blank keeps caching enabled; `1`, `true`, `yes`, or `on` explicitly enables it, and `0`, `false`, `no`, or `off` disables it (case-insensitive, surrounding whitespace ignored). Invalid values raise an error before sending a request. For example, run `GRAPHIFY_CLAUDE_PROMPT_CACHE=0 graphify extract . --backend claude` when an Anthropic-compatible endpoint rejects `cache_control`. Disabling sends the original plain-text system prompt. The setting applies equally to official Anthropic and custom `ANTHROPIC_BASE_URL` / `ANTHROPIC_MODEL` endpoints, including deep mode; it does not affect Bedrock, Claude CLI, or Graphify's local extraction cache. Enabling requests caching but cannot guarantee cache hits: the endpoint/model must support it and the prompt must meet its minimum length. Unsupported caching errors are not silently retried without caching.
 - **Claude CLI model**: `GRAPHIFY_CLAUDE_CLI_MODEL` overrides the model for the `claude-cli` backend (default: Opus). `haiku` or `sonnet` are usually enough for community naming; the semantic extraction pass benefits from a larger model.
+- **Claude CLI arguments** — Set `GRAPHIFY_CLAUDE_CLI_ARGS` to pass additional flags during extraction and labeling. Use shell-style quoting inside the value to keep an argument together. For example, the value `--strict-mcp-config --mcp-config '{"mcpServers":{}}'` runs with an empty MCP server list.
 
 ---
 
@@ -548,9 +570,9 @@ Every command and flag, with examples: **[CLI reference](https://docs.graphify.c
 
 ---
 
-## Graphify Cloud
+## Graphify
 
-[**Graphify Cloud**](https://app.graphify.com/signup?utm_source=github&utm_medium=readme&utm_campaign=oss) is the always-on layer built on top of graphify. Instead of a graph you rebuild on demand per folder, it keeps one live graph across your entire software development lifecycle:
+[**Graphify**](https://app.graphify.com/signup?utm_source=github&utm_medium=readme&utm_campaign=oss) is the always-on layer built on top of the Graphify CLI. Instead of a graph you rebuild on demand per folder, it keeps one live graph across your entire software development lifecycle:
 
 - **Less re-reading**: always-on memory means your agents stop re-reading and re-explaining the codebase every session.
 - **Monorepo and cross-repo**: one connected graph across every service and repository, not a graph per folder.

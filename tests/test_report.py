@@ -301,3 +301,136 @@ def test_watch_rebuild_passes_cost_json_totals_to_the_report():
     source = _P("graphify/watch.py").read_text(encoding="utf-8")
     assert '{"input": 0, "output": 0}' not in source
     assert "load_report_token_cost" in source
+
+
+def test_report_handles_null_and_non_numeric_confidence_scores():
+    G, communities, cohesion, labels, _, _, detection, tokens = make_inputs()
+    # Replace all INFERRED edge scores with invalid values so each falls back to 0.5.
+    invalid_values = [None, True, float("nan"), float("inf"), 10**400]
+    idx = 0
+    for _, _, d in G.edges(data=True):
+        if d.get("confidence") == "INFERRED":
+            d["confidence_score"] = invalid_values[idx % len(invalid_values)]
+            idx += 1
+    G.graph["hyperedges"] = [
+        {"id": "h1", "label": "Group", "nodes": ["a"], "confidence": "INFERRED", "confidence_score": None},
+        {"id": "h2", "label": "Overflow", "nodes": ["a"], "confidence": "INFERRED", "confidence_score": 10**400},
+    ]
+    surprises = [
+        {
+            "source": "a",
+            "target": "b",
+            "relation": "calls",
+            "confidence": "INFERRED",
+            "confidence_score": "bad",
+            "source_files": ["a.py", "b.py"],
+            "note": "",
+        },
+        {
+            "source": "b",
+            "target": "c",
+            "relation": "calls",
+            "confidence": "EXTRACTED",
+            "confidence_score": 10**400,
+            "source_files": ["b.py", "c.py"],
+            "note": "",
+        },
+    ]
+    out = generate(G, communities, cohesion, labels, [], surprises, detection, tokens, "./project")
+    assert "## Summary" in out
+    assert "avg confidence: 0.5" in out
+    assert "**Group**" in out
+    assert "**Overflow**" in out
+    assert "[INFERRED]" in out
+    assert "[EXTRACTED]" in out
+
+
+def test_report_handles_missing_or_null_corpus_stats():
+    import networkx as nx
+
+    G = nx.Graph()
+    G.add_edge("a", "b", relation="calls", confidence="EXTRACTED", confidence_score=1.0)
+    communities = {0: ["a", "b"]}
+    cohesion = {0: 1.0}
+    labels = {0: "Core"}
+    tokens = {"input": 0, "output": 0}
+
+    out_empty = generate(G, communities, cohesion, labels, [], [], {}, tokens, "./project")
+    assert "- 0 files · ~0 words" in out_empty
+
+    out_null = generate(
+        G,
+        communities,
+        cohesion,
+        labels,
+        [],
+        [],
+        {"total_files": None, "total_words": None},
+        tokens,
+        "./project",
+    )
+    assert "- 0 files · ~0 words" in out_null
+
+
+def test_report_handles_null_and_non_string_hyperedge_fields():
+    import networkx as nx
+
+    G = nx.Graph()
+    G.add_edge("a", "b", relation="calls", confidence="EXTRACTED", confidence_score=1.0)
+    G.graph["hyperedges"] = [
+        {"id": "h1", "label": None, "nodes": None, "confidence": None},
+        {"id": "h2", "label": 0, "nodes": [1, "b"], "confidence": "INFERRED"},
+        {"id": 0, "label": None, "nodes": ["a"], "confidence": "INFERRED"},
+    ]
+    out = generate(
+        G,
+        {0: ["a", "b"]},
+        {0: 1.0},
+        {0: "Core"},
+        [],
+        [],
+        {"total_files": 1, "total_words": 10},
+        {"input": 0, "output": 0},
+        "./project",
+    )
+    assert "- **h1** —  [INFERRED]" in out
+    assert "- **0** — 1, b [INFERRED]" in out
+    assert "- **0** — a [INFERRED]" in out
+
+
+def test_report_handles_null_and_short_surprise_source_files():
+    import networkx as nx
+
+    G = nx.Graph()
+    G.add_edge("a", "b", relation="calls", confidence="EXTRACTED", confidence_score=1.0)
+    surprises = [
+        {
+            "source": 0,
+            "target": "b",
+            "relation": None,
+            "confidence": None,
+            "source_files": None,
+            "note": None,
+        },
+        {
+            "source": "a",
+            "target": "b",
+            "relation": "calls",
+            "confidence": "EXTRACTED",
+            "source_files": ["only_one.py"],
+            "note": "",
+        },
+    ]
+    out = generate(
+        G,
+        {0: ["a", "b"]},
+        {0: 1.0},
+        {0: "Core"},
+        [],
+        surprises,
+        {"total_files": 1, "total_words": 10},
+        {"input": 0, "output": 0},
+        "./project",
+    )
+    assert "- `0` --related_to--> `b`  [EXTRACTED]" in out
+    assert "  only_one.py → " in out

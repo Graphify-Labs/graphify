@@ -79,9 +79,9 @@ _PREREAD_RAW: "_ContextVar[tuple[str, bytes] | None]" = _ContextVar(
 )
 
 
-def stash_preread_bytes(path: "str | Path", raw: bytes) -> None:
-    """Record ``raw`` as the just-read raw bytes of ``path`` for this context."""
-    _PREREAD_RAW.set((str(path), raw))
+def stash_preread_bytes(path: "str | Path", raw: "bytes | None") -> None:
+    """Record just-read bytes of ``path`` or clear the slot for a streamed file."""
+    _PREREAD_RAW.set(None if raw is None else (str(path), raw))
 
 
 def take_preread_bytes(path: "str | Path") -> "bytes | None":
@@ -280,17 +280,66 @@ def write_text_atomic_if_changed(path: "str | Path", text: str) -> bool:
     return True
 
 
+_JSON_STREAM_THRESHOLD = 1024
+_JSON_STREAM_CHUNK = 2048
+
+
+def _write_json_payload(
+    f,
+    obj,
+    *,
+    indent: "int | None",
+    ensure_ascii: bool,
+    separators: "tuple[str, str] | None",
+) -> None:
+    """Encode ``obj`` using C-backed ``json.dumps`` while chunking large top-level lists."""
+    if (
+        indent is None
+        and isinstance(obj, dict)
+        and all(isinstance(k, str) for k in obj)
+        and any(isinstance(v, list) and len(v) >= _JSON_STREAM_THRESHOLD for v in obj.values())
+    ):
+        item_sep, kv_sep = separators if separators is not None else (", ", ": ")
+        f.write("{")
+        for idx, (k, v) in enumerate(obj.items()):
+            if idx:
+                f.write(item_sep)
+            f.write(json.dumps(k, ensure_ascii=ensure_ascii))
+            f.write(kv_sep)
+            if isinstance(v, list) and len(v) >= _JSON_STREAM_THRESHOLD:
+                f.write("[")
+                for start in range(0, len(v), _JSON_STREAM_CHUNK):
+                    if start:
+                        f.write(item_sep)
+                    encoded = json.dumps(
+                        v[start : start + _JSON_STREAM_CHUNK],
+                        ensure_ascii=ensure_ascii,
+                        separators=(item_sep, kv_sep),
+                    )
+                    f.write(encoded[1:-1])
+                f.write("]")
+            else:
+                f.write(json.dumps(v, ensure_ascii=ensure_ascii, separators=separators))
+        f.write("}")
+        return
+    f.write(json.dumps(obj, indent=indent, ensure_ascii=ensure_ascii, separators=separators))
+
+
 def write_json_atomic(
     path: "str | Path", obj, *, indent: "int | None" = None, ensure_ascii: bool = True, compact: bool = False
 ) -> None:
-    """Atomically write ``obj`` as JSON to ``path``, streaming the encode into the
-    temp file rather than materializing the whole string first (matters for very
-    large graphs). ``ensure_ascii`` mirrors ``json.dump`` so callers that emit raw
-    UTF-8 (non-ASCII labels/paths) keep byte-for-byte output. ``compact`` writes one
-    line with no padding after ``,``/``:`` (graph.json, #3413). See :func:`_atomic_replace`."""
+    """Atomically write ``obj`` as JSON to ``path``, streaming large top-level lists
+    in C-encoded chunks rather than materializing the whole string first (matters
+    for very large graphs). ``ensure_ascii`` mirrors ``json.dump`` so callers that
+    emit raw UTF-8 (non-ASCII labels/paths) keep byte-for-byte output. ``compact``
+    writes one line with no padding after ``,``/``:`` (graph.json, #3413). See
+    :func:`_atomic_replace`."""
     separators = (",", ":") if compact else None
     _atomic_replace(
-        path, lambda f: json.dump(obj, f, indent=indent, ensure_ascii=ensure_ascii, separators=separators)
+        path,
+        lambda f: _write_json_payload(
+            f, obj, indent=indent, ensure_ascii=ensure_ascii, separators=separators
+        ),
     )
 
 # Directory segments that, when they appear as a whole path component, mark the
@@ -641,7 +690,12 @@ def stem_filename_budget(output_dir: "str | Path", *, reserve: int = 0, limit: i
         name_max = _component_name_max(output_dir)
         if name_max is None:
             return limit
-        return max(_MIN_STEM_BUDGET, min(limit, name_max - reserve - len(".md")))
+        room = name_max - reserve - len(".md")
+        # The floor only applies where the filesystem has room for it; past
+        # that, a shorter stem beats a name the filesystem rejects.
+        if room < _MIN_STEM_BUDGET:
+            return max(1, room)
+        return max(_MIN_STEM_BUDGET, min(limit, room))
     try:
         base = os.path.abspath(str(output_dir))
     except (OSError, ValueError):
@@ -741,3 +795,50 @@ def load_node_link_graph(path_or_data):
     if isinstance(data, dict):
         data = consumed_graph_rows(data) if owned and isinstance(data.get("links"), list) else restore_arc_direction(data)
     return json_graph.node_link_graph(data, edges="links")
+
+
+# Path.resolve() memo shared by detect(), the cache layer and extract() (#perf).
+# Cleared at the start of every detect() and extract() run.
+@functools.lru_cache(maxsize=65536)
+def _is_absolute_path_str(path_str: str) -> bool:
+    """``Path(path_str).is_absolute()`` memoized.
+
+    ``_memo_cwd`` ran this on 418k calls in a build of graphify's own source,
+    over a few thousand distinct source paths. Host path rules are fixed for
+    the process, so the answer is a pure function of the string.
+    """
+    return Path(path_str).is_absolute()
+
+
+def _memo_cwd(path_str: str) -> str:
+    """The cwd part of a path-memo key: empty for an absolute path (#perf).
+
+    An absolute path resolves the same from any working directory, so only a
+    relative one keys on the cwd. That saves an ``os.getcwd()`` syscall on
+    every memo hit. Host rules are the right ones here: a driveless ``\\x``
+    on Windows depends on the current drive, and ``Path.is_absolute()``
+    keeps it keyed on the cwd.
+    """
+    return "" if _is_absolute_path_str(path_str) else os.getcwd()
+
+
+@functools.lru_cache(maxsize=65536)
+def _cached_realpath(path_str: str, _cwd: str) -> Path:
+    return Path(path_str).resolve()
+
+
+def resolve_cached(path: "Path | str") -> Path:
+    """``Path.resolve()`` with a per-path memo, cwd-keyed when relative (#perf).
+
+    The symbol-resolution passes resolve the same few hundred corpus paths
+    once per FACT — per import, per export, per use, per node — which on
+    Windows walks ``nt._getfinalpathname`` every time: 44k resolve calls and
+    ~15s of a sequential 364-file extract after the source-key memo alone.
+    Results are stable within a run (files do not move mid-extract); the cwd
+    is part of the key so a relative path resolved after a chdir misses the
+    cache instead of replaying a stale answer. Raises exactly like
+    ``Path.resolve()`` — callers keep their own try/except — and an
+    exception is never cached.
+    """
+    path_str = str(path)
+    return _cached_realpath(path_str, _memo_cwd(path_str))

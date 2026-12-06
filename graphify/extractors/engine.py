@@ -1,6 +1,7 @@
 """engine — moved verbatim from graphify/extract.py."""
 from __future__ import annotations
 
+from dataclasses import dataclass, field
 import hashlib
 import importlib
 import json
@@ -14,13 +15,13 @@ from graphify.extractors.base import (
     _read_source_bytes,
     _read_text,
 )
-from graphify.ids import DeclIdRegistry, normalize_id
+from graphify.ids import DeclIdRegistry, decl_salt, normalize_id
 from graphify.extractors.models import LanguageConfig
 from graphify.extractors.python_scope import _python_param_names, _python_param_shadow_checker
-from graphify.extractors.resolution import _resolve_js_import_target
+from graphify.extractors.resolution import _resolve_js_import_target, _walk_js_tree
 from graphify.security import sanitize_metadata
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from tree_sitter import Node
@@ -112,7 +113,64 @@ _PYTHON_DECORATOR_NOISE = frozenset({
 # read-semantics; the decorator-edge path mirrors it here.
 _PYTHON_PROPERTY_ACCESSOR_SUFFIXES = (".setter", ".getter", ".deleter")
 
-def _python_collect_type_refs(node, source: bytes, generic: bool, out: list[tuple[str, str]]) -> None:
+def _collect_python_type_param_names(tp_node, source: bytes, names: set[str]) -> None:
+    """Extract declared PEP 695 type-parameter identifiers from a `type_parameter` list."""
+    if tp_node is None:
+        return
+    for child in tp_node.children:
+        node = child
+        if node.type == "type":
+            node = next((c for c in node.children if c.is_named), None)
+            if node is None:
+                continue
+        nt = node.type
+        if nt == "identifier":
+            name = _read_text(node, source)
+            if name:
+                names.add(name)
+        elif nt in ("constrained_type", "default_type"):
+            first = next((c for c in node.children if c.is_named), None)
+            if first is not None and first.type == "type":
+                first = next((c for c in first.children if c.is_named), None)
+            if first is not None and first.type == "identifier":
+                name = _read_text(first, source)
+                if name:
+                    names.add(name)
+        elif nt in ("splat_type", "dictionary_splat_type"):
+            ident = next((c for c in node.children if c.type == "identifier"), None)
+            if ident is not None:
+                name = _read_text(ident, source)
+                if name:
+                    names.add(name)
+
+
+def _python_type_parameters_in_scope(node, source: bytes) -> frozenset[str]:
+    """Return PEP 695 generic type-parameter names lexically visible at ``node``."""
+    names: set[str] = set()
+    scope = node
+    while scope is not None:
+        if scope.type in ("function_definition", "class_definition"):
+            tp = scope.child_by_field_name("type_parameters")
+            if tp is None:
+                tp = next((c for c in scope.children if c.type == "type_parameter"), None)
+            _collect_python_type_param_names(tp, source, names)
+        elif scope.type == "type_alias_statement":
+            left = scope.child_by_field_name("left")
+            if left is not None:
+                inner = next((c for c in left.children if c.type == "generic_type"), left)
+                tp = next((c for c in inner.children if c.type == "type_parameter"), None)
+                _collect_python_type_param_names(tp, source, names)
+        scope = scope.parent
+    return frozenset(names)
+
+
+def _python_collect_type_refs(
+    node,
+    source: bytes,
+    generic: bool,
+    out: list[tuple[str, str]],
+    skip: frozenset[str] | None = None,
+) -> None:
     """Walk a Python type annotation; append (name, role) where role is 'type' or 'generic_arg'.
 
     Builtin/typing containers (list, dict, Optional, Union, …) are not emitted as refs themselves,
@@ -120,15 +178,17 @@ def _python_collect_type_refs(node, source: bytes, generic: bool, out: list[tupl
     """
     if node is None:
         return
+    if skip is None:
+        skip = _python_type_parameters_in_scope(node, source)
     t = node.type
     if t == "type":
         for c in node.children:
             if c.is_named:
-                _python_collect_type_refs(c, source, generic, out)
+                _python_collect_type_refs(c, source, generic, out, skip)
         return
     if t == "identifier":
         name = _read_text(node, source)
-        if name and name not in _PYTHON_TYPE_CONTAINERS and name not in _PYTHON_ANNOTATION_NOISE:
+        if name and name not in _PYTHON_TYPE_CONTAINERS and name not in _PYTHON_ANNOTATION_NOISE and name not in skip:
             out.append((name, "generic_arg" if generic else "type"))
         return
     if t == "attribute":
@@ -140,29 +200,34 @@ def _python_collect_type_refs(node, source: bytes, generic: bool, out: list[tupl
         for c in node.children:
             if c.type == "identifier":
                 container = _read_text(c, source)
-                if container and container not in _PYTHON_TYPE_CONTAINERS and container not in _PYTHON_ANNOTATION_NOISE:
+                if (
+                    container
+                    and container not in _PYTHON_TYPE_CONTAINERS
+                    and container not in _PYTHON_ANNOTATION_NOISE
+                    and container not in skip
+                ):
                     out.append((container, "generic_arg" if generic else "type"))
             elif c.type == "type_parameter":
                 for sub in c.children:
                     if sub.is_named:
-                        _python_collect_type_refs(sub, source, True, out)
+                        _python_collect_type_refs(sub, source, True, out, skip)
         return
     if t == "subscript":
         value = node.child_by_field_name("value")
         if value is not None:
-            _python_collect_type_refs(value, source, generic, out)
+            _python_collect_type_refs(value, source, generic, out, skip)
         for c in node.children:
             # `==`, not `is`: py-tree-sitter hands back a new Node object on
             # every access, so `is` never matched and the value was walked a
             # second time as one of its own generic arguments.
             if c == value or not c.is_named:
                 continue
-            _python_collect_type_refs(c, source, True, out)
+            _python_collect_type_refs(c, source, True, out, skip)
         return
     if node.is_named:
         for c in node.children:
             if c.is_named:
-                _python_collect_type_refs(c, source, generic, out)
+                _python_collect_type_refs(c, source, generic, out, skip)
 
 def _csharp_pre_scan_interfaces(root_node, source: bytes) -> set[str]:
     """Return names declared as `interface` in this C# compilation unit."""
@@ -1617,8 +1682,344 @@ _JS_PRIVATE_MEMBER_PREFIXES = ("_", "$", "#")
 _JS_MEMBER_METHOD_TYPES = ("method_definition", "method_signature", "abstract_method_signature")
 
 
+_JS_SIMPLE_ESCAPES = {
+    "b": "\b",
+    "f": "\f",
+    "n": "\n",
+    "r": "\r",
+    "t": "\t",
+    "v": "\v",
+    "0": "\0",
+    "'": "'",
+    '"': '"',
+    "\\": "\\",
+}
+_HEX_DIGITS = frozenset("0123456789abcdefABCDEF")
+
+
+def _ts_unwrap_type(node: Node | None) -> Node | None:
+    while node is not None and node.type in ("type_annotation", "parenthesized_type"):
+        named = [child for child in node.named_children if not child.is_extra]
+        node = named[0] if len(named) == 1 else None
+    return node
+
+
+def _ts_function_property(member: Node) -> bool:
+    """Recognize a property with an explicit function type."""
+    if member.type != "property_signature":
+        return False
+    annotation = _ts_unwrap_type(member.child_by_field_name("type"))
+    return annotation is not None and annotation.type == "function_type"
+
+
+def _ts_decode_escape_unit(esc: str) -> str | int | None:
+    if not esc.startswith("\\") or len(esc) < 2:
+        return None
+    body = esc[1:]
+    if body in ("\n", "\r", "\r\n", "\u2028", "\u2029"):
+        return ""
+    if body in _JS_SIMPLE_ESCAPES:
+        return _JS_SIMPLE_ESCAPES[body]
+    if body.startswith("x"):
+        if len(body) != 3 or not all(ch in _HEX_DIGITS for ch in body[1:]):
+            return None
+        return chr(int(body[1:], 16))
+    if body.startswith("u{") and body.endswith("}"):
+        hex_digits = body[2:-1]
+        if not hex_digits or not all(ch in _HEX_DIGITS for ch in hex_digits):
+            return None
+        cp = int(hex_digits, 16)
+        if cp > 0x10FFFF:
+            return None
+        if 0xD800 <= cp <= 0xDFFF:
+            return cp
+        return chr(cp)
+    if body.startswith("u"):
+        hex_digits = body[1:]
+        if len(hex_digits) != 4 or not all(ch in _HEX_DIGITS for ch in hex_digits):
+            return None
+        cp = int(hex_digits, 16)
+        if 0xD800 <= cp <= 0xDFFF:
+            return cp
+        return chr(cp)
+    if body[0].isdigit():
+        return None
+    if len(body) == 1:
+        return body
+    return None
+
+
+def _ts_decode_escape_sequence(esc: str) -> str | None:
+    unit = _ts_decode_escape_unit(esc)
+    return unit if isinstance(unit, str) else None
+
+
+def _ts_decode_string_literal(node: Node, source: bytes) -> str | None:
+    if node.type != "string" or node.has_error:
+        return None
+    parts: list[str] = []
+    pending_high: int | None = None
+    for child in node.named_children:
+        if child.is_extra:
+            continue
+        if child.type == "string_fragment":
+            frag = _read_text(child, source)
+            if frag:
+                if pending_high is not None:
+                    return None
+                parts.append(frag)
+        elif child.type == "escape_sequence":
+            unit = _ts_decode_escape_unit(_read_text(child, source))
+            if unit is None:
+                return None
+            if isinstance(unit, int):
+                if 0xD800 <= unit <= 0xDBFF:
+                    if pending_high is not None:
+                        return None
+                    pending_high = unit
+                else:
+                    if pending_high is None:
+                        return None
+                    cp = 0x10000 + ((pending_high - 0xD800) << 10) + (unit - 0xDC00)
+                    parts.append(chr(cp))
+                    pending_high = None
+            else:
+                if unit:
+                    if pending_high is not None:
+                        return None
+                    parts.append(unit)
+        else:
+            return None
+    if pending_high is not None:
+        return None
+    return "".join(parts) or None
+
+
+def _ts_lookup_key_name(key_node: Node, source: bytes) -> str | None:
+    key = _ts_unwrap_type(key_node)
+    if key is None or key.type != "literal_type":
+        return None
+    named = [child for child in key.named_children if not child.is_extra]
+    if len(named) != 1 or named[0].type != "string" or named[0].has_error:
+        return None
+    return _ts_decode_string_literal(named[0], source)
+
+
+_TsTypeEnv = dict[str, tuple["Node", dict[str, Any]]]
+
+
+def _ts_bind_type_arguments(
+    decl: Node,
+    type_args_node: Node | None,
+    caller_env: _TsTypeEnv,
+    source: bytes,
+) -> _TsTypeEnv | None:
+    """Bind supplied type arguments onto a generic TS declaration's type parameters."""
+    type_params_node = decl.child_by_field_name("type_parameters")
+    if (
+        type_params_node is None
+        or type_args_node is None
+        or type_params_node.has_error
+        or type_args_node.has_error
+    ):
+        return None
+    params = [p for p in type_params_node.named_children if p.type == "type_parameter"]
+    args = [a for a in type_args_node.named_children if not a.is_extra]
+    if not params or not args or len(args) > len(params):
+        return None
+    bound: _TsTypeEnv = {}
+    for i, param in enumerate(params):
+        name_node = param.child_by_field_name("name")
+        pname = _read_text(name_node, source) if name_node is not None else ""
+        if not pname:
+            return None
+        if i < len(args):
+            bound[pname] = (args[i], caller_env)
+        else:
+            default_node = param.child_by_field_name("value")
+            if default_node is None or default_node.has_error:
+                return None
+            default_children = [c for c in default_node.named_children if not c.is_extra]
+            if len(default_children) != 1:
+                return None
+            # Snapshot earlier bound parameters before inserting pname to avoid self-capture.
+            bound[pname] = (default_children[0], dict(bound))
+    return bound
+
+
+def _ts_lookup_member_in_target(
+    target: Node,
+    key_name: str,
+    source: bytes,
+    object_literal_type,
+    config: LanguageConfig,
+    seen: set[int],
+    type_env: _TsTypeEnv | None = None,
+) -> tuple[bool, tuple[Node, _TsTypeEnv] | None]:
+    env: _TsTypeEnv = type_env if type_env is not None else {}
+    if target.type == "interface_declaration":
+        if target.has_error or len(seen) >= 16 or id(target) in seen:
+            return (False, None)
+        next_seen = seen | {id(target)}
+        body = target.child_by_field_name("body")
+        if body is not None:
+            found, resolved = _ts_lookup_member_in_target(
+                body, key_name, source, object_literal_type, config, next_seen, env,
+            )
+            if found:
+                return (True, resolved)
+        inherited_results: list[tuple[Node, _TsTypeEnv] | None] = []
+        for child in target.children:
+            if child.type != "extends_type_clause":
+                continue
+            for base_type in child.named_children:
+                if base_type.is_extra:
+                    continue
+                resolved_base = _ts_resolve_indexed_target(
+                    base_type, source, object_literal_type, config, next_seen, env,
+                )
+                if resolved_base is None:
+                    continue
+                base_node, base_env = resolved_base
+                found, resolved = _ts_lookup_member_in_target(
+                    base_node, key_name, source, object_literal_type, config, next_seen, base_env,
+                )
+                if found:
+                    inherited_results.append(resolved)
+        if not inherited_results:
+            return (False, None)
+        if any(r is None for r in inherited_results):
+            return (True, None)
+        if len(inherited_results) == 1:
+            return (True, inherited_results[0])
+        if all(r is not None and r[0].type in ("method_signature", "function_type") for r in inherited_results):
+            return (True, inherited_results[0])
+        return (True, None)
+    if target.type in ("interface_body", "object_type"):
+        if target.has_error:
+            return (False, None)
+        matches = []
+        for m in target.named_children:
+            if m.type not in ("method_signature", "property_signature"):
+                continue
+            ident = m.child_by_field_name("name")
+            if ident is None:
+                continue
+            if ident.type == "property_identifier":
+                member_name: str | None = _read_text(ident, source)
+            elif ident.type == "string":
+                member_name = _ts_decode_string_literal(ident, source)
+            else:
+                member_name = None
+            if member_name == key_name:
+                matches.append(m)
+        if not matches:
+            return (False, None)
+        if any(m.type == "property_signature" for m in matches):
+            if len(matches) != 1:
+                return (True, None)
+            return (True, _ts_resolve_indexed_target(
+                matches[0].child_by_field_name("type"), source, object_literal_type, config, seen, env,
+            ))
+        return (True, (matches[0], env))
+    return (False, None)
+
+
+def _ts_resolve_indexed_target(
+    type_node: Node | None,
+    source: bytes,
+    object_literal_type,
+    config: LanguageConfig,
+    seen: set[int],
+    type_env: _TsTypeEnv | None = None,
+) -> tuple[Node, _TsTypeEnv] | None:
+    env: _TsTypeEnv = type_env if type_env is not None else {}
+    node = _ts_unwrap_type(type_node)
+    if node is None or node.has_error or len(seen) >= 16 or id(node) in seen:
+        return None
+    next_seen = seen | {id(node)}
+    if node.type == "type_identifier":
+        name = _read_text(node, source)
+        if name in env:
+            arg_node, arg_env = env[name]
+            return _ts_resolve_indexed_target(
+                arg_node, source, object_literal_type, config, next_seen, arg_env,
+            )
+        decl = _ts_receiver_type_binding(node, name, source, config)
+        if decl is None or decl.child_by_field_name("type_parameters") is not None:
+            return None
+        if decl.type == "interface_declaration":
+            return (decl, {})
+        if decl.type == "type_alias_declaration":
+            val = decl.child_by_field_name("value")
+            body = object_literal_type(val)
+            return (body, {}) if body is not None else _ts_resolve_indexed_target(
+                val, source, object_literal_type, config, next_seen, {},
+            )
+        return None
+    body = object_literal_type(node)
+    if body is not None:
+        return (body, env)
+    if node.type == "generic_type":
+        name_node = node.child_by_field_name("name")
+        if name_node is None or name_node.type != "type_identifier":
+            return None
+        name = _read_text(name_node, source)
+        if name in env:
+            return None
+        decl = _ts_receiver_type_binding(name_node, name, source, config)
+        if decl is None:
+            return None
+        bound_env = _ts_bind_type_arguments(
+            decl, node.child_by_field_name("type_arguments"), env, source,
+        )
+        if bound_env is None:
+            return None
+        if decl.type == "interface_declaration":
+            return (decl, bound_env)
+        if decl.type == "type_alias_declaration":
+            val = decl.child_by_field_name("value")
+            alias_body = object_literal_type(val)
+            return (alias_body, bound_env) if alias_body is not None else _ts_resolve_indexed_target(
+                val, source, object_literal_type, config, next_seen, bound_env,
+            )
+        return None
+    if node.type in ("interface_body", "function_type"):
+        return (node, env)
+    if node.type != "lookup_type":
+        return None
+    parts = [child for child in node.named_children if not child.is_extra]
+    if len(parts) != 2:
+        return None
+    resolved_target = _ts_resolve_indexed_target(
+        parts[0], source, object_literal_type, config, next_seen, env,
+    )
+    key_name = _ts_lookup_key_name(parts[1], source)
+    if resolved_target is None or key_name is None:
+        return None
+    target_node, target_env = resolved_target
+    _, resolved = _ts_lookup_member_in_target(
+        target_node, key_name, source, object_literal_type, config, next_seen, target_env,
+    )
+    return resolved
+
+
+def _ts_indexed_callable_property(
+    member: Node, source: bytes, object_literal_type, config: LanguageConfig,
+) -> bool:
+    """Recognize a property typed via same-file indexed access to a callable member (#5599)."""
+    if member.type != "property_signature":
+        return False
+    type_node = _ts_unwrap_type(member.child_by_field_name("type"))
+    if type_node is None or type_node.type != "lookup_type":
+        return False
+    resolved = _ts_resolve_indexed_target(type_node, source, object_literal_type, config, set())
+    return resolved is not None and resolved[0].type in ("method_signature", "function_type")
+
+
 def _js_member_nid(class_nid: str, member_node, name: str, source: bytes,
-                   groups_cache: dict) -> str:
+                   groups_cache: dict, *, include_function_properties: bool = False,
+                   extra_member_predicate=None) -> str:
     """Node id for a JS/TS class member, salted when a sibling collides (#4475).
 
     ``make_id`` drops ``_``, ``$`` and ``#``, so ``updateHash`` / ``_updateHash``,
@@ -1639,7 +2040,9 @@ def _js_member_nid(class_nid: str, member_node, name: str, source: bytes,
     if groups is None:
         names: dict[str, set[str]] = {}
         for c in body.children:
-            if c.type in _JS_MEMBER_METHOD_TYPES:
+            if c.type in _JS_MEMBER_METHOD_TYPES or (
+                include_function_properties and _ts_function_property(c)
+            ) or (extra_member_predicate is not None and extra_member_predicate(c)):
                 name_node = c.child_by_field_name("name")
             elif c.type in ("field_definition", "public_field_definition"):
                 value = c.child_by_field_name("value")
@@ -2637,6 +3040,74 @@ class _CppStdName(str):
     __slots__ = ()
 
 
+class _CppQualifiedName(str):
+    """A type name written with a project qualifier (`Clock::duration` ->
+    ``duration``, qualifier ``Clock``). The reference keeps its tail as its label;
+    when no local declaration matches, ``ensure_named_node`` gives it a stub
+    carrying the qualifier, and the corpus-wide rewire binds that stub only to a
+    definition whose qualified name ends with ``Clock::duration`` (#5219)."""
+
+    qualifier: str
+
+    def __new__(cls, text: str, qualifier: str) -> "_CppQualifiedName":
+        obj = super().__new__(cls, text)
+        obj.qualifier = qualifier
+        return obj
+
+
+def _cpp_qualified_matches(qualified: str, qualifier: str, name: str) -> bool:
+    """Whether a definition's qualified name `ns::Clock::duration` is what
+    `Clock::duration` names: equal, or ending with it at a `::` boundary."""
+    wanted = f"{qualifier}::{name}"
+    return qualified == wanted or qualified.endswith("::" + wanted)
+
+
+def _cpp_scope_path(scope_node, source: bytes) -> str | None:
+    """`a::b` for the plain identifier scopes of a qualified name; a template scope
+    contributes its base name (`Box<T>::item` -> ``Box``). None for any other form."""
+    if scope_node.type in ("namespace_identifier", "type_identifier"):
+        return _read_text(scope_node, source) or None
+    if scope_node.type == "template_type":
+        base = scope_node.child_by_field_name("name")
+        return (_read_text(base, source) or None) if base is not None else None
+    return None
+
+
+def _cpp_namespace_aliases(root, source: bytes) -> dict[str, str]:
+    """`namespace N = outer::net;` declared anywhere in a file -> ``{"N": "outer::net"}``.
+    An alias bound to different targets within the file is left out: which one a
+    use means depends on scope, so it stays unresolved rather than guessed (#5219)."""
+    found: dict[str, set[str]] = {}
+    stack = [root]
+    while stack:
+        node = stack.pop()
+        if node.type == "namespace_alias_definition":
+            name = node.child_by_field_name("name")
+            target = next((c for c in node.named_children
+                           if c.start_byte > name.end_byte and c.type in (
+                               "namespace_identifier", "nested_namespace_specifier")),
+                          None) if name is not None else None
+            if name is not None and target is not None:
+                text = re.sub(r"\s+", "", _read_text(target, source)).lstrip(":")
+                if text:
+                    found.setdefault(_read_text(name, source), set()).add(text)
+            continue
+        stack.extend(node.children)
+    return {alias: next(iter(targets)) for alias, targets in found.items() if len(targets) == 1}
+
+
+def _cpp_expand_namespace_alias(qualifier: str, aliases: dict[str, str]) -> str:
+    """`N::sub` with ``N`` an alias of ``outer::net`` -> ``outer::net::sub``. Chained
+    aliases expand in turn; a cycle stops after a bounded number of steps."""
+    for _ in range(8):
+        head, sep, rest = qualifier.partition("::")
+        target = aliases.get(head)
+        if target is None:
+            break
+        qualifier = target + sep + rest
+    return qualifier
+
+
 def _cpp_collect_type_refs(node, source: bytes, generic: bool, out: list[tuple[str, str]],
                            skip: frozenset[str] | None = None,
                            dialect_quals: frozenset[str] = frozenset()) -> None:
@@ -2688,6 +3159,34 @@ def _cpp_collect_type_refs(node, source: bytes, generic: bool, out: list[tuple[s
                         if c.is_named:
                             _cpp_collect_type_refs(c, source, True, out, skip, dialect_quals)
             return
+        # `Clock::duration`, `net::Conn`, `a::b::C<int>`: keep the written
+        # qualifier with the tail, so a bare-name match elsewhere in the corpus
+        # (a field `duration` in an unrelated struct) cannot claim it (#5219).
+        scopes: list[str] = []
+        while scope_node is not None and name_node is not None:
+            part = _cpp_scope_path(scope_node, source)
+            if part is None or part in skip:
+                scopes = []
+                break
+            scopes.append(part)
+            if name_node.type != "qualified_identifier":
+                break
+            scope_node = name_node.child_by_field_name("scope")
+            name_node = name_node.child_by_field_name("name")
+        if scopes and name_node is not None and name_node.type in ("type_identifier", "template_type"):
+            role = "generic_arg" if generic else "type"
+            qualifier = "::".join(scopes)
+            base = name_node if name_node.type == "type_identifier" else name_node.child_by_field_name("name")
+            text = _read_text(base, source) if base is not None else ""
+            if text and text not in dialect_quals:
+                out.append((_CppQualifiedName(text, qualifier), role))
+            args_node = name_node.child_by_field_name("arguments") if name_node.type == "template_type" else None
+            if args_node is not None:
+                for c in args_node.children:
+                    if c.is_named:
+                        _cpp_collect_type_refs(c, source, True, out, skip, dialect_quals)
+            return
+        name_node = node.child_by_field_name("name")
         if name_node is not None:
             _cpp_collect_type_refs(name_node, source, generic, out, skip, dialect_quals)
         return
@@ -2858,10 +3357,11 @@ def _python_collect_param_refs(params_node, source: bytes) -> list[tuple[str, st
     out: list[tuple[str, str]] = []
     if params_node is None:
         return out
+    skip = _python_type_parameters_in_scope(params_node, source)
     for child in params_node.children:
         if child.type in ("typed_parameter", "typed_default_parameter"):
             type_node = child.child_by_field_name("type")
-            _python_collect_type_refs(type_node, source, False, out)
+            _python_collect_type_refs(type_node, source, False, out, skip)
     return out
 
 # pytest fixtures (#ISSUE). A test or fixture names a fixture as a parameter:
@@ -3022,6 +3522,133 @@ def _python_collect_assignment_targets(node, source: bytes, out: set[str]) -> No
         for c in node.children:
             _python_collect_assignment_targets(c, source, out)
 
+
+def _python_import_bound_names(node, source: bytes) -> list[str]:
+    """Local names an `import_statement`/`import_from_statement` node binds.
+
+    A plain `import x` binds `x`; `import x as y` binds `y`; `from m import
+    x` binds `x`; `from m import x as y` binds `y`. `from m import *` binds
+    no name graphify can see without resolving the imported module, so the
+    wildcard contributes nothing here, same convention as the receiver
+    shadow checker's own `import_names` this mirrors.
+    """
+    names: list[str] = []
+    past_import = False
+    for item in node.children:
+        if item.type == "import":
+            past_import = True
+            continue
+        if not past_import:
+            continue
+        if item.type == "aliased_import":
+            alias = item.child_by_field_name("alias")
+            if alias is not None:
+                names.append(_read_text(alias, source))
+        elif item.type == "dotted_name":
+            names.append(_read_text(item, source).split(".")[0])
+    return names
+
+
+def _python_local_import_names(func_def_node, source: bytes) -> frozenset[str]:
+    """Names a Python function body's OWN `import`/`from ... import` statements
+    bind, not descending into nested `function_definition`/`class_definition`/
+    `lambda` subtrees (their imports belong to a different scope).
+
+    A narrower, import-only analogue of `_python_local_bound_names`: kept
+    separate so the bare-call lexical resolution guard built on it (#5421)
+    does not also start suppressing the parameter-shadowing case, which is a
+    distinct, already-tracked issue (#5418).
+
+    Memoized per (scope byte range) for the file being extracted, exactly like
+    `_js_local_bound_names`. The guard asks for the ENCLOSING scope's set once
+    per bare call site, so a function holding N call sites walked its whole body
+    N times — quadratic in function size, and the dominant cost of a cold Python
+    extraction (49 M walk frames, 38% of the per-file CPU on graphify's own
+    source, concentrated in the handful of big files that set the pool's tail:
+    one 318 KB module took 61 s of a 385 s serial run). Byte ranges are unique
+    only within one file, so `_extract_generic` clears the memo per file.
+    """
+    key = (func_def_node.start_byte, func_def_node.end_byte)
+    cached = _PYTHON_LOCAL_IMPORT_CACHE.get(key)
+    if cached is None:
+        cached = frozenset(_python_local_import_names_uncached(func_def_node, source))
+        _PYTHON_LOCAL_IMPORT_CACHE[key] = cached
+    return cached
+
+
+# (scope start, scope end) -> the names its own import statements bind, for the
+# file currently being extracted (see _python_local_import_names).
+_PYTHON_LOCAL_IMPORT_CACHE: dict[tuple[int, int], frozenset[str]] = {}
+
+
+def _python_local_import_cache_clear() -> None:
+    _PYTHON_LOCAL_IMPORT_CACHE.clear()
+
+
+def _python_local_import_names_uncached(func_def_node, source: bytes) -> set[str]:
+    bound: set[str] = set()
+
+    def walk(n) -> None:
+        for child in n.children:
+            t = child.type
+            if t in ("function_definition", "class_definition", "lambda"):
+                continue
+            if t in ("import_statement", "import_from_statement"):
+                bound.update(_python_import_bound_names(child, source))
+            walk(child)
+
+    body = func_def_node.child_by_field_name("body")
+    if body is not None:
+        walk(body)
+    return bound
+
+
+def _python_call_shadowed_by_local_import(node, callee_name: str, source: bytes) -> bool:
+    """Does an enclosing Python function body, or a directly enclosing class
+    body, bind `callee_name` via its OWN `import`/`from ... import` statement?
+
+    A function-local import is only valid in its own lexical scope: `from m
+    import x` inside `caller()` binds `x` there, so a bare `x()` call in that
+    body names the imported symbol, not a same-named module-level function or
+    class elsewhere in the file (#5421). A closure keeps this binding visible
+    to a nested `def` too, so a miss at the nearest enclosing function climbs
+    to the next enclosing function, same as a captured parameter would be
+    (#5421's deep, nested closure case). A class body is not part of that
+    chain: its own bindings are invisible to its methods without `self`/the
+    class name, so a class is checked only when `node` sits directly in its
+    body (not inside one of its methods), and climbing past a class (from a
+    nested method, or from the class's own decorator/base list, evaluated
+    before the class exists) never counts that class's own imports, though it
+    still continues on to whatever scope encloses the class. Requires the
+    walk to have arrived through a function's own body, not its
+    parameters/decorators or a default/annotation value (which evaluate in
+    the scope around it): a call reached that way is left unshadowed and the
+    walk stops there rather than climbing further, a narrow gap this
+    conservative check accepts rather than risk suppressing a real edge.
+    """
+    n = node
+    own_scope = True
+    while (parent := n.parent) is not None:
+        if parent.type == "class_definition" and not own_scope:
+            # A class scope never propagates its own bindings to a nested
+            # method or a nested class, whether climbing up from one or
+            # reached through this class's own decorator/base list: skip it
+            # and keep climbing to whatever encloses it, which a nested
+            # method CAN still close over.
+            n = parent
+            continue
+        if parent.type in ("function_definition", "class_definition"):
+            body = parent.child_by_field_name("body")
+            if body is not None and n == body:
+                if callee_name in _python_local_import_names(parent, source):
+                    return True
+                own_scope = False
+                n = parent
+                continue
+            return False
+        n = parent
+    return False
+
 # Languages whose `self`/`this` member calls bind through _self_call_target.
 _SELF_CALL_LANGUAGES = frozenset({
     "tree_sitter_python", "tree_sitter_javascript", "tree_sitter_typescript",
@@ -3172,7 +3799,9 @@ def _lexical_call_target(
         cls = method_owner.get(outer, outer) if outer else None
     return label_to_nid.get(callee)
 
-def _python_local_bound_names(func_def_node, source: bytes) -> set[str]:
+def _python_local_bound_names(
+    func_def_node, source: bytes, *, comprehension_targets: bool = True
+) -> set[str]:
     """Names bound LOCALLY inside a Python function: parameters plus assignment,
     `for`, `with ... as`, and comprehension targets.
 
@@ -3181,9 +3810,14 @@ def _python_local_bound_names(func_def_node, source: bytes) -> set[str]:
     level function/class that happens to share the name. Nested `function_definition`
     and `class_definition` subtrees are NOT descended into: their bindings belong
     to a different scope.
+
+    `comprehension_targets=False` leaves out comprehension `for` targets, which
+    Python binds in the comprehension's own scope: a function nested in this one
+    does not see them (#5658).
     """
     bound: set[str] = set()
     bound |= _python_param_names(func_def_node.child_by_field_name("parameters"), source)
+    loop_types = ("for_statement", "for_in_clause") if comprehension_targets else ("for_statement",)
 
     def walk(n) -> None:
         for child in n.children:
@@ -3194,7 +3828,7 @@ def _python_local_bound_names(func_def_node, source: bytes) -> set[str]:
                 _python_collect_assignment_targets(
                     child.child_by_field_name("left"), source, bound
                 )
-            elif t in ("for_statement", "for_in_clause"):
+            elif t in loop_types:
                 _python_collect_assignment_targets(
                     child.child_by_field_name("left"), source, bound
                 )
@@ -3215,6 +3849,28 @@ def _python_local_bound_names(func_def_node, source: bytes) -> set[str]:
     if body is not None:
         walk(body)
     return bound
+
+
+def _python_global_names(func_def_node, source: bytes) -> set[str]:
+    """Names a Python function declares `global` (not in nested scopes)."""
+    names: set[str] = set()
+
+    def walk(n) -> None:
+        for child in n.children:
+            t = child.type
+            if t in ("function_definition", "class_definition", "lambda"):
+                continue
+            if t == "global_statement":
+                names.update(
+                    _read_text(c, source) for c in child.children if c.type == "identifier"
+                )
+                continue
+            walk(child)
+
+    body = func_def_node.child_by_field_name("body")
+    if body is not None:
+        walk(body)
+    return names
 
 def _python_module_bound_names(root, source: bytes) -> set[str]:
     """Names rebound by assignment at MODULE scope (top-level `x = ...`, `for`, walrus).
@@ -3249,6 +3905,16 @@ def _python_module_bound_names(root, source: bytes) -> set[str]:
     return bound
 
 
+# Names that can rebind an import without leaving an assignment in the AST, as
+# the raw source bytes (see the scan in _python_receiver_shadow_checker).
+_PYTHON_DYNAMIC_BINDING_NAMES: frozenset[bytes] = frozenset(
+    (b"exec", b"eval", b"globals", b"locals", b"vars", b"setattr", b"delattr")
+)
+_PYTHON_DYNAMIC_BINDING_LENGTHS: frozenset[int] = frozenset(
+    len(name) for name in _PYTHON_DYNAMIC_BINDING_NAMES
+)
+
+
 def _python_receiver_shadow_checker(root, source: bytes, *, module_bindings=None):
     """Conservative lexical guard for a module or proved module-instance receiver.
 
@@ -3261,17 +3927,26 @@ def _python_receiver_shadow_checker(root, source: bytes, *, module_bindings=None
     # A nested function can mutate module/captured bindings later. Dynamic
     # namespace operations can also replace an import without an assignment AST.
     dynamic_binding = False
-    dynamic_names = {"exec", "eval", "globals", "locals", "vars", "setattr", "delattr"}
     pending = [root]
     while pending:
         candidate = pending.pop()
         # Namespace mutators can be called directly, qualified, or saved under
         # an alias. Reject references as well as calls, including imported aliases.
-        if (candidate.type in {"global_statement", "nonlocal_statement"}
-                or (candidate.type == "identifier"
-                    and _read_text(candidate, source) in dynamic_names)):
+        if candidate.type in {"global_statement", "nonlocal_statement"}:
             dynamic_binding = True
             break
+        if candidate.type == "identifier":
+            # Matched as bytes, and only for an identifier whose length is one
+            # of the seven names': this scan visits every named node in the
+            # file, and decoding each identifier to compare seven ASCII names
+            # was all it cost. Same answer either way -- a replacement
+            # character cannot equal an ASCII name, and no non-ASCII text
+            # decodes to one.
+            start, end = candidate.start_byte, candidate.end_byte
+            if (end - start) in _PYTHON_DYNAMIC_BINDING_LENGTHS and \
+                    source[start:end] in _PYTHON_DYNAMIC_BINDING_NAMES:
+                dynamic_binding = True
+                break
         pending.extend(candidate.named_children)
 
     def target_names(node, names: set[str]) -> bool:
@@ -3617,7 +4292,7 @@ def _js_collect_pattern_idents(node, source: bytes, bound: set) -> None:
         return
     if t == "type_annotation":
         return  # `(h: Handler)` — Handler is a type, not a bound name
-    if t == "assignment_pattern":  # `x = default` — only x is bound
+    if t in ("assignment_pattern", "object_assignment_pattern"):
         left = node.child_by_field_name("left")
         if left is not None:
             _js_collect_pattern_idents(left, source, bound)
@@ -3639,6 +4314,13 @@ def _js_local_bound_names(func_node, source: bytes) -> set[str]:
     must not manufacture an indirect_call edge. Nested function and class
     scopes are not descended into.
 
+    Memoized per (function byte range) for the file being extracted: the walk
+    below visits the whole subtree and is asked for the same node from more than
+    one pass (tracked closures, then the untracked-closure boundary in
+    `walk_calls`, then the dispatch-table passes), so a nested closure could pay
+    for its enclosing function's subtree repeatedly. Byte ranges are unique only
+    within one file, so `_extract_generic` clears the memo per file.
+
     `let`/`const` declarator targets and `for`/`for-in`/`for-of` loop
     bindings are NOT collected here (#2822): unlike `var`, which is
     function-scoped (hoisted) regardless of how deeply it is nested inside
@@ -3651,6 +4333,25 @@ def _js_local_bound_names(func_node, source: bytes) -> set[str]:
     those into `extra_locals` for exactly its own block/loop subtree
     instead, the same mechanism already used for `catch (e)` bindings.
     """
+    key = (func_node.start_byte, func_node.end_byte)
+    cached = _JS_LOCAL_BOUND_CACHE.get(key)
+    if cached is not None:
+        return set(cached)
+    bound = _js_local_bound_names_uncached(func_node, source)
+    _JS_LOCAL_BOUND_CACHE[key] = frozenset(bound)
+    return bound
+
+
+# (function start, function end) -> its function-wide bindings, for the file
+# currently being extracted (see _js_local_bound_names).
+_JS_LOCAL_BOUND_CACHE: dict[tuple[int, int], frozenset[str]] = {}
+
+
+def _js_local_bound_cache_clear() -> None:
+    _JS_LOCAL_BOUND_CACHE.clear()
+
+
+def _js_local_bound_names_uncached(func_node, source: bytes) -> set[str]:
     bound: set[str] = set()
     params = func_node.child_by_field_name("parameters")
     if params is not None:
@@ -3690,7 +4391,7 @@ def _js_local_bound_names(func_node, source: bytes) -> set[str]:
     return bound
 
 
-def _js_direct_lexical_names(node, source: bytes) -> frozenset[str]:
+def _js_direct_lexical_names(node, source: bytes, *, ignore_require: bool = True) -> frozenset[str]:
     """Names bound by `let`/`const` declarators that are DIRECT children of
     node (not nested inside a further block, loop, function, or class).
 
@@ -3706,7 +4407,7 @@ def _js_direct_lexical_names(node, source: bytes) -> frozenset[str]:
         for declarator in child.children:
             if declarator.type == "variable_declarator":
                 val = declarator.child_by_field_name("value")
-                if val is not None and val.type == "call_expression":
+                if ignore_require and val is not None and val.type == "call_expression":
                     fn = val.child_by_field_name("function")
                     if fn is not None and fn.type == "identifier" and _read_text(fn, source) == "require":
                         continue
@@ -3747,14 +4448,15 @@ def _js_enclosing_bound_names(node, source: bytes) -> set[str]:
         anc = anc.parent
     return bound
 
-def _js_receiver_shadowed(node, name: str | None, source: bytes, bindings_by_scope: dict) -> bool:
-    """Resolve the receiver binding along the full lexical ancestor chain from
-    the call site, so a separately-tracked inner function still sees the outer
-    shadowing of the imported name."""
-    if not name:
-        return False
+def _js_receiver_binding_scope(node, name: str, source: bytes, bindings_by_scope: dict,
+                               *, for_property_alias: bool = False):
+    """Find the nearest scope binding the receiver, including across closures."""
     scope = node.parent
     while scope is not None:
+        # Case labels have one shared lexical scope. Do not read through it
+        # when resolving a property alias; this index does not model its bindings.
+        if for_property_alias and scope.type == "switch_body":
+            return scope
         bindings = bindings_by_scope.get(scope)
         if bindings is None:
             bound: set[str] = set()
@@ -3765,11 +4467,11 @@ def _js_receiver_shadowed(node, name: str | None, source: bytes, bindings_by_sco
                     if own_name is not None:
                         bound.add(_read_text(own_name, source))
             if scope.type in ("program", "statement_block", "for_statement"):
-                bound.update(_js_direct_lexical_names(scope, source))
+                bound.update(_js_direct_lexical_names(scope, source, ignore_require=not for_property_alias))
                 for child in scope.named_children:
                     if child.type in (
                         "function_declaration", "generator_function_declaration",
-                        "class_declaration", "abstract_class_declaration",
+                        "class_declaration", "abstract_class_declaration", "enum_declaration",
                     ):
                         declared_name = child.child_by_field_name("name")
                         if declared_name is not None:
@@ -3782,9 +4484,9 @@ def _js_receiver_shadowed(node, name: str | None, source: bytes, bindings_by_sco
             bindings = frozenset(bound)
             bindings_by_scope[scope] = bindings
         if name in bindings:
-            return True
+            return scope
         scope = scope.parent
-    return False
+    return None
 
 
 def _js_module_bound_names(root, source: bytes) -> set[str]:
@@ -3912,6 +4614,542 @@ def _find_body(node, config: LanguageConfig):
         if child.type in config.body_fallback_child_types:
             return child
     return None
+
+
+def _ts_object_literal_type(value, source: bytes):
+    """Find a direct object literal or one wrapped in unqualified Readonly."""
+    if value is None or value.type != "generic_type":
+        return value if value is not None and value.type == "object_type" else None
+    name = value.child_by_field_name("name")
+    arguments = value.child_by_field_name("type_arguments")
+    if (name is None or name.type != "type_identifier"
+            or _read_text(name, source) != "Readonly" or arguments is None):
+        return None
+    types = [child for child in arguments.named_children if not child.is_extra]
+    return types[0] if len(types) == 1 and types[0].type == "object_type" else None
+
+
+_TS_LEXICAL_SCOPES = {"program", "statement_block", "switch_body"}
+_TS_NAMESPACE_TYPES = {"internal_module", "module"}
+_TsNamespaceScope = tuple["Node", tuple[str, ...]]
+
+
+def _ts_enclosing_scope(node: Node) -> Node | None:
+    scope = node.parent
+    while scope is not None and scope.type not in _TS_LEXICAL_SCOPES:
+        scope = scope.parent
+    return scope
+
+
+def _ts_namespace_exports(node: Node, body: Node, declaration_file: bool) -> bool:
+    parent = node.parent
+    if parent is not None and parent.type == "ambient_declaration":
+        parent = parent.parent
+    if parent is not None and parent.type == "export_statement":
+        return True
+    if node.type.startswith("import_"):
+        return False
+
+    # Ambient namespaces export their members implicitly unless the body
+    # contains an export declaration such as `export {}` or `export = name`.
+    context: Node | None = body
+    while not declaration_file and context is not None:
+        if context.type == "ambient_declaration":
+            break
+        context = context.parent
+    if context is None:
+        return False
+    return not any(child.type == "export_statement" and
+                   child.child_by_field_name("declaration") is None
+                   for child in body.named_children)
+
+
+def _ts_namespace_scope(
+    body: Node, source: bytes, declaration_file: bool,
+) -> _TsNamespaceScope | None:
+    """Identify namespace bodies that share exported members within this file."""
+    namespace = body.parent
+    if namespace is None or namespace.type not in _TS_NAMESPACE_TYPES:
+        return None
+    name = namespace.child_by_field_name("name")
+    if name is None:
+        name = next((child for child in namespace.named_children
+                     if child.type in {"identifier", "nested_identifier", "string"}), None)
+    scope = _ts_enclosing_scope(namespace)
+    if name is None or scope is None:
+        return None
+    if name.type == "string":
+        parts = (f'"{_read_text(name, source)[1:-1]}"',)
+    else:
+        parts = tuple(
+            _read_text(part, source) for part in _walk_js_tree(name)
+            if part is not None and part.type in {"identifier", "property_identifier"}
+        )
+    if _ts_namespace_exports(namespace, scope, declaration_file):
+        enclosing = _ts_namespace_scope(scope, source, declaration_file)
+        if enclosing is not None:
+            return enclosing[0], (*enclosing[1], *parts)
+    return scope, parts
+
+
+def _ts_type_binding_scopes(
+    root: Node, source: bytes, config: LanguageConfig, declaration_file: bool, type_name: str,
+) -> tuple[set[Node], set[_TsNamespaceScope]]:
+    """Index lexical and exported namespace bindings of a utility type name."""
+    scopes: set[Node] = set()
+    exports: set[_TsNamespaceScope] = set()
+    for node in _walk_js_tree(root):
+        if node is None:
+            continue
+        if node.type in config.class_types or node.type == "type_parameter":
+            name = node.child_by_field_name("name")
+        elif node.type == "import_specifier":
+            name = node.child_by_field_name("alias") or node.child_by_field_name("name")
+        elif node.type in ("import_clause", "namespace_import", "import_require_clause", "import_alias"):
+            name = next((child for child in node.named_children if child.type == "identifier"), None)
+        else:
+            continue
+        parent = node.parent
+        if name is None or _read_text(name, source) != type_name or parent is None:
+            continue
+        if node.type == "type_parameter":
+            scope = parent.parent
+        else:
+            scope = _ts_enclosing_scope(node)
+        if scope is None:
+            continue
+        scopes.add(scope)
+        if node.type != "type_parameter" and _ts_namespace_exports(node, scope, declaration_file):
+            namespace = _ts_namespace_scope(scope, source, declaration_file)
+            if namespace is not None:
+                exports.add(namespace)
+    return scopes, exports
+
+
+def _ts_has_type_binding(
+    alias: Node, source: bytes, declaration_file: bool,
+    scopes: set[Node], exports: set[_TsNamespaceScope],
+) -> bool:
+    scope: Node | None = alias
+    while scope is not None:
+        if scope in scopes:
+            return True
+        if exports and scope.type == "statement_block":
+            namespace = _ts_namespace_scope(scope, source, declaration_file)
+            if namespace is not None:
+                owner, parts = namespace
+                if any((owner, parts[:n]) in exports for n in range(1, len(parts) + 1)):
+                    return True
+        scope = scope.parent
+    return False
+
+
+def _ts_receiver_type_declarations(
+    node: Node, name: str, source: bytes, config: LanguageConfig,
+) -> tuple[Node | None, list[Node]]:
+    """Find the declarations that bind a type name in its closest lexical scope."""
+    scope = node.parent
+    while scope is not None:
+        params = scope.child_by_field_name("type_parameters")
+        if params is not None and any(
+            (ident := child.child_by_field_name("name")) is not None
+            and _read_text(ident, source) == name
+            for child in params.named_children if child.type == "type_parameter"
+        ):
+            return scope, [params]
+        if scope.type in _TS_LEXICAL_SCOPES:
+            declarations = []
+            for child in scope.named_children:
+                if child.type == "export_statement":
+                    child = child.child_by_field_name("declaration")
+                if child is not None and child.type == "ambient_declaration":
+                    child = next(iter(child.named_children), None)
+                if child is None:
+                    continue
+                if (child.type in config.class_types
+                        and (ident := child.child_by_field_name("name")) is not None
+                        and _read_text(ident, source) == name):
+                    declarations.append(child)
+                if child.type == "import_statement":
+                    declarations.extend(
+                        spec for spec in _walk_js_tree(child)
+                        if spec is not None and spec.type == "import_specifier"
+                        and spec.child_by_field_name("alias") is None
+                        and (ident := spec.child_by_field_name("name")) is not None
+                        and _read_text(ident, source) == name
+                    )
+            if declarations:
+                return scope, declarations
+        scope = scope.parent
+    return None, []
+
+
+def _ts_receiver_type_binding(node, name: str, source: bytes, config: LanguageConfig):
+    scope, declarations = _ts_receiver_type_declarations(node, name, source, config)
+    return declarations[0] if len(declarations) == 1 else scope
+
+
+def _ts_merged_interface_bodies(scope: Node | None, declarations: list[Node]) -> list[Node]:
+    """Accept same-file, module-scope merges of non-generic interfaces."""
+    if scope is None or scope.type != "program" or len(declarations) < 2:
+        return []
+    bodies = []
+    for declaration in declarations:
+        body = declaration.child_by_field_name("body")
+        if (declaration.type != "interface_declaration" or declaration.has_error
+                or declaration.child_by_field_name("type_parameters") is not None
+                or body is None or body.type != "interface_body"):
+            return []
+        bodies.append(body)
+    return bodies
+
+
+def _ts_parameter_annotation(ident, source: bytes, bindings_by_scope: dict):
+    """Read the annotation of the nearest explicitly typed, named parameter."""
+    name = _read_text(ident, source)
+    scope = _js_receiver_binding_scope(ident, name, source, bindings_by_scope, for_property_alias=True)
+    if scope is None or scope.type not in _TS_FUNCTION_NODES:
+        return None
+    params = scope.child_by_field_name("parameters")
+    if params is None:
+        return None
+    for param in params.named_children:
+        pattern = param.child_by_field_name("pattern")
+        if (param.type == "required_parameter" and pattern is not None
+                and pattern.type == "identifier" and _read_text(pattern, source) == name):
+            annotation = param.child_by_field_name("type")
+            if annotation is not None:
+                return next((child for child in annotation.named_children if not child.is_extra), None)
+    return None
+
+
+def _ts_named_receiver_type(
+    node, source: bytes, config: LanguageConfig, *, allow_merged_interfaces: bool = False,
+) -> list | None:
+    if node is None or node.type != "type_identifier":
+        return None
+    name = _read_text(node, source)
+    scope, declarations = _ts_receiver_type_declarations(node, name, source, config)
+    if len(declarations) != 1:
+        if allow_merged_interfaces and _ts_merged_interface_bodies(scope, declarations):
+            return [name, False]
+        return None
+    binding = declarations[0]
+    if binding.type == "import_specifier":
+        return [name, True]
+    if binding.type in config.class_types and scope is not None and scope.type == "program":
+        return [name, False]
+    return None
+
+
+def _ts_property_shape(node, source: bytes, object_literal_type, config: LanguageConfig,
+                       depth: int = 0) -> dict | list | None:
+    """Represent only explicitly declared properties and their lexical type origins."""
+    if depth >= 8 or node is None:
+        return None
+    if node.type == "type_identifier":
+        return _ts_named_receiver_type(node, source, config)
+    body = node if node.type == "interface_body" else object_literal_type(node)
+    if body is None or body.has_error:
+        return None
+    properties: dict[str, list] = {}
+    seen: set[str] = set()
+    for member in body.named_children:
+        ident = member.child_by_field_name("name")
+        if ident is None or ident.type != "property_identifier":
+            continue
+        name = _read_text(ident, source)
+        if name in seen:
+            properties.pop(name, None)
+            continue
+        seen.add(name)
+        annotation = member.child_by_field_name("type") if member.type == "property_signature" else None
+        if annotation is None:
+            continue
+        value = next((child for child in annotation.named_children if not child.is_extra), None)
+        shape = _ts_property_shape(value, source, object_literal_type, config, depth + 1)
+        if shape is not None:
+            properties[name] = [any(child.type == "?" for child in member.children), shape]
+    return properties or None
+
+
+def _ts_receiver_property_path(
+    receiver, source: bytes, *, guarded: bool,
+) -> tuple[Node, list[list]] | None:
+    """Read a dotted path with explicit non-null assertions and optional receiver guards."""
+    properties = []
+    while receiver is not None and len(properties) < 8:
+        asserted = receiver.type == "non_null_expression"
+        if asserted:
+            receiver = next((child for child in receiver.named_children if not child.is_extra), None)
+        if receiver is None:
+            break
+        if receiver.type == "identifier" and not (asserted or guarded) and properties:
+            return receiver, list(reversed(properties))
+        if receiver.type != "member_expression":
+            break
+        name = receiver.child_by_field_name("property")
+        if name is None or name.type != "property_identifier":
+            break
+        properties.append([_read_text(name, source), asserted or guarded])
+        # `obj?.prop` guards `obj`, the next receiver in this reverse walk.
+        guarded = receiver.child_by_field_name("optional_chain") is not None
+        receiver = receiver.child_by_field_name("object")
+    return None
+
+
+def _ts_pick_property(node, member: str, source: bytes):
+    """Unwrap a Pick of literal keys only if it explicitly includes the first hop."""
+    arguments = node.child_by_field_name("type_arguments")
+    types = [child for child in arguments.named_children if not child.is_extra] if arguments else []
+    if len(types) != 2:
+        return None
+    keys = [types[1]]
+    selected = False
+    while keys:
+        key = keys.pop()
+        if key.type == "union_type":
+            keys.extend(child for child in key.named_children if not child.is_extra)
+            continue
+        literal = next((child for child in key.named_children if not child.is_extra), None)
+        if key.type != "literal_type" or literal is None or literal.type != "string":
+            return None
+        # Escaped keys need evaluation; keep this syntactic lookup exact.
+        if any(child.type == "escape_sequence" for child in literal.named_children):
+            return None
+        selected |= _read_text(literal, source)[1:-1] == member
+    return types[0] if selected else None
+
+
+def _ts_destructured_name(pattern, source: bytes) -> tuple[str, str] | None:
+    """Read a local name and property key from a simple object binding."""
+    if pattern.type == "shorthand_property_identifier_pattern":
+        name = _read_text(pattern, source)
+        return name, name
+    if pattern.type == "pair_pattern":
+        key = pattern.child_by_field_name("key")
+        value = pattern.child_by_field_name("value")
+        if (key is not None and key.type == "property_identifier"
+                and value is not None and value.type == "identifier"):
+            return _read_text(value, source), _read_text(key, source)
+    return None
+
+
+def _ts_write_operand(target: Node) -> Node:
+    """Peel parentheses and erased type syntax without reading type names as writes."""
+    while target.type in (
+        "parenthesized_expression", "as_expression", "type_assertion",
+        "non_null_expression", "satisfies_expression",
+    ):
+        children = [child for child in target.named_children if not child.is_extra]
+        if not children:
+            break
+        target = children[-1] if target.type == "type_assertion" else children[0]
+    return target
+
+
+def _ts_written_identifiers(target):
+    """Read identifiers on the left of a write, including destructuring writes."""
+    target = _ts_write_operand(target)
+    if target.type in ("identifier", "shorthand_property_identifier_pattern"):
+        yield target
+    elif target.type == "pair_pattern":
+        value = target.child_by_field_name("value")
+        if value is not None:
+            yield from _ts_written_identifiers(value)
+    elif target.type in ("assignment_pattern", "object_assignment_pattern"):
+        left = target.child_by_field_name("left")
+        if left is not None:
+            yield from _ts_written_identifiers(left)
+    elif target.type in ("object_pattern", "array_pattern", "rest_pattern"):
+        for child in target.named_children:
+            yield from _ts_written_identifiers(child)
+    elif target.type in ("member_expression", "subscript_expression"):
+        base = target.child_by_field_name("object")
+        if base is not None:
+            base = _ts_write_operand(base)
+            if base.type == "identifier":
+                yield base
+
+
+def _ts_destructuring_facts(root, source: bytes) -> tuple[set[str], dict[str, list[Node]]]:
+    """Index names that need a lexical lookup and potential writes to bindings."""
+    names: set[str] = set()
+    receivers: set[str] = set()
+    potential_writes: list[tuple[Node, Node | None]] = []
+    for node in _walk_js_tree(root):
+        target = None
+        if node.type == "variable_declarator":
+            pattern = node.child_by_field_name("name")
+            value = node.child_by_field_name("value")
+            if (pattern is not None and pattern.type == "object_pattern"
+                    and not _js_value_is_require(value, source)):
+                _js_collect_pattern_idents(pattern, source, names)
+                if value is not None and value.type == "identifier":
+                    receivers.add(_read_text(value, source))
+            if node.parent is not None and node.parent.type == "variable_declaration" and value is not None:
+                target = pattern
+        elif node.type in ("assignment_expression", "augmented_assignment_expression"):
+            target = node.child_by_field_name("left")
+        elif node.type == "update_expression":
+            target = node.child_by_field_name("argument")
+        elif node.type == "for_in_statement":
+            kind = node.child_by_field_name("kind")
+            if kind is None or kind.type == "var":
+                target = node.child_by_field_name("left")
+        if target is not None:
+            # Bare loop targets and `var` can assign to an enclosing binding.
+            # Starting at the LHS would mistake it for a loop-local declaration.
+            potential_writes.append((target, node if node.type == "for_in_statement" else None))
+
+    writes: dict[str, list[Node]] = {}
+    if names:
+        watched = names | receivers
+        for target, loop in potential_writes:
+            for ident in _ts_written_identifiers(target):
+                name = _read_text(ident, source)
+                if name in watched:
+                    writes.setdefault(name, []).append(loop if loop is not None else ident)
+    return names, writes
+
+
+def _ts_destructured_call_binding(
+    block, name: str, source: bytes, bindings_by_scope: dict,
+    writes: dict[str, list[Node]], config: LanguageConfig,
+) -> tuple[int, str, str, bool] | None:
+    """Read one required, explicitly typed parameter through a local const alias."""
+    matches = []
+    for declaration in block.named_children:
+        kind = declaration.child_by_field_name("kind")
+        if declaration.type != "lexical_declaration" or kind is None or kind.type != "const":
+            continue
+        for declarator in declaration.named_children:
+            pattern = declarator.child_by_field_name("name")
+            value = declarator.child_by_field_name("value")
+            if (pattern is None or pattern.type != "object_pattern" or pattern.has_error
+                    or declarator.child_by_field_name("type") is not None
+                    or value is None or value.type != "identifier"):
+                continue
+            for property_pattern in pattern.named_children:
+                pair = _ts_destructured_name(property_pattern, source)
+                if pair is not None and pair[0] == name:
+                    matches.append((declarator.end_byte, value, pair[1]))
+    if len(matches) != 1:
+        return None
+
+    end_byte, receiver, member = matches[0]
+    annotation = _ts_parameter_annotation(receiver, source, bindings_by_scope)
+    ref = _ts_named_receiver_type(annotation, source, config, allow_merged_interfaces=True)
+    if ref is None:
+        return None
+    receiver_name = _read_text(receiver, source)
+    receiver_scope = _js_receiver_binding_scope(
+        receiver, receiver_name, source, bindings_by_scope, for_property_alias=True,
+    )
+    for ident_name, scope in ((name, block), (receiver_name, receiver_scope)):
+        for write in writes.get(ident_name, ()):
+            write_scope = _js_receiver_binding_scope(
+                write, ident_name, source, bindings_by_scope, for_property_alias=True,
+            )
+            # The lexical index stops at switch bodies. Treat an enclosed write
+            # there as possibly reaching the binding.
+            while write_scope is not None and write_scope.type == "switch_body":
+                write_scope = _js_receiver_binding_scope(
+                    write_scope, ident_name, source, bindings_by_scope, for_property_alias=True,
+                )
+            if write_scope == scope:
+                return None
+    return end_byte, member, ref[0], ref[1]
+
+
+def _ts_required_direct_methods(bodies: list[Node], source: bytes) -> dict[str, Node]:
+    """Keep only unambiguous, required callable members with identifier keys."""
+    members: dict[str, Node | None] = {}
+    for body in bodies:
+        if body.has_error:
+            return {}
+        for member in body.named_children:
+            ident = member.child_by_field_name("name")
+            if ident is None:
+                continue
+            if ident.type == "computed_property_name":
+                key = next((child for child in ident.named_children if not child.is_extra), None)
+                if key is None or key.type not in {"string", "number"}:
+                    # A dynamic key could overlap an identifier in another block.
+                    if len(bodies) > 1:
+                        return {}
+                    continue
+                ident = key
+            if ident.type == "string" and not any(
+                child.type == "escape_sequence" for child in ident.named_children
+            ):
+                # A literal spelling can duplicate an identifier-keyed method.
+                members[_read_text(ident, source)[1:-1]] = None
+            elif ident.type == "property_identifier":
+                name = _read_text(ident, source)
+                required = (
+                    name not in members
+                    and not any(child.type in {"?", "get", "set"} for child in member.children)
+                    and (member.type == "method_signature"
+                         or (body.type == "object_type" and _ts_function_property(member)))
+                )
+                members[name] = member if required else None
+            elif len(bodies) > 1 and ident.type == "string":
+                # An escaped key could also overlap an identifier in another block.
+                return {}
+    return {name: member for name, member in members.items() if member is not None}
+
+
+def _ts_property_receiver_type(block, name: str, source: bytes, bindings_by_scope: dict,
+                               object_literal_type, config: LanguageConfig) -> tuple[int, str, bool] | None:
+    """Read `const alias = parameter.property` from the two lexical bindings."""
+    for declaration in block.named_children:
+        if (declaration.type != "lexical_declaration"
+                or not any(child.type == "const" for child in declaration.children)):
+            continue
+        alias = next((child for child in declaration.named_children
+                      if child.type == "variable_declarator"
+                      and (target := child.child_by_field_name("name")) is not None
+                      and target.type == "identifier" and _read_text(target, source) == name), None)
+        if alias is not None:
+            break
+    else:
+        return None
+    value = alias.child_by_field_name("value")
+    if (alias.child_by_field_name("type") is not None or value is None
+            or value.type != "member_expression"
+            or value.child_by_field_name("optional_chain") is not None):
+        return None
+    base, prop = value.child_by_field_name("object"), value.child_by_field_name("property")
+    if base is None or base.type != "identifier" or prop is None or prop.type != "property_identifier":
+        return None
+
+    shape = _ts_parameter_annotation(base, source, bindings_by_scope)
+    if shape is not None and shape.type == "type_identifier":
+        binding = _ts_receiver_type_binding(shape, _read_text(shape, source), source, config)
+        if (binding is None or binding.type != "type_alias_declaration"
+                or binding.child_by_field_name("type_parameters") is not None):
+            return None
+        shape = binding.child_by_field_name("value")
+    body = object_literal_type(shape)
+    if body is None:
+        return None
+
+    prop_name = _read_text(prop, source)
+    members = [item for item in body.named_children
+               if (member_name := item.child_by_field_name("name")) is not None
+               and _read_text(member_name, source) == prop_name]
+    if len(members) != 1 or members[0].type != "property_signature":
+        return None
+    member = members[0]
+    annotation = member.child_by_field_name("type")
+    if annotation is None or any(child.type == "?" for child in member.children):
+        return None
+    declared = [child for child in annotation.named_children if not child.is_extra]
+    if len(declared) != 1:
+        return None
+    binding = _ts_named_receiver_type(declared[0], source, config)
+    return (alias.end_byte, binding[0], binding[1]) if binding else None
 
 
 def _js_import_is_type_only(node) -> bool:
@@ -4839,21 +6077,45 @@ def _csharp_return_info(method_node, source: bytes) -> list:
     return [ret, len(tparams)]
 
 
+def _csharp_identifier_path(node, source: bytes) -> list[str] | None:
+    """``["A", "B", "C"]`` for a C# expression written ``A.B.C``, else None.
+
+    Only a chain of plain identifiers joined by ``.`` qualifies: a call, an
+    index, ``this``, a generic name or ``global::`` anywhere in it is not a
+    name the type resolver can read.
+    """
+    parts: list[str] = []
+    while node is not None and node.type == "member_access_expression":
+        name = node.child_by_field_name("name")
+        if name is None or name.type != "identifier":
+            return None
+        parts.append(_read_text(name, source))
+        node = node.child_by_field_name("expression")
+    if node is None or node.type != "identifier":
+        return None
+    parts.append(_read_text(node, source))
+    parts.reverse()
+    return parts
+
+
 def _csharp_deferred_member(access, source: bytes) -> list | None:
     """``["member", receiver, name, []]`` for ``var x = T.P`` (#5376).
 
     The variable's type is the declared type of the property or field ``P`` on
     ``T``, which may be declared in another file, so the cross-file pass
-    resolves it. Only a plain ``identifier.identifier`` access qualifies.
+    resolves it. Only a plain ``identifier.identifier`` access qualifies, or a
+    qualified ``N.T.P`` whose receiver is a dotted chain of identifiers: the
+    receiver is then kept dotted (``"N.T"``) for the call site to resolve as a
+    type path.
     """
     inner = access.child_by_field_name("expression")
     name = access.child_by_field_name("name")
-    if (
-        inner is None or name is None
-        or inner.type != "identifier" or name.type != "identifier"
-    ):
+    if name is None or name.type != "identifier":
         return None
-    return ["member", _read_text(inner, source), _read_text(name, source), []]
+    path = _csharp_identifier_path(inner, source)
+    if not path:
+        return None
+    return ["member", ".".join(path), _read_text(name, source), []]
 
 
 def _csharp_deferred_call(invocation, source: bytes) -> list | None:
@@ -5403,30 +6665,63 @@ def _ts_field_destructured_from_this(ident, name: str, source: bytes) -> str | N
     around the call (or around an arrow function holding it, since an arrow keeps
     the outer `this`) make `creator` / `c` the `creator` field. The search stops at
     the first function that binds its own `this`, and only reads declarations of
-    that function itself, not of functions nested in it."""
+    that function itself, not of functions nested in it.
+
+    A function body is scanned at most once per (body, name) per file: the walk
+    below is a full subtree visit, and a file that calls `x.m()` a hundred times
+    inside one long method used to re-walk that method a hundred times.
+    """
     node = ident.parent
     while node is not None:
         if node.type in _TS_FUNCTION_NODES:
             body = node.child_by_field_name("body")
-            stack = [body] if body is not None else []
-            while stack:
-                n = stack.pop()
-                if n.type == "variable_declarator":
-                    pattern, value = n.child_by_field_name("name"), n.child_by_field_name("value")
-                    if (pattern is not None and pattern.type == "object_pattern"
-                            and value is not None and value.type == "this"):
-                        for p in pattern.named_children:
-                            if p.type == "shorthand_property_identifier_pattern" and _read_text(p, source) == name:
-                                return name
-                            if p.type == "pair_pattern":
-                                key, val = p.child_by_field_name("key"), p.child_by_field_name("value")
-                                if (key is not None and val is not None and val.type == "identifier"
-                                        and _read_text(val, source) == name):
-                                    return _read_text(key, source)
-                stack.extend(c for c in n.children if c.type not in _TS_FUNCTION_NODES)
+            if body is not None:
+                key = (body.start_byte, body.end_byte, name)
+                if key in _TS_THIS_FIELD_CACHE:
+                    found = _TS_THIS_FIELD_CACHE[key]
+                else:
+                    found = _ts_field_destructured_scan(body, name, source)
+                    _TS_THIS_FIELD_CACHE[key] = found
+                if found is not None:
+                    return found
             if node.type != "arrow_function":
                 return None
         node = node.parent
+    return None
+
+
+# (body start, body end, name) -> this-field name or None, for the file currently
+# being extracted. Byte ranges are only unique within one source file, so
+# _extract_generic clears this before parsing the next one.
+_TS_THIS_FIELD_CACHE: dict[tuple[int, int, str], "str | None"] = {}
+
+
+def _ts_this_field_cache_clear() -> None:
+    _TS_THIS_FIELD_CACHE.clear()
+
+
+def _ts_field_destructured_scan(body, name: str, source: bytes) -> str | None:
+    """One function body's `const {x} = this` bindings (see the caller)."""
+    # Cheap necessary condition in C before the node walk: no `this` token in the
+    # body means no `= this` declaration to find.
+    if b"this" not in source[body.start_byte:body.end_byte]:
+        return None
+    stack = [body]
+    while stack:
+        n = stack.pop()
+        if n.type == "variable_declarator":
+            pattern, value = n.child_by_field_name("name"), n.child_by_field_name("value")
+            if (pattern is not None and pattern.type == "object_pattern"
+                    and value is not None and value.type == "this"):
+                for p in pattern.named_children:
+                    if p.type == "shorthand_property_identifier_pattern" and _read_text(p, source) == name:
+                        return name
+                    if p.type == "pair_pattern":
+                        key, val = p.child_by_field_name("key"), p.child_by_field_name("value")
+                        if (key is not None and val is not None and val.type == "identifier"
+                                and _read_text(val, source) == name):
+                            return _read_text(key, source)
+        stack.extend(c for c in n.children if c.type not in _TS_FUNCTION_NODES)
     return None
 
 
@@ -5486,6 +6781,71 @@ def _js_require_resolves_locally(value_node, source: bytes, str_path: str) -> bo
     return resolved is not None and resolved[1] is not None
 
 
+def _js_require_import_edge(call, source: bytes, importer_nid: str, str_path: str, line: int):
+    """The `imports_from` edge for a `require('<string>')` call, with the
+    resolved target path (None when unresolved), or None when the call has no
+    string-literal specifier or the specifier cannot be resolved at all."""
+    args = call.child_by_field_name("arguments")
+    if args is None:
+        return None
+    raw = None
+    for arg in args.children:
+        if arg.type == "string":
+            raw = _read_text(arg, source).strip("'\"` ")
+            break
+    if not raw:
+        return None
+    resolved = _resolve_js_import_target(raw, str_path)
+    if resolved is None:
+        return None
+    tgt_nid, resolved_path = resolved
+    # A relative specifier with no file behind it resolves to the attempted
+    # absolute path. Minting an id from that bakes the checkout location
+    # (and the OS username) into the graph, so treat it as unresolved, the
+    # same as static imports do (#2457).
+    if resolved_path is not None and not resolved_path.is_file():
+        tgt_nid = _make_id("ref", raw)
+        resolved_path = None
+    edge = {
+        "source": importer_nid,
+        "target": tgt_nid,
+        "relation": "imports_from",
+        "context": "import",
+        "confidence": "EXTRACTED",
+        "source_file": str_path,
+        "source_location": f"L{line}",
+        "weight": 1.0,
+    }
+    # Key the target salt by the resolved target file so a same-basename
+    # cross-extension sibling isn't mis-salted onto the importer (#1814).
+    if resolved_path is not None:
+        edge["target_file"] = str(resolved_path)
+    return edge, resolved_path
+
+
+def _js_free_require_call(node, source: bytes) -> bool:
+    """True for a `require(...)` call that `_require_imports_js` does not see:
+    one that is not the value of a `const`/`let`/`var` declarator (optionally
+    under `.x` accessors), e.g. an array element, a call argument, an object
+    value, an assignment's right side or a bare statement (#5731)."""
+    if node.type != "call_expression":
+        return False
+    fn = node.child_by_field_name("function")
+    if fn is None or fn.type != "identifier" or _read_text(fn, source) != "require":
+        return False
+    top = node
+    while (top.parent is not None and top.parent.type == "member_expression"
+           and top.parent.child_by_field_name("object") == top):
+        top = top.parent
+    decl = top.parent
+    return not (
+        decl is not None and decl.type == "variable_declarator"
+        and decl.child_by_field_name("value") == top
+        and decl.parent is not None
+        and decl.parent.type in ("lexical_declaration", "variable_declaration")
+    )
+
+
 def _require_imports_js(node, source: bytes, importer_nid: str, stem: str, edges: list, str_path: str) -> bool:
     """Detect CommonJS require imports inside lexical_declaration / variable_declaration.
 
@@ -5509,42 +6869,11 @@ def _require_imports_js(node, source: bytes, importer_nid: str, stem: str, edges
         fn = call.child_by_field_name("function")
         if fn is None or _read_text(fn, source) != "require":
             continue
-        args = call.child_by_field_name("arguments")
-        if args is None:
-            continue
-        raw = None
-        for arg in args.children:
-            if arg.type == "string":
-                raw = _read_text(arg, source).strip("'\"` ")
-                break
-        if not raw:
-            continue
-        resolved = _resolve_js_import_target(raw, str_path)
-        if resolved is None:
-            continue
-        tgt_nid, resolved_path = resolved
-        # A relative specifier with no file behind it resolves to the attempted
-        # absolute path. Minting an id from that bakes the checkout location
-        # (and the OS username) into the graph, so treat it as unresolved, the
-        # same as static imports do (#2457).
-        if resolved_path is not None and not resolved_path.is_file():
-            tgt_nid = _make_id("ref", raw)
-            resolved_path = None
         line = node.start_point[0] + 1
-        edge = {
-            "source": importer_nid,
-            "target": tgt_nid,
-            "relation": "imports_from",
-            "context": "import",
-            "confidence": "EXTRACTED",
-            "source_file": str_path,
-            "source_location": f"L{line}",
-            "weight": 1.0,
-        }
-        # Key the target salt by the resolved target file so a same-basename
-        # cross-extension sibling isn't mis-salted onto the importer (#1814).
-        if resolved_path is not None:
-            edge["target_file"] = str(resolved_path)
+        made = _js_require_import_edge(call, source, importer_nid, str_path, line)
+        if made is None:
+            continue
+        edge, resolved_path = made
         edges.append(edge)
         found = True
 
@@ -5585,91 +6914,224 @@ def _require_imports_js(node, source: bytes, importer_nid: str, stem: str, edges
 _JS_FUNCTION_VALUE_TYPES = frozenset({"arrow_function", "function_expression", "function", "generator_function"})
 
 
+@dataclass
+class _TsCallableScopes:
+    bindings: dict[Node, dict[str, str]] = field(default_factory=dict)
+    body_owners: dict[str, Node] = field(default_factory=dict)
+    local_names: set[str] = field(default_factory=set)
+    local_call_offsets: set[int] = field(default_factory=set)
+    returned_arrows: set[str] = field(default_factory=set)
+    import_alias_calls: list[tuple[str, str, int]] = field(default_factory=list)
+    local_alias_calls: list[tuple[str, str, int]] = field(default_factory=list)
+
+
+def _ts_module_function_name(root, name: str, source: bytes) -> bool:
+    """True when exactly one module-level function declaration bears this name."""
+    declarations = [
+        child for child in root.named_children
+        if child.type in ("function_declaration", "generator_function_declaration")
+        and (declared := child.child_by_field_name("name")) is not None
+        and _read_text(declared, source) == name
+    ]
+    return len(declarations) == 1
+
+
+def _ts_import_alias_initializer(block, name: str, source: bytes):
+    """Read only a unique direct `const name = identifier` declaration."""
+    if block.type != "statement_block":
+        return None
+    declarations = []
+    for statement in block.named_children:
+        if statement.type != "lexical_declaration":
+            continue
+        for declaration in statement.named_children:
+            target = declaration.child_by_field_name("name")
+            if target is None:
+                continue
+            names: set[str] = set()
+            _js_collect_pattern_idents(target, source, names)
+            if name in names:
+                declarations.append((statement, declaration, target))
+    if len(declarations) != 1:
+        return None
+    statement, declaration, target = declarations[0]
+    value = declaration.child_by_field_name("value")
+    kind = statement.child_by_field_name("kind")
+    if (kind is None or kind.type != "const"
+            or target.type != "identifier" or value is None or value.type != "identifier"):
+        return None
+    return value
+
+
+def _ts_rebound_aliases(root, source: bytes, bindings_by_scope: dict) -> set[tuple[int | None, str]]:
+    """Ignore writes to a const even when the parser accepts the invalid code.
+
+    Keys use tree-sitter node ids: Node wrappers are recreated per access, so
+    identity comparisons between passes are unreliable.
+    """
+    rebound = set()
+    for node in _walk_js_tree(root):
+        if node.type in ("assignment_expression", "augmented_assignment_expression"):
+            target = node.child_by_field_name("left")
+        elif node.type == "update_expression":
+            target = node.child_by_field_name("argument")
+        elif node.type == "for_in_statement" and node.child_by_field_name("kind") is None:
+            target = node.child_by_field_name("left")
+        else:
+            continue
+        if target is None or target.type not in ("identifier", "object_pattern", "array_pattern"):
+            continue
+        names: set[str] = set()
+        _js_collect_pattern_idents(target, source, names)
+        for name in names:
+            binding = _js_receiver_binding_scope(node, name, source, bindings_by_scope,
+                                                 for_property_alias=True)
+            rebound.add((binding.id if binding is not None else None, name))
+    return rebound
+
+
+def _ts_direct_callables(body, source: bytes):
+    """Find function-valued consts and inline members of a returned object."""
+    returned = []
+    if body.type == "statement_block":
+        for statement in body.named_children:
+            if statement.type == "lexical_declaration" and statement.children[0].type == "const":
+                for declaration in statement.named_children:
+                    name = declaration.child_by_field_name("name")
+                    function = declaration.child_by_field_name("value")
+                    if (name is not None and name.type == "identifier" and function is not None
+                            and function.type in _JS_FUNCTION_VALUE_TYPES):
+                        yield name, function, "contains"
+            if statement.type == "return_statement":
+                returned.extend(child for child in statement.named_children if not child.is_extra)
+    else:
+        returned.append(body)
+    if len(returned) != 1:
+        return
+    obj = returned[0]
+    while obj.type == "parenthesized_expression":
+        children = [child for child in obj.named_children if not child.is_extra]
+        if len(children) != 1:
+            return
+        obj = children[0]
+    if obj.type != "object":
+        return
+    member_names: dict[str, list[tuple[Node, Node]]] = {}
+    for member in obj.named_children:
+        if member.type == "method_definition":
+            if any(child.type in ("get", "set") for child in member.children):
+                continue
+            name = member.child_by_field_name("name")
+            function = member
+        elif member.type == "pair":
+            name = member.child_by_field_name("key")
+            function = member.child_by_field_name("value")
+            if function is None or function.type not in _JS_FUNCTION_VALUE_TYPES:
+                continue
+        else:
+            continue
+        if name is not None and name.type == "property_identifier":
+            member_names.setdefault(_read_text(name, source), []).append((name, function))
+    for candidates in member_names.values():
+        if len(candidates) == 1:
+            name, function = candidates[0]
+            yield name, function, "method"
+
+
 def _scan_js_nested_function_declarations(
     container_node, parent_nid: str, *, source: bytes, config,
     add_node, add_edge, callable_def_nids: set | None,
     local_bound_names: dict | None, function_bodies: list,
     scope_parents: dict[str, str] | None = None,
     lexical_nids_by_scope: dict[str, dict[str, str]] | None = None,
+    ts_scopes: _TsCallableScopes | None = None,
 ) -> None:
-    """Emit a node + `contains` edge for every named `function`/generator
-    declaration lexically nested inside *container_node*, scoped under
-    *parent_nid*, and track its body so calls made from inside it resolve
-    instead of dangling (#2653).
+    """Index named nested declarations and TypeScript's directly owned callables.
 
-    Recurses through non-function children AND through the bodies of nested
-    arrow / function expressions, so a `function` declared inside an arrow
-    callback (`useEffect(() => { function h(){} })`) or inside an arrow-defined
-    component (`const Panel = () => { function handleClick(){} }`, the React
-    idiom that motivated #2653) is captured too. Anonymous closures themselves
-    are not noded — they are attributed to the nearest enclosing named scope,
-    which is *parent_nid*.
+    Anonymous callbacks keep their enclosing caller. Their named declarations
+    are visited, but their local consts and returned objects stay anonymous.
     """
-    if container_node is None:
-        return
-    for child in container_node.children:
-        if child.type in ("function_declaration", "generator_function_declaration"):
-            name_node = child.child_by_field_name(config.name_field)
-            if name_node is None:
-                for c in child.children:
-                    if c.type in config.name_fallback_child_types:
-                        name_node = c
-                        break
-            func_name = _read_text(name_node, source) if name_node else None
-            # A name that normalizes to nothing (e.g. minified `$`) would collapse
-            # the nested id onto parent_nid and leak the scan path (#1899); skip it.
-            if func_name and normalize_id(func_name):
-                line = child.start_point[0] + 1
-                nested_nid = _make_id(parent_nid, func_name)
-                add_node(nested_nid, f"{func_name}()", line)
-                add_edge(parent_nid, nested_nid, "contains", line)
-                # Record the nesting so a call resolves to the nearest `inner`
-                # in scope, not to whichever same-named function the file-wide
-                # name map saw last (the Python #3405 scheme).
-                if scope_parents is not None:
-                    scope_parents[nested_nid] = parent_nid
-                if lexical_nids_by_scope is not None:
-                    lexical_nids_by_scope.setdefault(parent_nid, {})[func_name] = nested_nid
-                    lexical_nids_by_scope.setdefault(nested_nid, {})[func_name] = nested_nid
-                if callable_def_nids is not None:
-                    callable_def_nids.add(nested_nid)
-                if local_bound_names is not None:
-                    local_bound_names[nested_nid] = _js_local_bound_names(child, source)
-                nested_body = _find_body(child, config)
-                if nested_body:
-                    function_bodies.append((nested_nid, nested_body))
-                    _scan_js_nested_function_declarations(
-                        nested_body, nested_nid, source=source, config=config,
-                        add_node=add_node, add_edge=add_edge,
-                        callable_def_nids=callable_def_nids,
-                        local_bound_names=local_bound_names,
-                        function_bodies=function_bodies,
-                        scope_parents=scope_parents,
-                        lexical_nids_by_scope=lexical_nids_by_scope,
-                    )
-        elif child.type in _JS_FUNCTION_VALUE_TYPES:
-            # An anonymous arrow/function expression is not itself a node, but a
-            # `function` declared inside its body still belongs to the enclosing
-            # named scope — descend into the body keeping the SAME parent_nid.
-            _scan_js_nested_function_declarations(
-                _find_body(child, config), parent_nid, source=source, config=config,
-                add_node=add_node, add_edge=add_edge,
-                callable_def_nids=callable_def_nids,
-                local_bound_names=local_bound_names,
-                function_bodies=function_bodies,
-                scope_parents=scope_parents,
-                lexical_nids_by_scope=lexical_nids_by_scope,
-            )
+    planned: dict[Node, str] = {}
+
+    def emit(function, owner: str, name: str, line: int, relation: str, *, scoped: bool) -> str:
+        nid = _make_id(owner, name)
+        if scoped:
+            # Separate local/return definitions from class methods, ordinary
+            # nested declarations, and case/underscore-equivalent spellings.
+            kind = "local" if relation == "contains" else "returned"
+            nid = _make_id(nid, decl_salt(f"typescript_{kind}:{name}"))
+            add_node(nid, f"{'.' if relation == 'method' else ''}{name}()", line,
+                     metadata={"kind": "ts_scoped_callable"})
         else:
-            _scan_js_nested_function_declarations(
-                child, parent_nid, source=source, config=config,
-                add_node=add_node, add_edge=add_edge,
-                callable_def_nids=callable_def_nids,
-                local_bound_names=local_bound_names,
-                function_bodies=function_bodies,
-                scope_parents=scope_parents,
-                lexical_nids_by_scope=lexical_nids_by_scope,
-            )
+            add_node(nid, f"{name}()", line)
+        add_edge(owner, nid, relation, line)
+        if callable_def_nids is not None:
+            callable_def_nids.add(nid)
+        if local_bound_names is not None:
+            local_bound_names[nid] = _js_local_bound_names(function, source)
+        if scope_parents is not None:
+            scope_parents[nid] = owner
+        return nid
+
+    def scan(container, owner: str, *, named: bool = False, scoped: bool = False) -> None:
+        if container is None:
+            return
+        if named and ts_scopes is not None:
+            for name_node, function, relation in _ts_direct_callables(container, source):
+                name = _read_text(name_node, source)
+                if not normalize_id(name):
+                    continue
+                nid = emit(function, owner, name, name_node.start_point[0] + 1, relation, scoped=True)
+                planned[function] = nid
+                if relation == "method" and function.type == "arrow_function":
+                    ts_scopes.returned_arrows.add(nid)
+                if relation == "contains":
+                    ts_scopes.bindings.setdefault(container, {})[name] = nid
+                    ts_scopes.local_names.add(name)
+                    own_name = function.child_by_field_name("name")
+                    if own_name is not None:
+                        own_spelling = _read_text(own_name, source)
+                        if own_spelling not in _js_local_bound_names(function, source):
+                            ts_scopes.bindings.setdefault(function, {})[own_spelling] = nid
+                            ts_scopes.local_names.add(own_spelling)
+            # A concise arrow can have the object itself as its body. The normal
+            # child traversal below reaches its member definitions as well.
+        for child in container.children:
+            if child in planned:
+                nid = planned[child]
+                body = _find_body(child, config)
+                if body is not None and ts_scopes is not None:
+                    function_bodies.append((nid, body))
+                    ts_scopes.body_owners[nid] = body
+                    scan(body, nid, named=True, scoped=True)
+            elif child.type in ("function_declaration", "generator_function_declaration"):
+                name_node = child.child_by_field_name(config.name_field)
+                if name_node is None:
+                    name_node = next((c for c in child.children
+                                      if c.type in config.name_fallback_child_types), None)
+                name = _read_text(name_node, source) if name_node is not None else ""
+                if not normalize_id(name):
+                    continue
+                nid = emit(child, owner, name, child.start_point[0] + 1, "contains", scoped=False)
+                if lexical_nids_by_scope is not None:
+                    lexical_nids_by_scope.setdefault(owner, {})[name] = nid
+                    lexical_nids_by_scope.setdefault(nid, {})[name] = nid
+                if ts_scopes is not None:
+                    ts_scopes.bindings.setdefault(container, {})[name] = nid
+                    if name not in _js_local_bound_names(child, source):
+                        ts_scopes.bindings.setdefault(child, {})[name] = nid
+                body = _find_body(child, config)
+                if body is not None:
+                    function_bodies.append((nid, body))
+                    if scoped and ts_scopes is not None:
+                        ts_scopes.body_owners[nid] = body
+                    scan(body, nid, named=True, scoped=scoped)
+            elif child.type in _JS_FUNCTION_VALUE_TYPES:
+                scan(_find_body(child, config), owner, scoped=scoped)
+            else:
+                scan(child, owner, scoped=scoped)
+
+    scan(container_node, parent_nid, named=True)
 
 
 def _scan_python_nested_function_declarations(
@@ -5957,6 +7419,7 @@ def _js_extra_walk(node, source: bytes, file_nid: str, stem: str, str_path: str,
                    config=None, js_member_groups: dict | None = None,
                    scope_parents: dict | None = None,
                    lexical_nids_by_scope: dict | None = None,
+                   ts_scopes: _TsCallableScopes | None = None,
                    decl_node_fn=None, decl_lookup_fn=None) -> bool:
     """Handle lexical_declaration (arrow functions, CJS requires, module-level const literals) for JS/TS. Returns True if handled."""
     def _decl(nid, name, kind, label, line):
@@ -6191,6 +7654,7 @@ def _js_extra_walk(node, source: bytes, file_nid: str, stem: str, str_path: str,
                                     function_bodies=function_bodies,
                                     scope_parents=scope_parents,
                                     lexical_nids_by_scope=lexical_nids_by_scope,
+                                    ts_scopes=ts_scopes,
                                 )
                                 # #3408: `this.X = fn` members were captured only
                                 # when the enclosing function was a DECLARATION;
@@ -6732,7 +8196,7 @@ def _cpp_alias_names(node, source: bytes) -> list[str]:
 def _cpp_extra_walk(node, source: bytes, file_nid: str, stem: str, str_path: str,
                     nodes: list, edges: list, seen_ids: set, function_bodies: list,
                     parent_class_nid: str | None, add_node_fn, add_edge_fn,
-                    decl_node_fn=None) -> bool:
+                    decl_node_fn=None, qualify_fn=None) -> bool:
     """Emit a node per C++ enumerator with a case_of edge. Returns True if handled.
 
     An `enum` / `enum class` is now a class-like container, so its body
@@ -6747,6 +8211,9 @@ def _cpp_extra_walk(node, source: bytes, file_nid: str, stem: str, str_path: str
     the walk goes on, so a typedef'd struct body still gets its own node.
     C++ never populates namespace_stack, so the id is the one
     ensure_named_node looks up for a name declared in this file.
+    qualify_fn, when given, records the alias's written qualified name
+    (`Clock::duration` for `namespace Clock { using duration = ...; }`), so a
+    qualified reference in another file can bind to it (#5219).
     """
     if node.type in ("alias_declaration", "type_definition"):
         line = node.start_point[0] + 1
@@ -6762,6 +8229,8 @@ def _cpp_extra_walk(node, source: bytes, file_nid: str, stem: str, str_path: str
                 add_node_fn(alias_nid, alias_name, line)
             if len(seen_ids) > known:
                 add_edge_fn(file_nid, alias_nid, "contains", line)
+            if qualify_fn is not None:
+                qualify_fn(alias_nid, _cpp_qualified_name(node, alias_name, source))
         return False
     if node.type == "enumerator" and parent_class_nid:
         name_node = node.child_by_field_name("name")
@@ -7946,16 +9415,44 @@ def _build_parser(ts_module: str, ts_language_fn: str):
         return None, str(e)
 
 
+#: The bytes and tree :func:`_extract_generic` just parsed, for the one Python
+#: file named in the first slot. A handoff, not a cache: ``extract_python``'s
+#: ``_extract_python_rationale`` post-pass walks the SAME file, and re-reading
+#: and re-parsing it there was a second full parse of every ``.py`` in the
+#: corpus. ``take_python_parse`` empties the slot, so nothing survives the call
+#: that filled it and a rebuilding watch/MCP process can never see a stale tree.
+#: Only filled when the parsed bytes are exactly what the file holds -- see the
+#: trailing-newline append above, which the post-pass's own read would not do.
+_PYTHON_PARSE_HANDOFF: "list[tuple[str, bytes, object]]" = []
+
+
+def _stash_python_parse(path_str: str, source: bytes, tree) -> None:
+    _PYTHON_PARSE_HANDOFF[:] = ((path_str, source, tree),)
+
+
+def take_python_parse(path_str: str) -> "tuple[bytes, object] | None":
+    """The bytes and tree last parsed for *path_str*, clearing the slot."""
+    stashed = _PYTHON_PARSE_HANDOFF[:]
+    _PYTHON_PARSE_HANDOFF.clear()
+    if not stashed or stashed[0][0] != path_str:
+        return None
+    return stashed[0][1], stashed[0][2]
+
+
 def _extract_generic(
     path: Path, config: LanguageConfig, *, source_override: bytes | None = None,
     scan_root: Path | None = None,
     preserve_call_sites: bool = False,
+    tree=None,
 ) -> dict:
     """Generic AST extractor driven by LanguageConfig.
 
     ``source_override`` parses the given bytes instead of reading ``path``, while
     still keying nodes/edges off ``path``. Lets container formats (e.g. Vue SFCs)
     mask the wrapper and parse just the embedded ``<script>``.
+    ``tree`` reuses a tree already parsed from the exact source this function
+    would otherwise parse (after the trailing-newline pad below). Callers that
+    pass ``tree`` must pass that same padded source as ``source_override``.
     """
     parser, parser_error = _get_parser(config.ts_module, config.ts_language_fn)
     if parser_error is not None:
@@ -7963,16 +9460,31 @@ def _extract_generic(
 
     try:
         source = _read_source_bytes(path) if source_override is None else source_override
+        # Per-file memo for the `const {x} = this` scan (engine._ts_field_destructured_from_this):
+        # its keys are byte ranges, which are unique inside one file.
+        _ts_this_field_cache_clear()
+        # Same contract for the function-wide binding sets
+        # (engine._js_local_bound_names): asked for repeatedly within one file.
+        _js_local_bound_cache_clear()
+        # And for a Python scope's own local imports
+        # (engine._python_local_import_names): asked once per bare call site.
+        _python_local_import_cache_clear()
         if config.ts_module == "tree_sitter_cpp":
             # Persisted lookup offsets and call sites must share line-ending-independent bytes.
             source = source.replace(b"\r\n", b"\n")
         # In C and C++, if the .h file does not end with a newline '\n' an error
         # is throwed even if the file is valid. In order to avoid this, a new line
         # char is added only if the original file does not end with it.
+        source_as_read = source
         if source and not source.endswith(b"\n"):
             source = source + b"\n"
-        tree = parser.parse(source)
+            tree = None
+        if tree is None:
+            tree = parser.parse(source)
         root = tree.root_node
+        if (config.ts_module == "tree_sitter_python" and source_override is None
+                and source is source_as_read):
+            _stash_python_parse(str(path), source, tree)
     except Exception as e:
         return {"nodes": [], "edges": [], "error": str(e)}
 
@@ -8057,6 +9569,53 @@ def _extract_generic(
     # params/locals instead of a shared union that over-suppresses siblings.
     closure_locals_by_body: dict[int, set[str]] = {}
     js_receiver_bindings: dict = {}
+    ts_callable_scopes = _TsCallableScopes() if config.ts_module == "tree_sitter_typescript" else None
+    ts_property_receiver_bindings: dict = {}
+    ts_rebound_aliases = None
+
+    def ts_import_alias_at(binding, name: str, call) -> str | None:
+        nonlocal ts_rebound_aliases
+        initializer = _ts_import_alias_initializer(binding, name, source)
+        if initializer is None or initializer.end_byte > call.start_byte:
+            return None
+        imported_name = _read_text(initializer, source)
+        if _js_receiver_binding_scope(initializer, imported_name, source,
+                                      ts_property_receiver_bindings, for_property_alias=True) is not None:
+            return None
+        if ts_rebound_aliases is None:
+            ts_rebound_aliases = _ts_rebound_aliases(root, source, ts_property_receiver_bindings)
+        if ((binding.id if binding is not None else None, name) in ts_rebound_aliases
+                or (None, imported_name) in ts_rebound_aliases):
+            return None
+        return imported_name
+
+    def ts_local_alias_at(binding, name: str, call) -> str | None:
+        """Resolve `const alias = localFn` where localFn is a module-level function."""
+        nonlocal ts_rebound_aliases
+        initializer = _ts_import_alias_initializer(binding, name, source)
+        if initializer is None or initializer.end_byte > call.start_byte:
+            return None
+        target_name = _read_text(initializer, source)
+        # The initializer must name the module scope itself: a nearest binding
+        # in any nested block or function is a shadow the index cannot model,
+        # and an unbound name is an import that the #5614 channel owns.
+        binding_scope = _js_receiver_binding_scope(initializer, target_name, source,
+                                                   ts_property_receiver_bindings,
+                                                   for_property_alias=True)
+        if binding_scope is None:
+            return None
+        if (binding_scope.start_byte, binding_scope.end_byte) != (root.start_byte, root.end_byte):
+            return None
+        if not _ts_module_function_name(root, target_name, source):
+            return None
+        if ts_rebound_aliases is None:
+            ts_rebound_aliases = _ts_rebound_aliases(root, source, ts_property_receiver_bindings)
+        if ((binding.id if binding is not None else None, name) in ts_rebound_aliases
+                or (binding_scope.id, target_name) in ts_rebound_aliases
+                or (None, target_name) in ts_rebound_aliases):
+            return None
+        return target_name
+    ts_property_receiver_types: dict[tuple[Node, str], tuple[int, str, bool] | None] = {}
     # PHP only: ordinal counter for anonymous closures, keyed by scope id
     # (parent_class_nid or stem). Stable across line-only edits (#3409).
     php_closure_counts: dict[str, int] = {}
@@ -8207,7 +9766,21 @@ def _extract_generic(
             edge["metadata"] = sanitize_metadata(metadata)
         edges.append(edge)
 
+    cpp_namespace_aliases: dict[str, str] | None = None
+
     def ensure_named_node(name: str, line: int) -> str:
+        nonlocal cpp_namespace_aliases
+        if isinstance(name, _CppQualifiedName):
+            # `namespace N = outer::net; N::Conn` names `outer::net::Conn`: the
+            # qualifier the reference keeps is the one the alias stands for, so
+            # it can bind to that definition (#5219).
+            if cpp_namespace_aliases is None:
+                cpp_namespace_aliases = _cpp_namespace_aliases(root, source)
+            expanded = _cpp_expand_namespace_alias(name.qualifier, cpp_namespace_aliases)
+            if expanded == "std" or expanded.startswith("std::"):
+                name = _CppStdName(str(name))
+            elif expanded != name.qualifier:
+                name = _CppQualifiedName(str(name), expanded)
         if isinstance(name, _CppStdName):
             # A `std::`-qualified C++ type is the standard library's, not a name
             # this file or the corpus declares: its own stub, which the rewire
@@ -8227,8 +9800,38 @@ def _extract_generic(
                 })
             return std_nid
         declared = decl_registry.lookup(name)
+        if declared is not None and isinstance(name, _CppQualifiedName):
+            # A local declaration of the same tail under another qualifier
+            # (`a::duration` for `Clock::duration`) is not this type (#5219).
+            known = cpp_qualified_names.get(declared)
+            if known and not _cpp_qualified_matches(known, name.qualifier, str(name)):
+                declared = None
         if declared is not None:
             return declared
+        if isinstance(name, _CppQualifiedName):
+            # Not declared in this file: a stub of its own that remembers the
+            # qualifier, so the rewire only binds it to `...::Clock::duration`,
+            # never to an unrelated bare `duration` (#5219).
+            # The slug alone folds `::`, `_` and case (`a::b::X`, `a_b::X` and
+            # `A::B::x` all slug alike), so a digest of the exact written path
+            # keeps each qualified name on a stub of its own.
+            exact = f"{name.qualifier}::{name}"
+            q_nid = _make_id(
+                "cpp_qualified", name.qualifier.replace("::", "_"), str(name),
+                hashlib.sha1(exact.encode("utf-8")).hexdigest()[:8],
+            )
+            if q_nid not in seen_ids:
+                seen_ids.add(q_nid)
+                nodes.append({
+                    "id": q_nid,
+                    "label": str(name),
+                    "file_type": "code",
+                    "source_file": "",
+                    "source_location": "",
+                    "origin_file": str_path,
+                    "_cpp_qualifier": name.qualifier,
+                })
+            return q_nid
         nid = _make_id(stem, ".".join(namespace_stack), name)
         if config.ts_module == "tree_sitter_c_sharp":
             nid = _underscore_salted_nid(nid, name, csharp_type_groups)
@@ -8286,6 +9889,13 @@ def _extract_generic(
         resolved = decl_registry.resolve(nid, name, kind, seen_ids)
         add_node(resolved, label, line, **kwargs)
         return resolved
+
+    def cpp_record_qualified(nid: str, qualified: str) -> None:
+        # Two declarations folding onto one id under different qualifiers
+        # leave it unknown (""), which matches no qualified reference.
+        cpp_qualified_names[nid] = (
+            qualified if cpp_qualified_names.get(nid, qualified) == qualified else ""
+        )
     if not source:
         # #4041: a zero-byte file has no line 1. Keep the node (an empty
         # __init__.py is still a module others import) but leave it unanchored.
@@ -8360,6 +9970,62 @@ def _extract_generic(
         for body in bodies:
             csharp_method_scopes[id(body)] = (decl, class_nid)
             function_bodies.append((member_nid, body))
+
+    ts_utility_bindings: dict[str, tuple[set[Node], set[_TsNamespaceScope]]] = {}
+    ts_merged_methods: dict[Node, tuple[dict, str]] = {}
+    ts_declaration_file = str_path.endswith((".d.ts", ".d.mts", ".d.cts"))
+
+    def ts_utility_is_shadowed(node, name: str) -> bool:
+        if name not in ts_utility_bindings:
+            ts_utility_bindings[name] = _ts_type_binding_scopes(root, source, config, ts_declaration_file, name)
+        return _ts_has_type_binding(node, source, ts_declaration_file, *ts_utility_bindings[name])
+
+    def ts_object_literal_type(value):
+        body = _ts_object_literal_type(value, source)
+        if (body is not None and body.parent is not None and body.parent.type == "type_arguments"
+                and ts_utility_is_shadowed(body, "Readonly")):
+            return None
+        return body
+
+    def ts_direct_property_receiver(receiver, *, guarded: bool) -> list | None:
+        resolved = _ts_receiver_property_path(receiver, source, guarded=guarded)
+        if resolved is None:
+            return None
+        ident, path = resolved
+        annotation = _ts_parameter_annotation(ident, source, ts_property_receiver_bindings)
+        if annotation is not None and annotation.type == "generic_type":
+            name = annotation.child_by_field_name("name")
+            if name is not None and name.type == "type_identifier" and _read_text(name, source) == "Pick":
+                if ts_utility_is_shadowed(annotation, "Pick"):
+                    return None
+                annotation = _ts_pick_property(annotation, path[0][0], source)
+        shape = _ts_property_shape(annotation, source, ts_object_literal_type, config)
+        return [shape, path] if shape else None
+
+    def ts_property_receiver_at(ident, name: str) -> tuple[str, bool] | None:
+        block = _js_receiver_binding_scope(ident, name, source, js_receiver_bindings)
+        if block is None or block.type != "statement_block":
+            return None
+        block = _js_receiver_binding_scope(
+            ident, name, source, ts_property_receiver_bindings, for_property_alias=True,
+        )
+        if block is None or block.type != "statement_block":
+            return None
+        key = (block, name)
+        if key not in ts_property_receiver_types:
+            ts_property_receiver_types[key] = _ts_property_receiver_type(
+                block, name, source, ts_property_receiver_bindings, ts_object_literal_type, config,
+            )
+        hit = ts_property_receiver_types[key]
+        if hit is None:
+            return None
+        end_byte, type_name, imported = hit
+        if ident.start_byte < end_byte or type_name in js_external_imports:
+            return None
+        return type_name, imported
+
+    def ts_indexed_callable_property(member: Node) -> bool:
+        return _ts_indexed_callable_property(member, source, ts_object_literal_type, config)
 
     def walk(node, parent_class_nid: str | None = None) -> None:
         nonlocal ruby_singleton_context_depth
@@ -8538,6 +10204,28 @@ def _extract_generic(
             class_node["metadata"] = sanitize_metadata({
                 **class_node.get("metadata", {}), "type_path": type_path,
             })
+            if (config.ts_module == "tree_sitter_typescript"
+                    and t in ("type_alias_declaration", "interface_declaration")
+                    and node.child_by_field_name("type_parameters") is None):
+                if name_node is not None:
+                    scope, declarations = _ts_receiver_type_declarations(name_node, class_name, source, config)
+                    if (scope is not None and scope.type == "program" and declarations
+                            and declarations[0] == node and class_node.get("label") == class_name):
+                        if len(declarations) == 1:
+                            value = node.child_by_field_name("value" if t == "type_alias_declaration" else "body")
+                            if value is not None and value.type != "type_identifier":
+                                shape = _ts_property_shape(value, source, ts_object_literal_type, config)
+                                if shape:
+                                    class_node["_ts_property_shape"] = shape
+                                body = value if t == "interface_declaration" else ts_object_literal_type(value)
+                                if body is not None:
+                                    required_methods = _ts_required_direct_methods([body], source)
+                                    if required_methods:
+                                        class_node["_ts_required_direct_methods"] = list(required_methods)
+                        else:
+                            bodies = _ts_merged_interface_bodies(scope, declarations)
+                            for member_name, member in _ts_required_direct_methods(bodies, source).items():
+                                ts_merged_methods[member] = (class_node, member_name)
             if config.ts_module == "tree_sitter_java":
                 class_node["_java_type"] = {
                     "path": type_path, "package": java_package, "imports": java_imports,
@@ -9323,6 +11011,34 @@ def _extract_generic(
                                     add_edge(class_nid, target_nid, "references",
                                              line, context="generic_arg")
 
+            if config.ts_module == "tree_sitter_typescript" and t == "type_alias_declaration":
+                body = ts_object_literal_type(node.child_by_field_name("value"))
+                if body is None:
+                    return
+                # Only direct callable members belong to the alias (direct method
+                # signatures and function-typed properties); nested object
+                # properties and other type expressions are left alone. The
+                # Readonly-shadow check is handled inside ts_object_literal_type.
+                for member in body.named_children:
+                    if (member.type != "method_signature"
+                            and not _ts_function_property(member)
+                            and not ts_indexed_callable_property(member)):
+                        continue
+                    member_name = member.child_by_field_name("name")
+                    name = _read_text(member_name, source) if member_name is not None else ""
+                    if not normalize_id(name):
+                        continue
+                    member_nid = _js_member_nid(
+                        class_nid, member, name, source, js_member_groups,
+                        include_function_properties=True,
+                        extra_member_predicate=ts_indexed_callable_property,
+                    )
+                    member_line = member.start_point[0] + 1
+                    add_node(member_nid, f".{name}()", member_line,
+                             metadata={"kind": "type_alias_method"})
+                    add_edge(class_nid, member_nid, "method", member_line)
+                return
+
             # Find body and recurse. Ruby pushes its scope segments so nested
             # declarations qualify against the enclosing module/class (#2302);
             # ruby_segments is empty for every other language.
@@ -10040,6 +11756,30 @@ def _extract_generic(
                     ruby_singleton_context_depth -= 1
                 return
 
+        if (config.ts_module == "tree_sitter_typescript"
+                and t == "property_signature"
+                and parent_class_nid
+                and node.parent is not None
+                and node.parent.type == "interface_body"
+                and ts_indexed_callable_property(node)):
+            member_name = node.child_by_field_name("name")
+            prop_name = _read_text(member_name, source) if member_name is not None else ""
+            if prop_name:
+                sanitized_prop = (
+                    config.sanitize_symbol_name_fn(prop_name)
+                    if config.sanitize_symbol_name_fn is not None
+                    else prop_name
+                )
+                if normalize_id(sanitized_prop):
+                    prop_nid = _js_member_nid(
+                        parent_class_nid, node, sanitized_prop, source, js_member_groups,
+                        extra_member_predicate=ts_indexed_callable_property,
+                    )
+                    prop_line = node.start_point[0] + 1
+                    add_node(prop_nid, f".{prop_name}()", prop_line)
+                    add_edge(parent_class_nid, prop_nid, "method", prop_line)
+            return
+
         # Function types
         if t in config.function_types:
             # Swift deinit/subscript have no name field — resolve before generic fallback
@@ -10154,7 +11894,12 @@ def _extract_generic(
                 elif (config.ts_module in ("tree_sitter_javascript", "tree_sitter_typescript")
                       and t in _JS_MEMBER_METHOD_TYPES):
                     func_nid = _js_member_nid(
-                        parent_class_nid, node, sanitized_name, source, js_member_groups
+                        parent_class_nid, node, sanitized_name, source, js_member_groups,
+                        extra_member_predicate=(
+                            ts_indexed_callable_property
+                            if config.ts_module == "tree_sitter_typescript"
+                            else None
+                        ),
                     )
                 elif config.ts_module == "tree_sitter_php" and t == "method_declaration":
                     func_nid = _php_member_nid(
@@ -10226,6 +11971,13 @@ def _extract_generic(
                     method_metadata = {**csharp_sig_meta, "signature": csharp_sig}
                 elif config.ts_module == "tree_sitter_java" and t == "method_declaration":
                     method_metadata = {**java_sig_meta, "signature": java_sig}
+                elif config.ts_module == "tree_sitter_java" and t == "constructor_declaration":
+                    method_metadata = {"kind": "constructor"}
+                if ts_merged_methods and func_nid not in seen_ids and node in ts_merged_methods:
+                    # A member must own the emitted node. A same-named method
+                    # from a nested type can already have claimed its graph ID.
+                    owner_node, member_name = ts_merged_methods[node]
+                    owner_node.setdefault("_ts_required_direct_methods", []).append(member_name)
                 add_node(
                     func_nid,
                     f".{func_name}()",
@@ -10709,6 +12461,7 @@ def _extract_generic(
                         function_bodies=function_bodies,
                         scope_parents=scope_parents,
                         lexical_nids_by_scope=lexical_nids_by_scope,
+                        ts_scopes=ts_callable_scopes,
                     )
                 if config.ts_module == "tree_sitter_python":
                     _scan_python_nested_function_declarations(
@@ -10871,7 +12624,8 @@ def _extract_generic(
                               decl_lookup_fn=decl_registry.lookup,
                               js_member_groups=js_member_groups,
                               scope_parents=scope_parents,
-                              lexical_nids_by_scope=lexical_nids_by_scope):
+                              lexical_nids_by_scope=lexical_nids_by_scope,
+                              ts_scopes=ts_callable_scopes):
                 return
 
         # TS enum members, and namespace / module containers
@@ -10932,7 +12686,8 @@ def _extract_generic(
             if _cpp_extra_walk(node, source, file_nid, stem, str_path,
                                nodes, edges, seen_ids, function_bodies,
                                parent_class_nid, add_node, add_edge,
-                               decl_node_fn=decl_node):
+                               decl_node_fn=decl_node,
+                               qualify_fn=cpp_record_qualified):
                 return
 
         if config.ts_module == "tree_sitter_ruby":
@@ -11090,6 +12845,11 @@ def _extract_generic(
 
     walk(root)
 
+    ts_destructured_names, ts_alias_writes = (
+        _ts_destructuring_facts(root, source) if ts_callable_scopes is not None else (set(), {})
+    )
+    ts_destructured_methods: dict[tuple[Node, str], tuple[int, str, str, bool] | None] = {}
+
     # #4334: a forward reference to a same-named class defined later in this
     # file resolves to that class. Anything else (an imported name, a function
     # with the same id) keeps the sourceless stub for the cross-file rewire.
@@ -11138,6 +12898,9 @@ def _extract_generic(
     for n in nodes:
         nid_to_sf[n["id"]] = str(n.get("source_file") or "")
         if n.get("type") == "namespace":
+            continue
+        # Alias signatures are reachable through a typed receiver, not by bare name.
+        if (n.get("metadata") or {}).get("kind") == "type_alias_method":
             continue
         if n["id"] in _case_of_targets:
             continue
@@ -11257,7 +13020,10 @@ def _extract_generic(
                 # method's. Owner only: it is never a call target by name.
                 method_owner.setdefault(e["target"], e["source"])
             if e["relation"] == "method":
-                method_owner[e["target"]] = e["source"]
+                # Returned arrows are object members but capture the factory's
+                # 'this'. They do not use the returned object as the receiver.
+                if ts_callable_scopes is None or e["target"] not in ts_callable_scopes.returned_arrows:
+                    method_owner[e["target"]] = e["source"]
                 name = label_by_nid.get(e["target"], "").strip("()").lstrip(".")
                 if config.ts_module == "tree_sitter_php":
                     name = name.casefold()
@@ -11669,6 +13435,14 @@ def _extract_generic(
         if node.type in config.call_types or _ruby_bare_self_send:
             # JS/TS dynamic imports: await import('./foo.js')
             if config.ts_module in ("tree_sitter_javascript", "tree_sitter_typescript"):
+                # #5731: a require() inside a body that is not a declaration's
+                # value (`return require('./a')`, `[require('./a')]`) belongs to
+                # the enclosing callable, like the declared form above.
+                if _js_free_require_call(node, source):
+                    made = _js_require_import_edge(
+                        node, source, caller_nid, str_path, node.start_point[0] + 1)
+                    if made is not None:
+                        edges.append(made[0])
                 if _dynamic_import_js(node, source, caller_nid, str_path,
                                       edges, seen_dyn_import_pairs):
                     # Still recurse into children (import().then(...) may have calls)
@@ -11686,6 +13460,10 @@ def _extract_generic(
             is_scoped_call: bool = False
             swift_receiver: str | None = None
             member_receiver: str | None = None
+            ts_property_receiver: tuple[str, bool] | None = None
+            ts_property_path: list | None = None
+            ts_destructured_method = False
+            ts_destructured_scope = None
             kotlin_qualified_prefix: str | None = None
             kotlin_object_receiver: str | None = None
             # Kotlin `x.m()` / `this.x.m()`: the receiver variable and its declared type.
@@ -11693,6 +13471,9 @@ def _extract_generic(
             kotlin_receiver_type: str | None = None
             csharp_qualified_prefix: str | None = None
             csharp_receiver_chain: list[str] | None = None
+            # `N.T.M()` / `N.T.P.M()`: the receiver as a dotted type path,
+            # optionally ending in one static member, resolved cross-file.
+            csharp_receiver_path: list[str] | None = None
             java_receiver_chain: list | None = None
             lua_self_qualified: bool = False  # Lua self:m() rewritten to Table:m
 
@@ -11928,6 +13709,27 @@ def _extract_generic(
                                     csharp_receiver_chain = [
                                         _read_text(inner, source), _read_text(fname, source)
                                     ]
+                                    # `N.T.M()`: the same two names may instead
+                                    # be a qualified type; tried only when `T.P`
+                                    # does not type the receiver.
+                                    csharp_receiver_path = list(csharp_receiver_chain)
+                            elif (
+                                inner is not None
+                                and inner.type == "member_access_expression"
+                                and fname is not None
+                                and fname.type == "identifier"
+                                and csharp_table is not None
+                            ):
+                                # `Acme.Audio.Mixer.Reset()` and
+                                # `Acme.Audio.Mixer.Instance.Play()`: a dotted
+                                # receiver whose head no local, parameter, field
+                                # or property names is a qualified type path,
+                                # resolved cross-file by the namespace rules.
+                                recv_path = _csharp_identifier_path(recv, source)
+                                if recv_path and not _csharp_receiver_is_declared(
+                                    csharp_table, recv_path[0], node.start_byte,
+                                ):
+                                    csharp_receiver_path = recv_path
                         elif recv is not None and recv.type == "element_access_expression":
                             # xs[i].M() on a `T[]` / `List<T>`: an element is a T
                             # (#4246).
@@ -12213,6 +14015,27 @@ def _extract_generic(
                 if func_node:
                     if func_node.type == "identifier":
                         callee_name = _read_text(func_node, source)
+                        if callee_name in ts_destructured_names:
+                            ts_destructured_scope = _js_receiver_binding_scope(
+                                func_node, callee_name, source, ts_property_receiver_bindings,
+                                for_property_alias=True,
+                            )
+                            if (node.type == "call_expression" and ts_destructured_scope is not None
+                                    and ts_destructured_scope.type == "statement_block"):
+                                key = (ts_destructured_scope, callee_name)
+                                if key not in ts_destructured_methods:
+                                    ts_destructured_methods[key] = _ts_destructured_call_binding(
+                                        *key, source, ts_property_receiver_bindings, ts_alias_writes, config,
+                                    )
+                                hit = ts_destructured_methods[key]
+                                if hit is not None and func_node.start_byte >= hit[0]:
+                                    _, callee_name, type_name, imported = hit
+                                    ts_property_receiver = type_name, imported
+                                    ts_destructured_method = is_member_call = True
+                            if (ts_destructured_scope is not None
+                                    and ts_destructured_scope.type != "program"
+                                    and ts_callable_scopes is not None):
+                                ts_callable_scopes.local_call_offsets.add(node.start_byte)
                     elif config.ts_module == "tree_sitter_c" and func_node.type == "field_expression":
                         # A C field callee is an indirect function-pointer call.
                         # Its field name gives no evidence for a free function.
@@ -12227,12 +14050,15 @@ def _extract_generic(
                             # Capture a simple-identifier receiver (e.g. `ClassName`
                             # in `ClassName.method()`) so cross-file member-call
                             # resolution can resolve qualified class-method calls
-                            # (#1446). Chained receivers (`a.b.method()`) are skipped
-                            # UNLESS the chain is `this.field.method()` (#1316).
+                            # (#1446). Preserve a TypeScript property path only
+                            # when its initial receiver has an explicit type.
                             obj = func_node.child_by_field_name(config.call_accessor_object_field)
                             if obj is not None and obj.type == "identifier":
                                 member_receiver = _read_text(obj, source)
-                                if config.ts_module in ("tree_sitter_javascript", "tree_sitter_typescript"):
+                                if config.ts_module == "tree_sitter_typescript" and node.type == "call_expression":
+                                    ts_property_receiver = ts_property_receiver_at(obj, member_receiver)
+                                if (ts_property_receiver is None
+                                        and config.ts_module in ("tree_sitter_javascript", "tree_sitter_typescript")):
                                     # `const { creator } = this; creator.m()` reads the
                                     # field the same way `this.creator.m()` does.
                                     _this_field = _ts_field_destructured_from_this(obj, member_receiver, source)
@@ -12269,6 +14095,12 @@ def _extract_generic(
                                     if inner_prop is not None:
                                         member_receiver = _read_text(inner_prop, source)
                                         is_this_field_call = True
+                            if (config.ts_module == "tree_sitter_typescript" and node.type == "call_expression"
+                                    and obj is not None and member_receiver is None
+                                    and obj.type in ("member_expression", "non_null_expression")):
+                                ts_property_path = ts_direct_property_receiver(
+                                    obj, guarded=func_node.child_by_field_name("optional_chain") is not None,
+                                )
                     else:
                         # Try reading the node directly (e.g. Java name field is the callee)
                         callee_name = _read_text(func_node, source)
@@ -12403,7 +14235,7 @@ def _extract_generic(
                     config.ts_module in (
                         "tree_sitter_javascript", "tree_sitter_typescript",
                     )
-                    and is_member_call and member_receiver
+                    and is_member_call and member_receiver and ts_property_receiver is None
                 ):
                     _owner = method_owner.get(caller_nid)
                     if _owner is not None and _make_id(
@@ -12435,7 +14267,51 @@ def _extract_generic(
                          or (cpp_binding is None and member_receiver in cpp_unknown_fields.get(
                              method_owner.get(caller_nid, ""), ())))
                 )
-                if _python_defer or _java_defer or _csharp_defer or _kotlin_member_defer or _swift_defer or _js_member_defer or _cpp_member_defer or (_builtin_member_call and not php_builtin_self_call) or _lua_member_defer or is_scoped_call or (
+                ts_local_binding = None
+                if (not is_member_call and ts_destructured_scope is not None
+                        and ts_destructured_scope.type != "program"):
+                    ts_local_binding = ts_destructured_scope
+                if (ts_local_binding is None and ts_callable_scopes is not None and not is_member_call
+                        and func_node is not None and func_node.type == "identifier"
+                        and (caller_nid in ts_callable_scopes.body_owners
+                             or callee_name in ts_callable_scopes.local_names)):
+                    binding = _js_receiver_binding_scope(
+                        func_node, callee_name, source, ts_property_receiver_bindings,
+                        for_property_alias=True,
+                    )
+                    if binding is not None and binding.type != "program":
+                        ts_local_binding = binding
+                        ts_callable_scopes.local_call_offsets.add(node.start_byte)
+                elif (ts_callable_scopes is not None and not is_member_call
+                      and func_node is not None and func_node.type == "identifier"
+                      and node.type == "call_expression"):
+                    # A `const alias = localFn` call outside the indexed nested
+                    # bodies: the alias binds in a nested scope, the target is a
+                    # module-level function declaration. No offsets registered -
+                    # this adds a channel without touching the #5614 machinery.
+                    binding = _js_receiver_binding_scope(
+                        func_node, callee_name, source, ts_property_receiver_bindings,
+                        for_property_alias=True,
+                    )
+                    if binding is not None and binding.type != "program":
+                        if local_target := ts_local_alias_at(binding, callee_name, node):
+                            ts_callable_scopes.local_alias_calls.append(
+                                (caller_nid, local_target, node.start_point[0] + 1)
+                            )
+                if ts_local_binding is not None and ts_callable_scopes is not None:
+                    tgt_nid = ts_callable_scopes.bindings.get(ts_local_binding, {}).get(callee_name)
+                    if (tgt_nid is None and caller_nid in ts_callable_scopes.body_owners
+                            and node.type == "call_expression"):
+                        imported_name = ts_import_alias_at(ts_local_binding, callee_name, node)
+                        if imported_name:
+                            ts_callable_scopes.import_alias_calls.append(
+                                (caller_nid, imported_name, node.start_point[0] + 1)
+                            )
+                        elif local_target := ts_local_alias_at(ts_local_binding, callee_name, node):
+                            ts_callable_scopes.local_alias_calls.append(
+                                (caller_nid, local_target, node.start_point[0] + 1)
+                            )
+                elif _python_defer or _java_defer or _csharp_defer or _kotlin_member_defer or _swift_defer or _js_member_defer or _cpp_member_defer or (_builtin_member_call and not php_builtin_self_call) or _lua_member_defer or is_scoped_call or (
                     is_member_call
                     and member_receiver
                     and (
@@ -12456,15 +14332,24 @@ def _extract_generic(
                     if config.ts_module in (
                         "tree_sitter_python", "tree_sitter_javascript", "tree_sitter_typescript",
                     ) and not is_member_call:
-                        curr_scope = caller_nid
                         tgt_nid = None
-                        while curr_scope:
-                            if curr_scope in lexical_nids_by_scope and callee_name in lexical_nids_by_scope[curr_scope]:
-                                tgt_nid = lexical_nids_by_scope[curr_scope][callee_name]
-                                break
-                            curr_scope = scope_parents.get(curr_scope)
-                        if not tgt_nid:
-                            tgt_nid = label_to_nid.get(callee_name)
+                        # A function-local import shadows a same-named
+                        # module-level function/class for the rest of this
+                        # call's own lexical scope; neither the lexical-scope
+                        # walk below nor the file-wide label fallback may
+                        # name a target for it (#5421).
+                        if not (
+                            config.ts_module == "tree_sitter_python"
+                            and _python_call_shadowed_by_local_import(node, callee_name, source)
+                        ):
+                            curr_scope = caller_nid
+                            while curr_scope:
+                                if curr_scope in lexical_nids_by_scope and callee_name in lexical_nids_by_scope[curr_scope]:
+                                    tgt_nid = lexical_nids_by_scope[curr_scope][callee_name]
+                                    break
+                                curr_scope = scope_parents.get(curr_scope)
+                            if not tgt_nid:
+                                tgt_nid = label_to_nid.get(callee_name)
                         # A class-body call (`x = f()` beside `def f`) may still
                         # name the class's own method; a method body may not.
                         if (
@@ -12571,7 +14456,7 @@ def _extract_generic(
                             "source_location": f"L{line}",
                             "weight": 1.0,
                         })
-                elif callee_name and (not tgt_nid or external_stub_target):
+                elif callee_name and ts_local_binding is None and (not tgt_nid or external_stub_target):
                     # In Python, if an unqualified call names a local non-callable variable or parameter,
                     # do NOT append it to raw_calls (#3405 Part 3/4).
                     is_py_local_data = (
@@ -12579,7 +14464,22 @@ def _extract_generic(
                         and not is_member_call
                         and callee_name in (local_bound_names.get(caller_nid, frozenset()) | extra_locals)
                     )
-                    if not is_py_local_data:
+                    # Shadowed by a function-local import, with a same-named
+                    # definition elsewhere in this very file: that same-file
+                    # twin cannot be the target, but nothing here knows the
+                    # import's own, so the call is dropped rather than risk
+                    # the global cross-file pass falling back to the twin's
+                    # label by coincidence (#5421). A callee with no same-file
+                    # twin has nothing to wrongly fall back to, so it is left
+                    # to resolve normally (including through a nearer import
+                    # that does name a real cross-file target, #5418).
+                    is_py_import_shadowed = (
+                        config.ts_module == "tree_sitter_python"
+                        and not is_member_call
+                        and callee_name in label_to_nid
+                        and _python_call_shadowed_by_local_import(node, callee_name, source)
+                    )
+                    if not is_py_local_data and not is_py_import_shadowed:
                         # Callee not in this file — save for cross-file resolution in extract()
                         rc_entry = {
                             "caller_nid": caller_nid,
@@ -12592,10 +14492,18 @@ def _extract_generic(
                         if config.ts_module in (
                             "tree_sitter_javascript", "tree_sitter_typescript",
                         ) and is_member_call:
-                            rc_entry["_js_receiver_shadowed"] = _js_receiver_shadowed(
-                                node, member_receiver, source, js_receiver_bindings,
+                            rc_entry["_js_receiver_shadowed"] = bool(
+                                member_receiver and _js_receiver_binding_scope(
+                                    node, member_receiver, source, js_receiver_bindings,
+                                )
                             )
                             rc_entry["_js_construct"] = node.type == "new_expression"
+                            if ts_property_receiver is not None:
+                                rc_entry["_ts_property_receiver"] = list(ts_property_receiver)
+                            if ts_property_path is not None:
+                                rc_entry["_ts_property_path"] = ts_property_path
+                            if ts_destructured_method:
+                                rc_entry["_ts_destructured_method"] = True
                         if python_receiver_shadowed is not None and is_member_call:
                             rc_entry["_python_receiver_shadowed"] = python_receiver_shadowed(
                                 node, member_receiver or ""
@@ -12694,6 +14602,8 @@ def _extract_generic(
                                 rc_entry["qualified_prefix"] = csharp_qualified_prefix
                             if csharp_receiver_chain:
                                 rc_entry["receiver_chain"] = csharp_receiver_chain
+                            if csharp_receiver_path:
+                                rc_entry["receiver_path"] = csharp_receiver_path
                             receiver_type = _csharp_scoped_receiver_type(
                                 receiver_types, member_receiver, node.start_byte
                             )
@@ -12709,7 +14619,16 @@ def _extract_generic(
                                 recv_t = _csharp_scoped_receiver_type(
                                     csharp_scope, recv, node.start_byte
                                 )
-                                if isinstance(recv_t, str):
+                                if "." in recv:
+                                    # `var a = N.T.P; a.M()`: `N.T` is a
+                                    # qualified type path unless a value
+                                    # named like its head is in scope.
+                                    recv_path = recv.split(".")
+                                    if csharp_scope is not None and not _csharp_receiver_is_declared(
+                                        csharp_scope, recv_path[0], node.start_byte
+                                    ):
+                                        rc_entry["receiver_var_path"] = recv_path + [member]
+                                elif isinstance(recv_t, str):
                                     rc_entry["receiver_var_chain"] = [recv_t, member]
                                 elif (
                                     recv_t is None
@@ -13146,13 +15065,78 @@ def _extract_generic(
     # (scoped, #2472) per-method receiver tables merge without collision — the
     # stamp site branches on language to read the matching shape.
     receiver_types_by_body = {**java_receiver_types, **csharp_receiver_types}
+    if ts_callable_scopes is not None:
+        for body in ts_callable_scopes.body_owners.values():
+            closure = body.parent
+            if closure is not None:
+                closure_locals_by_body[id(body)] = _js_enclosing_bound_names(closure, source)
+    # Python: a nested function sees its enclosing functions' parameters and
+    # locals (LEGB). Without them a captured variable (`source` bound in
+    # `extract_file`, read in its nested `walk`) passed as an argument reads
+    # as a free name and binds to any same-named function in the corpus
+    # (#5658). Class scopes are skipped, as Python skips them. Walking outward,
+    # a name a nearer scope imports or defines with `def` hides the same name
+    # further out (`def outer(h): def inner(): from lib import h; h()` still
+    # calls lib's h), and a nested def is not a variable binding here
+    # (`_python_local_bound_names` stops at it), so it still resolves through
+    # the lexical scope map. A name a scope declares `global` names the module
+    # binding, so it hides the same name further out, and a comprehension
+    # target is bound in the comprehension, not visible to a nested function.
+    python_enclosing_locals: dict[str, frozenset[str]] = {}
+    if config.ts_module == "tree_sitter_python":
+        python_body_by_nid = {nid: body for nid, body in function_bodies}
+
+        def _python_scope_func(scope_nid: str):
+            func = getattr(python_body_by_nid.get(scope_nid), "parent", None)
+            return func if func is not None and func.type == "function_definition" else None
+
+        python_claims_cache: dict[str, frozenset[str]] = {}
+        python_visible_cache: dict[str, frozenset[str]] = {}
+
+        def _python_scope_claims(scope_nid: str) -> frozenset[str]:
+            if scope_nid not in python_claims_cache:
+                claims = set(lexical_nids_by_scope.get(scope_nid, {}))
+                func = _python_scope_func(scope_nid)
+                if func is not None:
+                    claims |= _python_local_import_names(func, source)
+                    claims |= _python_global_names(func, source)
+                python_claims_cache[scope_nid] = frozenset(claims)
+            return python_claims_cache[scope_nid]
+
+        def _python_visible_locals(scope_nid: str) -> frozenset[str]:
+            if scope_nid not in python_visible_cache:
+                func = _python_scope_func(scope_nid)
+                if func is None:
+                    visible = frozenset(local_bound_names.get(scope_nid, frozenset()))
+                else:
+                    visible = frozenset(
+                        _python_local_bound_names(func, source, comprehension_targets=False)
+                        - _python_global_names(func, source)
+                    )
+                python_visible_cache[scope_nid] = visible
+            return python_visible_cache[scope_nid]
+
+        for caller_nid, _body in function_bodies:
+            bound: set[str] = set()
+            claimed = set(_python_scope_claims(caller_nid))
+            seen_scopes = {caller_nid}
+            scope = scope_parents.get(caller_nid)
+            while scope and scope not in seen_scopes:
+                seen_scopes.add(scope)
+                scope_locals = _python_visible_locals(scope)
+                bound |= scope_locals - claimed
+                claimed |= scope_locals | _python_scope_claims(scope)
+                scope = scope_parents.get(scope)
+            if bound:
+                python_enclosing_locals[caller_nid] = frozenset(bound)
     for caller_nid, body_node in function_bodies:
         walk_calls(
             body_node,
             caller_nid,
             receiver_types_by_body.get(id(body_node)),
             frozenset(closure_locals_by_body.get(id(body_node), ()))
-            | frozenset(java_local_names_by_body.get(id(body_node), ())),
+            | frozenset(java_local_names_by_body.get(id(body_node), ()))
+            | python_enclosing_locals.get(caller_nid, frozenset()),
         )
 
     # #1356: walk property/field initializers (collected above). walk_calls
@@ -13225,6 +15209,14 @@ def _extract_generic(
                 for ident in _js_dispatch_value_idents(n):
                     _emit_indirect_ref(ident, file_nid, js_module_bound, "collection")
             elif n.type in ("call_expression", "new_expression"):
+                # #5731: a module-level require() outside a declaration
+                # (`[require('./a')]`, `use(require('./a'))`, `require('./a');`)
+                # is as much a dependency of the file as `const a = require(...)`.
+                if _js_free_require_call(n, source):
+                    made = _js_require_import_edge(
+                        n, source, file_nid, str_path, n.start_point[0] + 1)
+                    if made is not None:
+                        edges.append(made[0])
                 # Module-level callback registration is idiomatic in JS — Express
                 # routes (`app.get("/", handler)`), event wiring (`emitter.on("e",
                 # handler)`), `setTimeout(fn)`. Capture identifier args as indirect
@@ -13271,6 +15263,17 @@ def _extract_generic(
         ))
     raw_calls.extend(csharp_ctor_records)
     result = {"nodes": nodes, "edges": clean_edges, "raw_calls": raw_calls}
+    if ts_callable_scopes is not None and ts_callable_scopes.body_owners:
+        result["_ts_owned_callable_bodies"] = {
+            nid: (body.start_byte, body.end_byte)
+            for nid, body in ts_callable_scopes.body_owners.items()
+        }
+    if ts_callable_scopes is not None and ts_callable_scopes.local_call_offsets:
+        result["_ts_local_call_offsets"] = sorted(ts_callable_scopes.local_call_offsets)
+    if ts_callable_scopes is not None and (ts_callable_scopes.import_alias_calls
+                                           or ts_callable_scopes.local_alias_calls):
+        result["_ts_import_alias_calls"] = ts_callable_scopes.import_alias_calls
+        result["_ts_local_alias_calls"] = ts_callable_scopes.local_alias_calls
     # Export the per-file field->type tables for the corpus member-call
     # resolvers (#3151): a field declared on a superclass in ANOTHER file can
     # only be typed once the whole graph is visible. Keyed by class label +
@@ -13326,6 +15329,12 @@ def _extract_generic(
                     })
             for entry in result.get("member_field_tables", []):
                 entry["namespace"] = _pkg
+    if cpp_qualified_names:
+        # The qualified identity rides on every node that has one, callable or
+        # not: a namespace-scope alias is a type, never a callable (#5219).
+        for n in nodes:
+            if n["id"] in cpp_qualified_names:
+                n["_cpp_qualified"] = cpp_qualified_names[n["id"]]
     if callable_def_nids:
         # Mark function / method / class defs with a `_callable` attribute so the
         # cross-file indirect_call pass can resolve a by-name callback only to a real
@@ -13334,8 +15343,6 @@ def _extract_generic(
         # id set would go stale and silently drop every cross-file indirect edge when
         # ids are relativized (#1566 regression). Stripped before output, like origin_file.
         for n in nodes:
-            if n["id"] in cpp_qualified_names:
-                n["_cpp_qualified"] = cpp_qualified_names[n["id"]]
             if n["id"] in callable_def_nids:
                 n["_callable"] = True
                 if n["id"] in callable_class_nids:

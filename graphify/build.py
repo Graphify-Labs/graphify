@@ -30,6 +30,7 @@ import unicodedata
 from collections.abc import Iterable
 from pathlib import Path
 import networkx as nx
+from .ids import STYLESHEET_REFERENCE_PREFIX
 from .ids import make_id, normalize_id as _normalize_id
 from .paths import default_graph_json as _default_graph_json
 from .paths import is_absolute_any_platform as _is_abs
@@ -123,6 +124,12 @@ def _lost_saved_semantic_nodes(
         if key in new_ast_loc_nodes:
             ast_loc_collisions.add(key)
         new_ast_loc_nodes[key] = str(node.get("id"))
+    file_nodes_by_label = _file_node_label_index(new_ast_file_nodes)
+    file_nodes_by_source: dict[str, set[str]] = {}
+    for nid, sf in new_ast_file_nodes:
+        if (normalized := _norm_source_file(sf)) is not None:
+            file_nodes_by_source.setdefault(normalized, set()).add(nid)
+
     # cluster-only and build_from_json rewrite a legacy semantic id to its
     # canonical stem, then fold a bare doc id into its `_doc` twin. That id
     # is the same node. A missing rationale id has no such successor.
@@ -175,11 +182,10 @@ def _lost_saved_semantic_nodes(
         # identity, not bare filename, to avoid either silent data loss or a
         # spurious fail-closed refusal on an unrelated identically named file.
         if source and lbl and not _has_independent_semantic_evidence(node):
-            same_source_twins = {
-                nid for nid, sf in new_ast_file_nodes
-                if _norm_source_file(sf) == source
-                and _is_file_node_label(lbl, sf)
-            }
+            same_source_twins = (
+                file_nodes_by_source.get(source, set())
+                if _is_file_node_label(lbl, source) else set()
+            )
             if len(same_source_twins) == 1:
                 if folded is not None:
                     folded[str(node_id)] = next(iter(same_source_twins))
@@ -194,7 +200,7 @@ def _lost_saved_semantic_nodes(
         # Mirror build_from_json exactly; otherwise the shrink guard would
         # silently exempt a lost record that the builder no longer folds.
         file_twins = (
-            [nid for nid, sf in new_ast_file_nodes if _is_file_node_label(lbl, sf)]
+            file_nodes_by_label.get(lbl, [])
             if (
                 lbl
                 and not _has_independent_semantic_evidence(node)
@@ -298,6 +304,19 @@ def edge_evidence(d: dict) -> list[dict]:
     """Every provenance record an edge carries: its own, then each ``also_seen``."""
     also = d.get("also_seen")
     return [d, *(a for a in also if isinstance(a, dict))] if isinstance(also, list) else [d]
+
+
+def edge_lines(d: dict) -> list[int]:
+    """Every line of an edge's own file where it was seen, ascending: ``source_location`` plus ``also_seen``."""
+    own = d.get("source_file")
+    lines: set[int] = set()
+    for ev in edge_evidence(d):
+        if ev is not d and ev.get("source_file") not in (None, "", own):
+            continue
+        m = re.fullmatch(r"L(\d+)", str(ev.get("source_location") or ""))
+        if m:
+            lines.add(int(m.group(1)))
+    return sorted(lines)
 
 
 def _fold_also_seen(winner: dict, loser: dict) -> None:
@@ -447,7 +466,17 @@ def finalize_raw_graph_endpoints(data: dict) -> None:
         if isinstance(edge, dict):
             _fold_edge_aliases(edge)
     declared = {n.get("id") for n in nodes if isinstance(n, dict)}
-    norm_to_id = {_normalize_id(nid): nid for nid in declared if isinstance(nid, str)}
+    # A carried-over external stub is the last resort, as in build_from_json
+    # (#5723): a cold build has no such node and resolves through the aliases.
+    stub_ids = {
+        n.get("id") for n in nodes
+        if isinstance(n, dict) and isinstance(n.get("id"), str) and _is_external_stub(n)
+    }
+    stub_norm = {_normalize_id(nid): nid for nid in stub_ids}
+    norm_to_id = {
+        _normalize_id(nid): nid for nid in declared
+        if isinstance(nid, str) and not nid.startswith(STYLESHEET_REFERENCE_PREFIX) and nid not in stub_ids
+    }
     node_by_id = {
         n.get("id"): n for n in nodes
         if isinstance(n, dict) and isinstance(n.get("id"), str)
@@ -476,10 +505,12 @@ def finalize_raw_graph_endpoints(data: dict) -> None:
         for primary, alias in (("source", "from"), ("target", "to")):
             field = primary if primary in e else alias
             endpoint = e.get(field)
-            if isinstance(endpoint, str) and endpoint in declared:
+            if isinstance(endpoint, str) and endpoint in declared and endpoint not in stub_ids:
                 continue
             if not isinstance(endpoint, str):
                 continue
+            if primary == "target" and endpoint.startswith(STYLESHEET_REFERENCE_PREFIX):
+                continue  # preserve the asset identity for external stubbing
             norm = _normalize_id(endpoint)
             canonical = norm_to_id.get(norm)
             if canonical is None and not (primary == "target" and _is_std_angle_include(e)):
@@ -496,6 +527,8 @@ def finalize_raw_graph_endpoints(data: dict) -> None:
                     )
                     if not (e.get("relation") in ("calls", "indirect_call") and is_file_node):
                         canonical = alias_target
+            if canonical is None:
+                canonical = stub_norm.get(norm)
             if canonical is not None:
                 e[field] = canonical
 
@@ -581,6 +614,7 @@ _EDGE_LANG_FAMILY: dict[str, str] = {
     ".php7": "php", ".phps": "php",
     ".luau": "lua",
     ".cbl": "cobol", ".cob": "cobol", ".cobol": "cobol", ".cpy": "cobol",
+    ".liquid": "liquid",
     ".r": "r", ".sol": "solidity",
     ".erl": "erlang", ".hrl": "erlang", ".escript": "erlang",
     ".zig": "zig", ".ex": "elixir", ".exs": "elixir", ".jl": "julia",
@@ -867,6 +901,56 @@ def _coerce_non_string_ids(extraction: dict) -> None:
                 he[key] = [_coerce_id(ref) for ref in members]
 
 
+def _repair_extraction_field_types(extraction: dict) -> None:
+    """Keep valid records usable before deduplication or graph assembly."""
+    dropped_nodes = dropped_edges = repaired_fields = 0
+    nodes = []
+    for node in extraction.get("nodes", []):
+        if isinstance(node, dict):
+            node_id = node.get("id")
+            if "id" in node and not isinstance(node_id, str):
+                dropped_nodes += 1
+                continue
+            if "label" in node and not isinstance(node["label"], str):
+                alias = node.get("name")
+                node["label"] = alias if isinstance(alias, str) and alias else node_id or ""
+                repaired_fields += 1
+            if "source_file" in node and not isinstance(node["source_file"], str):
+                node["source_file"] = ""
+                repaired_fields += 1
+        nodes.append(node)
+    if "nodes" in extraction:
+        extraction["nodes"] = nodes
+
+    edges = []
+    for edge in extraction.get("edges", []):
+        if isinstance(edge, dict):
+            if "relation" in edge and not isinstance(edge["relation"], str):
+                _fold_edge_aliases(edge)
+            if (
+                ("relation" in edge and not isinstance(edge["relation"], str))
+                or any(
+                    canonical in edge or alias in edge
+                    for canonical, alias in (("source", "from"), ("target", "to"))
+                    if not isinstance(edge.get(canonical, edge.get(alias)), str)
+                )
+            ):
+                dropped_edges += 1
+                continue
+            if "source_file" in edge and not isinstance(edge["source_file"], str):
+                edge["source_file"] = ""
+                repaired_fields += 1
+        edges.append(edge)
+    if "edges" in extraction:
+        extraction["edges"] = edges
+    if dropped_nodes or dropped_edges or repaired_fields:
+        print(
+            f"[graphify] WARNING: malformed field types: skipped {dropped_nodes} node(s) "
+            f"and {dropped_edges} edge(s), repaired {repaired_fields} field(s).",
+            file=sys.stderr,
+        )
+
+
 def _norm_source_file(p: str | None, root: str | None = None) -> str | None:
     """Normalize path separators and relativize absolute paths.
 
@@ -964,6 +1048,18 @@ def _is_file_node_label(label: "str | None", source_file: "str | None") -> bool:
     if lbl == sf.rsplit("/", 1)[-1]:
         return True
     return "/" in lbl and (sf == lbl or sf.endswith("/" + lbl))
+
+
+def _file_node_label_index(file_nodes: list[tuple[str, str]]) -> dict[str, list[str]]:
+    """Index exactly the basename and slash-delimited suffixes accepted as file labels."""
+    index: dict[str, list[str]] = {}
+    for node_id, source_file in file_nodes:
+        path = source_file.replace("\\", "/")
+        index.setdefault(path, []).append(node_id)
+        for offset, char in enumerate(path):
+            if char == "/" and offset + 1 < len(path):
+                index.setdefault(path[offset + 1:], []).append(node_id)
+    return index
 
 
 def _has_independent_semantic_evidence(node: dict) -> bool:
@@ -1360,49 +1456,78 @@ def _alias_index(nodes: "Iterable[tuple[str, dict]]") -> dict[str, str]:
     from graphify.extractors.csharp import bare_csharp_method_label
     from graphify.extractors.resolution import _PYTHON_STDLIB_MODULE_NAMES
 
-    alias_candidates: dict[str, set[str]] = {}
+    _AMBIGUOUS = object()
+    alias_map: dict[str, str | object] = {}
+
+    def _register(key: str, nid: str) -> None:
+        prev = alias_map.get(key)
+        if prev is None:
+            alias_map[key] = nid
+        elif prev is not _AMBIGUOUS and prev != nid:
+            alias_map[key] = _AMBIGUOUS
+
+    # Many nodes share the same source_file; cache per-file Path/stem/stdlib work.
+    file_cache: dict[str, tuple[str, str, tuple[tuple[str, str], ...]] | None] = {}
     for nid, attrs in nodes:
         if not isinstance(nid, str) or not isinstance(attrs, dict):
             continue
         sf = attrs.get("source_file")
         if not sf:
             continue
-        rel = Path(str(sf))
-        if _is_abs(str(sf)):
-            continue
-        new_stem = make_id(_fs(rel))
-        if not new_stem:
-            continue
-        is_py_stdlib_stem = (
-            rel.suffix.lower() in (".py", ".pyi")
-            and make_id(rel.stem) in _PYTHON_STDLIB_MODULE_NAMES
-        )
-        if str(attrs.get("label", "")) == rel.name:
+        sf_str = str(sf)
+        cached = file_cache.get(sf_str)
+        if cached is None:
+            if sf_str in file_cache:
+                continue
+            if _is_abs(sf_str):
+                file_cache[sf_str] = None
+                continue
+            rel = Path(sf_str)
+            new_stem = make_id(_fs(rel))
+            if not new_stem:
+                file_cache[sf_str] = None
+                continue
+            is_py_stdlib_stem = (
+                rel.suffix.lower() in (".py", ".pyi")
+                and make_id(rel.stem) in _PYTHON_STDLIB_MODULE_NAMES
+            )
+            collected_stems: list[tuple[str, str]] = []
+            for old_stem in _old_file_stems(rel):
+                if old_stem == new_stem:
+                    continue
+                if is_py_stdlib_stem and old_stem in _PYTHON_STDLIB_MODULE_NAMES:
+                    continue
+                collected_stems.append((old_stem, _normalize_id(old_stem)))
+            cached = (new_stem, rel.name, tuple(collected_stems))
+            file_cache[sf_str] = cached
+        new_stem, rel_name, stem_pairs = cached
+        raw_label = str(attrs.get("label", ""))
+        norm_nid = _normalize_id(nid)
+        if raw_label == rel_name:
             suffix = ""  # this node IS the file, whatever its (possibly salted) id
         else:
-            suffix = ""
-            if _normalize_id(nid).startswith(new_stem):
-                suffix = _normalize_id(nid)[len(new_stem):]  # leading "_entity" or ""
-        for old_stem in _old_file_stems(rel):
-            if old_stem == new_stem:
-                continue
-            if is_py_stdlib_stem and old_stem in _PYTHON_STDLIB_MODULE_NAMES:
-                continue
+            suffix = norm_nid[len(new_stem):] if norm_nid.startswith(new_stem) else ""
+        for old_stem, norm_old_stem in stem_pairs:
             alias = old_stem + suffix
-            alias_candidates.setdefault(_normalize_id(alias), set()).add(nid)
-            alias_candidates.setdefault(alias, set()).add(nid)
-        m_label = str(attrs.get("label", ""))
-        m_label = bare_csharp_method_label(m_label.strip(), sf) or m_label
-        if attrs.get("_origin") == "ast" and m_label.startswith("."):
-            m_name = make_id(m_label.strip().removeprefix(".").removesuffix("()"))
-            m_alias = f"{new_stem}_{m_name}"
-            if _normalize_id(nid) != _normalize_id(m_alias):
-                alias_candidates.setdefault(_normalize_id(m_alias), set()).add(nid)
-                alias_candidates.setdefault(m_alias, set()).add(nid)
+            norm_alias = _normalize_id(alias) if suffix else norm_old_stem
+            _register(norm_alias, nid)
+            if alias != norm_alias:
+                _register(alias, nid)
+        if attrs.get("_origin") == "ast":
+            stripped = raw_label.strip()
+            m_label = (bare_csharp_method_label(stripped, sf) if stripped.endswith("()") else None) or raw_label
+            if m_label.startswith("."):
+                m_name = make_id(m_label.strip().removeprefix(".").removesuffix("()"))
+                m_alias = f"{new_stem}_{m_name}"
+                norm_m_alias = _normalize_id(m_alias)
+                if norm_nid != norm_m_alias:
+                    _register(norm_m_alias, nid)
+                    if m_alias != norm_m_alias:
+                        _register(m_alias, nid)
     return {
-        alias_key: next(iter(candidates))
-        for alias_key, candidates in alias_candidates.items()
-        if len(candidates) == 1
+        alias_key: target
+        for alias_key, target in alias_map.items()
+        if isinstance(target, str)
     }
 
 
@@ -1769,6 +1894,7 @@ def build_from_json(extraction: dict, *, directed: bool = False, root: str | Pat
         if isinstance(edge, dict):
             _fold_edge_aliases(edge)
 
+    _repair_extraction_field_types(extraction)
     errors = validate_extraction(extraction)
     # Dangling edges (stdlib/external imports) are expected - only warn about real schema errors.
     real_errors = [e for e in errors if "does not match any node id" not in e]
@@ -2016,14 +2142,14 @@ def build_from_json(extraction: dict, *, directed: bool = False, root: str | Pat
     # query answer, a README, an ADR) stamps the file's own name as a new
     # node's label but the DOCUMENT's path as source_file, since it has no way
     # to know the mentioned file's real path. Resolve these by label alone
-    # against every AST file-self node collected in Pass 1, reusing
-    # _is_file_node_label so "App.tsx" matches source_file ".../App.tsx" and
-    # "customer-app/index.ts" matches ".../apps/customer-app/index.ts" (a
+    # against an index of AST file-self nodes collected in Pass 1. "App.tsx"
+    # matches source_file ".../App.tsx", and "customer-app/index.ts" matches ".../apps/customer-app/index.ts" (a
     # directory-qualified suffix, e.g. the leading "apps/" the prose dropped).
     # Conservative by construction: a label matching 0 or 2+ AST files is left
     # alone (0 = no known file, 2+ = genuinely ambiguous — same "no safe
     # canonical winner" rule Pass 2's _loc_collisions already applies).
     if _ast_file_nodes:
+        file_nodes_by_label = _file_node_label_index(_ast_file_nodes)
         for nid in sorted(node_set):
             if nid in _ghost_remap:
                 continue  # already resolved by the exact (sf, label) key
@@ -2033,16 +2159,13 @@ def build_from_json(extraction: dict, *, directed: bool = False, root: str | Pat
             label = str(attrs.get("label", "")).strip()
             if not label:
                 continue
-            matches = {
-                ast_id for ast_id, ast_sf in _ast_file_nodes
-                if _is_file_node_label(label, ast_sf)
-            }
+            matches = file_nodes_by_label.get(label, [])
             if (
                 len(matches) == 1
                 and not _has_independent_semantic_evidence(attrs)
                 and not _is_file_node_label(label, attrs.get("source_file"))
             ):
-                _ghost_remap[nid] = next(iter(matches))
+                _ghost_remap[nid] = matches[0]
 
     # Remove ghost nodes from the graph; edges will be re-pointed via norm_to_id.
     for ghost_id in _ghost_remap:
@@ -2057,7 +2180,17 @@ def build_from_json(extraction: dict, *, directed: bool = False, root: str | Pat
     # Normalized ID map: lets edges survive when the LLM generates IDs with
     # slightly different casing or punctuation than the AST extractor.
     # e.g. "Session_ValidateToken" maps to "session_validatetoken".
-    norm_to_id: dict[str, str] = {_normalize_id(nid): nid for nid in node_set}
+    # An external stub carried over from an earlier graph is derived data: a
+    # cold build of the same tree has no such node and resolves the endpoint
+    # through the alias index below. Letting the stub match first kept an
+    # incremental import on it after the file it names was added (#5723), so
+    # stubs are only the last resort.
+    stub_ids = {nid for nid in node_set if _is_external_stub(G.nodes[nid])}
+    stub_norm = {_normalize_id(nid): nid for nid in stub_ids}
+    norm_to_id: dict[str, str] = {
+        _normalize_id(nid): nid for nid in node_set
+        if not nid.startswith(STYLESHEET_REFERENCE_PREFIX) and nid not in stub_ids
+    }
     # Also map ghost IDs to their canonical AST replacements.
     for ghost_id, canonical_id in _ghost_remap.items():
         norm_to_id[_normalize_id(ghost_id)] = canonical_id
@@ -2104,12 +2237,14 @@ def build_from_json(extraction: dict, *, directed: bool = False, root: str | Pat
     alias_to_id = _alias_index((nid, G.nodes[nid]) for nid in node_set)
 
     def _resolve_endpoint(raw_id: str, edge_source_file: object, relation: str = "", allow_alias: bool = True) -> str:
+        if raw_id.startswith(STYLESHEET_REFERENCE_PREFIX):
+            return raw_id
         norm = _normalize_id(raw_id)
         resolved = norm_to_id.get(norm)
         if resolved is not None:
             return resolved
         if not allow_alias:
-            return raw_id
+            return stub_norm.get(norm, raw_id)
         alias_target = alias_to_id.get(norm)
         if alias_target is not None and _alias_lang_compatible(
             edge_source_file, G.nodes[alias_target].get("source_file")
@@ -2122,13 +2257,23 @@ def build_from_json(extraction: dict, *, directed: bool = False, root: str | Pat
             )
             if not (relation in ("calls", "indirect_call") and is_file_node):
                 return alias_target
-        return raw_id
+        return stub_norm.get(norm, raw_id)
 
     # Iterate edges in a deterministic order. The graph is undirected and stores
     # direction in _src/_tgt; when two edges collapse onto the same node pair the
     # last write wins, so an unstable iteration order flips _src/_tgt run-to-run
     # and makes the serialized graph churn. Sorting fixes the last-write outcome.
     dropped_schema_edges = 0
+    _ext_cache: dict[str, str] = {"": ""}
+
+    def _sf_ext(sf: object) -> str:
+        s = str(sf) if sf else ""
+        ext = _ext_cache.get(s)
+        if ext is None:
+            ext = Path(s).suffix.lower()
+            _ext_cache[s] = ext
+        return ext
+
     for edge in sorted(
         extraction.get("edges", []),
         key=lambda e: (
@@ -2159,9 +2304,9 @@ def build_from_json(extraction: dict, *, directed: bool = False, root: str | Pat
             continue
         # Remap mismatched IDs via normalization before dropping the edge.
         _edge_rel = str(edge.get("relation", ""))
-        if src not in node_set:
+        if src not in node_set or src in stub_ids:
             src = _resolve_endpoint(src, edge.get("source_file"), _edge_rel)
-        if tgt not in node_set:
+        if tgt not in node_set or tgt in stub_ids:
             tgt = _resolve_endpoint(
                 tgt, edge.get("source_file"), _edge_rel,
                 allow_alias=not _is_std_angle_include(edge),
@@ -2245,23 +2390,36 @@ def build_from_json(extraction: dict, *, directed: bool = False, root: str | Pat
         # Python `import time` must not bind to a `time.ts`, #1749).
         _edge_rel = attrs.get("relation")
         if _edge_rel in ("calls", "imports", "imports_from", "references"):
-            src_ext = Path(G.nodes[src].get("source_file") or "").suffix.lower()
-            tgt_ext = Path(G.nodes[tgt].get("source_file") or "").suffix.lower()
+            src_ext = _sf_ext(G.nodes[src].get("source_file"))
+            tgt_ext = _sf_ext(G.nodes[tgt].get("source_file"))
             src_fam = _EDGE_LANG_FAMILY.get(src_ext)
             tgt_fam = _EDGE_LANG_FAMILY.get(tgt_ext)
             if _edge_rel == "calls":
                 # Unchanged #1547/#1556 behavior: only INFERRED calls, and drop as
                 # soon as either family differs (an unknown ext counts as different).
+                # A VB call the VB resolver bound to one C# target is not a name
+                # match; a C# bare name matched to a VB Module member still is (#4570).
+                # VB shares the "cs" family for imports/references (#5247), but a
+                # call between VB and C# is a bare-name guess unless the VB resolver
+                # bound it, so calls give .vb a family of its own.
+                src_call_fam = "vb" if src_ext == ".vb" else src_fam
+                tgt_call_fam = "vb" if tgt_ext == ".vb" else tgt_fam
                 if (
                     attrs.get("confidence") == "INFERRED"
-                    and src_ext and tgt_ext and src_fam != tgt_fam
+                    and src_ext and tgt_ext and src_call_fam != tgt_call_fam
+                    and not attrs.get("_vbnet_resolved")
                 ):
                     continue
             else:
                 # imports/references: drop only when BOTH endpoints are known code
                 # languages of different families, so a config->code reference
                 # (unknown ext, e.g. a manifest) is never mistaken for a phantom.
-                if src_fam is not None and tgt_fam is not None and src_fam != tgt_fam:
+                # A .liquid file legitimately references assets of other languages
+                # (assets/x.js); the Liquid extractor only emits file-verified edges.
+                if (
+                    src_fam is not None and tgt_fam is not None and src_fam != tgt_fam
+                    and src_fam != "liquid"
+                ):
                     continue
         # A file-level import or re-export cannot carry useful connectivity when
         # both endpoints resolve to the same node.  This most often happens when
@@ -2384,11 +2542,13 @@ def build_from_json(extraction: dict, *, directed: bool = False, root: str | Pat
                             _fold_also_seen(existing_attrs, attrs)
                             continue
                 _fold_also_seen(attrs, existing_attrs)
-                # add_edge merges into the stored dict: a field only the loser
-                # carried (its score, its line) would otherwise stay on the winner.
-                for _key in (*_EVIDENCE_KEYS, "also_seen"):
-                    if _key not in attrs:
-                        existing_attrs.pop(_key, None)
+            # add_edge merges into the stored dict: a field only the loser
+            # carried (its score, its line, its also_seen) would otherwise stay
+            # on the winner. That holds when a different relation replaces the
+            # stored edge too: its also_seen records another relation's sites.
+            for _key in (*_EVIDENCE_KEYS, "also_seen"):
+                if _key not in attrs:
+                    existing_attrs.pop(_key, None)
         G.add_edge(src, tgt, **attrs)
     if dropped_schema_edges:
         print(
@@ -2396,6 +2556,19 @@ def build_from_json(extraction: dict, *, directed: bool = False, root: str | Pat
             "missing required field 'relation'.",
             file=sys.stderr,
         )
+    # A carried-over stub whose edges now resolve elsewhere is referenced by
+    # nothing; a cold build never mints it, and the raw write path drops it too.
+    if stub_ids:
+        _he_members: set = set()
+        for _he in extraction.get("hyperedges", []) or []:
+            if isinstance(_he, dict):
+                for _key in ("nodes", "members", "node_ids"):
+                    _members = _he.get(_key)
+                    if isinstance(_members, list):
+                        _he_members.update(m for m in _members if isinstance(m, str))
+        for _stub in sorted(stub_ids):
+            if _stub in G and G.degree(_stub) == 0 and _stub not in _he_members:
+                G.remove_node(_stub)
     hyperedges = extraction.get("hyperedges", [])
     if hyperedges:
         # Relativize hyperedge source_file the same way nodes and edges are
@@ -2504,6 +2677,7 @@ def build(
         # raise TypeError in _pick_winner's regex search (#2326). build_from_json
         # coerces too, but that runs after dedup — too late for this path.
         _coerce_non_string_ids(combined)
+        _repair_extraction_field_types(combined)
         # Fold legacy node field aliases before dedup (#2194): dedup runs BEFORE
         # build_from_json and keys on `label`, so a `name`/`file`/`path` alias node
         # would be invisible to it and only label-dedup one build later, after

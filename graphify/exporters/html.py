@@ -29,6 +29,21 @@ def _viz_node_limit() -> int:
     except ValueError:
         return MAX_NODES_FOR_VIZ
 
+def _load_learning_overlay(output_path: str, learning_overlay: dict | None) -> dict:
+    """Return the explicit overlay, or best-effort load the work-memory sidecar.
+
+    ``.graphify_learning.json`` lives next to ``graph.json`` and therefore next
+    to ``graph.html``.  Missing or unreadable sidecars yield ``{}`` so an
+    un-annotated render stays byte-identical to the pre-feature output.
+    """
+    if learning_overlay is not None:
+        return learning_overlay
+    try:
+        from graphify.reflect import load_learning_overlay as _llo
+        return _llo(Path(output_path))
+    except Exception:
+        return {}
+
 def _html_styles() -> str:
     return """<style>
   :root {
@@ -65,6 +80,7 @@ def _html_styles() -> str:
   .legend-item { display: flex; align-items: center; gap: 8px; padding: 4px 0; cursor: pointer; border-radius: 4px; font-size: 12px; }
   .legend-item:hover { background: var(--border); padding-left: 4px; }
   .legend-item.dimmed { opacity: 0.35; }
+  .legend-grip { cursor: grab; color: inherit; background: transparent; border: 0; }
   .legend-dot { width: 12px; height: 12px; border-radius: 50%; flex-shrink: 0; }
   .legend-label { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .legend-count { color: var(--count); font-size: 11px; }
@@ -72,9 +88,9 @@ def _html_styles() -> str:
   #legend-controls { display: flex; align-items: center; gap: 8px; margin-bottom: 8px; padding: 4px 0; }
   #legend-controls label { display: flex; align-items: center; gap: 6px; cursor: pointer; font-size: 12px; color: var(--text-2); user-select: none; }
   #legend-controls label:hover { color: var(--text); }
-  .legend-cb, #select-all-cb { appearance: none; -webkit-appearance: none; width: 14px; height: 14px; border: 1.5px solid var(--input-border); border-radius: 3px; background: var(--bg); cursor: pointer; position: relative; flex-shrink: 0; }
-  .legend-cb:checked, #select-all-cb:checked { background: #4E79A7; border-color: #4E79A7; }
-  .legend-cb:checked::after, #select-all-cb:checked::after { content: ''; position: absolute; left: 3.5px; top: 1px; width: 4px; height: 7px; border: solid #fff; border-width: 0 2px 2px 0; transform: rotate(45deg); }
+  .legend-cb, #select-all-cb, #hulls-cb { appearance: none; -webkit-appearance: none; width: 14px; height: 14px; border: 1.5px solid var(--input-border); border-radius: 3px; background: var(--bg); cursor: pointer; position: relative; flex-shrink: 0; }
+  .legend-cb:checked, #select-all-cb:checked, #hulls-cb:checked { background: #4E79A7; border-color: #4E79A7; }
+  .legend-cb:checked::after, #select-all-cb:checked::after, #hulls-cb:checked::after { content: ''; position: absolute; left: 3.5px; top: 1px; width: 4px; height: 7px; border: solid #fff; border-width: 0 2px 2px 0; transform: rotate(45deg); }
   #select-all-cb:indeterminate { background: #4E79A7; border-color: #4E79A7; }
   #select-all-cb:indeterminate::after { content: ''; position: absolute; left: 2px; top: 5px; width: 8px; height: 2px; background: #fff; border: none; transform: none; }
   #theme-wrap { display: flex; gap: 4px; padding: 8px 12px; border-bottom: 1px solid var(--border); }
@@ -83,10 +99,21 @@ def _html_styles() -> str:
   #theme-wrap button[aria-pressed="true"] { background: #4E79A7; border-color: #4E79A7; color: #fff; }
 </style>"""
 
-def _hyperedge_script(hyperedges_json: str) -> str:
+_HULL_AUTO_HIDE_THRESHOLD = 500
+
+
+def _hyperedge_script(hyperedges_json: str, *, show_hulls: bool = True) -> str:
+    show_hulls_js = "true" if show_hulls else "false"
     return f"""<script>
 // Render hyperedges as shaded regions
 const hyperedges = {hyperedges_json};
+let showHulls = {show_hulls_js};
+function toggleHulls(visible) {{
+    showHulls = Boolean(visible);
+    if (typeof network !== 'undefined' && network && typeof network.redraw === 'function') {{
+        network.redraw();
+    }}
+}}
 // afterDrawing passes ctx already transformed to network coordinate space.
 // Draw node positions raw — no manual pan/zoom/DPR math needed.
 
@@ -111,6 +138,8 @@ function convexHull(pts) {{
     return hull.length >= 3 ? hull : p;
 }}
 network.on('afterDrawing', function(ctx) {{
+    if (!showHulls || !hyperedges.length) return;
+    const hullAlpha = Math.max(0.01, Math.min(0.12, 6 / hyperedges.length));
     hyperedges.forEach(h => {{
         // Legend toggles only set `hidden` on nodes; getPositions() still
         // returns them, so skip hidden members or their hull lingers.
@@ -120,7 +149,7 @@ network.on('afterDrawing', function(ctx) {{
             .filter(p => p !== undefined);
         if (positions.length < 2) return;
         ctx.save();
-        ctx.globalAlpha = 0.12;
+        ctx.globalAlpha = hullAlpha;
         ctx.fillStyle = '#6366f1';
         ctx.strokeStyle = '#6366f1';
         ctx.lineWidth = 2;
@@ -153,8 +182,66 @@ network.on('afterDrawing', function(ctx) {{
 }});
 </script>"""
 
+_LEGEND_ORDER_JS = """
+function enableLegendReordering(legend) {
+  const rows = Array.from(legend.children);
+  const key = 'graphify-legend-order:' + location.pathname;
+  try {
+    const saved = JSON.parse(localStorage.getItem(key));
+    if (Array.isArray(saved)) {
+      const remaining = new Map(rows.map(row => [row.dataset.community, row]));
+      for (const id of saved) {
+        if (remaining.has(id)) { legend.append(remaining.get(id)); remaining.delete(id); }
+      }
+      for (const row of remaining.values()) legend.append(row);
+    }
+  } catch (_) { /* Storage is optional for local HTML files. */ }
+  function move(row, before) {
+    legend.insertBefore(row, before);
+    const ids = Array.from(legend.children, item => item.dataset.community);
+    try { localStorage.setItem(key, JSON.stringify(ids)); } catch (_) {}
+  }
+  let dragged = null;
+  for (const row of rows) {
+    const grip = document.createElement('button');
+    grip.type = 'button';
+    grip.className = 'legend-grip';
+    grip.title = 'Drag to reorder, or use the up and down arrow keys';
+    grip.setAttribute('aria-label', 'Move ' + row.querySelector('.legend-label').textContent);
+    grip.textContent = '↕';
+    grip.draggable = true;
+    grip.addEventListener('click', event => event.stopPropagation());
+    grip.addEventListener('keydown', event => {
+      const up = event.key === 'ArrowUp', down = event.key === 'ArrowDown';
+      if (!up && !down) return;
+      event.preventDefault();
+      if (up && row.previousElementSibling) move(row, row.previousElementSibling);
+      if (down && row.nextElementSibling) move(row, row.nextElementSibling.nextElementSibling);
+      grip.focus();
+    });
+    grip.addEventListener('dragstart', event => {
+      dragged = row;
+      event.dataTransfer.effectAllowed = 'move';
+      event.dataTransfer.setData('text/plain', row.dataset.community);
+    });
+    grip.addEventListener('dragend', () => { dragged = null; });
+    row.addEventListener('dragover', event => { if (dragged) event.preventDefault(); });
+    row.addEventListener('drop', event => {
+      if (!dragged || dragged === row) return;
+      event.preventDefault();
+      const rect = row.getBoundingClientRect();
+      move(dragged, event.clientY < rect.top + rect.height / 2 ? row : row.nextElementSibling);
+      dragged = null;
+    });
+    row.prepend(grip);
+  }
+}
+"""
+
+
 def _html_script(nodes_json: str, edges_json: str, legend_json: str) -> str:
     return f"""<script>
+{_LEGEND_ORDER_JS}
 const RAW_NODES = {nodes_json};
 const RAW_EDGES = {edges_json};
 const LEGEND = {legend_json};
@@ -432,6 +519,7 @@ const legendEl = document.getElementById('legend');
 LEGEND.forEach(c => {{
   const item = document.createElement('div');
   item.className = 'legend-item';
+  item.dataset.community = String(c.cid);
   const cb = document.createElement('input');
   cb.type = 'checkbox';
   cb.className = 'legend-cb';
@@ -462,6 +550,7 @@ LEGEND.forEach(c => {{
   }};
   legendEl.appendChild(item);
 }});
+enableLegendReordering(legendEl);
 </script>"""
 
 
@@ -516,6 +605,7 @@ def to_html(
     member_counts: dict[int, int] | None = None,
     node_limit: int | None = None,
     learning_overlay: dict | None = None,
+    show_hulls: bool | None = None,
 ) -> bool:
     """Generate an interactive vis.js HTML visualization of the graph.
 
@@ -528,6 +618,11 @@ def to_html(
 
     If node_limit is set and the graph exceeds it, automatically builds an
     aggregated community-level meta-graph instead of raising ValueError.
+    Without an explicit node_limit, a graph above the effective limit (the
+    env override or MAX_NODES_FOR_VIZ) raises ValueError instead.
+    When the graph is above the vis-network comfort threshold but still within
+    the requested limit, a self-contained Canvas renderer is used instead of
+    the force-simulation view (see ``html_large``).
 
     Returns True when the output was written. Returns False when an aggregated
     view would contain fewer than two communities and is intentionally skipped.
@@ -581,7 +676,8 @@ def to_html(
                     })
                 meta.graph["hyperedges"] = remapped
             written = to_html(meta, meta_communities, output_path,
-                              community_labels=community_labels, member_counts=mc)
+                              community_labels=community_labels, member_counts=mc,
+                              show_hulls=show_hulls)
             if not written:
                 return False
             print(f"graph.html written (aggregated: {meta.number_of_nodes()} community nodes, {meta.number_of_edges()} cross-community edges)")
@@ -593,6 +689,25 @@ def to_html(
             f"or reduce input size."
         )
 
+    # Above the vis-network comfort zone, use the Canvas renderer instead of
+    # feeding 20k+ nodes and 50k edges into a browser-side force simulation.
+    # This branch is reached when the effective limit allows node-level output:
+    # an explicit --node-limit from the CLI (its default of 5000 aggregates
+    # instead) or a larger GRAPHIFY_VIZ_NODE_LIMIT.  A bare node_limit=None
+    # above the effective limit raises earlier rather than aggregating.
+    if G.number_of_nodes() > MAX_NODES_FOR_VIZ:
+        from graphify.exporters.html_large import to_large_html
+        written = to_large_html(
+            G,
+            communities,
+            output_path,
+            community_labels=community_labels,
+            member_counts=member_counts,
+            learning_overlay=_load_learning_overlay(output_path, learning_overlay),
+            title=_html_document_title(output_path),
+        )
+        return bool(written)
+
     node_community = _node_community_map(communities)
     degree = dict(G.degree())
     max_deg = max(degree.values(), default=1) or 1
@@ -602,13 +717,7 @@ def to_html(
     # best-effort from the sibling .graphify_learning.json next to the output
     # graph.html (which lives beside graph.json). Empty/missing => no learning
     # fields, so the un-annotated render is byte-identical to pre-feature.
-    if learning_overlay is None:
-        learning_overlay = {}
-        try:
-            from graphify.reflect import load_learning_overlay as _llo
-            learning_overlay = _llo(Path(output_path))
-        except Exception:
-            learning_overlay = {}
+    learning_overlay = _load_learning_overlay(output_path, learning_overlay)
     # Status -> ring color. preferred=green, contested=amber. Tentative gets no
     # ring (it's not yet trustworthy enough to highlight in the map).
     _RING = {"preferred": "#22c55e", "contested": "#f59e0b"}
@@ -690,10 +799,12 @@ def to_html(
     # for `calls` and `rationale_for` in the rendered graph (#563).
     vis_edges = []
     for u, v, data in G.edges(data=True):
-        confidence = data.get("confidence", "EXTRACTED")
-        relation = data.get("relation", "")
-        true_src = data.get("_src", u)
-        true_tgt = data.get("_tgt", v)
+        confidence = data.get("confidence") or "EXTRACTED"
+        relation = data.get("relation") or ""
+        raw_src = data.get("_src")
+        raw_tgt = data.get("_tgt")
+        true_src = u if raw_src is None or raw_src == "" else raw_src
+        true_tgt = v if raw_tgt is None or raw_tgt == "" else raw_tgt
         vis_edges.append({
             "from": true_src,
             "to": true_tgt,
@@ -724,7 +835,16 @@ def to_html(
     nodes_json = _js_safe(vis_nodes)
     edges_json = _js_safe(vis_edges)
     legend_json = _js_safe(legend_data)
-    hyperedges_json = _js_safe(getattr(G, "graph", {}).get("hyperedges", []))
+    raw_hyperedges = getattr(G, "graph", {}).get("hyperedges", [])
+    hulls_initial = (
+        show_hulls if show_hulls is not None else len(raw_hyperedges) < _HULL_AUTO_HIDE_THRESHOLD
+    )
+    hulls_control = (
+        f'\n      <label><input type="checkbox" id="hulls-cb"'
+        f'{" checked" if hulls_initial else ""} onchange="toggleHulls(this.checked)">Hulls</label>'
+        if raw_hyperedges else ""
+    )
+    hyperedges_json = _js_safe(raw_hyperedges)
     title = _html.escape(sanitize_label(_html_document_title(output_path)))
     stats = f"{G.number_of_nodes()} nodes &middot; {G.number_of_edges()} edges &middot; {len(communities)} communities"
 
@@ -769,14 +889,14 @@ def to_html(
   <div id="legend-wrap">
     <h3>Communities</h3>
     <div id="legend-controls">
-      <label><input type="checkbox" id="select-all-cb" checked onchange="toggleAllCommunities(!this.checked)">Select All</label>
+      <label><input type="checkbox" id="select-all-cb" checked onchange="toggleAllCommunities(!this.checked)">Select All</label>{hulls_control}
     </div>
     <div id="legend"></div>
   </div>
   <div id="stats">{stats}</div>
 </div>
 {_html_script(nodes_json, edges_json, legend_json)}
-{_hyperedge_script(hyperedges_json)}
+{_hyperedge_script(hyperedges_json, show_hulls=hulls_initial)}
 </body>
 </html>"""
 

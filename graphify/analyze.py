@@ -1,5 +1,6 @@
 """Graph analysis: god nodes (most connected), surprising connections (cross-community), suggested questions."""
 from __future__ import annotations
+import itertools
 import math
 import random
 import re
@@ -45,6 +46,7 @@ _LANG_FAMILY: dict[str, str] = {
     **{e: "php" for e in (".php",)},
     **{e: "r" for e in (".r",)},
     **{e: "cobol" for e in (".cbl", ".cob", ".cobol", ".cpy")},
+    **{e: "liquid" for e in (".liquid",)},
     **{e: "solidity" for e in (".sol",)},
     **{e: "erlang" for e in (".erl", ".hrl", ".escript")},
 }
@@ -76,12 +78,12 @@ def _is_file_node(G: nx.Graph, node_id: str) -> bool:
     """
     attrs = G.nodes[node_id]
     label = attrs.get("label", "")
-    if not label:
+    if not isinstance(label, str) or not label:
         return False
     # File-level hub: label matches the actual source filename — bare basename OR
     # the directory-qualified form the #2032 disambiguation pass may assign.
     source_file = attrs.get("source_file", "")
-    if source_file:
+    if isinstance(source_file, str) and source_file:
         from graphify.build import _is_file_node_label
         if _is_file_node_label(label, source_file):
             return True
@@ -109,11 +111,13 @@ _JSON_NOISE_LABELS: frozenset[str] = frozenset({
 
 def _is_json_key_node(G: nx.Graph, node_id: str) -> bool:
     attrs = G.nodes[node_id]
-    src = (attrs.get("source_file") or "").lower()
-    if not src.endswith(".json"):
+    raw_src = attrs.get("source_file")
+    if not isinstance(raw_src, str) or not raw_src.lower().endswith(".json"):
         return False
-    label = (attrs.get("label") or "").strip().lower()
-    return label in _JSON_NOISE_LABELS
+    raw_label = attrs.get("label")
+    if not isinstance(raw_label, str):
+        return False
+    return raw_label.strip().lower() in _JSON_NOISE_LABELS
 
 
 def god_nodes(G: nx.Graph, top_n: int = 10,
@@ -129,6 +133,8 @@ def god_nodes(G: nx.Graph, top_n: int = 10,
     suppresses utility hubs in the ranking AND in community resolution,
     instead of only the latter. ``None`` keeps the historical ranking.
     """
+    if top_n <= 0:
+        return []
     degree = dict(G.degree())
     hub_threshold: float | None = None
     if exclude_hubs_percentile is not None:
@@ -173,6 +179,8 @@ def surprising_connections(
     Concept nodes (empty source_file, or injected semantic annotations) are excluded
     from surprising connections because they are intentional, not discovered.
     """
+    if top_n <= 0:
+        return []
     # Identify unique source files (ignore empty/null source_file)
     source_files = {
         data.get("source_file", "")
@@ -198,7 +206,7 @@ def _is_concept_node(G: nx.Graph, node_id: str) -> bool:
     """
     data = G.nodes[node_id]
     source = data.get("source_file", "")
-    if not source:
+    if not isinstance(source, str) or not source:
         return True
     # Has no file extension → probably a concept label, not a real file
     if "." not in source.split("/")[-1]:
@@ -403,6 +411,8 @@ def _cross_community_surprises(
 
     Falls back to high-betweenness edges if no community info is provided.
     """
+    if top_n <= 0:
+        return []
     if not communities:
         # No community info - use edge betweenness centrality
         if G.number_of_edges() == 0:
@@ -486,6 +496,14 @@ def _cross_community_surprises(
 # networkx 3.5 changed how sampled betweenness scores are rescaled.
 _NETWORKX_RESCALES_SAMPLES_BY_SOURCE = tuple(int(p) for p in re.findall(r"\d+", nx.__version__)[:2]) >= (3, 5)
 
+# Each breadth-first level costs the array search a few dozen numpy calls however
+# small it is, so it only beats the scalar loop on levels that scan more neighbor
+# entries than this. Long chains, tiny graphs and deep trees fall below it.
+_MIN_ENTRIES_PER_LEVEL = 128
+# Levels seen before that average is trusted, so one source in a small component
+# cannot decide for the whole graph.
+_PROBE_LEVELS = 32
+
 
 def _betweenness_centrality(G: nx.Graph, k: int | None, seed: int) -> dict[str, float]:
     """The scores of ``nx.betweenness_centrality(G, k=k, seed=seed)``, bit for bit.
@@ -493,7 +511,9 @@ def _betweenness_centrality(G: nx.Graph, k: int | None, seed: int) -> dict[str, 
     Unweighted, normalized and without endpoints, the only form used here. networkx
     keeps the search state in dicts keyed by node id and rebuilds the path counts and
     predecessor lists over the whole graph for each source. This numbers the nodes
-    once, keeps the same state in lists, and resets only the entries a source reached.
+    once and runs each source's search one breadth-first level at a time with numpy
+    (see ``_accumulate_by_level``), falling back to a scalar loop over the same state
+    when the levels are too narrow for numpy to pay off. Both give the same bits.
     The search order, the accumulation order and the rescale for sampled sources
     follow networkx 3.5 and later. Older networkx rescaled sampled scores differently,
     so there this returns networkx's own result.
@@ -505,14 +525,159 @@ def _betweenness_centrality(G: nx.Graph, k: int | None, seed: int) -> dict[str, 
         # by k-1). Defer to networkx, which handles it. suggest_questions never
         # passes k <= 1; this only guards direct callers of the helper.
         return nx.betweenness_centrality(G, k=k, seed=seed)
+    import numpy as np
+
     nodes = list(G)
     n = len(nodes)
     if k == n:
         k = None
-    index = {node: i for i, node in enumerate(nodes)}
-    neighbors = [[index[w] for w in G[v]] for v in nodes]
-    sources = range(n) if k is None else [index[v] for v in random.Random(seed).sample(nodes, k)]
-    scores = [0.0] * n
+    index = dict(zip(nodes, range(n)))
+    # networkx searches ``for w in G[v]``; adjacency() yields those same dicts.
+    adjacency = dict(G.adjacency())
+    rows = [adjacency[v] for v in nodes]
+    # The neighbor lists as one array (CSR): v's neighbors are
+    # indices[indptr[v]:indptr[v + 1]], in G[v] order.
+    deg = np.fromiter(map(len, rows), dtype=np.intp, count=n)
+    indptr = np.zeros(n + 1, dtype=np.intp)
+    np.cumsum(deg, out=indptr[1:])
+    indices = np.fromiter(map(index.__getitem__, itertools.chain.from_iterable(rows)),
+                          dtype=np.intp, count=int(indptr[-1]))
+    sources = list(range(n)) if k is None else [index[v] for v in random.Random(seed).sample(nodes, k)]
+    level_scores, done = _accumulate_by_level(deg, indptr, indices, sources)
+    scores = level_scores.tolist()
+    if done < len(sources):
+        flat = indices.tolist()
+        bounds = indptr.tolist()
+        neighbors = [flat[bounds[v]:bounds[v + 1]] for v in range(n)]
+        _accumulate_by_node(neighbors, sources[done:], scores)
+    targets = n - 1  # a path through a node cannot end at that node
+    if targets >= 2:
+        if k is None:
+            scale = 1 / (targets * (targets - 1))
+            scores = [score * scale for score in scores]
+        else:
+            # A sampled source cannot lie on a path from itself.
+            source_scale = 1 / ((k - 1) * (targets - 1)) if k > 1 else math.nan
+            other_scale = 1 / (k * (targets - 1))
+            sampled = set(sources)
+            scores = [score * (source_scale if i in sampled else other_scale)
+                      for i, score in enumerate(scores)]
+    return dict(zip(nodes, scores))
+
+
+def _descending_order(key, size: int):
+    """The stable order of ``key`` (ints in ``[0, size)``) from largest to smallest.
+
+    numpy sorts 16-bit keys stably by radix, several times faster than its stable
+    sort of wider ints, so wider keys are sorted as two 16-bit digits, low first.
+    """
+    import numpy as np
+
+    rank = size - 1 - key
+    if size <= 1 << 16:
+        return np.argsort(rank.astype(np.uint16), kind="stable")
+    order = np.argsort((rank & 0xFFFF).astype(np.uint16), kind="stable")
+    return order[np.argsort((rank[order] >> 16).astype(np.uint16), kind="stable")]
+
+
+def _accumulate_by_level(deg, indptr, indices, sources: list[int]):
+    """Add each source's dependencies to the scores, one search level at a time.
+
+    Returns the scores and how many sources were done; it stops early once the
+    levels prove too narrow, leaving the rest to ``_accumulate_by_node``.
+
+    Each sum is taken in the order networkx takes it, so every float matches.
+    networkx visits a level's nodes in queue order and, for each, its neighbors in
+    ``G[v]`` order. Expanding the level's rows of the CSR in that order and keeping
+    each node's first appearance gives the next level in networkx's queue order.
+    The unvisited entries of that expansion are exactly the arcs into the next level
+    (a node at that depth can only be reached from this level), in the order
+    networkx adds ``sigma[v]`` into ``sigma[w]`` and appends ``v`` to ``P[w]``, and
+    ``np.bincount`` sums its weights in input order, from 0.0 as networkx does.
+    networkx then pops nodes in reverse queue order and adds ``sigma[v] * coeff[w]``
+    into ``delta[v]`` for each ``v`` in ``P[w]``. Only the order within each ``v``'s
+    sum matters, and as each ``w`` adds into a given ``v`` once, sorting the arcs by
+    descending position of ``w`` gives it. A node's delta is final once the level
+    after it is done, so it is added to the scores then, once per source in source
+    order, as networkx adds it.
+    """
+    import numpy as np
+
+    n = deg.size
+    scores = np.zeros(n)
+    dist = np.full(n, -1, dtype=np.intp)
+    pos = np.zeros(n, dtype=np.intp)  # a node's position in its level
+    unset = np.iinfo(np.intp).max
+    first = np.full(n, unset, dtype=np.intp)
+    one = np.ones(1)
+    scanned = depth = 0
+    for done, s in enumerate(sources):
+        dist[s] = 0
+        levels = [np.array([s], dtype=np.intp)]
+        sigmas: list[np.ndarray] = [one]  # path counts, per level, in level order
+        arcs = []  # per level after the first: (pred position, node position, pred sigma)
+        while True:
+            level = levels[-1]
+            counts = np.take(deg, level)
+            ends = np.cumsum(counts)
+            total = int(ends[-1])
+            scanned += total
+            depth += 1
+            if depth >= _PROBE_LEVELS and scanned < _MIN_ENTRIES_PER_LEVEL * depth:
+                dist[np.concatenate(levels)] = -1
+                return scores, done
+            if not total:
+                break
+            # Positions in ``indices`` of the level's rows, concatenated in order.
+            starts = np.take(indptr, level)
+            if level.size == 1:
+                entries = np.arange(starts[0], starts[0] + total, dtype=np.intp)
+            else:
+                nonempty = counts > 0
+                starts, row_ends, row_counts = starts[nonempty], ends[nonempty], counts[nonempty]
+                entries = np.ones(total, dtype=np.intp)
+                entries[0] = starts[0]
+                entries[row_ends[:-1]] = starts[1:] - (starts[:-1] + row_counts[:-1]) + 1
+                np.cumsum(entries, out=entries)
+            heads = np.take(indices, entries)
+            unseen = np.take(dist, heads) < 0
+            reached = heads[unseen]
+            if not reached.size:
+                break
+            # Keep each node's first appearance: the smallest index it appears at.
+            seq = np.arange(reached.size, dtype=np.intp)
+            np.minimum.at(first, reached, seq)
+            nxt = reached[np.take(first, reached) == seq]
+            first[nxt] = unset
+            dist[nxt] = len(levels)
+            pos[nxt] = np.arange(nxt.size, dtype=np.intp)
+            head_pos = np.take(pos, reached)
+            tail_pos = np.repeat(np.arange(level.size, dtype=np.intp), counts)[unseen]
+            tail_sigma = np.take(sigmas[-1], tail_pos)
+            sigmas.append(np.bincount(head_pos, weights=tail_sigma, minlength=nxt.size))
+            arcs.append((tail_pos, head_pos, tail_sigma))
+            levels.append(nxt)
+        delta = None
+        for li in range(len(levels) - 1, 0, -1):
+            if delta is None:
+                coeff = 1.0 / sigmas[li]
+            else:
+                scores[levels[li]] += delta
+                coeff = (1.0 + delta) / sigmas[li]
+            if li == 1:
+                break
+            tail_pos, head_pos, tail_sigma = arcs[li - 1]
+            order = _descending_order(head_pos, levels[li].size)
+            delta = np.bincount(np.take(tail_pos, order),
+                                weights=np.take(tail_sigma, order) * np.take(coeff, np.take(head_pos, order)),
+                                minlength=levels[li - 1].size)
+        dist[np.concatenate(levels)] = -1
+    return scores, len(sources)
+
+
+def _accumulate_by_node(neighbors: list[list[int]], sources: list[int], scores: list[float]) -> None:
+    """Add each source's dependencies to ``scores`` in place, node by node as networkx does."""
+    n = len(neighbors)
     dist = [-1] * n
     sigma = [0.0] * n  # number of shortest paths from the source
     delta = [0.0] * n
@@ -545,19 +710,6 @@ def _betweenness_centrality(G: nx.Graph, k: int | None, seed: int) -> dict[str, 
             dist[v] = -1
             sigma[v] = delta[v] = 0.0
             preds[v] = []
-    targets = n - 1  # a path through a node cannot end at that node
-    if targets >= 2:
-        if k is None:
-            scale = 1 / (targets * (targets - 1))
-            scores = [score * scale for score in scores]
-        else:
-            # A sampled source cannot lie on a path from itself.
-            source_scale = 1 / ((k - 1) * (targets - 1)) if k > 1 else math.nan
-            other_scale = 1 / (k * (targets - 1))
-            sampled = set(sources)
-            scores = [score * (source_scale if i in sampled else other_scale)
-                      for i, score in enumerate(scores)]
-    return dict(zip(nodes, scores))
 
 
 def suggest_questions(
@@ -741,25 +893,42 @@ def graph_diff(G_old: nx.Graph, G_new: nx.Graph) -> dict:
         for n in removed_node_ids
     ]
 
-    def edge_key(G: nx.Graph, u: str, v: str, data: dict) -> tuple:
+    def edge_key(G: nx.Graph, u, v, data: dict) -> tuple:
+        rel = data.get("relation", "")
         if G.is_directed():
-            return (u, v, data.get("relation", ""))
-        return (min(u, v), max(u, v), data.get("relation", ""))
+            return (u, v, rel)
+        if isinstance(u, str) and isinstance(v, str):
+            return (u, v, rel) if u <= v else (v, u, rel)
+        if (type(u).__name__, str(u)) <= (type(v).__name__, str(v)):
+            return (u, v, rel)
+        return (v, u, rel)
+
+    def _edge_endpoints(u, v, data: dict) -> tuple:
+        raw_src = data.get("_src")
+        raw_tgt = data.get("_tgt")
+        src = u if raw_src is None or raw_src == "" else raw_src
+        tgt = v if raw_tgt is None or raw_tgt == "" else raw_tgt
+        return src, tgt
 
     def edge_dir(data: dict) -> tuple | None:
         # Stored direction of an undirected edge (build_from_json, load_node_link_graph).
-        if "_src" in data and "_tgt" in data:
-            return (data["_src"], data["_tgt"])
+        src = data.get("_src")
+        tgt = data.get("_tgt")
+        if src is not None and src != "" and tgt is not None and tgt != "":
+            return (src, tgt)
         return None
 
-    old_edge_dirs = {
-        edge_key(G_old, u, v, d): edge_dir(d)
-        for u, v, d in G_old.edges(data=True)
-    }
-    new_edge_dirs = {
-        edge_key(G_new, u, v, d): edge_dir(d)
-        for u, v, d in G_new.edges(data=True)
-    }
+    def _collect_edges(G: nx.Graph) -> tuple[dict[tuple, tuple | None], dict[tuple, list[tuple]]]:
+        dirs: dict[tuple, tuple | None] = {}
+        raw: dict[tuple, list[tuple]] = {}
+        for u, v, d in G.edges(data=True):
+            k = edge_key(G, u, v, d)
+            dirs[k] = edge_dir(d)
+            raw.setdefault(k, []).append((u, v, d))
+        return dirs, raw
+
+    old_edge_dirs, old_raw_edges = _collect_edges(G_old)
+    new_edge_dirs, new_raw_edges = _collect_edges(G_new)
     old_edge_keys = set(old_edge_dirs)
     new_edge_keys = set(new_edge_dirs)
 
@@ -773,25 +942,27 @@ def graph_diff(G_old: nx.Graph, G_new: nx.Graph) -> dict:
     added_edge_keys = (new_edge_keys - old_edge_keys) | reversed_edge_keys
     removed_edge_keys = (old_edge_keys - new_edge_keys) | reversed_edge_keys
 
-    new_edges_list = []
-    for u, v, d in G_new.edges(data=True):
-        if edge_key(G_new, u, v, d) in added_edge_keys:
-            new_edges_list.append({
-                "source": d.get("_src", u),
-                "target": d.get("_tgt", v),
-                "relation": d.get("relation", ""),
-                "confidence": d.get("confidence", ""),
-            })
+    new_edges_list = [
+        {
+            "source": _edge_endpoints(u, v, d)[0],
+            "target": _edge_endpoints(u, v, d)[1],
+            "relation": d.get("relation", ""),
+            "confidence": d.get("confidence", ""),
+        }
+        for k in added_edge_keys
+        for u, v, d in new_raw_edges[k]
+    ]
 
-    removed_edges_list = []
-    for u, v, d in G_old.edges(data=True):
-        if edge_key(G_old, u, v, d) in removed_edge_keys:
-            removed_edges_list.append({
-                "source": d.get("_src", u),
-                "target": d.get("_tgt", v),
-                "relation": d.get("relation", ""),
-                "confidence": d.get("confidence", ""),
-            })
+    removed_edges_list = [
+        {
+            "source": _edge_endpoints(u, v, d)[0],
+            "target": _edge_endpoints(u, v, d)[1],
+            "relation": d.get("relation", ""),
+            "confidence": d.get("confidence", ""),
+        }
+        for k in removed_edge_keys
+        for u, v, d in old_raw_edges[k]
+    ]
 
     parts = []
     if new_nodes_list:
@@ -820,9 +991,8 @@ def find_import_cycles(
 ) -> list[dict]:
     """Detect circular import dependencies at the file level.
 
-    Collapses symbol-level nodes to their parent file (using source_file attr
-    or 'contains' edges), builds a directed file-level graph from imports_from
-    edges, then finds simple cycles.
+    Collapses symbol-level nodes to their source files, builds a directed
+    graph from import and re-export edges, then finds simple cycles.
 
     Args:
         G: The full knowledge graph (may be undirected or directed).
@@ -837,10 +1007,16 @@ def find_import_cycles(
           "why": "circular dependency"
         }
     """
+    if max_cycle_length < 1 or top_n < 1:
+        return []
+
     def _endpoint_source_file(node_id: str) -> str:
         attrs = G.nodes.get(node_id, {})
         src_file = attrs.get("source_file", "")
         return src_file if isinstance(src_file, str) else ""
+
+    if top_n <= 0 or max_cycle_length < 1:
+        return []
 
     # Step 1: Build a directed file-level graph from import/re-export edges.
     # IMPORTANT: resolve endpoints using source_file only; never infer from label/id.
@@ -890,57 +1066,53 @@ def find_import_cycles(
         if reverse:
             file_graph.add_edge(tgt_file, src_file_attr)
 
-    if not file_graph.edges():
-        return []
+    from itertools import islice
 
-    # Step 2: Find simple cycles, bounded by length.
-    # Pass length_bound so networkx prunes during enumeration rather than
-    # enumerating all elementary cycles and post-filtering — avoids exponential
-    # blowup on dense graphs with many long cycles (#1196).
-    cycles: list[list[str]] = []
-    # Two-file cycles first, read straight off reciprocal edges in O(E). The
-    # capped enumeration below stops in networkx's yield order, not by length,
-    # so on a graph with many longer cycles it could fill the cap before ever
-    # reaching a two-file mutual import - the tightest coupling, which this
-    # function promises to list first.
-    if max_cycle_length >= 2:
-        for u, v in file_graph.edges():
-            if len(cycles) >= top_n * 10:
-                break
-            if u < v and file_graph.has_edge(v, u):
-                cycles.append([u, v])
-    for cycle in nx.simple_cycles(file_graph, length_bound=max_cycle_length):
-        if len(cycle) <= max_cycle_length:
-            cycles.append(cycle)
-        if len(cycles) >= top_n * 10:
-            # Stop early to avoid combinatorial explosion
-            break
+    def cycles_by_length():
+        for node in nx.nodes_with_selfloops(file_graph):
+            yield [node]
+        if max_cycle_length >= 2:
+            for u, v in file_graph.edges():
+                if u < v and file_graph.has_edge(v, u):
+                    yield [u, v]
+        if max_cycle_length < 3:
+            return
 
-    # Step 3: Sort by length (shortest = tightest coupling), then deduplicate.
-    cycles.sort(key=len)
-
-    # Deduplicate rotations: normalize each cycle by starting from the
-    # lexicographically smallest element.
-    seen: set[tuple[str, ...]] = set()
-    unique_cycles: list[list[str]] = []
-    for cycle in cycles:
-        core = list(cycle)
-        if not core:
-            continue
-        min_idx = core.index(min(core))
-        normalized = tuple(core[min_idx:] + core[:min_idx])
-        if normalized not in seen:
-            seen.add(normalized)
-            unique_cycles.append(list(normalized))
-            if len(unique_cycles) >= top_n:
-                break
+        # NetworkX emits cycles in traversal order. Bound each pass by the
+        # requested length so no longer cycle consumes the output limit.
+        components = [file_graph.subgraph(nodes) for nodes in
+                      nx.strongly_connected_components(file_graph) if len(nodes) >= 3]
+        longest = min(max_cycle_length, max(map(len, components), default=0))
+        for length in range(3, longest + 1):
+            for component in components:
+                if len(component) >= length:
+                    for cycle in nx.simple_cycles(component, length_bound=length):
+                        if len(cycle) == length:
+                            yield cycle
 
     result: list[dict] = []
-    for cycle in unique_cycles:
+    for cycle in islice(cycles_by_length(), top_n):
+        # NetworkX emits each cycle once up to rotation. Start with its
+        # smallest filename for a stable display of the same cycle.
+        start = cycle.index(min(cycle))
         result.append({
-            "cycle": cycle,
+            "cycle": cycle[start:] + cycle[:start],
             "length": len(cycle),
             "why": "circular dependency",
         })
 
     return result
+
+
+def format_import_cycles_text(cycles: list[dict]) -> str:
+    """Format find_import_cycles() output into a human-readable summary."""
+    if not cycles:
+        return "No circular import dependencies detected."
+    from .security import sanitize_label
+
+    lines = [f"Import cycles ({len(cycles)} found):"]
+    for rank, entry in enumerate(cycles, 1):
+        chain = [sanitize_label(str(f)) for f in entry["cycle"]]
+        chain_str = " -> ".join([*chain, chain[0]])
+        lines.append(f"  {rank}. {chain_str} (length {entry['length']})")
+    return "\n".join(lines)
