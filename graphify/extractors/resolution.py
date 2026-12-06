@@ -4355,6 +4355,74 @@ def _collect_js_reexport_context(
         facts.js_module_function_lines.update(exports.js_module_function_lines)
 
 
+def _collect_python_reexport_context(
+    paths: list[Path], root: Path, nodes: list[dict], facts: _SymbolResolutionFacts,
+) -> None:
+    """Read re-export facts from unchanged Python package initializers.
+
+    Incremental extraction only parses changed files. A changed caller can import
+    through an unchanged ``__init__.py``, though, and needs that package's export
+    facts to resolve the import to its defining module, just like a full build.
+    Follow package-initializer re-exports only; ordinary implementation modules
+    remain resolver context rather than being reparsed.
+    """
+    pending = deque(import_fact.target_path for import_fact in facts.imports)
+    if not pending:
+        return
+
+    root = _resolve_cached(root)
+    live_modules: set[Path] = set()
+    for node in nodes:
+        source = node.get("source_file")
+        if not source or node.get("label") != Path(source).name:
+            continue
+        path = _js_source_path(str(source), root)
+        if (
+            path is not None
+            and path.is_relative_to(root)
+            and effective_suffix(path) == ".py"
+        ):
+            live_modules.add(path)
+
+    seen = {_resolve_cached(path) for path in paths}
+    while pending:
+        path = _resolve_cached(pending.popleft())
+        if path in seen or path not in live_modules or path.name != "__init__.py":
+            continue
+        seen.add(path)
+
+        exports = _SymbolResolutionFacts()
+        _collect_python_symbol_resolution_facts([path], root, exports)
+        if not exports.exports:
+            continue
+
+        imports_by_binding = {
+            (
+                _resolve_cached(fact.file_path),
+                fact.local_name,
+                _resolve_cached(fact.target_path),
+                fact.imported_name,
+            ): fact
+            for fact in exports.imports
+            if fact.scope_id is None
+        }
+        for export in exports.exports:
+            if export.target_path is None or export.target_name is None:
+                continue
+            binding = (
+                _resolve_cached(export.file_path),
+                export.exported_name,
+                _resolve_cached(export.target_path),
+                export.target_name,
+            )
+            import_fact = imports_by_binding.get(binding)
+            if import_fact is None:
+                continue
+            facts.imports.append(import_fact)
+            facts.exports.append(export)
+            pending.append(export.target_path)
+
+
 def _augment_symbol_resolution_edges(
     paths: list[Path],
     nodes: list[dict],
@@ -4377,6 +4445,7 @@ def _augment_symbol_resolution_edges(
         raw_calls=raw_calls,
     )
     if resolution_context_nodes:
+        _collect_python_reexport_context(paths, root, resolution_context_nodes, facts)
         _apply_symbol_resolution_facts(
             paths, nodes, edges, root, facts,
             resolution_context_nodes=resolution_context_nodes,

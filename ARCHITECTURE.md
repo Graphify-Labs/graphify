@@ -171,6 +171,13 @@ files supply resolver facts only, with their existing graph nodes and edges
 retaining source ownership. This lets a changed caller resolve through a
 barrel exactly as in a full build.
 
+Incremental Python symbol resolution also reads export facts from live,
+unchanged package `__init__.py` files reached by fresh imports. It follows
+package re-export chains only; unchanged files supply resolver facts while
+their existing graph nodes and edges retain source ownership. This lets a
+changed caller resolve package imports to their defining modules as in a full
+build.
+
 Semantic response recovery requires one authoritative graph fragment. Multiple
 independent nonempty candidates or a top-level array of two or more fragments
 enter hollow-response retry; exhausted retries leave the files partial and
