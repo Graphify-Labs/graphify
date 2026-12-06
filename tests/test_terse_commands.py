@@ -11,6 +11,7 @@ from __future__ import annotations
 import io
 import json
 import shutil
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -374,3 +375,97 @@ def test_usage_on_missing_arg(graph_path):
     code, out, err = run("chain", "onlyone", graph=graph_path)
     assert code == 1
     assert "Usage: graphify chain" in err
+
+
+def test_run_rg_parses_null_delimited_windows_and_colon_paths(tmp_path, monkeypatch):
+    seen: dict = {}
+
+    def fake_run(cmd, **kwargs):
+        seen["cmd"] = cmd
+        seen["kwargs"] = kwargs
+        return subprocess.CompletedProcess(
+            cmd,
+            0,
+            stdout=(
+                ".\\pkg\\helper.py\x004:    return beta()\n"
+                "C:\\work\\demo\\calc.py\x006:    return beta()\n"
+                "./a:1:b.py\x0012:    x: int = beta()\n"
+            ),
+            stderr="",
+        )
+
+    monkeypatch.setattr(terse.shutil, "which", lambda _name: "rg")
+    monkeypatch.setattr(terse.subprocess, "run", fake_run)
+
+    hits = terse._run_rg("beta", tmp_path, "*.py")
+    assert "--null" in seen["cmd"]
+    assert "--" in seen["cmd"]
+    assert seen["kwargs"]["cwd"] == tmp_path
+    assert seen["kwargs"]["encoding"] == "utf-8"
+    assert seen["kwargs"]["errors"] == "replace"
+    assert hits == [
+        ("pkg/helper.py", 4, "return beta()"),
+        ("C:/work/demo/calc.py", 6, "return beta()"),
+        ("a:1:b.py", 12, "x: int = beta()"),
+    ]
+
+
+def test_callers_matches_backslash_source_files_against_rg_hits(tmp_path, monkeypatch):
+    graph = terse.TerseGraph(
+        {
+            "nodes": [
+                {
+                    "id": "a",
+                    "label": "alpha()",
+                    "source_file": r"pkg\app.py",
+                    "source_location": "L5",
+                },
+                {
+                    "id": "b",
+                    "label": "beta()",
+                    "source_file": r"pkg\app.py",
+                    "source_location": "L10",
+                },
+            ],
+            "links": [
+                {
+                    "source": "a",
+                    "target": "b",
+                    "relation": "calls",
+                    "source_file": r"pkg\app.py",
+                    "source_location": "L6",
+                },
+            ],
+        },
+        tmp_path,
+    )
+    monkeypatch.setattr(
+        terse,
+        "_run_rg",
+        lambda *_a, **_k: [
+            ("pkg/app.py", 6, "return beta()"),
+            ("pkg/app.py", 10, "def beta():"),
+        ],
+    )
+    out, err = io.StringIO(), io.StringIO()
+    code = terse.cmd_callers(graph, "beta", 1, out, err)
+    assert code == terse.EXIT_OK, err.getvalue()
+    assert "rg agrees" in out.getvalue()
+    assert "graph-miss" not in out.getvalue()
+
+
+def test_run_rg_fails_closed_on_malformed_output(graph_path, monkeypatch):
+    monkeypatch.setattr(terse.shutil, "which", lambda _name: "rg")
+    monkeypatch.setattr(
+        terse.subprocess,
+        "run",
+        lambda cmd, **_kw: subprocess.CompletedProcess(
+            cmd, 0, stdout="pkg/helper.py:4:    return gamma()\n", stderr=""
+        ),
+    )
+
+    assert terse._run_rg("gamma", Path(graph_path).parent, "*.py") is None
+    code, out, err = run("callers", "gamma", graph=graph_path)
+    assert code == terse.EXIT_OK, err
+    assert "rg cross-check skipped" in out
+    assert "rg agrees" not in out

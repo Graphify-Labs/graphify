@@ -171,8 +171,12 @@ def _simple(name: str) -> str:
     return name.rsplit(".", 1)[-1]
 
 
+def _norm_path(path: object) -> str:
+    return str(path or "").replace("\\", "/")
+
+
 def _basename(path: str) -> str:
-    return PurePosixPath(str(path or "").replace("\\", "/")).name
+    return PurePosixPath(_norm_path(path)).name
 
 
 def _parse_name(name: str) -> tuple[str | None, str]:
@@ -317,7 +321,7 @@ def _edge_sites(edge: dict) -> list[tuple[str, int | None]]:
     seen: set[tuple[str, int | None]] = set()
 
     def add(f: str, ln: int | None):
-        key = (f, ln)
+        key = (_norm_path(f), ln)
         if key not in seen:
             seen.add(key)
             sites.append(key)
@@ -342,13 +346,20 @@ def _run_rg(symbol: str, root: Path, glob: str | None) -> "list[tuple[str, int, 
     if shutil.which("rg") is None:
         return None
     pattern = r"\b" + re.escape(symbol) + r"\s*\("
-    cmd = ["rg", "--no-heading", "-n", "--no-messages", pattern]
+    cmd = ["rg", "--no-heading", "-n", "--null", "--no-messages"]
     if glob:
         cmd += ["-g", glob]
-    cmd.append(str(root))
+    cmd += ["--", pattern, "."]
     try:
         proc = subprocess.run(
-            cmd, capture_output=True, text=True, timeout=60, check=False
+            cmd,
+            cwd=root,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=60,
+            check=False,
         )
     except (OSError, subprocess.SubprocessError):
         return None
@@ -357,20 +368,19 @@ def _run_rg(symbol: str, root: Path, glob: str | None) -> "list[tuple[str, int, 
         return None
     hits: list[tuple[str, int, str]] = []
     for raw in proc.stdout.splitlines():
-        # format: <path>:<line>:<text>
-        parts = raw.split(":", 2)
-        if len(parts) < 3:
+        if not raw:
             continue
-        path, lineno, text = parts
+        path, sep, rest = raw.partition("\0")
+        if not sep:
+            return None
+        lineno, sep, text = rest.partition(":")
+        if not sep:
+            return None
         try:
             ln = int(lineno)
         except ValueError:
-            continue
-        try:
-            rel = str(Path(path).resolve().relative_to(root))
-        except ValueError:
-            rel = path
-        hits.append((rel.replace("\\", "/"), ln, text.strip()))
+            return None
+        hits.append((_norm_path(path).removeprefix("./"), ln, text.strip()))
     return hits
 
 
@@ -466,7 +476,7 @@ def cmd_callers(graph: TerseGraph, name: str, depth: int, out, err) -> int:
         return EXIT_OK
 
     def_sites = {
-        (str(n.get("source_file") or ""), _loc_to_int(n.get("source_location")))
+        (_norm_path(n.get("source_file")), _loc_to_int(n.get("source_location")))
         for n in resolve(graph, name)
     }
     misses: list[tuple[str, int, str]] = []
