@@ -434,10 +434,8 @@ if G.number_of_nodes() == 0:
     print('ERROR: Graph is empty - extraction produced no nodes.')
     print('Possible causes: all files were skipped, binary-only corpus, or extraction failed.')
     raise SystemExit(1)
-if IS_NO_CLUSTER:
-    communities = {0: list(G.nodes())}
-else:
-    communities = cluster(G)
+if IS_NO_CLUSTER: communities = {0: list(G.nodes())}
+else: communities = cluster(G)
 cohesion = score_all(G, communities)
 tokens = {'input': extraction.get('input_tokens', 0), 'output': extraction.get('output_tokens', 0)}
 gods = god_nodes(G)

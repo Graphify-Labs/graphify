@@ -1581,14 +1581,6 @@ def _is_install_failure_gate_fix_line(line: str) -> bool:
     return (
         stripped == "fi"
         or "#1619 B4" in line
-        or "interpreter that still cannot import graphify" in line
-        or "$GRAPHIFY_PYTHON $null" in line
-        or "silently, writing that interpreter's path anyway" in line
-        or "silently, writing that interpreter anyway" in line
-        or 'then failed with a cryptic "-c: command not found"' in line
-        or "failed with a cryptic error far from the real cause" in line
-        or "cause instead of a clear error here" in line
-        or "cause instead of a clear one" in line
         or stripped == 'if ! "$PYTHON" -c "import graphify" 2>/dev/null; then'
         or stripped == "if (-not $GRAPHIFY_PYTHON) {"
         or "could not install or locate a Python interpreter with graphify" in line
