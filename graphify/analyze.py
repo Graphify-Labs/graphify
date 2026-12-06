@@ -1110,9 +1110,21 @@ def format_import_cycles_text(cycles: list[dict]) -> str:
         return "No circular import dependencies detected."
     from .security import sanitize_label
 
-    lines = [f"Import cycles ({len(cycles)} found):"]
-    for rank, entry in enumerate(cycles, 1):
-        chain = [sanitize_label(str(f)) for f in entry["cycle"]]
+    formatted: list[tuple[str, object]] = []
+    for entry in cycles:
+        if not isinstance(entry, dict):
+            continue
+        raw_cycle = entry.get("cycle")
+        if not isinstance(raw_cycle, (list, tuple)) or not raw_cycle:
+            continue
+        chain = [sanitize_label("" if f is None else str(f)) for f in raw_cycle]
         chain_str = " -> ".join([*chain, chain[0]])
-        lines.append(f"  {rank}. {chain_str} (length {entry['length']})")
+        raw_len = entry.get("length")
+        length = len(chain) if raw_len is None or isinstance(raw_len, bool) else raw_len
+        formatted.append((chain_str, length))
+    if not formatted:
+        return "No circular import dependencies detected."
+    lines = [f"Import cycles ({len(formatted)} found):"]
+    for rank, (chain_str, length) in enumerate(formatted, 1):
+        lines.append(f"  {rank}. {chain_str} (length {length})")
     return "\n".join(lines)
