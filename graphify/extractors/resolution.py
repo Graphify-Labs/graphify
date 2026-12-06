@@ -4355,6 +4355,50 @@ def _collect_js_reexport_context(
         facts.js_module_function_lines.update(exports.js_module_function_lines)
 
 
+def _collect_python_reexport_context(
+    paths: list[Path],
+    root: Path,
+    nodes: list[dict],
+    facts: _SymbolResolutionFacts,
+    ambiguous_python_modules: set[str] | None = None,
+) -> None:
+    """Read re-export facts from unchanged package initializers the fresh batch imports through.
+
+    Only a package __init__.py yields Python export facts, and only when it is
+    parsed itself. An incremental batch that holds `from pkg import f` but not
+    the unchanged pkg/__init__.py could not follow `f` to its defining module.
+    """
+    pending = deque(fact.target_path for fact in facts.imports)
+    if not pending:
+        return
+
+    root = _resolve_cached(root)
+    live_initializers = set()
+    for node in nodes:
+        # Context nodes come only from live unchanged files. Match on the
+        # source file, not the file node label, which is a longer path suffix
+        # when two initializers share the basename.
+        path = _js_source_path(str(node.get("source_file") or ""), root)
+        if path is not None and path.name == "__init__.py" and path.is_relative_to(root):
+            live_initializers.add(path)
+    if not live_initializers:
+        return
+
+    seen = {_resolve_cached(path) for path in paths}
+    while pending:
+        path = _resolve_cached(pending.popleft())
+        if path in seen or path not in live_initializers:
+            continue
+        seen.add(path)
+        context = _SymbolResolutionFacts()
+        _collect_python_symbol_resolution_facts(
+            [path], root, context, ambiguous_python_modules=ambiguous_python_modules,
+        )
+        # An initializer can re-export from a subpackage's own initializer.
+        pending.extend(export.target_path for export in context.exports if export.target_path is not None)
+        facts.exports.extend(context.exports)
+
+
 def _augment_symbol_resolution_edges(
     paths: list[Path],
     nodes: list[dict],
@@ -4377,6 +4421,10 @@ def _augment_symbol_resolution_edges(
         raw_calls=raw_calls,
     )
     if resolution_context_nodes:
+        _collect_python_reexport_context(
+            paths, root, resolution_context_nodes, facts,
+            ambiguous_python_modules=ambiguous_python_modules,
+        )
         _apply_symbol_resolution_facts(
             paths, nodes, edges, root, facts,
             resolution_context_nodes=resolution_context_nodes,
