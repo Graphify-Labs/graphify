@@ -13487,6 +13487,8 @@ def _extract_generic(
             is_scoped_call: bool = False
             swift_receiver: str | None = None
             member_receiver: str | None = None
+            # Python `Cls().m()`: the class its constructor receiver names.
+            python_ctor_receiver: str | None = None
             ts_property_receiver: tuple[str, bool] | None = None
             ts_property_path: list | None = None
             ts_destructured_method = False
@@ -14113,6 +14115,10 @@ def _extract_generic(
                                     and _read_text(receiver_func, source) == "super"
                                 ):
                                     member_receiver = "super"
+                                elif receiver_func is not None and receiver_func.type in ("identifier", "attribute"):
+                                    # `Cls().m()` / `mod.Cls().m()`: a fresh instance of
+                                    # the class its constructor names, as `obj = Cls()`.
+                                    python_ctor_receiver = _python_class_ref(receiver_func, source)
                             elif (obj is not None
                                   and obj.type in config.call_accessor_node_types
                                   and config.call_accessor_object_field):
@@ -14573,6 +14579,8 @@ def _extract_generic(
                                     rc_entry["_python_module_instance"] = True
                         if config.ts_module == "tree_sitter_python":
                             rc_entry["_python_call_site"] = [node.start_byte, node.end_byte]
+                        if python_ctor_receiver is not None and is_member_call:
+                            rc_entry["_python_ctor_receiver"] = python_ctor_receiver
                         # `super(Cls, obj).m()` starts the MRO after Cls, not after the
                         # caller's class; only bare `super()` may walk the caller's bases.
                         if member_receiver == "super" and config.ts_module == "tree_sitter_python":

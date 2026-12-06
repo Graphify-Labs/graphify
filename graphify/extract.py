@@ -6896,6 +6896,23 @@ def _resolve_python_member_calls(
             parent = nid = up
         return None
 
+    def _typed_receiver_class(caller: str, receiver_type: str, exact_label: bool = False) -> "str | None":
+        # The one class named `receiver_type` that the caller's file defines,
+        # imports by name, or reaches through a module it imports (#2553); else None.
+        class_nids = class_def_nids.get(_key(receiver_type), [])
+        if exact_label:
+            class_nids = [nid for nid in class_nids
+                          if node_by_id[nid].get("label") == receiver_type]
+        caller_file = _file_node(caller)
+        if len(class_nids) != 1 or caller_file is None:
+            return None
+        cls = class_nids[0]
+        imported = imported_by_filenode.get(caller_file, set())
+        cls_file = _file_node(cls)
+        if cls_file == caller_file or cls in imported or (cls_file is not None and cls_file in imported):
+            return cls
+        return None
+
     resolved_call_sites: dict[tuple[str, tuple[int, ...]], set[str]] = {}
 
     def _emit_call(
@@ -7060,6 +7077,15 @@ def _resolve_python_member_calls(
                 method_nid = _method_of(class_nids[0], callee)
                 _emit_call(caller, method_nid, rc, inferred=True)
             continue
+        ctor_type = rc.get("_python_ctor_receiver")
+        if ctor_type and not receiver and callee and caller and not rc.get("indirect"):
+            # `Cls().m()` / `mod.Cls().m()`: the receiver is a fresh instance of the
+            # class its constructor names, typed and gated as the local bound by
+            # `obj = Cls()` is in the typed-receiver arm below.
+            cls = _typed_receiver_class(caller, ctor_type)
+            if cls is not None:
+                _emit_call(caller, _method_of(cls, callee), rc, inferred=True)
+            continue
         if not receiver or not callee or not caller:
             continue
         if rc.get("_python_receiver_factory"):
@@ -7106,17 +7132,9 @@ def _resolve_python_member_calls(
             # file, imported by name into it, or inside a module it imports;
             # otherwise emit nothing. The method must be the class's own. A typed
             # local is never an imported module, so the module arm is skipped.
-            class_nids = class_def_nids.get(_key(receiver_type), [])
-            if rc.get("_python_module_instance"):
-                class_nids = [nid for nid in class_nids
-                              if node_by_id[nid].get("label") == receiver_type]
-            caller_file = _file_node(caller)
-            if len(class_nids) == 1 and caller_file is not None:
-                cls = class_nids[0]
-                imported = imported_by_filenode.get(caller_file, set())
-                cls_file = _file_node(cls)
-                if cls_file == caller_file or cls in imported or (cls_file is not None and cls_file in imported):
-                    _emit_call(caller, _method_of(cls, callee), rc, inferred=True)
+            cls = _typed_receiver_class(caller, receiver_type, bool(rc.get("_python_module_instance")))
+            if cls is not None:
+                _emit_call(caller, _method_of(cls, callee), rc, inferred=True)
             continue
         if receiver[:1].isupper():
             # Class arm (#1446): a capitalized receiver is a class reference; an

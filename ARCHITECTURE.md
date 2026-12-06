@@ -602,6 +602,12 @@ dynamic namespace mutation leave these calls unresolved. Qualified constructors
 and decorated classes are not inferred by this pass. Edges remain `INFERRED`;
 AST cache schema 37 retires Python entries without the instance marker.
 
+A Python method called on a fresh instance, `Cls().m()` or `mod.Cls().m()`,
+is typed by the class its constructor names, as `obj = Cls(); obj.m()` is. The
+class must be unique, visible from the caller's file and own `m`. A factory or
+alternate constructor (`make().m()`, `Cls.from_url().m()`) names no class and
+stays unresolved. Edges are `INFERRED`.
+
 C# partial types merge across files by their path inside the namespace,
 enclosing types first and each with its arity (`` Outer`1.Inner ``), within one
 assembly. Nested halves merge only under the same enclosing chain, and `Foo` and
