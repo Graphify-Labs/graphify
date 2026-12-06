@@ -170,6 +170,7 @@ from graphify.extractors.resolution import (  # noqa: E402,F401
     _cpp_source_key,
     _cpp_exact_includes,
     _cpp_include_path,
+    _fold_go_types_into_context,
     _merge_go_package_types,
     _node_disambiguation_source_key,
     _package_entry_candidates,
@@ -5732,6 +5733,11 @@ def _rewire_unique_stub_nodes(
         if node.get("_cpp_std"):
             continue  # the standard library's own type: never a project symbol (#5219)
         stubs.append(node)
+    # A stub whose id a definition already holds is that definition: an incremental
+    # run sees both when the definition sits in an unchanged file. Rewiring it by
+    # label would move the definition's own edges to a same-named neighbour.
+    defined_ids = {node.get("id") for node in nodes if node.get("source_file")}
+    stubs = [stub for stub in stubs if stub.get("id") not in defined_ids]
 
     # Language families referencing each stub, for the function-merge guard (#1781):
     # a cross-module `references` edge to a function used to dangle on a sourceless
@@ -12962,6 +12968,20 @@ def _extract_sequential(
 _PARALLEL_THRESHOLD = 20
 
 
+def _with_resolution_context(all_nodes: list[dict], context: list[dict] | None) -> list[dict]:
+    """Fresh nodes plus the unchanged corpus's, as a full build would see them.
+
+    A fresh node wins on an id collision, except a sourceless stub: `alloc.Manager`
+    in an edited file mints the stub `alloc_manager`, the id of `Manager` declared
+    in the unchanged `alloc/manager.go`. A full build sees both, so the context
+    definition is kept next to the stub rather than hidden by it.
+    """
+    if not context:
+        return all_nodes
+    defined = {n["id"] for n in all_nodes if n.get("source_file")}
+    return all_nodes + [n for n in context if n.get("id") and n["id"] not in defined]
+
+
 def extract(
     paths: list[Path],
     cache_root: Path | None = None,
@@ -13545,6 +13565,9 @@ def extract(
     # Same fold for a Go package's type, which every file declaring a method on it mints
     # again under one id; also before disambiguation, which would otherwise split them.
     _merge_go_package_types(all_nodes, all_edges)
+    if resolution_context_nodes:
+        _fold_go_types_into_context(all_nodes, all_edges, root, resolution_context_nodes,
+                                    resolution_context_edges or [])
 
     # Remap file node IDs from absolute-path-derived to the canonical
     # {parent_dir}_{stem} spec form so (a) graph.json edge endpoints are stable
@@ -14236,8 +14259,8 @@ def extract(
         if e.get("_rust_use_name", "").isidentifier() and e["target"] not in _real_ids
         and (e["target"], e.get("source_file")) not in _stubbed
     }
-    _rewire_view = all_nodes + list(_use_stubs.values()) + [
-        n for n in resolution_context_nodes or [] if n.get("id") not in _fresh_ids]
+    _rewire_view = _with_resolution_context(
+        all_nodes + list(_use_stubs.values()), resolution_context_nodes)
     _rewire_unique_stub_nodes(_rewire_view, all_edges, root)
     _kept = {id(n) for n in _rewire_view} - {id(n) for n in _use_stubs.values()}
     all_nodes[:] = [n for n in all_nodes if id(n) in _kept]
@@ -14349,28 +14372,13 @@ def extract(
     # indirect_call callable guard (#2438, via the persisted `_callable` /
     # `_callable_class` markers), and — together with resolution_context_edges —
     # the member-call resolvers run by run_language_resolvers (#2437).
-    resolution_nodes = all_nodes
-    if resolution_context_nodes:
-        _fresh_ids = {n["id"] for n in all_nodes}
-        resolution_nodes = all_nodes + [
-            n for n in resolution_context_nodes
-            if n.get("id") and n["id"] not in _fresh_ids
-        ]
+    resolution_nodes = _with_resolution_context(all_nodes, resolution_context_nodes)
     _merge_cpp_forward_classes(all_nodes, all_edges, all_raw_calls, resolution_nodes,
                                resolution_context_edges or [], root)
-    if resolution_context_nodes:
-        fresh_ids = {n["id"] for n in all_nodes}
-        resolution_nodes = all_nodes + [n for n in resolution_context_nodes
-                                        if n.get("id") not in fresh_ids]
-    else:
-        resolution_nodes = all_nodes
+    resolution_nodes = _with_resolution_context(all_nodes, resolution_context_nodes)
     _merge_cpp_member_declarations(all_nodes, all_edges, all_raw_calls, resolution_nodes,
                                    resolution_context_edges or [], root)
-    if resolution_context_nodes:
-        fresh_ids = {n["id"] for n in all_nodes}
-        resolution_nodes = all_nodes + [n for n in resolution_context_nodes if n.get("id") not in fresh_ids]
-    else:
-        resolution_nodes = all_nodes
+    resolution_nodes = _with_resolution_context(all_nodes, resolution_context_nodes)
     # Single fused pass over resolution_nodes building three indexes that were
     # formerly three independent full scans (global_label_to_nids[_ci],
     # callable_nids, class_nids). No node mutation happens between the original
@@ -15315,6 +15323,13 @@ def extract(
             _item["definition_file"] = PurePath(_df).as_posix()
 
     _stamp_cpp_condition_provenance(all_nodes, all_edges)
+
+    # A sourceless stub can share its id with a definition in an unchanged file:
+    # `v1.Node` and `Node` in `v1/types.go` are both `v1_node`. A full build keeps
+    # the definition, but a returned stub replaced it when merged into the graph.
+    if resolution_context_nodes:
+        defined = {n.get("id") for n in resolution_context_nodes if n.get("source_file")}
+        all_nodes[:] = [n for n in all_nodes if n.get("source_file") or n.get("id") not in defined]
 
     return {
         "nodes": all_nodes,
