@@ -191,6 +191,58 @@ export function routes(deps: Pick<Dependencies, 'arrival' | 'ready'>, decoy: Por
     assert calls == {("routes()", "ports.ts", "Port", ".inspect()", "L4")}
 
 
+@pytest.mark.parametrize("incremental", [False, True])
+def test_optional_property_calls_resolve_imported_dependencies_in_callbacks(tmp_path, incremental):
+    calls = _calls(tmp_path, """\
+import type { Dependencies } from './dependencies.js';
+export const makeRoutes = (deps: Pick<Dependencies, 'service' | 'config'>) => ({
+  service: async () => deps.service?.get(),
+  store: async () => deps.config?.store.get(),
+});
+""", incremental=incremental, confidence="INFERRED", extra_sources={
+        "service.ts": "export interface Service { get(): number }\n",
+        "store.ts": "export interface Store { get(): number }\n",
+        "dependencies.ts": (
+            "import type { Service } from './service.js';\n"
+            "import type { Store } from './store.js';\n"
+            "export type Dependencies = Readonly<{\n"
+            "  service?: Service;\n"
+            "  config?: Readonly<{ store: Store }>;\n"
+            "}>;\n"
+        ),
+    })
+    assert calls == {
+        (".service()", "service.ts", "Service", ".get()", "L3"),
+        (".store()", "store.ts", "Store", ".get()", "L4"),
+    }
+
+
+def test_optional_property_calls_require_a_guard_for_each_optional_hop(tmp_path):
+    calls = _calls(tmp_path, """\
+import type { Port, OtherPort } from './ports';
+type Ports = Readonly<{
+  direct?: Port;
+  config?: Readonly<{ nested?: OtherPort }>;
+  ambiguous?: Port | OtherPort;
+  unknown?: unknown;
+}>;
+export function unguarded(ports: Ports) {
+  ports.direct.inspect?.();
+  ports.config?.nested.inspect();
+  ports.config.nested?.inspect();
+  (ports.config?.nested).inspect();
+  ports.ambiguous?.inspect();
+  ports.unknown?.inspect();
+}
+export const guarded = (ports: Ports) => ports.config?.nested?.inspect();
+export const asserted = (ports: Ports) => ports.config?.nested!.inspect();
+""", confidence="INFERRED")
+    assert calls == {
+        ("guarded()", "ports.ts", "OtherPort", ".inspect()", "L16"),
+        ("asserted()", "ports.ts", "OtherPort", ".inspect()", "L17"),
+    }
+
+
 def test_direct_property_call_does_not_guess_from_unknown_receiver(tmp_path):
     calls = _calls(tmp_path, """\
 import type { OtherPort } from './ports';

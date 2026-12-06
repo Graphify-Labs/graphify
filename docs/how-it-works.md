@@ -85,7 +85,7 @@ Every extracted file is fingerprinted by content hash. Re-runs skip unchanged fi
 The output `graph.json` uses NetworkX's node-link format. Each node has:
 - `id` — stable identifier
 - `label` — human-readable name
-- `file_type` — `code`, `document`, `paper`, `image`, `rationale`
+- `file_type` — `code`, `document`, `paper`, `image`, `rationale`, `concept`
 - `source_file` — where it came from
 
 See [RFC: file-level node summaries](node-summaries-rfc.md) for two proposed
