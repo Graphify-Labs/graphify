@@ -13,6 +13,7 @@ import signal
 import sys
 import threading
 import time
+from collections import Counter
 from pathlib import Path
 from typing import Callable
 
@@ -2532,6 +2533,37 @@ def _topology_signature_for_compare(graph_data: dict) -> dict:
     return canonical
 
 
+def _surely_different(left: dict, right: dict) -> bool:
+    """True only when two node-link payloads cannot compare equal.
+
+    Both exact comparisons serialize every node and link, so unequal list
+    lengths, or an unequal multiset of node (id, source_location), already prove
+    a difference. Anything not plainly comparable returns False (undecided) and
+    the caller runs the exact comparison.
+    """
+    for key in ("nodes", "links", "hyperedges"):
+        left_items, right_items = left.get(key), right.get(key)
+        if not isinstance(left_items, list) or not isinstance(right_items, list):
+            continue
+        if not all(isinstance(item, dict) for item in left_items):
+            continue
+        if not all(isinstance(item, dict) for item in right_items):
+            continue
+        if len(left_items) != len(right_items):
+            return True
+        if key != "nodes":
+            continue
+        counts: list[Counter] = []
+        for items in (left_items, right_items):
+            locations = [(n.get("id"), n.get("source_location")) for n in items]
+            if not all(isinstance(i, str) and (loc is None or isinstance(loc, str)) for i, loc in locations):
+                break
+            counts.append(Counter(locations))
+        if len(counts) == 2 and counts[0] != counts[1]:
+            return True
+    return False
+
+
 def _topology_from_graph(G) -> dict:
     from networkx.readwrite import json_graph
     try:
@@ -4142,10 +4174,11 @@ def _rebuild_code_inner(
         # update` can't silently downgrade a directed graph to undirected -
         # build_from_json defaults to directed=False otherwise.
         G = build_from_json(result, directed=bool((existing_graph_data or {}).get("directed", False)))
+        del result  # G holds its own copy of every node and edge
         candidate_topology = _topology_from_graph(G)
         if existing_graph_data and not legacy_layout:
             try:
-                same_topology = (
+                same_topology = not _surely_different(existing_graph_data, candidate_topology) and (
                     json.dumps(_topology_signature_for_compare(existing_graph_data), sort_keys=True, ensure_ascii=False, default=str)
                     == json.dumps(_topology_signature_for_compare(candidate_topology), sort_keys=True, ensure_ascii=False, default=str)
                 )
@@ -4183,6 +4216,7 @@ def _rebuild_code_inner(
                 _stamp_build_state()
                 return True
 
+        candidate_topology = None  # not needed past the compare; free it first
         communities = cluster(G, cache_dir=out)
         previous_node_community = _node_community_map(existing_graph_data)
         if previous_node_community:
@@ -4337,12 +4371,13 @@ def _rebuild_code_inner(
                 )
                 return False
             try:
-                same_graph = (
+                same_graph = not _surely_different(existing_payload, candidate_graph_data) and (
                     json.dumps(_canonical_graph_for_compare(existing_payload), sort_keys=True, ensure_ascii=False)
                     == json.dumps(_canonical_graph_for_compare(candidate_graph_data), sort_keys=True, ensure_ascii=False)
                 )
             except Exception:
                 same_graph = False
+            existing_payload = None
         same_graph = same_graph and not legacy_layout
         keep_graph = _keep_unchanged_clustered_graph(
             graph_tmp, existing_graph_data, report_path, report, same_graph=same_graph,
