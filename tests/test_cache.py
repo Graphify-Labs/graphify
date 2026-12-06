@@ -2195,3 +2195,22 @@ def test_cache_dir_is_memoized_and_recreates_a_deleted_dir(tmp_path, monkeypatch
     shutil.rmtree(first)
     assert cache.cache_dir(tmp_path, "ast").is_dir()
     assert calls == [first]
+
+
+def test_semantic_cache_reuses_inline_prompt_fingerprint(monkeypatch):
+    from graphify import cache
+
+    real_fingerprint = cache.prompt_fingerprint
+    calls = []
+
+    def count_fingerprint(prompt):
+        calls.append(prompt)
+        return real_fingerprint(prompt)
+
+    monkeypatch.setattr(cache, "prompt_fingerprint", count_fingerprint)
+    prompt = "Resolve calls in this example.  \r\n"
+    changed = "Resolve calls and imports in this example.\n"
+    for _ in range(5):
+        assert cache._resolve_prompt_fp(prompt=prompt) == real_fingerprint(prompt)
+    assert cache._resolve_prompt_fp(prompt=changed) != real_fingerprint(prompt)
+    assert calls == [prompt, changed]
