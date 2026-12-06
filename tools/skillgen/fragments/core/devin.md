@@ -102,11 +102,7 @@ if ! "$PYTHON" -c "import graphify" 2>/dev/null; then
         "$PYTHON" -m pip install graphifyy -q 2>/dev/null \
           || "$PYTHON" -m pip install graphifyy -q --break-system-packages 2>&1 | tail -3
     fi
-    # #1619 B4: without this gate, a failed install left PYTHON pointing at an
-    # interpreter that still cannot import graphify. The step fell through
-    # silently, writing that interpreter's path anyway, and every later step
-    # then failed with a cryptic "-c: command not found" far from the real
-    # cause instead of a clear error here.
+    # #1619 B4: stops silently writing a broken interpreter path after a failed install.
     if ! "$PYTHON" -c "import graphify" 2>/dev/null; then
         echo "ERROR: could not install or locate a Python interpreter with graphify. Try one of:" >&2
         echo "  uv tool install graphifyy" >&2

@@ -140,17 +140,13 @@ if (-not $GRAPHIFY_PYTHON) {
     if (-not $GRAPHIFY_PYTHON) { throw "Could not find an interpreter with graphify installed." }
 }
 
-# #1619 B4: without this gate, a failed install left $GRAPHIFY_PYTHON $null,
-# an empty .graphify_python got written anyway, and every later step then
-# failed with a cryptic error far from the real cause instead of a clear one
-# here.
+# #1619 B4: stops silently leaving $GRAPHIFY_PYTHON null after a failed install.
 if (-not $GRAPHIFY_PYTHON) {
     Write-Host "ERROR: could not install or locate a Python interpreter with graphify. Try one of:"
     Write-Host "  uv tool install graphifyy"
     Write-Host "  pip install graphifyy"
     exit 1
 }
-
 # Save interpreter path — all subsequent steps read this.
 # `Out-File -Encoding utf8` always writes a BOM on Windows PowerShell 5.1 (utf8NoBOM
 # only exists from PowerShell 6), and that BOM rides into the saved path, so the hook
@@ -562,10 +558,8 @@ if G.number_of_nodes() == 0:
     print('ERROR: Graph is empty - extraction produced no nodes.')
     print('Possible causes: all files were skipped, binary-only corpus, or extraction failed.')
     raise SystemExit(1)
-if IS_NO_CLUSTER:
-    communities = {0: list(G.nodes())}
-else:
-    communities = cluster(G)
+if IS_NO_CLUSTER: communities = {0: list(G.nodes())}
+else: communities = cluster(G)
 cohesion = score_all(G, communities)
 tokens = {'input': extraction.get('input_tokens', 0), 'output': extraction.get('output_tokens', 0)}
 gods = god_nodes(G)
