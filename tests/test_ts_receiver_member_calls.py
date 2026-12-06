@@ -148,6 +148,34 @@ def test_source_qualified_static_call_is_extracted(tmp_path):
     assert all(e["confidence"] == "EXTRACTED" for e in hits)
 
 
+def test_source_qualified_static_call_needs_no_type_annotation(tmp_path):
+    # No annotation or typed field anywhere in the corpus: `Repo.staticSave()`
+    # names its type in source and must not depend on an unrelated type table.
+    calls, _ = _calls(tmp_path, {
+        "fileb.ts": _LOCAL_REPO,
+        "filea.ts": ('import { Repo } from "./fileb";\n'
+                     "export function run(): void { Repo.staticSave(); }\n"),
+    })
+    assert ("run()", ".staticSave()") in calls
+
+
+def test_source_qualified_static_call_resolves_in_plain_js(tmp_path):
+    calls, _ = _calls(tmp_path, {
+        "repo.js": "export class Repo {\n  static staticSave() {}\n}\n",
+        "app.js": ('import { Repo } from "./repo.js";\n'
+                   "export function run() { Repo.staticSave(); }\n"),
+    })
+    assert ("run()", ".staticSave()") in calls
+
+
+def test_source_qualified_static_call_of_an_unimported_class_emits_no_edge(tmp_path):
+    calls, _ = _calls(tmp_path, {
+        "fileb.ts": _LOCAL_REPO,
+        "filea.ts": "export function run(): void { Repo.staticSave(); }\n",
+    })
+    assert not any(t and "staticSave" in t for _, t in calls)
+
+
 def test_same_file_type_still_resolves(tmp_path):
     calls, _ = _calls(tmp_path, {
         "one.ts": (_LOCAL_REPO

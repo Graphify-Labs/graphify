@@ -7231,8 +7231,17 @@ def _resolve_typescript_member_calls(
             for fname, ftype in (n.get(attr) or {}).items():
                 ts_fields_by_id.setdefault((str(n.get("id")), static), {}).setdefault(fname, ftype)
     has_legacy_receiver_evidence = bool(type_table_by_file or ts_fields_by_id)
+
+    def _names_its_type(call: dict) -> bool:
+        # `Type.method()` names the receiver's type in source, so it needs no type
+        # table: a corpus with no annotation (plain JS) still resolves it.
+        receiver = call.get("receiver")
+        return (isinstance(receiver, str) and receiver[:1].isupper()
+                and _lang_family(call.get("source_file")) == "jsts")
+
     if not has_legacy_receiver_evidence and not any(
         call.get("_ts_property_receiver") or call.get("_ts_property_path")
+        or (call.get("is_member_call") and _names_its_type(call))
         for result in per_file for call in result.get("raw_calls", ())
     ):
         return
@@ -7387,7 +7396,7 @@ def _resolve_typescript_member_calls(
             if hit is None:
                 continue
             property_receiver, property_file = hit
-        if property_receiver is None and not has_legacy_receiver_evidence:
+        if property_receiver is None and not has_legacy_receiver_evidence and not _names_its_type(rc):
             continue
         declaring_nid: str | None = None
         if property_receiver is not None:
