@@ -2529,3 +2529,30 @@ def test_import_cycles_rejects_malformed_and_bool_values():
     out = _import_cycles_text(G, {"max_cycle_length": "3", "top_n": "5"})
     assert "Import cycles (1 found):" in out
     assert "a.py -> b.py -> a.py (length 2)" in out
+
+
+def test_query_uses_known_words_single_pass_and_semantics(monkeypatch):
+    import graphify.serve as serve_mod
+
+    G = nx.Graph()
+    for i in range(20):
+        G.add_node(f"mod_{i}_alpha", label=f"node_{i}")
+    G.add_node("last_id_beta", label="gamma delta")
+
+    assert serve_mod._query_uses_known_words(G, ["alpha", "beta", "gamma", "delta"]) is True
+    assert serve_mod._query_uses_known_words(G, ["alpha", "unknown_xyz"]) is False
+    assert serve_mod._query_uses_known_words(G, ["---"]) is False
+
+    # Verify single-pass bound: _search_tokens is called once per term + at most 2x per node
+    orig = serve_mod._search_tokens
+    calls = 0
+
+    def counted(text):
+        nonlocal calls
+        calls += 1
+        return orig(text)
+
+    monkeypatch.setattr(serve_mod, "_search_tokens", counted)
+    terms = ["alpha", "beta", "gamma", "delta", "node", "0"]
+    assert serve_mod._query_uses_known_words(G, terms) is True
+    assert calls <= len(terms) + 2 * G.number_of_nodes()
