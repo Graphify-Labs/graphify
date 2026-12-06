@@ -26,6 +26,7 @@ if ! "$PYTHON" -c "import graphify" 2>/dev/null; then
         "$PYTHON" -m pip install graphifyy -q 2>/dev/null \
           || "$PYTHON" -m pip install graphifyy -q --break-system-packages 2>&1 | tail -3
     fi
+    if ! "$PYTHON" -c "import graphify" 2>/dev/null; then echo "ERROR: could not install or locate a Python interpreter with graphify. Try: uv tool install graphifyy OR python3 -m pip install graphifyy" >&2; exit 1; fi  # #1619 B4
 fi
 # Write interpreter path for all subsequent steps (persists across invocations)
 mkdir -p graphify-out
@@ -40,6 +41,6 @@ INPUT_PATH
 GRAPHIFY_ROOT_EOF
 ```
 
-If the import succeeds, print nothing and move straight to Step 2.
+If the import succeeds, print nothing and move straight to Step 2. If it prints the ERROR above, stop and tell the user what happened - do not proceed to Step 2.
 
-**In every subsequent bash block, replace `python3` with `$(cat graphify-out/.graphify_python)` to use the correct interpreter.**
+**In every subsequent bash block, replace `python3` with `"$(cat graphify-out/.graphify_python)"` to use the correct interpreter.**
