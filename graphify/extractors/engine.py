@@ -4023,6 +4023,8 @@ def _python_receiver_shadow_checker(root, source: bytes, *, module_bindings=None
                         unsafe = True
                     elif kind == "import_statement" and scope.type == "module" and node == scope:
                         for name in names:
+                            if module_bindings is not None and child.id in module_bindings.get(name, ()):
+                                continue  # a module-root import the query itself proved
                             plain_imports[name] = plain_imports.get(name, 0) + 1
                     else:
                         bind_names(child, names)
@@ -4085,6 +4087,29 @@ def _python_receiver_shadow_checker(root, source: bytes, *, module_bindings=None
         return not found_module
 
     return is_shadowed
+
+
+def _python_module_name_shadow_checker(root, source: bytes):
+    """``is_shadowed(call, name)`` for the module name of a ``mod.Cls.m()`` call.
+
+    The name must be bound only by imports at the module root (``import pkg.mod
+    as m``, ``from pkg import mod``). A parameter, local, nested definition or any
+    other binding in a scope around the call, or a module-level rebinding, means
+    the name does not read the imported module.
+    """
+    allowed: dict[str, set[int]] = {}
+    for statement in root.named_children:
+        if statement.type not in ("import_statement", "import_from_statement"):
+            continue
+        for item in statement.children_by_field_name("name"):
+            alias = item.child_by_field_name("alias") if item.type == "aliased_import" else None
+            if item.type == "aliased_import" and alias is None:
+                continue
+            local = _read_text(item if alias is None else alias, source)
+            if alias is None and statement.type == "import_statement":
+                local = local.split(".")[0]
+            allowed.setdefault(local, set()).add(statement.id)
+    return _python_receiver_shadow_checker(root, source, module_bindings=allowed)
 
 
 def _python_module_instance_types(root, source: bytes):
@@ -9514,6 +9539,8 @@ def _extract_generic(
         _python_param_shadow_checker(source)
         if config.ts_module == "tree_sitter_python" else None
     )
+    # Built on the first `mod.Cls.m()` call, which most files never have.
+    python_module_name_shadowed: list = []
     python_module_instances = (
         _python_module_instance_types(root, source)
         if config.ts_module == "tree_sitter_python" else {}
@@ -13460,6 +13487,9 @@ def _extract_generic(
             is_scoped_call: bool = False
             swift_receiver: str | None = None
             member_receiver: str | None = None
+            # Python `mod.Cls.m()`: the module and class names of a two-segment
+            # receiver, for the cross-file member-call pass.
+            python_module_class: tuple[str, str] | None = None
             ts_property_receiver: tuple[str, bool] | None = None
             ts_property_path: list | None = None
             ts_destructured_method = False
@@ -14095,6 +14125,22 @@ def _extract_generic(
                                     if inner_prop is not None:
                                         member_receiver = _read_text(inner_prop, source)
                                         is_this_field_call = True
+                                elif (config.ts_module == "tree_sitter_python"
+                                      and inner_obj is not None and inner_obj.type == "identifier"):
+                                    # `mod.Cls.m()`: a class reached through an
+                                    # imported module. member_receiver stays unset so
+                                    # no other arm reads `mod.Cls` as one name.
+                                    inner_prop = obj.child_by_field_name(config.call_accessor_field)
+                                    inner_name = _read_text(inner_obj, source)
+                                    if (inner_prop is not None and inner_prop.type == "identifier"
+                                            and inner_name not in ("self", "cls")):
+                                        # A parameter or local named like the module
+                                        # is not the module: record nothing then.
+                                        if not python_module_name_shadowed:
+                                            python_module_name_shadowed.append(
+                                                _python_module_name_shadow_checker(root, source))
+                                        if not python_module_name_shadowed[0](node, inner_name):
+                                            python_module_class = (inner_name, _read_text(inner_prop, source))
                             if (config.ts_module == "tree_sitter_typescript" and node.type == "call_expression"
                                     and obj is not None and member_receiver is None
                                     and obj.type in ("member_expression", "non_null_expression")):
@@ -14489,6 +14535,8 @@ def _extract_generic(
                             "source_location": f"L{node.start_point[0] + 1}",
                             "receiver": swift_receiver or member_receiver,
                         }
+                        if python_module_class is not None and is_member_call:
+                            rc_entry["_python_module_class"] = list(python_module_class)
                         if config.ts_module in (
                             "tree_sitter_javascript", "tree_sitter_typescript",
                         ) and is_member_call:
