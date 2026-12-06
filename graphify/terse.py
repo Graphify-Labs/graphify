@@ -367,20 +367,29 @@ def _run_rg(symbol: str, root: Path, glob: str | None) -> "list[tuple[str, int, 
     if proc.returncode not in (0, 1):
         return None
     hits: list[tuple[str, int, str]] = []
-    for raw in proc.stdout.splitlines():
-        if not raw:
-            continue
-        path, sep, rest = raw.partition("\0")
-        if not sep:
+    out = proc.stdout
+    pos = 0
+    end = len(out)
+    while pos < end:
+        nul = out.find("\0", pos)
+        if nul == -1:
+            if out[pos:].strip("\r\n"):
+                return None
+            break
+        path = out[pos:nul]
+        if not path:
             return None
-        lineno, sep, text = rest.partition(":")
-        if not sep:
+        nl = out.find("\n", nul + 1)
+        if nl == -1:
+            rest = out[nul + 1:]
+            pos = end
+        else:
+            rest = out[nul + 1:nl]
+            pos = nl + 1
+        lineno, sep, text = rest.rstrip("\r").partition(":")
+        if not sep or not (lineno.isascii() and lineno.isdigit()):
             return None
-        try:
-            ln = int(lineno)
-        except ValueError:
-            return None
-        hits.append((_norm_path(path).removeprefix("./"), ln, text.strip()))
+        hits.append((_norm_path(path).removeprefix("./"), int(lineno), text.strip()))
     return hits
 
 

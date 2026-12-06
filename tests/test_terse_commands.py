@@ -469,3 +469,23 @@ def test_run_rg_fails_closed_on_malformed_output(graph_path, monkeypatch):
     assert code == terse.EXIT_OK, err
     assert "rg cross-check skipped" in out
     assert "rg agrees" not in out
+
+
+def test_run_rg_parses_newline_in_filename(tmp_path, monkeypatch):
+    monkeypatch.setattr(terse.shutil, "which", lambda _name: "rg")
+    monkeypatch.setattr(
+        terse.subprocess,
+        "run",
+        lambda cmd, **_kw: subprocess.CompletedProcess(
+            cmd,
+            0,
+            stdout="./weird\nname.py\x004:    return beta()\r\n./ok.py\x009:    beta()\n",
+            stderr="",
+        ),
+    )
+
+    hits = terse._run_rg("beta", tmp_path, "*.py")
+    assert hits == [
+        ("weird\nname.py", 4, "return beta()"),
+        ("ok.py", 9, "beta()"),
+    ]
