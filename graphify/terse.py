@@ -342,7 +342,10 @@ def _run_rg(symbol: str, root: Path, glob: str | None) -> "list[tuple[str, int, 
     if shutil.which("rg") is None:
         return None
     pattern = r"\b" + re.escape(symbol) + r"\s*\("
-    cmd = ["rg", "--no-heading", "-n", "--no-messages", pattern]
+    # --null ends the path with NUL instead of ":", so a colon inside the path
+    # (a Windows drive letter, or one in a POSIX directory name) can't be
+    # mistaken for the path/line separator (#5867).
+    cmd = ["rg", "--no-heading", "-n", "--no-messages", "--null", pattern]
     if glob:
         cmd += ["-g", glob]
     cmd.append(str(root))
@@ -357,15 +360,14 @@ def _run_rg(symbol: str, root: Path, glob: str | None) -> "list[tuple[str, int, 
         return None
     hits: list[tuple[str, int, str]] = []
     for raw in proc.stdout.splitlines():
-        # format: <path>:<line>:<text>
-        parts = raw.split(":", 2)
-        if len(parts) < 3:
+        # format: <path>\0<line>:<text>
+        path, sep, rest = raw.partition("\0")
+        if not sep:
             continue
-        path, lineno, text = parts
-        try:
-            ln = int(lineno)
-        except ValueError:
+        lineno, sep, text = rest.partition(":")
+        if not sep or not lineno.isdigit():
             continue
+        ln = int(lineno)
         try:
             rel = str(Path(path).resolve().relative_to(root))
         except ValueError:
