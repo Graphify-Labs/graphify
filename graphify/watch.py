@@ -4188,7 +4188,8 @@ def _rebuild_code_inner(
         if previous_node_community:
             communities = remap_communities_to_previous(communities, previous_node_community)
         cohesion = score_all(G, communities)
-        gods = god_nodes(G)
+        from graphify.session_weights import weight_god_nodes
+        gods = weight_god_nodes(G, god_nodes(G), watch_path)
         surprises = surprising_connections(G, communities)
         labels_file = out / ".graphify_labels.json"
         sig_file = out / (".graphify_labels.json" + ".sig")

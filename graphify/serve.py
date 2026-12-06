@@ -2013,6 +2013,31 @@ def _traversal_view(G: nx.Graph) -> nx.Graph:
 _QUERY_NO_MATCH = "No matching nodes found."
 
 
+_TEMPORAL_QUESTION_RE = re.compile(
+    r"\b("
+    r"why (was|were|did|do we|is (this|that|it) (here|there))"
+    r"|what (changed|did (we|i) (do|try|decide|change))"
+    r"|when (was|did|were)"
+    r"|who (added|wrote|changed|decided|introduced|removed)"
+    r"|(last|previous) (week|month|session|time)"
+    r"|history of"
+    r"|decisions? (behind|about|on|for)"
+    r"|what was (tried|decided|discussed)"
+    r")\b",
+    re.IGNORECASE,
+)
+
+_TEMPORAL_HANDOFF_NOTE = (
+    "\n\nNote: the graph is structural and stores no session history. "
+    "Why/when/who/what-changed questions are answered by a session memory "
+    "layer such as agentmemory (memory_recall), if one is connected."
+)
+
+
+def _temporal_handoff_note(question: str) -> str:
+    return _TEMPORAL_HANDOFF_NOTE if _TEMPORAL_QUESTION_RE.search(question) else ""
+
+
 def _query_graph_text(
     G: nx.Graph,
     question: str,
@@ -3648,7 +3673,7 @@ def _build_server(graph_path: str):
             seeds=seeds or None,
             seed_root=_graph_root(),
             demote_docs=demote_docs,
-        )
+        ) + _temporal_handoff_note(question)
         querylog.log_query(
             kind="mcp_query",
             question=question,

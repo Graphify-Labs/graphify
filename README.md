@@ -534,6 +534,7 @@ Backends, API keys, hook behavior, and tuning are controlled by environment vari
 - **Claude API prompt caching**: `GRAPHIFY_CLAUDE_PROMPT_CACHE` controls system-prompt caching for `--backend claude`. Unset or blank keeps caching enabled; `1`, `true`, `yes`, or `on` explicitly enables it, and `0`, `false`, `no`, or `off` disables it (case-insensitive, surrounding whitespace ignored). Invalid values raise an error before sending a request. For example, run `GRAPHIFY_CLAUDE_PROMPT_CACHE=0 graphify extract . --backend claude` when an Anthropic-compatible endpoint rejects `cache_control`. Disabling sends the original plain-text system prompt. The setting applies equally to official Anthropic and custom `ANTHROPIC_BASE_URL` / `ANTHROPIC_MODEL` endpoints, including deep mode; it does not affect Bedrock, Claude CLI, or Graphify's local extraction cache. Enabling requests caching but cannot guarantee cache hits: the endpoint/model must support it and the prompt must meet its minimum length. Unsupported caching errors are not silently retried without caching.
 - **Claude CLI model**: `GRAPHIFY_CLAUDE_CLI_MODEL` overrides the model for the `claude-cli` backend (default: Opus). `haiku` or `sonnet` are usually enough for community naming; the semantic extraction pass benefits from a larger model.
 - **Claude CLI arguments** — Set `GRAPHIFY_CLAUDE_CLI_ARGS` to pass additional flags during extraction and labeling. Use shell-style quoting inside the value to keep an argument together. For example, the value `--strict-mcp-config --mcp-config '{"mcpServers":{}}'` runs with an empty MCP server list.
+- **Session weights**: `GRAPHIFY_SESSION_WEIGHTS` annotates and re-ranks god nodes with per-file session activity from a running [session memory layer](docs/pairing-session-memory.md). Set it to `1` for the default agentmemory address (`http://localhost:3111`) or to a full base URL. Off by default; an unreachable server falls back to structural ranking.
 
 ---
 
@@ -566,6 +567,7 @@ Every command and flag, with examples: **[CLI reference](https://docs.graphify.c
 - [How it works](docs/how-it-works.md): the extraction pipeline, community detection, confidence scoring, benchmarks
 - [ARCHITECTURE.md](ARCHITECTURE.md): module breakdown, how to add a language
 - [Optional integrations](docs/docker-mcp-sqlite.md): Docker MCP Toolkit + SQLite
+- [Pairing with session memory](docs/pairing-session-memory.md): run graphify alongside a session memory layer so agents answer both "how does this work" and "why is it this way"
 - [The Memory Layer](https://safishamsi.gumroad.com/l/qetvlo): the book on the ideas behind graphify, the architecture end to end
 
 ---
