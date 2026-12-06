@@ -225,12 +225,26 @@ def test_snapshot_build_failure_preserves_seeded_answer(query_cli, tmp_path):
     graph = _fixture()
     # A seeded query can render its neighborhood without reading every node's
     # search text. Bad data on an unrelated node only affects the optional build.
-    graph.add_node("unrelated", source_file=3)
+    graph.add_node("unrelated", norm_label="UNRELATED")
     _write(path, graph)
     expected = run(path, "parser", "--seed", "one")
     assert expected[0] == 0
     assert run(path, "parser", "--seed", "one", "--snapshot") == expected
     assert not list(cache.rglob("*.sqlite3"))
+
+
+def test_non_string_source_file_builds_a_matching_snapshot(query_cli, monkeypatch, tmp_path):
+    run, cache = query_cli
+    path = tmp_path / "graph.json"
+    graph = _fixture()
+    graph.add_node("numbered", label="numbered()", source_file=3)
+    _write(path, graph)
+    expected = run(path, "numbered")
+    assert expected[0] == 0
+    assert run(path, "numbered", "--snapshot") == expected
+    assert len(list(cache.rglob("*.sqlite3"))) == 1
+    monkeypatch.setattr(paths, "read_graph_json", _deny_json)
+    assert run(path, "numbered", "--snapshot") == expected
 
 
 @pytest.mark.parametrize(("field", "value"), [("nodes", "bad"), ("signatures", None)])
@@ -437,3 +451,18 @@ def test_next_build_removes_files_left_by_a_killed_builder(query_cli, tmp_path):
     _write(path, graph)
     assert run(path, "rebuilt retry", "--snapshot") == run(path, "rebuilt retry")
     assert not orphan.exists()
+
+
+def test_path_filters_skip_the_snapshot(query_cli, tmp_path):
+    run, cache = query_cli
+    path = tmp_path / "graph.json"
+    graph = _fixture()
+    graph.add_node("probe", label="driver_probe()", source_file="tests/test_one.py")
+    graph.add_edge("probe", "driver", relation="calls")
+    _write(path, graph)
+    for args in (("--no-tests",), ("--exclude", "^tests/")):
+        expected = run(path, "driver", *args)
+        assert expected[0] == 0 and "driver_probe" not in expected[1]
+        assert run(path, "driver", *args, "--snapshot") == expected
+    assert not list(cache.rglob("*.sqlite3"))
+    assert "driver_probe" in run(path, "driver", "--snapshot")[1]
