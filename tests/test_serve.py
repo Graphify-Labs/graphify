@@ -2559,3 +2559,13 @@ def test_read_graph_handles_null_and_missing_nodes_or_links(tmp_path):
     )
     G_edges = _read_graph(str(edges_fallback_gp))
     assert G_edges.has_edge("a", "b")
+
+    bad_nodes_gp = tmp_path / "bad_nodes.json"
+    bad_nodes_gp.write_text(json.dumps({"nodes": {"a": 1}, "links": []}), encoding="utf-8")
+    with pytest.raises(ValueError, match="nodes"):
+        _read_graph(str(bad_nodes_gp))
+
+    bad_links_gp = tmp_path / "bad_links.json"
+    bad_links_gp.write_text(json.dumps({"nodes": [], "links": "not-a-list"}), encoding="utf-8")
+    with pytest.raises(ValueError, match="links"):
+        _read_graph(str(bad_links_gp))

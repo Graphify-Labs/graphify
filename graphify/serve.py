@@ -55,14 +55,20 @@ def _read_graph(graph_path: str) -> nx.Graph:
     check_graph_file_size_cap(resolved)
     safe = resolved
     data = read_graph_json(safe)
+    if not isinstance(data, dict):
+        raise ValueError(f"Graph file must contain a JSON object, got {type(data).__name__}")
     if data.get("links") is None and data.get("edges") is not None:
         data = dict(data, links=data["edges"])
     nodes = data.get("nodes")
-    if not isinstance(nodes, list):
+    if nodes is None:
         nodes = []
+    elif not isinstance(nodes, list):
+        raise ValueError(f"Graph 'nodes' must be a list or null, got {type(nodes).__name__}")
     links = data.get("links")
-    if not isinstance(links, list):
+    if links is None:
         links = []
+    elif not isinstance(links, list):
+        raise ValueError(f"Graph 'links' must be a list or null, got {type(links).__name__}")
     # Stash the on-disk logical flag before the load-time override below:
     # `directed: True` exists only so renderers can recover stored arc
     # order (#2309); tools that care about logical direction (#2487) must
