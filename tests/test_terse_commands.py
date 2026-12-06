@@ -374,3 +374,204 @@ def test_usage_on_missing_arg(graph_path):
     code, out, err = run("chain", "onlyone", graph=graph_path)
     assert code == 1
     assert "Usage: graphify chain" in err
+
+
+# --------------------------------------------------------------------------- #
+# FILE:NAME with a path qualifier (same basename in two directories)
+# --------------------------------------------------------------------------- #
+@pytest.fixture()
+def same_basename_graph(tmp_path: Path) -> str:
+    """Two `helper()` definitions in `a/util.py` and `b/util.py`, and a caller of
+    the first. The basename `util.py` cannot tell them apart; the path can."""
+    src = tmp_path / "src"
+    for d, body in (("a", "    return x\n"), ("b", "    return -x\n")):
+        (src / d).mkdir(parents=True)
+        (src / d / "util.py").write_text("def helper(x):\n" + body, encoding="utf-8")
+    (src / "a" / "main.py").write_text(
+        "from a.util import helper\n\ndef go():\n    return helper(1)\n", encoding="utf-8")
+    out = tmp_path / "graphify-out"
+    out.mkdir()
+    (out / ".graphify_root").write_text(str(src), encoding="utf-8")
+    nodes = [
+        {"id": "a_util_helper", "label": "helper()", "source_file": "a/util.py",
+         "source_location": "L1", "file_type": "code", "_callable": True},
+        {"id": "b_util_helper", "label": "helper()", "source_file": "b/util.py",
+         "source_location": "L1", "file_type": "code", "_callable": True},
+        {"id": "a_main_go", "label": "go()", "source_file": "a/main.py",
+         "source_location": "L3", "file_type": "code", "_callable": True},
+    ]
+    links = [{"source": "a_main_go", "target": "a_util_helper", "relation": "calls",
+              "source_file": "a/main.py", "source_location": "L4"}]
+    gp = out / "graph.json"
+    gp.write_text(json.dumps({"directed": True, "multigraph": False,
+                              "nodes": nodes, "links": links}), encoding="utf-8")
+    return str(gp)
+
+
+@pytest.mark.parametrize(
+    ("qualifier", "expected"),
+    [
+        ("a/util.py:helper", "a/util.py:1  def helper(x):"),
+        ("b/util.py:helper", "b/util.py:1  def helper(x):"),
+        ("b/util:helper", "b/util.py:1  def helper(x):"),
+        ("./a/util.py:helper", "a/util.py:1  def helper(x):"),
+        ("a\\util.py:helper", "a/util.py:1  def helper(x):"),
+    ],
+)
+def test_def_path_qualifier_picks_one_of_same_basename(same_basename_graph, qualifier, expected):
+    code, out, err = run("def", qualifier, graph=same_basename_graph)
+    assert code == terse.EXIT_OK, err
+    assert out.strip() == expected
+
+
+def test_basename_qualifier_still_lists_both(same_basename_graph):
+    code, out, err = run("def", "util.py:helper", graph=same_basename_graph)
+    assert code == terse.EXIT_OK
+    assert len(out.strip().splitlines()) == 2
+
+
+def test_callers_path_qualifier_is_not_ambiguous(same_basename_graph, monkeypatch):
+    """The ambiguity message offers FILE:NAME; the path it prints must work."""
+    monkeypatch.setattr(terse, "_run_rg", lambda *a, **k: [])
+    code, out, err = run("callers", "helper", graph=same_basename_graph)
+    assert code != terse.EXIT_OK and "ambiguous" in err
+    code, out, err = run("callers", "a/util.py:helper", graph=same_basename_graph)
+    assert code == terse.EXIT_OK, err
+    assert out.splitlines()[0] == "a/main.py:4  go()"
+
+
+def test_path_qualifier_matches_only_whole_components(same_basename_graph):
+    # `til.py` is a suffix of `util.py` but not a path component.
+    code, out, err = run("def", "a/til.py:helper", graph=same_basename_graph)
+    assert code == terse.EXIT_NOT_FOUND
+
+
+def test_def_absolute_path_qualifier(same_basename_graph):
+    """An absolute FILE under the graph root selects that file (it is made
+    root-relative before matching), as a basename qualifier always could."""
+    src = Path(same_basename_graph).parent.parent / "src"
+    code, out, err = run("def", f"{src / 'b' / 'util.py'}:helper", graph=same_basename_graph)
+    assert code == terse.EXIT_OK, err
+    assert out.strip() == "b/util.py:1  def helper(x):"
+
+
+@pytest.mark.parametrize(
+    ("name", "expected"),
+    [
+        ("C:\\proj\\a\\util.py:helper", ("C:\\proj\\a\\util.py", "helper")),
+        ("c:/proj/a/util.py:helper", ("c:/proj/a/util.py", "helper")),
+        ("C:\\proj\\a\\util.py", (None, "C:\\proj\\a\\util.py")),
+        ("ns::f", (None, "ns::f")),
+    ],
+)
+def test_parse_name_keeps_a_drive_letter_in_the_file_part(name, expected):
+    assert terse._parse_name(name) == expected
+
+
+def test_drive_letter_qualifier_is_made_root_relative():
+    root = Path("C:/proj")
+    assert terse._qualifier_path(root, "C:\\proj\\a\\util.py") == "a/util.py"
+    assert terse._qualifier_path(root, "c:/PROJ/a/util.py") == "a/util.py"
+
+
+# --------------------------------------------------------------------------- #
+# importers with a path target (same basename in two directories)
+# --------------------------------------------------------------------------- #
+@pytest.fixture()
+def two_index_graph(tmp_path: Path) -> str:
+    """`web/x/index.ts` and `web/y/index.ts`, each imported by its own file."""
+    src = tmp_path / "src"
+    for d, sym in (("x", "X"), ("y", "Y")):
+        (src / "web" / d).mkdir(parents=True)
+        (src / "web" / d / "index.ts").write_text(f"export const {sym} = 1;\n", encoding="utf-8")
+        (src / "web" / f"a{d}.ts").write_text(
+            f'import {{ {sym} }} from "./{d}";\nexport const a{d} = {sym};\n', encoding="utf-8")
+    out = tmp_path / "graphify-out"
+    out.mkdir()
+    (out / ".graphify_root").write_text(str(src), encoding="utf-8")
+    nodes, links = [], []
+    for d, sym in (("x", "X"), ("y", "Y")):
+        nodes += [
+            {"id": f"web_{d}_index", "label": "index.ts", "source_file": f"web/{d}/index.ts",
+             "source_location": "L1", "file_type": "code"},
+            {"id": f"web_{d}_index_{d}", "label": sym, "source_file": f"web/{d}/index.ts",
+             "source_location": "L1", "file_type": "code"},
+            {"id": f"web_a{d}", "label": f"a{d}.ts", "source_file": f"web/a{d}.ts",
+             "source_location": "L1", "file_type": "code"},
+        ]
+        links.append({"source": f"web_a{d}", "target": f"web_{d}_index_{d}", "relation": "imports",
+                      "source_file": f"web/a{d}.ts", "source_location": "L1"})
+    gp = out / "graph.json"
+    gp.write_text(json.dumps({"directed": True, "multigraph": False,
+                              "nodes": nodes, "links": links}), encoding="utf-8")
+    return str(gp)
+
+
+@pytest.mark.parametrize(
+    ("target", "expected"),
+    [
+        ("web/x/index.ts", "web/ax.ts:1"),
+        ("web/y/index.ts", "web/ay.ts:1"),
+        ("./web/x/index.ts", "web/ax.ts:1"),
+        ("web/x/index", "web/ax.ts:1"),
+        ("x/index.ts", "web/ax.ts:1"),
+        ("web\\y\\index.ts", "web/ay.ts:1"),
+    ],
+)
+def test_importers_path_target_reports_only_that_file(two_index_graph, target, expected):
+    code, out, err = run("importers", target, graph=two_index_graph)
+    assert code == terse.EXIT_OK, err
+    assert out.split() == [expected]
+
+
+def test_importers_basename_target_still_matches_every_file(two_index_graph):
+    code, out, err = run("importers", "index.ts", graph=two_index_graph)
+    assert code == terse.EXIT_OK
+    assert out.split() == ["web/ax.ts:1", "web/ay.ts:1"]
+
+
+def test_importers_unknown_path_not_found(two_index_graph):
+    code, out, err = run("importers", "web/z/index.ts", graph=two_index_graph)
+    assert code == terse.EXIT_NOT_FOUND
+
+
+def _relabel_file_nodes(graph_path: str) -> None:
+    """Give the two index.ts file nodes the disambiguated labels the extractor
+    writes for same-named files (`x/index.ts`, `y/index.ts`)."""
+    gp = Path(graph_path)
+    g = json.loads(gp.read_text(encoding="utf-8"))
+    for n in g["nodes"]:
+        if n["id"] in ("web_x_index", "web_y_index"):
+            n["label"] = n["source_file"].split("/", 1)[1]
+    gp.write_text(json.dumps(g), encoding="utf-8")
+
+
+@pytest.mark.parametrize("target", ["web/x/index.ts", "./web/x/index.ts", "x/index.ts"])
+def test_outline_path_target_lists_only_that_file(two_index_graph, target):
+    _relabel_file_nodes(two_index_graph)
+    code, out, err = run("outline", target, graph=two_index_graph)
+    assert code == terse.EXIT_OK, err
+    assert out.strip().splitlines() == ["web/x/index.ts:1  X"]
+
+
+def test_outline_basename_target_still_lists_every_file(two_index_graph):
+    _relabel_file_nodes(two_index_graph)
+    code, out, err = run("outline", "index.ts", graph=two_index_graph)
+    assert code == terse.EXIT_OK
+    assert out.strip().splitlines() == ["web/x/index.ts:1  X", "web/y/index.ts:1  Y"]
+
+
+def test_outline_unknown_path_not_found(two_index_graph):
+    code, out, err = run("outline", "web/z/index.ts", graph=two_index_graph)
+    assert code == terse.EXIT_NOT_FOUND
+
+
+@pytest.mark.parametrize("cmd", ["importers", "outline"])
+def test_absolute_path_target_under_the_root(two_index_graph, cmd):
+    """An absolute path to a file under the graph root is made root-relative,
+    so it finds the file instead of "not found"."""
+    src = Path(two_index_graph).parent.parent / "src"
+    code, out, err = run(cmd, str(src / "web" / "x" / "index.ts"), graph=two_index_graph)
+    assert code == terse.EXIT_OK, err
+    expected = ["web/ax.ts:1"] if cmd == "importers" else ["web/x/index.ts:1", "X"]
+    assert out.split() == expected
