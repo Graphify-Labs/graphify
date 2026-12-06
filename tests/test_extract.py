@@ -3483,8 +3483,11 @@ def test_spawn_cannot_reimport_main_true_for_stdin_caller(monkeypatch):
     assert extract_mod._spawn_cannot_reimport_main() is True
 
 
-def test_spawn_cannot_reimport_main_true_for_repl_without_file(monkeypatch):
-    """A REPL / `python -c` __main__ has no __file__ attribute at all."""
+def test_spawn_cannot_reimport_main_false_for_repl_without_file(monkeypatch):
+    """A REPL / `python -c` __main__ has no __file__ attribute at all, so spawn
+    imports nothing in the worker (get_preparation_data only sets
+    init_main_from_path when __file__ exists) and the pool works: it must not be
+    skipped, or every `python -c` skill step extracts on one core."""
     import multiprocessing
     import __main__
     from graphify import extract as extract_mod
@@ -3492,7 +3495,69 @@ def test_spawn_cannot_reimport_main_true_for_repl_without_file(monkeypatch):
     monkeypatch.setattr(multiprocessing, "get_start_method", lambda allow_none=True: "spawn")
     monkeypatch.setattr(__main__, "__spec__", None, raising=False)
     monkeypatch.delattr(__main__, "__file__", raising=False)
-    assert extract_mod._spawn_cannot_reimport_main() is True
+    assert extract_mod._spawn_cannot_reimport_main() is False
+
+
+@pytest.mark.parametrize(
+    ("platform", "methods", "expected"),
+    [
+        ("darwin", ["spawn", "fork", "forkserver"], True),
+        ("linux", ["fork", "spawn", "forkserver"], False),
+    ],
+    ids=["darwin_default_spawn", "linux_default_fork"],
+)
+def test_spawn_cannot_reimport_main_reads_default_when_start_method_unset(
+    monkeypatch, platform, methods, expected,
+):
+    """Before any pool or set_start_method, get_start_method(allow_none=True) is
+    None even where the default is spawn. The guard must judge the default the
+    pool is about to use; reading None as "not spawn" let the first extraction of
+    a stdin caller on macOS start a pool whose workers all die re-importing
+    `<stdin>`."""
+    import multiprocessing
+    import __main__
+    from graphify import extract as extract_mod
+
+    monkeypatch.setattr(sys, "platform", platform)
+    monkeypatch.setattr(multiprocessing, "get_start_method", lambda allow_none=True: None)
+    monkeypatch.setattr(multiprocessing, "get_all_start_methods", lambda: list(methods))
+    monkeypatch.setattr(__main__, "__spec__", None, raising=False)
+    monkeypatch.setattr(__main__, "__file__", "<stdin>", raising=False)
+    assert extract_mod._spawn_cannot_reimport_main() is expected
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="spawn is the default start method on macOS")
+def test_stdin_caller_first_extraction_skips_the_pool(tmp_path):
+    """End to end: a fresh `python -` process (start method still unset) runs
+    extract() over enough files to want a pool. It must go sequential up front,
+    not start a pool whose workers crash on `<stdin>` and fall back after a
+    BrokenProcessPool, and it must leave the start method unset for the caller."""
+    import subprocess
+
+    from graphify import extract as extract_mod
+
+    src = tmp_path / "src"
+    src.mkdir()
+    for i in range(extract_mod._PARALLEL_THRESHOLD + 1):
+        (src / f"m{i}.py").write_text(f"def f{i}():\n    return {i}\n", encoding="utf-8")
+    program = (
+        "import multiprocessing\n"
+        "from pathlib import Path\n"
+        "from graphify.extract import extract\n"
+        "r = extract(sorted(Path('src').glob('*.py')), root=Path('.'), parallel=True, max_workers=2)\n"
+        "print('NODES', len(r['nodes']))\n"
+        "print('METHOD', multiprocessing.get_start_method(allow_none=True))\n"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-"], input=program, cwd=tmp_path,
+        capture_output=True, text=True, timeout=300,
+    )
+    out = proc.stdout + proc.stderr
+    assert proc.returncode == 0, out
+    assert "BrokenProcessPool" not in out and "Traceback" not in out, out
+    assert "note: running AST extraction sequentially" in out, out
+    assert f"NODES {2 * (extract_mod._PARALLEL_THRESHOLD + 1)}" in out, out
+    assert "METHOD None" in out, out
 
 
 def test_spawn_cannot_reimport_main_false_for_real_script(tmp_path, monkeypatch):
@@ -5396,6 +5461,198 @@ def test_bash_nested_chain_additive_shadowing_and_decoy_supersede_5563(tmp_path)
     )
     st_imports = {(e["source"], e["target"]) for e in standalone["edges"] if e.get("relation") == "imports_from"}
     assert ("lib_mid", "lib_lib_beta") in st_imports, st_imports
+
+
+def _bash_5574_theme(tmp_path, tool_body, env_body, *, env2_body=None):
+    (tmp_path / "bin").mkdir()
+    (tmp_path / "lib").mkdir()
+    (tmp_path / "other").mkdir()
+    tool = tmp_path / "bin" / "tool"
+    tool.write_text(
+        '#!/usr/bin/env bash\n'
+        'HERE="$(cd "$(dirname "$0")/.." && pwd)"\n' + tool_body,
+        encoding="utf-8",
+    )
+    files = [tool]
+    env = tmp_path / "lib" / "env.sh"
+    env.write_text(env_body, encoding="utf-8")
+    files.append(env)
+    if env2_body is not None:
+        env2 = tmp_path / "lib" / "env2.sh"
+        env2.write_text(env2_body, encoding="utf-8")
+        files.append(env2)
+    for d in ("lib", "other"):
+        greet = tmp_path / d / "greet.sh"
+        greet.write_text("greet() { echo hello; }\n", encoding="utf-8")
+        files.append(greet)
+    res = extract(files, root=tmp_path, cache_root=tmp_path / "c", parallel=False)
+    imports = {(e["source"], e["target"]) for e in res["edges"] if e.get("relation") == "imports_from"}
+    calls = {(e["source"], e["target"]) for e in res["edges"] if e.get("relation") == "calls"}
+    return imports, calls
+
+
+_ENV_SETS_ROOT_5574 = 'ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"\n'
+
+
+def test_bash_var_set_by_a_file_the_script_loads_resolves_5574(tmp_path):
+    """#5574: a script loads env.sh, which sets ROOT, then loads "$ROOT/lib/greet.sh"."""
+    imports, calls = _bash_5574_theme(
+        tmp_path,
+        '. "$HERE/lib/env.sh"\n. "$ROOT/lib/greet.sh"\ngreet\n',
+        _ENV_SETS_ROOT_5574,
+    )
+    assert ("bin_tool", "lib_env") in imports, imports
+    assert ("bin_tool", "lib_greet") in imports, imports
+    assert ("bin_tool__entry", "lib_greet_greet") in calls, calls
+    assert not any(t == "other_greet" for _, t in imports), imports
+
+
+def test_bash_var_from_a_loaded_file_only_counts_after_the_load_5574(tmp_path):
+    """A source line before the load cannot see what the loaded file sets."""
+    imports, _ = _bash_5574_theme(
+        tmp_path,
+        '. "$ROOT/lib/greet.sh"\n. "$HERE/lib/env.sh"\n',
+        _ENV_SETS_ROOT_5574,
+    )
+    assert ("bin_tool", "lib_env") in imports, imports
+    assert not any(t in ("lib_greet", "other_greet") for _, t in imports), imports
+
+
+@pytest.mark.parametrize("env_body", [
+    "if true; then\n  " + _ENV_SETS_ROOT_5574 + "fi\n",
+    "setup() {\n  " + _ENV_SETS_ROOT_5574 + "}\n",
+    _ENV_SETS_ROOT_5574 + 'if [ -n "$X" ]; then ROOT="$X"; fi\n',
+], ids=["in-branch", "in-function", "reassigned-in-branch"])
+def test_bash_var_set_conditionally_by_a_loaded_file_stays_unresolved_5574(tmp_path, env_body):
+    """An assignment in a branch or a function may not have run: fail closed."""
+    imports, _ = _bash_5574_theme(
+        tmp_path, '. "$HERE/lib/env.sh"\n. "$ROOT/lib/greet.sh"\n', env_body,
+    )
+    assert not any(t in ("lib_greet", "other_greet") for _, t in imports), imports
+
+
+def test_bash_the_last_loaded_file_to_set_a_var_wins_5574(tmp_path):
+    """Two loads set ROOT: the later one decides."""
+    imports, _ = _bash_5574_theme(
+        tmp_path,
+        '. "$HERE/lib/env.sh"\n. "$HERE/lib/env2.sh"\n. "$ROOT/greet.sh"\n',
+        _ENV_SETS_ROOT_5574,
+        env2_body='ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/other"\n',
+    )
+    assert ("bin_tool", "other_greet") in imports, imports
+    assert ("bin_tool", "lib_greet") not in imports, imports
+
+
+def test_bash_a_load_earlier_on_the_same_line_sets_the_var_5574(tmp_path):
+    """`. env.sh; . "$ROOT/..."` on one line: env.sh runs first, so ROOT is set."""
+    imports, _ = _bash_5574_theme(
+        tmp_path,
+        '. "$HERE/lib/env.sh"; . "$ROOT/lib/greet.sh"\n',
+        _ENV_SETS_ROOT_5574,
+    )
+    assert ("bin_tool", "lib_greet") in imports, imports
+    assert ("bin_tool", "other_greet") not in imports, imports
+
+
+def test_bash_a_load_later_on_the_same_line_does_not_set_the_var_5574(tmp_path):
+    """`. "$ROOT/..."; . env.sh` on one line: the site runs before env.sh."""
+    imports, _ = _bash_5574_theme(
+        tmp_path,
+        '. "$ROOT/lib/greet.sh"; . "$HERE/lib/env.sh"\n',
+        _ENV_SETS_ROOT_5574,
+    )
+    assert ("bin_tool", "lib_env") in imports, imports
+    assert not any(t in ("lib_greet", "other_greet") for _, t in imports), imports
+
+
+def test_bash_the_later_of_two_loads_on_one_line_wins_5574(tmp_path):
+    """`. env.sh; . env2.sh` on one line: env2.sh runs last and decides ROOT."""
+    imports, _ = _bash_5574_theme(
+        tmp_path,
+        '. "$HERE/lib/env.sh"; . "$HERE/lib/env2.sh"\n. "$ROOT/greet.sh"\n',
+        _ENV_SETS_ROOT_5574,
+        env2_body='ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/other"\n',
+    )
+    assert ("bin_tool", "other_greet") in imports, imports
+    assert ("bin_tool", "lib_greet") not in imports, imports
+
+
+def test_bash_a_later_load_with_an_unknown_value_blocks_the_var_5574(tmp_path):
+    """A later load sets ROOT to a value we cannot know: no edge, not env.sh's."""
+    imports, _ = _bash_5574_theme(
+        tmp_path,
+        '. "$HERE/lib/env.sh"\n. "$HERE/lib/env2.sh"\n. "$ROOT/lib/greet.sh"\n',
+        _ENV_SETS_ROOT_5574,
+        env2_body='ROOT="$RUNTIME_ROOT"\n',
+    )
+    assert not any(t in ("lib_greet", "other_greet") for _, t in imports), imports
+
+
+def test_bash_loaded_file_var_overrides_the_loaders_value_5574(tmp_path):
+    """bin/tool passes ROOT=other to lib/mid.sh, which then loads env.sh that
+    resets ROOT to lib/: mid's next "$ROOT/greet.sh" is lib/greet.sh (#5574),
+    not the loader's other/greet.sh (#5563)."""
+    (tmp_path / "bin").mkdir()
+    (tmp_path / "lib").mkdir()
+    (tmp_path / "other").mkdir()
+    tool = tmp_path / "bin" / "tool"
+    tool.write_text(
+        '#!/usr/bin/env bash\n'
+        'ROOT="$(cd "$(dirname "$0")/.." && pwd)/other"\n'
+        '. "$ROOT/../lib/mid.sh"\n',
+        encoding="utf-8",
+    )
+    mid = tmp_path / "lib" / "mid.sh"
+    mid.write_text('. "$ROOT/../lib/env.sh"\n. "$ROOT/greet.sh"\n', encoding="utf-8")
+    env = tmp_path / "lib" / "env.sh"
+    env.write_text('ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"\n', encoding="utf-8")
+    files = [tool, mid, env]
+    for d in ("lib", "other"):
+        greet = tmp_path / d / "greet.sh"
+        greet.write_text("greet() { :; }\n", encoding="utf-8")
+        files.append(greet)
+    res = extract(files, root=tmp_path, cache_root=tmp_path / "c", parallel=False)
+    imports = {(e["source"], e["target"]) for e in res["edges"] if e.get("relation") == "imports_from"}
+    assert ("bin_tool", "lib_mid") in imports, imports
+    assert ("lib_mid", "lib_env") in imports, imports
+    assert ("lib_mid", "lib_greet") in imports, imports
+    assert ("lib_mid", "other_greet") not in imports, imports
+
+
+@pytest.mark.parametrize("tool_body", [
+    'if [ -f "$HERE/lib/env.sh" ]; then . "$HERE/lib/env.sh"; fi\n. "$ROOT/lib/greet.sh"\n',
+    '[ -f "$HERE/lib/env.sh" ] && . "$HERE/lib/env.sh"\n. "$ROOT/lib/greet.sh"\n',
+    'while false; do . "$HERE/lib/env.sh"; done\n. "$ROOT/lib/greet.sh"\n',
+], ids=["if", "and-list", "loop"])
+def test_bash_a_conditional_load_does_not_set_vars_5574(tmp_path, tool_body):
+    """A load that may not run cannot decide what a later source sees."""
+    imports, _ = _bash_5574_theme(tmp_path, tool_body, _ENV_SETS_ROOT_5574)
+    assert not any(t in ("lib_greet", "other_greet") for _, t in imports), imports
+
+
+@pytest.mark.parametrize("unset_line", [
+    'if [ -n "$X" ]; then unset ROOT; fi\n',
+    '[ -n "$X" ] && unset ROOT\n',
+    'reset() { unset ROOT; }\n',
+], ids=["if", "and-list", "in-function"])
+def test_bash_a_conditional_unset_in_a_loaded_file_blocks_the_var_5574(tmp_path, unset_line):
+    """ROOT may be unset when env.sh returns, so its earlier value is not known."""
+    imports, _ = _bash_5574_theme(
+        tmp_path,
+        '. "$HERE/lib/env.sh"\n. "$ROOT/lib/greet.sh"\n',
+        _ENV_SETS_ROOT_5574 + unset_line,
+    )
+    assert not any(t in ("lib_greet", "other_greet") for _, t in imports), imports
+
+
+def test_bash_a_load_inside_a_function_does_not_set_vars_by_line_5574(tmp_path):
+    """A source in a function body runs when the function is called, not on its line."""
+    imports, _ = _bash_5574_theme(
+        tmp_path,
+        'load_env() { . "$HERE/lib/env.sh"; }\n. "$ROOT/lib/greet.sh"\nload_env\n',
+        _ENV_SETS_ROOT_5574,
+    )
+    assert not any(t in ("lib_greet", "other_greet") for _, t in imports), imports
 
 
 def test_bash_caller_var_fail_closed_and_cache_portability_5563(tmp_path):

@@ -240,6 +240,88 @@ def _merge_changed_paths(*sources: "list[Path] | None") -> list[Path]:
     return out
 
 
+def _salted_stub_holders(
+    stored_nodes: list[dict],
+    stored_edges: list[dict],
+    identity: "Callable[[str], str | None]",
+    root: Path,
+) -> "dict[str, set[str]]":
+    """Bare id -> the files that hold a path-salted sourceless stub of it.
+
+    A type no file defines (Swift ``Int``, Scala ``String``) is a sourceless
+    stub. When two files of one batch reference it, extract() salts a copy per
+    file: ``a_swift_int``, ``b_swift_int``. The stored stub has no
+    ``source_file`` (and its ``origin_file`` hint is not persisted), so its
+    owner is read from its edges: a salted copy is referenced from one file
+    only, its id starts with that file's ``make_id(<path>)`` prefix, and the
+    rest of the id is the id of its label. The label check keeps out a bare
+    stub whose own name merely starts like the path (a type ``A_Swift_Int``
+    in ``A.swift``). Anything else is not a salted stub and is left out.
+    """
+    from graphify.ids import make_id
+
+    stubs = {
+        node["id"]: node.get("label") for node in stored_nodes
+        if isinstance(node.get("id"), str) and node["id"] and not node.get("source_file")
+    }
+    if not stubs:
+        return {}
+    referrers: dict[str, set[str]] = {}
+    for edge in stored_edges:
+        source_file = edge.get("source_file")
+        if not isinstance(source_file, str) or not source_file:
+            continue
+        for end in (edge.get("target"), edge.get("source")):
+            if isinstance(end, str) and end in stubs:
+                referrers.setdefault(end, set()).add(source_file)
+
+    owners: dict[str, "tuple[str, str] | None"] = {}
+    holders: dict[str, set[str]] = {}
+    for nid, files in referrers.items():
+        if len(files) != 1:
+            continue
+        raw = next(iter(files))
+        if raw not in owners:
+            owner = None
+            source = identity(raw)
+            if source:
+                try:
+                    rel = Path(os.path.abspath(source)).relative_to(root)
+                except ValueError:
+                    rel = None
+                if rel is not None:
+                    owner = (source, make_id(rel.as_posix()) + "_")
+            owners[raw] = owner
+        owner = owners[raw]
+        if owner is None:
+            continue
+        source, prefix = owner
+        if not nid.startswith(prefix) or len(nid) == len(prefix):
+            continue
+        bare = nid[len(prefix):]
+        label = stubs[nid]
+        if isinstance(label, str) and make_id(label) == bare:
+            holders.setdefault(bare, set()).add(source)
+    return holders
+
+
+def _context_salted_stub_ids(
+    stored_nodes: list[dict],
+    stored_edges: list[dict],
+    identity: "Callable[[str], str | None]",
+    root: Path,
+    live: "set[str | None]",
+) -> "set[str]":
+    """Bare stub ids a live file outside this run's batch already holds salted.
+
+    A re-extracted file that references the same type must salt its copy too,
+    as a full build would: the collision is with a file the batch does not
+    contain. ``live`` holds the identities of the unchanged, still-scanned files.
+    """
+    holders = _salted_stub_holders(stored_nodes, stored_edges, identity, root)
+    return {bare for bare, files in holders.items() if files & live}
+
+
 def _id_collision_partners(
     targets: list[Path],
     deleted: "set[str]",
@@ -248,6 +330,7 @@ def _id_collision_partners(
     identity: "Callable[[str], str | None]",
     root: Path,
     exclude: "set[Path]",
+    stored_edges: "list[dict] | None" = None,
 ) -> list[Path]:
     """Corpus files that must be re-extracted together with ``targets``.
 
@@ -264,15 +347,28 @@ def _id_collision_partners(
     id a target's or deleted file's salted node also carries. The second is
     repeated until no new file joins, because a partner can collide with yet
     another file on a different id.
+
+    A salted sourceless stub (``stored_edges`` given) needs no such partner
+    while another unchanged file holds it: extract() is told the id is taken
+    (``_context_salted_stub_ids``). Only the last other holder is joined, when a
+    target or deleted file shared the stub with exactly one unchanged file:
+    that file returns to the bare id if it ends up the only one referencing it.
     """
     from graphify.extract import _file_node_id
     from graphify.ids import make_id
 
+    # The corpus scan and the stored sources ask for the same paths, and
+    # pathlib's relative_to walks every parent of root, so each is resolved once.
+    rels: dict[str, Path | None] = {}
+
     def _rel(path: str | Path) -> "Path | None":
-        try:
-            return Path(os.path.abspath(path)).relative_to(root)
-        except ValueError:
-            return None
+        key = os.fspath(path)
+        if key not in rels:
+            try:
+                rels[key] = Path(os.path.abspath(key)).relative_to(root)
+            except ValueError:
+                rels[key] = None
+        return rels[key]
 
     corpus: dict[str, Path] = {}
     for path in code_files:
@@ -280,24 +376,39 @@ def _id_collision_partners(
         if absolute not in exclude and absolute.is_file():
             corpus[absolute.as_posix()] = absolute
 
-    # Salted nodes per stored source: (source identity, bare id).
+    # Salted nodes per stored source: (source identity, bare id). A source
+    # holds many nodes, so its salt prefix is derived once, not per node.
     salted: list[tuple[str, str]] = []
+    prefixes: dict[str, str | None] = {}
     for node in stored_nodes:
         nid = node.get("id")
         source = identity(node.get("source_file") or "")
-        rel = _rel(source) if source else None
-        if not isinstance(nid, str) or rel is None:
+        if not isinstance(nid, str) or not source:
             continue
-        prefix = make_id(rel.as_posix()) + "_"
-        if nid.startswith(prefix) and len(nid) > len(prefix):
+        if source not in prefixes:
+            rel = _rel(source)
+            prefixes[source] = None if rel is None else make_id(rel.as_posix()) + "_"
+        prefix = prefixes[source]
+        if prefix is not None and nid.startswith(prefix) and len(nid) > len(prefix):
             salted.append((source, nid[len(prefix):]))
 
     group = {Path(os.path.abspath(p)).as_posix() for p in targets} | set(deleted)
     stems = {_file_node_id(r) for r in map(_rel, group) if r is not None}
-    for key, absolute in corpus.items():
-        rel = _rel(absolute)
+    for key in corpus:
+        rel = _rel(key)
         if rel is not None and _file_node_id(rel) in stems:
             group.add(key)
+
+    if stored_edges:
+        changed = set(group)
+        for bare, files in sorted(
+            _salted_stub_holders(stored_nodes, stored_edges, identity, root).items()
+        ):
+            if not files & changed:
+                continue
+            others = sorted(f for f in files - changed if f in corpus)
+            if len(others) == 1:
+                group.add(others[0])
 
     while True:
         bare = {raw for source, raw in salted if source in group}
@@ -405,6 +516,13 @@ def _added_import_partners(
     not say whether they stand for an external package or a missing project
     file, so a same-named package can still widen the run: that only costs a
     re-extraction, never a wrong edge.
+
+    A Rust `use crate::m::f;` placeholders on the ITEM it binds (`f`, the name
+    later calls in the file reference), not the module (`m`), so an added
+    `m.rs` never satisfies the id check above (#5725). Such an edge carries
+    its own path segments in `_rust_use_module_path` regardless of what its
+    target id is; an edge whose segments name an added file's module, between
+    the path's root and its final (item) segment, widens the run the same way.
     """
     from graphify.build import _is_ast_tier
     from graphify.ids import make_id
@@ -449,12 +567,21 @@ def _added_import_partners(
         nid for nid in placeholders
         if any(nid == name or nid.endswith(f"_{name}") for name in names)
     }
-    if not waiting:
-        return []
 
     partners: set[str] = set()
     for edge in stored_edges:
-        if edge.get("target") not in waiting or not _is_ast_tier(edge):
+        if not _is_ast_tier(edge):
+            continue
+        target = edge.get("target")
+        hit = target in waiting
+        if not hit and target in placeholders:
+            path_info = edge.get("_rust_use_module_path")
+            segments = path_info.get("segments") if isinstance(path_info, dict) else None
+            if isinstance(segments, list) and len(segments) > 2:
+                hit = any(
+                    make_id(str(segment)) in names for segment in segments[1:-1]
+                )
+        if not hit:
             continue
         owner = identity(str(edge.get("source_file"))) if edge.get("source_file") else None
         if owner and owner not in have and owner in corpus:
@@ -465,10 +592,14 @@ def _added_import_partners(
 _BARREL_IMPORT_RELATIONS = frozenset({"imports", "imports_from", "re_exports"})
 
 # `export * from`, `export * as ns from`, `export { a, b as c } from`,
-# `export type { T } from`. Over-matching (e.g. inside a comment) only widens
-# the re-extraction; it never adds an edge.
+# `export type { T } from`, with whitespace or comments between the tokens.
+# Over-matching (e.g. inside a comment) only widens the re-extraction; it
+# never adds an edge.
+_JS_GAP = r"(?:\s|/\*[\s\S]*?\*/|//[^\n]*)*"
 _JS_REEXPORT_RE = re.compile(
-    r"\bexport\s+(?:type\s+)?(?:\*(?:\s*as\s+[\w$]+)?|\{[^}]*\})\s*from\s*['\"]"
+    rf"\bexport{_JS_GAP}(?:type\b{_JS_GAP})?"
+    rf"(?:\*{_JS_GAP}(?:as\b{_JS_GAP}[\w$]+{_JS_GAP})?|\{{[^}}]*\}}{_JS_GAP})"
+    rf"from{_JS_GAP}['\"]"
 )
 
 
@@ -505,8 +636,14 @@ def _js_barrel_importers(
     """
     from graphify.extractors.models import _JS_CACHE_BYPASS_SUFFIXES
 
+    # Asked once per stored edge, so answered once per source file.
+    js_sources: dict[str, bool] = {}
+
     def _is_js(source: str) -> bool:
-        return Path(source).suffix.lower() in _JS_CACHE_BYPASS_SUFFIXES
+        js = js_sources.get(source)
+        if js is None:
+            js = js_sources[source] = Path(source).suffix.lower() in _JS_CACHE_BYPASS_SUFFIXES
+        return js
 
     corpus: dict[str, Path] = {}
     for path in code_files:
@@ -557,6 +694,198 @@ def _js_barrel_importers(
     return [corpus[key] for key in sorted(found - have) if key in corpus]
 
 
+def _js_module_keys(source: str) -> set[str]:
+    """Import paths a JS/TS file answers to, without the extension.
+
+    ``lib/m.ts`` answers ``./lib/m``; ``lib/index.ts`` also answers ``./lib``;
+    ``api.d.ts`` answers ``./api``.
+    """
+    path = Path(source)
+    stem = path.stem
+    if stem.lower().endswith(".d"):
+        stem = stem[:-2]
+    keys = {(path.parent / stem).as_posix()}
+    if stem == "index":
+        keys.add(path.parent.as_posix())
+    return keys
+
+
+def _js_shadowed_importers(
+    targets: list[Path],
+    code_files: list[Path],
+    stored_nodes: list[dict],
+    stored_edges: list[dict],
+    identity: "Callable[[str], str | None]",
+    exclude: "set[Path]",
+) -> list[Path]:
+    """Unchanged JS/TS files whose import an added file now resolves instead.
+
+    ``./index`` resolves to ``index.js`` until ``index.ts`` is added next to it,
+    and ``./lib`` to ``lib/index.ts`` until ``lib.ts`` is added, since a file
+    with a higher-precedence extension (and a file over a directory index)
+    wins. The importer is unchanged and kept its edges to the old target, so it
+    is re-extracted when an added JS/TS file answers to the same import path as
+    a file it imports. Matching on the path can over-select (an import spelled
+    with an explicit extension); that only costs a re-extraction.
+    """
+    from graphify.extractors.models import _JS_CACHE_BYPASS_SUFFIXES
+
+    def _is_js(source: str) -> bool:
+        return Path(source).suffix.lower() in _JS_CACHE_BYPASS_SUFFIXES
+
+    corpus: dict[str, Path] = {}
+    for path in code_files:
+        absolute = Path(os.path.abspath(path))
+        if absolute in exclude or not absolute.is_file():
+            continue
+        key = identity(str(absolute))
+        if key:
+            corpus[key] = absolute
+
+    node_source: dict[str, str] = {}
+    for node in stored_nodes:
+        nid = node.get("id")
+        source = identity(str(node.get("source_file"))) if node.get("source_file") else None
+        if isinstance(nid, str) and source:
+            node_source[nid] = source
+    stored_sources = set(node_source.values())
+
+    have = {key for p in targets if (key := identity(str(p)))}
+    added_keys: set[str] = set()
+    for source in have - stored_sources:
+        if _is_js(source):
+            added_keys |= _js_module_keys(source)
+    if not added_keys:
+        return []
+
+    partners: set[str] = set()
+    for edge in stored_edges:
+        if edge.get("relation") not in _BARREL_IMPORT_RELATIONS:
+            continue
+        owner = identity(str(edge.get("source_file"))) if edge.get("source_file") else None
+        if not owner or owner in have or owner not in corpus or not _is_js(owner):
+            continue
+        target_id = edge.get("target")
+        target = node_source.get(target_id) if isinstance(target_id, str) else None
+        if target and target != owner and _is_js(target) and _js_module_keys(target) & added_keys:
+            partners.add(owner)
+    return [corpus[key] for key in sorted(partners)]
+
+
+_PY_SHADOW_SUFFIXES = frozenset({".py", ".pyi"})
+_PY_IMPORT_STMT_RE = re.compile(r"(?:^|\n)\s*(?:from\b|import\b)")
+
+
+def _has_py_import(source: str) -> bool:
+    try:
+        text = Path(source).read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return False
+    return _PY_IMPORT_STMT_RE.search(text) is not None
+
+
+def _py_shadowed_targets(source: str) -> tuple[set[str], set[str]]:
+    """Existing Python files whose importers may re-resolve when ``source`` is added.
+
+    Returns ``(shadowed_targets, enclosing_inits)`` as POSIX paths in the same
+    coordinate space as ``source``:
+    - ``pkg/mod.py`` (or ``.pyi``): importers of ``pkg/__init__.py``/``.pyi``
+      (``from pkg import mod``, ``from . import mod``) and any sibling ``.py``/``.pyi``.
+    - ``pkg/sub/__init__.py`` (or ``.pyi``): importers of parent
+      ``pkg/__init__.py``/``.pyi`` (``from pkg import sub``), sibling module
+      ``pkg/sub.py``/``.pyi`` shadowed by the new package, and sibling ``__init__.py``/``.pyi``.
+    ``enclosing_inits`` are also checked directly because a package ``__init__.py``
+    containing ``from . import mod`` holds no self-import edge in the stored graph.
+    """
+    path = Path(source)
+    stem = path.stem
+    targets: set[str] = set()
+    enclosing_inits: set[str] = set()
+
+    if stem == "__init__":
+        pkg_dir = path.parent
+        for suffix in _PY_SHADOW_SUFFIXES:
+            sibling_init = (pkg_dir / f"__init__{suffix}").as_posix()
+            if sibling_init != source:
+                targets.add(sibling_init)
+        if pkg_dir.name and pkg_dir.parent != pkg_dir:
+            parent_dir = pkg_dir.parent
+            for suffix in _PY_SHADOW_SUFFIXES:
+                targets.add((parent_dir / f"{pkg_dir.name}{suffix}").as_posix())
+                parent_init = (parent_dir / f"__init__{suffix}").as_posix()
+                targets.add(parent_init)
+                enclosing_inits.add(parent_init)
+    else:
+        for suffix in _PY_SHADOW_SUFFIXES:
+            sibling = path.with_suffix(suffix).as_posix()
+            if sibling != source:
+                targets.add(sibling)
+            parent_init = (path.parent / f"__init__{suffix}").as_posix()
+            targets.add(parent_init)
+            enclosing_inits.add(parent_init)
+
+    return targets, enclosing_inits
+
+
+def _py_shadowed_importers(
+    targets: list[Path],
+    code_files: list[Path],
+    stored_nodes: list[dict],
+    stored_edges: list[dict],
+    identity: "Callable[[str], str | None]",
+    exclude: "set[Path]",
+) -> list[Path]:
+    """Unchanged Python files whose import can now bind to an added module or package."""
+    def _is_py(source: str) -> bool:
+        return Path(source).suffix.lower() in _PY_SHADOW_SUFFIXES
+
+    corpus: dict[str, Path] = {}
+    for path in code_files:
+        absolute = Path(os.path.abspath(path))
+        if absolute in exclude or not absolute.is_file():
+            continue
+        key = identity(str(absolute))
+        if key:
+            corpus[key] = absolute
+
+    node_source: dict[str, str] = {}
+    for node in stored_nodes:
+        nid = node.get("id")
+        source = identity(str(node.get("source_file"))) if node.get("source_file") else None
+        if isinstance(nid, str) and source:
+            node_source[nid] = source
+    stored_sources = set(node_source.values())
+
+    have = {key for p in targets if (key := identity(str(p)))}
+    shadowed_targets: set[str] = set()
+    enclosing_inits: set[str] = set()
+    for source in have - stored_sources:
+        if _is_py(source):
+            t_set, init_set = _py_shadowed_targets(source)
+            shadowed_targets |= t_set
+            enclosing_inits |= init_set
+    if not shadowed_targets:
+        return []
+
+    partners: set[str] = set()
+    for edge in stored_edges:
+        if edge.get("relation") not in _BARREL_IMPORT_RELATIONS:
+            continue
+        owner = identity(str(edge.get("source_file"))) if edge.get("source_file") else None
+        if not owner or owner in have or owner not in corpus or not _is_py(owner):
+            continue
+        target_id = edge.get("target")
+        target = node_source.get(target_id) if isinstance(target_id, str) else None
+        if target and target != owner and target in shadowed_targets:
+            partners.add(owner)
+
+    for init_key in enclosing_inits:
+        if init_key not in have and init_key in corpus and _has_py_import(str(corpus[init_key])):
+            partners.add(init_key)
+
+    return [corpus[key] for key in sorted(partners)]
+
+
 def _incremental_partners(
     targets: list[Path],
     deleted: "set[str]",
@@ -570,14 +899,16 @@ def _incremental_partners(
 
     Chained widening: id-collision partners first, then the importers of any
     deleted or graph-only file (``includes`` partials too), then the importers
-    waiting on a placeholder an added file may satisfy, then the JS/TS
-    importers of any barrel among the widened set, so a barrel's colliding
-    sibling and a deleted partial's importers are both followed.
+    waiting on a placeholder an added file may satisfy, then the JS/TS and
+    Python importers whose import an added file now resolves or shadows
+    (including package ``__init__.py`` submodules), then the JS/TS importers of
+    any barrel among the widened set, so a barrel's colliding sibling and a
+    deleted partial's importers are both followed.
     """
     nodes = stored_graph.get("nodes", [])
     edges = stored_graph.get("links", stored_graph.get("edges", []))
     collision = _id_collision_partners(
-        targets, deleted, code_files, nodes, identity, root, exclude,
+        targets, deleted, code_files, nodes, identity, root, exclude, edges,
     )
     widened = targets + collision
     deleted_importers = _deleted_import_partners(
@@ -588,12 +919,20 @@ def _incremental_partners(
         widened, code_files, nodes, edges, identity, exclude,
     )
     widened = widened + added_importers
+    shadowed = _js_shadowed_importers(
+        widened, code_files, nodes, edges, identity, exclude,
+    )
+    widened = widened + shadowed
+    py_shadowed = _py_shadowed_importers(
+        widened, code_files, nodes, edges, identity, exclude,
+    )
+    widened = widened + py_shadowed
     barrel = _js_barrel_importers(
         widened, deleted, code_files, nodes, edges, identity, exclude,
     )
     seen = {Path(os.path.abspath(p)).as_posix() for p in targets}
     out: list[Path] = []
-    for p in (*collision, *deleted_importers, *added_importers, *barrel):
+    for p in (*collision, *deleted_importers, *added_importers, *shadowed, *py_shadowed, *barrel):
         key = Path(os.path.abspath(p)).as_posix()
         if key not in seen:
             seen.add(key)
@@ -3325,6 +3664,13 @@ def _rebuild_code_inner(
         # their original ownership in the existing graph.
         resolution_context_nodes: list[dict] = []
         resolution_context_edges: list[dict] = []
+        # Sourceless stub ids an unchanged file holds salted with its path: a
+        # re-extracted file referencing the same type salts its copy as well.
+        resolution_context_stub_ids: set[str] = set()
+        # Unchanged files re-extracted only because a neighbour changed. Their
+        # AST cache entry replays how their imports resolved before the change,
+        # so they are parsed again rather than served from it.
+        neighbour_partners: list[Path] = []
         if changed_paths is not None and existing_graph.exists():
             try:
                 check_graph_file_size_cap(existing_graph)
@@ -3342,7 +3688,7 @@ def _rebuild_code_inner(
                     available_paths=code_files,
                     changed_paths=[Path(p) for p in deleted_source_identities],
                 )
-                extract_targets = extract_targets + _incremental_partners(
+                neighbour_partners = _incremental_partners(
                     extract_targets,
                     deleted_source_identities,
                     code_files,
@@ -3351,7 +3697,8 @@ def _rebuild_code_inner(
                     Path(watch_root).resolve(),
                     {Path(os.path.abspath(p)) for p in semantic_doc_files},
                 )
-                extract_targets = extract_targets + _deleted_import_partners(
+                extract_targets = extract_targets + neighbour_partners
+                deleted_partners = _deleted_import_partners(
                     extract_targets,
                     deleted_source_identities,
                     code_files,
@@ -3360,6 +3707,8 @@ def _rebuild_code_inner(
                     lambda sf: ctx_paths.absolute_identity(sf, project_root) if sf else None,
                     {Path(os.path.abspath(p)) for p in semantic_doc_files},
                 )
+                extract_targets = extract_targets + deleted_partners
+                neighbour_partners = neighbour_partners + deleted_partners
                 ctx_live = {
                     ctx_paths.absolute_identity(str(p), project_root) for p in code_files
                 }
@@ -3368,6 +3717,13 @@ def _rebuild_code_inner(
                 }
                 ctx_live -= deleted_source_identities
                 ctx_live.discard(None)
+                resolution_context_stub_ids = _context_salted_stub_ids(
+                    ctx_graph.get("nodes", []),
+                    ctx_graph.get("links", ctx_graph.get("edges", [])),
+                    lambda sf: ctx_paths.absolute_identity(sf, project_root) if sf else None,
+                    Path(watch_root).resolve(),
+                    ctx_live,
+                )
                 for node in ctx_graph.get("nodes", []):
                     if not node.get("id") or not _is_ast_tier(node):
                         continue
@@ -3437,6 +3793,13 @@ def _rebuild_code_inner(
                                 "min_arity",
                                 "variadic",
                                 "signature",
+                                # VB cross-file call resolution (#4570): a unchanged
+                                # type keeps its owner, namespace and overload
+                                # arities, and a C# type its namespace.
+                                "owner",
+                                "full_name",
+                                "accepted_arities",
+                                "namespace",
                             )
                             if key in metadata
                         }
@@ -3504,6 +3867,7 @@ def _rebuild_code_inner(
                 # (pre-#2406 behavior). Reconcile below still fails closed on it.
                 resolution_context_nodes = []
                 resolution_context_edges = []
+                resolution_context_stub_ids = set()
 
         commit = _git_head(cwd=watch_root)
         result = extract(
@@ -3511,6 +3875,8 @@ def _rebuild_code_inner(
             cache_root=watch_root,
             resolution_context_nodes=resolution_context_nodes or None,
             resolution_context_edges=resolution_context_edges or None,
+            resolution_context_stub_ids=resolution_context_stub_ids or None,
+            refresh_paths=neighbour_partners or None,
         ) if extract_targets else {
             "nodes": [], "edges": [], "hyperedges": [],
             "input_tokens": 0, "output_tokens": 0,

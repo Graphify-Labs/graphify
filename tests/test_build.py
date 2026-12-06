@@ -1119,6 +1119,48 @@ def test_build_from_json_unambiguous_old_stem_alias_still_resolves(tmp_path):
     assert G.has_edge("dev_poker_server", "dev_monitoring_utility")
 
 
+@pytest.mark.parametrize("writer", ["raw", "clustered"])
+@pytest.mark.parametrize("directory", ["", "src/"], ids=["normalized-id", "legacy-alias"])
+def test_stylesheet_reference_does_not_bind_to_a_source_node(writer, directory):
+    from graphify.build import finalize_raw_graph_endpoints
+    from graphify.ids import STYLESHEET_REFERENCE_PREFIX, normalize_id
+
+    reference = STYLESHEET_REFERENCE_PREFIX + "card.css"
+    stem = normalize_id(reference)
+    collision = f"{directory}{stem}.ts"
+    extraction = {
+        "nodes": [
+            {"id": "page", "label": "page.ts", "file_type": "code", "source_file": "page.ts"},
+            {
+                "id": normalize_id(directory + stem),
+                "label": f"{stem}.ts",
+                "file_type": "code",
+                "source_file": collision,
+            },
+        ],
+        "edges": [
+            {
+                "source": "page",
+                "target": reference,
+                "relation": "imports_from",
+                "confidence": "EXTRACTED",
+                "source_file": "page.ts",
+            },
+        ],
+    }
+    if writer == "raw":
+        finalize_raw_graph_endpoints(extraction)
+    else:
+        graph = build_from_json(extraction, directed=True)
+        extraction = json_graph.node_link_data(graph, edges="edges")
+
+    (edge,) = extraction["edges"]
+    nodes = {node["id"]: node for node in extraction["nodes"]}
+    assert edge["target"] == reference
+    assert nodes[reference]["source_file"] == ""
+    assert nodes[reference]["external"] is True
+
+
 def test_build_from_json_unambiguous_old_stem_alias_still_needs_language_match(tmp_path):
     """#4941: an unambiguous old-stem alias is not enough on its own — the
     candidate must also be in the SAME language family as the edge naming it.
