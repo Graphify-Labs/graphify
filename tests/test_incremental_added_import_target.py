@@ -88,6 +88,13 @@ _CASES = {
         },
         {"p/p.go": "package p\n\nfunc P() int { return 1 }\n"},
     ),
+    "rust": (
+        # A plain `use crate::m::f;` placeholders on the ITEM it binds (`f`,
+        # the name `main` later calls), not the module (`m`), so the added
+        # file's own module name never appears in the placeholder's id (#5725).
+        {"src/main.rs": "mod m;\nuse crate::m::f;\nfn main() { f(); }\n"},
+        {"src/m.rs": "pub fn f() {}\n"},
+    ),
 }
 
 

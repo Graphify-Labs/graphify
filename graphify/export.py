@@ -1555,7 +1555,12 @@ def to_canvas(
     # Generate edges - only between nodes both in canvas, cap at 200 highest-weight
     all_edges_weighted: list[tuple[float, str, str, str]] = []
     for u, v, edata in G.edges(data=True):
-        u, v = edata.get("_src", u), edata.get("_tgt", v)
+        raw_src = edata.get("_src")
+        raw_tgt = edata.get("_tgt")
+        if raw_src is not None and raw_src != "":
+            u = raw_src
+        if raw_tgt is not None and raw_tgt != "":
+            v = raw_tgt
         if u in all_canvas_nodes and v in all_canvas_nodes:
             weight = _valid_canvas_weight(edata.get("weight", 1.0))
             relation = edata.get("relation") or ""

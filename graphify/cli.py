@@ -142,6 +142,13 @@ _DEFAULT_NUDGE_GRAPH = "graphify-out/graph.json"
 EXIT_AMBIGUOUS = 3
 EXIT_NOT_FOUND = 4
 
+# Terse `file:line` lookup subcommands handled by graphify/terse.py (dispatched
+# at the end of dispatch_command). Kept as a module constant so the dispatcher
+# and any future caller agree on the set.
+_TERSE_COMMANDS = frozenset(
+    {"def", "callers", "callees", "chain", "importers", "tests", "outline"}
+)
+
 
 def _nudge_for_out(nudge: str) -> str:
     """Name the effective graph.json in a hook-guard reminder (#4040).
@@ -2034,6 +2041,20 @@ def _reenter_main() -> None:
     main()
 
 
+def _resolve_viz_show_hulls(graph_json_path: Path, *, no_hulls: bool) -> bool | None:
+    if no_hulls:
+        return False
+    from graphify.rcfile import RC_FILENAME, load_graphifyrc
+
+    root = _graph_root_for(graph_json_path)
+    try:
+        rc_cfg = load_graphifyrc(root)
+    except (ValueError, OSError) as exc:
+        print(f"warning: ignoring project settings in {root / RC_FILENAME}: {exc}", file=sys.stderr)
+        return None
+    return rc_cfg.get("viz_hulls")
+
+
 def dispatch_command(cmd: str) -> None:
     if cmd == "provider":
         from graphify.llm import _custom_providers_path, BACKENDS
@@ -3305,7 +3326,7 @@ def dispatch_command(cmd: str) -> None:
                 label_batch_size = int(args[i_arg + 1]); label_batch_size_explicit = True; i_arg += 2
             elif a.startswith("--batch-size="):
                 label_batch_size = int(a.split("=", 1)[1]); label_batch_size_explicit = True; i_arg += 1
-            elif a in ("--no-viz", "--missing-only") or a.startswith("--min-community-size="):
+            elif a in ("--no-viz", "--no-hulls", "--missing-only") or a.startswith("--min-community-size="):
                 i_arg += 1
             elif a.startswith("--"):
                 i_arg += 1
@@ -3663,6 +3684,7 @@ def dispatch_command(cmd: str) -> None:
                         str(html_target),
                         community_labels=labels or None,
                         node_limit=viz_limit,
+                        show_hulls=_resolve_viz_show_hulls(graph_json, no_hulls="--no-hulls" in sys.argv),
                     )
                     if html_written:
                         _clear_html_stale_marker()
@@ -4133,7 +4155,7 @@ def dispatch_command(cmd: str) -> None:
         subcmd = sys.argv[2] if len(sys.argv) > 2 else ""
         if subcmd not in ("html", "callflow-html", "obsidian", "wiki", "svg", "graphml", "neo4j", "falkordb"):
             print("Usage: graphify export <format>", file=sys.stderr)
-            print("  html      [--graph PATH] [--labels PATH] [--node-limit N] [--no-viz]", file=sys.stderr)
+            print("  html      [--graph PATH] [--labels PATH] [--node-limit N] [--no-viz] [--no-hulls]", file=sys.stderr)
             print("  callflow-html [GRAPH|DIR] [--graph PATH] [--labels PATH] [--report PATH] [--sections PATH] [--output HTML]", file=sys.stderr)
             print("            [--lang auto|zh-CN|en] [--max-sections N] [--diagram-scale N]", file=sys.stderr)
             print("  obsidian  [--graph PATH] [--labels PATH] [--dir PATH]", file=sys.stderr)
@@ -4164,6 +4186,7 @@ def dispatch_command(cmd: str) -> None:
         analysis_path = Path(_GRAPHIFY_OUT) / ".graphify_analysis.json"
         node_limit = 5000
         no_viz = False
+        no_hulls = False
         obsidian_dir = Path(_GRAPHIFY_OUT) / "obsidian"
         # Shared push-connection settings for the graph-database sinks (neo4j,
         # falkordb), parsed from the generic --push/--user/--password flags below.
@@ -4224,6 +4247,8 @@ def dispatch_command(cmd: str) -> None:
                 node_limit = int(args[i + 1]); i += 2
             elif a == "--no-viz":
                 no_viz = True; i += 1
+            elif a == "--no-hulls":
+                no_hulls = True; i += 1
             elif a == "--dir" and i + 1 < len(args):
                 obsidian_dir = Path(args[i + 1]); i += 2
             elif a == "--push" and i + 1 < len(args):
@@ -4410,7 +4435,8 @@ def dispatch_command(cmd: str) -> None:
                 # path so the oversized graph still renders a usable artifact.
                 _effective_node_limit = 5000 if _over_cap else node_limit
                 _to_html(G, communities, str(out_dir / "graph.html"),
-                         community_labels=labels or None, node_limit=_effective_node_limit)
+                         community_labels=labels or None, node_limit=_effective_node_limit,
+                         show_hulls=_resolve_viz_show_hulls(graph_path, no_hulls=no_hulls))
                 if G.number_of_nodes() <= _effective_node_limit:
                     print(f"graph.html written - open in any browser, no server needed")
                 if _over_cap:
@@ -5311,7 +5337,10 @@ def dispatch_command(cmd: str) -> None:
                     # and edges match a full build. A source only the graph still
                     # names (absent from the manifest) is gone too, so its
                     # importers are widened like a deleted file's.
-                    from graphify.watch import _incremental_partners
+                    from graphify.watch import (
+                        _context_salted_stub_ids,
+                        _incremental_partners,
+                    )
                     _neighbour_partners = _incremental_partners(
                         list(code_files),
                         {
@@ -5332,6 +5361,18 @@ def dispatch_command(cmd: str) -> None:
                     if _neighbour_partners:
                         ast_kwargs["refresh_paths"] = _neighbour_partners
                     _ctx_live.difference_update(_ctx_identity(p) for p in code_files)
+                    # Sourceless stub ids an unchanged file holds salted with its
+                    # path: a re-extracted file referencing the same type salts
+                    # its copy as well, as a full build would.
+                    _ctx_stub_ids = _context_salted_stub_ids(
+                        saved_graph.get("nodes", []),
+                        saved_graph.get("links", saved_graph.get("edges", [])),
+                        _ctx_identity,
+                        _ctx_root,
+                        _ctx_live,
+                    )
+                    if _ctx_stub_ids:
+                        ast_kwargs["resolution_context_stub_ids"] = _ctx_stub_ids
                     for _node in saved_graph.get("nodes", []):
                         if not _node.get("id") or not _ctx_is_ast_tier(_node):
                             continue
@@ -5449,6 +5490,7 @@ def dispatch_command(cmd: str) -> None:
                         _ctx_edges.append(_ctx_edge)
                 except Exception:
                     _ctx_nodes, _ctx_edges = [], []
+                    ast_kwargs.pop("resolution_context_stub_ids", None)
                 # Only the context lists are needed; free the full parse.
                 saved_graph = None
                 if _ctx_nodes:
@@ -6560,6 +6602,14 @@ def dispatch_command(cmd: str) -> None:
         from graphify.paths import write_json_atomic as _wja
         _wja(out_path2, merged2, ensure_ascii=False)
         print(f"Merged: {len(merged2['nodes'])} nodes, {len(merged2['edges'])} edges")
+
+    elif cmd in _TERSE_COMMANDS:
+        # Terse `file:line` lookups (def/callers/callees/chain/importers/tests/
+        # outline): a token-cheap alternative to `query` for precise structural
+        # answers. Reads graph.json only; `callers` additionally cross-checks rg
+        # because the graph under-reports call sites. See graphify/terse.py.
+        from graphify.terse import dispatch_terse
+        sys.exit(dispatch_terse(cmd, sys.argv[2:]))
 
     elif Path(cmd).exists() or cmd in (".", "..") or cmd.startswith(("./", "../", "/", "~")):
         # User ran `graphify <path>` directly — treat as `graphify extract <path>`.

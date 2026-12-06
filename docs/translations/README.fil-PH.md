@@ -427,7 +427,7 @@ graphify prs --triage              # AI ranks your review queue (uses whatever b
 graphify prs --conflicts           # PRs sharing graph subsystems: merge-order risk
 ```
 
-Tingnan ang [buong command reference](#full-command-reference) sa ibaba.
+Tingnan ang [buong command reference](#buong-command-reference) sa ibaba.
 
 ---
 

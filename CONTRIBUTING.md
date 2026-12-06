@@ -55,7 +55,7 @@ uv run ruff check .
 uv run pyright
 ```
 
-- **Python versions**: 3.11+
+- **Python versions**: 3.11.5–3.14 (set by `requires-python` in `pyproject.toml`)
 - **uv**: We use `uv` for dependency management.
 
 ## Working on the Codebase
