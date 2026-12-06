@@ -409,6 +409,18 @@ def _is_test_path(path: str) -> bool:
 
 
 @functools.lru_cache(maxsize=65536)
+def _is_test_source(path: str) -> bool:
+    """`_is_test_path` memoized per path string, for the call-binding hot loop.
+
+    An ambiguous name (``run``, ``get``) brings the same candidate files back
+    on every call site, and each classification builds a path and runs
+    several regexes. The answer is a pure function of the string, so a bounded
+    memo makes it one classification per distinct path.
+    """
+    return _is_test_path(path)
+
+
+@functools.lru_cache(maxsize=65536)
 def _parent_parts(source_file: str) -> tuple[str, ...]:
     """Segments of ``source_file``'s parent directory, POSIX-normalized.
 
@@ -507,9 +519,14 @@ def disambiguate_ambiguous_candidates(
     if len(candidates) == 1:
         return candidates[0]
 
-    call_is_test = _is_test_path(call_site_file)
-    test_cands = [c for c in candidates if _is_test_path(candidate_files.get(c, ""))]
-    nontest_cands = [c for c in candidates if c not in set(test_cands)]
+    call_is_test = _is_test_source(str(call_site_file or ""))
+    test_cands: list[str] = []
+    nontest_cands: list[str] = []
+    for c in candidates:
+        if _is_test_source(str(candidate_files.get(c) or "")):
+            test_cands.append(c)
+        else:
+            nontest_cands.append(c)
 
     if call_is_test:
         # Prefer a test-local definition (same file) first.

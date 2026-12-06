@@ -14527,6 +14527,33 @@ def extract(
     # of these files with no import evidence is gated below (#1659).
     _JS_TS_CALL_SUFFIXES = (".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs")
     _go_module_cache: dict[Path, str | None] = {}
+    # A common bare name brings the same candidate definitions back on every
+    # call site, so per-candidate facts derived from a source file (its language
+    # family, its Go import path) are computed once per file here instead of
+    # once per candidate per call. Local to this pass: the family depends on
+    # the active .graphifyrc suffix overrides.
+    _family_by_file: dict[str, str | None] = {}
+    _go_import_path_by_file: dict[str, str | None] = {}
+
+    def _file_family(source_file: object) -> str | None:
+        if not source_file:
+            return None
+        key = str(source_file)
+        try:
+            return _family_by_file[key]
+        except KeyError:
+            family = _family_by_file[key] = _lang_family(key)
+            return family
+
+    def _file_go_import_path(source_file: str) -> str | None:
+        try:
+            return _go_import_path_by_file[source_file]
+        except KeyError:
+            import_path = _go_import_path_by_file[source_file] = _go_import_path_for_file(
+                source_file, root, _go_module_cache
+            )
+            return import_path
+
     # Enum members (`case_of`) and fields/properties (`defines`) are never what a
     _attach_cpp_out_of_line_methods(
         all_nodes, all_edges, all_raw_calls,
@@ -14692,7 +14719,7 @@ def extract(
         # reach a Java class's overloads (a subclass calling `run(1)`), so the JVM
         # family collapses them too and the first declared stands for the name.
         if (
-            (rc.get("lang") in ("csharp", "java") or _lang_family(rc.get("source_file")) == "jvm")
+            (rc.get("lang") in ("csharp", "java") or _file_family(rc.get("source_file")) == "jvm")
             and not rc.get("csharp_new")
             and len(candidates) > 1
         ):
@@ -14749,11 +14776,11 @@ def extract(
         # non-code nodes) are kept, preserving the previous permissive behavior;
         # real interop pairs (Kotlin↔Java, C↔C++↔ObjC, JS↔TS) share a family and
         # still resolve.
-        caller_family = _lang_family(rc.get("source_file"))
+        caller_family = _file_family(rc.get("source_file"))
         if caller_family is not None:
             candidates = [
                 c for c in candidates
-                if (candidate_family := _lang_family(nid_to_source_file.get(c))) is None
+                if (candidate_family := _file_family(nid_to_source_file.get(c))) is None
                 or candidate_family == caller_family
             ]
             if not candidates:
@@ -14765,9 +14792,7 @@ def extract(
             import_path = str(rc["import_path"])
             candidates = [
                 candidate for candidate in candidates
-                if _go_import_path_for_file(
-                    nid_to_source_file.get(candidate, ""), root, _go_module_cache
-                ) == import_path
+                if _file_go_import_path(nid_to_source_file.get(candidate, "")) == import_path
             ]
             if not candidates:
                 continue
@@ -15025,7 +15050,7 @@ def extract(
     for sf, fnid in sf_to_file_nid.items():
         if not sf.endswith(".go"):
             continue
-        import_path = _go_import_path_for_file(sf, root, _go_module_cache)
+        import_path = _file_go_import_path(sf)
         if import_path:
             go_pkg_files.setdefault(import_path, []).append(fnid)
     if go_pkg_files:
