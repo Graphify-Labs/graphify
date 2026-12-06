@@ -55,8 +55,14 @@ def _read_graph(graph_path: str) -> nx.Graph:
     check_graph_file_size_cap(resolved)
     safe = resolved
     data = read_graph_json(safe)
-    if "links" not in data and "edges" in data:
+    if data.get("links") is None and data.get("edges") is not None:
         data = dict(data, links=data["edges"])
+    nodes = data.get("nodes")
+    if not isinstance(nodes, list):
+        nodes = []
+    links = data.get("links")
+    if not isinstance(links, list):
+        links = []
     # Stash the on-disk logical flag before the load-time override below:
     # `directed: True` exists only so renderers can recover stored arc
     # order (#2309); tools that care about logical direction (#2487) must
@@ -68,12 +74,12 @@ def _read_graph(graph_path: str) -> nx.Graph:
     # node_link_data derived "multigraph": false from the simple graph. Forced the
     # same way "directed" is forced above, so the load keeps every relationship
     # instead of collapsing parallel edges.
-    if has_parallel_links(data.get("links"), directed=True):
+    if has_parallel_links(links, directed=True):
         data = {**data, "multigraph": True}
     try:
         from graphify.build import graph_has_legacy_ids as _legacy
         from graphify.build import legacy_id_source_prefix as _legacy_prefix
-        if _legacy(data.get("nodes", []), source_prefix=_legacy_prefix(safe)):
+        if _legacy(nodes, source_prefix=_legacy_prefix(safe)):
             print(
                 "[graphify] note: this graph uses the pre-#1504 node-ID scheme; "
                 "rebuild with `graphify extract --force` for path-qualified IDs.",
@@ -82,7 +88,7 @@ def _read_graph(graph_path: str) -> nx.Graph:
     except Exception:
         pass
     G = json_graph.node_link_graph(
-        dict(data, nodes=consumed(data["nodes"]), links=consumed(data["links"])), edges="links",
+        dict(data, nodes=consumed(nodes), links=consumed(links)), edges="links",
     )
     G.graph["_logical_directed"] = _logical_directed
     # node_link_graph drops top-level keys other than data["graph"], so the

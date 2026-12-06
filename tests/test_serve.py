@@ -2529,3 +2529,33 @@ def test_import_cycles_rejects_malformed_and_bool_values():
     out = _import_cycles_text(G, {"max_cycle_length": "3", "top_n": "5"})
     assert "Import cycles (1 found):" in out
     assert "a.py -> b.py -> a.py (length 2)" in out
+
+
+def test_read_graph_handles_null_and_missing_nodes_or_links(tmp_path):
+    import json
+    from graphify.serve import _read_graph
+
+    empty_gp = tmp_path / "nulls.json"
+    empty_gp.write_text(json.dumps({"directed": False, "nodes": None, "links": None}), encoding="utf-8")
+    G_empty = _read_graph(str(empty_gp))
+    assert G_empty.number_of_nodes() == 0
+    assert G_empty.number_of_edges() == 0
+
+    missing_gp = tmp_path / "missing.json"
+    missing_gp.write_text(json.dumps({"directed": True}), encoding="utf-8")
+    G_missing = _read_graph(str(missing_gp))
+    assert G_missing.number_of_nodes() == 0
+    assert G_missing.number_of_edges() == 0
+
+    edges_fallback_gp = tmp_path / "edges_fallback.json"
+    edges_fallback_gp.write_text(
+        json.dumps({
+            "directed": False,
+            "nodes": [{"id": "a", "label": "a"}, {"id": "b", "label": "b"}],
+            "links": None,
+            "edges": [{"source": "a", "target": "b", "relation": "calls"}],
+        }),
+        encoding="utf-8",
+    )
+    G_edges = _read_graph(str(edges_fallback_gp))
+    assert G_edges.has_edge("a", "b")
