@@ -62,6 +62,7 @@ from graphify.extractors.base import (  # noqa: F401
     set_active_scan_root,
 )
 from graphify.extractors.apex import extract_apex  # noqa: F401
+from graphify.extractors.advpl import extract_advpl  # noqa: F401
 from graphify.extractors.bash import extract_bash  # noqa: F401
 from graphify.extractors.blade import extract_blade  # noqa: F401
 from graphify.extractors.cobol import extract_cobol, resolve_cobol_copybook_performs  # noqa: F401
@@ -5197,6 +5198,7 @@ def _canonicalize_csharp_namespace_nodes(all_nodes: list[dict], all_edges: list[
 # may fold case. Everywhere else, case is semantic (`Path` the class vs `PATH` the
 # env var are distinct) and folding manufactures false edges / super-hubs (#1581).
 _CASE_INSENSITIVE_EXTS = frozenset({
+    ".prw", ".tlpp", ".ch", ".th",                              # AdvPL / TLPP
     ".php", ".phtml", ".php3", ".php4", ".php5", ".php7", ".phps",  # PHP fns/classes
     ".sql",                                                          # SQL identifiers
     ".nim", ".nims", ".nimble",                                      # Nim (style-insensitive)
@@ -5252,6 +5254,7 @@ _LANG_FAMILY_BY_EXT: dict[str, str] = {
     ".jl": "julia",
     ".dart": "dart",
     ".sql": "sql",
+    ".prw": "advpl", ".tlpp": "advpl", ".ch": "advpl", ".th": "advpl",
     ".sh": "shell", ".bash": "shell",
     ".ps1": "powershell", ".psm1": "powershell", ".psd1": "powershell",
 }
@@ -12276,6 +12279,10 @@ def extract_xaml(path: Path) -> dict:
 
 
 _DISPATCH: dict[str, Any] = {
+    ".prw": extract_advpl,
+    ".tlpp": extract_advpl,
+    ".ch": extract_advpl,
+    ".th": extract_advpl,
     ".py": extract_python,
     ".js": extract_js,
     ".jsx": extract_js,
@@ -14392,6 +14399,7 @@ def extract(
     # or C#-constructor skip), so they are collected before the label-index skips.
     callable_nids: set[str] = set()
     class_nids: set[str] = set()
+    file_local_nids = {n["id"] for n in resolution_nodes if n.get("_file_local")}
     for n in resolution_nodes:
         if n.get("_callable"):
             callable_nids.add(n["id"])
@@ -14788,6 +14796,15 @@ def extract(
             ]
             if not candidates:
                 continue
+        is_advpl_call = rc.get("language") == "advpl"
+        if is_advpl_call:
+            candidates = [
+                c for c in candidates
+                if c not in file_local_nids
+                or nid_to_source_file.get(c) == str(rc.get("source_file", ""))
+            ]
+            if not candidates:
+                continue
         caller = rc["caller_nid"]
         # Resolve the caller's file via the raw_call's own source_file string,
         # which is stable regardless of any caller_nid remap. An indirect
@@ -14817,6 +14834,11 @@ def extract(
             candidate_file_nid = nid_to_file_nid.get(candidate_id)
             return (
                 candidate_id in imported_symbols
+                or (
+                    is_advpl_call
+                    and candidate_file_nid is not None
+                    and candidate_file_nid in imported_symbols
+                )
                 or (candidate_file_nid is not None and candidate_file_nid in imported_modules)
             )
 
@@ -14865,7 +14887,14 @@ def extract(
             # matches only when they too collapse to a single target. Without a
             # unique evidence-backed pick we skip, preserving the #543 guard
             # against over-connecting common short names (log, execute, find).
-            symbol_matches = [c for c in candidates if c in imported_symbols]
+            symbol_matches = [
+                c for c in candidates
+                if c in imported_symbols
+                or (
+                    is_advpl_call
+                    and nid_to_file_nid.get(c) in imported_symbols
+                )
+            ]
             if len(symbol_matches) == 1:
                 tgt = symbol_matches[0]
                 has_import_evidence = True
