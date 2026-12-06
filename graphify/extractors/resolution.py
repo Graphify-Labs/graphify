@@ -2774,6 +2774,57 @@ def _ts_collect_type_refs(
             if c.is_named:
                 _ts_collect_type_refs(c, source, generic, out, skip)
 
+_JS_CLASS_NODE_TYPES = frozenset({"class_declaration", "abstract_class_declaration", "class"})
+_JS_WALKED_FUNCTION_TYPES = frozenset({
+    "function_declaration", "generator_function_declaration", "method_definition",
+})
+_JS_OTHER_SCOPE_TYPES = frozenset({
+    "function_expression", "function", "arrow_function", "generator_function",
+})
+
+
+def _js_class_in_walked_function(node) -> bool:
+    """True for a class the structural walk owns by a function (#3349).
+
+    The walk reaches module-level functions and the methods of classes it
+    reaches, and walks the classes declared directly in their bodies as
+    classes owned by that function (id scoped to it). A class in a callback or
+    in a nested function declaration is not one of these.
+    """
+    owner = node.parent
+    while owner is not None and owner.type not in _JS_WALKED_FUNCTION_TYPES:
+        if owner.type in _JS_OTHER_SCOPE_TYPES or owner.type in _JS_CLASS_NODE_TYPES:
+            return False
+        owner = owner.parent
+    if owner is None:
+        return False
+    return _js_reached_by_walk(owner)
+
+
+def _js_reached_by_walk(function_node) -> bool:
+    current = function_node.parent
+    while current is not None:
+        if current.type in _JS_CLASS_NODE_TYPES:
+            if current.type == "class" and current.child_by_field_name("name") is None:
+                return False
+            # A method: reached when its class is module-level or itself a
+            # class owned by a reached function.
+            return _js_class_in_walked_function(current) or not _js_in_any_function(current)
+        if current.type in _JS_WALKED_FUNCTION_TYPES or current.type in _JS_OTHER_SCOPE_TYPES:
+            return False
+        current = current.parent
+    return True
+
+
+def _js_in_any_function(node) -> bool:
+    current = node.parent
+    while current is not None:
+        if current.type in _JS_WALKED_FUNCTION_TYPES or current.type in _JS_OTHER_SCOPE_TYPES:
+            return True
+        current = current.parent
+    return False
+
+
 def _ts_walk_class_members(class_node, source: bytes, path: Path, class_nid: str,
                             facts: _SymbolResolutionFacts) -> None:
     """Emit type-relation and type-reference use facts for a class declaration node."""
@@ -3482,6 +3533,11 @@ def _collect_js_symbol_resolution_facts(
                 "abstract_class_declaration",
                 "interface_declaration",
             ):
+                continue
+            if _js_class_in_walked_function(node):
+                # A class local to a function has an id scoped to that
+                # function, not `stem_name`; the extractor emits its heritage
+                # edges itself (#3349).
                 continue
             name_node = node.child_by_field_name("name")
             if name_node is None:

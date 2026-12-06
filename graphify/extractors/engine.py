@@ -18,7 +18,11 @@ from graphify.extractors.base import (
 from graphify.ids import DeclIdRegistry, decl_salt, normalize_id
 from graphify.extractors.models import LanguageConfig
 from graphify.extractors.python_scope import _python_param_names, _python_param_shadow_checker
-from graphify.extractors.resolution import _resolve_js_import_target, _walk_js_tree
+from graphify.extractors.resolution import (
+    _resolve_js_import_target,
+    _ts_heritage_clause_entries,
+    _walk_js_tree,
+)
 from graphify.security import sanitize_metadata
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -7038,6 +7042,31 @@ def _ts_direct_callables(body, source: bytes):
             yield name, function, "method"
 
 
+_JS_LOCAL_CLASS_TYPES = frozenset({"class_declaration", "abstract_class_declaration", "class"})
+
+
+def _js_function_local_classes(body) -> list:
+    """Named classes a JS/TS function body declares itself (#3349).
+
+    A class declaration or a named class expression (`return class X extends
+    Base {}`), in any statement of the body but not inside a nested function
+    or class, which own their own declarations. An anonymous class expression
+    has no name to give a node and is skipped.
+    """
+    found: list = []
+    stack = list(reversed(body.children))
+    while stack:
+        node = stack.pop()
+        if node.type in _JS_LOCAL_CLASS_TYPES:
+            if node.child_by_field_name("name") is not None:
+                found.append(node)
+            continue
+        if node.type in _JS_SCOPE_BOUNDARY:
+            continue
+        stack.extend(reversed(node.children))
+    return found
+
+
 def _scan_js_nested_function_declarations(
     container_node, parent_nid: str, *, source: bytes, config,
     add_node, add_edge, callable_def_nids: set | None,
@@ -10027,6 +10056,11 @@ def _extract_generic(
     def ts_indexed_callable_property(member: Node) -> bool:
         return _ts_indexed_callable_property(member, source, ts_object_literal_type, config)
 
+    # JS/TS classes declared inside a function body (#3349), mapped to that
+    # function's syntax node. They are walked like module-level classes, owned
+    # by the function (`contains`, and an id scoped to it).
+    js_local_class_scopes: dict = {}
+
     def walk(node, parent_class_nid: str | None = None) -> None:
         nonlocal ruby_singleton_context_depth
         t = node.type
@@ -10088,7 +10122,9 @@ def _extract_generic(
             return
 
         # Class types
-        if t in config.class_types:
+        if t in config.class_types or (
+            js_local_class_scopes and node in js_local_class_scopes
+        ):
             # Resolve class name
             name_node = node.child_by_field_name(config.name_field)
             if name_node is None:
@@ -10295,6 +10331,32 @@ def _extract_generic(
             if config.ts_module in ("tree_sitter_javascript", "tree_sitter_typescript"):
                 _ts_emit_decorator_edges(node, class_nid, stem, source,
                                          ensure_named_node, add_edge)
+                local_scope = js_local_class_scopes.get(node) if js_local_class_scopes else None
+                if local_scope is not None and parent_class_nid:
+                    # A class owned by a function (#3349). `new Impl()` in that
+                    # function means this class, as for a nested function
+                    # declaration. Symbol resolution keys heritage by a
+                    # file-level id and skips these classes, so their
+                    # `inherits`/`implements` edges come from here. An `extends`
+                    # base bound by an enclosing parameter or local, including a
+                    # block's `let`/`const` (the mixin's `extends Base`), is a
+                    # value, not a class to bind by name. `implements` names a
+                    # type, which a value binding cannot shadow.
+                    lexical_nids_by_scope.setdefault(parent_class_nid, {})[class_name] = class_nid
+                    shadowed = _js_enclosing_bound_names(node, source)
+                    for heritage in node.children:
+                        if heritage.type != "class_heritage":
+                            continue
+                        clauses = [c for c in heritage.children
+                                   if c.type in ("extends_clause", "implements_clause")]
+                        for clause in clauses or [heritage]:
+                            relation = ("implements" if clause.type == "implements_clause"
+                                        else "inherits")
+                            for base in _ts_heritage_clause_entries(clause, source):
+                                if relation == "inherits" and base in shadowed:
+                                    continue
+                                add_edge(class_nid, ensure_named_node(base, line),
+                                         relation, clause.start_point[0] + 1)
 
             if config.ts_module == "tree_sitter_swift" and any(
                 c.type == "extension" for c in node.children
@@ -12463,6 +12525,9 @@ def _extract_generic(
                         lexical_nids_by_scope=lexical_nids_by_scope,
                         ts_scopes=ts_callable_scopes,
                     )
+                    for local_class in _js_function_local_classes(body):
+                        js_local_class_scopes[local_class] = node
+                        walk(local_class, parent_class_nid=func_nid)
                 if config.ts_module == "tree_sitter_python":
                     _scan_python_nested_function_declarations(
                         body, func_nid, source=source, config=config,

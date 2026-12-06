@@ -217,6 +217,16 @@ module imports or bare cross-file call targets. Anonymous callbacks retain
 their enclosing caller. The extractor records inline method definitions and
 leaves returned aliases and calls through factory instances to separate analysis.
 
+A JS/TS class declared in the body of a module-level function or method, as a
+declaration or a named class expression such as a mixin factory's
+`return class X extends Base {}`, is a node that function contains, with an id
+scoped to it. The extractor emits its `inherits` and `implements` edges, except
+an `extends` base an enclosing scope binds as a parameter or local, a block's
+`let`/`const` included; `implements` names a type, which no value binding
+shadows. Symbol resolution skips
+these classes, since its ids are file-level. Classes in callbacks or nested
+function declarations, and anonymous class expressions, are outside this.
+
 Inside these indexed callable bodies, a bare call through `const alias = imported`
 uses the nearest lexical binding. The declaration must precede the call site in
 source, and the initializer must identify a module-level runtime import that
