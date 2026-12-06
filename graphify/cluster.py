@@ -143,12 +143,15 @@ def _suppress_output():
 def _sorted_native_edges(
     G: nx.Graph,
     ambiguous_scale: float = 1.0,
+    rows: "collections.abc.Iterable[tuple[str, str, dict]] | None" = None,
 ) -> list[tuple[str, str, float]] | None:
     # A simple graph has one edge per unordered pair. The stable graph inserts
     # nodes and edges in lexical order, so its edge iterator emits precisely
     # these canonical pairs in the same order, including self-loops.
     edges: list[tuple[str, str, float]] = []
-    for u, v, attrs in G.edges(data=True):
+    # ``rows``: G's edge rows read off the base graph's adjacency (see
+    # _induced_rows), used instead of iterating G's edge view.
+    for u, v, attrs in G.edges(data=True) if rows is None else rows:
         # Preserve the stable graph's argument validation and any custom
         # conversions by leaving unusual attributes on the existing path.
         if type(attrs) is not dict:
@@ -169,6 +172,8 @@ def _sorted_native_edges(
         if ambiguous_scale != 1.0 and attrs.get("confidence") == "AMBIGUOUS":
             w *= ambiguous_scale
         edges.append((u, v, w))
+    # Rows from _induced_rows already arrive in this order, so the sort is a
+    # single linear pass over them.
     edges.sort()
     return edges
 
@@ -179,6 +184,7 @@ def _native_leiden(
     *,
     stable_graph: collections.abc.Callable[[], nx.Graph] | None = None,
     ambiguous_scale: float = 1.0,
+    induced: "tuple[list, list] | None" = None,
 ) -> dict[str, int] | None:
     """Call graspologic_native.leiden() directly, bypassing graspologic's own
     package import.
@@ -198,7 +204,9 @@ def _native_leiden(
     the input Leiden actually supports — the same shape check
     graspologic.partition.leiden itself makes before calling the same native
     function. If provided, `stable_graph` supplies the canonically ordered
-    graph only when the direct edge preparation cannot be used.
+    graph only when the direct edge preparation cannot be used, and
+    `induced` (see _induced_rows) supplies G's nodes and edge rows read off
+    the base graph's adjacency, so the edges need not come through G's view.
     """
     try:
         import graspologic_native as gn
@@ -206,19 +214,20 @@ def _native_leiden(
         return None
 
     edges = None
+    node_list, rows = induced if induced is not None else (G, None)
     if (
         stable_graph is not None
         and not G.is_directed()
         and not G.is_multigraph()
-        and all(type(node) is str for node in G)
+        and all(type(node) is str for node in node_list)
     ):
         try:
-            edges = _sorted_native_edges(G, ambiguous_scale=ambiguous_scale)
+            edges = _sorted_native_edges(G, ambiguous_scale=ambiguous_scale, rows=rows)
         except (ValueError, OverflowError):
             pass  # Retry with the stable graph's original conversion and validation order.
     id_to_node: dict[str, object] = {}
     if edges is not None:
-        nodes = sorted(G)
+        nodes = sorted(node_list)
         id_to_node = {node: node for node in nodes}
     else:
         if stable_graph is not None:
@@ -292,15 +301,26 @@ def _induced_rows(G: nx.Graph, nodes) -> "tuple[list, list] | None":
     """Nodes and edge rows of ``G.subgraph(nodes)``, read straight off ``G._adj``.
 
     The same nodes and the same (u, v, attrs) edges the subgraph view yields,
-    each edge once, without the view's per-neighbour filter calls. Orientation
-    and order may differ from the view's; _stable_partition_graph sorts both
-    away. Only for a plain ``nx.Graph`` (not a view, directed graph or
-    multigraph); None otherwise.
+    each edge once, without the view's per-neighbour filter calls. With string
+    node ids (graphify's own) the nodes come back sorted and each edge as
+    (u, v) with u <= v, in (u, v) order: the order native Leiden consumes,
+    built from short per-node neighbour sorts instead of one sort of every
+    edge. Otherwise orientation and order may differ from the view's;
+    _stable_partition_graph sorts both away. Only for a plain ``nx.Graph``
+    (not a view, directed graph or multigraph); None otherwise.
     """
     if type(G) is not nx.Graph:
         return None
     adj = G._adj  # pyright: ignore[reportAttributeAccessIssue]
     keep = {n for n in nodes if n in adj}
+    if all(type(n) is str for n in keep):
+        order = sorted(keep)
+        rows = []
+        for u in order:
+            nbrs = adj[u]
+            for v in sorted([v for v in nbrs if v in keep and u <= v]):
+                rows.append((u, v, nbrs[v]))
+        return order, rows
     rows = []
     done: set = set()
     for u in keep:
@@ -376,9 +396,9 @@ def _partition(
     Output from graspologic is suppressed to prevent ANSI escape codes
     from corrupting terminal scroll buffers on Windows PowerShell 5.1.
     """
-    # ``nodes``: partition G.subgraph(nodes). The partition graph is then read
-    # straight off G's adjacency when G is a plain nx.Graph; anything that needs
-    # the subgraph itself (native Leiden) still gets the view.
+    # ``nodes``: partition G.subgraph(nodes). When G is a plain nx.Graph, native
+    # Leiden and the stable partition graph both read the subgraph's rows
+    # straight off G's adjacency; the view is only iterated otherwise.
     induced = _induced
     if nodes is not None:
         if induced is None:
@@ -399,6 +419,7 @@ def _partition(
         resolution,
         stable_graph=get_stable_graph,
         ambiguous_scale=ambiguous_scale,
+        induced=induced,
     )
     if native_result is not None:
         return native_result
