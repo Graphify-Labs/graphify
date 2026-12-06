@@ -1862,22 +1862,19 @@ def _reconcile_existing_graph(
     if not existing_graph.exists():
         return result, existing_graph_data
 
-    # Fail-closed load (#2251): reuse build._load_existing_graph, which raises
+    # Fail-closed load (#2251): build._read_existing_graph_json raises
     # ValueError when the file exceeds the size cap and RuntimeError when it
     # exists but cannot be parsed. Those failures must PROPAGATE to the caller
     # — swallowing them here left existing_graph_data == {}, which _check_shrink
     # reads as "no baseline, write allowed", so the hook overwrote a graph it
     # merely failed to READ. A missing file (None) keeps first-build behavior:
     # reconcile proceeds with an empty baseline and the write is allowed.
-    from graphify.build import _load_existing_graph
-    if _load_existing_graph(existing_graph) is None:
+    # Reconcile needs the full dict (hyperedges, per-node community for
+    # _node_community_map, topology compare), so parse it once here.
+    from graphify.build import _read_existing_graph_json
+    existing = _read_existing_graph_json(existing_graph)
+    if existing is None:
         return result, existing_graph_data
-    # Cap + parse validated above. Reload as the full dict — reconcile needs
-    # top-level keys (hyperedges, per-node community for _node_community_map,
-    # topology compare) the (nodes, edges, hyperedges) tuple does not carry.
-    # A failure here (e.g. a race rewriting the file) still propagates,
-    # staying fail-closed.
-    existing = json.loads(existing_graph.read_text(encoding="utf-8"))
     existing_graph_data = existing
 
     # Backfill tier provenance on legacy items (#2334), mirroring
