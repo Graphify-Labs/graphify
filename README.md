@@ -231,6 +231,7 @@ pipx install graphifyy      # alternative
 pip install graphifyy       # may need PATH setup, see Troubleshooting below
 ```
 
+`--python 3.14` matters on machines with no Python of their own, such as a slim container: uv otherwise downloads the newest Python before it reads Graphify's version limit, and the pinned tree-sitter has no wheel for Python 3.15, so the install tries to compile it and fails without a C compiler.
 
 Then run `graphify install` once. It detects which assistant you run and registers the skill, so there is no per-assistant setup. Open your AI assistant and type `/graphify .`
 
