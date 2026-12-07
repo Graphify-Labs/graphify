@@ -72,6 +72,16 @@ def test_a_from_import_of_a_same_named_package_does_not_make_the_call_ambiguous(
     assert ("get_connection()", "mail") in _calls(tmp_path, files, "go()")
 
 
+def test_a_dotted_import_does_not_bind_the_subpackage_name(tmp_path: Path):
+    """`import pkg.sub` binds `pkg`, not `sub`: `sub.configure()` is not that package."""
+    files = {
+        **_PKG,
+        "pkg/sub/__init__.py": "def configure():\n    return 2\n",
+        "main.py": "import pkg.sub\n\n\ndef go(sub):\n    return sub.configure()\n",
+    }
+    assert _calls(tmp_path, files, "go()") == []
+
+
 def test_a_receiver_named_init_does_not_bind_to_an_imported_package(tmp_path: Path):
     """`init` is a local, not a module: no package is bound to that name."""
     files = {**_PKG, "main.py": "import pkg\n\n\ndef go(init):\n    return init.setup()\n"}

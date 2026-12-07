@@ -430,6 +430,10 @@ def _suppress_ambiguous_python_imports(
         is_module_binding = edge.pop("_python_import_module_binding", False)
         if is_module_binding is True:
             edge["_python_plain_import"] = True
+            if isinstance(module_name, str) and module_name and "." not in module_name:
+                # `import pkg` binds `pkg`; `import pkg.sub` binds `pkg` too, not
+                # `sub`, so only an undotted import binds its target's own name.
+                edge["_python_plain_import_undotted"] = True
         marker_only = edge.pop("_python_import_marker_only", False)
         if not module_name:
             if not marker_only:
@@ -6801,8 +6805,9 @@ def _resolve_python_member_calls(
     # to the module in the importing file. Keyed by (importing file, target module)
     # so two files aliasing the same module differently each match their own.
     import_alias_by_filenode: dict[str, dict[str, str]] = {}
-    # Targets of a plain, unaliased `import pkg` in each file. Only that form binds
-    # a package's own name: `from pkg import x` and `from . import x` never do.
+    # Targets of a plain, unaliased, undotted `import pkg` in each file. Only that
+    # form binds a package's own name: `import pkg.sub` binds `pkg`, not `sub`,
+    # and `from pkg import x` / `from . import x` never bind the package.
     plain_imported_by_filenode: dict[str, set[str]] = {}
     external_plain_imports: dict[str, dict[str, list[str]]] = {}
     for e in all_edges:
@@ -6815,7 +6820,7 @@ def _resolve_python_member_calls(
             src, target = e.get("source"), e.get("target")
             if not isinstance(src, str) or not isinstance(target, str):
                 continue
-            if not e.get("local_alias"):
+            if not e.get("local_alias") and e.get("_python_plain_import_undotted") is True:
                 plain_imported_by_filenode.setdefault(src, set()).add(target)
             if target in node_by_id or target in contains_children or target in file_of_node:
                 continue
@@ -6837,7 +6842,7 @@ def _resolve_python_member_calls(
 
     def _package_key(nid: str) -> str:
         # `import pkg` binds `pkg` to pkg/__init__.py: the package's name is its
-        # directory's. Only consulted for a plain, unaliased import of `nid`.
+        # directory's. Only consulted for a plain, unaliased, undotted import of `nid`.
         sf = node_by_id.get(nid, {}).get("source_file") or ""
         if not sf or _source_file_stem(sf) != "__init__":
             return ""
@@ -15292,6 +15297,7 @@ def extract(
     for e in all_edges:
         e.pop("local_alias", None)
         e.pop("_python_plain_import", None)
+        e.pop("_python_plain_import_undotted", None)
 
     # Tag AST provenance so the incremental watch rebuild can distinguish
     # AST-extracted nodes from semantic/LLM nodes. On a full re-extraction
