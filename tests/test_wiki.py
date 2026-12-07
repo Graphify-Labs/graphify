@@ -93,6 +93,7 @@ def test_to_wiki_respects_target_filesystem_name_max(tmp_path, monkeypatch):
             assert (tmp_path / target).exists(), (article.name, target)
 
 
+@pytest.mark.skipif(os.name == "nt", reason="NAME_MAX budget is the POSIX branch")
 def test_to_wiki_multibyte_labels_fit_target_filesystem_name_max(tmp_path, monkeypatch):
     """The NAME_MAX budget is in bytes, so multibyte labels must be capped in bytes."""
     monkeypatch.setattr(os, "pathconf", lambda _path, _name: 143)
