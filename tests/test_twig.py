@@ -312,3 +312,14 @@ def test_unresolved_reference_is_left_dangling(tmp_path):
 
 def test_unreadable_file_reports_an_error(tmp_path):
     assert "error" in extract_twig(tmp_path / "missing.twig")
+
+
+def test_tilde_whitespace_modifier_is_extracted(tmp_path):
+    root = _theme(tmp_path)
+    page = _write(root, "templates/page.html.twig",
+                  "{%~ include 'mytheme:card' ~%}\n{%~ block body %}{% endblock %}\n")
+
+    r = extract_twig(page)
+
+    assert _rel_targets(r, "includes") == {"card.twig"}
+    assert _rel_targets(r, "defines_block") == {"body"}

@@ -31,22 +31,22 @@ from graphify.extractors.base import _blank_spans, _corpus_relative_path, _make_
 # reading those as real tags gives a component an include edge to itself.
 _TWIG_COMMENT = re.compile(r"\{#.*?#\}", re.DOTALL)
 
-# `{% include 'x' %}` and friends. The optional `-` is Twig's whitespace-control
-# spelling (`{%- include ... %}`).
+# `{% include 'x' %}` and friends. The optional `-` or `~` is Twig's whitespace
+# control (`{%- include ... %}`, `{%~ include ... %}`).
 _TWIG_TAG_REF = re.compile(
-    r"\{%-?\s*(include|embed|extends|import|use)\s+(['\"])([^'\"]+)\2"
+    r"\{%[-~]?\s*(include|embed|extends|import|use)\s+(['\"])([^'\"]+)\2"
 )
 
 # `{% from 'x' import macro %}` puts the template before the keyword, so it
 # cannot share the pattern above.
-_TWIG_FROM_REF = re.compile(r"\{%-?\s*from\s+(['\"])([^'\"]+)\1\s+import\b")
+_TWIG_FROM_REF = re.compile(r"\{%[-~]?\s*from\s+(['\"])([^'\"]+)\1\s+import\b")
 
 # The function forms, `{{ include('x') }}` and `{{ source('x') }}`. Not after a
 # `.`: `image.source('large')` is an attribute call, never a template function.
 _TWIG_FN_REF = re.compile(r"(?<![\w.])(include|source)\(\s*(['\"])([^'\"]+)\2")
 
 # `{% block content %}` -- a named extension point this template defines.
-_TWIG_BLOCK = re.compile(r"\{%-?\s*block\s+([A-Za-z_]\w*)")
+_TWIG_BLOCK = re.compile(r"\{%[-~]?\s*block\s+([A-Za-z_]\w*)")
 
 # Drupal's `{{ attach_library('mytheme/component') }}`.
 _TWIG_ATTACH_LIBRARY = re.compile(r"\battach_library\(\s*(['\"])([^'\"]+)\1")
