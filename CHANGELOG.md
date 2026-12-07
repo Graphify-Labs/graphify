@@ -2,6 +2,13 @@
 
 Full release notes with details on each version: [GitHub Releases](https://github.com/Graphify-Labs/graphify/releases)
 
+## Unreleased
+
+- Fix: `--graph=PATH` is now honored by `query`/`path`/`explain`, not just `affected`. The three surfaces parsed only the space-separated `--graph PATH` form, so the `=` form was silently dropped and the user queried the default graph with no warning. All four surfaces now share one option parser.
+- Fix: a valueless `--graph` on `query`/`path`/`explain`/`affected` now exits 2 with an actionable message. A trailing flag was silently ignored by all four commands; the empty `--graph=` form was ignored by three and reached a less-useful file-type error in `affected`. A `--graph` followed by another flag (`--graph --budget 5`) is rejected the same way instead of selecting a graph literally named `--budget`, and a value-taking flag the `--graph` pre-pass leaves trailing (`--context --graph=PATH`; likewise `--depth` and `--relation` on `affected`) now exits 2 instead of being silently ignored. A valueless `query --budget` is unchanged and still falls back to the configured default.
+- Fix: `graphify watch` / `update` rebuilds now pass the project root through to the graph builder, so absolute `source_file` paths from semantic fragments are relativized the same way `graphify build` does instead of persisting machine-absolute paths (#932).
+- Fix: pruning a stale source file now also drops hyperedges that reference a removed node, not just hyperedges owned by the stale file — a hyperedge can no longer outlive its members.
+
 ## 0.9.127 (2026-12-05)
 
 A new set of terse `file:line` lookup commands (with agent instructions that route precise lookups to them), plus twenty-five community pull requests across extractor accuracy, incremental correctness, same-output performance, and robustness. The C++, bash, JavaScript, Python, Dart and Rust extractor changes alter extraction output, so the AST cache schema bumps (62 to 63) and those inputs re-extract on the first build after upgrading; everything else needs no rebuild.
