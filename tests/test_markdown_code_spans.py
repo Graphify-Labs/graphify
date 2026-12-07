@@ -1014,3 +1014,47 @@ def test_reference_style_use_shared_by_multiple_sections(tmp_path):
     refs = _references(r)
     assert (charts["id"], token["id"]) in refs
     assert (token_notes["id"], token["id"]) in refs
+
+
+def test_path_qualified_csharp_class_with_constructor_resolves_to_class(tmp_path):
+    """#5882: `File.cs::Class` resolves to the class even when a constructor shares its label."""
+    r = _extract(tmp_path, {
+        "Widget.cs": (
+            "namespace Demo;\n"
+            "public class Widget\n"
+            "{\n"
+            "    private readonly int _size;\n"
+            "    public Widget(int size) { _size = size; }\n"
+            "    public int Render() => _size;\n"
+            "}\n"
+        ),
+        "SPEC.md": (
+            "## Classes\n\n"
+            "- `Widget.cs::Widget` draws things.\n"
+            "- `Widget.cs::Widget::Render` renders.\n"
+            "- `Widget.cs::Widget::Widget` constructs.\n"
+        ),
+    })
+
+    classes = _node(r, "Classes")
+    widget_cls = _node(r, "Widget", "Widget.cs")
+    widget_ctor = _node(r, ".Widget()", "Widget.cs")
+    widget_render = _node(r, ".Render()", "Widget.cs")
+    refs = _references(r)
+    assert (classes["id"], widget_cls["id"]) in refs
+    assert (classes["id"], widget_render["id"]) in refs
+    assert (classes["id"], widget_ctor["id"]) in refs
+
+
+def test_path_qualified_csharp_duplicate_classes_remain_ambiguous(tmp_path):
+    """#5882: dropping constructor candidates must still fail closed when two classes collide."""
+    r = _extract(tmp_path, {
+        "Dup.cs": (
+            "namespace A { public class Widget { public Widget() {} } }\n"
+            "namespace B { public class Widget { public Widget() {} } }\n"
+        ),
+        "SPEC.md": "## Classes\n\n- `Dup.cs::Widget` is ambiguous.\n",
+    })
+
+    classes = _node(r, "Classes")
+    assert {t for (s, t) in _references(r) if s == classes["id"]} == set()
