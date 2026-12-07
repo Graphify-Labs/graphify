@@ -264,3 +264,44 @@ def test_call_inside_the_declaring_block_is_the_local_class_3349(tmp_path: Path)
                 if (make, i) in _edges(result, "contains")]
     callers = {make, _nid(result, ".build()", "main.js"), _nid(result, "nested()", "main.js")}
     assert {src for src, dst in _edges(result, "calls") if dst == local} == callers
+
+
+@pytest.mark.parametrize("ext", ["js", "ts"])
+def test_same_named_classes_in_separate_blocks_are_separate_nodes_3349(tmp_path: Path, ext: str):
+    name = f"main.{ext}"
+    main = _write(
+        tmp_path / name,
+        "export class A {}\n"
+        "export class B {}\n"
+        "export function make(flag) {\n"
+        "    if (flag) {\n"
+        "        class Inner extends A { one() { return 1; } }\n"
+        "        class First extends Inner { go() { return new Inner(); } }\n"
+        "        return First;\n"
+        "    } else {\n"
+        "        class Inner extends B { two() { return 2; } }\n"
+        "        class Second extends Inner { run() { return new Inner(); } }\n"
+        "        return Second;\n"
+        "    }\n"
+        "}\n",
+    )
+
+    result = extract([main], cache_root=tmp_path)
+
+    inherits = _edges(result, "inherits")
+    inners = _nids(result, "Inner", name)
+    assert len(inners) == 2
+    (inner_a,) = [i for i in inners if (i, _nid(result, "A", name)) in inherits]
+    (inner_b,) = [i for i in inners if (i, _nid(result, "B", name)) in inherits]
+    assert inner_a != inner_b
+    make = _nid(result, "make()", name)
+    for inner, member, sub, caller in (
+        (inner_a, ".one()", "First", ".go()"),
+        (inner_b, ".two()", "Second", ".run()"),
+    ):
+        assert (make, inner) in _edges(result, "contains")
+        assert {dst for src, dst in _edges(result, "method") if src == inner} == {
+            _nid(result, member, name)}
+        assert {dst for src, dst in inherits if src == _nid(result, sub, name)} == {inner}
+        assert {dst for src, dst in _edges(result, "calls")
+                if src == _nid(result, caller, name)} == {inner}

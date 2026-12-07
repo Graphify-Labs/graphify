@@ -225,9 +225,10 @@ an `extends` base an enclosing scope binds as a parameter or local, a block's
 `let`/`const` included; `implements` names a type, which no value binding
 shadows. A bare call resolves to such a class only where its name is visible:
 the block that declares it, or the class expression itself. Symbol resolution
-skips these classes, since its ids are file-level. Two same-named classes in
-different blocks of one function share a node. Classes in callbacks or nested
-function declarations, and anonymous class expressions, are outside this.
+skips these classes, since its ids are file-level. Same-named classes in
+different blocks of one function are separate nodes: the first keeps the plain
+id and later ones get a salted one. Classes in callbacks or nested function
+declarations, and anonymous class expressions, are outside this.
 
 Inside these indexed callable bodies, a bare call through `const alias = imported`
 uses the nearest lexical binding. The declaration must precede the call site in

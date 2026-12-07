@@ -10075,6 +10075,8 @@ def _extract_generic(
     js_local_class_scopes: dict = {}
     # name -> [(visible from byte, to byte, owning function nid, class nid)]
     js_local_classes: dict[str, list[tuple[int, int, str, str]]] = {}
+    # id a local class would take -> how many declarations have claimed it
+    js_local_class_claims: dict[str, int] = {}
 
     def js_local_class_at(name: str, node, owner_nid: str | None = None) -> str | None:
         """The innermost local class `name` means at `node`, optionally only
@@ -10205,6 +10207,12 @@ def _extract_generic(
             class_nid = _make_id(stem, ".".join(namespace_stack), class_name_for_id)
             if parent_class_nid and config.ts_module != "tree_sitter_ruby":
                 class_nid = _make_id(parent_class_nid, class_name_for_id)
+            if js_local_class_scopes and node in js_local_class_scopes:
+                # Same-named classes in separate blocks of one function are
+                # separate classes: the first keeps the plain id (#3349).
+                claims = js_local_class_claims[class_nid] = js_local_class_claims.get(class_nid, 0) + 1
+                if claims > 1:
+                    class_nid = _make_id(class_nid, decl_salt(f"local_class:{claims}"))
             if config.ts_module == "tree_sitter_c_sharp":
                 # `Pair` / `_Pair` in one file share an id otherwise (#4415).
                 class_nid = _underscore_salted_nid(class_nid, class_name, csharp_type_groups)
@@ -10393,7 +10401,9 @@ def _extract_generic(
                             for base in _ts_heritage_clause_entries(clause, source):
                                 if relation == "inherits" and base in shadowed:
                                     continue
-                                add_edge(class_nid, ensure_named_node(base, line),
+                                base_nid = (js_local_class_at(base, node)
+                                            or ensure_named_node(base, line))
+                                add_edge(class_nid, base_nid,
                                          relation, clause.start_point[0] + 1)
 
             if config.ts_module == "tree_sitter_swift" and any(
