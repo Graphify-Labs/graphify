@@ -2183,3 +2183,151 @@ def test_backup_if_protected_streams_hashes_and_prechecks_size_and_artifacts(tmp
     backup_if_protected(out)
     assert (bdir / "graph.json").read_text(encoding="utf-8") == '{"nodes": [{"id": "a"}]}'
     assert digest_calls == 0
+
+
+def test_to_canvas_and_to_html_ignore_null_or_empty_src_tgt_and_preserve_zero(tmp_path):
+    import json
+    import networkx as nx
+    from graphify.export import to_canvas, to_html
+
+    G = nx.Graph()
+    G.add_node(0, label="Zero", file_type="code", source_file="z.py")
+    G.add_node("a", label="Alpha", file_type="code", source_file="a.py")
+    G.add_node("b", label="Beta", file_type="code", source_file="b.py")
+    G.add_edge("a", "b", relation="calls", confidence="EXTRACTED", _src=None, _tgt=None)
+    G.add_edge("b", 0, relation="imports", confidence="EXTRACTED", _src=0, _tgt="b")
+    comm = {0: [0, "a", "b"]}
+
+    canvas_out = tmp_path / "out.canvas"
+    to_canvas(G, comm, str(canvas_out))
+    canvas = json.loads(canvas_out.read_text(encoding="utf-8"))
+    edge_pairs = {(e["fromNode"], e["toNode"]) for e in canvas["edges"]}
+    assert ("n_a", "n_b") in edge_pairs
+    assert ("n_0", "n_b") in edge_pairs
+
+    html_out = tmp_path / "out.html"
+    to_html(G, comm, str(html_out))
+    html_text = html_out.read_text(encoding="utf-8")
+    assert '"from": null' not in html_text
+    assert '"to": null' not in html_text
+    assert '"from": "a"' in html_text and '"to": "b"' in html_text
+    assert '"from": 0' in html_text
+
+def _run_hyperedge_alpha_and_toggle(hyperedges: list[dict], *, show_hulls: bool) -> dict:
+    import shutil
+    import subprocess
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("node not available")
+    from graphify.exporters.html import _hyperedge_script
+
+    script = _hyperedge_script(json.dumps(hyperedges), show_hulls=show_hulls)
+    body = script.split("<script>", 1)[1].rsplit("</script>", 1)[0]
+    harness = r"""
+let handler = null;
+let redraws = 0;
+const pos = {a: {x: 0, y: 0}, b: {x: 10, y: 0}, c: {x: 0, y: 10}};
+const network = {
+  on: (ev, fn) => { if (ev === 'afterDrawing') handler = fn; },
+  redraw: () => { redraws++; handler(ctx); },
+  getPositions: ids => ({[ids[0]]: pos[ids[0]]}),
+};
+const store = {a: {id: 'a'}, b: {id: 'b'}, c: {id: 'c'}};
+const nodesDS = {get: id => store[id]};
+const fillAlphas = [];
+const ctxState = {globalAlpha: 1};
+const ctx = new Proxy(ctxState, {
+  get: (t, k) => k === 'fill' ? (() => { fillAlphas.push(t.globalAlpha); })
+    : k === 'measureText' ? (() => ({width: 1}))
+    : k in t ? t[k]
+    : (() => {}),
+  set: (t, k, v) => { t[k] = v; return true; },
+});
+""" + body + r"""
+handler(ctx);
+const initialFills = fillAlphas.length;
+const initialAlphas = fillAlphas.slice();
+fillAlphas.length = 0;
+toggleHulls(!showHulls);
+console.log(JSON.stringify({
+  initialFills,
+  initialAlpha: initialAlphas.length ? initialAlphas[0] : null,
+  redrawsAfterToggle: redraws,
+  toggledFills: fillAlphas.length,
+  toggledAlpha: fillAlphas.length ? fillAlphas[0] : null,
+}));
+"""
+    with tempfile.TemporaryDirectory() as tmp:
+        js = Path(tmp) / "hyperedge_toggle_alpha.js"
+        js.write_text(harness, encoding="utf-8")
+        proc = subprocess.run([node, str(js)], capture_output=True, text=True, timeout=60)
+    assert proc.returncode == 0, proc.stderr
+    return json.loads(proc.stdout.strip())
+
+
+def test_hyperedge_toggle_and_alpha_scaling_5787():
+    """#5787: hidden hulls skip drawing until toggleHulls(true) redraws; alpha scales down on dense hyperedges."""
+    import pytest
+
+    small = [{"nodes": ["a", "b", "c"], "label": f"h{i}"} for i in range(5)]
+    res_hidden = _run_hyperedge_alpha_and_toggle(small, show_hulls=False)
+    assert res_hidden["initialFills"] == 0
+    assert res_hidden["redrawsAfterToggle"] == 1
+    assert res_hidden["toggledFills"] == 5
+    assert res_hidden["toggledAlpha"] == pytest.approx(0.12)
+
+    medium = [{"nodes": ["a", "b", "c"], "label": f"h{i}"} for i in range(100)]
+    res_medium = _run_hyperedge_alpha_and_toggle(medium, show_hulls=True)
+    assert res_medium["initialFills"] == 100
+    assert res_medium["initialAlpha"] == pytest.approx(0.06)
+
+    dense = [{"nodes": ["a", "b", "c"], "label": f"h{i}"} for i in range(600)]
+    res_dense = _run_hyperedge_alpha_and_toggle(dense, show_hulls=True)
+    assert res_dense["initialFills"] == 600
+    assert res_dense["initialAlpha"] == pytest.approx(0.01)
+    assert res_dense["redrawsAfterToggle"] == 1
+    assert res_dense["toggledFills"] == 0
+
+
+def test_to_html_hull_controls_threshold_and_aggregated_view_5787(tmp_path):
+    """#5787: #hulls-cb and showHulls honor explicit flag, >=500 auto-hide, and omit when no hyperedges."""
+    import networkx as nx
+
+    G = nx.Graph()
+    for cid in range(3):
+        G.add_node(f"n{cid}_0", label=f"n{cid}_0", file_type="code")
+        G.add_node(f"n{cid}_1", label=f"n{cid}_1", file_type="code")
+        G.add_edge(f"n{cid}_0", f"n{cid}_1", relation="calls", confidence="EXTRACTED")
+    G.add_edge("n0_0", "n1_0", relation="imports", confidence="EXTRACTED")
+    G.add_edge("n1_0", "n2_0", relation="imports", confidence="EXTRACTED")
+    communities = {cid: [f"n{cid}_0", f"n{cid}_1"] for cid in range(3)}
+
+    # No hyperedges -> no #hulls-cb rendered
+    no_he = tmp_path / "no_he.html"
+    assert to_html(G, communities, str(no_he))
+    assert 'id="hulls-cb"' not in no_he.read_text(encoding="utf-8")
+
+    # Below threshold (< 500) -> checked by default; show_hulls=False overrides it
+    G.graph["hyperedges"] = [{"id": f"he{i}", "label": f"h{i}", "nodes": ["n0_0", "n1_0"]} for i in range(5)]
+    few_default = tmp_path / "few_default.html"
+    assert to_html(G, communities, str(few_default))
+    html_few = few_default.read_text(encoding="utf-8")
+    assert 'id="hulls-cb" checked' in html_few
+    assert "let showHulls = true;" in html_few
+
+    few_off = tmp_path / "few_off.html"
+    assert to_html(G, communities, str(few_off), show_hulls=False)
+    html_off = few_off.read_text(encoding="utf-8")
+    assert 'id="hulls-cb" onchange=' in html_off
+    assert "let showHulls = false;" in html_off
+
+    # At/above threshold (>= 500) in aggregated view -> auto-hidden by default
+    G.graph["hyperedges"] = [
+        {"id": f"he{i}", "label": f"h{i}", "nodes": ["n0_0", "n1_0", "n2_0"]}
+        for i in range(505)
+    ]
+    agg_dense = tmp_path / "agg_dense.html"
+    assert to_html(G, communities, str(agg_dense), node_limit=4)
+    html_dense = agg_dense.read_text(encoding="utf-8")
+    assert 'id="hulls-cb" onchange=' in html_dense
+    assert "let showHulls = false;" in html_dense

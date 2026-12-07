@@ -1,0 +1,376 @@
+"""Tests for the terse `file:line` lookup subcommands (graphify/terse.py).
+
+Each command is exercised against a small hand-built graph.json fixture backed by
+a real temp source tree (so `file:line` text lookups and the `callers` rg
+cross-check have real files to read). The rg cross-check is tested both ways: the
+"rg agrees" path (synthetic hits, all covered) and the "graph-miss" path (a real
+temp source tree where rg finds a `beta(` call the fixture graph has no edge for).
+"""
+from __future__ import annotations
+
+import io
+import json
+import shutil
+from pathlib import Path
+
+import pytest
+
+from graphify import terse
+from graphify.terse import dispatch_terse
+
+# --- source tree: line numbers below MUST match the node source_locations. ---
+APP_PY = """\
+# app module
+
+
+
+def alpha():
+    return beta()
+    # prose about alpha
+
+
+def beta():
+    return gamma()
+
+
+
+def gamma():
+    return 42
+
+
+
+class Widget:
+
+    def run(self):
+        return gamma()
+"""
+
+OTHER_PY = """\
+import app
+from app import beta
+def alpha():
+    return 1
+"""
+
+# helper.py calls beta() at L4 -- the fixture graph deliberately has NO edge for
+# this call, so the rg cross-check must flag it as a graph-miss.
+HELPER_PY = """\
+from app import beta
+import app
+def use():
+    return beta()
+"""
+
+TEST_APP_PY = """\
+import app
+
+
+
+def test_beta():
+    app.gamma()
+    app.beta()
+"""
+
+
+def _nodes():
+    def n(nid, label, sf, loc, ft="code", callable_=True):
+        d = {"id": nid, "label": label, "source_file": sf,
+             "source_location": loc, "file_type": ft}
+        if callable_:
+            d["_callable"] = True
+        return d
+    return [
+        n("app", "app.py", "app.py", "L1", callable_=False),
+        n("app_alpha", "alpha()", "app.py", "L5"),
+        n("app_beta", "beta()", "app.py", "L10"),
+        n("app_gamma", "gamma()", "app.py", "L15"),
+        n("app_widget", "Widget", "app.py", "L20"),
+        n("app_widget_run", ".run()", "app.py", "L22"),
+        # a prose rationale node sharing app.py -- must never show up as a symbol
+        n("app_rationale", "Some prose about the alpha helper and its callers",
+          "app.py", "L7", ft="rationale", callable_=False),
+        n("other", "other.py", "other.py", "L1", callable_=False),
+        n("other_alpha", "alpha()", "other.py", "L3"),
+        n("helper", "helper.py", "helper.py", "L1", callable_=False),
+        n("tests_test_app", "test_app.py", "tests/test_app.py", "L1",
+          callable_=False),
+        n("tests_test_beta", "test_beta()", "tests/test_app.py", "L5"),
+    ]
+
+
+def _links():
+    def call(src, tgt, sf, loc):
+        return {"source": src, "target": tgt, "relation": "calls",
+                "source_file": sf, "source_location": loc}
+    return [
+        call("app_alpha", "app_beta", "app.py", "L6"),
+        call("app_beta", "app_gamma", "app.py", "L11"),
+        call("app_widget_run", "app_gamma", "app.py", "L23"),
+        call("tests_test_beta", "app_gamma", "tests/test_app.py", "L6"),
+        call("tests_test_beta", "app_beta", "tests/test_app.py", "L7"),
+        {"source": "app_widget", "target": "app_widget_run", "relation": "method",
+         "source_file": "app.py", "source_location": "L22"},
+        {"source": "app", "target": "app_alpha", "relation": "contains",
+         "source_file": "app.py", "source_location": "L5"},
+        {"source": "app", "target": "app_beta", "relation": "contains",
+         "source_file": "app.py", "source_location": "L10"},
+        {"source": "app", "target": "app_gamma", "relation": "contains",
+         "source_file": "app.py", "source_location": "L15"},
+        {"source": "app", "target": "app_widget", "relation": "contains",
+         "source_file": "app.py", "source_location": "L20"},
+        {"source": "other", "target": "app", "relation": "imports",
+         "source_file": "other.py", "source_location": "L1"},
+        {"source": "helper", "target": "app", "relation": "imports_from",
+         "source_file": "helper.py", "source_location": "L1"},
+    ]
+
+
+@pytest.fixture()
+def graph_path(tmp_path: Path) -> str:
+    """Write the source tree + graph.json (with a .graphify_root marker) and
+    return the graph.json path."""
+    src = tmp_path / "src"
+    (src / "tests").mkdir(parents=True)
+    (src / "app.py").write_text(APP_PY, encoding="utf-8")
+    (src / "other.py").write_text(OTHER_PY, encoding="utf-8")
+    (src / "helper.py").write_text(HELPER_PY, encoding="utf-8")
+    (src / "tests" / "test_app.py").write_text(TEST_APP_PY, encoding="utf-8")
+
+    out = tmp_path / "graphify-out"
+    out.mkdir()
+    (out / ".graphify_root").write_text(str(src), encoding="utf-8")
+    graph = {"directed": True, "multigraph": False,
+             "nodes": _nodes(), "links": _links()}
+    gp = out / "graph.json"
+    gp.write_text(json.dumps(graph), encoding="utf-8")
+    return str(gp)
+
+
+def run(cmd, *args, graph=None):
+    """Invoke a terse command, returning (exit_code, stdout, stderr)."""
+    out, err = io.StringIO(), io.StringIO()
+    argv = list(args)
+    if graph is not None:
+        argv += ["--graph", graph]
+    code = dispatch_terse(cmd, argv, out=out, err=err)
+    return code, out.getvalue(), err.getvalue()
+
+
+# --------------------------------------------------------------------------- #
+# def
+# --------------------------------------------------------------------------- #
+def test_def_single(graph_path):
+    code, out, err = run("def", "gamma", graph=graph_path)
+    assert code == terse.EXIT_OK
+    assert out.strip() == "app.py:15  def gamma():"
+
+
+def test_def_lists_all_ambiguous(graph_path):
+    # `def` LISTS every definition rather than refusing.
+    code, out, err = run("def", "alpha", graph=graph_path)
+    assert code == terse.EXIT_OK
+    lines = out.strip().splitlines()
+    assert "app.py:5  def alpha():" in lines
+    assert "other.py:3  def alpha():" in lines
+    assert len(lines) == 2
+
+
+def test_def_file_qualifier(graph_path):
+    code, out, err = run("def", "other.py:alpha", graph=graph_path)
+    assert code == terse.EXIT_OK
+    assert out.strip() == "other.py:3  def alpha():"
+
+
+def test_def_class_method(graph_path):
+    # Python method label is ".run()"; the class is recovered from the method edge.
+    code, out, err = run("def", "Widget.run", graph=graph_path)
+    assert code == terse.EXIT_OK
+    assert out.strip() == "app.py:22  def run(self):"
+
+
+def test_def_not_found(graph_path):
+    code, out, err = run("def", "does_not_exist", graph=graph_path)
+    assert code == terse.EXIT_NOT_FOUND
+    assert "not found" in err
+    assert "outline" in err  # suggests the fallback command
+
+
+def test_rationale_node_is_not_a_definition(graph_path):
+    # The prose rationale node shares app.py but must never resolve as a symbol.
+    code, out, err = run("def", "Some", graph=graph_path)
+    assert code == terse.EXIT_NOT_FOUND
+
+
+# --------------------------------------------------------------------------- #
+# callers (+ rg cross-check, + depth, + ambiguity)
+# --------------------------------------------------------------------------- #
+def test_callers_lists_graph_sites(graph_path):
+    code, out, err = run("callers", "gamma", graph=graph_path)
+    assert code == terse.EXIT_OK
+    assert "app.py:11  beta()" in out
+    assert "app.py:23  .run()" in out
+    assert "tests/test_app.py:6  test_beta()" in out
+
+
+def test_callers_ambiguous_fails_closed(graph_path):
+    # alpha is defined twice -> callers refuses and lists the candidates.
+    code, out, err = run("callers", "alpha", graph=graph_path)
+    assert code == terse.EXIT_AMBIGUOUS
+    assert "ambiguous" in err
+    assert "app.py:5" in err and "other.py:3" in err
+
+
+def test_callers_rg_agrees(graph_path, monkeypatch):
+    # Synthetic rg hits that are all already covered (a graph call site + the
+    # def line) -> the command prints "rg agrees".
+    def fake_rg(symbol, root, glob):
+        return [
+            ("app.py", 11, "    return gamma()"),  # already a graph site
+            ("app.py", 15, "def gamma():"),        # the definition line
+        ]
+    monkeypatch.setattr(terse, "_run_rg", fake_rg)
+    code, out, err = run("callers", "gamma", graph=graph_path)
+    assert code == terse.EXIT_OK
+    assert "rg agrees" in out
+    assert "graph-miss" not in out
+
+
+def test_callers_rg_flags_graph_miss_real_rg(graph_path):
+    # Real temp source tree: helper.py calls beta() at L4, but the fixture graph
+    # has no edge for it. The rg cross-check must surface it as a graph-miss.
+    if shutil.which("rg") is None:
+        pytest.skip("ripgrep not installed")
+    code, out, err = run("callers", "beta", graph=graph_path)
+    assert code == terse.EXIT_OK
+    # graph-recorded callers still listed
+    assert "app.py:6  alpha()" in out
+    # the real miss rg found and the graph lacks
+    assert "graph-miss" in out
+    assert "helper.py:4" in out
+    # covered sites and the def line must NOT be reported as misses
+    miss_block = out.split("graph-miss", 1)[1]
+    assert "app.py:10" not in miss_block  # def line
+    assert "app.py:6" not in miss_block   # already a graph site
+
+
+def test_callers_rg_absent_degrades(graph_path, monkeypatch):
+    monkeypatch.setattr(terse, "_run_rg", lambda *a, **k: None)
+    code, out, err = run("callers", "gamma", graph=graph_path)
+    assert code == terse.EXIT_OK
+    assert "rg cross-check skipped" in out
+    # the graph answer is still printed
+    assert "app.py:11  beta()" in out
+
+
+def test_callers_depth_indents(graph_path, monkeypatch):
+    monkeypatch.setattr(terse, "_run_rg", lambda *a, **k: [])  # rg agrees, quiet
+    code, out, err = run("callers", "gamma", "--depth", "2", graph=graph_path)
+    assert code == terse.EXIT_OK
+    lines = out.splitlines()
+    # depth-1 caller-of-caller (alpha calls beta) is indented two spaces.
+    assert any(l.startswith("  app.py:6  alpha()") for l in lines)
+    # the top-level callers are not indented.
+    assert any(l.startswith("app.py:11  beta()") for l in lines)
+
+
+# --------------------------------------------------------------------------- #
+# callees
+# --------------------------------------------------------------------------- #
+def test_callees(graph_path):
+    code, out, err = run("callees", "beta", graph=graph_path)
+    assert code == terse.EXIT_OK
+    assert out.strip() == "app.py:11  gamma()"
+
+
+def test_callees_class_method(graph_path):
+    code, out, err = run("callees", "Widget.run", graph=graph_path)
+    assert code == terse.EXIT_OK
+    assert "app.py:23  gamma()" in out
+
+
+# --------------------------------------------------------------------------- #
+# chain
+# --------------------------------------------------------------------------- #
+def test_chain(graph_path):
+    code, out, err = run("chain", "alpha", "gamma", graph=graph_path)
+    assert code == terse.EXIT_OK
+    lines = out.strip().splitlines()
+    assert lines[0] == "app.py:6  alpha() -> beta()  return beta()"
+    assert lines[1] == "app.py:11  beta() -> gamma()  return gamma()"
+
+
+def test_chain_no_path(graph_path):
+    # gamma calls nothing, so there is no path gamma -> alpha.
+    code, out, err = run("chain", "gamma", "alpha", graph=graph_path)
+    assert code == terse.EXIT_OK
+    assert "no call path" in out
+
+
+# --------------------------------------------------------------------------- #
+# importers
+# --------------------------------------------------------------------------- #
+def test_importers(graph_path):
+    code, out, err = run("importers", "app.py", graph=graph_path)
+    assert code == terse.EXIT_OK
+    assert "other.py:1" in out
+    assert "helper.py:1" in out
+
+
+def test_importers_module_name(graph_path):
+    code, out, err = run("importers", "app", graph=graph_path)
+    assert code == terse.EXIT_OK
+    assert "other.py:1" in out
+
+
+# --------------------------------------------------------------------------- #
+# tests
+# --------------------------------------------------------------------------- #
+def test_tests_command(graph_path):
+    # beta is called from a test file (tests/test_app.py) -> reported.
+    code, out, err = run("tests", "beta", graph=graph_path)
+    assert code == terse.EXIT_OK
+    assert "tests/test_app.py:7  test_beta()" in out
+
+
+def test_tests_none(graph_path):
+    # alpha has no test caller -> but alpha is ambiguous; use a file qualifier.
+    code, out, err = run("tests", "app.py:alpha", graph=graph_path)
+    assert code == terse.EXIT_OK
+    assert "no tests found" in out
+
+
+# --------------------------------------------------------------------------- #
+# outline
+# --------------------------------------------------------------------------- #
+def test_outline(graph_path):
+    code, out, err = run("outline", "app.py", graph=graph_path)
+    assert code == terse.EXIT_OK
+    lines = out.strip().splitlines()
+    # sorted by line, rationale node excluded
+    assert lines == [
+        "app.py:5  alpha()",
+        "app.py:10  beta()",
+        "app.py:15  gamma()",
+        "app.py:20  Widget",
+        "app.py:22  .run()",
+    ]
+
+
+def test_outline_not_found(graph_path):
+    code, out, err = run("outline", "nope.py", graph=graph_path)
+    assert code == terse.EXIT_NOT_FOUND
+
+
+# --------------------------------------------------------------------------- #
+# misc
+# --------------------------------------------------------------------------- #
+def test_missing_graph_file(tmp_path):
+    code, out, err = run("def", "x", graph=str(tmp_path / "absent.json"))
+    assert code == 1
+    assert "graph file not found" in err
+
+
+def test_usage_on_missing_arg(graph_path):
+    code, out, err = run("chain", "onlyone", graph=graph_path)
+    assert code == 1
+    assert "Usage: graphify chain" in err
