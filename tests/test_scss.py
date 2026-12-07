@@ -187,6 +187,19 @@ def test_protocol_slashes_are_not_treated_as_a_comment(tmp_path):
     assert _rel_targets(r, "uses_token") == {"--brand"}
 
 
+def test_protocol_relative_urls_are_not_treated_as_a_comment(tmp_path):
+    sheet = _write(tmp_path, "main.scss",
+                   "@import \"//fonts.example.com/css\";\n"
+                   ".c { background: url(//cdn.example.com/a.png); "
+                   "color: var(--brand); }\n")
+
+    r = extract_scss(sheet)
+
+    # A protocol-relative import stays a stub, and the rest of its line survives.
+    assert _rel_targets(r, "imports") == {"//fonts.example.com/css"}
+    assert _rel_targets(r, "uses_token") == {"--brand"}
+
+
 def test_comment_stripping_preserves_line_numbers(tmp_path):
     _write(tmp_path, "_real.scss", "")
     sheet = _write(tmp_path, "main.scss",

@@ -27,9 +27,10 @@ from graphify.extractors.base import _blank_spans, _corpus_relative_path, _make_
 
 # Comments, stripped before extraction so a commented-out or illustrative
 # `@use`/`@include` is not read as a real dependency. The `//` form is guarded
-# against `:` so a `https://` inside `url(...)` is not mistaken for one.
+# against `:`, a quote and `(` so `https://`, `"//host"` and `url(//cdn)` are not
+# mistaken for one.
 _SCSS_BLOCK_COMMENT = re.compile(r"/\*.*?\*/", re.DOTALL)
-_SCSS_LINE_COMMENT = re.compile(r"(?<![:/])//[^\n]*")
+_SCSS_LINE_COMMENT = re.compile(r"(?<![:/\"'(])//[^\n]*")
 
 # `@use 'x' as y`, `@forward 'x'`, `@import 'a', 'b'`. The tail is captured whole
 # and scanned for quoted strings, because `@import` accepts a comma-separated
