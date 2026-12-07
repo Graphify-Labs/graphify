@@ -9521,6 +9521,18 @@ def _extract_generic(
     nodes: list[dict] = []
     edges: list[dict] = []
     seen_ids: set[str] = set()
+    # Python only (#5891): nids currently pointing at a `@typing.overload`
+    # stub rather than the real implementation. A later same-name def
+    # overwrites the stored node's source_location when the id is still
+    # tagged here; the tag then tracks whether THAT def was itself a stub,
+    # so a stub -> stub -> impl chain settles on the implementation's line
+    # and a lone stub (no implementation, e.g. a Protocol member) keeps its
+    # own line untouched.
+    python_overload_pending: dict[str, bool] = {}
+    # Set just before recursing into a `@typing.overload`-decorated Python
+    # function_definition, consumed (and reset) the moment that recursion
+    # reaches the "Function types" branch below.
+    pending_python_overload_stub = False
     namespace_stack: list[str] = []
     # Ruby only: enclosing module/class segments, so `module Foo::Bar` (compact)
     # and `module Foo; module Bar` (nested) label the same node `Foo::Bar` and
@@ -9725,10 +9737,21 @@ def _extract_generic(
         lua_field_groups = _lua_pre_scan_field_collisions(root, source, stem)
 
     def add_node(nid: str, label: str, line: int, *, node_type: str | None = None,
-                 metadata: dict | None = None) -> None:
+                 metadata: dict | None = None, python_overload_stub: bool = False) -> None:
         if nid in seen_ids:
+            if python_overload_pending.get(nid):
+                # The stored node is a `@typing.overload` stub; this def
+                # (another stub, or the real implementation) is a better
+                # anchor for "go to definition" than the discarded stub body
+                # Python keeps at runtime (#5891).
+                existing = next((n for n in nodes if n["id"] == nid), None)
+                if existing is not None:
+                    existing["source_location"] = f"L{line}"
+                python_overload_pending[nid] = python_overload_stub
             return
         seen_ids.add(nid)
+        if python_overload_stub:
+            python_overload_pending[nid] = True
         merged = dict(metadata or {})
         if namespace_stack:
             merged.setdefault("namespace", ".".join(namespace_stack))
@@ -10029,6 +10052,7 @@ def _extract_generic(
 
     def walk(node, parent_class_nid: str | None = None) -> None:
         nonlocal ruby_singleton_context_depth
+        nonlocal pending_python_overload_stub
         t = node.type
 
         # Lua: `require("mod")` used as a bare statement (no assignment) is
@@ -11834,6 +11858,10 @@ def _extract_generic(
                 return
 
             line = node.start_point[0] + 1
+            func_is_overload_stub = (
+                config.ts_module == "tree_sitter_python" and pending_python_overload_stub
+            )
+            pending_python_overload_stub = False
             ruby_method_kind = None
             if config.ts_module == "tree_sitter_ruby" and parent_class_nid:
                 if t == "singleton_method":
@@ -11983,6 +12011,7 @@ def _extract_generic(
                     f".{func_name}()",
                     line,
                     metadata=method_metadata,
+                    python_overload_stub=func_is_overload_stub,
                 )
                 # An explicit implementation is never a peer of the ordinary
                 # overloads, and kept out of the group it cannot push a later
@@ -12026,7 +12055,8 @@ def _extract_generic(
                 if not (config.ts_module == "tree_sitter_cpp" and "::" in func_name
                         and cpp_qualified_names.get(func_nid) == _cpp_qualified_name(node, func_name, source)):
                     func_nid = decl_node(func_nid, sanitized_name, "fn",
-                                         f"{func_name}()", line)
+                                         f"{func_name}()", line,
+                                         python_overload_stub=func_is_overload_stub)
                 add_edge(file_nid, func_nid, "contains", line)
             callable_def_nids.add(func_nid)  # function / method def is callable
             if config.ts_module == "tree_sitter_cpp" and (parent_class_nid or "::" in func_name):
@@ -12732,10 +12762,13 @@ def _extract_generic(
             # sourceless stub the corpus rewire collapses onto its definition.
             # The owner ids mirror the definition branches below/above verbatim,
             # so the edge lands on the node the walk is about to create.
+            inner_id = None
+            is_overload_stub = False
             if config.ts_module == "tree_sitter_python":
                 inner = node.child_by_field_name("definition")
                 inner_name = None
                 if inner is not None:
+                    inner_id = inner.id
                     name_node = inner.child_by_field_name("name")
                     inner_name = _read_text(name_node, source) if name_node else None
                 # A name that normalizes to nothing is skipped by the definition
@@ -12761,6 +12794,12 @@ def _extract_generic(
                         if deco_text.endswith(_PYTHON_PROPERTY_ACCESSOR_SUFFIXES):
                             continue
                         deco_name = _python_decorator_name(child, source)
+                        # `@overload` / `@typing.overload` / `@t.overload`: the
+                        # stub body is discarded at runtime, so its def should
+                        # not win "go to definition" over the implementation
+                        # that follows it (#5891).
+                        if deco_name == "overload":
+                            is_overload_stub = True
                         # Builtin/stdlib decorators are noise: no stub nodes,
                         # no false rewires onto same-named local definitions.
                         if not deco_name or deco_name in _PYTHON_DECORATOR_NOISE:
@@ -12771,7 +12810,12 @@ def _extract_generic(
                             add_edge(owner_nid, target, "references", deco_line,
                                      context="decorator")
             for child in node.children:
-                walk(child, parent_class_nid=parent_class_nid)
+                if is_overload_stub and inner_id is not None and child.id == inner_id:
+                    pending_python_overload_stub = True
+                    walk(child, parent_class_nid=parent_class_nid)
+                    pending_python_overload_stub = False
+                else:
+                    walk(child, parent_class_nid=parent_class_nid)
             return
 
         # #2565: a `companion object` is not an attribution scope of its own —
