@@ -157,7 +157,9 @@ def _resolve_path_ref(raw: str, path: Path) -> "Path | None":
     relative = relative.lstrip("/")
     if not relative or _climbs_above_root(relative):
         return None
-    candidates = [path.parent / relative]
+    # Twig looks a name up in its loader roots, so every `templates/` root comes
+    # before the referrer's own folder, which is only a fallback.
+    candidates: list[Path] = []
     current = path.parent
     for _ in range(_MAX_WALK_UP):
         templates = current / "templates"
@@ -170,9 +172,11 @@ def _resolve_path_ref(raw: str, path: Path) -> "Path | None":
         if parent == current:
             break
         current = parent
+    candidates.append(path.parent / relative)
     for candidate in candidates:
         try:
-            if candidate.is_file():
+            # A theme override of `@base/x.twig` sits at `x.twig` itself; its parent is elsewhere.
+            if candidate.is_file() and not candidate.samefile(path):
                 return candidate
         except OSError:
             continue

@@ -323,3 +323,31 @@ def test_tilde_whitespace_modifier_is_extracted(tmp_path):
 
     assert _rel_targets(r, "includes") == {"card.twig"}
     assert _rel_targets(r, "defines_block") == {"body"}
+
+
+def test_namespaced_override_of_a_base_template_is_not_a_self_loop(tmp_path):
+    root = tmp_path / "subtheme"
+    _write(root, "subtheme.info.yml", "name: Sub\n")
+    override = _write(root, "templates/block/block.html.twig",
+                      "{% extends '@classy/block/block.html.twig' %}\n")
+
+    r = extract_twig(override)
+
+    # The parent lives in the base theme, outside the scan; never the override itself.
+    assert _target_files(r, "extends") == set()
+    assert _rel_targets(r, "extends") == {"@classy/block/block.html.twig"}
+
+
+def test_templates_root_wins_over_a_same_named_sibling(tmp_path):
+    root = tmp_path / "app"
+    _write(root, "templates/layout.html.twig", "<root></root>\n")
+    _write(root, "templates/pages/layout.html.twig", "<sibling></sibling>\n")
+    page = _write(root, "templates/pages/home.html.twig",
+                  "{% extends 'layout.html.twig' %}\n")
+
+    r = extract_twig(page)
+
+    # Twig resolves names against its loader roots, not the current template's folder.
+    assert _target_files(r, "extends") == {
+        str((root / "templates/layout.html.twig").resolve())
+    }
