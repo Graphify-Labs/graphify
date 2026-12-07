@@ -26,10 +26,14 @@ from pathlib import Path
 
 from graphify.extractors.base import _blank_spans, _corpus_relative_path, _make_id
 
-# `{# ... #}`. Twig comments do not nest, so a non-greedy span is exact.
-# Stripped before extraction: component docblocks carry "Usage:" examples, and
-# reading those as real tags gives a component an include edge to itself.
-_TWIG_COMMENT = re.compile(r"\{#.*?#\}", re.DOTALL)
+# `{# ... #}` comments and `{% verbatim %}` blocks (`raw` before Twig 2): Twig
+# prints neither as code. Stripped before extraction: component docblocks carry
+# "Usage:" examples, and reading those as real tags gives a component an include
+# edge to itself. One left-to-right pass, so whichever opens first wins.
+_TWIG_LITERAL_TEXT = re.compile(
+    r"\{#.*?#\}|\{%[-~]?\s*(verbatim|raw)\s*[-~]?%\}.*?\{%[-~]?\s*end\1\s*[-~]?%\}",
+    re.DOTALL,
+)
 
 # `{% include 'x' %}` and friends. The optional `-` or `~` is Twig's whitespace
 # control (`{%- include ... %}`, `{%~ include ... %}`).
@@ -201,7 +205,7 @@ def extract_twig(path: Path) -> dict:
         src = path.read_text(encoding="utf-8", errors="replace")
     except OSError:
         return {"error": f"cannot read {path}"}
-    src = _blank_spans(src, _TWIG_COMMENT)
+    src = _blank_spans(src, _TWIG_LITERAL_TEXT)
 
     str_path = str(path)
     file_nid = _make_id(str_path)

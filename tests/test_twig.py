@@ -338,6 +338,23 @@ def test_namespaced_override_of_a_base_template_is_not_a_self_loop(tmp_path):
     assert _rel_targets(r, "extends") == {"@classy/block/block.html.twig"}
 
 
+@pytest.mark.parametrize("tag", ["verbatim", "raw"])
+def test_verbatim_and_raw_blocks_are_literal_text(tmp_path, tag):
+    root = _theme(tmp_path)
+    body = ("{% TAG %}\n{% include 'mytheme:card' %}\n{{ attach_library('mytheme/card') }}\n{% endTAG %}\n"
+            "{%- TAG -%}{{ include('mytheme:card') }}{%- endTAG -%}\n"
+            "{% include 'mytheme:icon' %}\n").replace("TAG", tag)
+    page = _write(root, "templates/docs.html.twig", body)
+
+    r = extract_twig(page)
+
+    # Twig prints a verbatim block as text, so an example inside it is no dependency.
+    assert _rel_targets(r, "includes") == {"icon.twig"}
+    assert _rel_targets(r, "attaches_library") == set()
+    include = next(e for e in r["edges"] if e["relation"] == "includes")
+    assert include["source_location"] == "L6"
+
+
 def test_twig_and_sass_files_stay_out_of_the_javascript_symbol_pass(tmp_path):
     from graphify.extractors.models import _SymbolResolutionFacts
     from graphify.extractors.resolution import _collect_js_symbol_resolution_facts
