@@ -6801,6 +6801,9 @@ def _resolve_python_member_calls(
     # to the module in the importing file. Keyed by (importing file, target module)
     # so two files aliasing the same module differently each match their own.
     import_alias_by_filenode: dict[str, dict[str, str]] = {}
+    # Targets of a plain, unaliased `import pkg` in each file. Only that form binds
+    # a package's own name: `from pkg import x` and `from . import x` never do.
+    plain_imported_by_filenode: dict[str, set[str]] = {}
     external_plain_imports: dict[str, dict[str, list[str]]] = {}
     for e in all_edges:
         if e.get("relation") in ("imports", "imports_from"):
@@ -6812,6 +6815,8 @@ def _resolve_python_member_calls(
             src, target = e.get("source"), e.get("target")
             if not isinstance(src, str) or not isinstance(target, str):
                 continue
+            if not e.get("local_alias"):
+                plain_imported_by_filenode.setdefault(src, set()).add(target)
             if target in node_by_id or target in contains_children or target in file_of_node:
                 continue
             binding = e.get("local_alias") or target
@@ -6824,7 +6829,19 @@ def _resolve_python_member_calls(
             return ""
         sf = n.get("source_file") or ""
         stem = _source_file_stem(sf) if sf else ""
+        if stem == "__init__":
+            # A package is never bound under the name `__init__` (folded: `init`);
+            # see _package_key for the one import form that binds its name.
+            return ""
         return _key(stem or n.get("label", ""))
+
+    def _package_key(nid: str) -> str:
+        # `import pkg` binds `pkg` to pkg/__init__.py: the package's name is its
+        # directory's. Only consulted for a plain, unaliased import of `nid`.
+        sf = node_by_id.get(nid, {}).get("source_file") or ""
+        if not sf or _source_file_stem(sf) != "__init__":
+            return ""
+        return _key(Path(sf).parent.name)
 
     existing_pairs = {(e.get("source"), e.get("target")) for e in all_edges}
     # A dispatch-table value is only pre-empted by an edge that already says the
@@ -7131,10 +7148,12 @@ def _resolve_python_member_calls(
             if caller_file is None and rc.get("indirect") and caller in imported_by_filenode and caller not in file_of_node:
                 caller_file = str(caller)  # a module-level dispatch table: the caller IS the file
             file_aliases = import_alias_by_filenode.get(caller_file, {})
+            plain_imports = plain_imported_by_filenode.get(caller_file or "", set())
             mods = [t for t in imported_by_filenode.get(caller_file, ())
                     if t in contains_children
                     and t not in file_of_node
-                    and (_module_stem_key(t) == rkey or file_aliases.get(t) == rkey)]
+                    and (_module_stem_key(t) == rkey or file_aliases.get(t) == rkey
+                         or (t in plain_imports and _package_key(t) == rkey))]
             if len(mods) != 1:  # not an imported module, or ambiguous -> bail
                 continue
             children = contains_children[mods[0]].get(_key(callee), [])
