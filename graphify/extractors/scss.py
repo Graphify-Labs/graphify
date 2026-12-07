@@ -32,6 +32,10 @@ from graphify.extractors.base import _blank_spans, _corpus_relative_path, _make_
 # so a `/*` inside a `//` comment cannot swallow the code below it.
 _SCSS_COMMENT = re.compile(r"/\*.*?\*/|(?<![:/\"'(])//[^\n]*", re.DOTALL)
 
+# Quoted strings. `content: "@include x"` is printed text, so the at-rule, mixin
+# and token scans skip a match that starts inside one. `\"` stays inside.
+_SCSS_STRING = re.compile(r'"(?:[^"\\\n]|\\.)*"|\'(?:[^\'\\\n]|\\.)*\'')
+
 # `@use 'x' as y`, `@forward 'x'`, `@import 'a', 'b'`. The tail is captured whole
 # and scanned for quoted strings, because `@import` accepts a comma-separated
 # list. `\b` keeps `@import` from matching the `@include` rule below.
@@ -104,6 +108,8 @@ def extract_scss(path: Path) -> dict:
     except OSError:
         return {"error": f"cannot read {path}"}
     src = _blank_spans(src, _SCSS_COMMENT)
+    # Same offsets as `src`, with every string blanked: a match that starts in a string is text.
+    code = _blank_spans(src, _SCSS_STRING)
 
     str_path = str(path)
     file_nid = _make_id(str_path)
@@ -152,6 +158,8 @@ def extract_scss(path: Path) -> dict:
 
     at_rule = _SASS_AT_RULE if path.suffix.lower() == ".sass" else _SCSS_AT_RULE
     for rule in at_rule.finditer(src):
+        if code[rule.start()] != "@":
+            continue
         urls = list(_SCSS_QUOTED.finditer(rule.group(2)))
         # `@use`/`@forward` load one module; later strings are `with (...)` values.
         if rule.group(1) != "import":
@@ -168,21 +176,21 @@ def extract_scss(path: Path) -> dict:
             else:
                 add(_make_id(raw), raw, "imports", line_of(rule.start()))
 
-    for m in _SCSS_MIXIN_DEF.finditer(src):
+    for m in _SCSS_MIXIN_DEF.finditer(code):
         name = m.group(1)
         add(_make_id("scss-mixin", name), name, "defines_mixin", line_of(m.start()), shared=True)
 
-    for m in _SCSS_MIXIN_USE.finditer(src):
+    for m in _SCSS_MIXIN_USE.finditer(code):
         # `mx.button-reset` -> `button-reset`: the namespace is the importing
         # file's local alias, while the definition carries the bare name.
         name = m.group(1).rsplit(".", 1)[-1]
         add(_make_id("scss-mixin", name), name, "uses_mixin", line_of(m.start()), shared=True)
 
-    for m in _SCSS_TOKEN_DEF.finditer(src):
+    for m in _SCSS_TOKEN_DEF.finditer(code):
         name = m.group(1)
         add(_make_id("css-var", name), name, "defines_token", line_of(m.start()), shared=True)
 
-    for m in _SCSS_TOKEN_USE.finditer(src):
+    for m in _SCSS_TOKEN_USE.finditer(code):
         name = m.group(1)
         add(_make_id("css-var", name), name, "uses_token", line_of(m.start()), shared=True)
 

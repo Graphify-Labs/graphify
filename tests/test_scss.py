@@ -176,6 +176,24 @@ def test_commented_out_rules_are_ignored(tmp_path):
     assert not [e for e in r["edges"] if e["relation"] == "uses_mixin"]
 
 
+def test_rules_inside_strings_are_not_dependencies(tmp_path):
+    _write(tmp_path, "_real.scss", "")
+    sheet = _write(tmp_path, "main.scss",
+                   ".a::before { content: \"@include ghost\"; }\n"
+                   ".b::before { content: '@import \"phantom\"'; }\n"
+                   ".c::before { content: \"var(--ghost-token)\"; }\n"
+                   ".d::before { content: \"\\\"@include escaped\"; }\n"
+                   "@include real-mixin;\n"
+                   "@use 'real';\n")
+
+    r = extract_scss(sheet)
+
+    # A `content` string is printed text, so a rule inside it is no dependency.
+    assert _rel_targets(r, "uses_mixin") == {"real-mixin"}
+    assert _rel_targets(r, "imports") == {"_real.scss"}
+    assert _rel_targets(r, "uses_token") == set()
+
+
 def test_protocol_slashes_are_not_treated_as_a_comment(tmp_path):
     sheet = _write(tmp_path, "main.scss",
                    ".c { background: url(https://example.com/a.png); "
