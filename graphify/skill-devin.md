@@ -323,6 +323,7 @@ Extraction rules:
   Diagram: components and connections.
   Research figure: what it demonstrates, method, result.
   Handwritten/whiteboard: ideas and arrows, mark uncertain readings AMBIGUOUS.
+- label RULE: `label` is a short canonical name — a symbol, title, or concept noun phrase, six words or fewer — never a verbose description or summary sentence.
 - DEEP_MODE (if set): be aggressive with INFERRED edges
 - Semantic similarity: if two concepts solve the same problem without a structural link, add `semantically_similar_to` INFERRED edge (confidence 0.6-0.95). Non-obvious cross-file links only.
 - Hyperedges: if 3+ nodes share a concept/flow not captured by pairwise edges, add a hyperedge. Max 3 per file.
