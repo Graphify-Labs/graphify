@@ -1195,6 +1195,10 @@ def _retarget_imports_to_context_file_nodes(
 ) -> None:
     """Point imports of out-of-batch files at those files' persisted file-node ids.
 
+    Template composition (``_FILE_TARGET_RELATIONS``) counts too: a re-extracted
+    ``card.twig`` that includes an unchanged component must land on the salted id
+    the full build gave that component's template.
+
     Only edges carrying the transient ``target_file`` stamp are touched, and
     only when the stamped file has no node in this batch and exactly one
     persisted file node, so nothing is guessed.
@@ -1219,7 +1223,7 @@ def _retarget_imports_to_context_file_nodes(
 
     for edge in edges:
         target_file = edge.get("target_file")
-        if not target_file or edge.get("relation") not in ("imports", "imports_from", "re_exports", "references"):
+        if not target_file or edge.get("relation") not in _FILE_TARGET_RELATIONS:
             continue
         key = _source_key(str(target_file), root)
         ids = file_ids.get(key)
