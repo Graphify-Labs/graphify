@@ -1,0 +1,122 @@
+"""`import pkg` + `pkg.Name()` resolves through a re-export in `pkg/__init__.py`.
+
+Packages commonly expose their API by re-exporting names in `__init__.py`
+(`from .core import Engine`) rather than defining them there. The module arm
+of `_resolve_python_member_calls` looked the callee up only among the
+package's own `contains` children, so `pkg.Engine()` got no edge. Python binds
+the re-exported name in the package namespace under its local name, so the
+call resolves to the defining symbol, and an `as` alias is the only name
+bound. A function-local import in `__init__.py` binds nothing at package level.
+"""
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+from graphify.extract import extract
+
+_CORE = (
+    "class Engine:\n    pass\n\n\n"
+    "def helper():\n    return 1\n"
+)
+
+
+def _calls(tmp_path: Path, init: str, main: str, extra: dict[str, str] | None = None) -> list[tuple[str, str]]:
+    files = {"pkg/__init__.py": init, "pkg/core.py": _CORE, "main.py": main, **(extra or {})}
+    for rel, body in files.items():
+        path = tmp_path / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(body, encoding="utf-8")
+    result = extract(sorted(tmp_path / rel for rel in files), root=tmp_path,
+                     cache_root=tmp_path / "graphify-out", parallel=False)
+    node = {n["id"]: n for n in result["nodes"]}
+    return sorted(
+        (node[e["target"]]["label"], Path(node[e["target"]]["source_file"]).name)
+        for e in result["edges"]
+        if e["relation"] == "calls" and node.get(e["source"], {}).get("label") == "go()"
+        and e["target"] in node
+    )
+
+
+def test_a_reexported_class_resolves_to_its_definition(tmp_path: Path):
+    calls = _calls(tmp_path, "from .core import Engine\n",
+                   "import pkg\n\n\ndef go():\n    return pkg.Engine()\n")
+    assert calls == [("Engine", "core.py")]
+
+
+def test_a_reexported_function_resolves_to_its_definition(tmp_path: Path):
+    calls = _calls(tmp_path, "from pkg.core import helper\n",
+                   "import pkg\n\n\ndef go():\n    return pkg.helper()\n")
+    assert calls == [("helper()", "core.py")]
+
+
+def test_a_reexport_chain_resolves_to_the_defining_module(tmp_path: Path):
+    calls = _calls(
+        tmp_path, "from .inner import deep\n",
+        "import pkg\n\n\ndef go():\n    return pkg.deep()\n",
+        {"pkg/inner/__init__.py": "from .impl import deep\n",
+         "pkg/inner/impl.py": "def deep():\n    return 2\n"},
+    )
+    assert calls == [("deep()", "impl.py")]
+
+
+def test_an_aliased_reexport_resolves_only_through_its_alias(tmp_path: Path):
+    init = "from .core import helper as assist\n"
+    assert _calls(tmp_path / "a", init, "import pkg\n\n\ndef go():\n    return pkg.assist()\n") == [
+        ("helper()", "core.py")]
+    # `helper` is not bound in pkg's namespace: fail closed.
+    assert _calls(tmp_path / "b", init, "import pkg\n\n\ndef go():\n    return pkg.helper()\n") == []
+
+
+def test_a_function_local_import_in_init_is_not_a_reexport(tmp_path: Path):
+    init = "def load():\n    from .core import helper\n    return helper()\n"
+    assert _calls(tmp_path, init, "import pkg\n\n\ndef go():\n    return pkg.helper()\n") == []
+
+
+@pytest.mark.parametrize("update", ["cli", "watch"])
+def test_an_incremental_rebuild_of_the_caller_keeps_the_reexport_call(tmp_path: Path, update: str):
+    """Only main.py changes: the unchanged __init__.py's re-exports come back from
+    graph.json as resolution context, so both incremental paths match a full build."""
+    project = tmp_path / "proj"
+    files = {
+        "pkg/__init__.py": "from .core import Engine\nfrom .core import helper as assist\n",
+        "pkg/core.py": _CORE,
+        "main.py": "import pkg\n\n\ndef go():\n    pkg.assist()\n    return pkg.Engine()\n",
+    }
+    for rel, body in files.items():
+        path = project / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(body, encoding="utf-8")
+    env = dict(os.environ, PYTHONPATH=str(Path(__file__).resolve().parents[1]))
+    command = [sys.executable, "-m", "graphify", "extract", str(project), "--code-only", "--no-cluster"]
+
+    def calls() -> list[tuple[str, str]]:
+        graph = json.loads((project / "graphify-out/graph.json").read_text(encoding="utf-8"))
+        links = graph.get("links", graph.get("edges", []))
+        return sorted((e["source"], e["target"]) for e in links if e["relation"] == "calls")
+
+    before = subprocess.run(command, env=env, cwd=tmp_path, text=True, capture_output=True)
+    assert before.returncode == 0, before.stdout + before.stderr
+    full = calls()
+    assert full == [("main_go", "pkg_core_engine"), ("main_go", "pkg_core_helper")]
+    changed = project / "main.py"
+    changed.write_text(files["main.py"] + "# edited\n", encoding="utf-8")
+    if update == "cli":
+        after = subprocess.run(command, env=env, cwd=tmp_path, text=True, capture_output=True)
+        assert after.returncode == 0, after.stdout + after.stderr
+    else:
+        from graphify.watch import _rebuild_code
+        assert _rebuild_code(project, changed_paths=[changed], no_cluster=True, acquire_lock=False)
+    assert calls() == full
+
+
+def test_a_function_defined_in_init_still_resolves(tmp_path: Path):
+    """The existing path is unchanged: a function defined in __init__.py still resolves."""
+    calls = _calls(tmp_path, "from .core import Engine\n\n\ndef setup():\n    return 1\n",
+                   "import pkg\n\n\ndef go():\n    return pkg.setup()\n")
+    assert calls == [("setup()", "__init__.py")]

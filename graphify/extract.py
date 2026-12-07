@@ -6820,8 +6820,17 @@ def _resolve_python_member_calls(
     # form binds a package's own name: `import pkg.sub` binds `pkg`, not `sub`,
     # and `from pkg import x` / `from . import x` never bind the package.
     plain_imported_by_filenode: dict[str, set[str]] = {}
+    # Names a package __init__.py binds by re-export (`from .core import Engine`,
+    # `from .core import helper as assist`), to the defining symbols, so
+    # `pkg.Engine()` resolves although __init__.py does not contain Engine.
+    reexports_by_filenode: dict[str, dict[str, set[str]]] = {}
     external_plain_imports: dict[str, dict[str, list[str]]] = {}
     for e in all_edges:
+        reexport_name = e.get("_python_reexport_name")
+        if e.get("relation") == "imports" and isinstance(reexport_name, str) and reexport_name:
+            src, target = e.get("source"), e.get("target")
+            if isinstance(src, str) and isinstance(target, str):
+                reexports_by_filenode.setdefault(src, {}).setdefault(reexport_name, set()).add(target)
         if e.get("relation") in ("imports", "imports_from"):
             imported_by_filenode.setdefault(e.get("source"), set()).add(e.get("target"))
             alias = e.get("local_alias")
@@ -7193,18 +7202,23 @@ def _resolve_python_member_calls(
             file_aliases = import_alias_by_filenode.get(caller_file, {})
             plain_imports = plain_imported_by_filenode.get(caller_file or "", set())
             mods = [t for t in imported_by_filenode.get(caller_file, ())
-                    if t in contains_children
+                    if (t in contains_children or t in reexports_by_filenode)
                     and t not in file_of_node
                     and (_module_stem_key(t) == rkey or file_aliases.get(t) == rkey
                          or (t in plain_imports and _package_key(t) == rkey))]
             if len(mods) != 1:  # not an imported module, or ambiguous -> bail
                 continue
-            children = contains_children[mods[0]].get(_key(callee), [])
+            children = contains_children.get(mods[0], {}).get(_key(callee), [])
             if len(children) > 1:
                 # The key folds case and drops `_`, so `dataclass_schema()` and
                 # `class DataclassSchema` share it; Python names are exact. Among
                 # them, the one named exactly `callee` is the call's target.
                 children = contains_exact.get((mods[0], callee), [])
+            if not children:
+                # Not defined in the module: a package may re-export it under
+                # exactly this name (Python names are case-sensitive).
+                children = sorted(t for t in reexports_by_filenode.get(mods[0], {}).get(callee, ())
+                                  if t in node_by_id)
             if len(children) != 1:  # absent or ambiguous callable -> bail
                 continue
             _emit_call(caller, children[0], rc)
@@ -15435,6 +15449,10 @@ def extract(
         e.pop("local_alias", None)
         e.pop("_python_plain_import", None)
         e.pop("_python_plain_import_undotted", None)
+        # `_python_reexport_name` is deliberately NOT popped, like `_callable`
+        # and `_cpp_include_proof`: an incremental rebuild hands it back on an
+        # unchanged package __init__.py's import edges as resolution context,
+        # so a changed file's `pkg.Name()` resolves as in a full build.
 
     # Tag AST provenance so the incremental watch rebuild can distinguish
     # AST-extracted nodes from semantic/LLM nodes. On a full re-extraction

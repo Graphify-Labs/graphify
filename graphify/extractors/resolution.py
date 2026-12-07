@@ -1644,7 +1644,7 @@ def _apply_symbol_resolution_facts(
         for edge in edges
     }
 
-    def add_edge(source: str, target: str, relation: str, context: str, line: int, source_path: Path, target_file: str | None = None, local_alias: str | None = None, type_only: bool = False) -> None:
+    def add_edge(source: str, target: str, relation: str, context: str, line: int, source_path: Path, target_file: str | None = None, local_alias: str | None = None, type_only: bool = False, python_reexport_name: str | None = None) -> None:
         key = (source, target, relation, context or "", js_source_path(str(source_path)))
         if key in existing_edges:
             return
@@ -1669,6 +1669,12 @@ def _apply_symbol_resolution_facts(
         # cross-file member-call resolver match `alias.func()` (#2082).
         if local_alias is not None:
             edge["local_alias"] = local_alias
+        # The name a package __init__.py binds for a re-exported symbol (its local
+        # name, so `as` aliases count): lets the module arm resolve `pkg.Name()`
+        # to the defining symbol. Persisted, so an incremental rebuild can hand it
+        # back as resolution context for an unchanged __init__.py.
+        if python_reexport_name is not None:
+            edge["_python_reexport_name"] = python_reexport_name
         # Erased at compile time (#3123): Import Cycles skips these edges.
         if type_only:
             edge["type_only"] = True
@@ -1964,6 +1970,15 @@ def _apply_symbol_resolution_facts(
         target_id = symbol_nodes.get((origin_path, origin_symbol))
         if target_id is None:
             continue
+        # A module-level import in a package __init__.py re-exports its local
+        # name, the same rule the Python fact collector applies to exports.
+        reexport_name = (
+            import_fact.local_name
+            if import_fact.scope_id is None
+            and import_fact.file_path.stem == "__init__"
+            and effective_suffix(import_fact.file_path) in (".py", ".pyi")
+            else None
+        )
         add_edge(
             source_id,
             target_id,
@@ -1971,6 +1986,7 @@ def _apply_symbol_resolution_facts(
             "import",
             import_fact.line,
             import_fact.file_path,
+            python_reexport_name=reexport_name,
         )
 
     if raw_calls and any(
