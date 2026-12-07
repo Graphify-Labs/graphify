@@ -11399,14 +11399,17 @@ register_language_resolver(
 
 
 # Inline markdown link: [text](target "optional title"). The negative lookbehind
-# excludes images (![alt](src)). The target stops at whitespace/closing paren so
-# an optional "title" after the URL is dropped; an optional <...> wrapper is too.
+# excludes images (![alt](src)), handled separately by _MD_IMAGE_RE (#1057).
+# The target stops at whitespace/closing paren so an optional "title" after the
+# URL is dropped; an optional <...> wrapper is too.
 # Reference-style link definition line: [label]: target "optional title"
 # Obsidian-style wikilink: [[target]] / [[target|alias]] / [[target#anchor]].
 
 # Extensions graphify creates document file nodes for. A link to one of these
-# resolves to that file's node; links to code/assets are skipped (left to the
-# language extractors).
+# resolves to that file's node; a link to a code file is a deferred citation
+# resolve_markdown_mentions mints once the corpus is known (#4804), and an
+# embedded image (![alt](src)) is cited the same deferred way against
+# whatever image-type nodes the semantic/vision pass extracted from it (#1057).
 
 
 # ── Pascal / Delphi extractor ─────────────────────────────────────────────────
