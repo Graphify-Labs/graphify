@@ -607,3 +607,88 @@ def test_method_assignment_from_typed_parameter_types_this_field(tmp_path):
                    "}\n"),
     })
     assert ("Service", "RepoA") in _class_pairs(r), _class_pairs(r)
+
+
+# ── Static factory receivers (#2023) ──────────────────────────────────────────
+# `const x = Factory.make()` names no local type by itself; these bind through
+# the factory method's return value instead, mirroring the Swift factory-
+# receiver pass (#2561).
+
+def test_static_factory_with_return_annotation_resolves_cross_file(tmp_path):
+    calls, _ = _calls(tmp_path, {
+        "svc.ts": ("export class Svc {\n"
+                   "  static create(): Svc { return new Svc(); }\n"
+                   "  doThing(): number { return 1; }\n"
+                   "}\n"),
+        "use.ts": ('import { Svc } from "./svc";\nconst s = Svc.create();\n'
+                   "export function usesFactory(): number { return s.doThing(); }\n"),
+    })
+    assert any("usesFactory" in s and "doThing" in t for s, t in calls)
+
+
+def test_static_factory_inferred_from_body_resolves_cross_file(tmp_path):
+    # Plain JS, no type annotations anywhere: the body's lone `new VectorStore()`
+    # under a singleton-getter idiom (`a || (a = new X())`) is the only evidence.
+    calls, _ = _calls(tmp_path, {
+        "vectorstore.js": (
+            "class VectorStore {\n"
+            "  static getSharedInstance(dir) {\n"
+            "    return this._instance || (this._instance = new VectorStore(dir));\n"
+            "  }\n"
+            "  searchHybrid(query, limit) { return [query, limit]; }\n"
+            "}\n"
+            "module.exports = { VectorStore };\n"
+        ),
+        "agentTools.js": (
+            "const { VectorStore } = require('./vectorstore');\n"
+            "async function doSearch() {\n"
+            "  const store = VectorStore.getSharedInstance('/data');\n"
+            "  return store.searchHybrid('q', 5);\n"
+            "}\n"
+            "module.exports = { doSearch };\n"
+        ),
+    })
+    assert any("doSearch" in s and "searchHybrid" in t for s, t in calls)
+
+
+def test_static_factory_with_ambiguous_return_emits_no_edge(tmp_path):
+    # A factory that can hand back two different concrete types names neither.
+    calls, _ = _calls(tmp_path, {
+        "svc.ts": ("export class Svc {\n"
+                   "  static make(flag: boolean) { return flag ? new Svc() : new Other(); }\n"
+                   "  doThing(): number { return 1; }\n"
+                   "}\n"
+                   "export class Other {}\n"),
+        "use.ts": ('import { Svc } from "./svc";\nconst s = Svc.make(true);\n'
+                   "export function usesAmbiguous(): number { return s.doThing(); }\n"),
+    })
+    assert not any("usesAmbiguous" in s and "doThing" in t for s, t in calls)
+
+
+def test_static_factory_confidence_is_inferred(tmp_path):
+    calls, r = _calls(tmp_path, {
+        "svc.ts": ("export class Svc {\n"
+                   "  static create(): Svc { return new Svc(); }\n"
+                   "  doThing(): number { return 1; }\n"
+                   "}\n"),
+        "use.ts": ('import { Svc } from "./svc";\nconst s = Svc.create();\n'
+                   "export function usesFactory(): number { return s.doThing(); }\n"),
+    })
+    lbl = {n["id"]: n["label"] for n in r["nodes"]}
+    hits = [e for e in r["edges"]
+            if e["relation"] == "calls"
+            and "usesFactory" in lbl.get(e["source"], "")
+            and "doThing" in lbl.get(e["target"], "")]
+    assert hits and all(e["confidence"] == "INFERRED" for e in hits)
+
+
+def test_static_factory_receiver_lowercase_object_is_not_a_factory(tmp_path):
+    # `obj.method()` where `obj` is a lowercase identifier is an instance, not a
+    # type reference — must not be mistaken for `Factory.make()`.
+    calls, _ = _calls(tmp_path, {
+        "svc.ts": "export class Svc {\n  doThing(): number { return 1; }\n}\n",
+        "use.ts": ('import { Svc } from "./svc";\nconst factory = { make(): Svc { return new Svc(); } };\n'
+                   "const s = factory.make();\n"
+                   "export function usesLowercase(): number { return s.doThing(); }\n"),
+    })
+    assert not any("usesLowercase" in s and "doThing" in t for s, t in calls)

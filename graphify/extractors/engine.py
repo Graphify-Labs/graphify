@@ -6431,6 +6431,7 @@ def _csharp_receiver_is_declared(
 def _ts_receiver_type_table(
     root, source: bytes, table: dict[str, str],
     field_table: "dict[str, dict[str, str]] | None" = None,
+    factory_pending: "dict[str, tuple[str, str]] | None" = None,
 ) -> None:
     """Add TS/JS receiver bindings to ``table`` (name -> TypeName), for member-call
     resolution beyond the constructor-injected `this.field` case (#1630):
@@ -6443,7 +6444,15 @@ def _ts_receiver_type_table(
     which is populated first and therefore wins on a name clash). Only a bare
     ``type_identifier`` (a single class/interface name) is recorded — an array,
     union, generic, qualified, or predefined type is skipped (precision over
-    recall, matching the receiver-typed resolvers for Swift/C#/C++)."""
+    recall, matching the receiver-typed resolvers for Swift/C#/C++).
+
+    ``const x = Factory.make()`` names no local type, so it binds nothing here —
+    recorded instead into ``factory_pending`` (name -> (factory_type, method_name))
+    for the corpus-side pass to resolve against ``make``'s return type (#2023),
+    mirroring the Swift factory-receiver pass (#2561). Only the exact depth-1
+    shape ``Ident.method(...)`` with an uppercase ``Ident`` is accepted — a lower
+    case receiver (an instance, not a type reference) or a deeper chain
+    (``A.B.make()``) is left untyped, matching the Swift factory-call reader."""
     def _bare_type_ident(type_annotation):
         # type_annotation -> ": T"; accept only a single type_identifier child.
         idents = [c for c in type_annotation.children if c.type == "type_identifier"]
@@ -6492,6 +6501,22 @@ def _ts_receiver_type_table(
                     tname = _read_text(ctor, source)
                     if name and tname and name not in table:
                         table[name] = tname
+            elif (factory_pending is not None and name_n is not None
+                    and name_n.type == "identifier" and value is not None
+                    and value.type == "call_expression"):
+                fn = value.child_by_field_name("function")
+                if fn is not None and fn.type == "member_expression":
+                    obj = fn.child_by_field_name("object")
+                    prop = fn.child_by_field_name("property")
+                    if (obj is not None and obj.type == "identifier"
+                            and prop is not None and prop.type == "property_identifier"):
+                        otext = _read_text(obj, source)
+                        name = _read_text(name_n, source)
+                        if (otext and otext[:1].isupper() and name
+                                and name not in table and name not in factory_pending):
+                            mname = _read_text(prop, source)
+                            if mname:
+                                factory_pending[name] = (otext, mname)
         elif t == "required_parameter" or t == "optional_parameter":
             pat = n.child_by_field_name("pattern")
             ann = n.child_by_field_name("type")
@@ -6623,6 +6648,100 @@ def _ts_receiver_type_table(
                     continue
                 if len(types) == 1:
                     field_table.setdefault(cls, {}).setdefault(name, next(iter(types)))
+
+def _ts_static_factory_returns(root, source: bytes) -> dict[tuple[str, str], str]:
+    """Map a TS/JS static method to the single class its return value names (#2023).
+
+    Keyed by (owning class name, method name) -> return type name, read either
+    from an explicit, bare return-type annotation (``static make(): Svc``), or,
+    when there is none, inferred from the method body: every ``new X()`` that
+    appears directly under a ``return`` is a candidate, and the method only
+    answers when every candidate names the same ``X`` (a singleton getter like
+    ``return this._x || (this._x = new Svc())`` still has one candidate; a
+    factory that can return different concrete types does not). The constructor,
+    accessors and instance methods are out of scope — this feeds only the
+    factory-receiver pass, the same depth-1-only, single-definition discipline as
+    the Swift factory-return reader (#2561)."""
+    def _bare_type_ident(type_annotation):
+        idents = [c for c in type_annotation.children if c.type == "type_identifier"]
+        others = [c for c in type_annotation.children
+                  if c.is_named and c.type not in ("type_identifier",)]
+        if len(idents) == 1 and not others:
+            return _read_text(idents[0], source)
+        return None
+
+    def _unwrap_candidates(value) -> set[str]:
+        # Follows a return value through the shapes a singleton-getter idiom
+        # chains together (`a || (a = new X())`, `a ?? (a = new X())`,
+        # `cond ? new X() : new X()`) down to the `new` expression(s) it can
+        # actually hand back. Only `||`/`??`/`?:` are followed — any other
+        # operator (`+`, a plain call, ...) cannot itself produce an instance,
+        # so recursion stops there with no candidate.
+        if value is None:
+            return set()
+        if value.type == "parenthesized_expression":
+            return _unwrap_candidates(next((c for c in value.children if c.is_named), None))
+        if value.type == "assignment_expression":
+            return _unwrap_candidates(value.child_by_field_name("right"))
+        if value.type == "binary_expression":
+            op = value.child_by_field_name("operator")
+            optext = _read_text(op, source) if op is not None else None
+            if optext not in ("||", "??"):
+                return set()
+            return (_unwrap_candidates(value.child_by_field_name("left"))
+                    | _unwrap_candidates(value.child_by_field_name("right")))
+        if value.type == "ternary_expression":
+            return (_unwrap_candidates(value.child_by_field_name("consequence"))
+                    | _unwrap_candidates(value.child_by_field_name("alternative")))
+        if value.type == "new_expression":
+            ctor = value.child_by_field_name("constructor")
+            if ctor is not None and ctor.type in ("identifier", "type_identifier"):
+                return {_read_text(ctor, source)}
+        return set()
+
+    def _return_targets(body) -> set[str]:
+        found: set[str] = set()
+        pending = [body]
+        while pending:
+            item = pending.pop()
+            if item.type in (
+                "method_definition", "function_declaration", "function_expression",
+                "arrow_function", "generator_function_declaration", "generator_function",
+            ):
+                continue
+            if item.type == "return_statement":
+                value = next((c for c in item.children if c.is_named), None)
+                found |= _unwrap_candidates(value)
+            pending.extend(c for c in item.children)
+        return found
+
+    returns: dict[tuple[str, str], str] = {}
+    stack = [root]
+    while stack:
+        n = stack.pop()
+        if n.type == "method_definition":
+            owner = n.parent.parent if n.parent is not None and n.parent.type == "class_body" else None
+            owner_name_n = owner.child_by_field_name("name") if owner is not None else None
+            owner_name = _read_text(owner_name_n, source) if owner_name_n is not None else None
+            name_n = n.child_by_field_name("name")
+            method_name = _read_text(name_n, source) if name_n is not None else None
+            is_static = any(c.type == "static" for c in n.children)
+            is_accessor = any(c.type in ("get", "set") for c in n.children)
+            if (owner_name and method_name and is_static and not is_accessor
+                    and method_name != "constructor"):
+                ann = n.child_by_field_name("return_type")
+                tname = _bare_type_ident(ann) if ann is not None else None
+                if tname is None:
+                    body = n.child_by_field_name("body")
+                    if body is not None:
+                        candidates = _return_targets(body)
+                        if len(candidates) == 1:
+                            tname = next(iter(candidates))
+                if tname:
+                    returns[(owner_name, method_name)] = tname
+        stack.extend(n.children)
+    return returns
+
 
 _TS_STATIC_SUFFIX = "\x00static"
 
@@ -15387,8 +15506,11 @@ def _extract_generic(
     # file-wide name table: `this.x` reads the caller's class and its bases, which
     # may live in files a changed-files rebuild does not re-extract.
     ts_field_types: dict[str, dict[str, str]] = {}
+    ts_factory_pending: dict[str, tuple[str, str]] = {}
+    ts_static_returns: dict[tuple[str, str], str] = {}
     if config.ts_module in ("tree_sitter_javascript", "tree_sitter_typescript"):
-        _ts_receiver_type_table(root, source, type_table, ts_field_types)
+        _ts_receiver_type_table(root, source, type_table, ts_field_types, ts_factory_pending)
+        ts_static_returns = _ts_static_factory_returns(root, source)
         _ts_mark_public_twins(root, source, result)
         _ts_attach_class_fields(result, ts_field_types, str_path)
     if config.ts_module == "tree_sitter_cpp":
@@ -15405,9 +15527,20 @@ def _extract_generic(
                 result["swift_type_table"]["factory"] = {
                     k: list(v) for k, v in swift_factory_bindings.items()
                 }
-    elif type_table:
+    elif type_table or ts_factory_pending or ts_static_returns:
         if config.ts_module in ("tree_sitter_javascript", "tree_sitter_typescript"):
             result["ts_type_table"] = {"path": str_path, "table": type_table}
+            if ts_factory_pending:
+                # Lists, not tuples: the value must round-trip the JSON AST cache.
+                result["ts_type_table"]["factory"] = {
+                    k: list(v) for k, v in ts_factory_pending.items()
+                }
+            if ts_static_returns:
+                # Tuple keys do not round-trip JSON either; join with a
+                # separator no identifier can contain (#2023).
+                result["ts_type_table"]["static_returns"] = {
+                    f"{cls}\x00{method}": ret for (cls, method), ret in ts_static_returns.items()
+                }
         elif config.ts_module == "tree_sitter_cpp":
             result["cpp_type_table"] = {"path": str_path, "table": type_table}
         elif config.ts_module == "tree_sitter_php":
