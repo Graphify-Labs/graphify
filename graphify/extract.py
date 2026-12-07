@@ -7223,10 +7223,20 @@ def _resolve_typescript_member_calls(
         return re.sub(r"[^a-zA-Z0-9]+", "", str(label)).lower()
 
     type_table_by_file: dict[str, dict[str, str]] = {}
+    factory_by_file: dict[str, dict[str, tuple[str, str]]] = {}
+    static_returns: dict[tuple[str, str], str] = {}
     for result in per_file:
         tt = result.get("ts_type_table")
-        if tt and tt.get("path"):
+        if not tt:
+            continue
+        if tt.get("path"):
             type_table_by_file[tt["path"]] = tt.get("table", {})
+            factory = tt.get("factory")
+            if factory:
+                factory_by_file[tt["path"]] = {k: tuple(v) for k, v in factory.items()}
+        for key, ret in (tt.get("static_returns") or {}).items():
+            cls, _sep, method = str(key).partition("\x00")
+            static_returns.setdefault((cls, method), ret)
     # Class fields live on class nodes (`_ts_fields`). One id can carry several
     # nodes (`class UsecaseVisitor` and `const usecaseVisitor` fold together), so
     # gather the fields of every node with that id.
@@ -7235,7 +7245,7 @@ def _resolve_typescript_member_calls(
         for static, attr in ((False, "_ts_fields"), (True, "_ts_static_fields")):
             for fname, ftype in (n.get(attr) or {}).items():
                 ts_fields_by_id.setdefault((str(n.get("id")), static), {}).setdefault(fname, ftype)
-    has_legacy_receiver_evidence = bool(type_table_by_file or ts_fields_by_id)
+    has_legacy_receiver_evidence = bool(type_table_by_file or ts_fields_by_id or factory_by_file)
 
     def _names_its_type(call: dict) -> bool:
         # `Type.method()` names the receiver's type in source, so it needs no type
@@ -7285,6 +7295,30 @@ def _resolve_typescript_member_calls(
             method_exact[(src, str(tnode.get("label", "")).removesuffix("()").removeprefix("."))] = tgt
         if isinstance(src, str) and isinstance(tgt, str):
             class_of_method[tgt] = src
+
+    # Factory receivers (#2023): `const x = Ident.method()` named no local type
+    # during the per-file walk, so the walk instead recorded it into
+    # `ts_type_table.factory` (file-scoped) against `static_returns` (corpus-wide,
+    # keyed by (class name, method name)). Both sides must still name exactly one
+    # class — the same single-definition guard every table lookup below uses —
+    # before the binding is folded into the owning file's table, so `x.method()`
+    # resolves through the unchanged lookup that follows. Mirrors the Swift
+    # factory-receiver pass (#2561).
+    if factory_by_file:
+        for path, pending in factory_by_file.items():
+            table = dict(type_table_by_file.get(path, {}))
+            type_table_by_file[path] = table
+            for receiver, bind in pending.items():
+                try:
+                    factory_type, factory_method = bind
+                except (TypeError, ValueError):
+                    continue
+                if len(type_def_nids.get(_key(factory_type), [])) != 1:
+                    continue
+                ret_type = static_returns.get((factory_type, factory_method))
+                if not ret_type or len(type_def_nids.get(_key(ret_type), [])) != 1:
+                    continue
+                table.setdefault(receiver, ret_type)
 
     # Origin maps (#2553), built like the Python resolver's module arm: key on
     # stable NODE ids, not source_file strings (raw_calls keep their original
