@@ -14,7 +14,7 @@ Everything a name can depend on is read from the project's own source:
 * class components: ``Blade::component(...)``, ``Blade::componentNamespace(...)`` and the
   ``App\\View\\Components`` convention (resolved by the pass, which owns the class index);
 * view-name helpers: a function whose body is ``return "<prefix>{$area}::{$view}";``
-  (compertme-social's ``theme_view($view, $area)``) is recognised from its source, so
+  (a project's ``theme_view($view, $area)``) is recognised from its source, so
   ``theme_view('auth.login', 'guest')`` reads as ``theme-guest::auth.login``;
 * ``.graphifyrc`` ``laravel.view_namespace.*`` / ``laravel.component_path*`` for what only
   the running application knows (see ``viewconfig``).

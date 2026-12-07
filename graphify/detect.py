@@ -15,14 +15,14 @@ import unicodedata
 from concurrent.futures import ThreadPoolExecutor
 from enum import Enum
 from pathlib import Path
-from typing import Any, Callable, Iterable
+from typing import Any, Callable, Iterable, cast
 
 from graphify.google_workspace import (
     GOOGLE_WORKSPACE_EXTENSIONS,
     convert_google_workspace_file,
     google_workspace_enabled,
 )
-from graphify.paths import GRAPHIFY_OUT, GRAPHIFY_OUT_NAME, out_path
+from graphify.paths import GRAPHIFY_OUT, GRAPHIFY_OUT_NAME, _cached_realpath, os_long_path, out_path, resolve_cached
 from graphify.rcfile import activate_language_overrides, cache_salt, effective_suffix
 
 
@@ -45,16 +45,26 @@ _MANIFEST_PATH = str(out_path("manifest.json"))
 _MTIME_COARSE_S = 2.0
 _MTIME_SUBSECOND_S = 0.05
 
-CODE_EXTENSIONS = {'.py', '.ts', '.tsx', '.mts', '.cts', '.js', '.jsx', '.mjs', '.cjs', '.ejs', '.ets', '.go', '.rs', '.vb', '.cbl', '.cob', '.cobol', '.cpy', '.java', '.groovy', '.gradle', '.cpp', '.cc', '.cxx', '.c', '.h', '.hpp', '.cu', '.cuh', '.metal', '.rb', '.rake', '.swift', '.kt', '.kts', '.cs', '.scala', '.php', '.lua', '.luau', '.toc', '.zig', '.ps1', '.psm1', '.psd1', '.ex', '.exs', '.m', '.mm', '.ml', '.mli', '.jl', '.vue', '.svelte', '.astro', '.dart', '.v', '.sv', '.svh', '.vh', '.sql', '.r', '.f', '.F', '.f90', '.F90', '.f95', '.F95', '.f03', '.F03', '.f08', '.F08', '.pas', '.pp', '.dpr', '.dpk', '.lpr', '.inc', '.dfm', '.lfm', '.lpk', '.sh', '.bash', '.json', '.tf', '.tfvars', '.hcl', '.dm', '.dme', '.dmi', '.dmm', '.dmf', '.sln', '.slnx', '.csproj', '.fsproj', '.vbproj', '.xaml', '.razor', '.cshtml', '.cls', '.trigger', '.lisp', '.cl', '.lsp', '.asd', '.robot', '.resource', '.sol', '.erl', '.hrl', '.escript'}
-DOC_EXTENSIONS = {'.md', '.mdx', '.qmd', '.skill', '.txt', '.rst', '.html', '.yaml', '.yml', '.j2', '.jinja', '.jinja2'}
+CODE_EXTENSIONS = {'.py', '.ts', '.tsx', '.mts', '.cts', '.js', '.jsx', '.mjs', '.cjs', '.ejs', '.ets', '.go', '.rs', '.vb', '.liquid', '.css', '.cbl', '.cob', '.cobol', '.cpy', '.java', '.groovy', '.gradle', '.cpp', '.cc', '.cxx', '.c', '.h', '.hpp', '.cu', '.cuh', '.metal', '.rb', '.rake', '.swift', '.kt', '.kts', '.cs', '.scala', '.php', '.lua', '.luau', '.toc', '.zig', '.ps1', '.psm1', '.psd1', '.ex', '.exs', '.m', '.mm', '.ml', '.mli', '.jl', '.vue', '.svelte', '.astro', '.dart', '.v', '.sv', '.svh', '.vh', '.sql', '.r', '.f', '.F', '.f90', '.F90', '.f95', '.F95', '.f03', '.F03', '.f08', '.F08', '.pas', '.pp', '.dpr', '.dpk', '.lpr', '.inc', '.dfm', '.lfm', '.lpk', '.sh', '.bash', '.json', '.yaml', '.yml', '.tf', '.tfvars', '.hcl', '.dm', '.dme', '.dmi', '.dmm', '.dmf', '.sln', '.slnx', '.csproj', '.fsproj', '.vbproj', '.xaml', '.razor', '.cshtml', '.cls', '.trigger', '.lisp', '.cl', '.lsp', '.asd', '.robot', '.resource', '.sol', '.erl', '.hrl', '.escript'}
+DOC_EXTENSIONS = {'.md', '.mdx', '.qmd', '.skill', '.txt', '.rst', '.html', '.j2', '.jinja', '.jinja2', '.tpl'}
 PAPER_EXTENSIONS = {'.pdf'}
 IMAGE_EXTENSIONS = {'.png', '.jpg', '.jpeg', '.gif', '.webp', '.svg'}
 OFFICE_EXTENSIONS = {'.docx', '.xlsx'}
 VIDEO_EXTENSIONS = {'.mp4', '.mov', '.webm', '.mkv', '.avi', '.m4v', '.mp3', '.wav', '.m4a', '.ogg'}
+_BINARY_MEDIA_EXTENSIONS = (IMAGE_EXTENSIONS - {'.svg'}) | VIDEO_EXTENSIONS
+# Formats whose word count needs a parser rather than a text read (detect._wc).
+_PARSED_WORD_SUFFIXES = {'.pdf', '.docx', '.xlsx'}
 
 CORPUS_WARN_THRESHOLD = 50_000    # words - below this, warn "you may not need a graph"
 CORPUS_UPPER_THRESHOLD = 500_000  # words - above this, warn about token cost
 FILE_COUNT_UPPER = 500             # files - above this, warn about token cost
+# #2942: a large *fraction* of the corpus having no supported extractor (not
+# just a small, expected sliver of e.g. lockfiles or binaries) means the
+# resulting graph looks complete but structurally represents only part of the
+# codebase. Gated on an absolute floor too, so a tiny repo with one stray
+# unsupported file does not trip this.
+UNCLASSIFIED_WARN_MIN_FILES = 20
+UNCLASSIFIED_WARN_FRACTION = 0.2
 
 # Resource caps for parsing untrusted office/PDF files (F2). A corpus is
 # attacker-controllable (graphify runs on cloned/shared folders), and .docx/.xlsx
@@ -324,9 +334,15 @@ def _looks_like_paper(path: Path) -> bool:
     """Heuristic: does this text file read like an academic paper?"""
     try:
         # Only scan first 3000 chars for speed
-        text = path.read_text(encoding="utf-8", errors="ignore")[:3000]
-        hits = sum(1 for pattern in _PAPER_SIGNALS if pattern.search(text))
-        return hits >= _PAPER_SIGNAL_THRESHOLD
+        with path.open("r", encoding="utf-8", errors="ignore") as f:
+            text = f.read(3000)
+        hits = 0
+        for pattern in _PAPER_SIGNALS:
+            if pattern.search(text):
+                hits += 1
+                if hits >= _PAPER_SIGNAL_THRESHOLD:
+                    return True
+        return False
     except Exception:
         return False
 
@@ -931,6 +947,8 @@ def convert_office_file(path: Path, out_dir: Path, root: "Path | None" = None) -
 def count_words(path: Path) -> int:
     try:
         ext = path.suffix.lower()
+        if ext in _BINARY_MEDIA_EXTENSIONS:
+            return 0
         if ext == ".pdf":
             return len(extract_pdf_text(path).split())
         if ext == ".docx":
@@ -1003,6 +1021,30 @@ _SKIP_FILES = {
     ".graphifyinclude",
 }
 
+# Files a JS/TS toolchain reads to resolve modules: workspace package roots,
+# tsconfig `paths`/`baseUrl`, and the installed dependency tree. Changing one of
+# these can change a .ts/.tsx/.js result without touching a single source file, so
+# the no-change gate in watch._rebuild_code() has to see them (#4740).
+# tsconfig*.json / jsconfig.json / package.json are ordinary scan input (they land
+# in the "code" bucket and are stamped in the manifest like any other file). The
+# lock files are in _SKIP_FILES, so detect() records them separately instead.
+_RESOLUTION_INPUT_NAMES = frozenset({
+    "package.json", "package-lock.json", "pnpm-lock.yaml", "yarn.lock",
+    "jsconfig.json",
+})
+_TS_CONFIG_NAME_RE = re.compile(r"^tsconfig(\.[^/\\]+)?\.json$")
+
+
+def is_resolution_input(path: "Path | str") -> bool:
+    """True when ``path`` steers JS/TS module resolution (#4740).
+
+    Deliberately over-approximate: a false positive only costs a slower run, a
+    false negative ships a stale graph.
+    """
+    name = Path(path).name.lower()
+    return name in _RESOLUTION_INPUT_NAMES or bool(_TS_CONFIG_NAME_RE.match(name))
+
+
 # A bare "snapshots" dir is a Jest/Vitest artifact only when it actually holds
 # snapshot files or lives directly under a JS test root. Elsewhere it is often a
 # real code namespace (e.g. Rails app/services/snapshots/), so pruning it by name
@@ -1011,7 +1053,8 @@ _SKIP_FILES = {
 _JS_SNAPSHOT_TEST_ROOTS = frozenset({"__tests__", "__test__"})
 
 # Platforms whose project-scope skills dir is one level below the hidden dir
-# (install.py: pi -> .pi/agent/skills, kilo -> .config/kilo/skills).
+# (install.py: kilo -> .config/kilo/skills; pi wrote .pi/agent/skills before
+# #5011 and projects installed then still carry it).
 _NESTED_SKILL_HOLDERS = frozenset({(".pi", "agent"), (".config", "kilo")})
 
 # Single files `graphify install` writes whole into a project (#4057): the
@@ -1146,6 +1189,53 @@ def _has_venv_markers(d: "Path") -> bool:
     return False
 
 
+# Files only MSBuild/NuGet write. ``obj/`` gets the restore outputs (every
+# SDK-style restore writes project.assets.json) and, for legacy non-SDK
+# projects, the per-configuration FileListAbsolute.txt. ``bin/`` gets the
+# runtime manifests the SDK emits next to every executable, plus the PDBs.
+# .dll/.exe are deliberately absent: a checked-in tools/bin/ of vendored
+# binaries next to its wrapper scripts is source, not output.
+_MSBUILD_OBJ_MARKERS = (
+    "project.assets.json", ".nuget.dgspec.json", ".nuget.g.props",
+    ".filelistabsolute.txt",
+)
+_MSBUILD_BIN_MARKERS = (".deps.json", ".runtimeconfig.json", ".pdb")
+
+
+def _has_msbuild_markers(d: "Path", markers: tuple, max_depth: int) -> bool:
+    """True when a file ending in one of *markers* sits within *max_depth*
+    directory levels below *d*.
+
+    ``bin`` and ``obj`` are MSBuild's output and intermediate dirs, and an
+    unignored C# project carries both after its first build: the generated
+    GlobalUsings/AssemblyInfo sources land in the graph as file nodes with
+    import edges to every implicit namespace, and the build-copied
+    appsettings*.json are scanned twice. ``dotnet new`` writes no .gitignore,
+    so nothing else stops them. Neither name is safe to prune alone — ``bin``
+    is source in Rust's src/bin/, Ruby binstubs and script dirs — so prune
+    only on MSBuild's own artifacts, the same keep-on-doubt gating ``out``
+    gets (#3347). The walk is bounded by entries scanned, not just depth.
+    """
+    budget = 4000
+    pending = [(str(d), 0)]
+    while pending:
+        current, depth = pending.pop()
+        try:
+            with os.scandir(current) as it:
+                for entry in it:
+                    budget -= 1
+                    if budget <= 0:
+                        return False
+                    if entry.is_file():
+                        if entry.name.lower().endswith(markers):
+                            return True
+                    elif depth < max_depth and entry.is_dir(follow_symlinks=False):
+                        pending.append((entry.path, depth + 1))
+        except OSError:
+            continue
+    return False
+
+
 def _is_noise_dir(part: str, parent: "Path | None" = None) -> bool:
     """Return True if this directory name looks like a venv, cache, or dep dir."""
     if part in _SKIP_DIRS:
@@ -1170,6 +1260,15 @@ def _is_noise_dir(part: str, parent: "Path | None" = None) -> bool:
         if parent is None:
             return False  # cannot verify; keep a possibly-real code dir
         return _has_build_output_markers(parent / part)
+    if part in ("obj", "bin"):
+        # Ambiguous: MSBuild intermediate/output dirs OR real source (Rust's
+        # src/bin/, script dirs). Depths reach a legacy obj/<config>/ and a
+        # RID-specific bin/<config>/<tfm>/<rid>/.
+        if parent is None:
+            return False  # cannot verify; keep a possibly-real code dir
+        if part == "obj":
+            return _has_msbuild_markers(parent / part, _MSBUILD_OBJ_MARKERS, 1)
+        return _has_msbuild_markers(parent / part, _MSBUILD_BIN_MARKERS, 3)
     if part == "snapshots":
         # Prune only when it looks like an actual JS/Vitest snapshot dir.
         if parent is None:
@@ -1340,9 +1439,7 @@ def _git_tracked_path_keys(root: Path) -> tuple[set[str], set[str]]:
         if not raw:
             continue
         path = Path(os.path.abspath(vcs_root / os.fsdecode(raw)))
-        try:
-            path.relative_to(root)
-        except ValueError:
+        if _relative_parts(path, root) is None:
             continue
         # Deleted index entries and submodule gitlinks are not discoverable
         # files. Symlinks to regular files remain eligible; the existing
@@ -1358,6 +1455,20 @@ def _git_tracked_path_keys(root: Path) -> tuple[set[str], set[str]]:
             tracked_dirs.add(parent_key)
             parent = parent.parent
     return tracked_files, tracked_dirs
+
+
+def _is_unc_path(p: Path) -> bool:
+    """True for a UNC path (``\\\\host\\share`` or ``//host/share``).
+
+    A ``.git`` file in an indexed repo can point ``gitdir:`` (or, through its
+    ``commondir``, the shared git dir) at a UNC path. Stat-ing or reading under it
+    makes Windows authenticate to the named host over SMB and leak a NetNTLMv2
+    response, with no LLM call or other setup (GHSA-g6c9-j4vm-mwq4). Such a gitdir
+    is treated as not-a-repo rather than probed. Purely local gitdirs — including
+    the absolute local paths that legitimate linked worktrees and submodules use —
+    are unaffected.
+    """
+    return str(p)[:2] in ("\\\\", "//")
 
 
 def _git_info_exclude(vcs_root: Path) -> Path | None:
@@ -1382,6 +1493,10 @@ def _git_info_exclude(vcs_root: Path) -> Path | None:
             content = ""
         if content.startswith("gitdir:"):
             gd = Path(content[len("gitdir:"):].strip())
+            if _is_unc_path(gd):
+                # A corpus-chosen UNC gitdir would coerce SMB auth when stat-ed
+                # (GHSA-g6c9-j4vm-mwq4); treat the repo as having no exclude file.
+                return None
             if not gd.is_absolute():
                 gd = (vcs_root / gd).resolve()
             git_dir = gd
@@ -1398,8 +1513,63 @@ def _git_info_exclude(vcs_root: Path) -> Path | None:
                     git_dir = cd if cd.is_absolute() else (gd / cd).resolve()
     if git_dir is None:
         return None
+    if _is_unc_path(git_dir):
+        # The commondir pointer may itself name a UNC shared git dir; never stat
+        # under it (GHSA-g6c9-j4vm-mwq4).
+        return None
     exclude = git_dir / "info" / "exclude"
     return exclude if exclude.is_file() else None
+
+
+def _linked_worktree_main_root(directory: Path) -> Path | None:
+    """Return the main worktree's root for a linked-worktree dir, else None.
+
+    ``git worktree add`` gives the linked checkout a ``.git`` FILE reading
+    ``gitdir: <main>/.git/worktrees/<name>``, and writes a ``commondir`` file
+    inside that gitdir pointing back at the shared git dir ``<main>/.git`` —
+    so the main checkout's root is the common dir's parent. A submodule's
+    ``.git`` file points at ``<super>/.git/modules/<name>``, which carries no
+    ``commondir``; a bare repo's shared git dir is not named ``.git`` (it has
+    no main working tree); and a moved/deleted main checkout leaves ``cd``
+    dangling — all three fall through to None and stay scannable (#4683).
+    No git subprocess is used.
+    """
+    dot_git = directory / ".git"
+    try:
+        if not dot_git.is_file():
+            return None
+        content = dot_git.read_text(encoding="utf-8", errors="ignore").strip()
+    except OSError:
+        return None
+    if not content.startswith("gitdir:"):
+        return None
+    gd = Path(content[len("gitdir:"):].strip())
+    if _is_unc_path(gd):
+        # A UNC gitdir would coerce SMB auth when read/stat-ed (GHSA-g6c9-j4vm-mwq4).
+        return None
+    if not gd.is_absolute():
+        try:
+            gd = (directory / gd).resolve()
+        except (OSError, RuntimeError):
+            return None
+    try:
+        cd_raw = (gd / "commondir").read_text(encoding="utf-8", errors="ignore").strip()
+    except OSError:
+        return None
+    if not cd_raw:
+        return None
+    cd = Path(cd_raw)
+    if _is_unc_path(cd):
+        # A UNC commondir would coerce SMB auth when stat-ed (GHSA-g6c9-j4vm-mwq4).
+        return None
+    if not cd.is_absolute():
+        try:
+            cd = (gd / cd).resolve()
+        except (OSError, RuntimeError):
+            return None
+    if cd.name != ".git" or not cd.is_dir():
+        return None
+    return cd.parent
 
 
 def _git_global_excludes(vcs_root: Path) -> Path | None:
@@ -1586,6 +1756,7 @@ def _load_graphifyignore(root: Path, *, gitignore: bool = True) -> list[tuple[Pa
 # time, so cap it and clear wholesale on overflow (parsing is cheap, so a rare
 # full re-fill costs nothing that matters).
 _PARSED_PATTERN_CACHE: dict[str, tuple[bool, bool, bool, str]] = {}
+_MISSING = object()
 _PARSED_PATTERN_CACHE_MAX = 100_000
 
 
@@ -1613,8 +1784,31 @@ def _parse_ignore_pattern(pattern: str) -> tuple[bool, bool, bool, str]:
 _CASEFOLD_PATHS = os.path.normcase("Aa") != "Aa"
 
 
+def _relative_parts(path: Path, root: Path) -> tuple[str, ...] | None:
+    """Return ``path.relative_to(root).parts`` lexically, or None if outside."""
+    root_parts = root.parts
+    if not root_parts:
+        try:
+            return path.relative_to(root).parts
+        except ValueError:
+            return None
+    path_parts = path.parts
+    n = len(root_parts)
+    if len(path_parts) < n:
+        return None
+    head = path_parts[:n]
+    if head != root_parts and (
+        not _CASEFOLD_PATHS
+        or tuple(map(os.path.normcase, head))
+        != tuple(map(os.path.normcase, root_parts))
+    ):
+        return None
+    return path_parts[n:]
+
+
 def _lexical_relative(
-    target: Path, target_parts: tuple[str, ...], anchor: Path
+    target: Path, target_parts: tuple[str, ...], anchor: Path,
+    folded_parts: tuple[str, ...] | None = None,
 ) -> str | None:
     """String-space equivalent of ``_nfc(str(target.relative_to(anchor)).replace(os.sep, "/"))``.
 
@@ -1624,6 +1818,10 @@ def _lexical_relative(
     of constructing a Path object (and, on 3.12+, walking ``parents``
     quadratically) per pattern per scanned entry. That construction was the
     dominant cost of large scans (see CHANGELOG: 76k-file vault, 50+ min).
+
+    ``folded_parts`` is the same tuple casefolded by the caller once per target;
+    recomputing it per anchor was millions of ``os.path.normcase`` calls (each a
+    ``LCMapStringEx`` on Windows) on a corpus with many nested ignore files.
     """
     anchor_parts = anchor.parts
     if not anchor_parts:
@@ -1638,16 +1836,30 @@ def _lexical_relative(
     if len(target_parts) < n:
         return None
     head = target_parts[:n]
-    if head != anchor_parts and (
-        not _CASEFOLD_PATHS
-        or tuple(map(os.path.normcase, head))
-        != tuple(map(os.path.normcase, anchor_parts))
-    ):
-        return None
+    if head != anchor_parts:
+        if not _CASEFOLD_PATHS:
+            return None
+        if folded_parts is None:
+            folded_parts = tuple(map(os.path.normcase, target_parts))
+        if folded_parts[:n] != _folded_anchor_parts(anchor):
+            return None
     tail = target_parts[n:]
     if not tail:
         return "."
     return _nfc("/".join(tail))
+
+
+# Anchor -> its casefolded parts, per detect() run. Casefolded once instead of
+# once per scanned file (see _lexical_relative); cleared on detect() entry.
+_FOLDED_ANCHOR_PARTS: dict[Path, tuple[str, ...]] = {}
+
+
+def _folded_anchor_parts(anchor: Path) -> tuple[str, ...]:
+    got = _FOLDED_ANCHOR_PARTS.get(anchor)
+    if got is None:
+        got = tuple(map(os.path.normcase, anchor.parts))
+        _FOLDED_ANCHOR_PARTS[anchor] = got
+    return got
 
 
 def _match_globstar_parts(
@@ -1697,10 +1909,27 @@ def _match_globstar_parts(
     return result
 
 
+# Anchored pattern -> its "/"-split parts, per detect() run: the same handful of
+# patterns is matched against every scanned entry, and splitting the pattern for
+# each of them was millions of str.split calls on a large corpus.
+_PATTERN_PARTS_CACHE: dict[str, tuple[str, ...]] = {}
+_PATTERN_PARTS_CACHE_MAX = 20_000
+
+
+def _pattern_parts(pattern: str) -> tuple[str, ...]:
+    got = _PATTERN_PARTS_CACHE.get(pattern)
+    if got is None:
+        got = tuple(pattern.split("/"))
+        if len(_PATTERN_PARTS_CACHE) >= _PATTERN_PARTS_CACHE_MAX:
+            _PATTERN_PARTS_CACHE.clear()
+        _PATTERN_PARTS_CACHE[pattern] = got
+    return got
+
+
 def _match_anchored_ignore_pattern(path: str, pattern: str) -> bool:
     """Match an anchored gitignore pattern without letting ``*`` cross ``/``."""
     path_parts = tuple(path.split("/"))
-    pattern_parts = tuple(pattern.split("/"))
+    pattern_parts = _pattern_parts(pattern)
     # Fast path: with no ``**`` the match is a straight segment-wise fnmatch of
     # equal-length paths, so skip the recursive matcher and its memo entirely.
     if "**" not in pattern_parts:
@@ -1754,6 +1983,18 @@ def _is_ignored(
         # rel string (or None = outside anchor) per distinct anchor; patterns
         # overwhelmingly share a handful of anchors.
         rel_by_anchor: dict[Path, str | None] = {}
+        # Casefolded parts computed at most once per target, on the first anchor
+        # whose prefix differs in case (Windows only).
+        folded: list[tuple[str, ...] | None] = [None]
+
+        def _rel_for(anchor: Path) -> str | None:
+            got = rel_by_anchor.get(anchor, _MISSING)
+            if got is _MISSING:
+                if folded[0] is None and _CASEFOLD_PATHS:
+                    folded[0] = tuple(map(os.path.normcase, target_parts))
+                got = _lexical_relative(target, target_parts, anchor, folded[0])
+                rel_by_anchor[anchor] = got
+            return cast("str | None", got)
 
         def _matches(rel: str, p: str, path_relative: bool) -> bool:
             nonlocal target_name_nfc
@@ -1766,7 +2007,9 @@ def _is_ignored(
             # with `!dir/` without its files.
             if target_name_nfc is None:
                 target_name_nfc = _nfc(target.name)
-            return fnmatch.fnmatch(target_name_nfc, p)
+            if _CASEFOLD_PATHS:
+                return fnmatch.fnmatch(target_name_nfc, p)
+            return fnmatch.fnmatchcase(target_name_nfc, p)
 
         result = False
         for anchor, pattern in patterns:
@@ -1779,9 +2022,7 @@ def _is_ignored(
             # let e.g. .hypothesis/.gitignore's bare "*" ignore the ENTIRE repo
             # (detect() returned 0 files). The anchor dir itself is exempt — an
             # ignore file governs its directory's contents, not the directory.
-            if anchor not in rel_by_anchor:
-                rel_by_anchor[anchor] = _lexical_relative(target, target_parts, anchor)
-            rel_anchor = rel_by_anchor[anchor]
+            rel_anchor = _rel_for(anchor)
             if rel_anchor is None:
                 continue  # target outside this pattern's anchor: cannot match
             matched = False
@@ -1803,9 +2044,8 @@ def _is_ignored(
     # whose ancestor directory is already excluded. Walk ancestors top-down;
     # if any ancestor is excluded, the file is excluded regardless of later
     # ! patterns targeting the file or a sub-path.
-    try:
-        rel_parts = path.relative_to(root).parts
-    except ValueError:
+    rel_parts = _relative_parts(path, root)
+    if rel_parts is None:
         return _eval(path)
 
     ancestor = root
@@ -1884,6 +2124,7 @@ def ignored_predicate(
             if line:
                 patterns.append((root, line))
                 explicit_patterns.append((root, line))
+    linked_boundaries: dict[Path, bool] = {}
     cache: dict[Path, bool] = {}
     explicit_cache: dict[Path, bool] = {}
     # root's own ignore file is the last entry of _load_graphifyignore's chain.
@@ -1904,6 +2145,13 @@ def ignored_predicate(
             if _is_noise_dir(part, parent):
                 return True
             parent = parent / part
+            if parent not in linked_boundaries:
+                main_root = _linked_worktree_main_root(parent)
+                linked_boundaries[parent] = (
+                    main_root is not None and _resolves_under_root(main_root, root)
+                )
+            if linked_boundaries[parent]:
+                return True
         # Load ignore files along this path's own lineage — detect()'s walk
         # would have loaded exactly these before reaching the file (#1206).
         ancestor = root
@@ -1948,14 +2196,51 @@ def _auto_follow_symlinks(root: Path) -> bool:
 def _resolves_under_root(path: Path, root: Path) -> bool:
     """True when ``path`` resolves to a target inside ``root``."""
     try:
-        path.resolve().relative_to(root.resolve())
+        resolve_cached(path).relative_to(_resolved_root(root))
     except (OSError, RuntimeError, ValueError):
         return False
     return True
 
 
+# Root -> its resolved form, per detect() run. detect() resolves the same root
+# once per scanned file otherwise (one ``nt._getfinalpathname`` per call), and
+# the root cannot move under a single scan: detect() resolves it up front and
+# clears this cache on entry, so a symlinked scan root is re-read every run.
+_RESOLVED_ROOT_CACHE: dict[str, Path] = {}
+
+
+def _resolved_root(root: Path) -> Path:
+    key = str(root)
+    got = _RESOLVED_ROOT_CACHE.get(key)
+    if got is None:
+        try:
+            got = root.resolve()
+        except (OSError, RuntimeError):
+            got = root
+        _RESOLVED_ROOT_CACHE[key] = got
+    return got
+
+
 def detect(root: Path, *, follow_symlinks: bool | None = None, google_workspace: bool | None = None, extra_excludes: list[str] | None = None, cache_root: Path | None = None, gitignore: bool = True) -> dict:
     root = root.resolve()
+    # Path-space memos below are pure functions of the paths/patterns this scan
+    # sees, so they are cleared per run: a long-lived `graphify watch`/MCP
+    # process must re-read a symlinked root or a new nested .gitignore instead of
+    # replaying a previous scan's answer.
+    _RESOLVED_ROOT_CACHE.clear()
+    _FOLDED_ANCHOR_PARTS.clear()
+    _PATTERN_PARTS_CACHE.clear()
+    # Same contract for the stat index's path identity, which detect() asks for
+    # once per scanned file.
+    from graphify.cache import clear_resolved_key_memo
+    clear_resolved_key_memo()
+    # And for the shared Path.resolve() memo (graphify.paths.resolve_cached):
+    # keyed by path with no mtime, so a symlink repoint between rebuilds must miss.
+    _cached_realpath.cache_clear()
+    # Same contract for the MD5 memo the word-count read fills and
+    # save_manifest() consumes: one build's worth of raw-bytes hashes.
+    from graphify.cache import clear_run_md5
+    clear_run_md5()
     # The project's extension->language declarations (#2961) shape
     # classification for this scan.
     activate_language_overrides(root)
@@ -1997,7 +2282,12 @@ def detect(root: Path, *, follow_symlinks: bool | None = None, google_workspace:
         # cache_root (when given, e.g. from `extract --out`) keeps this cache out
         # of the scanned corpus (#1747).
         from graphify import cache as _cache
-        return _cache.cached_word_count(path, root, count_words, cache_root=cache_root)
+        if path.suffix.lower() in _PARSED_WORD_SUFFIXES:
+            return _cache.cached_word_count(path, root, count_words, cache_root=cache_root)
+        # Plain-text files: the count needs the bytes anyway, so that one read
+        # also primes the extraction cache key and the manifest MD5 the cold
+        # build would otherwise read the same file for twice more.
+        return _cache.cached_word_count_and_hash(path, root, cache_root=cache_root)
 
     skipped_sensitive: list[str] = []
     unclassified: list[str] = []
@@ -2007,6 +2297,10 @@ def detect(root: Path, *, follow_symlinks: bool | None = None, google_workspace:
     # this bounded — a pruned `data/` is one entry, not one per contained file.
     ignored: list[str] = []
     pruned_noise: list[str] = []
+    # JS/TS resolution inputs that _SKIP_FILES keeps out of the corpus. They are
+    # not scan input, but they do steer resolution, so they are reported
+    # separately for the no-change gate to compare (#4740).
+    resolution_inputs: list[str] = []
     ignore_patterns = _load_graphifyignore(root, gitignore=gitignore)
     explicit_ignore_patterns = _load_graphifyignore(root, gitignore=False)
     # See ignored_predicate: skip the `git ls-files` subprocess when .gitignore
@@ -2027,12 +2321,44 @@ def detect(root: Path, *, follow_symlinks: bool | None = None, google_workspace:
                 ignore_patterns.append((root, line))
                 explicit_ignore_patterns.append((root, line))
 
-    def _ignored_for_scan(path: Path) -> bool:
+    def _active_patterns(
+        directory: Path, patterns: list[tuple[Path, str]]
+    ) -> list[tuple[Path, str]]:
+        """``patterns`` restricted to those that can match an entry in ``directory``.
+
+        A pattern applies only to paths under its own anchor (gitignore
+        semantics), so a rule loaded from a sibling subtree can never match here —
+        but the accumulated list is re-scanned for every scanned entry, which is
+        the single largest cost of a build on a tree with many nested ignore
+        files. Pre-filtering per directory keeps last-match-wins order (the
+        subset is a stable subsequence of the original list) and is exact: a
+        pattern whose anchor is not an ancestor of ``directory`` (or
+        ``directory`` itself) cannot match an entry inside it, nor one of its
+        ancestors, since those are outside the anchor as well.
+
+        Keyed on the list identity and length because both lists only ever grow
+        during the walk, so a longer list forces a recompute.
+        """
+        key = (id(patterns), len(patterns), directory)
+        got = _active_patterns_cache.get(key)
+        if got is None:
+            parts = directory.parts
+            got = [pat for pat in patterns if _lexical_relative(directory, parts, pat[0]) is not None]
+            _active_patterns_cache[key] = got
+        return got
+
+    _active_patterns_cache: dict[tuple[int, int, Path], list[tuple[Path, str]]] = {}
+
+    def _ignored_for_scan(path: Path, directory: Path | None = None) -> bool:
+        # `directory` is the scanned directory the entry was found in. Resolution
+        # inputs (memory/ files, sidecars) are passed explicitly; every other
+        # caller lets it default to the entry's own parent.
+        where = directory if directory is not None else path.parent
         return _is_scan_ignored(
             path,
             root,
-            ignore_patterns,
-            explicit_ignore_patterns,
+            _active_patterns(where, ignore_patterns),
+            _active_patterns(where, explicit_ignore_patterns),
             tracked_files,
             tracked_dirs,
             cache=ignore_cache,
@@ -2120,6 +2446,16 @@ def detect(root: Path, *, follow_symlinks: bool | None = None, google_workspace:
                         # than vanishing silently (#2058).
                         pruned_noise.append(str(child) + os.sep)
                         continue
+                    # A linked worktree whose main checkout is also inside the
+                    # scan root is a second copy of the same repo — every file
+                    # counted twice (#4683). Neither the name-based rules (the
+                    # worktree's name is arbitrary) nor info/exclude (the scan
+                    # root need not be a repo) reach this sibling layout, but
+                    # its .git file + commondir back-pointer identify it.
+                    _wt_main = _linked_worktree_main_root(child)
+                    if _wt_main is not None and _resolves_under_root(_wt_main, root):
+                        pruned_noise.append(str(child) + os.sep)
+                        continue
                     # Directory-level pruning: ONE ignore evaluation excludes the
                     # whole subtree — os.walk never descends, so a 29k-file
                     # ignored dir costs one check, not one per contained file.
@@ -2138,7 +2474,7 @@ def detect(root: Path, *, follow_symlinks: bool | None = None, google_workspace:
                         safe_dirs.append(d)
                     dirnames[:] = safe_dirs
             for fname in filenames:
-                if fname in _SKIP_FILES:
+                if fname in _SKIP_FILES and not is_resolution_input(fname):
                     continue
                 p = dp / fname
                 if _is_installed_graphify_file(p):
@@ -2162,7 +2498,14 @@ def detect(root: Path, *, follow_symlinks: bool | None = None, google_workspace:
         if not in_memory and _ignored_for_scan(p):
             ignored.append(str(p))
             continue
-        if not _resolves_under_root(p, root):
+        # When follow_symlinks=False on POSIX and we are not in memory_dir (which may
+        # traverse a symlinked graphify-out/), os.walk only visits real
+        # directories under the already-resolved root; a non-symlink file
+        # cannot resolve outside root. On Windows, always check _resolves_under_root
+        # because directory junctions are not reported as symlinks on Python 3.11.
+        if (
+            os.name != "posix" or follow_symlinks or in_memory or p.is_symlink()
+        ) and not _resolves_under_root(p, root):
             skipped_sensitive.append(str(p) + " [symlink target outside scan root]")
             continue
         if not _is_regular_file(p):
@@ -2179,6 +2522,11 @@ def detect(root: Path, *, follow_symlinks: bool | None = None, google_workspace:
             continue
         if _is_sensitive(p):
             skipped_sensitive.append(str(p))
+            continue
+        if p.name in _SKIP_FILES and is_resolution_input(p):
+            # These lockfiles can move JS/TS edges without changing source
+            # bytes. Track admitted files for the manifest, outside the corpus.
+            resolution_inputs.append(str(p))
             continue
         ftype = classify_file(p)
         if not ftype:
@@ -2234,7 +2582,8 @@ def detect(root: Path, *, follow_symlinks: bool | None = None, google_workspace:
                     skipped_sensitive.append(str(p) + " [office conversion failed - pip install graphifyy[office]]")
                 continue
             files[ftype].append(str(p))
-            if ftype != FileType.VIDEO:
+            # Bypass legacy cached counts derived from binary media bytes.
+            if p.suffix.lower() not in _BINARY_MEDIA_EXTENSIONS:
                 total_words += _wc(p)
 
     for ftype in files:
@@ -2257,48 +2606,46 @@ def detect(root: Path, *, follow_symlinks: bool | None = None, google_workspace:
             f"Consider running on a subfolder."
         )
 
+    # #2942: a few unclassified files (lockfiles, binaries, stray config) are
+    # routine and already reported above by count. A large SHARE of the files
+    # actually seen having no supported extractor at all is a different,
+    # louder signal: the graph may look complete while structurally missing
+    # a large part of the codebase (e.g. a repo whose business logic lives in
+    # XML, or another language graphify does not parse).
+    unclassified_warning: str | None = None
+    _seen_total = total_files + len(unclassified)
+    if (
+        len(unclassified) >= UNCLASSIFIED_WARN_MIN_FILES
+        and _seen_total
+        and len(unclassified) / _seen_total >= UNCLASSIFIED_WARN_FRACTION
+    ):
+        unclassified_warning = (
+            f"{len(unclassified)} of {_seen_total} files seen "
+            f"({round(len(unclassified) / _seen_total * 100)}%) have no supported "
+            f"extractor and are missing from this graph entirely. It may look "
+            f"complete while representing only part of the codebase."
+        )
+
     return {
         "files": {k.value: v for k, v in files.items()},
         "total_files": total_files,
         "total_words": total_words,
         "needs_graph": needs_graph,
         "warning": warning,
+        "unclassified_warning": unclassified_warning,
         "skipped_sensitive": skipped_sensitive,
         "unclassified": sorted(unclassified),
         "walk_errors": walk_errors,
         "ignored": sorted(ignored),
         "pruned_noise_dirs": sorted(pruned_noise),
+        "resolution_inputs": sorted(set(resolution_inputs)),
         "graphifyignore_patterns": len(ignore_patterns),
         "scan_root": str(root.resolve()),
     }
 
 
-def _os_path(path: Path) -> str:
-    r"""Return an OS path string safe for open()/stat() on Windows long paths.
-
-    On win32, paths longer than the legacy MAX_PATH (260 chars) are rejected by
-    the plain file APIs unless prefixed with the extended-length marker ``\\?\``
-    (which also requires a fully-qualified path). Without it, _md5_file /
-    save_manifest / count_words silently fail to hash deeply-nested files, so
-    their manifest entry never stabilizes and detect_incremental re-flags them
-    as changed on every run (#1655). cache._normalize_path strips this prefix
-    for stable KEYS; this adds it for I/O. Non-win32 and already-prefixed paths
-    pass through unchanged.
-    """
-    import sys
-    if sys.platform != "win32":
-        return str(path)
-    s = str(path)
-    if s.startswith("\\\\?\\"):
-        return s
-    try:
-        s = os.path.abspath(s)  # \\?\ requires a fully-qualified path
-    except Exception:
-        return str(path)
-    if s.startswith("\\\\"):
-        # UNC share \\server\share -> \\?\UNC\server\share
-        return "\\\\?\\UNC\\" + s[2:]
-    return "\\\\?\\" + s
+# Shared with cache.py (paths.os_long_path); the name stays for detect's callers.
+_os_path = os_long_path
 
 
 def _md5_file(path: Path) -> str:
@@ -2314,13 +2661,43 @@ def _md5_file(path: Path) -> str:
     return h.hexdigest()
 
 
-def _stat_and_hash(path_str: str) -> tuple[str, float, str] | None:
-    """Stat + MD5 a single file; returns None on OSError (e.g. deleted mid-run)."""
+def _stat_and_hash(
+    path_str: str, prior: "dict[str, Any] | None" = None
+) -> tuple[str, float, str] | None:
+    """Stat + MD5 a single file; returns None on OSError (e.g. deleted mid-run).
+
+    Most of the build's MD5s come from earlier phases: :func:`graphify.cache.run_file_md5`
+    returns the hash detect()'s word-count read already computed for this build,
+    and for a row the previous build stamped, an unchanged mtime (and a row not
+    written in the file's own mtime tick — the same racily-clean rule
+    :func:`classify_manifest_files` uses) proves that stored ``ast_hash`` still
+    describes the content. Only files that neither covers are read here.
+    """
     try:
         p = Path(path_str)
-        return path_str, os.stat(_os_path(p)).st_mtime, _md5_file(p)
+        st = os.stat(_os_path(p))
     except OSError:
         return None
+    from graphify.cache import run_file_md5
+    digest = run_file_md5(p, st)
+    if digest is None and prior:
+        entry = prior.get(path_str)
+        if entry is None:
+            entry = prior.get(_nfc(path_str))
+        if isinstance(entry, dict):
+            stored = entry.get("ast_hash")
+            stored_mtime = entry.get("mtime")
+            if (
+                isinstance(stored, str)
+                and stored
+                and isinstance(stored_mtime, (int, float))
+                and stored_mtime == st.st_mtime
+                and not _mtime_may_hide_a_rewrite(st.st_mtime, entry)
+            ):
+                digest = stored
+    if digest is None:
+        digest = _md5_file(p)
+    return path_str, st.st_mtime, digest
 
 
 def _nfc(s: str) -> str:
@@ -2359,7 +2736,7 @@ def _to_relative_for_storage(key: str, root: Path) -> str:
     if not p.is_absolute():
         return key
     try:
-        base = _nfc(str(Path(root).resolve()))
+        base = _nfc(str(resolve_cached(root)))
         rel = os.path.relpath(_nfc(str(p)), base)
     except (ValueError, OSError):
         return key  # outside root (e.g. Windows cross-drive)
@@ -2440,7 +2817,7 @@ def _to_absolute_from_storage(key: str, root: Path) -> str:
         return _normpath_own_flavor(key)
     # NFC the joined result so an NFD-resolved root + relative key lands on
     # the same form load_manifest / detect_incremental compare against.
-    return _nfc(os.path.normpath(str(Path(root).resolve() / Path(key))))
+    return _nfc(os.path.normpath(str(resolve_cached(root) / Path(key))))
 
 
 def _collapse_manifest_duplicates(
@@ -2601,6 +2978,8 @@ def save_manifest(
     scan_corpus: set[str] | list[str] | None = None,
     clear_semantic: set[str] | list[str] | None = None,
     clear_ast: set[str] | list[str] | None = None,
+    ast_empty: set[str] | list[str] | None = None,
+    restamp: bool = True,
 ) -> None:
     """Save current file mtimes + content hashes for change detection.
 
@@ -2644,6 +3023,18 @@ def save_manifest(
     ``semantic_hash`` on the seeded row so either detect_incremental kind
     re-queues the file after the failure is fixed, without deleting
     graphify-out/.
+
+    ``ast_empty`` (#2879): code files the AST extractor declined by design this
+    run (data JSON, etc.) — stamped as up-to-date yet contributing zero nodes.
+    Marks their row ``ast_empty: true`` so the #2543 heal can tell an intentional
+    empty from a poisoned stamp and stop re-queuing them. Preserved across
+    incrementals for unchanged rows; dropped once a file starts producing nodes.
+
+    ``restamp=False`` preserves existing file stamps without reading source
+    contents. Use it when no sources were extracted, so bytes modified since
+    detection do not get stamped as graph-backed. The supplied ``files`` still
+    identify relative keys for previous-checkout cleanup. Pruning, clearing and
+    legacy key normalization continue to apply.
     """
     # Another root may have activated different overrides in this thread.
     if root is not None:
@@ -2664,6 +3055,7 @@ def save_manifest(
     scan_set = _path_index(scan_corpus)
     clear_set = _path_index(clear_semantic)
     clear_ast_set = _path_index(clear_ast)
+    ast_empty_set = _path_index(ast_empty)
     try:
         root_res: Path | None = Path(root).resolve() if root is not None else None
     except (OSError, RuntimeError):
@@ -2697,6 +3089,17 @@ def save_manifest(
         try:
             resolved = str(Path(path_str).resolve())
             return resolved in clear_ast_set or _nfc(resolved) in clear_ast_set
+        except (OSError, RuntimeError):
+            return False
+
+    def _in_ast_empty(path_str: str) -> bool:
+        if ast_empty_set is None:
+            return False
+        if path_str in ast_empty_set or _nfc(path_str) in ast_empty_set:
+            return True
+        try:
+            resolved = str(Path(path_str).resolve())
+            return resolved in ast_empty_set or _nfc(resolved) in ast_empty_set
         except (OSError, RuntimeError):
             return False
 
@@ -2764,7 +3167,9 @@ def save_manifest(
             continue  # excluded-but-alive: drop the stale row (#1908)
         if clear_ast_set is not None and _in_clear_ast(f):
             # AST failure this run (missing extra / zero nodes, #2543): blank
-            # both hashes so either detect_incremental kind re-queues.
+            # both hashes so either detect_incremental kind re-queues. A genuine
+            # failure is not an intentional empty, so drop any stale marker too.
+            normalised = {k: v for k, v in normalised.items() if k != "ast_empty"}
             normalised = {**normalised, "ast_hash": "", "semantic_hash": ""}
         elif clear_set is not None and _in_clear(f):
             # Dispatched-but-omitted this run: don't inherit the stale
@@ -2772,13 +3177,14 @@ def save_manifest(
             normalised = {**normalised, "semantic_hash": ""}
         manifest[f] = normalised
 
-    with ThreadPoolExecutor() as pool:
-        raw = pool.map(_stat_and_hash, all_files)
-    hashed: dict[str, tuple[float, str]] = {
-        r[0]: (r[1], r[2]) for r in raw if r is not None
-    }
+    stamp_files = all_files if restamp else []
+    hashed: dict[str, tuple[float, str]] = {}
+    if stamp_files:
+        with ThreadPoolExecutor() as pool:
+            raw = pool.map(lambda p: _stat_and_hash(p, existing), stamp_files)
+        hashed = {r[0]: (r[1], r[2]) for r in raw if r is not None}
 
-    for f in all_files:
+    for f in stamp_files:
         if f not in hashed:
             continue  # file deleted between detect() and manifest write
         mtime, h = hashed[f]
@@ -2822,6 +3228,13 @@ def save_manifest(
         if current_lang is not None:
             # No override keeps legacy rows unchanged.
             entry["language"] = current_lang
+        # Intentional-empty marker (#2879): set when the extractor declined the
+        # file this run; otherwise inherited across an unchanged incremental the
+        # same way ast_hash is, and dropped once the file produces nodes.
+        if _in_ast_empty(f):
+            entry["ast_empty"] = True
+        elif not lang_changed and prev.get("ast_empty") and ast_h == prev.get("ast_hash", ""):
+            entry["ast_empty"] = True
         manifest[key] = entry
     if storage_root is not None:
         manifest = _collapse_manifest_duplicates(
@@ -2867,13 +3280,172 @@ def _mtime_may_hide_a_rewrite(current_mtime: float, stored: dict) -> bool:
     if not isinstance(seen, (int, float)):
         return False
     delta = float(seen) - float(current_mtime)
-    if delta < 0:
-        return False  # file is newer than the row; the mtime check already fired
     # Derive granularity from the timestamp: a whole-second mtime means the
     # filesystem cannot separate writes inside that second.
     coarse = float(current_mtime).is_integer()
-    return delta < (_MTIME_COARSE_S if coarse else _MTIME_SUBSECOND_S)
+    window = _MTIME_COARSE_S if coarse else _MTIME_SUBSECOND_S
+    if delta < 0:
+        # The row was stamped a hair BEFORE the mtime it describes (#5036). That
+        # is not "the file is newer": the caller only gets here when the stored
+        # and current mtime are equal, and ``seen`` comes from time.time() while
+        # mtime comes from the filesystem, so either clock can come out a few
+        # hundred nanoseconds the other way. Same-tick either way, so still
+        # worth the MD5. A row stamped a full window before the mtime is from an
+        # earlier run and stays on the stat-only fastpath.
+        return -delta < window
+    return delta < window
 
+
+def classify_manifest_files(
+    file_buckets: dict[str, list[str]],
+    manifest: dict,
+    *,
+    kind: str = "ast",
+    unstamped_is_changed: bool = True,
+) -> tuple[dict[str, list[str]], dict[str, list[str]]]:
+    """Split ``file_buckets`` into (changed, unchanged) against ``manifest``.
+
+    This is the comparison ``detect_incremental`` has always used: mtime first
+    (free, no disk IO beyond stat), content hash only when mtime moved or when
+    the racily-clean window needs it. A missing row, a row with no usable hash,
+    a language change, or an unknown row format all count as changed, so a caller
+    can only ever over-report change.
+
+    Factored out so the ``graphify update`` no-change gate in
+    :func:`graphify.watch._rebuild_code` reaches the same verdict from an
+    already-computed ``detect()`` result instead of paying for a second scan
+    (#4740). ``file_buckets`` is not required to come from ``detect()["files"]``:
+    the gate passes a synthetic bucket holding the JS/TS resolution inputs that
+    the manifest stamps but the scan skips.
+
+    ``unstamped_is_changed=False`` is for that gate. A file with no row (or a row
+    whose hash was blanked after a failed extraction, #2543) is then treated as
+    unchanged: it contributed no nodes, so re-extraction cannot change the graph,
+    and only the gate's own file-set digest can tell "same file, still failing"
+    from "new file". The incremental path keeps the default, where such a file is
+    re-queued until it extracts.
+    """
+    new_files: dict[str, list[str]] = {k: [] for k in file_buckets}
+    unchanged_files: dict[str, list[str]] = {k: [] for k in file_buckets}
+
+    for ftype, file_list in file_buckets.items():
+        for f in file_list:
+            # Manifest keys are NFC; scan paths may arrive NFD (#2221).
+            stored = manifest.get(_nfc(f))
+            try:
+                current_mtime = os.stat(_os_path(Path(f))).st_mtime
+            except Exception:
+                current_mtime = 0
+
+            # Legacy manifest: plain float value stores only mtime.
+            # Compare with `!=` so backwards mtime motion (git checkout of an
+            # older commit, tarball restore, rsync --times) still triggers a
+            # re-extract; the previous `>` silently kept the stale cache and
+            # the graph drifted from disk (#1859). No stored hash means we
+            # cannot verify content — any mtime delta forces a re-extract,
+            # and the next save promotes the entry into the dict schema.
+            # A language change invalidates even identical bytes and legacy rows.
+            stored_lang = stored.get("language") if isinstance(stored, dict) else None
+            if stored is None:
+                changed = unstamped_is_changed
+            elif cache_salt(f) != stored_lang:
+                changed = True
+            elif isinstance(stored, (int, float)):
+                changed = current_mtime != stored
+            elif isinstance(stored, dict):
+                # Normalise legacy {mtime, hash} to new schema
+                if "hash" in stored and "ast_hash" not in stored:
+                    stored = {"mtime": stored.get("mtime", 0), "ast_hash": stored["hash"], "semantic_hash": ""}
+                hash_key = "semantic_hash" if kind == "semantic" else "ast_hash"
+                stored_hash = stored.get(hash_key, "")
+                # Missing semantic_hash means update ran but extract hasn't — always re-extract
+                if not stored_hash:
+                    changed = unstamped_is_changed
+                else:
+                    stored_mtime = stored.get("mtime")
+                    # Schema-drift guard (#1163): tolerate a nested {mtime: ...}
+                    # dict or any non-numeric value without crashing.
+                    if isinstance(stored_mtime, dict):
+                        stored_mtime = stored_mtime.get("mtime")
+                    if not isinstance(stored_mtime, (int, float)):
+                        stored_mtime = None
+                    if stored_mtime is None or current_mtime != stored_mtime:
+                        # mtime bumped — verify with content hash before re-extracting
+                        changed = _md5_file(Path(f)) != stored_hash
+                    elif _mtime_may_hide_a_rewrite(current_mtime, stored):
+                        # mtime is unchanged, but it was recorded in the same
+                        # filesystem tick the file was written in — a later
+                        # same-length edit lands in that tick without moving
+                        # mtime, and the file silently skips re-extraction
+                        # while the graph keeps serving the old content.
+                        # Only this narrow window pays for a content hash.
+                        changed = _md5_file(Path(f)) != stored_hash
+                    else:
+                        changed = False
+            else:
+                changed = True  # unknown format, re-extract to be safe
+
+            if changed:
+                new_files[ftype].append(f)
+            else:
+                unchanged_files[ftype].append(f)
+
+    return new_files, unchanged_files
+
+
+def classify_manifest_deletions(
+    manifest: dict,
+    scanned: Iterable[str],
+    *,
+    root: Path | None = None,
+) -> tuple[list[str], list[str]]:
+    """Split manifest rows that left the scan into (deleted, excluded).
+
+    A row whose file is gone from DISK is a genuine deletion (its cached nodes
+    are ghosts); a row whose file still exists but is out of the current scan was
+    EXCLUDED by a changed ignore rule and must not be reported as deleted
+    (#1908). Mirrors the watch-side excluded-vs-deleted distinction (#1795).
+
+    ``scanned`` must name every row the caller expects to see, including sources
+    that carry manifest rows without being part of the scan corpus
+    (``detect()["resolution_inputs"]``, #4740), or those rows read as excluded on
+    every run.
+    """
+    try:
+        root_res: Path | None = Path(root).resolve() if root is not None else None
+    except (OSError, RuntimeError):
+        root_res = Path(root) if root is not None else None
+
+    def _in_root(path_str: str) -> bool:
+        if root_res is None:
+            return True
+        p = Path(path_str)
+        try:
+            p.relative_to(root_res)
+            return True
+        except ValueError:
+            pass
+        try:
+            p.resolve().relative_to(root_res)
+            return True
+        except (ValueError, OSError, RuntimeError):
+            return False
+
+    current_files = {_nfc(f) for f in scanned}
+    deleted_files: list[str] = []
+    excluded_files: list[str] = []
+    for f in manifest:
+        if not _in_root(f):
+            continue
+        if _nfc(f) in current_files:
+            continue
+        try:
+            alive = Path(f).exists()
+        except OSError:
+            alive = False
+        (excluded_files if alive else deleted_files).append(f)
+
+    return deleted_files, excluded_files
 
 def detect_incremental(
     root: Path,
@@ -2895,6 +3467,9 @@ def detect_incremental(
         semantically.
     kind="ast": a file is "changed" when its ast_hash is missing or its
         content has changed. Use this for `graphify update`.
+
+    ``resolution_inputs_changed`` signals changes to JS/TS resolution inputs,
+    including lockfiles tracked outside the extraction corpus.
 
     Fast path: mtime unchanged + hash matches → unchanged (free, no disk IO
     beyond stat). Slow path: mtime bumped → compare MD5 against the relevant
@@ -2938,108 +3513,31 @@ def detect_incremental(
         full["excluded_files"] = []
         return full
 
-    new_files: dict[str, list[str]] = {k: [] for k in full["files"]}
-    unchanged_files: dict[str, list[str]] = {k: [] for k in full["files"]}
-
-    for ftype, file_list in full["files"].items():
-        for f in file_list:
-            # Manifest keys are NFC; scan paths may arrive NFD (#2221).
-            stored = manifest.get(_nfc(f))
-            try:
-                current_mtime = os.stat(_os_path(Path(f))).st_mtime
-            except Exception:
-                current_mtime = 0
-
-            # Legacy manifest: plain float value stores only mtime.
-            # Compare with `!=` so backwards mtime motion (git checkout of an
-            # older commit, tarball restore, rsync --times) still triggers a
-            # re-extract; the previous `>` silently kept the stale cache and
-            # the graph drifted from disk (#1859). No stored hash means we
-            # cannot verify content — any mtime delta forces a re-extract,
-            # and the next save promotes the entry into the dict schema.
-            # A language change invalidates even identical bytes and legacy rows.
-            stored_lang = stored.get("language") if isinstance(stored, dict) else None
-            if stored is not None and cache_salt(f) != stored_lang:
-                changed = True
-            elif isinstance(stored, (int, float)):
-                changed = current_mtime != stored
-            elif isinstance(stored, dict):
-                # Normalise legacy {mtime, hash} to new schema
-                if "hash" in stored and "ast_hash" not in stored:
-                    stored = {"mtime": stored.get("mtime", 0), "ast_hash": stored["hash"], "semantic_hash": ""}
-                hash_key = "semantic_hash" if kind == "semantic" else "ast_hash"
-                stored_hash = stored.get(hash_key, "")
-                # Missing semantic_hash means update ran but extract hasn't — always re-extract
-                if not stored_hash:
-                    changed = True
-                else:
-                    stored_mtime = stored.get("mtime")
-                    # Schema-drift guard (#1163): tolerate a nested {mtime: ...}
-                    # dict or any non-numeric value without crashing.
-                    if isinstance(stored_mtime, dict):
-                        stored_mtime = stored_mtime.get("mtime")
-                    if not isinstance(stored_mtime, (int, float)):
-                        stored_mtime = None
-                    if stored_mtime is None or current_mtime != stored_mtime:
-                        # mtime bumped — verify with content hash before re-extracting
-                        changed = _md5_file(Path(f)) != stored_hash
-                    elif _mtime_may_hide_a_rewrite(current_mtime, stored):
-                        # mtime is unchanged, but it was recorded in the same
-                        # filesystem tick the file was written in — a later
-                        # same-length edit lands in that tick without moving
-                        # mtime, and the file silently skips re-extraction
-                        # while the graph keeps serving the old content.
-                        # Only this narrow window pays for a content hash.
-                        changed = _md5_file(Path(f)) != stored_hash
-                    else:
-                        changed = False
-            else:
-                changed = True  # unknown format, re-extract to be safe
-
-            if changed:
-                new_files[ftype].append(f)
-            else:
-                unchanged_files[ftype].append(f)
+    new_files, unchanged_files = classify_manifest_files(full["files"], manifest, kind=kind)
+    resolution_inputs = full.get("resolution_inputs", [])
+    changed_lockfiles, _ = classify_manifest_files(
+        {"resolution_inputs": resolution_inputs}, manifest, kind="ast"
+    )
 
     # Manifest rows that left the corpus, split by disk existence (#1908):
     # a row whose file is gone from DISK is a genuine deletion (its cached
     # nodes are ghosts); a row whose file still exists but is out of the
     # current scan was EXCLUDED (ignore rules / --exclude changed) and must
     # not be reported as deleted. Mirrors the watch-side excluded-vs-deleted
-    # distinction (#1795).
-    try:
-        root_res: Path | None = Path(root).resolve() if root is not None else None
-    except (OSError, RuntimeError):
-        root_res = Path(root) if root is not None else None
-
-    def _in_root(path_str: str) -> bool:
-        if root_res is None:
-            return True
-        p = Path(path_str)
-        try:
-            p.relative_to(root_res)
-            return True
-        except ValueError:
-            pass
-        try:
-            p.resolve().relative_to(root_res)
-            return True
-        except (ValueError, OSError, RuntimeError):
-            return False
-
-    current_files = {_nfc(f) for flist in full["files"].values() for f in flist}
-    deleted_files: list[str] = []
-    excluded_files: list[str] = []
-    for f in manifest:
-        if not _in_root(f):
-            continue
-        if _nfc(f) in current_files:
-            continue
-        try:
-            alive = Path(f).exists()
-        except OSError:
-            alive = False
-        (excluded_files if alive else deleted_files).append(f)
+    # distinction (#1795). Resolution inputs carry manifest rows while being
+    # deliberately kept out of detect()'s corpus, so they are named here too;
+    # without that they would read as rows that left the scan on every run
+    # (#4740).
+    deleted_files, excluded_files = classify_manifest_deletions(
+        manifest,
+        [
+            f
+            for flist in full["files"].values()
+            for f in flist
+        ]
+        + resolution_inputs,
+        root=root,
+    )
 
     new_total = sum(len(v) for v in new_files.values())
     full["incremental"] = True
@@ -3048,4 +3546,9 @@ def detect_incremental(
     full["new_total"] = new_total
     full["deleted_files"] = deleted_files
     full["excluded_files"] = excluded_files
+    full["resolution_inputs_changed"] = bool(changed_lockfiles["resolution_inputs"]) or any(
+        is_resolution_input(f)
+        for files in (*new_files.values(), deleted_files, excluded_files)
+        for f in files
+    )
     return full

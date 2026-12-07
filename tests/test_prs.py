@@ -133,6 +133,28 @@ class TestParseCi:
         ]
         assert _parse_ci(rollup) == "FAILURE"
 
+    def test_unfinished_check_run_statuses_are_pending(self):
+        """GitHub's CheckStatusState has six values — REQUESTED, QUEUED,
+        IN_PROGRESS, COMPLETED, WAITING, PENDING — and every one but COMPLETED
+        means the run has no conclusion yet. Reading only IN_PROGRESS/QUEUED
+        made a WAITING run (a job held by a deployment protection rule),
+        a REQUESTED one and a PENDING one invisible: NONE on their own."""
+        for status in ("REQUESTED", "QUEUED", "IN_PROGRESS", "WAITING", "PENDING"):
+            rollup = [{"__typename": "CheckRun", "name": "deploy",
+                       "status": status, "conclusion": ""}]
+            assert _parse_ci(rollup) == "PENDING", status
+
+    def test_unfinished_check_run_beside_passing_one_is_pending(self):
+        """...and worse, masked by a sibling that did pass, so a PR still
+        waiting on a gated job was classified READY/APPROVED, not PENDING."""
+        for status in ("REQUESTED", "WAITING", "PENDING"):
+            rollup = [
+                {"__typename": "CheckRun", "name": "test",
+                 "status": "COMPLETED", "conclusion": "SUCCESS"},
+                {"__typename": "CheckRun", "name": "deploy",
+                 "status": status, "conclusion": ""},
+            ]
+            assert _parse_ci(rollup) == "PENDING", status
 
     def test_status_context_failure_is_failure(self):
         """A commit status from external CI (StatusContext) carries only `state`,
@@ -793,3 +815,45 @@ class TestCmdPrsDetail:
         assert exc_info.value.code == 1
         captured = capsys.readouterr()
         assert "PR #999 not found in open PRs." in captured.err
+
+
+class TestGhCwdOutsideRepo:
+    """Regression for #5535: gh must resolve the graph's repo, not process cwd."""
+
+    def test_gh_passes_cwd_to_subprocess(self, tmp_path):
+        with patch("graphify.prs.subprocess.run") as mock_run:
+            mock_run.return_value = MagicMock(returncode=0, stdout="[]")
+            _gh("pr", "list", cwd=tmp_path)
+        kwargs = mock_run.call_args.kwargs
+        assert kwargs.get("cwd") == str(tmp_path)
+
+    def test_gh_omits_cwd_when_not_provided(self):
+        with patch("graphify.prs.subprocess.run") as mock_run:
+            mock_run.return_value = MagicMock(returncode=0, stdout="[]")
+            _gh("pr", "list")
+        kwargs = mock_run.call_args.kwargs
+        assert kwargs.get("cwd") is None
+
+    def test_fetch_prs_forwards_cwd(self, tmp_path):
+        with patch("graphify.prs._gh", return_value=[]) as mock_gh, \
+             patch("graphify.prs._detect_default_branch", return_value="v8"):
+            fetch_prs(cwd=tmp_path)
+        assert mock_gh.call_args.kwargs.get("cwd") == tmp_path
+
+    def test_fetch_worktrees_forwards_cwd(self, tmp_path):
+        with patch("graphify.prs.subprocess.run") as mock_run:
+            mock_run.return_value = MagicMock(returncode=0, stdout="")
+            fetch_worktrees(cwd=tmp_path)
+        kwargs = mock_run.call_args.kwargs
+        assert kwargs.get("cwd") == str(tmp_path)
+
+    def test_detect_default_branch_git_fallback_uses_cwd(self, tmp_path):
+        with patch("graphify.prs._gh", return_value=None), \
+             patch("graphify.prs.subprocess.run") as mock_run:
+            mock_run.return_value = MagicMock(
+                returncode=0, stdout="refs/remotes/origin/v8\n"
+            )
+            branch = _detect_default_branch(cwd=tmp_path)
+        assert branch == "v8"
+        kwargs = mock_run.call_args.kwargs
+        assert kwargs.get("cwd") == str(tmp_path)
