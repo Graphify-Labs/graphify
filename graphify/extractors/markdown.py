@@ -7,7 +7,7 @@ import unicodedata
 
 from pathlib import Path
 from urllib.parse import unquote
-from graphify.detect import CODE_EXTENSIONS, DOC_EXTENSIONS, classify_file
+from graphify.detect import CODE_EXTENSIONS, DOC_EXTENSIONS, IMAGE_EXTENSIONS, classify_file
 from graphify.extractors.base import _file_stem, _make_id, _read_source_text
 from graphify.security import sanitize_metadata
 
@@ -34,6 +34,16 @@ _MD_REF_DEF_RE = re.compile(
 _MD_REF_LINK_RE = re.compile(r'(?<!\!)\[([^\]]*)\]\[([^\]]*)\]')
 
 _MD_WIKILINK_RE = re.compile(r'(?<!\!)\[\[([^\]|#]+?)(?:\\?\|[^\]]*|#[^\]]*)?\]\]')
+
+# An inline image embed: ``![alt](target)``. Same destination grammar as
+# _MD_INLINE_LINK_RE, but requires the leading ``!`` instead of excluding it
+# (#1057): a picture a document embeds is itself a citation, resolved the same
+# deferred, corpus-wide way a linked source file is (see add_image_link).
+_MD_IMAGE_RE = re.compile(
+    r'!\[[^\]]*\]\(\s*(?:'
+    r'<([^<>\n]+)>\s*(?:"[^"\n]*"|\'[^\'\n]*\'|\([^()\n]*\))?\s*'
+    r'|<?([^)\s>]+)>?(?:\s+[^)]*)?'
+    r')\)')
 
 # Document extensions a Markdown link may point at for a `references` edge, and
 # the extensions the Obsidian wikilink index covers.
@@ -631,29 +641,7 @@ def extract_markdown(path: Path) -> dict:
         suffix = resolved.suffix.lower()
         if suffix in CODE_EXTENSIONS and suffix not in _MD_LINKABLE_EXTS:
             # Record source file link as citation; resolver mints edge if scanned (#4804).
-            try:
-                cited = os.path.relpath(
-                    str(resolved), str(source_dir)
-                ).replace("\\", "/")
-            except ValueError:  # different drives on Windows
-                cited = str(resolved).replace("\\", "/")
-            key = (owner, cited)
-            if key in seeded_citations:
-                return
-            seeded_citations.add(key)
-            raw_calls.append({
-                "caller_nid": file_nid,
-                "evidence_owner": owner,
-                "callee": "",
-                "is_member_call": False,
-                "language": "markdown",
-                "context": cited,
-                "source_file": str_path,
-                "source_location": f"L{line}",
-                "path": cited,
-                "file_link": True,
-                "wikilink": wikilink,
-            })
+            _record_file_citation(resolved, line, owner, wikilink=wikilink)
             return
         # Build the target ID with the SAME recipe as the target file's own
         # node (_make_id(str(path)) at extract time, canonicalized to
@@ -679,6 +667,48 @@ def extract_markdown(path: Path) -> dict:
         except OSError:
             pass
         add_edge(file_nid, tgt_nid, "references", line, target_file=target_file)
+
+    def _record_file_citation(resolved: Path, line: int, owner: str,
+                              wikilink: bool = False) -> None:
+        try:
+            cited = os.path.relpath(
+                str(resolved), str(source_dir)
+            ).replace("\\", "/")
+        except ValueError:  # different drives on Windows
+            cited = str(resolved).replace("\\", "/")
+        key = (owner, cited)
+        if key in seeded_citations:
+            return
+        seeded_citations.add(key)
+        raw_calls.append({
+            "caller_nid": file_nid,
+            "evidence_owner": owner,
+            "callee": "",
+            "is_member_call": False,
+            "language": "markdown",
+            "context": cited,
+            "source_file": str_path,
+            "source_location": f"L{line}",
+            "path": cited,
+            "file_link": True,
+            "wikilink": wikilink,
+        })
+
+    def add_image_link(raw: str, line: int, owner: str = file_nid) -> None:
+        """Record an inline image embed (``![alt](target)``) as a file citation.
+
+        An image's own node id is assigned by the semantic/vision extraction
+        pass from its content, not derived deterministically from its path the
+        way a document or heading node is (``_make_id(str(path))``), so unlike
+        ``add_link``'s document branch this never takes the direct-edge path.
+        The only safe link is the same deferred, source_file-matched citation
+        ``resolve_markdown_mentions`` already mints for a linked source file,
+        extended to also match an image-type node by source_file (#1057).
+        """
+        resolved = _resolve_markdown_link(raw, source_dir, exts=IMAGE_EXTENSIONS)
+        if resolved is None:
+            return
+        _record_file_citation(resolved, line, owner)
 
     # Track heading stack for nesting: [(level, nid), ...]
     heading_stack: list[tuple[int, str]] = []
@@ -712,6 +742,8 @@ def extract_markdown(path: Path) -> dict:
                     add_link(ref_defs[_label], line_num, owner=file_nid)
             for m in _MD_WIKILINK_RE.finditer(line_text):
                 add_link(m.group(1), line_num, owner=file_nid, wikilink=True)
+            for m in _MD_IMAGE_RE.finditer(line_text):
+                add_image_link(m.group(1) or m.group(2), line_num, owner=file_nid)
             ref_def = _MD_REF_DEF_RE.match(line_text)
             if ref_def:
                 _url = ref_def.group(2) or ref_def.group(3)
@@ -749,6 +781,8 @@ def extract_markdown(path: Path) -> dict:
                     add_link(ref_defs[_label], line_num, owner=h_nid)
             for m in _MD_WIKILINK_RE.finditer(title):
                 add_link(m.group(1), line_num, owner=h_nid, wikilink=True)
+            for m in _MD_IMAGE_RE.finditer(title):
+                add_image_link(m.group(1) or m.group(2), line_num, owner=h_nid)
             # A code span in the heading itself is that heading's mention.
             for m in _MD_CODE_SPAN_RE.finditer(title):
                 add_mention(h_nid, m.group(2), line_num)
@@ -766,6 +800,8 @@ def extract_markdown(path: Path) -> dict:
                 add_link(ref_defs[_label], line_num, owner=owner)
         for m in _MD_WIKILINK_RE.finditer(line_text):
             add_link(m.group(1), line_num, owner=owner, wikilink=True)
+        for m in _MD_IMAGE_RE.finditer(line_text):
+            add_image_link(m.group(1) or m.group(2), line_num, owner=owner)
         ref_def = _MD_REF_DEF_RE.match(line_text)
         if ref_def:
             # A definition is not a use. A document definition keeps its
