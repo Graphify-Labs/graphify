@@ -8,9 +8,10 @@ from dataclasses import dataclass, field
 
 _WORKSPACE_PACKAGE_CACHE: dict[str, dict[str, Path]] = {}
 
+_JS_CACHE_BYPASS_SUFFIXES = {".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx", ".mts", ".cts", ".vue", ".svelte", ".ejs"}
 # Extractors that resolve against other files on disk: their result depends on more than the file's own bytes.
-_JS_CACHE_BYPASS_SUFFIXES = {".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx", ".mts", ".cts", ".vue", ".svelte", ".ejs",
-                             ".twig", ".scss", ".sass"}
+# Only the per-file cache reads this; _JS_CACHE_BYPASS_SUFFIXES also means "a JavaScript-family file".
+_CACHE_BYPASS_SUFFIXES = _JS_CACHE_BYPASS_SUFFIXES | {".twig", ".scss", ".sass"}
 _TsCallableScopeFacts = tuple[dict[str, tuple[int, int]], list[int], list[tuple[str, str, int]], list[tuple[str, str, int]]]
 
 @dataclass

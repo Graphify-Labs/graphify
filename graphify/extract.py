@@ -114,7 +114,7 @@ from graphify.extractors.zig import extract_zig  # noqa: F401
 from graphify.security import sanitize_metadata
 from graphify.paths import disambiguate_ambiguous_candidates
 
-from graphify.extractors.models import LanguageConfig, _JS_CACHE_BYPASS_SUFFIXES, _NamespaceExportFact, _StarExportFact, _SymbolAliasFact, _SymbolDeclarationFact, _SymbolExportFact, _SymbolImportFact, _SymbolResolutionFacts, _SymbolUseFact, _WORKSPACE_PACKAGE_CACHE  # noqa: E402,F401
+from graphify.extractors.models import LanguageConfig, _CACHE_BYPASS_SUFFIXES, _JS_CACHE_BYPASS_SUFFIXES, _NamespaceExportFact, _StarExportFact, _SymbolAliasFact, _SymbolDeclarationFact, _SymbolExportFact, _SymbolImportFact, _SymbolResolutionFacts, _SymbolUseFact, _WORKSPACE_PACKAGE_CACHE  # noqa: E402,F401
 
 from graphify.extractors.resolution import (  # noqa: E402,F401
     _DECLDEF_HEADER_SUFFIXES,
@@ -12674,7 +12674,7 @@ def _extract_single_file(
     cache_location = Path(cache_location_str)
     _raise_recursion_limit()
     suffix = effective_suffix(path)
-    bypass_cache = suffix in _JS_CACHE_BYPASS_SUFFIXES
+    bypass_cache = suffix in _CACHE_BYPASS_SUFFIXES
 
     # Check cache first (avoid re-extraction)
     if (
@@ -12955,7 +12955,7 @@ def _extract_sequential(
         if extractor is None:
             per_file[idx] = {"nodes": [], "edges": []}
             continue
-        bypass_cache = effective_suffix(path) in _JS_CACHE_BYPASS_SUFFIXES
+        bypass_cache = effective_suffix(path) in _CACHE_BYPASS_SUFFIXES
         # XAML boundary anchors on `root` (the corpus), not the cache location.
         result = _safe_extract_with_xaml_root(extractor, path, root)
         # See _extract_single_file: don't cache an anomalous zero-node result (#1666),
@@ -13171,7 +13171,7 @@ def extract(
             continue
         suffix = effective_suffix(path)
         if (
-            suffix not in _JS_CACHE_BYPASS_SUFFIXES
+            suffix not in _CACHE_BYPASS_SUFFIXES
             and not (refresh_astro_cache and suffix == ".astro")
             and os.path.abspath(path) not in _refresh
         ):

@@ -338,6 +338,23 @@ def test_namespaced_override_of_a_base_template_is_not_a_self_loop(tmp_path):
     assert _rel_targets(r, "extends") == {"@classy/block/block.html.twig"}
 
 
+def test_twig_and_sass_files_stay_out_of_the_javascript_symbol_pass(tmp_path):
+    from graphify.extractors.models import _SymbolResolutionFacts
+    from graphify.extractors.resolution import _collect_js_symbol_resolution_facts
+
+    _write(tmp_path, "util.js", "export function helper() { return 1; }\n")
+    # A JavaScript template parses as valid JS, so it would yield real import facts.
+    twig = _write(tmp_path, "app.js.twig",
+                  "import { helper } from './util.js';\nhelper();\n{% if debug %}console.log(1);{% endif %}\n")
+    scss = _write(tmp_path, "main.scss", "@use 'tokens';\n")
+    facts = _SymbolResolutionFacts()
+
+    _collect_js_symbol_resolution_facts([twig, scss], facts)
+
+    assert facts.imports == []
+    assert facts.uses == []
+
+
 def test_templates_root_wins_over_a_same_named_sibling(tmp_path):
     root = tmp_path / "app"
     _write(root, "templates/layout.html.twig", "<root></root>\n")
