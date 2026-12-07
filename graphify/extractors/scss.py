@@ -117,7 +117,9 @@ def extract_scss(path: Path) -> dict:
         return f"L{src.count(chr(10), 0, offset) + 1}"
 
     def add(target_id: str, label: str, relation: str, location: str,
-            target_file: "str | None" = None) -> None:
+            target_file: "str | None" = None, shared: bool = False) -> None:
+        # `shared`: a token or mixin belongs to no one file. A sourceless node is never
+        # salted per file, so its definer and every user meet at one node.
         # A reference that resolved to another stylesheet gets NO node here:
         # that file mints its own file node when extracted, and a second one
         # with the same id makes _disambiguate_colliding_node_ids rename the
@@ -127,7 +129,7 @@ def extract_scss(path: Path) -> dict:
         if target_file is None and target_id not in seen_nodes:
             seen_nodes.add(target_id)
             nodes.append({"id": target_id, "label": label, "file_type": "code",
-                          "source_file": str_path, "source_location": None})
+                          "source_file": "" if shared else str_path, "source_location": None})
         # One edge per (target, relation). A stylesheet referencing the same
         # token in 150 declarations is one dependency on it, and duplicate
         # parallel edges trip graphify's same-endpoint-collapse diagnostic.
@@ -168,20 +170,20 @@ def extract_scss(path: Path) -> dict:
 
     for m in _SCSS_MIXIN_DEF.finditer(src):
         name = m.group(1)
-        add(_make_id("scss-mixin", name), name, "defines_mixin", line_of(m.start()))
+        add(_make_id("scss-mixin", name), name, "defines_mixin", line_of(m.start()), shared=True)
 
     for m in _SCSS_MIXIN_USE.finditer(src):
         # `mx.button-reset` -> `button-reset`: the namespace is the importing
         # file's local alias, while the definition carries the bare name.
         name = m.group(1).rsplit(".", 1)[-1]
-        add(_make_id("scss-mixin", name), name, "uses_mixin", line_of(m.start()))
+        add(_make_id("scss-mixin", name), name, "uses_mixin", line_of(m.start()), shared=True)
 
     for m in _SCSS_TOKEN_DEF.finditer(src):
         name = m.group(1)
-        add(_make_id(name), name, "defines_token", line_of(m.start()))
+        add(_make_id("css-var", name), name, "defines_token", line_of(m.start()), shared=True)
 
     for m in _SCSS_TOKEN_USE.finditer(src):
         name = m.group(1)
-        add(_make_id(name), name, "uses_token", line_of(m.start()))
+        add(_make_id("css-var", name), name, "uses_token", line_of(m.start()), shared=True)
 
     return {"nodes": nodes, "edges": edges}

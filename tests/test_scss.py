@@ -295,3 +295,29 @@ def test_block_opener_inside_a_line_comment_hides_nothing(tmp_path):
     r = extract_scss(sheet)
 
     assert _rel_targets(r, "imports") == {"_tokens.scss"}
+
+
+def test_token_mixin_and_library_nodes_join_across_files_in_the_built_graph(tmp_path):
+    """The extractor output alone cannot show this: the build salts same-id nodes per file."""
+    import json
+
+    from graphify.watch import _rebuild_code
+
+    root = tmp_path / "theme"
+    _write(root, "_tokens.scss", ":root { --brand: red; }\n@mixin button-reset { border: 0; }\n")
+    _write(root, "card.scss", "@use 'tokens';\n.c { color: var(--brand); @include tokens.button-reset; }\n")
+    _write(root, "other.scss", ".o { background: var(--brand); }\n")
+    _write(root, "a.twig", "{{ attach_library('mytheme/global') }}\n")
+    _write(root, "b.twig", "{{ attach_library('mytheme/global') }}\n")
+    assert _rebuild_code(root, no_cluster=True, acquire_lock=False, force=True) is True
+
+    graph = json.loads((root / "graphify-out" / "graph.json").read_text(encoding="utf-8"))
+    nodes = {n["id"]: n for n in graph["nodes"]}
+    by_label: dict[str, set[str]] = {}
+    for e in graph.get("links", graph.get("edges", [])):
+        label = nodes.get(e["target"], {}).get("label")
+        if label in ("--brand", "button-reset", "mytheme/global"):
+            by_label.setdefault(label, set()).add(e["target"])
+
+    # One node per name, shared by the file that defines it and every file that uses it.
+    assert {k: len(v) for k, v in by_label.items()} == {"--brand": 1, "button-reset": 1, "mytheme/global": 1}

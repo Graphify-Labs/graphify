@@ -215,7 +215,8 @@ def extract_twig(path: Path) -> dict:
         return f"L{src.count(chr(10), 0, offset) + 1}"
 
     def add(target_id: str, label: str, relation: str, location: str,
-            target_file: "str | None" = None) -> None:
+            target_file: "str | None" = None, shared: bool = False) -> None:
+        # `shared`: a library belongs to no one template; a sourceless node is never salted per file.
         """Emit one edge, and a node for the target only when we own it.
 
         A reference that resolved to another file in the corpus gets NO node
@@ -229,7 +230,7 @@ def extract_twig(path: Path) -> dict:
         if target_file is None and target_id not in seen_nodes:
             seen_nodes.add(target_id)
             nodes.append({"id": target_id, "label": label, "file_type": "code",
-                          "source_file": str_path, "source_location": None})
+                          "source_file": "" if shared else str_path, "source_location": None})
         # One edge per (target, relation): a template that includes the same
         # component twice is one dependency, and duplicate parallel edges trip
         # graphify's own same-endpoint-collapse diagnostic.
@@ -273,6 +274,7 @@ def extract_twig(path: Path) -> dict:
 
     for m in _TWIG_ATTACH_LIBRARY.finditer(src):
         library = m.group(2)
-        add(_make_id(library), library, "attaches_library", line_of(m.start()))
+        add(_make_id("drupal-library", library), library, "attaches_library", line_of(m.start()),
+            shared=True)
 
     return {"nodes": nodes, "edges": edges}
