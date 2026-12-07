@@ -10666,6 +10666,9 @@ def _resolve_go_member_calls(
     # about the import path (`api/v1` and `web/v1` even share one); the files that declare
     # the node do, so a node keeps every path it is declared at.
     package_paths_by_nid: dict[str, set[str]] = {}
+    # Every field of a struct, typed or not, embedded types included: a field hides a
+    # method of the same name that an embedded type would promote.
+    field_names_by_type: dict[str, set[str]] = {}
     for n in all_nodes:
         node_by_id[n.get("id")] = n
         if n.get("_callable_class") and _lang_family(n.get("source_file")) == "go":
@@ -10674,6 +10677,8 @@ def _resolve_go_member_calls(
                 package_paths_by_nid.setdefault(n["id"], set()).add(n["_go_package_path"])
         for struct_nid, fields in (n.get("_go_fields") or {}).items():
             fields_by_type.setdefault(struct_nid, []).append(fields)
+        if isinstance(n.get("_go_field_names"), list):
+            field_names_by_type.setdefault(n["id"], set()).update(n["_go_field_names"])
 
     def same_package_types(label: str, caller_package: str | None) -> list[str]:
         candidates = type_def_nids.get(_key(label), [])
@@ -10692,6 +10697,47 @@ def _resolve_go_member_calls(
         if tnode is not None:
             method_index.setdefault(
                 (e.get("source"), _key(tnode.get("label", ""))), []).append(e["target"])
+
+    # `type Server struct{ Base }` / `struct{ *Base }` / `interface{ Reader }`: the
+    # extractor already points each embed at the embedded type's node.
+    embeds_by_type: dict[str, list[str]] = {}
+    for e in all_edges:
+        src, tgt = e.get("source"), e.get("target")
+        if e.get("relation") == "embeds" and isinstance(src, str) and isinstance(tgt, str):
+            embeds_by_type.setdefault(src, []).append(tgt)
+
+    def declared_go_type(nid: str) -> bool:
+        n = node_by_id.get(nid)
+        return bool(n and n.get("_callable_class") and _lang_family(n.get("source_file")) == "go")
+
+    def promoted_methods(type_nid: str, name: str) -> list[str]:
+        """Go's selector rule: `x.f` is the `f` at the shallowest embedding depth, and
+        is illegal unless exactly one `f` sits there. Each level counts the paths that
+        reach a type, so the same type embedded twice at one depth stays ambiguous. A
+        field of that name at the level hides the method; fail closed on it.
+
+        An embedded type this corpus does not declare (`sync.Mutex`, `fmt.Stringer`)
+        has unknown fields and methods. Beside the match it is harmless: a second `f`
+        at that depth would not compile. Shallower, its own `f` would win, so a match
+        below one is dropped."""
+        seen = {type_nid}
+        level = {type_nid: 1}
+        opaque_above = False
+        while level:
+            nxt: dict[str, int] = {}
+            for nid, paths in level.items():
+                for embedded in embeds_by_type.get(nid, ()):
+                    if embedded not in seen:
+                        nxt[embedded] = min(2, nxt.get(embedded, 0) + paths)
+            seen.update(nxt)
+            level = nxt
+            found = [m for nid, paths in level.items()
+                     for m in method_index.get((nid, name), []) * paths]
+            hidden = any(name in field_names_by_type.get(nid, ()) for nid in level)
+            if found or hidden:
+                return found if len(found) == 1 and not hidden and not opaque_above else []
+            opaque_above = opaque_above or not all(declared_go_type(nid) for nid in level)
+        return []
 
     existing_pairs = {(e.get("source"), e.get("target")) for e in all_edges}
     # One edge survives per pair, so direct calls must take priority over method values.
@@ -10747,6 +10793,10 @@ def _resolve_go_member_calls(
         if len(type_defs) != 1:  # ambiguous -> bail (god-node guard)
             continue
         targets = method_index.get((type_defs[0], _key(callee)), [])
+        if not targets and _key(callee) not in field_names_by_type.get(type_defs[0], ()):
+            # Not declared on the type itself: a method promoted from an embedded
+            # type (`type Server struct{ Base }` + `s.Log()` -> `Base.Log`).
+            targets = promoted_methods(type_defs[0], _key(callee))
         if len(targets) != 1:
             continue
         target = targets[0]
@@ -15227,6 +15277,20 @@ def extract(
     _stamp_python_fixture_paths(per_file, root)
     if resolution_context_nodes or resolution_context_edges:
         _rl_nodes = list(resolution_nodes)
+        # A changed `_test.go` that declares a method on an unchanged file's Go struct
+        # mints its own node for it, which `_fold_go_types_into_context` leaves alone
+        # and which shadows the declaration's above. The field names live only on the
+        # declaration (they hide promoted methods), so lend them to the scratch copy.
+        _ctx_field_names = {
+            n["id"]: n["_go_field_names"] for n in resolution_context_nodes or []
+            if n.get("id") and isinstance(n.get("_go_field_names"), list)
+        }
+        if _ctx_field_names:
+            _rl_nodes = [
+                {**n, "_go_field_names": _ctx_field_names[n["id"]]}
+                if n.get("id") in _ctx_field_names and not n.get("_go_field_names") else n
+                for n in _rl_nodes
+            ]
         _rl_edges = all_edges + list(resolution_context_edges or [])
         _n0, _e0 = len(_rl_nodes), len(_rl_edges)
         run_language_resolvers(paths, per_file, _rl_nodes, _rl_edges)
