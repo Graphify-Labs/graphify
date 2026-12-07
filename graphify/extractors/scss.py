@@ -28,14 +28,16 @@ from graphify.extractors.base import _blank_spans, _corpus_relative_path, _make_
 # Comments, stripped before extraction so a commented-out or illustrative
 # `@use`/`@include` is not read as a real dependency. The `//` form is guarded
 # against `:`, a quote and `(` so `https://`, `"//host"` and `url(//cdn)` are not
-# mistaken for one.
-_SCSS_BLOCK_COMMENT = re.compile(r"/\*.*?\*/", re.DOTALL)
-_SCSS_LINE_COMMENT = re.compile(r"(?<![:/\"'(])//[^\n]*")
+# mistaken for one. One left-to-right pass: whichever comment opens first wins,
+# so a `/*` inside a `//` comment cannot swallow the code below it.
+_SCSS_COMMENT = re.compile(r"/\*.*?\*/|(?<![:/\"'(])//[^\n]*", re.DOTALL)
 
 # `@use 'x' as y`, `@forward 'x'`, `@import 'a', 'b'`. The tail is captured whole
 # and scanned for quoted strings, because `@import` accepts a comma-separated
 # list. `\b` keeps `@import` from matching the `@include` rule below.
 _SCSS_AT_RULE = re.compile(r"@(use|forward|import)\b([^;{]*)")
+# Indented `.sass` has no `;` or `{`: a rule ends at its line.
+_SASS_AT_RULE = re.compile(r"@(use|forward|import)\b([^\n]*)")
 _SCSS_QUOTED = re.compile(r"(['\"])([^'\"]+)\1")
 
 # `@mixin button-reset` / `@mixin button-reset($size)`.
@@ -101,7 +103,7 @@ def extract_scss(path: Path) -> dict:
         src = path.read_text(encoding="utf-8", errors="replace")
     except OSError:
         return {"error": f"cannot read {path}"}
-    src = _blank_spans(_blank_spans(src, _SCSS_BLOCK_COMMENT), _SCSS_LINE_COMMENT)
+    src = _blank_spans(src, _SCSS_COMMENT)
 
     str_path = str(path)
     file_nid = _make_id(str_path)
@@ -146,8 +148,13 @@ def extract_scss(path: Path) -> dict:
             edge["target_file"] = target_file
         edges.append(edge)
 
-    for rule in _SCSS_AT_RULE.finditer(src):
-        for quoted in _SCSS_QUOTED.finditer(rule.group(2)):
+    at_rule = _SASS_AT_RULE if path.suffix.lower() == ".sass" else _SCSS_AT_RULE
+    for rule in at_rule.finditer(src):
+        urls = list(_SCSS_QUOTED.finditer(rule.group(2)))
+        # `@use`/`@forward` load one module; later strings are `with (...)` values.
+        if rule.group(1) != "import":
+            urls = urls[:1]
+        for quoted in urls:
             raw = quoted.group(2).strip()
             if not raw:
                 continue

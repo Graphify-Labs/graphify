@@ -264,3 +264,34 @@ def test_token_and_mixin_edges_are_never_stamped(tmp_path):
 
 def test_unreadable_file_reports_an_error(tmp_path):
     assert "error" in extract_scss(tmp_path / "missing.scss")
+
+
+def test_indented_sass_import_ends_at_the_line(tmp_path):
+    _write(tmp_path, "_base.sass", "body\n  margin: 0\n")
+    sheet = _write(tmp_path, "main.sass",
+                   "@use 'base'\nbody\n  font-family: \"Inter\"\n  content: \"x\"\n")
+
+    r = extract_scss(sheet)
+
+    assert _rel_targets(r, "imports") == {"_base.sass"}
+
+
+def test_use_with_configuration_imports_only_the_module(tmp_path):
+    _write(tmp_path, "_config.scss", "$font-family: serif !default;\n")
+    sheet = _write(tmp_path, "main.scss",
+                   "@use 'config' with ($font-family: \"Inter\", $icon-path: '/icons');\n"
+                   "@forward 'config' show $font-family;\n")
+
+    r = extract_scss(sheet)
+
+    assert _rel_targets(r, "imports") == {"_config.scss"}
+
+
+def test_block_opener_inside_a_line_comment_hides_nothing(tmp_path):
+    _write(tmp_path, "_tokens.scss", "$a: 1;\n")
+    sheet = _write(tmp_path, "main.scss",
+                   "// pulls in partials/*.scss\n@use 'tokens';\n.a { color: red; }\n\n/* card */\n")
+
+    r = extract_scss(sheet)
+
+    assert _rel_targets(r, "imports") == {"_tokens.scss"}
