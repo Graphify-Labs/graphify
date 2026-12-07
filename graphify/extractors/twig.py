@@ -128,12 +128,33 @@ def _sdc_index(root: Path) -> dict[str, Path]:
     return index
 
 
+def _climbs_above_root(name: str) -> bool:
+    """True when *name* climbs above the directory it is resolved from.
+
+    Mirrors Twig's ``FilesystemLoader::validateName``: ``..`` lowers the depth,
+    ``.`` keeps it, any other segment raises it, and Twig refuses a name whose
+    depth drops below zero. ``partials/../base.twig`` is valid; ``../base.twig``
+    is not, so every candidate below stays under its own base directory.
+    """
+    level = 0
+    for part in name.split("/"):
+        if part == "..":
+            level -= 1
+        elif part != ".":
+            level += 1
+        if level < 0:
+            return True
+    return False
+
+
 def _resolve_path_ref(raw: str, path: Path) -> "Path | None":
     """Resolve a non-SDC reference against the referring file's own tree."""
     # Symfony's `@Namespace/rest`: the namespace maps to a directory configured
-    # outside the template, so only the remainder is usable statically.
+    # outside the template, so only the remainder is usable statically. Twig
+    # strips a leading `/` before it validates a name, so this does too.
     relative = raw.split("/", 1)[1] if raw.startswith("@") and "/" in raw else raw
-    if not relative or relative.startswith("/") or ".." in Path(relative).parts:
+    relative = relative.lstrip("/")
+    if not relative or _climbs_above_root(relative):
         return None
     candidates = [path.parent / relative]
     current = path.parent

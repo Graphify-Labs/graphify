@@ -149,6 +149,36 @@ def test_namespaced_path_reference_drops_the_namespace(tmp_path):
     assert _rel_targets(r, "includes") == {"nav.html.twig"}
 
 
+def test_parent_segment_inside_the_loader_root_resolves(tmp_path):
+    root = tmp_path / "app"
+    _write(root, "templates/layout.html.twig", "<html></html>\n")
+    _write(root, "templates/partials/nav.html.twig", "<nav></nav>\n")
+    page = _write(root, "templates/home.html.twig",
+                  "{% extends 'partials/../layout.html.twig' %}\n"
+                  "{% include '/partials/nav.html.twig' %}\n")
+
+    r = extract_twig(page)
+
+    # Twig's loader accepts both: `..` that stays under the root, and a leading `/`.
+    assert _target_files(r, "extends") == {
+        str((root / "templates/layout.html.twig").resolve())
+    }
+    assert _rel_targets(r, "includes") == {"nav.html.twig"}
+
+
+def test_parent_segment_above_the_loader_root_stays_a_stub(tmp_path):
+    root = tmp_path / "app"
+    _write(root, "layout.html.twig", "<html></html>\n")
+    page = _write(root, "templates/home.html.twig",
+                  "{% extends '../layout.html.twig' %}\n")
+
+    r = extract_twig(page)
+
+    # Twig refuses this name at render time ("outside configured directories").
+    assert _target_files(r, "extends") == set()
+    assert _rel_targets(r, "extends") == {"../layout.html.twig"}
+
+
 def test_include_function_form_is_extracted(tmp_path):
     root = _theme(tmp_path)
     page = _write(root, "templates/page.html.twig",
