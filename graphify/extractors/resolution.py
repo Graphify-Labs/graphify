@@ -1388,17 +1388,16 @@ def _disambiguate_colliding_node_ids(
     # THIRD template carries neither salt's source_key, so the
     # (target, edge_source_key) lookup misses and the edge dangles on the now
     # dead `card` id — the #1475 failure exactly. An include always targeted the
-    # template, so repoint to the template variant.
+    # template, so repoint to the template variant, when there is only one.
     _TEMPLATE_SUFFIXES = (".twig",)
-    template_remaps: dict[str, str] = {}
+    template_remaps: dict[str, set[str]] = {}
     for old_id in ambiguous_ids:
         for node in by_id.get(old_id, []):
             sk = _node_disambiguation_source_key(node, root)
             if sk and Path(sk).suffix.lower() in _TEMPLATE_SUFFIXES:
                 new_id = remap.get((old_id, sk))
                 if new_id:
-                    template_remaps[old_id] = new_id
-                    break
+                    template_remaps.setdefault(old_id, set()).add(new_id)
 
     for edge in edges:
         edge_source_key = _source_key(str(edge.get("source_file", "")), root)
@@ -1431,9 +1430,9 @@ def _disambiguate_colliding_node_ids(
                 candidates = file_remaps.get((target, family), set())
                 if len(candidates) == 1:
                     edge["target"] = next(iter(candidates))
-        elif (edge.get("relation") in _TEMPLATE_TARGET_RELATIONS
-                and target in template_remaps):
-            edge["target"] = template_remaps[target]
+        elif (not target_file and edge.get("relation") in _TEMPLATE_TARGET_RELATIONS
+                and len(template_remaps.get(target, ())) == 1):
+            edge["target"] = next(iter(template_remaps[target]))
         elif target_key in remap:
             edge["target"] = remap[target_key]
         elif edge.get("target") in unambiguous_remaps:

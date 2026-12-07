@@ -109,3 +109,18 @@ def test_changed_stylesheet_does_not_break_its_template(tmp_path):
     assert pathless == 0
     assert edges == full_edges
     assert ids == full_ids
+
+
+def test_stamped_include_lands_on_its_own_colliding_template(tmp_path):
+    """`a/b.twig` and `a_b.twig` share one file id; each include must keep the file it resolved to."""
+    root = tmp_path / "site"
+    _write(root, "templates/a/b.twig", "<b></b>\n")
+    _write(root, "templates/a_b.twig", "<ab></ab>\n")
+    _write(root, "templates/one.html.twig", "{% include 'a/b.twig' %}\n")
+    _write(root, "templates/two.html.twig", "{% include 'a_b.twig' %}\n")
+    _rebuild(root)
+
+    _, edges, pathless = _shape(root)
+    assert pathless == 0
+    assert ("templates/one.html.twig", "includes", "templates/a/b.twig") in edges
+    assert ("templates/two.html.twig", "includes", "templates/a_b.twig") in edges
