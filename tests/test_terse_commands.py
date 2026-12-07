@@ -489,3 +489,63 @@ def test_run_rg_parses_newline_in_filename(tmp_path, monkeypatch):
         ("weird\nname.py", 4, "return beta()"),
         ("ok.py", 9, "beta()"),
     ]
+# --- rg cross-check covers the target's whole language family ---------------
+# A function defined in util.ts is called from App.tsx; a .jsx helper from
+# index.js; a header's inline function from a .c file. The cross-check used to
+# grep only the target's own extension, so those graph misses were hidden and
+# `callers` printed "rg agrees".
+@pytest.mark.parametrize(
+    ("def_file", "def_line", "call_file", "call_line"),
+    [
+        ("util.ts", "export function helper(n: number) { return n; }",
+         "App.tsx", "export const boot = helper(3);"),
+        ("Button.jsx", "export function helper(s) { return s; }",
+         "index.js", "export const title = helper('hi');"),
+        ("index.mjs", "export function helper(s) { return s; }",
+         "cli.cjs", "module.exports = helper('x');"),
+        ("util.h", "static inline int helper(int n) { return n; }",
+         "main.c", "int seed = helper(4);"),
+        ("Util.kt", "fun helper(n: Int): Int = n",
+         "build.gradle.kts", "val seed = helper(4)"),
+    ],
+)
+def test_callers_rg_scans_the_whole_language_family(
+    tmp_path, def_file, def_line, call_file, call_line
+):
+    if shutil.which("rg") is None:
+        pytest.skip("ripgrep not installed")
+    src = tmp_path / "src"
+    src.mkdir()
+    (src / def_file).write_text(def_line + "\n", encoding="utf-8")
+    (src / call_file).write_text(call_line + "\n", encoding="utf-8")
+    # A same-named call in an unrelated language must stay out of the check.
+    (src / "other.py").write_text("helper(1)\n", encoding="utf-8")
+    out_dir = tmp_path / "graphify-out"
+    out_dir.mkdir()
+    (out_dir / ".graphify_root").write_text(str(src), encoding="utf-8")
+    graph = {
+        "directed": True, "multigraph": False,
+        "nodes": [{"id": "helper", "label": "helper()", "source_file": def_file,
+                   "source_location": "L1", "file_type": "code",
+                   "_callable": True}],
+        "links": [],
+    }
+    gp = out_dir / "graph.json"
+    gp.write_text(json.dumps(graph), encoding="utf-8")
+
+    code, out, err = run("callers", "helper", graph=str(gp))
+    assert code == terse.EXIT_OK
+    assert "rg agrees" not in out
+    miss_block = out.split("graph-miss", 1)[1]
+    assert f"{call_file}:1" in miss_block
+    assert "other.py" not in miss_block
+    assert f"{def_file}:1" not in miss_block  # the definition line
+
+
+def test_ext_to_glob_families_are_symmetric():
+    # Every extension in a family maps to the same globs, so the check does not
+    # depend on which side of the family the definition lives in.
+    for ext, globs in terse._EXT_TO_GLOB.items():
+        assert f"*{ext}" in globs
+        for g in globs:
+            assert terse._EXT_TO_GLOB[g[1:]] == globs
