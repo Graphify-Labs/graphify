@@ -194,6 +194,19 @@ def test_rules_inside_strings_are_not_dependencies(tmp_path):
     assert _rel_targets(r, "uses_token") == set()
 
 
+def test_two_colliding_imports_in_one_sheet_keep_both_edges(tmp_path):
+    _write(tmp_path, "a/b.scss", "")
+    _write(tmp_path, "a_b.scss", "")
+    sheet = _write(tmp_path, "main.scss", "@import 'a/b.scss', 'a_b.scss';\n")
+
+    r = extract_scss(sheet)
+
+    assert _target_files(r, "imports") == {
+        str((tmp_path / "a/b.scss").resolve()),
+        str((tmp_path / "a_b.scss").resolve()),
+    }
+
+
 def test_protocol_slashes_are_not_treated_as_a_comment(tmp_path):
     sheet = _write(tmp_path, "main.scss",
                    ".c { background: url(https://example.com/a.png); "

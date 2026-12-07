@@ -117,7 +117,7 @@ def extract_scss(path: Path) -> dict:
               "source_file": str_path, "source_location": None}]
     edges: list[dict] = []
     seen_nodes = {file_nid}
-    seen_edges: set[tuple[str, str]] = set()
+    seen_edges: set[tuple[str, str, "str | None"]] = set()
 
     def line_of(offset: int) -> str:
         return f"L{src.count(chr(10), 0, offset) + 1}"
@@ -136,10 +136,11 @@ def extract_scss(path: Path) -> dict:
             seen_nodes.add(target_id)
             nodes.append({"id": target_id, "label": label, "file_type": "code",
                           "source_file": "" if shared else str_path, "source_location": None})
-        # One edge per (target, relation). A stylesheet referencing the same
-        # token in 150 declarations is one dependency on it, and duplicate
-        # parallel edges trip graphify's same-endpoint-collapse diagnostic.
-        key = (target_id, relation)
+        # One edge per (target, relation, stamp). A stylesheet referencing the
+        # same token in 150 declarations is one dependency on it, and duplicate
+        # parallel edges trip graphify's same-endpoint-collapse diagnostic. The
+        # stamp keeps two files that share an id (`a/b.scss`, `a_b.scss`) apart.
+        key = (target_id, relation, target_file)
         if key in seen_edges:
             return
         seen_edges.add(key)

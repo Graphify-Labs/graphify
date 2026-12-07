@@ -126,6 +126,19 @@ def test_stamped_include_lands_on_its_own_colliding_template(tmp_path):
     assert ("templates/two.html.twig", "includes", "templates/a_b.twig") in edges
 
 
+def test_one_template_including_two_colliding_templates_keeps_both(tmp_path):
+    root = tmp_path / "site"
+    _write(root, "templates/a/b.twig", "<b></b>\n")
+    _write(root, "templates/a_b.twig", "<ab></ab>\n")
+    _write(root, "templates/page.html.twig", "{% include 'a/b.twig' %}\n{% include 'a_b.twig' %}\n")
+    _rebuild(root)
+
+    _, edges, pathless = _shape(root)
+    assert pathless == 0
+    assert ("templates/page.html.twig", "includes", "templates/a/b.twig") in edges
+    assert ("templates/page.html.twig", "includes", "templates/a_b.twig") in edges
+
+
 def test_unchanged_includer_picks_up_a_component_added_later(tmp_path):
     """Twig resolves against other files, so an unchanged includer must not replay a cached stub."""
     root = tmp_path / "mytheme"

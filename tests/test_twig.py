@@ -355,6 +355,22 @@ def test_verbatim_and_raw_blocks_are_literal_text(tmp_path, tag):
     assert include["source_location"] == "L6"
 
 
+def test_two_colliding_targets_in_one_template_keep_both_edges(tmp_path):
+    root = tmp_path / "site"
+    _write(root, "templates/a/b.twig", "<b></b>\n")
+    _write(root, "templates/a_b.twig", "<ab></ab>\n")
+    page = _write(root, "templates/page.html.twig",
+                  "{% include 'a/b.twig' %}\n{% include 'a_b.twig' %}\n")
+
+    r = extract_twig(page)
+
+    # `a/b.twig` and `a_b.twig` share one id; each edge keeps its own stamp.
+    assert _target_files(r, "includes") == {
+        str((root / "templates/a/b.twig").resolve()),
+        str((root / "templates/a_b.twig").resolve()),
+    }
+
+
 def test_twig_and_sass_files_stay_out_of_the_javascript_symbol_pass(tmp_path):
     from graphify.extractors.models import _SymbolResolutionFacts
     from graphify.extractors.resolution import _collect_js_symbol_resolution_facts
