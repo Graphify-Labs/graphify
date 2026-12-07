@@ -41,8 +41,9 @@ _TWIG_TAG_REF = re.compile(
 # cannot share the pattern above.
 _TWIG_FROM_REF = re.compile(r"\{%-?\s*from\s+(['\"])([^'\"]+)\1\s+import\b")
 
-# The function forms, `{{ include('x') }}` and `{{ source('x') }}`.
-_TWIG_FN_REF = re.compile(r"\b(include|source)\(\s*(['\"])([^'\"]+)\2")
+# The function forms, `{{ include('x') }}` and `{{ source('x') }}`. Not after a
+# `.`: `image.source('large')` is an attribute call, never a template function.
+_TWIG_FN_REF = re.compile(r"(?<![\w.])(include|source)\(\s*(['\"])([^'\"]+)\2")
 
 # `{% block content %}` -- a named extension point this template defines.
 _TWIG_BLOCK = re.compile(r"\{%-?\s*block\s+([A-Za-z_]\w*)")

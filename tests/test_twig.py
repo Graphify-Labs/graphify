@@ -179,6 +179,17 @@ def test_parent_segment_above_the_loader_root_stays_a_stub(tmp_path):
     assert _rel_targets(r, "extends") == {"../layout.html.twig"}
 
 
+def test_method_named_like_a_function_is_not_a_reference(tmp_path):
+    root = _theme(tmp_path)
+    page = _write(root, "templates/page.html.twig",
+                  "{{ image.source('large') }}\n{{ form.include('mytheme:card') }}\n")
+
+    r = extract_twig(page)
+
+    # `obj.source(...)` is an attribute call; Twig functions never follow a `.`.
+    assert not [e for e in r["edges"] if e["relation"] == "includes"]
+
+
 def test_include_function_form_is_extracted(tmp_path):
     root = _theme(tmp_path)
     page = _write(root, "templates/page.html.twig",
