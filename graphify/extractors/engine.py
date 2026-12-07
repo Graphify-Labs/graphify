@@ -1,7 +1,9 @@
 """engine — moved verbatim from graphify/extract.py."""
 from __future__ import annotations
 
+from bisect import bisect_left
 from dataclasses import dataclass, field
+import functools
 import hashlib
 import importlib
 import json
@@ -9378,6 +9380,25 @@ def _php_get_route_name(closure_node, src: bytes) -> str | None:
         
     return None
 
+
+@functools.cache
+def _node_type_query(language, node_types: frozenset[str]):
+    """A query capturing every node whose ``type`` is in ``node_types``, or None.
+
+    Named and anonymous kinds are both matched, as a ``node.type`` comparison
+    would. Kinds the grammar lacks are dropped so one type set serves every
+    dialect of a config (TSX adds JSX kinds plain TypeScript does not have).
+    """
+    from tree_sitter import Query
+    patterns = []
+    for kind in sorted(node_types):
+        if language.id_for_node_kind(kind, True) is not None:
+            patterns.append(f"({kind})")
+        if language.id_for_node_kind(kind, False) is not None:
+            patterns.append(f'"{kind}"')
+    return Query(language, f"[{' '.join(patterns)}] @node") if patterns else None
+
+
 # Thread-local cache of a built tree-sitter Parser per language module. Building
 # Language(lang_fn()) and Parser(language) is non-trivial and was repeated for
 # every file; a Parser is reusable across parse() calls, so one per language per
@@ -13390,14 +13411,14 @@ def _extract_generic(
         "function_declaration", "generator_function_declaration",
         "generator_function")
 
-    def walk_calls(
+    def _visit_call_walk_node(
         node,
         caller_nid: str,
-        # Java: flat name -> type. C#: the (scoped bindings, field base) pair
-        # from _csharp_method_receiver_types, resolved positionally (#2472).
-        receiver_types: dict[str, str] | tuple | None = None,
-        extra_locals: frozenset[str] = frozenset(),
-    ) -> None:
+        receiver_types: dict[str, str] | tuple | None,
+        extra_locals: frozenset[str],
+    ) -> frozenset[str] | None:
+        """One walk_calls step: handle ``node`` and return the extra_locals its
+        subtree sees, or None when the subtree is not walked."""
         if node.type in config.function_boundary_types:
             # JS/TS: an inline/returned closure not separately tracked in
             # function_bodies would otherwise drop its calls at this boundary.
@@ -13418,10 +13439,8 @@ def _extract_generic(
                     # the corpus (#2241). Fold this closure's own bindings into
                     # extra_locals for its subtree only; deeper untracked
                     # closures compound the same way on their own recursion.
-                    closure_locals = extra_locals | _js_local_bound_names(node, source)
-                    for child in node.children:
-                        walk_calls(child, caller_nid, receiver_types, closure_locals)
-            return
+                    return extra_locals | _js_local_bound_names(node, source)
+            return None
 
         # CommonJS imports are valid at any lexical depth.  The module-level
         # pass records top-level require() declarations; this pass owns function
@@ -13473,9 +13492,7 @@ def _extract_generic(
                 if _dynamic_import_js(node, source, caller_nid, str_path,
                                       edges, seen_dyn_import_pairs):
                     # Still recurse into children (import().then(...) may have calls)
-                    for child in node.children:
-                        walk_calls(child, caller_nid, receiver_types, extra_locals)
-                    return
+                    return extra_locals
 
             callee_name: str | None = None
             is_member_call: bool = False
@@ -14990,8 +15007,132 @@ def _extract_generic(
                 if loop_locals:
                     extra_locals = extra_locals | frozenset(loop_locals)
 
-        for child in node.children:
-            walk_calls(child, caller_nid, receiver_types, extra_locals)
+        return extra_locals
+
+    # Every node type _visit_call_walk_node acts on. Any other node only passes
+    # extra_locals through to its children, so walk_calls lets a tree-sitter
+    # query find these in C instead of visiting every node in Python. A new
+    # node.type test in the visitor must add its type here.
+    _call_walk_types = (config.function_boundary_types | config.call_types
+                        | config.static_prop_types)
+    if config.ts_module in ("tree_sitter_javascript", "tree_sitter_typescript"):
+        _call_walk_types |= {
+            "lexical_declaration", "variable_declaration", "object", "array",
+            "catch_clause", "statement_block", "for_statement", "for_in_statement"}
+    elif config.ts_module == "tree_sitter_ruby":
+        _call_walk_types |= {"identifier"}
+    elif config.ts_module == "tree_sitter_php":
+        _call_walk_types |= {"class_constant_access_expression"}
+    elif config.ts_module == "tree_sitter_python":
+        _call_walk_types |= {
+            "dictionary", "list", "set", "tuple", "assignment", "return_statement"}
+    _call_walk_query = _node_type_query(tree.language, frozenset(_call_walk_types))
+
+    def _is_ancestor(ancestor, node) -> bool:
+        parent = node.parent
+        while parent is not None:
+            if parent == ancestor:
+                return True
+            if (parent.start_byte < ancestor.start_byte
+                    or parent.end_byte > ancestor.end_byte):
+                return False
+            parent = parent.parent
+        return False
+
+    _call_walk_index: list = []
+
+    def _call_walk_nodes(query) -> list:
+        """The `_call_walk_types` nodes of this file in preorder, their start
+        bytes, and for each the index just past its subtree.
+
+        One query finds them once per file and each walk_calls reads its own
+        slice, so walks of nested functions do not search the same nodes again.
+        Query matches come in preorder. Ranges nest, so a later node is inside
+        an earlier one exactly when it ends no later, except a zero-width node
+        at the very end, which may follow it instead; ancestry settles that.
+        """
+        if not _call_walk_index:
+            from tree_sitter import QueryCursor
+
+            nodes = [captures["node"][0]
+                     for _, captures in QueryCursor(query).matches(root)]
+            ends = [len(nodes)] * len(nodes)
+            open_: list[tuple[int, int]] = []  # (index, end byte) of the subtrees still open
+            for i, current in enumerate(nodes):
+                start, end = current.start_byte, current.end_byte
+                while open_:
+                    outer, outer_end = open_[-1]
+                    if end < outer_end or (end == outer_end and (
+                            start < end or _is_ancestor(nodes[outer], current))):
+                        break
+                    ends[outer] = i
+                    open_.pop()
+                open_.append((i, end))
+            _call_walk_index.extend((nodes, [n.start_byte for n in nodes], ends))
+        return _call_walk_index
+
+    def walk_calls(
+        node,
+        caller_nid: str,
+        # Java: flat name -> type. C#: the (scoped bindings, field base) pair
+        # from _csharp_method_receiver_types, resolved positionally (#2472).
+        receiver_types: dict[str, str] | tuple | None = None,
+        extra_locals: frozenset[str] = frozenset(),
+    ) -> None:
+        """Visit ``node`` and its descendants in preorder, as a recursive walk
+        would, but only the ones _visit_call_walk_node acts on.
+
+        Nodes that start inside ``node``'s range are its descendants. At its
+        start, a node of nonzero width that ends earlier is a descendant and
+        one that ends later an ancestor; at its end, one of nonzero width
+        follows it. Ancestry decides the rest: zero-width nodes and nodes
+        with node's own range. A subtree that is not
+        walked is skipped in one step. ``scopes`` holds the visited ancestors
+        whose subtree sees different extra_locals; a node starting before the
+        top scope's end lies inside it, and a zero-width node at that end is
+        checked by ancestry.
+        """
+        query = _call_walk_query
+        if query is None:
+            return
+        nodes, starts, ends = _call_walk_nodes(query)
+        top_start, top_end = node.start_byte, node.end_byte
+        scopes: list[tuple[object, int, frozenset[str]]] = []
+        i = bisect_left(starts, top_start)
+        while i < len(nodes):
+            current, start = nodes[i], starts[i]
+            if start > top_end:
+                break
+            if current != node and not top_start < start < top_end:
+                end = current.end_byte
+                if start == top_start and start < end and end != top_end:
+                    if end > top_end:
+                        i += 1  # an ancestor of node
+                        continue
+                elif start == top_end and start < end:
+                    break  # past the end of node's subtree
+                elif not _is_ancestor(node, current):
+                    if start == top_start:
+                        i += 1  # an empty node before node, or an ancestor with its range
+                        continue
+                    break
+            while scopes:
+                scope, scope_end, _ = scopes[-1]
+                if start < scope_end or (
+                    start == scope_end == current.end_byte
+                    and _is_ancestor(scope, current)
+                ):
+                    break
+                scopes.pop()
+            locals_here = scopes[-1][2] if scopes else extra_locals
+            child_locals = _visit_call_walk_node(
+                current, caller_nid, receiver_types, locals_here)
+            if child_locals is None:
+                i = ends[i]
+                continue
+            if child_locals is not locals_here:
+                scopes.append((current, current.end_byte, child_locals))
+            i += 1
 
     # Python: type `self.X` per class from the bindings in its methods so
     # `self.X.m()` can resolve corpus-side (#2860). Conflicting or untypable
