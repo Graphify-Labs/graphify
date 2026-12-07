@@ -183,6 +183,25 @@ class ApexlangCorpus:
                 headers.setdefault(path.parent, path)
         return headers
 
+    @cached_property
+    def mirror_roots(self) -> frozenset[Path]:
+        """Project roots whose ``database/`` folder is an Oracle mirror.
+
+        Only a root that also holds an APEXlang export (``apps/<schema>/<id>/*.apx``)
+        qualifies, so a non-Oracle project that happens to use a ``database/<name>/tables/``
+        layout keeps its usual SQL resolution.
+        """
+        return frozenset(
+            Path(os.path.realpath(found.root))
+            for path in self.files
+            if effective_suffix(path).lower() == ".apx"
+            for found in (DatabaseMirror.for_application_file(path),)
+            if found.root is not None
+        )
+
+    def has_mirror(self, root: Path) -> bool:
+        return bool(self.mirror_roots) and Path(os.path.realpath(root)) in self.mirror_roots
+
 
 APEXLANG_CORPUS: ContextVar[ApexlangCorpus | None] = ContextVar("apexlang_corpus", default=None)
 
@@ -383,6 +402,8 @@ def link_mirrored_sql_references(
     bare ``emp`` a view, package body or ORDS handler of that schema reads. Returns the ids of the
     placeholders that no edge uses any more.
     """
+    if not corpus.mirror_roots:
+        return set()
     by_id = {node["id"]: node for node in nodes}
     mirrors: dict[tuple[Path, str], DatabaseMirror] = {}
     replaced: set[str] = set()
@@ -400,7 +421,7 @@ def link_mirrored_sql_references(
             if stub is None or stub.get("source_file") or effective_suffix(origin).lower() != ".sql":
                 continue
             found = DatabaseMirror.for_database_file(origin)
-            if found.root is None or found.schema is None:
+            if found.root is None or found.schema is None or not corpus.has_mirror(scan_root / found.root):
                 continue
             key = (scan_root / found.root, found.schema)
             mirror = mirrors.setdefault(key, DatabaseMirror(*key))

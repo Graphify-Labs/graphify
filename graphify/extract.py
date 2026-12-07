@@ -5356,19 +5356,27 @@ def _is_top_level_function_definition(node: dict) -> bool:
 
 def _oracle_reference_outside_scope(
     edge: dict, stub: dict, candidate: dict, scan_root: Path | None,
+    mirror_roots: frozenset[Path] = frozenset(),
 ) -> bool:
-    """Avoid replacing an Oracle mirror reference with a same-name object in another schema."""
+    """Avoid replacing an Oracle mirror reference with a same-name object in another schema.
+
+    A SQL origin counts only inside a root listed in ``mirror_roots`` (one that also
+    holds an APEXlang export), so other projects' SQL rewiring is unchanged.
+    """
     if edge.get("relation") not in {"reads_from", "writes_to", "calls", "foreign_key", "references"}:
         return False
     origin = Path(str(edge.get("source_file", "")))
     origin_suffix = effective_suffix(origin).lower()
     if origin_suffix == ".apx":
         source = DatabaseMirror.for_application_file(origin)
-    elif origin_suffix == ".sql":
+    elif origin_suffix == ".sql" and mirror_roots:
         source = DatabaseMirror.for_database_file(origin)
     else:
         return False
     if source.root is None or not candidate.get("source_file"):
+        return False
+    anchor = scan_root or Path()
+    if origin_suffix == ".sql" and Path(os.path.realpath(anchor / source.root)) not in mirror_roots:
         return False
     target_file = Path(str(candidate["source_file"]))
     if effective_suffix(target_file).lower() != ".sql":
@@ -5376,7 +5384,6 @@ def _oracle_reference_outside_scope(
     target = DatabaseMirror.for_database_file(target_file)
     if target.root is None or not target.schema:
         return True
-    anchor = scan_root or Path()
     if anchor / source.root != anchor / target.root:
         return True
     label = _sql_norm_ident(str(stub.get("label", ""))).split(".")
@@ -5387,6 +5394,7 @@ def _oracle_reference_outside_scope(
 
 def _rewire_unique_stub_nodes(
     nodes: list[dict], edges: list[dict], root: Path | None = None,
+    oracle_mirror_roots: frozenset[Path] = frozenset(),
 ) -> None:
     """Map unresolved no-source stubs to a unique real definition with the same label."""
     scan_root = Path(root).resolve() if root is not None else None
@@ -5972,7 +5980,8 @@ def _rewire_unique_stub_nodes(
                 edge, str(target), remapped_target
             ) and not _cross_language_candidate(edge, remapped_target) and not (
                 _oracle_reference_outside_scope(edge, by_id.get(target, {}),
-                                                by_id.get(remapped_target, {}), scan_root)
+                                                by_id.get(remapped_target, {}), scan_root,
+                                                oracle_mirror_roots)
             ):
                 edge["target"] = remapped_target
                 if target in rust_by_name_only:
@@ -14301,16 +14310,22 @@ def extract(
     _rewire_view = all_nodes + list(_use_stubs.values()) + [
         n for n in resolution_context_nodes or [] if n.get("id") not in _fresh_ids]
     # Schema-qualified database mirrors first: label matching cannot see them.
+    # Mirrors exist only next to an APEXlang export; other projects skip this.
+    oracle_mirror_roots: frozenset[Path] = frozenset()
     if any(effective_suffix(p).lower() == ".sql" for p in paths):
         mirror_corpus = ApexlangCorpus(frozenset(
             Path(os.path.abspath(path))
             for path in (paths if apexlang_corpus is None else apexlang_corpus)
             if effective_suffix(path).lower() in {".apx", ".sql"}
         ))
-        orphaned = link_mirrored_sql_references(_rewire_view, all_edges, Path(root).resolve(), mirror_corpus)
-        if orphaned:
-            _rewire_view = [n for n in _rewire_view if n.get("source_file") or n.get("id") not in orphaned]
-    _rewire_unique_stub_nodes(_rewire_view, all_edges, root)
+        oracle_mirror_roots = mirror_corpus.mirror_roots
+        if oracle_mirror_roots:
+            orphaned = link_mirrored_sql_references(_rewire_view, all_edges, Path(root).resolve(), mirror_corpus)
+            if orphaned:
+                _rewire_view = [n for n in _rewire_view if n.get("source_file") or n.get("id") not in orphaned]
+    # Keyword only when needed: other projects make the same call as before.
+    mirror_kwargs = {"oracle_mirror_roots": oracle_mirror_roots} if oracle_mirror_roots else {}
+    _rewire_unique_stub_nodes(_rewire_view, all_edges, root, **mirror_kwargs)
     _kept = {id(n) for n in _rewire_view} - {id(n) for n in _use_stubs.values()}
     all_nodes[:] = [n for n in all_nodes if id(n) in _kept]
 

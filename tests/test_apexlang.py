@@ -326,6 +326,8 @@ def test_mirrored_sql_references_link_to_schema_qualified_definitions(tmp_path, 
         "database/OPS/views/ROSTER_V.sql": (
             'CREATE OR REPLACE FORCE VIEW "OPS"."ROSTER_V" ("ID") AS\n  select id from emp;\n'
         ),
+        # An APEXlang export marks this root's database/ folder as an Oracle mirror.
+        "apps/HR/100/application.apx": 'app 100 (\n  name: "HR"\n)\n',
     }
     paths = [tmp_path / prefix / name for name in sources]
     for path, sql in zip(paths, sources.values()):
@@ -361,6 +363,36 @@ def test_mirrored_sql_references_link_to_schema_qualified_definitions(tmp_path, 
     assert not [node for node in result["nodes"] if node["label"] in {"dept", "audit_log"} and not node["source_file"]]
 
 
+@pytest.mark.parametrize("parallel", [False, True])
+def test_database_layout_without_apexlang_keeps_plain_sql_resolution(tmp_path, monkeypatch, parallel):
+    """A non-Oracle project may use database/<name>/tables/ too; without an APEXlang export it is no mirror."""
+    pytest.importorskip("tree_sitter_sql")
+    import graphify.extract as extract_module
+
+    def unexpected(*args, **kwargs):
+        raise AssertionError("mirror linking ran for a project without an APEXlang export")
+
+    monkeypatch.setattr(extract_module, "link_mirrored_sql_references", unexpected)
+    sources = {
+        "database/public/views/recent.sql": "CREATE VIEW recent AS SELECT id FROM orders;\n",
+        "migrations/001_orders.sql": "CREATE TABLE orders (id INT);\n",
+    }
+    paths = [tmp_path / name for name in sources]
+    for path, sql in zip(paths, sources.values()):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(sql, encoding="utf-8")
+
+    result = extract(paths, root=tmp_path, cache_root=tmp_path, parallel=parallel)
+    nodes = {node["id"]: node for node in result["nodes"]}
+    reads = {
+        nodes[edge["target"]]["source_file"]
+        for edge in result["edges"]
+        if edge["source_file"] == "database/public/views/recent.sql" and edge["relation"] == "reads_from"
+    }
+    # Plain stub rewiring binds the unique `orders` table, as it does without this extractor.
+    assert reads == {"migrations/001_orders.sql"}
+
+
 def test_graph_update_rebinds_unchanged_sql_after_mirror_add(tmp_path, monkeypatch):
     pytest.importorskip("tree_sitter_sql")
     from graphify.watch import _rebuild_code
@@ -371,6 +403,10 @@ def test_graph_update_rebinds_unchanged_sql_after_mirror_add(tmp_path, monkeypat
     view.write_text('CREATE VIEW "HR"."EMP_V" ("ID") AS\n  select id from emp;\n', encoding="utf-8")
     table = tmp_path / "database/HR/tables/EMP.sql"
     table.parent.mkdir(parents=True)
+    # Unchanged across the updates below: the SQL-only batches still see it.
+    export = tmp_path / "apps/HR/100/application.apx"
+    export.parent.mkdir(parents=True)
+    export.write_text('app 100 (\n  name: "HR"\n)\n', encoding="utf-8")
     graph_path = tmp_path / "graphify-out/graph.json"
 
     def targets():

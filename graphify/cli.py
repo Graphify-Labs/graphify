@@ -5281,8 +5281,11 @@ def dispatch_command(cmd: str) -> None:
             # `root` stays the scanned project so source_file/ids relativize
             # against it; conflating the two basenamed every node (#1941).
             ast_kwargs: dict = {"cache_root": out_root, "root": target}
-            if any(effective_suffix(p).lower() == ".apx" for p in code_files):
-                ast_kwargs["apexlang_corpus"] = [Path(p) for p in files_by_type.get("code", [])]
+            # The whole code corpus, not only this batch: a SQL-only update still
+            # needs the unchanged APEXlang exports and mirror files.
+            code_corpus_paths = [Path(p) for p in files_by_type.get("code", [])]
+            if any(effective_suffix(p).lower() in {".apx", ".sql"} for p in code_corpus_paths):
+                ast_kwargs["apexlang_corpus"] = code_corpus_paths
             if cli_max_workers is not None:
                 ast_kwargs["max_workers"] = cli_max_workers
             if _refresh_js_resolution or force:

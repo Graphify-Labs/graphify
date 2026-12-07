@@ -318,3 +318,20 @@ END;
 
     graph = run(*(["--force"] if force else []))
     assert any(n["label"] == "ORDS GET /staff" for n in graph["nodes"])
+
+
+def test_extractor_revisions_salt_every_sql_and_apexlang_file():
+    """Oracle recovery applies to any SQL file, so every one carries the revision."""
+    from graphify.rcfile import EXTRACTOR_REVISIONS, cache_salt, set_language_overrides
+
+    sql = f"language=.sql;extractor={EXTRACTOR_REVISIONS['.sql']}"
+    apx = f"language=.apx;extractor={EXTRACTOR_REVISIONS['.apx']}"
+    assert cache_salt(Path("migrations/001.sql")) == sql
+    assert cache_salt(Path("database/HR/tables/EMP.SQL")) == sql
+    assert cache_salt(Path("apps/HR/100/application.apx")) == apx
+    assert cache_salt(Path("main.py")) is None
+    set_language_overrides({".ddl": ".sql"})
+    try:
+        assert cache_salt(Path("schema.ddl")) == sql
+    finally:
+        set_language_overrides({})
