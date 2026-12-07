@@ -124,3 +124,17 @@ def test_stamped_include_lands_on_its_own_colliding_template(tmp_path):
     assert pathless == 0
     assert ("templates/one.html.twig", "includes", "templates/a/b.twig") in edges
     assert ("templates/two.html.twig", "includes", "templates/a_b.twig") in edges
+
+
+def test_unchanged_includer_picks_up_a_component_added_later(tmp_path):
+    """Twig resolves against other files, so an unchanged includer must not replay a cached stub."""
+    root = tmp_path / "mytheme"
+    _write(root, "mytheme.info.yml", "name: My Theme\ntype: theme\n")
+    _write(root, "templates/page.html.twig", "{% include 'mytheme:card' %}\n")
+    _rebuild(root)
+
+    _write(root, "components/molecules/card/card.twig", "<article></article>\n")
+    _rebuild(root)
+
+    _, edges, _ = _shape(root)
+    assert ("templates/page.html.twig", "includes", "components/molecules/card/card.twig") in edges
