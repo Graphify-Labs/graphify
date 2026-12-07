@@ -56,7 +56,7 @@ Napište `/graphify` ve svém AI programovacím asistentovi a ten zmapuje celý 
 **Začínáme** (30 sekund). Vyžaduje Python 3.11.5–3.14 a uv (nebo pipx):
 
 ```bash
-uv tool install graphifyy      # install the CLI (or: pipx install graphifyy)
+uv tool install --python 3.14 graphifyy      # install the CLI (or: pipx install graphifyy)
 graphify install               # sets up Claude Code (the default)
 ```
 
@@ -222,7 +222,7 @@ Dvoupříkazový quickstart je na začátku tohoto README. Tato sekce pokrývá 
 **Metody instalace** (vyberte jednu):
 
 ```bash
-uv tool install graphifyy   # recommended, isolated env (if 'graphify' isn't found after, run: uv tool update-shell)
+uv tool install --python 3.14 graphifyy   # recommended, isolated env (if 'graphify' isn't found after, run: uv tool update-shell)
 pipx install graphifyy      # alternative
 pip install graphifyy       # may need PATH setup, see Troubleshooting below
 ```
@@ -280,7 +280,7 @@ Uživatelé Codexu také potřebují `multi_agent = true` pod `[features]` v `~/
 
 `--platform agents` (alias `--platform skills`) cílí na generické umístění [Agent-Skills](https://github.com/anthropics/skills) napříč frameworky: specifikací definované uživatelsky globální `~/.agents/skills/` (čtené pomocí `npx skills` a frameworky kompatibilními se specifikací) pro globální instalaci a `./.agents/skills/` pro projektovou (`--project`) instalaci. Holé `graphify install` zůstává záměrně pro jedinou platformu (Claude Code): pojmenovanou platformu `agents` použijte tehdy, když chcete, aby byl skill zjistitelný jakýmkoli frameworkem, který čte `.agents/skills`.
 
-Pi nemá hook `PreToolUse`, takže `graphify pi guard install` registruje nativní rozšíření Pi (prostřednictvím vlastního `pi install <package directory>` od Pi), které spouští nainstalovaný `graphify hook-guard` před voláními `read`, `grep`, `find` a vyhledávacími `bash` voláními Pi. Rozhodnutí o čerstvém/zastaralém grafu a jednou-za-relaci odepření indexovaného čtení pomocí `GRAPHIFY_HOOK_STRICT=1` pocházejí ze stejné politiky, takže Pi odpovídá chování hooku Claude Code; navádění přichází jako steering zpráva `<system-reminder source="graphify">`. Vyžaduje Pi 0.58.4 nebo novější: starší verze nechaly steering zprávu přeskočit zbytek dávky paralelních volání nástrojů. Balíček se dodává uvnitř instalace Graphify, takže nainstalujte Graphify trvale (`uv tool install graphifyy` nebo `pipx install graphifyy`, nikoli `uvx`), po instalaci nebo upgradu restartujte Pi a odeberte jej pomocí `graphify pi guard uninstall`. Kontrolují se pouze lokální souborové cíle; hook potřebuje `graphify` na absolutní položce `PATH` mimo projekt, je omezen na dvousekundové volání s 256 KiB vstupu / 64 KiB výstupu a selhává bezpečně (fail open). Stejný balíček se také načítá v [Oh My Pi](https://github.com/can1357/oh-my-pi): `omp plugin install "$(graphify pi guard path)"`. Registrovaná cesta obsahuje verzi Pythonu a venv, takže po změně kterékoli z nich znovu spusťte `graphify pi guard install` a starou položku odeberte pomocí `pi remove <old path>`.
+Pi nemá hook `PreToolUse`, takže `graphify pi guard install` registruje nativní rozšíření Pi (prostřednictvím vlastního `pi install <package directory>` od Pi), které spouští nainstalovaný `graphify hook-guard` před voláními `read`, `grep`, `find` a vyhledávacími `bash` voláními Pi. Rozhodnutí o čerstvém/zastaralém grafu a jednou-za-relaci odepření indexovaného čtení pomocí `GRAPHIFY_HOOK_STRICT=1` pocházejí ze stejné politiky, takže Pi odpovídá chování hooku Claude Code; navádění přichází jako steering zpráva `<system-reminder source="graphify">`. Vyžaduje Pi 0.58.4 nebo novější: starší verze nechaly steering zprávu přeskočit zbytek dávky paralelních volání nástrojů. Balíček se dodává uvnitř instalace Graphify, takže nainstalujte Graphify trvale (`uv tool install --python 3.14 graphifyy` nebo `pipx install graphifyy`, nikoli `uvx`), po instalaci nebo upgradu restartujte Pi a odeberte jej pomocí `graphify pi guard uninstall`. Kontrolují se pouze lokální souborové cíle; hook potřebuje `graphify` na absolutní položce `PATH` mimo projekt, je omezen na dvousekundové volání s 256 KiB vstupu / 64 KiB výstupu a selhává bezpečně (fail open). Stejný balíček se také načítá v [Oh My Pi](https://github.com/can1357/oh-my-pi): `omp plugin install "$(graphify pi guard path)"`. Registrovaná cesta obsahuje verzi Pythonu a venv, takže po změně kterékoli z nich znovu spusťte `graphify pi guard install` a starou položku odeberte pomocí `pi remove <old path>`.
 
 > Codex používá `$graphify` namísto `/graphify`.
 
@@ -291,31 +291,31 @@ Pi nemá hook `PreToolUse`, takže `graphify pi guard install` registruje nativn
 
 | Rozšíření | Co přidává | Instalace |
 |---|---|---|
-| `pdf` | Extrakce PDF | `uv tool install "graphifyy[pdf]"` |
-| `office` | Podpora `.docx` a `.xlsx` | `uv tool install "graphifyy[office]"` |
-| `google` | Vykreslování Google Sheets | `uv tool install "graphifyy[google]"` |
-| `video` | Transkripce videa/audia (faster-whisper + yt-dlp) | `uv tool install "graphifyy[video]"` |
-| `mcp` | MCP stdio server | `uv tool install "graphifyy[mcp]"` |
-| `neo4j` | Podpora pushe do Neo4j | `uv tool install "graphifyy[neo4j]"` |
-| `falkordb` | Podpora pushe do FalkorDB | `uv tool install "graphifyy[falkordb]"` |
-| `svg` | Export grafu do SVG | `uv tool install "graphifyy[svg]"` |
-| `leiden` | Detekce komunit Leiden (graspologic na Pythonu < 3.13; nativní backend na 3.13+) | `uv tool install "graphifyy[leiden]"` |
-| `ollama` | Lokální inference Ollama | `uv tool install "graphifyy[ollama]"` |
-| `openai` | OpenAI / API kompatibilní s OpenAI | `uv tool install "graphifyy[openai]"` |
-| `gemini` | Google Gemini API | `uv tool install "graphifyy[gemini]"` |
-| `anthropic` | Anthropic Claude API (`--backend claude`, používá `ANTHROPIC_API_KEY`) | `uv tool install "graphifyy[anthropic]"` |
-| `bedrock` | AWS Bedrock (používá IAM, bez API klíče) | `uv tool install "graphifyy[bedrock]"` |
-| `azure` | Azure OpenAI Service (`--backend azure`, používá `AZURE_OPENAI_API_KEY` + `AZURE_OPENAI_ENDPOINT`) | `uv tool install "graphifyy[openai]"` |
-| `sql` | Extrakce SQL schématu | `uv tool install "graphifyy[sql]"` |
-| `postgres` | Živá introspekce PostgreSQL (`--postgres DSN`) | `uv tool install "graphifyy[postgres]"` |
-| `dm` | Extrakce AST pro BYOND DreamMaker `.dm`/`.dme` (může vyžadovat C kompilátor + `python3-dev`, pokud žádný wheel neodpovídá vaší platformě) | `uv tool install "graphifyy[dm]"` |
-| `terraform` | Extrakce AST pro Terraform / HCL `.tf`/`.tfvars`/`.hcl` | `uv tool install "graphifyy[terraform]"` |
-| `pascal` | Extrakce AST pro Pascal / Delphi `.pas`/`.dpr`/`.dpk`/`.inc` (přesnější hrany `calls`/`inherits`; při nepřítomnosti se vrací k regexovému extraktoru) | `uv tool install "graphifyy[pascal]"` |
-| `ocaml` | Extrakce AST pro OCaml `.ml`/`.mli` | `uv tool install "graphifyy[ocaml]"` |
-| `commonlisp` | Extrakce AST pro Common Lisp `.lisp`/`.cl`/`.lsp`/`.asd` | `uv tool install "graphifyy[commonlisp]"` |
-| `robot` | Extrakce Robot Framework `.robot`/`.resource` (suity, testovací případy, klíčová slova, hrany volání klíčových slov a importů resource/library) | `uv tool install "graphifyy[robot]"` |
-| `chinese` | Segmentace čínských dotazů (jieba) | `uv tool install "graphifyy[chinese]"` |
-| `all` | Vše výše uvedené | `uv tool install "graphifyy[all]"` |
+| `pdf` | Extrakce PDF | `uv tool install --python 3.14 "graphifyy[pdf]"` |
+| `office` | Podpora `.docx` a `.xlsx` | `uv tool install --python 3.14 "graphifyy[office]"` |
+| `google` | Vykreslování Google Sheets | `uv tool install --python 3.14 "graphifyy[google]"` |
+| `video` | Transkripce videa/audia (faster-whisper + yt-dlp) | `uv tool install --python 3.14 "graphifyy[video]"` |
+| `mcp` | MCP stdio server | `uv tool install --python 3.14 "graphifyy[mcp]"` |
+| `neo4j` | Podpora pushe do Neo4j | `uv tool install --python 3.14 "graphifyy[neo4j]"` |
+| `falkordb` | Podpora pushe do FalkorDB | `uv tool install --python 3.14 "graphifyy[falkordb]"` |
+| `svg` | Export grafu do SVG | `uv tool install --python 3.14 "graphifyy[svg]"` |
+| `leiden` | Detekce komunit Leiden (graspologic na Pythonu < 3.13; nativní backend na 3.13+) | `uv tool install --python 3.14 "graphifyy[leiden]"` |
+| `ollama` | Lokální inference Ollama | `uv tool install --python 3.14 "graphifyy[ollama]"` |
+| `openai` | OpenAI / API kompatibilní s OpenAI | `uv tool install --python 3.14 "graphifyy[openai]"` |
+| `gemini` | Google Gemini API | `uv tool install --python 3.14 "graphifyy[gemini]"` |
+| `anthropic` | Anthropic Claude API (`--backend claude`, používá `ANTHROPIC_API_KEY`) | `uv tool install --python 3.14 "graphifyy[anthropic]"` |
+| `bedrock` | AWS Bedrock (používá IAM, bez API klíče) | `uv tool install --python 3.14 "graphifyy[bedrock]"` |
+| `azure` | Azure OpenAI Service (`--backend azure`, používá `AZURE_OPENAI_API_KEY` + `AZURE_OPENAI_ENDPOINT`) | `uv tool install --python 3.14 "graphifyy[openai]"` |
+| `sql` | Extrakce SQL schématu | `uv tool install --python 3.14 "graphifyy[sql]"` |
+| `postgres` | Živá introspekce PostgreSQL (`--postgres DSN`) | `uv tool install --python 3.14 "graphifyy[postgres]"` |
+| `dm` | Extrakce AST pro BYOND DreamMaker `.dm`/`.dme` (může vyžadovat C kompilátor + `python3-dev`, pokud žádný wheel neodpovídá vaší platformě) | `uv tool install --python 3.14 "graphifyy[dm]"` |
+| `terraform` | Extrakce AST pro Terraform / HCL `.tf`/`.tfvars`/`.hcl` | `uv tool install --python 3.14 "graphifyy[terraform]"` |
+| `pascal` | Extrakce AST pro Pascal / Delphi `.pas`/`.dpr`/`.dpk`/`.inc` (přesnější hrany `calls`/`inherits`; při nepřítomnosti se vrací k regexovému extraktoru) | `uv tool install --python 3.14 "graphifyy[pascal]"` |
+| `ocaml` | Extrakce AST pro OCaml `.ml`/`.mli` | `uv tool install --python 3.14 "graphifyy[ocaml]"` |
+| `commonlisp` | Extrakce AST pro Common Lisp `.lisp`/`.cl`/`.lsp`/`.asd` | `uv tool install --python 3.14 "graphifyy[commonlisp]"` |
+| `robot` | Extrakce Robot Framework `.robot`/`.resource` (suity, testovací případy, klíčová slova, hrany volání klíčových slov a importů resource/library) | `uv tool install --python 3.14 "graphifyy[robot]"` |
+| `chinese` | Segmentace čínských dotazů (jieba) | `uv tool install --python 3.14 "graphifyy[chinese]"` |
+| `all` | Vše výše uvedené | `uv tool install --python 3.14 "graphifyy[all]"` |
 
 </details>
 
@@ -370,7 +370,7 @@ gemini extensions install https://github.com/Graphify-Labs/Graphify-gemini-exten
 
 [![Install in Gemini CLI](https://img.shields.io/badge/Gemini%20CLI-Install%20extension-4285F4?logo=googlegemini&logoColor=white)](https://github.com/Graphify-Labs/Graphify-gemini-extension)
 
-Chcete zůstat lokálně? Nainstalujte stdio server pomocí `uv tool install "graphifyy[mcp]"` a spusťte `graphify-mcp` proti vlastnímu `graph.json`: žádný účet není potřeba.
+Chcete zůstat lokálně? Nainstalujte stdio server pomocí `uv tool install --python 3.14 "graphifyy[mcp]"` a spusťte `graphify-mcp` proti vlastnímu `graph.json`: žádný účet není potřeba.
 
 Po připojení váš agent získá tyto nástroje:
 
