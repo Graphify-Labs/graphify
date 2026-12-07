@@ -136,7 +136,7 @@ def test_path_reference_resolves_against_the_templates_root(tmp_path):
     }
 
 
-def test_namespaced_path_reference_drops_the_namespace(tmp_path):
+def test_unknown_namespace_stays_a_stub_even_with_a_same_named_local_file(tmp_path):
     root = tmp_path / "app"
     _write(root, "templates/parts/nav.html.twig", "<nav></nav>\n")
     page = _write(root, "templates/home.html.twig",
@@ -144,9 +144,25 @@ def test_namespaced_path_reference_drops_the_namespace(tmp_path):
 
     r = extract_twig(page)
 
-    # The namespace maps to a directory configured outside the template, so only
-    # the remainder is resolvable — here it matches under templates/.
-    assert _rel_targets(r, "includes") == {"nav.html.twig"}
+    # `@Shared` maps to a directory configured outside the template, so a local
+    # file of the same name is no evidence that it is the one Twig loads.
+    assert _target_files(r, "includes") == set()
+    assert _rel_targets(r, "includes") == {"@Shared/parts/nav.html.twig"}
+
+
+def test_namespace_of_the_templates_own_drupal_extension_resolves(tmp_path):
+    root = tmp_path / "mytheme"
+    _write(root, "mytheme.info.yml", "name: My Theme\ntype: theme\n")
+    _write(root, "templates/parts/nav.html.twig", "<nav></nav>\n")
+    page = _write(root, "templates/layout/page.html.twig",
+                  "{% include '@mytheme/parts/nav.html.twig' %}\n")
+
+    r = extract_twig(page)
+
+    # Drupal maps `@<extension>` to `<extension>/templates`.
+    assert _target_files(r, "includes") == {
+        str((root / "templates/parts/nav.html.twig").resolve())
+    }
 
 
 def test_parent_segment_inside_the_loader_root_resolves(tmp_path):
@@ -334,6 +350,20 @@ def test_namespaced_override_of_a_base_template_is_not_a_self_loop(tmp_path):
     r = extract_twig(override)
 
     # The parent lives in the base theme, outside the scan; never the override itself.
+    assert _target_files(r, "extends") == set()
+    assert _rel_targets(r, "extends") == {"@classy/block/block.html.twig"}
+
+
+def test_base_theme_namespace_skips_the_subthemes_own_override(tmp_path):
+    root = tmp_path / "subtheme"
+    _write(root, "subtheme.info.yml", "name: Sub\n")
+    _write(root, "templates/block/block.html.twig", "<div></div>\n")
+    variant = _write(root, "templates/block/block--system.html.twig",
+                     "{% extends '@classy/block/block.html.twig' %}\n")
+
+    r = extract_twig(variant)
+
+    # The parent is classy's block.html.twig, not the subtheme's override of it.
     assert _target_files(r, "extends") == set()
     assert _rel_targets(r, "extends") == {"@classy/block/block.html.twig"}
 

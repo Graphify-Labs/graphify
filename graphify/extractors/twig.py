@@ -10,9 +10,12 @@ Two dialects are resolved to real files rather than left as stubs:
   The provider (``mytheme``) is a Drupal extension machine name, so its root is
   the nearest ancestor holding ``mytheme.info.yml``, and the component template
   lives at ``<root>/components/**/card/card.twig``.
-* **Path references** -- ``{% extends 'layout.html.twig' %}`` and Symfony's
-  ``@Namespace/path.html.twig``, resolved against the referring file's own
-  directory and any enclosing ``templates/`` root.
+* **Path references** -- ``{% extends 'layout.html.twig' %}``, resolved against
+  any enclosing ``templates/`` root and then the referring file's own directory.
+  A namespaced ``@name/path.html.twig`` resolves only when ``name`` is the
+  referring file's own Drupal extension, which Drupal maps to
+  ``<extension>/templates``. Any other namespace (Symfony's, a base theme's) is
+  configured outside the template, so it stays a stub.
 
 A reference that resolves becomes an edge to that file's node, so templates link
 to templates. A reference that does not resolve still emits an edge, to a stub
@@ -152,13 +155,36 @@ def _climbs_above_root(name: str) -> bool:
     return False
 
 
+def _resolve_namespaced_ref(raw: str, path: Path) -> "Path | None":
+    """Resolve `@name/rest` when `name` is the referring file's own Drupal extension.
+
+    Drupal maps `@<extension>` to `<extension>/templates`. Any other namespace maps
+    to a directory configured outside the template, so a same-named local file is
+    no evidence that it is the one Twig loads: a subtheme's `block.html.twig` is
+    not the `@classy/block/block.html.twig` its variants extend.
+    """
+    namespace, _, name = raw[1:].partition("/")
+    name = name.lstrip("/")
+    if not namespace or not name or _climbs_above_root(name):
+        return None
+    root = _provider_root(path.parent, namespace)
+    if root is None:
+        return None
+    candidate = root / "templates" / name
+    try:
+        if candidate.is_file() and not candidate.samefile(path):
+            return candidate
+    except OSError:
+        pass
+    return None
+
+
 def _resolve_path_ref(raw: str, path: Path) -> "Path | None":
     """Resolve a non-SDC reference against the referring file's own tree."""
-    # Symfony's `@Namespace/rest`: the namespace maps to a directory configured
-    # outside the template, so only the remainder is usable statically. Twig
-    # strips a leading `/` before it validates a name, so this does too.
-    relative = raw.split("/", 1)[1] if raw.startswith("@") and "/" in raw else raw
-    relative = relative.lstrip("/")
+    if raw.startswith("@"):
+        return _resolve_namespaced_ref(raw, path)
+    # Twig strips a leading `/` before it validates a name, so this does too.
+    relative = raw.lstrip("/")
     if not relative or _climbs_above_root(relative):
         return None
     # Twig looks a name up in its loader roots, so every `templates/` root comes
@@ -179,7 +205,7 @@ def _resolve_path_ref(raw: str, path: Path) -> "Path | None":
     candidates.append(path.parent / relative)
     for candidate in candidates:
         try:
-            # A theme override of `@base/x.twig` sits at `x.twig` itself; its parent is elsewhere.
+            # A template is never its own parent: Twig would recurse, so the match is elsewhere.
             if candidate.is_file() and not candidate.samefile(path):
                 return candidate
         except OSError:
