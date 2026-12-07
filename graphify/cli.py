@@ -2325,6 +2325,9 @@ def dispatch_command(cmd: str) -> None:
             elif args[i] == "--graph" and i + 1 < len(args):
                 graph_path = args[i + 1]
                 i += 2
+            elif args[i].startswith("--graph="):
+                graph_path = args[i].split("=", 1)[1]
+                i += 1
             else:
                 i += 1
         gp = Path(graph_path).resolve()
@@ -2779,6 +2782,8 @@ def dispatch_command(cmd: str) -> None:
         for i, a in enumerate(args):
             if a == "--graph" and i + 1 < len(args):
                 graph_path = args[i + 1]
+            elif a.startswith("--graph="):
+                graph_path = a.split("=", 1)[1]
             elif a == "--directed":
                 if direction_flag == "undirected":
                     print(
@@ -2972,6 +2977,8 @@ def dispatch_command(cmd: str) -> None:
         for i, a in enumerate(args):
             if a == "--graph" and i + 1 < len(args):
                 graph_path = args[i + 1]
+            elif a.startswith("--graph="):
+                graph_path = a.split("=", 1)[1]
         gp = Path(graph_path).resolve()
         G = _load_cli_graph(gp)
         nid, refusal = _resolve_single_node(G, label)
