@@ -9021,7 +9021,6 @@ def _resolve_php_member_calls(
                 and not inferred
                 and type_nid in enum_nids
                 and key(callee) in _PHP_ENUM_BUILTIN_STATICS
-                and not method_index.get((type_nid, key(callee)))
             ):
                 # `Status::from($v)` / `tryFrom` / `cases()` are implicit on every
                 # backed/pure enum, so there is no method node: bind to the enum.
