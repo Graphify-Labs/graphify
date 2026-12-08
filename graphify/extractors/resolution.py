@@ -681,7 +681,7 @@ def _with_source_twins(
             rel = candidate.relative_to(package_dir)
         except ValueError:
             continue
-        if len(rel.parts) < 2 or rel.parts[0] not in _BUILD_OUTPUT_DIRS:
+        if len(rel.parts) < 2 or not _is_build_output_dir(rel.parts[0]):
             continue
         name = rel.name
         for suffix in _BUILD_OUTPUT_SUFFIXES:
@@ -764,11 +764,22 @@ def _package_entry_candidates(
 
 _BUILD_OUTPUT_DIRS = frozenset({"dist", "build", "target", "out", "dist-protected"})
 
+
+def _is_build_output_dir(name: str) -> bool:
+    """True for a build-output folder name, including a dot-prefixed one.
+
+    Some workspaces build into `.build/` or `.dist/` so the output hides next
+    to the source (#5956). Without this the built file counted as source and
+    beat `src/`, so cross-package calls ended at a file outside the corpus."""
+    return name in _BUILD_OUTPUT_DIRS or (
+        name.startswith(".") and name[1:] in _BUILD_OUTPUT_DIRS
+    )
+
 def _is_build_output_path(path: Path, package_dir: Path) -> bool:
     """True if path points into a known build-output directory within package_dir."""
     try:
         rel = _resolve_cached(path).relative_to(_resolve_cached(package_dir))
-        return bool(rel.parts and rel.parts[0] in _BUILD_OUTPUT_DIRS)
+        return bool(rel.parts and _is_build_output_dir(rel.parts[0]))
     except ValueError:
         return False
 
