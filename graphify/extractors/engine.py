@@ -1068,7 +1068,17 @@ def _java_method_receiver_types(
             )
             name_node = param.child_by_field_name("name")
             if name_node is not None:
-                bind(_read_text(name_node, source), type_name)
+                names = [_read_text(name_node, source)]
+            else:  # `Svc... svc` names itself in a declarator
+                # An array: none of its type's methods can be called on it.
+                names, type_name = _java_declarator_names(param, source), None
+            for name in names:
+                if type_name is None:
+                    # `String svc`, `int svc`, `T svc`: no project type, but it
+                    # still hides the field, whose type must not stand in.
+                    ambiguous.add(name)
+                else:
+                    bind(name, type_name)
 
     body = method_node.child_by_field_name("body")
     stack = list(body.children) if body is not None else []
