@@ -1120,18 +1120,46 @@ def _prune_graph_json_sources(graph_path: Path, stale_sources: list[str]) -> int
         and e.get("source") not in removed_ids
         and e.get("target") not in removed_ids
     ]
-    kept_hyper = [
-        h for h in data.get("hyperedges", [])
-        if isinstance(h, dict) and h.get("source_file") not in stale
+    from graphify.build import _hashable
+
+    def _kept_hyperedges(items: list) -> list:
+        # Remove only the members this prune deleted, and drop a hyperedge
+        # only when that leaves it empty. Narrower than build_merge's
+        # revalidation: members that were already unresolved are left alone.
+        kept = []
+        for h in items:
+            if not isinstance(h, dict) or h.get("source_file") in stale:
+                continue
+            members = h.get("nodes")
+            if isinstance(members, list):
+                live = [
+                    m for m in members
+                    if not (_hashable(m) and m in removed_ids)
+                ]
+                if members and not live:
+                    continue
+                if live != members:
+                    h = {**h, "nodes": live}
+            kept.append(h)
+        return kept
+
+    # graph.json carries hyperedges in two slots: the top-level key and the
+    # nested `graph.hyperedges` the loaders read. Filter both.
+    graph_meta = data.get("graph")
+    hyper_slots = [
+        holder for holder in (data, graph_meta)
+        if isinstance(holder, dict) and isinstance(holder.get("hyperedges"), list)
     ]
-    if n_removed == 0 and len(kept_edges) == len(data.get(links_key, [])) and (
-        len(kept_hyper) == len(data.get("hyperedges", []))
+    kept_hyper = [_kept_hyperedges(holder["hyperedges"]) for holder in hyper_slots]
+    if n_removed == 0 and len(kept_edges) == len(data.get(links_key, [])) and all(
+        kept == holder["hyperedges"]
+        for holder, kept in zip(hyper_slots, kept_hyper)
     ):
         return 0
     data["nodes"] = kept_nodes
     data[links_key] = kept_edges
-    if "hyperedges" in data:
-        data["hyperedges"] = kept_hyper
+    for holder, kept in zip(hyper_slots, kept_hyper):
+        holder["hyperedges"] = kept
     from graphify.export import backup_if_protected as _backup
     _backup(graph_path.parent)
     from graphify.paths import write_json_atomic
