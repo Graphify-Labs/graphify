@@ -13227,6 +13227,22 @@ def _extract_generic(
             return private_prefix + name
         return name
 
+    def _python_ctor_name_shadowed(node, name: str) -> bool:
+        """Whether a parameter or local of a function around ``node`` binds ``name``."""
+        if name in ("self", "cls"):
+            return False
+        if _python_lambda_param_shadows(node, name):
+            return True
+        nearest = True
+        func = node.parent
+        while func is not None:
+            if func.type == "function_definition":
+                if name in _python_local_bound_names(func, source, comprehension_targets=nearest):
+                    return True
+                nearest = False
+            func = func.parent
+        return False
+
     def _python_lambda_param_shadows(node, name: str) -> bool:
         """Check lambda body bindings. Defaults cannot see that lambda's own parameters."""
         while (parent := node.parent) is not None:
@@ -14118,7 +14134,13 @@ def _extract_generic(
                                 elif receiver_func is not None and receiver_func.type in ("identifier", "attribute"):
                                     # `Cls().m()` / `mod.Cls().m()`: a fresh instance of
                                     # the class its constructor names, as `obj = Cls()`.
-                                    python_ctor_receiver = _python_class_ref(receiver_func, source)
+                                    # A parameter or local of that name is not the class.
+                                    ctor_root = receiver_func
+                                    while ctor_root is not None and ctor_root.type == "attribute":
+                                        ctor_root = ctor_root.child_by_field_name("object")
+                                    if (ctor_root is None or ctor_root.type != "identifier"
+                                            or not _python_ctor_name_shadowed(node, _read_text(ctor_root, source))):
+                                        python_ctor_receiver = _python_class_ref(receiver_func, source)
                             elif (obj is not None
                                   and obj.type in config.call_accessor_node_types
                                   and config.call_accessor_object_field):

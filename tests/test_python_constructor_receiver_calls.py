@@ -69,3 +69,26 @@ def test_a_fresh_instance_of_a_same_file_class(tmp_path: Path):
 def test_an_unproven_constructor_receiver_gets_no_edge(tmp_path: Path, body: str):
     # `Cls.from_url()` itself is a real call; only the chained method must not bind.
     assert [c for c in _calls(tmp_path, body) if c[1] in (".m()", ".missing()")] == []
+
+
+@pytest.mark.parametrize("body", [
+    "from pkg.mod import Cls\n\n\ndef run(Cls):\n    return Cls().m()\n",
+    "from pkg.mod import Cls\n\n\ndef run():\n    Cls = pick()\n    return Cls().m()\n",
+    "from pkg.mod import Cls\n\n\ndef run(xs):\n    for Cls in xs:\n        Cls().m()\n",
+    "from pkg.mod import Cls\n\n\ndef run(xs):\n    return [Cls().m() for Cls in xs]\n",
+    "from pkg.mod import Cls\n\n\ndef run():\n    return lambda Cls: Cls().m()\n",
+    "from pkg import mod\n\n\ndef run(mod):\n    return mod.Cls().m()\n",
+])
+def test_a_shadowed_constructor_name_is_not_the_imported_class(tmp_path: Path, body: str):
+    assert _calls(tmp_path, body) == []
+
+
+@pytest.mark.parametrize("outer", ["def outer(Cls):\n", "def outer():\n    Cls = pick()\n"])
+def test_a_constructor_name_captured_from_the_outer_function(tmp_path: Path, outer: str):
+    body = "from pkg.mod import Cls\n\n\n" + outer + "    def run():\n        return Cls().m()\n    return run\n"
+    assert _calls(tmp_path, body) == []
+
+
+def test_a_shadow_in_another_function_does_not_matter(tmp_path: Path):
+    body = "from pkg.mod import Cls\n\n\ndef other(Cls):\n    return Cls\n\n\ndef run():\n    return Cls().m()\n"
+    assert _calls(tmp_path, body) == [("run()", ".m()", "INFERRED")]
