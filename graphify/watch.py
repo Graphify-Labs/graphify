@@ -2222,21 +2222,30 @@ def _reconcile_existing_graph(
         def _reverse_leg_evicted(edge: dict) -> bool:
             return _edge_evicted({**edge, "source_file": node_files.get(edge.get("target"))})
 
+        # `reverse_call` is the same for a mutual call (#5944): the callee's call
+        # back, with its call site, kept on this edge.
+        _reverse_keys = ("reverse_import", "reverse_call")
         preserved_edges = [
-            {k: v for k, v in edge.items() if k != "reverse_import"}
-            if edge.get("reverse_import") and _reverse_leg_evicted(edge) else edge
+            {k: v for k, v in edge.items() if k not in _reverse_keys}
+            if any(edge.get(k) for k in _reverse_keys) and _reverse_leg_evicted(edge)
+            else edge
             for edge in preserved_edges
         ]
         carried_reverse = {
-            (edge.get("source"), edge.get("target"), edge.get("relation"))
+            (edge.get("source"), edge.get("target"), edge.get("relation")):
+                {k: edge[k] for k in _reverse_keys if edge.get(k)}
             for edge in existing_edges
-            if edge.get("reverse_import")
+            if any(edge.get(k) for k in _reverse_keys)
             and _edge_evicted(edge)
             and not _reverse_leg_evicted(edge)
         }
         for edge in result["edges"]:
-            if (edge.get("source"), edge.get("target"), edge.get("relation")) in carried_reverse:
-                edge["reverse_import"] = True
+            carried = carried_reverse.get(
+                (edge.get("source"), edge.get("target"), edge.get("relation"))
+            )
+            if carried:
+                for k, v in carried.items():
+                    edge.setdefault(k, v)
 
         preserved_edges = _reconcile_markdown_links(
             result,

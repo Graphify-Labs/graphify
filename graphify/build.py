@@ -2471,6 +2471,14 @@ def build_from_json(extraction: dict, *, directed: bool = False, root: str | Pat
                     and not attrs.get("deferred")
                 ):
                     existing["reverse_import"] = True
+                # For a call the dropped leg is the callee calling back (mutual
+                # recursion: a calls b, b calls a). Keep its call site on the kept
+                # edge so readers of graph.json still see both calls (#5944).
+                elif incoming_rel in ("calls", "indirect_call"):
+                    existing.setdefault("reverse_call", {
+                        "source_file": attrs.get("source_file"),
+                        "source_location": attrs.get("source_location"),
+                    })
                 continue
             # Different relations in opposite directions are two facts that only
             # share a pair because the graph is undirected. A type's

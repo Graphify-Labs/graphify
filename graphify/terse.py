@@ -96,6 +96,19 @@ class TerseGraph:
             if nid is not None:
                 self.nodes[str(nid)] = n
         self.links: list[dict] = list(raw.get("links") or raw.get("edges") or [])
+        # The undirected build keeps one edge per node pair, so of a mutual call
+        # (a calls b, b calls a) it stores one and records the other's call site
+        # as `reverse_call` (#5944). Expand it back into the call it stands for.
+        for e in list(self.links):
+            rc = e.get("reverse_call")
+            if isinstance(rc, dict) and e.get("relation") in CALL_RELATIONS:
+                src, tgt = self.edge_src(e), self.edge_tgt(e)
+                self.links.append({
+                    "source": tgt, "target": src, "_src": tgt, "_tgt": src,
+                    "relation": e.get("relation"),
+                    "source_file": rc.get("source_file") or "",
+                    "source_location": rc.get("source_location"),
+                })
         # Cache the source text of files we have already read for line lookups.
         self._line_cache: dict[str, list[str]] = {}
 
