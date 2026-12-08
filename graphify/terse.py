@@ -108,6 +108,7 @@ class TerseGraph:
                     "relation": e.get("relation"),
                     "source_file": rc.get("source_file") or "",
                     "source_location": rc.get("source_location"),
+                    "also_seen": rc.get("also_seen") or [],
                 })
         # Cache the source text of files we have already read for line lookups.
         self._line_cache: dict[str, list[str]] = {}

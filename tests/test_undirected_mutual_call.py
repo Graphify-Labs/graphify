@@ -129,3 +129,34 @@ def test_an_incremental_rebuild_of_one_side_keeps_both_calls(tmp_path):
     for name in ("a.py", "b.py"):
         (tmp_path / name).write_text(_TWO_FILES[name] + "# edited\n", encoding="utf-8")
         assert _rebuild_callees(tmp_path, [tmp_path / name]) == expected
+
+
+def test_every_reverse_call_site_is_kept():
+    # Two reverse legs for the same pair (e.g. from two extraction chunks), one
+    # carrying its own also_seen: all three sites survive on the stamp.
+    def node(nid, line):
+        return {"id": nid, "label": f"{nid}()", "file_type": "code",
+                "source_file": "w.py", "source_location": f"L{line}"}
+
+    def call(src, tgt, line, also=None):
+        e = {"source": src, "target": tgt, "relation": "calls", "confidence": "EXTRACTED",
+             "source_file": "w.py", "source_location": f"L{line}"}
+        if also:
+            e["also_seen"] = [{"source_file": "w.py", "source_location": f"L{n}"} for n in also]
+        return e
+    G = build_from_json({"nodes": [node("a", 1), node("b", 5)],
+                         "edges": [call("a", "b", 2), call("b", "a", 6, also=[7]),
+                                   call("b", "a", 8), call("b", "a", 6)],
+                         "hyperedges": []})
+    stamp = _calls(G)[0]["reverse_call"]
+    sites = [stamp["source_location"]] + [x["source_location"] for x in stamp["also_seen"]]
+    assert sorted(sites) == ["L6", "L7", "L8"]
+    graph = terse.TerseGraph(
+        {"nodes": [node("a", 1), node("b", 5)],
+         "links": [{**d, "source": d["_src"], "target": d["_tgt"]} for d in _calls(G)]},
+        Path("."),
+    )
+    callee_of = "b" if _calls(G)[0]["_src"] == "a" else "a"
+    assert _run(terse.cmd_callees, graph, callee_of) == [
+        f"w.py:{n}  {'a' if callee_of == 'b' else 'b'}()" for n in (6, 7, 8)
+    ]
