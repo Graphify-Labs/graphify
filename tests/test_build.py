@@ -34,6 +34,26 @@ def test_dedupe_edges_is_idempotent():
     assert len(twice) == 1
 
 
+def test_dedupe_edges_retains_unique_locations_and_existing_also_seen():
+    edges = [
+        {"source": "a", "target": "b", "relation": "calls",
+         "source_file": "caller.py", "source_location": "L3"},
+        {"source": "a", "target": "b", "relation": "calls",
+         "source_file": "caller.py", "source_location": "L4",
+         "also_seen": [{"source_file": "caller.py", "source_location": "L5"}]},
+    ]
+    once = dedupe_edges(edges)
+    assert len(once) == 1
+    assert once[0]["source_location"] == "L3"
+    assert once[0]["also_seen"] == [
+        {"source_file": "caller.py", "source_location": "L4"},
+        {"source_file": "caller.py", "source_location": "L5"},
+    ]
+    again = dedupe_edges(once + edges)
+    assert again == once
+    assert len(again[0]["also_seen"]) == 2
+
+
 def test_dedupe_nodes_collapses_by_id_last_wins():
     # #1327: a shared module anchor is emitted once per importing file; the
     # --no-cluster raw writer must collapse same-id node dicts (#1317).

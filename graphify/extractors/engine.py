@@ -13450,7 +13450,7 @@ def _extract_generic(
             return
         if (scope_nid, ref_nid) in seen_call_pairs:
             return  # already a direct call to this target
-        if (scope_nid, ref_nid) in seen_indirect_pairs:
+        if not preserve_call_sites and (scope_nid, ref_nid) in seen_indirect_pairs:
             return
         seen_indirect_pairs.add((scope_nid, ref_nid))
         edges.append({

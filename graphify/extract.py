@@ -2470,7 +2470,7 @@ def _normalize_ts_import_types(source: bytes, *, tsx: bool = False) -> bytes | N
 
 def extract_python(path: Path, *, root: Path | None = None) -> dict:
     """Extract classes, functions, and imports from a .py file via tree-sitter AST."""
-    result = _extract_generic(path, _PYTHON_CONFIG, scan_root=root)
+    result = _extract_generic(path, _PYTHON_CONFIG, scan_root=root, preserve_call_sites=True)
     # Taken unconditionally: the slot must not outlive the call that filled it.
     parsed = take_python_parse(str(path))
     if "error" not in result:
@@ -6386,6 +6386,18 @@ UNRESOLVED_CALLS_KEY = "unresolved_calls"
 _MAX_PARKED_CALLS_PER_NODE = 64
 
 
+def _fold_repeat_call_site(edge: dict, raw_call: dict, confidence: str, score: float) -> None:
+    """Keep a resolved repeat's provenance without adding another dependency."""
+    from .build import _fold_also_seen
+
+    _fold_also_seen(edge, {
+        "confidence": confidence,
+        "confidence_score": score,
+        "source_file": raw_call.get("source_file", ""),
+        "source_location": raw_call.get("source_location"),
+    })
+
+
 def _park_unresolved_member_call(
     caller_node: dict | None,
     callee: str,
@@ -6867,6 +6879,10 @@ def _resolve_python_member_calls(
         (e.get("source"), e.get("target")) for e in all_edges
         if e.get("relation") in ("calls", "indirect_call")
     }
+    call_edges = {}
+    for edge in all_edges:
+        if edge.get("relation") in ("calls", "indirect_call"):
+            call_edges.setdefault((edge.get("source"), edge.get("target"), edge["relation"]), edge)
     # A method hangs off its class (`method` edge), not its file (`contains`), so
     # the typed-receiver arm finds a method caller's file through its class.
     method_class: dict[str, str] = {}
@@ -6967,6 +6983,9 @@ def _resolve_python_member_calls(
             # invoked, so the same INFERRED `indirect_call` the bare-name path emits,
             # and only to a real callable, never a class used as a value (#2137).
             if (caller, target_nid) in call_like_pairs:
+                previous = call_edges.get((caller, target_nid, "indirect_call"))
+                if previous is not None:
+                    _fold_repeat_call_site(previous, rc, "INFERRED", 0.85)
                 return
             if not node_by_id.get(target_nid, {}).get("_callable") or node_by_id.get(target_nid, {}).get("_callable_class"):
                 return
@@ -6983,6 +7002,7 @@ def _resolve_python_member_calls(
                 "source_location": rc.get("source_location"),
                 "weight": 1.0,
             })
+            call_edges[(caller, target_nid, "indirect_call")] = all_edges[-1]
             return
         if rc.get("_python_attr_read"):
             # An attribute read only runs a property getter, and only the one it
@@ -6997,6 +7017,10 @@ def _resolve_python_member_calls(
             site = (caller, tuple(rc["_python_call_site"]))
             resolved_call_sites.setdefault(site, set()).add(target_nid)
         if (caller, target_nid) in existing_pairs:
+            previous = call_edges.get((caller, target_nid, "calls"))
+            if previous is not None and not rc.get("_python_attr_read"):
+                _fold_repeat_call_site(previous, rc, "INFERRED" if inferred else "EXTRACTED",
+                                       0.85 if inferred else 1.0)
             return
         existing_pairs.add((caller, target_nid))
         if not rc.get("_python_attr_read"):
@@ -7020,6 +7044,8 @@ def _resolve_python_member_calls(
             "source_location": rc.get("source_location"),
             "weight": 1.0,
         })
+        if not rc.get("_python_attr_read"):
+            call_edges[(caller, target_nid, "calls")] = all_edges[-1]
 
     # A changed-files rebuild resolves only its own batch, so a base class that lives
     # in an unchanged file is still a name stub here, while a full build has already
@@ -14604,11 +14630,13 @@ def extract(
     #     from the caller's signature to X is no call and must not suppress it.
     existing_pairs: set[tuple] = set()
     call_like_pairs: set[tuple] = set()
+    call_edges: dict[tuple, dict] = {}
     for e in all_edges:
         rel = e.get("relation")
         existing_pairs.add((e["source"], e["target"]))
         if rel in ("calls", "indirect_call"):
             call_like_pairs.add((e["source"], e["target"]))
+            call_edges.setdefault((e["source"], e["target"], rel), e)
         if rel == "imports":
             file_to_symbol_imports.setdefault(e["source"], set()).add(e["target"])
         elif rel == "imports_from" and not e.get("_rust_use_binding"):
@@ -15122,6 +15150,9 @@ def extract(
                     "source_location": rc.get("source_location"),
                     "weight": 1.0,
                 })
+                call_edges[(caller, tgt, "indirect_call")] = all_edges[-1]
+            elif (previous := call_edges.get((caller, tgt, "indirect_call"))) is not None:
+                _fold_repeat_call_site(previous, rc, "INFERRED", 0.85)
             continue
         # #1659: a JS/TS DIRECT call with no import evidence is almost always an
         # unrelated same-named export in a package that was never imported — a
@@ -15173,6 +15204,11 @@ def extract(
                 "source_location": rc.get("source_location"),
                 "weight": 1.0,
             })
+            if not is_rust_constructor:
+                call_edges[(caller, tgt, "calls")] = all_edges[-1]
+        elif tgt != caller and (previous := call_edges.get((caller, tgt, "calls"))) is not None:
+            _fold_repeat_call_site(previous, rc, "EXTRACTED" if has_import_evidence else "INFERRED",
+                                   1.0 if has_import_evidence else 0.85)
 
     # Go: repoint intra-module `imports_from` edges from the synthetic
     # `go_pkg_<import path>` sink onto the imported package's file nodes.
@@ -15331,7 +15367,11 @@ def extract(
         _sf_forms[sf] = entry
         return entry
 
-    for item in all_nodes + all_edges:
+    additional_evidence = [
+        evidence for edge in all_edges if isinstance(edge.get("also_seen"), list)
+        for evidence in edge["also_seen"] if isinstance(evidence, dict)
+    ]
+    for item in all_nodes + all_edges + additional_evidence:
         sf = item.get("source_file")
         if sf:
             sf_path = Path(sf)
@@ -15468,13 +15508,18 @@ def extract(
     # PurePath is the NATIVE flavour on purpose: on POSIX a backslash is a legal
     # filename character and must be left alone, so this only rewrites paths on
     # the platform where `\` is actually a separator.
-    for _item in (*all_nodes, *all_edges):
+    for _item in (*all_nodes, *all_edges, *additional_evidence):
         _sf = _item.get("source_file")
         if _sf and "\\" in str(_sf):
             _item["source_file"] = PurePath(_sf).as_posix()
         _df = _item.get("definition_file")
         if _df and "\\" in str(_df):
             _item["definition_file"] = PurePath(_df).as_posix()
+
+    from .build import _fold_also_seen
+    for edge in all_edges:
+        if "also_seen" in edge:
+            _fold_also_seen(edge, {})
 
     _stamp_cpp_condition_provenance(all_nodes, all_edges)
 
