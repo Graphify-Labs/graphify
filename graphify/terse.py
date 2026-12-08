@@ -182,10 +182,13 @@ def _basename(path: str) -> str:
     return PurePosixPath(_norm_path(path)).name
 
 
-def _path_matches(source_file: str, qualifier: str) -> bool:
+def _path_matches(source_file: str, qualifier: str, fold: bool = False) -> bool:
     """Whether ``source_file`` is ``qualifier`` or ends with it on a path
-    component boundary, with or without the file extension."""
+    component boundary, with or without the file extension. ``fold`` compares
+    case-insensitively, as Windows paths do."""
     sf = source_file.replace("\\", "/")
+    if fold:
+        sf, qualifier = sf.casefold(), qualifier.casefold()
     stem = str(PurePosixPath(sf).with_suffix("")) if PurePosixPath(sf).suffix else sf
     return any(
         cand == qualifier or cand.endswith("/" + qualifier) for cand in (sf, stem)
@@ -263,12 +266,15 @@ def resolve(graph: TerseGraph, name: str) -> list[dict]:
 
     file_filter_norm = None
     file_filter_path = None
+    file_filter_fold = False
     if file_filter:
         ff = file_filter.replace("\\", "/")
         if "/" in ff.strip("/"):
             # A path qualifier: the basename alone cannot tell a/util.py from
             # b/util.py, which is exactly the ambiguity it is meant to settle.
             file_filter_path = _qualifier_path(graph.root, file_filter)
+            # A drive-letter path is a Windows path: its casing is not significant.
+            file_filter_fold = bool(_DRIVE_RE.match(file_filter))
         else:
             bn = _basename(file_filter)
             file_filter_norm = {bn, bn.rsplit(".", 1)[0]}
@@ -314,7 +320,7 @@ def resolve(graph: TerseGraph, name: str) -> list[dict]:
             if bn not in file_filter_norm and bn.rsplit(".", 1)[0] not in file_filter_norm:
                 continue
         if file_filter_path is not None and not _path_matches(
-            str(node.get("source_file") or ""), file_filter_path
+            str(node.get("source_file") or ""), file_filter_path, file_filter_fold
         ):
             continue
         matches.append(node)

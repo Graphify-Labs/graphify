@@ -997,3 +997,29 @@ def test_drive_letter_qualifier_is_made_root_relative():
     root = Path("C:/proj")
     assert terse._qualifier_path(root, "C:\\proj\\a\\util.py") == "a/util.py"
     assert terse._qualifier_path(root, "c:/PROJ/a/util.py") == "a/util.py"
+
+
+def _windows_graph() -> "terse.TerseGraph":
+    def n(nid, sf):
+        return {"id": nid, "label": "helper()", "source_file": sf,
+                "source_location": "L1", "file_type": "code", "_callable": True}
+    return terse.TerseGraph(
+        {"nodes": [n("a_helper", "a/util.py"), n("b_helper", "b/util.py")],
+         "links": []},
+        Path("C:/proj"),
+    )
+
+
+@pytest.mark.parametrize(
+    "name",
+    ["C:\\Proj\\A\\Util.py:helper", "c:/PROJ/a/UTIL.PY:helper", "C:\\proj\\A\\util:helper"],
+)
+def test_drive_letter_qualifier_ignores_case_like_windows(name):
+    # Windows paths are case-insensitive, so a drive-letter qualifier selects the
+    # recorded file whatever the casing of its directories and file name.
+    assert [x["id"] for x in terse.resolve(_windows_graph(), name)] == ["a_helper"]
+
+
+def test_relative_path_qualifier_stays_case_sensitive():
+    # Only a drive-letter path says "Windows"; a relative one keeps exact casing.
+    assert terse.resolve(_windows_graph(), "A/util.py:helper") == []
