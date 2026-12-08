@@ -88,3 +88,9 @@ def test_real_rg_keeps_colon_digits_in_the_matched_text(tmp_path):
     assert terse._run_rg("target", root, "*.py") == [("x.py", 2, "target(x[1:2:3])")]
 
 
+@pytest.mark.skipif(shutil.which("rg") is None, reason="needs ripgrep")
+def test_real_rg_plain_project_path_is_relative_to_root(tmp_path):
+    root = (tmp_path / "plain").resolve()
+    _write(root, "pkg/x.py", CALLER)
+
+    assert terse._run_rg("target", root, "*.py") == [("pkg/x.py", 2, "target()")]
