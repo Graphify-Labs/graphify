@@ -38,6 +38,37 @@ _TWIG_LITERAL_TEXT = re.compile(
     re.DOTALL,
 )
 
+# Twig strings live only inside `{{ ... }}` and `{% ... %}`: a quote in the HTML
+# around them is text. The end of a tag is searched for outside its strings,
+# because a string may hold `%}` or `}}`.
+_TWIG_OPEN = re.compile(r"\{[{%]")
+_TWIG_TAG_END = {"{{": re.compile(r"['\"]|\}\}"), "{%": re.compile(r"['\"]|%\}")}
+_TWIG_STRING = re.compile(r'"(?:[^"\\]|\\.)*"|\'(?:[^\'\\]|\\.)*\'')
+
+
+def _blank_twig_strings(src: str) -> str:
+    """`src` with every string inside a Twig tag or print blanked, offsets unchanged."""
+    out = list(src)
+    pos = 0
+    while (opener := _TWIG_OPEN.search(src, pos)) is not None:
+        end = _TWIG_TAG_END[opener.group(0)]
+        pos = len(src)
+        i = opener.end()
+        while (tok := end.search(src, i)) is not None:
+            if tok.group(0) not in "'\"":
+                pos = tok.end()
+                break
+            string = _TWIG_STRING.match(src, tok.start())
+            if string is None:  # an unclosed quote: step past it
+                i = tok.end()
+                continue
+            for j in range(string.start(), string.end()):
+                if out[j] != "\n":
+                    out[j] = " "
+            i = string.end()
+    return "".join(out)
+
+
 # `{% include 'x' %}` and friends. The optional `-` or `~` is Twig's whitespace
 # control (`{%- include ... %}`, `{%~ include ... %}`).
 _TWIG_TAG_REF = re.compile(
@@ -232,6 +263,9 @@ def extract_twig(path: Path) -> dict:
     except OSError:
         return {"error": f"cannot read {path}"}
     src = _blank_spans(src, _TWIG_LITERAL_TEXT)
+    # Same offsets as `src`, with Twig strings blanked: `{{ "{% include 'a' %}" }}`
+    # prints text, so a reference that starts inside a string is no dependency.
+    code = _blank_twig_strings(src)
 
     str_path = str(path)
     file_nid = _make_id(str_path)
@@ -290,20 +324,30 @@ def extract_twig(path: Path) -> dict:
             add(_make_id(raw), raw, relation, line_of(offset))
 
     for m in _TWIG_TAG_REF.finditer(src):
+        if code[m.start()].isspace():
+            continue
         add_template_ref(m.group(3), _TAG_RELATIONS[m.group(1)], m.start())
 
     for m in _TWIG_FROM_REF.finditer(src):
+        if code[m.start()].isspace():
+            continue
         add_template_ref(m.group(2), _TAG_RELATIONS["from"], m.start())
 
     for m in _TWIG_FN_REF.finditer(src):
+        if code[m.start()].isspace():
+            continue
         add_template_ref(m.group(3), _TAG_RELATIONS[m.group(1)], m.start())
 
     for m in _TWIG_BLOCK.finditer(src):
+        if code[m.start()].isspace():
+            continue
         name = m.group(1)
         add(_make_id(str_path, "block", name), name, "defines_block",
             line_of(m.start()))
 
     for m in _TWIG_ATTACH_LIBRARY.finditer(src):
+        if code[m.start()].isspace():
+            continue
         library = m.group(2)
         add(_make_id("drupal-library", library), library, "attaches_library", line_of(m.start()),
             shared=True)

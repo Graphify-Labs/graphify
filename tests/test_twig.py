@@ -385,6 +385,23 @@ def test_verbatim_and_raw_blocks_are_literal_text(tmp_path, tag):
     assert include["source_location"] == "L6"
 
 
+def test_references_inside_twig_strings_are_text(tmp_path):
+    root = _theme(tmp_path)
+    page = _write(root, "templates/help.html.twig",
+                  "{{ \"{% include 'mytheme:card' %}\" }}\n"
+                  "{% set tip = 'Try {{ include(\"mytheme:card\") }} and {{ attach_library(\"mytheme/card\") }}' %}\n"
+                  "<p>Don't skip it.</p>\n"
+                  "{% include 'mytheme:icon' %}\n")
+
+    r = extract_twig(page)
+
+    # A string inside a Twig tag is printed text; a quote in the HTML is not a string.
+    assert _rel_targets(r, "includes") == {"icon.twig"}
+    assert _rel_targets(r, "attaches_library") == set()
+    include = next(e for e in r["edges"] if e["relation"] == "includes")
+    assert include["source_location"] == "L4"
+
+
 def test_two_colliding_targets_in_one_template_keep_both_edges(tmp_path):
     root = tmp_path / "site"
     _write(root, "templates/a/b.twig", "<b></b>\n")
