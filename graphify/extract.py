@@ -6913,6 +6913,14 @@ def _resolve_python_member_calls(
             return cls
         return None
 
+    def _module_holds(module: str, cls: str) -> bool:
+        # Whether `from module import Cls` in a function can mean `cls`: the module
+        # is the class's own file or a package around it. A relative import never
+        # leaves the corpus, so only the dotted part is compared.
+        wanted = [part for part in module.split(".") if part]
+        path = re.split(r"[\\/]", str(node_by_id[cls].get("source_file", "")).rpartition(".")[0])
+        return any(path[i:i + len(wanted)] == wanted for i in range(len(path) - len(wanted) + 1))
+
     resolved_call_sites: dict[tuple[str, tuple[int, ...]], set[str]] = {}
 
     def _emit_call(
@@ -7083,7 +7091,8 @@ def _resolve_python_member_calls(
             # class its constructor names, typed and gated as the local bound by
             # `obj = Cls()` is in the typed-receiver arm below.
             cls = _typed_receiver_class(caller, ctor_type)
-            if cls is not None:
+            ctor_module = rc.get("_python_ctor_module")
+            if cls is not None and (not ctor_module or _module_holds(ctor_module, cls)):
                 _emit_call(caller, _method_of(cls, callee), rc, inferred=True)
             continue
         if not receiver or not callee or not caller:
