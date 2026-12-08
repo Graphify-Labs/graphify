@@ -578,6 +578,28 @@ def _label_clash_graph() -> "terse.TerseGraph":
     )
 
 
+# --- importers with a dotted module name --------------------------------------
+def _module_graph() -> "terse.TerseGraph":
+    def node(nid, label, sf):
+        return {"id": nid, "label": label, "source_file": sf,
+                "source_location": "L1", "file_type": "code"}
+
+    def imp(src, tgt, sf, loc):
+        return {"source": src, "target": tgt, "relation": "imports_from",
+                "source_file": sf, "source_location": loc}
+    return terse.TerseGraph(
+        {"nodes": [node("pkg_init", "__init__.py", "pkg/__init__.py"),
+                   node("pkg_store", "store.py", "pkg/store.py"),
+                   node("strings", "Strings.java", "src/com/acme/util/Strings.java"),
+                   node("app", "app.py", "app.py"),
+                   node("main", "Main.java", "src/com/acme/app/Main.java")],
+         "links": [imp("app", "pkg_store", "app.py", "L1"),
+                   imp("app", "pkg_init", "app.py", "L2"),
+                   imp("main", "strings", "src/com/acme/app/Main.java", "L3")]},
+        Path("."),
+    )
+
+
 @pytest.mark.parametrize(
     ("target", "expected"),
     [("store.py", ["a.py:1"]), ("store", ["a.py:1"]), ("legacy.py", ["b.py:1"]),
@@ -624,3 +646,24 @@ def test_importers_exact_file_name_wins_over_a_longer_name_with_that_stem():
     out, err = io.StringIO(), io.StringIO()
     assert terse.cmd_importers(graph, "config.py", out, err) == terse.EXIT_OK
     assert out.getvalue().split() == ["a.py:1"]
+
+
+@pytest.mark.parametrize(
+    ("target", "expected"),
+    [
+        ("pkg.store", ["app.py:1"]),
+        ("pkg", ["app.py:2"]),  # the package's __init__.py
+        ("com.acme.util.Strings", ["src/com/acme/app/Main.java:3"]),
+        ("util.Strings", ["src/com/acme/app/Main.java:3"]),
+    ],
+)
+def test_importers_accepts_a_dotted_module_name(target, expected):
+    out, err = io.StringIO(), io.StringIO()
+    assert terse.cmd_importers(_module_graph(), target, out, err) == terse.EXIT_OK, err.getvalue()
+    assert out.getvalue().split() == expected
+
+
+@pytest.mark.parametrize("target", ["pkg.nope", "acme.Strings", "kg.store"])
+def test_importers_dotted_module_matches_whole_components_only(target):
+    out, err = io.StringIO(), io.StringIO()
+    assert terse.cmd_importers(_module_graph(), target, out, err) == terse.EXIT_NOT_FOUND

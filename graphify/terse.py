@@ -612,6 +612,28 @@ def cmd_chain(graph: TerseGraph, from_name: str, to_name: str, out, err) -> int:
     return EXIT_OK
 
 
+_MODULE_NAME_RE = re.compile(r"[A-Za-z_][\w]*(?:\.[A-Za-z_][\w]*)*")
+
+
+def _module_file_ids(graph: TerseGraph, target: str) -> set[str]:
+    """Nodes of the file a dotted module name (``pkg.store``, ``com.acme.Util``)
+    names: ``pkg/store.<ext>`` or the package's ``pkg/store/__init__.<ext>``,
+    matched on whole path components from the end of ``source_file``."""
+    if not _MODULE_NAME_RE.fullmatch(target):
+        return set()
+    mod = target.replace(".", "/")
+    ids: set[str] = set()
+    for nid, n in graph.nodes.items():
+        sf = str(n.get("source_file") or "").replace("\\", "/")
+        p = PurePosixPath(sf)
+        stem = str(p.with_suffix("")) if p.suffix else sf
+        if p.stem == "__init__":
+            stem = str(p.parent)
+        if stem == mod or stem.endswith("/" + mod):
+            ids.add(nid)
+    return ids
+
+
 def cmd_importers(graph: TerseGraph, target: str, out, err) -> int:
     # Match the imported file/module node(s). A node of a source file matches by
     # that file's name or stem (`store`, `store.py`, `foo.test` for foo.test.ts),
@@ -640,6 +662,8 @@ def cmd_importers(graph: TerseGraph, target: str, out, err) -> int:
         elif {label, label.rsplit(".", 1)[0]} & wanted:
             target_ids.add(nid)
     target_ids |= exact_ids or stem_ids
+    if not target_ids:
+        target_ids = _module_file_ids(graph, target)
     if not target_ids:
         print(f"not found: no file or module matching '{target}'", file=err)
         return EXIT_NOT_FOUND
