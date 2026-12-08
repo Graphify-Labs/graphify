@@ -604,3 +604,23 @@ def test_importers_bare_target_with_a_dotted_stem():
         out, err = io.StringIO(), io.StringIO()
         assert terse.cmd_importers(graph, target, out, err) == terse.EXIT_OK, target
         assert out.getvalue().split() == ["x.ts:1"]
+
+
+def test_importers_exact_file_name_wins_over_a_longer_name_with_that_stem():
+    # `config.py` names config.py, not config.py.json (whose stem is config.py).
+    def node(nid, sf):
+        return {"id": nid, "label": sf, "source_file": sf,
+                "source_location": "L1", "file_type": "code"}
+
+    def imp(src, tgt, sf):
+        return {"source": src, "target": tgt, "relation": "imports_from",
+                "source_file": sf, "source_location": "L1"}
+    graph = terse.TerseGraph(
+        {"nodes": [node("c", "config.py"), node("cj", "config.py.json"),
+                   node("a", "a.py"), node("b", "b.ts")],
+         "links": [imp("a", "c", "a.py"), imp("b", "cj", "b.ts")]},
+        Path("."),
+    )
+    out, err = io.StringIO(), io.StringIO()
+    assert terse.cmd_importers(graph, "config.py", out, err) == terse.EXIT_OK
+    assert out.getvalue().split() == ["a.py:1"]

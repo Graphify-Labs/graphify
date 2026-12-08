@@ -621,7 +621,11 @@ def cmd_importers(graph: TerseGraph, target: str, out, err) -> int:
     # unresolved module such as `react`) matches by label, and any node by id.
     bn = _basename(target)
     wanted = {target, bn, bn.rsplit(".", 1)[0]}
+    # A file named exactly like the target wins over files that only have it as
+    # their stem (`config.py` is not config.py.json).
     target_ids: set[str] = set()
+    exact_ids: set[str] = set()
+    stem_ids: set[str] = set()
     for nid, n in graph.nodes.items():
         label = str(n.get("label") or "")
         sf = str(n.get("source_file") or "")
@@ -629,10 +633,13 @@ def cmd_importers(graph: TerseGraph, target: str, out, err) -> int:
             target_ids.add(nid)
         elif sf:
             bsf = _basename(sf)
-            if bn in (bsf, bsf.rsplit(".", 1)[0]):
-                target_ids.add(nid)
+            if bsf == bn:
+                exact_ids.add(nid)
+            elif bsf.rsplit(".", 1)[0] == bn:
+                stem_ids.add(nid)
         elif {label, label.rsplit(".", 1)[0]} & wanted:
             target_ids.add(nid)
+    target_ids |= exact_ids or stem_ids
     if not target_ids:
         print(f"not found: no file or module matching '{target}'", file=err)
         return EXIT_NOT_FOUND
