@@ -549,3 +549,41 @@ def test_ext_to_glob_families_are_symmetric():
         assert f"*{ext}" in globs
         for g in globs:
             assert terse._EXT_TO_GLOB[g[1:]] == globs
+
+
+# --- outline matches the target file by source_file, not by symbol labels ----
+def _outline_graph() -> "terse.TerseGraph":
+    def node(nid, label, sf, line, ft="code"):
+        return {"id": nid, "label": label, "source_file": sf,
+                "source_location": f"L{line}", "file_type": ft}
+    return terse.TerseGraph(
+        {"nodes": [node("config", "config.py", "config.py", 1),
+                   node("config_load", "load()", "config.py", 1),
+                   node("config_json", "config.json", "config.json", 1),
+                   node("config_json_debug", "debug", "config.json", 2),
+                   node("setup", "setup.md", "docs/setup.md", 1, "document"),
+                   # a Markdown heading named like the target file's stem
+                   node("setup_config", "config", "docs/setup.md", 1, "document"),
+                   node("setup_defaults", "Defaults", "docs/setup.md", 5, "document")],
+         "links": []},
+        Path("."),
+    )
+
+
+def _outline(target: str) -> list[str]:
+    out, err = io.StringIO(), io.StringIO()
+    terse.cmd_outline(_outline_graph(), target, out, err)
+    return out.getvalue().splitlines()
+
+
+def test_outline_ignores_a_heading_named_like_the_file():
+    # `# config` in docs/setup.md is not the file config.py.
+    assert _outline("config.py") == ["config.py:1  load()"]
+
+
+def test_outline_bare_stem_finds_the_file_not_a_same_named_symbol():
+    assert _outline("config") == ["config.json:2  debug", "config.py:1  load()"]
+
+
+def test_outline_of_the_doc_still_lists_its_headings():
+    assert _outline("setup.md") == ["docs/setup.md:1  config", "docs/setup.md:5  Defaults"]
