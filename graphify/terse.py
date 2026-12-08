@@ -103,11 +103,13 @@ class TerseGraph:
     # the truth, mirroring the rest of the codebase) --
     @staticmethod
     def edge_src(e: dict) -> str:
-        return str(e.get("_src", e.get("source")))
+        raw = e.get("_src")
+        return str(e.get("source") if raw in (None, "") else raw)
 
     @staticmethod
     def edge_tgt(e: dict) -> str:
-        return str(e.get("_tgt", e.get("target")))
+        raw = e.get("_tgt")
+        return str(e.get("target") if raw in (None, "") else raw)
 
     def source_line(self, source_file: str, line: int | None) -> str:
         """The stripped text of ``source_file`` at 1-indexed ``line``, or ``""``."""
