@@ -70,6 +70,48 @@ def test_the_callers_own_method_wins(tmp_path: Path):
     }
 
 
+def test_another_classs_method_does_not_hide_an_imported_function(tmp_path: Path):
+    links = _links(tmp_path, {
+        "A.kt": "package a\n" + _IS_OK,
+        "B.kt": (
+            "package b\nimport a.isOk\n"
+            "class D { fun isOk(x: Int) = false }\n"
+            "fun go(xs: List<Int>): List<Int> {\n  return xs.filter(::isOk)\n}\n"
+        ),
+    })
+    assert [link[:3] for link in links] == [("go()", "indirect_call", "isOk()")]
+
+
+_OPEN_BASE = "open class Base {\n  fun ping() {}\n}\n"
+_CHILD = "class C : Base() {\n  fun go() { exec(::ping) }\n}\n"
+
+
+@pytest.mark.parametrize("files, owner", [
+    ({"A.kt": _OPEN_BASE + _CHILD}, "Base"),
+    # The base is declared below, in another file, or further up.
+    ({"A.kt": _CHILD + _OPEN_BASE}, "Base"),
+    ({"A.kt": "package a\n" + _OPEN_BASE, "B.kt": "package b\nimport a.Base\n" + _CHILD}, "Base"),
+    ({"A.kt": "open class Root {\n  fun ping() {}\n}\nopen class Base : Root() {\n  fun x() {}\n}\n" + _CHILD}, "Root"),
+    # An interface's default method.
+    ({"A.kt": "interface Base {\n  fun ping() {}\n}\n" + _CHILD.replace("Base()", "Base")}, "Base"),
+    # A member comes before a top-level function, and another class's is not in scope.
+    ({"A.kt": "fun ping() {}\nclass D { fun ping() {} }\n" + _OPEN_BASE + _CHILD}, "Base"),
+])
+def test_a_reference_to_an_inherited_method(tmp_path: Path, files: dict[str, str], owner: str):
+    links = [link for link in _links(tmp_path, files) if link[1] == "indirect_call"]
+    assert [link[:3] for link in links] == [(".go()", "indirect_call", f"{owner}.ping()")]
+    assert links[0][3]["context"] == "function_reference"
+
+
+def test_a_class_with_a_base_still_reaches_a_top_level_function(tmp_path: Path):
+    links = _links(tmp_path, {
+        "A.kt": _IS_OK + "open class Base\nclass C : Base() {\n  fun go() { exec(::isOk) }\n}\n",
+        "B.kt": _IS_OK,
+    })
+    [(caller, relation, target, edge)] = [link for link in links if link[1] == "indirect_call"]
+    assert (caller, target) == (".go()", "isOk()") and edge["target"].endswith("a_isok")
+
+
 @pytest.mark.parametrize("source", [
     # Another class's method is not in scope under its bare name.
     "class D { fun ping() {} }\nfun go() { exec(::ping) }\n",

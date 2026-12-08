@@ -13393,20 +13393,32 @@ def _extract_generic(
         "generator_function")
 
     def _emit_kotlin_function_reference(name: str, loc_node, caller_nid: str) -> None:
-        """`::name` is a method of the caller's own class, else a top-level function
-        of this file, else (no function here has the name) one in another file. A
-        name that fits several overloads, or only another class's method, is no edge.
+        """`::name` is a method of the caller's own class, else one it inherits, else a
+        top-level function of this file, else one in another file. The cross-file
+        pass, which sees every base class, decides what this file cannot. A name that
+        fits several overloads, or only another class's method, is no edge.
         """
-        if not kotlin_callable_counts.get(name):
-            _emit_indirect_by_name(name, loc_node, caller_nid, "function_reference")
-            return
         same_name = [n["id"] for n in nodes
                      if n["label"].endswith("()") and n["label"].strip("()").lstrip(".") == name]
         own_class = kotlin_method_owner.get(caller_nid)
         hits = [nid for nid in same_name if own_class and kotlin_method_owner.get(nid) == own_class]
-        hits = hits or [nid for nid in same_name if nid not in kotlin_method_owner]
+        inherits = any(e["source"] == own_class and e["relation"] in ("inherits", "implements")
+                       for e in edges) and name not in _LANGUAGE_BUILTIN_GLOBALS
+        if not hits and not inherits:
+            hits = [nid for nid in same_name if nid not in kotlin_method_owner]
         if len(hits) == 1:
             _emit_indirect_by_name(name, loc_node, caller_nid, "function_reference", hits[0])
+        elif not hits:
+            raw_calls.append({
+                "caller_nid": caller_nid,
+                "callee": name,
+                "is_member_call": False,
+                "indirect": True,
+                "kotlin_function_reference": True,
+                "context": "function_reference",
+                "source_file": str_path,
+                "source_location": f"L{loc_node.start_point[0] + 1}",
+            })
 
     def walk_calls(
         node,
