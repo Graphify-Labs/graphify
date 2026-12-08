@@ -587,3 +587,20 @@ def test_importers_ignores_a_symbol_named_like_the_file(target, expected):
     out, err = io.StringIO(), io.StringIO()
     assert terse.cmd_importers(_label_clash_graph(), target, out, err) == terse.EXIT_OK
     assert out.getvalue().split() == expected
+
+
+def test_importers_bare_target_with_a_dotted_stem():
+    # `foo.test` is the stem of foo.test.ts, not a file name with an extension.
+    graph = terse.TerseGraph(
+        {"nodes": [{"id": "ft", "label": "foo.test.ts", "source_file": "foo.test.ts",
+                    "source_location": "L1", "file_type": "code"},
+                   {"id": "x", "label": "x.ts", "source_file": "x.ts",
+                    "source_location": "L1", "file_type": "code"}],
+         "links": [{"source": "x", "target": "ft", "relation": "imports_from",
+                    "source_file": "x.ts", "source_location": "L1"}]},
+        Path("."),
+    )
+    for target in ("foo.test", "foo.test.ts"):
+        out, err = io.StringIO(), io.StringIO()
+        assert terse.cmd_importers(graph, target, out, err) == terse.EXIT_OK, target
+        assert out.getvalue().split() == ["x.ts:1"]

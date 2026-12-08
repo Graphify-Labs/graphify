@@ -614,13 +614,12 @@ def cmd_chain(graph: TerseGraph, from_name: str, to_name: str, out, err) -> int:
 
 def cmd_importers(graph: TerseGraph, target: str, out, err) -> int:
     # Match the imported file/module node(s). A node of a source file matches by
-    # that file's name (exactly when the target has an extension, by stem when
-    # it is bare), never by its own label: a class or Markdown heading named
+    # that file's name or stem (`store`, `store.py`, `foo.test` for foo.test.ts),
+    # never by its own label: a class or Markdown heading named
     # `store` elsewhere is not the module `store.py`, and matching it reported
     # that other file's importers. A node with no source_file (an external or
     # unresolved module such as `react`) matches by label, and any node by id.
     bn = _basename(target)
-    has_ext = "." in bn
     wanted = {target, bn, bn.rsplit(".", 1)[0]}
     target_ids: set[str] = set()
     for nid, n in graph.nodes.items():
@@ -630,7 +629,7 @@ def cmd_importers(graph: TerseGraph, target: str, out, err) -> int:
             target_ids.add(nid)
         elif sf:
             bsf = _basename(sf)
-            if bsf == bn or (not has_ext and bsf.rsplit(".", 1)[0] == bn):
+            if bn in (bsf, bsf.rsplit(".", 1)[0]):
                 target_ids.add(nid)
         elif {label, label.rsplit(".", 1)[0]} & wanted:
             target_ids.add(nid)
