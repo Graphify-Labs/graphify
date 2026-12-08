@@ -28,6 +28,7 @@ from graphify.file_slice import (
     read_slice_text,
     unit_path,
 )
+from graphify.ids import _file_stem, make_id as _make_id
 
 # `_read_files` truncates each file at this many characters before joining into
 # the user message. Token estimates use the same cap so packing matches reality.
@@ -2869,6 +2870,7 @@ def extract_corpus_parallel(
     max_retry_depth: int | None = None,
     deep_mode: bool = False,
     cache_root: "Path | None" = None,
+    existing_ast_nodes: "dict[Path, str] | None" = None,
 ) -> dict:
     """Extract a corpus in chunks, merging results.
 
@@ -2920,6 +2922,20 @@ def extract_corpus_parallel(
 
     Accepts ``str`` paths as well as ``Path``; string entries are coerced up
     front so packing/slicing helpers can rely on ``Path`` semantics (#1386).
+
+    ``existing_ast_nodes`` (when given) maps a resolved absolute ``source_file``
+    path to the id of that file's own node in the base graph the caller already
+    has loaded (built once, before this call, from an existing ``graph.json`` —
+    see ``cli.py``'s incremental-extract path). It lets the #1895 out-of-scope
+    filter below tell a genuine hallucination (a ``source_file`` nobody has ever
+    seen) apart from a doc legitimately describing a file that is already
+    AST-indexed: in the latter case the mis-attributed node is still dropped,
+    but a ``references`` edge from the dispatching document's own file node to
+    the existing AST file node is kept in its place, instead of discarding the
+    link entirely (#2297). Defaults to ``None`` (treated as empty), which keeps
+    every out-of-scope node a plain drop — byte-identical to pre-#2297
+    behavior — for callers that have no base graph to check against (e.g. a
+    first, from-scratch extraction).
     """
     if max_retry_depth is None:
         max_retry_depth = _resolve_max_retry_depth()
@@ -3061,6 +3077,13 @@ def extract_corpus_parallel(
         except Exception as _exc:  # noqa: BLE001 — checkpoint is best-effort
             print(f"[graphify] incremental cache checkpoint failed: {_exc}", file=sys.stderr)
 
+    # Parallel to merged["nodes"]: which chunk (index into `chunks`) produced
+    # each node, so the #2297 edge-preserving out-of-scope handling below can
+    # recover which file(s) were actually dispatched alongside a node the model
+    # mis-attributed elsewhere. Built here rather than inside `_merge_into`
+    # (a module-level helper with no closure over this call's chunk indices).
+    node_chunk_idx: list[int] = []
+
     workers = max(1, min(max_concurrency, total))
     if workers == 1:
         # Avoid thread pool overhead for single-worker runs (and keep
@@ -3074,6 +3097,7 @@ def extract_corpus_parallel(
                 continue
             assert result is not None
             _merge_into(merged, result)
+            node_chunk_idx.extend([idx] * len(result.get("nodes", []) or []))
             _checkpoint_chunk(idx, result, chunk)
             if callable(on_chunk_done):
                 on_chunk_done(idx, total, result)
@@ -3116,6 +3140,7 @@ def extract_corpus_parallel(
                 raise
         for idx in sorted(results_by_idx):
             _merge_into(merged, results_by_idx[idx])
+            node_chunk_idx.extend([idx] * len(results_by_idx[idx].get("nodes", []) or []))
 
     # A failed slice leaves its parent with nodes from the other slices, so the
     # parent looks covered and the caller's final save would write it complete
@@ -3176,21 +3201,84 @@ def extract_corpus_parallel(
         p = _resolve_against_root(sf)
         return p.is_file() and p not in _dispatched_resolved
 
+    # #2297: resolve the caller's base-graph lookup the same way source_files
+    # are resolved above, so it works whether the caller's keys are absolute or
+    # root-relative. Empty/None leaves every out-of-scope node a plain drop,
+    # exactly as before this parameter existed.
+    _existing_ast_resolved: dict[Path, str] = {
+        _resolve_against_root(p): nid for p, nid in (existing_ast_nodes or {}).items()
+    }
+
+    def _dispatching_file_node_ids(chunk_idx: int) -> list[str]:
+        """Node id(s) of the dispatched unit(s) in ``chunks[chunk_idx]``, computed
+        the same way ``_file_node_id`` (extract.py) does, so a #2297 reference
+        edge lands on the same id the AST/semantic merge already uses for that
+        file (#1033) — not a fresh, disconnected one."""
+        ids = []
+        for u in chunks[chunk_idx]:
+            p = unit_path(u)
+            try:
+                rel = p.relative_to(root).as_posix()
+            except ValueError:
+                rel = Path(p).as_posix()
+            ids.append(_make_id(_file_stem(Path(rel))))
+        return ids
+
     dropped_ids: set = set()
     dropped_files: set[str] = set()
     kept_nodes: list[dict] = []
     kept_ids: set = set()
-    for n in merged.get("nodes", []):
+    # (source, target) pairs already queued, so two out-of-scope nodes from the
+    # same chunk attributed to the same existing file don't mint duplicate edges.
+    _preserved_edge_keys: set[tuple[str, str]] = set()
+    preserved_edges: list[dict] = []
+    for i, n in enumerate(merged.get("nodes", [])):
         if _out_of_scope(n):
             if n.get("id") is not None:
                 dropped_ids.add(n.get("id"))
             dropped_files.add(str(n.get("source_file")))
+            # Keep the edge, drop the node (#2297): a node attributed to a file
+            # the model never saw this call is still a hallucinated *node* (the
+            # #1895 safety net is unchanged — it is always dropped), but when
+            # that file already has a node in the base graph, the attribution
+            # itself is real signal, not a hallucination. Replace the dropped
+            # node with a `references` edge from the dispatching document's own
+            # file node to the existing AST node, instead of discarding the
+            # link entirely.
+            existing_target = _existing_ast_resolved.get(_resolve_against_root(n.get("source_file")))
+            if existing_target is not None and i < len(node_chunk_idx):
+                for doc_nid in _dispatching_file_node_ids(node_chunk_idx[i]):
+                    if doc_nid == existing_target:
+                        continue  # no self-loop
+                    key = (doc_nid, existing_target)
+                    if key in _preserved_edge_keys:
+                        continue
+                    _preserved_edge_keys.add(key)
+                    preserved_edges.append({
+                        "source": doc_nid,
+                        "target": existing_target,
+                        "relation": "references",
+                        "confidence": "INFERRED",
+                        # Never 0.5 (references/extraction-spec.md, #2813): pick
+                        # one of the discrete INFERRED tiers. 0.85 matches the
+                        # codebase's existing convention for "a resolution we're
+                        # fairly confident in but did not verify directly" — the
+                        # same tier extract.py's own type-qualified-fallback
+                        # sites use — since the link rests on the model's own
+                        # attribution plus a real, already-indexed target file,
+                        # not a verified in-context reference.
+                        "confidence_score": 0.85,
+                        "source_file": str(n.get("source_file") or ""),
+                        "source_location": n.get("source_location"),
+                        "weight": 1.0,
+                    })
             continue
         kept_nodes.append(n)
         if n.get("id") is not None:
             kept_ids.add(n.get("id"))
     dropped_node_count = len(merged.get("nodes", [])) - len(kept_nodes)
     merged["out_of_scope_dropped"] = dropped_node_count
+    merged["out_of_scope_edges_preserved"] = len(preserved_edges)
     if dropped_node_count:
         merged["nodes"] = kept_nodes
         # Keep the graph consistent: drop an edge that references a dropped
@@ -3214,13 +3302,26 @@ def extract_corpus_parallel(
             if not _out_of_scope(h)
             and not (dropped_ids & set(h.get("nodes", []) or []))
         ]
+        # Appended AFTER the edge-list rebuild above so a preserved edge (whose
+        # target is deliberately NOT a node in this call's own result — it
+        # already exists in the base graph, see `existing_ast_nodes`) can never
+        # be caught by the dropped-id/out-of-scope edge filtering meant for
+        # this call's own mis-attributed nodes.
+        if preserved_edges:
+            merged["edges"].extend(preserved_edges)
+        preserved_note = (
+            f" {len(preserved_edges)} of them already exist as AST node(s) in the "
+            "base graph; a `references` edge was kept in place of the duplicate "
+            "node definition (#2297)."
+            if preserved_edges else ""
+        )
         shown = ", ".join(sorted(Path(f).name for f in dropped_files)[:5])
         more = f" (+{len(dropped_files) - 5} more)" if len(dropped_files) > 5 else ""
         print(
             f"[graphify] WARNING: dropped {dropped_node_count} out-of-scope node(s) "
             f"attributed to file(s) not dispatched for extraction: {shown}{more}. "
             "The model mis-attributed them to another corpus file; they were "
-            "excluded from the graph (#1895).",
+            f"excluded from the graph (#1895).{preserved_note}",
             file=sys.stderr,
         )
 

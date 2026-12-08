@@ -655,6 +655,134 @@ def test_out_of_scope_drop_count_is_zero_when_all_in_scope(tmp_path, capsys):
     assert "out-of-scope" not in capsys.readouterr().err
 
 
+def test_out_of_scope_node_keeps_edge_when_source_file_is_existing_ast_node(tmp_path, capsys):
+    """#2297: a doc corpus legitimately attributes a concept to the code file it
+    describes rather than to the doc itself. That file is a real, undispatched
+    corpus file, so #1895 still drops the duplicate node definition — but when
+    the caller's `existing_ast_nodes` lookup says the file already has a node in
+    the base graph, a `references` edge from the dispatching doc's own file node
+    to that existing node is kept in its place, instead of the attribution being
+    discarded outright."""
+    from graphify.ids import _file_stem, make_id
+    from graphify.llm import extract_corpus_parallel
+
+    a = tmp_path / "A.md"; a.write_text("# a\n")
+    # B.py exists on disk, is NOT dispatched this call, but IS already an AST
+    # node in the base graph (per existing_ast_nodes below).
+    b = tmp_path / "B.py"; b.write_text("def b(): pass\n")
+
+    def stray(chunk, **kwargs):
+        return {
+            "nodes": [
+                {"id": "a_ok", "source_file": "A.md", "file_type": "document"},
+                {"id": "b_stray", "source_file": "B.py", "file_type": "code"},
+            ],
+            "edges": [],
+            "hyperedges": [],
+            "input_tokens": 1, "output_tokens": 1,
+        }
+
+    with patch("graphify.llm.extract_files_direct", side_effect=stray):
+        result = extract_corpus_parallel(
+            [a], backend="kimi", root=tmp_path,
+            token_budget=None, chunk_size=2, max_concurrency=1,
+            existing_ast_nodes={b.resolve(): "b_file_node"},
+        )
+
+    ids = {n["id"] for n in result["nodes"]}
+    assert "b_stray" not in ids, "duplicate node definition must still be dropped"
+    assert "a_ok" in ids
+    assert result["out_of_scope_dropped"] == 1
+    assert result["out_of_scope_edges_preserved"] == 1
+
+    doc_file_id = make_id(_file_stem(Path("A.md")))
+    refs = [e for e in result["edges"] if e.get("relation") == "references"]
+    assert len(refs) == 1, f"expected exactly one preserved reference edge: {result['edges']}"
+    edge = refs[0]
+    assert edge["source"] == doc_file_id
+    assert edge["target"] == "b_file_node"
+    assert edge["confidence"] in {"EXTRACTED", "INFERRED", "AMBIGUOUS"}
+
+    err = capsys.readouterr().err
+    assert "already exist as AST node" in err
+
+
+def test_out_of_scope_node_with_no_existing_ast_match_is_still_a_plain_drop(tmp_path, capsys):
+    """#2297 counter-test: a genuine hallucination — a source_file nobody has
+    ever seen, in this call or the base graph — is unaffected by
+    `existing_ast_nodes` and keeps the pre-#2297 behavior: dropped, no edge."""
+    from graphify.llm import extract_corpus_parallel
+
+    a = tmp_path / "A.md"; a.write_text("# a\n")
+    b = tmp_path / "B.py"; b.write_text("def b(): pass\n")
+    # A different real file the base-graph lookup does NOT mention.
+    unrelated = tmp_path / "unrelated.py"
+    unrelated.write_text("def u(): pass\n")
+
+    def stray(chunk, **kwargs):
+        return {
+            "nodes": [
+                {"id": "a_ok", "source_file": "A.md", "file_type": "document"},
+                {"id": "b_stray", "source_file": "B.py", "file_type": "code"},
+            ],
+            "edges": [],
+            "hyperedges": [],
+            "input_tokens": 1, "output_tokens": 1,
+        }
+
+    with patch("graphify.llm.extract_files_direct", side_effect=stray):
+        result = extract_corpus_parallel(
+            [a], backend="kimi", root=tmp_path,
+            token_budget=None, chunk_size=2, max_concurrency=1,
+            # Lookup is non-empty, but doesn't mention B.py — must not match.
+            existing_ast_nodes={unrelated.resolve(): "unrelated_file_node"},
+        )
+
+    ids = {n["id"] for n in result["nodes"]}
+    assert "b_stray" not in ids
+    assert result["out_of_scope_dropped"] == 1
+    assert result["out_of_scope_edges_preserved"] == 0
+    assert result["edges"] == []
+    err = capsys.readouterr().err
+    assert "already exist as AST node" not in err
+
+
+def test_out_of_scope_behavior_unchanged_with_no_existing_ast_nodes_argument(tmp_path, capsys):
+    """#2297 counter-test: omitting `existing_ast_nodes` entirely (the default,
+    e.g. a first-ever extraction with no base graph to check against) must be
+    byte-identical to pre-#2297 behavior — plain drop, no edge, no new keys
+    with a surprising value."""
+    from graphify.llm import extract_corpus_parallel
+
+    a = tmp_path / "A.md"; a.write_text("# a\n")
+    b = tmp_path / "B.py"; b.write_text("def b(): pass\n")
+
+    def stray(chunk, **kwargs):
+        return {
+            "nodes": [
+                {"id": "a_ok", "source_file": "A.md", "file_type": "document"},
+                {"id": "b_stray", "source_file": "B.py", "file_type": "code"},
+            ],
+            "edges": [],
+            "hyperedges": [],
+            "input_tokens": 1, "output_tokens": 1,
+        }
+
+    with patch("graphify.llm.extract_files_direct", side_effect=stray):
+        result = extract_corpus_parallel(
+            [a], backend="kimi", root=tmp_path,
+            token_budget=None, chunk_size=2, max_concurrency=1,
+        )
+
+    ids = {n["id"] for n in result["nodes"]}
+    assert "b_stray" not in ids
+    assert result["out_of_scope_dropped"] == 1
+    assert result["out_of_scope_edges_preserved"] == 0
+    assert result["edges"] == []
+    err = capsys.readouterr().err
+    assert "already exist as AST node" not in err
+
+
 def test_checkpoint_caches_sliced_document_chunks(tmp_path, capsys):
     """#1870: the checkpoint's allowlist must resolve a FileSlice to its parent
     path (via unit_path), not read a non-existent `.rel`. An oversized doc is
