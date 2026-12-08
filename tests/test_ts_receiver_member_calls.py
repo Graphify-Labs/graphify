@@ -194,6 +194,47 @@ def test_a_local_binding_hides_the_imported_class(tmp_path, run, typed):
     assert not any(t and "staticSave" in t for _, t in calls)
 
 
+@pytest.mark.parametrize("value", [
+    "var Repo = pick();",
+    "export var Repo = pick();",
+    "function Repo() {}",
+])
+def test_a_module_value_hides_the_imported_class(tmp_path, value):
+    calls, _ = _calls(tmp_path, {
+        "fileb.ts": _LOCAL_REPO,
+        "filea.ts": ('import { Repo } from "./fileb";\n' + value + "\n"
+                     "export function run() { Repo.staticSave(); }\n"),
+    })
+    assert not any(t and "staticSave" in t for _, t in calls)
+
+
+@pytest.mark.parametrize("binding", [
+    'const Repo = require("./fileb").Repo;',
+    'const { Repo } = require("./fileb");',
+    'const lib = require("./fileb");\nconst { Repo } = lib;\nimport "./fileb";',
+    'import * as ns from "./fileb";\nconst Repo = ns.Repo;',
+])
+def test_a_module_variable_read_from_the_module_is_the_class(tmp_path, binding):
+    calls, _ = _calls(tmp_path, {
+        "fileb.ts": _LOCAL_REPO,
+        "filea.ts": binding + "\nexport function run() { Repo.staticSave(); }\n",
+    })
+    assert ("run()", ".staticSave()") in calls
+
+
+@pytest.mark.parametrize("run", [
+    "export const run = function Repo() { Repo.staticSave(); };",
+    "export function run() { go(function Repo() { Repo.staticSave(); }); }",
+    "export function run() { go(function* Repo() { Repo.staticSave(); }); }",
+])
+def test_a_function_expression_name_hides_the_imported_class(tmp_path, run):
+    calls, _ = _calls(tmp_path, {
+        "fileb.ts": _LOCAL_REPO,
+        "filea.ts": 'import { Repo } from "./fileb";\n' + run + "\n",
+    })
+    assert not any(t and "staticSave" in t for _, t in calls)
+
+
 @pytest.mark.parametrize("source", [
     # The class's own name, inside it and beside it.
     "class Repo {\n  static staticSave() {}\n  static run() { Repo.staticSave(); }\n}\n",
