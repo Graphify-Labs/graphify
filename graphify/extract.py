@@ -9036,6 +9036,10 @@ def _resolve_java_member_calls(
     inherited from a superclass, types the next step. A local, parameter, or
     field that shadows the class name is not that class. An instance field
     accessed as `Type.field` is not.
+
+    A method reference (`svc::run`) is typed the same way and links as an
+    INFERRED ``indirect_call``. It has no argument list, so an overloaded name
+    binds nothing.
     """
     def key(label: str) -> str:
         return str(label).strip().removeprefix(".").removesuffix("()")
@@ -9176,11 +9180,15 @@ def _resolve_java_member_calls(
 
     def _emit(caller: str, method_nid: str, raw_call: dict, exact: bool) -> None:
         existing_pairs.add((caller, method_nid))
+        # `svc::run` hands the method over to be called later, as an
+        # `indirect_call` does in the other languages (#1566).
+        indirect = bool(raw_call.get("indirect"))
+        exact = exact and not indirect
         all_edges.append({
             "source": caller,
             "target": method_nid,
-            "relation": "calls",
-            "context": "call",
+            "relation": "indirect_call" if indirect else "calls",
+            "context": raw_call.get("context", "argument") if indirect else "call",
             "confidence": "EXTRACTED" if exact else "INFERRED",
             "confidence_score": 1.0 if exact else 0.85,
             "source_file": raw_call.get("source_file", ""),
@@ -9328,7 +9336,8 @@ def _resolve_java_member_calls(
         return None
 
     for result in per_file:
-        for raw_call in result.get("raw_calls", []):
+        # One edge survives per pair, so direct calls go before method references.
+        for raw_call in sorted(result.get("raw_calls", []), key=lambda c: bool(c.get("indirect"))):
             if raw_call.get("lang") != "java":
                 continue
             receiver = raw_call.get("receiver")
@@ -9348,18 +9357,7 @@ def _resolve_java_member_calls(
                 type_nid = _chain_type(chain, caller)
                 method_nid = _method_on_type_or_bases(type_nid, key(callee), raw_call.get("arity")) if type_nid else None
                 if method_nid and method_nid != caller and (caller, method_nid) not in existing_pairs:
-                    existing_pairs.add((caller, method_nid))
-                    all_edges.append({
-                        "source": caller,
-                        "target": method_nid,
-                        "relation": "calls",
-                        "context": "call",
-                        "confidence": "INFERRED",
-                        "confidence_score": 0.85,
-                        "source_file": raw_call.get("source_file", ""),
-                        "source_location": raw_call.get("source_location"),
-                        "weight": 1.0,
-                    })
+                    _emit(caller, method_nid, raw_call, False)
                 continue
             if not receiver or not callee or not caller:
                 continue
@@ -9407,9 +9405,12 @@ def _resolve_java_member_calls(
                     # merge (#3152). An ambiguous name (>1 declaration) is a
                     # local ambiguity that merging only widens, so it stays
                     # dropped, exactly as the guard below already decided.
-                    _park_unresolved_member_call(
-                        node_by_id.get(caller), callee, type_name, "java", raw_call,
-                    )
+                    # A method reference is not parked: the merge links what it
+                    # parks as a direct call.
+                    if not raw_call.get("indirect"):
+                        _park_unresolved_member_call(
+                            node_by_id.get(caller), callee, type_name, "java", raw_call,
+                        )
                     continue
                 if not type_nid:
                     continue
