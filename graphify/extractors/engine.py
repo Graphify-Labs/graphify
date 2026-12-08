@@ -7183,7 +7183,8 @@ def _scan_python_nested_function_declarations(
             if func_name and normalize_id(func_name):
                 line = target.start_point[0] + 1
                 nested_nid = _make_id(parent_nid, func_name)
-                add_node(nested_nid, f"{func_name}()", line)
+                add_node(nested_nid, f"{func_name}()", line,
+                         overload_stub=_python_is_overload(target, source))
                 add_edge(parent_nid, nested_nid, "contains", line)
                 if callable_def_nids is not None:
                     callable_def_nids.add(nested_nid)
@@ -9742,10 +9743,19 @@ def _extract_generic(
         lua_field_groups = _lua_pre_scan_field_collisions(root, source, stem)
 
     def add_node(nid: str, label: str, line: int, *, node_type: str | None = None,
-                 metadata: dict | None = None) -> None:
+                 metadata: dict | None = None, overload_stub: bool = False) -> None:
         if nid in seen_ids:
+            # `@overload` stubs mint the implementation's id, so the first stub
+            # claimed the node and it pointed at a body that never runs. Python
+            # keeps the undecorated `def` that follows: move the node there.
+            # Overloads with no implementation (a Protocol, TYPE_CHECKING) stay.
+            if not overload_stub and nid in python_overload_stub_nids:
+                python_overload_stub_nids.discard(nid)
+                next(n for n in nodes if n["id"] == nid)["source_location"] = f"L{line}"
             return
         seen_ids.add(nid)
+        if overload_stub:
+            python_overload_stub_nids.add(nid)
         merged = dict(metadata or {})
         if namespace_stack:
             merged.setdefault("namespace", ".".join(namespace_stack))
@@ -11851,6 +11861,8 @@ def _extract_generic(
                 return
 
             line = node.start_point[0] + 1
+            overload_stub = (config.ts_module == "tree_sitter_python"
+                             and _python_is_overload(node, source))
             ruby_method_kind = None
             if config.ts_module == "tree_sitter_ruby" and parent_class_nid:
                 if t == "singleton_method":
@@ -12000,6 +12012,7 @@ def _extract_generic(
                     f".{func_name}()",
                     line,
                     metadata=method_metadata,
+                    overload_stub=overload_stub,
                 )
                 # An explicit implementation is never a peer of the ordinary
                 # overloads, and kept out of the group it cannot push a later
@@ -12043,19 +12056,9 @@ def _extract_generic(
                 if not (config.ts_module == "tree_sitter_cpp" and "::" in func_name
                         and cpp_qualified_names.get(func_nid) == _cpp_qualified_name(node, func_name, source)):
                     func_nid = decl_node(func_nid, sanitized_name, "fn",
-                                         f"{func_name}()", line)
+                                         f"{func_name}()", line, overload_stub=overload_stub)
                 add_edge(file_nid, func_nid, "contains", line)
             callable_def_nids.add(func_nid)  # function / method def is callable
-            if config.ts_module == "tree_sitter_python":
-                # `@overload` stubs mint the implementation's id, so the first stub
-                # claimed the node and it pointed at a body that never runs. Python
-                # keeps the undecorated `def` that follows: move the node there.
-                # Overloads with no implementation (a Protocol, TYPE_CHECKING) stay.
-                if _python_is_overload(node, source):
-                    python_overload_stub_nids.add(func_nid)
-                elif func_nid in python_overload_stub_nids:
-                    python_overload_stub_nids.discard(func_nid)
-                    next(n for n in nodes if n["id"] == func_nid)["source_location"] = f"L{line}"
             if config.ts_module == "tree_sitter_cpp" and (parent_class_nid or "::" in func_name):
                 qualified = _cpp_qualified_name(node, func_name, source)
                 cpp_qualified_names[func_nid] = (
