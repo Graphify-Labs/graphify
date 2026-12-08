@@ -59,3 +59,41 @@ def test_graph_space_form_still_selects_the_graph(command, monkeypatch, tmp_path
     graph_path = _write_graph(tmp_path)
     _run(monkeypatch, tmp_path, [*_COMMANDS[command], "--graph", str(graph_path)])
     assert "AlphaFn" in capsys.readouterr().out
+
+
+def test_graph_equals_form_on_section_diagnose_tree_export_cluster_only(monkeypatch, tmp_path, capsys):
+    graph = nx.DiGraph()
+    (tmp_path / "somewhere").mkdir()
+    (tmp_path / "somewhere" / "doc.md").write_text("# Intro\nHello AlphaFn\n", encoding="utf-8")
+    graph.add_node("alpha", label="AlphaFn", source_file="alpha.py", source_location="L1")
+    graph.add_node("beta", label="BetaFn", source_file="beta.py", source_location="L2")
+    graph.add_node("intro", label="Intro", file_type="document", node_kind="page", source_file="doc.md", source_location="L1")
+    graph.add_edge("alpha", "beta", relation="calls", context="call", confidence="EXTRACTED")
+    graph_path = tmp_path / "somewhere" / "graph.json"
+    graph_path.write_text(
+        json.dumps(json_graph.node_link_data(graph, edges="links")), encoding="utf-8"
+    )
+
+    def _run_ok(argv):
+        try:
+            _run(monkeypatch, tmp_path, argv)
+        except SystemExit as exc:
+            assert exc.code == 0
+
+    _run_ok(["section", "Intro", f"--graph={graph_path}"])
+    assert "Hello AlphaFn" in capsys.readouterr().out
+
+    _run_ok(["diagnose", "multigraph", f"--graph={graph_path}", "--json"])
+    diag = json.loads(capsys.readouterr().out)
+    assert isinstance(diag, dict) and diag
+
+    tree_out = tmp_path / "tree.html"
+    _run_ok(["tree", f"--graph={graph_path}", "--output", str(tree_out)])
+    assert tree_out.exists() and "AlphaFn" in tree_out.read_text(encoding="utf-8")
+
+    _run_ok(["export", "graphml", f"--graph={graph_path}"])
+    export_out = graph_path.parent / "graph.graphml"
+    assert export_out.exists() and "AlphaFn" in export_out.read_text(encoding="utf-8")
+
+    _run_ok(["cluster-only", f"--graph={graph_path}", "--no-viz"])
+    assert "Graph: 3 nodes, 1 edges" in capsys.readouterr().out
