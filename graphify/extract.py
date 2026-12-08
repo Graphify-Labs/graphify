@@ -6896,6 +6896,18 @@ def _resolve_python_member_calls(
             parent = nid = up
         return None
 
+    def _imported_module(caller_file: "str | None", receiver: str) -> "str | None":
+        # The one module imported into the caller's file whose stem, or the local
+        # alias its import binds (#2082), is `receiver` (#1883); else None.
+        rkey = _key(receiver)
+        file_aliases = import_alias_by_filenode.get(caller_file, {})
+        mods = [t for t in imported_by_filenode.get(caller_file, ())
+                if t in contains_children
+                and t not in file_of_node
+                and (_module_stem_key(t) == rkey or file_aliases.get(t) == rkey)]
+        return mods[0] if len(mods) == 1 else None
+
+    method_owners = {cls for cls, _ in method_index}
     resolved_call_sites: dict[tuple[str, tuple[int, ...]], set[str]] = {}
 
     def _emit_call(
@@ -7060,6 +7072,18 @@ def _resolve_python_member_calls(
                 method_nid = _method_of(class_nids[0], callee)
                 _emit_call(caller, method_nid, rc, inferred=True)
             continue
+        module_class = rc.get("_python_module_class")
+        if module_class and not receiver and callee and caller and not rc.get("indirect"):
+            # `mod.Cls.m()`: the class `Cls` that the module `mod` imported into the
+            # caller's file defines, then its own method `m`. Module and class must
+            # each be the only match, as in the module and class arms below.
+            module = _imported_module(_file_node(caller), module_class[0])
+            if module is not None:
+                classes = [c for c in contains_exact.get((module, module_class[1]), [])
+                           if c in method_owners]
+                if len(classes) == 1:
+                    _emit_call(caller, _method_of(classes[0], callee), rc)
+            continue
         if not receiver or not callee or not caller:
             continue
         if rc.get("_python_receiver_factory"):
@@ -7132,23 +7156,18 @@ def _resolve_python_member_calls(
             # never match), then to the single callable that module contains. A
             # receiver also matches the local alias bound on that import edge
             # (#2082), so an aliased import resolves the same as the bare name.
-            rkey = _key(receiver)
             caller_file = _file_node(caller)
             if caller_file is None and rc.get("indirect") and caller in imported_by_filenode and caller not in file_of_node:
                 caller_file = str(caller)  # a module-level dispatch table: the caller IS the file
-            file_aliases = import_alias_by_filenode.get(caller_file, {})
-            mods = [t for t in imported_by_filenode.get(caller_file, ())
-                    if t in contains_children
-                    and t not in file_of_node
-                    and (_module_stem_key(t) == rkey or file_aliases.get(t) == rkey)]
-            if len(mods) != 1:  # not an imported module, or ambiguous -> bail
+            module = _imported_module(caller_file, receiver)
+            if module is None:  # not an imported module, or ambiguous -> bail
                 continue
-            children = contains_children[mods[0]].get(_key(callee), [])
+            children = contains_children[module].get(_key(callee), [])
             if len(children) > 1:
                 # The key folds case and drops `_`, so `dataclass_schema()` and
                 # `class DataclassSchema` share it; Python names are exact. Among
                 # them, the one named exactly `callee` is the call's target.
-                children = contains_exact.get((mods[0], callee), [])
+                children = contains_exact.get((module, callee), [])
             if len(children) != 1:  # absent or ambiguous callable -> bail
                 continue
             _emit_call(caller, children[0], rc)
