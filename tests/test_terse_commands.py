@@ -603,3 +603,18 @@ def test_outline_bare_target_with_a_dotted_stem():
         out, err = io.StringIO(), io.StringIO()
         assert terse.cmd_outline(graph, target, out, err) == terse.EXIT_OK, target
         assert out.getvalue().splitlines() == ["foo.test.ts:3  it_works()"]
+
+
+def test_outline_exact_file_name_wins_over_a_longer_name_with_that_stem():
+    # `config.py` names config.py, not config.py.json (whose stem is config.py).
+    graph = terse.TerseGraph(
+        {"nodes": [{"id": "c", "label": "load()", "source_file": "config.py",
+                    "source_location": "L1", "file_type": "code"},
+                   {"id": "cj", "label": "debug", "source_file": "config.py.json",
+                    "source_location": "L2", "file_type": "code"}],
+         "links": []},
+        Path("."),
+    )
+    out, err = io.StringIO(), io.StringIO()
+    assert terse.cmd_outline(graph, "config.py", out, err) == terse.EXIT_OK
+    assert out.getvalue().splitlines() == ["config.py:1  load()"]

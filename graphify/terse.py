@@ -694,14 +694,21 @@ def cmd_outline(graph: TerseGraph, target: str, out, err) -> int:
     # Matching node labels too pulled in every file holding a symbol or Markdown
     # heading that happens to be named like the target (`# config` in a doc for
     # `outline config.py`), and could miss the file itself (`outline config`).
-    source_files: set[str] = set()
+    # A file named exactly like the target wins (`config.py` is not
+    # config.py.json); only when there is none does the target stand for a stem
+    # (`config` -> config.py, `foo.test` -> foo.test.ts).
+    exact: set[str] = set()
+    by_stem: set[str] = set()
     for n in graph.nodes.values():
         sf = str(n.get("source_file") or "")
         bsf = _basename(sf)
-        # The file's name or its stem (`config` -> config.py, `foo.test` ->
-        # foo.test.ts); never another file's stem (`config.py` is not config.json).
-        if sf and bn in (bsf, bsf.rsplit(".", 1)[0]):
-            source_files.add(sf)
+        if not sf:
+            continue
+        if bsf == bn:
+            exact.add(sf)
+        elif bsf.rsplit(".", 1)[0] == bn:
+            by_stem.add(sf)
+    source_files = exact or by_stem
     if not source_files:
         print(f"not found: no file matching '{target}'", file=err)
         return EXIT_NOT_FOUND
