@@ -843,6 +843,8 @@ def _java_receiver_chain(node, source: bytes, depth: int = 0) -> list | None:
         return [t]
     if t == "identifier":
         return ["name", _read_text(node, source)]
+    if t == "scoped_type_identifier":  # `demo.Box<String>::open`
+        return ["type", _read_text(node, source)]
     if t == "field_access":
         owner, field = node.child_by_field_name("object"), node.child_by_field_name("field")
         if owner is not None and owner.type == "this" and field is not None:
@@ -896,6 +898,20 @@ def _java_method_reference(node, source: bytes) -> tuple | None:
     if receiver.type == "generic_type":  # `Box<String>::get` names a method of `Box`
         receiver = receiver.named_children[0]
     return receiver, _read_text(parts[-1], source)
+
+
+def _java_dotted_name(node, source: bytes) -> str | None:
+    """`demo.Svc` when a `field_access` is only names, which a type can also be."""
+    parts: list[str] = []
+    while node.type == "field_access":
+        owner, field = node.child_by_field_name("object"), node.child_by_field_name("field")
+        if owner is None or field is None or field.type != "identifier":
+            return None
+        parts.append(_read_text(field, source))
+        node = owner
+    if not parts or node.type != "identifier":
+        return None
+    return ".".join([_read_text(node, source), *reversed(parts)])
 
 
 def _java_type_chain_leaf(
@@ -14954,6 +14970,14 @@ def _extract_generic(
                 _java_stamp_receiver(
                     rc_entry, caller_nid, is_this_field, ref_chain, receiver_types, extra_locals,
                 )
+                # `demo.Svc::stat` parses like a field read. It can name a type
+                # unless a local, parameter or field has its first name.
+                dotted = _java_dotted_name(reference[0], source)
+                if dotted:
+                    head = dotted.split(".", 1)[0]
+                    if (head not in extra_locals and head not in (receiver_types or {})
+                            and head not in java_bound_names.get(caller_nid, ())):
+                        rc_entry["java_qualified_type"] = dotted
                 raw_calls.append(rc_entry)
 
         # Dispatch tables (#1566): a function listed as a value in a dict/list/set/

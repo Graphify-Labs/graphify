@@ -64,6 +64,8 @@ def _refs(tmp_path: Path, members: str) -> set[str]:
     ("Runnable go(Svc s) { return s::tick; }", "Svc.tick"),
     ("void go() { exec(Svc::stat); }", "Svc.stat"),
     ("void go() { exec(Svc::tick); }", "Svc.tick"),
+    ("void go() { exec(demo.Svc::stat); }", "Svc.stat"),
+    ("static class In { static void deep() { } } void go() { exec(Caller.In::deep); }", "In.deep"),
     ("void go() { exec(Svc::<String>stat); }", "Svc.stat"),
     ("void go() { exec(new Svc()::tick); }", "Svc.tick"),
     ("void go() { exec(Svc.create()::tick); }", "Svc.tick"),
@@ -83,6 +85,27 @@ def test_a_generic_type_receiver_names_its_type(tmp_path: Path):
     assert ("go", "indirect_call", "Box.open") in {link[:3] for link in links}
 
 
+def test_a_qualified_type_names_the_class_of_that_package(tmp_path: Path):
+    (tmp_path / "a").mkdir()
+    (tmp_path / "b").mkdir()
+    links = _links(tmp_path, {
+        "a/Svc.java": "package com.a;\npublic class Svc { public static void stat() { } }\n",
+        "b/Svc.java": "package com.b;\npublic class Svc { public static void stat() { } }\n",
+        "Use.java": "package use;\nclass Use { void go() { exec(com.b.Svc::stat); } }\n",
+    })
+    [(_, relation, target, edge)] = links
+    assert (relation, target) == ("indirect_call", "Svc.stat")
+    assert edge["target"].endswith("b_svc_svc_stat")
+
+
+def test_a_qualified_generic_type_receiver(tmp_path: Path):
+    links = _links(tmp_path, {
+        "Box.java": "package demo;\npublic class Box<T> { public void open() { } }\n",
+        "Use.java": "package use;\nclass Use { void go() { exec(demo.Box<String>::open); } }\n",
+    })
+    assert ("go", "indirect_call", "Box.open") in {link[:3] for link in links}
+
+
 @pytest.mark.parametrize("members", [
     # Overloads: no argument list says which one.
     "void go(Svc s) { exec(s::over); }",
@@ -94,6 +117,12 @@ def test_a_generic_type_receiver_names_its_type(tmp_path: Path):
     "void go(String s) { exec(s::tick); }",
     # A local named like the field hides it.
     "private Svc svc; void go() { String svc = null; exec(svc::tick); }",
+    # A local, parameter or field named like the package hides it.
+    "void go() { Other demo = null; exec(demo.Svc::stat); }",
+    "void go(Other demo) { exec(demo.Svc::stat); }",
+    "private Other demo; void go() { exec(demo.Svc::stat); }",
+    # A package that declares no such class.
+    "void go() { exec(other.Svc::stat); }",
 ])
 def test_an_undecided_method_reference_binds_nothing(tmp_path: Path, members: str):
     assert _refs(tmp_path, members) == set()

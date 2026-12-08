@@ -9353,8 +9353,14 @@ def _resolve_java_member_calls(
                     _emit(caller, method_nid, raw_call, True)
                 continue
             chain = raw_call.get("java_receiver_chain")
-            if chain and not receiver and callee and caller:
-                type_nid = _chain_type(chain, caller)
+            qualified_type = raw_call.get("java_qualified_type")
+            if (chain or qualified_type) and not receiver and callee and caller:
+                type_nid = _chain_type(chain, caller) if chain else None
+                if not type_nid and qualified_type and not _inherited_field_type(
+                    enclosing_type.get(caller), qualified_type.split(".", 1)[0], supertypes,
+                ):
+                    # `demo.Svc::stat`: no such field, so a package or outer type.
+                    type_nid = _type_named(qualified_type, caller)
                 method_nid = _method_on_type_or_bases(type_nid, key(callee), raw_call.get("arity")) if type_nid else None
                 if method_nid and method_nid != caller and (caller, method_nid) not in existing_pairs:
                     _emit(caller, method_nid, raw_call, False)
