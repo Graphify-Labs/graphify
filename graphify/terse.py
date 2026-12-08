@@ -417,23 +417,24 @@ def _resolve_one(graph: TerseGraph, name: str, out, err) -> "dict | int":
     return nodes[0]
 
 
-def _caller_rows(graph: TerseGraph, target_id: str) -> list[tuple[str, int | None, str]]:
-    """(file, line, caller_label) for every call site into ``target_id``."""
-    rows: list[tuple[str, int | None, str]] = []
+def _caller_rows(graph: TerseGraph, target_id: str) -> list[tuple[str, int | None, str, str]]:
+    """(file, line, caller_label, caller_id) for every call site into ``target_id``."""
+    rows: list[tuple[str, int | None, str, str]] = []
     seen: set[tuple[str, int | None, str]] = set()
     for e in graph.links:
         if e.get("relation") not in CALL_RELATIONS:
             continue
         if graph.edge_tgt(e) != target_id:
             continue
-        caller = graph.nodes.get(graph.edge_src(e), {})
-        caller_label = str(caller.get("label") or graph.edge_src(e))
+        caller_id = graph.edge_src(e)
+        caller = graph.nodes.get(caller_id, {})
+        caller_label = str(caller.get("label") or caller_id)
         for f, ln in _edge_sites(e):
             key = (f, ln, caller_label)
             if key not in seen:
                 seen.add(key)
-                rows.append(key)
-    rows.sort(key=lambda r: (r[0], r[1] or 0, r[2]))
+                rows.append((f, ln, caller_label, caller_id))
+    rows.sort(key=lambda r: (r[0], r[1] or 0, r[2], r[3]))
     return rows
 
 
@@ -450,22 +451,16 @@ def cmd_callers(graph: TerseGraph, name: str, depth: int, out, err) -> int:
 
     def walk(tid: str, level: int):
         rows = _caller_rows(graph, tid)
-        for f, ln, caller_label in rows:
+        for f, ln, caller_label, caller_id in rows:
             loc = f"{f}:{ln}" if ln else f
             print(f"{'  ' * level}{loc}  {caller_label}", file=out)
             if level == 0 and ln:
                 graph_sites.add((f, ln))
-            if level + 1 < depth:
-                # Recurse into the caller symbol (callers-of-callers).
-                for e in graph.links:
-                    if (
-                        e.get("relation") in CALL_RELATIONS
-                        and graph.edge_tgt(e) == tid
-                    ):
-                        src = graph.edge_src(e)
-                        if src not in visited:
-                            visited.add(src)
-                            walk(src, level + 1)
+            # Recurse into this row's own caller (callers-of-callers), so its
+            # subtree prints under its own line, not under the first row's.
+            if level + 1 < depth and caller_id not in visited:
+                visited.add(caller_id)
+                walk(caller_id, level + 1)
 
     walk(target_id, 0)
 
