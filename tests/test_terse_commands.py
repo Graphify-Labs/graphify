@@ -340,6 +340,46 @@ def test_tests_none(graph_path):
     assert "no tests found" in out
 
 
+def test_tests_ambiguous_fails_closed(graph_path):
+    # alpha is defined twice -> tests refuses and lists the candidates, like
+    # callers and callees, instead of merging both definitions' tests.
+    code, out, err = run("tests", "alpha", graph=graph_path)
+    assert code == terse.EXIT_AMBIGUOUS
+    assert out == ""
+    assert "ambiguous" in err
+    assert "app.py:5" in err and "other.py:3" in err
+
+
+def _two_parse_graph() -> "terse.TerseGraph":
+    """parse() in csvfmt.py and jsonfmt.py, each called by its own test."""
+    def fn(nid, label, sf, loc):
+        return {"id": nid, "label": label, "source_file": sf,
+                "source_location": loc, "file_type": "code", "_callable": True}
+
+    def call(src, tgt, sf, loc):
+        return {"source": src, "target": tgt, "relation": "calls",
+                "source_file": sf, "source_location": loc}
+    return terse.TerseGraph(
+        {"nodes": [fn("csv_parse", "parse()", "csvfmt.py", "L1"),
+                   fn("json_parse", "parse()", "jsonfmt.py", "L4"),
+                   fn("t_csv", "test_csv()", "tests/test_csv.py", "L4"),
+                   fn("t_json", "test_json()", "tests/test_json.py", "L4")],
+         "links": [call("t_csv", "csv_parse", "tests/test_csv.py", "L5"),
+                   call("t_json", "json_parse", "tests/test_json.py", "L5")]},
+        Path("."),
+    )
+
+
+def test_tests_does_not_merge_same_named_definitions():
+    graph = _two_parse_graph()
+    out, err = io.StringIO(), io.StringIO()
+    assert terse.cmd_tests(graph, "parse", out, err) == terse.EXIT_AMBIGUOUS
+    assert "test_csv" not in out.getvalue() and "test_json" not in out.getvalue()
+    out, err = io.StringIO(), io.StringIO()
+    assert terse.cmd_tests(graph, "csvfmt.py:parse", out, err) == terse.EXIT_OK
+    assert out.getvalue().splitlines() == ["tests/test_csv.py:5  test_csv()"]
+
+
 # --------------------------------------------------------------------------- #
 # outline
 # --------------------------------------------------------------------------- #

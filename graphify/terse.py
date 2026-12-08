@@ -697,10 +697,13 @@ def cmd_importers(graph: TerseGraph, target: str, out, err) -> int:
 def cmd_tests(graph: TerseGraph, name: str, out, err) -> int:
     from graphify.paths import _is_test_path
 
-    nodes = resolve(graph, name)
-    if not nodes:
-        return _not_found(err, name)
-    target_ids = {str(n["id"]) for n in nodes}
+    # Like callers/callees, fail closed on an ambiguous name: merging the tests
+    # of every same-named definition would report tests of unrelated code as
+    # exercising this one.
+    node = _resolve_one(graph, name, out, err)
+    if isinstance(node, int):
+        return node
+    target_ids = {str(node["id"])}
     rows: list[tuple[str, int | None, str]] = []
     seen: set[tuple[str, int | None, str]] = set()
     for e in graph.links:
@@ -719,7 +722,7 @@ def cmd_tests(graph: TerseGraph, name: str, out, err) -> int:
                 seen.add(key)
                 rows.append(key)
     if not rows:
-        print(f"no tests found exercising {nodes[0].get('label')}", file=out)
+        print(f"no tests found exercising {node.get('label')}", file=out)
         return EXIT_OK
     for f, ln, caller_label in sorted(rows, key=lambda r: (r[0], r[1] or 0, r[2])):
         loc = f"{f}:{ln}" if ln else f
