@@ -587,3 +587,19 @@ def test_outline_bare_stem_finds_the_file_not_a_same_named_symbol():
 
 def test_outline_of_the_doc_still_lists_its_headings():
     assert _outline("setup.md") == ["docs/setup.md:1  config", "docs/setup.md:5  Defaults"]
+
+
+def test_outline_bare_target_with_a_dotted_stem():
+    # `foo.test` is the stem of foo.test.ts, not a file name with an extension.
+    graph = terse.TerseGraph(
+        {"nodes": [{"id": "ft", "label": "foo.test.ts", "source_file": "foo.test.ts",
+                    "source_location": "L1", "file_type": "code"},
+                   {"id": "ft_it", "label": "it_works()", "source_file": "foo.test.ts",
+                    "source_location": "L3", "file_type": "code"}],
+         "links": []},
+        Path("."),
+    )
+    for target in ("foo.test", "foo.test.ts"):
+        out, err = io.StringIO(), io.StringIO()
+        assert terse.cmd_outline(graph, target, out, err) == terse.EXIT_OK, target
+        assert out.getvalue().splitlines() == ["foo.test.ts:3  it_works()"]
