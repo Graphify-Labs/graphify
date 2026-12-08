@@ -46,32 +46,32 @@ _NON_SYMBOL_FILE_TYPES = frozenset(
     {"rationale", "section", "doc", "paper", "image", "video", "url"}
 )
 
-# ripgrep type flags keyed by file extension, so the caller cross-check scans the
-# target symbol's own language rather than the whole tree.
-_EXT_TO_GLOB = {
-    ".py": "*.py",
-    ".pyi": "*.pyi",
-    ".go": "*.go",
-    ".ts": "*.ts",
-    ".tsx": "*.tsx",
-    ".js": "*.js",
-    ".jsx": "*.jsx",
-    ".java": "*.java",
-    ".rb": "*.rb",
-    ".rs": "*.rs",
-    ".c": "*.c",
-    ".h": "*.h",
-    ".cc": "*.cc",
-    ".cpp": "*.cpp",
-    ".hpp": "*.hpp",
-    ".cs": "*.cs",
-    ".kt": "*.kt",
-    ".swift": "*.swift",
-    ".php": "*.php",
-    ".scala": "*.scala",
-    ".ex": "*.ex",
-    ".exs": "*.exs",
-    ".dart": "*.dart",
+# ripgrep globs keyed by file extension, so the caller cross-check scans the
+# target symbol's own language rather than the whole tree. Each entry covers the
+# whole language family: a function in ``util.ts`` is called from ``App.tsx``, a
+# ``.jsx`` component's helper from ``index.js``, a header's inline function from
+# ``.c``/``.cpp`` files. Scanning only the target's own extension would hide those
+# call sites and print "rg agrees" over a real graph miss.
+_JS_TS_GLOBS = ("*.ts", "*.tsx", "*.mts", "*.cts", "*.js", "*.jsx", "*.mjs", "*.cjs")
+_C_CPP_GLOBS = ("*.c", "*.h", "*.cc", "*.cpp", "*.cxx", "*.hpp", "*.hh", "*.hxx")
+_PY_GLOBS = ("*.py", "*.pyi")
+_KT_GLOBS = ("*.kt", "*.kts")
+_EX_GLOBS = ("*.ex", "*.exs")
+_EXT_TO_GLOB: dict[str, tuple[str, ...]] = {
+    **{g[1:]: _JS_TS_GLOBS for g in _JS_TS_GLOBS},
+    **{g[1:]: _C_CPP_GLOBS for g in _C_CPP_GLOBS},
+    **{g[1:]: _PY_GLOBS for g in _PY_GLOBS},
+    **{g[1:]: _KT_GLOBS for g in _KT_GLOBS},
+    **{g[1:]: _EX_GLOBS for g in _EX_GLOBS},
+    ".go": ("*.go",),
+    ".java": ("*.java",),
+    ".rb": ("*.rb",),
+    ".rs": ("*.rs",),
+    ".cs": ("*.cs",),
+    ".swift": ("*.swift",),
+    ".php": ("*.php",),
+    ".scala": ("*.scala",),
+    ".dart": ("*.dart",),
 }
 
 
@@ -171,8 +171,12 @@ def _simple(name: str) -> str:
     return name.rsplit(".", 1)[-1]
 
 
+def _norm_path(path: object) -> str:
+    return str(path or "").replace("\\", "/")
+
+
 def _basename(path: str) -> str:
-    return PurePosixPath(str(path or "").replace("\\", "/")).name
+    return PurePosixPath(_norm_path(path)).name
 
 
 def _parse_name(name: str) -> tuple[str | None, str]:
@@ -317,7 +321,7 @@ def _edge_sites(edge: dict) -> list[tuple[str, int | None]]:
     seen: set[tuple[str, int | None]] = set()
 
     def add(f: str, ln: int | None):
-        key = (f, ln)
+        key = (_norm_path(f), ln)
         if key not in seen:
             seen.add(key)
             sites.append(key)
@@ -336,19 +340,28 @@ def _edge_sites(edge: dict) -> list[tuple[str, int | None]]:
 # ---------------------------------------------------------------------------
 # rg cross-check
 # ---------------------------------------------------------------------------
-def _run_rg(symbol: str, root: Path, glob: str | None) -> "list[tuple[str, int, str]] | None":
+def _run_rg(
+    symbol: str, root: Path, glob: "str | tuple[str, ...] | None"
+) -> "list[tuple[str, int, str]] | None":
     """Run ``rg`` for ``symbol(`` under ``root``. Returns (file, line, text) hits
     relative to ``root``, or ``None`` when ``rg`` is unavailable/unusable."""
     if shutil.which("rg") is None:
         return None
     pattern = r"\b" + re.escape(symbol) + r"\s*\("
-    cmd = ["rg", "--no-heading", "-n", "--no-messages", pattern]
-    if glob:
-        cmd += ["-g", glob]
-    cmd.append(str(root))
+    cmd = ["rg", "--no-heading", "-n", "--null", "--no-messages"]
+    for g in (glob,) if isinstance(glob, str) else (glob or ()):
+        cmd += ["-g", g]
+    cmd += ["--", pattern, "."]
     try:
         proc = subprocess.run(
-            cmd, capture_output=True, text=True, timeout=60, check=False
+            cmd,
+            cwd=root,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=60,
+            check=False,
         )
     except (OSError, subprocess.SubprocessError):
         return None
@@ -356,21 +369,29 @@ def _run_rg(symbol: str, root: Path, glob: str | None) -> "list[tuple[str, int, 
     if proc.returncode not in (0, 1):
         return None
     hits: list[tuple[str, int, str]] = []
-    for raw in proc.stdout.splitlines():
-        # format: <path>:<line>:<text>
-        parts = raw.split(":", 2)
-        if len(parts) < 3:
-            continue
-        path, lineno, text = parts
-        try:
-            ln = int(lineno)
-        except ValueError:
-            continue
-        try:
-            rel = str(Path(path).resolve().relative_to(root))
-        except ValueError:
-            rel = path
-        hits.append((rel.replace("\\", "/"), ln, text.strip()))
+    out = proc.stdout
+    pos = 0
+    end = len(out)
+    while pos < end:
+        nul = out.find("\0", pos)
+        if nul == -1:
+            if out[pos:].strip("\r\n"):
+                return None
+            break
+        path = out[pos:nul]
+        if not path:
+            return None
+        nl = out.find("\n", nul + 1)
+        if nl == -1:
+            rest = out[nul + 1:]
+            pos = end
+        else:
+            rest = out[nul + 1:nl]
+            pos = nl + 1
+        lineno, sep, text = rest.rstrip("\r").partition(":")
+        if not sep or not (lineno.isascii() and lineno.isdigit()):
+            return None
+        hits.append((_norm_path(path).removeprefix("./"), int(lineno), text.strip()))
     return hits
 
 
@@ -466,7 +487,7 @@ def cmd_callers(graph: TerseGraph, name: str, depth: int, out, err) -> int:
         return EXIT_OK
 
     def_sites = {
-        (str(n.get("source_file") or ""), _loc_to_int(n.get("source_location")))
+        (_norm_path(n.get("source_file")), _loc_to_int(n.get("source_location")))
         for n in resolve(graph, name)
     }
     misses: list[tuple[str, int, str]] = []

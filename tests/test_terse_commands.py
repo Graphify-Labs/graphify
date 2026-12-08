@@ -11,6 +11,7 @@ from __future__ import annotations
 import io
 import json
 import shutil
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -374,3 +375,177 @@ def test_usage_on_missing_arg(graph_path):
     code, out, err = run("chain", "onlyone", graph=graph_path)
     assert code == 1
     assert "Usage: graphify chain" in err
+
+
+def test_run_rg_parses_null_delimited_windows_and_colon_paths(tmp_path, monkeypatch):
+    seen: dict = {}
+
+    def fake_run(cmd, **kwargs):
+        seen["cmd"] = cmd
+        seen["kwargs"] = kwargs
+        return subprocess.CompletedProcess(
+            cmd,
+            0,
+            stdout=(
+                ".\\pkg\\helper.py\x004:    return beta()\n"
+                "C:\\work\\demo\\calc.py\x006:    return beta()\n"
+                "./a:1:b.py\x0012:    x: int = beta()\n"
+            ),
+            stderr="",
+        )
+
+    monkeypatch.setattr(terse.shutil, "which", lambda _name: "rg")
+    monkeypatch.setattr(terse.subprocess, "run", fake_run)
+
+    hits = terse._run_rg("beta", tmp_path, "*.py")
+    assert "--null" in seen["cmd"]
+    assert "--" in seen["cmd"]
+    assert seen["kwargs"]["cwd"] == tmp_path
+    assert seen["kwargs"]["encoding"] == "utf-8"
+    assert seen["kwargs"]["errors"] == "replace"
+    assert hits == [
+        ("pkg/helper.py", 4, "return beta()"),
+        ("C:/work/demo/calc.py", 6, "return beta()"),
+        ("a:1:b.py", 12, "x: int = beta()"),
+    ]
+
+
+def test_callers_matches_backslash_source_files_against_rg_hits(tmp_path, monkeypatch):
+    graph = terse.TerseGraph(
+        {
+            "nodes": [
+                {
+                    "id": "a",
+                    "label": "alpha()",
+                    "source_file": r"pkg\app.py",
+                    "source_location": "L5",
+                },
+                {
+                    "id": "b",
+                    "label": "beta()",
+                    "source_file": r"pkg\app.py",
+                    "source_location": "L10",
+                },
+            ],
+            "links": [
+                {
+                    "source": "a",
+                    "target": "b",
+                    "relation": "calls",
+                    "source_file": r"pkg\app.py",
+                    "source_location": "L6",
+                },
+            ],
+        },
+        tmp_path,
+    )
+    monkeypatch.setattr(
+        terse,
+        "_run_rg",
+        lambda *_a, **_k: [
+            ("pkg/app.py", 6, "return beta()"),
+            ("pkg/app.py", 10, "def beta():"),
+        ],
+    )
+    out, err = io.StringIO(), io.StringIO()
+    code = terse.cmd_callers(graph, "beta", 1, out, err)
+    assert code == terse.EXIT_OK, err.getvalue()
+    assert "rg agrees" in out.getvalue()
+    assert "graph-miss" not in out.getvalue()
+
+
+def test_run_rg_fails_closed_on_malformed_output(graph_path, monkeypatch):
+    monkeypatch.setattr(terse.shutil, "which", lambda _name: "rg")
+    monkeypatch.setattr(
+        terse.subprocess,
+        "run",
+        lambda cmd, **_kw: subprocess.CompletedProcess(
+            cmd, 0, stdout="pkg/helper.py:4:    return gamma()\n", stderr=""
+        ),
+    )
+
+    assert terse._run_rg("gamma", Path(graph_path).parent, "*.py") is None
+    code, out, err = run("callers", "gamma", graph=graph_path)
+    assert code == terse.EXIT_OK, err
+    assert "rg cross-check skipped" in out
+    assert "rg agrees" not in out
+
+
+def test_run_rg_parses_newline_in_filename(tmp_path, monkeypatch):
+    monkeypatch.setattr(terse.shutil, "which", lambda _name: "rg")
+    monkeypatch.setattr(
+        terse.subprocess,
+        "run",
+        lambda cmd, **_kw: subprocess.CompletedProcess(
+            cmd,
+            0,
+            stdout="./weird\nname.py\x004:    return beta()\r\n./ok.py\x009:    beta()\n",
+            stderr="",
+        ),
+    )
+
+    hits = terse._run_rg("beta", tmp_path, "*.py")
+    assert hits == [
+        ("weird\nname.py", 4, "return beta()"),
+        ("ok.py", 9, "beta()"),
+    ]
+# --- rg cross-check covers the target's whole language family ---------------
+# A function defined in util.ts is called from App.tsx; a .jsx helper from
+# index.js; a header's inline function from a .c file. The cross-check used to
+# grep only the target's own extension, so those graph misses were hidden and
+# `callers` printed "rg agrees".
+@pytest.mark.parametrize(
+    ("def_file", "def_line", "call_file", "call_line"),
+    [
+        ("util.ts", "export function helper(n: number) { return n; }",
+         "App.tsx", "export const boot = helper(3);"),
+        ("Button.jsx", "export function helper(s) { return s; }",
+         "index.js", "export const title = helper('hi');"),
+        ("index.mjs", "export function helper(s) { return s; }",
+         "cli.cjs", "module.exports = helper('x');"),
+        ("util.h", "static inline int helper(int n) { return n; }",
+         "main.c", "int seed = helper(4);"),
+        ("Util.kt", "fun helper(n: Int): Int = n",
+         "build.gradle.kts", "val seed = helper(4)"),
+    ],
+)
+def test_callers_rg_scans_the_whole_language_family(
+    tmp_path, def_file, def_line, call_file, call_line
+):
+    if shutil.which("rg") is None:
+        pytest.skip("ripgrep not installed")
+    src = tmp_path / "src"
+    src.mkdir()
+    (src / def_file).write_text(def_line + "\n", encoding="utf-8")
+    (src / call_file).write_text(call_line + "\n", encoding="utf-8")
+    # A same-named call in an unrelated language must stay out of the check.
+    (src / "other.py").write_text("helper(1)\n", encoding="utf-8")
+    out_dir = tmp_path / "graphify-out"
+    out_dir.mkdir()
+    (out_dir / ".graphify_root").write_text(str(src), encoding="utf-8")
+    graph = {
+        "directed": True, "multigraph": False,
+        "nodes": [{"id": "helper", "label": "helper()", "source_file": def_file,
+                   "source_location": "L1", "file_type": "code",
+                   "_callable": True}],
+        "links": [],
+    }
+    gp = out_dir / "graph.json"
+    gp.write_text(json.dumps(graph), encoding="utf-8")
+
+    code, out, err = run("callers", "helper", graph=str(gp))
+    assert code == terse.EXIT_OK
+    assert "rg agrees" not in out
+    miss_block = out.split("graph-miss", 1)[1]
+    assert f"{call_file}:1" in miss_block
+    assert "other.py" not in miss_block
+    assert f"{def_file}:1" not in miss_block  # the definition line
+
+
+def test_ext_to_glob_families_are_symmetric():
+    # Every extension in a family maps to the same globs, so the check does not
+    # depend on which side of the family the definition lives in.
+    for ext, globs in terse._EXT_TO_GLOB.items():
+        assert f"*{ext}" in globs
+        for g in globs:
+            assert terse._EXT_TO_GLOB[g[1:]] == globs
