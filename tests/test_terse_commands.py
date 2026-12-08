@@ -736,3 +736,58 @@ def test_outline_exact_file_name_wins_over_a_longer_name_with_that_stem():
     out, err = io.StringIO(), io.StringIO()
     assert terse.cmd_outline(graph, "config.py", out, err) == terse.EXIT_OK
     assert out.getvalue().splitlines() == ["config.py:1  load()"]
+def test_callers_depth_groups_children_under_their_own_caller(tmp_path, monkeypatch):
+    monkeypatch.setattr(terse, "_run_rg", lambda *_a, **_k: [])
+    src = tmp_path / "src"
+    src.mkdir()
+    out_dir = tmp_path / "graphify-out"
+    out_dir.mkdir()
+    (out_dir / ".graphify_root").write_text(str(src), encoding="utf-8")
+    graph = {
+        "directed": True,
+        "multigraph": False,
+        "nodes": [
+            {"id": "target", "label": "target()", "source_file": "t.py",
+             "source_location": "L1", "file_type": "code", "_callable": True},
+            {"id": "caller1", "label": "caller1()", "source_file": "a.py",
+             "source_location": "L1", "file_type": "code", "_callable": True},
+            {"id": "caller2", "label": "caller2()", "source_file": "b.py",
+             "source_location": "L1", "file_type": "code", "_callable": True},
+            {"id": "top1", "label": "top1()", "source_file": "top1.py",
+             "source_location": "L1", "file_type": "code", "_callable": True},
+            {"id": "top2", "label": "top2()", "source_file": "top2.py",
+             "source_location": "L1", "file_type": "code", "_callable": True},
+        ],
+        "links": [
+            {"source": "caller1", "target": "target", "relation": "calls",
+             "source_file": "a.py", "source_location": "L10"},
+            {"source": "caller1", "target": "target", "relation": "calls",
+             "source_file": "a.py", "source_location": "L12"},
+            {"source": "caller2", "target": "target", "relation": "calls",
+             "source_file": "b.py", "source_location": "L20"},
+            {"source": "top1", "target": "caller1", "relation": "calls",
+             "source_file": "top1.py", "source_location": "L5"},
+            {"source": "top2", "target": "caller2", "relation": "calls",
+             "source_file": "top2.py", "source_location": "L6"},
+            # Cycle back to target must not loop infinitely.
+            {"source": "target", "target": "caller1", "relation": "calls",
+             "source_file": "t.py", "source_location": "L2"},
+        ],
+    }
+    gp = out_dir / "graph.json"
+    gp.write_text(json.dumps(graph), encoding="utf-8")
+
+    expected = [
+        "a.py:10  caller1()",
+        "  t.py:2  target()",
+        "  top1.py:5  top1()",
+        "a.py:12  caller1()",
+        "b.py:20  caller2()",
+        "  top2.py:6  top2()",
+    ]
+    for depth in ("2", "3"):
+        code, out, err = run("callers", "target", "--depth", depth, graph=str(gp))
+        assert code == terse.EXIT_OK, err
+        tree_lines = [line for line in out.splitlines() if not line.startswith("rg ")]
+        assert tree_lines == expected
+
