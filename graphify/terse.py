@@ -567,12 +567,19 @@ def cmd_chain(graph: TerseGraph, from_name: str, to_name: str, out, err) -> int:
         seen.add(sid)
         q.append(sid)
     found: str | None = None
+    # The edge that closes a cycle back onto a start that is also a goal
+    # (`chain f f` for a recursive f, or f -> g -> f): the start is already
+    # `seen`, so the plain BFS step below would never reach it again.
+    closing: "tuple[str, dict] | None" = None
     while q:
         cur = q.popleft()
         if cur in goal_ids and cur not in start_ids:
             found = cur
             break
         for nxt, edge in sorted(adj.get(cur, []), key=lambda t: t[0]):
+            if nxt in start_ids and nxt in goal_ids:
+                found, closing = nxt, (cur, edge)
+                break
             if nxt not in seen:
                 seen.add(nxt)
                 prev[nxt] = (cur, edge)
@@ -591,6 +598,9 @@ def cmd_chain(graph: TerseGraph, from_name: str, to_name: str, out, err) -> int:
     # Reconstruct the edge path.
     edges_path: list[dict] = []
     cur = found
+    if closing is not None:
+        cur, last_edge = closing
+        edges_path.append(last_edge)
     while cur in prev:
         parent, edge = prev[cur]
         edges_path.append(edge)

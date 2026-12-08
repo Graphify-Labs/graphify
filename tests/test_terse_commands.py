@@ -549,3 +549,41 @@ def test_ext_to_glob_families_are_symmetric():
         assert f"*{ext}" in globs
         for g in globs:
             assert terse._EXT_TO_GLOB[g[1:]] == globs
+
+
+# --- chain FROM TO where the path returns to FROM (recursion) -----------------
+def _recursive_graph() -> "terse.TerseGraph":
+    def fn(nid, line):
+        return {"id": nid, "label": f"{nid}()", "source_file": "m.py",
+                "source_location": f"L{line}", "file_type": "code", "_callable": True}
+
+    def call(src, tgt, line):
+        return {"_src": src, "_tgt": tgt, "source": src, "target": tgt,
+                "relation": "calls", "source_file": "m.py", "source_location": f"L{line}"}
+    return terse.TerseGraph(
+        {"nodes": [fn("fact", 1), fn("f", 5), fn("g", 9), fn("h", 13)],
+         "links": [call("fact", "fact", 2), call("f", "g", 6),
+                   call("g", "f", 10), call("h", "f", 14)]},
+        Path("."),
+    )
+
+
+@pytest.mark.parametrize(
+    ("src", "dst", "expected"),
+    [
+        ("fact", "fact", ["m.py:2  fact() -> fact()"]),
+        ("f", "f", ["m.py:6  f() -> g()", "m.py:10  g() -> f()"]),
+        ("g", "g", ["m.py:10  g() -> f()", "m.py:6  f() -> g()"]),
+        ("h", "g", ["m.py:14  h() -> f()", "m.py:6  f() -> g()"]),
+    ],
+)
+def test_chain_finds_a_path_back_to_a_recursive_start(src, dst, expected):
+    out, err = io.StringIO(), io.StringIO()
+    assert terse.cmd_chain(_recursive_graph(), src, dst, out, err) == terse.EXIT_OK
+    assert out.getvalue().splitlines() == expected
+
+
+def test_chain_to_self_without_recursion_has_no_path():
+    out, err = io.StringIO(), io.StringIO()
+    assert terse.cmd_chain(_recursive_graph(), "h", "h", out, err) == terse.EXIT_OK
+    assert out.getvalue().startswith("no call path")
