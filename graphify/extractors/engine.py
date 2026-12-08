@@ -4504,6 +4504,21 @@ def _js_receiver_binding_scope(node, name: str, source: bytes, bindings_by_scope
     return None
 
 
+def _js_type_receiver_shadowed(node, name: str, source: bytes, bindings_by_scope: dict) -> bool:
+    """Whether a parameter or local hides the module's `Name` at `Name.method()`.
+
+    A class or function read by its own name inside itself, and a class of a TS
+    namespace, still mean the declaration.
+    """
+    scope = _js_receiver_binding_scope(node, name, source, bindings_by_scope)
+    while scope is not None and scope.type != "program":
+        own_name = scope.child_by_field_name("name") if scope.type in _JS_SCOPE_BOUNDARY else None
+        if own_name is None or _read_text(own_name, source) != name or name in _js_local_bound_names(scope, source):
+            return scope.parent is None or scope.parent.type not in ("internal_module", "module")
+        scope = _js_receiver_binding_scope(scope, name, source, bindings_by_scope)
+    return False
+
+
 def _js_module_bound_names(root, source: bytes) -> set[str]:
     """Module-scope names rebound to NON-function data (`const X = {...}`, `let y = 5`).
 
@@ -14524,6 +14539,10 @@ def _extract_generic(
                                     node, member_receiver, source, js_receiver_bindings,
                                 )
                             )
+                            if member_receiver and member_receiver[:1].isupper() and _js_type_receiver_shadowed(
+                                node, member_receiver, source, js_receiver_bindings,
+                            ):
+                                rc_entry["_js_type_receiver_shadowed"] = True
                             rc_entry["_js_construct"] = node.type == "new_expression"
                             if ts_property_receiver is not None:
                                 rc_entry["_ts_property_receiver"] = list(ts_property_receiver)

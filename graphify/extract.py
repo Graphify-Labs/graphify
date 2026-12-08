@@ -7405,6 +7405,8 @@ def _resolve_typescript_member_calls(
         elif not receiver:
             continue
         elif receiver[:1].isupper():
+            if rc.get("_js_type_receiver_shadowed"):
+                continue  # a parameter or local of that name, not the class
             type_name = receiver
             type_qualified = True  # the receiver names the type in source
         else:

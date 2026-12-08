@@ -14,6 +14,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
+
 from graphify.extract import extract
 
 _SVC = "export class Svc {\n  doThing(): number { return 1; }\n}\n"
@@ -174,6 +176,35 @@ def test_source_qualified_static_call_of_an_unimported_class_emits_no_edge(tmp_p
         "filea.ts": "export function run(): void { Repo.staticSave(); }\n",
     })
     assert not any(t and "staticSave" in t for _, t in calls)
+
+
+@pytest.mark.parametrize("run", [
+    "export function run(Repo) { Repo.staticSave(); }",
+    "export const run = (Repo) => { Repo.staticSave(); };",
+    "export function run() { const Repo = pick(); Repo.staticSave(); }",
+    "export function run(xs) { for (const Repo of xs) { Repo.staticSave(); } }",
+    "export function run(Repo) { xs.forEach(() => Repo.staticSave()); }",
+])
+@pytest.mark.parametrize("typed", ["", "export function other(r: Repo): void { r.save(); }\n"])
+def test_a_local_binding_hides_the_imported_class(tmp_path, run, typed):
+    calls, _ = _calls(tmp_path, {
+        "fileb.ts": _LOCAL_REPO,
+        "filea.ts": 'import { Repo } from "./fileb";\n' + typed + run + "\n",
+    })
+    assert not any(t and "staticSave" in t for _, t in calls)
+
+
+@pytest.mark.parametrize("source", [
+    # The class's own name, inside it and beside it.
+    "class Repo {\n  static staticSave() {}\n  static run() { Repo.staticSave(); }\n}\n",
+    "class Repo {\n  static staticSave() {}\n}\nexport function run() { Repo.staticSave(); }\n",
+    # A shadow in another function says nothing about this one.
+    ("class Repo {\n  static staticSave() {}\n}\nexport function other(Repo) { return Repo; }\n"
+     "export function run() { Repo.staticSave(); }\n"),
+])
+def test_the_class_itself_is_not_a_shadow(tmp_path, source):
+    calls, _ = _calls(tmp_path, {"a.ts": source})
+    assert any("run" in s and t == ".staticSave()" for s, t in calls)
 
 
 def test_same_file_type_still_resolves(tmp_path):
