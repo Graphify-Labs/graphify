@@ -63,3 +63,19 @@ def test_rg_hit_is_kept_with_its_own_path_and_line(monkeypatch, path):
     assert (line, text) == (2, "target()")
 
 
+def _write(root: Path, rel: str, body: str) -> None:
+    f = root / rel
+    f.parent.mkdir(parents=True, exist_ok=True)
+    f.write_text(body, encoding="utf-8")
+
+
+@pytest.mark.skipif(shutil.which("rg") is None, reason="needs ripgrep")
+@pytest.mark.skipif(sys.platform == "win32", reason="':' is not allowed in Windows file names")
+def test_real_rg_hit_under_a_colon_subdirectory_of_the_root(tmp_path):
+    # The colon is below the root, so hiding the root's own path is not enough.
+    root = (tmp_path / "plain").resolve()
+    _write(root, "a:b/x.py", CALLER)
+
+    assert terse._run_rg("target", root, "*.py") == [("a:b/x.py", 2, "target()")]
+
+
