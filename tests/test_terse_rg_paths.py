@@ -79,3 +79,12 @@ def test_real_rg_hit_under_a_colon_subdirectory_of_the_root(tmp_path):
     assert terse._run_rg("target", root, "*.py") == [("a:b/x.py", 2, "target()")]
 
 
+@pytest.mark.skipif(shutil.which("rg") is None, reason="needs ripgrep")
+def test_real_rg_keeps_colon_digits_in_the_matched_text(tmp_path):
+    # ":2:" inside the code must not be read as the line-number separator.
+    root = (tmp_path / "plain").resolve()
+    _write(root, "x.py", "def caller():\n    target(x[1:2:3])\n")
+
+    assert terse._run_rg("target", root, "*.py") == [("x.py", 2, "target(x[1:2:3])")]
+
+
