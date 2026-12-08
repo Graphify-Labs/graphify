@@ -5713,7 +5713,20 @@ def _resolve_java_type_references(
         node.get("id"): node for node in all_nodes if node.get("id")
     }
     type_parent_by_id: dict[str, str] = {}
+    # Types declared inside a method body: anonymous classes (`new Foo() {…}`,
+    # labelled after their base type `Foo`) and local classes. Java gives them
+    # no package-level name, so they must never claim `pkg.Label`; otherwise
+    # `new Factory() {…}` in a test shadows the real `Factory` interface of the
+    # same package, and which one wins depends on file order.
+    method_local_ids: set[str] = set()
+    method_local_parent: dict[str, str] = {}
+    # Enum constants (`case_of`) are values, not types: `MyEnum.A` must not
+    # answer for a class `A` referenced elsewhere in the package.
+    enum_constant_ids: set[str] = set()
     for edge in all_edges:
+        if edge.get("relation") == "case_of":
+            enum_constant_ids.add(edge.get("target") or "")
+            continue
         if edge.get("relation") != "contains":
             continue
         child = node_by_id.get(edge.get("target"))
@@ -5722,6 +5735,9 @@ def _resolve_java_type_references(
             continue
         child_src = child.get("source_file", "")
         parent_label = parent.get("label", "")
+        if child_src and parent.get("source_file") == child_src and parent_label.endswith(")"):
+            method_local_ids.add(child["id"])
+            method_local_parent.setdefault(child["id"], parent["id"])
         if (
             child_src
             and parent.get("source_file") == child_src
@@ -5738,8 +5754,15 @@ def _resolve_java_type_references(
             continue
         if not label[:1].isupper() or label.endswith(")") or label.endswith(".java"):
             continue
+        if nid in method_local_ids or nid in enum_constant_ids:
+            continue
         pkg = pkg_by_file[src]
-        fqn_to_id.setdefault(f"{pkg}.{label}" if pkg else label, nid)
+        if nid not in type_parent_by_id:
+            # Only a top-level type is `pkg.Label`. A nested type is reachable
+            # as `pkg.Outer.Inner` (registered below); keying it by its simple
+            # name let two same-named nested types of one package (or a test
+            # class's nested type) claim each other's references by file order.
+            fqn_to_id.setdefault(f"{pkg}.{label}" if pkg else label, nid)
         type_path = [label]
         seen = {nid}
         parent_id = type_parent_by_id.get(nid)
@@ -5800,6 +5823,40 @@ def _resolve_java_type_references(
         external_stub_ids[fqn] = nid
         return nid
 
+    # Owning type of a member (methods hang off their class by a `method` edge,
+    # nested types by `contains`), so a reference made inside a nested type can
+    # see the types declared around it.
+    member_owner: dict[str, str] = {}
+    for edge in all_edges:
+        owner, member = edge.get("source"), edge.get("target")
+        if edge.get("relation") == "method" and owner and member:
+            member_owner.setdefault(member, owner)
+
+    def _enclosing_type_paths(edge: dict) -> list[str]:
+        """Dotted type paths enclosing the edge's source, innermost first."""
+        src_id: str = edge.get("source") or ""
+        start: str | None
+        if edge.get("relation") in ("inherits", "implements", "extends"):
+            # A supertype clause is resolved outside the declaring type's body.
+            start = type_parent_by_id.get(src_id)
+        elif src_id in fqn_ids or src_id in method_local_ids:
+            start = src_id
+        else:
+            start = member_owner.get(src_id)
+        chain: list[str] = []
+        seen_ids: set[str] = set()
+        while isinstance(start, str) and start and start not in seen_ids and start in node_by_id:
+            seen_ids.add(start)
+            if start in method_local_ids:
+                # An anonymous/local class has no name to qualify by; its body
+                # sees the types around the method that declares it.
+                start = member_owner.get(method_local_parent.get(start, ""))
+                continue
+            chain.append(node_by_id[start].get("label", ""))
+            start = type_parent_by_id.get(start)
+        return [".".join(reversed(chain[i:])) for i in range(len(chain))]
+
+    fqn_ids = set(fqn_to_id.values())
     repointed_from: set[str] = set()
     for edge in all_edges:
         if edge.get("relation") not in REPOINT_RELATIONS:
@@ -5837,7 +5894,15 @@ def _resolve_java_type_references(
                 continue
         else:  # same-package reference (no explicit import)
             pkg = pkg_by_file.get(ref_file, "")
-            resolved = fqn_to_id.get(f"{pkg}.{label}" if pkg else label)
+            # A simple name resolves in the enclosing types first, innermost
+            # outward (JLS 6.4.1), then at package level.
+            resolved = None
+            for scope in _enclosing_type_paths(edge):
+                resolved = fqn_to_id.get(f"{pkg}.{scope}.{label}" if pkg else f"{scope}.{label}")
+                if resolved:
+                    break
+            if resolved is None:
+                resolved = fqn_to_id.get(f"{pkg}.{label}" if pkg else label)
         if resolved and resolved != tgt:
             edge["target"] = resolved
             repointed_from.add(tgt)
