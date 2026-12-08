@@ -13076,12 +13076,14 @@ def _extract_generic(
     kotlin_types_by_label: dict[str, list[str]] = {}
     kotlin_methods_by_owner: dict[tuple[str, str], str] = {}
     kotlin_callable_counts: dict[str, int] = {}
+    kotlin_method_owner: dict[str, str] = {}
     if config.ts_module == "tree_sitter_kotlin":
         kotlin_labels = {n["id"]: n["label"] for n in nodes}
         for e in edges:
             if e["relation"] == "method":
                 name = kotlin_labels.get(e["target"], "").strip("()").lstrip(".")
                 kotlin_methods_by_owner.setdefault((e["source"], name), e["target"])
+                kotlin_method_owner.setdefault(e["target"], e["source"])
         for owner in {owner for owner, _ in kotlin_methods_by_owner}:
             kotlin_types_by_label.setdefault(kotlin_labels.get(owner, ""), []).append(owner)
         for n in nodes:
@@ -13139,7 +13141,7 @@ def _extract_generic(
     }
 
     def _emit_indirect_by_name(ident_name: str, loc_node, scope_nid: str,
-                               context: str) -> None:
+                               context: str, ref_nid: str | None = None) -> None:
         """Resolve a name that is referenced AS A VALUE to a real callable def and emit
         one INFERRED ``indirect_call`` edge — deferring an unknown / foreign name to the
         cross-file resolver, which applies the single-definition god-node guard and the
@@ -13147,9 +13149,9 @@ def _extract_generic(
         the CALLER's job: an identifier reference must reject param/local shadows (a bare
         name IS a binding — see ``_emit_indirect_ref``), whereas a ``getattr(obj, "x")``
         string names an ATTRIBUTE and is never shadowed by a local, so that path passes
-        the name straight through. ``loc_node`` supplies the source line.
+        the name straight through. ``loc_node`` supplies the source line. A caller
+        that already knows which same-file definition is meant passes ``ref_nid``.
         """
-        ref_nid = None
         if config.ts_module in ("tree_sitter_javascript", "tree_sitter_typescript"):
             # A nested function in scope wins over the file-wide name map, the
             # same lookup the direct-call path does.
@@ -13389,6 +13391,22 @@ def _extract_generic(
     _JS_DESCEND_TYPES = _JS_CLOSURE_TYPES + (
         "function_declaration", "generator_function_declaration",
         "generator_function")
+
+    def _emit_kotlin_function_reference(name: str, loc_node, caller_nid: str) -> None:
+        """`::name` is a method of the caller's own class, else a top-level function
+        of this file, else (no function here has the name) one in another file. A
+        name that fits several overloads, or only another class's method, is no edge.
+        """
+        if not kotlin_callable_counts.get(name):
+            _emit_indirect_by_name(name, loc_node, caller_nid, "function_reference")
+            return
+        same_name = [n["id"] for n in nodes
+                     if n["label"].endswith("()") and n["label"].strip("()").lstrip(".") == name]
+        own_class = kotlin_method_owner.get(caller_nid)
+        hits = [nid for nid in same_name if own_class and kotlin_method_owner.get(nid) == own_class]
+        hits = hits or [nid for nid in same_name if nid not in kotlin_method_owner]
+        if len(hits) == 1:
+            _emit_indirect_by_name(name, loc_node, caller_nid, "function_reference", hits[0])
 
     def walk_calls(
         node,
@@ -14907,6 +14925,14 @@ def _extract_generic(
                             "source_location": f"L{line}",
                             "weight": 1.0,
                         })
+
+        # Kotlin function reference (`xs.filter(::isOk)`): the function is handed
+        # over to be called later, like a callback passed by name elsewhere. Only
+        # the unqualified form parses as callable_reference with a lone identifier.
+        if config.ts_module == "tree_sitter_kotlin" and node.type == "callable_reference":
+            parts = node.named_children
+            if len(parts) == 1 and parts[0].type == "identifier":
+                _emit_kotlin_function_reference(_read_text(parts[0], source), node, caller_nid)
 
         # Dispatch tables (#1566): a function listed as a value in a dict/list/set/
         # tuple literal inside this body is an indirect dependency of the enclosing

@@ -282,7 +282,9 @@ absolute namespace matches. Qualified member-type lookup includes resolved
 base classes, with directly declared nested types hiding inherited candidates.
 Kotlin declarations persist their package as namespace metadata so explicit
 singleton imports also resolve against unchanged files; import aliases constrain
-only their local binding name. Swift preserves qualified nested receiver names
+only their local binding name. An unqualified Kotlin function reference (`::isOk`)
+links as an INFERRED `indirect_call`; a qualified one (`svc::run`) gets no edge.
+Swift preserves qualified nested receiver names
 in static calls and parameter/property annotations and resolves names in
 the caller's lexical type scopes before module-level definitions; an unrelated
 nested declaration does not shadow a top-level type. Qualified constructor
