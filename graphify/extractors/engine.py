@@ -7083,7 +7083,13 @@ def _scan_js_nested_function_declarations(
         if callable_def_nids is not None:
             callable_def_nids.add(nid)
         if local_bound_names is not None:
-            local_bound_names[nid] = _js_local_bound_names(function, source)
+            # #5929: a nested declaration is walked from its own body, so the
+            # enclosing functions' params, vars and block consts must come
+            # with it. Without them `const requestId` in `run`, read inside
+            # `function inner()`, was a free name and linked to a same-named
+            # function in another file (#2653 gave inner its own scope).
+            local_bound_names[nid] = (_js_local_bound_names(function, source)
+                                      | _js_enclosing_bound_names(function, source))
         if scope_parents is not None:
             scope_parents[nid] = owner
         return nid
