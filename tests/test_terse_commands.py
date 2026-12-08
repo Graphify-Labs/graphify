@@ -18,6 +18,9 @@ import pytest
 
 from graphify import terse
 from graphify.terse import dispatch_terse
+from graphify.build import build_from_json, dedupe_edges
+from graphify.extract import extract
+from networkx.readwrite import json_graph
 
 # --- source tree: line numbers below MUST match the node source_locations. ---
 APP_PY = """\
@@ -205,6 +208,68 @@ def test_rationale_node_is_not_a_definition(graph_path):
 # --------------------------------------------------------------------------- #
 # callers (+ rg cross-check, + depth, + ambiguity)
 # --------------------------------------------------------------------------- #
+@pytest.mark.parametrize(("import_line", "call", "relation"), [
+    ("import prices as provider\n", "provider.signal({value})", "calls"),
+    ("from prices import signal\n", "signal({value})", "calls"),
+    ("", "signal({value})", "calls"),
+    ("import prices as provider\n", "[provider.signal]", "indirect_call"),
+    ("from prices import signal\n", "submit(signal)", "indirect_call"),
+    ("", "submit(signal)", "indirect_call"),
+])
+@pytest.mark.parametrize("clustered", [False, True])
+def test_repeated_python_calls_keep_all_sites_and_real_missing_callers(
+    tmp_path, import_line, call, relation, clustered,
+):
+    helper = tmp_path / "prices.py"
+    helper.write_text("def signal(value):\n    return value\n")
+    caller = tmp_path / "caller.py"
+    if not import_line:
+        caller.write_text(helper.read_text() + "\n")
+        paths = [caller]
+        start = 5
+    else:
+        caller.write_text(import_line)
+        paths = [helper, caller]
+        start = 3
+    with caller.open("a") as stream:
+        stream.write(f"def run():\n    {call.format(value=1)}\n    {call.format(value=2)}\n"
+                     f"    return {call.format(value=3)}\n")
+    extraction = extract(paths, root=tmp_path, cache_root=tmp_path, max_workers=1)
+    target = next(n["id"] for n in extraction["nodes"] if n.get("label") == "signal()")
+    source = next(n["id"] for n in extraction["nodes"] if n.get("label") == "run()")
+    extraction["edges"] = dedupe_edges(extraction["edges"])
+    calls = [e for e in extraction["edges"]
+             if (e["source"], e["target"], e["relation"]) == (source, target, relation)]
+    assert len(calls) == 1
+    assert set(terse._edge_sites(calls[0])) == {
+        ("caller.py", start), ("caller.py", start + 1), ("caller.py", start + 2),
+    }
+    replay = extract(paths, root=tmp_path, cache_root=tmp_path, max_workers=1)
+    replay_calls = [e for e in dedupe_edges(replay["edges"])
+                    if (e["source"], e["target"], e["relation"]) == (source, target, relation)]
+    assert len(replay_calls) == 1
+    assert terse._edge_sites(replay_calls[0]) == terse._edge_sites(calls[0])
+    if clustered:
+        raw = json_graph.node_link_data(build_from_json(extraction, root=tmp_path, directed=True), edges="links")
+    else:
+        raw = {**extraction, "links": extraction["edges"]}
+    graph = terse.TerseGraph(raw, tmp_path)
+    out, err = io.StringIO(), io.StringIO()
+    assert terse.cmd_callers(graph, "signal", 1, out, err) == 0
+    assert "rg agrees" in out.getvalue()
+    assert "graph-miss" not in out.getvalue()
+    for line in range(start, start + 3):
+        assert f"caller.py:{line}  run()" in out.getvalue()
+
+    module = "prices" if import_line else "caller"
+    (tmp_path / "missing.py").write_text(f"from {module} import signal\n"
+                                       "def unseen():\n    return signal(4)\n")
+    out = io.StringIO()
+    assert terse.cmd_callers(graph, "signal", 1, out, err) == 0
+    assert "rg found 1 call line(s)" in out.getvalue()
+    assert "missing.py:3" in out.getvalue()
+
+
 def test_callers_lists_graph_sites(graph_path):
     code, out, err = run("callers", "gamma", graph=graph_path)
     assert code == terse.EXIT_OK
