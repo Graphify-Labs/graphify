@@ -2870,8 +2870,13 @@ def _resolve_rescued_specifier(
     resolution rules.
     """
     if raw.startswith("."):
+        # Strip ?query / #fragment before resolving, as bundlers do and as the
+        # static-import path already does (#4860). Without this a cache-busting
+        # `import('./app.js?v=1')` misses on disk and mints a phantom stub whose
+        # id collides with the real `app.js` file node (#5906).
+        specifier = raw.split("#", 1)[0].split("?", 1)[0]
         resolved = _resolve_js_module_path(
-            Path(os.path.normpath(path.parent / raw))
+            Path(os.path.normpath(path.parent / specifier))
         )
         resolved_file = resolved if resolved is not None and resolved.is_file() else None
         return _make_id(str(resolved)), str(resolved), resolved_file, False
