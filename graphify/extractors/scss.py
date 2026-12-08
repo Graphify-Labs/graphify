@@ -36,6 +36,18 @@ _SCSS_COMMENT = re.compile(r"/\*.*?\*/|(?<![:/\"'(])//[^\n]*", re.DOTALL)
 # and token scans skip a match that starts inside one. `\"` stays inside.
 _SCSS_STRING = re.compile(r'"(?:[^"\\\n]|\\.)*"|\'(?:[^\'\\\n]|\\.)*\'')
 
+# Comments and strings in one left-to-right pass, so a `//` inside a string
+# (`content: "a//b"`) is text and cannot hide the rules after it on that line.
+_SCSS_COMMENT_OR_STRING = re.compile(f"{_SCSS_STRING.pattern}|{_SCSS_COMMENT.pattern}", re.DOTALL)
+
+
+def _strip_scss_comments(src: str) -> str:
+    """Blank each comment and keep each string, with offsets unchanged."""
+    return _SCSS_COMMENT_OR_STRING.sub(
+        lambda m: m.group(0) if m.group(0)[0] in "'\"" else re.sub(r"[^\n]", " ", m.group(0)),
+        src,
+    )
+
 # `@use 'x' as y`, `@forward 'x'`, `@import 'a', 'b'`. The tail is captured whole
 # and scanned for quoted strings, because `@import` accepts a comma-separated
 # list. `\b` keeps `@import` from matching the `@include` rule below.
@@ -107,7 +119,7 @@ def extract_scss(path: Path) -> dict:
         src = path.read_text(encoding="utf-8", errors="replace")
     except OSError:
         return {"error": f"cannot read {path}"}
-    src = _blank_spans(src, _SCSS_COMMENT)
+    src = _strip_scss_comments(src)
     # Same offsets as `src`, with every string blanked: a match that starts in a string is text.
     code = _blank_spans(src, _SCSS_STRING)
 

@@ -194,6 +194,22 @@ def test_rules_inside_strings_are_not_dependencies(tmp_path):
     assert _rel_targets(r, "uses_token") == set()
 
 
+def test_double_slash_inside_a_string_is_not_a_comment(tmp_path):
+    _write(tmp_path, "_real.scss", "")
+    sheet = _write(tmp_path, "main.scss",
+                   ".a::before { content: \"a//b\"; } @include after-string;\n"
+                   ".b { background: url('img//x.png'); --after-url: 1px; }\n"
+                   ".c { color: red; } // @include commented-out\n"
+                   "@use 'real';\n")
+
+    r = extract_scss(sheet)
+
+    # A `//` inside a string is text, so the rules after it on that line still count.
+    assert _rel_targets(r, "uses_mixin") == {"after-string"}
+    assert _rel_targets(r, "defines_token") == {"--after-url"}
+    assert _rel_targets(r, "imports") == {"_real.scss"}
+
+
 def test_two_colliding_imports_in_one_sheet_keep_both_edges(tmp_path):
     _write(tmp_path, "a/b.scss", "")
     _write(tmp_path, "a_b.scss", "")
