@@ -194,15 +194,16 @@ BACKENDS: dict[str, dict] = {
         # model. GRAPHIFY_OPENAI_MODEL still wins over OPENAI_MODEL when both
         # are set (via model_env_key).
         "base_url": os.environ.get("OPENAI_BASE_URL", "https://api.openai.com/v1"),
-        "default_model": os.environ.get("OPENAI_MODEL", "gpt-4.1-mini"),
+        "default_model": os.environ.get("OPENAI_MODEL", "gpt-6-luna"),
         "env_key": "OPENAI_API_KEY",
         "model_env_key": "GRAPHIFY_OPENAI_MODEL",
         "max_tokens": 16384,
-        "pricing": {"input": 0.40, "output": 1.60},  # USD per 1M tokens
-        # Default (gpt-4.1-mini) accepts temperature=0. Reasoning models
-        # (o1/o3/o4/gpt-5) reject any explicit temperature and have it omitted
-        # automatically by _resolve_temperature; GRAPHIFY_LLM_TEMPERATURE
-        # overrides either way (#1191).
+        "pricing": {"input": 0.10, "output": 0.50},  # USD per 1M tokens (gpt-6-luna)
+        # The default (gpt-6-luna) is a reasoning model. Reasoning models
+        # (o1/o3/o4/gpt-5/gpt-6) reject any explicit temperature and have it
+        # omitted automatically by _resolve_temperature; GRAPHIFY_LLM_TEMPERATURE
+        # overrides either way (#1191). gpt-4.1-mini was the default until
+        # OpenAI dated it for shutdown on 2027-01-14 (#5903).
         "temperature": 0,
         "vision": True,
     },
@@ -398,23 +399,23 @@ def _provider_extra_headers(raw: object, name: str = "") -> dict[str, str] | Non
 # Model-name fragments for OpenAI-compatible "reasoning" models that reject an
 # explicit temperature: the API returns 400 "Unsupported value: 'temperature'
 # does not support 0 with this model. Only the default (1) value is supported."
-# Covers the o1/o3/o4 reasoning series and the gpt-5 family, which share the
-# same restriction. Matched case-insensitively against the resolved model id
+# Covers the o1/o3/o4 reasoning series and the gpt-5 and gpt-6 families, which
+# share the same restriction. Matched case-insensitively against the resolved model id
 # (issue #1191).
-_FIXED_TEMPERATURE_MODEL_MARKERS = ("o1", "o1-", "o3", "o3-", "o4", "o4-", "gpt-5")
+_FIXED_TEMPERATURE_MODEL_MARKERS = ("o1", "o1-", "o3", "o3-", "o4", "o4-", "gpt-5", "gpt-6")
 
 
 def _model_requires_default_temperature(model: str) -> bool:
     """True if `model` is a reasoning model that rejects an explicit temperature.
 
-    OpenAI's o-series (o1, o3, o4...) and gpt-5 family only accept the default
+    OpenAI's o-series (o1, o3, o4...) and gpt-5/gpt-6 families only accept the default
     temperature (1) and return HTTP 400 if any value — including 0 — is sent.
     We must omit the parameter entirely for these (#1191).
     """
     m = (model or "").lower()
     # Strip a leading "openai/" or provider prefix some gateways prepend.
     base = m.rsplit("/", 1)[-1]
-    if base.startswith("gpt-5"):
+    if base.startswith(("gpt-5", "gpt-6")):
         return True
     # o1 / o3 / o4 family: bare ("o1") or versioned ("o3-mini", "o1-preview").
     for fam in ("o1", "o3", "o4"):
@@ -431,7 +432,7 @@ def _resolve_temperature(default: float | None, model: str = "") -> float | None
            - a numeric value (e.g. "0", "0.2", "1") is used verbatim;
            - the literal "none"/"omit"/"default" (case-insensitive) means
              "omit the temperature parameter entirely" (-> None).
-      2. Otherwise, reasoning models (o1/o3/o4/gpt-5) get None — the parameter
+      2. Otherwise, reasoning models (o1/o3/o4/gpt-5/gpt-6) get None — the parameter
          must be omitted or the API rejects the request.
       3. Otherwise, the backend config default (`default`, usually 0).
 
