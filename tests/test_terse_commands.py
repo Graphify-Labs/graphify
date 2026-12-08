@@ -867,3 +867,37 @@ def test_chain_to_self_without_recursion_has_no_path():
     out, err = io.StringIO(), io.StringIO()
     assert terse.cmd_chain(_recursive_graph(), "h", "h", out, err) == terse.EXIT_OK
     assert out.getvalue().startswith("no call path")
+
+
+def test_terse_ignores_null_and_empty_src_tgt_markers(tmp_path):
+    graph = {
+        "directed": True,
+        "multigraph": False,
+        "nodes": [
+            {"id": "caller", "label": "caller()", "source_file": "a.py", "source_location": "L1", "file_type": "code"},
+            {"id": "callee", "label": "callee()", "source_file": "b.py", "source_location": "L2", "file_type": "code"},
+        ],
+        "links": [
+            {
+                "source": "caller",
+                "target": "callee",
+                "_src": None,
+                "_tgt": "",
+                "relation": "calls",
+                "source_file": "a.py",
+                "source_location": "L1",
+            }
+        ],
+    }
+    gp = tmp_path / "graph.json"
+    gp.write_text(json.dumps(graph), encoding="utf-8")
+
+    code, out, _ = run("callers", "callee", graph=str(gp))
+    assert code == terse.EXIT_OK
+    assert "a.py:1  caller()" in out
+
+    code, out, _ = run("callees", "caller", graph=str(gp))
+    assert code == terse.EXIT_OK
+    assert "b.py:2" in out or "callee()" in out
+
+    assert terse.TerseGraph.edge_src({"_src": 0, "source": "fallback"}) == "0"
