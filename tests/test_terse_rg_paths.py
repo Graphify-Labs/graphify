@@ -19,6 +19,16 @@ from graphify import terse
 CALLER = "def caller():\n    target()\n"
 
 
+@pytest.mark.skipif(shutil.which("rg") is None, reason="needs ripgrep")
+@pytest.mark.skipif(sys.platform == "win32", reason="':' is not allowed in Windows file names")
+def test_real_rg_hit_under_a_directory_with_a_colon(tmp_path):
+    root = (tmp_path / "a:b").resolve()
+    root.mkdir()
+    (root / "example.py").write_text(CALLER, encoding="utf-8")
+
+    assert terse._run_rg("target", root, "*.py") == [("example.py", 2, "target()")]
+
+
 def _fake_rg(path: str, line: int, text: str):
     """Stand-in for subprocess.run that prints one match the way real rg does
     for the flags it was given (plain, --null or --json), so the test doesn't
