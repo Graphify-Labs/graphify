@@ -688,7 +688,12 @@ def _with_source_twins(
             if name.endswith(suffix):
                 name = name[: -len(suffix)]
                 break
-        extra.append(package_dir / "src" / Path(*rel.parts[1:-1]) / name)
+        inner = rel.parts[1:-1]
+        # tsc without `rootDir` keeps the `src/` level (`dist/src/sub.js`),
+        # so dropping only the build dir gave `src/src/sub` (#5956).
+        if inner and inner[0] == "src":
+            inner = inner[1:]
+        extra.append(package_dir / "src" / Path(*inner) / name)
     if root_entry:
         extra += [package_dir / "src/index", package_dir / "index"]
     return candidates + [path for path in dict.fromkeys(extra) if path not in candidates]
