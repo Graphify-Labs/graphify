@@ -1,0 +1,55 @@
+"""#5867: _run_rg must keep hits whose path contains a colon.
+
+Extra path cases on top of #5863 (33a7db70), which fixed this with rg --null.
+The backslash drive path and a colon in a file name are covered there.
+
+rg prints "<path>:<line>:<text>". Splitting at the first colon breaks when the
+path has one: a Windows drive letter (C:\\...) or a colon in a POSIX directory name.
+"""
+import json
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+from graphify import terse
+
+CALLER = "def caller():\n    target()\n"
+
+
+def _fake_rg(path: str, line: int, text: str):
+    """Stand-in for subprocess.run that prints one match the way real rg does
+    for the flags it was given (plain, --null or --json), so the test doesn't
+    care which output format the fix picks."""
+    def run(cmd, **kwargs):
+        if "--json" in cmd:
+            out = json.dumps({"type": "match", "data": {
+                "path": {"text": path}, "line_number": line,
+                "lines": {"text": text + "\n"}}}) + "\n"
+        elif "--null" in cmd or "-0" in cmd:
+            out = f"{path}\0{line}:{text}\n"
+        else:
+            out = f"{path}:{line}:{text}\n"
+        return subprocess.CompletedProcess(cmd, 0, stdout=out, stderr="")
+    return run
+
+
+@pytest.mark.parametrize("path", [
+    "C:/proj/example.py",       # Windows, forward slashes
+    "/srv/a:b/example.py",      # colon in a directory name: hit was dropped
+    "/srv/a:2",                 # name ending ":<digits>": was read as file /srv/a, line 2
+])
+def test_rg_hit_is_kept_with_its_own_path_and_line(monkeypatch, path):
+    monkeypatch.setattr(terse.shutil, "which", lambda _: "rg")
+    monkeypatch.setattr(terse.subprocess, "run", _fake_rg(path, 2, "    target()"))
+
+    hits = terse._run_rg("target", Path("/nowhere"), "*.py")
+
+    assert len(hits) == 1
+    file, line, text = hits[0]
+    assert file == path.replace("\\", "/")   # outside root: kept as given, slashes normalised
+    assert (line, text) == (2, "target()")
+
+
