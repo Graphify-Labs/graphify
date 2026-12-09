@@ -207,6 +207,27 @@ def test_prune_drops_hyperedge_when_no_member_survives(tmp_path):
     assert pruned["hyperedges"] == []
 
 
+def test_prune_tolerates_malformed_hyperedge_member(tmp_path):
+    """Review finding on #5937's fix: a non-hashable member (list/dict) in
+    hyperedge.nodes must not abort pruning with TypeError; it is dropped,
+    mirroring build_merge's member validation."""
+    from graphify.cli import _prune_graph_json_sources
+
+    graph = tmp_path / "graph.json"
+    data = _graph_file(graph, ["keep", "drop"])
+    data["nodes"][0]["source_file"] = "keep.py"
+    data["nodes"][1]["source_file"] = "gone.py"
+    data["hyperedges"] = [
+        {"id": "kept", "label": "k", "nodes": [["malformed"], "drop", "keep"], "source_file": "keep.py"},
+    ]
+    graph.write_text(json.dumps(data), encoding="utf-8")
+
+    assert _prune_graph_json_sources(graph, ["gone.py"]) == 1
+
+    pruned = json.loads(graph.read_text(encoding="utf-8"))
+    assert pruned["hyperedges"][0]["nodes"] == ["keep"]
+
+
 def test_prune_writes_nested_only_change(tmp_path):
     """#5937: the no-change guard must not skip the write when only the
     nested hyperedge slot changes (no nodes/edges/top-level changes)."""

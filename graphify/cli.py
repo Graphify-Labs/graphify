@@ -1142,7 +1142,17 @@ def _prune_graph_json_sources(graph_path: Path, stale_sources: list[str]) -> int
                 continue
             members = h.get("nodes")
             if isinstance(members, list):
-                valid = [m for m in members if m not in removed_ids]
+                # Mirror build_merge: unhashable (malformed) members are
+                # dropped before the removed_ids membership test, so a bad
+                # member cannot abort the exclusion update with TypeError.
+                valid = []
+                for m in members:
+                    try:
+                        hash(m)
+                    except TypeError:
+                        continue
+                    if m not in removed_ids:
+                        valid.append(m)
                 if members and not valid:
                     changed = True
                     continue
