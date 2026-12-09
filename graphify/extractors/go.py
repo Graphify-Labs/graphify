@@ -444,7 +444,9 @@ def extract_go(path: Path) -> dict:
 
     file_nid = _make_id(str(path))
     add_node(file_nid, path.name, 1)
-    decl_registry = DeclIdRegistry(reserved_ids=(file_nid,))
+    # The stem id is what the file node becomes once ids are made repo-relative.
+    # A blank `func _()` normalizes to it, so reserve it to salt the function apart.
+    decl_registry = DeclIdRegistry(reserved_ids=(file_nid, _make_id(stem)))
 
     def ensure_named_node(name: str, line: int) -> str:
         nid = type_symbol_nid(name)

@@ -201,7 +201,7 @@ winget install astral-sh.uv
 
 **Ubuntu/Debian：**
 ```bash
-sudo apt install python3.12 python3-pip pipx
+sudo apt install python3 python3-pip pipx
 # or install uv:
 curl -LsSf https://astral.sh/uv/install.sh | sh
 ```
