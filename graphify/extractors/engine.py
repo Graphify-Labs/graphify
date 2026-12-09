@@ -4504,6 +4504,81 @@ def _js_receiver_binding_scope(node, name: str, source: bytes, bindings_by_scope
     return None
 
 
+def _js_module_value_names(root, source: bytes) -> frozenset[str]:
+    """Module-scope names bound to a value that cannot be an imported class.
+
+    Functions, enums and variables. A class, and a variable read from a module
+    (`require("./m").X`, `await import("./m")`, `ns.X`), can still be the class.
+    """
+    modules = {"require", "import"}
+    values: set[str] = set()
+
+    def reads_module(value) -> bool:
+        while value is not None:
+            if value.type in ("identifier", "import"):
+                return _read_text(value, source) in modules
+            if value.type == "member_expression":
+                value = value.child_by_field_name("object")
+            elif value.type == "call_expression":
+                value = value.child_by_field_name("function")
+                return value is not None and _read_text(value, source) in ("require", "import")
+            elif value.type in ("await_expression", "parenthesized_expression", "as_expression"):
+                value = value.named_child(0)
+            else:
+                return False
+        return False
+
+    for statement in root.named_children:
+        if statement.type == "import_statement":
+            for clause in statement.named_children:
+                for item in clause.named_children if clause.type == "import_clause" else ():
+                    if item.type == "namespace_import":
+                        modules.update(_read_text(c, source) for c in item.named_children)
+            continue
+        declaration = statement
+        if statement.type == "export_statement":
+            declaration = statement.child_by_field_name("declaration")
+        if declaration is None:
+            continue
+        if declaration.type in ("function_declaration", "generator_function_declaration", "enum_declaration"):
+            own_name = declaration.child_by_field_name("name")
+            if own_name is not None:
+                values.add(_read_text(own_name, source))
+        elif declaration.type in ("lexical_declaration", "variable_declaration"):
+            for declarator in declaration.named_children:
+                pattern = declarator.child_by_field_name("name") if declarator.type == "variable_declarator" else None
+                if pattern is None:
+                    continue
+                value = declarator.child_by_field_name("value")
+                if value is not None and value.type == "class":
+                    continue
+                _js_collect_pattern_idents(pattern, source, modules if reads_module(value) else values)
+    return frozenset(values)
+
+
+def _js_type_receiver_shadowed(node, name: str, source: bytes, bindings_by_scope: dict) -> bool:
+    """Whether a parameter, local or module value hides the class `Name` at `Name.method()`.
+
+    A class read by its own name inside itself, and a class of a TS namespace,
+    still mean the declaration. A function expression's own name is the function.
+    """
+    scope = _js_receiver_binding_scope(node, name, source, bindings_by_scope)
+    while scope is not None and scope.type != "program":
+        own_name = scope.child_by_field_name("name") if scope.type in _JS_SCOPE_BOUNDARY else None
+        if own_name is None or _read_text(own_name, source) != name or name in _js_local_bound_names(scope, source):
+            return scope.parent is None or scope.parent.type not in ("internal_module", "module")
+        if scope.type in ("function_expression", "function", "generator_function"):
+            return True
+        scope = _js_receiver_binding_scope(scope, name, source, bindings_by_scope)
+    root = node
+    while root.parent is not None:
+        root = root.parent
+    module_values = bindings_by_scope.get("module_values")
+    if module_values is None:
+        module_values = bindings_by_scope["module_values"] = _js_module_value_names(root, source)
+    return name in module_values
+
+
 def _js_module_bound_names(root, source: bytes) -> set[str]:
     """Module-scope names rebound to NON-function data (`const X = {...}`, `let y = 5`).
 
@@ -14527,6 +14602,10 @@ def _extract_generic(
                                     node, member_receiver, source, js_receiver_bindings,
                                 )
                             )
+                            if member_receiver and member_receiver[:1].isupper() and _js_type_receiver_shadowed(
+                                node, member_receiver, source, js_receiver_bindings,
+                            ):
+                                rc_entry["_js_type_receiver_shadowed"] = True
                             rc_entry["_js_construct"] = node.type == "new_expression"
                             if ts_property_receiver is not None:
                                 rc_entry["_ts_property_receiver"] = list(ts_property_receiver)

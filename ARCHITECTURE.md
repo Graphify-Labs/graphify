@@ -230,6 +230,11 @@ bypasses the per-file AST cache for these caller formats. When only the target
 changes, use `graphify extract <root> --force` to refresh an unchanged caller's
 persisted call edges.
 
+A TS/JS static call that names its class in source, such as `Repo.save()`,
+resolves as `EXTRACTED` to the class's own method when the caller's file sees
+the class. It does not need a type annotation or typed field anywhere in the
+corpus, so plain JavaScript resolves it too.
+
 TypeScript also resolves a call through a local `const` initialized from one
 property of an explicitly typed parameter, including calls inside a closure.
 The parameter's annotation can be an object literal or a non-generic object
