@@ -901,3 +901,37 @@ def test_terse_ignores_null_and_empty_src_tgt_markers(tmp_path):
     assert "b.py:2" in out or "callee()" in out
 
     assert terse.TerseGraph.edge_src({"_src": 0, "source": "fallback"}) == "0"
+
+
+def test_terse_skips_null_and_non_dict_node_and_link_entries(tmp_path):
+    graph = {
+        "directed": True,
+        "multigraph": False,
+        "nodes": [
+            None,
+            "bad-node",
+            {"id": "caller", "label": "caller()", "source_file": "a.py", "source_location": "L1", "file_type": "code"},
+            {"id": "callee", "label": "callee()", "source_file": "b.py", "source_location": "L2", "file_type": "code"},
+        ],
+        "links": [
+            None,
+            123,
+            {
+                "source": "caller",
+                "target": "callee",
+                "relation": "calls",
+                "source_file": "a.py",
+                "source_location": "L1",
+            },
+        ],
+    }
+    gp = tmp_path / "graph.json"
+    gp.write_text(json.dumps(graph), encoding="utf-8")
+
+    code, out, _ = run("def", "callee", graph=str(gp))
+    assert code == terse.EXIT_OK
+    assert "b.py:2" in out
+
+    code, out, _ = run("callers", "callee", graph=str(gp))
+    assert code == terse.EXIT_OK
+    assert "a.py:1  caller()" in out
