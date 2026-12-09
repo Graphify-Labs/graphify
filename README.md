@@ -599,9 +599,10 @@ Every command and flag, with examples: **[CLI reference](https://docs.graphify.c
 Graphify is also listed on GitHub Marketplace as the Graphify Labs GitHub App.
 
 1. Open the [Graphify Labs listing on GitHub Marketplace](https://github.com/marketplace/graphify-labs) and click **Install it for free**.
-2. Confirm the account, then click **Install & Authorize**.
-3. GitHub redirects you to [app.graphify.com](https://app.graphify.com), and the install connects automatically if you are signed in.
-4. If your repositories do not show up, open **Repositories** and claim the install.
+2. Confirm the account.
+3. Click **Complete order**.
+4. Click **Install & Authorize**.
+5. GitHub redirects you to [app.graphify.com](https://app.graphify.com), and the install connects automatically if you are signed in. If your repositories do not show up, open **Repositories** and claim the install.
 
 ---
 
