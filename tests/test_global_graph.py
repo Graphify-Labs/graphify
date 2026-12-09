@@ -385,3 +385,20 @@ def test_global_add_rejects_oversized_source_graph(monkeypatch, tmp_path):
         from graphify.global_graph import global_add
         with pytest.raises(ValueError, match="exceeds"):
             global_add(src_graph, "repoA")
+
+
+def test_file_hash_streams_without_read_bytes(tmp_path, monkeypatch):
+    import hashlib
+    from pathlib import Path
+    from graphify.global_graph import _file_hash
+
+    payload = b'{"nodes": [], "links": []}' * 100
+    target = tmp_path / "graph.json"
+    target.write_bytes(payload)
+    expected = hashlib.sha256(payload).hexdigest()[:16]
+
+    def _forbid_read_bytes(self):
+        raise AssertionError("_file_hash must stream via hashlib.file_digest instead of read_bytes()")
+
+    monkeypatch.setattr(Path, "read_bytes", _forbid_read_bytes)
+    assert _file_hash(target) == expected

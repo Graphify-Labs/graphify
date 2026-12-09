@@ -272,6 +272,7 @@ for example `graphify claude install --project` or `graphify codex install --pro
 | Gemini CLI | `graphify install --platform gemini` |
 | Hermes | `graphify install --platform hermes` |
 | Kimi Code | `graphify install --platform kimi` |
+| MiniMax Code | `graphify install --platform minimax` |
 | Amp | `graphify amp install` |
 | Agent Skills (cross-framework) | `graphify install --platform agents` (alias `--platform skills`) |
 | Kiro IDE/CLI | `graphify kiro install` |
@@ -460,10 +461,21 @@ directories such as `node_modules` are excluded from this summary. If source is 
 ignore rules. `--no-gitignore` bypasses VCS ignore rules only; `.graphifyignore` and `--exclude`
 remain effective.
 
+In an npm monorepo, each scanned `package.json` can contribute dependency nodes
+to the graph, including in code-only mode. To leave those manifests out of the
+graph while keeping workspace source files, run
+`graphify extract . --code-only --exclude 'package.json'`. For a shared project
+rule, add `package.json` on its own line in the root `.graphifyignore`.
+The basename matches both the root manifest and manifests in nested packages.
+Graphify already skips `package-lock.json`, `pnpm-lock.yaml`, and `yarn.lock` as graph inputs.
+
 
 ## Project configuration
 
 Create a `.graphifyrc` in the scan root for settings that belong to the project rather than to one run. One `key=value` per line; lines beginning with `#` are comments.
+
+Smarty templates (`.tpl`) enter the document pipeline by default. If your project
+uses that suffix for source code, set its language as shown below.
 
 **Ambiguous extensions.** Some extensions mean different languages in different projects: `.inc` is PHP on pfSense, Pascal in a Delphi tree, SQL or assembly elsewhere; `.h` is C or C++; `.m` is Objective-C or MATLAB. graphify has to pick one global default, and when it picks wrong the file does not fail: it parses as the wrong language and yields a handful of incidental nodes, so the graph looks populated while the real symbols are missing. Declare what the extension means in your repo:
 
@@ -512,6 +524,16 @@ Commit or share the graph so your whole team queries the same context, and revie
 ## Using the graph directly
 
 Beyond your AI assistant, query `graph.json` straight from the CLI with `graphify query`, `graphify path`, and `graphify explain`. A name that matches several nodes is refused with the candidates listed rather than guessed. Scripts can read the outcome from the exit code: `0` an answer, `3` an ambiguous name, `4` no matching node. See **[Ask better graph questions](https://docs.graphify.com/guides/querying)** and the **[query reference](https://docs.graphify.com/reference/query)**.
+
+For precise `file:line` structural lookups (tens of tokens instead of a full subgraph), use the terse lookup subcommands (`--graph path` supported on all of them; same `0`/`3`/`4` exit codes):
+
+- `graphify def NAME` — where a symbol is defined
+- `graphify callers NAME [--depth N]` — call sites of `NAME`, cross-checked against `rg`
+- `graphify callees NAME` — symbols called by `NAME`
+- `graphify chain FROM TO` — shortest directed call path between two symbols
+- `graphify importers FILE_OR_MODULE` — files importing a module or file
+- `graphify tests NAME` — test functions exercising `NAME`
+- `graphify outline FILE` — symbols defined in `FILE` in line order
 
 ---
 

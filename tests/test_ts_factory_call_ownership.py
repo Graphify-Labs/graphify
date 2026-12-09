@@ -139,3 +139,160 @@ def test_returned_arrows_keep_the_factory_receiver(tmp_path: Path):
         for edge in result["edges"]
         if edge["relation"] == "calls"
     } == {(".method()", ".save()")}
+
+
+@pytest.mark.parametrize("incremental", [False, True])
+def test_scoped_const_call_uses_imported_function(tmp_path: Path, incremental: bool):
+    sources = {
+        "target.ts": "export function save() {}\n",
+        "barrel.ts": "export { save as store } from './target';\n",
+        "factory.ts": (
+            "import { store as save } from './barrel';\n"
+            "export function factory() {\n"
+            "  const scope = () => { const alias = save; return alias(); };\n"
+            "  const control = () => save();\n"
+            "  return { scope, control, write() {\n"
+            "    if (true) {\n"
+            "      const writeSnapshot = save;\n"
+            "      return Promise.resolve().then(() => writeSnapshot());\n"
+            "    }\n"
+            "  } };\n"
+            "}\n"
+            "export function sibling() { return alias(); }\n"
+            "export function legacy() { const ordinaryAlias = save; return ordinaryAlias(); }\n"
+        ),
+    }
+    paths = []
+    for name, source in sources.items():
+        path = tmp_path / name
+        path.write_text(source, encoding="utf-8")
+        paths.append(path)
+    options = {"root": tmp_path, "cache_root": tmp_path / "cache", "parallel": False}
+    if incremental:
+        baseline = extract(paths[:-1], **options)
+        result = extract(paths[-1:], resolution_context_nodes=baseline["nodes"],
+                         resolution_context_edges=baseline["edges"], **options)
+        result["nodes"].extend(baseline["nodes"])
+    else:
+        result = extract(paths, **options)
+    nodes = {node["id"]: node for node in result["nodes"]}
+    assert {
+        (nodes[edge["source"]]["label"], nodes[edge["target"]]["source_file"],
+         nodes[edge["target"]]["label"], edge["source_file"], edge["source_location"],
+         edge["confidence"])
+        for edge in result["edges"] if edge["relation"] == "calls"
+    } == {
+        ("scope()", "target.ts", "save()", "factory.ts", "L3", "EXTRACTED"),
+        ("control()", "target.ts", "save()", "factory.ts", "L4", "EXTRACTED"),
+        (".write()", "target.ts", "save()", "factory.ts", "L8", "EXTRACTED"),
+        ("legacy()", "target.ts", "save()", "factory.ts", "L13", "EXTRACTED"),
+    }
+
+
+@pytest.mark.parametrize("body", [
+    "return alias(); const alias = save;",
+    "let alias = save; return alias();",
+    "const alias = save; alias = callback; return alias();",
+    "const alias = save; ({alias} = input); return alias();",
+    "const alias = save; for (alias of input) {} return alias();",
+    "const alias = save; const alias = callback; return alias();",
+    "const save = callback; const alias = save; return alias();",
+    "enum save { member } const alias = save; return alias();",
+    "const alias = choose ? save : callback; return alias();",
+    "const alias = save.bind(null); return alias();",
+    "{ const alias = save; } { const alias = callback; return alias(); }",
+    "const alias = save; return ((alias) => alias())(callback);",
+])
+def test_scoped_const_does_not_guess_at_local_bindings(tmp_path: Path, body: str):
+    caller = tmp_path / "factory.ts"
+    caller.write_text(
+        "import { save } from './target';\n"
+        "function alias() {}\n"
+        "export function factory(callback: () => void, choose: boolean, input: any) {\n"
+        f"  const scope = () => {{ {body} }};\n"
+        "  const control = () => alias();\n"
+        "  return {scope, control};\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    target = tmp_path / "target.ts"
+    target.write_text("export function save() {}\n", encoding="utf-8")
+    result = extract([caller, target], root=tmp_path, cache_root=tmp_path / "cache", parallel=False)
+    labels = {node["id"]: node["label"] for node in result["nodes"]}
+    assert {(labels[edge["source"]], labels[edge["target"]])
+            for edge in result["edges"] if edge["relation"] == "calls"} == {("control()", "alias()")}
+
+
+@pytest.mark.parametrize(("import_stmt", "barrel", "target"), [
+    ("import type { save }", "export * from './target';", "export function save() {}"),
+    ("import { type save }", "export * from './target';", "export function save() {}"),
+    ("import { save }", "export { type save } from './target';", "export function save() {}"),
+    ("import { save }", "export type * from './target';", "export function save() {}"),
+    ("import { save }", "export * from './target';", "export const save = { active: true };"),
+    ("import { save }", "export * from './target';", "function save() {}"),
+    ("import { save }", "export * from './target'; export * from './other';", "export function save() {}"),
+])
+def test_scoped_const_requires_one_exported_callable(tmp_path: Path, import_stmt: str, barrel: str, target: str):
+    sources = {
+        "target.ts": target,
+        "other.ts": "export function save() {}\n",
+        "barrel.ts": barrel,
+        "factory.ts": (
+            f"{import_stmt} from './barrel';\n"
+            "export function factory() {\n"
+            "  const scope = () => { const alias = save; return alias(); };\n"
+            "  return { scope };\n"
+            "}\n"
+        ),
+    }
+    paths = []
+    for name, source in sources.items():
+        path = tmp_path / name
+        path.write_text(source, encoding="utf-8")
+        paths.append(path)
+    result = extract(paths, root=tmp_path, cache_root=tmp_path / "cache", parallel=False)
+    assert not [edge for edge in result["edges"] if edge["relation"] == "calls"]
+
+
+@pytest.mark.parametrize("incremental", [False, True])
+@pytest.mark.parametrize(("target", "expected_location"), [
+    ("import { save as remote } from './other';\n"
+     "export function save() {}\n"
+     "function unrelated() { const save = remote; }\n", "L2"),
+    ("export function save() {}\nexport type save = string;\n", "L1"),
+    ("import type { save } from './other';\nexport { save };\n", None),
+])
+def test_scoped_const_uses_runtime_module_bindings(tmp_path: Path, incremental: bool,
+                                                   target: str, expected_location: str | None):
+    sources = {
+        "other.ts": "export function save() {}\n",
+        "target.ts": target,
+        "factory.ts": (
+            "import { save } from './target';\n"
+            "export function factory() {\n"
+            "  const prepare = () => { const persist = save; return persist(); };\n"
+            "  return { prepare };\n"
+            "}\n"
+        ),
+    }
+    paths = []
+    for name, source in sources.items():
+        path = tmp_path / name
+        path.write_text(source, encoding="utf-8")
+        paths.append(path)
+    options = {"root": tmp_path, "cache_root": tmp_path / "cache", "parallel": False}
+    if incremental:
+        baseline = extract(paths[:-1], **options)
+        result = extract(paths[-1:], resolution_context_nodes=baseline["nodes"],
+                         resolution_context_edges=baseline["edges"], **options)
+        result["nodes"].extend(baseline["nodes"])
+    else:
+        result = extract(paths, **options)
+    nodes = {node["id"]: node for node in result["nodes"]}
+    calls = {
+        (nodes[edge["target"]]["source_file"], nodes[edge["target"]]["source_location"],
+         edge["source_location"])
+        for edge in result["edges"]
+        if edge["relation"] == "calls" and nodes[edge["source"]]["label"] == "prepare()"
+    }
+    assert calls == ({("target.ts", expected_location, "L3")} if expected_location else set())
