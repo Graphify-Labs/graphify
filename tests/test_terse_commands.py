@@ -1141,3 +1141,25 @@ def test_drive_letter_importers_and_outline_targets_ignore_case(two_index_graph)
     # A relative path keeps exact casing.
     assert terse.cmd_importers(graph, "Web/X/index.ts", io.StringIO(), io.StringIO()) \
         == terse.EXIT_NOT_FOUND
+
+
+@pytest.mark.parametrize("target", ["@angular/core", "pkg/mod#node"])
+def test_importers_slash_target_still_matches_an_id_or_external_module(target):
+    # A scoped package is an external module node (no source_file) whose label
+    # contains `/`; a node id may contain `/` too. Neither is a path target.
+    graph = terse.TerseGraph(
+        {"nodes": [{"id": "ext", "label": "@angular/core", "source_file": "",
+                    "file_type": "code"},
+                   {"id": "pkg/mod#node", "label": "mod", "source_file": "",
+                    "file_type": "code"},
+                   {"id": "app", "label": "app.ts", "source_file": "app.ts",
+                    "source_location": "L1", "file_type": "code"}],
+         "links": [{"source": "app", "target": "ext", "relation": "imports",
+                    "source_file": "app.ts", "source_location": "L1"},
+                   {"source": "app", "target": "pkg/mod#node", "relation": "imports",
+                    "source_file": "app.ts", "source_location": "L2"}]},
+        Path("."),
+    )
+    out, err = io.StringIO(), io.StringIO()
+    assert terse.cmd_importers(graph, target, out, err) == terse.EXIT_OK, err.getvalue()
+    assert out.getvalue().split() == ["app.ts:1" if target.startswith("@") else "app.ts:2"]

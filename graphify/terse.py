@@ -734,12 +734,17 @@ def cmd_importers(graph: TerseGraph, target: str, out, err) -> int:
             nid for nid, n in graph.nodes.items()
             if _path_matches(str(n.get("source_file") or ""), target_path, fold)
         }
-    for nid, n in () if path_target else graph.nodes.items():
+    for nid, n in graph.nodes.items():
         label = str(n.get("label") or "")
         sf = str(n.get("source_file") or "")
+        # An exact id, or the label of a node with no source_file (an external
+        # module, including scoped ones such as `@angular/core`), always counts;
+        # a path target only replaces the matching of source files.
         if nid == target:
             target_ids.add(nid)
         elif sf:
+            if path_target:
+                continue
             bsf = _basename(sf)
             if bsf == bn:
                 exact_ids.add(nid)
