@@ -2947,6 +2947,10 @@ def dispatch_command(cmd: str) -> None:
             _summary += f" (weakest of {'256+' if _routes_capped else _n_routes} equal-length routes)"
         if _summary:
             print(_summary)
+        from graphify.serve import _path_hub_note
+        _hub_note = _path_hub_note(G, path_nodes)
+        if _hub_note:
+            print(_hub_note)
         from graphify import querylog
         querylog.log_query(
             kind="path",

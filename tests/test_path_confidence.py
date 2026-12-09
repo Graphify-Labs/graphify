@@ -228,3 +228,112 @@ def test_both_routes_through_hubs_still_resolves(tmp_path):
     })
     out = _shortest_path_text(G, {"source": "A", "target": "B"})
     assert "Shortest path" in out, out
+
+
+def _package_hub_graph(with_real_route: bool = True):
+    """The NestJS shape: two services that both import `@nestjs/common`.
+
+    A JS/TS package import resolves to the `ref_<package>` node the
+    package.json dependency entry declares, so the hub is a `file_type ==
+    "concept"` node WITH a source_file (`package.json`), unlike the
+    sourceless stubs #5153 handles. "ref_nestjs_common" sorts before "svc",
+    so without hub awareness the package route is the one enumerated first.
+    With `with_real_route`, an equal-length route through a real shared
+    service file exists as well.
+    """
+    nodes = [
+        {"id": "ctrl", "label": "orders.controller.ts", "file_type": "code", "source_file": "src/orders.controller.ts"},
+        {"id": "ref_nestjs_common", "label": "@nestjs/common", "file_type": "concept",
+         "source_file": "package.json", "source_location": "L12"},
+        {"id": "roll", "label": "billing-renewal.service.ts", "file_type": "code", "source_file": "src/billing-renewal.service.ts"},
+    ]
+    edges = [
+        {"source": "ctrl", "target": "ref_nestjs_common", "relation": "imports_from",
+         "confidence": "EXTRACTED", "source_file": "src/orders.controller.ts", "source_location": "L1"},
+        {"source": "roll", "target": "ref_nestjs_common", "relation": "imports_from",
+         "confidence": "EXTRACTED", "source_file": "src/billing-renewal.service.ts", "source_location": "L1"},
+    ]
+    if with_real_route:
+        nodes.append({"id": "svc", "label": "orders.service.ts", "file_type": "code", "source_file": "src/orders.service.ts"})
+        edges += [
+            {"source": "ctrl", "target": "svc", "relation": "imports_from",
+             "confidence": "EXTRACTED", "source_file": "src/orders.controller.ts", "source_location": "L2"},
+            {"source": "roll", "target": "svc", "relation": "imports_from",
+             "confidence": "EXTRACTED", "source_file": "src/billing-renewal.service.ts", "source_location": "L2"},
+        ]
+    return build_from_json({"nodes": nodes, "edges": edges, "hyperedges": []})
+
+
+def test_equal_length_route_through_a_package_ref_hub_is_not_preferred():
+    """A `ref_` package node with a package.json source_file is a hub too:
+    the route through the shared service file wins the tie."""
+    G = _package_hub_graph()
+    out = _shortest_path_text(G, {"source": "ctrl", "target": "roll", "undirected": True})
+    assert "orders.service.ts" in out, out
+    assert "@nestjs/common" not in out, out
+    assert "Note:" not in out, out
+
+
+def test_cli_path_avoids_a_package_ref_hub(monkeypatch, tmp_path, capsys):
+    """`graphify path --undirected` shares `_weakest_shortest_path`, so it
+    avoids the package hub the same way."""
+    p = tmp_path / "graph.json"
+    p.write_text(json.dumps(json_graph.node_link_data(_package_hub_graph(), edges="links")))
+    monkeypatch.setattr(mainmod, "_check_skill_version", lambda _: None)
+    monkeypatch.setattr(mainmod.sys, "argv", [
+        "graphify", "path", "ctrl", "roll", "--undirected", "--graph", str(p)])
+    mainmod.main()
+    out = capsys.readouterr().out
+    assert "orders.service.ts" in out, out
+    assert "@nestjs/common" not in out, out
+
+
+def test_path_only_through_a_package_hub_carries_a_note(monkeypatch, tmp_path, capsys):
+    """When every shortest route goes through a package hub, the path is still
+    reported (it is a true shortest path) but with a note saying it may not
+    reflect a real relationship, in both the MCP tool and the CLI."""
+    G = _package_hub_graph(with_real_route=False)
+    out = _shortest_path_text(G, {"source": "ctrl", "target": "roll", "undirected": True})
+    assert out.startswith("Shortest path (2 hops):"), out
+    note = out.splitlines()[-1]
+    assert note.startswith("Note: this path goes through @nestjs/common"), out
+
+    p = tmp_path / "graph.json"
+    # A fresh graph: the MCP call above cached its search graph on G.graph.
+    p.write_text(json.dumps(json_graph.node_link_data(
+        _package_hub_graph(with_real_route=False), edges="links")))
+    monkeypatch.setattr(mainmod, "_check_skill_version", lambda _: None)
+    monkeypatch.setattr(mainmod.sys, "argv", [
+        "graphify", "path", "ctrl", "roll", "--undirected", "--graph", str(p)])
+    mainmod.main()
+    assert capsys.readouterr().out.splitlines()[-1] == note
+
+
+def test_package_hub_as_an_endpoint_is_not_flagged():
+    """Endpoints are what the caller asked about: a path that ends at the
+    package node is answered without the hub note."""
+    G = _package_hub_graph(with_real_route=False)
+    out = _shortest_path_text(G, {"source": "ctrl", "target": "ref_nestjs_common"})
+    assert out.startswith("Shortest path (1 hops):"), out
+    assert "Note:" not in out, out
+
+
+def test_local_code_node_with_a_ref_prefixed_id_is_not_a_hub():
+    """Only `concept` nodes in the `ref_` namespace count: a local file whose
+    id happens to start with `ref_` (e.g. `ref_utils.py`) is real code."""
+    G = build_from_json({
+        "nodes": [
+            {"id": "A", "label": "a.py", "file_type": "code", "source_file": "a.py"},
+            {"id": "ref_utils", "label": "ref_utils.py", "file_type": "code", "source_file": "ref_utils.py"},
+            {"id": "B", "label": "b.py", "file_type": "code", "source_file": "b.py"},
+        ],
+        "edges": [
+            {"source": "A", "target": "ref_utils", "relation": "imports_from",
+             "confidence": "EXTRACTED", "source_file": "a.py", "source_location": "L1"},
+            {"source": "ref_utils", "target": "B", "relation": "imports_from",
+             "confidence": "EXTRACTED", "source_file": "ref_utils.py", "source_location": "L1"},
+        ],
+        "hyperedges": [],
+    })
+    out = _shortest_path_text(G, {"source": "A", "target": "B"})
+    assert "ref_utils.py" in out and "Note:" not in out, out
