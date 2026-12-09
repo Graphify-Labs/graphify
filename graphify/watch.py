@@ -1493,6 +1493,15 @@ class _StoredSourcePaths:
                 rebased = self._rebased_cache[source_file] = self._rebased_uncached(source_file)
         if rebased is not None:
             item["source_file"] = rebased
+        # A reverse_call stamp carries its own nested call-site paths
+        # (#5944); rebase them with the edge, or terse output keeps the
+        # stale path after a source-root move.
+        stamp = item.get("reverse_call")
+        if isinstance(stamp, dict):
+            self.rebase_preserved(stamp)
+            for site in stamp.get("also_seen", []):
+                if isinstance(site, dict):
+                    self.rebase_preserved(site)
 
     def _rebased_uncached(self, source_file: str | None) -> str | None:
         """The source_file a preserved item is stored with, or None to leave it as is."""
@@ -2253,7 +2262,13 @@ def _reconcile_existing_graph(
             if (*key, "reverse_import") in carried_reverse:
                 edge["reverse_import"] = True
             if key in carried_reverse_call:
-                edge["reverse_call"] = carried_reverse_call[key]
+                stamp = carried_reverse_call[key]
+                # The stamp lands on a fresh edge, which the rebase pass
+                # below never visits; rebase its nested call-site paths here
+                # (#5944), or a source-root move leaves stale paths.
+                if isinstance(stamp, dict):
+                    source_paths.rebase_preserved(stamp)
+                edge["reverse_call"] = stamp
 
         preserved_edges = _reconcile_markdown_links(
             result,

@@ -235,3 +235,29 @@ def test_path_renders_a_reverse_call_hop_forward(monkeypatch, tmp_path, capsys):
     out = run("expand", "visit")
     assert "expand() --calls [EXTRACTED]--> visit()" in out
     assert "<--calls" not in out
+
+
+def test_rebase_preserved_rebases_reverse_call_stamp_paths(tmp_path):
+    """Review follow-up: a reverse_call stamp's nested call-site paths must
+    be rebased with the edge's own source_file, or terse output shows the
+    stale path after a source-root move."""
+    from graphify.watch import _StoredSourcePaths
+
+    sp = _StoredSourcePaths.__new__(_StoredSourcePaths)
+    sp._rebased_cache = {}
+    sp._rebased_uncached = lambda sf: (
+        {"old/b.py": "new/b.py"}.get(sf) if isinstance(sf, str) else None
+    )
+    edge = {
+        "source_file": "a.py",
+        "reverse_call": {
+            "source_file": "old/b.py",
+            "source_location": "L5",
+            "also_seen": [{"source_file": "old/b.py", "source_location": "L9"}],
+        },
+    }
+    _StoredSourcePaths.rebase_preserved(sp, edge)
+    stamp = edge["reverse_call"]
+    assert stamp["source_file"] == "new/b.py"
+    assert stamp["also_seen"][0]["source_file"] == "new/b.py"
+    assert stamp["source_location"] == "L5"
