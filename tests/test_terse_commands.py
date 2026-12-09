@@ -549,3 +549,78 @@ def test_ext_to_glob_families_are_symmetric():
         assert f"*{ext}" in globs
         for g in globs:
             assert terse._EXT_TO_GLOB[g[1:]] == globs
+
+
+# --- importers matches a file target by source_file, not by symbol labels ----
+def _label_clash_graph() -> "terse.TerseGraph":
+    def node(nid, label, sf):
+        return {"id": nid, "label": label, "source_file": sf,
+                "source_location": "L1", "file_type": "code"}
+
+    def imp(src, tgt, rel, sf):
+        return {"source": src, "target": tgt, "relation": rel,
+                "source_file": sf, "source_location": "L1"}
+    return terse.TerseGraph(
+        {"nodes": [node("store", "store.py", "store.py"),
+                   node("store_Store", "Store", "store.py"),
+                   node("legacy", "legacy.py", "legacy.py"),
+                   # a class named like the module store.py, in another file
+                   node("legacy_store", "store", "legacy.py"),
+                   node("a", "a.py", "a.py"),
+                   node("b", "b.py", "b.py"),
+                   # an external module: no source_file, matched by label
+                   {"id": "json", "label": "json", "source_file": "",
+                    "file_type": "code"}],
+         "links": [imp("a", "store_Store", "imports", "a.py"),
+                   imp("a", "json", "imports", "a.py"),
+                   imp("b", "legacy_store", "imports", "b.py")]},
+        Path("."),
+    )
+
+
+@pytest.mark.parametrize(
+    ("target", "expected"),
+    [("store.py", ["a.py:1"]), ("store", ["a.py:1"]), ("legacy.py", ["b.py:1"]),
+     ("json", ["a.py:1"])],
+)
+def test_importers_ignores_a_symbol_named_like_the_file(target, expected):
+    out, err = io.StringIO(), io.StringIO()
+    assert terse.cmd_importers(_label_clash_graph(), target, out, err) == terse.EXIT_OK
+    assert out.getvalue().split() == expected
+
+
+def test_importers_bare_target_with_a_dotted_stem():
+    # `foo.test` is the stem of foo.test.ts, not a file name with an extension.
+    graph = terse.TerseGraph(
+        {"nodes": [{"id": "ft", "label": "foo.test.ts", "source_file": "foo.test.ts",
+                    "source_location": "L1", "file_type": "code"},
+                   {"id": "x", "label": "x.ts", "source_file": "x.ts",
+                    "source_location": "L1", "file_type": "code"}],
+         "links": [{"source": "x", "target": "ft", "relation": "imports_from",
+                    "source_file": "x.ts", "source_location": "L1"}]},
+        Path("."),
+    )
+    for target in ("foo.test", "foo.test.ts"):
+        out, err = io.StringIO(), io.StringIO()
+        assert terse.cmd_importers(graph, target, out, err) == terse.EXIT_OK, target
+        assert out.getvalue().split() == ["x.ts:1"]
+
+
+def test_importers_exact_file_name_wins_over_a_longer_name_with_that_stem():
+    # `config.py` names config.py, not config.py.json (whose stem is config.py).
+    def node(nid, sf):
+        return {"id": nid, "label": sf, "source_file": sf,
+                "source_location": "L1", "file_type": "code"}
+
+    def imp(src, tgt, sf):
+        return {"source": src, "target": tgt, "relation": "imports_from",
+                "source_file": sf, "source_location": "L1"}
+    graph = terse.TerseGraph(
+        {"nodes": [node("c", "config.py"), node("cj", "config.py.json"),
+                   node("a", "a.py"), node("b", "b.ts")],
+         "links": [imp("a", "c", "a.py"), imp("b", "cj", "b.ts")]},
+        Path("."),
+    )
+    out, err = io.StringIO(), io.StringIO()
+    assert terse.cmd_importers(graph, "config.py", out, err) == terse.EXIT_OK
+    assert out.getvalue().split() == ["a.py:1"]
