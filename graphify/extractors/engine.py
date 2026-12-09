@@ -4153,6 +4153,21 @@ def _python_is_property(func_node, source: bytes) -> bool:
     return False
 
 
+def _python_is_overload(func_node, source: bytes) -> bool:
+    """`@overload` / `@typing.overload` / `@t.overload`: a stub Python discards."""
+    parent = func_node.parent
+    if parent is None or parent.type != "decorated_definition":
+        return False
+    for dec in parent.children:
+        if dec.type != "decorator":
+            continue
+        expr = next(iter(dec.named_children), None)
+        text = _read_text(expr, source) if expr is not None else ""
+        if text == "overload" or text.endswith(".overload"):
+            return True
+    return False
+
+
 def _same_node(a, b) -> bool:
     # tree-sitter hands out a new wrapper per access: compare spans, not identity
     return a is not None and b is not None and (a.start_byte, a.end_byte, a.type) == (b.start_byte, b.end_byte, b.type)
@@ -10995,6 +11010,8 @@ def _extract_generic(
     python_underscore_groups: dict[str, set[str]] = {}
     if config.ts_module == "tree_sitter_python":
         python_underscore_groups = _python_pre_scan_underscore_collisions(root, source, stem)
+    # Callable ids an `@overload` stub claimed first; the implementation moves them.
+    python_overload_stub_nids: set[str] = set()
     lua_field_groups: dict[str, set[str]] = {}
     if config.ts_module == "tree_sitter_lua":
         lua_field_groups = _lua_pre_scan_field_collisions(root, source, stem)
@@ -13304,6 +13321,16 @@ def _extract_generic(
                                          f"{func_name}()", line)
                 add_edge(file_nid, func_nid, "contains", line)
             callable_def_nids.add(func_nid)  # function / method def is callable
+            if config.ts_module == "tree_sitter_python":
+                # `@overload` stubs mint the implementation's id, so the first stub
+                # claimed the node and it pointed at a body that never runs. Python
+                # keeps the undecorated `def` that follows: move the node there.
+                # Overloads with no implementation (a Protocol, TYPE_CHECKING) stay.
+                if _python_is_overload(node, source):
+                    python_overload_stub_nids.add(func_nid)
+                elif func_nid in python_overload_stub_nids:
+                    python_overload_stub_nids.discard(func_nid)
+                    next(n for n in nodes if n["id"] == func_nid)["source_location"] = f"L{line}"
             if config.ts_module == "tree_sitter_cpp" and (parent_class_nid or "::" in func_name):
                 qualified = _cpp_qualified_name(node, func_name, source)
                 cpp_qualified_names[func_nid] = (

@@ -930,6 +930,13 @@ def _incremental_partners(
     barrel = _js_barrel_importers(
         widened, deleted, code_files, nodes, edges, identity, exclude,
     )
+    # A file the chain adds after the collision pass needs its own collision
+    # partners, or it is re-extracted alone and loses the salt a full build gives.
+    later = [*deleted_importers, *added_importers, *shadowed, *py_shadowed, *barrel]
+    if later:
+        collision += _id_collision_partners(
+            widened + barrel, deleted, code_files, nodes, identity, root, exclude, edges,
+        )
     seen = {Path(os.path.abspath(p)).as_posix() for p in targets}
     out: list[Path] = []
     for p in (*collision, *deleted_importers, *added_importers, *shadowed, *py_shadowed, *barrel):
@@ -1546,6 +1553,18 @@ def _reconcile_markdown_links(
     from graphify.extractors.markdown import extract_markdown
     from graphify.markdown_resolution import MARKDOWN_MENTION_SUFFIXES, _is_file_node
 
+    markdown_files = code_files if full_rebuild else extract_targets
+    markdown_files = [
+        path
+        for path in markdown_files
+        if path.suffix.lower() in MARKDOWN_MENTION_SUFFIXES
+    ]
+    if not markdown_files:
+        # Nothing was parsed, so every edge passes _keep_edge on its
+        # "owner not in parsed_sources" check and no edge is added. Skip the
+        # whole-graph indexes below.
+        return preserved_edges
+
     all_nodes = result.get("nodes", []) + preserved_nodes
     nodes_by_id = {node["id"]: node for node in all_nodes if node.get("id")}
     nodes_by_source: dict[str, list[dict]] = {}
@@ -1573,12 +1592,6 @@ def _reconcile_markdown_links(
         else:
             representatives[source_file] = None
 
-    markdown_files = code_files if full_rebuild else extract_targets
-    markdown_files = [
-        path
-        for path in markdown_files
-        if path.suffix.lower() in MARKDOWN_MENTION_SUFFIXES
-    ]
     parsed_sources: set[str] = set()
     authored_links: set[tuple[str, str]] = set()
     authored_raw_pairs: set[frozenset[str]] = set()
@@ -1862,22 +1875,19 @@ def _reconcile_existing_graph(
     if not existing_graph.exists():
         return result, existing_graph_data
 
-    # Fail-closed load (#2251): reuse build._load_existing_graph, which raises
+    # Fail-closed load (#2251): build._read_existing_graph_json raises
     # ValueError when the file exceeds the size cap and RuntimeError when it
     # exists but cannot be parsed. Those failures must PROPAGATE to the caller
     # — swallowing them here left existing_graph_data == {}, which _check_shrink
     # reads as "no baseline, write allowed", so the hook overwrote a graph it
     # merely failed to READ. A missing file (None) keeps first-build behavior:
     # reconcile proceeds with an empty baseline and the write is allowed.
-    from graphify.build import _load_existing_graph
-    if _load_existing_graph(existing_graph) is None:
+    # Reconcile needs the full dict (hyperedges, per-node community for
+    # _node_community_map, topology compare), so parse it once here.
+    from graphify.build import _read_existing_graph_json
+    existing = _read_existing_graph_json(existing_graph)
+    if existing is None:
         return result, existing_graph_data
-    # Cap + parse validated above. Reload as the full dict — reconcile needs
-    # top-level keys (hyperedges, per-node community for _node_community_map,
-    # topology compare) the (nodes, edges, hyperedges) tuple does not carry.
-    # A failure here (e.g. a race rewriting the file) still propagates,
-    # staying fail-closed.
-    existing = json.loads(existing_graph.read_text(encoding="utf-8"))
     existing_graph_data = existing
 
     # Backfill tier provenance on legacy items (#2334), mirroring
@@ -3812,11 +3822,15 @@ def _rebuild_code_inner(
                 # deleted/re-extracted file's edges can never resurrect. Import
                 # edges come too: a TS field inherited from an unchanged file is
                 # typed by that file's imports, as in a full build.
+                # Go `embeds` edges and type-set constraints complete an unchanged
+                # interface's method set, which interface dispatch matches against.
                 for edge in ctx_graph.get("links", ctx_graph.get("edges", [])):
                     if edge.get("relation") not in (
-                        "contains", "method", "inherits", "imports", "imports_from"
+                        "contains", "method", "inherits", "imports", "imports_from",
+                        "embeds",
                     ):
-                        if not (edge.get("relation") == "references" and edge.get("context") == "return_type"):
+                        if not (edge.get("relation") == "references"
+                                and edge.get("context") in ("return_type", "type_constraint")):
                             continue
                     if not _is_ast_tier(edge):
                         continue
@@ -3838,8 +3852,8 @@ def _rebuild_code_inner(
                         context_edge["_cpp_include_proof"] = True
                     if edge.get("relation") == "imports" and isinstance(edge.get("source_location"), str):
                         context_edge["source_location"] = edge["source_location"]
-                    if edge.get("context") == "return_type":
-                        context_edge["context"] = "return_type"
+                    if edge.get("context") in ("return_type", "type_constraint"):
+                        context_edge["context"] = edge["context"]
                     edge_metadata = edge.get("metadata")
                     if (
                         isinstance(edge_metadata, dict)
@@ -4238,8 +4252,9 @@ def _rebuild_code_inner(
         # hub-fill below renames it, deterministically and correct-by-construction.
         # Without this, an incremental `graphify update` launders stale names into
         # labels.json as though they were current (#label-stale).
-        from graphify.cluster import community_member_sigs, label_still_applies
+        from graphify.cluster import community_member_sigs, label_still_applies, members_by_community
         cur_sigs = community_member_sigs(communities)
+        previous_members = members_by_community(previous_node_community)
         saved_sigs: dict[int, str] = {}
         if sig_file.exists():
             try:
@@ -4261,6 +4276,7 @@ def _rebuild_code_inner(
                     previous_node_community,
                     saved_sigs.get(cid),
                     cur_sigs.get(cid),
+                    previous_members,
                 )
             }
         elif len(raw) != len(communities):
@@ -4277,6 +4293,7 @@ def _rebuild_code_inner(
                     previous_node_community,
                     None,
                     None,
+                    previous_members,
                 )
             }
         else:

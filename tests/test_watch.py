@@ -3911,6 +3911,40 @@ def test_rebuild_readable_graph_still_preserves_semantic_nodes(tmp_path):
     ), "semantic link must survive an incremental rebuild"
 
 
+def test_reconcile_parses_existing_graph_once(tmp_path, monkeypatch):
+    """Reconcile reads graph.json once, not once to validate and again to use."""
+    from graphify.watch import _reconcile_existing_graph
+
+    corpus = tmp_path / "corpus"
+    graph_path = _seed_graph_with_semantic_layer(corpus)
+    reads = []
+    real_read_text = Path.read_text
+
+    def counting_read_text(self, *args, **kwargs):
+        if self == graph_path:
+            reads.append(self)
+        return real_read_text(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", counting_read_text)
+    out = corpus / "graphify-out"
+    _, existing = _reconcile_existing_graph(
+        graph_path,
+        {"nodes": [], "edges": []},
+        out=out,
+        project_root=corpus,
+        watch_root=corpus,
+        code_files=[corpus / "a.py"],
+        extract_targets=[corpus / "a.py"],
+        full_rebuild=False,
+        deleted_paths=set(),
+        deleted_source_identities=set(),
+        is_ignored_always=lambda _path: False,
+        is_ignored_full=lambda _path: False,
+    )
+    assert {"notes_doc", "notes_concept"} <= {n["id"] for n in existing["nodes"]}
+    assert len(reads) == 1
+
+
 # --- #2342: `graphify update` rebuild must inherit the on-disk directed flag ---
 
 def test_rebuild_code_inherits_directed_flag_clustered(tmp_path):
@@ -6282,3 +6316,42 @@ def test_incremental_update_keeps_unresolved_placeholder_after_delete(
     ) == sorted(
         (e["source"], e["target"], e["relation"]) for e in full["links"]
     )
+
+
+def test_markdown_reconcile_code_only_update_keeps_links(tmp_path):
+    """A code-only incremental update leaves reconciled Markdown links as they were."""
+    corpus, graph_path = _markdown_reconcile_fixture(
+        tmp_path,
+        {
+            "a.md": "[link](b.md)\n",
+            "b.md": "target\n",
+            "util.py": "def helper():\n    return 1\n",
+        },
+        [_semantic_doc("b_sem", "b.md")],
+        [],
+    )
+    assert _rebuild_code(corpus, no_cluster=True, acquire_lock=False) is True
+    before = json.loads(graph_path.read_text(encoding="utf-8"))["links"]
+    assert any(
+        {edge["source"], edge["target"]} == {"a", "b_sem"}
+        for edge in before
+        if edge.get("relation") == "references"
+    )
+
+    (corpus / "util.py").write_text("def helper():\n    return 2\n", encoding="utf-8")
+    assert _rebuild_code(
+        corpus,
+        changed_paths=[corpus / "util.py"],
+        no_cluster=True,
+        acquire_lock=False,
+    ) is True
+    after = json.loads(graph_path.read_text(encoding="utf-8"))["links"]
+
+    def _refs(links):
+        return sorted(
+            json.dumps(edge, sort_keys=True)
+            for edge in links
+            if edge.get("relation") == "references"
+        )
+
+    assert _refs(after) == _refs(before)
