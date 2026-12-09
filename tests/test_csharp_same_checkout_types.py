@@ -28,8 +28,8 @@ _FILES = {
 }
 
 
-def _extract(tmp_path: Path, roots: list[str]):
-    names = []
+def _extract(tmp_path: Path, roots: list[str], extra: list[Path] = ()):
+    names = list(extra)
     for root in roots:
         for rel, body in _FILES.items():
             p = tmp_path / root / rel
@@ -80,3 +80,18 @@ def test_single_checkout_still_resolves(tmp_path):
     own = _ithing(result, "app")
     assert _targets(result, "implements", "app") == {own}
     assert _targets(result, "references", "app") == {own}
+
+
+def test_unrelated_folder_binds_to_the_canonical_copy(tmp_path):
+    # Nothing nearer decides for a folder outside both copies, so the
+    # canonical clone (``app``, not ``app-feature``) is the default.
+    web = tmp_path / "web" / "Startup.cs"
+    web.parent.mkdir(parents=True)
+    web.write_text(
+        "using Acme.Core;\n"
+        "namespace Acme.Web;\n"
+        "public class Startup { private readonly IThing _thing;\n"
+        "  public Startup(IThing thing) { _thing = thing; } }\n"
+    )
+    result = _extract(tmp_path, ["app", "app-feature"], extra=[Path("web/Startup.cs")])
+    assert _targets(result, "references", "web") == {_ithing(result, "app")}

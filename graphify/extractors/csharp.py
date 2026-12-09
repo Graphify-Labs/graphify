@@ -48,14 +48,29 @@ def is_csharp_explicit_interface_node(node: dict) -> bool:
     )
 
 
+def _definition_sort_key(node: dict) -> tuple:
+    """Deterministic order for duplicate definitions, compared by path segment.
+
+    Comparing whole segments puts ``repo/...`` before ``repo-feature/...``
+    (a plain string compare puts ``-`` before ``/``), so when nothing nearer
+    decides, a reference from an unrelated folder binds to the canonical
+    checkout rather than to a worktree twin.
+    """
+    return (
+        str(node.get("source_file") or "").replace("\\", "/").split("/"),
+        str(node.get("source_location") or ""),
+        str(node.get("id") or ""),
+    )
+
+
 def _build_csharp_type_def_candidates(
     all_nodes: list[dict],
     all_edges: list[dict] | None = None,
 ) -> dict[tuple[str, str], list[tuple[str, str]]]:
     """Return ``(namespace, name) -> [(node_id, source_file), ...]`` C# type definitions.
 
-    Candidates are sorted by source file, so element 0 is the deterministic
-    default. A scan root can hold the same checkout twice (a repo and its
+    Candidates are sorted by source path segments, so element 0 is the
+    deterministic default. A scan root can hold the same checkout twice (a repo and its
     worktree), giving a key several candidates.
     """
     non_type_ids: set[str] = set()
@@ -107,14 +122,7 @@ def _build_csharp_type_def_candidates(
     return {
         key: [
             (node["id"], str(node.get("source_file") or ""))
-            for node in sorted(
-                nodes,
-                key=lambda node: (
-                    str(node.get("source_file") or ""),
-                    str(node.get("source_location") or ""),
-                    str(node.get("id") or ""),
-                ),
-            )
+            for node in sorted(nodes, key=_definition_sort_key)
         ]
         for key, nodes in candidates.items()
     }
@@ -179,14 +187,7 @@ def _resolve_cross_file_csharp_imports(
     _ = (per_file, paths)
     namespace_id_by_label: dict[str, str] = {}
     namespace_candidates: dict[str, list[tuple[str, str]]] = {}
-    for node in sorted(
-        all_nodes,
-        key=lambda node: (
-            str(node.get("source_file") or ""),
-            str(node.get("source_location") or ""),
-            str(node.get("id") or ""),
-        ),
-    ):
+    for node in sorted(all_nodes, key=_definition_sort_key):
         if node.get("type") != "namespace":
             continue
         label = node.get("label")
