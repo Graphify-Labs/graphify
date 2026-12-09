@@ -418,6 +418,26 @@ def _csharp_pick_overload(overloads: list[dict], argc: int | None) -> dict | Non
     return fits[0] if len(fits) == 1 else None
 
 
+def _first_fitting_overload(overloads: list[dict], argc: int | None) -> dict | None:
+    """The first of ``overloads`` a call with ``argc`` arguments fits, or None.
+
+    The fallback when ``_csharp_pick_overload`` cannot decide: the first
+    declared overload stands for the name, but never one whose parameter count
+    cannot take the call. ``build(a, b)`` against ``build(A)`` /
+    ``build(A, B)`` / ``build(A, C)`` binds ``build(A, B)``, not ``build(A)``
+    (#5920). ``overloads`` must be in declaration order.
+    """
+    if argc is None:
+        return None
+    for n in overloads:
+        meta = n.get("metadata") or {}
+        arity = meta.get("arity")
+        if (isinstance(arity, int) and meta.get("min_arity", arity) <= argc
+                and (argc <= arity or meta.get("variadic"))):
+            return n
+    return None
+
+
 def _csharp_pre_scan_name_collisions(
     root_node, source: bytes, stem: str
 ) -> tuple[dict[str, set[str]], dict[str, set[str]], set[str]]:
@@ -14827,13 +14847,13 @@ def _extract_generic(
                 # call still goes to raw_calls for cross-file resolution, which
                 # skips source-less candidates on its own (#3888).
                 # C#: the name found one overload; the argument count picks
-                # the one this call means, else the first declared (#4584).
+                # the one this call means, else the first declared that fits
+                # it (#4584, #5920).
                 if tgt_nid in csharp_overload_peers:
                     peers = csharp_overload_peers[tgt_nid]
-                    picked = _csharp_pick_overload(
-                        peers,
-                        _java_argc(node) if config.ts_module == "tree_sitter_java" else _csharp_argc(node),
-                    )
+                    call_argc = _java_argc(node) if config.ts_module == "tree_sitter_java" else _csharp_argc(node)
+                    picked = (_csharp_pick_overload(peers, call_argc)
+                              or _first_fitting_overload(peers, call_argc))
                     tgt_nid = (picked or peers[0])["id"]
                 if (config.ts_module == "tree_sitter_c_sharp"
                         and node.type == "object_creation_expression" and callee_name):
