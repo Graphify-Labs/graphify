@@ -843,6 +843,8 @@ def _java_receiver_chain(node, source: bytes, depth: int = 0) -> list | None:
         return [t]
     if t == "identifier":
         return ["name", _read_text(node, source)]
+    if t == "scoped_type_identifier":  # `demo.Box<String>::open`
+        return ["type", _read_text(node, source)]
     if t == "field_access":
         owner, field = node.child_by_field_name("object"), node.child_by_field_name("field")
         if owner is not None and owner.type == "this" and field is not None:
@@ -869,6 +871,47 @@ def _java_receiver_chain(node, source: bytes, depth: int = 0) -> list | None:
         # the next step from this call's declared return type (#5251).
         return ["call", _read_text(name_node, source), inner, _java_argc(node)]
     return None
+
+
+def _java_member_receiver(receiver, source: bytes) -> tuple[str | None, bool, list | None]:
+    """``(name, is_this_field, chain)`` of a Java member call's receiver: a plain
+    name, `this`, `super` or `this.field`, else the chain that types it."""
+    if receiver.type in ("identifier", "type_identifier"):
+        return _read_text(receiver, source), False, None
+    if receiver.type in ("this", "super"):
+        return receiver.type, False, None
+    if receiver.type == "field_access":
+        owner = receiver.child_by_field_name("object")
+        field = receiver.child_by_field_name("field")
+        if owner is not None and owner.type == "this" and field is not None:
+            return f"this.{_read_text(field, source)}", True, None
+    # `Service.INSTANCE.get()` — typed from the static field, not as a bare `get()`.
+    return None, False, _java_receiver_chain(receiver, source)
+
+
+def _java_method_reference(node, source: bytes) -> tuple | None:
+    """``(receiver node, method name)`` of `svc::run`, or None for `Type::new`."""
+    parts = [c for c in node.named_children if c.type not in ("line_comment", "block_comment")]
+    if len(parts) < 2 or parts[-1].type != "identifier":
+        return None
+    receiver = parts[0]
+    if receiver.type == "generic_type":  # `Box<String>::get` names a method of `Box`
+        receiver = receiver.named_children[0]
+    return receiver, _read_text(parts[-1], source)
+
+
+def _java_dotted_name(node, source: bytes) -> str | None:
+    """`demo.Svc` when a `field_access` is only names, which a type can also be."""
+    parts: list[str] = []
+    while node.type == "field_access":
+        owner, field = node.child_by_field_name("object"), node.child_by_field_name("field")
+        if owner is None or field is None or field.type != "identifier":
+            return None
+        parts.append(_read_text(field, source))
+        node = owner
+    if not parts or node.type != "identifier":
+        return None
+    return ".".join([_read_text(node, source), *reversed(parts)])
 
 
 def _java_type_chain_leaf(
@@ -13593,6 +13636,36 @@ def _extract_generic(
         "function_declaration", "generator_function_declaration",
         "generator_function")
 
+    def _java_stamp_receiver(rc_entry: dict, caller_nid: str, is_this_field: bool,
+                             receiver_chain: list | None, receiver_types,
+                             extra_locals: frozenset[str]) -> None:
+        """Record on a Java raw call what types its receiver, for the resolver."""
+        member_receiver = rc_entry["receiver"]
+        field_names = set(_fields_up_chain(
+            _java_field_name_tables, method_owner.get(caller_nid, caller_nid),
+        )) - extra_locals
+        if member_receiver and (is_this_field or member_receiver in field_names):
+            rc_entry["receiver_field"] = member_receiver.removeprefix("this.")
+        receiver_type = (receiver_types or {}).get(member_receiver or "")
+        if receiver_type:
+            rc_entry["receiver_type"] = receiver_type
+        elif (rc_entry["is_member_call"] and member_receiver
+                and member_receiver.isidentifier()
+                and member_receiver not in java_bound_names.get(caller_nid, ())):
+            # Not a local, a parameter or a field of the class
+            # here: a field it inherits from another file, whose
+            # type only the resolver can see.
+            rc_entry["receiver_unbound"] = True
+        if receiver_chain:
+            chain = _java_type_chain_leaf(
+                receiver_chain,
+                receiver_types if isinstance(receiver_types, dict) else {},
+                java_bound_names.get(caller_nid),
+                field_names,
+            )
+            if chain:
+                rc_entry["java_receiver_chain"] = chain
+
     def walk_calls(
         node,
         caller_nid: str,
@@ -14181,22 +14254,9 @@ def _extract_generic(
                     receiver = node.child_by_field_name("object")
                     if receiver is not None:
                         is_member_call = True
-                        if receiver.type == "identifier":
-                            member_receiver = _read_text(receiver, source)
-                        elif receiver.type in ("this", "super"):
-                            member_receiver = receiver.type
-                        elif receiver.type == "field_access":
-                            owner = receiver.child_by_field_name("object")
-                            field = receiver.child_by_field_name("field")
-                            if owner is not None and owner.type == "this" and field is not None:
-                                member_receiver = f"this.{_read_text(field, source)}"
-                                is_this_field_call = True
-                            else:
-                                # `Service.INSTANCE.get()` — typed from the
-                                # static field, not as a bare `get()`.
-                                java_receiver_chain = _java_receiver_chain(receiver, source)
-                        else:
-                            java_receiver_chain = _java_receiver_chain(receiver, source)
+                        member_receiver, is_this_field_call, java_receiver_chain = (
+                            _java_member_receiver(receiver, source)
+                        )
             elif config.ts_module == "tree_sitter_ruby":
                 # Ruby's `call` node carries `receiver` and `method` as direct
                 # fields (no intermediate accessor node), so the generic accessor
@@ -14901,30 +14961,10 @@ def _extract_generic(
                             java_argc = _java_argc(node)
                             if java_argc is not None:
                                 rc_entry["arity"] = java_argc
-                            field_names = set(_fields_up_chain(
-                                _java_field_name_tables, method_owner.get(caller_nid, caller_nid),
-                            )) - extra_locals
-                            if member_receiver and (is_this_field_call or member_receiver in field_names):
-                                rc_entry["receiver_field"] = member_receiver.removeprefix("this.")
-                            receiver_type = (receiver_types or {}).get(member_receiver or "")
-                            if receiver_type:
-                                rc_entry["receiver_type"] = receiver_type
-                            elif (is_member_call and member_receiver
-                                    and member_receiver.isidentifier()
-                                    and member_receiver not in java_bound_names.get(caller_nid, ())):
-                                # Not a local, a parameter or a field of the class
-                                # here: a field it inherits from another file, whose
-                                # type only the resolver can see.
-                                rc_entry["receiver_unbound"] = True
-                            if java_receiver_chain:
-                                chain = _java_type_chain_leaf(
-                                    java_receiver_chain,
-                                    receiver_types if isinstance(receiver_types, dict) else {},
-                                    java_bound_names.get(caller_nid),
-                                    field_names,
-                                )
-                                if chain:
-                                    rc_entry["java_receiver_chain"] = chain
+                            _java_stamp_receiver(
+                                rc_entry, caller_nid, is_this_field_call,
+                                java_receiver_chain, receiver_types, extra_locals,
+                            )
                         # Kotlin fully-qualified call (#2550): the dotted prefix +
                         # lang tag let _resolve_kotlin_qualified_calls claim it.
                         if kotlin_qualified_prefix:
@@ -15114,6 +15154,38 @@ def _extract_generic(
                             "source_location": f"L{line}",
                             "weight": 1.0,
                         })
+
+        # Java method reference (`this::run`, `svc::build`): the method is handed
+        # over to be called later, so it is an `indirect_call` like a callback
+        # passed by name. Always left to _resolve_java_member_calls, which types
+        # the receiver as it does for `svc.build()` (#5920).
+        if config.ts_module == "tree_sitter_java" and node.type == "method_reference":
+            reference = _java_method_reference(node, source)
+            if reference is not None:
+                ref_receiver, is_this_field, ref_chain = _java_member_receiver(reference[0], source)
+                rc_entry = {
+                    "caller_nid": caller_nid,
+                    "callee": reference[1],
+                    "is_member_call": True,
+                    "indirect": True,
+                    "context": "method_reference",
+                    "source_file": str_path,
+                    "source_location": f"L{node.start_point[0] + 1}",
+                    "receiver": ref_receiver,
+                    "lang": "java",
+                }
+                _java_stamp_receiver(
+                    rc_entry, caller_nid, is_this_field, ref_chain, receiver_types, extra_locals,
+                )
+                # `demo.Svc::stat` parses like a field read. It can name a type
+                # unless a local, parameter or field has its first name.
+                dotted = _java_dotted_name(reference[0], source)
+                if dotted:
+                    head = dotted.split(".", 1)[0]
+                    if (head not in extra_locals and head not in (receiver_types or {})
+                            and head not in java_bound_names.get(caller_nid, ())):
+                        rc_entry["java_qualified_type"] = dotted
+                raw_calls.append(rc_entry)
 
         # Dispatch tables (#1566): a function listed as a value in a dict/list/set/
         # tuple literal inside this body is an indirect dependency of the enclosing

@@ -281,6 +281,9 @@ inherited types stay unlinked. Qualified type paths bind their lexical prefix
 before following member types, without falling back to an unrelated owner.
 Inherited field types, including static-field chains, resolve in their declaring
 type's package/import and lexical context rather than the calling subclass's.
+A Java method reference (`svc::run`, `this::run`, `Type::run`) types its receiver
+the same way and links as an INFERRED `indirect_call`; `Type::new`, an overloaded
+name, and a reference outside a method or constructor body get no edge.
 C# passes the complete declared receiver name to
 its namespace/alias/nested-type resolver, honoring lexical shadowing before
 absolute namespace matches. Qualified member-type lookup includes resolved
