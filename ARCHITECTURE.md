@@ -230,6 +230,11 @@ bypasses the per-file AST cache for these caller formats. When only the target
 changes, use `graphify extract <root> --force` to refresh an unchanged caller's
 persisted call edges.
 
+A TS/JS static call that names its class in source, such as `Repo.save()`,
+resolves as `EXTRACTED` to the class's own method when the caller's file sees
+the class. It does not need a type annotation or typed field anywhere in the
+corpus, so plain JavaScript resolves it too.
+
 TypeScript also resolves a call through a local `const` initialized from one
 property of an explicitly typed parameter, including calls inside a closure.
 The parameter's annotation can be an object literal or a non-generic object
@@ -276,13 +281,18 @@ inherited types stay unlinked. Qualified type paths bind their lexical prefix
 before following member types, without falling back to an unrelated owner.
 Inherited field types, including static-field chains, resolve in their declaring
 type's package/import and lexical context rather than the calling subclass's.
+A Java method reference (`svc::run`, `this::run`, `Type::run`) types its receiver
+the same way and links as an INFERRED `indirect_call`; `Type::new`, an overloaded
+name, and a reference outside a method or constructor body get no edge.
 C# passes the complete declared receiver name to
 its namespace/alias/nested-type resolver, honoring lexical shadowing before
 absolute namespace matches. Qualified member-type lookup includes resolved
 base classes, with directly declared nested types hiding inherited candidates.
 Kotlin declarations persist their package as namespace metadata so explicit
 singleton imports also resolve against unchanged files; import aliases constrain
-only their local binding name. Swift preserves qualified nested receiver names
+only their local binding name. An unqualified Kotlin function reference (`::isOk`)
+links as an INFERRED `indirect_call`; a qualified one (`svc::run`) gets no edge.
+Swift preserves qualified nested receiver names
 in static calls and parameter/property annotations and resolves names in
 the caller's lexical type scopes before module-level definitions; an unrelated
 nested declaration does not shadow a top-level type. Qualified constructor
@@ -601,6 +611,12 @@ spelling. Local shadowing, other module bindings, conditional assignments and
 dynamic namespace mutation leave these calls unresolved. Qualified constructors
 and decorated classes are not inferred by this pass. Edges remain `INFERRED`;
 AST cache schema 37 retires Python entries without the instance marker.
+
+A Python method called on a fresh instance, `Cls().m()` or `mod.Cls().m()`,
+is typed by the class its constructor names, as `obj = Cls(); obj.m()` is. The
+class must be unique, visible from the caller's file and own `m`. A factory or
+alternate constructor (`make().m()`, `Cls.from_url().m()`) names no class and
+stays unresolved. Edges are `INFERRED`.
 
 C# partial types merge across files by their path inside the namespace,
 enclosing types first and each with its arity (`` Outer`1.Inner ``), within one

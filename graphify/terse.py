@@ -103,11 +103,13 @@ class TerseGraph:
     # the truth, mirroring the rest of the codebase) --
     @staticmethod
     def edge_src(e: dict) -> str:
-        return str(e.get("_src", e.get("source")))
+        raw = e.get("_src")
+        return str(e.get("source") if raw in (None, "") else raw)
 
     @staticmethod
     def edge_tgt(e: dict) -> str:
-        return str(e.get("_tgt", e.get("target")))
+        raw = e.get("_tgt")
+        return str(e.get("target") if raw in (None, "") else raw)
 
     def source_line(self, source_file: str, line: int | None) -> str:
         """The stripped text of ``source_file`` at 1-indexed ``line``, or ``""``."""
@@ -417,23 +419,26 @@ def _resolve_one(graph: TerseGraph, name: str, out, err) -> "dict | int":
     return nodes[0]
 
 
-def _caller_rows(graph: TerseGraph, target_id: str) -> list[tuple[str, int | None, str]]:
-    """(file, line, caller_label) for every call site into ``target_id``."""
-    rows: list[tuple[str, int | None, str]] = []
-    seen: set[tuple[str, int | None, str]] = set()
+def _caller_rows(
+    graph: TerseGraph, target_id: str
+) -> list[tuple[str, int | None, str, str]]:
+    """(file, line, caller_label, caller_id) for every call site into ``target_id``."""
+    rows: list[tuple[str, int | None, str, str]] = []
+    seen: set[tuple[str, int | None, str, str]] = set()
     for e in graph.links:
         if e.get("relation") not in CALL_RELATIONS:
             continue
         if graph.edge_tgt(e) != target_id:
             continue
-        caller = graph.nodes.get(graph.edge_src(e), {})
-        caller_label = str(caller.get("label") or graph.edge_src(e))
+        caller_id = graph.edge_src(e)
+        caller = graph.nodes.get(caller_id, {})
+        caller_label = str(caller.get("label") or caller_id)
         for f, ln in _edge_sites(e):
-            key = (f, ln, caller_label)
+            key = (f, ln, caller_label, caller_id)
             if key not in seen:
                 seen.add(key)
                 rows.append(key)
-    rows.sort(key=lambda r: (r[0], r[1] or 0, r[2]))
+    rows.sort(key=lambda r: (r[0], r[1] or 0, r[2], r[3]))
     return rows
 
 
@@ -450,22 +455,14 @@ def cmd_callers(graph: TerseGraph, name: str, depth: int, out, err) -> int:
 
     def walk(tid: str, level: int):
         rows = _caller_rows(graph, tid)
-        for f, ln, caller_label in rows:
+        for f, ln, caller_label, caller_id in rows:
             loc = f"{f}:{ln}" if ln else f
             print(f"{'  ' * level}{loc}  {caller_label}", file=out)
             if level == 0 and ln:
                 graph_sites.add((f, ln))
-            if level + 1 < depth:
-                # Recurse into the caller symbol (callers-of-callers).
-                for e in graph.links:
-                    if (
-                        e.get("relation") in CALL_RELATIONS
-                        and graph.edge_tgt(e) == tid
-                    ):
-                        src = graph.edge_src(e)
-                        if src not in visited:
-                            visited.add(src)
-                            walk(src, level + 1)
+            if level + 1 < depth and caller_id not in visited:
+                visited.add(caller_id)
+                walk(caller_id, level + 1)
 
     walk(target_id, 0)
 
@@ -567,12 +564,19 @@ def cmd_chain(graph: TerseGraph, from_name: str, to_name: str, out, err) -> int:
         seen.add(sid)
         q.append(sid)
     found: str | None = None
+    # The edge that closes a cycle back onto a start that is also a goal
+    # (`chain f f` for a recursive f, or f -> g -> f): the start is already
+    # `seen`, so the plain BFS step below would never reach it again.
+    closing: "tuple[str, dict] | None" = None
     while q:
         cur = q.popleft()
         if cur in goal_ids and cur not in start_ids:
             found = cur
             break
         for nxt, edge in sorted(adj.get(cur, []), key=lambda t: t[0]):
+            if nxt in start_ids and nxt in goal_ids:
+                found, closing = nxt, (cur, edge)
+                break
             if nxt not in seen:
                 seen.add(nxt)
                 prev[nxt] = (cur, edge)
@@ -591,6 +595,9 @@ def cmd_chain(graph: TerseGraph, from_name: str, to_name: str, out, err) -> int:
     # Reconstruct the edge path.
     edges_path: list[dict] = []
     cur = found
+    if closing is not None:
+        cur, last_edge = closing
+        edges_path.append(last_edge)
     while cur in prev:
         parent, edge = prev[cur]
         edges_path.append(edge)
@@ -612,24 +619,58 @@ def cmd_chain(graph: TerseGraph, from_name: str, to_name: str, out, err) -> int:
     return EXIT_OK
 
 
+_MODULE_NAME_RE = re.compile(r"[A-Za-z_][\w]*(?:\.[A-Za-z_][\w]*)*")
+
+
+def _module_file_ids(graph: TerseGraph, target: str) -> set[str]:
+    """Nodes of the file a dotted module name (``pkg.store``, ``com.acme.Util``)
+    names: ``pkg/store.<ext>`` or the package's ``pkg/store/__init__.<ext>``,
+    matched on whole path components from the end of ``source_file``."""
+    if not _MODULE_NAME_RE.fullmatch(target):
+        return set()
+    mod = target.replace(".", "/")
+    ids: set[str] = set()
+    for nid, n in graph.nodes.items():
+        sf = str(n.get("source_file") or "").replace("\\", "/")
+        p = PurePosixPath(sf)
+        stem = str(p.with_suffix("")) if p.suffix else sf
+        if p.stem == "__init__":
+            stem = str(p.parent)
+        if stem == mod or stem.endswith("/" + mod):
+            ids.add(nid)
+    return ids
+
+
 def cmd_importers(graph: TerseGraph, target: str, out, err) -> int:
-    # Match the imported file/module node(s): by id, label, label stem, or
-    # source_file basename/stem.
+    # Match the imported file/module node(s). A node of a source file matches by
+    # that file's name or stem (`store`, `store.py`, `foo.test` for foo.test.ts),
+    # never by its own label: a class or Markdown heading named
+    # `store` elsewhere is not the module `store.py`, and matching it reported
+    # that other file's importers. A node with no source_file (an external or
+    # unresolved module such as `react`) matches by label, and any node by id.
     bn = _basename(target)
     wanted = {target, bn, bn.rsplit(".", 1)[0]}
+    # A file named exactly like the target wins over files that only have it as
+    # their stem (`config.py` is not config.py.json).
     target_ids: set[str] = set()
+    exact_ids: set[str] = set()
+    stem_ids: set[str] = set()
     for nid, n in graph.nodes.items():
         label = str(n.get("label") or "")
         sf = str(n.get("source_file") or "")
-        cands = {
-            nid,
-            label,
-            label.rsplit(".", 1)[0],
-            _basename(sf),
-            _basename(sf).rsplit(".", 1)[0],
-        }
-        if cands & wanted:
+        if nid == target:
             target_ids.add(nid)
+        elif sf:
+            bsf = _basename(sf)
+            if bsf == bn:
+                exact_ids.add(nid)
+            elif bsf.rsplit(".", 1)[0] == bn:
+                stem_ids.add(nid)
+        elif {label, label.rsplit(".", 1)[0]} & wanted:
+            target_ids.add(nid)
+    target_ids |= exact_ids or stem_ids
+    if not target_ids:
+        target_ids = _module_file_ids(graph, target)
     if not target_ids:
         print(f"not found: no file or module matching '{target}'", file=err)
         return EXIT_NOT_FOUND
@@ -658,10 +699,13 @@ def cmd_importers(graph: TerseGraph, target: str, out, err) -> int:
 def cmd_tests(graph: TerseGraph, name: str, out, err) -> int:
     from graphify.paths import _is_test_path
 
-    nodes = resolve(graph, name)
-    if not nodes:
-        return _not_found(err, name)
-    target_ids = {str(n["id"]) for n in nodes}
+    # Like callers/callees, fail closed on an ambiguous name: merging the tests
+    # of every same-named definition would report tests of unrelated code as
+    # exercising this one.
+    node = _resolve_one(graph, name, out, err)
+    if isinstance(node, int):
+        return node
+    target_ids = {str(node["id"])}
     rows: list[tuple[str, int | None, str]] = []
     seen: set[tuple[str, int | None, str]] = set()
     for e in graph.links:
@@ -680,7 +724,7 @@ def cmd_tests(graph: TerseGraph, name: str, out, err) -> int:
                 seen.add(key)
                 rows.append(key)
     if not rows:
-        print(f"no tests found exercising {nodes[0].get('label')}", file=out)
+        print(f"no tests found exercising {node.get('label')}", file=out)
         return EXIT_OK
     for f, ln, caller_label in sorted(rows, key=lambda r: (r[0], r[1] or 0, r[2])):
         loc = f"{f}:{ln}" if ln else f
@@ -690,26 +734,25 @@ def cmd_tests(graph: TerseGraph, name: str, out, err) -> int:
 
 def cmd_outline(graph: TerseGraph, target: str, out, err) -> int:
     bn = _basename(target)
-    wanted = {target, bn, bn.rsplit(".", 1)[0]}
-    # Find the file node to resolve its canonical source_file string.
-    file_nodes = [
-        n
-        for n in graph.nodes.values()
-        if {str(n.get("label") or ""), _basename(str(n.get("source_file") or ""))}
-        & wanted
-    ]
-    # Resolve the target source_file path the outline is about.
-    source_files: set[str] = set()
-    for n in file_nodes:
+    # The target names a FILE, so match it against each node's source_file only.
+    # Matching node labels too pulled in every file holding a symbol or Markdown
+    # heading that happens to be named like the target (`# config` in a doc for
+    # `outline config.py`), and could miss the file itself (`outline config`).
+    # A file named exactly like the target wins (`config.py` is not
+    # config.py.json); only when there is none does the target stand for a stem
+    # (`config` -> config.py, `foo.test` -> foo.test.ts).
+    exact: set[str] = set()
+    by_stem: set[str] = set()
+    for n in graph.nodes.values():
         sf = str(n.get("source_file") or "")
-        if _basename(sf) in wanted or str(n.get("label") or "") in wanted:
-            source_files.add(sf)
-    if not source_files:
-        # Fall back: any node whose source_file basename matches.
-        for n in graph.nodes.values():
-            sf = str(n.get("source_file") or "")
-            if _basename(sf) in wanted:
-                source_files.add(sf)
+        bsf = _basename(sf)
+        if not sf:
+            continue
+        if bsf == bn:
+            exact.add(sf)
+        elif bsf.rsplit(".", 1)[0] == bn:
+            by_stem.add(sf)
+    source_files = exact or by_stem
     if not source_files:
         print(f"not found: no file matching '{target}'", file=err)
         return EXIT_NOT_FOUND
