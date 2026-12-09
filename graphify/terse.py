@@ -428,12 +428,32 @@ def _caller_rows(
     for e in graph.links:
         if e.get("relation") not in CALL_RELATIONS:
             continue
-        if graph.edge_tgt(e) != target_id:
+        if graph.edge_tgt(e) == target_id:
+            caller_id = graph.edge_src(e)
+            sites = _edge_sites(e)
+        elif e.get("reverse_call") and graph.edge_src(e) == target_id:
+            # The target is called through the reverse-direction leg the
+            # undirected build dropped (#5944). The stamp carries the dropped
+            # leg's call site; fall back to the caller's definition if absent.
+            caller_id = graph.edge_tgt(e)
+            stamp = e.get("reverse_call")
+            if isinstance(stamp, dict) and isinstance(stamp.get("source_file"), str):
+                sites = [
+                    (str(stamp["source_file"]), _loc_to_int(stamp.get("source_location")))
+                ]
+            else:
+                # Older stamps without site info: point at the caller's
+                # definition rather than a misleading kept-leg site.
+                caller_node = graph.nodes.get(caller_id, {})
+                sites = [(
+                    str(caller_node.get("source_file") or ""),
+                    _loc_to_int(caller_node.get("source_location")),
+                )]
+        else:
             continue
-        caller_id = graph.edge_src(e)
         caller = graph.nodes.get(caller_id, {})
         caller_label = str(caller.get("label") or caller_id)
-        for f, ln in _edge_sites(e):
+        for f, ln in sites:
             key = (f, ln, caller_label, caller_id)
             if key not in seen:
                 seen.add(key)
@@ -519,11 +539,30 @@ def cmd_callees(graph: TerseGraph, name: str, out, err) -> int:
     for e in graph.links:
         if e.get("relation") not in CALL_RELATIONS:
             continue
-        if graph.edge_src(e) != source_id:
+        if graph.edge_src(e) == source_id:
+            callee_id = graph.edge_tgt(e)
+            sites = _edge_sites(e)
+        elif e.get("reverse_call") and graph.edge_tgt(e) == source_id:
+            # The source's own call into the surviving edge's source was the
+            # reverse-direction duplicate the undirected build dropped
+            # (#5944); the stamp carries the dropped leg's call site.
+            callee_id = graph.edge_src(e)
+            stamp = e.get("reverse_call")
+            if isinstance(stamp, dict) and isinstance(stamp.get("source_file"), str):
+                sites = [
+                    (str(stamp["source_file"]), _loc_to_int(stamp.get("source_location")))
+                ]
+            else:
+                callee_node = graph.nodes.get(callee_id, {})
+                sites = [(
+                    str(callee_node.get("source_file") or ""),
+                    _loc_to_int(callee_node.get("source_location")),
+                )]
+        else:
             continue
-        callee = graph.nodes.get(graph.edge_tgt(e), {})
-        callee_label = str(callee.get("label") or graph.edge_tgt(e))
-        for f, ln in _edge_sites(e):
+        callee = graph.nodes.get(callee_id, {})
+        callee_label = str(callee.get("label") or callee_id)
+        for f, ln in sites:
             key = (f, ln, callee_label)
             if key not in seen:
                 seen.add(key)
@@ -555,6 +594,10 @@ def cmd_chain(graph: TerseGraph, from_name: str, to_name: str, out, err) -> int:
         if e.get("relation") not in CALL_RELATIONS:
             continue
         adj.setdefault(graph.edge_src(e), []).append((graph.edge_tgt(e), e))
+        if e.get("reverse_call"):
+            # A mutual call keeps one stored edge; the dropped leg runs the
+            # other way (#5944).
+            adj.setdefault(graph.edge_tgt(e), []).append((graph.edge_src(e), e))
 
     # Multi-source BFS from every start definition to the nearest goal.
     prev: dict[str, tuple[str, dict]] = {}

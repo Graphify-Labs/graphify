@@ -2209,7 +2209,8 @@ def _reconcile_existing_graph(
             and not _edge_evicted(edge)
         ]
         # `reverse_import` stands for the target file's import back, which the
-        # undirected build dropped in favour of this edge (#4839). That import
+        # undirected build dropped in favour of this edge (#4839); `reverse_call`
+        # is the same for a dropped mutual-call leg (#5944). That import or call
         # is the target file's, so it goes when an edge from that file would:
         # clear the stamp then (re-extracting the file stamps it again), and
         # move it onto the fresh edge when only this edge's own file was
@@ -2223,20 +2224,30 @@ def _reconcile_existing_graph(
             return _edge_evicted({**edge, "source_file": node_files.get(edge.get("target"))})
 
         preserved_edges = [
-            {k: v for k, v in edge.items() if k != "reverse_import"}
-            if edge.get("reverse_import") and _reverse_leg_evicted(edge) else edge
+            {k: v for k, v in edge.items() if k not in ("reverse_import", "reverse_call")}
+            if (edge.get("reverse_import") or edge.get("reverse_call"))
+            and _reverse_leg_evicted(edge) else edge
             for edge in preserved_edges
         ]
         carried_reverse = {
-            (edge.get("source"), edge.get("target"), edge.get("relation"))
+            (edge.get("source"), edge.get("target"), edge.get("relation"), "reverse_import")
             for edge in existing_edges
             if edge.get("reverse_import")
             and _edge_evicted(edge)
             and not _reverse_leg_evicted(edge)
+        } | {
+            (edge.get("source"), edge.get("target"), edge.get("relation"), "reverse_call")
+            for edge in existing_edges
+            if edge.get("reverse_call")
+            and _edge_evicted(edge)
+            and not _reverse_leg_evicted(edge)
         }
         for edge in result["edges"]:
-            if (edge.get("source"), edge.get("target"), edge.get("relation")) in carried_reverse:
+            key = (edge.get("source"), edge.get("target"), edge.get("relation"))
+            if (*key, "reverse_import") in carried_reverse:
                 edge["reverse_import"] = True
+            if (*key, "reverse_call") in carried_reverse:
+                edge["reverse_call"] = True
 
         preserved_edges = _reconcile_markdown_links(
             result,
