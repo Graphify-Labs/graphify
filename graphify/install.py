@@ -337,9 +337,7 @@ def _install_skill_references(skill_dst: Path, refs_src: Path) -> None:
     legacy_staged = skill_dst.parent / "references.tmp"
     if not legacy_staged.is_symlink() and legacy_staged.is_dir():
         shutil.rmtree(legacy_staged, ignore_errors=True)
-    staging_root = Path(
-        tempfile.mkdtemp(dir=str(skill_dst.parent), prefix=".references.", suffix=".tmp")
-    )
+    staging_root = _make_references_staging_dir(skill_dst.parent)
     refs_staged = staging_root / "references"
     try:
         shutil.copytree(refs_src, refs_staged)
