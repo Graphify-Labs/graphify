@@ -10929,6 +10929,33 @@ def _jvm_reachable_candidates(
     ]
 
 
+def _kotlin_reference_candidates(
+    candidates: list[str],
+    caller: str,
+    callee: str,
+    index: tuple[dict[str, str], dict[str, list[str]]],
+    imported_symbols: set[str],
+    same_file: set[str],
+) -> list[str]:
+    """What a Kotlin `::name` in ``caller`` can mean: the method nearest up its
+    class's supertypes, else a top-level function (the caller's file first) or a
+    member the file imports. Another class's method is never in scope.
+
+    ``index`` is method id -> declaring class and class -> its supertypes.
+    """
+    owner_of, supertypes = index
+    seen: set[str] = set()
+    level = [owner_of[caller]] if caller in owner_of else []
+    while level:
+        seen.update(level)
+        if hits := [c for c in candidates if owner_of.get(c) in level]:
+            return hits if len(hits) == 1 else []
+        level = list(dict.fromkeys(b for c in level for b in supertypes.get(c, ()) if b not in seen))
+    imported_by_name = _make_id(callee) in imported_symbols
+    in_scope = [c for c in candidates if c not in owner_of or c in imported_symbols or imported_by_name]
+    return [c for c in in_scope if c in same_file] or in_scope
+
+
 def _resolve_kotlin_member_calls(
     per_file: list[dict],
     all_nodes: list[dict],
@@ -14631,6 +14658,7 @@ def extract(
     _csharp_outer_type: dict[str, str] | None = None  # nested type nid -> outer type label, built on first use
     _csharp_overload_cache: dict = {}  # filled on first use (#4584)
     _jvm_index = None  # built on first Kotlin/Java bare call (#4935)
+    _kotlin_reference_index = None  # built on first deferred Kotlin `::name`
     for rc in all_raw_calls:
         if rc.get("_ambiguous_python_import"):
             continue
@@ -14865,7 +14893,24 @@ def extract(
         )
         imported_symbols = file_to_symbol_imports.get(caller_file_nid, set())
         imported_modules = file_to_module_imports.get(caller_file_nid, set())
-        if caller_family == "jvm":
+        if rc.get("kotlin_function_reference"):
+            if _kotlin_reference_index is None:
+                owner_of: dict[str, str] = {}
+                supertypes: dict[str, list[str]] = {}
+                for e in all_edges + list(resolution_context_edges or []):
+                    if e.get("relation") == "method":
+                        owner_of[e["target"]] = e["source"]
+                    elif e.get("relation") in ("inherits", "implements"):
+                        supertypes.setdefault(e["source"], []).append(e["target"])
+                _kotlin_reference_index = (owner_of, supertypes)
+            candidates = _kotlin_reference_candidates(
+                candidates, caller, callee, _kotlin_reference_index, imported_symbols,
+                {c for c in candidates
+                 if nid_to_source_file.get(c) == str(rc.get("source_file", "")) and c not in _kotlin_reference_index[0]},
+            )
+            if not candidates:
+                continue
+        elif caller_family == "jvm":
             if _jvm_index is None:
                 _jvm_index = _jvm_scope_index(all_nodes, all_edges)
             candidates = _jvm_reachable_candidates(
