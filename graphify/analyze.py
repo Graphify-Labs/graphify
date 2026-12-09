@@ -7,7 +7,8 @@ import re
 from pathlib import Path
 import networkx as nx
 
-from graphify.build import edge_datas
+from graphify.build import _is_file_node_label, edge_datas
+from graphify.extractors.csharp import bare_csharp_method_label
 
 # Builtin/mock names that can appear as annotation-derived nodes in pre-existing
 # graphs. Excluded from god-node ranking so they don't displace real abstractions
@@ -80,18 +81,16 @@ def _is_file_node(G: nx.Graph, node_id: str) -> bool:
     label = attrs.get("label", "")
     if not isinstance(label, str) or not label:
         return False
-    # File-level hub: label matches the actual source filename — bare basename OR
-    # the directory-qualified form the #2032 disambiguation pass may assign.
-    source_file = attrs.get("source_file", "")
-    if isinstance(source_file, str) and source_file:
-        from graphify.build import _is_file_node_label
-        if _is_file_node_label(label, source_file):
-            return True
     # Method stub: AST extractor labels methods as '.method_name()'; C# methods
     # carry their owner for display ('Owner.method_name()', #4883).
     if label.startswith(".") and label.endswith("()"):
         return True
-    from graphify.extractors.csharp import bare_csharp_method_label
+    # File-level hub: label matches the actual source filename — bare basename OR
+    # the directory-qualified form the #2032 disambiguation pass may assign.
+    source_file = attrs.get("source_file", "")
+    if isinstance(source_file, str) and source_file:
+        if _is_file_node_label(label, source_file):
+            return True
     if bare_csharp_method_label(label, source_file) is not None:
         return True
     # Module-level function stub: labeled 'function_name()' - only has a contains edge
@@ -352,21 +351,26 @@ def _cross_file_surprises(G: nx.Graph, communities: dict[int, list[str]], top_n:
     """
     node_community = _node_community_map(communities)
     degrees = dict(G.degree())
+    excluded_cache: dict[str, bool] = {}
+
+    def _is_excluded(nid: str) -> bool:
+        res = excluded_cache.get(nid)
+        if res is None:
+            res = _is_concept_node(G, nid) or _is_file_node(G, nid)
+            excluded_cache[nid] = res
+        return res
+
     candidates = []
 
     for u, v, data in G.edges(data=True):
         relation = data.get("relation", "")
         if relation in ("imports", "imports_from", "contains", "method"):
             continue
-        if _is_concept_node(G, u) or _is_concept_node(G, v):
-            continue
-        if _is_file_node(G, u) or _is_file_node(G, v):
-            continue
-
         u_source = G.nodes[u].get("source_file", "")
         v_source = G.nodes[v].get("source_file", "")
-
         if not u_source or not v_source or u_source == v_source:
+            continue
+        if _is_excluded(u) or _is_excluded(v):
             continue
 
         score, reasons = _surprise_score(G, u, v, data, node_community, u_source, v_source, degrees)
