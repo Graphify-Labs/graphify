@@ -98,6 +98,34 @@ class TerseGraph:
         self.links: list[dict] = list(raw.get("links") or raw.get("edges") or [])
         # Cache the source text of files we have already read for line lookups.
         self._line_cache: dict[str, list[str]] = {}
+        # Lazy adjacency indexes for CALL_RELATIONS, built once on first use.
+        self._call_edges_by_src: dict[str, list[dict]] | None = None
+        self._call_edges_by_tgt: dict[str, list[dict]] | None = None
+
+    def _ensure_call_indexes(self) -> None:
+        if self._call_edges_by_src is not None:
+            return
+        by_src: dict[str, list[dict]] = {}
+        by_tgt: dict[str, list[dict]] = {}
+        for e in self.links:
+            if e.get("relation") not in CALL_RELATIONS:
+                continue
+            by_src.setdefault(self.edge_src(e), []).append(e)
+            by_tgt.setdefault(self.edge_tgt(e), []).append(e)
+        self._call_edges_by_src = by_src
+        self._call_edges_by_tgt = by_tgt
+
+    def call_edges_from(self, source_id: str) -> list[dict]:
+        """Call edges whose source is ``source_id``."""
+        self._ensure_call_indexes()
+        assert self._call_edges_by_src is not None
+        return self._call_edges_by_src.get(source_id, [])
+
+    def call_edges_to(self, target_id: str) -> list[dict]:
+        """Call edges whose target is ``target_id``."""
+        self._ensure_call_indexes()
+        assert self._call_edges_by_tgt is not None
+        return self._call_edges_by_tgt.get(target_id, [])
 
     # -- edge direction (legacy canonicalized files flip the arc; _src/_tgt hold
     # the truth, mirroring the rest of the codebase) --
@@ -425,11 +453,7 @@ def _caller_rows(
     """(file, line, caller_label, caller_id) for every call site into ``target_id``."""
     rows: list[tuple[str, int | None, str, str]] = []
     seen: set[tuple[str, int | None, str, str]] = set()
-    for e in graph.links:
-        if e.get("relation") not in CALL_RELATIONS:
-            continue
-        if graph.edge_tgt(e) != target_id:
-            continue
+    for e in graph.call_edges_to(target_id):
         caller_id = graph.edge_src(e)
         caller = graph.nodes.get(caller_id, {})
         caller_label = str(caller.get("label") or caller_id)
@@ -516,11 +540,7 @@ def cmd_callees(graph: TerseGraph, name: str, out, err) -> int:
     source_id = str(node["id"])
     rows: list[tuple[str, int | None, str]] = []
     seen: set[tuple[str, int | None, str]] = set()
-    for e in graph.links:
-        if e.get("relation") not in CALL_RELATIONS:
-            continue
-        if graph.edge_src(e) != source_id:
-            continue
+    for e in graph.call_edges_from(source_id):
         callee = graph.nodes.get(graph.edge_tgt(e), {})
         callee_label = str(callee.get("label") or graph.edge_tgt(e))
         for f, ln in _edge_sites(e):
@@ -549,13 +569,6 @@ def cmd_chain(graph: TerseGraph, from_name: str, to_name: str, out, err) -> int:
     goal_ids = {str(n["id"]) for n in goals}
     start_ids = {str(n["id"]) for n in starts}
 
-    # Adjacency over directed call edges, keeping the edge for later rendering.
-    adj: dict[str, list[tuple[str, dict]]] = {}
-    for e in graph.links:
-        if e.get("relation") not in CALL_RELATIONS:
-            continue
-        adj.setdefault(graph.edge_src(e), []).append((graph.edge_tgt(e), e))
-
     # Multi-source BFS from every start definition to the nearest goal.
     prev: dict[str, tuple[str, dict]] = {}
     q: deque[str] = deque()
@@ -573,7 +586,11 @@ def cmd_chain(graph: TerseGraph, from_name: str, to_name: str, out, err) -> int:
         if cur in goal_ids and cur not in start_ids:
             found = cur
             break
-        for nxt, edge in sorted(adj.get(cur, []), key=lambda t: t[0]):
+        neighbors = sorted(
+            ((graph.edge_tgt(e), e) for e in graph.call_edges_from(cur)),
+            key=lambda t: t[0],
+        )
+        for nxt, edge in neighbors:
             if nxt in start_ids and nxt in goal_ids:
                 found, closing = nxt, (cur, edge)
                 break
@@ -705,14 +722,10 @@ def cmd_tests(graph: TerseGraph, name: str, out, err) -> int:
     node = _resolve_one(graph, name, out, err)
     if isinstance(node, int):
         return node
-    target_ids = {str(node["id"])}
+    target_id = str(node["id"])
     rows: list[tuple[str, int | None, str]] = []
     seen: set[tuple[str, int | None, str]] = set()
-    for e in graph.links:
-        if e.get("relation") not in CALL_RELATIONS:
-            continue
-        if graph.edge_tgt(e) not in target_ids:
-            continue
+    for e in graph.call_edges_to(target_id):
         caller = graph.nodes.get(graph.edge_src(e), {})
         caller_label = str(caller.get("label") or graph.edge_src(e))
         for f, ln in _edge_sites(e):
