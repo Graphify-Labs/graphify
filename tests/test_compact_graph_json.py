@@ -271,3 +271,29 @@ def test_global_graph_output_is_one_line(tmp_path, monkeypatch):
 
     data = _assert_one_line(tmp_path / "global-graph.json")
     assert {n["id"] for n in data["nodes"]} == {"r::a", "r::b"}
+
+
+def test_prune_filters_legacy_hyperedge_member_fields(tmp_path):
+    """Review finding on #5937's fix: hyperedges whose membership lives in
+    the legacy `members` or `node_ids` fields must be filtered too, not
+    only `nodes`, or the saved graph keeps references to removed nodes."""
+    from graphify.cli import _prune_graph_json_sources
+
+    for field in ("members", "node_ids"):
+        graph = tmp_path / f"graph_{field}.json"
+        data = _graph_file(graph, ["keep", "drop"])
+        data["nodes"][0]["source_file"] = "keep.py"
+        data["nodes"][1]["source_file"] = "gone.py"
+        data["hyperedges"] = [
+            {"id": "legacy", "label": "l", field: ["drop", "keep"],
+             "source_file": "keep.py"},
+            {"id": "legacy_empty", "label": "e", field: ["drop"],
+             "source_file": "keep.py"},
+        ]
+        graph.write_text(json.dumps(data), encoding="utf-8")
+
+        assert _prune_graph_json_sources(graph, ["gone.py"]) == 1
+
+        pruned = json.loads(graph.read_text(encoding="utf-8"))
+        assert [h["id"] for h in pruned["hyperedges"]] == ["legacy"]
+        assert pruned["hyperedges"][0][field] == ["keep"]

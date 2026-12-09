@@ -1140,24 +1140,34 @@ def _prune_graph_json_sources(graph_path: Path, stale_sources: list[str]) -> int
             if h.get("source_file") in stale:
                 changed = True
                 continue
-            members = h.get("nodes")
-            if isinstance(members, list):
+            member_keys = [
+                k
+                for k in ("nodes", "members", "node_ids")
+                if isinstance(h.get(k), list)
+            ]
+            if member_keys:
                 # Mirror build_merge: unhashable (malformed) members are
                 # dropped before the removed_ids membership test, so a bad
                 # member cannot abort the exclusion update with TypeError.
-                valid = []
-                for m in members:
-                    try:
-                        hash(m)
-                    except TypeError:
-                        continue
-                    if m not in removed_ids:
-                        valid.append(m)
-                if members and not valid:
+                # Legacy aliases (members, node_ids) are filtered alongside
+                # nodes, or they keep referencing removed nodes.
+                primary = member_keys[0]
+                filtered = {}
+                for key in member_keys:
+                    valid = []
+                    for m in h[key]:
+                        try:
+                            hash(m)
+                        except TypeError:
+                            continue
+                        if m not in removed_ids:
+                            valid.append(m)
+                    filtered[key] = valid
+                if h[primary] and not filtered[primary]:
                     changed = True
                     continue
-                if valid != members:
-                    h = {**h, "nodes": valid}
+                if any(filtered[k] != h[k] for k in member_keys):
+                    h = {**h, **filtered}
                     changed = True
             kept.append(h)
         return kept, changed
