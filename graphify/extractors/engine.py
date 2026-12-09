@@ -105,6 +105,17 @@ _PYTHON_DECORATOR_NOISE = frozenset({
     "final", "no_type_check", "runtime_checkable", "dataclass",
 })
 
+# The annotations `java.lang` declares (`@Override`, `@Deprecated`, ...) are
+# compiler markers every file sees without an import, never corpus symbols: a
+# `references` edge to each fabricated one sourceless stub that every overriding
+# method in the corpus pointed at (#5920). Same name-based tradeoff as
+# _PYTHON_DECORATOR_NOISE. Framework annotations (`@Test`, `@Autowired`) keep
+# their edges.
+_JAVA_ANNOTATION_NOISE = frozenset({
+    "Override", "Deprecated", "SuppressWarnings", "FunctionalInterface",
+    "SafeVarargs",
+})
+
 # `@x.setter` / `@x.getter` / `@x.deleter` are the property-descriptor protocol,
 # not references to corpus symbols named setter/getter/deleter. Emitting a
 # decorator edge for them fabricates a sourceless stub on nearly every file with
@@ -1150,7 +1161,8 @@ def _java_annotation_nodes(declaration_node) -> list:
 def _java_annotation_names(declaration_node, source: bytes) -> list[tuple[str, str]]:
     """Collect ``(simple, raw)`` annotation names from a Java declaration's
     `modifiers` child. ``raw`` keeps the dotted qualifier of an inline-qualified
-    annotation (``@org.pkg.Foo``); it equals ``simple`` when unqualified."""
+    annotation (``@org.pkg.Foo``); it equals ``simple`` when unqualified.
+    The `java.lang` markers (``_JAVA_ANNOTATION_NOISE``) are left out."""
     names: list[tuple[str, str]] = []
     for anno in _java_annotation_nodes(declaration_node):
         name_node = anno.child_by_field_name("name")
@@ -1162,9 +1174,14 @@ def _java_annotation_names(declaration_node, source: bytes) -> list[tuple[str, s
         if name_node is not None:
             raw = _read_text(name_node, source)
             text = raw.rsplit(".", 1)[-1]
-            if text:
+            if text and not _is_java_annotation_noise(text, raw):
                 names.append((text, raw))
     return names
+
+
+def _is_java_annotation_noise(simple: str, raw: str) -> bool:
+    """A `java.lang` annotation, written bare or fully qualified (#5920)."""
+    return simple in _JAVA_ANNOTATION_NOISE and raw in (simple, f"java.lang.{simple}")
 
 
 def _java_annotation_class_literal_refs(
