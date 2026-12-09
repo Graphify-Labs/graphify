@@ -75,9 +75,12 @@ def _merge(
     path: Path,
     changed: list[Path] | None = None,
     deleted: list[Path] | None = None,
+    fresh_extraction: dict | None = None,
 ) -> dict:
     changed_paths = changed or []
-    fresh = _extract(root, changed_paths) if changed_paths else {"nodes": [], "edges": []}
+    fresh = fresh_extraction
+    if fresh is None:
+        fresh = _extract(root, changed_paths) if changed_paths else {"nodes": [], "edges": []}
     prune = [str(item) for item in (deleted or [])]
     if mode == "raw":
         merged = merge_raw_extraction(
@@ -148,17 +151,7 @@ def test_changed_child_replaces_only_itself_and_keeps_context_read_only(tmp_path
     assert context_edges == edges_snapshot
     assert {node.get("source_file") for node in fresh["nodes"]} == {"Child.m"}
 
-    if mode == "raw":
-        merged = merge_raw_extraction(
-            fresh, graph_path, root=root, ast_sources=[child_path],
-        )
-        _write_raw(graph_path, merged)
-    else:
-        graph = build_merge(
-            [fresh], graph_path, dedup=False, root=root, ast_sources=[child_path],
-        )
-        assert to_json(graph, {}, str(graph_path), force=True)
-    after = _read_graph(graph_path)
+    after = _merge(mode, root, graph_path, changed=[child_path], fresh_extraction=fresh)
 
     base_after = _matlab_class(after, "Base", "Base.m")
     child_after = _matlab_class(after, "Child", "Child.m")
@@ -248,18 +241,7 @@ def test_absolute_matlab_reextract_resolves_relative_unchanged_base(tmp_path, mo
         if item.get("source_file"):
             item["source_file"] = str(root / item["source_file"])
 
-    if mode == "raw":
-        merged = merge_raw_extraction(
-            fresh, graph_path, root=root, ast_sources=[child_path],
-        )
-        _write_raw(graph_path, merged)
-    else:
-        graph = build_merge(
-            [fresh], graph_path, dedup=False, root=root, ast_sources=[child_path],
-        )
-        assert to_json(graph, {}, str(graph_path), force=True)
-
-    after = _read_graph(graph_path)
+    after = _merge(mode, root, graph_path, changed=[child_path], fresh_extraction=fresh)
     child = next(
         node for node in after["nodes"]
         if node.get("label") == "Child"
