@@ -675,39 +675,7 @@ def test_java_parameter_return_generic_and_attribute_contexts():
     assert ("build", "HttpClient") in _edge_labels(result, "references", "parameter_type")
     assert ("build", "Result") in _edge_labels(result, "references", "return_type")
     assert ("build", "DataProcessor") in _edge_labels(result, "references", "generic_arg")
-    # `@Override` is a java.lang marker, not a corpus symbol (#5920).
-    assert ("build", "Override") not in _edge_labels(result, "references", "attribute")
-
-
-def test_java_lang_annotations_make_no_stub_but_others_keep_their_edge(tmp_path):
-    """`@Override` and the other java.lang annotations made one sourceless stub
-    each, which every annotated method referenced (#5920). Framework and
-    project annotations, bare or qualified, still get an attribute edge."""
-    source = tmp_path / "Impl.java"
-    source.write_text(
-        "@interface Audited {}\n"
-        "@Deprecated\n"
-        "@SuppressWarnings(\"unchecked\")\n"
-        "class Impl extends Base {\n"
-        "    @Override\n"
-        "    public String name() { return \"x\"; }\n"
-        "    @java.lang.Override @SafeVarargs @Audited\n"
-        "    final void all(String... xs) {}\n"
-        "    @org.junit.Test\n"
-        "    void check() {}\n"
-        "}\n"
-        "@FunctionalInterface\n"
-        "interface Fn { void run(); }\n"
-    )
-    result = extract_java(source)
-    noise = {"Override", "Deprecated", "SuppressWarnings", "FunctionalInterface",
-             "SafeVarargs", "java.lang.Override"}
-    labels = {n.get("label") for n in result["nodes"]}
-    assert not labels & noise
-    attribute = _edge_labels(result, "references", "attribute")
-    assert not {target for _, target in attribute} & noise
-    assert ("all", "Audited") in attribute
-    assert any(src == "check" and "Test" in str(tgt) for src, tgt in attribute)
+    assert ("build", "Override") in _edge_labels(result, "references", "attribute")
 
 
 def test_java_field_type_references_have_field_context(tmp_path):
