@@ -722,7 +722,19 @@ def cmd_importers(graph: TerseGraph, target: str, out, err) -> int:
     target_ids: set[str] = set()
     exact_ids: set[str] = set()
     stem_ids: set[str] = set()
-    for nid, n in graph.nodes.items():
+    # A path target (`web/x/index.ts`) matches only nodes of that file: by
+    # basename, it would also pull in every other index.ts and report its
+    # importers as this file's (#5824). Absolute and drive-letter paths under
+    # the graph root are made root-relative; a drive-letter path ignores case.
+    path_target = "/" in target.replace("\\", "/").strip("/")
+    if path_target:
+        target_path = _qualifier_path(graph.root, target)
+        fold = bool(_DRIVE_RE.match(target))
+        exact_ids = {
+            nid for nid, n in graph.nodes.items()
+            if _path_matches(str(n.get("source_file") or ""), target_path, fold)
+        }
+    for nid, n in () if path_target else graph.nodes.items():
         label = str(n.get("label") or "")
         sf = str(n.get("source_file") or "")
         if nid == target:
@@ -810,12 +822,19 @@ def cmd_outline(graph: TerseGraph, target: str, out, err) -> int:
     # (`config` -> config.py, `foo.test` -> foo.test.ts).
     exact: set[str] = set()
     by_stem: set[str] = set()
+    # A path target names one file: match it by path, not basename (#5824).
+    path_target = "/" in target.replace("\\", "/").strip("/")
+    target_path = _qualifier_path(graph.root, target) if path_target else ""
+    fold = bool(_DRIVE_RE.match(target))
     for n in graph.nodes.values():
         sf = str(n.get("source_file") or "")
         bsf = _basename(sf)
         if not sf:
             continue
-        if bsf == bn:
+        if path_target:
+            if _path_matches(sf, target_path, fold):
+                exact.add(sf)
+        elif bsf == bn:
             exact.add(sf)
         elif bsf.rsplit(".", 1)[0] == bn:
             by_stem.add(sf)
@@ -835,8 +854,11 @@ def cmd_outline(graph: TerseGraph, target: str, out, err) -> int:
         if n.get("file_type") in _NON_SYMBOL_FILE_TYPES:
             continue  # prose/evidence node, not a symbol
         label = str(n.get("label") or "")
-        if label == _basename(sf):
-            continue  # the file node, not a symbol
+        sf_posix = sf.replace("\\", "/")
+        # The file node, not a symbol: its label is the basename, or the path
+        # (or a trailing part of it) when the build disambiguated same-named files.
+        if label in (_basename(sf), sf_posix) or sf_posix.endswith("/" + label):
+            continue
         line = _loc_to_int(n.get("source_location")) or 0
         nid = str(n.get("id"))
         if nid in seen:

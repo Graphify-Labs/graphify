@@ -1023,3 +1023,121 @@ def test_drive_letter_qualifier_ignores_case_like_windows(name):
 def test_relative_path_qualifier_stays_case_sensitive():
     # Only a drive-letter path says "Windows"; a relative one keeps exact casing.
     assert terse.resolve(_windows_graph(), "A/util.py:helper") == []
+
+
+# --------------------------------------------------------------------------- #
+# importers with a path target (same basename in two directories)
+# --------------------------------------------------------------------------- #
+@pytest.fixture()
+def two_index_graph(tmp_path: Path) -> str:
+    """`web/x/index.ts` and `web/y/index.ts`, each imported by its own file."""
+    src = tmp_path / "src"
+    for d, sym in (("x", "X"), ("y", "Y")):
+        (src / "web" / d).mkdir(parents=True)
+        (src / "web" / d / "index.ts").write_text(f"export const {sym} = 1;\n", encoding="utf-8")
+        (src / "web" / f"a{d}.ts").write_text(
+            f'import {{ {sym} }} from "./{d}";\nexport const a{d} = {sym};\n', encoding="utf-8")
+    out = tmp_path / "graphify-out"
+    out.mkdir()
+    (out / ".graphify_root").write_text(str(src), encoding="utf-8")
+    nodes, links = [], []
+    for d, sym in (("x", "X"), ("y", "Y")):
+        nodes += [
+            {"id": f"web_{d}_index", "label": "index.ts", "source_file": f"web/{d}/index.ts",
+             "source_location": "L1", "file_type": "code"},
+            {"id": f"web_{d}_index_{d}", "label": sym, "source_file": f"web/{d}/index.ts",
+             "source_location": "L1", "file_type": "code"},
+            {"id": f"web_a{d}", "label": f"a{d}.ts", "source_file": f"web/a{d}.ts",
+             "source_location": "L1", "file_type": "code"},
+        ]
+        links.append({"source": f"web_a{d}", "target": f"web_{d}_index_{d}", "relation": "imports",
+                      "source_file": f"web/a{d}.ts", "source_location": "L1"})
+    gp = out / "graph.json"
+    gp.write_text(json.dumps({"directed": True, "multigraph": False,
+                              "nodes": nodes, "links": links}), encoding="utf-8")
+    return str(gp)
+
+
+@pytest.mark.parametrize(
+    ("target", "expected"),
+    [
+        ("web/x/index.ts", "web/ax.ts:1"),
+        ("web/y/index.ts", "web/ay.ts:1"),
+        ("./web/x/index.ts", "web/ax.ts:1"),
+        ("web/x/index", "web/ax.ts:1"),
+        ("x/index.ts", "web/ax.ts:1"),
+        ("web\\y\\index.ts", "web/ay.ts:1"),
+    ],
+)
+def test_importers_path_target_reports_only_that_file(two_index_graph, target, expected):
+    code, out, err = run("importers", target, graph=two_index_graph)
+    assert code == terse.EXIT_OK, err
+    assert out.split() == [expected]
+
+
+def test_importers_basename_target_still_matches_every_file(two_index_graph):
+    code, out, err = run("importers", "index.ts", graph=two_index_graph)
+    assert code == terse.EXIT_OK
+    assert out.split() == ["web/ax.ts:1", "web/ay.ts:1"]
+
+
+def test_importers_unknown_path_not_found(two_index_graph):
+    code, out, err = run("importers", "web/z/index.ts", graph=two_index_graph)
+    assert code == terse.EXIT_NOT_FOUND
+
+
+def _relabel_file_nodes(graph_path: str) -> None:
+    """Give the two index.ts file nodes the disambiguated labels the extractor
+    writes for same-named files (`x/index.ts`, `y/index.ts`)."""
+    gp = Path(graph_path)
+    g = json.loads(gp.read_text(encoding="utf-8"))
+    for n in g["nodes"]:
+        if n["id"] in ("web_x_index", "web_y_index"):
+            n["label"] = n["source_file"].split("/", 1)[1]
+    gp.write_text(json.dumps(g), encoding="utf-8")
+
+
+@pytest.mark.parametrize("target", ["web/x/index.ts", "./web/x/index.ts", "x/index.ts"])
+def test_outline_path_target_lists_only_that_file(two_index_graph, target):
+    _relabel_file_nodes(two_index_graph)
+    code, out, err = run("outline", target, graph=two_index_graph)
+    assert code == terse.EXIT_OK, err
+    assert out.strip().splitlines() == ["web/x/index.ts:1  X"]
+
+
+def test_outline_basename_target_still_lists_every_file(two_index_graph):
+    _relabel_file_nodes(two_index_graph)
+    code, out, err = run("outline", "index.ts", graph=two_index_graph)
+    assert code == terse.EXIT_OK
+    assert out.strip().splitlines() == ["web/x/index.ts:1  X", "web/y/index.ts:1  Y"]
+
+
+def test_outline_unknown_path_not_found(two_index_graph):
+    code, out, err = run("outline", "web/z/index.ts", graph=two_index_graph)
+    assert code == terse.EXIT_NOT_FOUND
+
+
+@pytest.mark.parametrize("cmd", ["importers", "outline"])
+def test_absolute_path_target_under_the_root(two_index_graph, cmd):
+    """An absolute path to a file under the graph root is made root-relative,
+    so it finds the file instead of "not found"."""
+    src = Path(two_index_graph).parent.parent / "src"
+    code, out, err = run(cmd, str(src / "web" / "x" / "index.ts"), graph=two_index_graph)
+    assert code == terse.EXIT_OK, err
+    expected = ["web/ax.ts:1"] if cmd == "importers" else ["web/x/index.ts:1", "X"]
+    assert out.split() == expected
+
+
+def test_drive_letter_importers_and_outline_targets_ignore_case(two_index_graph):
+    # A Windows path target is case-insensitive, like a drive-letter FILE qualifier.
+    raw = json.loads(Path(two_index_graph).read_text(encoding="utf-8"))
+    graph = terse.TerseGraph(raw, Path("C:/proj"))
+    out, err = io.StringIO(), io.StringIO()
+    assert terse.cmd_importers(graph, "C:\\Proj\\Web\\X\\Index.ts", out, err) == terse.EXIT_OK
+    assert out.getvalue().split() == ["web/ax.ts:1"]
+    out, err = io.StringIO(), io.StringIO()
+    assert terse.cmd_outline(graph, "c:/PROJ/web/Y/INDEX.TS", out, err) == terse.EXIT_OK
+    assert "web/y/index.ts" in out.getvalue() and "web/x" not in out.getvalue()
+    # A relative path keeps exact casing.
+    assert terse.cmd_importers(graph, "Web/X/index.ts", io.StringIO(), io.StringIO()) \
+        == terse.EXIT_NOT_FOUND
