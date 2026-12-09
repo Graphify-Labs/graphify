@@ -3925,15 +3925,21 @@ def _python_global_names(func_def_node, source: bytes) -> set[str]:
         walk(body)
     return names
 
-def _python_module_bound_names(root, source: bytes) -> set[str]:
+def _python_module_bound_names(
+    root, source: bytes, *, comprehension_targets: bool = True
+) -> set[str]:
     """Names rebound by assignment at MODULE scope (top-level `x = ...`, `for`, walrus).
 
     The module-scope analogue of the per-function shadow set: a dispatch-table value
     whose name is reassigned to data at module level (`handler = build()`) names that
     value, not a same-named function, so it must not manufacture an indirect edge.
     Function and class bodies are not descended into — their bindings are local.
+
+    `comprehension_targets=False` leaves out comprehension `for` targets, which a
+    function of the module does not see.
     """
     bound: set[str] = set()
+    loop_types = ("for_statement", "for_in_clause") if comprehension_targets else ("for_statement",)
 
     def walk(n) -> None:
         for child in n.children:
@@ -3944,7 +3950,7 @@ def _python_module_bound_names(root, source: bytes) -> set[str]:
                 _python_collect_assignment_targets(
                     child.child_by_field_name("left"), source, bound
                 )
-            elif t in ("for_statement", "for_in_clause"):
+            elif t in loop_types:
                 _python_collect_assignment_targets(
                     child.child_by_field_name("left"), source, bound
                 )
@@ -13485,6 +13491,56 @@ def _extract_generic(
             return private_prefix + name
         return name
 
+    python_module_rebound: dict[bool, set[str]] = {}
+
+    def _python_ctor_local_import(node, name: str) -> "str | None":
+        """The module an import in a function around ``node`` takes class ``name`` from.
+
+        "" when no function imports ``name``; None when the import binds something
+        else to it (an alias, a module) or several imports disagree.
+        """
+        func = node.parent
+        while func is not None and not (
+            func.type == "function_definition" and name in _python_local_import_names(func, source)
+        ):
+            func = func.parent
+        if func is None:
+            return ""
+        origins: set[str | None] = set()
+        pending = [func.child_by_field_name("body")]
+        while pending:
+            current = pending.pop()
+            if current is None or current.type in ("function_definition", "class_definition", "lambda"):
+                continue
+            if current.type in ("import_statement", "import_from_statement"):
+                if name in _python_import_bound_names(current, source):
+                    module = current.child_by_field_name("module_name")
+                    plain = any(_read_text(item, source) in (name, f"{name} as {name}")
+                                for item in current.children_by_field_name("name"))
+                    origins.add(_read_text(module, source) if module is not None and plain else None)
+                continue
+            pending.extend(current.named_children)
+        return origins.pop() if len(origins) == 1 else None
+
+    def _python_ctor_name_shadowed(node, name: str) -> bool:
+        """Whether a parameter or local around ``node``, or a module rebinding, binds ``name``."""
+        if name in ("self", "cls"):
+            return False
+        if _python_lambda_param_shadows(node, name):
+            return True
+        nearest = True
+        func = node.parent
+        while func is not None:
+            if func.type == "function_definition":
+                if name in _python_local_bound_names(func, source, comprehension_targets=nearest):
+                    return True
+                nearest = False
+            func = func.parent
+        if nearest not in python_module_rebound:
+            python_module_rebound[nearest] = _python_module_bound_names(
+                root, source, comprehension_targets=nearest)
+        return name in python_module_rebound[nearest]
+
     def _python_lambda_param_shadows(node, name: str) -> bool:
         """Check lambda body bindings. Defaults cannot see that lambda's own parameters."""
         while (parent := node.parent) is not None:
@@ -13803,6 +13859,9 @@ def _extract_generic(
             is_scoped_call: bool = False
             swift_receiver: str | None = None
             member_receiver: str | None = None
+            # Python `Cls().m()`: the class its constructor receiver names.
+            python_ctor_receiver: str | None = None
+            python_ctor_module = ""
             ts_property_receiver: tuple[str, bool] | None = None
             ts_property_path: list | None = None
             ts_destructured_method = False
@@ -14416,6 +14475,24 @@ def _extract_generic(
                                     and _read_text(receiver_func, source) == "super"
                                 ):
                                     member_receiver = "super"
+                                elif receiver_func is not None and receiver_func.type in ("identifier", "attribute"):
+                                    # `Cls().m()` / `mod.Cls().m()`: a fresh instance of
+                                    # the class its constructor names, as `obj = Cls()`.
+                                    # A parameter, local or module value of that name is
+                                    # not the class; a local import may not be.
+                                    ctor_root = receiver_func
+                                    while ctor_root is not None and ctor_root.type == "attribute":
+                                        ctor_root = ctor_root.child_by_field_name("object")
+                                    if (ctor_root is None or ctor_root.type != "identifier"
+                                            or not _python_ctor_name_shadowed(node, _read_text(ctor_root, source))):
+                                        local_module = ""
+                                        if ctor_root is not None and ctor_root.type == "identifier":
+                                            local_module = _python_ctor_local_import(node, _read_text(ctor_root, source))
+                                            if local_module and ctor_root != receiver_func:
+                                                local_module = None  # `mod.Cls()` on a locally imported name
+                                        if local_module is not None:
+                                            python_ctor_receiver = _python_class_ref(receiver_func, source)
+                                            python_ctor_module = local_module
                             elif (obj is not None
                                   and obj.type in config.call_accessor_node_types
                                   and config.call_accessor_object_field):
@@ -14880,6 +14957,10 @@ def _extract_generic(
                                     rc_entry["_python_module_instance"] = True
                         if config.ts_module == "tree_sitter_python":
                             rc_entry["_python_call_site"] = [node.start_byte, node.end_byte]
+                        if python_ctor_receiver is not None and is_member_call:
+                            rc_entry["_python_ctor_receiver"] = python_ctor_receiver
+                            if python_ctor_module:
+                                rc_entry["_python_ctor_module"] = python_ctor_module
                         # `super(Cls, obj).m()` starts the MRO after Cls, not after the
                         # caller's class; only bare `super()` may walk the caller's bases.
                         if member_receiver == "super" and config.ts_module == "tree_sitter_python":
