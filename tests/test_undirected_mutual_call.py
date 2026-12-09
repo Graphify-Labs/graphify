@@ -167,3 +167,71 @@ def test_incremental_rebuild_carries_the_dropped_legs_call_site(tmp_path):
     )
     assert stamp.get("source_file") == "b.py"
     assert stamp.get("source_location") is not None
+
+
+def test_multiple_dropped_call_sites_accumulate(tmp_path):
+    """Review follow-up: a mutual pair called from several places must keep
+    every dropped-direction call site, not just the last one stamped."""
+    (tmp_path / "walk.py").write_text(MUTUAL["walk.py"], encoding="utf-8")
+    r = extract(
+        [tmp_path / "walk.py"],
+        cache_root=Path(tempfile.mkdtemp()),
+        root=tmp_path,
+        parallel=False,
+    )
+    dropped = next(
+        e
+        for e in r["edges"]
+        if e.get("relation") == "calls" and e["source"].endswith("visit")
+    )
+    extra = {**dropped, "source_location": "L4"}
+    r["edges"].append(extra)
+    G = build_from_json(
+        {"nodes": r["nodes"], "edges": r["edges"], "hyperedges": []},
+        root=str(tmp_path),
+    )
+    calls = [d for *_e, d in G.edges(data=True) if d.get("relation") == "calls"]
+    assert len(calls) == 1
+    stamp = calls[0]["reverse_call"]
+    sites = {stamp.get("source_location")} | {
+        s.get("source_location")
+        for s in stamp.get("also_seen", [])
+        if isinstance(s, dict)
+    }
+    assert sites == {"L3", "L4"}
+    graph = _terse(G, tmp_path)
+    out, err = io.StringIO(), io.StringIO()
+    assert terse.cmd_callees(graph, "visit", out, err) == terse.EXIT_OK
+    assert "walk.py:3" in out.getvalue() and "walk.py:4" in out.getvalue()
+
+
+def test_path_renders_a_reverse_call_hop_forward(monkeypatch, tmp_path, capsys):
+    """Review follow-up: a path hop along the dropped mutual-call leg is a
+    real call in the traversed direction, so the arrow points forward; a
+    plain backward walk over a stored edge keeps the backward arrow."""
+    import json as _json
+
+    import graphify.__main__ as mainmod
+
+    from graphify.export import to_json
+
+    G = _build(tmp_path, MUTUAL)
+    graph_path = tmp_path / "graph.json"
+    assert to_json(G, {}, str(graph_path), force=True)
+
+    def run(src, tgt, *extra):
+        monkeypatch.setattr(mainmod, "_check_skill_version", lambda _: None)
+        monkeypatch.setattr(
+            mainmod.sys,
+            "argv",
+            ["graphify", "path", src, tgt, "--graph", str(graph_path), *extra],
+        )
+        mainmod.main()
+        return capsys.readouterr().out
+
+    out = run("visit", "expand")
+    assert "visit() --calls [EXTRACTED]--> expand()" in out
+    assert "<--calls" not in out
+    out = run("expand", "visit")
+    assert "expand() --calls [EXTRACTED]--> visit()" in out
+    assert "<--calls" not in out

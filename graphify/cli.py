@@ -2927,7 +2927,14 @@ def dispatch_command(cmd: str) -> None:
             for a, b in ((u, v), (v, u)):
                 if G.has_edge(a, b):
                     for d in edge_datas(G, a, b):
-                        (fwd if d.get("_src", a) == u else bwd).append(d)
+                        # A reverse_call stamp means the dropped mutual-call
+                        # leg really runs along the traversed hop (#5944), so
+                        # it renders forward; a plain backward walk over a
+                        # stored edge keeps the backward arrow.
+                        if d.get("_src", a) == u or d.get("reverse_call"):
+                            fwd.append(d)
+                        else:
+                            bwd.append(d)
             datas = fwd or bwd
             hop_datas.append(datas)
             forward = bool(fwd)

@@ -2474,14 +2474,31 @@ def build_from_json(extraction: dict, *, directed: bool = False, root: str | Pat
                 elif incoming_rel in ("calls", "indirect_call"):
                     # A dropped mutual-call leg is the other direction of a
                     # real call pair (visitor/descender, recursive descent).
-                    # Stamp the kept edge with the dropped leg's call site so
+                    # Stamp the kept edge with the dropped leg's call sites so
                     # callees/callers/chain/path still see the dropped
                     # direction (#5944), the way reverse_import keeps an
-                    # import cycle visible (#4839).
-                    existing["reverse_call"] = {
+                    # import cycle visible (#4839). A pair with several
+                    # dropped call sites accumulates them under also_seen
+                    # instead of keeping only the last one.
+                    new_site = {
                         "source_file": attrs.get("source_file"),
                         "source_location": attrs.get("source_location"),
                     }
+                    stamp = existing.get("reverse_call")
+                    if isinstance(stamp, dict):
+                        known = [
+                            (stamp.get("source_file"), stamp.get("source_location")),
+                            *(
+                                (s.get("source_file"), s.get("source_location"))
+                                for s in stamp.get("also_seen", [])
+                                if isinstance(s, dict)
+                            ),
+                        ]
+                        key = (new_site["source_file"], new_site["source_location"])
+                        if key not in known:
+                            stamp.setdefault("also_seen", []).append(new_site)
+                    else:
+                        existing["reverse_call"] = new_site
                 continue
             # Different relations in opposite directions are two facts that only
             # share a pair because the graph is undirected. A type's

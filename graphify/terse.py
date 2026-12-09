@@ -437,11 +437,12 @@ def _caller_rows(
             # leg's call site; fall back to the caller's definition if absent.
             caller_id = graph.edge_tgt(e)
             stamp = e.get("reverse_call")
-            if isinstance(stamp, dict) and isinstance(stamp.get("source_file"), str):
-                sites = [
-                    (str(stamp["source_file"]), _loc_to_int(stamp.get("source_location")))
-                ]
-            else:
+            sites = (
+                [s for s in _edge_sites(stamp) if s[0]]
+                if isinstance(stamp, dict)
+                else []
+            )
+            if not sites:
                 # Older stamps without site info: point at the caller's
                 # definition rather than a misleading kept-leg site.
                 caller_node = graph.nodes.get(caller_id, {})
@@ -548,11 +549,12 @@ def cmd_callees(graph: TerseGraph, name: str, out, err) -> int:
             # (#5944); the stamp carries the dropped leg's call site.
             callee_id = graph.edge_src(e)
             stamp = e.get("reverse_call")
-            if isinstance(stamp, dict) and isinstance(stamp.get("source_file"), str):
-                sites = [
-                    (str(stamp["source_file"]), _loc_to_int(stamp.get("source_location")))
-                ]
-            else:
+            sites = (
+                [s for s in _edge_sites(stamp) if s[0]]
+                if isinstance(stamp, dict)
+                else []
+            )
+            if not sites:
                 callee_node = graph.nodes.get(callee_id, {})
                 sites = [(
                     str(callee_node.get("source_file") or ""),
