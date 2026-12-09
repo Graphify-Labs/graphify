@@ -2235,8 +2235,14 @@ def _reconcile_existing_graph(
             if edge.get("reverse_import")
             and _edge_evicted(edge)
             and not _reverse_leg_evicted(edge)
-        } | {
-            (edge.get("source"), edge.get("target"), edge.get("relation"), "reverse_call")
+        }
+        # reverse_call carries the dropped leg's call site (#5944); keep the
+        # whole stamp, not just its presence, so terse queries don't fall
+        # back to a definition location after an incremental rebuild.
+        carried_reverse_call = {
+            (edge.get("source"), edge.get("target"), edge.get("relation")): edge.get(
+                "reverse_call"
+            )
             for edge in existing_edges
             if edge.get("reverse_call")
             and _edge_evicted(edge)
@@ -2246,8 +2252,8 @@ def _reconcile_existing_graph(
             key = (edge.get("source"), edge.get("target"), edge.get("relation"))
             if (*key, "reverse_import") in carried_reverse:
                 edge["reverse_import"] = True
-            if (*key, "reverse_call") in carried_reverse:
-                edge["reverse_call"] = True
+            if key in carried_reverse_call:
+                edge["reverse_call"] = carried_reverse_call[key]
 
         preserved_edges = _reconcile_markdown_links(
             result,

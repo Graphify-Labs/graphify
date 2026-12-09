@@ -90,3 +90,80 @@ def test_chain_uses_the_dropped_leg(tmp_path):
     text = out.getvalue()
     assert "no call path" not in text
     assert "visit()" in text and "expand()" in text
+
+MUTUAL_XFILE = {
+    "a.py": (
+        "from b import expand\n"
+        "\n"
+        "\n"
+        "def visit(node):\n"
+        "    expand(node)\n"
+    ),
+    "b.py": (
+        "from a import visit\n"
+        "\n"
+        "\n"
+        "def expand(node):\n"
+        "    visit(node)\n"
+    ),
+}
+
+
+def test_chain_renders_each_hop_in_the_traversed_direction(tmp_path):
+    graph = _terse(_build(tmp_path, MUTUAL), tmp_path)
+    out, err = io.StringIO(), io.StringIO()
+    assert terse.cmd_chain(graph, "visit", "expand", out, err) == terse.EXIT_OK
+    text = out.getvalue()
+    # The hop visit -> expand is the dropped leg: render its own call site
+    # (walk.py:3, `expand(child)`), not the kept edge's direction and site.
+    assert "visit() -> expand()" in text
+    assert "walk.py:3" in text
+    assert "expand(child)" in text
+    out, err = io.StringIO(), io.StringIO()
+    assert terse.cmd_chain(graph, "expand", "visit", out, err) == terse.EXIT_OK
+    text = out.getvalue()
+    # The kept leg (expand -> visit) keeps its own site (walk.py:7).
+    assert "expand() -> visit()" in text
+    assert "walk.py:7" in text
+    assert "visit(node)" in text
+
+
+def _incremental_call_edges(root, changed=None):
+    import json
+
+    from graphify.build import build_from_json
+    from graphify.watch import _rebuild_code
+
+    assert _rebuild_code(root, changed_paths=changed, acquire_lock=False, force=True)
+    data = json.loads(
+        (root / "graphify-out" / "graph.json").read_text(encoding="utf-8")
+    )
+    G = build_from_json(
+        {"nodes": data["nodes"], "edges": data["links"], "hyperedges": []},
+        directed=bool(data.get("directed")),
+    )
+    return [d for *_e, d in G.edges(data=True) if d.get("relation") == "calls"]
+
+
+def test_incremental_rebuild_carries_the_dropped_legs_call_site(tmp_path):
+    """Re-extracting only the kept edge's file must move the whole stamp
+    (file + line) onto the fresh edge, not degrade it to ``True``."""
+    for name, body in MUTUAL_XFILE.items():
+        (tmp_path / name).write_text(body, encoding="utf-8")
+    edges = _incremental_call_edges(tmp_path)
+    assert len(edges) == 1
+    stamp = edges[0].get("reverse_call")
+    assert isinstance(stamp, dict)
+    assert stamp.get("source_file") == "b.py"
+    assert stamp.get("source_location") is not None
+    (tmp_path / "a.py").write_text(
+        "# edited\n" + MUTUAL_XFILE["a.py"], encoding="utf-8"
+    )
+    edges = _incremental_call_edges(tmp_path, [tmp_path / "a.py"])
+    assert len(edges) == 1
+    stamp = edges[0].get("reverse_call")
+    assert isinstance(stamp, dict), (
+        "stamp must keep the dropped leg's call site, not degrade to True"
+    )
+    assert stamp.get("source_file") == "b.py"
+    assert stamp.get("source_location") is not None

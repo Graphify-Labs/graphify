@@ -635,26 +635,35 @@ def cmd_chain(graph: TerseGraph, from_name: str, to_name: str, out, err) -> int:
             f"no call path from '{from_name}' to '{to_name}'", file=out
         )
         return EXIT_OK
-    # Reconstruct the edge path.
-    edges_path: list[dict] = []
+    # Reconstruct the traversed hops, keeping direction: a hop across a
+    # mutual-call stamp runs opposite to the stored edge (#5944).
+    hops: list[tuple[str, str, dict]] = []
     cur = found
     if closing is not None:
         cur, last_edge = closing
-        edges_path.append(last_edge)
+        hops.append((cur, found, last_edge))
     while cur in prev:
         parent, edge = prev[cur]
-        edges_path.append(edge)
+        hops.append((parent, cur, edge))
         cur = parent
-    edges_path.reverse()
-    for e in edges_path:
-        src_label = graph.nodes.get(graph.edge_src(e), {}).get(
-            "label", graph.edge_src(e)
-        )
-        tgt_label = graph.nodes.get(graph.edge_tgt(e), {}).get(
-            "label", graph.edge_tgt(e)
-        )
+    hops.reverse()
+    for frm, to, e in hops:
+        src_label = graph.nodes.get(frm, {}).get("label", frm)
+        tgt_label = graph.nodes.get(to, {}).get("label", to)
         f = str(e.get("source_file") or "")
         ln = _loc_to_int(e.get("source_location"))
+        stamp = e.get("reverse_call")
+        if (
+            stamp
+            and frm == graph.edge_tgt(e)
+            and to == graph.edge_src(e)
+            and isinstance(stamp, dict)
+            and isinstance(stamp.get("source_file"), str)
+        ):
+            # Reverse hop: show the dropped leg's call site, not the kept
+            # edge's (which describes the opposite call).
+            f = str(stamp["source_file"])
+            ln = _loc_to_int(stamp.get("source_location"))
         loc = f"{f}:{ln}" if ln else (f or "?")
         text = graph.source_line(f, ln)
         tail = f"  {text}" if text else ""
