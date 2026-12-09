@@ -667,3 +667,72 @@ def test_importers_accepts_a_dotted_module_name(target, expected):
 def test_importers_dotted_module_matches_whole_components_only(target):
     out, err = io.StringIO(), io.StringIO()
     assert terse.cmd_importers(_module_graph(), target, out, err) == terse.EXIT_NOT_FOUND
+
+
+# --- outline matches the target file by source_file, not by symbol labels ----
+def _outline_graph() -> "terse.TerseGraph":
+    def node(nid, label, sf, line, ft="code"):
+        return {"id": nid, "label": label, "source_file": sf,
+                "source_location": f"L{line}", "file_type": ft}
+    return terse.TerseGraph(
+        {"nodes": [node("config", "config.py", "config.py", 1),
+                   node("config_load", "load()", "config.py", 1),
+                   node("config_json", "config.json", "config.json", 1),
+                   node("config_json_debug", "debug", "config.json", 2),
+                   node("setup", "setup.md", "docs/setup.md", 1, "document"),
+                   # a Markdown heading named like the target file's stem
+                   node("setup_config", "config", "docs/setup.md", 1, "document"),
+                   node("setup_defaults", "Defaults", "docs/setup.md", 5, "document")],
+         "links": []},
+        Path("."),
+    )
+
+
+def _outline(target: str) -> list[str]:
+    out, err = io.StringIO(), io.StringIO()
+    terse.cmd_outline(_outline_graph(), target, out, err)
+    return out.getvalue().splitlines()
+
+
+def test_outline_ignores_a_heading_named_like_the_file():
+    # `# config` in docs/setup.md is not the file config.py.
+    assert _outline("config.py") == ["config.py:1  load()"]
+
+
+def test_outline_bare_stem_finds_the_file_not_a_same_named_symbol():
+    assert _outline("config") == ["config.json:2  debug", "config.py:1  load()"]
+
+
+def test_outline_of_the_doc_still_lists_its_headings():
+    assert _outline("setup.md") == ["docs/setup.md:1  config", "docs/setup.md:5  Defaults"]
+
+
+def test_outline_bare_target_with_a_dotted_stem():
+    # `foo.test` is the stem of foo.test.ts, not a file name with an extension.
+    graph = terse.TerseGraph(
+        {"nodes": [{"id": "ft", "label": "foo.test.ts", "source_file": "foo.test.ts",
+                    "source_location": "L1", "file_type": "code"},
+                   {"id": "ft_it", "label": "it_works()", "source_file": "foo.test.ts",
+                    "source_location": "L3", "file_type": "code"}],
+         "links": []},
+        Path("."),
+    )
+    for target in ("foo.test", "foo.test.ts"):
+        out, err = io.StringIO(), io.StringIO()
+        assert terse.cmd_outline(graph, target, out, err) == terse.EXIT_OK, target
+        assert out.getvalue().splitlines() == ["foo.test.ts:3  it_works()"]
+
+
+def test_outline_exact_file_name_wins_over_a_longer_name_with_that_stem():
+    # `config.py` names config.py, not config.py.json (whose stem is config.py).
+    graph = terse.TerseGraph(
+        {"nodes": [{"id": "c", "label": "load()", "source_file": "config.py",
+                    "source_location": "L1", "file_type": "code"},
+                   {"id": "cj", "label": "debug", "source_file": "config.py.json",
+                    "source_location": "L2", "file_type": "code"}],
+         "links": []},
+        Path("."),
+    )
+    out, err = io.StringIO(), io.StringIO()
+    assert terse.cmd_outline(graph, "config.py", out, err) == terse.EXIT_OK
+    assert out.getvalue().splitlines() == ["config.py:1  load()"]
