@@ -726,8 +726,14 @@ def suggest_questions(
     cannot crowd out later signals. Preserve the existing order within each type
     and category generation order when the limit is smaller than the type count.
     """
-    if community_labels:
-        community_labels = {int(k) if isinstance(k, str) else k: v for k, v in community_labels.items()}
+    if top_n <= 0:
+        return []
+    communities = communities or {}
+    community_labels = (
+        {int(k) if isinstance(k, str) else k: v for k, v in community_labels.items()}
+        if community_labels
+        else {}
+    )
 
     questions = []
     node_community = _node_community_map(communities)
@@ -765,7 +771,14 @@ def suggest_questions(
             cid = node_community.get(node_id)
             comm_label = community_labels.get(cid, f"Community {cid}") if cid is not None else "unknown"
             neighbors = list(G.neighbors(node_id))
-            neighbor_comms = {node_community.get(n) for n in neighbors if node_community.get(n) != cid}
+            neighbor_comms = sorted(
+                {
+                    nc
+                    for n in neighbors
+                    if (nc := node_community.get(n)) is not None and nc != cid
+                },
+                key=lambda c: (0, c) if isinstance(c, int) else (1, str(c)),
+            )
             if neighbor_comms:
                 other_labels = [community_labels.get(c, f"Community {c}") for c in neighbor_comms]
                 questions.append({
