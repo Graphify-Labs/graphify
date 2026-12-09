@@ -3264,11 +3264,32 @@ def _community_header(cid: int, community_name) -> str:
     return base
 
 
-def _neighbor_lines(G: nx.Graph, nid: str, rel_filter: str = "") -> list[str]:
+_NEIGHBOR_DIRECTIONS = ("in", "out", "both")
+
+
+def _direction_arg(arguments: dict) -> tuple[str, str | None]:
+    """``direction`` for get_neighbors: ``"in"``, ``"out"`` or ``"both"`` (default).
+
+    Returns ``(direction, None)``, or ``("", error)`` for a value that is not one of
+    the three, in the same error-string style as ``_safe_int_arg``.
+    """
+    raw = arguments.get("direction")
+    if raw is None or (isinstance(raw, str) and not raw.strip()):
+        return "both", None
+    if isinstance(raw, str) and raw.strip().lower() in _NEIGHBOR_DIRECTIONS:
+        return raw.strip().lower(), None
+    return "", "error: direction must be one of: in, out, both"
+
+
+def _neighbor_lines(
+    G: nx.Graph, nid: str, rel_filter: str = "", direction: str = "both"
+) -> list[str]:
     """One output line per relationship incident to ``nid``.
 
     Parallel edges between the same pair each render as their own line with
     their own metadata (#4500); ``edge_data()`` would return only the first.
+    ``direction`` keeps only outgoing (``"out"``, ``-->``) or incoming (``"in"``,
+    ``<--``) edges; ``"both"`` lists outgoing first, then incoming.
     """
     def _edge_at(d: dict) -> str:
         # Edge location = the relation SITE (call/import line) in the source
@@ -3279,7 +3300,7 @@ def _neighbor_lines(G: nx.Graph, nid: str, rel_filter: str = "") -> list[str]:
             if loc else ""
         )
     lines: list[str] = []
-    for nb in G.successors(nid):
+    for nb in (G.successors(nid) if direction != "in" else ()):
         for d in edge_datas(G, nid, nb):
             rel = d.get("relation", "")
             if rel_filter and rel_filter not in rel.lower():
@@ -3288,7 +3309,7 @@ def _neighbor_lines(G: nx.Graph, nid: str, rel_filter: str = "") -> list[str]:
                 f"  --> {sanitize_label(G.nodes[nb].get('label', nb))} "
                 f"[{sanitize_label(str(rel))}] [{sanitize_label(_confidence_tag(d))}]{_edge_at(d)}"
             )
-    for nb in G.predecessors(nid):
+    for nb in (G.predecessors(nid) if direction != "out" else ()):
         for d in edge_datas(G, nb, nid):
             rel = d.get("relation", "")
             if rel_filter and rel_filter not in rel.lower():
@@ -3298,6 +3319,34 @@ def _neighbor_lines(G: nx.Graph, nid: str, rel_filter: str = "") -> list[str]:
                 f"[{sanitize_label(str(rel))}] [{sanitize_label(_confidence_tag(d))}]{_edge_at(d)}"
             )
     return lines
+
+
+_NEIGHBORS_NARROW_HINT = (
+    'Narrow with direction="in" (incoming <--) or direction="out" (outgoing -->), '
+    "with relation_filter, or use get_node for a specific symbol"
+)
+
+
+def _render_neighbors(header: str, edge_lines: list[str], token_budget: int, direction: str) -> str:
+    """get_neighbors output: ``header``, then ``edge_lines``, cut to ``token_budget``.
+
+    ``_neighbor_lines`` lists every outgoing edge before any incoming one, so with
+    ``direction="both"`` a cut at the budget could drop every ``<--`` line: a file with
+    many imports showed none of its importers. When the output will be cut, a line
+    right after the header gives the count per direction, so the caller always sees
+    that both sides exist and how to ask for one of them in full. Output that fits the
+    budget is unchanged.
+    """
+    lines = [header, *edge_lines]
+    if direction == "both" and len("\n".join(lines)) > token_budget * 3:
+        n_out = sum(1 for line in edge_lines if line.startswith("  --> "))
+        n_in = sum(1 for line in edge_lines if line.startswith("  <-- "))
+        lines.insert(
+            1,
+            f"  ({n_out} outgoing -->, {n_in} incoming <--; outgoing are listed first. "
+            f'Use direction="in" or direction="out" to get one side in full.)',
+        )
+    return _cut_lines_to_budget(lines, token_budget, _NEIGHBORS_NARROW_HINT)
 
 
 def _build_server(graph_path: str):
@@ -3486,6 +3535,16 @@ def _build_server(graph_path: str):
                         "label": {"type": "string"},
                         "node_id": {"type": "string", "description": "Alias for label (node id)"},
                         "relation_filter": {"type": "string", "description": "Optional: filter by relation type"},
+                        "direction": {
+                            "type": "string",
+                            "enum": ["in", "out", "both"],
+                            "default": "both",
+                            "description": (
+                                "in = incoming edges only (<--, e.g. importers and callers); "
+                                "out = outgoing edges only (-->, e.g. imports and callees); "
+                                "both = all, outgoing first"
+                            ),
+                        },
                         "token_budget": {"type": "integer", "default": 2000, "description": "Max output tokens"},
                     },
                 },
@@ -3773,16 +3832,18 @@ def _build_server(graph_path: str):
             return "Provide a node label or id (accepted keys: label, node_id, id)."
         label = raw
         rel_filter = (arguments.get("relation_filter") or "").lower()
+        direction, err = _direction_arg(arguments)
+        if err is not None:
+            return err
         nid, err = _resolve_single_node(G, label)
         if err:
             return err
-        lines = [f"Neighbors of {sanitize_label(G.nodes[nid].get('label', nid))}:"]
-        lines.extend(_neighbor_lines(G, nid, rel_filter))
+        header = f"Neighbors of {sanitize_label(G.nodes[nid].get('label', nid))}:"
         budget, err = _safe_int_arg(arguments, "token_budget", 2000, min_val=1)
         if err is not None:
             return err
-        return _cut_lines_to_budget(
-            lines, budget, "Narrow with relation_filter or use get_node for a specific symbol"
+        return _render_neighbors(
+            header, _neighbor_lines(G, nid, rel_filter, direction), budget, direction
         )
 
     def _tool_get_community(arguments: dict) -> str:
