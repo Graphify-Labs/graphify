@@ -151,3 +151,39 @@ def test_unchanged_includer_picks_up_a_component_added_later(tmp_path):
 
     _, edges, _ = _shape(root)
     assert ("templates/page.html.twig", "includes", "components/molecules/card/card.twig") in edges
+
+
+def _template_edges(root: Path) -> set:
+    """Every template edge as (source file, relation, target file or target label)."""
+    graph = json.loads((root / "graphify-out" / "graph.json").read_text(encoding="utf-8"))
+    nodes = {n["id"]: n for n in graph["nodes"]}
+    edges = set()
+    for e in graph.get("links", graph.get("edges", [])):
+        if e.get("relation") not in ("includes", "embeds", "extends", "imports_macro", "uses_template"):
+            continue
+        src, tgt = nodes.get(e["source"], {}), nodes.get(e["target"], {})
+        edges.add((src.get("source_file"), e["relation"], tgt.get("source_file") or tgt.get("label")))
+    return edges
+
+
+def test_deleting_a_composed_template_keeps_each_child_edge_like_a_full_build(tmp_path):
+    """An unchanged child must be re-extracted when the template it extends, embeds or imports is deleted."""
+    root = tmp_path / "site"
+    base = _write(root, "templates/base.html.twig", "{% block content %}{% endblock %}\n")
+    _write(root, "templates/page.html.twig", "{% extends 'base.html.twig' %}\n")
+    _write(root, "templates/teaser.html.twig", "{% embed 'base.html.twig' %}{% endembed %}\n")
+    _write(root, "templates/form.html.twig", "{% import 'base.html.twig' as forms %}\n")
+    _write(root, "templates/card.html.twig", "{% use 'base.html.twig' %}\n")
+    _rebuild(root)
+
+    base.unlink()
+    _rebuild(root, [base])
+    incremental = _template_edges(root)
+
+    _rebuild(root)
+    full = _template_edges(root)
+
+    for child, relation in (("page", "extends"), ("teaser", "embeds"),
+                            ("form", "imports_macro"), ("card", "uses_template")):
+        assert any(s == f"templates/{child}.html.twig" and r == relation for s, r, _ in full), relation
+    assert incremental == full
