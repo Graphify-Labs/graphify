@@ -710,6 +710,20 @@ def test_suggest_questions_excludes_rationale_nodes_from_isolated_count():
     assert "Explains service" not in isolated["question"]
 
 
+def test_suggest_questions_bridge_ignores_unclustered_neighbors_and_is_deterministic():
+    G = nx.Graph()
+    G.add_edges_from([("a", "b"), ("b", "c"), ("c", "d"), ("b", "e"), ("e", "f"), ("b", "u")])
+    for n in G.nodes:
+        G.nodes[n].update(label=n, source_file="src/example.py", file_type="code")
+
+    communities = {0: ["a", "b"], 2: ["e", "f"], 1: ["c", "d"]}
+    labels = {0: "Core", 1: "Leaf", 2: "Auth"}
+    questions = suggest_questions(G, communities, labels, top_n=10)
+    bridge = next(q for q in questions if q["type"] == "bridge_node" and "`b`" in q["question"])
+    assert "Community None" not in bridge["question"]
+    assert bridge["question"] == "Why does `b` connect `Core` to `Leaf`, `Auth`?"
+
+
 # ── find_import_cycles tests ──────────────────────────────────────────────────
 
 
