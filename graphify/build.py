@@ -1281,27 +1281,29 @@ def _derive_prune_root(prune_sources: "list[str]", stored_sfs: "set[str]") -> "s
     match at all) returns None and the caller falls through to the zero-match
     warning.
     """
-    rel_sfs = [
+    rel_sfs = {
         sf.replace("\\", "/")
         for sf in stored_sfs
         if sf and isinstance(sf, str) and not _is_abs(sf.replace("\\", "/"))
-    ]
+    }
     if not rel_sfs:
         return None
-    roots: set[str] = set()
+    root: str | None = None
     for p in prune_sources:
         if not p or not isinstance(p, str):
             continue
         q = p.replace("\\", "/")
         if not _is_abs(q):
             continue
-        hits = {q[: -len(s) - 1] for s in rel_sfs if q.endswith("/" + s)}
-        if len(hits) > 1:
-            return None  # one entry implies two different roots — ambiguous
-        roots |= hits
-    if len(roots) == 1:
-        return next(iter(roots))
-    return None
+        # Each slash is a possible boundary between the root and a stored path.
+        for offset, char in enumerate(q):
+            if char != "/" or q[offset + 1:] not in rel_sfs:
+                continue
+            implied_root = q[:offset]
+            if root is not None and root != implied_root:
+                return None
+            root = implied_root
+    return root
 
 
 def edge_data(G: nx.Graph, u: str, v: str) -> dict:
