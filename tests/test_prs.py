@@ -857,3 +857,10 @@ class TestGhCwdOutsideRepo:
         assert branch == "v8"
         kwargs = mock_run.call_args.kwargs
         assert kwargs.get("cwd") == str(tmp_path)
+
+    def test_detect_default_branch_handles_null_default_branch_ref(self):
+        with patch("graphify.prs._gh", return_value={"defaultBranchRef": None}):
+            assert _detect_default_branch("owner/empty-repo") == "main"
+
+        with patch("graphify.prs._gh", return_value=[]):
+            assert _detect_default_branch("owner/unexpected-shape") == "main"
