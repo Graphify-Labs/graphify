@@ -431,3 +431,10 @@ function A()
 end
 """)
     assert call_sites(result) == []
+
+
+def test_deep_binary_chain_does_not_crash_and_later_call_survives(tmp_path):
+    chain = "x = " + " + ".join(["x"] + ["1"] * 1500)
+    source = f"function main()\n{chain}\nhelper();\nend\nfunction helper()\nend\n"
+    result = extract_source(tmp_path, source)
+    assert call_sites(result) == [("main", "helper", "L3")]

@@ -202,11 +202,15 @@ def _analyze_lexical_calls(
                 if child.type not in _DECLARATIONS:
                     stack.extend(child.children)
 
-        def visit(node) -> None:
+        # Iterative preorder: reversed children on an explicit stack visits
+        # in the same order as the recursive walk, without recursion depth.
+        stack = [scope.syntax]
+        while stack:
+            node = stack.pop()
             if _node_key(node) != root_key and node.type in _DECLARATIONS:
                 if _node_key(node) not in known_scope_keys:
                     scope.unsafe = True
-                return
+                continue
             if node.type == "ERROR" or node.is_missing:
                 scope.unsafe = True
             if node.type in {"command", "import_statement", "import_declaration"}:
@@ -221,7 +225,7 @@ def _analyze_lexical_calls(
                     if name_node is not None and name_node.type == "identifier":
                         scope.bindings.add(text(name_node))
                 mark_uncertain_subtree(node)
-                return
+                continue
             if node.type == "assignment":
                 scope.bindings.update(lvalue_roots(node.child_by_field_name("left")))
             elif node.type == "iterator":
@@ -242,9 +246,9 @@ def _analyze_lexical_calls(
 
             if node.type == "lambda":
                 mark_uncertain_subtree(node)
-                return
+                continue
             if node.type == "handle_operator":
-                return
+                continue
             if node.type == "function_call":
                 name_node = node.child_by_field_name("name")
                 if name_node is not None and name_node.type == "identifier":
@@ -253,10 +257,7 @@ def _analyze_lexical_calls(
                         scope.unsafe = True
                     if name != "feval" and is_call_site(node, scope.syntax):
                         calls.append((name, node))
-            for child in node.children:
-                visit(child)
-
-        visit(scope.syntax)
+            stack.extend(reversed(node.children))
         return calls
 
     calls_by_scope = [

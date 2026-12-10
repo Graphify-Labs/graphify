@@ -2497,8 +2497,8 @@ def build_from_json(extraction: dict, *, directed: bool = False, root: str | Pat
             # established family gate below.
             src_ext = _sf_ext(G.nodes[src].get("source_file"))
             tgt_ext = _sf_ext(G.nodes[tgt].get("source_file"))
-            src_matlab = (G.nodes[src].get("metadata") or {}).get("language") == "matlab"
-            tgt_matlab = (G.nodes[tgt].get("metadata") or {}).get("language") == "matlab"
+            src_matlab = _node_is_matlab(G.nodes[src])
+            tgt_matlab = _node_is_matlab(G.nodes[tgt])
             if src_matlab != tgt_matlab:
                 non_matlab = G.nodes[tgt] if src_matlab else G.nodes[src]
                 non_matlab_ext = tgt_ext if src_matlab else src_ext
