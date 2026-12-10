@@ -11,8 +11,10 @@ from pathlib import Path
 
 import pytest
 
+import graphify.extractors.engine as engine_module
 from graphify.extract import extract
 from graphify.extractors.engine import (
+    _get_parser,
     get_c_cpp_unreachable_warnings,
     set_c_cpp_unreachable_warnings,
 )
@@ -1272,10 +1274,12 @@ _STATEMENT_EXPRESSION_FLOW_CASES: dict[str, tuple[str, set[str], set[str]]] = {
         {"after()"},
         set(),
     ),
-    "macro_argument_may_not_be_evaluated": (
+    # A macro of another file is an ordinary call: its arguments are evaluated
+    # (out of scope: such a macro may skip them).
+    "argument_of_another_files_macro_is_evaluated": (
         "  MAYBE(({ return; 1; }));\n  after();\n",
-        {"after()"},
         set(),
+        {"after()"},
     ),
     "goto_inside_to_its_own_label": (
         "  ({ goto L; dead(); L: a(); 1; });\n  after();\n",
@@ -1365,10 +1369,12 @@ _MACRO_FLOW_CASES: dict[str, tuple[str, set[str], set[str]]] = {
         {"after()"},
         set(),
     ),
-    "bare_name_may_be_break": (
+    # Out of scope: `NAME;` of another file is no jump, even when it is the only
+    # way out of an infinite loop.
+    "bare_name_of_another_file_is_no_break": (
         "  while (1) { a(); if (x) LEAVE; }\n  after();\n",
-        {"a()", "after()"},
-        set(),
+        {"a()"},
+        {"after()"},
     ),
     # Out of scope: reachable code the parser cannot read, so nothing is cut.
     "return_after_macro_argument_does_not_cut": (
@@ -1570,8 +1576,8 @@ _OTHER_JUMP_CASES: dict[str, tuple[str, set[str], set[str]]] = {
         "    body();\n"
         "  }\n"
         "  after();\n",
-        {"a()", "tick()", "body()"},
-        {"dead()", "after()"},
+        {"a()", "tick()"},
+        {"dead()", "after()", "body()"},
     ),
 }
 
@@ -1691,16 +1697,18 @@ def test_statement_after_pragma_or_attribute_belongs_to_the_condition(
     assert "after()" in targets
 
 
-# A macro of another file may hide any jump or entry; one this file defines is
-# known. (defines, body, live, dead)
+# A macro of another file is an ordinary call (headers are not read, macros are
+# not expanded): a jump, case or label it holds is not seen, so some of these
+# cut code that may run. That is the documented scope. A macro this file
+# defines once, outside any #if, is expanded. (defines, body, live, dead)
 _HIDDEN_JUMP_CASES: dict[str, tuple[str, str, set[str], set[str]]] = {
     "goto_in_unknown_macro": (
         "", "  CHECK(x);\n  a();\n  return;\n  fail: release();\n",
-        {"a()", "release()"}, set(),
+        {"a()"}, {"release()"},
     ),
     "goto_in_bare_macro": (
         "", "  if (x) FAIL;\n  a();\n  return;\n  fail: release();\n",
-        {"a()", "release()"}, set(),
+        {"a()"}, {"release()"},
     ),
     "goto_in_macro_of_this_file": (
         "#define CHECK(c) do { if (!(c)) goto fail; } while (0)\n",
@@ -1709,7 +1717,7 @@ _HIDDEN_JUMP_CASES: dict[str, tuple[str, str, set[str], set[str]]] = {
     ),
     "label_named_in_macro_argument": (
         "", "  CHECK(x, fail);\n  return;\n  goto fail;\n  fail: release();\n",
-        {"release()"}, set(),
+        set(), {"release()"},
     ),
     "asm_goto_macro": (
         "", '  asm_volatile_goto("" : : : : L);\n  return;\n  L: a();\n', {"a()"}, set(),
@@ -1721,7 +1729,7 @@ _HIDDEN_JUMP_CASES: dict[str, tuple[str, str, set[str], set[str]]] = {
         "", '  __asm("B L");\n  return;\n  L: a();\n', {"a()"}, set(),
     ),
     "include_before_label": (
-        "", '#include "jump.inc"\n  return;\n  L: a();\n', {"a()"}, set(),
+        "", '#include "jump.inc"\n  return;\n  L: a();\n', set(), {"a()"},
     ),
     # Guards: these cannot jump there.
     "label_after_known_functions_stays_dead": (
@@ -1736,7 +1744,7 @@ _HIDDEN_JUMP_CASES: dict[str, tuple[str, str, set[str], set[str]]] = {
         "", "  CHECK(x);\n  return;\n  goto fail;\n  fail: dead();\n", set(), {"dead()"},
     ),
     "break_in_unknown_macro": (
-        "", "  while (1) { a(); BREAK_IF(x); }\n  after();\n", {"a()", "after()"}, set(),
+        "", "  while (1) { a(); BREAK_IF(x); }\n  after();\n", {"a()"}, {"after()"},
     ),
     "break_in_macro_of_this_file": (
         "#define leave_if(c) if (c) break\n",
@@ -1749,7 +1757,7 @@ _HIDDEN_JUMP_CASES: dict[str, tuple[str, str, set[str], set[str]]] = {
         {"a()", "after()"}, set(),
     ),
     "continue_in_unknown_macro": (
-        "", "  for (;; a()) { CONTINUE_IF(x); return; }\n", {"a()"}, set(),
+        "", "  for (;; a()) { CONTINUE_IF(x); return; }\n", set(), {"a()"},
     ),
     "break_in_bare_macro_before_parse_damage": (
         "", "  for (;;) { BRK; { if (x) ATOMIC continue; } a(); }\n  after();\n",
@@ -1757,7 +1765,7 @@ _HIDDEN_JUMP_CASES: dict[str, tuple[str, str, set[str], set[str]]] = {
     ),
     "include_in_infinite_loop": (
         "", '  while (1) {\n#include "body.inc"\n    a();\n  }\n  after();\n',
-        {"a()", "after()"}, set(),
+        {"a()"}, {"after()"},
     ),
     "macro_of_this_file_without_break_still_cuts": (
         "#define LOG(c) printf(\"break %d\", (c))\n",
@@ -1768,25 +1776,25 @@ _HIDDEN_JUMP_CASES: dict[str, tuple[str, str, set[str], set[str]]] = {
     ),
     "case_macro": (
         "", "  switch (x) { case 1: return; CASE(2) a(); break; default: b(); }\n  after();\n",
-        {"a()", "b()", "after()"}, set(),
+        {"b()", "after()"}, {"a()"},
     ),
     "case_macro_with_colon": (
         "", "  switch (x) { case 1: return; CASE(2): a(); break; default: b(); }\n",
-        {"a()", "b()"}, set(),
+        {"b()"}, {"a()"},
     ),
     "case_macro_blocks": (
         "", "  switch (x) { CASE(1) { a(); return; } CASE(2) { b(); break; } default: body(); }\n",
-        {"a()", "b()", "body()"}, set(),
+        {"body()"}, {"a()", "b()"},
     ),
     "default_macro_label": (
-        "", "  switch (x) { case 1: return; OTHERWISE: a(); }\n", {"a()"}, set(),
+        "", "  switch (x) { case 1: return; OTHERWISE: a(); }\n", set(), {"a()"},
     ),
     "statement_after_default_macro": (
-        "", "  switch (x) { case 1: return; DEFAULT a(); b(); }\n", {"b()"}, set(),
+        "", "  switch (x) { case 1: return; DEFAULT a(); b(); }\n", set(), {"a()", "b()"},
     ),
     "include_of_cases": (
         "", '  switch (x) { case 1: return;\n#include "cases.inc"\n  a(); break; default: b(); }\n',
-        {"a()", "b()"}, set(),
+        {"b()"}, {"a()"},
     ),
     "label_macro_behind_computed_goto": (
         "#define TARGET(n) L_##n:\n",
@@ -1797,7 +1805,7 @@ _HIDDEN_JUMP_CASES: dict[str, tuple[str, str, set[str], set[str]]] = {
     "protothread_label_macro": (
         "#define PT_BEGIN(p) switch (p) { case 0:\n#define PT_LABEL(n) case n:\n#define PT_END(p) }\n",
         "  PT_BEGIN(x);\n  a();\n  return;\n  PT_LABEL(9);\n  b();\n  PT_END(x);\n",
-        {"a()", "b()"}, set(),
+        {"a()"}, {"b()"},
     ),
     "case_macro_in_macro_switch": (
         "", "  if (x) SWITCH(x) {\n  CASE(1)\n    a();\n    return;\n  CASE(2)\n    b();\n  }\n  after();\n",
@@ -1971,16 +1979,18 @@ def test_cpp_throw_and_co_return_end_fall_through(tmp_path: Path, case: str) -> 
     "macros",
     ["GUARD UNLESS(x, y)", "REPEAT(x) UNLESS(x, y)", "GUARD WHEN(x > y)", "GUARD WHEN(x && y)"],
 )
-def test_macro_blocks_are_not_nested_functions(
+def test_macro_blocks_of_another_file_read_as_nested_functions(
     tmp_path: Path, suffix: str, macros: str
 ) -> None:
-    """Two macros in front of a block read like `TYPE name(params) { ... }`."""
-    targets = _targets_for(
-        tmp_path,
-        suffix,
-        "int x, y;\nvoid f(void) {\n  while (1) { a(); " + macros + " { break; } }\n  after();\n}\n",
-    )
-    assert "after()" in targets
+    """`GUARD UNLESS(x, y) { ... }` reads like `TYPE name(params) { ... }`: a
+    macro of another file is taken as tree-sitter reads it, so its `break` is no
+    way out of the loop (out of scope). Where the reading is a parse error,
+    nothing is cut."""
+    src = "int x, y;\nvoid f(void) {\n  while (1) { a(); " + macros + " { break; } }\n  after();\n}\n"
+    targets = _targets_for(tmp_path, suffix, src)
+    parser, _ = _get_parser("tree_sitter_cpp" if suffix == ".cpp" else "tree_sitter_c", "language")
+    parse_error = parser.parse(src.encode("utf-8")).root_node.has_error
+    assert ("after()" in targets) == parse_error, (macros, targets)
 
 
 def test_c_nested_function_is_not_a_macro(tmp_path: Path) -> None:
@@ -1991,3 +2001,284 @@ def test_c_nested_function_is_not_a_macro(tmp_path: Path) -> None:
         "void f(void) {\n  int nf(int v) { return v; }\n  nf(1);\n  return;\n  L: dead();\n}\n",
     )
     assert "dead()" not in targets
+
+
+# A macro this file defines once, outside any #if, is expanded where a statement
+# uses it. graphify extracts no call inside a macro's block (it reads as a nested
+# function), so only the code around one is checked. (defines, body, live, dead)
+_SAME_FILE_MACRO_CASES: dict[str, tuple[str, str, set[str], set[str]]] = {
+    "object_like_return": (
+        "#define RET return\n", "  a();\n  RET;\n  dead();\n", {"a()"}, {"dead()"},
+    ),
+    "function_like_goto": (
+        "#define CHECK(c, l) if (!(c)) goto l\n",
+        "  CHECK(x, fail);\n  a();\n  return;\n  fail: release();\n",
+        {"a()", "release()"}, set(),
+    ),
+    "goto_named_in_argument_only": (
+        "#define JUMP(l) goto l\n",
+        "  if (x) JUMP(fail);\n  return;\n  fail: release();\n",
+        {"release()"}, set(),
+    ),
+    "break_out_of_infinite_loop": (
+        "#define BREAK_IF(c) if (c) break\n",
+        "  while (1) { a(); BREAK_IF(x); }\n  after();\n",
+        {"a()", "after()"}, set(),
+    ),
+    "nested_macros": (
+        "#define LEAVE return\n#define DONE() LEAVE\n", "  a();\n  DONE();\n  dead();\n",
+        {"a()"}, {"dead()"},
+    ),
+    "token_paste": (
+        "#define LBL(n) L_##n:\n", "  goto L_1;\n  dead();\n  LBL(1) a();\n", {"a()"}, {"dead()"},
+    ),
+    "variadic": (
+        "#define RUN(...) if (__VA_ARGS__) return\n", "  a();\n  RUN(x, 1);\n  dead();\n",
+        {"a()"}, {"dead()"},
+    ),
+    "case_label": (
+        "#define CASE(n) case n:\n",
+        "  switch (x) { case 1: return; CASE(2); a(); break; default: b(); }\n  after();\n",
+        {"a()", "b()", "after()"}, set(),
+    ),
+    "block_macro_loop": (
+        "#define FOREACH(i) for ((i) = 0; (i) < 4; (i)++)\n",
+        "  int i;\n  FOREACH(i) { if (x) return; a(); }\n  after();\n",
+        {"after()"}, set(),
+    ),
+    "block_macro_forever": (
+        "#define LOOP(i) for ((i) = 0;; (i)++)\n",
+        "  int i;\n  LOOP(i) { a(); }\n  dead();\n",
+        set(), {"dead()"},
+    ),
+    "label_in_macro_block": (
+        "#define ONCE(i) for ((i) = 0; (i) < 1; (i)++)\n",
+        "  int i;\n  goto L;\n  ONCE(i) { b(); L: a(); }\n  after();\n",
+        {"after()"}, set(),
+    ),
+    "prefix_without_semicolon": (
+        "#define WHEN(c) if (c)\n", "  WHEN(x)\n    return;\n  after();\n", {"after()"}, set(),
+    ),
+    "prefix_return_without_semicolon": (
+        "#define WHEN(c) if (c)\n#define ALWAYS WHEN(1)\n", "  ALWAYS\n    return;\n  dead();\n",
+        set(), {"dead()"},
+    ),
+    "case_macros_read_as_an_error": (
+        "#define CASE(n) case n:\n",
+        "  switch (x) { CASE(1)  CASE(2) goto fail; }\n  a();\n  return;\n  fail: release();\n",
+        {"a()", "release()"}, set(),
+    ),
+    "block_after_object_like_macro": (
+        "#define ATOMIC for (i = 0; i < 1; i++)\n#define UNLESS(c) if (!(c))\n",
+        "  int i;\n  while (1) { ATOMIC UNLESS(x) { if (y) goto out; } }\n  dead();\n  out: after();\n",
+        {"after()"}, {"dead()"},
+    ),
+    "label_that_is_default": (
+        "#define OTHERWISE default\n",
+        "  switch (x) { case 1: return; OTHERWISE: a(); }\n  after();\n",
+        {"a()", "after()"}, set(),
+    ),
+    "nested_prefix_without_semicolon_is_a_parse_error": (
+        "#define WHEN(c) if (c)\n", "  if (x) WHEN(y) return;\n  after();\n", {"after()"}, set(),
+    ),
+    "in_if_is_not_expanded": (
+        "#if FAST\n#define RET return\n#endif\n", "  RET;\n  a();\n", {"a()"}, set(),
+    ),
+    "defined_twice_is_not_expanded": (
+        "#ifdef FAST\n#define RET return\n#else\n#define RET (void)0\n#endif\n",
+        "  RET;\n  a();\n", {"a()"}, set(),
+    ),
+    "undefined_is_not_expanded": (
+        "#define RET return\n#undef RET\n", "  RET;\n  a();\n", {"a()"}, set(),
+    ),
+    "header_guard_is_no_condition": (
+        "#ifndef F_H\n#define F_H\n#define RET return\n", "  RET;\n  dead();\n", set(), {"dead()"},
+    ),
+    "incomplete_expansion_is_not_expanded": (
+        "#define BEGIN(c) if (c) {\n#define END }\n",
+        "  BEGIN(x);\n  a();\n  END;\n  after();\n", {"a()", "after()"}, set(),
+    ),
+}
+
+
+@pytest.mark.parametrize("suffix", [".c", ".cpp"])
+@pytest.mark.parametrize("case", list(_SAME_FILE_MACRO_CASES))
+def test_same_file_macros_are_expanded(tmp_path: Path, suffix: str, case: str) -> None:
+    defines, body, live, dead = _SAME_FILE_MACRO_CASES[case]
+    tail = "#endif\n" if case == "header_guard_is_no_condition" else ""
+    targets = _targets_for(
+        tmp_path, suffix, defines + "int x, y;\nvoid f(void) {\n" + body + "}\n" + tail
+    )
+    assert live <= targets, (case, targets)
+    assert not dead & targets, (case, targets)
+
+
+
+@pytest.mark.parametrize("suffix", [".c", ".cpp"])
+def test_leading_macro_of_a_misread_statement_loses_no_call(
+    tmp_path: Path, suffix: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A statement tree-sitter cut short does not expand as a whole. Its leading
+    macro (`DEFAULT` for `default:`) still counts, and the parse error keeps the
+    function whole: no call the extraction finds is dropped."""
+    src = (
+        "#define DEFAULT default:\n#define UNLESS(c) if (!(c))\nint x, y;\nvoid f(void) {\n"
+        "  switch (x) { case 1: return; DEFAULT while (1) UNLESS(x) { a(); goto out; } }\n"
+        "  return;\n  out: after();\n}\n"
+    )
+    (tmp_path / "on").mkdir()
+    (tmp_path / "off").mkdir()
+    with_pass = _targets_for(tmp_path / "on", suffix, src)
+    monkeypatch.setattr(engine_module, "_c_cpp_unreachable_keys", lambda *a, **k: set())
+    without_pass = _targets_for(tmp_path / "off", suffix, src)
+    assert with_pass == without_pass
+
+# A condition with a known value: only what is written counts. (defines, body,
+# live, dead)
+_CONSTANT_CONDITION_CASES: dict[str, tuple[str, str, set[str], set[str]]] = {
+    "if_zero": ("", "  if (0) { dead(); } else { a(); }\n  after();\n", {"a()", "after()"}, {"dead()"}),
+    "if_one_else": ("", "  if (1) { a(); } else { dead(); }\n", {"a()"}, {"dead()"}),
+    "if_expression": ("", "  if (2 * 3 - 6) { dead(); }\n  a();\n", {"a()"}, {"dead()"}),
+    "if_zero_entered_by_label": (
+        "", "  goto L;\n  if (0) { L: a(); }\n  after();\n", {"a()", "after()"}, set(),
+    ),
+    "while_not_zero": ("", "  while (!0) { a(); }\n  dead();\n", {"a()"}, {"dead()"}),
+    "while_comparison": ("", "  while (1 == 1) { a(); }\n  dead();\n", {"a()"}, {"dead()"}),
+    "while_zero": ("", "  while (0) { dead(); }\n  a();\n", {"a()"}, {"dead()"}),
+    "for_zero": ("", "  for (; 0; tick()) { dead(); }\n  a();\n", {"a()"}, {"dead()", "tick()"}),
+    "do_while_zero_runs_once": ("", "  do { a(); } while (0);\n  after();\n", {"a()", "after()"}, set()),
+    "do_while_zero_does_not_loop_back": (
+        "", "  if (x) goto mid;\n  return;\n  do { dead(); mid: a(); } while (0);\n  after();\n",
+        {"a()", "after()"}, {"dead()"},
+    ),
+    "logical_operators": (
+        "", "  if (x && 0) { dead(); }\n  while (x || 1) { a(); }\n  after();\n",
+        {"a()"}, {"dead()", "after()"},
+    ),
+    "char_and_shift": ("", "  if ('a' - 97 + (1 << 0) - 1) { dead(); }\n  a();\n", {"a()"}, {"dead()"}),
+    "same_file_macro": (
+        "#define DEBUG 0\n#define FOREVER (DEBUG + 1)\n",
+        "  if (DEBUG) { dead(); }\n  while (FOREVER) { a(); }\n  after();\n",
+        {"a()"}, {"dead()", "after()"},
+    ),
+    "same_file_function_like_macro": (
+        "#define ON(v) ((v) != 0)\n", "  if (ON(0)) { dead(); }\n  a();\n", {"a()"}, {"dead()"},
+    ),
+    "macro_of_another_file_is_unknown": ("", "  if (DEBUG) { a(); }\n  b();\n", {"a()", "b()"}, set()),
+    "macro_in_if_is_unknown": (
+        "#ifdef X\n#define DEBUG 0\n#endif\n", "  if (DEBUG) { a(); }\n", {"a()"}, set(),
+    ),
+    "variable_call_sizeof_cast_are_unknown": (
+        "", "  if (x) { a(); }\n  if (one()) { b(); }\n  if (sizeof(int) == 4) { two(); }\n"
+        "  if ((char)256) { q(); }\n",
+        {"a()", "b()", "two()", "q()"}, set(),
+    ),
+    "division_by_zero_is_unknown": ("", "  if (1 / 0) { a(); }\n", {"a()"}, set()),
+}
+
+
+@pytest.mark.parametrize("suffix", [".c", ".cpp"])
+@pytest.mark.parametrize("case", list(_CONSTANT_CONDITION_CASES))
+def test_conditions_with_known_values(tmp_path: Path, suffix: str, case: str) -> None:
+    defines, body, live, dead = _CONSTANT_CONDITION_CASES[case]
+    targets = _targets_for(tmp_path, suffix, defines + "int x, y;\nvoid f(void) {\n" + body + "}\n")
+    assert live <= targets, (case, targets)
+    assert not dead & targets, (case, targets)
+
+
+def test_c_true_is_unknown_unless_this_file_defines_it(tmp_path: Path) -> None:
+    targets = _targets_for(tmp_path, ".c", "void f(void) {\n  while (TRUE) { a(); }\n  after();\n}\n")
+    assert "after()" in targets
+    defined = _targets_for(
+        tmp_path, ".c", "#define TRUE 1\nvoid f(void) {\n  while (TRUE) { a(); }\n  after();\n}\n"
+    )
+    assert "after()" not in defined
+
+
+# switch: a default takes every value no case takes; a known value takes one
+# case. (body, live, dead)
+_SWITCH_CASES: dict[str, tuple[str, set[str], set[str]]] = {
+    "every_case_returns": (
+        "  switch (x) { case 0: return; default: return; }\n  dead();\n", set(), {"dead()"},
+    ),
+    "break_leaves": (
+        "  switch (x) { case 0: break; default: return; }\n  after();\n", {"after()"}, set(),
+    ),
+    "no_default": ("  switch (x) { case 0: return; case 1: return; }\n  after();\n", {"after()"}, set()),
+    "default_in_if": (
+        "  switch (x) {\n  case 0: return;\n#ifdef X\n  default: return;\n#endif\n  }\n  after();\n",
+        {"after()"}, set(),
+    ),
+    "default_falls_off": ("  switch (x) { case 0: return; default: a(); }\n  after();\n", {"a()", "after()"}, set()),
+    "known_value": (
+        "  switch (2) { case 1: dead(); break; case 2: a(); break; default: two(); }\n  after();\n",
+        {"a()", "after()"}, {"dead()", "two()"},
+    ),
+    "known_value_takes_default": (
+        "  switch (3) { case 1: dead(); return; default: a(); return; }\n  after();\n",
+        {"a()"}, {"dead()", "after()"},
+    ),
+    "known_value_no_case": (
+        "  switch (3) { case 1: dead(); return; }\n  after();\n", {"after()"}, {"dead()"},
+    ),
+    "unknown_case_value_takes_all": (
+        "  switch (2) { case 1: a(); break; case MODE: b(); break; }\n", {"a()", "b()"}, set(),
+    ),
+    "case_in_if_takes_all": (
+        "  switch (2) {\n#ifdef X\n  case 2: a(); break;\n#endif\n  case 1: b(); break;\n  }\n",
+        {"a()", "b()"}, set(),
+    ),
+}
+
+
+@pytest.mark.parametrize("suffix", [".c", ".cpp"])
+@pytest.mark.parametrize("case", list(_SWITCH_CASES))
+def test_switch_default_and_known_values(tmp_path: Path, suffix: str, case: str) -> None:
+    body, live, dead = _SWITCH_CASES[case]
+    targets = _targets_for(tmp_path, suffix, "int x, y;\nvoid f(void) {\n" + body + "}\n")
+    assert live <= targets, (case, targets)
+    assert not dead & targets, (case, targets)
+
+
+# Enum constants this file defines once, outside any #if, have known values.
+# (top, function, live, dead)
+_ENUM_CASES: dict[str, tuple[str, str, set[str], set[str]]] = {
+    "explicit_and_implicit": (
+        "enum { OFF, ON, MANY = ON + 4 };\n",
+        "void f(void) {\n  if (OFF) { dead(); }\n  if (MANY == 5) { a(); } else { two(); }\n}\n",
+        {"a()"}, {"dead()", "two()"},
+    ),
+    "uses_a_macro": (
+        "#define BASE 2\nenum { X0 = BASE - 2 };\n",
+        "void f(void) {\n  if (X0) { dead(); }\n  a();\n}\n", {"a()"}, {"dead()"},
+    ),
+    "unknown_before_implicit": (
+        "enum { P = SIZE, Q };\n", "void f(void) {\n  if (Q) { a(); }\n}\n", {"a()"}, set(),
+    ),
+    "in_if_is_unknown": (
+        "#ifdef X\nenum { OFF };\n#endif\n", "void f(void) {\n  if (OFF) { a(); }\n}\n", {"a()"}, set(),
+    ),
+    "if_inside_the_list": (
+        "enum { A0,\n#ifdef X\n  A1,\n#endif\n  A2 };\n",
+        "void f(void) {\n  if (A2 == 1) { a(); }\n}\n", {"a()"}, set(),
+    ),
+    "defined_twice_is_unknown": (
+        "enum e1 { OFF };\nenum e2 { OFF = 1 };\n", "void f(void) {\n  if (OFF) { a(); }\n}\n",
+        {"a()"}, set(),
+    ),
+    "hidden_by_a_parameter": (
+        "enum { OFF };\n", "void f(int OFF) {\n  if (OFF) { a(); }\n}\n", {"a()"}, set(),
+    ),
+    "hidden_by_a_local": (
+        "enum { OFF };\n", "void f(void) {\n  int OFF = 1;\n  if (OFF) { a(); }\n}\n", {"a()"}, set(),
+    ),
+}
+
+
+@pytest.mark.parametrize("suffix", [".c", ".cpp"])
+@pytest.mark.parametrize("case", list(_ENUM_CASES))
+def test_enum_constants_of_this_file(tmp_path: Path, suffix: str, case: str) -> None:
+    top, function, live, dead = _ENUM_CASES[case]
+    targets = _targets_for(tmp_path, suffix, top + function)
+    assert live <= targets, (case, targets)
+    assert not dead & targets, (case, targets)
