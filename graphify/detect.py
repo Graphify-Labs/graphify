@@ -3380,15 +3380,17 @@ def classify_manifest_files(
                 changed = True
             elif (
                 kind == "ast"
-                and m_schema is not None
                 and _is_m_source(f)
                 and not (
-                    isinstance(stored, dict)
+                    m_schema is not None
+                    and isinstance(stored, dict)
                     and stored.get("ast_schema") == m_schema
                 )
             ):
                 # Pre-dispatch `.m` stamps prove bytes, not AST coverage:
                 # requeue once so the file reaches the MATLAB/ObjC dispatch.
+                # Unknown schema (import failure) also requeues: fail closed
+                # so the migration is visible every run, not silently skipped.
                 changed = True
             elif isinstance(stored, (int, float)):
                 changed = current_mtime != stored

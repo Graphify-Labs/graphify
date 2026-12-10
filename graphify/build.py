@@ -517,6 +517,13 @@ def finalize_raw_graph_endpoints(data: dict) -> None:
                 alias_target = alias_to_id.get(norm)
                 _src_ep = e.get("source", e.get("from"))
                 _src_attrs = node_by_id.get(_src_ep) if isinstance(_src_ep, str) else None
+                if _src_attrs is None and primary == "target" and isinstance(_src_ep, str):
+                    # Source id may still be an undeclared alias spelling: take
+                    # MATLAB provenance from the alias target node, else the
+                    # mismatch guard below never runs for this edge.
+                    _src_alias = alias_to_id.get(_normalize_id(_src_ep))
+                    if _src_alias is not None:
+                        _src_attrs = node_by_id.get(_src_alias)
                 if alias_target is not None and _alias_lang_compatible(
                     e.get("source_file"),
                     (node_by_id.get(alias_target) or {}).get("source_file"),
@@ -2396,6 +2403,10 @@ def build_from_json(extraction: dict, *, directed: bool = False, root: str | Pat
         )
         if src not in node_set or src in stub_ids:
             src = _resolve_endpoint(src, edge.get("source_file"), _edge_rel)
+            if src in node_set and src not in stub_ids:
+                # Source may have just alias-resolved: refresh provenance so
+                # the target check below sees the resolved node's language.
+                _edge_is_matlab = _node_is_matlab(G.nodes[src])
         if tgt not in node_set or tgt in stub_ids:
             tgt = _resolve_endpoint(
                 tgt, edge.get("source_file"), _edge_rel,

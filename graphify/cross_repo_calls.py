@@ -114,7 +114,8 @@ def _index_declarations(merged: "nx.Graph") -> tuple[dict[str, list[str]], set[s
         if not data.get("_callable_class") or not data.get("source_file"):
             continue
         # MATLAB shares .m with Objective-C, but cannot answer native parked calls.
-        if (data.get("metadata") or {}).get("language") == "matlab":
+        metadata = data.get("metadata")
+        if isinstance(metadata, dict) and metadata.get("language") == "matlab":
             continue
         if not data.get("repo"):
             continue

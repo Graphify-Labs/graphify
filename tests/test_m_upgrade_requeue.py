@@ -45,3 +45,27 @@ def test_old_m_stamp_without_ast_coverage_is_requeued_once(tmp_path):
     again = detect_incremental(tmp_path, manifest_path, kind="ast")
     assert _queued(again) == []
     assert load_manifest(manifest_path, root=tmp_path)  # sanity: readable
+
+
+def test_unknown_ast_schema_requeues_m_only(tmp_path, monkeypatch):
+    from graphify import detect
+
+    (tmp_path / "Controller.m").write_text(
+        "classdef Controller\nend\n", encoding="utf-8"
+    )
+    (tmp_path / "main.py").write_text("x = 1\n", encoding="utf-8")
+    manifest_path = str(tmp_path / "graphify-out" / "manifest.json")
+    Path(manifest_path).parent.mkdir(parents=True)
+    files = {
+        "code": [str(tmp_path / "Controller.m"), str(tmp_path / "main.py")]
+    }
+    save_manifest(files, manifest_path, kind="both", root=tmp_path)
+
+    # Schema import failure: coverage unknown. Fail closed for `.m` only;
+    # other files and the semantic kind stay on the normal path.
+    monkeypatch.setattr(detect, "_current_ast_schema", lambda: None)
+    result = detect_incremental(tmp_path, manifest_path, kind="ast")
+    assert _queued(result) == [str(tmp_path / "Controller.m")]
+
+    semantic = detect_incremental(tmp_path, manifest_path, kind="semantic")
+    assert _queued(semantic) == []

@@ -308,3 +308,51 @@ def test_matlab_import_still_alias_bound_to_matlab_file(writer):
         data = {"nodes": nodes, "edges": [edge]}
         finalize_raw_graph_endpoints(data)
         assert data["edges"][0]["target"] == "matlab_toolkit_m"
+
+def _alias_source_case(source_matlab=False, target_matlab=True):
+    if source_matlab:
+        source_node = _node("matlab_caller_m", "Caller.m", "matlab/Caller.m", matlab=True)
+    else:
+        source_node = _node("native_caller_h", "Caller.h", "native/Caller.h")
+    if target_matlab:
+        target_node = _node("matlab_toolkit_m", "ToolKit.m", "matlab/ToolKit.m", matlab=True)
+    else:
+        target_node = _node("toolkit_toolkit_h", "ToolKit.h", "ToolKit/ToolKit.h")
+    edge = {"source": "caller", "target": "toolkit", "relation": "imports",
+            "source_file": source_node["source_file"], "confidence": "EXTRACTED",
+            "confidence_score": 1.0, "weight": 1.0}
+    return [source_node, target_node], edge
+
+
+@pytest.mark.parametrize("source_matlab,target_matlab", [(False, True), (True, False)])
+def test_alias_source_matlab_mismatch_not_bound_raw(source_matlab, target_matlab):
+    nodes, edge = _alias_source_case(source_matlab, target_matlab)
+    data = {"nodes": nodes, "edges": [edge]}
+    finalize_raw_graph_endpoints(data)
+    assert data["edges"][0]["source"] == nodes[0]["id"]
+    assert data["edges"][0]["target"] == "toolkit"
+    assert "toolkit" in {n["id"] for n in data["nodes"]}
+
+
+@pytest.mark.parametrize("source_matlab,target_matlab", [(False, True), (True, False)])
+def test_alias_source_matlab_mismatch_not_bound_clustered(source_matlab, target_matlab):
+    nodes, edge = _alias_source_case(source_matlab, target_matlab)
+    G = build_from_json({"nodes": nodes, "edges": [edge]})
+    assert "toolkit" in G.nodes
+    assert not G.has_edge(nodes[0]["id"], nodes[1]["id"])
+    if not source_matlab:
+        assert G.has_edge(nodes[0]["id"], "toolkit")
+
+
+@pytest.mark.parametrize("writer", ["clustered", "raw"])
+@pytest.mark.parametrize("source_matlab", [False, True])
+def test_alias_source_same_language_still_resolves(writer, source_matlab):
+    nodes, edge = _alias_source_case(source_matlab, source_matlab)
+    if writer == "clustered":
+        G = build_from_json({"nodes": nodes, "edges": [edge]})
+        assert G.has_edge(nodes[0]["id"], nodes[1]["id"])
+    else:
+        data = {"nodes": nodes, "edges": [edge]}
+        finalize_raw_graph_endpoints(data)
+        assert data["edges"][0]["source"] == nodes[0]["id"]
+        assert data["edges"][0]["target"] == nodes[1]["id"]
