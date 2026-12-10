@@ -24,6 +24,7 @@ import re
 import stat
 import sys
 import tempfile
+import threading
 from pathlib import Path, PurePosixPath, PureWindowsPath
 
 
@@ -192,6 +193,87 @@ def os_replace_with_fallback(src: "str | Path", dst: "str | Path") -> None:
     os.unlink(src)
 
 
+# Bound for the mkstemp call below (#3646). On Windows, when the destination
+# directory is held by antivirus, a backup tool, or a search indexer, the
+# os.open() syscall INSIDE tempfile.mkstemp()'s own retry loop can block for a
+# very long time rather than raising promptly -- this is not CPython looping
+# fast and raising FileExistsError (that path is already bounded by TMP_MAX
+# and handled), it's the underlying blocking call itself taking arbitrarily
+# long to return, which no amount of Python-level exception handling around
+# the call can bound. 30s matches the scale this codebase already uses for
+# "an external thing might be stuck" bounds (detect.py/prs.py subprocess
+# timeouts run 10-30s) -- long enough that a legitimate antivirus scan has
+# time to finish, short enough that a genuinely stuck handle surfaces as an
+# actionable error instead of `graphify update` looking hung forever.
+_MKSTEMP_TIMEOUT_SECONDS = 30.0
+
+
+def _bounded_mkstemp(directory: str, prefix: str, suffix: str, *, target: "str | Path", timeout: float):
+    """``tempfile.mkstemp(dir=directory, prefix=prefix, suffix=suffix)``, bounded
+    to ``timeout`` seconds instead of able to block forever (#3646).
+
+    mkstemp's own retry loop (``_mkstemp_inner``) already handles the FAST
+    case -- another process winning the same temp name raises
+    ``FileExistsError`` and it just tries the next name, up to ``TMP_MAX``
+    times. What it cannot handle is a SLOW case: the ``os.open()`` call inside
+    that loop is a blocking syscall, and on Windows a directory held by
+    antivirus, a backup tool, or a search indexer can make that single call
+    itself hang indefinitely rather than returning any exception to retry on.
+    No amount of catching more exception types fixes that -- the call just
+    never returns -- so the only way to bound it from pure Python is to run it
+    on a thread and stop waiting after ``timeout``.
+
+    A thread, not ``signal.alarm``: this is reached on Windows, which has no
+    ``SIGALRM`` (the file's other blocking-call bound, in ``hooks.py``'s
+    rebuild watchdog, already falls back to a thread there for the same
+    reason). The thread cannot be killed if it times out -- Python has no safe
+    way to do that to a thread blocked in a syscall -- so a timeout leaves it
+    running in the background (as a daemon, so it never blocks interpreter
+    exit) and marks the result abandoned: if ``os.open()`` eventually does
+    return, the late fd and temp file are closed and unlinked immediately
+    rather than leaking a `.gfy-*.tmp` file into the destination directory
+    forever, or a never-closed fd.
+
+    On the normal, fast path this costs one thread spawn + join per atomic
+    write and returns the exact same ``(fd, path)`` mkstemp would have given
+    directly -- same temp file, same flags, same atomicity guarantees.
+    """
+    outcome: "dict[str, object]" = {}
+    abandoned = threading.Event()
+
+    def _call() -> None:
+        try:
+            fd, tmp = tempfile.mkstemp(dir=directory, prefix=prefix, suffix=suffix)
+        except BaseException as exc:
+            outcome["error"] = exc
+            return
+        if abandoned.is_set():
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            return
+        outcome["result"] = (fd, tmp)
+
+    worker = threading.Thread(target=_call, daemon=True)
+    worker.start()
+    worker.join(timeout)
+    if worker.is_alive():
+        abandoned.set()
+        raise TimeoutError(
+            f"timed out after {timeout:g}s creating a temp file for {target}; "
+            f"{directory} may be held open by antivirus, a backup tool, or a "
+            "search indexer -- check whether anything else has it locked"
+        )
+    if "error" in outcome:
+        raise outcome["error"]
+    return outcome["result"]
+
+
 def _atomic_replace(path: "str | Path", write_fn) -> None:
     """Atomically replace ``path`` with content written by ``write_fn(f)``.
 
@@ -206,12 +288,20 @@ def _atomic_replace(path: "str | Path", write_fn) -> None:
     A symlinked destination is resolved first so the write goes THROUGH the link
     to its target (rather than replacing the link with a regular file), keeping
     the shared-output/worktree symlink setups this module documents working.
+
+    The temp file itself is created through :func:`_bounded_mkstemp` rather than
+    calling ``tempfile.mkstemp`` directly: on Windows a directory held by
+    antivirus/backup/indexing software can make that call block indefinitely
+    (#3646), and bounding it is the only way ``graphify update`` fails loudly,
+    with an actionable path, instead of hanging with no output.
     """
     # Resolve symlinks so the temp lands on the target's filesystem (same-fs
     # atomic rename) and the replace writes through the link, not over it.
     real = Path(os.path.realpath(str(path)))
     real.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp = tempfile.mkstemp(dir=str(real.parent), prefix=".gfy-", suffix=".tmp")
+    fd, tmp = _bounded_mkstemp(
+        str(real.parent), ".gfy-", ".tmp", target=real, timeout=_MKSTEMP_TIMEOUT_SECONDS
+    )
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             write_fn(f)
