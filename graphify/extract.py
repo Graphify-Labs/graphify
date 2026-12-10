@@ -6737,14 +6737,6 @@ def _resolve_python_member_calls(
 
     Must run after id-disambiguation so node ids and caller_nids are final.
     """
-    if not any(
-        rc.get("lang") == "csharp" and rc.get("is_member_call")
-        and (rc.get("receiver") or rc.get("receiver_chain") or rc.get("receiver_path"))
-        and rc.get("callee") and rc.get("caller_nid")
-        for result in per_file for rc in result.get("raw_calls", ())
-    ):
-        return
-
     def _key(label: str) -> str:
         return re.sub(r"[^a-zA-Z0-9]+", "", str(label)).lower()
 
