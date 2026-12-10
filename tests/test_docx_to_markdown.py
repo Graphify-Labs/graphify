@@ -125,3 +125,18 @@ def test_tracked_changes_content_controls_and_text_boxes(tmp_path):
         "Host",
         "Callout",
     ]
+
+
+def test_unnamed_style_does_not_drop_document(tmp_path):
+    document = docx.Document()
+    document.add_heading("Overview", level=1)
+    document.add_paragraph("Body under unnamed style.")
+    style_el = document.styles["Normal"]._element
+    for child in list(style_el):
+        if child.tag.endswith("}name"):
+            style_el.remove(child)
+
+    assert _markdown(document, tmp_path) == [
+        "# Overview",
+        "Body under unnamed style.",
+    ]
