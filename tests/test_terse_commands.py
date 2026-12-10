@@ -417,6 +417,29 @@ def test_usage_on_missing_arg(graph_path):
     assert "Usage: graphify chain" in err
 
 
+def test_graph_flag_without_value_fails_closed(graph_path):
+    """A trailing --graph must not be silently ignored (#6007)."""
+    code, out, err = run("def", "gamma", "--graph", graph_path, "--graph")
+    assert code == 1
+    assert out == ""
+    assert "error: --graph requires a path" in err
+
+
+def test_empty_graph_flag_fails_closed(graph_path):
+    code, out, err = run("def", "gamma", "--graph=", graph=graph_path)
+    assert code == 1
+    assert out == ""
+    assert "error: --graph requires a path" in err
+
+
+def test_depth_flag_without_value_fails_closed(graph_path):
+    """A trailing --depth must not silently fall back to depth 1 (#6007)."""
+    code, out, err = run("callers", "alpha", "--graph", graph_path, "--depth")
+    assert code == 1
+    assert out == ""
+    assert "error: --depth requires an integer" in err
+
+
 def test_run_rg_parses_null_delimited_windows_and_colon_paths(tmp_path, monkeypatch):
     seen: dict = {}
 
