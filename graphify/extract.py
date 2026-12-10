@@ -6458,6 +6458,13 @@ def _resolve_swift_member_calls(
 
     Must run after id-disambiguation so node ids and caller_nids are final.
     """
+    if not any(
+        rc.get("is_member_call")
+        and str(rc.get("source_file", "")).lower().endswith(".swift")
+        and rc.get("receiver") and rc.get("callee") and rc.get("caller_nid")
+        for result in per_file for rc in result.get("raw_calls", ())
+    ):
+        return
     type_table_by_file: dict[str, dict[str, str]] = {}
     for result in per_file:
         tt = result.get("swift_type_table")
@@ -6730,6 +6737,14 @@ def _resolve_python_member_calls(
 
     Must run after id-disambiguation so node ids and caller_nids are final.
     """
+    if not any(
+        rc.get("lang") == "csharp" and rc.get("is_member_call")
+        and (rc.get("receiver") or rc.get("receiver_chain") or rc.get("receiver_path"))
+        and rc.get("callee") and rc.get("caller_nid")
+        for result in per_file for rc in result.get("raw_calls", ())
+    ):
+        return
+
     def _key(label: str) -> str:
         return re.sub(r"[^a-zA-Z0-9]+", "", str(label)).lower()
 
@@ -7703,6 +7718,12 @@ def _resolve_cpp_member_calls(
 
     Must run after id-disambiguation so node ids and caller_nids are final.
     """
+    if not any(
+        rc.get("is_member_call") and rc.get("lang") == "cpp"
+        and rc.get("receiver") and rc.get("callee") and rc.get("caller_nid")
+        for result in per_file for rc in result.get("raw_calls", ())
+    ):
+        return
     type_table_by_file: dict[str, dict[str, str]] = {}
     for result in per_file:
         tt = result.get("cpp_type_table")
@@ -8113,6 +8134,14 @@ def _resolve_csharp_member_calls(
 
     Must run after id-disambiguation so node ids and caller_nids are final.
     """
+    if not any(
+        rc.get("lang") == "csharp" and rc.get("is_member_call")
+        and (rc.get("receiver") or rc.get("receiver_chain") or rc.get("receiver_path"))
+        and rc.get("callee") and rc.get("caller_nid")
+        for result in per_file for rc in result.get("raw_calls", ())
+    ):
+        return
+
     def _key(label: str) -> str:
         # Case and `_` are part of a C# name: `Put` and `_Put` are two
         # methods, so `this.Put()` must not bind to `_Put` (#4415). Only the
@@ -8951,6 +8980,13 @@ def _resolve_php_member_calls(
     fully-qualified ``\App\Models\User::method()`` or ``App\Models\User::``
     matches the class's own unqualified label by its last segment).
     """
+    if not any(
+        rc.get("is_member_call") and _lang_family(rc.get("source_file")) == "php"
+        and rc.get("receiver") and rc.get("callee") and rc.get("caller_nid")
+        for result in per_file for rc in result.get("raw_calls", ())
+    ):
+        return
+
     def key(label: str) -> str:
         return str(label).strip().removeprefix(".").removesuffix("()").lower()
 
@@ -9142,6 +9178,12 @@ def _resolve_java_member_calls(
     INFERRED ``indirect_call``. It has no argument list, so an overloaded name
     binds nothing.
     """
+    if not any(
+        rc.get("lang") == "java"
+        for result in per_file for rc in result.get("raw_calls", ())
+    ):
+        return
+
     def key(label: str) -> str:
         return str(label).strip().removeprefix(".").removesuffix("()")
 
@@ -9563,6 +9605,12 @@ def _resolve_objc_member_calls(
 
     Must run after id-disambiguation so node ids and caller_nids are final.
     """
+    if not any(
+        rc.get("is_member_call") and rc.get("lang") == "objc"
+        and rc.get("receiver") and rc.get("callee") and rc.get("caller_nid")
+        for result in per_file for rc in result.get("raw_calls", ())
+    ):
+        return
     type_table_by_file: dict[str, dict[str, str]] = {}
     for result in per_file:
         tt = result.get("objc_type_table")
