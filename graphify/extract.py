@@ -6710,6 +6710,9 @@ def _stamp_python_fixture_paths(per_file: "list[dict | None]", root: Path) -> No
             result["_python_fixture_files"] = located
 
 
+_PY_MEMBER_KEY_RE = re.compile(r"[^a-zA-Z0-9]+")
+
+
 def _resolve_python_member_calls(
     per_file: list[dict],
     all_nodes: list[dict],
@@ -6730,18 +6733,34 @@ def _resolve_python_member_calls(
 
     Must run after id-disambiguation so node ids and caller_nids are final.
     """
+    key_cache: dict[str, str] = {}
+
     def _key(label: str) -> str:
-        return re.sub(r"[^a-zA-Z0-9]+", "", str(label)).lower()
+        s = str(label)
+        got = key_cache.get(s)
+        if got is None:
+            got = _PY_MEMBER_KEY_RE.sub("", s).lower()
+            key_cache[s] = got
+        return got
+
+    py_file_cache: dict[str, bool] = {}
 
     def _is_python_file(source_file: object) -> bool:
         # The effective suffix honours a `.graphifyrc` language override. Only a
         # suffix another extractor owns is rejected: an extensionless file (a
         # shebang script), an unknown suffix, or a raw call that names no file
         # passes, as before the gate.
-        suffix = effective_suffix(str(source_file or ""))
+        sf_str = str(source_file or "")
+        got = py_file_cache.get(sf_str)
+        if got is not None:
+            return got
+        suffix = effective_suffix(sf_str)
         if suffix.lower() in (".py", ".pyi"):
-            return True
-        return suffix not in _DISPATCH and suffix.lower() not in _DISPATCH
+            res = True
+        else:
+            res = suffix not in _DISPATCH and suffix.lower() not in _DISPATCH
+        py_file_cache[sf_str] = res
+        return res
 
     node_by_id: dict[str, dict] = {n.get("id"): n for n in all_nodes}
 
@@ -6751,22 +6770,74 @@ def _resolve_python_member_calls(
     class_def_nids: dict[str, list[str]] = {}
     method_index: dict[tuple[str, str], list[str]] = {}
     owner_of: dict[str, str] = {}
+    contains_children: dict[str, dict[str, list[str]]] = {}
+    # The same children by exact name, for a folded key several of them share.
+    contains_exact: dict[tuple[str, str], list[str]] = {}
+    file_of_node: dict[str, str] = {}
+    imported_by_filenode: dict[str, set[str]] = {}
+    # Local alias bound by `as` on a specific import edge (#2082): `from pkg import
+    # mod as alias` / `import pkg.mod as alias` bind `alias`, not `mod`'s own stem,
+    # to the module in the importing file. Keyed by (importing file, target module)
+    # so two files aliasing the same module differently each match their own.
+    import_alias_by_filenode: dict[str, dict[str, str]] = {}
+    # Targets of a plain, unaliased, undotted `import pkg` in each file. Only that
+    # form binds a package's own name: `import pkg.sub` binds `pkg`, not `sub`,
+    # and `from pkg import x` / `from . import x` never bind the package.
+    plain_imported_by_filenode: dict[str, set[str]] = {}
+    external_plain_imports: dict[str, dict[str, list[str]]] = {}
+    external_plain_candidates: list[tuple[str, str, str]] = []
+    existing_pairs: set[tuple[object, object]] = set()
+    # A dispatch-table value is only pre-empted by an edge that already says the
+    # caller reaches the target. An `imports` edge from the file to the same symbol
+    # is expected and must not hide it (the generic resolver's call_like_pairs).
+    call_like_pairs: set[tuple[object, object]] = set()
+
     for e in all_edges:
-        if e.get("relation") != "method":
-            continue
         src, tgt = e.get("source"), e.get("target")
-        if src and tgt:
-            owner_of[tgt] = src
-        cnode = node_by_id.get(src)
-        # Only Python classes are candidates: a Swift `Inner` must not trip the
-        # single-definition guard for a Python `Inner`.
-        if cnode is not None and _is_python_file(cnode.get("source_file")):
-            class_def_nids.setdefault(_key(cnode.get("label", "")), []).append(src)
-        tnode = node_by_id.get(tgt)
-        if tnode is not None:
-            slot = method_index.setdefault((src, _key(tnode.get("label", ""))), [])
-            if tgt not in slot:
-                slot.append(tgt)
+        existing_pairs.add((src, tgt))
+        rel = e.get("relation")
+        if rel == "method":
+            if src and tgt:
+                owner_of[tgt] = src
+            cnode = node_by_id.get(src)
+            # Only Python classes are candidates: a Swift `Inner` must not trip the
+            # single-definition guard for a Python `Inner`.
+            if cnode is not None and _is_python_file(cnode.get("source_file")):
+                class_def_nids.setdefault(_key(cnode.get("label", "")), []).append(src)
+            tnode = node_by_id.get(tgt)
+            if tnode is not None:
+                slot = method_index.setdefault((src, _key(tnode.get("label", ""))), [])
+                if tgt not in slot:
+                    slot.append(tgt)
+        elif rel == "contains":
+            tnode = node_by_id.get(tgt)
+            if tnode is not None:
+                label = str(tnode.get("label", ""))
+                contains_children.setdefault(src, {}).setdefault(
+                    _key(label), []).append(tgt)
+                contains_exact.setdefault((src, label.strip("()").lstrip(".")), []).append(tgt)
+                file_of_node[tgt] = src
+        elif rel in ("imports", "imports_from"):
+            imported_by_filenode.setdefault(src, set()).add(tgt)
+            alias = e.get("local_alias")
+            if alias:
+                import_alias_by_filenode.setdefault(src, {})[tgt] = _key(alias)
+            if rel == "imports" and e.get("_python_plain_import") is True:
+                if not isinstance(src, str) or not isinstance(tgt, str):
+                    continue
+                if not alias and e.get("_python_plain_import_undotted") is True:
+                    plain_imported_by_filenode.setdefault(src, set()).add(tgt)
+                if tgt not in node_by_id:
+                    binding = alias or tgt
+                    if isinstance(binding, str):
+                        external_plain_candidates.append((src, binding, tgt))
+        elif rel in ("calls", "indirect_call"):
+            call_like_pairs.add((src, tgt))
+
+    for src, binding, target in external_plain_candidates:
+        if target in contains_children or target in file_of_node:
+            continue
+        external_plain_imports.setdefault(src, {}).setdefault(binding, []).append(target)
 
     def _method_of(cls: str, callee: str) -> "str | None":
         # The key folds case and drops `_`, so `run()` and `_run()` of one class
@@ -6791,54 +6862,6 @@ def _resolve_python_member_calls(
     for result in per_file:
         all_raw_calls.extend(result.get("raw_calls", []))
 
-    # Module-alias arm index (#1883): `module.func()` where `module` is imported.
-    # Key on stable node ids, not source_file strings (source_file is relativized
-    # by the CLI id-remap pass but raw_calls keep their original path, so a string
-    # join would miss under an explicit cache_root). The `imports` edge's source
-    # is the caller's own file node; `contains` maps a file node to its children.
-    contains_children: dict[str, dict[str, list[str]]] = {}
-    # The same children by exact name, for a folded key several of them share.
-    contains_exact: dict[tuple[str, str], list[str]] = {}
-    file_of_node: dict[str, str] = {}
-    for e in all_edges:
-        if e.get("relation") == "contains":
-            src, tgt = e.get("source"), e.get("target")
-            tnode = node_by_id.get(tgt)
-            if tnode is not None:
-                label = str(tnode.get("label", ""))
-                contains_children.setdefault(src, {}).setdefault(
-                    _key(label), []).append(tgt)
-                contains_exact.setdefault((src, label.strip("()").lstrip(".")), []).append(tgt)
-                file_of_node[tgt] = src
-    imported_by_filenode: dict[str, set[str]] = {}
-    # Local alias bound by `as` on a specific import edge (#2082): `from pkg import
-    # mod as alias` / `import pkg.mod as alias` bind `alias`, not `mod`'s own stem,
-    # to the module in the importing file. Keyed by (importing file, target module)
-    # so two files aliasing the same module differently each match their own.
-    import_alias_by_filenode: dict[str, dict[str, str]] = {}
-    # Targets of a plain, unaliased, undotted `import pkg` in each file. Only that
-    # form binds a package's own name: `import pkg.sub` binds `pkg`, not `sub`,
-    # and `from pkg import x` / `from . import x` never bind the package.
-    plain_imported_by_filenode: dict[str, set[str]] = {}
-    external_plain_imports: dict[str, dict[str, list[str]]] = {}
-    for e in all_edges:
-        if e.get("relation") in ("imports", "imports_from"):
-            imported_by_filenode.setdefault(e.get("source"), set()).add(e.get("target"))
-            alias = e.get("local_alias")
-            if alias:
-                import_alias_by_filenode.setdefault(e.get("source"), {})[e.get("target")] = _key(alias)
-        if e.get("relation") == "imports" and e.get("_python_plain_import") is True:
-            src, target = e.get("source"), e.get("target")
-            if not isinstance(src, str) or not isinstance(target, str):
-                continue
-            if not e.get("local_alias") and e.get("_python_plain_import_undotted") is True:
-                plain_imported_by_filenode.setdefault(src, set()).add(target)
-            if target in node_by_id or target in contains_children or target in file_of_node:
-                continue
-            binding = e.get("local_alias") or target
-            if isinstance(binding, str):
-                external_plain_imports.setdefault(src, {}).setdefault(binding, []).append(target)
-
     def _module_stem_key(nid: str) -> str:
         n = node_by_id.get(nid)
         if not n:
@@ -6858,15 +6881,6 @@ def _resolve_python_member_calls(
         if not sf or _source_file_stem(sf) != "__init__":
             return ""
         return _key(Path(sf).parent.name)
-
-    existing_pairs = {(e.get("source"), e.get("target")) for e in all_edges}
-    # A dispatch-table value is only pre-empted by an edge that already says the
-    # caller reaches the target. An `imports` edge from the file to the same symbol
-    # is expected and must not hide it (the generic resolver's call_like_pairs).
-    call_like_pairs = {
-        (e.get("source"), e.get("target")) for e in all_edges
-        if e.get("relation") in ("calls", "indirect_call")
-    }
     # A method hangs off its class (`method` edge), not its file (`contains`), so
     # the typed-receiver arm finds a method caller's file through its class.
     method_class: dict[str, str] = {}
