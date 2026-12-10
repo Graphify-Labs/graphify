@@ -1077,3 +1077,296 @@ def test_pack_chunks_with_special_token_doc_does_not_crash(tmp_path):
     code = tmp_path / "code.py"; code.write_text("def f():\n    return 1\n")
     chunks = _pack_chunks_by_tokens([doc, code], token_budget=60_000)
     assert chunks  # produced at least one chunk, no exception
+
+
+# ---- #5974: concurrent LLM processing of split chunks ----
+
+
+def test_split_chunks_run_concurrently_for_single_top_level_chunk(tmp_path, monkeypatch):
+    """#5974: When a single top-level chunk splits on truncation, both halves
+    are scheduled as independent units of work and execute concurrently, while
+    merging back in deterministic left-to-right order regardless of completion
+    order."""
+    from graphify.llm import extract_corpus_parallel
+
+    monkeypatch.setenv("GRAPHIFY_NO_INCREMENTAL_CACHE", "1")
+    files = [tmp_path / f"f{i}.py" for i in range(4)]
+    for f in files:
+        f.write_text("x = 1\n")
+
+    both_halves_running = threading.Barrier(2, timeout=5.0)
+    right_done = threading.Event()
+
+    def stub(chunk, **kwargs):
+        if len(chunk) == 4:
+            return {
+                "nodes": [], "edges": [], "hyperedges": [],
+                "input_tokens": 400, "output_tokens": 200,
+                "model": "test-model", "finish_reason": "length",
+            }
+        # Both halves must reach this barrier concurrently — serial execution
+        # would time out with BrokenBarrierError.
+        both_halves_running.wait()
+        names = [p.stem for p in chunk]
+        # Force the right half to finish BEFORE the left half to verify
+        # deterministic left-to-right merge order.
+        if names[0] == "f0":
+            right_done.wait(timeout=5.0)
+        nodes = [
+            {"id": p.stem, "label": p.stem, "source_file": str(p)}
+            for p in chunk
+        ]
+        result = {
+            "nodes": nodes, "edges": [], "hyperedges": [],
+            "input_tokens": 100 * len(chunk), "output_tokens": 50 * len(chunk),
+            "model": "test-model", "finish_reason": "stop",
+        }
+        if names[0] == "f2":
+            right_done.set()
+        return result
+
+    callbacks = []
+    with patch("graphify.llm.extract_files_direct", side_effect=stub):
+        result = extract_corpus_parallel(
+            files,
+            backend="kimi",
+            api_key="unused",
+            model="test-model",
+            root=tmp_path,
+            token_budget=None,
+            chunk_size=4,
+            max_concurrency=4,
+            max_retry_depth=3,
+            on_chunk_done=lambda idx, total, r: callbacks.append(
+                (idx, total, [n["id"] for n in r["nodes"]])
+            ),
+        )
+
+    assert [n["id"] for n in result["nodes"]] == ["f0", "f1", "f2", "f3"]
+    assert result["input_tokens"] == 400
+    assert result["output_tokens"] == 200
+    assert result["failed_chunks"] == 0
+    assert callbacks == [(0, 1, ["f0", "f1", "f2", "f3"])]
+
+
+def test_split_dense_markdown_slices_run_concurrently_multi_level(tmp_path, monkeypatch):
+    """#5974: A single dense markdown file that bisects twice (1 -> 2 -> 4
+    FileSlices) runs all 4 leaf slices concurrently and merges them in
+    deterministic slice order."""
+    from graphify.file_slice import FileSlice
+    from graphify.llm import extract_corpus_parallel
+
+    monkeypatch.setenv("GRAPHIFY_NO_INCREMENTAL_CACHE", "1")
+    doc = tmp_path / "dense.md"
+    sections = [
+        f"## Section {i}\n| col_a | col_b |\n|---|---|\n" + ("| val | data |\n" * 10)
+        for i in range(16)
+    ]
+    doc.write_text("\n".join(sections))
+    doc_len = len(doc.read_text())
+
+    four_leaves_running = threading.Barrier(4, timeout=5.0)
+    leaf_starts: list[int] = []
+    lock = threading.Lock()
+
+    def stub(chunk, **kwargs):
+        assert len(chunk) == 1
+        unit = chunk[0]
+        if not isinstance(unit, FileSlice):
+            # Depth 0: whole file truncates.
+            return {
+                "nodes": [], "edges": [], "hyperedges": [],
+                "input_tokens": 100, "output_tokens": 50,
+                "model": "local-llm", "finish_reason": "length",
+            }
+        span = unit.end - unit.start
+        if span > doc_len // 3:
+            # Depth 1: half-file slices also truncate.
+            return {
+                "nodes": [], "edges": [], "hyperedges": [],
+                "input_tokens": 60, "output_tokens": 30,
+                "model": "local-llm", "finish_reason": "length",
+            }
+        # Depth 2: all 4 quarter slices must execute concurrently.
+        with lock:
+            leaf_starts.append(unit.start)
+        four_leaves_running.wait()
+        # Sleep proportionally to inverse offset so right-most slices finish first.
+        time.sleep(0.02 * (1.0 - unit.start / doc_len))
+        return {
+            "nodes": [{
+                "id": f"slice_{unit.start}",
+                "label": f"slice_{unit.start}",
+                "source_file": str(unit.path),
+            }],
+            "edges": [],
+            "hyperedges": [],
+            "input_tokens": 40,
+            "output_tokens": 20,
+            "model": "local-llm",
+            "finish_reason": "stop",
+        }
+
+    callbacks = []
+    with patch("graphify.llm.extract_files_direct", side_effect=stub):
+        result = extract_corpus_parallel(
+            [doc],
+            backend="openai",
+            api_key="unused",
+            model="local-llm",
+            root=tmp_path,
+            token_budget=60_000,
+            max_concurrency=4,
+            max_retry_depth=3,
+            on_chunk_done=lambda idx, total, r: callbacks.append((idx, total, len(r["nodes"]))),
+        )
+
+    assert len(leaf_starts) == 4
+    expected_ids = [f"slice_{s}" for s in sorted(leaf_starts)]
+    assert [n["id"] for n in result["nodes"]] == expected_ids
+    assert result["failed_chunks"] == 0
+    assert not result.get("_partial_files")
+    assert callbacks == [(0, 1, 4)]
+
+
+def test_split_chunks_no_deadlock_when_all_workers_split_simultaneously(tmp_path, monkeypatch):
+    """When every worker in the pool splits simultaneously, scheduling splits
+    as independent work items must not deadlock the pool."""
+    from graphify.llm import extract_corpus_parallel
+
+    monkeypatch.setenv("GRAPHIFY_NO_INCREMENTAL_CACHE", "1")
+    files = [tmp_path / f"f{i}.py" for i in range(4)]
+    for f in files:
+        f.write_text("x = 1\n")
+
+    both_roots_running = threading.Barrier(2, timeout=5.0)
+
+    def stub(chunk, **kwargs):
+        if len(chunk) == 2:
+            both_roots_running.wait()
+            return {
+                "nodes": [], "edges": [], "hyperedges": [],
+                "input_tokens": 50, "output_tokens": 25,
+                "model": "m", "finish_reason": "length",
+            }
+        return {
+            "nodes": [{"id": p.stem, "label": p.stem, "source_file": str(p)} for p in chunk],
+            "edges": [], "hyperedges": [],
+            "input_tokens": 20, "output_tokens": 10,
+            "model": "m", "finish_reason": "stop",
+        }
+
+    with patch("graphify.llm.extract_files_direct", side_effect=stub):
+        result = extract_corpus_parallel(
+            files,
+            backend="kimi",
+            api_key="unused",
+            model="m",
+            root=tmp_path,
+            token_budget=None,
+            chunk_size=2,
+            max_concurrency=2,
+            max_retry_depth=2,
+        )
+
+    assert [n["id"] for n in result["nodes"]] == ["f0", "f1", "f2", "f3"]
+    assert result["failed_chunks"] == 0
+
+
+def test_split_chunk_fatal_error_in_children_fails_top_level_chunk_once(tmp_path, monkeypatch):
+    """If both halves of a split chunk raise fatal errors concurrently, the
+    top-level chunk is counted as failed exactly once and on_chunk_done does
+    not fire for it."""
+    from graphify.llm import extract_corpus_parallel
+
+    monkeypatch.setenv("GRAPHIFY_NO_INCREMENTAL_CACHE", "1")
+    files = [tmp_path / f"f{i}.py" for i in range(4)]
+    for f in files:
+        f.write_text("x = 1\n")
+
+    both_halves = threading.Barrier(2, timeout=5.0)
+
+    def stub(chunk, **kwargs):
+        if len(chunk) == 4:
+            return {
+                "nodes": [], "edges": [], "hyperedges": [],
+                "input_tokens": 50, "output_tokens": 25,
+                "model": "m", "finish_reason": "length",
+            }
+        both_halves.wait()
+        raise RuntimeError(f"backend 500 on {chunk[0].stem}")
+
+    callbacks = []
+    with patch("graphify.llm.extract_files_direct", side_effect=stub):
+        result = extract_corpus_parallel(
+            files,
+            backend="kimi",
+            api_key="unused",
+            model="m",
+            root=tmp_path,
+            token_budget=None,
+            chunk_size=4,
+            max_concurrency=2,
+            max_retry_depth=2,
+            on_chunk_done=lambda idx, total, r: callbacks.append(idx),
+        )
+
+    assert result["failed_chunks"] == 1
+    assert result["nodes"] == []
+    assert callbacks == []
+
+
+def test_split_chunk_serial_when_max_concurrency_is_one(tmp_path, monkeypatch):
+    """max_concurrency=1 keeps split chunks strictly sequential without
+    creating a ThreadPoolExecutor."""
+    from graphify.llm import extract_corpus_parallel
+
+    monkeypatch.setenv("GRAPHIFY_NO_INCREMENTAL_CACHE", "1")
+    files = [tmp_path / f"f{i}.py" for i in range(4)]
+    for f in files:
+        f.write_text("x = 1\n")
+
+    in_flight = 0
+    peak = 0
+    lock = threading.Lock()
+
+    def stub(chunk, **kwargs):
+        nonlocal in_flight, peak
+        with lock:
+            in_flight += 1
+            peak = max(peak, in_flight)
+        try:
+            time.sleep(0.01)
+            if len(chunk) == 4:
+                return {
+                    "nodes": [], "edges": [], "hyperedges": [],
+                    "input_tokens": 50, "output_tokens": 25,
+                    "model": "m", "finish_reason": "length",
+                }
+            return {
+                "nodes": [{"id": p.stem, "label": p.stem, "source_file": str(p)} for p in chunk],
+                "edges": [], "hyperedges": [],
+                "input_tokens": 20, "output_tokens": 10,
+                "model": "m", "finish_reason": "stop",
+            }
+        finally:
+            with lock:
+                in_flight -= 1
+
+    with patch("graphify.llm.extract_files_direct", side_effect=stub):
+        with patch("graphify.llm.ThreadPoolExecutor") as mock_pool:
+            result = extract_corpus_parallel(
+                files,
+                backend="kimi",
+                api_key="unused",
+                model="m",
+                root=tmp_path,
+                token_budget=None,
+                chunk_size=4,
+                max_concurrency=1,
+                max_retry_depth=2,
+            )
+
+    mock_pool.assert_not_called()
+    assert peak == 1
+    assert [n["id"] for n in result["nodes"]] == ["f0", "f1", "f2", "f3"]
