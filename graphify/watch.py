@@ -3186,7 +3186,7 @@ def _intermediate_has_foreign_paths(
     """Return True if a skill intermediate file embeds absolute paths outside the scan root."""
     try:
         text = path.read_text(encoding="utf-8-sig")
-    except OSError:
+    except (OSError, UnicodeDecodeError):
         return False
     if path.suffix == ".txt":
         return any(
@@ -3196,12 +3196,12 @@ def _intermediate_has_foreign_paths(
         )
     try:
         data = json.loads(text)
-    except (ValueError, TypeError):
+        return any(
+            _is_foreign_abs_path(candidate, allowed_roots)
+            for candidate in _iter_intermediate_paths(data)
+        )
+    except (ValueError, TypeError, RecursionError):
         return False
-    return any(
-        _is_foreign_abs_path(candidate, allowed_roots)
-        for candidate in _iter_intermediate_paths(data)
-    )
 
 
 def _prune_stale_intermediates(

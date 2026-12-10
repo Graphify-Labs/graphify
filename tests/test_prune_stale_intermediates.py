@@ -144,3 +144,25 @@ def test_symlink_intermediate_is_not_followed_or_removed(tmp_path: Path) -> None
     assert pruned == []
     assert link.is_symlink()
     assert outside.exists()
+
+
+def test_prune_skips_scratch_file_with_invalid_utf8(tmp_path: Path) -> None:
+    repo = _make_repo(tmp_path)
+    out = repo / "graphify-out"
+    out.mkdir()
+    bad = out / ".graphify_detect.json"
+    bad.write_bytes(b'{"files": {"code": ["/old/\xff\xfe/app.py"]}}')
+
+    assert _prune_stale_intermediates(out, repo) == []
+    assert bad.exists()
+
+
+def test_prune_skips_deeply_nested_scratch_file(tmp_path: Path) -> None:
+    repo = _make_repo(tmp_path)
+    out = repo / "graphify-out"
+    out.mkdir()
+    deep = out / ".graphify_detect.json"
+    deep.write_text('{"files": ' + "[" * 100_000 + "]" * 100_000 + "}", encoding="utf-8")
+
+    assert _prune_stale_intermediates(out, repo) == []
+    assert deep.exists()
