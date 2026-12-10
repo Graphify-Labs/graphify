@@ -94,6 +94,7 @@ from graphify.extractors.markdown import extract_markdown, _MD_LINK_INDEX_CACHE 
 from graphify.extractors.ocaml import extract_ocaml  # noqa: F401
 from graphify.extractors.pascal_forms import extract_delphi_form, extract_lazarus_form  # noqa: F401
 from graphify.extractors.powershell import extract_powershell, extract_powershell_manifest  # noqa: F401
+from graphify.extractors.qml import extract_qml, resolve_qml_component_uses  # noqa: F401
 from graphify.extractors.r import extract_r, resolve_r_sourced_calls  # noqa: F401
 from graphify.extractors.razor import extract_razor  # noqa: F401
 from graphify.extractors.robot import extract_robot  # noqa: F401
@@ -5252,6 +5253,7 @@ _LANG_FAMILY_BY_EXT: dict[str, str] = {
     ".r": "r",
     ".sol": "solidity",
     ".erl": "erlang", ".hrl": "erlang", ".escript": "erlang",
+    ".qml": "qml",
     ".rb": "ruby", ".rake": "ruby",
     ".php": "php", ".phtml": "php", ".php3": "php", ".php4": "php",
     ".php5": "php", ".php7": "php", ".phps": "php",
@@ -11244,6 +11246,13 @@ register_language_resolver(
 )
 register_language_resolver(
     LanguageResolver(
+        "qml_component_uses",
+        frozenset({".qml"}),
+        resolve_qml_component_uses,
+    )
+)
+register_language_resolver(
+    LanguageResolver(
         "elixir_import_targets",
         frozenset({".ex", ".exs"}),
         _resolve_elixir_import_targets,
@@ -12481,6 +12490,7 @@ _DISPATCH: dict[str, Any] = {
     ".F03": extract_fortran,
     ".f08": extract_fortran,
     ".F08": extract_fortran,
+    ".qml": extract_qml,
     ".vue": extract_vue,
     ".svelte": extract_svelte,
     ".astro": extract_astro,

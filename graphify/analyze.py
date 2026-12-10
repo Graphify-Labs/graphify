@@ -49,6 +49,7 @@ _LANG_FAMILY: dict[str, str] = {
     **{e: "liquid" for e in (".liquid",)},
     **{e: "solidity" for e in (".sol",)},
     **{e: "erlang" for e in (".erl", ".hrl", ".escript")},
+    **{e: "qml" for e in (".qml",)},
 }
 
 
