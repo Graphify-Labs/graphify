@@ -765,7 +765,13 @@ def suggest_questions(
             cid = node_community.get(node_id)
             comm_label = community_labels.get(cid, f"Community {cid}") if cid is not None else "unknown"
             neighbors = list(G.neighbors(node_id))
-            neighbor_comms = {node_community.get(n) for n in neighbors if node_community.get(n) != cid}
+            neighbor_comms = sorted(
+                {
+                    c
+                    for n in neighbors
+                    if (c := node_community.get(n)) is not None and c != cid
+                }
+            )
             if neighbor_comms:
                 other_labels = [community_labels.get(c, f"Community {c}") for c in neighbor_comms]
                 questions.append({
