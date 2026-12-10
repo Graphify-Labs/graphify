@@ -199,11 +199,7 @@ for f in detect.get('files', {}).get('code', []):
     ast_files.extend(collect_files(Path(f)) if Path(f).is_dir() else [Path(f)])
 _markdown_exts = ('.md', '.mdx', '.qmd', '.skill')
 for f in detect.get('files', {}).get('document', []):
-    p = Path(f)
-    if p.is_dir():
-        ast_files.extend(q for q in collect_files(p) if q.suffix.lower() in _markdown_exts)
-    elif p.suffix.lower() in _markdown_exts:
-        ast_files.append(p)
+    ast_files.extend([q for q in collect_files(Path(f)) if q.suffix.lower() in _markdown_exts] if Path(f).is_dir() else ([Path(f)] if Path(f).suffix.lower() in _markdown_exts else []))
 
 if ast_files:
     # root= anchors node ids and source_file on the scan root; cache_root only says
