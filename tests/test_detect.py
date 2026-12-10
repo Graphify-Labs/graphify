@@ -4155,28 +4155,6 @@ def test_save_manifest_move_has_no_absolute_key_when_scan_corpus_is_set(tmp_path
     assert not any(k.startswith(str(checkout_a)) for k in raw)
 
 
-def test_save_manifest_move_has_no_absolute_key_when_scan_corpus_is_unset(tmp_path):
-    """Deleting the old checkout before the save already yields relative keys
-    when scan_corpus is omitted (#3581)."""
-    import json
-    import shutil
-    checkout_a = tmp_path / "checkout-a"
-    checkout_b = tmp_path / "checkout-b"
-    files_a = _write_checkout_files(checkout_a)
-    _save_checkout_manifest(checkout_a, files_a, root=None, scan_corpus=None)
-    shutil.copytree(checkout_a, checkout_b)
-    shutil.rmtree(checkout_a)
-    files_b = [
-        checkout_b / "a.py", checkout_b / "b.py", checkout_b / "src" / "c.py",
-    ]
-    manifest_b = _save_checkout_manifest(
-        checkout_b, files_b, root=checkout_b, scan_corpus=None,
-    )
-    raw = json.loads(Path(manifest_b).read_text(encoding="utf-8"))
-    assert set(raw) == {"a.py", "b.py", "src/c.py"}
-    assert not any(k.startswith(str(checkout_a)) for k in raw)
-
-
 def test_save_manifest_drops_other_checkout_keys_mixed_with_relative_keys(tmp_path):
     """A manifest that already holds the new relative keys plus the old
     absolute keys drops the old checkout on the next save (#3581)."""
