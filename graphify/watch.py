@@ -423,7 +423,12 @@ def _id_collision_partners(
 
 # ``includes`` covers template composition (EJS ``include()``, Blade ``@include``):
 # a full build gives an include of a deleted partial a stub node, like an import.
-_IMPORT_EDGE_RELATIONS = frozenset({"imports", "imports_from", "re_exports", "includes"})
+# Twig composes through four more tags (extends, embed, import/from, use), and a
+# full build gives each of them the same stub when the parent template is gone.
+_IMPORT_EDGE_RELATIONS = frozenset({
+    "imports", "imports_from", "re_exports",
+    "includes", "embeds", "extends", "imports_macro", "uses_template",
+})
 
 
 def _deleted_import_partners(

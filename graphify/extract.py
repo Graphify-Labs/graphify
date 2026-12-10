@@ -98,6 +98,7 @@ from graphify.extractors.r import extract_r, resolve_r_sourced_calls  # noqa: F4
 from graphify.extractors.razor import extract_razor  # noqa: F401
 from graphify.extractors.robot import extract_robot  # noqa: F401
 from graphify.extractors.rust import extract_rust  # noqa: F401
+from graphify.extractors.scss import extract_scss  # noqa: F401
 from graphify.extractors.sln import extract_sln  # noqa: F401
 from graphify.extractors.solidity import (  # noqa: F401
     extract_solidity,
@@ -106,13 +107,14 @@ from graphify.extractors.solidity import (  # noqa: F401
 )
 from graphify.extractors.sql import _norm_ident as _sql_norm_ident, extract_sql  # noqa: F401
 from graphify.extractors.terraform import extract_terraform, prepare_terraform, resolve_terraform_modules  # noqa: F401
+from graphify.extractors.twig import extract_twig, _PROVIDER_ROOT_CACHE, _SDC_INDEX_CACHE  # noqa: F401
 from graphify.extractors.verilog import extract_verilog  # noqa: F401
 from graphify.extractors.vbnet import extract_vbnet, resolve_vbnet_calls, resolve_vbnet_partial_calls  # noqa: F401
 from graphify.extractors.zig import extract_zig  # noqa: F401
 from graphify.security import sanitize_metadata
 from graphify.paths import disambiguate_ambiguous_candidates
 
-from graphify.extractors.models import LanguageConfig, _JS_CACHE_BYPASS_SUFFIXES, _NamespaceExportFact, _StarExportFact, _SymbolAliasFact, _SymbolDeclarationFact, _SymbolExportFact, _SymbolImportFact, _SymbolResolutionFacts, _SymbolUseFact, _WORKSPACE_PACKAGE_CACHE  # noqa: E402,F401
+from graphify.extractors.models import LanguageConfig, _CACHE_BYPASS_SUFFIXES, _JS_CACHE_BYPASS_SUFFIXES, _NamespaceExportFact, _StarExportFact, _SymbolAliasFact, _SymbolDeclarationFact, _SymbolExportFact, _SymbolImportFact, _SymbolResolutionFacts, _SymbolUseFact, _WORKSPACE_PACKAGE_CACHE  # noqa: E402,F401
 
 from graphify.extractors.resolution import (  # noqa: E402,F401
     _DECLDEF_HEADER_SUFFIXES,
@@ -5264,6 +5266,11 @@ _LANG_FAMILY_BY_EXT: dict[str, str] = {
     ".sql": "sql",
     ".sh": "shell", ".bash": "shell",
     ".ps1": "powershell", ".psm1": "powershell", ".psd1": "powershell",
+    # Template and stylesheet families. Naming them keeps a Twig include stub or
+    # an SCSS mixin stub from being remapped onto a same-labeled function in an
+    # unrelated language, which is what an unknown (None) family permits.
+    ".twig": "twig",
+    ".scss": "sass", ".sass": "sass",
 }
 
 
@@ -12535,6 +12542,9 @@ _DISPATCH: dict[str, Any] = {
     ".resource": extract_robot,
     ".cls": extract_apex,
     ".trigger": extract_apex,
+    ".twig": extract_twig,
+    ".scss": extract_scss,
+    ".sass": extract_scss,
 }
 
 
@@ -12805,7 +12815,7 @@ def _extract_single_file(
     cache_location = Path(cache_location_str)
     _raise_recursion_limit()
     suffix = effective_suffix(path)
-    bypass_cache = suffix in _JS_CACHE_BYPASS_SUFFIXES
+    bypass_cache = suffix in _CACHE_BYPASS_SUFFIXES
 
     # Check cache first (avoid re-extraction)
     if (
@@ -13086,7 +13096,7 @@ def _extract_sequential(
         if extractor is None:
             per_file[idx] = {"nodes": [], "edges": []}
             continue
-        bypass_cache = effective_suffix(path) in _JS_CACHE_BYPASS_SUFFIXES
+        bypass_cache = effective_suffix(path) in _CACHE_BYPASS_SUFFIXES
         # XAML boundary anchors on `root` (the corpus), not the cache location.
         result = _safe_extract_with_xaml_root(extractor, path, root)
         # See _extract_single_file: don't cache an anomalous zero-node result (#1666),
@@ -13217,6 +13227,9 @@ def extract(
     _XAML_CSHARP_CLASS_CACHE.clear()
     _MD_LINK_INDEX_CACHE.clear()
     _SCAN_ROOT_NAMESPACE_CACHE.clear()
+    # Same for Twig: a component or info.yml added or removed between rebuilds must be seen.
+    _SDC_INDEX_CACHE.clear()
+    _PROVIDER_ROOT_CACHE.clear()
     # Path-resolution memoization (#3500) is keyed by path (plus the cwd for a
     # relative path) with no mtime component, so — like the alias caches above —
     # a symlink repoint or a path that starts/stops existing between rebuilds in
@@ -13313,7 +13326,7 @@ def extract(
             continue
         suffix = effective_suffix(path)
         if (
-            suffix not in _JS_CACHE_BYPASS_SUFFIXES
+            suffix not in _CACHE_BYPASS_SUFFIXES
             and not (refresh_astro_cache and suffix == ".astro")
             and os.path.abspath(path) not in _refresh
         ):
