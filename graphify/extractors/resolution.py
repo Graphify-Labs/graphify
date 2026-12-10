@@ -1439,27 +1439,41 @@ def _matlab_inheritance_edges(nodes: list[dict]) -> list[dict]:
 
     qualified: dict[tuple[str | None, str], list[tuple[str | None, str]]] = {}
     eligible: dict[tuple[str | None, str], dict] = {}
-    namespaces: dict[tuple[str | None, str], str] = {}
+    sibling_dirs: dict[tuple[str | None, str], Path | None] = {}
     for key in files.keys() | classes.keys():
         repo, source = key
         path = Path(source)
         if path.suffix.lower() != ".m" or not identifier.fullmatch(path.stem):
             continue
-        if any(part == "private" or part.startswith("@") for part in path.parts[:-1]):
+        directory = path.parent
+        if directory.name == f"@{path.stem}":
+            directory = directory.parent
+        if any(part == "private" or part.startswith("@") for part in directory.parts):
             continue
         parts = []
-        for part in reversed(path.parts[:-1]):
+        for part in reversed(directory.parts):
             if not part.startswith("+"):
                 break
             parts.append(part[1:])
         if any(not identifier.fullmatch(part) for part in parts):
             continue
         namespace = ".".join(reversed(parts))
-        namespaces[key] = namespace
-        if namespace:
-            qualified.setdefault((repo, f"{namespace}.{path.stem}"), []).append(key)
         file_nodes = files.get(key, [])
         class_nodes = classes.get(key, [])
+        if not namespace and len(file_nodes) == 1 and len(class_nodes) == 1:
+            metadata_namespace = file_nodes[0]["metadata"].get("namespace", "")
+            if (
+                isinstance(metadata_namespace, str)
+                and metadata_namespace
+                and metadata_namespace == class_nodes[0]["metadata"].get("namespace", "")
+                and all(identifier.fullmatch(part) for part in metadata_namespace.split("."))
+            ):
+                # Scan root relativized away a leading +pkg directory; the
+                # extractor-stamped namespace is the only source for it here.
+                namespace = metadata_namespace
+        sibling_dirs[key] = None if namespace else directory
+        if namespace:
+            qualified.setdefault((repo, f"{namespace}.{path.stem}"), []).append(key)
         if len(file_nodes) != 1 or len(class_nodes) != 1:
             continue
         file_node, class_node = file_nodes[0], class_nodes[0]
@@ -1486,6 +1500,7 @@ def _matlab_inheritance_edges(nodes: list[dict]) -> list[dict]:
     edges = []
     for key, child in eligible.items():
         repo, source = key
+        directory = sibling_dirs[key]
         bases = child["metadata"].get("matlab_superclasses", [])
         if not isinstance(bases, list):
             continue
@@ -1499,11 +1514,12 @@ def _matlab_inheritance_edges(nodes: list[dict]) -> list[dict]:
                 continue
             if "." in name:
                 matches = qualified.get((repo, name), [])
-            elif not namespaces[key]:
-                path = Path(source)
+            elif directory is not None:
                 matches = [
-                    sibling for suffix in (".m", ".M")
-                    if (sibling := (repo, str(path.with_name(name + suffix)))) in namespaces
+                    sibling
+                    for folder in ("", f"@{name}")
+                    for suffix in (".m", ".M")
+                    if (sibling := (repo, str(directory / folder / (name + suffix)))) in sibling_dirs
                 ]
             else:
                 continue

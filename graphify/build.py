@@ -515,9 +515,13 @@ def finalize_raw_graph_endpoints(data: dict) -> None:
             canonical = norm_to_id.get(norm)
             if canonical is None and not (primary == "target" and _is_std_angle_include(e)):
                 alias_target = alias_to_id.get(norm)
+                _src_ep = e.get("source", e.get("from"))
+                _src_attrs = node_by_id.get(_src_ep) if isinstance(_src_ep, str) else None
                 if alias_target is not None and _alias_lang_compatible(
                     e.get("source_file"),
                     (node_by_id.get(alias_target) or {}).get("source_file"),
+                    edge_is_matlab=_node_is_matlab(_src_attrs) if _src_attrs is not None else None,
+                    alias_is_matlab=_node_is_matlab(node_by_id.get(alias_target)),
                 ):
                     target_attrs = node_by_id.get(alias_target) or {}
                     target_sf = target_attrs.get("source_file", "")
@@ -1359,7 +1363,7 @@ def dedupe_nodes(nodes: list[dict]) -> list[dict]:
     by_id: dict = {}
     for n in nodes:
         nid = n.get("id")
-        if nid is None:
+        if nid is None or not _hashable(nid):
             continue
         by_id[nid] = n
     return list(by_id.values())
@@ -1604,9 +1608,22 @@ def _is_std_angle_include(edge: dict) -> bool:
     return isinstance(raw, str) and raw.strip() in C_STANDARD_INCLUDE_NAMES
 
 
-def _alias_lang_compatible(edge_source_file: object, alias_source_file: object) -> bool:
+def _node_is_matlab(attrs: object) -> bool:
+    if not isinstance(attrs, dict):
+        return False
+    metadata = attrs.get("metadata")
+    return isinstance(metadata, dict) and metadata.get("language") == "matlab"
+
+
+def _alias_lang_compatible(
+    edge_source_file: object,
+    alias_source_file: object,
+    *,
+    edge_is_matlab: bool | None = None,
+    alias_is_matlab: bool | None = None,
+) -> bool:
     """True unless the edge's own file and the alias target's file are both in
-    a KNOWN, DIFFERENT language family (#4941).
+    a KNOWN, DIFFERENT language family (#4941), or exactly one side is MATLAB.
 
     The uniqueness check in :func:`_alias_index` only protects against
     ambiguity between same-stem files, never against a same-named node whose
@@ -1618,7 +1635,19 @@ def _alias_lang_compatible(edge_source_file: object, alias_source_file: object) 
     unknown (no source_file, or an extension outside the known map), so a
     legitimate same-language or provenance-less alias still resolves exactly
     as before.
+
+    `.m` is shared by MATLAB and Objective-C, so extension families cannot
+    separate them: an ObjC ``#import <ToolKit/ToolKit.h>`` would alias-bind
+    to an unrelated MATLAB ``ToolKit.m`` on the shared stem. The caller
+    passes each side's MATLAB provenance (from node metadata where known);
+    a mismatch rejects the alias so the import stays an external stub.
     """
+    if (
+        edge_is_matlab is not None
+        and alias_is_matlab is not None
+        and edge_is_matlab != alias_is_matlab
+    ):
+        return False
     from graphify.extract import _lang_family
     edge_family = _lang_family(edge_source_file)
     alias_family = _lang_family(alias_source_file)
@@ -2291,7 +2320,7 @@ def build_from_json(extraction: dict, *, directed: bool = False, root: str | Pat
     # normalized-id and ghost-remap entries norm_to_id already carries.
     alias_to_id = _alias_index((nid, G.nodes[nid]) for nid in node_set)
 
-    def _resolve_endpoint(raw_id: str, edge_source_file: object, relation: str = "", allow_alias: bool = True) -> str:
+    def _resolve_endpoint(raw_id: str, edge_source_file: object, relation: str = "", allow_alias: bool = True, edge_is_matlab: bool | None = None) -> str:
         if raw_id.startswith(STYLESHEET_REFERENCE_PREFIX):
             return raw_id
         norm = _normalize_id(raw_id)
@@ -2302,7 +2331,9 @@ def build_from_json(extraction: dict, *, directed: bool = False, root: str | Pat
             return stub_norm.get(norm, raw_id)
         alias_target = alias_to_id.get(norm)
         if alias_target is not None and _alias_lang_compatible(
-            edge_source_file, G.nodes[alias_target].get("source_file")
+            edge_source_file, G.nodes[alias_target].get("source_file"),
+            edge_is_matlab=edge_is_matlab,
+            alias_is_matlab=_node_is_matlab(G.nodes[alias_target]),
         ):
             target_attrs = G.nodes[alias_target]
             target_sf = target_attrs.get("source_file", "")
@@ -2359,12 +2390,17 @@ def build_from_json(extraction: dict, *, directed: bool = False, root: str | Pat
             continue
         # Remap mismatched IDs via normalization before dropping the edge.
         _edge_rel = str(edge.get("relation", ""))
+        _edge_is_matlab = (
+            _node_is_matlab(G.nodes[src])
+            if src in node_set and src not in stub_ids else None
+        )
         if src not in node_set or src in stub_ids:
             src = _resolve_endpoint(src, edge.get("source_file"), _edge_rel)
         if tgt not in node_set or tgt in stub_ids:
             tgt = _resolve_endpoint(
                 tgt, edge.get("source_file"), _edge_rel,
                 allow_alias=not _is_std_angle_include(edge),
+                edge_is_matlab=_edge_is_matlab,
             )
         if src not in node_set or tgt not in node_set:
             # An import/re-export whose target is not a declared node points at
@@ -3442,7 +3478,7 @@ def build_merge(
     # with a new source_file; pruning only AFTER build would delete the live
     # anchor too if dedup selected the old record.
     if prune_sources:
-        fresh_ids = {n.get("id") for chunk in new_chunks for n in chunk.get("nodes", [])}
+        fresh_ids = {n.get("id") for chunk in new_chunks for n in chunk.get("nodes", []) if _hashable(n.get("id"))}
         existing_nodes = [
             n for n in existing_nodes
             if not (n.get("id") in fresh_ids and _prune_match(n.get("source_file")))
@@ -3458,7 +3494,7 @@ def build_merge(
     # Untouched existing nodes must not be collapsed with each other during dedup (#3477).
     _protected_ids = {
         n["id"] for n in existing_nodes
-        if isinstance(n, dict) and n.get("id")
+        if isinstance(n, dict) and n.get("id") and _hashable(n.get("id"))
     } if had_graph else None
 
     all_chunks = base + [dict(chunk) for chunk in new_chunks]
@@ -3467,7 +3503,7 @@ def build_merge(
             node
             for chunk in all_chunks
             for node in chunk.get("nodes", [])
-            if isinstance(node, dict) and not _prune_match(node.get("source_file"))
+            if isinstance(node, dict) and _hashable(node.get("id")) and not _prune_match(node.get("source_file"))
         ]
         merged_edges = [
             edge for chunk in all_chunks for edge in chunk.get("edges", [])

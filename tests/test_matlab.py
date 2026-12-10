@@ -90,6 +90,26 @@ def test_namespace_is_contiguous_directory_context(tmp_path, name, namespace):
     result = extract_source(tmp_path, "function main()\nend\n", name)
     assert definitions(result)[0]["metadata"].get("namespace", "") == namespace
 
+def test_package_namespace_survives_scan_root_at_package_dir(tmp_path):
+    pkg = tmp_path / "+pkg"
+    pkg.mkdir()
+    path = pkg / "Base.m"
+    path.write_text("classdef Base\nend\n")
+    previous = set_active_scan_root(pkg)
+    try:
+        at_package = extract_matlab(path)
+    finally:
+        set_active_scan_root(previous)
+    assert definitions(at_package)[0]["metadata"]["namespace"] == "pkg"
+    assert {node["metadata"]["namespace"] for node in at_package["nodes"]} == {"pkg"}
+    # Repo-root scan keeps the same namespace (unchanged behaviour).
+    previous = set_active_scan_root(tmp_path)
+    try:
+        at_repo = extract_matlab(path)
+    finally:
+        set_active_scan_root(previous)
+    assert definitions(at_repo)[0]["metadata"]["namespace"] == "pkg"
+
 
 def test_nearest_lexical_tiers_and_recursion(tmp_path):
     result = extract_source(tmp_path, """function main()
@@ -365,6 +385,16 @@ function helper()
 end
 """)
     assert call_sites(result) == [("caller", "helper", "L11")]
+
+def test_call_inside_assignment_index_is_emitted(tmp_path):
+    result = extract_source(tmp_path, """function main(a)
+ a(idx()) = 42;
+end
+function i = idx()
+ i = 1;
+end
+""")
+    assert call_sites(result) == [("main", "idx", "L2")]
 
 
 def test_parser_error_is_contained_to_its_callable_scope(tmp_path):

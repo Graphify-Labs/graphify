@@ -11,6 +11,7 @@ from graphify.extract import (
     _rewire_unique_stub_nodes,
     extract,
 )
+from graphify.build import build_from_json, finalize_raw_graph_endpoints
 
 
 def _node(nid, label, source_file, *, matlab=False, **flags):
@@ -249,3 +250,61 @@ def test_indirect_calls_ignore_matlab_callable_before_selection(tmp_path, native
         [] if native_location == "absent" else ["helper()"]
     )
     assert not any(e["target"] == "matlab" for e in calls)
+
+
+def _toolkit_case(source_matlab=False, target="matlab"):
+    caller = _node("caller", "Caller.m", "Caller.m", matlab=source_matlab)
+    if target == "matlab":
+        target_node = _node("matlab_toolkit_m", "ToolKit.m", "matlab/ToolKit.m",
+                            matlab=True)
+    else:
+        target_node = _node("toolkit_toolkit_h", "ToolKit.h", "ToolKit/ToolKit.h")
+    nodes = [
+        caller,
+        target_node,
+        _node("matlab_toolkit_fn", "ToolKit()", "matlab/ToolKit.m", matlab=True),
+    ]
+    edge = {"source": "caller", "target": "toolkit", "relation": "imports",
+            "source_file": "Caller.m", "confidence": "EXTRACTED",
+            "confidence_score": 1.0, "weight": 1.0}
+    return nodes, edge
+
+
+def test_native_import_not_alias_bound_to_matlab_file_clustered():
+    nodes, edge = _toolkit_case()
+    G = build_from_json({"nodes": nodes, "edges": [edge]})
+    assert G.has_edge("caller", "toolkit")
+    assert not G.has_edge("caller", "matlab_toolkit_m")
+
+
+def test_native_import_not_alias_bound_to_matlab_file_raw():
+    nodes, edge = _toolkit_case()
+    data = {"nodes": nodes, "edges": [edge]}
+    finalize_raw_graph_endpoints(data)
+    assert data["edges"][0]["target"] == "toolkit"
+    assert "toolkit" in {n["id"] for n in data["nodes"]}
+    assert "matlab_toolkit_m" in {n["id"] for n in data["nodes"]}
+
+
+@pytest.mark.parametrize("writer", ["clustered", "raw"])
+def test_native_import_still_alias_bound_to_native_header(writer):
+    nodes, edge = _toolkit_case(target="native")
+    if writer == "clustered":
+        G = build_from_json({"nodes": nodes, "edges": [edge]})
+        assert G.has_edge("caller", "toolkit_toolkit_h")
+    else:
+        data = {"nodes": nodes, "edges": [edge]}
+        finalize_raw_graph_endpoints(data)
+        assert data["edges"][0]["target"] == "toolkit_toolkit_h"
+
+
+@pytest.mark.parametrize("writer", ["clustered", "raw"])
+def test_matlab_import_still_alias_bound_to_matlab_file(writer):
+    nodes, edge = _toolkit_case(source_matlab=True)
+    if writer == "clustered":
+        G = build_from_json({"nodes": nodes, "edges": [edge]})
+        assert G.has_edge("caller", "matlab_toolkit_m")
+    else:
+        data = {"nodes": nodes, "edges": [edge]}
+        finalize_raw_graph_endpoints(data)
+        assert data["edges"][0]["target"] == "matlab_toolkit_m"

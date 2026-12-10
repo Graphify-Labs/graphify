@@ -45,6 +45,19 @@ _MANIFEST_PATH = str(out_path("manifest.json"))
 _MTIME_COARSE_S = 2.0
 _MTIME_SUBSECOND_S = 0.05
 
+
+def _is_m_source(path: str) -> bool:
+    """Effective-suffix `.m` (MATLAB or Objective-C), remaps excluded."""
+    return effective_suffix(path).lower() == ".m"
+
+
+def _current_ast_schema() -> int | None:
+    try:
+        from graphify.cache import _AST_CACHE_SCHEMA
+    except Exception:
+        return None
+    return _AST_CACHE_SCHEMA
+
 CODE_EXTENSIONS = {'.py', '.ts', '.tsx', '.mts', '.cts', '.js', '.jsx', '.mjs', '.cjs', '.ejs', '.ets', '.go', '.rs', '.vb', '.liquid', '.css', '.cbl', '.cob', '.cobol', '.cpy', '.java', '.groovy', '.gradle', '.cpp', '.cc', '.cxx', '.c', '.h', '.hpp', '.cu', '.cuh', '.metal', '.rb', '.rake', '.swift', '.kt', '.kts', '.cs', '.scala', '.php', '.lua', '.luau', '.toc', '.zig', '.ps1', '.psm1', '.psd1', '.ex', '.exs', '.m', '.mm', '.ml', '.mli', '.jl', '.vue', '.svelte', '.astro', '.dart', '.v', '.sv', '.svh', '.vh', '.sql', '.r', '.f', '.F', '.f90', '.F90', '.f95', '.F95', '.f03', '.F03', '.f08', '.F08', '.pas', '.pp', '.dpr', '.dpk', '.lpr', '.inc', '.dfm', '.lfm', '.lpk', '.sh', '.bash', '.json', '.yaml', '.yml', '.tf', '.tfvars', '.hcl', '.dm', '.dme', '.dmi', '.dmm', '.dmf', '.sln', '.slnx', '.csproj', '.fsproj', '.vbproj', '.xaml', '.razor', '.cshtml', '.cls', '.trigger', '.lisp', '.cl', '.lsp', '.asd', '.robot', '.resource', '.sol', '.erl', '.hrl', '.escript'}
 DOC_EXTENSIONS = {'.md', '.mdx', '.qmd', '.skill', '.txt', '.rst', '.html', '.j2', '.jinja', '.jinja2', '.tpl'}
 PAPER_EXTENSIONS = {'.pdf'}
@@ -3228,6 +3241,20 @@ def save_manifest(
         if current_lang is not None:
             # No override keeps legacy rows unchanged.
             entry["language"] = current_lang
+        # `.m` AST-coverage stamp: pre-dispatch stamps have no marker, so
+        # classify requeues them once after the schema bump; stamped here
+        # only when this save actually stamps ast_hash.
+        if _is_m_source(f):
+            if kind in ("ast", "both"):
+                schema = _current_ast_schema()
+                if schema is not None:
+                    entry["ast_schema"] = schema
+            elif (
+                not lang_changed
+                and prev.get("ast_schema") is not None
+                and ast_h == prev.get("ast_hash", "")
+            ):
+                entry["ast_schema"] = prev["ast_schema"]
         # Intentional-empty marker (#2879): set when the extractor declined the
         # file this run; otherwise inherited across an unchanged incremental the
         # same way ast_hash is, and dropped once the file produces nodes.
@@ -3327,6 +3354,7 @@ def classify_manifest_files(
     """
     new_files: dict[str, list[str]] = {k: [] for k in file_buckets}
     unchanged_files: dict[str, list[str]] = {k: [] for k in file_buckets}
+    m_schema = _current_ast_schema() if kind == "ast" else None
 
     for ftype, file_list in file_buckets.items():
         for f in file_list:
@@ -3349,6 +3377,18 @@ def classify_manifest_files(
             if stored is None:
                 changed = unstamped_is_changed
             elif cache_salt(f) != stored_lang:
+                changed = True
+            elif (
+                kind == "ast"
+                and m_schema is not None
+                and _is_m_source(f)
+                and not (
+                    isinstance(stored, dict)
+                    and stored.get("ast_schema") == m_schema
+                )
+            ):
+                # Pre-dispatch `.m` stamps prove bytes, not AST coverage:
+                # requeue once so the file reaches the MATLAB/ObjC dispatch.
                 changed = True
             elif isinstance(stored, (int, float)):
                 changed = current_mtime != stored

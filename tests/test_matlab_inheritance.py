@@ -1,8 +1,9 @@
-"""The pure repository-source MATLAB inheritance contract (issue #4)."""
+"""Repository-source MATLAB inheritance coverage (issue #4)."""
 from copy import deepcopy
 
 import pytest
 
+from graphify.extract import extract
 from graphify.extractors.resolution import _matlab_inheritance_edges
 
 
@@ -75,6 +76,41 @@ def test_exact_source_matches_preserve_written_bases_and_input_records():
 
 
 @pytest.mark.parametrize(
+    ("child_path", "base_path", "base_namespace", "written"),
+    [
+        ("src/@Child/Child.m", "src/Base.m", "", "Base"),
+        ("src/Child.m", "src/@Base/Base.m", "", "Base"),
+        ("src/@Child/Child.m", "src/@Base/Base.M", "", "Base"),
+        ("@Child/Child.m", "+pkg/Base.m", "pkg", "pkg.Base"),
+    ],
+)
+def test_class_folders_can_supply_either_inheritance_endpoint(
+    child_path, base_path, base_namespace, written,
+):
+    child = _class(child_path, "Child", bases=(written,))
+    base = _class(base_path, "Base", namespace=base_namespace)
+    assert [(edge["source"], edge["target"]) for edge in _matlab_inheritance_edges(child + base)] == [
+        (child[1]["id"], base[1]["id"])
+    ]
+
+
+def test_extracted_class_folders_resolve_qualified_inheritance(tmp_path):
+    base = tmp_path / "lib/+pkg/+inner/@Base/Base.m"
+    child = tmp_path / "src/+derived/@Child/Child.m"
+    for path, declaration in ((base, "Base"), (child, "Child < pkg.inner.Base")):
+        path.parent.mkdir(parents=True)
+        path.write_text(f"classdef {declaration}\nend\n", encoding="utf-8")
+
+    result = extract([base, child], root=tmp_path, cache_root=tmp_path, parallel=False)
+    sources = {node["id"]: node["source_file"] for node in result["nodes"]}
+    assert [
+        (sources[edge["source"]], sources[edge["target"]])
+        for edge in result["edges"]
+        if edge["relation"] == "inherits"
+    ] == [("src/+derived/@Child/Child.m", "lib/+pkg/+inner/@Base/Base.m")]
+
+
+@pytest.mark.parametrize(
     ("child_path", "child_namespace", "base_path", "base_namespace", "written"),
     [
         ("Child.m", "", "elsewhere/Base.m", "", "Base"),
@@ -85,7 +121,13 @@ def test_exact_source_matches_preserve_written_bases_and_input_records():
         ("Child.m", "", "base.m", "", "Base"),
         ("Child.m", "", "private/+pkg/Base.m", "pkg", "pkg.Base"),
         ("Child.m", "", "+pkg/@Base/Base.m", "", "pkg.Base"),
-        ("@Child/Child.m", "", "+pkg/Base.m", "pkg", "pkg.Base"),
+        ("Child.m", "", "private/+pkg/@Base/Base.m", "pkg", "pkg.Base"),
+        ("Child.m", "", "+pkg/@Owner/Base.m", "pkg", "pkg.Base"),
+        ("Child.m", "", "@Owner/+pkg/@Base/Base.m", "pkg", "pkg.Base"),
+        ("Child.m", "", "elsewhere/@Base/Base.m", "", "Base"),
+        ("@Owner/Child.m", "", "+pkg/Base.m", "pkg", "pkg.Base"),
+        ("private/@Child/Child.m", "", "+pkg/Base.m", "pkg", "pkg.Base"),
+        ("+pkg/@Child/Child.m", "pkg", "+pkg/@Base/Base.m", "pkg", "Base"),
         ("private/Child.m", "", "+pkg/Base.m", "pkg", "pkg.Base"),
         ("Child.m", "", "+outer/ordinary/+pkg/Base.m", "pkg", "outer.pkg.Base"),
         ("Child.m", "", "+bad-name/Base.m", "bad-name", "bad-name.Base"),
@@ -108,6 +150,14 @@ def test_namespace_chain_stops_at_ordinary_directory():
         ("Child.m:class:Child", "+outer/ordinary/+pkg/Base.m:class:Base")
     ]
 
+def test_package_scan_root_metadata_namespace_supplies_qualified_inheritance():
+    nodes = _class("Base.m", "Base", namespace="pkg")
+    nodes += _class("Child.m", "Child", namespace="pkg", bases=("pkg.Base",))
+    edges = _matlab_inheritance_edges(nodes)
+    assert [(edge["source"], edge["target"], edge["relation"]) for edge in edges] == [
+        ("Child.m:class:Child", "Base.m:class:Base", "inherits")
+    ]
+
 
 def test_duplicate_package_roots_and_class_declarations_are_ambiguous():
     nodes = _class("Child.m", "Child", bases=("pkg.Base", "Sibling"))
@@ -125,6 +175,20 @@ def test_sibling_files_differing_only_in_suffix_case_are_ambiguous():
     child = _class("Child.m", "Child", bases=("Base",))
     bases = _class("Base.m", "Base") + _class("Base.M", "Base")
     assert _matlab_inheritance_edges(child + bases) == []
+
+
+@pytest.mark.parametrize(
+    ("base_paths", "namespace", "written"),
+    [
+        (("src/Base.m", "src/@Base/Base.m"), "", "Base"),
+        (("one/+pkg/@Base/Base.m", "two/+pkg/Base.m"), "pkg", "pkg.Base"),
+    ],
+)
+def test_class_folder_candidates_preserve_duplicate_ambiguity(base_paths, namespace, written):
+    nodes = _class("src/@Child/Child.m", "Child", bases=(written,))
+    for path in base_paths:
+        nodes += _class(path, "Base", namespace=namespace)
+    assert _matlab_inheritance_edges(nodes) == []
 
 
 @pytest.mark.parametrize(
@@ -154,10 +218,11 @@ def test_missing_file_context_and_filename_declaration_mismatch_fail_closed():
     assert _matlab_inheritance_edges(child + _class("Other.m", "Base")) == []
 
 
-def test_malformed_duplicate_package_root_cannot_make_another_root_unique():
+@pytest.mark.parametrize("duplicate_path", ["two/+pkg/Base.m", "two/+pkg/@Base/Base.m"])
+def test_malformed_duplicate_package_root_cannot_make_another_root_unique(duplicate_path):
     nodes = _class("Child.m", "Child", bases=("pkg.Base",))
     nodes += _class("one/+pkg/Base.m", "Base", namespace="pkg")
-    nodes += _class("two/+pkg/Base.m", "Wrong", namespace="pkg")
+    nodes += _class(duplicate_path, "Wrong", namespace="pkg")
     assert _matlab_inheritance_edges(nodes) == []
 
 
@@ -207,10 +272,11 @@ def test_repository_tags_partition_identical_source_paths_and_namespaces():
     assert _matlab_inheritance_edges(nodes[3:] + nodes[:3]) == edges
 
 
-def test_foreign_repository_and_untagged_candidates_cannot_fill_missing_bases():
-    nodes = _class("Child.m", "Child", bases=("pkg.Base", "Base"), repo="child")
-    nodes += _class("+pkg/Base.m", "Base", namespace="pkg", repo="foreign")
-    nodes += _class("Base.m", "Base")
+@pytest.mark.parametrize("base_path", ["Base.m", "@Base/Base.m"])
+def test_foreign_repository_and_untagged_candidates_cannot_fill_missing_bases(base_path):
+    nodes = _class("@Child/Child.m", "Child", bases=("pkg.Base", "Base"), repo="child")
+    nodes += _class(f"+pkg/{base_path}", "Base", namespace="pkg", repo="foreign")
+    nodes += _class(base_path, "Base")
     assert _matlab_inheritance_edges(nodes) == []
 
 

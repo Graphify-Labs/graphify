@@ -152,12 +152,19 @@ def _analyze_lexical_calls(
             if parent.type in {"lambda", "handle_operator", "arguments_statement"}:
                 return False
             if parent.type == "assignment":
-                left = parent.child_by_field_name("left")
-                cursor = node
-                while cursor is not None and _node_key(cursor) != _node_key(parent):
-                    if left is not None and _node_key(cursor) == _node_key(left):
+                # Suppress only the LHS spine (target/index operation itself,
+                # through name/object links); calls in its index arguments
+                # are real calls, e.g. `a(idx()) = 42`.
+                cursor = parent.child_by_field_name("left")
+                while cursor is not None:
+                    if _node_key(cursor) == _node_key(node):
                         return False
-                    cursor = cursor.parent
+                    if cursor.type == "function_call":
+                        cursor = cursor.child_by_field_name("name")
+                    elif cursor.type == "field_expression":
+                        cursor = cursor.child_by_field_name("object")
+                    else:
+                        break
             if parent.type == "function_call":
                 outer_name = parent.child_by_field_name("name")
                 if outer_name is not None and _node_key(outer_name) == _node_key(node):
@@ -338,8 +345,21 @@ def extract_matlab(path: Path) -> dict:
         except ValueError:
             pass
     stem = _file_stem(relative)
+    # Namespace comes from the file's own directory chain, not the
+    # scan-relative path: scanning `<repo>/+pkg` itself relativizes
+    # `relative` to `Base.m` and would strip the package. The contiguous
+    # `+dir` tail is identical under a repo-root scan.
+    full_path = path if path.is_absolute() else Path.cwd() / path
+    directory = full_path.parent
+    filename_stem = full_path.stem
+    if (
+        full_path.suffix.lower() == ".m"
+        and directory.name == f"@{filename_stem}"
+        and _MATLAB_IDENTIFIER.fullmatch(filename_stem)
+    ):
+        directory = directory.parent
     namespace_parts: list[str] = []
-    for part in reversed(relative.parent.parts):
+    for part in reversed(directory.parts):
         if not part.startswith("+") or not _MATLAB_IDENTIFIER.fullmatch(part[1:]):
             break
         namespace_parts.append(part[1:])

@@ -1,0 +1,47 @@
+"""Schema-67 upgrade: a pre-PR manifest stamp on a `.m` file carries no
+MATLAB/ObjC dispatch coverage, so `graphify update` must requeue it once
+even though its bytes are unchanged. Other unchanged files stay put.
+"""
+import json
+from pathlib import Path
+
+from graphify.detect import detect_incremental, load_manifest, save_manifest
+
+
+def _queued(result):
+    return sorted(f for files in result["new_files"].values() for f in files)
+
+
+def test_old_m_stamp_without_ast_coverage_is_requeued_once(tmp_path):
+    (tmp_path / "Controller.m").write_text(
+        "classdef Controller\nend\n", encoding="utf-8"
+    )
+    (tmp_path / "main.py").write_text("x = 1\n", encoding="utf-8")
+    manifest_path = str(tmp_path / "graphify-out" / "manifest.json")
+    Path(manifest_path).parent.mkdir(parents=True)
+    files = {
+        "code": [str(tmp_path / "Controller.m"), str(tmp_path / "main.py")]
+    }
+    save_manifest(files, manifest_path, kind="both", root=tmp_path)
+
+    # Simulate the pre-upgrade stamp: written before `.m` dispatch existed,
+    # so the row proves bytes were seen but carries no AST coverage marker.
+    raw = json.loads(Path(manifest_path).read_text(encoding="utf-8"))
+    for row in raw.values():
+        if isinstance(row, dict):
+            row.pop("ast_schema", None)
+    Path(manifest_path).write_text(json.dumps(raw), encoding="utf-8")
+
+    result = detect_incremental(tmp_path, manifest_path, kind="ast")
+    assert _queued(result) == [str(tmp_path / "Controller.m")]
+
+    # Semantic-only incremental must not be disturbed by AST coverage.
+    semantic = detect_incremental(tmp_path, manifest_path, kind="semantic")
+    assert _queued(semantic) == []
+
+    # After the requeued file is extracted and stamped, the next update is
+    # a no-op again (no forever-requeue).
+    save_manifest(files, manifest_path, kind="ast", root=tmp_path)
+    again = detect_incremental(tmp_path, manifest_path, kind="ast")
+    assert _queued(again) == []
+    assert load_manifest(manifest_path, root=tmp_path)  # sanity: readable
