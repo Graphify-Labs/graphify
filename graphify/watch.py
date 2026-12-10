@@ -3173,6 +3173,9 @@ def _iter_intermediate_paths(obj: object, *, in_path_field: bool = False):
             if in_path_field:
                 if isinstance(key, str) and is_absolute_any_platform(key):
                     yield key
+                # A bare string under a non-path key (a note, a hash) is not a path; containers still are.
+                if isinstance(value, str) and key not in _INTERMEDIATE_PATH_KEYS:
+                    continue
                 yield from _iter_intermediate_paths(value, in_path_field=True)
             elif key in _INTERMEDIATE_PATH_KEYS:
                 yield from _iter_intermediate_paths(value, in_path_field=True)
@@ -3196,9 +3199,11 @@ def _intermediate_has_foreign_paths(
         )
     try:
         data = json.loads(text)
+        # .graphify_transcripts.json is a bare top-level list of transcript paths.
+        bare_paths = path.name == ".graphify_transcripts.json" and isinstance(data, list)
         return any(
             _is_foreign_abs_path(candidate, allowed_roots)
-            for candidate in _iter_intermediate_paths(data)
+            for candidate in _iter_intermediate_paths(data, in_path_field=bare_paths)
         )
     except (ValueError, TypeError, RecursionError):
         return False

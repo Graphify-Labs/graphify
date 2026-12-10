@@ -65,7 +65,7 @@ def test_rebuild_prunes_stale_intermediates_from_moved_repo(tmp_path: Path, caps
 
     assert "Pruned 5 stale intermediate file(s)" in captured
     assert (out / "graph.json").is_file()
-    assert labels_file.is_file()
+    assert json.loads(labels_file.read_text(encoding="utf-8")) == {"0": "Core"}
 
 
 def test_rebuild_prunes_stale_intermediates_even_on_unchanged_fast_path(tmp_path: Path) -> None:
@@ -166,3 +166,31 @@ def test_prune_skips_deeply_nested_scratch_file(tmp_path: Path) -> None:
 
     assert _prune_stale_intermediates(out, repo) == []
     assert deep.exists()
+
+
+def test_prune_ignores_non_path_note_inside_path_field(tmp_path: Path) -> None:
+    repo = _make_repo(tmp_path)
+    out = repo / "graphify-out"
+    out.mkdir()
+    note = out / ".graphify_detect.json"
+    note.write_text(
+        json.dumps({"files": {"code": [str(repo / "app.py")], "note": "/usr/share/doc"}}),
+        encoding="utf-8",
+    )
+
+    assert _prune_stale_intermediates(out, repo) == []
+    assert note.exists()
+
+
+def test_prune_removes_stale_bare_transcript_list(tmp_path: Path) -> None:
+    repo = _make_repo(tmp_path)
+    out = repo / "graphify-out"
+    out.mkdir()
+    stale = out / ".graphify_transcripts.json"
+    stale.write_text(json.dumps(["/old/location/repo/talk.txt"]), encoding="utf-8")
+    fresh = out / ".graphify_detect.json"
+    fresh.write_text(json.dumps({"files": {"code": [str(repo / "app.py")]}}), encoding="utf-8")
+
+    assert _prune_stale_intermediates(out, repo) == [".graphify_transcripts.json"]
+    assert not stale.exists()
+    assert fresh.exists()
