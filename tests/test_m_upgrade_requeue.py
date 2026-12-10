@@ -69,3 +69,39 @@ def test_unknown_ast_schema_requeues_m_only(tmp_path, monkeypatch):
 
     semantic = detect_incremental(tmp_path, manifest_path, kind="semantic")
     assert _queued(semantic) == []
+
+def test_blank_m_row_honors_unstamped_is_changed(tmp_path):
+
+    from graphify.detect import classify_manifest_files
+    f = tmp_path / "Controller.m"
+    f.write_text("classdef Controller\nend\n", encoding="utf-8")
+    row = {"mtime": f.stat().st_mtime, "ast_hash": "", "semantic_hash": ""}
+
+    buckets = {"code": [str(f)]}
+    changed, unchanged = classify_manifest_files(
+        buckets, {str(f): row}, kind="ast", unstamped_is_changed=False
+    )
+    assert changed == {"code": []}
+    assert unchanged == buckets
+    changed, unchanged = classify_manifest_files(
+        buckets, {str(f): row}, kind="ast", unstamped_is_changed=True
+    )
+    assert changed == buckets
+    assert unchanged == {"code": []}
+
+
+def test_old_schema_m_row_requeues_for_kind_both(tmp_path):
+    from graphify.detect import _md5_file, classify_manifest_files
+
+    f = tmp_path / "Controller.m"
+    f.write_text("classdef Controller\nend\n", encoding="utf-8")
+    buckets = {"code": [str(f)]}
+    row = {
+        "mtime": f.stat().st_mtime,
+        "ast_hash": _md5_file(f),
+        "semantic_hash": _md5_file(f),
+        # No ast_schema: pre-dispatch stamp.
+    }
+    changed, unchanged = classify_manifest_files(buckets, {str(f): row}, kind="both")
+    assert changed == buckets
+    assert unchanged == {"code": []}

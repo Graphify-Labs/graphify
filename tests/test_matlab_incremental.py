@@ -435,7 +435,8 @@ def test_raw_graph_prune_dedupes_surviving_nodes_and_keeps_inheritance(tmp_path)
 
     from graphify.cli import _prune_graph_json_sources
 
-    assert _prune_graph_json_sources(graph_path, ["Stale.m"]) > 0
+    # Stale node + duplicate both count as removed.
+    assert _prune_graph_json_sources(graph_path, ["Stale.m"]) == 2
     after = _read_graph(graph_path)
     ids = [node["id"] for node in after["nodes"]]
     assert len(ids) == len(set(ids))

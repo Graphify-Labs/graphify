@@ -3354,7 +3354,7 @@ def classify_manifest_files(
     """
     new_files: dict[str, list[str]] = {k: [] for k in file_buckets}
     unchanged_files: dict[str, list[str]] = {k: [] for k in file_buckets}
-    m_schema = _current_ast_schema() if kind == "ast" else None
+    m_schema = _current_ast_schema() if kind in ("ast", "both") else None
 
     for ftype, file_list in file_buckets.items():
         for f in file_list:
@@ -3374,12 +3374,21 @@ def classify_manifest_files(
             # and the next save promotes the entry into the dict schema.
             # A language change invalidates even identical bytes and legacy rows.
             stored_lang = stored.get("language") if isinstance(stored, dict) else None
+            # Blank relevant hash = unstamped row: `unstamped_is_changed`
+            # decides before the `.m` schema check, so a blanked
+            # failed-extraction row counts unchanged when False (docstring).
+            _preview_hash = None
+            if isinstance(stored, dict):
+                _ast_hash = stored["hash"] if "hash" in stored and "ast_hash" not in stored else stored.get("ast_hash", "")
+                _preview_hash = stored.get("semantic_hash", "") if kind == "semantic" else _ast_hash
             if stored is None:
                 changed = unstamped_is_changed
             elif cache_salt(f) != stored_lang:
                 changed = True
+            elif isinstance(stored, dict) and not _preview_hash:
+                changed = unstamped_is_changed
             elif (
-                kind == "ast"
+                kind in ("ast", "both")
                 and _is_m_source(f)
                 and not (
                     m_schema is not None

@@ -502,6 +502,23 @@ def finalize_raw_graph_endpoints(data: dict) -> None:
     for e in links:
         if not isinstance(e, dict):
             continue
+        # Source provenance once per edge, via its alias target when the
+        # source id itself is undeclared: the target-alias guard below must
+        # not depend on the source endpoint having been rewritten already.
+        _src_ep0 = e.get("source", e.get("from"))
+        _src_attrs0 = node_by_id.get(_src_ep0) if isinstance(_src_ep0, str) else None
+        if _src_attrs0 is None and isinstance(_src_ep0, str):
+            _src_alias0 = alias_to_id.get(_normalize_id(_src_ep0))
+            if _src_alias0 is not None:
+                _src_attrs0 = node_by_id.get(_src_alias0)
+        # Declared-target provenance, for the mirror guard when the source
+        # endpoint is the one arriving via an alias (source-primary pass).
+        _tgt_ep0 = e.get("target", e.get("to"))
+        _tgt_attrs0 = (
+            node_by_id.get(_tgt_ep0)
+            if isinstance(_tgt_ep0, str) and _tgt_ep0 in declared and _tgt_ep0 not in stub_ids
+            else None
+        )
         for primary, alias in (("source", "from"), ("target", "to")):
             field = primary if primary in e else alias
             endpoint = e.get(field)
@@ -515,19 +532,15 @@ def finalize_raw_graph_endpoints(data: dict) -> None:
             canonical = norm_to_id.get(norm)
             if canonical is None and not (primary == "target" and _is_std_angle_include(e)):
                 alias_target = alias_to_id.get(norm)
-                _src_ep = e.get("source", e.get("from"))
-                _src_attrs = node_by_id.get(_src_ep) if isinstance(_src_ep, str) else None
-                if _src_attrs is None and primary == "target" and isinstance(_src_ep, str):
-                    # Source id may still be an undeclared alias spelling: take
-                    # MATLAB provenance from the alias target node, else the
-                    # mismatch guard below never runs for this edge.
-                    _src_alias = alias_to_id.get(_normalize_id(_src_ep))
-                    if _src_alias is not None:
-                        _src_attrs = node_by_id.get(_src_alias)
+                # Other endpoint's provenance: the source's for a target
+                # alias, the declared target's for a source alias. Without
+                # the mirror, a source-primary alias bound cross-family
+                # against a declared target on the shared .m extension.
+                _other_attrs = _src_attrs0 if primary == "target" else _tgt_attrs0
                 if alias_target is not None and _alias_lang_compatible(
                     e.get("source_file"),
                     (node_by_id.get(alias_target) or {}).get("source_file"),
-                    edge_is_matlab=_node_is_matlab(_src_attrs) if _src_attrs is not None else None,
+                    edge_is_matlab=_node_is_matlab(_other_attrs) if _other_attrs is not None else None,
                     alias_is_matlab=_node_is_matlab(node_by_id.get(alias_target)),
                 ):
                     target_attrs = node_by_id.get(alias_target) or {}
@@ -2401,8 +2414,12 @@ def build_from_json(extraction: dict, *, directed: bool = False, root: str | Pat
             _node_is_matlab(G.nodes[src])
             if src in node_set and src not in stub_ids else None
         )
+        _tgt_is_matlab = (
+            _node_is_matlab(G.nodes[tgt])
+            if isinstance(tgt, str) and tgt in node_set and tgt not in stub_ids else None
+        )
         if src not in node_set or src in stub_ids:
-            src = _resolve_endpoint(src, edge.get("source_file"), _edge_rel)
+            src = _resolve_endpoint(src, edge.get("source_file"), _edge_rel, edge_is_matlab=_tgt_is_matlab)
             if src in node_set and src not in stub_ids:
                 # Source may have just alias-resolved: refresh provenance so
                 # the target check below sees the resolved node's language.

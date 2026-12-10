@@ -356,3 +356,52 @@ def test_alias_source_same_language_still_resolves(writer, source_matlab):
         finalize_raw_graph_endpoints(data)
         assert data["edges"][0]["source"] == nodes[0]["id"]
         assert data["edges"][0]["target"] == nodes[1]["id"]
+
+
+def _alias_source_declared_target_case(source_matlab, target_matlab):
+    # Both files share the .m extension, so only MATLAB provenance separates
+    # them; the extension-family check cannot reject a cross-family bind.
+    source_node = _node(
+        "matlab_caller_m" if source_matlab else "objc_caller_m",
+        "Caller.m", "matlab/Caller.m" if source_matlab else "native/Caller.m",
+        matlab=source_matlab,
+    )
+    target_node = _node(
+        "matlab_toolkit_m" if target_matlab else "objc_toolkit_m",
+        "ToolKit.m", "matlab/ToolKit.m" if target_matlab else "native/ToolKit.m",
+        matlab=target_matlab,
+    )
+    edge = {"source": "caller", "target": target_node["id"], "relation": "imports",
+            "source_file": source_node["source_file"], "confidence": "EXTRACTED",
+            "confidence_score": 1.0, "weight": 1.0}
+    return [source_node, target_node], edge
+
+
+@pytest.mark.parametrize("writer", ["clustered", "raw"])
+@pytest.mark.parametrize("source_matlab,target_matlab", [(False, True), (True, False)])
+def test_alias_source_not_bound_to_declared_cross_matlab_target(writer, source_matlab, target_matlab):
+    nodes, edge = _alias_source_declared_target_case(source_matlab, target_matlab)
+    if writer == "clustered":
+        G = build_from_json({"nodes": nodes, "edges": [edge]})
+        assert not G.has_edge(nodes[0]["id"], nodes[1]["id"])
+    else:
+        data = {"nodes": nodes, "edges": [edge]}
+        finalize_raw_graph_endpoints(data)
+        assert not any(
+            e.get("source") == nodes[0]["id"] and e.get("target") == nodes[1]["id"]
+            for e in data["edges"] if isinstance(e, dict)
+        )
+
+
+@pytest.mark.parametrize("writer", ["clustered", "raw"])
+@pytest.mark.parametrize("matlab", [False, True])
+def test_alias_source_still_bound_to_declared_same_matlab_target(writer, matlab):
+    nodes, edge = _alias_source_declared_target_case(matlab, matlab)
+    if writer == "clustered":
+        G = build_from_json({"nodes": nodes, "edges": [edge]})
+        assert G.has_edge(nodes[0]["id"], nodes[1]["id"])
+    else:
+        data = {"nodes": nodes, "edges": [edge]}
+        finalize_raw_graph_endpoints(data)
+        assert data["edges"][0]["source"] == nodes[0]["id"]
+        assert data["edges"][0]["target"] == nodes[1]["id"]

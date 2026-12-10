@@ -1130,6 +1130,7 @@ def _prune_graph_json_sources(graph_path: Path, stale_sources: list[str]) -> int
         return 0
     from graphify.build import _refresh_matlab_inheritance, dedupe_nodes
     kept_nodes = dedupe_nodes(kept_nodes)
+    n_removed = len(nodes) - len(kept_nodes)
     data["nodes"] = kept_nodes
     data[links_key] = kept_edges
     if "hyperedges" in data:
