@@ -883,12 +883,21 @@ def remap_communities_to_previous(
     return dict(sorted(remapped.items(), key=lambda kv: kv[0]))
 
 
+def members_by_community(node_community: dict[str, int]) -> dict[int, set[str]]:
+    """Invert ``{node: cid}`` into ``{cid: {node, ...}}``."""
+    members: dict[int, set[str]] = {}
+    for node, cid in node_community.items():
+        members.setdefault(cid, set()).add(str(node))
+    return members
+
+
 def label_still_applies(
     cid: int,
     current_members: list[str],
     previous_node_community: dict[str, int],
     saved_sig: str | None,
     current_sig: str | None,
+    previous_members: dict[int, set[str]] | None = None,
 ) -> bool:
     """Whether a saved label still names this community (#2298).
 
@@ -897,10 +906,17 @@ def label_still_applies(
     majority of both the previous set and the current set. A one-node fragment
     of a large community fails that test, so remap reusing the old id is not
     enough to keep the name.
+
+    ``previous_members`` is ``members_by_community(previous_node_community)``.
+    A caller checking many communities passes it so each check reads one
+    community instead of scanning every node.
     """
     if saved_sig is not None and current_sig is not None and saved_sig == current_sig:
         return True
-    saved = {str(node) for node, old in previous_node_community.items() if old == cid}
+    if previous_members is not None:
+        saved = previous_members.get(cid, set())
+    else:
+        saved = {str(node) for node, old in previous_node_community.items() if old == cid}
     current = {str(node) for node in current_members}
     if not saved or not current:
         return False

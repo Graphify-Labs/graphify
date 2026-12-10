@@ -2325,6 +2325,9 @@ def dispatch_command(cmd: str) -> None:
             elif args[i] == "--graph" and i + 1 < len(args):
                 graph_path = args[i + 1]
                 i += 2
+            elif args[i].startswith("--graph="):
+                graph_path = args[i].split("=", 1)[1]
+                i += 1
             else:
                 i += 1
         gp = Path(graph_path).resolve()
@@ -2779,6 +2782,8 @@ def dispatch_command(cmd: str) -> None:
         for i, a in enumerate(args):
             if a == "--graph" and i + 1 < len(args):
                 graph_path = args[i + 1]
+            elif a.startswith("--graph="):
+                graph_path = a.split("=", 1)[1]
             elif a == "--directed":
                 if direction_flag == "undirected":
                     print(
@@ -2972,6 +2977,8 @@ def dispatch_command(cmd: str) -> None:
         for i, a in enumerate(args):
             if a == "--graph" and i + 1 < len(args):
                 graph_path = args[i + 1]
+            elif a.startswith("--graph="):
+                graph_path = a.split("=", 1)[1]
         gp = Path(graph_path).resolve()
         G = _load_cli_graph(gp)
         nid, refusal = _resolve_single_node(G, label)
@@ -3102,6 +3109,8 @@ def dispatch_command(cmd: str) -> None:
         for i, a in enumerate(args):
             if a == "--graph" and i + 1 < len(args):
                 graph_path = args[i + 1]
+            elif a.startswith("--graph="):
+                graph_path = a.split("=", 1)[1]
             elif a == "--max-chars" and i + 1 < len(args):
                 try:
                     max_chars = max(1, int(args[i + 1]))
@@ -3153,6 +3162,8 @@ def dispatch_command(cmd: str) -> None:
                     print("error: --graph requires a path", file=sys.stderr)
                     sys.exit(1)
                 graph_path = Path(sys.argv[i])
+            elif arg.startswith("--graph="):
+                graph_path = Path(arg.split("=", 1)[1])
             elif arg == "--json":
                 json_output = True
             elif arg == "--max-examples":
@@ -3302,6 +3313,8 @@ def dispatch_command(cmd: str) -> None:
             a = args[i_arg]
             if a == "--graph" and i_arg + 1 < len(args):
                 graph_override = Path(args[i_arg + 1]); i_arg += 2
+            elif a.startswith("--graph="):
+                graph_override = Path(a.split("=", 1)[1]); i_arg += 1
             elif a == "--backend" and i_arg + 1 < len(args):
                 label_backend = args[i_arg + 1]; i_arg += 2
             elif a.startswith("--backend="):
@@ -3463,7 +3476,9 @@ def dispatch_command(cmd: str) -> None:
                 community_member_sigs,
                 label_communities_by_hub,
                 label_still_applies,
+                members_by_community,
             )
+            previous_members = members_by_community(previous_node_community)
             sig_path = labels_path.parent / (labels_path.name + ".sig")
             saved_sigs: dict[int, str] = {}
             if sig_path.exists():
@@ -3498,6 +3513,7 @@ def dispatch_command(cmd: str) -> None:
                         previous_node_community,
                         saved_sigs.get(cid),
                         cur_sigs.get(cid),
+                        previous_members,
                     )
                 elif count_mismatch:
                     # No signature sidecar. A changed count used to drop every
@@ -3508,6 +3524,7 @@ def dispatch_command(cmd: str) -> None:
                         previous_node_community,
                         None,
                         None,
+                        previous_members,
                     )
                 else:
                     # No signature sidecar and an equal community count: that
@@ -3822,6 +3839,8 @@ def dispatch_command(cmd: str) -> None:
             a = args[i_arg]
             if a == "--graph" and i_arg + 1 < len(args):
                 graph_path = Path(args[i_arg + 1]); i_arg += 2
+            elif a.startswith("--graph="):
+                graph_path = Path(a.split("=", 1)[1]); i_arg += 1
             elif a == "--output" and i_arg + 1 < len(args):
                 output_path = Path(args[i_arg + 1]); i_arg += 2
             elif a == "--root" and i_arg + 1 < len(args):
@@ -4207,6 +4226,10 @@ def dispatch_command(cmd: str) -> None:
                 graph_path = Path(args[i + 1])
                 graph_path_explicit = True
                 i += 2
+            elif a.startswith("--graph="):
+                graph_path = Path(a.split("=", 1)[1])
+                graph_path_explicit = True
+                i += 1
             elif a == "--labels" and i + 1 < len(args):
                 labels_path = Path(args[i + 1])
                 labels_path_explicit = True
@@ -5439,13 +5462,17 @@ def dispatch_command(cmd: str) -> None:
                         _ctx_nodes.append(_ctx_node)
                     # Import edges come too: a TS field inherited from an unchanged file
                     # is typed by that file's imports, as in a full build.
+                    # Go `embeds` edges and type-set constraints complete an unchanged
+                    # interface's method set, which interface dispatch matches against.
                     for _edge in saved_graph.get(
                         "links", saved_graph.get("edges", [])
                     ):
                         if _edge.get("relation") not in (
-                            "contains", "method", "inherits", "imports", "imports_from"
+                            "contains", "method", "inherits", "imports", "imports_from",
+                            "embeds",
                         ):
-                            if not (_edge.get("relation") == "references" and _edge.get("context") == "return_type"):
+                            if not (_edge.get("relation") == "references"
+                                    and _edge.get("context") in ("return_type", "type_constraint")):
                                 continue
                         if not _ctx_is_ast_tier(_edge):
                             continue
@@ -5463,8 +5490,8 @@ def dispatch_command(cmd: str) -> None:
                             _ctx_edge["_cpp_include_proof"] = True
                         if _edge.get("relation") == "imports" and isinstance(_edge.get("source_location"), str):
                             _ctx_edge["source_location"] = _edge["source_location"]
-                        if _edge.get("context") == "return_type":
-                            _ctx_edge["context"] = "return_type"
+                        if _edge.get("context") in ("return_type", "type_constraint"):
+                            _ctx_edge["context"] = _edge["context"]
                         _edge_metadata = _edge.get("metadata")
                         if (
                             isinstance(_edge_metadata, dict)

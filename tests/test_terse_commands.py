@@ -11,6 +11,7 @@ from __future__ import annotations
 import io
 import json
 import shutil
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -339,6 +340,46 @@ def test_tests_none(graph_path):
     assert "no tests found" in out
 
 
+def test_tests_ambiguous_fails_closed(graph_path):
+    # alpha is defined twice -> tests refuses and lists the candidates, like
+    # callers and callees, instead of merging both definitions' tests.
+    code, out, err = run("tests", "alpha", graph=graph_path)
+    assert code == terse.EXIT_AMBIGUOUS
+    assert out == ""
+    assert "ambiguous" in err
+    assert "app.py:5" in err and "other.py:3" in err
+
+
+def _two_parse_graph() -> "terse.TerseGraph":
+    """parse() in csvfmt.py and jsonfmt.py, each called by its own test."""
+    def fn(nid, label, sf, loc):
+        return {"id": nid, "label": label, "source_file": sf,
+                "source_location": loc, "file_type": "code", "_callable": True}
+
+    def call(src, tgt, sf, loc):
+        return {"source": src, "target": tgt, "relation": "calls",
+                "source_file": sf, "source_location": loc}
+    return terse.TerseGraph(
+        {"nodes": [fn("csv_parse", "parse()", "csvfmt.py", "L1"),
+                   fn("json_parse", "parse()", "jsonfmt.py", "L4"),
+                   fn("t_csv", "test_csv()", "tests/test_csv.py", "L4"),
+                   fn("t_json", "test_json()", "tests/test_json.py", "L4")],
+         "links": [call("t_csv", "csv_parse", "tests/test_csv.py", "L5"),
+                   call("t_json", "json_parse", "tests/test_json.py", "L5")]},
+        Path("."),
+    )
+
+
+def test_tests_does_not_merge_same_named_definitions():
+    graph = _two_parse_graph()
+    out, err = io.StringIO(), io.StringIO()
+    assert terse.cmd_tests(graph, "parse", out, err) == terse.EXIT_AMBIGUOUS
+    assert "test_csv" not in out.getvalue() and "test_json" not in out.getvalue()
+    out, err = io.StringIO(), io.StringIO()
+    assert terse.cmd_tests(graph, "csvfmt.py:parse", out, err) == terse.EXIT_OK
+    assert out.getvalue().splitlines() == ["tests/test_csv.py:5  test_csv()"]
+
+
 # --------------------------------------------------------------------------- #
 # outline
 # --------------------------------------------------------------------------- #
@@ -374,3 +415,489 @@ def test_usage_on_missing_arg(graph_path):
     code, out, err = run("chain", "onlyone", graph=graph_path)
     assert code == 1
     assert "Usage: graphify chain" in err
+
+
+def test_run_rg_parses_null_delimited_windows_and_colon_paths(tmp_path, monkeypatch):
+    seen: dict = {}
+
+    def fake_run(cmd, **kwargs):
+        seen["cmd"] = cmd
+        seen["kwargs"] = kwargs
+        return subprocess.CompletedProcess(
+            cmd,
+            0,
+            stdout=(
+                ".\\pkg\\helper.py\x004:    return beta()\n"
+                "C:\\work\\demo\\calc.py\x006:    return beta()\n"
+                "./a:1:b.py\x0012:    x: int = beta()\n"
+            ),
+            stderr="",
+        )
+
+    monkeypatch.setattr(terse.shutil, "which", lambda _name: "rg")
+    monkeypatch.setattr(terse.subprocess, "run", fake_run)
+
+    hits = terse._run_rg("beta", tmp_path, "*.py")
+    assert "--null" in seen["cmd"]
+    assert "--" in seen["cmd"]
+    assert seen["kwargs"]["cwd"] == tmp_path
+    assert seen["kwargs"]["encoding"] == "utf-8"
+    assert seen["kwargs"]["errors"] == "replace"
+    assert hits == [
+        ("pkg/helper.py", 4, "return beta()"),
+        ("C:/work/demo/calc.py", 6, "return beta()"),
+        ("a:1:b.py", 12, "x: int = beta()"),
+    ]
+
+
+def test_callers_matches_backslash_source_files_against_rg_hits(tmp_path, monkeypatch):
+    graph = terse.TerseGraph(
+        {
+            "nodes": [
+                {
+                    "id": "a",
+                    "label": "alpha()",
+                    "source_file": r"pkg\app.py",
+                    "source_location": "L5",
+                },
+                {
+                    "id": "b",
+                    "label": "beta()",
+                    "source_file": r"pkg\app.py",
+                    "source_location": "L10",
+                },
+            ],
+            "links": [
+                {
+                    "source": "a",
+                    "target": "b",
+                    "relation": "calls",
+                    "source_file": r"pkg\app.py",
+                    "source_location": "L6",
+                },
+            ],
+        },
+        tmp_path,
+    )
+    monkeypatch.setattr(
+        terse,
+        "_run_rg",
+        lambda *_a, **_k: [
+            ("pkg/app.py", 6, "return beta()"),
+            ("pkg/app.py", 10, "def beta():"),
+        ],
+    )
+    out, err = io.StringIO(), io.StringIO()
+    code = terse.cmd_callers(graph, "beta", 1, out, err)
+    assert code == terse.EXIT_OK, err.getvalue()
+    assert "rg agrees" in out.getvalue()
+    assert "graph-miss" not in out.getvalue()
+
+
+def test_run_rg_fails_closed_on_malformed_output(graph_path, monkeypatch):
+    monkeypatch.setattr(terse.shutil, "which", lambda _name: "rg")
+    monkeypatch.setattr(
+        terse.subprocess,
+        "run",
+        lambda cmd, **_kw: subprocess.CompletedProcess(
+            cmd, 0, stdout="pkg/helper.py:4:    return gamma()\n", stderr=""
+        ),
+    )
+
+    assert terse._run_rg("gamma", Path(graph_path).parent, "*.py") is None
+    code, out, err = run("callers", "gamma", graph=graph_path)
+    assert code == terse.EXIT_OK, err
+    assert "rg cross-check skipped" in out
+    assert "rg agrees" not in out
+
+
+def test_run_rg_parses_newline_in_filename(tmp_path, monkeypatch):
+    monkeypatch.setattr(terse.shutil, "which", lambda _name: "rg")
+    monkeypatch.setattr(
+        terse.subprocess,
+        "run",
+        lambda cmd, **_kw: subprocess.CompletedProcess(
+            cmd,
+            0,
+            stdout="./weird\nname.py\x004:    return beta()\r\n./ok.py\x009:    beta()\n",
+            stderr="",
+        ),
+    )
+
+    hits = terse._run_rg("beta", tmp_path, "*.py")
+    assert hits == [
+        ("weird\nname.py", 4, "return beta()"),
+        ("ok.py", 9, "beta()"),
+    ]
+# --- rg cross-check covers the target's whole language family ---------------
+# A function defined in util.ts is called from App.tsx; a .jsx helper from
+# index.js; a header's inline function from a .c file. The cross-check used to
+# grep only the target's own extension, so those graph misses were hidden and
+# `callers` printed "rg agrees".
+@pytest.mark.parametrize(
+    ("def_file", "def_line", "call_file", "call_line"),
+    [
+        ("util.ts", "export function helper(n: number) { return n; }",
+         "App.tsx", "export const boot = helper(3);"),
+        ("Button.jsx", "export function helper(s) { return s; }",
+         "index.js", "export const title = helper('hi');"),
+        ("index.mjs", "export function helper(s) { return s; }",
+         "cli.cjs", "module.exports = helper('x');"),
+        ("util.h", "static inline int helper(int n) { return n; }",
+         "main.c", "int seed = helper(4);"),
+        ("Util.kt", "fun helper(n: Int): Int = n",
+         "build.gradle.kts", "val seed = helper(4)"),
+    ],
+)
+def test_callers_rg_scans_the_whole_language_family(
+    tmp_path, def_file, def_line, call_file, call_line
+):
+    if shutil.which("rg") is None:
+        pytest.skip("ripgrep not installed")
+    src = tmp_path / "src"
+    src.mkdir()
+    (src / def_file).write_text(def_line + "\n", encoding="utf-8")
+    (src / call_file).write_text(call_line + "\n", encoding="utf-8")
+    # A same-named call in an unrelated language must stay out of the check.
+    (src / "other.py").write_text("helper(1)\n", encoding="utf-8")
+    out_dir = tmp_path / "graphify-out"
+    out_dir.mkdir()
+    (out_dir / ".graphify_root").write_text(str(src), encoding="utf-8")
+    graph = {
+        "directed": True, "multigraph": False,
+        "nodes": [{"id": "helper", "label": "helper()", "source_file": def_file,
+                   "source_location": "L1", "file_type": "code",
+                   "_callable": True}],
+        "links": [],
+    }
+    gp = out_dir / "graph.json"
+    gp.write_text(json.dumps(graph), encoding="utf-8")
+
+    code, out, err = run("callers", "helper", graph=str(gp))
+    assert code == terse.EXIT_OK
+    assert "rg agrees" not in out
+    miss_block = out.split("graph-miss", 1)[1]
+    assert f"{call_file}:1" in miss_block
+    assert "other.py" not in miss_block
+    assert f"{def_file}:1" not in miss_block  # the definition line
+
+
+def test_ext_to_glob_families_are_symmetric():
+    # Every extension in a family maps to the same globs, so the check does not
+    # depend on which side of the family the definition lives in.
+    for ext, globs in terse._EXT_TO_GLOB.items():
+        assert f"*{ext}" in globs
+        for g in globs:
+            assert terse._EXT_TO_GLOB[g[1:]] == globs
+
+
+# --- importers matches a file target by source_file, not by symbol labels ----
+def _label_clash_graph() -> "terse.TerseGraph":
+    def node(nid, label, sf):
+        return {"id": nid, "label": label, "source_file": sf,
+                "source_location": "L1", "file_type": "code"}
+
+    def imp(src, tgt, rel, sf):
+        return {"source": src, "target": tgt, "relation": rel,
+                "source_file": sf, "source_location": "L1"}
+    return terse.TerseGraph(
+        {"nodes": [node("store", "store.py", "store.py"),
+                   node("store_Store", "Store", "store.py"),
+                   node("legacy", "legacy.py", "legacy.py"),
+                   # a class named like the module store.py, in another file
+                   node("legacy_store", "store", "legacy.py"),
+                   node("a", "a.py", "a.py"),
+                   node("b", "b.py", "b.py"),
+                   # an external module: no source_file, matched by label
+                   {"id": "json", "label": "json", "source_file": "",
+                    "file_type": "code"}],
+         "links": [imp("a", "store_Store", "imports", "a.py"),
+                   imp("a", "json", "imports", "a.py"),
+                   imp("b", "legacy_store", "imports", "b.py")]},
+        Path("."),
+    )
+
+
+# --- importers with a dotted module name --------------------------------------
+def _module_graph() -> "terse.TerseGraph":
+    def node(nid, label, sf):
+        return {"id": nid, "label": label, "source_file": sf,
+                "source_location": "L1", "file_type": "code"}
+
+    def imp(src, tgt, sf, loc):
+        return {"source": src, "target": tgt, "relation": "imports_from",
+                "source_file": sf, "source_location": loc}
+    return terse.TerseGraph(
+        {"nodes": [node("pkg_init", "__init__.py", "pkg/__init__.py"),
+                   node("pkg_store", "store.py", "pkg/store.py"),
+                   node("strings", "Strings.java", "src/com/acme/util/Strings.java"),
+                   node("app", "app.py", "app.py"),
+                   node("main", "Main.java", "src/com/acme/app/Main.java")],
+         "links": [imp("app", "pkg_store", "app.py", "L1"),
+                   imp("app", "pkg_init", "app.py", "L2"),
+                   imp("main", "strings", "src/com/acme/app/Main.java", "L3")]},
+        Path("."),
+    )
+
+
+@pytest.mark.parametrize(
+    ("target", "expected"),
+    [("store.py", ["a.py:1"]), ("store", ["a.py:1"]), ("legacy.py", ["b.py:1"]),
+     ("json", ["a.py:1"])],
+)
+def test_importers_ignores_a_symbol_named_like_the_file(target, expected):
+    out, err = io.StringIO(), io.StringIO()
+    assert terse.cmd_importers(_label_clash_graph(), target, out, err) == terse.EXIT_OK
+    assert out.getvalue().split() == expected
+
+
+def test_importers_bare_target_with_a_dotted_stem():
+    # `foo.test` is the stem of foo.test.ts, not a file name with an extension.
+    graph = terse.TerseGraph(
+        {"nodes": [{"id": "ft", "label": "foo.test.ts", "source_file": "foo.test.ts",
+                    "source_location": "L1", "file_type": "code"},
+                   {"id": "x", "label": "x.ts", "source_file": "x.ts",
+                    "source_location": "L1", "file_type": "code"}],
+         "links": [{"source": "x", "target": "ft", "relation": "imports_from",
+                    "source_file": "x.ts", "source_location": "L1"}]},
+        Path("."),
+    )
+    for target in ("foo.test", "foo.test.ts"):
+        out, err = io.StringIO(), io.StringIO()
+        assert terse.cmd_importers(graph, target, out, err) == terse.EXIT_OK, target
+        assert out.getvalue().split() == ["x.ts:1"]
+
+
+def test_importers_exact_file_name_wins_over_a_longer_name_with_that_stem():
+    # `config.py` names config.py, not config.py.json (whose stem is config.py).
+    def node(nid, sf):
+        return {"id": nid, "label": sf, "source_file": sf,
+                "source_location": "L1", "file_type": "code"}
+
+    def imp(src, tgt, sf):
+        return {"source": src, "target": tgt, "relation": "imports_from",
+                "source_file": sf, "source_location": "L1"}
+    graph = terse.TerseGraph(
+        {"nodes": [node("c", "config.py"), node("cj", "config.py.json"),
+                   node("a", "a.py"), node("b", "b.ts")],
+         "links": [imp("a", "c", "a.py"), imp("b", "cj", "b.ts")]},
+        Path("."),
+    )
+    out, err = io.StringIO(), io.StringIO()
+    assert terse.cmd_importers(graph, "config.py", out, err) == terse.EXIT_OK
+    assert out.getvalue().split() == ["a.py:1"]
+
+
+@pytest.mark.parametrize(
+    ("target", "expected"),
+    [
+        ("pkg.store", ["app.py:1"]),
+        ("pkg", ["app.py:2"]),  # the package's __init__.py
+        ("com.acme.util.Strings", ["src/com/acme/app/Main.java:3"]),
+        ("util.Strings", ["src/com/acme/app/Main.java:3"]),
+    ],
+)
+def test_importers_accepts_a_dotted_module_name(target, expected):
+    out, err = io.StringIO(), io.StringIO()
+    assert terse.cmd_importers(_module_graph(), target, out, err) == terse.EXIT_OK, err.getvalue()
+    assert out.getvalue().split() == expected
+
+
+@pytest.mark.parametrize("target", ["pkg.nope", "acme.Strings", "kg.store"])
+def test_importers_dotted_module_matches_whole_components_only(target):
+    out, err = io.StringIO(), io.StringIO()
+    assert terse.cmd_importers(_module_graph(), target, out, err) == terse.EXIT_NOT_FOUND
+
+
+# --- outline matches the target file by source_file, not by symbol labels ----
+def _outline_graph() -> "terse.TerseGraph":
+    def node(nid, label, sf, line, ft="code"):
+        return {"id": nid, "label": label, "source_file": sf,
+                "source_location": f"L{line}", "file_type": ft}
+    return terse.TerseGraph(
+        {"nodes": [node("config", "config.py", "config.py", 1),
+                   node("config_load", "load()", "config.py", 1),
+                   node("config_json", "config.json", "config.json", 1),
+                   node("config_json_debug", "debug", "config.json", 2),
+                   node("setup", "setup.md", "docs/setup.md", 1, "document"),
+                   # a Markdown heading named like the target file's stem
+                   node("setup_config", "config", "docs/setup.md", 1, "document"),
+                   node("setup_defaults", "Defaults", "docs/setup.md", 5, "document")],
+         "links": []},
+        Path("."),
+    )
+
+
+def _outline(target: str) -> list[str]:
+    out, err = io.StringIO(), io.StringIO()
+    terse.cmd_outline(_outline_graph(), target, out, err)
+    return out.getvalue().splitlines()
+
+
+def test_outline_ignores_a_heading_named_like_the_file():
+    # `# config` in docs/setup.md is not the file config.py.
+    assert _outline("config.py") == ["config.py:1  load()"]
+
+
+def test_outline_bare_stem_finds_the_file_not_a_same_named_symbol():
+    assert _outline("config") == ["config.json:2  debug", "config.py:1  load()"]
+
+
+def test_outline_of_the_doc_still_lists_its_headings():
+    assert _outline("setup.md") == ["docs/setup.md:1  config", "docs/setup.md:5  Defaults"]
+
+
+def test_outline_bare_target_with_a_dotted_stem():
+    # `foo.test` is the stem of foo.test.ts, not a file name with an extension.
+    graph = terse.TerseGraph(
+        {"nodes": [{"id": "ft", "label": "foo.test.ts", "source_file": "foo.test.ts",
+                    "source_location": "L1", "file_type": "code"},
+                   {"id": "ft_it", "label": "it_works()", "source_file": "foo.test.ts",
+                    "source_location": "L3", "file_type": "code"}],
+         "links": []},
+        Path("."),
+    )
+    for target in ("foo.test", "foo.test.ts"):
+        out, err = io.StringIO(), io.StringIO()
+        assert terse.cmd_outline(graph, target, out, err) == terse.EXIT_OK, target
+        assert out.getvalue().splitlines() == ["foo.test.ts:3  it_works()"]
+
+
+def test_outline_exact_file_name_wins_over_a_longer_name_with_that_stem():
+    # `config.py` names config.py, not config.py.json (whose stem is config.py).
+    graph = terse.TerseGraph(
+        {"nodes": [{"id": "c", "label": "load()", "source_file": "config.py",
+                    "source_location": "L1", "file_type": "code"},
+                   {"id": "cj", "label": "debug", "source_file": "config.py.json",
+                    "source_location": "L2", "file_type": "code"}],
+         "links": []},
+        Path("."),
+    )
+    out, err = io.StringIO(), io.StringIO()
+    assert terse.cmd_outline(graph, "config.py", out, err) == terse.EXIT_OK
+    assert out.getvalue().splitlines() == ["config.py:1  load()"]
+def test_callers_depth_groups_children_under_their_own_caller(tmp_path, monkeypatch):
+    monkeypatch.setattr(terse, "_run_rg", lambda *_a, **_k: [])
+    src = tmp_path / "src"
+    src.mkdir()
+    out_dir = tmp_path / "graphify-out"
+    out_dir.mkdir()
+    (out_dir / ".graphify_root").write_text(str(src), encoding="utf-8")
+    graph = {
+        "directed": True,
+        "multigraph": False,
+        "nodes": [
+            {"id": "target", "label": "target()", "source_file": "t.py",
+             "source_location": "L1", "file_type": "code", "_callable": True},
+            {"id": "caller1", "label": "caller1()", "source_file": "a.py",
+             "source_location": "L1", "file_type": "code", "_callable": True},
+            {"id": "caller2", "label": "caller2()", "source_file": "b.py",
+             "source_location": "L1", "file_type": "code", "_callable": True},
+            {"id": "top1", "label": "top1()", "source_file": "top1.py",
+             "source_location": "L1", "file_type": "code", "_callable": True},
+            {"id": "top2", "label": "top2()", "source_file": "top2.py",
+             "source_location": "L1", "file_type": "code", "_callable": True},
+        ],
+        "links": [
+            {"source": "caller1", "target": "target", "relation": "calls",
+             "source_file": "a.py", "source_location": "L10"},
+            {"source": "caller1", "target": "target", "relation": "calls",
+             "source_file": "a.py", "source_location": "L12"},
+            {"source": "caller2", "target": "target", "relation": "calls",
+             "source_file": "b.py", "source_location": "L20"},
+            {"source": "top1", "target": "caller1", "relation": "calls",
+             "source_file": "top1.py", "source_location": "L5"},
+            {"source": "top2", "target": "caller2", "relation": "calls",
+             "source_file": "top2.py", "source_location": "L6"},
+            # Cycle back to target must not loop infinitely.
+            {"source": "target", "target": "caller1", "relation": "calls",
+             "source_file": "t.py", "source_location": "L2"},
+        ],
+    }
+    gp = out_dir / "graph.json"
+    gp.write_text(json.dumps(graph), encoding="utf-8")
+
+    expected = [
+        "a.py:10  caller1()",
+        "  t.py:2  target()",
+        "  top1.py:5  top1()",
+        "a.py:12  caller1()",
+        "b.py:20  caller2()",
+        "  top2.py:6  top2()",
+    ]
+    for depth in ("2", "3"):
+        code, out, err = run("callers", "target", "--depth", depth, graph=str(gp))
+        assert code == terse.EXIT_OK, err
+        tree_lines = [line for line in out.splitlines() if not line.startswith("rg ")]
+        assert tree_lines == expected
+
+# --- chain FROM TO where the path returns to FROM (recursion) -----------------
+def _recursive_graph() -> "terse.TerseGraph":
+    def fn(nid, line):
+        return {"id": nid, "label": f"{nid}()", "source_file": "m.py",
+                "source_location": f"L{line}", "file_type": "code", "_callable": True}
+
+    def call(src, tgt, line):
+        return {"_src": src, "_tgt": tgt, "source": src, "target": tgt,
+                "relation": "calls", "source_file": "m.py", "source_location": f"L{line}"}
+    return terse.TerseGraph(
+        {"nodes": [fn("fact", 1), fn("f", 5), fn("g", 9), fn("h", 13)],
+         "links": [call("fact", "fact", 2), call("f", "g", 6),
+                   call("g", "f", 10), call("h", "f", 14)]},
+        Path("."),
+    )
+
+
+@pytest.mark.parametrize(
+    ("src", "dst", "expected"),
+    [
+        ("fact", "fact", ["m.py:2  fact() -> fact()"]),
+        ("f", "f", ["m.py:6  f() -> g()", "m.py:10  g() -> f()"]),
+        ("g", "g", ["m.py:10  g() -> f()", "m.py:6  f() -> g()"]),
+        ("h", "g", ["m.py:14  h() -> f()", "m.py:6  f() -> g()"]),
+    ],
+)
+def test_chain_finds_a_path_back_to_a_recursive_start(src, dst, expected):
+    out, err = io.StringIO(), io.StringIO()
+    assert terse.cmd_chain(_recursive_graph(), src, dst, out, err) == terse.EXIT_OK
+    assert out.getvalue().splitlines() == expected
+
+
+def test_chain_to_self_without_recursion_has_no_path():
+    out, err = io.StringIO(), io.StringIO()
+    assert terse.cmd_chain(_recursive_graph(), "h", "h", out, err) == terse.EXIT_OK
+    assert out.getvalue().startswith("no call path")
+
+
+def test_terse_ignores_null_and_empty_src_tgt_markers(tmp_path):
+    graph = {
+        "directed": True,
+        "multigraph": False,
+        "nodes": [
+            {"id": "caller", "label": "caller()", "source_file": "a.py", "source_location": "L1", "file_type": "code"},
+            {"id": "callee", "label": "callee()", "source_file": "b.py", "source_location": "L2", "file_type": "code"},
+        ],
+        "links": [
+            {
+                "source": "caller",
+                "target": "callee",
+                "_src": None,
+                "_tgt": "",
+                "relation": "calls",
+                "source_file": "a.py",
+                "source_location": "L1",
+            }
+        ],
+    }
+    gp = tmp_path / "graph.json"
+    gp.write_text(json.dumps(graph), encoding="utf-8")
+
+    code, out, _ = run("callers", "callee", graph=str(gp))
+    assert code == terse.EXIT_OK
+    assert "a.py:1  caller()" in out
+
+    code, out, _ = run("callees", "caller", graph=str(gp))
+    assert code == terse.EXIT_OK
+    assert "b.py:2" in out or "callee()" in out
+
+    assert terse.TerseGraph.edge_src({"_src": 0, "source": "fallback"}) == "0"
