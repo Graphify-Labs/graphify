@@ -901,3 +901,17 @@ def test_terse_ignores_null_and_empty_src_tgt_markers(tmp_path):
     assert "b.py:2" in out or "callee()" in out
 
     assert terse.TerseGraph.edge_src({"_src": 0, "source": "fallback"}) == "0"
+
+
+def test_dispatch_terse_rejects_missing_graph_and_depth_values():
+    out, err = io.StringIO(), io.StringIO()
+    assert terse.dispatch_terse("def", ["Foo", "--graph"], out=out, err=err) == 1
+    assert "--graph requires a path" in err.getvalue()
+
+    out, err = io.StringIO(), io.StringIO()
+    assert terse.dispatch_terse("def", ["Foo", "--graph="], out=out, err=err) == 1
+    assert "--graph requires a path" in err.getvalue()
+
+    out, err = io.StringIO(), io.StringIO()
+    assert terse.dispatch_terse("callers", ["Foo", "--depth"], out=out, err=err) == 1
+    assert "--depth requires an integer" in err.getvalue()
