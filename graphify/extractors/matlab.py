@@ -494,13 +494,19 @@ def extract_matlab(path: Path) -> dict:
             scope.record["metadata"]["matlab_superclasses"] = superclass_facts(scope.syntax)
 
     for scope in scopes[1:]:
-        if scope.record is not None and scope.owner.record is not None:
-            add_edge(
-                scope.owner.record["id"],
-                scope.record["id"],
-                "method" if scope.kind == "method" else "contains",
-                scope.syntax,
-            )
+        if scope.record is None:
+            continue
+        owner = scope.owner
+        while owner is not None and owner.record is None:
+            owner = owner.owner
+        if owner is None:
+            continue
+        add_edge(
+            owner.record["id"],
+            scope.record["id"],
+            "method" if scope.kind == "method" and owner.kind == "class" else "contains",
+            scope.syntax,
+        )
 
     for caller, target, syntax in _analyze_lexical_calls(file_scope, scopes, source, path):
         add_edge(caller.record["id"], target.record["id"], "calls", syntax)

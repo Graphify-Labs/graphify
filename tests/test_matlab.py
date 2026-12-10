@@ -438,3 +438,34 @@ def test_deep_binary_chain_does_not_crash_and_later_call_survives(tmp_path):
     source = f"function main()\n{chain}\nhelper();\nend\nfunction helper()\nend\n"
     result = extract_source(tmp_path, source)
     assert call_sites(result) == [("main", "helper", "L3")]
+
+
+def test_valid_method_of_malformed_class_is_file_contained_without_fabricated_owner(tmp_path):
+    result = extract_source(tmp_path, """classdef < Base
+ methods
+  function m(obj)
+  end
+ end
+end
+""")
+    assert [node["metadata"]["kind"] for node in definitions(result)] == ["matlab_method"]
+    file_id = next(
+        node["id"] for node in result["nodes"] if node["metadata"]["kind"] == "matlab_file"
+    )
+    method_id = definitions(result)[0]["id"]
+    assert [
+        (edge["relation"], edge["source"], edge["target"])
+        for edge in result["edges"]
+    ] == [("contains", file_id, method_id)]
+
+
+def test_pinned_grammar_rejects_unicode_identifiers():
+    # tree-sitter-matlab 1.3.1 tokenizes identifiers as ASCII only, so the
+    # extractor can never emit a Unicode class/superclass name for the
+    # resolver to match. Revisit the resolver contract if the pin changes.
+    import tree_sitter_matlab
+    from tree_sitter import Language, Parser
+
+    parser = Parser(Language(tree_sitter_matlab.language()))
+    for source in ("classdef Café\nend\n", "classdef Ω\nend\n", "x = Café;\n"):
+        assert parser.parse(source.encode()).root_node.has_error

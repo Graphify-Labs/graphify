@@ -417,7 +417,7 @@ def test_raw_graph_prune_refreshes_matlab_inheritance(tmp_path):
     assert _targets(after, child) == []
     assert not any(node.get("source_file") == "Base.m" for node in after["nodes"])
 
-def test_raw_graph_prune_dedupes_surviving_nodes_and_keeps_inheritance(tmp_path):
+def test_raw_graph_prune_preserves_unrelated_duplicates_and_keeps_inheritance(tmp_path):
     root = tmp_path / "src"
     root.mkdir()
     graph_path = tmp_path / "graph.json"
@@ -426,7 +426,7 @@ def test_raw_graph_prune_dedupes_surviving_nodes_and_keeps_inheritance(tmp_path)
     _start_graph("raw", root, graph_path, [base_path, child_path])
     before = _read_graph(graph_path)
     child = _matlab_class(before, "Child", "Child.m")
-    # Duplicate-id node surviving the prune, plus a stale node to prune.
+    # Duplicate-id node in an unrelated file surviving the prune, plus a stale node.
     before["nodes"] = [
         *before["nodes"], copy.deepcopy(child),
         {"id": "stale_node", "label": "Stale", "source_file": "Stale.m"},
@@ -435,13 +435,14 @@ def test_raw_graph_prune_dedupes_surviving_nodes_and_keeps_inheritance(tmp_path)
 
     from graphify.cli import _prune_graph_json_sources
 
-    # Stale node + duplicate both count as removed.
-    assert _prune_graph_json_sources(graph_path, ["Stale.m"]) == 2
+    # Only the stale node counts as removed; the unrelated duplicate is preserved.
+    assert _prune_graph_json_sources(graph_path, ["Stale.m"]) == 1
     after = _read_graph(graph_path)
     ids = [node["id"] for node in after["nodes"]]
-    assert len(ids) == len(set(ids))
-    child_after = _matlab_class(after, "Child", "Child.m")
-    assert [node["label"] for node in _targets(after, child_after)] == ["Base"]
+    assert ids.count(child["id"]) == 2
+    assert "stale_node" not in ids
+    # _matlab_class asserts a unique match; reuse the pre-prune child (same id).
+    assert [node["label"] for node in _targets(after, child)] == ["Base"]
 
 
 @pytest.mark.parametrize("no_cluster", [True, False], ids=["raw-cli", "clustered-cli"])
