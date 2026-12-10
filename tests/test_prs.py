@@ -434,6 +434,24 @@ class TestDetectDefaultBranch:
         ):
             assert _detect_default_branch() == "trunk"
 
+    def test_gh_returns_null_default_branch_ref_falls_back(self):
+        """`defaultBranchRef` can be explicitly null, e.g. for an empty repo (#6012)."""
+        mock_result = MagicMock()
+        mock_result.returncode = 0
+        mock_result.stdout = "refs/remotes/origin/trunk\n"
+        with patch(
+            "graphify.prs._gh", return_value={"defaultBranchRef": None}
+        ), patch("graphify.prs.subprocess.run", return_value=mock_result):
+            assert _detect_default_branch() == "trunk"
+
+    def test_gh_returns_non_dict_default_branch_ref_falls_back(self):
+        """A non-dict `defaultBranchRef` must not be treated as a branch name (#6012)."""
+        with patch(
+            "graphify.prs._gh", return_value={"defaultBranchRef": "develop"}
+        ), patch("graphify.prs.subprocess.run") as mock_git:
+            assert _detect_default_branch(repo="owner/repo") == "main"
+        mock_git.assert_not_called()
+
     def test_git_timeout_returns_main(self):
         with patch("graphify.prs._gh", return_value=None), patch(
             "graphify.prs.subprocess.run",
