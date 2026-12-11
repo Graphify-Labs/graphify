@@ -374,11 +374,12 @@ def _go_struct_field_types(
                         if field.type != "field_declaration":
                             continue
                         type_name = _go_single_type_name(field.child_by_field_name("type"), source)
-                        named = [c for c in field.children if c.type == "field_identifier"]
-                        for c in named:
-                            names.add(_read_text(c, source))
-                            if type_name:
-                                fields.setdefault(_read_text(c, source), type_name)
+                        named = [_read_text(c, source) for c in field.children
+                                 if c.type == "field_identifier"]
+                        names.update(named)
+                        if type_name:
+                            for name in named:
+                                fields.setdefault(name, type_name)
                         embedded = None if named else field.child_by_field_name("type")
                         if embedded is not None:
                             bare = _read_text(embedded, source).partition("[")[0]
@@ -937,10 +938,10 @@ def extract_go(path: Path) -> dict:
     # Every field, typed or not, on the struct's own node (which graph.json
     # keeps, so an incremental rebuild gets it back): a field hides a method of the
     # same name that an embedded type would otherwise promote.
-    for name, names in field_names.items():
-        struct_node = next((n for n in nodes if n["id"] == type_symbol_nid(name)), None)
-        if struct_node is not None:
-            struct_node["_go_field_names"] = names
+    names_by_nid = {type_symbol_nid(name): names for name, names in field_names.items()}
+    for n in nodes:
+        if n["id"] in names_by_nid:
+            n["_go_field_names"] = names_by_nid[n["id"]]
 
     type_table, package_types = _go_receiver_type_tables(root, source)
     local_type_names = {n["label"] for n in nodes if n["id"] in callable_class_nids}
