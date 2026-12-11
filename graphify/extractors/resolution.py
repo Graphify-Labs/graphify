@@ -1280,9 +1280,12 @@ def _disambiguate_colliding_node_ids(
     ambiguous_ids: set[str] = set()
     taken_stub_ids = frozenset(context_stub_ids or ())
     for old_id, group in by_id.items():
-        source_keys = {_node_disambiguation_source_key(node, root) for node in group}
-        if len(group) < 2 or len(source_keys) < 2:
+        if len(group) < 2:
             # Alone in this batch, but a file outside it holds the same stub.
+            if old_id not in taken_stub_ids or any(n.get("source_file") for n in group):
+                continue
+        source_keys = {_node_disambiguation_source_key(node, root) for node in group}
+        if len(source_keys) < 2:
             if old_id not in taken_stub_ids or any(n.get("source_file") for n in group):
                 continue
         ambiguous_ids.add(old_id)
