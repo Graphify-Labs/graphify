@@ -290,3 +290,16 @@ def test_prune_preserves_existing_double_slash_posix_path(tmp_path: Path) -> Non
 
     assert _prune_stale_intermediates(out, repo.resolve(), watch_path=repo) == []
     assert sidecar.exists()
+
+
+def test_prune_keeps_valid_entries_in_mixed_partial_sidecar(tmp_path: Path) -> None:
+    repo = _make_repo(tmp_path)
+    out = repo / "graphify-out"
+    out.mkdir()
+    in_root = str((repo / "app.py").resolve())
+    stale = str(tmp_path / "old_location" / "repo" / "guide.md")
+    partial = out / ".graphify_partial.txt"
+    partial.write_text(f"{in_root}\n{stale}\n", encoding="utf-8")
+
+    assert _prune_stale_intermediates(out, repo.resolve(), watch_path=repo) == [".graphify_partial.txt"]
+    assert partial.read_text(encoding="utf-8") == f"{in_root}\n"

@@ -3212,12 +3212,6 @@ def _intermediate_has_foreign_paths(
         text = path.read_text(encoding="utf-8-sig")
     except (OSError, UnicodeDecodeError):
         return False
-    if path.suffix == ".txt":
-        return any(
-            _is_stale_foreign_abs_path(line, allowed_roots)
-            for line in text.splitlines()
-            if line.strip()
-        )
     try:
         data = json.loads(text)
         # .graphify_transcripts.json is a bare top-level list of transcript paths.
@@ -3228,6 +3222,32 @@ def _intermediate_has_foreign_paths(
         )
     except (ValueError, TypeError, RecursionError):
         return False
+
+
+def _drop_stale_txt_entries(
+    path: Path, allowed_roots: tuple[tuple[str, bool], ...]
+) -> bool:
+    """Drop missing out-of-root paths from a one-path-per-line scratch file; return True if it changed.
+
+    Valid entries (e.g. in-root retries in ``.graphify_partial.txt``) are kept,
+    and the file is removed only when no entries remain.
+    """
+    try:
+        text = path.read_text(encoding="utf-8-sig")
+    except (OSError, UnicodeDecodeError):
+        return False
+    lines = [line for line in text.splitlines() if line.strip()]
+    kept = [line for line in lines if not _is_stale_foreign_abs_path(line, allowed_roots)]
+    if len(kept) == len(lines):
+        return False
+    try:
+        if kept:
+            path.write_text("\n".join(kept) + "\n", encoding="utf-8")
+        else:
+            path.unlink(missing_ok=True)
+    except OSError:
+        return False
+    return True
 
 
 def _prune_stale_intermediates(
@@ -3242,7 +3262,8 @@ def _prune_stale_intermediates(
     from the previous checkout across CLI ``graphify update`` runs.
 
     Only known scratch files containing at least one missing absolute path
-    outside the current scan root and output directory are removed; relative
+    outside the current scan root and output directory are removed (one-path-
+    per-line ``.txt`` files only lose those entries); relative
     paths, valid in-root scratch files, existing out-of-root paths (e.g.
     external transcripts from an active skill run), symlinks, and persistent
     outputs (``graph.json``, ``manifest.json``, ``.graphify_labels.json``,
@@ -3278,7 +3299,10 @@ def _prune_stale_intermediates(
         except OSError:
             continue
         candidate = Path(entry.path)
-        if _intermediate_has_foreign_paths(candidate, allowed_roots):
+        if candidate.suffix == ".txt":
+            if _drop_stale_txt_entries(candidate, allowed_roots):
+                pruned.append(name)
+        elif _intermediate_has_foreign_paths(candidate, allowed_roots):
             try:
                 candidate.unlink(missing_ok=True)
                 pruned.append(name)
