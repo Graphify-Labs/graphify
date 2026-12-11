@@ -5490,9 +5490,9 @@ def dispatch_command(cmd: str) -> None:
                             _ctx_edge["_cpp_include_proof"] = True
                         if _edge.get("relation") == "imports" and isinstance(_edge.get("source_location"), str):
                             _ctx_edge["source_location"] = _edge["source_location"]
-                        if _edge.get("relation") == "imports" and isinstance(_edge.get("_python_reexport_name"), str):
-                            # A package __init__.py's re-export, for `pkg.Name()` calls.
-                            _ctx_edge["_python_reexport_name"] = _edge["_python_reexport_name"]
+                        if _edge.get("relation") == "imports" and isinstance(_edge.get("_python_reexport_names"), list):
+                            # A package __init__.py's re-exports, for `pkg.Name()` calls.
+                            _ctx_edge["_python_reexport_names"] = _edge["_python_reexport_names"]
                         if _edge.get("context") in ("return_type", "type_constraint"):
                             _ctx_edge["context"] = _edge["context"]
                         _edge_metadata = _edge.get("metadata")

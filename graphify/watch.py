@@ -3852,9 +3852,9 @@ def _rebuild_code_inner(
                         context_edge["_cpp_include_proof"] = True
                     if edge.get("relation") == "imports" and isinstance(edge.get("source_location"), str):
                         context_edge["source_location"] = edge["source_location"]
-                    if edge.get("relation") == "imports" and isinstance(edge.get("_python_reexport_name"), str):
-                        # A package __init__.py's re-export, for `pkg.Name()` calls.
-                        context_edge["_python_reexport_name"] = edge["_python_reexport_name"]
+                    if edge.get("relation") == "imports" and isinstance(edge.get("_python_reexport_names"), list):
+                        # A package __init__.py's re-exports, for `pkg.Name()` calls.
+                        context_edge["_python_reexport_names"] = edge["_python_reexport_names"]
                     if edge.get("context") in ("return_type", "type_constraint"):
                         context_edge["context"] = edge["context"]
                     edge_metadata = edge.get("metadata")

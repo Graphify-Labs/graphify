@@ -73,9 +73,32 @@ def test_an_aliased_reexport_resolves_only_through_its_alias(tmp_path: Path):
     assert _calls(tmp_path / "b", init, "import pkg\n\n\ndef go():\n    return pkg.helper()\n") == []
 
 
+@pytest.mark.parametrize("init", [
+    "from .core import helper\nfrom .core import helper as assist\n",
+    "from .core import helper as assist, helper\n",
+])
+def test_a_symbol_reexported_under_two_names_resolves_through_both(tmp_path: Path, init: str):
+    for name in ("helper", "assist"):
+        assert _calls(tmp_path / name, init, f"import pkg\n\n\ndef go():\n    return pkg.{name}()\n") == [
+            ("helper()", "core.py")]
+
+
+def test_an_exact_reexport_beats_a_definition_differing_only_in_case(tmp_path: Path):
+    # The module lookup folds case, so `engine` also finds the package's own Engine.
+    init = "from .impl import engine\n\n\nclass Engine:\n    pass\n"
+    impl = {"pkg/impl.py": "def engine():\n    return 1\n"}
+    assert _calls(tmp_path / "a", init, "import pkg\n\n\ndef go():\n    return pkg.engine()\n", impl) == [
+        ("engine()", "impl.py")]
+    assert _calls(tmp_path / "b", init, "import pkg\n\n\ndef go():\n    return pkg.Engine()\n", impl) == [
+        ("Engine", "__init__.py")]
+
+
 def test_a_function_local_import_in_init_is_not_a_reexport(tmp_path: Path):
-    init = "def load():\n    from .core import helper\n    return helper()\n"
-    assert _calls(tmp_path, init, "import pkg\n\n\ndef go():\n    return pkg.helper()\n") == []
+    # `setup` is the control: go()'s other call through the same package resolves.
+    init = ("def load():\n    from .core import helper\n    return helper()\n\n\n"
+            "def setup():\n    return 1\n")
+    main = "import pkg\n\n\ndef go():\n    pkg.setup()\n    return pkg.helper()\n"
+    assert _calls(tmp_path, init, main) == [("setup()", "__init__.py")]
 
 
 @pytest.mark.parametrize("update", ["cli", "watch"])
@@ -84,7 +107,7 @@ def test_an_incremental_rebuild_of_the_caller_keeps_the_reexport_call(tmp_path: 
     graph.json as resolution context, so both incremental paths match a full build."""
     project = tmp_path / "proj"
     files = {
-        "pkg/__init__.py": "from .core import Engine\nfrom .core import helper as assist\n",
+        "pkg/__init__.py": "from .core import Engine, helper\nfrom .core import helper as assist\n",
         "pkg/core.py": _CORE,
         "main.py": "import pkg\n\n\ndef go():\n    pkg.assist()\n    return pkg.Engine()\n",
     }

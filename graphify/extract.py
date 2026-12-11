@@ -6826,11 +6826,12 @@ def _resolve_python_member_calls(
     reexports_by_filenode: dict[str, dict[str, set[str]]] = {}
     external_plain_imports: dict[str, dict[str, list[str]]] = {}
     for e in all_edges:
-        reexport_name = e.get("_python_reexport_name")
-        if e.get("relation") == "imports" and isinstance(reexport_name, str) and reexport_name:
+        reexport_names = e.get("_python_reexport_names")
+        if e.get("relation") == "imports" and isinstance(reexport_names, list):
             src, target = e.get("source"), e.get("target")
             if isinstance(src, str) and isinstance(target, str):
-                reexports_by_filenode.setdefault(src, {}).setdefault(reexport_name, set()).add(target)
+                for name in reexport_names:
+                    reexports_by_filenode.setdefault(src, {}).setdefault(name, set()).add(target)
         if e.get("relation") in ("imports", "imports_from"):
             imported_by_filenode.setdefault(e.get("source"), set()).add(e.get("target"))
             alias = e.get("local_alias")
@@ -7214,11 +7215,12 @@ def _resolve_python_member_calls(
                 # `class DataclassSchema` share it; Python names are exact. Among
                 # them, the one named exactly `callee` is the call's target.
                 children = contains_exact.get((mods[0], callee), [])
-            if not children:
-                # Not defined in the module: a package may re-export it under
-                # exactly this name (Python names are case-sensitive).
-                children = sorted(t for t in reexports_by_filenode.get(mods[0], {}).get(callee, ())
-                                  if t in node_by_id)
+            reexported = reexports_by_filenode.get(mods[0], {}).get(callee)
+            if reexported and (mods[0], callee) not in contains_exact:
+                # Not defined in the module under exactly this name, but the package
+                # re-exports it so. That beats a definition matching only by the
+                # folded key: `pkg.engine()` is not the package's own `class Engine`.
+                children = sorted(t for t in reexported if t in node_by_id)
             if len(children) != 1:  # absent or ambiguous callable -> bail
                 continue
             _emit_call(caller, children[0], rc)
@@ -15449,7 +15451,7 @@ def extract(
         e.pop("local_alias", None)
         e.pop("_python_plain_import", None)
         e.pop("_python_plain_import_undotted", None)
-        # `_python_reexport_name` is deliberately NOT popped, like `_callable`
+        # `_python_reexport_names` is deliberately NOT popped, like `_callable`
         # and `_cpp_include_proof`: an incremental rebuild hands it back on an
         # unchanged package __init__.py's import edges as resolution context,
         # so a changed file's `pkg.Name()` resolves as in a full build.

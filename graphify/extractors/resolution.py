@@ -1633,23 +1633,28 @@ def _apply_symbol_resolution_facts(
     # _disambiguate_colliding_node_ids salts them by source_file, so without the
     # file the second file's identical edge was dropped as a duplicate of the
     # first, and which file kept it depended on processing order.
-    existing_edges = {
+    existing_edges: dict[tuple, dict] = {
         (
             str(edge.get("source")),
             str(edge.get("target")),
             str(edge.get("relation")),
             str(edge.get("context") or ""),
             js_source_path(str(edge.get("source_file") or "")),
-        )
+        ): edge
         for edge in edges
     }
 
     def add_edge(source: str, target: str, relation: str, context: str, line: int, source_path: Path, target_file: str | None = None, local_alias: str | None = None, type_only: bool = False, python_reexport_name: str | None = None) -> None:
         key = (source, target, relation, context or "", js_source_path(str(source_path)))
         if key in existing_edges:
+            # One edge per symbol, but `from .core import helper` and `from .core
+            # import helper as assist` bind two names to it: keep them all.
+            if python_reexport_name is not None:
+                names = existing_edges[key].setdefault("_python_reexport_names", [])
+                if python_reexport_name not in names:
+                    names.append(python_reexport_name)
             return
-        existing_edges.add(key)
-        edge = {
+        edge: dict = {
             "source": source,
             "target": target,
             "relation": relation,
@@ -1669,15 +1674,16 @@ def _apply_symbol_resolution_facts(
         # cross-file member-call resolver match `alias.func()` (#2082).
         if local_alias is not None:
             edge["local_alias"] = local_alias
-        # The name a package __init__.py binds for a re-exported symbol (its local
-        # name, so `as` aliases count): lets the module arm resolve `pkg.Name()`
+        # The names a package __init__.py binds for a re-exported symbol (its local
+        # names, so `as` aliases count): lets the module arm resolve `pkg.Name()`
         # to the defining symbol. Persisted, so an incremental rebuild can hand it
         # back as resolution context for an unchanged __init__.py.
         if python_reexport_name is not None:
-            edge["_python_reexport_name"] = python_reexport_name
+            edge["_python_reexport_names"] = [python_reexport_name]
         # Erased at compile time (#3123): Import Cycles skips these edges.
         if type_only:
             edge["type_only"] = True
+        existing_edges[key] = edge
         edges.append(edge)
 
     for declaration in facts.declarations:
@@ -2173,12 +2179,12 @@ def _apply_symbol_resolution_facts(
 
         if matched_edge is not None:
             retracted_edge_ids.add(id(matched_edge))
-            existing_edges.discard((
+            existing_edges.pop((
                 str(matched_edge.get("source")),
                 str(matched_edge.get("target")),
                 str(matched_edge.get("relation")),
                 str(matched_edge.get("context") or ""),
-            ))
+            ), None)
 
         add_edge(
             source_id, target_id, "imports_from", "submodule_import", line, from_path,
