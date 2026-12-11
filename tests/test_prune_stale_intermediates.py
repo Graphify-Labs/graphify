@@ -194,3 +194,56 @@ def test_prune_removes_stale_bare_transcript_list(tmp_path: Path) -> None:
     assert _prune_stale_intermediates(out, repo) == [".graphify_transcripts.json"]
     assert not stale.exists()
     assert fresh.exists()
+
+
+def test_prune_preserves_existing_out_of_root_transcript_path(tmp_path: Path) -> None:
+    repo = _make_repo(tmp_path)
+    out = repo / "graphify-out"
+    out.mkdir()
+    external_dir = tmp_path / "external_transcripts"
+    external_dir.mkdir()
+    live_transcript = external_dir / "talk.txt"
+    live_transcript.write_text("transcript body\n", encoding="utf-8")
+
+    sidecar = out / ".graphify_transcripts.json"
+    sidecar.write_text(json.dumps([str(live_transcript)]), encoding="utf-8")
+
+    assert _prune_stale_intermediates(out, repo.resolve(), watch_path=repo) == []
+    assert sidecar.exists()
+
+
+def test_prune_preserves_existing_out_of_root_path_and_prunes_missing(tmp_path: Path) -> None:
+    repo = _make_repo(tmp_path)
+    out = repo / "graphify-out"
+    out.mkdir()
+    external_file = tmp_path / "shared_doc.md"
+    external_file.write_text("# Shared\n", encoding="utf-8")
+
+    live = out / ".graphify_detect.json"
+    live.write_text(
+        json.dumps({"files": {"document": [str(external_file)]}}),
+        encoding="utf-8",
+    )
+    stale = out / ".graphify_ast.json"
+    stale.write_text(
+        json.dumps({"nodes": [{"id": "n1", "source_file": str(tmp_path / "gone" / "app.py")}]}),
+        encoding="utf-8",
+    )
+
+    assert _prune_stale_intermediates(out, repo.resolve(), watch_path=repo) == [".graphify_ast.json"]
+    assert live.exists()
+    assert not stale.exists()
+
+
+def test_prune_allows_paths_inside_external_graphify_out(tmp_path: Path) -> None:
+    repo = _make_repo(tmp_path)
+    external_out = tmp_path / "shared_graphify_out"
+    external_out.mkdir()
+    sidecar = external_out / ".graphify_transcripts.json"
+    sidecar.write_text(
+        json.dumps([str(external_out / "transcripts" / "pending.txt")]),
+        encoding="utf-8",
+    )
+
+    assert _prune_stale_intermediates(external_out, repo.resolve(), watch_path=repo) == []
+    assert sidecar.exists()

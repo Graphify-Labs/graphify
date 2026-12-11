@@ -3158,6 +3158,27 @@ def _is_foreign_abs_path(
     return True
 
 
+def _foreign_path_exists_on_host(raw: str) -> bool:
+    """Return True when a foreign absolute path exists on this host (or cannot be stat'd)."""
+    s = raw.strip()
+    _, is_win = _norm_abs_for_root_check(s)
+    if is_win != (os.name == "nt"):
+        return False
+    try:
+        return Path(s).exists()
+    except OSError:
+        return True
+
+
+def _is_stale_foreign_abs_path(
+    raw: str, allowed_roots: tuple[tuple[str, bool], ...]
+) -> bool:
+    """Return True when ``raw`` is an absolute path outside ``allowed_roots`` that does not exist."""
+    if not _is_foreign_abs_path(raw, allowed_roots):
+        return False
+    return not _foreign_path_exists_on_host(raw)
+
+
 def _iter_intermediate_paths(obj: object, *, in_path_field: bool = False):
     """Yield path-bearing string values from a parsed intermediate JSON object."""
     if isinstance(obj, str):
@@ -3186,14 +3207,14 @@ def _iter_intermediate_paths(obj: object, *, in_path_field: bool = False):
 def _intermediate_has_foreign_paths(
     path: Path, allowed_roots: tuple[tuple[str, bool], ...]
 ) -> bool:
-    """Return True if a skill intermediate file embeds absolute paths outside the scan root."""
+    """Return True if a skill intermediate file embeds missing absolute paths outside the scan root."""
     try:
         text = path.read_text(encoding="utf-8-sig")
     except (OSError, UnicodeDecodeError):
         return False
     if path.suffix == ".txt":
         return any(
-            _is_foreign_abs_path(line, allowed_roots)
+            _is_stale_foreign_abs_path(line, allowed_roots)
             for line in text.splitlines()
             if line.strip()
         )
@@ -3202,7 +3223,7 @@ def _intermediate_has_foreign_paths(
         # .graphify_transcripts.json is a bare top-level list of transcript paths.
         bare_paths = path.name == ".graphify_transcripts.json" and isinstance(data, list)
         return any(
-            _is_foreign_abs_path(candidate, allowed_roots)
+            _is_stale_foreign_abs_path(candidate, allowed_roots)
             for candidate in _iter_intermediate_paths(data, in_path_field=bare_paths)
         )
     except (ValueError, TypeError, RecursionError):
@@ -3212,7 +3233,7 @@ def _intermediate_has_foreign_paths(
 def _prune_stale_intermediates(
     out: Path, watch_root: Path, *, watch_path: Path | None = None
 ) -> list[str]:
-    """Remove leftover skill-workflow scratch files whose absolute paths point outside ``watch_root`` (#2330).
+    """Remove leftover skill-workflow scratch files whose absolute paths point to missing files outside ``watch_root`` (#2330).
 
     Skill runs write temporary intermediates (``.graphify_detect.json``,
     ``.graphify_uncached.txt``, etc.) into ``graphify-out/`` and only delete
@@ -3220,18 +3241,23 @@ def _prune_stale_intermediates(
     and moved/cloned to another path, those files keep stale absolute paths
     from the previous checkout across CLI ``graphify update`` runs.
 
-    Only known scratch files containing at least one absolute path outside the
-    current scan root are removed; relative paths, valid in-root scratch files,
-    symlinks, and persistent outputs (``graph.json``, ``manifest.json``,
-    ``.graphify_labels.json``, ``.graphify_root``) are left untouched.
+    Only known scratch files containing at least one missing absolute path
+    outside the current scan root and output directory are removed; relative
+    paths, valid in-root scratch files, existing out-of-root paths (e.g.
+    external transcripts from an active skill run), symlinks, and persistent
+    outputs (``graph.json``, ``manifest.json``, ``.graphify_labels.json``,
+    ``.graphify_root``) are left untouched.
     """
     if not out.is_dir():
         return []
     roots_raw: list[str] = [str(watch_root)]
-    if watch_path is not None:
-        abs_watch = str(watch_path.absolute())
-        if abs_watch not in roots_raw:
-            roots_raw.append(abs_watch)
+    for extra in (watch_path, out):
+        if extra is None:
+            continue
+        for root_candidate in (extra.resolve(), extra.absolute()):
+            root_str = str(root_candidate)
+            if root_str not in roots_raw:
+                roots_raw.append(root_str)
     allowed_roots = tuple(_norm_abs_for_root_check(r) for r in roots_raw)
 
     pruned: list[str] = []
