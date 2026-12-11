@@ -806,11 +806,11 @@ _CALLEES = (
 )
 
 
-def _targets_for(tmp_path: Path, suffix: str, fn_src: str) -> set[str]:
+def _targets_for(tmp_path: Path, suffix: str, fn_src: str, head: str = "") -> set[str]:
     root = _real(tmp_path)
     src = root / f"f{suffix}"
     src.write_text(
-        "".join(f"void {n}(void) {{}}\n" for n in _CALLEES) + fn_src,
+        head + "".join(f"void {n}(void) {{}}\n" for n in _CALLEES) + fn_src,
         encoding="utf-8",
     )
     result = extract([src], root=root, cache_root=root)
@@ -2084,15 +2084,49 @@ _SAME_FILE_MACRO_CASES: dict[str, tuple[str, str, set[str], set[str]]] = {
     "in_if_is_not_expanded": (
         "#if FAST\n#define RET return\n#endif\n", "  RET;\n  a();\n", {"a()"}, set(),
     ),
-    "defined_twice_is_not_expanded": (
+    "defined_in_if_branches_is_not_expanded": (
         "#ifdef FAST\n#define RET return\n#else\n#define RET (void)0\n#endif\n",
         "  RET;\n  a();\n", {"a()"}, set(),
     ),
     "undefined_is_not_expanded": (
         "#define RET return\n#undef RET\n", "  RET;\n  a();\n", {"a()"}, set(),
     ),
+    "undefined_in_if_is_unknown": (
+        "#define RET return\n#ifdef X\n#undef RET\n#endif\n", "  RET;\n  a();\n", {"a()"}, set(),
+    ),
+    # As the preprocessor reads it: a macro holds from its #define to the next
+    # #define or #undef of its name.
+    "redefined_after_undef": (
+        "#define RET (void)0\n#undef RET\n#define RET return\n", "  RET;\n  dead();\n",
+        set(), {"dead()"},
+    ),
+    "undefined_then_redefined_harmless": (
+        "#define RET return\n#undef RET\n#define RET (void)0\n", "  RET;\n  a();\n",
+        {"a()"}, set(),
+    ),
+    "redefined_without_undef": (
+        "#define RET (void)0\n#define RET return\n", "  RET;\n  dead();\n", set(), {"dead()"},
+    ),
+    # GNU named variadic parameters (`args...`) are an error to tree-sitter, so
+    # the macro is not read.
+    "gnu_named_variadic_is_not_expanded": (
+        "#define RETV(args...) return\n", "  RETV(1);\n  a();\n", {"a()"}, set(),
+    ),
+    # #5338 P2: a #define in a comment is none.
+    "define_in_block_comment_is_none": (
+        "/*\n#define RET return\n*/\n", "  RET;\n  a();\n", {"a()"}, set(),
+    ),
+    "define_in_string_continuation_is_none": (
+        'const char *s = "x\\\n#define RET return";\n', "  RET;\n  a();\n", {"a()"}, set(),
+    ),
+    # A whole-file include guard is no condition (`_cpp_is_header_guard`); the
+    # guard is put around the whole file by the test.
     "header_guard_is_no_condition": (
-        "#ifndef F_H\n#define F_H\n#define RET return\n", "  RET;\n  dead();\n", set(), {"dead()"},
+        "#define RET return\n", "  RET;\n  dead();\n", set(), {"dead()"},
+    ),
+    # Code in front of the #ifndef: no whole-file guard, so a condition.
+    "ifndef_after_code_is_a_condition": (
+        "#ifndef F_H\n#define F_H\n#define RET return\n", "  RET;\n  a();\n", {"a()"}, set(),
     ),
     "incomplete_expansion_is_not_expanded": (
         "#define BEGIN(c) if (c) {\n#define END }\n",
@@ -2105,13 +2139,49 @@ _SAME_FILE_MACRO_CASES: dict[str, tuple[str, str, set[str], set[str]]] = {
 @pytest.mark.parametrize("case", list(_SAME_FILE_MACRO_CASES))
 def test_same_file_macros_are_expanded(tmp_path: Path, suffix: str, case: str) -> None:
     defines, body, live, dead = _SAME_FILE_MACRO_CASES[case]
-    tail = "#endif\n" if case == "header_guard_is_no_condition" else ""
+    guarded = case in ("header_guard_is_no_condition", "ifndef_after_code_is_a_condition")
+    tail = "#endif\n" if guarded else ""
+    head = "#ifndef F_H\n#define F_H\n" if case == "header_guard_is_no_condition" else ""
     targets = _targets_for(
-        tmp_path, suffix, defines + "int x, y;\nvoid f(void) {\n" + body + "}\n" + tail
+        tmp_path, suffix, defines + "int x, y;\nvoid f(void) {\n" + body + "}\n" + tail, head
     )
     assert live <= targets, (case, targets)
     assert not dead & targets, (case, targets)
 
+
+
+@pytest.mark.parametrize("suffix", [".c", ".cpp"])
+def test_macro_is_expanded_only_after_its_define(tmp_path: Path, suffix: str) -> None:
+    """#5338 P2: a use in front of the #define is no use of the macro, as the
+    preprocessor reads the file top to bottom; one after it is."""
+    root = _real(tmp_path)
+    src = root / f"f{suffix}"
+    src.write_text(
+        "".join(f"void {n}(void) {{}}\n" for n in _CALLEES)
+        + "void STOP(void) {}\n"
+        + "void f(void) {\n  STOP();\n  a();\n}\n"
+        + "#define STOP() return\n"
+        + "void g(void) {\n  STOP();\n  dead();\n}\n"
+        + "#undef STOP\n"
+        + "void h(void) {\n  STOP();\n  b();\n}\n",
+        encoding="utf-8",
+    )
+    result = extract([src], root=root, cache_root=root)
+    assert "a()" in _call_targets(result, "f()")
+    assert "dead()" not in _call_targets(result, "g()")
+    assert "b()" in _call_targets(result, "h()")
+
+
+@pytest.mark.parametrize("suffix", [".c", ".cpp"])
+def test_macro_in_an_expansion_is_read_where_the_use_is(tmp_path: Path, suffix: str) -> None:
+    """A macro named in another macro's body is looked up where that macro is
+    used, not where its body is written."""
+    targets = _targets_for(
+        tmp_path, suffix,
+        "#define OUTER() INNER()\n#define INNER() return\n"
+        "void f(void) {\n  OUTER();\n  dead();\n}\n",
+    )
+    assert "dead()" not in targets
 
 
 @pytest.mark.parametrize("suffix", [".c", ".cpp"])

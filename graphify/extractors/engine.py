@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import bisect
 import hashlib
 import importlib
 import json
@@ -9731,12 +9732,17 @@ def _build_parser(ts_module: str, ts_language_fn: str):
 #   `goto`, `break` or `continue` in it acts on the code around it. Where an
 #   operand may not be evaluated (`&&`, `||`, `?:`, `sizeof`), not completing it
 #   does not cut the code that follows.
-# - graphify does not run the preprocessor. A macro this file defines once,
-#   with no `#undef` and outside any `#if` (whether an `#if` holds is not known),
-#   is expanded where a statement starts with it (`RET;`, `CHECK(x, fail);`,
-#   `WHEN(x) return;`, `FOREACH(i) { ... }`), and the statement flows as its
-#   expansion does. Any other macro, one of another file included, is
-#   not expanded: a call to it is an ordinary call, as tree-sitter reads it.
+# - graphify does not run the preprocessor. The `#define` and `#undef` lines of
+#   this file are read as tree-sitter reads them (one in a comment is none) and,
+#   as the preprocessor does, a macro holds from its `#define` to the next
+#   `#define` or `#undef` of its name. A macro in force where a statement starts
+#   with it (`RET;`, `CHECK(x, fail);`, `WHEN(x) return;`, `FOREACH(i) { ... }`)
+#   is expanded there, and the statement flows as its expansion does. One
+#   defined or undefined under a preprocessor conditional as graphify reads one
+#   for an `#include` (any `preproc_` node of tree-sitter's tree but a whole-file
+#   include guard; whether an `#if` holds is not known), one whose parameters
+#   tree-sitter cannot read (GNU `args...`), or one of another file included,
+#   is not expanded: a call to it is an ordinary call, as tree-sitter reads it.
 #   Assembler may jump to the labels it names.
 # - `switch` cases are entries whenever the switch is reachable, or only the
 #   one its value takes when the value and every case are known. With a
@@ -9761,7 +9767,11 @@ def _build_parser(ts_module: str, ts_language_fn: str):
 # the only way to a label), is a case or a label, opens or closes a block
 # (`BEGIN` / `END`), or skips its arguments; and the block of such a macro
 # (`NETIF_FOREACH(n) { ... }`), which reads as a nested function, so a `break`
-# in it does not leave the loop around it.
+# in it does not leave the loop around it. An enum constant of this file is
+# read by its name whatever scope declares it (a block, a namespace), as
+# graphify does not resolve which entity a name in an expression is; and
+# where tree-sitter cannot read an `#if` that splits a statement, a `#define`
+# under it may look unconditional.
 #
 # Warnings for skipped unreachable calls default ON. There is no CLI/UI for this;
 # callers may flip the module flag via set_c_cpp_unreachable_warnings().
@@ -9963,13 +9973,6 @@ def _c_function_declarator(node):
     return declarator
 
 
-_C_DEFINE_RE = re.compile(
-    rb"^[ \t]*#[ \t]*define[ \t]+(\w+)((?:[^\\\n]|\\(?:\r?\n|.))*)", re.MULTILINE
-)
-_C_UNDEF_RE = re.compile(rb"^[ \t]*#[ \t]*undef[ \t]+(\w+)", re.MULTILINE)
-_C_DIRECTIVE_RE = re.compile(
-    r"^[ \t]*#[ \t]*(ifdef|ifndef|if|elifdef|elifndef|elif|else|endif|define)\b[ \t]*(\w*)"
-)
 _C_WORD_RE = re.compile(r"([A-Za-z_]\w*)")
 _C_PP_TOKEN_RE = re.compile(
     r"""(?P<ws>\s+|/\*.*?\*/|//[^\n]*)
@@ -9983,6 +9986,8 @@ _C_PP_TOKEN_RE = re.compile(
 # Stands for the block that follows a macro of this file (`FOREACH(x) { ... }`)
 # in its expansion; never a name in real code.
 _C_BLOCK_MARK = "__graphify_macro_block__"
+# Where a name is no macro of this file (before its `#define`, after `#undef`).
+_C_UNDEFINED = object()
 _C_MAX_EXPANSION = 20000
 
 
@@ -9991,69 +9996,24 @@ def _c_pp_tokens(text: str) -> list[str]:
     return [m.group("tok") for m in _C_PP_TOKEN_RE.finditer(text) if m.group("tok")]
 
 
-_C_COMMENT_RE = re.compile(r"/\*.*?\*/|//[^\n]*", re.DOTALL)
-_C_DIRECTIVE_LINE_RE = re.compile(
-    r"^[ \t]*#[ \t]*(ifdef|ifndef|if|elifdef|elifndef|elif|else|endif|define)\b[ \t]*(\w*)",
-    re.MULTILINE,
-)
-
-
-def _c_conditional_depths(text: str) -> list[int]:
-    """Per line, how many ``#if`` / ``#ifdef`` / ``#ifndef`` regions hold it.
-
-    Read from the directive lines, not from the tree: a parse error elsewhere
-    in a file can break tree-sitter's preproc nesting. A whole-file
-    ``#ifndef X`` / ``#define X`` guard is not a condition, as in
-    ``_cpp_is_header_guard``.
-    """
-    # Comments out, line breaks kept.
-    text = _C_COMMENT_RE.sub(lambda m: "\n" * m.group(0).count("\n"), text)
-    directives = []
-    line = last = 0
-    for m in _C_DIRECTIVE_LINE_RE.finditer(text):
-        line += text.count("\n", last, m.start())
-        last = m.start()
-        directives.append((line, m[1], m[2]))
-    lines = text.count("\n") + 1
-    if not directives:
-        return [0] * lines
-    guard = None
-    if (
-        len(directives) >= 2
-        and directives[0][1] == "ifndef"
-        and directives[1][1] == "define"
-        and directives[0][2]
-        and directives[0][2] == directives[1][2]
-    ):
-        depth = 0
-        close = None
-        for no, kind, _ in directives:
-            if kind in ("if", "ifdef", "ifndef"):
-                depth += 1
-            elif kind == "endif":
-                depth -= 1
-                if depth == 0:
-                    close = no
-                    break
-        conditions = [d for d in directives if d[1] != "define"]
-        if close is not None and conditions[-1][0] == close:
-            guard = directives[0][0]
-    depths = [0] * lines
-    stack: list[int] = []
-    prev = 0
-    for no, kind, _ in directives:
-        current = sum(1 for start in stack if start != guard)
-        for k in range(prev, no):
-            depths[k] = current
-        prev = no
-        if kind in ("if", "ifdef", "ifndef"):
-            stack.append(no)
-        elif kind == "endif" and stack:
-            stack.pop()
-    current = sum(1 for start in stack if start != guard)
-    for k in range(prev, lines):
-        depths[k] = current
-    return depths
+def _c_in_conditional(node, source: bytes, guards: dict | None = None) -> bool:
+    """Whether ``node`` is under a preprocessor conditional, as graphify reads
+    one for an ``#include`` (``_import_c`` in extract.py): any ``preproc_``
+    ancestor that is no whole-file include guard (``_cpp_is_header_guard``).
+    ``guards`` keeps that check per ancestor, which reads the guard's text."""
+    up = node.parent
+    while up is not None:
+        if up.type.startswith("preproc_"):
+            key = (up.start_byte, up.end_byte, up.type)
+            guard = guards.get(key) if guards is not None else None
+            if guard is None:
+                guard = _cpp_is_header_guard(up, source)
+                if guards is not None:
+                    guards[key] = guard
+            if not guard:
+                return True
+        up = up.parent
+    return False
 
 
 class _CMacro:
@@ -10067,32 +10027,34 @@ class _CMacro:
         self.body: list[str] = body
 
 
-def _c_parse_define(rest: str) -> _CMacro | None:
-    """The macro after ``#define NAME``: parameters right after the name make
-    it function-like."""
-    rest = re.sub(r"\\\r?\n", " ", rest)
-    if not rest.startswith("("):
-        return _CMacro(None, None, _c_pp_tokens(rest))
-    close = rest.find(")")
-    if close < 0:
+def _c_define_of(node) -> tuple[str, _CMacro | None] | None:
+    """The name and the macro of a ``preproc_def`` / ``preproc_function_def``
+    node, read from tree-sitter's ``name``, ``parameters`` and ``value``
+    fields. The macro is None when its parameters do not read (GNU
+    ``args...`` is an error to tree-sitter)."""
+    name = node.child_by_field_name("name")
+    if name is None:
         return None
+    value = node.child_by_field_name("value")
+    body = _c_pp_tokens(re.sub(r"\\\r?\n", " ", _c_text(value))) if value is not None else []
+    if node.type == "preproc_def":
+        return _c_text(name), _CMacro(None, None, body)
+    plist = node.child_by_field_name("parameters")
+    if plist is None or plist.has_error:
+        return _c_text(name), None
     params: list[str] = []
     variadic = None
-    inner = rest[1:close].strip()
-    if inner:
-        for raw in inner.split(","):
-            name = raw.strip()
-            if name == "...":
-                variadic = "__VA_ARGS__"
-                params.append(variadic)
-            elif name.endswith("..."):
-                variadic = name[:-3].strip()
-                params.append(variadic)
-            elif re.fullmatch(r"[A-Za-z_]\w*", name):
-                params.append(name)
-            else:
-                return None
-    return _CMacro(params, variadic, _c_pp_tokens(rest[close + 1:]))
+    for ch in plist.children:
+        if ch.type in ("(", ")", ",", "comment"):
+            continue
+        if ch.type == "identifier":
+            params.append(_c_text(ch))
+        elif ch.type == "..." and variadic is None:
+            variadic = "__VA_ARGS__"
+            params.append(variadic)
+        else:
+            return _c_text(name), None
+    return _c_text(name), _CMacro(params, variadic, body)
 
 
 def _c_pp_collect_args(toks: list[str], at: int):
@@ -10224,11 +10186,15 @@ class _CFileMacros:
     """What one file defines and the pass may read: its macros and enum
     constants, and the value of a condition written with them.
 
-    graphify does not run the preprocessor. A macro of this file is expanded
-    when it has one ``#define``, no ``#undef``, and that ``#define`` is in no
-    ``#if`` region (whether an ``#if`` holds is not known). Any other macro,
-    one of another file included, is not expanded: a call to it is an
-    ordinary call. Enum constants follow the same rules.
+    graphify does not run the preprocessor. The ``#define`` and ``#undef``
+    lines are read as tree-sitter reads them (one in a comment is none), and,
+    as the preprocessor does, a macro holds from its ``#define`` to the next
+    ``#define`` or ``#undef`` of its name: a use is read with the definition
+    in force where it is (``at``, a byte of the file). A ``#define`` or
+    ``#undef`` in an ``#if`` region leaves the macro unknown from there, since
+    whether an ``#if`` holds is not known. An unknown macro, or one of
+    another file included, is not expanded: a call to it is an ordinary call.
+    Enum constants in an ``#if`` region have no known value either.
     """
 
     def __init__(self, node, *, cpp: bool = False) -> None:
@@ -10236,64 +10202,84 @@ class _CFileMacros:
             node = node.parent
         self._root = node
         self._cpp = cpp
-        self._macros: dict[str, _CMacro | None] | None = None
+        # Per name, the directives in file order: (byte, state), the state an
+        # expandable macro, None (a macro, not expandable) or _C_UNDEFINED.
+        self._macros: dict[str, tuple[list[int], list]] | None = None
         self._enums: dict[str, int | None] | None = None
-        self._depths: list[int] | None = None
+        # `_cpp_is_header_guard` per `preproc_` node (`_c_in_conditional`).
+        self._guards: dict[tuple[int, int, str], bool] = {}
         # Parsed expansions; the trees are kept so their nodes stay valid.
         self._trees: list = []
         self._parsed: dict[str, object] = {}
 
-    def _load(self) -> dict[str, _CMacro | None]:
+    def _load(self) -> dict[str, tuple[list[int], list]]:
         if self._macros is not None:
             return self._macros
         raw = self._root.text or b""
-        counts: dict[str, int] = {}
-        found: dict[str, tuple[int, bytes]] = {}
-        for m in _C_DEFINE_RE.finditer(raw):
-            name = m[1].decode("utf-8", errors="replace")
-            counts[name] = counts.get(name, 0) + 1
-            found[name] = (raw.count(b"\n", 0, m.start()), m[2])
-        undefined = {m[1].decode("utf-8", errors="replace") for m in _C_UNDEF_RE.finditer(raw)}
-        macros: dict[str, _CMacro | None] = {}
-        for name, (line, rest) in found.items():
-            if counts[name] != 1 or name in undefined or self._in_if(line):
-                macros[name] = None
-            else:
-                macros[name] = _c_parse_define(rest.decode("utf-8", errors="replace"))
+        events: dict[str, list[tuple[int, object]]] = {}
+        stack = [self._root] if b"#" in raw else []
+        while stack:
+            node = stack.pop()
+            t = node.type
+            if t in ("preproc_def", "preproc_function_def"):
+                found = _c_define_of(node)
+                if found is not None:
+                    state = None if _c_in_conditional(node, raw, self._guards) else found[1]
+                    events.setdefault(found[0], []).append((node.start_byte, state))
+            elif t == "preproc_call":
+                directive = node.child_by_field_name("directive")
+                arg = node.child_by_field_name("argument")
+                if directive is not None and _c_text(directive).replace(" ", "") == "#undef":
+                    name = _C_WORD_RE.match(_c_text(arg).strip()) if arg is not None else None
+                    if name is not None:
+                        state = None if _c_in_conditional(node, raw, self._guards) else _C_UNDEFINED
+                        events.setdefault(name[1], []).append((node.start_byte, state))
+            stack.extend(node.children)
+        macros: dict[str, tuple[list[int], list]] = {}
+        for name, found in events.items():
+            found.sort(key=lambda e: e[0])
+            macros[name] = ([e[0] for e in found], [e[1] for e in found])
         self._macros = macros
         return macros
 
-    def _in_if(self, line: int) -> bool:
-        if self._depths is None:
-            raw = self._root.text or b""
-            self._depths = _c_conditional_depths(raw.decode("utf-8", errors="replace"))
-        return line < len(self._depths) and self._depths[line] > 0
+    def _state(self, name: str, at: int):
+        """``name`` at byte ``at``: an expandable macro, None (a macro, not
+        expandable) or _C_UNDEFINED (no macro there)."""
+        found = self._load().get(name)
+        if found is None:
+            return _C_UNDEFINED
+        k = bisect.bisect_left(found[0], at)
+        return found[1][k - 1] if k else _C_UNDEFINED
 
-    def is_macro(self, name: str) -> bool:
-        """Any ``#define`` of ``name`` in this file, expandable or not."""
-        return name in self._load()
+    def is_macro(self, name: str, at: int) -> bool:
+        """Whether ``name`` is a macro of this file at byte ``at``, expandable
+        or not."""
+        return self._state(name, at) is not _C_UNDEFINED
 
-    def macro(self, name: str) -> _CMacro | None:
-        """The expandable macro ``name``, or None."""
-        return self._load().get(name)
+    def macro(self, name: str, at: int) -> _CMacro | None:
+        """The expandable macro ``name`` at byte ``at``, or None."""
+        state = self._state(name, at)
+        return None if state is _C_UNDEFINED else state
 
     # -- expansion ---------------------------------------------------------
 
-    def expand(self, toks: list[str], hide: frozenset = frozenset(), depth: int = 0):
-        """Expand this file's macros in ``toks``; None when that fails."""
+    def expand(self, toks: list[str], at: int, hide: frozenset = frozenset(), depth: int = 0):
+        """Expand this file's macros in ``toks``, used at byte ``at``; None
+        when that fails. Macros in an expansion are expanded where the use
+        is, as the preprocessor does."""
         if depth > 24:
             return None
         out: list[str] = []
         i = 0
         while i < len(toks):
             t = toks[i]
-            m = self.macro(t) if t not in hide and (t[0].isalpha() or t[0] == "_") else None
+            m = self.macro(t, at) if t not in hide and (t[0].isalpha() or t[0] == "_") else None
             if m is None:
                 out.append(t)
                 i += 1
                 continue
             if m.params is None:
-                body = self.expand(m.body, hide | {t}, depth + 1)
+                body = self.expand(m.body, at, hide | {t}, depth + 1)
                 if body is None:
                     return None
                 out.extend(body)
@@ -10302,8 +10288,8 @@ class _CFileMacros:
                 args, after = _c_pp_collect_args(toks, i + 1)
                 if args is None:
                     return None
-                body = self._substitute(m, args, hide, depth)
-                body = self.expand(body, hide | {t}, depth + 1) if body is not None else None
+                body = self._substitute(m, args, at, hide, depth)
+                body = self.expand(body, at, hide | {t}, depth + 1) if body is not None else None
                 if body is None:
                     return None
                 out.extend(body)
@@ -10316,7 +10302,7 @@ class _CFileMacros:
                 return None
         return out
 
-    def _substitute(self, m: _CMacro, args: list[list[str]], hide: frozenset, depth: int):
+    def _substitute(self, m: _CMacro, args: list[list[str]], at: int, hide: frozenset, depth: int):
         params = m.params or []
         fixed = len(params) - (1 if m.variadic else 0)
         if args == [[]] and not params:
@@ -10354,7 +10340,7 @@ class _CFileMacros:
                     out.extend(bound[t] or [""])
                 else:
                     if t not in expanded:
-                        value = self.expand(bound[t], hide, depth + 1)
+                        value = self.expand(bound[t], at, hide, depth + 1)
                         if value is None:
                             return None
                         expanded[t] = value
@@ -10390,9 +10376,10 @@ class _CFileMacros:
         self._trees.append(tree)
         return tree.root_node
 
-    def statements(self, toks: list[str]):
-        """The expansion of ``toks`` as a block of statements, or None."""
-        expanded = self.expand(toks)
+    def statements(self, toks: list[str], at: int):
+        """The expansion of ``toks``, used at byte ``at``, as a block of
+        statements, or None."""
+        expanded = self.expand(toks, at)
         if expanded is None:
             return None
         expanded = _c_drop_pragmas(expanded)
@@ -10408,8 +10395,8 @@ class _CFileMacros:
             self._parsed[key] = body
         return self._parsed[key]
 
-    def _expression(self, toks: list[str]):
-        expanded = self.expand(toks)
+    def _expression(self, toks: list[str], at: int):
+        expanded = self.expand(toks, at)
         if expanded is None:
             return None
         text = " ".join(expanded)
@@ -10429,7 +10416,7 @@ class _CFileMacros:
 
     def enum_value(self, name: str) -> int | None:
         if self._enums is None:
-            self._load()
+            raw = self._root.text or b""
             self._enums = {}
             counts: dict[str, int] = {}
             lists = []
@@ -10462,7 +10449,7 @@ class _CFileMacros:
                     else:
                         value = prev + 1 if prev is not None else None
                     prev = value
-                    if scoped or self._in_if(ch.start_point[0]):
+                    if scoped or _c_in_conditional(ch, raw, self._guards):
                         value = None
                     self._enums[enumerator] = value
             for enumerator, count in counts.items():
@@ -10472,15 +10459,22 @@ class _CFileMacros:
 
     # -- constant values -----------------------------------------------------
 
-    def value(self, node, *, shadow=frozenset(), allow_true: bool = False, depth: int = 0):
+    def value(
+        self, node, *, at: int | None = None, shadow=frozenset(),
+        allow_true: bool = False, depth: int = 0,
+    ):
         """The integer a condition always has, or None. Only what is written
         counts: literals, operators, this file's expandable macros and enum
         constants. A variable, a call, ``sizeof``, a cast or a name of another
-        file has no known value."""
+        file has no known value. ``at`` is the byte of the file where the
+        condition is (the node's own by default; a node of an expansion is
+        read where the macro is used)."""
         if node is None or depth > 16:
             return None
+        if at is None:
+            at = node.start_byte
         t = node.type
-        kw = {"shadow": shadow, "allow_true": allow_true, "depth": depth}
+        kw = {"at": at, "shadow": shadow, "allow_true": allow_true, "depth": depth}
         if t == "condition_clause":
             return self.value(node.child_by_field_name("value"), **kw)
         if t == "parenthesized_expression":
@@ -10493,9 +10487,9 @@ class _CFileMacros:
         if t in ("true", "false"):
             if allow_true:
                 return 1 if t == "true" else 0
-            return self._name_value(_c_text(node), shadow, allow_true, depth)
+            return self._name_value(_c_text(node), at, shadow, allow_true, depth)
         if t == "identifier":
-            return self._name_value(_c_text(node), shadow, allow_true, depth)
+            return self._name_value(_c_text(node), at, shadow, allow_true, depth)
         if t == "unary_expression":
             op = node.child_by_field_name("operator")
             v = self.value(node.child_by_field_name("argument"), **kw)
@@ -10523,20 +10517,20 @@ class _CFileMacros:
             callee = node.child_by_field_name("function")
             if callee is None or callee.type != "identifier":
                 return None
-            m = self.macro(_c_text(callee))
+            m = self.macro(_c_text(callee), at)
             if m is None or m.params is None:
                 return None
-            expr = self._expression(_c_pp_tokens(_c_text(node)))
-            return self.value(expr, shadow=shadow, allow_true=allow_true, depth=depth + 1)
+            expr = self._expression(_c_pp_tokens(_c_text(node)), at)
+            return self.value(expr, at=at, shadow=shadow, allow_true=allow_true, depth=depth + 1)
         return None
 
-    def _name_value(self, name: str, shadow, allow_true: bool, depth: int) -> int | None:
-        if self.is_macro(name):
-            m = self.macro(name)
+    def _name_value(self, name: str, at: int, shadow, allow_true: bool, depth: int) -> int | None:
+        if self.is_macro(name, at):
+            m = self.macro(name, at)
             if m is None or m.params is not None:
                 return None
-            expr = self._expression([name])
-            return self.value(expr, shadow=shadow, allow_true=allow_true, depth=depth + 1)
+            expr = self._expression([name], at)
+            return self.value(expr, at=at, shadow=shadow, allow_true=allow_true, depth=depth + 1)
         value = self.enum_value(name)
         if value is None or name in shadow:
             return None
@@ -10584,17 +10578,22 @@ def _c_block_head(node) -> str:
     return raw.decode("utf-8", errors="replace")
 
 
-def _c_macro_block_name(node, macros: _CFileMacros | None) -> str | None:
+def _c_macro_block_name(
+    node, macros: _CFileMacros | None, at: int | None = None
+) -> str | None:
     """``FOREACH(x) { ... }`` / ``ATOMIC UNLESS(x) { ... }``, which tree-sitter
     reads as a function definition (``FOREACH(x)`` the declarator, or
     ``FOREACH`` a type and ``(x)`` the name), when it starts with a macro of
     this file that expands (``_CFileMacros``): that macro's name. None for
-    anything else, which is taken as tree-sitter reads it."""
+    anything else, which is taken as tree-sitter reads it. ``at`` is where the
+    macro is used (the node's own byte by default)."""
     if macros is None or node.type != "function_definition":
         return None
     head = _c_block_head(node).lstrip()
     lead = _C_WORD_RE.match(head)
-    m = macros.macro(lead[1]) if lead is not None else None
+    if at is None:
+        at = node.start_byte
+    m = macros.macro(lead[1], at) if lead is not None else None
     if m is None or (m.params is not None and not head[lead.end():].lstrip().startswith("(")):
         return None
     return lead[1]
@@ -10663,6 +10662,9 @@ class _CReachability:
         self._expansion_entered = False
         # The blocks that follow the macros being expanded (`FOREACH(x) { ... }`).
         self._blocks: list = []
+        # Where the outermost macro being expanded is used: the nodes of its
+        # expansion are read with the macros in force there.
+        self._expansion_at: int | None = None
         self._reset_pass()
         self._scan_labels(body)
 
@@ -10788,9 +10790,18 @@ class _CReachability:
         for name in self._address_labels or self._all_labels:
             self._activate(name)
 
+    def _at(self, node) -> int:
+        """The byte of the file where ``node`` is: its own, or for a node of a
+        macro's expansion, where that macro is used."""
+        if self._recording or self._expansion_at is None:
+            return node.start_byte
+        return self._expansion_at
+
     def _value(self, node) -> int | None:
         """The value a condition always has (``_CFileMacros.value``), or None."""
-        return self._macros.value(node, shadow=self._shadow, allow_true=self._allow_true)
+        return self._macros.value(
+            node, at=self._at(node), shadow=self._shadow, allow_true=self._allow_true
+        )
 
     def _expansion(self, node):
         """(block, exact) for a statement that starts with a macro of this file
@@ -10800,12 +10811,13 @@ class _CReachability:
         statement says (then a parse error in the statement is none). None for
         any other statement."""
         t = node.type
+        at = self._at(node)
         if t in ("expression_statement", "declaration"):
             lead = _C_WORD_RE.match(_c_text(node))
-            if lead is None or self._macros.macro(lead[1]) is None:
+            if lead is None or self._macros.macro(lead[1], at) is None:
                 return None
             toks = _c_pp_tokens(_c_text(node))
-            m = self._macros.macro(toks[0]) if toks else None
+            m = self._macros.macro(toks[0], at) if toks else None
             if m is None or (m.params is not None and (len(toks) < 2 or toks[1] != "(")):
                 return None
             last = node.children[-1] if node.child_count else None
@@ -10815,7 +10827,7 @@ class _CReachability:
                 # statement after it, so the expansion is only a guess at the
                 # flow and parse errors still count.
                 toks.append(";")
-            block = self._macros.statements(toks)
+            block = self._macros.statements(toks, at)
             if block is not None:
                 return block, exact
             # The statement as tree-sitter cut it does not expand (a block of it
@@ -10826,11 +10838,11 @@ class _CReachability:
             else:
                 args, after = _c_pp_collect_args(toks, 1)
                 head = toks[:after] if args is not None else []
-            block = self._macros.statements(head + [";"]) if head else None
+            block = self._macros.statements(head + [";"], at) if head else None
             return (block, False) if block is not None else None
-        if t == "function_definition" and _c_macro_block_name(node, self._macros):
+        if t == "function_definition" and _c_macro_block_name(node, self._macros, at):
             block = self._macros.statements(
-                _c_pp_tokens(_c_block_head(node)) + [_C_BLOCK_MARK, "(", ")", ";"]
+                _c_pp_tokens(_c_block_head(node)) + [_C_BLOCK_MARK, "(", ")", ";"], at
             )
             return (block, True) if block is not None else None
         return None
@@ -10840,10 +10852,11 @@ class _CReachability:
         this file that expands (``#define OTHERWISE default``): the expansion of
         the label, with ``_C_BLOCK_MARK();`` for its statement."""
         name = _c_label_name(node)
-        m = self._macros.macro(name) if name else None
+        at = self._at(node)
+        m = self._macros.macro(name, at) if name else None
         if m is None or m.params is not None:
             return None
-        return self._macros.statements([name, ":", _C_BLOCK_MARK, "(", ")", ";"])
+        return self._macros.statements([name, ":", _C_BLOCK_MARK, "(", ")", ";"], at)
 
     def _prefix_expansion(self, node, following):
         """``WHEN(x)`` / ``LABEL(1)`` with no `;` in front of a statement, when
@@ -10859,13 +10872,14 @@ class _CReachability:
         elif node.type != "ERROR":
             return None
         lead = _C_WORD_RE.match(_c_text(node))
-        m = self._macros.macro(lead[1]) if lead is not None else None
+        at = self._at(node)
+        m = self._macros.macro(lead[1], at) if lead is not None else None
         if m is None:
             return None
         toks = _c_pp_tokens(_c_text(node))
         if m.params is not None and (len(toks) < 2 or toks[1] != "("):
             return None
-        return self._macros.statements(toks + [_C_BLOCK_MARK, "(", ")", ";"])
+        return self._macros.statements(toks + [_C_BLOCK_MARK, "(", ")", ";"], at)
 
     def _expanded(self, node, block, entry: bool, original=None, exact: bool = True) -> bool:
         """Walk the expansion of the macro ``node`` uses, in place; ``original``
@@ -10875,8 +10889,10 @@ class _CReachability:
         statement says, so a parse error in it is not one (``_joined``)."""
         recording = self._recording
         entered = self._expansion_entered
+        outer_at = self._expansion_at
         if recording and exact:
             self._joined.add(_c_node_key(node))
+        self._expansion_at = self._at(node)
         self._recording = False
         self._expansion_entered = False
         if original is not None:
@@ -10887,6 +10903,7 @@ class _CReachability:
             if original is not None:
                 self._blocks.pop()
             self._recording = recording
+            self._expansion_at = outer_at
             reached = self._expansion_entered
             self._expansion_entered = entered or reached
         if reached and recording:
@@ -11292,7 +11309,7 @@ class _CReachability:
                     continue
                 if t in ("function_definition", "expression_statement", "declaration", "ERROR") and (
                     self._expansion(ch) is not None or self._macros.macro(
-                        (_C_WORD_RE.match(_c_text(ch)) or [None, ""])[1]
+                        (_C_WORD_RE.match(_c_text(ch)) or [None, ""])[1], self._at(ch)
                     ) is not None
                 ):
                     opaque = True
