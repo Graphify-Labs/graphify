@@ -7216,10 +7216,11 @@ def _resolve_python_member_calls(
                 # them, the one named exactly `callee` is the call's target.
                 children = contains_exact.get((mods[0], callee), [])
             reexported = reexports_by_filenode.get(mods[0], {}).get(callee)
-            if reexported and (mods[0], callee) not in contains_exact:
-                # Not defined in the module under exactly this name, but the package
-                # re-exports it so. That beats a definition matching only by the
-                # folded key: `pkg.engine()` is not the package's own `class Engine`.
+            if reexported:
+                # The package's __init__.py leaves exactly this name bound to an
+                # import. That beats its own definitions: one of the same name sits
+                # above the import, and any other matched only by the folded key
+                # (`pkg.engine()` is not the package's own `class Engine`).
                 children = sorted(t for t in reexported if t in node_by_id)
             if len(children) != 1:  # absent or ambiguous callable -> bail
                 continue

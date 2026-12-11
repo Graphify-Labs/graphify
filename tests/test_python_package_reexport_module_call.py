@@ -93,6 +93,19 @@ def test_an_exact_reexport_beats_a_definition_differing_only_in_case(tmp_path: P
         ("Engine", "__init__.py")]
 
 
+@pytest.mark.parametrize(("init", "expected"), [
+    ("def helper():\n    return 0\n\n\nfrom .core import helper\n", "core.py"),
+    ("from .core import helper\n\n\ndef helper():\n    return 0\n", "__init__.py"),
+    # The import is the fast path and the definition its fallback: keep the definition.
+    ("try:\n    from .core import helper\nexcept ImportError:\n    def helper():\n        return 0\n", "__init__.py"),
+])
+def test_a_name_both_defined_and_imported_resolves_to_the_last_binding(
+    tmp_path: Path, init: str, expected: str,
+):
+    main = "import pkg\n\n\ndef go():\n    return pkg.helper()\n"
+    assert _calls(tmp_path, init, main) == [("helper()", expected)]
+
+
 def test_a_function_local_import_in_init_is_not_a_reexport(tmp_path: Path):
     # `setup` is the control: go()'s other call through the same package resolves.
     init = ("def load():\n    from .core import helper\n    return helper()\n\n\n"

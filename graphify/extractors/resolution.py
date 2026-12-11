@@ -1633,7 +1633,7 @@ def _apply_symbol_resolution_facts(
     # _disambiguate_colliding_node_ids salts them by source_file, so without the
     # file the second file's identical edge was dropped as a duplicate of the
     # first, and which file kept it depended on processing order.
-    existing_edges: dict[tuple, dict] = {
+    existing_edges = {
         (
             str(edge.get("source")),
             str(edge.get("target")),
@@ -1965,6 +1965,20 @@ def _apply_symbol_resolution_facts(
                     edge["target_file"] = str(path_by_resolved.get(origin[0], origin[0]))
             break
 
+    # Where each package __init__.py defines its own module-level names.
+    init_ids = {source_file_id.get(_resolve_cached(path)) for path in paths if path.stem == "__init__"}
+    init_children = {
+        str(edge.get("target")): str(edge.get("source")) for edge in edges
+        if edge.get("relation") == "contains" and edge.get("source") in init_ids
+    }
+    init_definition_lines: dict[tuple[str, str], int] = {}
+    for node in nodes:
+        init_id = init_children.get(str(node.get("id")))
+        line_match = re.match(r"L(\d+)", str(node.get("source_location") or ""))
+        if init_id is not None and line_match:
+            name = str(node.get("label", "")).strip("()")
+            init_definition_lines[(init_id, name)] = int(line_match.group(1))
+
     for import_fact in facts.imports:
         source_id = source_file_id.get(_resolve_cached(import_fact.file_path))
         if source_id is None:
@@ -1977,12 +1991,14 @@ def _apply_symbol_resolution_facts(
         if target_id is None:
             continue
         # A module-level import in a package __init__.py re-exports its local
-        # name, the same rule the Python fact collector applies to exports.
+        # name, the same rule the Python fact collector applies to exports. A
+        # definition of that name further down rebinds it, so it re-exports nothing.
         reexport_name = (
             import_fact.local_name
             if import_fact.scope_id is None
             and import_fact.file_path.stem == "__init__"
             and effective_suffix(import_fact.file_path) in (".py", ".pyi")
+            and init_definition_lines.get((source_id, import_fact.local_name), 0) < import_fact.line
             else None
         )
         add_edge(
@@ -2184,6 +2200,7 @@ def _apply_symbol_resolution_facts(
                 str(matched_edge.get("target")),
                 str(matched_edge.get("relation")),
                 str(matched_edge.get("context") or ""),
+                js_source_path(str(matched_edge.get("source_file") or "")),
             ), None)
 
         add_edge(
