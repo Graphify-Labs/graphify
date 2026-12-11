@@ -1760,9 +1760,11 @@ def to_svg(
         ax.legend(handles=patches, loc="upper left", framealpha=0.7,
                   facecolor="#2a2a4e", labelcolor="white", fontsize=8)
 
-    out = Path(output_path)
-    out.parent.mkdir(parents=True, exist_ok=True)
-    plt.tight_layout()
-    plt.savefig(str(out), format="svg", bbox_inches="tight",
-                facecolor=fig.get_facecolor())
-    plt.close(fig)
+    try:
+        out = Path(output_path)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        plt.tight_layout()
+        plt.savefig(str(out), format="svg", bbox_inches="tight",
+                    facecolor=fig.get_facecolor())
+    finally:
+        plt.close(fig)

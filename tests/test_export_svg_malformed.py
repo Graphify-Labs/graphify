@@ -28,3 +28,23 @@ def test_to_svg_handles_null_bool_string_and_non_finite_weights(tmp_path: Path) 
     # Caller graph edge attributes must not be mutated.
     assert G["a"]["b"]["weight"] is None
     assert G["b"]["c"]["weight"] == "nan_str"
+
+
+def test_to_svg_closes_figure_when_output_parent_is_a_file(tmp_path: Path) -> None:
+    import matplotlib.pyplot as plt
+    import pytest
+
+    graph = nx.path_graph(["a", "b"])
+    blocked_parent = tmp_path / "not-a-directory"
+    blocked_parent.write_text("keep this file", encoding="utf-8")
+    existing = set(plt.get_fignums())
+
+    try:
+        with pytest.raises(OSError):
+            to_svg(graph, {0: ["a", "b"]}, str(blocked_parent / "graph.svg"))
+
+        assert set(plt.get_fignums()) == existing
+        assert blocked_parent.read_text(encoding="utf-8") == "keep this file"
+    finally:
+        for figure_number in set(plt.get_fignums()) - existing:
+            plt.close(figure_number)
