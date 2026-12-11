@@ -2220,7 +2220,7 @@ def dispatch_command(cmd: str) -> None:
             print("Usage: graphify hook [install|uninstall|status]", file=sys.stderr)
             sys.exit(1)
     elif cmd == "query":
-        _query_usage = "Usage: graphify query \"<question>\" [--dfs] [--no-doc-demotion] [--context C] [--seed X] [--no-tests] [--exclude REGEX] [--budget N] [--depth N] [--graph path]"
+        _query_usage = "Usage: graphify query \"<question>\" [--dfs] [--no-doc-demotion] [--context C] [--seed X] [--no-tests] [--exclude REGEX] [--budget N] [--depth N] [--graph path] [--refresh]"
         if len(sys.argv) < 3:
             print(_query_usage, file=sys.stderr)
             sys.exit(1)
@@ -2251,6 +2251,7 @@ def dispatch_command(cmd: str) -> None:
         seeds: list[str] = []
         exclusions: list[re.Pattern[str]] = []
         no_tests = False
+        refresh = False
         args = sys.argv[3:]
         i = 0
         while i < len(args):
@@ -2322,6 +2323,9 @@ def dispatch_command(cmd: str) -> None:
                 # Fail closed: a --seed with no value must not quietly become a keyword query.
                 print("error: --seed needs a value (node id, label or file path)", file=sys.stderr)
                 sys.exit(1)
+            elif args[i] == "--refresh":
+                refresh = True
+                i += 1
             elif args[i] == "--graph" and i + 1 < len(args):
                 graph_path = args[i + 1]
                 i += 2
@@ -2338,6 +2342,8 @@ def dispatch_command(cmd: str) -> None:
             print(f"error: graph file must be a .json file", file=sys.stderr)
             sys.exit(1)
         _enforce_graph_size_cap_or_exit(gp)
+        from graphify.freshness import handle_read_freshness
+        handle_read_freshness(gp, refresh=refresh)
         try:
             import json as _json
             import networkx as _nx
@@ -2766,7 +2772,7 @@ def dispatch_command(cmd: str) -> None:
         if len(sys.argv) < 4:
             print(
                 'Usage: graphify path "<source>" "<target>" [--graph path] '
-                "[--directed|--undirected]",
+                "[--directed|--undirected] [--refresh]",
                 file=sys.stderr,
             )
             sys.exit(1)
@@ -2779,8 +2785,11 @@ def dispatch_command(cmd: str) -> None:
         graph_path = _default_graph_path()
         args = sys.argv[4:]
         direction_flag = None
+        refresh = False
         for i, a in enumerate(args):
-            if a == "--graph" and i + 1 < len(args):
+            if a == "--refresh":
+                refresh = True
+            elif a == "--graph" and i + 1 < len(args):
                 graph_path = args[i + 1]
             elif a.startswith("--graph="):
                 graph_path = a.split("=", 1)[1]
@@ -2809,6 +2818,8 @@ def dispatch_command(cmd: str) -> None:
             print(f"error: graph file not found: {gp}", file=sys.stderr)
             sys.exit(1)
         _enforce_graph_size_cap_or_exit(gp)
+        from graphify.freshness import handle_read_freshness
+        handle_read_freshness(gp, refresh=refresh)
         from graphify.paths import consumed, read_graph_json
         _raw = read_graph_json(gp)
         if "links" not in _raw and "edges" in _raw:
@@ -2957,7 +2968,7 @@ def dispatch_command(cmd: str) -> None:
         _touch_query_stamp(gp)
 
     elif cmd == "explain":
-        _explain_usage = 'Usage: graphify explain "<node>" [--all] [--graph path]'
+        _explain_usage = 'Usage: graphify explain "<node>" [--all] [--graph path] [--refresh]'
         if len(sys.argv) < 3:
             print(_explain_usage, file=sys.stderr)
             sys.exit(1)
@@ -2974,12 +2985,16 @@ def dispatch_command(cmd: str) -> None:
         graph_path = _default_graph_path()
         args = sys.argv[3:]
         show_all = "--all" in args
+        refresh = "--refresh" in args
         for i, a in enumerate(args):
             if a == "--graph" and i + 1 < len(args):
                 graph_path = args[i + 1]
             elif a.startswith("--graph="):
                 graph_path = a.split("=", 1)[1]
         gp = Path(graph_path).resolve()
+        if gp.is_file():
+            from graphify.freshness import handle_read_freshness
+            handle_read_freshness(gp, refresh=refresh)
         G = _load_cli_graph(gp)
         nid, refusal = _resolve_single_node(G, label)
         if nid is None:

@@ -636,6 +636,11 @@ def to_json(G: nx.Graph, communities: dict[int, list[str]], output_path: str, *,
     # and is the single largest cost of this phase on a 367 MB graph. The bytes are
     # identical — same encoder settings, same insertion order, same item objects.
     _write_graph_json_atomic(output_path, data)
+    try:
+        from graphify.freshness import write_freshness_key
+        write_freshness_key(Path(output_path))
+    except Exception:
+        pass
     return True
 
 
