@@ -4004,8 +4004,9 @@ def _python_under_type_checking(node, source: bytes) -> bool:
     return False
 
 
-def _python_module_definitions(root_node, source: bytes) -> dict[str, list]:
-    """Module-level ``def``/``class`` nodes by name, those in ``if``/``try`` blocks included."""
+def _python_module_bindings(root_node, source: bytes) -> dict[str, list]:
+    """Module-level ``def``/``class``/assignment nodes by the name they bind, those in
+    ``if``/``try`` blocks included. A bare annotation (``x: int``) binds nothing."""
     found: dict[str, list] = {}
     stack = [root_node]
     while stack:
@@ -4015,15 +4016,24 @@ def _python_module_definitions(root_node, source: bytes) -> dict[str, list]:
             if name_node is not None:
                 found.setdefault(_read_text(name_node, source), []).append(node)
             continue
+        if node.type == "assignment" and node.child_by_field_name("right") is not None:
+            left = node.child_by_field_name("left")
+            targets = [left] if left is not None else []
+            while targets:
+                target = targets.pop()
+                if target.type == "identifier":
+                    found.setdefault(_read_text(target, source), []).append(node)
+                elif target.type in ("pattern_list", "tuple_pattern", "list_pattern"):
+                    targets.extend(target.children)
         stack.extend(node.children)
     return found
 
 
-def _python_import_stays_bound(node, name: str, source: bytes, definitions: dict[str, list]) -> bool:
+def _python_import_stays_bound(node, name: str, source: bytes, bindings: dict[str, list]) -> bool:
     """True when import ``node`` is what leaves ``name`` bound once the module has run.
 
     Not for an import local to a function or class, nor one under ``TYPE_CHECKING``,
-    which never runs. A later definition of the name rebinds it, except in an
+    which never runs. A later definition or assignment rebinds the name, except in an
     ``except`` clause of the import's own ``try``: that is the fallback for when the
     import fails.
     """
@@ -4039,9 +4049,9 @@ def _python_import_stays_bound(node, name: str, source: bytes, definitions: dict
                              if c.type in ("except_clause", "except_group_clause"))
         scope = scope.parent
     return not any(
-        definition.start_byte > node.start_byte
-        and not any(start <= definition.start_byte < end for start, end in fallbacks)
-        for definition in definitions.get(name, ())
+        binding.start_byte > node.start_byte
+        and not any(start <= binding.start_byte < end for start, end in fallbacks)
+        for binding in bindings.get(name, ())
     )
 
 
@@ -4074,7 +4084,7 @@ def _collect_python_facts_for_path(
             if node.type == "import_from_statement":
                 import_scope_by_node_id[node.id] = scope_source_id
 
-    module_definitions = _python_module_definitions(root_node, source) if path.stem == "__init__" else {}
+    module_bindings = _python_module_bindings(root_node, source) if path.stem == "__init__" else {}
     for node in _walk_python_tree(root_node):
         imported_pairs: list[tuple[str, str]] = []
         if node.type in ("import_statement", "import_from_statement"):
@@ -4151,7 +4161,7 @@ def _collect_python_facts_for_path(
                     path, local_name, target_path, imported_name, line,
                     import_scope_by_node_id.get(node.id),
                     python_reexport=path.stem == "__init__"
-                    and _python_import_stays_bound(node, local_name, source, module_definitions),
+                    and _python_import_stays_bound(node, local_name, source, module_bindings),
                 )
             )
             if path.stem == "__init__" and not _python_import_in_function(node):

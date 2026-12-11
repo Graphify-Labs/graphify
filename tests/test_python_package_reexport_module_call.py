@@ -104,6 +104,12 @@ _TYPING = "from typing import TYPE_CHECKING\n\n"
     # The `except` definition is the fallback for a failed import, not a rebinding.
     ("try:\n    " + _IMPORT + "except ImportError:\n    def helper():\n        return 0\n", ["core.py"]),
     (_DEF + "\n\ntry:\n    " + _IMPORT + "except ImportError:\n    pass\n", ["core.py"]),
+    ("try:\n    " + _IMPORT + "except ImportError:\n    helper = None\n", ["core.py"]),
+    # An assignment rebinds the name too, to something this pass does not follow.
+    (_IMPORT + "\nhelper = print\n", []),
+    (_IMPORT + "\nversion, helper = 1, print\n", []),
+    ("helper = None\n" + _IMPORT, ["core.py"]),
+    (_IMPORT + "\nhelper: object\n", ["core.py"]),
     # An import for type checkers never runs, so it neither binds nor rebinds.
     (_TYPING + "if TYPE_CHECKING:\n    " + _IMPORT, []),
     (_TYPING + "\n" + _DEF + "\n\nif TYPE_CHECKING:\n    " + _IMPORT, ["__init__.py"]),
@@ -130,9 +136,12 @@ def test_a_function_local_import_in_init_is_not_a_reexport(tmp_path: Path):
 
 
 @pytest.mark.parametrize("update", ["cli", "watch"])
-def test_an_incremental_rebuild_of_the_caller_keeps_the_reexport_call(tmp_path: Path, update: str):
+def test_an_incremental_rebuild_of_the_caller_keeps_the_reexport_call(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, update: str,
+):
     """Only main.py changes: the unchanged __init__.py's re-exports come back from
     graph.json as resolution context, so both incremental paths match a full build."""
+    monkeypatch.delenv("GRAPHIFY_OUT", raising=False)
     project = tmp_path / "proj"
     files = {
         "pkg/__init__.py": "from .core import Engine, helper\nfrom .core import helper as assist\n",
@@ -157,12 +166,15 @@ def test_an_incremental_rebuild_of_the_caller_keeps_the_reexport_call(tmp_path: 
     assert full == [("main_go", "pkg_core_engine"), ("main_go", "pkg_core_helper")]
     changed = project / "main.py"
     changed.write_text(files["main.py"] + "# edited\n", encoding="utf-8")
-    if update == "cli":
-        after = subprocess.run(command, env=env, cwd=tmp_path, text=True, capture_output=True)
-        assert after.returncode == 0, after.stdout + after.stderr
-    else:
-        from graphify.watch import _rebuild_code
-        assert _rebuild_code(project, changed_paths=[changed], no_cluster=True, acquire_lock=False)
+    if update == "watch":
+        # In its own process: graphify.paths reads GRAPHIFY_OUT once, on import.
+        command = [sys.executable, "-c", (
+            "import sys; from pathlib import Path; from graphify.watch import _rebuild_code; "
+            "sys.exit(not _rebuild_code(Path(sys.argv[1]), changed_paths=[Path(sys.argv[2])], "
+            "no_cluster=True, acquire_lock=False))"
+        ), str(project), str(changed)]
+    after = subprocess.run(command, env=env, cwd=tmp_path, text=True, capture_output=True)
+    assert after.returncode == 0, after.stdout + after.stderr
     assert calls() == full
 
 
