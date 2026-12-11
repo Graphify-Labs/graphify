@@ -1280,14 +1280,12 @@ def _disambiguate_colliding_node_ids(
     ambiguous_ids: set[str] = set()
     taken_stub_ids = frozenset(context_stub_ids or ())
     for old_id, group in by_id.items():
-        if len(group) < 2:
-            # Alone in this batch, but a file outside it holds the same stub.
-            if old_id not in taken_stub_ids or any(n.get("source_file") for n in group):
-                continue
-        source_keys = {_node_disambiguation_source_key(node, root) for node in group}
-        if len(source_keys) < 2:
-            if old_id not in taken_stub_ids or any(n.get("source_file") for n in group):
-                continue
+        if len(group) < 2 and (old_id not in taken_stub_ids or any(n.get("source_file") for n in group)):
+            continue
+        node_keys = [(node, _node_disambiguation_source_key(node, root)) for node in group]
+        source_keys = {sk for _, sk in node_keys}
+        if len(source_keys) < 2 and (old_id not in taken_stub_ids or any(n.get("source_file") for n in group)):
+            continue
         ambiguous_ids.add(old_id)
         # Salt the colliding id with the *path* it came from. The naive salt is
         # ``_make_id(source_key, old_id)`` — source_key is the raw repo-relative
@@ -1308,8 +1306,7 @@ def _disambiguate_colliding_node_ids(
         for nid in naive.values():
             seen[nid] = seen.get(nid, 0) + 1
         needs_hash = {sk for sk, nid in naive.items() if seen.get(nid, 0) > 1}
-        for node in group:
-            source_key = _node_disambiguation_source_key(node, root)
+        for node, source_key in node_keys:
             if not source_key:
                 continue
             if source_key in needs_hash:
