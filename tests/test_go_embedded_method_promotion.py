@@ -113,6 +113,8 @@ def test_the_shallowest_promoted_method_wins(tmp_path: Path):
     "type L1 struct{ Base }\ntype L2 struct{ Base }\ntype S struct {\n\tL1\n\tL2\n}",
     # A field of the same name hides the promoted method.
     "type S struct {\n\tBase\n\tLog func(string)\n}",
+    # A local struct of the same name in a func literal does not replace S's fields.
+    "var f = func() {\n\ttype S struct{ n int }\n}\n\ntype S struct {\n\tBase\n\tLog func(string)\n}",
     # An embedded type is itself a field named after the type: `s.Log` is the func.
     "type Log func(string)\n\ntype S struct {\n\tBase\n\tLog\n}",
     "type Log func(string)\n\ntype S struct {\n\tBase\n\t*Log\n}",
@@ -129,7 +131,8 @@ def test_an_ambiguous_or_hidden_promotion_stays_unresolved(tmp_path: Path, type_
 
 
 def test_an_outside_type_beside_the_match_does_not_block_it(tmp_path: Path):
-    # A second `Log` at depth 1 would not compile, so sync.Mutex cannot hold one.
+    # sync.Mutex's methods are unknown here, but if it had a `Log` too, `s.Log` would
+    # be ambiguous and not compile: in valid code the call can only mean Base.Log.
     assert _targets(tmp_path, {
         "svc/base.go": BASE,
         "svc/s.go": ('package svc\n\nimport "sync"\n\n'

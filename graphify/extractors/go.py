@@ -359,7 +359,7 @@ def _go_struct_field_types(
     stack = [root]
     while stack:
         n = stack.pop()
-        if n.type in ("function_declaration", "method_declaration"):
+        if n.type in ("function_declaration", "method_declaration", "func_literal"):
             continue
         if n.type == "type_spec":
             name_node = n.child_by_field_name("name")
