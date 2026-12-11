@@ -4480,17 +4480,56 @@ def _rebuild_code_inner(
 
 
 def check_update(watch_path: Path) -> bool:
-    """Check for pending semantic update flag and notify the user if set.
+    """Check for pending changes since the last extract and notify the user.
 
     Cron-safe: always returns True so cron jobs do not alarm.
-    Non-code file changes (docs, papers, images) require LLM-backed
-    re-extraction via `/graphify --update` — this function only signals
-    that the update is needed.
+
+    First checks the `needs_update` flag the watch/hook path writes for
+    non-code changes (docs, papers, images), which require LLM-backed
+    re-extraction via `/graphify --update`. If that flag is not set, this
+    also walks the corpus with the same include/exclude rules a rebuild
+    uses and diffs it against the manifest, so files created or changed
+    after the last extract are reported even without the watcher running
+    (#1765). A clean run prints an explicit up to date status, so it reads
+    differently from a run that could not check at all (no graph yet).
     """
-    flag = Path(watch_path) / _GRAPHIFY_OUT / "needs_update"
+    watch_path = Path(watch_path)
+    out = watch_path / _GRAPHIFY_OUT
+    flag = out / "needs_update"
     if flag.exists():
         print(f"[graphify check-update] Pending non-code changes in {watch_path}.")
         print("[graphify check-update] Run `/graphify --update` to apply semantic re-extraction.")
+        return True
+
+    manifest_path = out / "manifest.json"
+    if not manifest_path.is_file():
+        print(f"[graphify check-update] No existing graph in {watch_path}; run `graphify extract .` first.")
+        return True
+
+    from graphify.detect import detect_incremental
+
+    try:
+        result = detect_incremental(
+            watch_path,
+            manifest_path=str(manifest_path),
+            kind="ast",
+            extra_excludes=_read_build_excludes(out) or None,
+            gitignore=_read_build_gitignore(out),
+        )
+    except Exception as exc:
+        print(f"[graphify check-update] Could not check {watch_path}: {exc}")
+        return True
+
+    new_total = result.get("new_total", 0)
+    deleted_total = len(result.get("deleted_files", []))
+    if new_total or deleted_total:
+        print(
+            f"[graphify check-update] {new_total} new or changed and {deleted_total} deleted "
+            f"file(s) since the last extract in {watch_path}."
+        )
+        print("[graphify check-update] Run `graphify update .` to refresh the graph.")
+    else:
+        print(f"[graphify check-update] Up to date: {watch_path}")
     return True
 
 
