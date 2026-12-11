@@ -47,8 +47,11 @@ _MD_CITEABLE_EXTS = _MD_LINKABLE_EXTS | CODE_EXTENSIONS
 # skipped before this runs, so a span here is prose citing a symbol by name.
 _MD_CODE_SPAN_RE = re.compile(r'(?<!`)(`+)(?!`)(.+?)(?<!`)\1(?!`)')
 
-# A code span naming a file path (e.g. `graphify/build.py`, `setup.py`).
-_MD_FILE_SPAN_RE = re.compile(r'^([A-Za-z0-9_./\-]+\.([A-Za-z0-9]+))$')
+# A code span naming a file path (e.g. `graphify/build.py`, `setup.py`,
+# `src/über.py`, `docs/My Note.md`). Single inner spaces are allowed: a mention
+# with a space is rejected before this runs, and a document span links only a
+# file that exists in the scan root.
+_MD_FILE_SPAN_RE = re.compile(r'^((?:[\w./\-]+ )*[\w./\-]+\.([A-Za-z0-9]+))$')
 
 # The two mention grammars a code span can carry. A path-qualified mention
 # (``src/pkg/mod.py::Widget::render``) names the defining file and a

@@ -15,6 +15,8 @@ import sys
 import textwrap
 from pathlib import Path
 
+import pytest
+
 from graphify.extract import collect_files, extract
 from graphify.extractors.markdown import _code_span_mention, extract_markdown
 from graphify.markdown_resolution import _match_cited_file
@@ -1029,6 +1031,20 @@ def test_file_path_spans_reference_code_and_document_files(tmp_path):
         assert refs[key]["source_location"] == "L3"
 
 
+def test_file_path_spans_with_spaces_or_unicode_reference_their_files(tmp_path):
+    """A scanned path with a space or a non-ASCII letter links like any other (#5224)."""
+    r = _extract_rooted(tmp_path, {
+        "src/über.py": "def sample():\n    return 1\n",
+        "docs/My Note.md": "# Note\n",
+        "docs/spans.md": "# Spans\n\nSee `src/über.py` and `docs/My Note.md`.\n",
+    })
+
+    page = _node(r, "spans.md")["id"]
+    refs = _references(r)
+    assert (page, _node(r, "über.py", "über.py")["id"]) in refs
+    assert (page, _node(r, "My Note.md")["id"]) in refs
+
+
 def test_file_path_span_resolves_relative_to_the_document_first(tmp_path):
     """A span names the document's sibling before a same-named file elsewhere (#5224)."""
     r = _extract_rooted(tmp_path, {
@@ -1225,11 +1241,12 @@ def test_reference_style_use_shared_by_multiple_sections(tmp_path):
     assert (token_notes["id"], token["id"]) in refs
 
 
-def test_file_path_spans_resolve_under_a_symlinked_absolute_root(tmp_path):
+@pytest.mark.parametrize("resolve_root", [False, True], ids=["symlink-root", "resolved-root"])
+def test_file_path_spans_resolve_under_a_symlinked_absolute_root(tmp_path, resolve_root):
     """An absolute scan root reached through a symlink still links spans (#5224).
 
-    macOS temp dirs live under /var -> /private/var; the extractor sees the
-    resolved root but the document's own path.
+    macOS temp dirs live under /var -> /private/var; the extractor may see the
+    resolved root while the document keeps its symlink path.
     """
     real = tmp_path / "real"
     for rel, body in {
@@ -1242,7 +1259,8 @@ def test_file_path_spans_resolve_under_a_symlinked_absolute_root(tmp_path):
     link = tmp_path / "link"
     link.symlink_to(real, target_is_directory=True)
 
-    r = extract(collect_files(link, root=link), root=link,
+    root = link.resolve() if resolve_root else link
+    r = extract(collect_files(link, root=link), root=root,
                 cache_root=tmp_path / ".cache", parallel=False)
 
     def node(label):
