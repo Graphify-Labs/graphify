@@ -8587,6 +8587,17 @@ def _resolve_csharp_extension_calls(
     ``x.Value`` on a keyword value type can only be ``Nullable<T>.Value``
     (``char? c; c.Value.IsWs()``), so its type is T.
     """
+    if not any(
+        rc.get("lang") == "csharp"
+        and rc.get("is_member_call")
+        and rc.get("caller_nid")
+        and rc.get("callee")
+        and isinstance(rc.get("arity"), int)
+        and rc.get("receiver") != "base"
+        for result in per_file for rc in (result.get("raw_calls") or ())
+    ):
+        return
+
     def _key(label: str) -> str:
         # Case and `_` are part of a C# name (#4415); drop only the `.M()` decoration.
         return re.sub(r"\W+", "", str(label))
