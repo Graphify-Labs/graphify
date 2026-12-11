@@ -1437,6 +1437,40 @@ def _is_update_detect_populate_fix_line(line: str) -> bool:
     )
 
 
+def _is_cost_ledger_lock_fix_line(line: str) -> bool:
+    """Whether a line is part of the aider/devin cost.json writer becoming a
+    single call into record_run_cost (#5915).
+
+    cost.json had two independent writers, the CLI and this snippet, each
+    doing its own unlocked read modify write, so two runs finishing close
+    together could silently clobber each other's entry. The snippet now
+    calls `graphify.report.record_run_cost`, the function the CLI's own
+    helper delegates to, whose read modify write is serialized by a sidecar
+    lock. Sanctions both the removed inline block and the added call site.
+    """
+    s = line.strip()
+    return s in (
+        "# record_run_cost is the one writer of graphify-out/cost.json (the CLI's own",
+        "# extract path calls the same function), serialized by a sidecar lock so a",
+        "# skill run finishing close to another run cannot clobber its entry (#5915).",
+        "from graphify.report import record_run_cost",
+        "cost = record_run_cost(Path('graphify-out'), input_tok, output_tok, detect.get('total_files', 0)) or {'runs': [], 'total_input_tokens': 0, 'total_output_tokens': 0}",
+        "cost_path = Path('graphify-out/cost.json')",
+        "if cost_path.exists():",
+        "cost = json.loads(cost_path.read_text())",
+        "cost = {'runs': [], 'total_input_tokens': 0, 'total_output_tokens': 0}",
+        "cost['runs'].append({",
+        "'date': datetime.now(timezone.utc).isoformat(),",
+        "'input_tokens': input_tok,",
+        "'output_tokens': output_tok,",
+        "'files': detect.get('total_files', 0),",
+        "})",
+        "cost['total_input_tokens'] += input_tok",
+        "cost['total_output_tokens'] += output_tok",
+        "cost_path.write_text(json.dumps(cost, indent=2))",
+    )
+
+
 def _is_skip_steps_clarification_line(line: str) -> bool:
     """Whether a line is part of the #4061 fast-path clarification.
 
@@ -1571,6 +1605,7 @@ _SANCTIONED_MONOLITH_DIFFS = (
     _is_semantic_origin_stamp_fix_line,
     _is_code_only_fast_path_fix_line,
     _is_update_detect_populate_fix_line,
+    _is_cost_ledger_lock_fix_line,
     _is_skip_steps_clarification_line,
     _is_when_to_build_guidance_line,
     _is_hub_bypass_check_fix_line,
@@ -1593,7 +1628,8 @@ def monolith_roundtrip(platform: Platform) -> list[str]:
     unification, the unified frontmatter description, the chunk-cleanup rewrite
     (#1172), the four #1392 runbook fixes (directed propagation, content-only
     semantic scope, stale-cache unlink, and the zero-node/shrink-guard ordering),
-    semantic-cache source scoping (#1757), and the hub bypass check (#4426).
+    semantic-cache source scoping (#1757), the hub bypass check (#4426), and the
+    cost ledger lock fix (#5915).
 
     The comparison is a multiset diff, not a positional zip: a line whose text is
     unchanged but merely *moved* (the report-write line shifted below ``to_json``
