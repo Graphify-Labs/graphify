@@ -1,0 +1,30 @@
+"""Regression tests for `export.to_svg` handling null, non-numeric, and non-finite edge weights."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import networkx as nx
+
+from graphify.export import to_svg
+
+
+def test_to_svg_handles_null_bool_string_and_non_finite_weights(tmp_path: Path) -> None:
+    G = nx.Graph()
+    for nid in ("a", "b", "c", "d", "e", "f", "g"):
+        G.add_node(nid, label=None if nid == "a" else (123 if nid == "b" else nid))
+    G.add_edge("a", "b", weight=None, confidence=None)
+    G.add_edge("b", "c", weight="nan_str", confidence="EXTRACTED")
+    G.add_edge("c", "d", weight=True, confidence="INFERRED")
+    G.add_edge("d", "e", weight=float("nan"), confidence="EXTRACTED")
+    G.add_edge("e", "f", weight=float("inf"), confidence="EXTRACTED")
+    G.add_edge("f", "g", weight="2.5", confidence="EXTRACTED")
+
+    out = tmp_path / "graph.svg"
+    to_svg(G, {0: list(G.nodes)}, str(out), community_labels={0: None})  # type: ignore[dict-item]
+    svg = out.read_text(encoding="utf-8")
+    assert "<svg" in svg
+    assert "</svg>" in svg
+    # Caller graph edge attributes must not be mutated.
+    assert G["a"]["b"]["weight"] is None
+    assert G["b"]["c"]["weight"] == "nan_str"
