@@ -5,6 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 
 import networkx as nx
+import pytest
 
 from graphify.export import to_svg
 
@@ -32,7 +33,6 @@ def test_to_svg_handles_null_bool_string_and_non_finite_weights(tmp_path: Path) 
 
 def test_to_svg_closes_figure_when_output_parent_is_a_file(tmp_path: Path) -> None:
     import matplotlib.pyplot as plt
-    import pytest
 
     graph = nx.path_graph(["a", "b"])
     blocked_parent = tmp_path / "not-a-directory"
@@ -48,3 +48,32 @@ def test_to_svg_closes_figure_when_output_parent_is_a_file(tmp_path: Path) -> No
     finally:
         for figure_number in set(plt.get_fignums()) - existing:
             plt.close(figure_number)
+
+
+@pytest.mark.parametrize("step", ["spring_layout", "draw_networkx_nodes"])
+def test_to_svg_closes_figure_when_rendering_fails(
+    step: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import matplotlib
+    import matplotlib.pyplot as plt
+
+    matplotlib.use("Agg")
+    caller_figure = plt.figure()
+    existing = set(plt.get_fignums())
+    graph = nx.path_graph(["a", "b"])
+    output = tmp_path / "graph.svg"
+
+    def fail(*args: object, **kwargs: object) -> None:
+        raise RuntimeError("rendering failed")
+
+    monkeypatch.setattr(nx, step, fail)
+    try:
+        with pytest.raises(RuntimeError, match="rendering failed"):
+            to_svg(graph, {0: ["a", "b"]}, str(output))
+
+        assert set(plt.get_fignums()) == existing
+        assert not output.exists()
+    finally:
+        for number in set(plt.get_fignums()) - existing:
+            plt.close(number)
+        plt.close(caller_figure)
