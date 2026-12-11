@@ -161,12 +161,13 @@ def test_an_embedding_cycle_terminates(tmp_path: Path):
 @pytest.mark.parametrize("caller", ["svc/run.go", "svc/run_test.go"])
 @pytest.mark.parametrize("update", ["cli", "watch"])
 def test_an_incremental_rebuild_of_the_caller_keeps_the_promoted_call(
-    tmp_path: Path, update: str, caller: str,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, update: str, caller: str,
 ):
     """Only the caller changes. Both structs live in the unchanged file, so their
     `embeds` edges and field names must come back from graph.json: the promoted
     call still resolves and the hiding field still hides, as in a full build.
     A `_test.go` caller keeps its own copy of the struct's node, without them."""
+    monkeypatch.delenv("GRAPHIFY_OUT", raising=False)
     project = tmp_path / "proj"
     files = {
         "svc/types.go": (BASE + "\ntype S struct{ Base }\n"
@@ -192,10 +193,13 @@ def test_an_incremental_rebuild_of_the_caller_keeps_the_promoted_call(
     assert full == [("svc_s_run", "svc_base_log")]  # Hider's Log field hides Base.Log
     changed = project / caller
     changed.write_text(files[caller] + "// edited\n", encoding="utf-8")
-    if update == "cli":
-        after = subprocess.run(command, env=env, cwd=tmp_path, text=True, capture_output=True)
-        assert after.returncode == 0, after.stdout + after.stderr
-    else:
-        from graphify.watch import _rebuild_code
-        assert _rebuild_code(project, changed_paths=[changed], no_cluster=True, acquire_lock=False)
+    if update == "watch":
+        # In its own process: graphify.paths reads GRAPHIFY_OUT once, on import.
+        command = [sys.executable, "-c", (
+            "import sys; from pathlib import Path; from graphify.watch import _rebuild_code; "
+            "sys.exit(not _rebuild_code(Path(sys.argv[1]), changed_paths=[Path(sys.argv[2])], "
+            "no_cluster=True, acquire_lock=False))"
+        ), str(project), str(changed)]
+    after = subprocess.run(command, env=env, cwd=tmp_path, text=True, capture_output=True)
+    assert after.returncode == 0, after.stdout + after.stderr
     assert calls() == full
