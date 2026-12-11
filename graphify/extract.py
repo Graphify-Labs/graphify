@@ -171,6 +171,7 @@ from graphify.extractors.resolution import (  # noqa: E402,F401
     _cpp_exact_includes,
     _cpp_include_path,
     _fold_go_types_into_context,
+    _python_under_type_checking,
     _merge_go_package_types,
     _node_disambiguation_source_key,
     _package_entry_candidates,
@@ -947,33 +948,6 @@ def _missing_relative_module_name(attempted: Path, root: Path, raw: str) -> str:
     if parts and parts[-1] == "__init__":
         parts.pop()
     return ".".join(parts) if parts else f"ref:{raw}"
-
-
-def _python_under_type_checking(node, source: bytes) -> bool:
-    """True when ``node`` sits in the body of an ``if TYPE_CHECKING:`` block.
-
-    Matches ``TYPE_CHECKING`` and ``<module>.TYPE_CHECKING`` (``typing.``,
-    ``t.``, ``typing_extensions.``). Only the guarded body counts: the
-    ``else:`` branch of the same ``if`` runs at import time, and so does the
-    body of ``if not TYPE_CHECKING:``.
-    """
-    child, parent = node, node.parent
-    while parent is not None:
-        if (
-            parent.type in ("if_statement", "elif_clause")
-            and parent.child_by_field_name("consequence") == child
-        ):
-            cond = parent.child_by_field_name("condition")
-            if cond is not None and cond.type == "attribute":
-                cond = cond.child_by_field_name("attribute")
-            if (
-                cond is not None
-                and cond.type == "identifier"
-                and _read_text(cond, source) == "TYPE_CHECKING"
-            ):
-                return True
-        child, parent = parent, parent.parent
-    return False
 
 
 def _import_python(
@@ -7217,10 +7191,11 @@ def _resolve_python_member_calls(
                 children = contains_exact.get((mods[0], callee), [])
             reexported = reexports_by_filenode.get(mods[0], {}).get(callee)
             if reexported:
-                # The package's __init__.py leaves exactly this name bound to an
-                # import. That beats its own definitions: one of the same name sits
-                # above the import, and any other matched only by the folded key
-                # (`pkg.engine()` is not the package's own `class Engine`).
+                # Recorded only when __init__.py leaves exactly this name bound to the
+                # import (see _python_import_stays_bound). That beats its own
+                # definitions: one of the same name was rebound by the import, and any
+                # other matched only by the folded key (`pkg.engine()` is not the
+                # package's own `class Engine`).
                 children = sorted(t for t in reexported if t in node_by_id)
             if len(children) != 1:  # absent or ambiguous callable -> bail
                 continue

@@ -93,17 +93,32 @@ def test_an_exact_reexport_beats_a_definition_differing_only_in_case(tmp_path: P
         ("Engine", "__init__.py")]
 
 
+_DEF = "def helper():\n    return 0\n"
+_IMPORT = "from .core import helper\n"
+_TYPING = "from typing import TYPE_CHECKING\n\n"
+
+
 @pytest.mark.parametrize(("init", "expected"), [
-    ("def helper():\n    return 0\n\n\nfrom .core import helper\n", "core.py"),
-    ("from .core import helper\n\n\ndef helper():\n    return 0\n", "__init__.py"),
-    # The import is the fast path and the definition its fallback: keep the definition.
-    ("try:\n    from .core import helper\nexcept ImportError:\n    def helper():\n        return 0\n", "__init__.py"),
+    (_DEF + "\n\n" + _IMPORT, ["core.py"]),
+    (_IMPORT + "\n\n" + _DEF, ["__init__.py"]),
+    # The `except` definition is the fallback for a failed import, not a rebinding.
+    ("try:\n    " + _IMPORT + "except ImportError:\n    def helper():\n        return 0\n", ["core.py"]),
+    (_DEF + "\n\ntry:\n    " + _IMPORT + "except ImportError:\n    pass\n", ["core.py"]),
+    # An import for type checkers never runs, so it neither binds nor rebinds.
+    (_TYPING + "if TYPE_CHECKING:\n    " + _IMPORT, []),
+    (_TYPING + "\n" + _DEF + "\n\nif TYPE_CHECKING:\n    " + _IMPORT, ["__init__.py"]),
+    # ...while its `else` branch does.
+    (_TYPING + "if TYPE_CHECKING:\n    helper = None\nelse:\n    " + _IMPORT, ["core.py"]),
+    # A class body is its own namespace.
+    ("class Box:\n    " + _IMPORT, []),
 ])
-def test_a_name_both_defined_and_imported_resolves_to_the_last_binding(
-    tmp_path: Path, init: str, expected: str,
+def test_a_name_resolves_to_what_the_package_leaves_it_bound_to(
+    tmp_path: Path, init: str, expected: list[str],
 ):
-    main = "import pkg\n\n\ndef go():\n    return pkg.helper()\n"
-    assert _calls(tmp_path, init, main) == [("helper()", expected)]
+    # `pkg.load()` is the control: go()'s other call through the package resolves.
+    main = "import pkg\n\n\ndef go():\n    pkg.load()\n    return pkg.helper()\n"
+    calls = _calls(tmp_path, init + "\n\ndef load():\n    return 2\n", main)
+    assert calls == sorted([("helper()", f) for f in expected] + [("load()", "__init__.py")])
 
 
 def test_a_function_local_import_in_init_is_not_a_reexport(tmp_path: Path):

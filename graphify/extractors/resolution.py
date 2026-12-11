@@ -1965,20 +1965,6 @@ def _apply_symbol_resolution_facts(
                     edge["target_file"] = str(path_by_resolved.get(origin[0], origin[0]))
             break
 
-    # Where each package __init__.py defines its own module-level names.
-    init_ids = {source_file_id.get(_resolve_cached(path)) for path in paths if path.stem == "__init__"}
-    init_children = {
-        str(edge.get("target")): str(edge.get("source")) for edge in edges
-        if edge.get("relation") == "contains" and edge.get("source") in init_ids
-    }
-    init_definition_lines: dict[tuple[str, str], int] = {}
-    for node in nodes:
-        init_id = init_children.get(str(node.get("id")))
-        line_match = re.match(r"L(\d+)", str(node.get("source_location") or ""))
-        if init_id is not None and line_match:
-            name = str(node.get("label", "")).strip("()")
-            init_definition_lines[(init_id, name)] = int(line_match.group(1))
-
     for import_fact in facts.imports:
         source_id = source_file_id.get(_resolve_cached(import_fact.file_path))
         if source_id is None:
@@ -1990,17 +1976,6 @@ def _apply_symbol_resolution_facts(
         target_id = symbol_nodes.get((origin_path, origin_symbol))
         if target_id is None:
             continue
-        # A module-level import in a package __init__.py re-exports its local
-        # name, the same rule the Python fact collector applies to exports. A
-        # definition of that name further down rebinds it, so it re-exports nothing.
-        reexport_name = (
-            import_fact.local_name
-            if import_fact.scope_id is None
-            and import_fact.file_path.stem == "__init__"
-            and effective_suffix(import_fact.file_path) in (".py", ".pyi")
-            and init_definition_lines.get((source_id, import_fact.local_name), 0) < import_fact.line
-            else None
-        )
         add_edge(
             source_id,
             target_id,
@@ -2008,7 +1983,7 @@ def _apply_symbol_resolution_facts(
             "import",
             import_fact.line,
             import_fact.file_path,
-            python_reexport_name=reexport_name,
+            python_reexport_name=import_fact.local_name if import_fact.python_reexport else None,
         )
 
     if raw_calls and any(
@@ -4002,6 +3977,74 @@ def _extend_symbol_resolution_facts(
     facts.js_module_function_lines.update(per_file.js_module_function_lines)
 
 
+def _python_under_type_checking(node, source: bytes) -> bool:
+    """True when ``node`` sits in the body of an ``if TYPE_CHECKING:`` block.
+
+    Matches ``TYPE_CHECKING`` and ``<module>.TYPE_CHECKING`` (``typing.``,
+    ``t.``, ``typing_extensions.``). Only the guarded body counts: the
+    ``else:`` branch of the same ``if`` runs at import time, and so does the
+    body of ``if not TYPE_CHECKING:``.
+    """
+    child, parent = node, node.parent
+    while parent is not None:
+        if (
+            parent.type in ("if_statement", "elif_clause")
+            and parent.child_by_field_name("consequence") == child
+        ):
+            cond = parent.child_by_field_name("condition")
+            if cond is not None and cond.type == "attribute":
+                cond = cond.child_by_field_name("attribute")
+            if (
+                cond is not None
+                and cond.type == "identifier"
+                and _read_text(cond, source) == "TYPE_CHECKING"
+            ):
+                return True
+        child, parent = parent, parent.parent
+    return False
+
+
+def _python_module_definitions(root_node, source: bytes) -> dict[str, list]:
+    """Module-level ``def``/``class`` nodes by name, those in ``if``/``try`` blocks included."""
+    found: dict[str, list] = {}
+    stack = [root_node]
+    while stack:
+        node = stack.pop()
+        if node.type in ("function_definition", "class_definition"):
+            name_node = node.child_by_field_name("name")
+            if name_node is not None:
+                found.setdefault(_read_text(name_node, source), []).append(node)
+            continue
+        stack.extend(node.children)
+    return found
+
+
+def _python_import_stays_bound(node, name: str, source: bytes, definitions: dict[str, list]) -> bool:
+    """True when import ``node`` is what leaves ``name`` bound once the module has run.
+
+    Not for an import local to a function or class, nor one under ``TYPE_CHECKING``,
+    which never runs. A later definition of the name rebinds it, except in an
+    ``except`` clause of the import's own ``try``: that is the fallback for when the
+    import fails.
+    """
+    if _python_under_type_checking(node, source):
+        return False
+    fallbacks: list[tuple[int, int]] = []
+    scope = node.parent
+    while scope is not None:
+        if scope.type in ("function_definition", "class_definition"):
+            return False
+        if scope.type == "try_statement":
+            fallbacks.extend((c.start_byte, c.end_byte) for c in scope.children
+                             if c.type in ("except_clause", "except_group_clause"))
+        scope = scope.parent
+    return not any(
+        definition.start_byte > node.start_byte
+        and not any(start <= definition.start_byte < end for start, end in fallbacks)
+        for definition in definitions.get(name, ())
+    )
+
+
 def _collect_python_facts_for_path(
     path: Path,
     root: Path,
@@ -4031,6 +4074,7 @@ def _collect_python_facts_for_path(
             if node.type == "import_from_statement":
                 import_scope_by_node_id[node.id] = scope_source_id
 
+    module_definitions = _python_module_definitions(root_node, source) if path.stem == "__init__" else {}
     for node in _walk_python_tree(root_node):
         imported_pairs: list[tuple[str, str]] = []
         if node.type in ("import_statement", "import_from_statement"):
@@ -4106,6 +4150,8 @@ def _collect_python_facts_for_path(
                 _SymbolImportFact(
                     path, local_name, target_path, imported_name, line,
                     import_scope_by_node_id.get(node.id),
+                    python_reexport=path.stem == "__init__"
+                    and _python_import_stays_bound(node, local_name, source, module_definitions),
                 )
             )
             if path.stem == "__init__" and not _python_import_in_function(node):
