@@ -27,24 +27,25 @@ def test_rebuild_prunes_stale_intermediates_from_moved_repo(tmp_path: Path, caps
     out = repo / "graphify-out"
     out.mkdir()
 
+    old_root = tmp_path / "old_location" / "repo"
     (out / ".graphify_detect.json").write_text(
-        json.dumps({"files": {"code": ["/old/location/repo/app.py"]}, "total_files": 1}),
+        json.dumps({"files": {"code": [str(old_root / "app.py")]}, "total_files": 1}),
         encoding="utf-8",
     )
     (out / ".graphify_incremental.json").write_text(
-        json.dumps({"new_files": {"code": ["/old/location/repo/app.py"]}, "deleted_files": []}),
+        json.dumps({"new_files": {"code": [str(old_root / "app.py")]}, "deleted_files": []}),
         encoding="utf-8",
     )
     (out / ".graphify_ast.json").write_text(
-        json.dumps({"nodes": [{"id": "app", "label": "app.py", "source_file": "C:\\old\\repo\\app.py"}], "edges": []}),
+        json.dumps({"nodes": [{"id": "app", "label": "app.py", "source_file": str(old_root / "app.py")}], "edges": []}),
         encoding="utf-8",
     )
     (out / ".graphify_chunk_0.json").write_text(
-        json.dumps({"nodes": [{"id": "n1", "source_file": "/old/location/repo/doc.md"}], "edges": []}),
+        json.dumps({"nodes": [{"id": "n1", "source_file": str(old_root / "doc.md")}], "edges": []}),
         encoding="utf-8",
     )
     (out / ".graphify_uncached.txt").write_text(
-        "C:\\old\\location\\repo\\docs\\guide.md\n",
+        f"{old_root / 'docs' / 'guide.md'}\n",
         encoding="utf-8",
     )
     # Persistent community labels file must stay untouched.
@@ -75,7 +76,7 @@ def test_rebuild_prunes_stale_intermediates_even_on_unchanged_fast_path(tmp_path
     out = repo / "graphify-out"
     stale = out / ".graphify_detect.json"
     stale.write_text(
-        json.dumps({"files": {"code": ["/other/checkout/app.py"]}}),
+        json.dumps({"files": {"code": [str(tmp_path / "other" / "checkout" / "app.py")]}}),
         encoding="utf-8",
     )
 
@@ -187,7 +188,7 @@ def test_prune_removes_stale_bare_transcript_list(tmp_path: Path) -> None:
     out = repo / "graphify-out"
     out.mkdir()
     stale = out / ".graphify_transcripts.json"
-    stale.write_text(json.dumps(["/old/location/repo/talk.txt"]), encoding="utf-8")
+    stale.write_text(json.dumps([str(tmp_path / "old_location" / "repo" / "talk.txt")]), encoding="utf-8")
     fresh = out / ".graphify_detect.json"
     fresh.write_text(json.dumps({"files": {"code": [str(repo / "app.py")]}}), encoding="utf-8")
 
@@ -246,4 +247,46 @@ def test_prune_allows_paths_inside_external_graphify_out(tmp_path: Path) -> None
     )
 
     assert _prune_stale_intermediates(external_out, repo.resolve(), watch_path=repo) == []
+    assert sidecar.exists()
+
+
+def test_prune_preserves_uncheckable_windows_paths_on_posix(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setattr(os, "name", "posix")
+    repo = _make_repo(tmp_path)
+    out = repo / "graphify-out"
+    out.mkdir()
+
+    win_detect = out / ".graphify_detect.json"
+    win_detect.write_text(
+        json.dumps({"files": {"code": ["C:\\Users\\dev\\repo\\app.py"]}}),
+        encoding="utf-8",
+    )
+    win_unc = out / ".graphify_ast.json"
+    win_unc.write_text(
+        json.dumps({"nodes": [{"id": "n1", "source_file": "\\\\fileserver\\share\\repo\\app.py"}]}),
+        encoding="utf-8",
+    )
+
+    assert _prune_stale_intermediates(out, repo.resolve(), watch_path=repo) == []
+    assert win_detect.exists()
+    assert win_unc.exists()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX double-slash path semantics")
+def test_prune_preserves_existing_double_slash_posix_path(tmp_path: Path) -> None:
+    repo = _make_repo(tmp_path)
+    out = repo / "graphify-out"
+    out.mkdir()
+    external_file = tmp_path / "external_doc.txt"
+    external_file.write_text("hello\n", encoding="utf-8")
+
+    double_slash = "/" + str(external_file)
+    assert double_slash.startswith("//")
+    assert Path(double_slash).exists()
+    assert _norm_abs_for_root_check(double_slash)[1] is False
+
+    sidecar = out / ".graphify_transcripts.json"
+    sidecar.write_text(json.dumps([double_slash]), encoding="utf-8")
+
+    assert _prune_stale_intermediates(out, repo.resolve(), watch_path=repo) == []
     assert sidecar.exists()

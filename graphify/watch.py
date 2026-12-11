@@ -3134,11 +3134,11 @@ def _norm_abs_for_root_check(raw: str) -> tuple[str, bool]:
         if rest == "/":
             return f"{drive}/", True
         return f"{drive}{rest.lower()}", True
-    if raw.startswith("\\\\") or raw.startswith("//"):
+    if raw.startswith("\\\\"):
         stripped = raw.replace("\\", "/").lstrip("/")
         norm = posixpath.normpath("/" + stripped).lower()
         return f"//{norm.lstrip('/')}", True
-    return posixpath.normpath(raw.replace("\\", "/")), False
+    return posixpath.normpath("/" + raw.replace("\\", "/").lstrip("/")), False
 
 
 def _is_foreign_abs_path(
@@ -3159,11 +3159,11 @@ def _is_foreign_abs_path(
 
 
 def _foreign_path_exists_on_host(raw: str) -> bool:
-    """Return True when a foreign absolute path exists on this host (or cannot be stat'd)."""
+    """Return True when a foreign absolute path exists on this host or cannot be checked here."""
     s = raw.strip()
     _, is_win = _norm_abs_for_root_check(s)
     if is_win != (os.name == "nt"):
-        return False
+        return True
     try:
         return Path(s).exists()
     except OSError:
