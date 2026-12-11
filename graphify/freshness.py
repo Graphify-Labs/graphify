@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -14,8 +15,11 @@ FRESHNESS_FILENAME = ".graphify_freshness.json"
 _GIT_TIMEOUT_SECONDS = 5
 
 
-def _run_git(args: list[str], cwd: Path) -> bytes | None:
-    """Run a git command safely without shell interpolation, returning stdout bytes or None."""
+def _run_git(args: list[str], cwd: Path) -> tuple[int | None, bytes]:
+    """Run a git command safely without shell interpolation, returning ``(returncode, stdout)``.
+
+    ``returncode`` is ``None`` when git cannot be executed or times out.
+    """
     try:
         res = subprocess.run(
             ["git", *args],
@@ -25,10 +29,8 @@ def _run_git(args: list[str], cwd: Path) -> bytes | None:
             check=False,
         )
     except (OSError, subprocess.SubprocessError):
-        return None
-    if res.returncode != 0:
-        return None
-    return res.stdout
+        return None, b""
+    return res.returncode, res.stdout
 
 
 def _resolve_repo_root(graph_path: Path, repo_root: Path | None = None) -> Path | None:
@@ -52,82 +54,115 @@ def _resolve_repo_root(graph_path: Path, repo_root: Path | None = None) -> Path 
     return out_dir if out_dir.exists() else None
 
 
-def _exclude_pathspecs(git_root: Path, graph_out_dir: Path | None) -> list[str]:
-    """Build git pathspecs excluding graphify-out (and custom out dir if inside git_root)."""
+def _exclude_pathspecs(
+    git_root: Path,
+    graph_out_dir: Path | None,
+    graph_filename: str | None = None,
+) -> list[str]:
+    """Build git pathspecs excluding graphify-out (and root-level graph/freshness files)."""
     excludes = {":(exclude)graphify-out"}
     if graph_out_dir is not None:
         try:
             rel = graph_out_dir.resolve().relative_to(git_root.resolve()).as_posix()
-            if rel and rel != ".":
+            if rel == ".":
+                excludes.add(f":(exclude){FRESHNESS_FILENAME}")
+                if graph_filename:
+                    excludes.add(f":(exclude){graph_filename}")
+            elif rel:
                 excludes.add(f":(exclude){rel}")
         except ValueError:
             pass
     return sorted(excludes)
 
 
-def _hash_untracked_files(git_root: Path, paths: list[str]) -> str:
-    """Compute a deterministic SHA-256 digest over untracked file paths and contents."""
+def _hash_untracked_files(git_root: Path, raw_paths: list[bytes]) -> str:
+    """Compute a deterministic SHA-256 digest over untracked file names and stat metadata."""
     digest = hashlib.sha256()
-    for rel_path in sorted(paths):
-        digest.update(rel_path.encode("utf-8", errors="replace"))
+    for raw_path in sorted(raw_paths):
+        digest.update(raw_path)
         digest.update(b"\0")
-        file_path = git_root / rel_path
+        file_path = git_root / os.fsdecode(raw_path)
         try:
-            if file_path.is_file():
-                digest.update(file_path.read_bytes())
+            st = os.stat(file_path)
+            digest.update(f"{st.st_size}:{st.st_mtime_ns}".encode("ascii"))
         except OSError:
-            digest.update(b"<unreadable>")
+            digest.update(b"<missing>")
         digest.update(b"\0")
     return digest.hexdigest()
+
+
+def _compute_git_freshness_state(
+    repo_root: Path,
+    *,
+    graph_out_dir: Path | None = None,
+    graph_filename: str | None = None,
+) -> tuple[str, dict[str, str] | None, str | None]:
+    """Compute git freshness state: ``(status, key, error_reason)``.
+
+    ``status`` is one of ``"ok"``, ``"not_git"``, or ``"unavailable"``.
+    """
+    rc, top_bytes = _run_git(["rev-parse", "--show-toplevel"], cwd=repo_root)
+    if rc is None:
+        return "unavailable", None, "git command failed or timed out"
+    if rc != 0:
+        return "not_git", None, None
+    git_root = Path(os.fsdecode(top_bytes).strip()).resolve()
+    if not git_root.exists():
+        return "not_git", None, None
+
+    head_rc, head_bytes = _run_git(["rev-parse", "--verify", "HEAD"], cwd=git_root)
+    if head_rc is None:
+        return "unavailable", None, "git rev-parse HEAD timed out or failed"
+    head = head_bytes.decode("utf-8", errors="replace").strip() if head_rc == 0 else ""
+
+    excludes = _exclude_pathspecs(git_root, graph_out_dir, graph_filename=graph_filename)
+    if head:
+        diff_rc, diff_bytes = _run_git(["diff", "HEAD", "--", ".", *excludes], cwd=git_root)
+        if diff_rc != 0:
+            return "unavailable", None, "git diff HEAD timed out or failed"
+        diff_hash = hashlib.sha256(diff_bytes).hexdigest()
+    else:
+        # Unborn HEAD (fresh `git init` with no commits yet): hash both staged and unstaged diffs.
+        cached_rc, cached_bytes = _run_git(["diff", "--cached", "--", ".", *excludes], cwd=git_root)
+        work_rc, work_bytes = _run_git(["diff", "--", ".", *excludes], cwd=git_root)
+        if cached_rc != 0 or work_rc != 0:
+            return "unavailable", None, "git diff timed out or failed"
+        diff_hash = hashlib.sha256(cached_bytes + b"\0" + work_bytes).hexdigest()
+
+    ut_rc, untracked_bytes = _run_git(
+        ["ls-files", "--others", "--exclude-standard", "-z", "--", ".", *excludes],
+        cwd=git_root,
+    )
+    if ut_rc != 0:
+        return "unavailable", None, "git ls-files timed out or failed"
+    untracked_raw = [p for p in untracked_bytes.split(b"\0") if p]
+    untracked_hash = _hash_untracked_files(git_root, untracked_raw)
+
+    return (
+        "ok",
+        {
+            "git_root": str(git_root),
+            "head": head,
+            "diff_hash": diff_hash,
+            "untracked_hash": untracked_hash,
+        },
+        None,
+    )
 
 
 def compute_git_freshness_key(
     repo_root: Path,
     *,
     graph_out_dir: Path | None = None,
+    graph_filename: str | None = None,
 ) -> dict[str, str] | None:
-    """Compute the current git freshness key for ``repo_root``, or None outside git."""
-    top_bytes = _run_git(["rev-parse", "--show-toplevel"], cwd=repo_root)
-    if top_bytes is None:
-        return None
-    git_root = Path(top_bytes.decode("utf-8", errors="replace").strip()).resolve()
-    if not git_root.exists():
-        return None
-
-    head_bytes = _run_git(["rev-parse", "--verify", "HEAD"], cwd=git_root)
-    head = head_bytes.decode("utf-8", errors="replace").strip() if head_bytes is not None else ""
-
-    excludes = _exclude_pathspecs(git_root, graph_out_dir)
-    if head:
-        diff_bytes = _run_git(["diff", "HEAD", "--", ".", *excludes], cwd=git_root)
-        if diff_bytes is None:
-            return None
-        # Also include staged changes against HEAD (`git diff HEAD` covers both staged & unstaged).
-        diff_hash = hashlib.sha256(diff_bytes).hexdigest()
-    else:
-        # Unborn HEAD (fresh `git init` with no commits yet): hash index diff if any.
-        diff_bytes = _run_git(["diff", "--cached", "--", ".", *excludes], cwd=git_root)
-        diff_hash = hashlib.sha256(diff_bytes or b"").hexdigest()
-
-    untracked_bytes = _run_git(
-        ["ls-files", "--others", "--exclude-standard", "-z", "--", ".", *excludes],
-        cwd=git_root,
+    """Compute the current git freshness key for ``repo_root``, or None if not git/unavailable."""
+    status, key, _ = _compute_git_freshness_state(
+        repo_root,
+        graph_out_dir=graph_out_dir,
+        graph_filename=graph_filename,
     )
-    if untracked_bytes is None:
-        return None
-    untracked_paths = [
-        p.decode("utf-8", errors="replace")
-        for p in untracked_bytes.split(b"\0")
-        if p
-    ]
-    untracked_hash = _hash_untracked_files(git_root, untracked_paths)
-
-    return {
-        "git_root": str(git_root),
-        "head": head,
-        "diff_hash": diff_hash,
-        "untracked_hash": untracked_hash,
-    }
+    return key if status == "ok" else None
 
 
 def write_freshness_key(graph_path: Path, repo_root: Path | None = None) -> None:
@@ -136,34 +171,49 @@ def write_freshness_key(graph_path: Path, repo_root: Path | None = None) -> None
     root = _resolve_repo_root(gp, repo_root=repo_root)
     if root is None:
         return
-    key = compute_git_freshness_key(root, graph_out_dir=gp.parent)
-    if key is None:
+    status, key, _ = _compute_git_freshness_state(
+        root,
+        graph_out_dir=gp.parent,
+        graph_filename=gp.name,
+    )
+    if status != "ok" or key is None:
         return
     key["repo_root"] = str(root)
     write_json_atomic(gp.parent / FRESHNESS_FILENAME, key, ensure_ascii=False)
 
 
-def check_code_drift(graph_path: Path) -> tuple[bool, str | None]:
-    """Return ``(drifted, reason)`` comparing stored freshness key against current git state."""
+def _check_code_drift_detailed(graph_path: Path) -> tuple[str, str | None, Path | None]:
+    """Return ``(status, reason, resolved_root)`` for ``graph_path``.
+
+    ``status`` is one of ``"clean"``, ``"drifted"``, or ``"unavailable"``.
+    """
     gp = graph_path.resolve()
     key_path = gp.parent / FRESHNESS_FILENAME
     if not key_path.is_file():
-        return False, None
+        return "clean", None, None
     try:
         stored = json.loads(key_path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError):
-        return False, None
+        return "clean", None, None
     if not isinstance(stored, dict):
-        return False, None
+        return "clean", None, None
 
     raw_root = stored.get("repo_root") or stored.get("git_root")
-    root = Path(raw_root) if isinstance(raw_root, str) and raw_root else _resolve_repo_root(gp)
+    root = Path(raw_root) if isinstance(raw_root, str) and raw_root else None
     if root is None or not root.exists():
-        return False, None
+        root = _resolve_repo_root(gp)
+    if root is None or not root.exists():
+        return "unavailable", "repository root not found", None
 
-    current = compute_git_freshness_key(root, graph_out_dir=gp.parent)
-    if current is None:
-        return False, None
+    status, current, err_reason = _compute_git_freshness_state(
+        root,
+        graph_out_dir=gp.parent,
+        graph_filename=gp.name,
+    )
+    if status == "not_git":
+        return "clean", None, root
+    if status == "unavailable" or current is None:
+        return "unavailable", err_reason or "git freshness check unavailable", root
 
     reasons: list[str] = []
     if current["head"] != stored.get("head", ""):
@@ -173,27 +223,45 @@ def check_code_drift(graph_path: Path) -> tuple[bool, str | None]:
     if current["untracked_hash"] != stored.get("untracked_hash", ""):
         reasons.append("untracked files changed")
     if not reasons:
-        return False, None
-    return True, ", ".join(reasons)
+        return "clean", None, root
+    return "drifted", ", ".join(reasons), root
+
+
+def check_code_drift(graph_path: Path) -> tuple[bool, str | None]:
+    """Return ``(drifted, reason)`` comparing stored freshness key against current git state."""
+    status, reason, _ = _check_code_drift_detailed(graph_path)
+    return (status == "drifted"), (reason if status == "drifted" else None)
 
 
 def handle_read_freshness(graph_path: Path, *, refresh: bool = False) -> None:
     """Warn on stderr or run an incremental code-only rebuild when code has drifted."""
-    drifted, reason = check_code_drift(graph_path)
-    if not drifted:
+    status, reason, root = _check_code_drift_detailed(graph_path)
+    if status == "clean":
+        return
+    if status == "unavailable":
+        print(
+            f"warning: unable to verify code drift ({reason}); "
+            "run `graphify update .` or pass --refresh if code changed",
+            file=sys.stderr,
+        )
         return
     if refresh:
-        root = _resolve_repo_root(graph_path)
-        if root is not None:
+        rebuild_root = root if root is not None else _resolve_repo_root(graph_path)
+        if rebuild_root is not None:
             from graphify.watch import _rebuild_code
 
-            _rebuild_code(
-                root,
+            ok = _rebuild_code(
+                rebuild_root,
                 incremental=True,
                 force=False,
                 no_cluster=False,
                 block_on_lock=True,
             )
+            if not ok:
+                print(
+                    "warning: --refresh failed; using existing graph (may be stale)",
+                    file=sys.stderr,
+                )
             return
     print(
         f"warning: code has drifted since last graph build ({reason}); "

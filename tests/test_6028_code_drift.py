@@ -171,3 +171,148 @@ def test_refresh_invokes_incremental_rebuild(
     assert called[0] == (tmp_path.resolve(), True, True)
     assert "code has drifted" not in captured.err
     assert check_code_drift(gp) == (False, None)
+
+
+def test_root_output_dir_excludes_graph_and_freshness_file(tmp_path: Path) -> None:
+    _init_git_repo(tmp_path)
+    G = nx.DiGraph()
+    G.add_node("n1", label="greet", source_file="app.py", file_type="code")
+    gp = tmp_path / "graph.json"
+    assert to_json(G, {0: ["n1"]}, str(gp), force=True)
+    assert (tmp_path / FRESHNESS_FILENAME).is_file()
+    assert check_code_drift(gp) == (False, None)
+
+
+def test_refresh_uses_saved_repo_root_when_no_marker(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    src = _init_git_repo(repo)
+    custom_out = tmp_path / "custom_out"
+    custom_out.mkdir()
+    gp = custom_out / "graph.json"
+
+    G = nx.DiGraph()
+    G.add_node("n1", label="greet", source_file="app.py", file_type="code")
+    assert to_json(G, {0: ["n1"]}, str(gp), force=True)
+    # Write freshness key anchored to `repo` explicitly, with no `.graphify_root` file.
+    from graphify.freshness import write_freshness_key
+    write_freshness_key(gp, repo_root=repo)
+    assert not (custom_out / ".graphify_root").exists()
+
+    src.write_text("def greet():\n    return 'changed'\n", encoding="utf-8")
+
+    seen_roots: list[Path] = []
+
+    def _fake_rebuild(watch_path: Path, **kwargs) -> bool:
+        seen_roots.append(watch_path.resolve())
+        return True
+
+    import graphify.watch as watch_mod
+    monkeypatch.setattr(watch_mod, "_rebuild_code", _fake_rebuild)
+    handle_read_freshness(gp, refresh=True)
+    assert seen_roots == [repo.resolve()]
+
+
+def test_git_timeout_warns_unavailable_on_stderr(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    _init_git_repo(tmp_path)
+    gp = _build_sample_graph(tmp_path)
+
+    import graphify.freshness as freshness_mod
+    real_run_git = freshness_mod._run_git
+
+    def _timeout_on_diff(args: list[str], cwd: Path):
+        if args and args[0] == "diff":
+            return None, b""
+        return real_run_git(args, cwd)
+
+    monkeypatch.setattr(freshness_mod, "_run_git", _timeout_on_diff)
+    handle_read_freshness(gp, refresh=False)
+    captured = capsys.readouterr()
+    assert "unable to verify code drift" in captured.err
+
+
+def test_moved_repo_falls_back_to_resolve_repo_root(tmp_path: Path) -> None:
+    import json
+    src = _init_git_repo(tmp_path)
+    gp = _build_sample_graph(tmp_path)
+
+    key_path = gp.parent / FRESHNESS_FILENAME
+    data = json.loads(key_path.read_text(encoding="utf-8"))
+    data["repo_root"] = str(tmp_path / "deleted_old_location")
+    key_path.write_text(json.dumps(data), encoding="utf-8")
+
+    src.write_text("def greet():\n    return 'moved'\n", encoding="utf-8")
+    drifted, reason = check_code_drift(gp)
+    assert drifted is True
+    assert reason is not None and "uncommitted edits" in reason
+
+
+def test_staging_dotfile_does_not_overwrite_freshness_key(tmp_path: Path) -> None:
+    src = _init_git_repo(tmp_path)
+    gp = _build_sample_graph(tmp_path)
+    key_before = (gp.parent / FRESHNESS_FILENAME).read_text(encoding="utf-8")
+
+    src.write_text("def greet():\n    return 'staged'\n", encoding="utf-8")
+    G = nx.DiGraph()
+    G.add_node("n1", label="greet", source_file="app.py", file_type="code")
+    staging = gp.parent / ".graph.tmp.json"
+    assert to_json(G, {0: ["n1"]}, str(staging), force=True)
+
+    assert (gp.parent / FRESHNESS_FILENAME).read_text(encoding="utf-8") == key_before
+    drifted, _ = check_code_drift(gp)
+    assert drifted is True
+
+
+def test_refresh_failure_warns_on_stderr(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    src = _init_git_repo(tmp_path)
+    gp = _build_sample_graph(tmp_path)
+    src.write_text("def greet():\n    return 'fail'\n", encoding="utf-8")
+
+    import graphify.watch as watch_mod
+    monkeypatch.setattr(watch_mod, "_rebuild_code", lambda *a, **kw: False)
+    handle_read_freshness(gp, refresh=True)
+    captured = capsys.readouterr()
+    assert "--refresh failed" in captured.err
+
+
+def test_unborn_head_detects_unstaged_worktree_edits(tmp_path: Path) -> None:
+    _git(tmp_path, "init")
+    src = tmp_path / "app.py"
+    src.write_text("def f():\n    return 1\n", encoding="utf-8")
+    _git(tmp_path, "add", "app.py")
+
+    gp = _build_sample_graph(tmp_path)
+    assert check_code_drift(gp) == (False, None)
+
+    src.write_text("def f():\n    return 2\n", encoding="utf-8")
+    drifted, reason = check_code_drift(gp)
+    assert drifted is True
+    assert reason is not None and "uncommitted edits" in reason
+
+
+def test_export_warns_on_freshness_write_failure(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    _init_git_repo(tmp_path)
+    import graphify.freshness as freshness_mod
+    monkeypatch.setattr(
+        freshness_mod,
+        "write_freshness_key",
+        lambda *_a, **_kw: (_ for _ in ()).throw(OSError("disk full")),
+    )
+    _build_sample_graph(tmp_path)
+    captured = capsys.readouterr()
+    assert "failed to write freshness key" in captured.err
