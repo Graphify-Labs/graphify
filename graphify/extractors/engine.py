@@ -105,6 +105,16 @@ _PYTHON_DECORATOR_NOISE = frozenset({
     "final", "no_type_check", "runtime_checkable", "dataclass",
 })
 
+# The annotations `java.lang` declares (`@Override`, `@Deprecated`, ...) are
+# compiler markers every Java file sees without an import. Left unresolved, each
+# is a sourceless stub that every overriding method in the corpus points at
+# (#5920); `_drop_java_lang_annotation_stubs` removes those once resolution has
+# run, so a project annotation of the same name that resolved keeps its edge.
+_JAVA_ANNOTATION_NOISE = frozenset({
+    "Override", "Deprecated", "SuppressWarnings", "FunctionalInterface",
+    "SafeVarargs",
+})
+
 # `@x.setter` / `@x.getter` / `@x.deleter` are the property-descriptor protocol,
 # not references to corpus symbols named setter/getter/deleter. Emitting a
 # decorator edge for them fabricates a sourceless stub on nearly every file with
