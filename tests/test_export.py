@@ -1136,6 +1136,64 @@ def test_to_json_refuses_shrink(tmp_path):
     assert to_json(_mkG(2), {}, str(p), force=True) is True  # force overrides
 
 
+def test_to_json_warns_on_per_file_shrink_while_total_grows(tmp_path, capsys):
+    """#3090: a thinned file is reported even though the net count still rises."""
+    import networkx as nx
+
+    existing_nodes = (
+        [{"id": f"manual_{i}", "source_file": "MANUAL_USUARIO.md", "_origin": "ast"} for i in range(20)]
+        + [{"id": f"glosario_{i}", "source_file": "GLOSARIO.md", "_origin": "ast"} for i in range(5)]
+    )
+    p = tmp_path / "graph.json"
+    p.write_text(json.dumps({"nodes": existing_nodes, "links": []}), encoding="utf-8")
+    G = nx.Graph()
+    for i in range(8):
+        G.add_node(f"manual_{i}", source_file="MANUAL_USUARIO.md", _origin="ast")
+    for i in range(5):
+        G.add_node(f"glosario_{i}", source_file="GLOSARIO.md", _origin="ast")
+    for i in range(30):
+        G.add_node(f"diseno_{i}", source_file="DISENO_FUNCIONAL.md", _origin="ast")
+    assert G.number_of_nodes() > len(existing_nodes)
+    assert to_json(G, {}, str(p), force=False) is True
+    err = capsys.readouterr().err
+    assert "MANUAL_USUARIO.md" in err
+    assert "#3090" in err
+    assert "GLOSARIO.md" not in err  # unchanged, below the 10% threshold
+
+
+def test_to_json_does_not_warn_when_a_file_disappears_entirely(tmp_path, capsys):
+    """A file with zero nodes left is not flagged: deletion/exclusion needs
+    filesystem and ignore-rule context #3090's check does not have."""
+    import networkx as nx
+
+    existing_nodes = [{"id": f"gone_{i}", "source_file": "REMOVED.md", "_origin": "ast"} for i in range(20)]
+    p = tmp_path / "graph.json"
+    p.write_text(json.dumps({"nodes": existing_nodes, "links": []}), encoding="utf-8")
+    G = nx.Graph()
+    for i in range(30):
+        G.add_node(f"other_{i}", source_file="OTHER.md", _origin="ast")
+    assert G.number_of_nodes() > len(existing_nodes)
+    assert to_json(G, {}, str(p), force=False) is True
+    assert "REMOVED.md" not in capsys.readouterr().err
+
+
+def test_to_json_does_not_warn_on_a_small_per_file_fluctuation(tmp_path, capsys):
+    """A drop under the 10% threshold (ordinary AST re-extraction noise) is quiet."""
+    import networkx as nx
+
+    existing_nodes = [{"id": f"stable_{i}", "source_file": "stable.py", "_origin": "ast"} for i in range(20)]
+    p = tmp_path / "graph.json"
+    p.write_text(json.dumps({"nodes": existing_nodes, "links": []}), encoding="utf-8")
+    G = nx.Graph()
+    for i in range(19):  # 5% drop, inside the empty band, not flagged
+        G.add_node(f"stable_{i}", source_file="stable.py", _origin="ast")
+    for i in range(5):
+        G.add_node(f"extra_{i}", source_file="extra.py", _origin="ast")
+    assert G.number_of_nodes() > len(existing_nodes)
+    assert to_json(G, {}, str(p), force=False) is True
+    assert "stable.py" not in capsys.readouterr().err
+
+
 def test_to_json_refuses_lost_semantic_id_when_total_grows(tmp_path, capsys):
     """#2229: AST growth and a new stub must not replace a saved rationale id."""
     import networkx as nx
