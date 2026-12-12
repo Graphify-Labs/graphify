@@ -2,9 +2,9 @@
 from __future__ import annotations
 
 
+import functools
 import hashlib
 from pathlib import Path
-from typing import Any
 from graphify.ids import DeclIdRegistry
 from graphify.extractors.base import (
     _LANGUAGE_BUILTIN_GLOBALS,
@@ -57,6 +57,67 @@ _GO_TYPE_NODES = frozenset({
     "type_identifier", "qualified_type", "pointer_type", "generic_type", "slice_type",
     "array_type", "map_type", "channel_type", "parenthesized_type",
 })
+
+# Every node type the walks in `extract_go` act on or stop at. The other nodes only
+# pass the walk down to their children, so the walks visit these alone.
+_GO_WALK_TYPES = (
+    "function_declaration", "method_declaration", "type_declaration", "type_spec",
+    "type_alias", "var_declaration", "import_declaration", "block", "func_literal",
+    "if_statement", "for_statement", "expression_switch_statement", "type_switch_statement",
+    "select_statement", "expression_case", "type_case", "communication_case", "default_case",
+    "call_expression", "short_var_declaration", "var_spec", "range_clause",
+    "field_declaration", "parameter_declaration", "variadic_parameter_declaration",
+)
+
+
+@functools.cache
+def _go_walk_query():
+    import tree_sitter_go as tsgo
+    from tree_sitter import Language, Query
+
+    # One pattern per type, so a match's pattern index names its node type.
+    return Query(Language(tsgo.language()), " ".join(f"({t}) @node" for t in _GO_WALK_TYPES))
+
+
+def _go_walk_nodes(root) -> tuple[list, list[str], list[int]]:
+    """The `_GO_WALK_TYPES` nodes under `root` in preorder, their types, and for each
+    the index just past its subtree, so a walk skips a subtree in one step.
+
+    A query finds them in C, where a Python walk over every node cost most of
+    `extract_go`, and yields single-node matches in traversal order, the preorder a
+    recursive walk visits. Ranges nest, so a later node is inside an earlier one exactly
+    when it ends no later, except a zero-width node at the very end, which may follow
+    it instead; the parent chain settles that case.
+    """
+    from tree_sitter import QueryCursor
+
+    nodes, types = [], []
+    for pattern, captures in QueryCursor(_go_walk_query()).matches(root):
+        nodes.append(captures["node"][0])
+        types.append(_GO_WALK_TYPES[pattern])
+    ends = [len(nodes)] * len(nodes)
+    open_: list[tuple[int, int]] = []  # (index, end byte) of the subtrees still open
+    for i, node in enumerate(nodes):
+        start, end = node.start_byte, node.end_byte
+        while open_:
+            outer, outer_end = open_[-1]
+            if end < outer_end or (end == outer_end and (
+                    start < end or _go_is_descendant(node, nodes[outer]))):
+                break
+            ends[outer] = i
+            open_.pop()
+        open_.append((i, end))
+    return nodes, types, ends
+
+
+def _go_is_descendant(node, ancestor) -> bool:
+    node = node.parent
+    while node is not None:
+        if node == ancestor:
+            return True
+        node = node.parent
+    return False
+
 
 def _go_alias_re_exports(alias_node, source: bytes) -> bool:
     """Whether `type A = pkg.A` (or `pkg.A[...]`) re-exports another package's type
@@ -217,25 +278,21 @@ def _go_inferred_composite_bindings(names, values, source: bytes):
             yield _read_text(name_node, source), type_name
 
 
-def _go_receiver_type_table(
-    root, source: bytes, *, package_only: bool = False,
-) -> dict[str, str | None]:
+def _go_receiver_type_table(walk_nodes, root: int, source: bytes) -> dict[str, str | None]:
     """Collect declared or composite-literal receiver types, preserving unknown bindings.
 
-    Unknown local bindings shadow package variables. Package-only tables exclude
-    fields and function bodies so unrelated scopes cannot supply a receiver type.
+    Covers the subtree of ``walk_nodes`` entry ``root`` (see `_go_walk_nodes`). Unknown
+    local bindings shadow package variables.
     """
+    nodes, types, ends = walk_nodes
     table: dict[str, str | None] = {}
-    stack = [root]
-    while stack:
-        n = stack.pop()
-        t = n.type
-        if t == "block" or (t == "func_literal" and n != root):
+    i, stop = root, ends[root]
+    while i < stop:
+        t = types[i]
+        if t == "block" or (t == "func_literal" and i != root):
+            i = ends[i]
             continue
-        if package_only and t in (
-            "function_declaration", "method_declaration", "func_literal", "type_declaration",
-        ):
-            continue
+        n = nodes[i]
         if t in (
             "field_declaration", "parameter_declaration",
             "variadic_parameter_declaration", "var_spec",
@@ -267,36 +324,38 @@ def _go_receiver_type_table(
             for name_node in left.named_children if left is not None else ():
                 if name_node.type == "identifier":
                     table.setdefault(_read_text(name_node, source), None)
-        stack.extend(reversed(n.children))
+        i += 1
     return table
 
 
 def _go_receiver_type_tables(
-    root, source: bytes,
+    walk_nodes, source: bytes,
 ) -> tuple[dict[str, str | None], dict[str, str | None]]:
     """Both file-level receiver tables from one walk: ``(all, package_only)``.
 
     `extract_go` needs the whole-file table and the package-scope-only table at the
     same time, and each used to walk the tree itself. The two rules differ only by
-    the node types `package_only` skips, so one pass can fill both: a skipped node
-    contributes to ``all`` and not to ``package_only``. Every ``setdefault`` sees
+    the node types the package-only table skips, so one pass can fill both: a skipped
+    node contributes to ``all`` and not to ``package_only``. Every ``setdefault`` sees
     nodes in the same pre-order as before, so both dicts are identical.
     """
+    nodes, types, ends = walk_nodes
     all_table: dict[str, str | None] = {}
     package_table: dict[str, str | None] = {}
-    stack: list[tuple[Any, bool]] = [(root, True)]
-    while stack:
-        n, package_visible = stack.pop()
-        t = n.type
-        if t == "block" or (t == "func_literal" and n != root):
+    hidden_end = 0  # the package-only table skips the nodes before this index
+    i = 0
+    while i < len(nodes):
+        t = types[i]
+        if t in ("block", "func_literal"):
+            i = ends[i]
             continue
-        if package_visible and t in (
-            "function_declaration", "method_declaration", "func_literal", "type_declaration",
+        if i >= hidden_end and t in (
+            "function_declaration", "method_declaration", "type_declaration",
         ):
-            # The original package-only walk skipped these subtrees entirely, so the
-            # flag turns "do not descend" into a per-branch state both tables share.
-            package_visible = False
-        package_ok = package_visible
+            # The original package-only walk skipped these subtrees entirely.
+            hidden_end = ends[i]
+        package_ok = i >= hidden_end
+        n = nodes[i]
         if t in (
             "field_declaration", "parameter_declaration",
             "variadic_parameter_declaration", "var_spec",
@@ -337,42 +396,47 @@ def _go_receiver_type_tables(
                     all_table.setdefault(name, None)
                     if package_ok:
                         package_table.setdefault(name, None)
-        stack.extend((child, package_visible) for child in reversed(n.children))
+        i += 1
     return all_table, package_table
 
 
-def _go_struct_field_types(root, source: bytes) -> dict[str, dict[str, str]]:
+def _go_struct_field_types(walk_nodes, source: bytes) -> dict[str, dict[str, str]]:
     """``struct name -> {field name -> TypeName}`` for every struct this file declares.
 
     Only a named field whose type `_go_single_type_name` accepts is kept, the same rule
     the flat receiver table applies. Unlike that table it stays keyed by the struct, so a
     method in another file of the package can read the fields of its own receiver.
     """
+    nodes, types, ends = walk_nodes
+    type_specs = []
+    i = 0
+    while i < len(nodes):
+        if types[i] == "type_spec":
+            type_specs.append(nodes[i])
+        elif types[i] not in ("function_declaration", "method_declaration"):
+            i += 1
+            continue
+        i = ends[i]
     fields_by_struct: dict[str, dict[str, str]] = {}
-    stack = [root]
-    while stack:
-        n = stack.pop()
-        if n.type in ("function_declaration", "method_declaration"):
-            continue
-        if n.type == "type_spec":
-            name_node = n.child_by_field_name("name")
-            body = n.child_by_field_name("type")
-            if name_node is not None and body is not None and body.type == "struct_type":
-                fields: dict[str, str] = {}
-                for fdl in body.children:
-                    if fdl.type != "field_declaration_list":
+    # Last to first, as the stack walk this replaced visited them: the order decides
+    # which of two same-named structs is kept.
+    for n in reversed(type_specs):
+        name_node = n.child_by_field_name("name")
+        body = n.child_by_field_name("type")
+        if name_node is not None and body is not None and body.type == "struct_type":
+            fields: dict[str, str] = {}
+            for fdl in body.children:
+                if fdl.type != "field_declaration_list":
+                    continue
+                for field in fdl.children:
+                    if field.type != "field_declaration":
                         continue
-                    for field in fdl.children:
-                        if field.type != "field_declaration":
-                            continue
-                        type_name = _go_single_type_name(field.child_by_field_name("type"), source)
-                        for c in field.children if type_name else ():
-                            if c.type == "field_identifier":
-                                fields.setdefault(_read_text(c, source), type_name)
-                if fields:
-                    fields_by_struct[_read_text(name_node, source)] = fields
-            continue
-        stack.extend(n.children)
+                    type_name = _go_single_type_name(field.child_by_field_name("type"), source)
+                    for c in field.children if type_name else ():
+                        if c.type == "field_identifier":
+                            fields.setdefault(_read_text(c, source), type_name)
+            if fields:
+                fields_by_struct[_read_text(name_node, source)] = fields
     return fields_by_struct
 
 
@@ -403,7 +467,7 @@ def extract_go(path: Path) -> dict:
     seen_ids: set[str] = set()
     # The receiver name identifies `s.field` as an owned field; scope bindings keep
     # parameters and locals distinct from package variables, even with unknown types.
-    function_bodies: list[tuple[str, object, str | None, str | None, dict[str, str | None]]] = []
+    function_bodies: list[tuple[str, int, str | None, str | None, dict[str, str | None]]] = []
     # Fed to the `_callable` / `_callable_class` stamp below (#2438): the indirect-call
     # guard and the cross-repo member-call pass both read them off the node.
     callable_nids: set[str] = set()
@@ -611,10 +675,6 @@ def extract_go(path: Path) -> dict:
             if name_node is not None:
                 name = _read_text(name_node, source)
                 case_groups.setdefault(_make_id(pkg_scope, name), set()).add(name)
-        if node.type in ("function_declaration", "method_declaration"):
-            return
-        for child in node.children:
-            _scan_type_names(child)
 
     def _scan_declarations(node) -> None:
         if node.type == "type_spec":
@@ -636,9 +696,6 @@ def extract_go(path: Path) -> dict:
             found = _plain_symbol_nid(node)
             if found:
                 case_groups.setdefault(found[0], set()).add(found[1])
-            return
-        for child in node.children:
-            _scan_declarations(child)
 
     def symbol_nid(plain_nid: str, name: str, kind: str = "fn") -> str:
         nid = plain_nid
@@ -655,8 +712,9 @@ def extract_go(path: Path) -> dict:
             return decl_registry.resolve(plain_nid, name, "type", seen_ids)
         return symbol_nid(plain_nid, name, "type")
 
-    def walk(node) -> None:
-        t = node.type
+    def walk(i: int) -> bool:
+        # True when `i` was handled, so its subtree is not walked.
+        node, t = ts_nodes[i], ts_types[i]
 
         if t == "function_declaration":
             name_node = node.child_by_field_name("name")
@@ -670,10 +728,11 @@ def extract_go(path: Path) -> dict:
                 emit_go_method_refs(node, func_nid, line)
                 body = node.child_by_field_name("body")
                 if body:
+                    # The body is a block, so it is one of the walk nodes.
                     function_bodies.append(
-                        (func_nid, body, None, None,
-                         _go_receiver_type_table(node, source)))
-            return
+                        (func_nid, ts_nodes.index(body, i, ts_ends[i]), None, None,
+                         _go_receiver_type_table(walk_nodes, i, source)))
+            return True
 
         if t == "method_declaration":
             receiver = node.child_by_field_name("receiver")
@@ -693,7 +752,7 @@ def extract_go(path: Path) -> dict:
                         break
             name_node = node.child_by_field_name("name")
             if not name_node:
-                return
+                return True
             method_name = _read_text(name_node, source)
             line = node.start_point[0] + 1
 
@@ -714,9 +773,9 @@ def extract_go(path: Path) -> dict:
             body = node.child_by_field_name("body")
             if body:
                 function_bodies.append(
-                    (method_nid, body, receiver_name, receiver_type,
-                     _go_receiver_type_table(node, source)))
-            return
+                    (method_nid, ts_nodes.index(body, i, ts_ends[i]), receiver_name, receiver_type,
+                     _go_receiver_type_table(walk_nodes, i, source)))
+            return True
 
         if t == "type_declaration":
             for child in node.children:
@@ -832,7 +891,7 @@ def extract_go(path: Path) -> dict:
                             else:
                                 add_edge(type_nid, tgt, "references",
                                          elem.start_point[0] + 1, context="generic_arg")
-            return
+            return True
 
         if t == "var_declaration" and node.parent is not None and node.parent.type == "source_file":
             # A package-level `var` initialiser runs at package init and has no enclosing
@@ -842,8 +901,8 @@ def extract_go(path: Path) -> dict:
             # caller (#2360).
             emit_go_package_var_type_refs(node)
             function_bodies.append(
-                (file_nid, node, None, None, _go_receiver_type_table(node, source)))
-            return
+                (file_nid, i, None, None, _go_receiver_type_table(walk_nodes, i, source)))
+            return True
 
         if t == "import_declaration":
             for child in node.children:
@@ -872,14 +931,28 @@ def extract_go(path: Path) -> dict:
                         local_name = _read_text(alias, source) if alias else raw.split("/")[-1]
                         if local_name and local_name != "_" and local_name != ".":
                             go_imported_pkgs[local_name] = raw
-            return
+            return True
 
-        for child in node.children:
-            walk(child)
+        return False
 
-    _scan_type_names(root)
-    _scan_declarations(root)
-    walk(root)
+    walk_nodes = _go_walk_nodes(root)
+    ts_nodes, ts_types, ts_ends = walk_nodes
+    # Both scans stop at function and method declarations and act only on these node
+    # types, so they read them in the same preorder.
+    declarations = []
+    i = 0
+    while i < len(ts_nodes):
+        t = ts_types[i]
+        if t in ("type_spec", "type_alias", "function_declaration", "method_declaration"):
+            declarations.append(ts_nodes[i])
+        i = ts_ends[i] if t in ("function_declaration", "method_declaration") else i + 1
+    for node in declarations:
+        _scan_type_names(node)
+    for node in declarations:
+        _scan_declarations(node)
+    i = 0
+    while i < len(ts_nodes):
+        i = ts_ends[i] if walk(i) else i + 1
 
     # A type carries both markers, as in the tree-sitter engine: `_callable_class` is
     # the narrowing, not a separate kind. A type also carries its import path from go.mod:
@@ -904,7 +977,7 @@ def extract_go(path: Path) -> dict:
     # A `pkg.T` field is stored as `<import path>.T`: the method file reading it may not
     # import `pkg` at all, so the qualifier is settled by this file's imports.
     struct_fields: dict[str, dict[str, str]] = {}
-    for name, fields in _go_struct_field_types(root, source).items():
+    for name, fields in _go_struct_field_types(walk_nodes, source).items():
         typed: dict[str, str] = {}
         for field, type_name in fields.items():
             alias, dot, bare = type_name.partition(".")
@@ -918,7 +991,7 @@ def extract_go(path: Path) -> dict:
         file_node = next(n for n in nodes if n["id"] == file_nid)
         file_node["_go_fields"] = dict(sorted(struct_fields.items()))
 
-    type_table, package_types = _go_receiver_type_tables(root, source)
+    type_table, package_types = _go_receiver_type_tables(walk_nodes, source)
     local_type_names = {n["label"] for n in nodes if n["id"] in callable_class_nids}
 
     method_nids = {e["target"] for e in edges if e["relation"] == "method"}
@@ -933,18 +1006,8 @@ def extract_go(path: Path) -> dict:
     seen_call_pairs: set[tuple[str, str]] = set()
     raw_calls: list[dict] = []
 
-    def walk_calls(node, caller_nid: str, self_name: str | None,
-                   self_type: str | None, scope_types: dict[str, str | None]) -> None:
-        if node.type in ("function_declaration", "method_declaration"):
-            return
-        if node.type in (
-            "block", "if_statement", "for_statement", "expression_switch_statement",
-            "type_switch_statement", "select_statement", "expression_case", "type_case",
-            "communication_case", "default_case", "func_literal",
-        ):
-            scope_types = scope_types.copy()
-            if node.type == "func_literal":
-                scope_types.update(_go_receiver_type_table(node, source))
+    def record_call(node, caller_nid: str, self_name: str | None,
+                    self_type: str | None, scope_types: dict[str, str | None]) -> None:
         if node.type == "call_expression":
             func_node = node.child_by_field_name("function")
             callee_name: str | None = None
@@ -1095,13 +1158,44 @@ def extract_go(path: Path) -> dict:
                     "source_file": str_path,
                     "source_location": f"L{arg.start_point[0] + 1}",
                 })
-        for child in node.children:
-            walk_calls(child, caller_nid, self_name, self_type, scope_types)
-            if child.type in ("short_var_declaration", "var_spec", "range_clause"):
-                scope_types.update(_go_receiver_type_table(child, source))
 
-    for caller_nid, body_node, self_name, self_type, scope_types in function_bodies:
-        walk_calls(body_node, caller_nid, self_name, self_type, scope_types)
+    def walk_calls(body: int, caller_nid: str, self_name: str | None,
+                   self_type: str | None, scope_types: dict[str, str | None]) -> None:
+        # Replays a recursive walk over the walk nodes of the body. A scope node gave
+        # its subtree a copy of the bindings, and a declaration added its bindings to
+        # the enclosing scope once its own subtree was walked; `pending` closes both
+        # when the walk leaves their subtree.
+        scopes = [scope_types]
+        pending: list[tuple[int, int]] = []  # (subtree end, declaration index or -1)
+        i, stop = body, ts_ends[body]
+        while i < stop:
+            while pending and pending[-1][0] <= i:
+                declaration = pending.pop()[1]
+                if declaration < 0:
+                    scopes.pop()
+                else:
+                    scopes[-1].update(_go_receiver_type_table(walk_nodes, declaration, source))
+            t = ts_types[i]
+            if t in ("function_declaration", "method_declaration"):
+                i = ts_ends[i]
+                continue
+            if t in (
+                "block", "if_statement", "for_statement", "expression_switch_statement",
+                "type_switch_statement", "select_statement", "expression_case", "type_case",
+                "communication_case", "default_case", "func_literal",
+            ):
+                scopes.append(scopes[-1].copy())
+                if t == "func_literal":
+                    scopes[-1].update(_go_receiver_type_table(walk_nodes, i, source))
+                pending.append((ts_ends[i], -1))
+            elif t == "call_expression":
+                record_call(ts_nodes[i], caller_nid, self_name, self_type, scopes[-1])
+            elif t in ("short_var_declaration", "var_spec", "range_clause"):
+                pending.append((ts_ends[i], i))
+            i += 1
+
+    for caller_nid, body, self_name, self_type, scope_types in function_bodies:
+        walk_calls(body, caller_nid, self_name, self_type, scope_types)
 
     valid_ids = seen_ids
     clean_edges = []
