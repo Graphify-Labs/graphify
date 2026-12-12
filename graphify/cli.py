@@ -6175,6 +6175,8 @@ def dispatch_command(cmd: str) -> None:
                 )
             except OSError:
                 pass
+            from graphify.freshness import persist_freshness_key as _persist_fk
+            _persist_fk(graph_json_path, repo_root=Path(target).resolve())
             stages.mark("write")
             cost = _estimate_cost(
                 backend, merged["input_tokens"], merged["output_tokens"]

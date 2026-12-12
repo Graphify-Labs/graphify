@@ -200,26 +200,48 @@ def compute_git_freshness_key(
     return key if status == "ok" else None
 
 
+def _write_unavailable_sidecar(gp: Path, root: Path | None, reason: str) -> None:
+    payload: dict[str, str] = {"status": "unavailable", "reason": reason}
+    if root is not None:
+        payload["repo_root"] = str(root)
+    write_json_atomic(_freshness_sidecar_path(gp), payload, ensure_ascii=False)
+
+
 def write_freshness_key(
     graph_path: Path,
     repo_root: Path | None = None,
     *,
     freshness_key: dict[str, str] | None = None,
+    require_pre_key: bool = False,
 ) -> None:
     """Persist the git freshness key alongside ``graph_path`` when inside a git repo."""
     gp = graph_path.resolve()
     root = _resolve_repo_root(gp, repo_root=repo_root)
     if root is None:
         return
+
+    if require_pre_key and freshness_key is None:
+        status, _, _ = _compute_git_freshness_state(
+            root, graph_out_dir=gp.parent, graph_filename=gp.name,
+        )
+        if status != "not_git":
+            _write_unavailable_sidecar(gp, root, "pre-build git freshness check unavailable")
+        else:
+            _freshness_sidecar_path(gp).unlink(missing_ok=True)
+        return
+
     if freshness_key is not None:
         status, current, _ = _compute_git_freshness_state(
             root,
             graph_out_dir=gp.parent,
             graph_filename=gp.name,
         )
-        # If files changed mid-build (pre-build != post-build), do not stamp as clean.
-        if status != "ok" or current is None or current != freshness_key:
+        # If files changed mid-build (pre-build != post-build), mark sidecar unavailable.
+        if status == "not_git":
             _freshness_sidecar_path(gp).unlink(missing_ok=True)
+            return
+        if status != "ok" or current is None or current != freshness_key:
+            _write_unavailable_sidecar(gp, root, "code changed or git unavailable during build")
             return
         key = dict(current)
     else:
@@ -228,8 +250,11 @@ def write_freshness_key(
             graph_out_dir=gp.parent,
             graph_filename=gp.name,
         )
-        if status != "ok" or computed is None:
+        if status == "not_git":
             _freshness_sidecar_path(gp).unlink(missing_ok=True)
+            return
+        if status != "ok" or computed is None:
+            _write_unavailable_sidecar(gp, root, "git freshness check unavailable during build")
             return
         key = computed
     key["repo_root"] = str(root)
@@ -241,11 +266,17 @@ def persist_freshness_key(
     repo_root: Path | None = None,
     *,
     freshness_key: dict[str, str] | None = None,
+    require_pre_key: bool = False,
 ) -> None:
-    """Write the freshness key or invalidate any stale sidecar on failure."""
+    """Write the freshness key or mark/remove the sidecar on failure."""
     gp = graph_path.resolve()
     try:
-        write_freshness_key(gp, repo_root=repo_root, freshness_key=freshness_key)
+        write_freshness_key(
+            gp,
+            repo_root=repo_root,
+            freshness_key=freshness_key,
+            require_pre_key=require_pre_key,
+        )
     except Exception as exc:
         try:
             _freshness_sidecar_path(gp).unlink(missing_ok=True)
@@ -265,13 +296,24 @@ def _check_code_drift_detailed(graph_path: Path) -> tuple[str, str | None, Path 
     gp = graph_path.resolve()
     key_path = _freshness_sidecar_path(gp)
     if not key_path.is_file():
-        return "clean", None, None
+        root = _resolve_repo_root(gp)
+        if root is not None and root.exists():
+            rc, _, top_err = _run_git(["rev-parse", "--show-toplevel"], cwd=root)
+            if rc == 0:
+                return "unavailable", "no freshness sidecar found", root
+            if rc is None or "not a git repository" not in top_err.decode("utf-8", errors="replace").lower():
+                return "unavailable", "no freshness sidecar found", root
+        return "clean", None, root
     try:
         stored = json.loads(key_path.read_text(encoding="utf-8"))
     except (OSError, UnicodeDecodeError, json.JSONDecodeError):
         return "unavailable", "corrupt or unreadable freshness sidecar", _resolve_repo_root(gp)
     if not isinstance(stored, dict):
         return "unavailable", "invalid freshness sidecar", _resolve_repo_root(gp)
+    if stored.get("status") == "unavailable":
+        raw_root = stored.get("repo_root")
+        root = Path(raw_root) if isinstance(raw_root, str) and raw_root else _resolve_repo_root(gp)
+        return "unavailable", str(stored.get("reason") or "freshness unavailable"), root
 
     raw_root = stored.get("repo_root") or stored.get("git_root")
     root = Path(raw_root) if isinstance(raw_root, str) and raw_root else None

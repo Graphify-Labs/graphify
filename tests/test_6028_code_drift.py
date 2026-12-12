@@ -454,8 +454,12 @@ def test_pre_captured_freshness_key_detects_edits_made_during_build(tmp_path: Pa
     G.add_node("n1", label="greet", source_file="app.py", file_type="code")
     assert to_json(G, {0: ["n1"]}, str(gp), force=True, freshness_key=pre_key)
 
-    # Mid-build edit invalidates/omits the sidecar instead of stamping stale state as clean.
-    assert not (gp.parent / FRESHNESS_FILENAME).exists()
+    # Mid-build edit marks sidecar unavailable so subsequent reads warn instead of treating as clean.
+    handle_read_freshness(gp, refresh=False)
+    # Use capsys or check sidecar status directly:
+    import json
+    data = json.loads((gp.parent / FRESHNESS_FILENAME).read_text(encoding="utf-8"))
+    assert data["status"] == "unavailable"
 
 
 def test_no_cluster_update_refreshes_freshness_key(tmp_path: Path) -> None:
@@ -488,6 +492,7 @@ def test_invalid_utf8_sidecar_warns_unavailable(
 def test_write_freshness_key_removes_old_sidecar_when_unavailable(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
     from graphify.freshness import write_freshness_key
 
@@ -497,10 +502,45 @@ def test_write_freshness_key_removes_old_sidecar_when_unavailable(
     assert sidecar.is_file()
 
     import graphify.freshness as freshness_mod
+    real_compute = freshness_mod._compute_git_freshness_state
     monkeypatch.setattr(
         freshness_mod,
         "_compute_git_freshness_state",
         lambda *_a, **_kw: ("unavailable", None, "git timed out"),
     )
     write_freshness_key(gp)
-    assert not sidecar.exists()
+    monkeypatch.setattr(freshness_mod, "_compute_git_freshness_state", real_compute)
+
+    handle_read_freshness(gp, refresh=False)
+    captured = capsys.readouterr()
+    assert "unable to verify code drift" in captured.err
+
+
+def test_missing_sidecar_in_git_repo_warns_unavailable(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    _init_git_repo(tmp_path)
+    gp = _build_sample_graph(tmp_path)
+    (gp.parent / FRESHNESS_FILENAME).unlink()
+
+    handle_read_freshness(gp, refresh=False)
+    captured = capsys.readouterr()
+    assert "unable to verify code drift" in captured.err
+    assert "no freshness sidecar found" in captured.err
+
+
+def test_require_pre_key_none_marks_unavailable_in_git_repo(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from graphify.freshness import write_freshness_key
+
+    _init_git_repo(tmp_path)
+    gp = _build_sample_graph(tmp_path)
+    write_freshness_key(gp, freshness_key=None, require_pre_key=True)
+
+    handle_read_freshness(gp, refresh=False)
+    captured = capsys.readouterr()
+    assert "unable to verify code drift" in captured.err
+    assert "pre-build git freshness check unavailable" in captured.err

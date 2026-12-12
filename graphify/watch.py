@@ -4123,6 +4123,7 @@ def _rebuild_code_inner(
                 existing_graph,
                 repo_root=watch_path,
                 freshness_key=_initial_freshness_key,
+                require_pre_key=True,
             )
 
             try:
@@ -4380,6 +4381,7 @@ def _rebuild_code_inner(
                 existing_graph,
                 repo_root=watch_path,
                 freshness_key=_initial_freshness_key,
+                require_pre_key=True,
             )
         if not keep_graph:
             if not _check_shrink(
@@ -4403,11 +4405,6 @@ def _rebuild_code_inner(
             # destination read earlier in the same process raises
             # PermissionError even on the same drive.
             os_replace_with_fallback(graph_tmp, existing_graph)
-            persist_freshness_key(
-                existing_graph,
-                repo_root=watch_path,
-                freshness_key=_initial_freshness_key,
-            )
             write_text_atomic(report_path, report)
             # Keep the membership signatures in step with the labels we just wrote.
             # Skipping this was the other half of the stale-label bug: labels.json
@@ -4445,6 +4442,13 @@ def _rebuild_code_inner(
         (out / ".graphify_root").write_text(
             _graphify_root_marker_value(watch_path), encoding="utf-8"
         )
+        if not keep_graph:
+            persist_freshness_key(
+                existing_graph,
+                repo_root=watch_path,
+                freshness_key=_initial_freshness_key,
+                require_pre_key=True,
+            )
 
         try:
             from graphify.detect import save_manifest
