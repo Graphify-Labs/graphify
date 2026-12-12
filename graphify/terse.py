@@ -19,6 +19,7 @@ for, or prints ``rg agrees`` when there is nothing to add.
 """
 from __future__ import annotations
 
+import posixpath
 import re
 import shutil
 import subprocess
@@ -181,6 +182,51 @@ def _basename(path: str) -> str:
     return PurePosixPath(_norm_path(path)).name
 
 
+def _path_matches(source_file: str, qualifier: str, fold: bool = False) -> bool:
+    """Whether ``source_file`` is ``qualifier`` or ends with it on a path
+    component boundary, with or without the file extension. ``fold`` compares
+    case-insensitively, as Windows paths do."""
+    sf = source_file.replace("\\", "/")
+    if fold:
+        sf, qualifier = sf.casefold(), qualifier.casefold()
+    stem = str(PurePosixPath(sf).with_suffix("")) if PurePosixPath(sf).suffix else sf
+    return any(
+        cand == qualifier or cand.endswith("/" + qualifier) for cand in (sf, stem)
+    )
+
+
+_DRIVE_RE = re.compile(r"^[A-Za-z]:[\\/]")
+
+
+def _qualifier_path(root: Path, raw: str) -> str:
+    """A path qualifier as a root-relative POSIX path for :func:`_path_matches`.
+
+    An absolute path (POSIX, or a Windows drive-letter path) under the graph
+    root is made relative to it; symlinks are resolved first, so ``/tmp/x`` and
+    ``/private/tmp/x`` agree. Any other path is normalized as given.
+    """
+    q = raw.replace("\\", "/")
+    drive = bool(_DRIVE_RE.match(q))
+    if q.startswith("/") or drive:
+        if not drive:
+            try:
+                q = Path(q).resolve().as_posix()
+            except (OSError, RuntimeError):
+                pass
+        bases = {Path(root).as_posix().rstrip("/")}
+        try:
+            bases.add(Path(root).resolve().as_posix().rstrip("/"))
+        except (OSError, RuntimeError):
+            pass
+        for base in bases:
+            # Drive-letter paths compare case-insensitively, as Windows does.
+            head, prefix = (q.lower(), base.lower() + "/") if drive else (q, base + "/")
+            if head.startswith(prefix):
+                q = q[len(prefix):]
+                break
+    return posixpath.normpath(q).lstrip("/")
+
+
 def _parse_name(name: str) -> tuple[str | None, str]:
     """Split a ``FILE:NAME`` qualifier. Returns (file_or_None, symbol).
 
@@ -188,13 +234,18 @@ def _parse_name(name: str) -> tuple[str | None, str]:
     or ``ids:normalize_id``). ``Class.method`` carries no colon, so it is left
     whole as the symbol.
     """
+    # A Windows drive letter (``C:\\src\\util.py:helper``) is part of FILE: split
+    # the rest, then put the drive back.
+    drive = ""
+    if _DRIVE_RE.match(name):
+        drive, name = name[:2], name[2:]
     # Only treat as FILE:NAME when there is exactly one colon and both sides are
     # non-empty; this keeps ``Class.method`` and bare names intact.
     if name.count(":") == 1:
         left, right = name.split(":", 1)
         if left and right:
-            return left, right
-    return None, name
+            return drive + left, right
+    return None, drive + name
 
 
 def resolve(graph: TerseGraph, name: str) -> list[dict]:
@@ -202,7 +253,9 @@ def resolve(graph: TerseGraph, name: str) -> list[dict]:
 
     Matching strips a trailing ``()``; supports ``Class.method`` (the label's
     dotted tail must match) and ``FILE:NAME`` (the node's source file basename or
-    stem must match ``FILE``). A bare name matches on the final dotted component
+    stem must match ``FILE``; a ``FILE`` with a ``/`` matches the source path or
+    its trailing components, so ``a/util.py:helper`` picks one of two
+    ``util.py`` files). A bare name matches on the final dotted component
     so ``resolve`` finds both ``resolve()`` and ``Foo.resolve()``.
     """
     file_filter, sym = _parse_name(name)
@@ -212,9 +265,19 @@ def resolve(graph: TerseGraph, name: str) -> list[dict]:
     class_part = sym.rsplit(".", 1)[0] if sym_has_dot else ""
 
     file_filter_norm = None
+    file_filter_path = None
+    file_filter_fold = False
     if file_filter:
-        bn = _basename(file_filter)
-        file_filter_norm = {bn, bn.rsplit(".", 1)[0]}
+        ff = file_filter.replace("\\", "/")
+        if "/" in ff.strip("/"):
+            # A path qualifier: the basename alone cannot tell a/util.py from
+            # b/util.py, which is exactly the ambiguity it is meant to settle.
+            file_filter_path = _qualifier_path(graph.root, file_filter)
+            # A drive-letter path is a Windows path: its casing is not significant.
+            file_filter_fold = bool(_DRIVE_RE.match(file_filter))
+        else:
+            bn = _basename(file_filter)
+            file_filter_norm = {bn, bn.rsplit(".", 1)[0]}
 
     # Class membership for `Class.method` disambiguation. In many languages
     # (notably Python) the method node's label drops the class ("".resolve()""),
@@ -256,6 +319,10 @@ def resolve(graph: TerseGraph, name: str) -> list[dict]:
             bn = _basename(sf)
             if bn not in file_filter_norm and bn.rsplit(".", 1)[0] not in file_filter_norm:
                 continue
+        if file_filter_path is not None and not _path_matches(
+            str(node.get("source_file") or ""), file_filter_path, file_filter_fold
+        ):
+            continue
         matches.append(node)
 
     # Collapse exact duplicate (id) nodes and give a byte-stable order.
@@ -655,12 +722,29 @@ def cmd_importers(graph: TerseGraph, target: str, out, err) -> int:
     target_ids: set[str] = set()
     exact_ids: set[str] = set()
     stem_ids: set[str] = set()
+    # A path target (`web/x/index.ts`) matches only nodes of that file: by
+    # basename, it would also pull in every other index.ts and report its
+    # importers as this file's (#5824). Absolute and drive-letter paths under
+    # the graph root are made root-relative; a drive-letter path ignores case.
+    path_target = "/" in target.replace("\\", "/").strip("/")
+    if path_target:
+        target_path = _qualifier_path(graph.root, target)
+        fold = bool(_DRIVE_RE.match(target))
+        exact_ids = {
+            nid for nid, n in graph.nodes.items()
+            if _path_matches(str(n.get("source_file") or ""), target_path, fold)
+        }
     for nid, n in graph.nodes.items():
         label = str(n.get("label") or "")
         sf = str(n.get("source_file") or "")
+        # An exact id, or the label of a node with no source_file (an external
+        # module, including scoped ones such as `@angular/core`), always counts;
+        # a path target only replaces the matching of source files.
         if nid == target:
             target_ids.add(nid)
         elif sf:
+            if path_target:
+                continue
             bsf = _basename(sf)
             if bsf == bn:
                 exact_ids.add(nid)
@@ -743,12 +827,19 @@ def cmd_outline(graph: TerseGraph, target: str, out, err) -> int:
     # (`config` -> config.py, `foo.test` -> foo.test.ts).
     exact: set[str] = set()
     by_stem: set[str] = set()
+    # A path target names one file: match it by path, not basename (#5824).
+    path_target = "/" in target.replace("\\", "/").strip("/")
+    target_path = _qualifier_path(graph.root, target) if path_target else ""
+    fold = bool(_DRIVE_RE.match(target))
     for n in graph.nodes.values():
         sf = str(n.get("source_file") or "")
         bsf = _basename(sf)
         if not sf:
             continue
-        if bsf == bn:
+        if path_target:
+            if _path_matches(sf, target_path, fold):
+                exact.add(sf)
+        elif bsf == bn:
             exact.add(sf)
         elif bsf.rsplit(".", 1)[0] == bn:
             by_stem.add(sf)
@@ -768,8 +859,11 @@ def cmd_outline(graph: TerseGraph, target: str, out, err) -> int:
         if n.get("file_type") in _NON_SYMBOL_FILE_TYPES:
             continue  # prose/evidence node, not a symbol
         label = str(n.get("label") or "")
-        if label == _basename(sf):
-            continue  # the file node, not a symbol
+        sf_posix = sf.replace("\\", "/")
+        # The file node, not a symbol: its label is the basename, or the path
+        # (or a trailing part of it) when the build disambiguated same-named files.
+        if label in (_basename(sf), sf_posix) or sf_posix.endswith("/" + label):
+            continue
         line = _loc_to_int(n.get("source_location")) or 0
         nid = str(n.get("id"))
         if nid in seen:
