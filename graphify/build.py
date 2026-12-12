@@ -2471,6 +2471,38 @@ def build_from_json(extraction: dict, *, directed: bool = False, root: str | Pat
                     and not attrs.get("deferred")
                 ):
                     existing["reverse_import"] = True
+                # For a call the dropped leg is the callee calling back (mutual
+                # recursion: a calls b, b calls a). Keep its call site on the kept
+                # edge so readers of graph.json still see both calls (#5944).
+                elif incoming_rel in ("calls", "indirect_call"):
+                    # Every reverse site is kept: the first as the stamp's own
+                    # site, later ones (and the leg's own also_seen) in also_seen.
+                    sites = [{
+                        "source_file": attrs.get("source_file"),
+                        "source_location": attrs.get("source_location"),
+                    }]
+                    also = attrs.get("also_seen")
+                    if isinstance(also, list):
+                        sites += [
+                            {"source_file": ev.get("source_file") or attrs.get("source_file"),
+                             "source_location": ev.get("source_location")}
+                            for ev in also if isinstance(ev, dict)
+                        ]
+                    stamp: dict = existing.get("reverse_call") or {}
+                    if not stamp:
+                        stamp = existing["reverse_call"] = dict(sites.pop(0))
+                    stamp_also: list = stamp.setdefault("also_seen", [])
+                    seen_sites = [stamp] + list(stamp_also)
+                    for site in sites:
+                        if not any(
+                            site["source_file"] == x.get("source_file")
+                            and site["source_location"] == x.get("source_location")
+                            for x in seen_sites
+                        ):
+                            stamp_also.append(site)
+                            seen_sites.append(site)
+                    if not stamp_also:
+                        del stamp["also_seen"]
                 continue
             # Different relations in opposite directions are two facts that only
             # share a pair because the graph is undirected. A type's
