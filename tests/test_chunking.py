@@ -655,6 +655,84 @@ def test_out_of_scope_drop_count_is_zero_when_all_in_scope(tmp_path, capsys):
     assert "out-of-scope" not in capsys.readouterr().err
 
 
+def test_extracted_confidence_is_downgraded_for_a_non_ast_node(tmp_path):
+    """#2270: a doc describes a planned method on a real class and names the
+    class's own code file as the method node's source_file. The model reads
+    the method name verbatim from the doc, so it still reports the edge as
+    EXTRACTED even though the method was never implemented. EXTRACTED reads
+    downstream as "AST derived, deterministic" (graphify/report.py), which
+    this pass never is, so the merged result must downgrade it to INFERRED
+    whenever either endpoint is not a genuinely AST origin node."""
+    from graphify.llm import extract_corpus_parallel
+
+    doc = tmp_path / "plan.md"
+    doc.write_text("# plan\nSvc.ghostMethod() will acquire a lock.\n")
+
+    def planned(chunk, **kwargs):
+        return {
+            "nodes": [
+                {"id": "svc_class", "source_file": "src/svc.ts", "file_type": "code"},
+                {"id": "ghost_method", "source_file": "src/svc.ts", "file_type": "code"},
+            ],
+            "edges": [
+                {
+                    "source": "svc_class", "target": "ghost_method",
+                    "relation": "method", "confidence": "EXTRACTED",
+                    "source_file": "plan.md",
+                },
+            ],
+            "hyperedges": [], "input_tokens": 1, "output_tokens": 1,
+        }
+
+    with patch("graphify.llm.extract_files_direct", side_effect=planned):
+        result = extract_corpus_parallel(
+            [doc], backend="kimi", root=tmp_path,
+            token_budget=None, chunk_size=1, max_concurrency=1,
+        )
+
+    edge = result["edges"][0]
+    assert edge["confidence"] == "INFERRED", (
+        f"a semantic origin node's edge must not keep EXTRACTED: {edge}"
+    )
+
+
+def test_extracted_confidence_survives_when_both_endpoints_are_ast(tmp_path):
+    """Counter-test: an edge whose endpoints are already stamped AST origin
+    (e.g. carried forward from a prior AST pass) keeps its EXTRACTED
+    confidence untouched — the downgrade only targets non AST nodes."""
+    from graphify.llm import extract_corpus_parallel
+
+    doc = tmp_path / "plan.md"
+    doc.write_text("# plan\n")
+
+    def already_ast(chunk, **kwargs):
+        return {
+            "nodes": [
+                {"id": "real_a", "source_file": "src/a.ts", "file_type": "code", "_origin": "ast"},
+                {"id": "real_b", "source_file": "src/a.ts", "file_type": "code", "_origin": "ast"},
+            ],
+            "edges": [
+                {
+                    "source": "real_a", "target": "real_b",
+                    "relation": "calls", "confidence": "EXTRACTED",
+                    "source_file": "src/a.ts",
+                },
+            ],
+            "hyperedges": [], "input_tokens": 1, "output_tokens": 1,
+        }
+
+    with patch("graphify.llm.extract_files_direct", side_effect=already_ast):
+        result = extract_corpus_parallel(
+            [doc], backend="kimi", root=tmp_path,
+            token_budget=None, chunk_size=1, max_concurrency=1,
+        )
+
+    edge = result["edges"][0]
+    assert edge["confidence"] == "EXTRACTED", (
+        f"an edge between two genuinely AST origin nodes must keep EXTRACTED: {edge}"
+    )
+
+
 def test_checkpoint_caches_sliced_document_chunks(tmp_path, capsys):
     """#1870: the checkpoint's allowlist must resolve a FileSlice to its parent
     path (via unit_path), not read a non-existent `.rel`. An oversized doc is
