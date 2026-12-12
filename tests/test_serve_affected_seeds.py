@@ -210,3 +210,16 @@ def test_mcp_tools_reject_malformed_numeric_arguments(mcp):
     assert "error: exclude_hubs_percentile must be a number" in _call(
         client, headers, "god_nodes", {"exclude_hubs_percentile": "bad"}, 7
     )
+
+
+def test_get_pr_impact_rejects_invalid_pr_number_without_calling_gh(mcp, monkeypatch):
+    from graphify import prs as prs_mod
+
+    monkeypatch.setattr(
+        prs_mod, "_gh", lambda *a, **k: (_ for _ in ()).throw(AssertionError("_gh should not run"))
+    )
+    client, headers = mcp
+    for req_id, args in enumerate([{}, {"pr_number": "abc"}, {"pr_number": 0}, {"pr_number": -1}, {"pr_number": True}], 10):
+        assert "error: pr_number must be a positive integer" in _call(
+            client, headers, "get_pr_impact", args, req_id
+        )

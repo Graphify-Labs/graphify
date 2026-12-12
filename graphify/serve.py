@@ -3895,7 +3895,15 @@ def _build_server(graph_path: str):
 
     def _tool_get_pr_impact(arguments: dict) -> str:
         from graphify.prs import fetch_pr_files, compute_pr_impact, _gh, _parse_ci
-        number = int(arguments["pr_number"])
+        raw_pr = arguments.get("pr_number")
+        if raw_pr is None or isinstance(raw_pr, bool):
+            return "error: pr_number must be a positive integer"
+        try:
+            number = int(raw_pr)
+        except (TypeError, ValueError, OverflowError):
+            return "error: pr_number must be a positive integer"
+        if number < 1:
+            return "error: pr_number must be a positive integer"
         repo = arguments.get("repo") or None
         gh_cwd = None if repo else _graph_root()
         # Use gh pr view directly — works for any base branch, not just the default
