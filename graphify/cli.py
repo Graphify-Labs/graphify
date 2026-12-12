@@ -1996,9 +1996,9 @@ def _clone_repo(
         git_url = url
         url = url[:-4]
 
-    # Require an anchored GitHub HTTPS/SSH URL and safe owner/repo segments
+    # Require an anchored GitHub HTTP(S)/SSH URL and safe owner/repo segments
     m = _re.fullmatch(
-        r"(?:https://github\.com/|git@github\.com:|ssh://git@github\.com/)([A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)/([A-Za-z0-9._-]+)",
+        r"(?:https?://(?:www\.)?github\.com/|git@github\.com:|ssh://git@github\.com/)([A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)/([A-Za-z0-9._-]+)",
         url,
     )
     if not m or m.group(2) in (".", ".."):
