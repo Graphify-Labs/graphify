@@ -126,8 +126,13 @@ _SEARCH_DENY = json.dumps({
 # instead of a hand-maintained tuple that drifts (e.g. .dart was graphable but
 # never nudged). Membership checks lower-case the path suffix first, so store
 # lower-case forms; uppercase Fortran variants in CODE_EXTENSIONS collapse here.
+# .json is graphed, but config reads must stay silent (package.json, tsconfig.json).
 _HOOK_DOC_EXTS = ('.md', '.mdx', '.rst', '.txt')
-_HOOK_SOURCE_EXTS = tuple(sorted({ext.lower() for ext in _CODE_EXTENSIONS_FOR_HOOK} | set(_HOOK_DOC_EXTS)))
+_HOOK_SKIP_EXTS = ('.json',)
+_HOOK_SOURCE_EXTS = tuple(sorted(
+    ({ext.lower() for ext in _CODE_EXTENSIONS_FOR_HOOK} - set(_HOOK_SKIP_EXTS))
+    | set(_HOOK_DOC_EXTS)
+))
 _GEMINI_NUDGE_TEXT = (
     'graphify: knowledge graph at graphify-out/. For focused questions, run '
     '`graphify query "<question>"` (scoped subgraph, usually much smaller than '
