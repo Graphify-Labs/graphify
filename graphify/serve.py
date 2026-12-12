@@ -2147,6 +2147,20 @@ def _render_query(
     return header + _subgraph_to_text(traversal_graph, nodes, edges, token_budget, seeds=start_nodes, scores=scores)
 
 
+def _source_file_matches_path(
+    source_file: str, path_tokens: str, norm_path_query: str
+) -> bool:
+    """True when *source_file* matches a repository-relative or suffix path query."""
+    source_tokens = " ".join(_search_tokens(source_file))
+    norm_source = _strip_diacritics(source_file).replace("\\", "/").lower().strip()
+    return bool(
+        source_tokens == path_tokens
+        or norm_source == norm_path_query
+        or (norm_path_query and norm_source.endswith("/" + norm_path_query))
+        or (path_tokens and source_tokens.endswith(" " + path_tokens))
+    )
+
+
 def _resolve_path_scoped_symbol(G: nx.Graph, path_part: str, symbol_part: str) -> list[str]:
     """Nodes whose source_file matches path_part and label/id matches symbol_part.
 
@@ -2159,9 +2173,13 @@ def _resolve_path_scoped_symbol(G: nx.Graph, path_part: str, symbol_part: str) -
     wrong node or nothing at all, since no prior tier combined a path with
     a label. This combines both constraints in one query, so a specific
     symbol in a specific file is reachable without needing its opaque id.
+
+    When no node in that file literally owns *symbol_part* as its label,
+    falls back to ``Type.Member`` resolution scoped to *path_part* so
+    ``path::Class.method`` resolves bare-labeled member nodes (#5902).
     """
     path_tokens = " ".join(_search_tokens(path_part))
-    norm_path_query = _strip_diacritics(path_part).lower().strip()
+    norm_path_query = _strip_diacritics(path_part).replace("\\", "/").lower().strip()
     symbol_term = " ".join(_search_tokens(symbol_part))
     norm_symbol_query = _strip_diacritics(symbol_part).lower().strip()
     if not (path_tokens or norm_path_query) or not (symbol_term or norm_symbol_query):
@@ -2174,14 +2192,7 @@ def _resolve_path_scoped_symbol(G: nx.Graph, path_part: str, symbol_part: str) -
     matches: list[str] = []
     for nid, d in node_iter:
         source_file = d.get("source_file") or ""
-        source_tokens = " ".join(_search_tokens(source_file))
-        norm_source = _strip_diacritics(source_file).lower().strip()
-        if not (
-            source_tokens == path_tokens
-            or norm_source == norm_path_query
-            or (norm_path_query and norm_source.endswith("/" + norm_path_query))
-            or (path_tokens and source_tokens.endswith(" " + path_tokens))
-        ):
+        if not _source_file_matches_path(source_file, path_tokens, norm_path_query):
             continue
         norm_label = d.get("norm_label") or _strip_diacritics(d.get("label") or "").lower()
         bare_label = norm_label.rstrip("()")
@@ -2193,6 +2204,15 @@ def _resolve_path_scoped_symbol(G: nx.Graph, path_part: str, symbol_part: str) -
             or norm_symbol_query == norm_label or norm_symbol_query == bare_label
         ):
             matches.append(nid)
+    if not matches:
+        matches = [
+            nid for nid in _resolve_qualified_member(G, symbol_part)
+            if _source_file_matches_path(
+                str(G.nodes[nid].get("source_file") or ""),
+                path_tokens,
+                norm_path_query,
+            )
+        ]
     return matches
 
 
@@ -2766,6 +2786,10 @@ def _no_scoped_match_message(G: nx.Graph, path_part: str, symbol_part: str) -> s
             sf = d.get("source_file") or ""
             if sf:
                 others.add(sf)
+    for nid in _resolve_qualified_member(G, symbol_part):
+        sf = G.nodes[nid].get("source_file") or ""
+        if sf:
+            others.add(sf)
     msg = (
         f"No node matching '{path_part}::{symbol_part}' found; "
         f"{path_part} defines no '{symbol_part}'."
