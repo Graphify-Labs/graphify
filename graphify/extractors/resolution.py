@@ -1215,7 +1215,7 @@ def _retarget_imports_to_context_file_nodes(
             file_ids.setdefault(key, set()).add(nid)
     if not file_ids:
         return
-    from graphify.extract import _file_node_id
+    from graphify.extractors.base import _file_node_id
 
     for edge in edges:
         target_file = edge.get("target_file")
@@ -1345,7 +1345,7 @@ def _disambiguate_colliding_node_ids(
 
     # #1475: an unhinted native include targets the header variant, even
     # when its own implementation file has the same original ID.
-    from graphify.extract import _lang_family
+    from graphify.extractors.base import _lang_family
 
     header_suffixes = {".h", ".hpp", ".hh", ".hxx"}
     header_remaps: dict[str, str] = {}
@@ -3092,7 +3092,7 @@ def _js_facts_worker_init(language_overrides: dict[str, str]) -> None:
     """Pool initializer: spawned workers start with no overrides or raised recursion limit."""
     import gc
 
-    from graphify.extract import _raise_recursion_limit
+    from graphify.extractors.base import _raise_recursion_limit
 
     set_language_overrides(language_overrides)
     _raise_recursion_limit()
@@ -3113,7 +3113,7 @@ def _js_facts_parallel(
     import concurrent.futures
 
     try:
-        from graphify.extract import _spawn_cannot_reimport_main
+        from graphify.extractors.base import _spawn_cannot_reimport_main
 
         if _spawn_cannot_reimport_main():
             return None
@@ -4203,7 +4203,7 @@ def _python_facts_parallel(
     import concurrent.futures
 
     try:
-        from graphify.extract import _spawn_cannot_reimport_main
+        from graphify.extractors.base import _spawn_cannot_reimport_main
 
         if _spawn_cannot_reimport_main():
             return None
