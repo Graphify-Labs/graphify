@@ -3022,6 +3022,15 @@ def _reconcile_graph_html(out: Path, graph_data: dict) -> str | None:
     for node_id, cid in node_communities.items():
         communities.setdefault(cid, []).append(node_id)
 
+    # Above the limit to_html draws one node per community, and that view has
+    # the same limit. Say so before loading the whole graph to find out.
+    if len(graph_data.get("nodes", [])) > limit and not 1 < len(communities) <= limit:
+        print(
+            f"[graphify watch] graph.html skipped: no node or community view fits the "
+            f"limit of {limit} ({len(communities)} communities)."
+        )
+        return None
+
     labels: dict[int, str] = {}
     for node in graph_data.get("nodes", []):
         cid = node_communities.get(str(node.get("id")))
