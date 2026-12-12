@@ -2439,7 +2439,8 @@ def _find_node_tiers(
         if path_part and symbol_part:
             scoped = _resolve_path_scoped_symbol(G, path_part, symbol_part)
             if scoped:
-                return scoped, [], [], []
+                scoped, ctors = _split_own_constructors(G, symbol_part, scoped)
+                return scoped, [], ctors, []
 
     # A dotted Python symbol (`pkg.mod.func`, or the `pkg.mod:func` entry-point
     # form) names a module path plus a symbol. Tokenized as-is it matches no
@@ -2520,6 +2521,10 @@ def _find_node_tiers(
             prefix = [nid for nid in exact if nid != same_case[0]] + prefix
             exact = same_case
 
+    # `Impl` names the class, not also the constructor that shares its name.
+    exact, ctors = _split_own_constructors(G, label, exact)
+    prefix = ctors + prefix
+
     if source_exact:
         query_basename = _strip_diacritics(Path(label).name).lower()
         preferred = []
@@ -2535,6 +2540,30 @@ def _find_node_tiers(
             source_exact = preferred + [nid for nid in source_exact if nid != preferred[0]]
 
     return source_exact, exact, prefix, substring
+
+
+def _split_own_constructors(
+    G: nx.Graph, symbol: str, tier: list[str]
+) -> tuple[list[str], list[str]]:
+    """``(tier without them, constructors)``: the constructors in *tier* whose own type is in it too.
+
+    A Java or C# constructor carries its type's name, so the bare name `Impl`
+    (or `Impl.java::Impl`) tied the class with its constructor and every lookup
+    was refused (#5920). The name means the type; its constructors move one
+    tier down and stay reachable by `Impl.Impl` or their node id. A query
+    written as a call or member (`.Impl()`) is left as it was.
+    """
+    if len(tier) < 2 or symbol.strip().startswith(".") or "(" in symbol:
+        return tier, []
+    in_tier = set(tier)
+    ctors = [
+        nid for nid in tier
+        if (G.nodes[nid].get("metadata") or {}).get("kind") == "constructor"
+        and any(owner in in_tier for owner in _membership_neighbors(G, nid, members=False))
+    ]
+    if not ctors:
+        return tier, []
+    return [nid for nid in tier if nid not in ctors], ctors
 
 
 def _find_node(G: nx.Graph, label: str) -> list[str]:
