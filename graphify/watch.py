@@ -3321,11 +3321,11 @@ def _rebuild_code_inner(
     report_root = _report_root_label(watch_path)
     try:
         from graphify.freshness import (
-            compute_git_freshness_key as _compute_fk,
+            _compute_git_freshness_state as _compute_fk_state,
             persist_freshness_key as _persist_fk,
         )
         _gitignore_enabled = _read_build_gitignore(out)
-        _initial_freshness_key = _compute_fk(
+        _initial_fk_status, _initial_freshness_key, _ = _compute_fk_state(
             watch_path,
             graph_out_dir=out,
             graph_filename="graph.json",
@@ -3337,7 +3337,7 @@ def _rebuild_code_inner(
                 out / "graph.json",
                 repo_root=watch_path,
                 freshness_key=None if failed_ast else _initial_freshness_key,
-                require_pre_key=True,
+                pre_build_unavailable=(failed_ast or _initial_fk_status == "unavailable"),
                 include_ignored=not _gitignore_enabled,
             )
 

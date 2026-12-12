@@ -217,7 +217,7 @@ def write_freshness_key(
     repo_root: Path | None = None,
     *,
     freshness_key: dict[str, str] | None = None,
-    require_pre_key: bool = False,
+    pre_build_unavailable: bool = False,
     include_ignored: bool = False,
 ) -> None:
     """Persist the git freshness key alongside ``graph_path`` when inside a git repo."""
@@ -226,17 +226,8 @@ def write_freshness_key(
     if root is None:
         return
 
-    if require_pre_key and freshness_key is None:
-        status, _, _ = _compute_git_freshness_state(
-            root,
-            graph_out_dir=gp.parent,
-            graph_filename=gp.name,
-            include_ignored=include_ignored,
-        )
-        if status != "not_git":
-            _write_unavailable_sidecar(gp, root, "pre-build git freshness check unavailable")
-        else:
-            _freshness_sidecar_path(gp).unlink(missing_ok=True)
+    if pre_build_unavailable:
+        _write_unavailable_sidecar(gp, root, "pre-build git freshness check unavailable")
         return
 
     if freshness_key is not None:
@@ -277,7 +268,7 @@ def persist_freshness_key(
     repo_root: Path | None = None,
     *,
     freshness_key: dict[str, str] | None = None,
-    require_pre_key: bool = False,
+    pre_build_unavailable: bool = False,
     include_ignored: bool = False,
 ) -> None:
     """Write the freshness key or mark/remove the sidecar on failure."""
@@ -287,7 +278,7 @@ def persist_freshness_key(
             gp,
             repo_root=repo_root,
             freshness_key=freshness_key,
-            require_pre_key=require_pre_key,
+            pre_build_unavailable=pre_build_unavailable,
             include_ignored=include_ignored,
         )
     except Exception as exc:

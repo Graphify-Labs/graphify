@@ -530,7 +530,7 @@ def test_missing_sidecar_in_git_repo_warns_unavailable(
     assert "no freshness sidecar found" in captured.err
 
 
-def test_require_pre_key_none_marks_unavailable_in_git_repo(
+def test_pre_build_unavailable_marks_unavailable_in_git_repo(
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
@@ -538,7 +538,7 @@ def test_require_pre_key_none_marks_unavailable_in_git_repo(
 
     _init_git_repo(tmp_path)
     gp = _build_sample_graph(tmp_path)
-    write_freshness_key(gp, freshness_key=None, require_pre_key=True)
+    write_freshness_key(gp, pre_build_unavailable=True)
 
     handle_read_freshness(gp, refresh=False)
     captured = capsys.readouterr()
@@ -560,7 +560,12 @@ def test_removed_git_metadata_warns_unavailable(
 
     _init_git_repo(tmp_path)
     gp = _build_sample_graph(tmp_path)
-    shutil.rmtree(tmp_path / ".git", onerror=_force_remove_readonly)
+    rmtree_kwargs = (
+        {"onexc": _force_remove_readonly}
+        if sys.version_info >= (3, 12)
+        else {"onerror": _force_remove_readonly}
+    )
+    shutil.rmtree(tmp_path / ".git", **rmtree_kwargs)
 
     handle_read_freshness(gp, refresh=False)
     captured = capsys.readouterr()
