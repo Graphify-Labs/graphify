@@ -3732,8 +3732,8 @@ def distinct_repo_tags(graph_paths: "list[Path]") -> "list[str]":
     (a backend ``src/app.js`` and a frontend ``App.jsx``, both bare ``app``)
     collide, so ``nx.compose`` silently merges two unrelated entities and invents
     cross-runtime edges (#1729). Colliding tags are widened with their own parent
-    dir (``frontend_src``), then an index suffix guarantees uniqueness so no two
-    graphs ever share a prefix.
+    dir (``frontend_src``), then an index suffix checks against both already
+    assigned and reserved input tags so no two graphs ever share a prefix (#5706).
     """
     repo_dirs = [p.parent.parent for p in graph_paths]  # graphify-out/.. → repo dir
     tags = [d.name or "repo" for d in repo_dirs]
@@ -3743,11 +3743,21 @@ def distinct_repo_tags(graph_paths: "list[Path]") -> "list[str]":
             parent = d.parent.name
             widened.append(f"{parent}_{d.name}" if parent and d.name else (d.name or "repo"))
         tags = widened
-    seen: dict[str, int] = {}
+    reserved = set(tags)
+    assigned: set[str] = set()
+    next_suffix: dict[str, int] = {}
     unique: list[str] = []
     for t in tags:
-        seen[t] = seen.get(t, 0) + 1
-        unique.append(t if seen[t] == 1 else f"{t}-{seen[t]}")
+        if t not in assigned:
+            candidate = t
+        else:
+            n = next_suffix.get(t, 2)
+            while f"{t}-{n}" in assigned or f"{t}-{n}" in reserved:
+                n += 1
+            candidate = f"{t}-{n}"
+            next_suffix[t] = n + 1
+        assigned.add(candidate)
+        unique.append(candidate)
     return unique
 
 
