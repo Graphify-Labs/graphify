@@ -138,6 +138,66 @@ def test_oversized_data_json_does_not_block_the_no_change_skip(
     assert _snapshot(root) == before
 
 
+_HELM_TEMPLATE = (
+    "apiVersion: apps/v1\n"
+    "kind: Deployment\n"
+    "metadata:\n"
+    "  name: {{ .Release.Name }}\n"
+    "spec:\n"
+    "  replicas: {{ .Values.replicas }}\n"
+    "{{- if .Values.extra }}\n"
+    "  extra: true\n"
+    "{{- end }}\n"
+)
+
+
+def test_unparseable_yaml_does_not_block_the_no_change_skip(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys
+) -> None:
+    """A YAML file that does not parse (a Helm or Go template) is declined, not failed.
+
+    It fails the same way on every run until its bytes change. Reported as an
+    error, it was a failed source, which the manifest never stamps, so every
+    `graphify update` re-extracted it and the no-change gate never passed (#5131).
+    """
+    root = _corpus(tmp_path / "corpus")
+    (root / "chart").mkdir()
+    (root / "chart" / "deployment.yaml").write_text(_HELM_TEMPLATE)
+    assert _rebuild_code(root, acquire_lock=False) is True
+    before = _snapshot(root)
+    calls = _spy_extract(monkeypatch)
+
+    assert _rebuild_code(root, acquire_lock=False) is True
+
+    assert SKIP_MESSAGE in capsys.readouterr().out
+    assert calls == [], "an unchanged template must not force extraction"
+    assert _snapshot(root) == before
+
+
+def test_unparseable_yaml_is_not_requeued_after_an_incremental_update(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys
+) -> None:
+    """The hook path: after an incremental update, a no-op update re-extracts nothing.
+
+    An incremental build is never a base for the full-state skip, so this run
+    reaches the manifest comparison, where an unstamped template counted as a
+    changed file and pulled the whole graph through rebuild, cluster and export.
+    """
+    root = _corpus(tmp_path / "corpus")
+    (root / "chart").mkdir()
+    (root / "chart" / "deployment.yaml").write_text(_HELM_TEMPLATE)
+    assert _rebuild_code(root, acquire_lock=False, incremental=True) is True
+    (root / "src" / "m.py").write_text("def f():\n    return 2\n")
+    assert _rebuild_code(root, acquire_lock=False, incremental=True) is True
+    capsys.readouterr()
+    calls = _spy_extract(monkeypatch)
+
+    assert _rebuild_code(root, acquire_lock=False, incremental=True) is True
+
+    assert "files differ from the last build" in capsys.readouterr().out
+    assert calls == [], "an unchanged template must not be re-extracted"
+
+
 def test_new_file_takes_the_full_path(
     built: Path, monkeypatch: pytest.MonkeyPatch, capsys
 ) -> None:
