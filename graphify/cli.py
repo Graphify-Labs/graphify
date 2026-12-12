@@ -4001,37 +4001,52 @@ def dispatch_command(cmd: str) -> None:
                 print(f"error: not found: {gp}", file=sys.stderr)
                 sys.exit(1)
             _enforce_graph_size_cap_or_exit(gp)
-            data = json.loads(gp.read_text(encoding="utf-8"))
-            # Normalize edges/links key before loading — graphify writes "links"
-            # via node_link_data but older runs may have used "edges" (#738).
-            if "links" not in data and "edges" in data:
-                data = dict(data, links=data["edges"])
-            # Preserve stored edge direction across undirected node_link_graph (#2261).
-            # Mirrors cli.py's query pattern and export.py's _src/_tgt restoration.
-            # Keep in-file markers when present (#2309): unconditionally
-            # overwriting them with source/target would clobber the true
-            # direction of a link persisted in flipped endpoint order.
-            data = dict(
-                data,
-                links=[
-                    {
-                        **link,
-                        "_src": link.get("_src", link.get("source")),
-                        "_tgt": link.get("_tgt", link.get("target")),
-                    }
-                    for link in data.get("links", [])
-                ],
-            )
+            # A bad input gets one `error:` line, like a bad --previous file
+            # above, instead of a traceback from whichever line met it first.
             try:
-                G = _jg.node_link_graph(data, edges="links")
-            except TypeError:
-                G = _jg.node_link_graph(data)
-            # node_link_graph restores only the nested `graph.hyperedges` slot;
-            # a graph.json whose hyperedges live only at the top level (the
-            # other half of to_json's dual-slot shape, #2485) would silently
-            # lose them here. Fall back to the top-level key (#2484).
-            if "hyperedges" not in G.graph and isinstance(data.get("hyperedges"), list):
-                G.graph["hyperedges"] = data["hyperedges"]
+                data = json.loads(gp.read_text(encoding="utf-8"))
+            except (OSError, ValueError, RecursionError) as e:
+                # ValueError covers JSONDecodeError, UnicodeDecodeError and the
+                # integer-digit limit; RecursionError is nesting too deep to parse.
+                print(f"error: input graph is not readable JSON: {gp} ({e})", file=sys.stderr)
+                sys.exit(1)
+            if not isinstance(data, dict):
+                print(f"error: input graph is not a JSON object: {gp}", file=sys.stderr)
+                sys.exit(1)
+            try:
+                # Normalize edges/links key before loading — graphify writes "links"
+                # via node_link_data but older runs may have used "edges" (#738).
+                if "links" not in data and "edges" in data:
+                    data = dict(data, links=data["edges"])
+                # Preserve stored edge direction across undirected node_link_graph (#2261).
+                # Mirrors cli.py's query pattern and export.py's _src/_tgt restoration.
+                # Keep in-file markers when present (#2309): unconditionally
+                # overwriting them with source/target would clobber the true
+                # direction of a link persisted in flipped endpoint order.
+                data = dict(
+                    data,
+                    links=[
+                        {
+                            **link,
+                            "_src": link.get("_src", link.get("source")),
+                            "_tgt": link.get("_tgt", link.get("target")),
+                        }
+                        for link in data.get("links", [])
+                    ],
+                )
+                try:
+                    G = _jg.node_link_graph(data, edges="links")
+                except TypeError:
+                    G = _jg.node_link_graph(data)
+                # node_link_graph restores only the nested `graph.hyperedges` slot;
+                # a graph.json whose hyperedges live only at the top level (the
+                # other half of to_json's dual-slot shape, #2485) would silently
+                # lose them here. Fall back to the top-level key (#2484).
+                if "hyperedges" not in G.graph and isinstance(data.get("hyperedges"), list):
+                    G.graph["hyperedges"] = data["hyperedges"]
+            except (AttributeError, KeyError, TypeError, ValueError, _nx.NetworkXError) as e:
+                print(f"error: input graph is malformed: {gp} ({type(e).__name__}: {e})", file=sys.stderr)
+                sys.exit(1)
             graphs.append(G)
         # nx.compose requires all graphs to be the same type.  When input graphs
         # come from different sources (e.g. an AST-only run vs a full LLM run) one
@@ -4076,8 +4091,14 @@ def dispatch_command(cmd: str) -> None:
         # The first input keeps its original ids (offset 0); local_community on
         # the prefixed nodes preserves each repo's own partition.
         community_offset = 0
-        for G, repo_tag in zip(graphs, repo_tags):
-            prefixed = _to_simple(_prefix(G, repo_tag, community_offset=community_offset))
+        for gp, G, repo_tag in zip(graph_paths, graphs, repo_tags):
+            # Values that load but cannot be relabelled (an unhashable edge
+            # endpoint, a non-object `graph`) surface here; name the input.
+            try:
+                prefixed = _to_simple(_prefix(G, repo_tag, community_offset=community_offset))
+            except (AttributeError, KeyError, TypeError, ValueError, _nx.NetworkXError) as e:
+                print(f"error: input graph is malformed: {gp} ({type(e).__name__}: {e})", file=sys.stderr)
+                sys.exit(1)
             hes = prefixed.graph.get("hyperedges")
             if isinstance(hes, list):
                 collected_hyperedges.extend(h for h in hes if isinstance(h, dict))
