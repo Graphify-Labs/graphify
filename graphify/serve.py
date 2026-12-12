@@ -2862,22 +2862,25 @@ def _query_uses_known_words(G: nx.Graph, terms: list[str]) -> bool:
     route rather than a name, and a caller still typing (`draft-generator` for
     `draft-generator.ts`) needs the score fallback's ranking.
 
-    One pass per token, each stopping at the first node that carries it; the
-    vocabulary is `_search_tokens` pieces of labels and ids, the same split the
-    scorer uses.
+    Single pass over the graph, retiring matched tokens as nodes are visited
+    and exiting as soon as every token is seen; the vocabulary is
+    `_search_tokens` pieces of labels and ids, the same split the scorer uses.
     """
-    tokens = list(dict.fromkeys(tok for t in terms for tok in _search_tokens(t)))
-    if not tokens:
+    remaining = {tok for t in terms for tok in _search_tokens(t)}
+    if not remaining:
         return False
-    # A query is usually rejected on its first unknown word (~a fifth of a score
-    # pass on a 60k-node graph), and nothing is memoised on a shared graph.
-    for token in tokens:
-        for nid, d in G.nodes(data=True):
-            if token in _search_tokens(nid) or token in _search_tokens(d.get("label") or ""):
-                break
-        else:
-            return False
-    return True
+    for nid, d in G.nodes(data=True):
+        nid_tokens = _search_tokens(nid)
+        if nid_tokens:
+            remaining.difference_update(nid_tokens)
+            if not remaining:
+                return True
+        label_tokens = _search_tokens(d.get("label") or "")
+        if label_tokens:
+            remaining.difference_update(label_tokens)
+            if not remaining:
+                return True
+    return False
 
 
 def _safe_sort_nodes(nodes) -> list:
