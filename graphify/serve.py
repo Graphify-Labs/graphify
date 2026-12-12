@@ -12,6 +12,7 @@ from collections import OrderedDict
 from pathlib import Path
 import threading
 from typing import NamedTuple
+from weakref import WeakKeyDictionary
 import networkx as nx
 from networkx.readwrite import json_graph
 from graphify.paths import consumed, read_graph_json
@@ -3836,18 +3837,35 @@ def _build_server(graph_path: str):
         lines += [f"  {i}. {n['label']} - {n['degree']} edges" for i, n in enumerate(nodes, 1)]
         return "\n".join(lines)
 
+    # Graph contexts replace the graph object on reload. Weak keys let the
+    # summary go away when a context is evicted.
+    graph_stats_cache: WeakKeyDictionary[nx.Graph, str] = WeakKeyDictionary()
+
     def _tool_graph_stats(_: dict) -> str:
-        confs = [d.get("confidence", "EXTRACTED") for _, _, d in G.edges(data=True)]
-        total = len(confs) or 1
-        return (
-            f"Nodes: {G.number_of_nodes()}\n"
-            f"Edges: {G.number_of_edges()}\n"
-            f"Communities: {len(communities)}\n"
-            f"EXTRACTED: {round(confs.count('EXTRACTED')/total*100)}%\n"
-            f"INFERRED: {round(confs.count('INFERRED')/total*100)}%\n"
-            f"AMBIGUOUS: {round(confs.count('AMBIGUOUS')/total*100)}%\n"
-            f"{_build_commit_line()}"
-        )
+        assert G is not None
+        summary = graph_stats_cache.get(G)
+        if summary is None:
+            extracted = inferred = ambiguous = edge_count = 0
+            for _, _, data in G.edges(data=True):
+                edge_count += 1
+                confidence = data.get("confidence", "EXTRACTED")
+                if confidence == "EXTRACTED":
+                    extracted += 1
+                elif confidence == "INFERRED":
+                    inferred += 1
+                elif confidence == "AMBIGUOUS":
+                    ambiguous += 1
+            total = edge_count or 1
+            summary = (
+                f"Nodes: {G.number_of_nodes()}\n"
+                f"Edges: {edge_count}\n"
+                f"Communities: {len(communities)}\n"
+                f"EXTRACTED: {round(extracted / total * 100)}%\n"
+                f"INFERRED: {round(inferred / total * 100)}%\n"
+                f"AMBIGUOUS: {round(ambiguous / total * 100)}%\n"
+            )
+            graph_stats_cache[G] = summary
+        return summary + _build_commit_line()
 
     def _build_commit_line() -> str:
         """Which commit the graph was built from, and whether HEAD has moved on.
