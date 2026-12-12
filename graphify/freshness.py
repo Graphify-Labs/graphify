@@ -13,7 +13,14 @@ from graphify.paths import GRAPHIFY_OUT, write_json_atomic
 
 FRESHNESS_FILENAME = ".graphify_freshness.json"
 _DEFAULT_GIT_TIMEOUT_SECONDS = 15
-_MAX_UNTRACKED_HASH_BYTES = 1024 * 1024  # 1 MiB cap per untracked file
+
+
+def _freshness_sidecar_path(graph_path: Path) -> Path:
+    """Return the sidecar path for ``graph_path`` (scoped per graph filename)."""
+    gp = graph_path.resolve()
+    if gp.name == "graph.json":
+        return gp.parent / FRESHNESS_FILENAME
+    return gp.parent / f".graphify_freshness.{gp.stem}.json"
 
 
 def _git_timeout_seconds() -> float:
@@ -34,9 +41,13 @@ def _run_git(args: list[str], cwd: Path) -> tuple[int | None, bytes, bytes]:
     ``rc`` is ``None`` when git cannot be executed or times out.
     """
     try:
+        env = dict(os.environ)
+        env["LC_ALL"] = "C"
+        env["LANG"] = "C"
         res = subprocess.run(
             ["git", *args],
             cwd=str(cwd),
+            env=env,
             capture_output=True,
             timeout=_git_timeout_seconds(),
             check=False,
@@ -82,6 +93,7 @@ def _exclude_pathspecs(
             rel = graph_out_dir.resolve().relative_to(git_root.resolve()).as_posix()
             if rel == ".":
                 excludes.add(f":(exclude){FRESHNESS_FILENAME}")
+                excludes.add(":(exclude).graphify_freshness.*.json")
                 if graph_filename:
                     excludes.add(f":(exclude){graph_filename}")
             elif rel:
@@ -92,7 +104,7 @@ def _exclude_pathspecs(
 
 
 def _hash_untracked_files(git_root: Path, raw_paths: list[bytes]) -> str:
-    """Hash untracked file names and contents (up to size cap, falling back to stat)."""
+    """Stream-hash untracked file names and contents (constant 64 KiB memory)."""
     digest = hashlib.sha256()
     for raw_path in sorted(raw_paths):
         digest.update(raw_path)
@@ -101,12 +113,10 @@ def _hash_untracked_files(git_root: Path, raw_paths: list[bytes]) -> str:
         try:
             st = os.stat(file_path)
             digest.update(f"{st.st_size}:".encode("ascii"))
-            if st.st_size <= _MAX_UNTRACKED_HASH_BYTES and os.path.isfile(file_path):
+            if os.path.isfile(file_path):
                 with open(file_path, "rb") as fh:
                     while chunk := fh.read(65536):
                         digest.update(chunk)
-            else:
-                digest.update(f"stat:{st.st_mtime_ns}".encode("ascii"))
         except OSError:
             digest.update(b"<missing>")
         digest.update(b"\0")
@@ -204,7 +214,7 @@ def write_freshness_key(graph_path: Path, repo_root: Path | None = None) -> None
     if status != "ok" or key is None:
         return
     key["repo_root"] = str(root)
-    write_json_atomic(gp.parent / FRESHNESS_FILENAME, key, ensure_ascii=False)
+    write_json_atomic(_freshness_sidecar_path(gp), key, ensure_ascii=False)
 
 
 def persist_freshness_key(graph_path: Path, repo_root: Path | None = None) -> None:
@@ -214,7 +224,7 @@ def persist_freshness_key(graph_path: Path, repo_root: Path | None = None) -> No
         write_freshness_key(gp, repo_root=repo_root)
     except Exception as exc:
         try:
-            (gp.parent / FRESHNESS_FILENAME).unlink(missing_ok=True)
+            _freshness_sidecar_path(gp).unlink(missing_ok=True)
         except OSError:
             pass
         print(
@@ -229,15 +239,15 @@ def _check_code_drift_detailed(graph_path: Path) -> tuple[str, str | None, Path 
     ``status`` is one of ``"clean"``, ``"drifted"``, or ``"unavailable"``.
     """
     gp = graph_path.resolve()
-    key_path = gp.parent / FRESHNESS_FILENAME
+    key_path = _freshness_sidecar_path(gp)
     if not key_path.is_file():
         return "clean", None, None
     try:
         stored = json.loads(key_path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError):
-        return "clean", None, None
+        return "unavailable", "corrupt or unreadable freshness sidecar", _resolve_repo_root(gp)
     if not isinstance(stored, dict):
-        return "clean", None, None
+        return "unavailable", "invalid freshness sidecar", _resolve_repo_root(gp)
 
     raw_root = stored.get("repo_root") or stored.get("git_root")
     root = Path(raw_root) if isinstance(raw_root, str) and raw_root else None

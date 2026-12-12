@@ -388,3 +388,50 @@ def test_git_timeout_is_configurable_via_env(monkeypatch: pytest.MonkeyPatch) ->
     from graphify.freshness import _git_timeout_seconds
     monkeypatch.setenv("GRAPHIFY_GIT_TIMEOUT", "30")
     assert _git_timeout_seconds() == 30.0
+
+
+def test_damaged_freshness_sidecar_warns_unavailable(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    _init_git_repo(tmp_path)
+    gp = _build_sample_graph(tmp_path)
+    (gp.parent / FRESHNESS_FILENAME).write_text("{corrupt json", encoding="utf-8")
+
+    handle_read_freshness(gp, refresh=False)
+    captured = capsys.readouterr()
+    assert "unable to verify code drift" in captured.err
+    assert "corrupt or unreadable" in captured.err
+
+
+def test_different_graph_filenames_use_separate_sidecars(tmp_path: Path) -> None:
+    src = _init_git_repo(tmp_path)
+    gp_main = _build_sample_graph(tmp_path)
+    assert check_code_drift(gp_main) == (False, None)
+
+    src.write_text("def greet():\n    return 'changed'\n", encoding="utf-8")
+    G = nx.DiGraph()
+    G.add_node("n1", label="greet", source_file="app.py", file_type="code")
+    gp_alt = gp_main.parent / "custom.json"
+    assert to_json(G, {0: ["n1"]}, str(gp_alt), force=True)
+
+    # custom.json is clean, while graph.json must still report drifted.
+    assert check_code_drift(gp_alt) == (False, None)
+    drifted, _ = check_code_drift(gp_main)
+    assert drifted is True
+
+
+def test_large_untracked_same_size_same_mtime_edit_detected(tmp_path: Path) -> None:
+    import os
+    _init_git_repo(tmp_path)
+    big = tmp_path / "large.bin"
+    big.write_bytes(b"A" * (1024 * 1024 + 64))
+    st_before = os.stat(big)
+    gp = _build_sample_graph(tmp_path)
+    assert check_code_drift(gp) == (False, None)
+
+    big.write_bytes(b"B" * (1024 * 1024 + 64))
+    os.utime(big, ns=(st_before.st_atime_ns, st_before.st_mtime_ns))
+    drifted, reason = check_code_drift(gp)
+    assert drifted is True
+    assert reason is not None and "untracked files changed" in reason
