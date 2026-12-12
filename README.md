@@ -248,6 +248,12 @@ print a `git add` hint for files that can be committed.
 Per-platform commands that support project-scoped installs accept the same flag,
 for example `graphify claude install --project` or `graphify codex install --project`.
 
+If another tool manages your Claude Code `CLAUDE.md`, install just the skill
+with `graphify install --skill-only` (add `--project` for this repository).
+This opt-in mode leaves instruction files unchanged and skips project hooks;
+it cannot be combined with `--strict`. The default install still registers
+instructions.
+
 > [!TIP]
 > Hitting `command not found`, a `pip`-on-Mac/Windows issue, PowerShell quoting, `uvx` usage, git-hook PATH quirks, or strict mode? See **[Installation](https://docs.graphify.com/installation)** and **[Troubleshooting](https://docs.graphify.com/troubleshooting)**.
 
