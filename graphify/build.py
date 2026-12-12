@@ -2694,7 +2694,6 @@ def build(
                     n["source_file"] = _norm_source_file(n["source_file"], _root)
                 if "definition_file" in n:
                     n["definition_file"] = _norm_source_file(n["definition_file"], _root)
-        _before_dedup = len(combined["nodes"])
         combined["nodes"], combined["edges"] = deduplicate_entities(
             combined["nodes"], combined["edges"], communities={},
             dedup_llm_backend=dedup_llm_backend, root=_root,
@@ -2704,7 +2703,11 @@ def build(
             protected_ids=protected_ids,
             remap_out=_dedup_remap,
         )
-        _dedup_collapsed = _before_dedup - len(combined["nodes"])
+        # Count the ids dedup folded into a survivor, not the drop in record
+        # count: several files emitting one shared id (an external module
+        # node) compress without merging any node away, and must not arm the
+        # extract shrink guard (#5975). A collision rename is not a merge either.
+        _dedup_collapsed = len(_dedup_remap)
     G = build_from_json(combined, directed=directed, root=_root, dedup=dedup)
     # CLI reads this to tell a dedup shrink from a file deletion (#3774).
     # Popped before to_json so it is not stored in graph.json.
