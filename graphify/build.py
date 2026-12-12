@@ -2664,11 +2664,11 @@ def build(
     from graphify.dedup import deduplicate_entities
     combined: dict = {"nodes": [], "edges": [], "hyperedges": [], "input_tokens": 0, "output_tokens": 0}
     for ext in extractions:
-        combined["nodes"].extend(ext.get("nodes", []))
-        combined["edges"].extend(ext.get("edges", []))
-        combined["hyperedges"].extend(ext.get("hyperedges", []))
-        combined["input_tokens"] += ext.get("input_tokens", 0)
-        combined["output_tokens"] += ext.get("output_tokens", 0)
+        combined["nodes"].extend(ext.get("nodes") or [])
+        combined["edges"].extend(ext.get("edges") or [])
+        combined["hyperedges"].extend(ext.get("hyperedges") or [])
+        combined["input_tokens"] += ext.get("input_tokens") or 0
+        combined["output_tokens"] += ext.get("output_tokens") or 0
     _root = str(Path(root).resolve()) if root else None
     _dedup_collapsed = 0
     _dedup_remap: dict[str, str] = {}
@@ -2926,7 +2926,7 @@ def _tier_replacement_sources(
         for ch in chunks:
             if not isinstance(ch, dict):
                 continue
-            for n in ch.get("nodes", []):
+            for n in ch.get("nodes") or []:
                 if not isinstance(n, dict):
                     continue
                 sf = n.get("source_file")
@@ -2940,7 +2940,7 @@ def _tier_replacement_sources(
     for ch in chunks:
         if not isinstance(ch, dict):
             continue
-        for n in ch.get("nodes", []):
+        for n in ch.get("nodes") or []:
             if not isinstance(n, dict):
                 continue
             sf = n.get("source_file")
@@ -3085,7 +3085,10 @@ def merge_raw_extraction(
                     prior_sem_counts[canon] = prior_sem_counts.get(canon, 0) + 1
 
         fresh_sem_counts: dict[str, int] = {}
-        for n in new.get("nodes", []):
+        new_nodes = list(new.get("nodes") or [])
+        new_edges = list(new.get("edges") or [])
+        new_hyperedges = list(new.get("hyperedges") or [])
+        for n in new_nodes:
             if isinstance(n, dict) and not _is_ast_tier(n):
                 sf = n.get("source_file")
                 if sf:
@@ -3097,11 +3100,16 @@ def merge_raw_extraction(
             if prior_count > 1 and fresh_count < prior_count:
                 unverified_semantic_shrink[canon_sf] = (prior_count, fresh_count)
 
-    new["nodes"] = [n for n in existing_nodes if not _dropped(n)] + list(new.get("nodes", []))
-    new["edges"] = [e for e in existing_edges if not _dropped(e)] + list(new.get("edges", []))
+    else:
+        new_nodes = list(new.get("nodes") or [])
+        new_edges = list(new.get("edges") or [])
+        new_hyperedges = list(new.get("hyperedges") or [])
+
+    new["nodes"] = [n for n in existing_nodes if not _dropped(n)] + new_nodes
+    new["edges"] = [e for e in existing_edges if not _dropped(e)] + new_edges
     carried_hyper = [he for he in existing_hyperedges if not _dropped(he)]
-    if carried_hyper or new.get("hyperedges"):
-        new["hyperedges"] = carried_hyper + list(new.get("hyperedges", []))
+    if carried_hyper or new_hyperedges:
+        new["hyperedges"] = carried_hyper + new_hyperedges
     if unverified_semantic_shrink:
         new["_unverified_semantic_shrink"] = unverified_semantic_shrink
     return new
@@ -3237,7 +3245,7 @@ def build_merge(
 
         fresh_sem_counts: dict[str, int] = {}
         for ch in new_chunks:
-            for n in ch.get("nodes", []):
+            for n in ch.get("nodes") or []:
                 if isinstance(n, dict) and not _is_ast_tier(n):
                     sf = n.get("source_file")
                     if sf:
