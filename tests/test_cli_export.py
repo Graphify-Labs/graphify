@@ -143,6 +143,41 @@ def test_export_html_no_hulls_and_rcfile_viz_hulls_5787(tmp_path):
     assert 'id="hulls-cb" onchange=' in html_rc
 
 
+
+@pytest.mark.parametrize(
+    ("rc", "expected"),
+    [("viz_hulls=false\n", "false"), ("viz_hulls=true\n", "true"), (None, "true")],
+    ids=["rc_false", "rc_true", "no_rc_auto"],
+)
+def test_update_html_regeneration_honours_rcfile_viz_hulls(tmp_path, monkeypatch, rc, expected):
+    """`graphify update`/watch/hook rebuild graph.html through
+    _reconcile_graph_html. It must apply the project's `viz_hulls` setting like
+    `export html` and `cluster-only` do, not redraw hulls the user turned off."""
+    from graphify.watch import _reconcile_graph_html
+
+    monkeypatch.delenv("GRAPHIFY_VIZ_NODE_LIMIT", raising=False)
+    out = _make_graph(tmp_path)
+    if rc is not None:
+        (tmp_path / ".graphifyrc").write_text(rc, encoding="utf-8")
+    data = json.loads((out / "graph.json").read_text(encoding="utf-8"))
+    assert _reconcile_graph_html(out, data) == "rendered"
+    html = (out / "graph.html").read_text(encoding="utf-8")
+    assert f"let showHulls = {expected};" in html
+
+
+def test_update_html_regeneration_survives_a_bad_rcfile(tmp_path, monkeypatch, capsys):
+    """A malformed .graphifyrc warns and falls back to the automatic default;
+    it must not stop graph.html from being regenerated."""
+    from graphify.watch import _reconcile_graph_html
+
+    monkeypatch.delenv("GRAPHIFY_VIZ_NODE_LIMIT", raising=False)
+    out = _make_graph(tmp_path)
+    (tmp_path / ".graphifyrc").write_text("viz_hulls=maybe\n", encoding="utf-8")
+    data = json.loads((out / "graph.json").read_text(encoding="utf-8"))
+    assert _reconcile_graph_html(out, data) == "rendered"
+    assert "ignoring project settings" in capsys.readouterr().out
+    assert (out / "graph.html").exists()
+
 def test_export_html_error_without_graph(tmp_path):
     r = _run(["export", "html"], tmp_path)
     assert r.returncode != 0

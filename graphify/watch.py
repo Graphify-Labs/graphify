@@ -3029,6 +3029,19 @@ def _reconcile_graph_html(out: Path, graph_data: dict) -> str | None:
         if cid is not None and isinstance(name, str) and name:
             labels.setdefault(cid, name)
 
+    # Honour the project's `viz_hulls` setting (.graphifyrc), as `export html`
+    # and `cluster-only` do; otherwise every update/watch/hook rebuild redraws
+    # the hulls the user turned off.
+    from graphify.paths import graph_root_for
+    from graphify.rcfile import RC_FILENAME, load_graphifyrc
+
+    show_hulls = None
+    rc_root = graph_root_for(out / "graph.json")
+    try:
+        show_hulls = load_graphifyrc(rc_root).get("viz_hulls")
+    except (ValueError, OSError) as exc:
+        print(f"[graphify watch] ignoring project settings in {rc_root / RC_FILENAME}: {exc}")
+
     try:
         from graphify.export import to_html
         from graphify.paths import load_node_link_graph
@@ -3040,6 +3053,7 @@ def _reconcile_graph_html(out: Path, graph_data: dict) -> str | None:
             str(html_target),
             community_labels=labels or None,
             node_limit=limit,
+            show_hulls=show_hulls,
         )
     except Exception as exc:
         if had_html:
