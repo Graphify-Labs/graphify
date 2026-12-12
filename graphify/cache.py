@@ -11,6 +11,7 @@ import tempfile
 import time
 import warnings
 from collections.abc import Callable, Iterable
+from functools import lru_cache
 from pathlib import Path
 
 # Output directory name — override with GRAPHIFY_OUT env var for worktrees or
@@ -175,6 +176,12 @@ def prompt_fingerprint(prompt: "str | Path") -> str:
     return hashlib.sha256(normalized.encode()).hexdigest()[:_PROMPT_FP_LEN]
 
 
+@lru_cache(maxsize=8)
+def _inline_prompt_fingerprint(prompt: str) -> str:
+    """Reuse inline prompt hashes across file lookups within a process."""
+    return prompt_fingerprint(prompt)
+
+
 def _resolve_prompt_fp(prompt: "str | Path | None" = None,
                        prompt_file: "str | Path | None" = None) -> str | None:
     """Fingerprint the caller's extraction prompt, or None when it supplied none.
@@ -206,6 +213,8 @@ def _resolve_prompt_fp(prompt: "str | Path | None" = None,
     if prompt is None:
         return None
     try:
+        if isinstance(prompt, str):
+            return _inline_prompt_fingerprint(prompt)
         fp = prompt_fingerprint(prompt)
         if memo_key is not None:
             _prompt_fp_cache[memo_key] = fp
