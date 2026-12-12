@@ -13793,6 +13793,20 @@ def _extract_generic(
                     closure_locals = extra_locals | _js_local_bound_names(node, source)
                     for child in node.children:
                         walk_calls(child, caller_nid, receiver_types, closure_locals)
+            # C/C++: tree-sitter does not expand macros, so a block macro such
+            # as `FOR_EACH_ITEM(it) { work(it); }` inside a function body can
+            # parse as a nested `function_definition`. C has no nested
+            # functions and graphify makes no node for this one, so its calls
+            # would be lost. Walk its body with the enclosing caller (#5999).
+            # Only a definition sitting directly in a block qualifies, so a
+            # method of a local class keeps its own boundary.
+            elif (config.ts_module in ("tree_sitter_c", "tree_sitter_cpp")
+                    and node.type == "function_definition"
+                    and node.parent is not None
+                    and node.parent.type == "compound_statement"):
+                body = node.child_by_field_name("body")
+                if body is not None and body not in _tracked_body_ids:
+                    walk_calls(body, caller_nid, receiver_types, extra_locals)
             return
 
         # CommonJS imports are valid at any lexical depth.  The module-level
