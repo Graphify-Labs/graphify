@@ -24,6 +24,7 @@
   <a href="https://pepy.tech/project/graphifyy"><img src="https://img.shields.io/pepy/dt/graphifyy?color=blue&label=downloads" alt="Downloads"/></a>
   <a href="https://docs.graphify.com"><img src="https://img.shields.io/badge/Docs-docs.graphify.com-0b7285?style=flat&logo=readthedocs&logoColor=white" alt="Docs"/></a>
   <a href="https://app.graphify.com/signup?utm_source=github&utm_medium=readme&utm_campaign=oss"><img src="https://img.shields.io/badge/Graphify-app.graphify.com-118d4f?style=flat&logoColor=white" alt="Graphify"/></a>
+  <a href="https://github.com/marketplace/graphify-labs"><img src="https://img.shields.io/badge/GitHub%20Marketplace-Graphify%20Labs-181717?style=flat&logo=github&logoColor=white" alt="GitHub Marketplace"/></a>
   <a href="https://discord.gg/graphify"><img src="https://img.shields.io/badge/Discord-Join-5865F2?style=flat&logo=discord&logoColor=white" alt="Discord"/></a>
   <a href="https://www.youtube.com/@graphifylabs"><img src="https://img.shields.io/badge/YouTube-Graphify%20Labs-FF0000?style=flat&logo=youtube&logoColor=white" alt="YouTube"/></a>
   <a href="https://www.linkedin.com/company/graphify-labs"><img src="https://img.shields.io/badge/LinkedIn-Graphify%20Labs-0077B5?logo=linkedin" alt="LinkedIn"/></a>
@@ -592,6 +593,16 @@ Every command and flag, with examples: **[CLI reference](https://docs.graphify.c
 - **Always-on**: updates continuously in the background across code, docs, and meetings.
 
 **[Start free, no card required &rarr;](https://app.graphify.com/signup?utm_source=github&utm_medium=readme&utm_campaign=oss)**
+
+### Install from GitHub Marketplace
+
+Graphify is also listed on GitHub Marketplace as the Graphify Labs GitHub App.
+
+1. Open the [Graphify Labs listing on GitHub Marketplace](https://github.com/marketplace/graphify-labs) and click **Install it for free**.
+2. Confirm the account.
+3. Click **Complete order**.
+4. Click **Install & Authorize**.
+5. GitHub redirects you to [app.graphify.com](https://app.graphify.com), and the install connects automatically if you are signed in. If your repositories do not show up, open **Repositories** and claim the install.
 
 ---
 
