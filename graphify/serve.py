@@ -3680,10 +3680,9 @@ def _build_server(graph_path: str):
         target = arguments.get("target")
         if not isinstance(target, str) or not target.strip():
             return "Provide a target (node id, label or file path)."
-        try:
-            depth = _int_arg(arguments, "depth", 2, min_val=1, max_val=6)
-        except (TypeError, ValueError):
-            return "error: depth must be an integer"
+        depth, err = _safe_int_arg(arguments, "depth", 2, min_val=1, max_val=6)
+        if err is not None:
+            return err
         relations = arguments.get("relations")
         if isinstance(relations, str):
             relations = [relations]
