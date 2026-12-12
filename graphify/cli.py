@@ -838,10 +838,13 @@ def _stale_graph_sources(
             continue  # still part of the scan corpus
         # Fail-closed liveness guard (#2210): absence from the corpus is
         # only deletion evidence when the file is actually gone from disk.
+        # Only a file counts: the corpus holds files, so a directory that a
+        # virtual source_file (a .sln solution folder, an import specifier)
+        # happens to name never left it (#5809).
         alive = []
         for c in in_root:
             try:
-                if c.exists():
+                if c.is_file():
                     alive.append(c)
             except OSError:
                 pass
