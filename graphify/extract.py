@@ -51,13 +51,19 @@ from graphify.rcfile import (
 from graphify.extractors.engine import _cpp_is_header_guard, _cpp_qualified_matches, _js_import_is_type_only
 from graphify.extractors.typescript_tags import _TS_TYPED_TAG_END_RE, mask_ts_tag_type_arguments
 from graphify.extractors.base import (  # noqa: F401
+    _LANG_FAMILY_BY_EXT,
     _LANGUAGE_BUILTIN_GLOBALS,
     _PYTHON_BUILTIN_NAMES,
+    _RECURSION_LIMIT,
+    _file_node_id,
     _file_stem,
+    _lang_family,
     _make_id,
     _read_source_bytes,
+    _raise_recursion_limit,
     _read_source_text,
     _read_text,
+    _spawn_cannot_reimport_main,
     active_scan_root,
     set_active_scan_root,
 )
@@ -228,18 +234,12 @@ from graphify.extractors.objc import _objc_category_base_stem, _objc_local_var_t
 
 from graphify.extractors.julia import extract_julia  # noqa: E402,F401
 
-_RECURSION_LIMIT = 10_000
 
 # Language built-in globals that AST may classify as call targets when used as
 # constructors or coercion functions (e.g. String(x), Number(x), Boolean(x)).
 # Without this filter they become god-nodes accumulating spurious edges from
 # every call site. Filter applied at same-file and cross-file resolution.
 # See issue #726.
-
-
-def _raise_recursion_limit() -> None:
-    if sys.getrecursionlimit() < _RECURSION_LIMIT:
-        sys.setrecursionlimit(_RECURSION_LIMIT)
 
 
 def _redact_rationale_labels(result: dict) -> dict:
@@ -272,16 +272,6 @@ def _safe_extract(
             traceback.print_exc(file=sys.stderr)
         print(f"  warning: skipped {path} ({type(e).__name__}: {e})", file=sys.stderr, flush=True)
         return {"nodes": [], "edges": [], "error": f"{type(e).__name__}: {e}"}
-
-
-def _file_node_id(rel_path: Path) -> str:
-    """File-level node ID matching the skill.md spec: ``{parent_dir}_{stem}`` —
-    one parent directory level, no extension. ``rel_path`` MUST be relative to
-    the project root so top-level files collapse to a bare stem (``setup.py`` ->
-    ``setup``) instead of picking up the root directory name. This must equal the
-    ID semantic subagents generate, or AST and semantic extraction split a file
-    into two disconnected ghost nodes (#1033)."""
-    return _make_id(_file_stem(rel_path))
 
 
 def _python_absolute_import_alias_files(paths, root) -> tuple[dict[str, set[str]], set[str]]:
@@ -5222,61 +5212,9 @@ def _lang_is_case_insensitive(source_file: object) -> bool:
     return effective_suffix(str(source_file)).lower() in _CASE_INSENSITIVE_EXTS
 
 
-# Language interop families for cross-file call resolution. A call in one language
-# can never bind by name to a definition in another family — a TSX component does
-# not invoke a Kotlin method, and a Python function does not invoke a Java one.
-# Families are grouped by REAL interop so legitimate cross-language resolution
-# keeps working: Kotlin/Java/Scala/Groovy share the JVM, C/C++/Objective-C/CUDA
-# share headers and symbols (Swift bridges to Objective-C), and JS/TS variants
-# (plus Vue/Svelte/Astro SFC script blocks) compile into one module graph.
-# Extensions absent from this map (docs, configs, unknown languages) resolve to
-# no family and are never filtered — same permissive default as before.
-_LANG_FAMILY_BY_EXT: dict[str, str] = {
-    # JS/TS module graph (SFCs embed JS/TS)
-    ".js": "jsts", ".jsx": "jsts", ".mjs": "jsts", ".cjs": "jsts",
-    ".ts": "jsts", ".tsx": "jsts", ".mts": "jsts", ".cts": "jsts",
-    ".vue": "jsts", ".svelte": "jsts", ".astro": "jsts", ".ejs": "jsts",
-    # JVM interop
-    ".java": "jvm", ".kt": "jvm", ".kts": "jvm",
-    ".scala": "jvm", ".groovy": "jvm", ".gradle": "jvm",
-    # C-family: shared headers, Objective-C/C++ mix, Swift↔ObjC bridging
-    ".c": "native", ".h": "native", ".cpp": "native", ".cc": "native",
-    ".cxx": "native", ".hpp": "native", ".cu": "native", ".cuh": "native",
-    ".metal": "native", ".m": "native", ".mm": "native", ".swift": "native",
-    # Single-language families
-    ".py": "python",
-    ".go": "go",
-    ".rs": "rust",
-    ".cbl": "cobol", ".cob": "cobol", ".cobol": "cobol", ".cpy": "cobol",
-    ".liquid": "liquid",
-    ".r": "r",
-    ".sol": "solidity",
-    ".erl": "erlang", ".hrl": "erlang", ".escript": "erlang",
-    ".rb": "ruby", ".rake": "ruby",
-    ".php": "php", ".phtml": "php", ".php3": "php", ".php4": "php",
-    ".php5": "php", ".php7": "php", ".phps": "php",
-    ".cs": "dotnet", ".vb": "dotnet", ".razor": "dotnet", ".cshtml": "dotnet", ".xaml": "dotnet",
-    ".lua": "lua", ".luau": "lua",
-    ".zig": "zig",
-    ".ex": "elixir", ".exs": "elixir",
-    ".jl": "julia",
-    ".dart": "dart",
-    ".sql": "sql",
-    ".sh": "shell", ".bash": "shell",
-    ".ps1": "powershell", ".psm1": "powershell", ".psd1": "powershell",
-}
-
-
 def _is_yaml_source(source_file: object) -> bool:
     """Whether a node comes from a YAML file, whose keys the YAML extractor emits."""
     return bool(source_file) and effective_suffix(str(source_file)).lower() in (".yaml", ".yml")
-
-
-def _lang_family(source_file: object) -> str | None:
-    """Interop family of the file's language, or None when unknown/not code."""
-    if not source_file:
-        return None
-    return _LANG_FAMILY_BY_EXT.get(effective_suffix(str(source_file)).lower())
 
 
 # A language's own built-in throwable hierarchy, keyed by the interop family of
@@ -12832,55 +12770,6 @@ def _extract_single_file(
     if not bypass_cache and "error" not in result and (result.get("nodes") or result.get("skipped")):
         save_cached(path, result, root, cache_root=cache_location, salt=cache_salt(path))
     return idx, result
-
-
-def _spawn_cannot_reimport_main() -> bool:
-    """True when a spawn-based process pool cannot bootstrap because the caller's
-    ``__main__`` names a file that does not exist — stdin (``… | python -``),
-    whose ``__file__`` is ``<stdin>``.
-
-    Under the spawn start method (the Windows default, and macOS since 3.8) each
-    worker re-imports the parent's ``__main__`` by its ``__file__`` path. For a
-    stdin caller that path is bogus (``<stdin>``), so every worker dies during
-    bootstrap and the pool raises ``BrokenProcessPool`` before any work is done.
-    A ``python -c`` or REPL ``__main__`` has no ``__file__`` at all, and spawn
-    then imports nothing in the worker (``multiprocessing.spawn.
-    get_preparation_data`` only sets ``init_main_from_path`` when ``__file__``
-    is present), so the pool works there and must not be skipped.
-
-    Until a pool or ``set_start_method`` fixes it, ``get_start_method(
-    allow_none=True)`` is ``None`` even where the default is spawn (macOS), so
-    the platform default is read without fixing it in place: otherwise the first
-    extraction of a stdin caller on macOS starts the pool it should skip. The shipped SKILL.md pipes a heredoc into the interpreter,
-    so on Windows this is the common path, not an edge case — detecting it up
-    front lets the caller run sequentially without a wall of worker tracebacks
-    (#3669). A script WITH a real ``__main__`` file but no ``if __name__ ==
-    "__main__"`` guard is a different failure this does not (and cannot) catch
-    here; that one still surfaces via the ``BrokenProcessPool`` fallback.
-
-    A ``__main__`` that has a module spec is re-imported by NAME, never by path
-    (``multiprocessing.spawn.get_preparation_data``), and a spec named
-    ``__main__`` is skipped in the worker altogether. That covers ``python -m``
-    and zip-based launchers, notably the ``graphify.exe`` console script pip/uv
-    install on Windows, whose ``__file__`` (``...\\graphify.exe\\__main__.py``)
-    is not a file on disk — reading it as a stdin caller ran every Windows CLI
-    extraction on one core."""
-    import multiprocessing
-
-    method = multiprocessing.get_start_method(allow_none=True)
-    if method is None:
-        # The default context's method, the one a new pool will use. The first
-        # entry of get_all_start_methods() is the platform default; reading it
-        # leaves the start method unset for the caller.
-        method = multiprocessing.get_all_start_methods()[0]
-    if method != "spawn" and sys.platform != "win32":
-        return False
-    import __main__
-
-    if getattr(getattr(__main__, "__spec__", None), "name", None) is not None:
-        return False
-    main_file = getattr(__main__, "__file__", None)
-    return main_file is not None and not os.path.isfile(main_file)
 
 
 # Uncached source bytes that make one more extraction worker worth starting.
