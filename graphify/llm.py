@@ -1140,6 +1140,32 @@ _MAX_OBJECT_CANDIDATES = 64
 _THINK_BLOCK_RE = re.compile(r"<(think|thinking|reasoning)>.*?</\1>", re.S | re.I)
 _FENCE_RE = re.compile(r"```[ \t]*([A-Za-z0-9_+-]*)[ \t]*\r?\n(.*?)```", re.S)
 
+# Rationale-stub id shape (#751). The extraction prompt tells the model to store
+# WHY-type prose as a `rationale` attribute on the relevant concept node rather
+# than as its own node, but chunked semantic extraction still emits a
+# sentence-fragment "rationale" node at a high rate (measured ~30% of a
+# docs-heavy corpus's post-merge nodes). Lacking a named entity to derive a
+# label-based id from, the model falls back to a plain counter: `{stem}_rationale_{n}`.
+# AST-emitted rationale nodes (graphify.extract._add_rationale) use the exact same
+# id shape via `make_id(stem, "rationale", line)`, but never reach
+# `extract_corpus_parallel` — this pattern is only ever matched against chunked
+# LLM merge output, never the combined AST+semantic graph, so it can't drop one.
+_RATIONALE_STUB_ID_RE = re.compile(r"_rationale_\d+$")
+
+
+def _is_rationale_stub(item: dict) -> bool:
+    """True for a chunked semantic-extraction node that is a rationale stub.
+
+    A stub is a `file_type: "rationale"` node whose id still carries the
+    model's counter-style fallback (#751) rather than a label-derived id —
+    the tell that it is prose serialized as a node, not a named concept the
+    extraction prompt's schema intends `file_type: "rationale"` for.
+    """
+    return (
+        item.get("file_type") == "rationale"
+        and bool(_RATIONALE_STUB_ID_RE.search(str(item.get("id") or "")))
+    )
+
 
 def _balanced_object(text: str, start: int) -> str | None:
     """Return the balanced ``{...}`` substring starting at ``start``, else None."""
@@ -3221,6 +3247,35 @@ def extract_corpus_parallel(
             f"attributed to file(s) not dispatched for extraction: {shown}{more}. "
             "The model mis-attributed them to another corpus file; they were "
             "excluded from the graph (#1895).",
+            file=sys.stderr,
+        )
+
+    # Rationale-stub filter (#751): drop chunked semantic-extraction nodes that
+    # serialized WHY-type prose as its own node instead of a `rationale`
+    # attribute, despite the extraction prompt instructing otherwise. See
+    # `_is_rationale_stub` for the id-shape tell this relies on, and why it is
+    # safe to apply only here rather than on the combined AST+semantic graph.
+    stub_ids = {
+        n.get("id") for n in merged.get("nodes", [])
+        if _is_rationale_stub(n) and n.get("id") is not None
+    }
+    merged["rationale_stubs_dropped"] = len(stub_ids)
+    if stub_ids:
+        merged["nodes"] = [
+            n for n in merged.get("nodes", []) if n.get("id") not in stub_ids
+        ]
+        merged["edges"] = [
+            e for e in merged.get("edges", [])
+            if e.get("source") not in stub_ids and e.get("target") not in stub_ids
+        ]
+        merged["hyperedges"] = [
+            h for h in merged.get("hyperedges", [])
+            if not (stub_ids & set(h.get("nodes", []) or []))
+        ]
+        print(
+            f"[graphify] WARNING: dropped {len(stub_ids)} rationale-stub node(s) "
+            "prose serialized as its own node instead of a `rationale` attribute "
+            "on the relevant concept node, per the extraction prompt (#751).",
             file=sys.stderr,
         )
 
