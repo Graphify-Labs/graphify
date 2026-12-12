@@ -881,14 +881,17 @@ def _coerce_non_string_ids(extraction: dict) -> None:
     node id that no edge references.
     """
     for node in extraction.get("nodes") or ():
-        if isinstance(node, dict) and "id" in node:
-            node["id"] = _coerce_id(node["id"])
+        if isinstance(node, dict):
+            nid = node.get("id")
+            if type(nid) is not str and isinstance(nid, (int, float)) and not isinstance(nid, bool):
+                node["id"] = str(nid)
     for edge in extraction.get("edges") or ():
         if not isinstance(edge, dict):
             continue
         for key in ("source", "target", "from", "to"):
-            if key in edge:
-                edge[key] = _coerce_id(edge[key])
+            val = edge.get(key)
+            if type(val) is not str and isinstance(val, (int, float)) and not isinstance(val, bool):
+                edge[key] = str(val)
     for he in extraction.get("hyperedges") or ():
         if not isinstance(he, dict):
             continue
@@ -897,7 +900,10 @@ def _coerce_non_string_ids(extraction: dict) -> None:
         # later, by which time the node ids they name have already become str.
         for key in ("nodes", *_HE_MEMBER_ALIASES):
             members = he.get(key)
-            if isinstance(members, list):
+            if isinstance(members, list) and any(
+                type(ref) is not str and isinstance(ref, (int, float)) and not isinstance(ref, bool)
+                for ref in members
+            ):
                 he[key] = [_coerce_id(ref) for ref in members]
 
 
