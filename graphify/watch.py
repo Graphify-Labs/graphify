@@ -3215,10 +3215,6 @@ def _rebuild_code_inner(
         return False
 
     out = watch_path / _GRAPHIFY_OUT
-    from graphify.freshness import compute_git_freshness_key as _compute_fk
-    _initial_freshness_key = _compute_fk(
-        watch_path, graph_out_dir=out, graph_filename="graph.json",
-    )
     if acquire_lock:
         # #1059: a hook must not drop its request when another rebuild is
         # already running. Queue before attempting the lock so a non-blocking
@@ -3324,6 +3320,10 @@ def _rebuild_code_inner(
     project_root = Path.cwd().resolve() if not watch_path.is_absolute() else watch_root
     report_root = _report_root_label(watch_path)
     try:
+        from graphify.freshness import compute_git_freshness_key as _compute_fk
+        _initial_freshness_key = _compute_fk(
+            watch_path, graph_out_dir=out, graph_filename="graph.json",
+        )
         from graphify.extract import extract, _get_extractor
         from graphify.detect import (
             classify_manifest_deletions,

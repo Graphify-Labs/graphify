@@ -328,7 +328,7 @@ def _check_code_drift_detailed(graph_path: Path) -> tuple[str, str | None, Path 
         graph_filename=gp.name,
     )
     if status == "not_git":
-        return "clean", None, root
+        return "unavailable", "git repository metadata removed", root
     if status == "unavailable" or current is None:
         return "unavailable", err_reason or "git freshness check unavailable", root
 

@@ -3639,7 +3639,8 @@ def dispatch_command(cmd: str) -> None:
         # are worse than no run at all (#2436).
         if not to_json(G, communities, str(out / "graph.json"),
                        community_labels=labels, built_at_commit=_commit,
-                       original_links=_raw.get("links") or _raw.get("edges") or []):
+                       original_links=_raw.get("links") or _raw.get("edges") or [],
+                       repo_root=watch_path):
             if not stale_marker_preexisted:
                 _clear_html_stale_marker()
             print(
@@ -6365,7 +6366,8 @@ def dispatch_command(cmd: str) -> None:
         # extract path.
         from graphify.watch import _git_head as _gh_target
         _wrote = _to_json(G, communities, str(graph_json_path), force=_force_write,
-                          built_at_commit=_gh_target(cwd=Path(target).resolve()))
+                          built_at_commit=_gh_target(cwd=Path(target).resolve()),
+                          repo_root=Path(target).resolve())
         if not _wrote:
             # The shrink guard refused: this partial build is smaller than the
             # existing graph. Exit before writing the manifest/marker below, which

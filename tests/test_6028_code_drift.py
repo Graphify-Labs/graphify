@@ -544,3 +544,44 @@ def test_require_pre_key_none_marks_unavailable_in_git_repo(
     captured = capsys.readouterr()
     assert "unable to verify code drift" in captured.err
     assert "pre-build git freshness check unavailable" in captured.err
+
+
+def test_removed_git_metadata_warns_unavailable(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    import shutil
+    import stat
+
+    def _force_remove_readonly(func, path, _exc_info):
+        import os
+        os.chmod(path, stat.S_IWRITE)
+        func(path)
+
+    _init_git_repo(tmp_path)
+    gp = _build_sample_graph(tmp_path)
+    shutil.rmtree(tmp_path / ".git", onerror=_force_remove_readonly)
+
+    handle_read_freshness(gp, refresh=False)
+    captured = capsys.readouterr()
+    assert "unable to verify code drift" in captured.err
+    assert "git repository metadata removed" in captured.err
+
+
+def test_to_json_with_out_outside_repo_records_source_repo_root(tmp_path: Path) -> None:
+    repo = tmp_path / "src_repo"
+    repo.mkdir()
+    src = _init_git_repo(repo)
+    ext_out = tmp_path / "external_out"
+    ext_out.mkdir()
+    gp = ext_out / "graph.json"
+
+    G = nx.DiGraph()
+    G.add_node("n1", label="greet", source_file="app.py", file_type="code")
+    assert to_json(G, {0: ["n1"]}, str(gp), force=True, repo_root=repo)
+    assert check_code_drift(gp) == (False, None)
+
+    src.write_text("def greet():\n    return 'outside-out-drift'\n", encoding="utf-8")
+    drifted, reason = check_code_drift(gp)
+    assert drifted is True
+    assert reason is not None and "uncommitted edits" in reason
