@@ -235,3 +235,25 @@ def test_merge_raw_extraction_absolute_prune_custom_layout(tmp_path):
     merged = merge_raw_extraction(new, gp, prune_sources=[str(root / "b.md")])
     sfs = {n.get("source_file") for n in merged["nodes"]}
     assert sfs == {"a.md"}, "raw path must prune the absolute entry too (#2446)"
+
+
+def test_prune_root_recovery_indexes_relative_paths():
+    from graphify.build import _derive_prune_root
+
+    comparisons = 0
+
+    class CountedPath(str):
+        def replace(self, old, new, count=-1, /):
+            return CountedPath(super().replace(old, new, count))
+
+        def endswith(self, suffix, start=None, end=None, /):
+            nonlocal comparisons
+            comparisons += 1
+            return super().endswith(suffix, start, end)
+
+    stored = {f"docs/file{i}.md" for i in range(100)}
+    path = CountedPath(r"C:\checkout\docs\file1.md")
+    assert _derive_prune_root([path, "C:/checkout/docs/file2.md"], stored) == "C:/checkout"
+    assert comparisons <= 3
+    assert _derive_prune_root([path], stored | {"file1.md"}) is None
+    assert _derive_prune_root([path, "C:/another/docs/file2.md"], stored) is None
