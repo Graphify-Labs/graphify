@@ -3215,6 +3215,10 @@ def _rebuild_code_inner(
         return False
 
     out = watch_path / _GRAPHIFY_OUT
+    from graphify.freshness import compute_git_freshness_key as _compute_fk
+    _initial_freshness_key = _compute_fk(
+        watch_path, graph_out_dir=out, graph_filename="graph.json",
+    )
     if acquire_lock:
         # #1059: a hook must not drop its request when another rebuild is
         # already running. Queue before attempting the lock so a non-blocking
@@ -4114,6 +4118,12 @@ def _rebuild_code_inner(
             (out / ".graphify_root").write_text(
                 _graphify_root_marker_value(watch_path), encoding="utf-8"
             )
+            from graphify.freshness import persist_freshness_key
+            persist_freshness_key(
+                existing_graph,
+                repo_root=watch_path,
+                freshness_key=_initial_freshness_key,
+            )
 
             try:
                 from graphify.detect import save_manifest
@@ -4366,7 +4376,11 @@ def _rebuild_code_inner(
             graph_tmp, existing_graph_data, report_path, report, same_graph=same_graph,
         )
         if keep_graph:
-            persist_freshness_key(existing_graph, repo_root=watch_path)
+            persist_freshness_key(
+                existing_graph,
+                repo_root=watch_path,
+                freshness_key=_initial_freshness_key,
+            )
         if not keep_graph:
             if not _check_shrink(
                 force, existing_graph_data, candidate_graph_data,
@@ -4389,7 +4403,11 @@ def _rebuild_code_inner(
             # destination read earlier in the same process raises
             # PermissionError even on the same drive.
             os_replace_with_fallback(graph_tmp, existing_graph)
-            persist_freshness_key(existing_graph, repo_root=watch_path)
+            persist_freshness_key(
+                existing_graph,
+                repo_root=watch_path,
+                freshness_key=_initial_freshness_key,
+            )
             write_text_atomic(report_path, report)
             # Keep the membership signatures in step with the labels we just wrote.
             # Skipping this was the other half of the stale-label bug: labels.json

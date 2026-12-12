@@ -200,28 +200,42 @@ def compute_git_freshness_key(
     return key if status == "ok" else None
 
 
-def write_freshness_key(graph_path: Path, repo_root: Path | None = None) -> None:
+def write_freshness_key(
+    graph_path: Path,
+    repo_root: Path | None = None,
+    *,
+    freshness_key: dict[str, str] | None = None,
+) -> None:
     """Persist the git freshness key alongside ``graph_path`` when inside a git repo."""
     gp = graph_path.resolve()
     root = _resolve_repo_root(gp, repo_root=repo_root)
     if root is None:
         return
-    status, key, _ = _compute_git_freshness_state(
-        root,
-        graph_out_dir=gp.parent,
-        graph_filename=gp.name,
-    )
-    if status != "ok" or key is None:
-        return
+    if freshness_key is not None:
+        key = dict(freshness_key)
+    else:
+        status, computed, _ = _compute_git_freshness_state(
+            root,
+            graph_out_dir=gp.parent,
+            graph_filename=gp.name,
+        )
+        if status != "ok" or computed is None:
+            return
+        key = computed
     key["repo_root"] = str(root)
     write_json_atomic(_freshness_sidecar_path(gp), key, ensure_ascii=False)
 
 
-def persist_freshness_key(graph_path: Path, repo_root: Path | None = None) -> None:
+def persist_freshness_key(
+    graph_path: Path,
+    repo_root: Path | None = None,
+    *,
+    freshness_key: dict[str, str] | None = None,
+) -> None:
     """Write the freshness key or invalidate any stale sidecar on failure."""
     gp = graph_path.resolve()
     try:
-        write_freshness_key(gp, repo_root=repo_root)
+        write_freshness_key(gp, repo_root=repo_root, freshness_key=freshness_key)
     except Exception as exc:
         try:
             _freshness_sidecar_path(gp).unlink(missing_ok=True)

@@ -383,7 +383,7 @@ _JSON_SORT_ENCODER = json.JSONEncoder(
 )
 
 
-def to_json(G: nx.Graph, communities: dict[int, list[str]], output_path: str, *, force: bool = False, built_at_commit: str | None = None, community_labels: dict[int, str] | None = None, original_links: "list[dict] | None" = None) -> bool:
+def to_json(G: nx.Graph, communities: dict[int, list[str]], output_path: str, *, force: bool = False, built_at_commit: str | None = None, community_labels: dict[int, str] | None = None, original_links: "list[dict] | None" = None, freshness_key: dict[str, str] | None = None) -> bool:
     # Drop #3774 accounting before any write. Extract pops these first; every
     # other caller of to_json (the documented build_merge persist path) does not.
     from graphify.build import take_dedup_remap, take_shrink_accounting
@@ -639,7 +639,7 @@ def to_json(G: nx.Graph, communities: dict[int, list[str]], output_path: str, *,
     out_p = Path(output_path)
     if not out_p.name.startswith("."):
         from graphify.freshness import persist_freshness_key
-        persist_freshness_key(out_p)
+        persist_freshness_key(out_p, freshness_key=freshness_key)
     return True
 
 

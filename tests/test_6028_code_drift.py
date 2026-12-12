@@ -435,3 +435,38 @@ def test_large_untracked_same_size_same_mtime_edit_detected(tmp_path: Path) -> N
     drifted, reason = check_code_drift(gp)
     assert drifted is True
     assert reason is not None and "untracked files changed" in reason
+
+
+def test_pre_captured_freshness_key_detects_edits_made_during_build(tmp_path: Path) -> None:
+    from graphify.freshness import compute_git_freshness_key
+
+    src = _init_git_repo(tmp_path)
+    out_dir = tmp_path / "graphify-out"
+    out_dir.mkdir()
+    gp = out_dir / "graph.json"
+
+    # Capture freshness key before extraction starts, then edit file mid-build.
+    pre_key = compute_git_freshness_key(tmp_path, graph_out_dir=out_dir, graph_filename="graph.json")
+    assert pre_key is not None
+    src.write_text("def greet():\n    return 'mid-build-edit'\n", encoding="utf-8")
+
+    G = nx.DiGraph()
+    G.add_node("n1", label="greet", source_file="app.py", file_type="code")
+    assert to_json(G, {0: ["n1"]}, str(gp), force=True, freshness_key=pre_key)
+
+    drifted, reason = check_code_drift(gp)
+    assert drifted is True
+    assert reason is not None and "uncommitted edits" in reason
+
+
+def test_no_cluster_update_refreshes_freshness_key(tmp_path: Path) -> None:
+    from graphify.watch import _rebuild_code
+
+    src = _init_git_repo(tmp_path)
+    gp = _build_sample_graph(tmp_path)
+    src.write_text("def greet():\n    return 'updated-no-cluster'\n", encoding="utf-8")
+    drifted, _ = check_code_drift(gp)
+    assert drifted is True
+
+    assert _rebuild_code(tmp_path, incremental=False, force=True, no_cluster=True, block_on_lock=True)
+    assert check_code_drift(gp) == (False, None)
