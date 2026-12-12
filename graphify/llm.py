@@ -3236,6 +3236,7 @@ def extract_corpus_parallel(
     )
     merged["uncovered_files"] = [str(p) for p in uncovered]
     _stamp_semantic_origin(merged)
+    _downgrade_non_ast_extracted_confidence(merged)
     # Split the gap by cause (#3616): a file whose chunk raised never got a
     # response, so only the rest were actually omitted by the model.
     unanswered = [p for p in uncovered if p in failed_files]
@@ -3278,6 +3279,37 @@ def _stamp_semantic_origin(result: dict) -> dict:
             if isinstance(item, dict):
                 item.setdefault("_origin", "semantic")
     return result
+
+
+def _downgrade_non_ast_extracted_confidence(result: dict) -> None:
+    """A model reporting ``confidence: EXTRACTED`` means the relationship it
+    read is literal, verbatim text — not that the node it names was parsed
+    from real code. A doc describing a planned method and a real class in
+    the same file attributes the method to that code file, and the model
+    reads the method name verbatim there, so the edge still comes back
+    EXTRACTED even though the method itself was never implemented (#2270).
+    Downstream consumers read EXTRACTED as "AST derived, deterministic",
+    so an edge incident to anything but a genuinely AST origin node must
+    not claim it. Runs after ``_stamp_semantic_origin``, so every node this
+    pass itself produced already carries an ``_origin``; an id this result
+    does not define at all (an edge to a node from an earlier pass) is
+    treated the same as non AST, the safe default when its tier is unknown.
+    """
+    origins = {
+        n.get("id"): n.get("_origin")
+        for n in result.get("nodes", []) or []
+        if isinstance(n, dict) and n.get("id") is not None
+    }
+
+    def _all_ast(node_ids) -> bool:
+        return all(origins.get(nid) == "ast" for nid in node_ids)
+
+    for e in result.get("edges", []) or []:
+        if e.get("confidence") == "EXTRACTED" and not _all_ast((e.get("source"), e.get("target"))):
+            e["confidence"] = "INFERRED"
+    for h in result.get("hyperedges", []) or []:
+        if h.get("confidence") == "EXTRACTED" and not _all_ast(h.get("nodes", []) or []):
+            h["confidence"] = "INFERRED"
 
 
 def _merge_into(merged: dict, result: dict) -> None:
