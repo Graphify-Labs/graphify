@@ -901,3 +901,125 @@ def test_terse_ignores_null_and_empty_src_tgt_markers(tmp_path):
     assert "b.py:2" in out or "callee()" in out
 
     assert terse.TerseGraph.edge_src({"_src": 0, "source": "fallback"}) == "0"
+# --------------------------------------------------------------------------- #
+# FILE:NAME with a path qualifier (same basename in two directories)
+# --------------------------------------------------------------------------- #
+@pytest.fixture()
+def same_basename_graph(tmp_path: Path) -> str:
+    """Two `helper()` definitions in `a/util.py` and `b/util.py`, and a caller of
+    the first. The basename `util.py` cannot tell them apart; the path can."""
+    src = tmp_path / "src"
+    for d, body in (("a", "    return x\n"), ("b", "    return -x\n")):
+        (src / d).mkdir(parents=True)
+        (src / d / "util.py").write_text("def helper(x):\n" + body, encoding="utf-8")
+    (src / "a" / "main.py").write_text(
+        "from a.util import helper\n\ndef go():\n    return helper(1)\n", encoding="utf-8")
+    out = tmp_path / "graphify-out"
+    out.mkdir()
+    (out / ".graphify_root").write_text(str(src), encoding="utf-8")
+    nodes = [
+        {"id": "a_util_helper", "label": "helper()", "source_file": "a/util.py",
+         "source_location": "L1", "file_type": "code", "_callable": True},
+        {"id": "b_util_helper", "label": "helper()", "source_file": "b/util.py",
+         "source_location": "L1", "file_type": "code", "_callable": True},
+        {"id": "a_main_go", "label": "go()", "source_file": "a/main.py",
+         "source_location": "L3", "file_type": "code", "_callable": True},
+    ]
+    links = [{"source": "a_main_go", "target": "a_util_helper", "relation": "calls",
+              "source_file": "a/main.py", "source_location": "L4"}]
+    gp = out / "graph.json"
+    gp.write_text(json.dumps({"directed": True, "multigraph": False,
+                              "nodes": nodes, "links": links}), encoding="utf-8")
+    return str(gp)
+
+
+@pytest.mark.parametrize(
+    ("qualifier", "expected"),
+    [
+        ("a/util.py:helper", "a/util.py:1  def helper(x):"),
+        ("b/util.py:helper", "b/util.py:1  def helper(x):"),
+        ("b/util:helper", "b/util.py:1  def helper(x):"),
+        ("./a/util.py:helper", "a/util.py:1  def helper(x):"),
+        ("a\\util.py:helper", "a/util.py:1  def helper(x):"),
+    ],
+)
+def test_def_path_qualifier_picks_one_of_same_basename(same_basename_graph, qualifier, expected):
+    code, out, err = run("def", qualifier, graph=same_basename_graph)
+    assert code == terse.EXIT_OK, err
+    assert out.strip() == expected
+
+
+def test_basename_qualifier_still_lists_both(same_basename_graph):
+    code, out, err = run("def", "util.py:helper", graph=same_basename_graph)
+    assert code == terse.EXIT_OK
+    assert len(out.strip().splitlines()) == 2
+
+
+def test_callers_path_qualifier_is_not_ambiguous(same_basename_graph, monkeypatch):
+    """The ambiguity message offers FILE:NAME; the path it prints must work."""
+    monkeypatch.setattr(terse, "_run_rg", lambda *a, **k: [])
+    code, out, err = run("callers", "helper", graph=same_basename_graph)
+    assert code != terse.EXIT_OK and "ambiguous" in err
+    code, out, err = run("callers", "a/util.py:helper", graph=same_basename_graph)
+    assert code == terse.EXIT_OK, err
+    assert out.splitlines()[0] == "a/main.py:4  go()"
+
+
+def test_path_qualifier_matches_only_whole_components(same_basename_graph):
+    # `til.py` is a suffix of `util.py` but not a path component.
+    code, out, err = run("def", "a/til.py:helper", graph=same_basename_graph)
+    assert code == terse.EXIT_NOT_FOUND
+
+
+def test_def_absolute_path_qualifier(same_basename_graph):
+    """An absolute FILE under the graph root selects that file (it is made
+    root-relative before matching), as a basename qualifier always could."""
+    src = Path(same_basename_graph).parent.parent / "src"
+    code, out, err = run("def", f"{src / 'b' / 'util.py'}:helper", graph=same_basename_graph)
+    assert code == terse.EXIT_OK, err
+    assert out.strip() == "b/util.py:1  def helper(x):"
+
+
+@pytest.mark.parametrize(
+    ("name", "expected"),
+    [
+        ("C:\\proj\\a\\util.py:helper", ("C:\\proj\\a\\util.py", "helper")),
+        ("c:/proj/a/util.py:helper", ("c:/proj/a/util.py", "helper")),
+        ("C:\\proj\\a\\util.py", (None, "C:\\proj\\a\\util.py")),
+        ("ns::f", (None, "ns::f")),
+    ],
+)
+def test_parse_name_keeps_a_drive_letter_in_the_file_part(name, expected):
+    assert terse._parse_name(name) == expected
+
+
+def test_drive_letter_qualifier_is_made_root_relative():
+    root = Path("C:/proj")
+    assert terse._qualifier_path(root, "C:\\proj\\a\\util.py") == "a/util.py"
+    assert terse._qualifier_path(root, "c:/PROJ/a/util.py") == "a/util.py"
+
+
+def _windows_graph() -> "terse.TerseGraph":
+    def n(nid, sf):
+        return {"id": nid, "label": "helper()", "source_file": sf,
+                "source_location": "L1", "file_type": "code", "_callable": True}
+    return terse.TerseGraph(
+        {"nodes": [n("a_helper", "a/util.py"), n("b_helper", "b/util.py")],
+         "links": []},
+        Path("C:/proj"),
+    )
+
+
+@pytest.mark.parametrize(
+    "name",
+    ["C:\\Proj\\A\\Util.py:helper", "c:/PROJ/a/UTIL.PY:helper", "C:\\proj\\A\\util:helper"],
+)
+def test_drive_letter_qualifier_ignores_case_like_windows(name):
+    # Windows paths are case-insensitive, so a drive-letter qualifier selects the
+    # recorded file whatever the casing of its directories and file name.
+    assert [x["id"] for x in terse.resolve(_windows_graph(), name)] == ["a_helper"]
+
+
+def test_relative_path_qualifier_stays_case_sensitive():
+    # Only a drive-letter path says "Windows"; a relative one keeps exact casing.
+    assert terse.resolve(_windows_graph(), "A/util.py:helper") == []
