@@ -14,6 +14,7 @@ import sys
 import time
 from graphify.paths import GRAPHIFY_OUT as _GRAPHIFY_OUT
 from graphify.paths import graph_root_for as _graph_root_for
+from graphify.detect import CODE_EXTENSIONS as _CODE_EXTENSIONS_FOR_HOOK
 from pathlib import Path, PurePosixPath, PureWindowsPath
 
 
@@ -121,12 +122,17 @@ _SEARCH_DENY = json.dumps({
         ),
     }
 }, ensure_ascii=False, separators=(",", ":")) + "\n"
-_HOOK_SOURCE_EXTS = (
-    '.py', '.js', '.cjs', '.ts', '.tsx', '.jsx', '.astro', '.vue', '.svelte', '.ejs', '.go',
-    '.rs', '.java', '.rb', '.c', '.h', '.cpp', '.hpp', '.cc', '.cs', '.kt',
-    '.swift', '.php', '.scala', '.lua', '.ps1', '.psm1', '.psd1',  # #4271: PowerShell sources are graphable too
-    '.sh', '.md', '.rst', '.txt', '.mdx',
-)
+# #6034: keep the Read/Bash-read nudge gate in lockstep with detect.CODE_EXTENSIONS
+# instead of a hand-maintained tuple that drifts (e.g. .dart was graphable but
+# never nudged). Membership checks lower-case the path suffix first, so store
+# lower-case forms; uppercase Fortran variants in CODE_EXTENSIONS collapse here.
+# .json is graphed, but config reads must stay silent (package.json, tsconfig.json).
+_HOOK_DOC_EXTS = ('.md', '.mdx', '.rst', '.txt')
+_HOOK_SKIP_EXTS = ('.json',)
+_HOOK_SOURCE_EXTS = tuple(sorted(
+    ({ext.lower() for ext in _CODE_EXTENSIONS_FOR_HOOK} - set(_HOOK_SKIP_EXTS))
+    | set(_HOOK_DOC_EXTS)
+))
 _GEMINI_NUDGE_TEXT = (
     'graphify: knowledge graph at graphify-out/. For focused questions, run '
     '`graphify query "<question>"` (scoped subgraph, usually much smaller than '
