@@ -66,6 +66,7 @@ from graphify.extractors.bash import extract_bash  # noqa: F401
 from graphify.extractors.blade import extract_blade  # noqa: F401
 from graphify.extractors.cobol import extract_cobol, resolve_cobol_copybook_performs  # noqa: F401
 from graphify.extractors.liquid import extract_liquid  # noqa: F401
+from graphify.extractors.vb6 import extract_vb6, is_vb6_class_bytes, resolve_vb6_calls  # noqa: F401
 from graphify.extractors.css import extract_css  # noqa: F401
 from graphify.extractors.shopify_theme_json import (  # noqa: F401
     extract_shopify_theme_json,
@@ -5211,7 +5212,7 @@ _CASE_INSENSITIVE_EXTS = frozenset({
     ".sql",                                                          # SQL identifiers
     ".nim", ".nims", ".nimble",                                      # Nim (style-insensitive)
     ".cbl", ".cob", ".cobol", ".cpy",
-    ".vb",
+    ".vb", ".frm", ".bas",
 })
 
 
@@ -5256,6 +5257,7 @@ _LANG_FAMILY_BY_EXT: dict[str, str] = {
     ".php": "php", ".phtml": "php", ".php3": "php", ".php4": "php",
     ".php5": "php", ".php7": "php", ".phps": "php",
     ".cs": "dotnet", ".vb": "dotnet", ".razor": "dotnet", ".cshtml": "dotnet", ".xaml": "dotnet",
+    ".frm": "vb6", ".bas": "vb6",
     ".lua": "lua", ".luau": "lua",
     ".zig": "zig",
     ".ex": "elixir", ".exs": "elixir",
@@ -11226,6 +11228,13 @@ register_language_resolver(
 )
 register_language_resolver(
     LanguageResolver(
+        "vb6_calls",
+        frozenset({".frm", ".bas", ".cls", ".FRM", ".BAS", ".CLS"}),
+        resolve_vb6_calls,
+    )
+)
+register_language_resolver(
+    LanguageResolver(
         "solidity_type_references", frozenset({".sol"}), resolve_solidity_type_references
     )
 )
@@ -12534,6 +12543,8 @@ _DISPATCH: dict[str, Any] = {
     ".robot": extract_robot,
     ".resource": extract_robot,
     ".cls": extract_apex,
+    ".frm": extract_vb6,
+    ".bas": extract_vb6,
     ".trigger": extract_apex,
 }
 
@@ -12740,6 +12751,8 @@ def _get_extractor(path: Path, *, sniff_headers: bool = True) -> Any | None:
     # mis-parsed. `.mm` is unambiguously Objective-C++ and stays on extract_objc.
     if suffix == ".m" and not _is_objc_source(path):
         return None
+    if suffix == ".cls" and sniff_headers and is_vb6_class_bytes(_sniff_head(path)):
+        return extract_vb6
     # Extensionless files: resolve by shebang, mirroring detect.classify_file.
     # Without this, detect labels e.g. `#!/usr/bin/env bash` CLIs as code but
     # extraction returns no extractor and the file silently contributes nothing.
