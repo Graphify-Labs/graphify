@@ -289,7 +289,7 @@ def test_staging_dotfile_does_not_overwrite_freshness_key(tmp_path: Path) -> Non
     G = nx.DiGraph()
     G.add_node("n1", label="greet", source_file="app.py", file_type="code")
     staging = gp.parent / ".graph.tmp.json"
-    assert to_json(G, {0: ["n1"]}, str(staging), force=True)
+    assert to_json(G, {0: ["n1"]}, str(staging), force=True, write_freshness=False)
 
     assert (gp.parent / FRESHNESS_FILENAME).read_text(encoding="utf-8") == key_before
     drifted, _ = check_code_drift(gp)
@@ -585,3 +585,61 @@ def test_to_json_with_out_outside_repo_records_source_repo_root(tmp_path: Path) 
     drifted, reason = check_code_drift(gp)
     assert drifted is True
     assert reason is not None and "uncommitted edits" in reason
+
+
+def test_hidden_graph_filename_gets_freshness_sidecar(tmp_path: Path) -> None:
+    src = _init_git_repo(tmp_path)
+    out_dir = tmp_path / "graphify-out"
+    out_dir.mkdir()
+    gp = out_dir / ".mygraph.json"
+
+    G = nx.DiGraph()
+    G.add_node("n1", label="greet", source_file="app.py", file_type="code")
+    assert to_json(G, {0: ["n1"]}, str(gp), force=True)
+    assert check_code_drift(gp) == (False, None)
+
+    src.write_text("def greet():\n    return 'hidden-drift'\n", encoding="utf-8")
+    drifted, _ = check_code_drift(gp)
+    assert drifted is True
+
+
+def test_nested_sidecar_like_file_still_triggers_drift(tmp_path: Path) -> None:
+    _init_git_repo(tmp_path)
+    G = nx.DiGraph()
+    G.add_node("n1", label="greet", source_file="app.py", file_type="code")
+    gp = tmp_path / "graph.json"
+    assert to_json(G, {0: ["n1"]}, str(gp), force=True)
+    assert check_code_drift(gp) == (False, None)
+
+    nested = tmp_path / "sub"
+    nested.mkdir()
+    (nested / ".graphify_freshness.other.json").write_text("{}", encoding="utf-8")
+    drifted, reason = check_code_drift(gp)
+    assert drifted is True
+    assert reason is not None and "untracked files changed" in reason
+
+
+def test_include_ignored_detects_gitignored_untracked_file_edits(tmp_path: Path) -> None:
+    from graphify.freshness import write_freshness_key
+
+    _init_git_repo(tmp_path)
+    (tmp_path / ".gitignore").write_text("ignored.py\n", encoding="utf-8")
+    _git(tmp_path, "add", ".gitignore")
+    _git(tmp_path, "commit", "-m", "add gitignore")
+
+    ignored = tmp_path / "ignored.py"
+    ignored.write_text("x = 1\n", encoding="utf-8")
+
+    out_dir = tmp_path / "graphify-out"
+    out_dir.mkdir()
+    gp = out_dir / "graph.json"
+    G = nx.DiGraph()
+    G.add_node("n1", label="greet", source_file="app.py", file_type="code")
+    assert to_json(G, {0: ["n1"]}, str(gp), force=True)
+    write_freshness_key(gp, repo_root=tmp_path, include_ignored=True)
+    assert check_code_drift(gp) == (False, None)
+
+    ignored.write_text("x = 2\n", encoding="utf-8")
+    drifted, reason = check_code_drift(gp)
+    assert drifted is True
+    assert reason is not None and "untracked files changed" in reason

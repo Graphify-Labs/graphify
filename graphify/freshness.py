@@ -92,10 +92,10 @@ def _exclude_pathspecs(
         try:
             rel = graph_out_dir.resolve().relative_to(git_root.resolve()).as_posix()
             if rel == ".":
-                excludes.add(f":(exclude){FRESHNESS_FILENAME}")
-                excludes.add(":(exclude).graphify_freshness.*.json")
+                excludes.add(f":(top,exclude){FRESHNESS_FILENAME}")
+                excludes.add(":(top,exclude).graphify_freshness.*.json")
                 if graph_filename:
-                    excludes.add(f":(exclude){graph_filename}")
+                    excludes.add(f":(top,exclude){graph_filename}")
             elif rel:
                 excludes.add(f":(exclude){rel}")
         except ValueError:
@@ -128,6 +128,7 @@ def _compute_git_freshness_state(
     *,
     graph_out_dir: Path | None = None,
     graph_filename: str | None = None,
+    include_ignored: bool = False,
 ) -> tuple[str, dict[str, str] | None, str | None]:
     """Compute git freshness state: ``(status, key, error_reason)``.
 
@@ -164,10 +165,11 @@ def _compute_git_freshness_state(
             return "unavailable", None, "git diff timed out or failed"
         diff_hash = hashlib.sha256(cached_bytes + b"\0" + work_bytes).hexdigest()
 
-    ut_rc, untracked_bytes, _ = _run_git(
-        ["ls-files", "--others", "--exclude-standard", "-z", "--", ".", *excludes],
-        cwd=git_root,
-    )
+    ls_args = ["ls-files", "--others"]
+    if not include_ignored:
+        ls_args.append("--exclude-standard")
+    ls_args.extend(["-z", "--", ".", *excludes])
+    ut_rc, untracked_bytes, _ = _run_git(ls_args, cwd=git_root)
     if ut_rc != 0:
         return "unavailable", None, "git ls-files timed out or failed"
     untracked_raw = [p for p in untracked_bytes.split(b"\0") if p]
@@ -180,6 +182,7 @@ def _compute_git_freshness_state(
             "head": head,
             "diff_hash": diff_hash,
             "untracked_hash": untracked_hash,
+            "include_ignored": "1" if include_ignored else "0",
         },
         None,
     )
@@ -190,12 +193,14 @@ def compute_git_freshness_key(
     *,
     graph_out_dir: Path | None = None,
     graph_filename: str | None = None,
+    include_ignored: bool = False,
 ) -> dict[str, str] | None:
     """Compute the current git freshness key for ``repo_root``, or None if not git/unavailable."""
     status, key, _ = _compute_git_freshness_state(
         repo_root,
         graph_out_dir=graph_out_dir,
         graph_filename=graph_filename,
+        include_ignored=include_ignored,
     )
     return key if status == "ok" else None
 
@@ -213,6 +218,7 @@ def write_freshness_key(
     *,
     freshness_key: dict[str, str] | None = None,
     require_pre_key: bool = False,
+    include_ignored: bool = False,
 ) -> None:
     """Persist the git freshness key alongside ``graph_path`` when inside a git repo."""
     gp = graph_path.resolve()
@@ -222,7 +228,10 @@ def write_freshness_key(
 
     if require_pre_key and freshness_key is None:
         status, _, _ = _compute_git_freshness_state(
-            root, graph_out_dir=gp.parent, graph_filename=gp.name,
+            root,
+            graph_out_dir=gp.parent,
+            graph_filename=gp.name,
+            include_ignored=include_ignored,
         )
         if status != "not_git":
             _write_unavailable_sidecar(gp, root, "pre-build git freshness check unavailable")
@@ -235,6 +244,7 @@ def write_freshness_key(
             root,
             graph_out_dir=gp.parent,
             graph_filename=gp.name,
+            include_ignored=include_ignored,
         )
         # If files changed mid-build (pre-build != post-build), mark sidecar unavailable.
         if status == "not_git":
@@ -249,6 +259,7 @@ def write_freshness_key(
             root,
             graph_out_dir=gp.parent,
             graph_filename=gp.name,
+            include_ignored=include_ignored,
         )
         if status == "not_git":
             _freshness_sidecar_path(gp).unlink(missing_ok=True)
@@ -267,6 +278,7 @@ def persist_freshness_key(
     *,
     freshness_key: dict[str, str] | None = None,
     require_pre_key: bool = False,
+    include_ignored: bool = False,
 ) -> None:
     """Write the freshness key or mark/remove the sidecar on failure."""
     gp = graph_path.resolve()
@@ -276,6 +288,7 @@ def persist_freshness_key(
             repo_root=repo_root,
             freshness_key=freshness_key,
             require_pre_key=require_pre_key,
+            include_ignored=include_ignored,
         )
     except Exception as exc:
         try:
@@ -322,10 +335,12 @@ def _check_code_drift_detailed(graph_path: Path) -> tuple[str, str | None, Path 
     if root is None or not root.exists():
         return "unavailable", "repository root not found", None
 
+    include_ignored = stored.get("include_ignored") == "1"
     status, current, err_reason = _compute_git_freshness_state(
         root,
         graph_out_dir=gp.parent,
         graph_filename=gp.name,
+        include_ignored=include_ignored,
     )
     if status == "not_git":
         return "unavailable", "git repository metadata removed", root

@@ -3320,10 +3320,27 @@ def _rebuild_code_inner(
     project_root = Path.cwd().resolve() if not watch_path.is_absolute() else watch_root
     report_root = _report_root_label(watch_path)
     try:
-        from graphify.freshness import compute_git_freshness_key as _compute_fk
-        _initial_freshness_key = _compute_fk(
-            watch_path, graph_out_dir=out, graph_filename="graph.json",
+        from graphify.freshness import (
+            compute_git_freshness_key as _compute_fk,
+            persist_freshness_key as _persist_fk,
         )
+        _gitignore_enabled = _read_build_gitignore(out)
+        _initial_freshness_key = _compute_fk(
+            watch_path,
+            graph_out_dir=out,
+            graph_filename="graph.json",
+            include_ignored=not _gitignore_enabled,
+        )
+
+        def _persist_build_freshness(*, failed_ast: bool = False) -> None:
+            _persist_fk(
+                out / "graph.json",
+                repo_root=watch_path,
+                freshness_key=None if failed_ast else _initial_freshness_key,
+                require_pre_key=True,
+                include_ignored=not _gitignore_enabled,
+            )
+
         from graphify.extract import extract, _get_extractor
         from graphify.detect import (
             classify_manifest_deletions,
@@ -3407,6 +3424,7 @@ def _rebuild_code_inner(
                     "[graphify watch] No relevant changes; "
                     "graphify-out left untouched."
                 )
+                _persist_build_freshness()
                 return True
 
         # #4740: the caller asked for an incremental update. The manifest already
@@ -3465,6 +3483,7 @@ def _rebuild_code_inner(
                             "files differ from the last build."
                         )
                         if not excluded_rows and not report_missing:
+                            _persist_build_freshness()
                             return True
 
         # #2495: hand reconcile the same ignore decisions the detect() call
@@ -4118,13 +4137,6 @@ def _rebuild_code_inner(
             (out / ".graphify_root").write_text(
                 _graphify_root_marker_value(watch_path), encoding="utf-8"
             )
-            from graphify.freshness import persist_freshness_key
-            persist_freshness_key(
-                existing_graph,
-                repo_root=watch_path,
-                freshness_key=_initial_freshness_key,
-                require_pre_key=True,
-            )
 
             try:
                 from graphify.detect import save_manifest
@@ -4141,6 +4153,7 @@ def _rebuild_code_inner(
                     clear_ast=_failed_ast_sources or None,
                 )
                 _stamp_build_state()
+                _persist_build_freshness(failed_ast=bool(_failed_ast_sources))
             except Exception:
                 pass
 
@@ -4206,6 +4219,7 @@ def _rebuild_code_inner(
                 # Stamped last: it records the outputs as they now are, and this
                 # path may have just re-rendered or removed graph.html.
                 _stamp_build_state()
+                _persist_build_freshness(failed_ast=bool(_failed_ast_sources))
                 return True
 
         communities = cluster(G, cache_dir=out)
@@ -4342,7 +4356,7 @@ def _rebuild_code_inner(
         labels_json = json.dumps({str(k): v for k, v in sorted(curated_labels.items())}, ensure_ascii=False, indent=2) + "\n"
         pending_labels_json = json.dumps({str(k): v for k, v in sorted(pending_labels.items())}, ensure_ascii=False, indent=2) + "\n"
         graph_tmp = out / ".graph.tmp.json"
-        json_written = to_json(G, communities, str(graph_tmp), force=True, built_at_commit=commit, community_labels=labels)
+        json_written = to_json(G, communities, str(graph_tmp), force=True, built_at_commit=commit, community_labels=labels, write_freshness=False)
         if not json_written:
             return False
         candidate_graph_data = json.loads(graph_tmp.read_text(encoding="utf-8"))
@@ -4372,17 +4386,9 @@ def _rebuild_code_inner(
             except Exception:
                 same_graph = False
         same_graph = same_graph and not legacy_layout
-        from graphify.freshness import persist_freshness_key
         keep_graph = _keep_unchanged_clustered_graph(
             graph_tmp, existing_graph_data, report_path, report, same_graph=same_graph,
         )
-        if keep_graph:
-            persist_freshness_key(
-                existing_graph,
-                repo_root=watch_path,
-                freshness_key=_initial_freshness_key,
-                require_pre_key=True,
-            )
         if not keep_graph:
             if not _check_shrink(
                 force, existing_graph_data, candidate_graph_data,
@@ -4442,13 +4448,7 @@ def _rebuild_code_inner(
         (out / ".graphify_root").write_text(
             _graphify_root_marker_value(watch_path), encoding="utf-8"
         )
-        if not keep_graph:
-            persist_freshness_key(
-                existing_graph,
-                repo_root=watch_path,
-                freshness_key=_initial_freshness_key,
-                require_pre_key=True,
-            )
+        _persist_build_freshness(failed_ast=bool(_failed_ast_sources))
 
         try:
             from graphify.detect import save_manifest
