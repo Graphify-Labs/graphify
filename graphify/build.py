@@ -1453,7 +1453,7 @@ def _alias_index(nodes: "Iterable[tuple[str, dict]]") -> dict[str, str]:
     endpoint the same way (#4670).
     """
     from graphify.extractors.base import _file_stem as _fs
-    from graphify.extractors.csharp import bare_csharp_method_label
+    from graphify.extractors.csharp import _is_cs_file, bare_csharp_method_label
     from graphify.extractors.resolution import _PYTHON_STDLIB_MODULE_NAMES
 
     _AMBIGUOUS = object()
@@ -1467,7 +1467,7 @@ def _alias_index(nodes: "Iterable[tuple[str, dict]]") -> dict[str, str]:
             alias_map[key] = _AMBIGUOUS
 
     # Many nodes share the same source_file; cache per-file Path/stem/stdlib work.
-    file_cache: dict[str, tuple[str, str, tuple[tuple[str, str], ...]] | None] = {}
+    file_cache: dict[str, tuple[str, str, tuple[tuple[str, str], ...], bool] | None] = {}
     for nid, attrs in nodes:
         if not isinstance(nid, str) or not isinstance(attrs, dict):
             continue
@@ -1498,25 +1498,29 @@ def _alias_index(nodes: "Iterable[tuple[str, dict]]") -> dict[str, str]:
                 if is_py_stdlib_stem and old_stem in _PYTHON_STDLIB_MODULE_NAMES:
                     continue
                 collected_stems.append((old_stem, _normalize_id(old_stem)))
-            cached = (new_stem, rel.name, tuple(collected_stems))
+            cached = (new_stem, rel.name, tuple(collected_stems), _is_cs_file(sf_str))
             file_cache[sf_str] = cached
-        new_stem, rel_name, stem_pairs = cached
+        new_stem, rel_name, stem_pairs, is_cs = cached
         raw_label = str(attrs.get("label", ""))
-        norm_nid = _normalize_id(nid)
-        if raw_label == rel_name:
-            suffix = ""  # this node IS the file, whatever its (possibly salted) id
-        else:
-            suffix = norm_nid[len(new_stem):] if norm_nid.startswith(new_stem) else ""
-        for old_stem, norm_old_stem in stem_pairs:
-            alias = old_stem + suffix
-            norm_alias = _normalize_id(alias) if suffix else norm_old_stem
-            _register(norm_alias, nid)
-            if alias != norm_alias:
-                _register(alias, nid)
+        norm_nid: str | None = None
+        if stem_pairs:
+            norm_nid = _normalize_id(nid)
+            if raw_label == rel_name:
+                suffix = ""  # this node IS the file, whatever its (possibly salted) id
+            else:
+                suffix = norm_nid[len(new_stem):] if norm_nid.startswith(new_stem) else ""
+            for old_stem, norm_old_stem in stem_pairs:
+                alias = old_stem + suffix
+                norm_alias = _normalize_id(alias) if suffix else norm_old_stem
+                _register(norm_alias, nid)
+                if alias != norm_alias:
+                    _register(alias, nid)
         if attrs.get("_origin") == "ast":
             stripped = raw_label.strip()
-            m_label = (bare_csharp_method_label(stripped, sf) if stripped.endswith("()") else None) or raw_label
+            m_label = (bare_csharp_method_label(stripped, sf) if (is_cs and stripped.endswith("()")) else None) or raw_label
             if m_label.startswith("."):
+                if norm_nid is None:
+                    norm_nid = _normalize_id(nid)
                 m_name = make_id(m_label.strip().removeprefix(".").removesuffix("()"))
                 m_alias = f"{new_stem}_{m_name}"
                 norm_m_alias = _normalize_id(m_alias)
