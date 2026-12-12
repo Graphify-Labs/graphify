@@ -15,10 +15,19 @@ def test_openai_defaults_without_env(monkeypatch):
     reloaded = importlib.reload(llm)
     try:
         assert reloaded.BACKENDS["openai"]["base_url"] == "https://api.openai.com/v1"
-        assert reloaded.BACKENDS["openai"]["default_model"] == "gpt-4.1-mini"
+        assert reloaded.BACKENDS["openai"]["default_model"] == "gpt-6-luna"
     finally:
         monkeypatch.undo()
         importlib.reload(llm)
+
+
+def test_triage_openai_default_matches_backend_default():
+    # #5903: `graphify prs --triage` keeps its own copy of the openai model,
+    # which OPENAI_MODEL / GRAPHIFY_OPENAI_MODEL do not reach. It must not be
+    # left on gpt-4.1-mini (dated for shutdown on 2027-01-14).
+    from graphify.prs import _TRIAGE_MODEL_DEFAULTS
+
+    assert _TRIAGE_MODEL_DEFAULTS["openai"] == "gpt-6-luna"
 
 
 def test_openai_base_url_and_model_env_override(monkeypatch):
