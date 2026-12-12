@@ -1,10 +1,21 @@
 # generate GRAPH_REPORT.md - the human-readable audit trail
 from __future__ import annotations
+import contextlib
+import errno
+import sys
+import time
 from datetime import date
 import json
 import math
 from pathlib import Path
 import networkx as nx
+
+if sys.platform == "win32":
+    import msvcrt
+    fcntl = None
+else:
+    import fcntl
+    msvcrt = None
 
 
 def _valid_score(value: object) -> float | None:
@@ -83,6 +94,116 @@ def load_report_token_cost(graphify_out: Path) -> dict[str, int]:
     if type(inp) is not int or type(out) is not int:
         return {"input": 0, "output": 0}
     return {"input": inp, "output": out}
+
+
+def _try_cost_lock(fh) -> bool:
+    """Take the lock on ``fh`` without waiting; False if another process holds it."""
+    try:
+        if fcntl is not None:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        else:
+            fh.seek(0)
+            msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+    except OSError as exc:
+        if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK, errno.EACCES):
+            return False
+        raise
+    return True
+
+
+def _release_cost_lock(fh) -> None:
+    with contextlib.suppress(OSError):
+        if fcntl is not None:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+        else:
+            fh.seek(0)
+            msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+
+
+@contextlib.contextmanager
+def _cost_lock(graphify_out: Path, *, timeout: float = 5.0):
+    """Serialize the read modify write around cost.json across processes (#5915).
+
+    An OS lock (flock / msvcrt.locking) on a sidecar file next to the ledger,
+    on the same pattern as install.py's _skill_lock: the OS releases it
+    however the holder exits, so a crash or a kill never leaves the ledger
+    stuck, and the lock file is never deleted. Yields True while held. Past
+    ``timeout`` without the lock, or when locking itself is unavailable here
+    (no writable output directory, a filesystem that refuses to lock), yields
+    False/None and the caller proceeds unlocked rather than hanging a run: a
+    rare lost update is the bug this closes, a run that never finishes would
+    be worse.
+    """
+    lock_path = graphify_out / "cost.json.lock"
+    try:
+        graphify_out.mkdir(parents=True, exist_ok=True)
+        fh = open(lock_path, "a+b")
+    except OSError:
+        yield None
+        return
+    with fh:
+        locked = None
+        deadline = time.monotonic() + timeout
+        try:
+            locked = _try_cost_lock(fh)
+            while not locked and time.monotonic() < deadline:
+                time.sleep(0.02)
+                locked = _try_cost_lock(fh)
+        except OSError:
+            locked = None
+        try:
+            yield locked
+        finally:
+            if locked:
+                _release_cost_lock(fh)
+
+
+def record_run_cost(graphify_out: "str | Path", input_tokens: int, output_tokens: int, files: int) -> "dict | None":
+    """Append this run's token usage to graphify-out/cost.json.
+
+    The single writer for the ledger: `graphify extract` (graphify.cli) and the
+    installed skill's own tracking step both call this instead of each keeping
+    a separate read modify write, and the read modify write itself runs inside
+    :func:`_cost_lock` so two runs finishing close together cannot silently
+    drop each other's entry (#5915, following on from #1769, which made the
+    CLI update the ledger the skill already wrote but still raced it). An
+    unreadable ledger is left alone rather than replaced with just this one
+    run; returns None in that case, the updated ledger dict otherwise.
+    """
+    from datetime import datetime, timezone
+    from graphify.paths import write_json_atomic
+
+    graphify_out = Path(graphify_out)
+    cost_path = graphify_out / "cost.json"
+    with _cost_lock(graphify_out):
+        cost = {"runs": [], "total_input_tokens": 0, "total_output_tokens": 0}
+        if cost_path.exists():
+            try:
+                cost = json.loads(cost_path.read_text(encoding="utf-8"))
+                cost.setdefault("runs", [])
+                cost.setdefault("total_input_tokens", 0)
+                cost.setdefault("total_output_tokens", 0)
+                if not isinstance(cost["runs"], list) or not all(
+                    type(cost[k]) is int for k in ("total_input_tokens", "total_output_tokens")
+                ):
+                    raise ValueError("unexpected layout")
+            except (OSError, ValueError, AttributeError) as exc:
+                print(f"graphify: warning: could not read {cost_path}, not updating it: {exc}", file=sys.stderr)
+                return None
+        cost["runs"].append({
+            "date": datetime.now(timezone.utc).isoformat(),
+            "input_tokens": input_tokens,
+            "output_tokens": output_tokens,
+            "files": files,
+        })
+        cost["total_input_tokens"] += input_tokens
+        cost["total_output_tokens"] += output_tokens
+        try:
+            write_json_atomic(cost_path, cost, indent=2, ensure_ascii=False)
+        except OSError as exc:
+            print(f"graphify: warning: could not write {cost_path}: {exc}", file=sys.stderr)
+            return None
+    return cost
 
 
 def load_learning_for_report(graph_path) -> dict | None:
