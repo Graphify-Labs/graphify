@@ -3644,7 +3644,14 @@ def _rebuild_code_inner(
             # (for example a destination-only rename to an unsupported suffix).
             if not wanted and not deleted_paths and not existing_graph.exists():
                 return True
-            extract_targets = wanted
+            # Laravel edges join files through names declared elsewhere (a route name, a command
+            # signature, a table, a config key), so a changed route/PHP/Vue file re-extracts every
+            # file those passes read, or an unchanged file keeps a stale edge / misses a new one.
+            from graphify.extractors.laravel.project import widen_incremental_targets
+            extract_targets = widen_incremental_targets(
+                watch_root, wanted, code_files,
+                [*wanted, *deleted_source_identities], skip=semantic_doc_set,
+            )
         else:
             # Full rebuild: skip the AST quick-scan for semantic-backed docs
             # (#1915). They remain in code_files for corpus membership and
@@ -3827,7 +3834,7 @@ def _rebuild_code_inner(
                 for edge in ctx_graph.get("links", ctx_graph.get("edges", [])):
                     if edge.get("relation") not in (
                         "contains", "method", "inherits", "imports", "imports_from",
-                        "embeds",
+                        "embeds", "case_of",
                     ):
                         if not (edge.get("relation") == "references"
                                 and edge.get("context") in ("return_type", "type_constraint")):

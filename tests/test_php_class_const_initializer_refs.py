@@ -66,13 +66,13 @@ def test_promoted_constructor_parameter_default_is_referenced(tmp_path):
 
 
 def test_method_body_reference_still_works(tmp_path):
-    """Regression guard: the method-body access keeps its existing edge."""
+    """Regression guard: a method-body access links the enum case it names."""
     refs = _const_refs(
         tmp_path,
         "<?php\nnamespace App;\n" + _ENUM +
         "class Check {\n    public function pick(): Role { return Role::Viewer; }\n}\n",
     )
-    assert any(src == ".pick()" and tgt == "Role" for src, tgt in refs), refs
+    assert any(src == ".pick()" and tgt == "Viewer" for src, tgt in refs), refs
 
 
 def test_self_static_parent_scope_emits_no_spurious_edge(tmp_path):

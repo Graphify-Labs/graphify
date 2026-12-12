@@ -39,6 +39,15 @@ from .pascal_resolution import resolve_pascal_inherited_calls
 from .pascal_singleton_resolution import resolve_pascal_singleton_calls
 from .cpp_resolution import CppTypeLookup
 from .markdown_resolution import MARKDOWN_MENTION_SUFFIXES, resolve_markdown_mentions
+from .extractors.laravel.authzkeys import AUTHZ_KEYS_RESOLVER as _LARAVEL_AUTHZ_KEYS_RESOLVER
+from .extractors.laravel.data import DATA_RESOLVER as _LARAVEL_DATA_RESOLVER
+from .extractors.laravel import (
+    LANGUAGE_RESOLVER as _LARAVEL_ROUTES_RESOLVER,
+    RUNTIME_RESOLVER as _LARAVEL_RUNTIME_RESOLVER,
+    WEB_RESOLVER as _LARAVEL_WEB_RESOLVER,
+    clear_scan_context as _laravel_clear_scan_context,
+    set_scan_context as _laravel_set_scan_context,
+)
 
 # --- migrated to graphify/extractors/ (see graphify/extractors/MIGRATION.md) ---
 from graphify.rcfile import (
@@ -157,6 +166,7 @@ from graphify.extractors.resolution import (  # noqa: E402,F401
     _js_module_specifier,
     _js_named_specifiers,
     _js_namespace_export_name,
+    _normalize_js_split_from_clause,
     _js_source_path,
     _js_top_level_function_bodies,
     _load_tsconfig_aliases,
@@ -2572,10 +2582,11 @@ def extract_js(path: Path) -> dict:
         config = _JS_CONFIG
     source_override = None
     type_only_import_offsets: set[int] = set()
-    if is_ts:
-        try:
-            source = _read_source_bytes(path)
-            working = _normalize_ts_export_type_star(source) or source
+    try:
+        source = _read_source_bytes(path)
+        working = _normalize_js_split_from_clause(source) or source
+        if is_ts:
+            working = _normalize_ts_export_type_star(working) or working
             normalized = _normalize_ts_import_types(working, tsx=suffix == ".tsx")
             if normalized is not None:
                 type_only_import_offsets.update(
@@ -2593,9 +2604,9 @@ def extract_js(path: Path) -> dict:
                     if normalized[match.start():match.start() + 6] != b'import'
                 )
             working = normalized if normalized is not None else working
-            source_override = working if working is not source else None
-        except OSError:
-            pass
+        source_override = working if working is not source else None
+    except OSError:
+        pass
     result = _extract_generic(path, config, source_override=source_override)
     if "error" not in result:
         _extract_js_rationale(path, result)
@@ -3363,6 +3374,7 @@ def extract_vue(path: Path) -> dict:
     else:  # "ts" or unspecified — default to the TS grammar (superset of JS)
         config = _TS_CONFIG
     masked_bytes = masked.encode("utf-8")
+    masked_bytes = _normalize_js_split_from_clause(masked_bytes) or masked_bytes
     if config in (_TS_CONFIG, _TSX_CONFIG):
         masked_bytes = _normalize_ts_import_types(
             masked_bytes, tsx=config is _TSX_CONFIG
@@ -8917,6 +8929,11 @@ def _bind_member_field_tables(
     return bound
 
 
+# Static methods every PHP enum gets implicitly (`cases()` on all, `from`/`tryFrom`
+# on backed ones); they have no method node, so a call binds to the enum itself.
+_PHP_ENUM_BUILTIN_STATICS = frozenset({"from", "tryfrom", "cases"})
+
+
 def _resolve_php_member_calls(
     per_file: list[dict],
     all_nodes: list[dict],
@@ -8970,6 +8987,8 @@ def _resolve_php_member_calls(
         ):
             type_def_nids.setdefault(class_key(node.get("label", "")), []).append(node["id"])
 
+    php_type_nids = {nid for nids in type_def_nids.values() for nid in nids}
+
     method_index: dict[tuple[str, str], set[str]] = {}
     enclosing_type: dict[str, str] = {}
     for edge in all_edges:
@@ -8995,6 +9014,8 @@ def _resolve_php_member_calls(
         tt = result.get("php_type_table")
         if tt and tt.get("path"):
             type_table_by_file[str(tt["path"])] = tt.get("table", {})
+
+    enum_nids = {edge.get("source") for edge in all_edges if edge.get("relation") == "case_of"}
 
     def provided_by(type_nid: str, name: str) -> set[str]:
         # PHP precedence: the class's own method, then its traits' (nearest
@@ -9078,6 +9099,14 @@ def _resolve_php_member_calls(
                 if len(type_defs) != 1:
                     continue
                 type_nid = type_defs[0]
+            elif not receiver.startswith("$") and "php_scope_nid" in raw_call:
+                # Bound by `_resolve_php_type_references` with PHP name rules (use
+                # alias / same namespace / leading `\`); empty = names no in-corpus
+                # type, so no edge (a same-named class elsewhere is a decoy).
+                scope_nid = raw_call["php_scope_nid"]
+                if not scope_nid or scope_nid not in php_type_nids:
+                    continue
+                type_nid = scope_nid
             elif not receiver.startswith("$"):
                 type_defs = type_def_nids.get(class_key(receiver), [])
                 if not type_defs:
@@ -9094,6 +9123,15 @@ def _resolve_php_member_calls(
                 continue
 
             method_nid = declared_from(type_nid, key(callee))
+            if (
+                method_nid is None
+                and not inferred
+                and type_nid in enum_nids
+                and key(callee) in _PHP_ENUM_BUILTIN_STATICS
+            ):
+                # `Status::from($v)` / `tryFrom` / `cases()` are implicit on every
+                # backed/pure enum, so there is no method node: bind to the enum.
+                method_nid = type_nid
             site = (caller, method_nid, raw_call.get("source_location"))
             if method_nid is None or method_nid == caller or site in existing_sites:
                 continue
@@ -9109,6 +9147,109 @@ def _resolve_php_member_calls(
                 "confidence_score": 0.85 if inferred else 1.0,
                 "source_file": raw_call.get("source_file", ""),
                 "source_location": raw_call.get("source_location"),
+                "weight": 1.0,
+            })
+
+
+def _resolve_php_class_constant_refs(
+    per_file: list[dict],
+    all_nodes: list[dict],
+    all_edges: list[dict],
+) -> None:
+    r"""Resolve PHP ``Scope::MEMBER`` accesses to enum-case / class nodes.
+
+    ``Status::Active``, ``Status::Active->label()`` and ``match ($x) { Status::Draft => .. }``
+    all parse as a ``class_constant_access_expression``. The extractor parks each one
+    (``raw_calls`` entries tagged ``php_const_ref``); here the scope is resolved against the corpus' type
+    definitions (``self``/``static`` -> enclosing class; any other name by the PHP name
+    rules `_resolve_php_type_references` applies per file - ``use`` alias, same namespace,
+    leading-``\`` FQCN - stored on the entry as ``php_scope_nid``; only a file that pass
+    did not cover falls back to the unique type with that unqualified name,
+    case-insensitively because PHP class names are), and the member is matched
+    **case-sensitively** - PHP constants and enum cases are case-sensitive.
+
+    * member is a case of the scope enum -> ``references_constant`` edge to the case node
+    * otherwise (a ``const`` - not a node - or an unknown member) -> the same relation to
+      the scope type itself
+    * unresolved or ambiguous scope -> nothing. Source names the class, so the edge is
+      EXTRACTED; no guessing.
+
+    This is the only emitter for ``Scope::MEMBER`` (``Foo::class`` is the extractor's);
+    one access yields exactly one edge.
+    """
+    def class_key(name: str) -> str:
+        return str(name).strip().lstrip("\\").rsplit("\\", 1)[-1].lower()
+
+    contained = {edge.get("target") for edge in all_edges
+                 if edge.get("relation") == "contains"}
+    type_def_nids: dict[str, list[str]] = {}
+    for node in all_nodes:
+        if (
+            _lang_family(node.get("source_file")) == "php"
+            and node.get("id") in contained
+            and _is_type_like_definition(node)
+        ):
+            type_def_nids.setdefault(class_key(node.get("label", "")), []).append(node["id"])
+
+    node_by_id = {node.get("id"): node for node in all_nodes}
+    type_nids = {nid for nids in type_def_nids.values() for nid in nids}
+    enclosing_type = {
+        edge["target"]: edge["source"] for edge in all_edges
+        if edge.get("relation") == "method"
+    }
+    cases_of: dict[str, dict[str, str]] = {}
+    for edge in all_edges:
+        if edge.get("relation") != "case_of":
+            continue
+        case_node = node_by_id.get(edge.get("target"))
+        if case_node is not None:
+            cases_of.setdefault(edge["source"], {}).setdefault(
+                str(case_node.get("label", "")), case_node["id"])
+
+    existing = {(e.get("source"), e.get("target"), e.get("relation")) for e in all_edges}
+    for result in per_file:
+        for ref in result.get("raw_calls", []):
+            if not ref.get("php_const_ref"):
+                continue
+            caller, scope, member = ref.get("caller_nid"), ref.get("receiver"), ref.get("const_name")
+            if not caller or not scope or not member or caller not in node_by_id:
+                continue
+            if scope.startswith("$"):
+                continue
+            if scope.lower() in ("self", "static"):
+                # A method's owner; a property default / constant initializer is
+                # attributed to the class node itself.
+                type_nid = enclosing_type.get(caller)
+                if type_nid is None and caller in type_nids:
+                    type_nid = caller
+            elif scope.lower() == "parent":
+                continue
+            elif "php_scope_nid" in ref:
+                # Bound by `_resolve_php_type_references` with PHP name rules (use
+                # alias / same namespace / leading `\`); empty = names no in-corpus
+                # type, so no edge (a same-named type elsewhere is a decoy).
+                type_nid = ref["php_scope_nid"] or None
+                if type_nid not in type_nids:
+                    type_nid = None
+            else:
+                # The name pass did not cover this file (no parser, or a
+                # multi-namespace file): only a unique unqualified name binds.
+                defs = type_def_nids.get(class_key(scope), [])
+                type_nid = defs[0] if len(defs) == 1 else None
+            if not type_nid:
+                continue
+            target = cases_of.get(type_nid, {}).get(member, type_nid)
+            if target == caller or (caller, target, "references_constant") in existing:
+                continue
+            existing.add((caller, target, "references_constant"))
+            all_edges.append({
+                "source": caller,
+                "target": target,
+                "relation": "references_constant",
+                "confidence": "EXTRACTED",
+                "confidence_score": 1.0,
+                "source_file": ref.get("source_file", ""),
+                "source_location": ref.get("source_location"),
                 "weight": 1.0,
             })
 
@@ -11204,6 +11345,21 @@ register_language_resolver(
 register_language_resolver(
     LanguageResolver("php_member_calls", frozenset({".php"}), _resolve_php_member_calls)
 )
+register_language_resolver(
+    LanguageResolver("php_class_constant_refs", frozenset({".php"}), _resolve_php_class_constant_refs)
+)
+# Laravel route modelling (graphify.extractors.laravel): route nodes plus
+# handled_by / uses_middleware edges. A no-op unless the scan root is a Laravel
+# project; the scan root reaches it through _laravel_set_scan_context below.
+register_language_resolver(_LARAVEL_ROUTES_RESOLVER)
+# Inertia page edges + props contract + route('name') links; needs the route nodes above.
+register_language_resolver(_LARAVEL_WEB_RESOLVER)
+# Eloquent relations / casts / model statics, migration tables, validation rules, Filament.
+register_language_resolver(_LARAVEL_DATA_RESOLVER)
+# Commands / scheduler / jobs / events / listeners / observers / container bindings.
+register_language_resolver(_LARAVEL_RUNTIME_RESOLVER)
+# Gate/policy abilities, config keys and translation keys; reads the route nodes above.
+register_language_resolver(_LARAVEL_AUTHZ_KEYS_RESOLVER)
 register_language_resolver(
     LanguageResolver("rust_self_member_calls", frozenset({".rs"}), _resolve_rust_self_member_calls)
 )
@@ -14326,7 +14482,8 @@ def extract(
     if _php_sel:
         try:
             _resolve_php_type_references(
-                [r for r, _ in _php_sel], [p for _, p in _php_sel], all_nodes, all_edges
+                [r for r, _ in _php_sel], [p for _, p in _php_sel], all_nodes, all_edges,
+                resolution_context_nodes, root,
             )
         except Exception as exc:
             import logging
@@ -14514,6 +14671,25 @@ def extract(
     _merge_cpp_member_declarations(all_nodes, all_edges, all_raw_calls, resolution_nodes,
                                    resolution_context_edges or [], root)
     resolution_nodes = _with_resolution_context(all_nodes, resolution_context_nodes)
+    # A PHP enum case is a case-SENSITIVE constant and never a call target. PHP
+    # function names are case-insensitive, so the folded index below would let
+    # an unresolved global helper `app()` bind to `TargetAddressType::APP`.
+    # (Other languages' enum members can be callable constructors - Swift
+    # payload cases, Rust variants - so this stays PHP-only.)
+    _php_case_nids = {
+        e.get("target")
+        for e in (*all_edges, *(resolution_context_edges or ()))
+        if e.get("relation") == "case_of"
+    }
+    # Likewise a PHP method is never what a plain function call names: it needs a receiver
+    # (`$this->`, `Foo::`), which the extractor marks as a member call and resolves on its
+    # own. Without this the Laravel helper `dispatch(new X)` bound to any in-corpus static
+    # method called `dispatch`.
+    _php_method_nids = {
+        e.get("target")
+        for e in (*all_edges, *(resolution_context_edges or ()))
+        if e.get("relation") == "method"
+    }
     # Single fused pass over resolution_nodes building three indexes that were
     # formerly three independent full scans (global_label_to_nids[_ci],
     # callable_nids, class_nids). No node mutation happens between the original
@@ -14541,6 +14717,11 @@ def extract(
         if n.get("_callable_class"):
             class_nids.add(n["id"])
         if n.get("file_type") == "rationale" or n.get("type") == "namespace":
+            continue
+        if (
+            (n.get("id") in _php_case_nids or n.get("id") in _php_method_nids)
+            and _lang_family(n.get("source_file")) == "php"
+        ):
             continue
         # A C# constructor is named like its type but never called by name;
         # an explicit interface implementation is called only through the interface.
@@ -15225,20 +15406,43 @@ def extract(
     # unchanged file is ever emitted, and the ambiguity guards count the same
     # candidates a full build would (the context is the whole unchanged corpus).
     _stamp_python_fixture_paths(per_file, root)
-    if resolution_context_nodes or resolution_context_edges:
-        _rl_nodes = list(resolution_nodes)
-        _rl_edges = all_edges + list(resolution_context_edges or [])
-        _n0, _e0 = len(_rl_nodes), len(_rl_edges)
-        run_language_resolvers(paths, per_file, _rl_nodes, _rl_edges)
-        all_nodes.extend(_rl_nodes[_n0:])
-        all_edges.extend(_rl_edges[_e0:])
-    else:
-        run_language_resolvers(paths, per_file, all_nodes, all_edges)
+    _laravel_set_scan_context(root)
+    try:
+        if resolution_context_nodes or resolution_context_edges:
+            _rl_nodes = list(resolution_nodes)
+            _rl_edges = all_edges + list(resolution_context_edges or [])
+            _n0, _e0 = len(_rl_nodes), len(_rl_edges)
+            _rl_before = list(_rl_nodes)
+            run_language_resolvers(paths, per_file, _rl_nodes, _rl_edges)
+            # A resolver may swap a node for an annotated copy in place (the Laravel props contract
+            # and missing-key reports do), which the scratch list alone would swallow: carry each
+            # swapped slot back onto the fresh node it replaced.
+            _swapped = {
+                id(old): new for old, new in zip(_rl_before, _rl_nodes[:_n0]) if old is not new
+            }
+            if _swapped:
+                all_nodes[:] = [_swapped.get(id(n), n) for n in all_nodes]
+            all_nodes.extend(_rl_nodes[_n0:])
+            all_edges.extend(_rl_edges[_e0:])
+        else:
+            run_language_resolvers(paths, per_file, all_nodes, all_edges)
+    finally:
+        _laravel_clear_scan_context()
+    # Records a resolver superseded (the legacy Blade stubs the Laravel view pass replaced).
+    all_nodes[:] = [n for n in all_nodes if not n.get("_drop")]
+    all_edges[:] = [e for e in all_edges if not e.get("_drop")]
     # Every call is resolved. Half of the corpus's rows are these.
     del all_raw_calls, per_file
 
     # A Rust `use` group keeps one edge per binding; its v8 edge only served the calls above.
     all_edges[:] = [e for e in all_edges if not e.pop("_rust_use_group", False)]
+    # A PHP `Foo::class` the resolver could not tie to a declaration (or to an
+    # explicit `use` import) still carries its written name: drop it rather than
+    # keep a guessed edge. Unresolved type hints keep their legacy stub edge.
+    all_edges[:] = [
+        e for e in all_edges
+        if not (e.get("_php_raw") and e.get("relation") == "references_constant")
+    ]
     # A `use crate::m::f;` edge still pointing at its bare item placeholder
     # (`f`) after the resolution pass above never found `m`'s file this run.
     # An incremental rebuild later that adds exactly that file needs this
@@ -15253,6 +15457,7 @@ def extract(
     # path info forever.
     resolved_ids = {n["id"] for n in resolution_nodes if isinstance(n.get("id"), str) and n.get("source_file")}
     for e in all_edges:
+        e.pop("_php_raw", None)
         e.pop("_rust_use_binding", None)
         e.pop("_rust_use_name", None)
         e.pop("_rust_pub_use", None)
