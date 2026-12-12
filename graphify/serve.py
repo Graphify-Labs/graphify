@@ -3130,22 +3130,31 @@ def _shortest_path_text(G: nx.Graph, arguments: dict) -> str:
     Directed by default (#2487): the returned path must follow stored
     caller→callee direction; pass ``undirected=True`` to ignore it.
     """
-    src_nid, src_scored, src_err = _resolve_path_endpoint(G, arguments["source"])
+    source = arguments.get("source")
+    if not isinstance(source, str) or not source.strip():
+        return "Provide a non-empty source node label or id."
+    target = arguments.get("target")
+    if not isinstance(target, str) or not target.strip():
+        return "Provide a non-empty target node label or id."
+    max_hops, hops_err = _safe_int_arg(arguments, "max_hops", 8, min_val=1)
+    if hops_err is not None:
+        return hops_err
+    src_nid, src_scored, src_err = _resolve_path_endpoint(G, source)
     if src_err:
         return src_err
     if src_nid is None:
-        return f"No node matching source '{arguments['source']}' found."
-    tgt_nid, tgt_scored, tgt_err = _resolve_path_endpoint(G, arguments["target"])
+        return f"No node matching source '{source}' found."
+    tgt_nid, tgt_scored, tgt_err = _resolve_path_endpoint(G, target)
     if tgt_err:
         return tgt_err
     if tgt_nid is None:
-        return f"No node matching target '{arguments['target']}' found."
+        return f"No node matching target '{target}' found."
     # Ambiguity guard: when both queries resolve to the same node, the
     # shortest path is trivially zero hops, which is almost never what the
     # caller wanted (see bug #828).
     if src_nid == tgt_nid:
         return (
-            f"'{arguments['source']}' and '{arguments['target']}' both resolved to "
+            f"'{source}' and '{target}' both resolved to "
             f"the same node '{src_nid}'. Use a more specific label or the exact node ID."
         )
     warnings: list[str] = []
@@ -3162,7 +3171,6 @@ def _shortest_path_text(G: nx.Graph, arguments: dict) -> str:
                     f"warning: {name} match was ambiguous "
                     f"(top score {top:g}, runner-up {runner:g})"
                 )
-    max_hops = _int_arg(arguments, "max_hops", 8, min_val=1)
     undirected = bool(arguments.get("undirected", False))
     try:
         path_nodes, n_routes, routes_capped = _weakest_shortest_path(
