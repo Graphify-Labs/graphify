@@ -1128,10 +1128,16 @@ def _prune_graph_json_sources(graph_path: Path, stale_sources: list[str]) -> int
         len(kept_hyper) == len(data.get("hyperedges", []))
     ):
         return 0
+    from graphify.build import _refresh_matlab_inheritance, dedupe_nodes
     data["nodes"] = kept_nodes
     data[links_key] = kept_edges
     if "hyperedges" in data:
         data["hyperedges"] = kept_hyper
+    # Deduped view only for the inheritance refresh; kept_nodes (and the
+    # stale-only n_removed) stay untouched so unrelated duplicates survive.
+    data[links_key] = _refresh_matlab_inheritance(
+        dedupe_nodes(kept_nodes), kept_edges
+    )
     from graphify.export import backup_if_protected as _backup
     _backup(graph_path.parent)
     from graphify.paths import write_json_atomic
