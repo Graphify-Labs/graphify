@@ -17,4 +17,4 @@ We believe values only matter in action: in the decisions we make, in who we hir
 - **Take a global view.** Great software can be built anywhere, and AI is opening it up to everyone. We look past our own corner of the industry: take a wider lens, and cherish the community's differing views. We share what we learn and give back where we can.
 - **Delight in the details.** Good work lives in nuance: the edge case, the reason one person's problem isn't quite like the next, the last bit of polish most people won't notice. The care is in the small things: a fast fix, a clear error message, a thank-you to whoever filed the issue.
 
-AI is moving fast, and so are we. We expect these values to change as we learn and grow; if you have suggestions, open a PR.
+AI is moving fast, and so are we. We expect these values to change as we learn and grow; if you have suggestions, open a PR!
