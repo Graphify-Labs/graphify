@@ -2,10 +2,12 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import bisect
 import hashlib
 import importlib
 import json
 import re
+import sys
 import threading
 from unicodedata import normalize
 from graphify.extractors.base import (
@@ -9690,6 +9692,1792 @@ def _build_parser(ts_module: str, ts_language_fn: str):
         return None, str(e)
 
 
+# ---------------------------------------------------------------------------
+# C/C++ call-graph reachability (return / goto / case / static infinite loops)
+# ---------------------------------------------------------------------------
+# walk_calls used to visit every call_expression in a function body. An
+# unconditional `return;` (the usual way to switch generated CubeMX code off
+# from inside a USER CODE block) left a dead tail whose calls still became
+# calls edges. Before the call walk, a structured reachability pass over each
+# C/C++ function body now marks what no execution path can enter, and
+# walk_calls skips those nodes (#5338).
+#
+# The pass follows the statement tree in source order:
+# - `return`, `goto`, `break`, `continue` (C++ also `throw` and `co_return`, MSVC
+#   `__leave`) end fall-through to the next statement.
+# - A condition whose value is written out decides which way the code goes, as
+#   a compiler would: integer and character literals, operators, this file's
+#   macros and enum constants (`_CFileMacros`). `if (0)` and `while (0)` bodies
+#   are entered only through a label in them, `do ... while (0)` does not loop
+#   back, and a loop on a nonzero value (`for (;;)`, `while (!0)`; C++ also
+#   `true`) is left only by a reachable `break` aimed at it. A variable, a call,
+#   `sizeof`, a cast or a name of another file has no known value, so both ways
+#   stay possible. A `break` is judged with the same reachability: one after
+#   `return` does not count.
+# - Unreachable code is still scanned. A label there becomes an entry point
+#   once a *reachable* `goto` names it, and reachability then flows on from
+#   the label in order: through a `break` out of the loop, through the loop's
+#   back edge to its head, and into the code after the loop. Labels are
+#   function-scoped and a later goto can reach an earlier label, so the pass
+#   repeats until no new label is activated.
+# - A C++ `throw` lands in a handler, which is an entry whenever its `try` is; an
+#   MSVC `__leave` goes to the end of its `__try`.
+# - A GNU computed goto (`goto *p;`) may land on any label whose address is
+#   taken (`&&label`) in the function, or on any label if none is.
+#   An `asm goto` may land on any label it lists.
+# - A C++ lambda (or nested function) is a function of its own: it is analyzed
+#   separately and its labels and `&&label` addresses never count for the
+#   enclosing function. A GNU statement expression `({ ... })` is part of the
+#   enclosing function, so it is walked in place, in the same pass: a `return`,
+#   `goto`, `break` or `continue` in it acts on the code around it. Where an
+#   operand may not be evaluated (`&&`, `||`, `?:`, `sizeof`), not completing it
+#   does not cut the code that follows.
+# - graphify does not run the preprocessor. The `#define` and `#undef` lines of
+#   this file are read as tree-sitter reads them (one in a comment is none) and,
+#   as the preprocessor does, a macro holds from its `#define` to the next
+#   `#define` or `#undef` of its name. A macro in force where a statement starts
+#   with it (`RET;`, `CHECK(x, fail);`, `WHEN(x) return;`, `FOREACH(i) { ... }`)
+#   is expanded there, and the statement flows as its expansion does. One
+#   defined or undefined under a preprocessor conditional as graphify reads one
+#   for an `#include` (any `preproc_` node of tree-sitter's tree but a whole-file
+#   include guard; whether an `#if` holds is not known), one whose parameters
+#   tree-sitter cannot read (GNU `args...`), or one of another file included,
+#   is not expanded: a call to it is an ordinary call, as tree-sitter reads it.
+#   Assembler may jump to the labels it names.
+# - `switch` cases are entries whenever the switch is reachable, or only the
+#   one its value takes when the value and every case are known. With a
+#   `default` outside any `#if`, the code after the switch is reached only
+#   through a case that ends or breaks. Each `#elif` / `#else` arm is an entry
+#   whenever its `#if` is, since it is another build configuration rather than
+#   code after the arm's `return` (#5357); `#if` expressions are not evaluated.
+#
+# Scope: plain control flow, as in the CubeMX case above. Nothing is cut
+# - in a function whose reachable code holds a parse error, outside a statement
+#   read through a macro's expansion. A macro that is not expanded and carries
+#   control flow (`CHK(x, return -1;);`), statements split by `#if` and syntax
+#   the grammar lacks (C2y `break outer;`, MSVC `__asm { }`) all show up as one,
+#   and how tree-sitter recovers from it says nothing about the real flow. An
+#   error behind an early `return;` is not reachable, so that `return;` still
+#   cuts. The GNU computed goto and case range are known and do not count;
+# - after `#endif`, or a call that does not return (`exit`, `longjmp`,
+#   `Error_Handler`); in an operand whose value is known (`0 && f()`).
+# Not modeled, so a call may be lost there: a macro that is not expanded (one of
+# another file, as headers are not read, or one defined under `#if`) and jumps
+# (`break_if(x);` as the only way out of an infinite loop, `CHECK(x, fail);` as
+# the only way to a label), is a case or a label, opens or closes a block
+# (`BEGIN` / `END`), or skips its arguments; and the block of such a macro
+# (`NETIF_FOREACH(n) { ... }`), which reads as a nested function, so a `break`
+# in it does not leave the loop around it. An enum constant of this file is
+# read by its name whatever scope declares it (a block, a namespace), as
+# graphify does not resolve which entity a name in an expression is; and
+# where tree-sitter cannot read an `#if` that splits a statement, a `#define`
+# under it may look unconditional.
+#
+# Warnings for skipped unreachable calls default ON. There is no CLI/UI for this;
+# callers may flip the module flag via set_c_cpp_unreachable_warnings().
+
+_C_CPP_WARN_UNREACHABLE: bool = True
+
+# `#if` / `#ifdef` / `#elif`: the arm's statements are direct children and the
+# next `#elif` / `#else` hangs off the `alternative` field.
+_C_PREPROC_BRANCH_TYPES = frozenset({
+    "preproc_if", "preproc_ifdef", "preproc_elif", "preproc_elifdef",
+})
+
+_C_LOOP_TYPES = frozenset({
+    "while_statement", "do_statement", "for_statement", "for_range_loop",
+})
+
+_C_NAME_TYPES = frozenset({
+    "identifier", "type_identifier", "field_identifier", "statement_identifier",
+})
+
+_C_PARAMETER_TYPES = frozenset({
+    "identifier", "pointer_declarator", "array_declarator", "function_declarator",
+})
+
+# Keywords a misread macro leaves behind as plain names.
+_C_KEYWORDS = frozenset({
+    "break", "continue", "goto", "return", "if", "else", "for", "while", "do", "switch",
+    "case", "default",
+})
+_C_LOOP_JUMPS = frozenset({"break", "continue"})
+_C_ASM_WORDS = frozenset({"asm", "_asm", "__asm", "__asm__"})
+_C_GOTO_WORDS = _C_ASM_WORDS | {"goto"}
+
+# Operands that are never evaluated, so nothing in them runs.
+_C_UNEVALUATED_TYPES = frozenset({
+    "sizeof_expression", "alignof_expression", "offsetof_expression", "decltype",
+})
+_C_UNEVALUATED_CALLEES = frozenset({
+    "typeof", "__typeof", "__typeof__", "typeof_unqual", "__typeof_unqual__", "decltype",
+})
+
+
+def set_c_cpp_unreachable_warnings(enabled: bool = True) -> None:
+    """Enable/disable stderr warnings for C/C++ fall-through-unreachable calls.
+
+    Default is enabled. Reserved knobs only — no CLI or .graphifyrc UI in this change.
+    """
+    global _C_CPP_WARN_UNREACHABLE
+    _C_CPP_WARN_UNREACHABLE = bool(enabled)
+
+
+def get_c_cpp_unreachable_warnings() -> bool:
+    """Return whether C/C++ unreachable-call stderr warnings are enabled."""
+    return _C_CPP_WARN_UNREACHABLE
+
+
+def _c_text(node) -> str:
+    return (node.text or b"").decode("utf-8", errors="replace")
+
+
+def _c_node_key(node) -> tuple[int, int, str]:
+    """Stable identity for a tree-sitter node (wrappers are rebuilt on access)."""
+    return (node.start_byte, node.end_byte, node.type)
+
+
+def _c_label_name(node) -> str | None:
+    if node.type != "labeled_statement":
+        return None
+    for child in node.children:
+        if child.type == "statement_identifier":
+            raw = child.text
+            if raw is None:
+                return None
+            return raw.decode("utf-8", errors="replace")
+    return None
+
+
+def _c_is_computed_goto(node) -> bool:
+    """GNU ``goto *expr;``, which tree-sitter has no rule for.
+
+    ``goto *p;`` parses as a goto_statement holding an ERROR ``*`` before the
+    operand (so the operand reads like a label name), and ``goto *t[i];`` as a
+    lone ERROR ``goto`` in front of the operand. An ERROR after the label
+    (``goto F )``, from a macro argument) does not make a goto computed.
+    """
+    if node.type == "goto_statement":
+        for child in node.children:
+            if child.type == "statement_identifier":
+                return False
+            if child.type == "*" or (
+                child.type == "ERROR" and child.children and child.children[0].type == "*"
+            ):
+                return True
+        return False
+    if node.type == "ERROR" and node.child_count == 1:
+        operand = node.next_sibling
+        return (
+            node.children[0].type == "goto"
+            and operand is not None
+            and operand.type == "expression_statement"
+            and (operand.text or b"").startswith(b"*")
+        )
+    return False
+
+
+def _c_goto_target_name(node) -> str | None:
+    """Label named by a plain ``goto L;``; None for a computed goto."""
+    if node.type != "goto_statement" or _c_is_computed_goto(node):
+        return None
+    for child in node.children:
+        if child.type == "statement_identifier":
+            raw = child.text
+            if raw is None:
+                return None
+            return raw.decode("utf-8", errors="replace")
+    return None
+
+
+def _c_address_taken_label(node) -> str | None:
+    """Label of a GNU label address ``&&L``, which parses as ``&(&L)``."""
+    if node.type != "pointer_expression":
+        return None
+    op = node.child_by_field_name("operator")
+    arg = node.child_by_field_name("argument")
+    if op is None or op.type != "&" or arg is None or arg.type != "pointer_expression":
+        return None
+    inner_op = arg.child_by_field_name("operator")
+    inner = arg.child_by_field_name("argument")
+    if inner_op is None or inner_op.type != "&" or inner is None or inner.type != "identifier":
+        return None
+    raw = inner.text
+    if raw is None:
+        return None
+    return raw.decode("utf-8", errors="replace")
+
+
+def _c_count_call_expressions(node) -> int:
+    n = 1 if node.type == "call_expression" else 0
+    for child in node.children:
+        n += _c_count_call_expressions(child)
+    return n
+
+
+def _c_unpaired_brackets(node) -> bool:
+    """Whether the parser could not pair the brackets under ``node``.
+
+    ``CHK(x, a(); return 0;);`` pairs up: a call with a MISSING ``)``, then the
+    `return` as a statement of its own, then an ERROR ``)``.
+    """
+    opened = 0
+    stack = [(node, False)]
+    while stack:
+        cur, in_error = stack.pop()
+        t = cur.type
+        if (cur.is_missing and t in (")", "}")) or (in_error and t in ("(", "{")):
+            opened += 1
+        elif in_error and t in (")", "}"):
+            if not opened:
+                return True
+            opened -= 1
+        elif cur.has_error:
+            stack.extend((ch, t == "ERROR") for ch in reversed(cur.children))
+    return opened > 0
+
+
+def _c_unreadable(node) -> bool:
+    """A parse error (or a keyword read as a name), other than the two GNU forms
+    the pass knows: a computed goto and a case range."""
+    if node.type in _C_NAME_TYPES:
+        size = node.end_byte - node.start_byte
+        return node.is_missing or (size <= 8 and _c_text(node) in _C_KEYWORDS)
+    if node.is_missing:
+        return True
+    if node.type != "ERROR" or _c_is_computed_goto(node):
+        return False
+    up = node.parent
+    if up is not None and up.type == "goto_statement":
+        return not _c_is_computed_goto(up)
+    if up is not None and up.type == "case_statement":
+        prev = node.prev_sibling
+        return not (
+            (node.child_count and node.children[0].type == "...")
+            or (prev is not None and prev.type == "parameter_pack_expansion")
+        )
+    return True
+
+
+def _c_function_declarator(node):
+    """The function_declarator of a function_definition, if it has one."""
+    declarator = node.child_by_field_name("declarator")
+    while declarator is not None and declarator.type in (
+        "pointer_declarator", "reference_declarator",
+    ):
+        declarator = declarator.child_by_field_name("declarator") or next(
+            (ch for ch in declarator.named_children if ch.type.endswith("declarator")), None
+        )
+    if declarator is None or declarator.type != "function_declarator":
+        return None
+    return declarator
+
+
+_C_WORD_RE = re.compile(r"([A-Za-z_]\w*)")
+_C_PP_TOKEN_RE = re.compile(
+    r"""(?P<ws>\s+|/\*.*?\*/|//[^\n]*)
+      | (?P<tok>"(?:[^"\\\n]|\\.)*"|'(?:[^'\\\n]|\\.)*'
+        | [A-Za-z_]\w*
+        | \.?\d(?:[eEpP][+-]|[\w.])*
+        | \.\.\.|\#\#|<<=|>>=|->|\+\+|--|<<|>>|::|&&|\|\||[-+*/%&|^!=<>]=
+        | \S)""",
+    re.VERBOSE | re.DOTALL,
+)
+# Stands for the block that follows a macro of this file (`FOREACH(x) { ... }`)
+# in its expansion; never a name in real code.
+_C_BLOCK_MARK = "__graphify_macro_block__"
+# Where a name is no macro of this file (before its `#define`, after `#undef`).
+_C_UNDEFINED = object()
+_C_MAX_EXPANSION = 20000
+
+
+def _c_pp_tokens(text: str) -> list[str]:
+    """Preprocessing tokens of ``text``, comments and white space dropped."""
+    return [m.group("tok") for m in _C_PP_TOKEN_RE.finditer(text) if m.group("tok")]
+
+
+def _c_in_conditional(node, source: bytes, guards: dict | None = None) -> bool:
+    """Whether ``node`` is under a preprocessor conditional, as graphify reads
+    one for an ``#include`` (``_import_c`` in extract.py): any ``preproc_``
+    ancestor that is no whole-file include guard (``_cpp_is_header_guard``).
+    ``guards`` keeps that check per ancestor, which reads the guard's text."""
+    up = node.parent
+    while up is not None:
+        if up.type.startswith("preproc_"):
+            key = (up.start_byte, up.end_byte, up.type)
+            guard = guards.get(key) if guards is not None else None
+            if guard is None:
+                guard = _cpp_is_header_guard(up, source)
+                if guards is not None:
+                    guards[key] = guard
+            if not guard:
+                return True
+        up = up.parent
+    return False
+
+
+class _CMacro:
+    """One ``#define``: ``params`` is None for an object-like macro."""
+
+    __slots__ = ("params", "variadic", "body")
+
+    def __init__(self, params, variadic, body) -> None:
+        self.params: list[str] | None = params
+        self.variadic: str | None = variadic
+        self.body: list[str] = body
+
+
+def _c_define_of(node) -> tuple[str, _CMacro | None] | None:
+    """The name and the macro of a ``preproc_def`` / ``preproc_function_def``
+    node, read from tree-sitter's ``name``, ``parameters`` and ``value``
+    fields. The macro is None when its parameters do not read (GNU
+    ``args...`` is an error to tree-sitter)."""
+    name = node.child_by_field_name("name")
+    if name is None:
+        return None
+    value = node.child_by_field_name("value")
+    body = _c_pp_tokens(re.sub(r"\\\r?\n", " ", _c_text(value))) if value is not None else []
+    if node.type == "preproc_def":
+        return _c_text(name), _CMacro(None, None, body)
+    plist = node.child_by_field_name("parameters")
+    if plist is None or plist.has_error:
+        return _c_text(name), None
+    params: list[str] = []
+    variadic = None
+    for ch in plist.children:
+        if ch.type in ("(", ")", ",", "comment"):
+            continue
+        if ch.type == "identifier":
+            params.append(_c_text(ch))
+        elif ch.type == "..." and variadic is None:
+            variadic = "__VA_ARGS__"
+            params.append(variadic)
+        else:
+            return _c_text(name), None
+    return _c_text(name), _CMacro(params, variadic, body)
+
+
+def _c_pp_collect_args(toks: list[str], at: int):
+    """Arguments of the call whose ``(`` is ``toks[at]``: (token lists, index
+    after the ``)``), or (None, at) if the parentheses do not close."""
+    args: list[list[str]] = [[]]
+    depth = 0
+    i = at
+    while i < len(toks):
+        t = toks[i]
+        if t == "(":
+            depth += 1
+            if depth > 1:
+                args[-1].append(t)
+        elif t == ")":
+            depth -= 1
+            if depth == 0:
+                return args, i + 1
+            args[-1].append(t)
+        elif t == "," and depth == 1:
+            args.append([])
+        else:
+            args[-1].append(t)
+        i += 1
+    return None, at
+
+
+def _c_drop_pragmas(toks: list[str]) -> list[str]:
+    """Without ``_Pragma("...")``, which is a pragma, not code."""
+    out: list[str] = []
+    i = 0
+    while i < len(toks):
+        if (
+            toks[i] == "_Pragma" and i + 3 < len(toks) and toks[i + 1] == "("
+            and toks[i + 2].startswith('"') and toks[i + 3] == ")"
+        ):
+            i += 4
+            continue
+        out.append(toks[i])
+        i += 1
+    return out
+
+
+def _c_stringize(toks: list[str]) -> str:
+    return '"' + " ".join(toks).replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
+def _c_int_literal_value(raw: str) -> int | None:
+    """Value of a C/C++ integer literal spelling, or None (floats and the like)."""
+    s = raw.strip().lower().replace("'", "")
+    for suf in ("ull", "llu", "ul", "lu", "ll", "zu", "uz", "u", "l", "z"):
+        if s.endswith(suf) and len(s) > len(suf):
+            s = s[: -len(suf)]
+            break
+    try:
+        if s.startswith("0x"):
+            return int(s, 16)
+        if s.startswith("0b"):
+            return int(s, 2)
+        if len(s) > 1 and s[0] == "0":
+            return int(s, 8)
+        return int(s, 10)
+    except ValueError:
+        return None
+
+
+_C_SIMPLE_ESCAPES = {
+    "n": 10, "t": 9, "r": 13, "0": 0, "a": 7, "b": 8, "f": 12, "v": 11,
+    "\\": 92, "'": 39, '"': 34, "?": 63,
+}
+
+
+def _c_char_value(raw: str) -> int | None:
+    """Value of a one-character literal (``'a'``, ``'\\n'``, ``'\\x41'``)."""
+    m = re.fullmatch(r"(?:u8|[uUL])?'(.*)'", raw.strip(), re.DOTALL)
+    if not m:
+        return None
+    body = m[1]
+    if len(body) == 1 and body != "\\":
+        return ord(body)
+    if not body.startswith("\\") or len(body) < 2:
+        return None
+    rest = body[1:]
+    if rest[0] == "x":
+        return int(rest[1:], 16) if re.fullmatch(r"[0-9a-fA-F]+", rest[1:]) else None
+    if re.fullmatch(r"[0-7]{1,3}", rest):
+        return int(rest, 8)
+    return _C_SIMPLE_ESCAPES.get(rest) if len(rest) == 1 else None
+
+
+_C_VALUE_LIMIT = 1 << 64
+
+
+def _c_binary_value(op: str, a: int | None, b: int | None) -> int | None:
+    if op == "&&":
+        if a == 0 or b == 0:
+            return 0
+        return None if a is None or b is None else 1
+    if op == "||":
+        if (a is not None and a != 0) or (b is not None and b != 0):
+            return 1
+        return None if a is None or b is None else 0
+    if a is None or b is None:
+        return None
+    if op in ("/", "%"):
+        if b == 0:
+            return None
+        q = abs(a) // abs(b)
+        q = q if (a >= 0) == (b >= 0) else -q
+        value = q if op == "/" else a - b * q
+    elif op in ("<<", ">>"):
+        if b < 0 or b >= 64 or (op == ">>" and a < 0):
+            return None
+        value = a << b if op == "<<" else a >> b
+    else:
+        value = {
+            "+": lambda: a + b, "-": lambda: a - b, "*": lambda: a * b,
+            "&": lambda: a & b, "|": lambda: a | b, "^": lambda: a ^ b,
+            "<": lambda: int(a < b), ">": lambda: int(a > b),
+            "<=": lambda: int(a <= b), ">=": lambda: int(a >= b),
+            "==": lambda: int(a == b), "!=": lambda: int(a != b),
+        }.get(op, lambda: None)()
+    if value is None or not -_C_VALUE_LIMIT < value < _C_VALUE_LIMIT:
+        return None
+    return value
+
+
+class _CFileMacros:
+    """What one file defines and the pass may read: its macros and enum
+    constants, and the value of a condition written with them.
+
+    graphify does not run the preprocessor. The ``#define`` and ``#undef``
+    lines are read as tree-sitter reads them (one in a comment is none), and,
+    as the preprocessor does, a macro holds from its ``#define`` to the next
+    ``#define`` or ``#undef`` of its name: a use is read with the definition
+    in force where it is (``at``, a byte of the file). A ``#define`` or
+    ``#undef`` in an ``#if`` region leaves the macro unknown from there, since
+    whether an ``#if`` holds is not known. An unknown macro, or one of
+    another file included, is not expanded: a call to it is an ordinary call.
+    Enum constants in an ``#if`` region have no known value either.
+    """
+
+    def __init__(self, node, *, cpp: bool = False) -> None:
+        while node.parent is not None:
+            node = node.parent
+        self._root = node
+        self._cpp = cpp
+        # Per name, the directives in file order: (byte, state), the state an
+        # expandable macro, None (a macro, not expandable) or _C_UNDEFINED.
+        self._macros: dict[str, tuple[list[int], list]] | None = None
+        self._enums: dict[str, int | None] | None = None
+        # `_cpp_is_header_guard` per `preproc_` node (`_c_in_conditional`).
+        self._guards: dict[tuple[int, int, str], bool] = {}
+        # Parsed expansions; the trees are kept so their nodes stay valid.
+        self._trees: list = []
+        self._parsed: dict[str, object] = {}
+
+    def _load(self) -> dict[str, tuple[list[int], list]]:
+        if self._macros is not None:
+            return self._macros
+        raw = self._root.text or b""
+        events: dict[str, list[tuple[int, object]]] = {}
+        stack = [self._root] if b"#" in raw else []
+        while stack:
+            node = stack.pop()
+            t = node.type
+            if t in ("preproc_def", "preproc_function_def"):
+                found = _c_define_of(node)
+                if found is not None:
+                    state = None if _c_in_conditional(node, raw, self._guards) else found[1]
+                    events.setdefault(found[0], []).append((node.start_byte, state))
+            elif t == "preproc_call":
+                directive = node.child_by_field_name("directive")
+                arg = node.child_by_field_name("argument")
+                if directive is not None and _c_text(directive).replace(" ", "") == "#undef":
+                    name = _C_WORD_RE.match(_c_text(arg).strip()) if arg is not None else None
+                    if name is not None:
+                        state = None if _c_in_conditional(node, raw, self._guards) else _C_UNDEFINED
+                        events.setdefault(name[1], []).append((node.start_byte, state))
+            stack.extend(node.children)
+        macros: dict[str, tuple[list[int], list]] = {}
+        for name, found in events.items():
+            found.sort(key=lambda e: e[0])
+            macros[name] = ([e[0] for e in found], [e[1] for e in found])
+        self._macros = macros
+        return macros
+
+    def _state(self, name: str, at: int):
+        """``name`` at byte ``at``: an expandable macro, None (a macro, not
+        expandable) or _C_UNDEFINED (no macro there)."""
+        found = self._load().get(name)
+        if found is None:
+            return _C_UNDEFINED
+        k = bisect.bisect_left(found[0], at)
+        return found[1][k - 1] if k else _C_UNDEFINED
+
+    def is_macro(self, name: str, at: int) -> bool:
+        """Whether ``name`` is a macro of this file at byte ``at``, expandable
+        or not."""
+        return self._state(name, at) is not _C_UNDEFINED
+
+    def macro(self, name: str, at: int) -> _CMacro | None:
+        """The expandable macro ``name`` at byte ``at``, or None."""
+        state = self._state(name, at)
+        return None if state is _C_UNDEFINED else state
+
+    # -- expansion ---------------------------------------------------------
+
+    def expand(self, toks: list[str], at: int, hide: frozenset = frozenset(), depth: int = 0):
+        """Expand this file's macros in ``toks``, used at byte ``at``; None
+        when that fails. Macros in an expansion are expanded where the use
+        is, as the preprocessor does."""
+        if depth > 24:
+            return None
+        out: list[str] = []
+        i = 0
+        while i < len(toks):
+            t = toks[i]
+            m = self.macro(t, at) if t not in hide and (t[0].isalpha() or t[0] == "_") else None
+            if m is None:
+                out.append(t)
+                i += 1
+                continue
+            if m.params is None:
+                body = self.expand(m.body, at, hide | {t}, depth + 1)
+                if body is None:
+                    return None
+                out.extend(body)
+                i += 1
+            elif i + 1 < len(toks) and toks[i + 1] == "(":
+                args, after = _c_pp_collect_args(toks, i + 1)
+                if args is None:
+                    return None
+                body = self._substitute(m, args, at, hide, depth)
+                body = self.expand(body, at, hide | {t}, depth + 1) if body is not None else None
+                if body is None:
+                    return None
+                out.extend(body)
+                i = after
+            else:
+                # A function-like macro's name without arguments is no use of it.
+                out.append(t)
+                i += 1
+            if len(out) > _C_MAX_EXPANSION:
+                return None
+        return out
+
+    def _substitute(self, m: _CMacro, args: list[list[str]], at: int, hide: frozenset, depth: int):
+        params = m.params or []
+        fixed = len(params) - (1 if m.variadic else 0)
+        if args == [[]] and not params:
+            args = []
+        if m.variadic:
+            if len(args) < fixed:
+                return None
+            rest = args[fixed:]
+            joined: list[str] = []
+            for k, arg in enumerate(rest):
+                if k:
+                    joined.append(",")
+                joined.extend(arg)
+            bound = {params[k]: args[k] for k in range(fixed)}
+            bound[m.variadic] = joined
+        else:
+            if len(args) != len(params):
+                return None
+            bound = dict(zip(params, args))
+        expanded: dict[str, list[str]] = {}
+        body = m.body
+        out: list[str] = []
+        k = 0
+        while k < len(body):
+            t = body[k]
+            if t == "#" and k + 1 < len(body) and body[k + 1] in bound:
+                out.append(_c_stringize(bound[body[k + 1]]))
+                k += 2
+                continue
+            if t in bound:
+                pasted = (k > 0 and body[k - 1] == "##") or (
+                    k + 1 < len(body) and body[k + 1] == "##"
+                )
+                if pasted:
+                    out.extend(bound[t] or [""])
+                else:
+                    if t not in expanded:
+                        value = self.expand(bound[t], at, hide, depth + 1)
+                        if value is None:
+                            return None
+                        expanded[t] = value
+                    out.extend(expanded[t])
+                k += 1
+                continue
+            out.append(t)
+            k += 1
+        pasted_out: list[str] = []
+        k = 0
+        while k < len(out):
+            if out[k] == "##" and pasted_out and k + 1 < len(out):
+                right = out[k + 1]
+                if pasted_out[-1] == "," and right == "":
+                    pasted_out.pop()  # GNU `, ## __VA_ARGS__` with no arguments
+                else:
+                    pasted_out[-1] = pasted_out[-1] + right
+                k += 2
+                continue
+            pasted_out.append(out[k])
+            k += 1
+        return [t for t in pasted_out if t]
+
+    def _parse(self, source: str):
+        parser, _error = _get_parser(
+            "tree_sitter_cpp" if self._cpp else "tree_sitter_c", "language"
+        )
+        if parser is None:
+            return None
+        tree = parser.parse(source.encode("utf-8"))
+        if tree.root_node.has_error:
+            return None
+        self._trees.append(tree)
+        return tree.root_node
+
+    def statements(self, toks: list[str], at: int):
+        """The expansion of ``toks``, used at byte ``at``, as a block of
+        statements, or None."""
+        expanded = self.expand(toks, at)
+        if expanded is None:
+            return None
+        expanded = _c_drop_pragmas(expanded)
+        text = " ".join(expanded)
+        key = "s:" + text
+        if key not in self._parsed:
+            root = self._parse("void __graphify_macro__(void)\n{\n" + text + "\n}\n")
+            body = None
+            if root is not None and root.named_child_count == 1:
+                fn = root.named_children[0]
+                if fn.type == "function_definition":
+                    body = fn.child_by_field_name("body")
+            self._parsed[key] = body
+        return self._parsed[key]
+
+    def _expression(self, toks: list[str], at: int):
+        expanded = self.expand(toks, at)
+        if expanded is None:
+            return None
+        text = " ".join(expanded)
+        key = "e:" + text
+        if key not in self._parsed:
+            root = self._parse("int __graphify_value__ = (" + text + ");\n")
+            value = None
+            if root is not None and root.named_child_count == 1:
+                decl = root.named_children[0]
+                init = decl.child_by_field_name("declarator")
+                if init is not None and init.type == "init_declarator":
+                    value = init.child_by_field_name("value")
+            self._parsed[key] = value
+        return self._parsed[key]
+
+    # -- enum constants ----------------------------------------------------
+
+    def enum_value(self, name: str) -> int | None:
+        if self._enums is None:
+            raw = self._root.text or b""
+            self._enums = {}
+            counts: dict[str, int] = {}
+            lists = []
+            stack = [self._root] if b"enum" in (self._root.text or b"") else []
+            while stack:
+                node = stack.pop()
+                if node.type == "enumerator_list":
+                    lists.append(node)
+                stack.extend(node.children)
+            for lst in sorted(lists, key=lambda n: n.start_byte):
+                spec = lst.parent
+                scoped = spec is not None and any(
+                    ch.type in ("class", "struct") for ch in spec.children
+                )
+                prev: int | None = -1
+                for ch in lst.named_children:
+                    if ch.type != "enumerator":
+                        if ch.type != "comment":
+                            prev = None  # an #if inside the list
+                        continue
+                    name_node = ch.child_by_field_name("name")
+                    if name_node is None:
+                        prev = None
+                        continue
+                    enumerator = _c_text(name_node)
+                    counts[enumerator] = counts.get(enumerator, 0) + 1
+                    value_node = ch.child_by_field_name("value")
+                    if value_node is not None:
+                        value = self.value(value_node)
+                    else:
+                        value = prev + 1 if prev is not None else None
+                    prev = value
+                    if scoped or _c_in_conditional(ch, raw, self._guards):
+                        value = None
+                    self._enums[enumerator] = value
+            for enumerator, count in counts.items():
+                if count > 1:
+                    self._enums[enumerator] = None
+        return self._enums.get(name)
+
+    # -- constant values -----------------------------------------------------
+
+    def value(
+        self, node, *, at: int | None = None, shadow=frozenset(),
+        allow_true: bool = False, depth: int = 0,
+    ):
+        """The integer a condition always has, or None. Only what is written
+        counts: literals, operators, this file's expandable macros and enum
+        constants. A variable, a call, ``sizeof``, a cast or a name of another
+        file has no known value. ``at`` is the byte of the file where the
+        condition is (the node's own by default; a node of an expansion is
+        read where the macro is used)."""
+        if node is None or depth > 16:
+            return None
+        if at is None:
+            at = node.start_byte
+        t = node.type
+        kw = {"at": at, "shadow": shadow, "allow_true": allow_true, "depth": depth}
+        if t == "condition_clause":
+            return self.value(node.child_by_field_name("value"), **kw)
+        if t == "parenthesized_expression":
+            kids = [ch for ch in node.named_children if ch.type != "comment"]
+            return self.value(kids[0], **kw) if len(kids) == 1 else None
+        if t == "number_literal":
+            return _c_int_literal_value(_c_text(node))
+        if t == "char_literal":
+            return _c_char_value(_c_text(node))
+        if t in ("true", "false"):
+            if allow_true:
+                return 1 if t == "true" else 0
+            return self._name_value(_c_text(node), at, shadow, allow_true, depth)
+        if t == "identifier":
+            return self._name_value(_c_text(node), at, shadow, allow_true, depth)
+        if t == "unary_expression":
+            op = node.child_by_field_name("operator")
+            v = self.value(node.child_by_field_name("argument"), **kw)
+            if op is None or v is None:
+                return None
+            return {"!": int(v == 0), "~": ~v, "-": -v, "+": v}.get(op.type)
+        if t == "binary_expression":
+            op = node.child_by_field_name("operator")
+            if op is None:
+                return None
+            return _c_binary_value(
+                op.type,
+                self.value(node.child_by_field_name("left"), **kw),
+                self.value(node.child_by_field_name("right"), **kw),
+            )
+        if t == "conditional_expression":
+            cond = self.value(node.child_by_field_name("condition"), **kw)
+            if cond is None:
+                return None
+            arm = node.child_by_field_name("consequence" if cond else "alternative")
+            return self.value(arm, **kw)
+        if t == "comma_expression":
+            return self.value(node.child_by_field_name("right"), **kw)
+        if t == "call_expression":
+            callee = node.child_by_field_name("function")
+            if callee is None or callee.type != "identifier":
+                return None
+            m = self.macro(_c_text(callee), at)
+            if m is None or m.params is None:
+                return None
+            expr = self._expression(_c_pp_tokens(_c_text(node)), at)
+            return self.value(expr, at=at, shadow=shadow, allow_true=allow_true, depth=depth + 1)
+        return None
+
+    def _name_value(self, name: str, at: int, shadow, allow_true: bool, depth: int) -> int | None:
+        if self.is_macro(name, at):
+            m = self.macro(name, at)
+            if m is None or m.params is not None:
+                return None
+            expr = self._expression([name], at)
+            return self.value(expr, at=at, shadow=shadow, allow_true=allow_true, depth=depth + 1)
+        value = self.enum_value(name)
+        if value is None or name in shadow:
+            return None
+        return value
+
+
+class _CLazyNames:
+    """``_c_declared_names`` of a node, read on the first lookup."""
+
+    __slots__ = ("_node", "_names")
+
+    def __init__(self, node) -> None:
+        self._node = node
+        self._names: frozenset[str] | None = None
+
+    def __contains__(self, name: str) -> bool:
+        if self._names is None:
+            self._names = _c_declared_names(self._node)
+        return name in self._names
+
+
+def _c_declared_names(node) -> frozenset[str]:
+    """Names a function's parameters and locals declare (they hide an enum
+    constant of the same name)."""
+    names: set[str] = set()
+    stack = [node]
+    while stack:
+        cur = stack.pop()
+        if cur.type in ("parameter_declaration", "declaration", "init_declarator"):
+            decl = cur.child_by_field_name("declarator")
+            while decl is not None and decl.type not in ("identifier", "field_identifier"):
+                decl = decl.child_by_field_name("declarator")
+            if decl is not None:
+                names.add(_c_text(decl))
+        stack.extend(cur.children)
+    return frozenset(names)
+
+
+def _c_block_head(node) -> str:
+    """The text of a function definition in front of its body."""
+    body = node.child_by_field_name("body")
+    raw = node.text or b""
+    if body is not None:
+        raw = raw[: body.start_byte - node.start_byte]
+    return raw.decode("utf-8", errors="replace")
+
+
+def _c_macro_block_name(
+    node, macros: _CFileMacros | None, at: int | None = None
+) -> str | None:
+    """``FOREACH(x) { ... }`` / ``ATOMIC UNLESS(x) { ... }``, which tree-sitter
+    reads as a function definition (``FOREACH(x)`` the declarator, or
+    ``FOREACH`` a type and ``(x)`` the name), when it starts with a macro of
+    this file that expands (``_CFileMacros``): that macro's name. None for
+    anything else, which is taken as tree-sitter reads it. ``at`` is where the
+    macro is used (the node's own byte by default)."""
+    if macros is None or node.type != "function_definition":
+        return None
+    head = _c_block_head(node).lstrip()
+    lead = _C_WORD_RE.match(head)
+    if at is None:
+        at = node.start_byte
+    m = macros.macro(lead[1], at) if lead is not None else None
+    if m is None or (m.params is not None and not head[lead.end():].lstrip().startswith("(")):
+        return None
+    return lead[1]
+
+
+def _c_has_own_labels(node, macros: _CFileMacros | None = None) -> bool:
+    """Nested nodes whose labels belong to themselves, not to this function:
+    a lambda, or a function definition that is no macro block of this file."""
+    if node.type == "lambda_expression":
+        return True
+    return node.type == "function_definition" and _c_macro_block_name(node, macros) is None
+
+
+class _CJumpTarget:
+    """Where a ``break`` / ``continue`` lands: an enclosing loop or switch."""
+
+    __slots__ = ("is_switch", "reachable", "broke", "continued", "only")
+
+    def __init__(self, *, is_switch: bool, reachable: bool = False) -> None:
+        self.is_switch = is_switch
+        # Switch only: its case / default labels are entries when it is reachable.
+        self.reachable = reachable
+        # Switch only, with a condition of known value: the key of the one case
+        # / default it takes, or False when it takes none. None: any of them.
+        self.only = None
+        # A reachable break leaves this construct.
+        self.broke = False
+        # Loop only: a reachable continue goes back to the loop head.
+        self.continued = False
+
+
+class _CReachability:
+    """Structured reachability over one C/C++ function (or lambda) body.
+
+    ``run()`` repeats a source-order pass until no new label is activated;
+    ``_stmt`` returns whether a statement can complete normally (fall through
+    to whatever follows it) given whether its entry is reachable.
+
+    The flow is that of the tree tree-sitter built, so it means nothing once
+    reachable code holds a parse error: ``results()`` then reports nothing dead.
+    A statement that uses a macro of this file that expands (``_CFileMacros``)
+    flows as its expansion does; its expansion is no part of the tree, so
+    nothing in it is recorded.
+    """
+
+    def __init__(
+        self, body, *, allow_true_keyword: bool, names: _CFileMacros | None = None
+    ) -> None:
+        self._body = body
+        self._allow_true = allow_true_keyword
+        self._macros = names if names is not None else _CFileMacros(
+            body, cpp=allow_true_keyword
+        )
+        owner = body.parent
+        # Parameters and locals hide an enum constant of the same name.
+        self._shadow = _CLazyNames(
+            owner if owner is not None and owner.type == "function_definition" else body
+        )
+        self._activated: set[str] = set()
+        self._all_labels: set[str] = set()
+        self._address_labels: set[str] = set()
+        self._grew = False
+        # Off while walking a macro's expansion; then whether a statement of it
+        # was entered.
+        self._recording = True
+        self._expansion_entered = False
+        # The blocks that follow the macros being expanded (`FOREACH(x) { ... }`).
+        self._blocks: list = []
+        # Where the outermost macro being expanded is used: the nodes of its
+        # expansion are read with the macros in force there.
+        self._expansion_at: int | None = None
+        self._reset_pass()
+        self._scan_labels(body)
+
+    def _reset_pass(self) -> None:
+        self._visited: dict[tuple[int, int, str], object] = {}
+        self._entered: set[tuple[int, int, str]] = set()
+        self._header_dead: dict[tuple[int, int, str], object] = {}
+        self._header_live: set[tuple[int, int, str]] = set()
+        self._regions: dict[tuple[int, int, str], object] = {}
+        self._targets: list[_CJumpTarget] = []
+        # Enclosing `__try` blocks: whether a reachable `__leave` ends them.
+        self._seh_left: list[bool] = []
+        # Statements read through a macro's expansion (`_expanded`).
+        self._joined: set[tuple[int, int, str]] = set()
+
+    def _scan_labels(self, body) -> None:
+        """Collect this function's labels and ``&&label`` addresses.
+
+        A nested lambda or function has a label scope of its own, so the scan
+        stops there; GNU statement expressions and the blocks of this file's
+        macros (``FOREACH(x) { ... }``) share the enclosing function's scope
+        and are scanned.
+        """
+        stack = [body]
+        while stack:
+            node = stack.pop()
+            t = node.type
+            if t == "labeled_statement":
+                name = _c_label_name(node)
+                if name:
+                    self._all_labels.add(name)
+            elif t == "pointer_expression":
+                name = _c_address_taken_label(node)
+                if name:
+                    self._address_labels.add(name)
+            stack.extend(
+                ch for ch in node.children if not _c_has_own_labels(ch, self._macros)
+            )
+
+    def run(self) -> None:
+        while True:
+            self._reset_pass()
+            self._grew = False
+            self._stmt(self._body, True)
+            if not self._grew:
+                return
+
+    def _parse_error_reached(self, live: set[tuple[int, int, str]]) -> bool:
+        """Whether code the parser could not read is reachable, or around code
+        that is. Brackets that do not pair up may put any statement into the
+        wrong block."""
+        if self._body.has_error and _c_unpaired_brackets(self._body):
+            return True
+        stack = [self._body]
+        while stack:
+            node = stack.pop()
+            if _c_unreadable(node):
+                up = node.prev_named_sibling
+                if up is None or not node.is_missing:
+                    up = node
+                # The statement it is in (or, for a lost `;`, stands behind).
+                while _c_node_key(up) not in self._visited:
+                    up = up.parent
+                # A statement read through a macro's expansion is not what
+                # tree-sitter made of it.
+                if _c_node_key(up) not in self._joined and _c_node_key(up) in live:
+                    return True
+            for ch in node.children:
+                if not _c_has_own_labels(ch, self._macros):
+                    stack.append(ch)
+                    continue
+                # A nested function's body is a region of its own; what is in
+                # front of it is a statement of this function.
+                body = ch.child_by_field_name("body")
+                stack.extend(
+                    g for g in ch.children
+                    if body is None or _c_node_key(g) != _c_node_key(body)
+                )
+        return False
+
+    def results(self) -> tuple[list, set[tuple[int, int, str]], list]:
+        """(maximal dead statements, keys to skip, nested regions to analyze)."""
+        regions = list(self._regions.values())
+        body_key = _c_node_key(self._body)
+        live: set[tuple[int, int, str]] = set()
+        for key in self._entered:
+            node = self._visited[key]
+            while node is not None:
+                k = _c_node_key(node)
+                if k in live:
+                    break
+                live.add(k)
+                if k == body_key:
+                    break
+                node = node.parent
+        dead = {k: n for k, n in self._visited.items() if k not in live}
+        if (dead or self._header_dead) and self._parse_error_reached(live):
+            return [], set(), regions
+        maximal = []
+        for n in dead.values():
+            up = n.parent
+            # Statements of a statement expression hang below expression nodes.
+            while up is not None and _c_node_key(up) != body_key and _c_node_key(up) not in dead:
+                up = up.parent
+            if up is None or _c_node_key(up) not in dead:
+                maximal.append(n)
+        skip = set(dead)
+        skip.update(
+            k for k in self._header_dead if k not in self._header_live and k not in live
+        )
+        return maximal, skip, regions
+
+    # -- helpers -----------------------------------------------------------
+
+    def _activate(self, name: str | None) -> None:
+        if name and name not in self._activated:
+            self._activated.add(name)
+            self._grew = True
+
+    def _activate_computed_goto(self) -> None:
+        # Only labels whose address is taken (`&&L`) can be its target; they
+        # are named, so a macro of this file may be the one that defines them.
+        for name in self._address_labels or self._all_labels:
+            self._activate(name)
+
+    def _at(self, node) -> int:
+        """The byte of the file where ``node`` is: its own, or for a node of a
+        macro's expansion, where that macro is used."""
+        if self._recording or self._expansion_at is None:
+            return node.start_byte
+        return self._expansion_at
+
+    def _value(self, node) -> int | None:
+        """The value a condition always has (``_CFileMacros.value``), or None."""
+        return self._macros.value(
+            node, at=self._at(node), shadow=self._shadow, allow_true=self._allow_true
+        )
+
+    def _expansion(self, node):
+        """(block, exact) for a statement that starts with a macro of this file
+        that expands (``NAME;``, ``NAME(...);``, ``NAME(...) f();``), or for
+        ``NAME(...) { ... }`` with ``_C_BLOCK_MARK();`` for its block: the
+        expansion as a block of statements, and whether it is all the
+        statement says (then a parse error in the statement is none). None for
+        any other statement."""
+        t = node.type
+        at = self._at(node)
+        if t in ("expression_statement", "declaration"):
+            lead = _C_WORD_RE.match(_c_text(node))
+            if lead is None or self._macros.macro(lead[1], at) is None:
+                return None
+            toks = _c_pp_tokens(_c_text(node))
+            m = self._macros.macro(toks[0], at) if toks else None
+            if m is None or (m.params is not None and (len(toks) < 2 or toks[1] != "(")):
+                return None
+            last = node.children[-1] if node.child_count else None
+            exact = last is not None and last.type == ";" and not last.is_missing
+            if toks[-1] != ";":
+                # tree-sitter supplied a missing `;`: the macro may own the
+                # statement after it, so the expansion is only a guess at the
+                # flow and parse errors still count.
+                toks.append(";")
+            block = self._macros.statements(toks, at)
+            if block is not None:
+                return block, exact
+            # The statement as tree-sitter cut it does not expand (a block of it
+            # went elsewhere): the leading macro alone still shows a case, a
+            # label or a jump it is, and parse errors count.
+            if m.params is None:
+                head = toks[:1]
+            else:
+                args, after = _c_pp_collect_args(toks, 1)
+                head = toks[:after] if args is not None else []
+            block = self._macros.statements(head + [";"], at) if head else None
+            return (block, False) if block is not None else None
+        if t == "function_definition" and _c_macro_block_name(node, self._macros, at):
+            block = self._macros.statements(
+                _c_pp_tokens(_c_block_head(node)) + [_C_BLOCK_MARK, "(", ")", ";"], at
+            )
+            return (block, True) if block is not None else None
+        return None
+
+    def _label_expansion(self, node):
+        """``OTHERWISE: f();`` when ``OTHERWISE`` is an object-like macro of
+        this file that expands (``#define OTHERWISE default``): the expansion of
+        the label, with ``_C_BLOCK_MARK();`` for its statement."""
+        name = _c_label_name(node)
+        at = self._at(node)
+        m = self._macros.macro(name, at) if name else None
+        if m is None or m.params is not None:
+            return None
+        return self._macros.statements([name, ":", _C_BLOCK_MARK, "(", ")", ";"], at)
+
+    def _prefix_expansion(self, node, following):
+        """``WHEN(x)`` / ``LABEL(1)`` with no `;` in front of a statement, when
+        the macro is one of this file that expands: the expansion of both, with
+        ``_C_BLOCK_MARK();`` for ``following``. tree-sitter reads the macro as
+        a statement that lost its `;`, or as an ERROR."""
+        if following is None:
+            return None
+        if node.type == "expression_statement":
+            last = node.children[-1] if node.child_count else None
+            if last is None or not (last.is_missing and last.type == ";"):
+                return None
+        elif node.type != "ERROR":
+            return None
+        lead = _C_WORD_RE.match(_c_text(node))
+        at = self._at(node)
+        m = self._macros.macro(lead[1], at) if lead is not None else None
+        if m is None:
+            return None
+        toks = _c_pp_tokens(_c_text(node))
+        if m.params is not None and (len(toks) < 2 or toks[1] != "("):
+            return None
+        return self._macros.statements(toks + [_C_BLOCK_MARK, "(", ")", ";"], at)
+
+    def _expanded(self, node, block, entry: bool, original=None, exact: bool = True) -> bool:
+        """Walk the expansion of the macro ``node`` uses, in place; ``original``
+        is the block that follows the macro, walked (and recorded) where the
+        expansion puts it. A label or case in the expansion that is entered
+        makes ``node`` reachable. When ``exact``, the expansion is all the
+        statement says, so a parse error in it is not one (``_joined``)."""
+        recording = self._recording
+        entered = self._expansion_entered
+        outer_at = self._expansion_at
+        if recording and exact:
+            self._joined.add(_c_node_key(node))
+        self._expansion_at = self._at(node)
+        self._recording = False
+        self._expansion_entered = False
+        if original is not None:
+            self._blocks.append(original)
+        try:
+            done = self._seq(block, entry)
+        finally:
+            if original is not None:
+                self._blocks.pop()
+            self._recording = recording
+            self._expansion_at = outer_at
+            reached = self._expansion_entered
+            self._expansion_entered = entered or reached
+        if reached and recording:
+            self._entered.add(_c_node_key(node))
+        return done
+
+    def _entered_inside(self, node) -> bool:
+        stack = [node]
+        while stack:
+            cur = stack.pop()
+            if _c_node_key(cur) in self._entered:
+                return True
+            stack.extend(cur.named_children)
+        return False
+
+    def _stray_errors(self, node, reachable: bool) -> None:
+        """`if (x) goto *t[i];` leaves an ERROR `goto` beside the arm/body."""
+        if reachable and any(_c_is_computed_goto(ch) for ch in node.children):
+            self._activate_computed_goto()
+
+    @staticmethod
+    def _is_computed_goto_operand(node, prev) -> bool:
+        """The `*t[i];` that follows a lone ERROR `goto`."""
+        return prev is not None and prev.type == "ERROR" and _c_is_computed_goto(prev) and (
+            _c_node_key(node) == _c_node_key(prev.next_sibling)
+        )
+
+    def _hidden_break(self, reachable: bool) -> None:
+        target = self._break_target()
+        if reachable and target is not None:
+            target.broke = True
+
+    def _hidden_continue(self, reachable: bool) -> None:
+        target = self._nearest(switch=False)
+        if reachable and target is not None:
+            target.continued = True
+
+    def _break_target(self) -> _CJumpTarget | None:
+        return self._targets[-1] if self._targets else None
+
+    def _nearest(self, *, switch: bool) -> _CJumpTarget | None:
+        for target in reversed(self._targets):
+            if target.is_switch == switch:
+                return target
+        return None
+
+    def _header(self, piece, reachable: bool) -> bool:
+        """A condition / case value / for clause: reachable or skipped. Returns
+        whether evaluating it can complete."""
+        if piece is None:
+            return reachable
+        if self._recording:
+            key = _c_node_key(piece)
+            if reachable:
+                self._header_live.add(key)
+            else:
+                self._header_dead[key] = piece
+        return self._expr(piece, reachable)
+
+    def _loop_header(self, piece, reachable: bool, target: _CJumpTarget) -> bool:
+        """A loop / switch header, evaluated outside ``target``. A `break` or
+        `continue` of a statement expression in there leaves the enclosing
+        construct in GCC and this one in Clang, so both are taken."""
+        probe = _CJumpTarget(is_switch=target.is_switch)
+        self._targets.append(probe)
+        try:
+            done = self._header(piece, reachable)
+        finally:
+            self._targets.pop()
+        if probe.broke:
+            target.broke = True
+            self._hidden_break(True)
+        if probe.continued:
+            target.continued = True
+            self._hidden_continue(True)
+        return done
+
+    # -- expressions -------------------------------------------------------
+
+    def _scan_expr(self, node, entry: bool) -> bool:
+        """Whether an expression holds a block (statement expression, lambda,
+        nested function). When reachable, also take the jumps the parser does not
+        model: `asm goto` labels and labels named in assembler."""
+        blocks = False
+        stack = [node]
+        while stack:
+            cur = stack.pop()
+            t = cur.type
+            if t in ("compound_statement", "lambda_expression", "function_definition"):
+                blocks = True
+                continue
+            stack.extend(cur.named_children)
+            if not entry:
+                continue
+            if t == "gnu_asm_goto_list":
+                for ch in cur.named_children:
+                    if ch.type == "identifier":
+                        self._activate(_c_text(ch))
+            elif t == "gnu_asm_expression" and self._all_labels:
+                # armcc `__asm("B L")`
+                code = cur.child_by_field_name("assembly_code")
+                for word in _C_WORD_RE.findall(_c_text(code)) if code is not None else ():
+                    if word in self._all_labels:
+                        self._activate(word)
+        return blocks
+
+    def _expr(self, node, entry: bool) -> bool:
+        """Evaluate an expression: whether it can complete. Statement expressions
+        in it run in place."""
+        if not self._scan_expr(node, entry):
+            return entry
+        return self._expr_flow(node, entry)
+
+    def _operand(self, node, entry: bool) -> bool:
+        """An operand sequenced after another one."""
+        return self._header(node, entry) if node is not None else entry
+
+    def _expr_flow(self, node, entry: bool) -> bool:
+        t = node.type
+        if t == "compound_statement":
+            return self._stmt(node, entry)
+        if t == "function_definition":
+            return self._nested_function(node, entry)
+        if t == "lambda_expression":
+            body = node.child_by_field_name("body")
+            if entry and body is not None and self._recording:
+                self._regions.setdefault(_c_node_key(body), body)
+            return entry
+        if t in _C_UNEVALUATED_TYPES:
+            return entry
+        if t == "call_expression":
+            callee = node.child_by_field_name("function")
+            if callee is not None and (callee.text or b"").decode(
+                "utf-8", errors="replace"
+            ) in _C_UNEVALUATED_CALLEES:
+                return entry
+        if t == "binary_expression":
+            op = node.child_by_field_name("operator")
+            if op is not None and op.type in ("&&", "||", "and", "or"):
+                left = node.child_by_field_name("left")
+                done = self._expr(left, entry) if left is not None else entry
+                right_done = self._operand(node.child_by_field_name("right"), done)
+                return done or right_done
+        if t == "conditional_expression":
+            done = self._operand(node.child_by_field_name("condition"), entry)
+            yes_done = self._operand(node.child_by_field_name("consequence"), done)
+            no_done = self._operand(node.child_by_field_name("alternative"), done)
+            return yes_done or no_done
+        if t == "comma_expression":
+            left = node.child_by_field_name("left")
+            done = self._expr(left, entry) if left is not None else entry
+            return self._operand(node.child_by_field_name("right"), done)
+        parts = [self._expr(child, entry) for child in node.named_children]
+        # An unreachable one completes only through a label inside it.
+        return all(parts) if entry else any(parts)
+
+    def _nested_function(self, node, entry: bool) -> bool:
+        """A function definition inside a body: a GNU nested function or local
+        class method, analyzed as a region of its own. ``FOREACH(x) { ... }``
+        also reads as one; when ``FOREACH`` is a macro of this file that
+        expands, it flows as its expansion with the block in it."""
+        body = node.child_by_field_name("body")
+        if body is None:
+            return entry
+        found = self._expansion(node)
+        if found is not None:
+            return self._expanded(node, found[0], entry, body)
+        if entry:
+            if self._recording:
+                self._regions.setdefault(_c_node_key(body), body)
+            # GNU nested functions may jump to a label of the enclosing function.
+            own: set[str] = set()
+            wanted: set[str] = set()
+            stack = [body]
+            while stack:
+                cur = stack.pop()
+                own.add(_c_label_name(cur) or "")
+                wanted.add(_c_goto_target_name(cur) or "")
+                stack.extend(cur.children)
+            for name in sorted(wanted - own):
+                self._activate(name)
+        return entry
+
+    def _seq(self, node, entry: bool, *, skip=(), skip_types=frozenset()) -> bool:
+        """Walk the statements under ``node`` in order; ``skip`` / ``skip_types``
+        leave out a label name, a case value, an #if condition and the like."""
+        skip_keys = {_c_node_key(n) for n in skip if n is not None}
+        children = [
+            ch for ch in node.named_children
+            if ch.type != "comment" and ch.type not in skip_types
+            and _c_node_key(ch) not in skip_keys
+        ]
+        cur = entry
+        prev = None
+        i = 0
+        while i < len(children):
+            child = children[i]
+            following = children[i + 1] if i + 1 < len(children) else None
+            block = self._prefix_expansion(child, following)
+            if block is not None:
+                if self._recording:
+                    self._visited[_c_node_key(child)] = child
+                    if cur:
+                        self._entered.add(_c_node_key(child))
+                cur = self._expanded(child, block, cur, following)
+                prev = following
+                i += 2
+                continue
+            cur = self._stmt(child, cur)
+            if self._is_computed_goto_operand(child, prev):
+                cur = False
+            prev = child
+            i += 1
+        return cur
+
+    def _arm(self, stmt, entry: bool) -> bool:
+        """An `if` arm or loop body."""
+        if stmt is None:
+            return entry
+        done = self._stmt(stmt, entry)
+        return done and not self._is_computed_goto_operand(stmt, stmt.prev_sibling)
+
+    @staticmethod
+    def _without(node, *excluded) -> list:
+        keys = {_c_node_key(n) for n in excluded if n is not None}
+        return [ch for ch in node.named_children if _c_node_key(ch) not in keys]
+
+    # -- statements --------------------------------------------------------
+
+    def _stmt(self, node, entry: bool) -> bool:
+        t = node.type
+        if (
+            not self._recording
+            and self._blocks
+            and t == "expression_statement"
+            and _c_text(node).startswith(_C_BLOCK_MARK)
+        ):
+            # Where a macro's expansion puts the block that follows the macro.
+            self._recording = True
+            original = self._blocks.pop()
+            try:
+                return self._stmt(original, entry)
+            finally:
+                self._blocks.append(original)
+                self._recording = False
+        label_block = None
+        if t == "labeled_statement":
+            label_block = self._label_expansion(node)
+            if label_block is None:
+                entry = entry or _c_label_name(node) in self._activated
+        elif t == "case_statement":
+            switch = self._nearest(switch=True)
+            if switch is not None and switch.reachable and (
+                switch.only is None
+                or (self._recording and switch.only == _c_node_key(node))
+            ):
+                entry = True
+        if self._recording:
+            key = _c_node_key(node)
+            self._visited[key] = node
+            if entry:
+                self._entered.add(key)
+        elif entry:
+            self._expansion_entered = True
+        if label_block is not None:
+            inner = [ch for ch in node.named_children if ch.type != "statement_identifier"]
+            return self._expanded(node, label_block, entry, inner[-1] if inner else None)
+
+        if t in ("compound_statement", "else_clause", "preproc_else"):
+            return self._seq(node, entry)
+        if t == "labeled_statement":
+            return self._seq(node, entry, skip_types=frozenset({"statement_identifier"}))
+        if t == "case_statement":
+            value = node.child_by_field_name("value")
+            self._header(value, entry)
+            return self._seq(node, entry, skip=(value,))
+        if t == "attributed_statement":
+            return self._seq(node, entry, skip_types=frozenset({"attribute_declaration"}))
+        if t in _C_PREPROC_BRANCH_TYPES:
+            cond = node.child_by_field_name("condition") or node.child_by_field_name("name")
+            alt = node.child_by_field_name("alternative")
+            self._header(cond, entry)
+            arm_ft = self._seq(node, entry, skip=(cond, alt))
+            alt_ft = self._stmt(alt, entry) if alt is not None else entry
+            # Leaving the conditional is kept reachable even when every arm
+            # ends in return; cutting after #endif is out of scope.
+            return entry or arm_ft or alt_ft
+        if t == "if_statement":
+            cond = node.child_by_field_name("condition")
+            entry = self._header(cond, entry)
+            self._stray_errors(node, entry)
+            # A condition of known value takes one arm; the other is entered
+            # only through a label in it.
+            value = self._value(cond)
+            cons = node.child_by_field_name("consequence")
+            alt = node.child_by_field_name("alternative")
+            cons_ft = self._arm(cons, entry and value != 0)
+            alt_entry = entry and (value is None or value == 0)
+            alt_ft = self._stmt(alt, alt_entry) if alt is not None else alt_entry
+            return cons_ft or alt_ft
+        if t == "switch_statement":
+            return self._switch(node, entry)
+        if t in _C_LOOP_TYPES:
+            return self._loop(node, entry)
+        if t == "try_statement":
+            body = node.child_by_field_name("body")
+            ft = self._stmt(body, entry) if body is not None else entry
+            for ch in node.named_children:
+                if ch.type == "catch_clause" and self._stmt(ch, entry):
+                    ft = True
+            return ft
+        if t == "catch_clause":
+            self._header(node.child_by_field_name("parameters"), entry)
+            body = node.child_by_field_name("body")
+            return self._stmt(body, entry) if body is not None else entry
+        if t == "goto_statement":
+            if entry:
+                if _c_is_computed_goto(node):
+                    self._activate_computed_goto()
+                else:
+                    self._activate(_c_goto_target_name(node))
+            return False
+        if t == "seh_try_statement":
+            return self._seh_try(node, entry)
+        if t in ("return_statement", "co_return_statement", "throw_statement"):
+            # A throw lands in a handler, which is an entry whenever its try is.
+            self._expr(node, entry)
+            return False
+        if t == "break_statement":
+            self._hidden_break(entry)
+            return False
+        if t == "continue_statement":
+            self._hidden_continue(entry)
+            return False
+        if t == "seh_leave_statement" and self._seh_left:
+            if entry:
+                self._seh_left[-1] = True
+            return False
+        if t in ("expression_statement", "declaration"):
+            found = self._expansion(node)
+            if found is not None:
+                block, exact = found
+                return self._expanded(node, block, entry, exact=exact)
+        bare = node.named_children[0] if (
+            t == "expression_statement" and node.named_child_count == 1
+        ) else node
+        if bare.type in ("identifier", "type_identifier"):
+            # `NAME;` does nothing unless it is a macro of this file that expands.
+            return entry
+        if t == "expression_statement":
+            return self._expr(node, entry)
+        if t == "function_definition":
+            return self._nested_function(node, entry)
+        if t == "ERROR" or t.endswith("_statement") or t.endswith("_clause"):
+            # Unmodeled statement (or a parse error): assume it falls through.
+            if entry and _c_is_computed_goto(node):
+                self._activate_computed_goto()
+            for ch in node.named_children:
+                self._stmt(ch, entry)
+            return entry
+        # Declarations, comments and other leaves.
+        return self._expr(node, entry)
+
+    def _seh_try(self, node, entry: bool) -> bool:
+        """MSVC ``__try`` with ``__finally`` (always runs) or ``__except``."""
+        body = node.child_by_field_name("body")
+        self._seh_left.append(False)
+        try:
+            done = self._stmt(body, entry) if body is not None else entry
+        finally:
+            left = self._seh_left.pop()
+        done = done or left
+        # A handler may run once anything in the block did.
+        entry = entry or (body is not None and self._entered_inside(body))
+        for ch in self._without(node, body):
+            if ch.type == "seh_finally_clause":
+                done = self._handler(ch, entry) and done
+            elif ch.type == "seh_except_clause":
+                done = self._handler(ch, entry) or done
+            elif ch.type != "comment":
+                done = self._stmt(ch, entry) or done
+        return done
+
+    def _handler(self, node, entry: bool) -> bool:
+        self._header(node.child_by_field_name("filter"), entry)
+        body = node.child_by_field_name("body")
+        return self._stmt(body, entry) if body is not None else entry
+
+    def _switch_cases(self, body) -> tuple[list, bool]:
+        """This switch's case / default labels, each with whether an ``#if``
+        holds it, and whether the body uses a macro that expands (it may hold
+        more of them)."""
+        cases: list = []
+        opaque = False
+        stack = [(body, False)] if body is not None else []
+        while stack:
+            node, in_if = stack.pop()
+            for ch in node.children:
+                t = ch.type
+                if t == "case_statement":
+                    cases.append((ch, in_if))
+                if t in ("switch_statement", "lambda_expression"):
+                    continue
+                if t in ("function_definition", "expression_statement", "declaration", "ERROR") and (
+                    self._expansion(ch) is not None or self._macros.macro(
+                        (_C_WORD_RE.match(_c_text(ch)) or [None, ""])[1], self._at(ch)
+                    ) is not None
+                ):
+                    opaque = True
+                if t == "labeled_statement" and self._label_expansion(ch) is not None:
+                    opaque = True
+                if t == "function_definition":
+                    continue
+                stack.append((ch, in_if or t in _C_PREPROC_BRANCH_TYPES))
+        return cases, opaque
+
+    def _switch(self, node, entry: bool) -> bool:
+        target = _CJumpTarget(is_switch=True)
+        cond = node.child_by_field_name("condition")
+        entry = self._loop_header(cond, entry, target)
+        target.reachable = entry
+        body = node.child_by_field_name("body")
+        cases, opaque = self._switch_cases(body)
+        defaults = [c for c, in_if in cases if c.child_by_field_name("value") is None and not in_if]
+        value = self._value(cond)
+        if value is not None and not opaque and not any(in_if for _, in_if in cases):
+            labelled = [c for c, _ in cases if c.child_by_field_name("value") is not None]
+            values = [self._value(c.child_by_field_name("value")) for c in labelled]
+            ranges = any(ch.type == "ERROR" for c in labelled for ch in c.children)
+            if not ranges and None not in values:
+                match = next((c for c, v in zip(labelled, values) if v == value), None)
+                if match is None and defaults:
+                    match = defaults[0]
+                target.only = _c_node_key(match) if match is not None else False
+        self._targets.append(target)
+        try:
+            # The body is entered only through its case / default labels.
+            body_ft = self._stmt(body, False) if body is not None else False
+        finally:
+            self._targets.pop()
+        # Without a default (outside #if), or with a known value no case takes,
+        # the switch may take no case at all.
+        taken = target.only is not None and target.only is not False
+        passes = entry and not taken and (target.only is False or not defaults)
+        return passes or body_ft or target.broke
+
+    def _loop(self, node, entry: bool) -> bool:
+        t = node.type
+        body = node.child_by_field_name("body")
+        cond = node.child_by_field_name("condition")
+        if t == "for_range_loop":
+            value = None
+        elif t == "for_statement" and cond is None:
+            value = 1
+        else:
+            value = self._value(cond)
+        infinite = value is not None and value != 0
+        # The condition is known to be false: a do body runs once, a while / for
+        # body only when entered through a label in it, and nothing loops back.
+        never = value == 0
+        is_do = t == "do_statement"
+        target = _CJumpTarget(is_switch=False)
+
+        def walk_body(reachable: bool) -> bool:
+            self._targets.append(target)
+            try:
+                return self._arm(body, reachable)
+            finally:
+                self._targets.pop()
+
+        def once(head: bool) -> tuple[bool, bool]:
+            """(the condition completes, control comes back to the head)."""
+            if is_do:
+                back = walk_body(head) or target.continued
+                done = self._loop_header(cond, back, target)
+                return done, done and not never
+            if t == "for_range_loop":
+                return head, walk_body(head) or target.continued
+            done = self._loop_header(cond, head, target)
+            back = walk_body(done and not never) or target.continued
+            for piece in node.children_by_field_name("update"):
+                back = self._loop_header(piece, back, target)
+            if never:
+                # Back at the condition, which ends the loop.
+                if back:
+                    done = self._loop_header(cond, True, target) or done
+                return done, False
+            return done, back
+
+        head = entry
+        if t == "for_statement":
+            for piece in node.children_by_field_name("initializer"):
+                head = self._loop_header(piece, head, target)
+        elif t == "for_range_loop":
+            for piece in self._without(node, body):
+                head = self._loop_header(piece, head, target)
+        done, back = once(head)
+        if back and not head:
+            # Falling off the body end or `continue` runs the condition / update
+            # and may loop back, so a body entered only through a label inside it
+            # is reachable from its start on the next iteration.
+            head = True
+            done, back = once(True)
+        self._stray_errors(node, head)
+        return (done and not infinite) or target.broke
+
+
+def _c_warn_unreachable_calls(path_hint: str, skipped_nodes) -> None:
+    if not _C_CPP_WARN_UNREACHABLE:
+        return
+    total = 0
+    first_line = None
+    for skipped in skipped_nodes:
+        n = _c_count_call_expressions(skipped)
+        if n and first_line is None:
+            first_line = skipped.start_point[0] + 1
+        total += n
+    if total <= 0:
+        return
+    loc = f"{path_hint}:{first_line}" if first_line is not None else path_hint
+    print(
+        f"[graphify] WARNING: {loc}: skipped {total} call expression(s) in "
+        f"fall-through-unreachable C/C++ code after return, throw, goto or a static "
+        f"infinite loop. AST modeling does not follow assembler jumps; such code "
+        f"may still run if entered that way. "
+        f"(toggle: graphify.extractors.engine.set_c_cpp_unreachable_warnings)",
+        file=sys.stderr,
+    )
+
+
+def _c_cpp_unreachable_keys(
+    body,
+    *,
+    path_hint: str,
+    allow_true_keyword: bool = False,
+    seen: set[tuple[int, int, str]] | None = None,
+    names: _CFileMacros | None = None,
+) -> set[tuple[int, int, str]]:
+    """Keys of the nodes in a C/C++ function body that no execution path enters.
+
+    Lambda bodies and nested functions in reachable code are analyzed as regions
+    of their own. ``seen`` dedupes regions across the bodies of one file, and
+    ``names`` is shared by them. Warns once per block that loses calls.
+    """
+    if seen is None:
+        seen = set()
+    if names is None:
+        names = _CFileMacros(body, cpp=allow_true_keyword)
+    skip: set[tuple[int, int, str]] = set()
+    pending = [body]
+    while pending:
+        region = pending.pop()
+        region_key = _c_node_key(region)
+        if region_key in seen:
+            continue
+        seen.add(region_key)
+        flow = _CReachability(region, allow_true_keyword=allow_true_keyword, names=names)
+        flow.run()
+        maximal, region_skip, nested = flow.results()
+        skip |= region_skip
+        by_block: dict[tuple[int, int, str], list] = {}
+        for node in maximal:
+            parent = node.parent
+            by_block.setdefault(
+                _c_node_key(parent) if parent is not None else region_key, []
+            ).append(node)
+        for block_key in sorted(by_block):
+            _c_warn_unreachable_calls(
+                path_hint, sorted(by_block[block_key], key=lambda n: n.start_byte)
+            )
+        pending.extend(nested)
+    return skip
+
+
 #: The bytes and tree :func:`_extract_generic` just parsed, for the one Python
 #: file named in the first slot. A handoff, not a cache: ``extract_python``'s
 #: ``_extract_python_rationale`` post-pass walks the SAME file, and re-reading
@@ -13704,6 +15492,10 @@ def _extract_generic(
         "function_declaration", "generator_function_declaration",
         "generator_function")
 
+    # C/C++: nodes the reachability pass proved no execution path enters
+    # (filled per function body before the call walk); walk_calls skips them.
+    _c_unreachable_keys: set[tuple[int, int, str]] = set()
+
     def _java_stamp_receiver(rc_entry: dict, caller_nid: str, is_this_field: bool,
                              receiver_chain: list | None, receiver_types,
                              extra_locals: frozenset[str]) -> None:
@@ -13770,6 +15562,8 @@ def _extract_generic(
         receiver_types: dict[str, str] | tuple | None = None,
         extra_locals: frozenset[str] = frozenset(),
     ) -> None:
+        if _c_unreachable_keys and _c_node_key(node) in _c_unreachable_keys:
+            return
         if node.type in config.function_boundary_types:
             # JS/TS: an inline/returned closure not separately tracked in
             # function_bodies would otherwise drop its calls at this boundary.
@@ -15500,6 +17294,22 @@ def _extract_generic(
     # (scoped, #2472) per-method receiver tables merge without collision — the
     # stamp site branches on language to read the matching shape.
     receiver_types_by_body = {**java_receiver_types, **csharp_receiver_types}
+    # C/C++: drop what follows an unconditional return / goto / static infinite
+    # loop unless a goto label, switch case or #elif/#else arm re-enters it
+    # (#5338, #5357); see _CReachability.
+    if config.ts_module in ("tree_sitter_c", "tree_sitter_cpp"):
+        _c_seen_regions: set[tuple[int, int, str]] = set()
+        _c_file_names = _CFileMacros(root, cpp=config.ts_module == "tree_sitter_cpp")
+        for _caller_nid, body_node in function_bodies:
+            _c_unreachable_keys.update(_c_cpp_unreachable_keys(
+                body_node,
+                path_hint=str_path,
+                # C++ `true` is a real keyword; C `true`/`TRUE` may be a variable
+                # or stdbool macro spelling that tree-sitter still tags as `true`.
+                allow_true_keyword=config.ts_module == "tree_sitter_cpp",
+                seen=_c_seen_regions,
+                names=_c_file_names,
+            ))
     if ts_callable_scopes is not None:
         for body in ts_callable_scopes.body_owners.values():
             closure = body.parent
