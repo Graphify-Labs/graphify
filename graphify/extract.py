@@ -171,6 +171,7 @@ from graphify.extractors.resolution import (  # noqa: E402,F401
     _cpp_exact_includes,
     _cpp_include_path,
     _fold_go_types_into_context,
+    _python_under_type_checking,
     _merge_go_package_types,
     _node_disambiguation_source_key,
     _package_entry_candidates,
@@ -947,33 +948,6 @@ def _missing_relative_module_name(attempted: Path, root: Path, raw: str) -> str:
     if parts and parts[-1] == "__init__":
         parts.pop()
     return ".".join(parts) if parts else f"ref:{raw}"
-
-
-def _python_under_type_checking(node, source: bytes) -> bool:
-    """True when ``node`` sits in the body of an ``if TYPE_CHECKING:`` block.
-
-    Matches ``TYPE_CHECKING`` and ``<module>.TYPE_CHECKING`` (``typing.``,
-    ``t.``, ``typing_extensions.``). Only the guarded body counts: the
-    ``else:`` branch of the same ``if`` runs at import time, and so does the
-    body of ``if not TYPE_CHECKING:``.
-    """
-    child, parent = node, node.parent
-    while parent is not None:
-        if (
-            parent.type in ("if_statement", "elif_clause")
-            and parent.child_by_field_name("consequence") == child
-        ):
-            cond = parent.child_by_field_name("condition")
-            if cond is not None and cond.type == "attribute":
-                cond = cond.child_by_field_name("attribute")
-            if (
-                cond is not None
-                and cond.type == "identifier"
-                and _read_text(cond, source) == "TYPE_CHECKING"
-            ):
-                return True
-        child, parent = parent, parent.parent
-    return False
 
 
 def _import_python(
@@ -6820,8 +6794,18 @@ def _resolve_python_member_calls(
     # form binds a package's own name: `import pkg.sub` binds `pkg`, not `sub`,
     # and `from pkg import x` / `from . import x` never bind the package.
     plain_imported_by_filenode: dict[str, set[str]] = {}
+    # Names a package __init__.py binds by re-export (`from .core import Engine`,
+    # `from .core import helper as assist`), to the defining symbols, so
+    # `pkg.Engine()` resolves although __init__.py does not contain Engine.
+    reexports_by_filenode: dict[str, dict[str, set[str]]] = {}
     external_plain_imports: dict[str, dict[str, list[str]]] = {}
     for e in all_edges:
+        reexport_names = e.get("_python_reexport_names")
+        if e.get("relation") == "imports" and isinstance(reexport_names, list):
+            src, target = e.get("source"), e.get("target")
+            if isinstance(src, str) and isinstance(target, str):
+                for name in reexport_names:
+                    reexports_by_filenode.setdefault(src, {}).setdefault(name, set()).add(target)
         if e.get("relation") in ("imports", "imports_from"):
             imported_by_filenode.setdefault(e.get("source"), set()).add(e.get("target"))
             alias = e.get("local_alias")
@@ -7193,18 +7177,26 @@ def _resolve_python_member_calls(
             file_aliases = import_alias_by_filenode.get(caller_file, {})
             plain_imports = plain_imported_by_filenode.get(caller_file or "", set())
             mods = [t for t in imported_by_filenode.get(caller_file, ())
-                    if t in contains_children
+                    if (t in contains_children or t in reexports_by_filenode)
                     and t not in file_of_node
                     and (_module_stem_key(t) == rkey or file_aliases.get(t) == rkey
                          or (t in plain_imports and _package_key(t) == rkey))]
             if len(mods) != 1:  # not an imported module, or ambiguous -> bail
                 continue
-            children = contains_children[mods[0]].get(_key(callee), [])
+            children = contains_children.get(mods[0], {}).get(_key(callee), [])
             if len(children) > 1:
                 # The key folds case and drops `_`, so `dataclass_schema()` and
                 # `class DataclassSchema` share it; Python names are exact. Among
                 # them, the one named exactly `callee` is the call's target.
                 children = contains_exact.get((mods[0], callee), [])
+            reexported = reexports_by_filenode.get(mods[0], {}).get(callee)
+            if reexported:
+                # Recorded only when __init__.py leaves exactly this name bound to the
+                # import (see _python_import_stays_bound). That beats its own
+                # definitions: one of the same name was rebound by the import, and any
+                # other matched only by the folded key (`pkg.engine()` is not the
+                # package's own `class Engine`).
+                children = sorted(t for t in reexported if t in node_by_id)
             if len(children) != 1:  # absent or ambiguous callable -> bail
                 continue
             _emit_call(caller, children[0], rc)
@@ -15435,6 +15427,10 @@ def extract(
         e.pop("local_alias", None)
         e.pop("_python_plain_import", None)
         e.pop("_python_plain_import_undotted", None)
+        # `_python_reexport_names` is deliberately NOT popped, like `_callable`
+        # and `_cpp_include_proof`: an incremental rebuild hands it back on an
+        # unchanged package __init__.py's import edges as resolution context,
+        # so a changed file's `pkg.Name()` resolves as in a full build.
 
     # Tag AST provenance so the incremental watch rebuild can distinguish
     # AST-extracted nodes from semantic/LLM nodes. On a full re-extraction

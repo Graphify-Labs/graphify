@@ -1640,16 +1640,21 @@ def _apply_symbol_resolution_facts(
             str(edge.get("relation")),
             str(edge.get("context") or ""),
             js_source_path(str(edge.get("source_file") or "")),
-        )
+        ): edge
         for edge in edges
     }
 
-    def add_edge(source: str, target: str, relation: str, context: str, line: int, source_path: Path, target_file: str | None = None, local_alias: str | None = None, type_only: bool = False) -> None:
+    def add_edge(source: str, target: str, relation: str, context: str, line: int, source_path: Path, target_file: str | None = None, local_alias: str | None = None, type_only: bool = False, python_reexport_name: str | None = None) -> None:
         key = (source, target, relation, context or "", js_source_path(str(source_path)))
         if key in existing_edges:
+            # One edge per symbol, but `from .core import helper` and `from .core
+            # import helper as assist` bind two names to it: keep them all.
+            if python_reexport_name is not None:
+                names = existing_edges[key].setdefault("_python_reexport_names", [])
+                if python_reexport_name not in names:
+                    names.append(python_reexport_name)
             return
-        existing_edges.add(key)
-        edge = {
+        edge: dict = {
             "source": source,
             "target": target,
             "relation": relation,
@@ -1669,9 +1674,16 @@ def _apply_symbol_resolution_facts(
         # cross-file member-call resolver match `alias.func()` (#2082).
         if local_alias is not None:
             edge["local_alias"] = local_alias
+        # The names a package __init__.py binds for a re-exported symbol (its local
+        # names, so `as` aliases count): lets the module arm resolve `pkg.Name()`
+        # to the defining symbol. Persisted, so an incremental rebuild can hand it
+        # back as resolution context for an unchanged __init__.py.
+        if python_reexport_name is not None:
+            edge["_python_reexport_names"] = [python_reexport_name]
         # Erased at compile time (#3123): Import Cycles skips these edges.
         if type_only:
             edge["type_only"] = True
+        existing_edges[key] = edge
         edges.append(edge)
 
     for declaration in facts.declarations:
@@ -1971,6 +1983,7 @@ def _apply_symbol_resolution_facts(
             "import",
             import_fact.line,
             import_fact.file_path,
+            python_reexport_name=import_fact.local_name if import_fact.python_reexport else None,
         )
 
     if raw_calls and any(
@@ -2157,12 +2170,13 @@ def _apply_symbol_resolution_facts(
 
         if matched_edge is not None:
             retracted_edge_ids.add(id(matched_edge))
-            existing_edges.discard((
+            existing_edges.pop((
                 str(matched_edge.get("source")),
                 str(matched_edge.get("target")),
                 str(matched_edge.get("relation")),
                 str(matched_edge.get("context") or ""),
-            ))
+                js_source_path(str(matched_edge.get("source_file") or "")),
+            ), None)
 
         add_edge(
             source_id, target_id, "imports_from", "submodule_import", line, from_path,
@@ -3963,6 +3977,84 @@ def _extend_symbol_resolution_facts(
     facts.js_module_function_lines.update(per_file.js_module_function_lines)
 
 
+def _python_under_type_checking(node, source: bytes) -> bool:
+    """True when ``node`` sits in the body of an ``if TYPE_CHECKING:`` block.
+
+    Matches ``TYPE_CHECKING`` and ``<module>.TYPE_CHECKING`` (``typing.``,
+    ``t.``, ``typing_extensions.``). Only the guarded body counts: the
+    ``else:`` branch of the same ``if`` runs at import time, and so does the
+    body of ``if not TYPE_CHECKING:``.
+    """
+    child, parent = node, node.parent
+    while parent is not None:
+        if (
+            parent.type in ("if_statement", "elif_clause")
+            and parent.child_by_field_name("consequence") == child
+        ):
+            cond = parent.child_by_field_name("condition")
+            if cond is not None and cond.type == "attribute":
+                cond = cond.child_by_field_name("attribute")
+            if (
+                cond is not None
+                and cond.type == "identifier"
+                and _read_text(cond, source) == "TYPE_CHECKING"
+            ):
+                return True
+        child, parent = parent, parent.parent
+    return False
+
+
+def _python_module_bindings(root_node, source: bytes) -> dict[str, list]:
+    """Module-level ``def``/``class``/assignment nodes by the name they bind, those in
+    ``if``/``try`` blocks included. A bare annotation (``x: int``) binds nothing."""
+    found: dict[str, list] = {}
+    stack = [root_node]
+    while stack:
+        node = stack.pop()
+        if node.type in ("function_definition", "class_definition"):
+            name_node = node.child_by_field_name("name")
+            if name_node is not None:
+                found.setdefault(_read_text(name_node, source), []).append(node)
+            continue
+        if node.type == "assignment" and node.child_by_field_name("right") is not None:
+            left = node.child_by_field_name("left")
+            targets = [left] if left is not None else []
+            while targets:
+                target = targets.pop()
+                if target.type == "identifier":
+                    found.setdefault(_read_text(target, source), []).append(node)
+                elif target.type in ("pattern_list", "tuple_pattern", "list_pattern"):
+                    targets.extend(target.children)
+        stack.extend(node.children)
+    return found
+
+
+def _python_import_stays_bound(node, name: str, source: bytes, bindings: dict[str, list]) -> bool:
+    """True when import ``node`` is what leaves ``name`` bound once the module has run.
+
+    Not for an import local to a function or class, nor one under ``TYPE_CHECKING``,
+    which never runs. A later definition or assignment rebinds the name, except in an
+    ``except`` clause of the import's own ``try``: that is the fallback for when the
+    import fails.
+    """
+    if _python_under_type_checking(node, source):
+        return False
+    fallbacks: list[tuple[int, int]] = []
+    scope = node.parent
+    while scope is not None:
+        if scope.type in ("function_definition", "class_definition"):
+            return False
+        if scope.type == "try_statement":
+            fallbacks.extend((c.start_byte, c.end_byte) for c in scope.children
+                             if c.type in ("except_clause", "except_group_clause"))
+        scope = scope.parent
+    return not any(
+        binding.start_byte > node.start_byte
+        and not any(start <= binding.start_byte < end for start, end in fallbacks)
+        for binding in bindings.get(name, ())
+    )
+
+
 def _collect_python_facts_for_path(
     path: Path,
     root: Path,
@@ -3992,6 +4084,7 @@ def _collect_python_facts_for_path(
             if node.type == "import_from_statement":
                 import_scope_by_node_id[node.id] = scope_source_id
 
+    module_bindings = _python_module_bindings(root_node, source) if path.stem == "__init__" else {}
     for node in _walk_python_tree(root_node):
         imported_pairs: list[tuple[str, str]] = []
         if node.type in ("import_statement", "import_from_statement"):
@@ -4067,6 +4160,8 @@ def _collect_python_facts_for_path(
                 _SymbolImportFact(
                     path, local_name, target_path, imported_name, line,
                     import_scope_by_node_id.get(node.id),
+                    python_reexport=path.stem == "__init__"
+                    and _python_import_stays_bound(node, local_name, source, module_bindings),
                 )
             )
             if path.stem == "__init__" and not _python_import_in_function(node):
