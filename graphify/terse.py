@@ -91,11 +91,18 @@ class TerseGraph:
     def __init__(self, raw: dict, root: Path):
         self.root = root
         self.nodes: dict[str, dict] = {}
-        for n in raw.get("nodes") or []:
+        raw_nodes = raw.get("nodes") if isinstance(raw, dict) else None
+        for n in raw_nodes if isinstance(raw_nodes, list) else ():
+            if not isinstance(n, dict):
+                continue
             nid = n.get("id")
             if nid is not None:
                 self.nodes[str(nid)] = n
-        self.links: list[dict] = list(raw.get("links") or raw.get("edges") or [])
+        raw_links = (raw.get("links") or raw.get("edges")) if isinstance(raw, dict) else None
+        self.links: list[dict] = [
+            e for e in (raw_links if isinstance(raw_links, list) else ())
+            if isinstance(e, dict)
+        ]
         # Cache the source text of files we have already read for line lookups.
         self._line_cache: dict[str, list[str]] = {}
 
