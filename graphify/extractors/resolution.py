@@ -4793,13 +4793,14 @@ def _merge_cpp_forward_classes(
     Templates, nested/local/anonymous and conditional declarations stay separate;
     guessed include-path fallback is not equivalence evidence.
     """
-    includes = _cpp_exact_includes(resolution_nodes, [*edges, *context_edges], root)
-
     groups: dict[str, list[dict]] = {}
     for node in resolution_nodes:
         qualified = node.get("_cpp_qualified")
         if node.get("_callable_class") and qualified:
             groups.setdefault(qualified, []).append(node)
+    if not groups:
+        return
+    includes = _cpp_exact_includes(resolution_nodes, [*edges, *context_edges], root)
     remap = {}
     fresh_objects = {id(n) for n in nodes}
     for group in groups.values():
@@ -4847,7 +4848,6 @@ def _merge_cpp_member_declarations(
     resolution_nodes: list[dict], context_edges: list[dict], root: Path,
 ) -> None:
     """Unify only unique, exactly matching zero-argument members of one proven owner."""
-    includes = _cpp_exact_includes(resolution_nodes, [*edges, *context_edges], root)
     owners: dict[str, list[dict]] = {}
     members: dict[str, list[dict]] = {}
     for node in resolution_nodes:
@@ -4855,6 +4855,9 @@ def _merge_cpp_member_declarations(
             owners.setdefault(node["_cpp_qualified"], []).append(node)
         for record in node.get("_cpp_member_records", []):
             members.setdefault(record["qualified"], []).append(node)
+    if not members:
+        return
+    includes = _cpp_exact_includes(resolution_nodes, [*edges, *context_edges], root)
     owned = {(e.get("source"), e.get("target")) for e in [*edges, *context_edges]
              if e.get("relation") == "method"}
     fresh_objects = {id(n) for n in nodes}
