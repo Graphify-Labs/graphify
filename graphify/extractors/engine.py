@@ -13793,6 +13793,30 @@ def _extract_generic(
                     closure_locals = extra_locals | _js_local_bound_names(node, source)
                     for child in node.children:
                         walk_calls(child, caller_nid, receiver_types, closure_locals)
+            # C/C++: tree-sitter does not expand macros. When a macro invocation's
+            # arguments happen to parse as a declarator or parameter list
+            # (`FOR_EACH_ITEM(it) { ... }`), tree-sitter-c/cpp read `NAME(args) {
+            # ... }` appearing inside a function body as a NESTED function_definition
+            # rather than a call followed by a block. Standard C/C++ has no real
+            # nested function definitions (GCC's nested-function extension aside),
+            # so any function_definition walk_calls meets here is this misparse
+            # artifact, never a second function: the top-level entry call for a
+            # function always starts on its BODY node, not on the function_definition
+            # itself, so the only way this branch sees one is while already
+            # recursing inside an enclosing function. The main AST walk() never
+            # manages to resolve this nested node into a real node of its own
+            # either (its "declarator" isn't a function_declarator, and even when a
+            # name resolves, walk() returns right after handling the ENCLOSING
+            # function without ever recursing into its body/children to find it),
+            # so there is nothing to dedup against -- unlike the JS/TS branch
+            # above, no `_tracked_body_ids`-style guard is needed here. Walk its
+            # body with the enclosing caller instead of dropping every call inside
+            # it (#5999).
+            elif config.ts_module in ("tree_sitter_c", "tree_sitter_cpp"):
+                body = node.child_by_field_name("body")
+                if body is not None:
+                    for child in body.children:
+                        walk_calls(child, caller_nid, receiver_types, extra_locals)
             return
 
         # CommonJS imports are valid at any lexical depth.  The module-level
