@@ -90,6 +90,30 @@ pruning, recovery of manifest entries with missing output, and AST resolution
 context. Unchanged runs skip building resolver context. Removals and exclusions
 can still schedule AST work to reconcile surviving declarations and IDs.
 
+APEXlang pages in standalone exports share the application identity from the
+enclosing `application.apx`. Numeric IDs under `apps/<schema>/<id>/` keep their
+existing anchors. Nested exports use the scan root for database node IDs.
+Mirror lookups use eligible SQL sources and reuse a snapshot during extraction.
+A mirror object outside the corpus leaves an unresolved dependency. Dynamic
+ORDS arguments may prevent static route or dependency recovery.
+
+An Oracle database mirror is `<root>/database/<SCHEMA>/<object folder>/*.sql`
+(`tables`, `views`, `packages`, `synonyms`, `functions`, `procedures`,
+`triggers`, `types`, `ords`). It counts only when the same `<root>` holds an
+APEXlang export (`apps/<schema>/<numeric id>/*.apx`) in the scanned corpus. Only
+then do mirrored SQL references link to their schema's object, and stub
+rewiring keeps them inside that schema. Other projects with a
+`database/<name>/tables/` layout keep plain SQL resolution. The Oracle view,
+`EDITIONABLE` table and ORDS recovery in the SQL extractor apply to any SQL file.
+
+`.apx` files skip the AST cache, because their edges depend on mirror files
+outside the cached source hash. Every extraction reparses them; 1,000 pages of
+about 250 lines take about 3 seconds on two workers. `EXTRACTOR_REVISIONS` in
+`rcfile.py` salts the AST cache key and the incremental manifest for `.sql` and
+`.apx`. Bump a revision when that extractor's output changes for unchanged bytes:
+the next update then re-extracts those files once. Bumping `_AST_CACHE_SCHEMA`
+alone does not requeue files whose manifest entry is unchanged.
+
 When an import target ID collides with a C-family header, an explicit target
 path takes priority. Unhinted native includes keep the header fallback. Other
 languages require a unique compatible file candidate before remapping.

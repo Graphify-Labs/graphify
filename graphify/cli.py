@@ -5281,11 +5281,12 @@ def dispatch_command(cmd: str) -> None:
             print("[graphify extract] JS/TS resolution inputs changed; re-extracting all code.")
             code_files = [Path(p) for p in files_by_type.get("code", [])]
         elif incremental_mode:
+            from graphify.extractors.apexlang import refresh_apexlang_paths
             from graphify.extractors.terraform import refresh_terraform_paths
-            code_files = refresh_terraform_paths(
-                code_files, [Path(p) for p in files_by_type.get("code", [])],
-                [Path(p) for p in [*deleted_files, *excluded_files, *graph_stale_sources]],
-            )
+            code_corpus = [Path(p) for p in files_by_type.get("code", [])]
+            invalidated_code = [Path(p) for p in [*deleted_files, *excluded_files, *graph_stale_sources]]
+            code_files = refresh_terraform_paths(code_files, code_corpus, invalidated_code)
+            code_files = refresh_apexlang_paths(code_files, code_corpus, invalidated_code, root=target)
 
         # AST extraction on code files. Empty code list (docs-only corpus) is
         # the issue #698 case — skip cleanly instead of crashing inside extract().
@@ -5296,12 +5297,18 @@ def dispatch_command(cmd: str) -> None:
         ast_result: dict = {"nodes": [], "edges": [], "input_tokens": 0, "output_tokens": 0}
         if code_files or saved_graph is not None:
             from graphify.extract import extract as _ast_extract
+            from graphify.rcfile import effective_suffix
             # Anchor the cache at the output root, not the scanned project:
             # with --out, a <target>/graphify-out/cache/ would leak a
             # graphify-out/ dir into a project that asked for external output.
             # `root` stays the scanned project so source_file/ids relativize
             # against it; conflating the two basenamed every node (#1941).
             ast_kwargs: dict = {"cache_root": out_root, "root": target}
+            # The whole code corpus, not only this batch: a SQL-only update still
+            # needs the unchanged APEXlang exports and mirror files.
+            code_corpus_paths = [Path(p) for p in files_by_type.get("code", [])]
+            if any(effective_suffix(p).lower() in {".apx", ".sql"} for p in code_corpus_paths):
+                ast_kwargs["apexlang_corpus"] = code_corpus_paths
             if cli_max_workers is not None:
                 ast_kwargs["max_workers"] = cli_max_workers
             if _refresh_js_resolution or force:
