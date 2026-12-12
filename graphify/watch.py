@@ -3360,7 +3360,6 @@ def _rebuild_code_inner(
         # hook rebuild does not silently re-include deliberately excluded paths
         # (#1886).
         _persisted_excludes = _read_build_excludes(out)
-        _gitignore_enabled = _read_build_gitignore(out)
         # #4923: honour the scope the graph was built with. Without this a
         # `--code-only` graph silently grows doc nodes on the next hook rebuild.
         _code_only = _read_build_code_only(out)

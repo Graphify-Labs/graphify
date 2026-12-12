@@ -3640,7 +3640,8 @@ def dispatch_command(cmd: str) -> None:
         if not to_json(G, communities, str(out / "graph.json"),
                        community_labels=labels, built_at_commit=_commit,
                        original_links=_raw.get("links") or _raw.get("edges") or [],
-                       repo_root=watch_path):
+                       repo_root=watch_path,
+                       write_freshness=False):
             if not stale_marker_preexisted:
                 _clear_html_stale_marker()
             print(
