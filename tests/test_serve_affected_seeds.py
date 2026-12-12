@@ -216,3 +216,7 @@ def test_mcp_tools_reject_malformed_numeric_arguments(mcp):
     assert "error: exclude_hubs_percentile must be between 0 and 100" in _call(
         client, headers, "god_nodes", {"exclude_hubs_percentile": -1}, 9
     )
+    for req_id, bad_depth in enumerate((True, False, "bad"), 10):
+        assert "error: depth must be an integer" in _call(
+            client, headers, "affected", {"target": "helper()", "depth": bad_depth}, req_id
+        )
