@@ -210,3 +210,11 @@ def test_mcp_tools_reject_malformed_numeric_arguments(mcp):
     assert "error: exclude_hubs_percentile must be a number" in _call(
         client, headers, "god_nodes", {"exclude_hubs_percentile": "bad"}, 7
     )
+
+
+def test_query_graph_rejects_missing_or_non_string_question(mcp):
+    client, headers = mcp
+    for req_id, args in enumerate([{}, {"question": None}, {"question": 123}, {"question": ["a"]}], 10):
+        assert "error: question must be a string" in _call(
+            client, headers, "query_graph", args, req_id
+        )
