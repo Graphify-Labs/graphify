@@ -3544,6 +3544,23 @@ def _python_reference_queries():
     )
     return structure, Query(language, "(identifier) @identifier")
 
+
+@functools.cache
+def _python_facts_queries():
+    """Compiled once: the nodes ``_collect_python_facts_for_path`` acts on.
+
+    Capturing imports and identifier calls in C replaces three Python tree walks
+    over every node of every file.
+    """
+    import tree_sitter_python as tspython
+    from tree_sitter import Language, Query
+    language = Language(tspython.language())
+    return (
+        Query(language, "(import_statement) @imp (import_from_statement) @imp"),
+        Query(language, "(import_from_statement) @imp"),
+        Query(language, "(call function: (identifier)) @call"),
+    )
+
 def _python_import_from_module(node, source: bytes) -> tuple[int, str] | None:
     level = 0
     module_name = ""
@@ -3986,13 +4003,21 @@ def _collect_python_facts_for_path(
     # into an unrelated sibling function's own same-named call (#5421's
     # second, deferred scenario -- distinct from local_import_scopes above,
     # which guards the separate raw_calls direct-call fallback for #5229).
+    from tree_sitter import QueryCursor
+
+    imp_query, imp_from_query, call_query = _python_facts_queries()
     import_scope_by_node_id: dict[int, str] = {}
-    for scope_source_id, body in top_level_bodies:
-        for node in _walk_python_tree(body):
-            if node.type == "import_from_statement":
+    if top_level_bodies:
+        imp_from_cursor = QueryCursor(imp_from_query)
+        for scope_source_id, body in top_level_bodies:
+            for node in imp_from_cursor.captures(body).get("imp", ()):
                 import_scope_by_node_id[node.id] = scope_source_id
 
-    for node in _walk_python_tree(root_node):
+    import_nodes = sorted(
+        QueryCursor(imp_query).captures(root_node).get("imp", ()),
+        key=lambda n: n.start_byte,
+    )
+    for node in import_nodes:
         imported_pairs: list[tuple[str, str]] = []
         if node.type in ("import_statement", "import_from_statement"):
             imported_pairs = _python_imported_names(node, source)
@@ -4082,25 +4107,32 @@ def _collect_python_facts_for_path(
                     )
                 )
 
-    param_shadowed = _python_param_shadow_checker(source)
-    for source_id, body in top_level_bodies:
-        for node in _walk_python_tree(body):
-            imported_name = _python_call_identifier(node, source)
-            if imported_name is None:
-                continue
-            # A parameter named like an import hides it (#5418).
-            if param_shadowed(node, imported_name):
-                continue
-            facts.uses.append(
-                _SymbolUseFact(
-                    path,
-                    source_id,
-                    imported_name,
-                    "calls",
-                    "call",
-                    node.start_point[0] + 1,
-                )
+    if top_level_bodies:
+        param_shadowed = _python_param_shadow_checker(source)
+        call_cursor = QueryCursor(call_query)
+        for source_id, body in top_level_bodies:
+            call_nodes = sorted(
+                call_cursor.captures(body).get("call", ()),
+                key=lambda n: (n.start_byte, -n.end_byte),
             )
+            for node in call_nodes:
+                function_node = node.child_by_field_name("function")
+                imported_name = _read_text(function_node, source) if function_node is not None else None
+                if imported_name is None:
+                    continue
+                # A parameter named like an import hides it (#5418).
+                if param_shadowed(node, imported_name):
+                    continue
+                facts.uses.append(
+                    _SymbolUseFact(
+                        path,
+                        source_id,
+                        imported_name,
+                        "calls",
+                        "call",
+                        node.start_point[0] + 1,
+                    )
+                )
     frozen_scopes: _PythonImportScopes = {
         local: tuple(ranges) for local, ranges in local_import_scopes.items()
     }
