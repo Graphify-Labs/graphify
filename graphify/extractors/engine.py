@@ -18,7 +18,11 @@ from graphify.extractors.base import (
 from graphify.ids import DeclIdRegistry, decl_salt, normalize_id
 from graphify.extractors.models import LanguageConfig
 from graphify.extractors.python_scope import _python_param_names, _python_param_shadow_checker
-from graphify.extractors.resolution import _resolve_js_import_target, _walk_js_tree
+from graphify.extractors.resolution import (
+    _resolve_js_import_target,
+    _ts_heritage_clause_entries,
+    _walk_js_tree,
+)
 from graphify.security import sanitize_metadata
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -7306,6 +7310,44 @@ def _ts_direct_callables(body, source: bytes):
             yield name, function, "method"
 
 
+_JS_LOCAL_CLASS_TYPES = frozenset({"class_declaration", "abstract_class_declaration", "class"})
+
+
+def _js_function_local_classes(body) -> list:
+    """Named classes a JS/TS function body declares itself (#3349).
+
+    A class declaration or a named class expression (`return class X extends
+    Base {}`), in any statement of the body but not inside a nested function
+    or class, which own their own declarations. An anonymous class expression
+    has no name to give a node and is skipped.
+    """
+    found: list = []
+    stack = list(reversed(body.children))
+    while stack:
+        node = stack.pop()
+        if node.type in _JS_LOCAL_CLASS_TYPES:
+            if node.child_by_field_name("name") is not None:
+                found.append(node)
+            continue
+        if node.type in _JS_SCOPE_BOUNDARY:
+            continue
+        stack.extend(reversed(node.children))
+    return found
+
+
+def _js_local_class_visibility(class_node) -> tuple[int, int]:
+    """Byte range in which a function-local class's name is bound (#3349).
+
+    A declaration is visible in the block (or `switch` body) that holds it; a
+    class expression's name only inside the expression itself.
+    """
+    scope = class_node
+    if class_node.type != "class":
+        while scope.parent is not None and scope.type not in ("statement_block", "switch_body"):
+            scope = scope.parent
+    return scope.start_byte, scope.end_byte
+
+
 def _scan_js_nested_function_declarations(
     container_node, parent_nid: str, *, source: bytes, config,
     add_node, add_edge, callable_def_nids: set | None,
@@ -10313,6 +10355,37 @@ def _extract_generic(
     def ts_indexed_callable_property(member: Node) -> bool:
         return _ts_indexed_callable_property(member, source, ts_object_literal_type, config)
 
+    # JS/TS classes declared inside a function body (#3349), mapped to that
+    # function's syntax node. They are walked like module-level classes, owned
+    # by the function (`contains`, and an id scoped to it).
+    js_local_class_scopes: dict = {}
+    # name -> [(visible from byte, to byte, owning function nid, class nid)]
+    js_local_classes: dict[str, list[tuple[int, int, str, str]]] = {}
+    # id a local class would take -> how many declarations have claimed it
+    js_local_class_claims: dict[str, int] = {}
+
+    def js_local_class_at(name: str, node, owner_nid: str | None = None) -> str | None:
+        """The innermost local class `name` means at `node`, optionally only
+        among those `owner_nid` declares."""
+        visible = [
+            (end - start, nid)
+            for start, end, owner, nid in js_local_classes.get(name, ())
+            if start <= node.start_byte < end and owner_nid in (None, owner)
+        ]
+        return min(visible)[1] if visible else None
+
+    def js_lexical_target(name: str, node, scope_nid: str) -> str | None:
+        """The nested function or local class a bare JS/TS `name` means at `node`."""
+        curr_scope: str | None = scope_nid
+        while curr_scope:
+            found = (js_local_class_at(name, node, curr_scope)
+                     or lexical_nids_by_scope.get(curr_scope, {}).get(name))
+            if found:
+                return found
+            curr_scope = scope_parents.get(curr_scope)
+        # A method of a local class has no scope parent; go by position.
+        return js_local_class_at(name, node)
+
     def walk(node, parent_class_nid: str | None = None) -> None:
         nonlocal ruby_singleton_context_depth
         t = node.type
@@ -10374,7 +10447,9 @@ def _extract_generic(
             return
 
         # Class types
-        if t in config.class_types:
+        if t in config.class_types or (
+            js_local_class_scopes and node in js_local_class_scopes
+        ):
             # Resolve class name
             name_node = node.child_by_field_name(config.name_field)
             if name_node is None:
@@ -10418,6 +10493,12 @@ def _extract_generic(
             class_nid = _make_id(stem, ".".join(namespace_stack), class_name_for_id)
             if parent_class_nid and config.ts_module != "tree_sitter_ruby":
                 class_nid = _make_id(parent_class_nid, class_name_for_id)
+            if js_local_class_scopes and node in js_local_class_scopes:
+                # Same-named classes in separate blocks of one function are
+                # separate classes: the first keeps the plain id (#3349).
+                claims = js_local_class_claims[class_nid] = js_local_class_claims.get(class_nid, 0) + 1
+                if claims > 1:
+                    class_nid = _make_id(class_nid, decl_salt(f"local_class:{claims}"))
             if config.ts_module == "tree_sitter_c_sharp":
                 # `Pair` / `_Pair` in one file share an id otherwise (#4415).
                 class_nid = _underscore_salted_nid(class_nid, class_name, csharp_type_groups)
@@ -10581,6 +10662,35 @@ def _extract_generic(
             if config.ts_module in ("tree_sitter_javascript", "tree_sitter_typescript"):
                 _ts_emit_decorator_edges(node, class_nid, stem, source,
                                          ensure_named_node, add_edge)
+                local_scope = js_local_class_scopes.get(node) if js_local_class_scopes else None
+                if local_scope is not None and parent_class_nid:
+                    # A class owned by a function (#3349). `new Impl()` means
+                    # this class only where its block makes the name visible.
+                    # Symbol resolution keys heritage by a
+                    # file-level id and skips these classes, so their
+                    # `inherits`/`implements` edges come from here. An `extends`
+                    # base bound by an enclosing parameter or local, including a
+                    # block's `let`/`const` (the mixin's `extends Base`), is a
+                    # value, not a class to bind by name. `implements` names a
+                    # type, which a value binding cannot shadow.
+                    js_local_classes.setdefault(class_name, []).append(
+                        (*_js_local_class_visibility(node), parent_class_nid, class_nid))
+                    shadowed = _js_enclosing_bound_names(node, source)
+                    for heritage in node.children:
+                        if heritage.type != "class_heritage":
+                            continue
+                        clauses = [c for c in heritage.children
+                                   if c.type in ("extends_clause", "implements_clause")]
+                        for clause in clauses or [heritage]:
+                            relation = ("implements" if clause.type == "implements_clause"
+                                        else "inherits")
+                            for base in _ts_heritage_clause_entries(clause, source):
+                                if relation == "inherits" and base in shadowed:
+                                    continue
+                                base_nid = (js_local_class_at(base, node)
+                                            or ensure_named_node(base, line))
+                                add_edge(class_nid, base_nid,
+                                         relation, clause.start_point[0] + 1)
 
             if config.ts_module == "tree_sitter_swift" and any(
                 c.type == "extension" for c in node.children
@@ -12752,6 +12862,9 @@ def _extract_generic(
                         lexical_nids_by_scope=lexical_nids_by_scope,
                         ts_scopes=ts_callable_scopes,
                     )
+                    for local_class in _js_function_local_classes(body):
+                        js_local_class_scopes[local_class] = node
+                        walk(local_class, parent_class_nid=func_nid)
                 if config.ts_module == "tree_sitter_python":
                     _scan_python_nested_function_declarations(
                         body, func_nid, source=source, config=config,
@@ -13184,9 +13297,13 @@ def _extract_generic(
         {e["target"] for e in edges if e.get("relation") == "method"}
         if config.ts_module == "tree_sitter_python" else set()
     )
+    js_local_class_nids = {entry[3] for group in js_local_classes.values() for entry in group}
     for n in nodes:
         nid_to_sf[n["id"]] = str(n.get("source_file") or "")
         if n.get("type") == "namespace":
+            continue
+        # Visible only in its own block, where js_lexical_target finds it (#3349).
+        if n["id"] in js_local_class_nids:
             continue
         # Alias signatures are reachable through a typed receiver, not by bare name.
         if (n.get("metadata") or {}).get("kind") == "type_alias_method":
@@ -13417,10 +13534,7 @@ def _extract_generic(
         if config.ts_module in ("tree_sitter_javascript", "tree_sitter_typescript"):
             # A nested function in scope wins over the file-wide name map, the
             # same lookup the direct-call path does.
-            curr_scope = scope_nid
-            while curr_scope and ref_nid is None:
-                ref_nid = lexical_nids_by_scope.get(curr_scope, {}).get(ident_name)
-                curr_scope = scope_parents.get(curr_scope)
+            ref_nid = js_lexical_target(ident_name, loc_node, scope_nid)
         if ref_nid is None:
             ref_nid = label_to_nid.get(ident_name)
         # Defer to the cross-file resolver when the name is not defined in this file
@@ -14749,7 +14863,11 @@ def _extract_generic(
                             config.ts_module == "tree_sitter_python"
                             and _python_call_shadowed_by_local_import(node, callee_name, source)
                         ):
-                            curr_scope = caller_nid
+                            curr_scope = None
+                            if config.ts_module == "tree_sitter_python":
+                                curr_scope = caller_nid
+                            else:
+                                tgt_nid = js_lexical_target(callee_name, node, caller_nid)
                             while curr_scope:
                                 if curr_scope in lexical_nids_by_scope and callee_name in lexical_nids_by_scope[curr_scope]:
                                     tgt_nid = lexical_nids_by_scope[curr_scope][callee_name]
