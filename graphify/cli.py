@@ -1996,9 +1996,12 @@ def _clone_repo(
         git_url = url
         url = url[:-4]
 
-    # Extract owner/repo from URL
-    m = _re.search(r"github\.com[:/]([^/]+)/([^/]+?)(?:\.git)?$", url)
-    if not m:
+    # Require an anchored GitHub HTTP(S)/SSH URL and safe owner/repo segments
+    m = _re.fullmatch(
+        r"(?:https?://(?:www\.)?github\.com/|git@github\.com:|ssh://git@github\.com/)([A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)/([A-Za-z0-9._-]+)",
+        url,
+    )
+    if not m or m.group(2) in (".", ".."):
         print(f"error: not a recognised GitHub URL: {url}", file=sys.stderr)
         sys.exit(1)
     owner, repo = m.group(1), m.group(2)
@@ -2006,7 +2009,13 @@ def _clone_repo(
     if out_dir:
         dest = out_dir
     else:
-        dest = Path.home() / ".graphify" / "repos" / owner / repo
+        repos_root = (Path.home() / ".graphify" / "repos").resolve()
+        dest = (repos_root / owner / repo).resolve()
+        try:
+            dest.relative_to(repos_root)
+        except ValueError:
+            print(f"error: invalid clone destination: {dest}", file=sys.stderr)
+            sys.exit(1)
 
     if branch and branch.startswith("-"):
         print(f"error: invalid branch name: {branch!r}", file=sys.stderr)
