@@ -190,17 +190,14 @@ def test_refresh_uses_saved_repo_root_when_no_marker(
     repo = tmp_path / "repo"
     repo.mkdir()
     src = _init_git_repo(repo)
-    custom_out = tmp_path / "custom_out"
-    custom_out.mkdir()
-    gp = custom_out / "graph.json"
+    out_dir = repo / "graphify-out"
+    out_dir.mkdir()
+    gp = out_dir / "graph.json"
 
     G = nx.DiGraph()
     G.add_node("n1", label="greet", source_file="app.py", file_type="code")
     assert to_json(G, {0: ["n1"]}, str(gp), force=True)
-    # Write freshness key anchored to `repo` explicitly, with no `.graphify_root` file.
-    from graphify.freshness import write_freshness_key
-    write_freshness_key(gp, repo_root=repo)
-    assert not (custom_out / ".graphify_root").exists()
+    assert not (out_dir / ".graphify_root").exists()
 
     src.write_text("def greet():\n    return 'changed'\n", encoding="utf-8")
 
@@ -216,6 +213,35 @@ def test_refresh_uses_saved_repo_root_when_no_marker(
     assert seen_roots == [repo.resolve()]
 
 
+def test_refresh_warns_when_graph_path_differs_from_rebuild_target(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    src = _init_git_repo(repo)
+    custom_out = tmp_path / "custom_out"
+    custom_out.mkdir()
+    gp = custom_out / "graph.json"
+
+    G = nx.DiGraph()
+    G.add_node("n1", label="greet", source_file="app.py", file_type="code")
+    assert to_json(G, {0: ["n1"]}, str(gp), force=True)
+    from graphify.freshness import write_freshness_key
+    write_freshness_key(gp, repo_root=repo)
+
+    src.write_text("def greet():\n    return 'changed'\n", encoding="utf-8")
+
+    called: list[Path] = []
+    import graphify.watch as watch_mod
+    monkeypatch.setattr(watch_mod, "_rebuild_code", lambda p, **kw: called.append(p) or True)
+    handle_read_freshness(gp, refresh=True)
+    captured = capsys.readouterr()
+    assert called == []
+    assert "--refresh only updates" in captured.err
+
+
 def test_git_timeout_warns_unavailable_on_stderr(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -229,7 +255,7 @@ def test_git_timeout_warns_unavailable_on_stderr(
 
     def _timeout_on_diff(args: list[str], cwd: Path):
         if args and args[0] == "diff":
-            return None, b""
+            return None, b"", b""
         return real_run_git(args, cwd)
 
     monkeypatch.setattr(freshness_mod, "_run_git", _timeout_on_diff)
@@ -307,6 +333,9 @@ def test_export_warns_on_freshness_write_failure(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     _init_git_repo(tmp_path)
+    gp = _build_sample_graph(tmp_path)
+    assert (gp.parent / FRESHNESS_FILENAME).is_file()
+
     import graphify.freshness as freshness_mod
     monkeypatch.setattr(
         freshness_mod,
@@ -316,3 +345,46 @@ def test_export_warns_on_freshness_write_failure(
     _build_sample_graph(tmp_path)
     captured = capsys.readouterr()
     assert "failed to write freshness key" in captured.err
+    assert not (gp.parent / FRESHNESS_FILENAME).exists()
+
+
+def test_dubious_ownership_warns_unavailable_instead_of_clean(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    _init_git_repo(tmp_path)
+    gp = _build_sample_graph(tmp_path)
+
+    import graphify.freshness as freshness_mod
+    monkeypatch.setattr(
+        freshness_mod,
+        "_run_git",
+        lambda _args, cwd=None: (128, b"", b"fatal: detected dubious ownership in repository"),
+    )
+    handle_read_freshness(gp, refresh=False)
+    captured = capsys.readouterr()
+    assert "unable to verify code drift" in captured.err
+    assert "dubious ownership" in captured.err
+
+
+def test_same_size_same_mtime_untracked_edit_detected(tmp_path: Path) -> None:
+    import os
+    _init_git_repo(tmp_path)
+    extra = tmp_path / "extra.py"
+    extra.write_text("val = 111\n", encoding="utf-8")
+    st_before = os.stat(extra)
+    gp = _build_sample_graph(tmp_path)
+    assert check_code_drift(gp) == (False, None)
+
+    extra.write_text("val = 222\n", encoding="utf-8")
+    os.utime(extra, ns=(st_before.st_atime_ns, st_before.st_mtime_ns))
+    drifted, reason = check_code_drift(gp)
+    assert drifted is True
+    assert reason is not None and "untracked files changed" in reason
+
+
+def test_git_timeout_is_configurable_via_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    from graphify.freshness import _git_timeout_seconds
+    monkeypatch.setenv("GRAPHIFY_GIT_TIMEOUT", "30")
+    assert _git_timeout_seconds() == 30.0

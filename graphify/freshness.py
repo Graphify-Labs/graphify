@@ -9,28 +9,41 @@ import subprocess
 import sys
 from pathlib import Path
 
-from graphify.paths import write_json_atomic
+from graphify.paths import GRAPHIFY_OUT, write_json_atomic
 
 FRESHNESS_FILENAME = ".graphify_freshness.json"
-_GIT_TIMEOUT_SECONDS = 5
+_DEFAULT_GIT_TIMEOUT_SECONDS = 15
+_MAX_UNTRACKED_HASH_BYTES = 1024 * 1024  # 1 MiB cap per untracked file
 
 
-def _run_git(args: list[str], cwd: Path) -> tuple[int | None, bytes]:
-    """Run a git command safely without shell interpolation, returning ``(returncode, stdout)``.
+def _git_timeout_seconds() -> float:
+    raw = os.environ.get("GRAPHIFY_GIT_TIMEOUT", "").strip()
+    if raw:
+        try:
+            val = float(raw)
+            if val > 0:
+                return val
+        except ValueError:
+            pass
+    return float(_DEFAULT_GIT_TIMEOUT_SECONDS)
 
-    ``returncode`` is ``None`` when git cannot be executed or times out.
+
+def _run_git(args: list[str], cwd: Path) -> tuple[int | None, bytes, bytes]:
+    """Run a git command safely without shell interpolation, returning ``(rc, stdout, stderr)``.
+
+    ``rc`` is ``None`` when git cannot be executed or times out.
     """
     try:
         res = subprocess.run(
             ["git", *args],
             cwd=str(cwd),
             capture_output=True,
-            timeout=_GIT_TIMEOUT_SECONDS,
+            timeout=_git_timeout_seconds(),
             check=False,
         )
     except (OSError, subprocess.SubprocessError):
-        return None, b""
-    return res.returncode, res.stdout
+        return None, b"", b""
+    return res.returncode, res.stdout, res.stderr
 
 
 def _resolve_repo_root(graph_path: Path, repo_root: Path | None = None) -> Path | None:
@@ -48,8 +61,11 @@ def _resolve_repo_root(graph_path: Path, repo_root: Path | None = None) -> Path 
                     return candidate.resolve()
         except OSError:
             pass
-    # Standard layout is <repo>/graphify-out/graph.json.
-    if out_dir.name == "graphify-out" and out_dir.parent.exists():
+    configured_out = Path(GRAPHIFY_OUT)
+    if (
+        out_dir.name == "graphify-out"
+        or (not configured_out.is_absolute() and out_dir.name == configured_out.name)
+    ) and out_dir.parent.exists():
         return out_dir.parent.resolve()
     return out_dir if out_dir.exists() else None
 
@@ -76,7 +92,7 @@ def _exclude_pathspecs(
 
 
 def _hash_untracked_files(git_root: Path, raw_paths: list[bytes]) -> str:
-    """Compute a deterministic SHA-256 digest over untracked file names and stat metadata."""
+    """Hash untracked file names and contents (up to size cap, falling back to stat)."""
     digest = hashlib.sha256()
     for raw_path in sorted(raw_paths):
         digest.update(raw_path)
@@ -84,7 +100,13 @@ def _hash_untracked_files(git_root: Path, raw_paths: list[bytes]) -> str:
         file_path = git_root / os.fsdecode(raw_path)
         try:
             st = os.stat(file_path)
-            digest.update(f"{st.st_size}:{st.st_mtime_ns}".encode("ascii"))
+            digest.update(f"{st.st_size}:".encode("ascii"))
+            if st.st_size <= _MAX_UNTRACKED_HASH_BYTES and os.path.isfile(file_path):
+                with open(file_path, "rb") as fh:
+                    while chunk := fh.read(65536):
+                        digest.update(chunk)
+            else:
+                digest.update(f"stat:{st.st_mtime_ns}".encode("ascii"))
         except OSError:
             digest.update(b"<missing>")
         digest.update(b"\0")
@@ -101,35 +123,38 @@ def _compute_git_freshness_state(
 
     ``status`` is one of ``"ok"``, ``"not_git"``, or ``"unavailable"``.
     """
-    rc, top_bytes = _run_git(["rev-parse", "--show-toplevel"], cwd=repo_root)
+    rc, top_bytes, top_err = _run_git(["rev-parse", "--show-toplevel"], cwd=repo_root)
     if rc is None:
         return "unavailable", None, "git command failed or timed out"
     if rc != 0:
-        return "not_git", None, None
+        err_text = top_err.decode("utf-8", errors="replace").strip()
+        if "not a git repository" in err_text.lower():
+            return "not_git", None, None
+        return "unavailable", None, err_text or f"git rev-parse exited {rc}"
     git_root = Path(os.fsdecode(top_bytes).strip()).resolve()
     if not git_root.exists():
         return "not_git", None, None
 
-    head_rc, head_bytes = _run_git(["rev-parse", "--verify", "HEAD"], cwd=git_root)
+    head_rc, head_bytes, _ = _run_git(["rev-parse", "--verify", "HEAD"], cwd=git_root)
     if head_rc is None:
         return "unavailable", None, "git rev-parse HEAD timed out or failed"
     head = head_bytes.decode("utf-8", errors="replace").strip() if head_rc == 0 else ""
 
     excludes = _exclude_pathspecs(git_root, graph_out_dir, graph_filename=graph_filename)
     if head:
-        diff_rc, diff_bytes = _run_git(["diff", "HEAD", "--", ".", *excludes], cwd=git_root)
+        diff_rc, diff_bytes, _ = _run_git(["diff", "HEAD", "--", ".", *excludes], cwd=git_root)
         if diff_rc != 0:
             return "unavailable", None, "git diff HEAD timed out or failed"
         diff_hash = hashlib.sha256(diff_bytes).hexdigest()
     else:
         # Unborn HEAD (fresh `git init` with no commits yet): hash both staged and unstaged diffs.
-        cached_rc, cached_bytes = _run_git(["diff", "--cached", "--", ".", *excludes], cwd=git_root)
-        work_rc, work_bytes = _run_git(["diff", "--", ".", *excludes], cwd=git_root)
+        cached_rc, cached_bytes, _ = _run_git(["diff", "--cached", "--", ".", *excludes], cwd=git_root)
+        work_rc, work_bytes, _ = _run_git(["diff", "--", ".", *excludes], cwd=git_root)
         if cached_rc != 0 or work_rc != 0:
             return "unavailable", None, "git diff timed out or failed"
         diff_hash = hashlib.sha256(cached_bytes + b"\0" + work_bytes).hexdigest()
 
-    ut_rc, untracked_bytes = _run_git(
+    ut_rc, untracked_bytes, _ = _run_git(
         ["ls-files", "--others", "--exclude-standard", "-z", "--", ".", *excludes],
         cwd=git_root,
     )
@@ -180,6 +205,22 @@ def write_freshness_key(graph_path: Path, repo_root: Path | None = None) -> None
         return
     key["repo_root"] = str(root)
     write_json_atomic(gp.parent / FRESHNESS_FILENAME, key, ensure_ascii=False)
+
+
+def persist_freshness_key(graph_path: Path, repo_root: Path | None = None) -> None:
+    """Write the freshness key or invalidate any stale sidecar on failure."""
+    gp = graph_path.resolve()
+    try:
+        write_freshness_key(gp, repo_root=repo_root)
+    except Exception as exc:
+        try:
+            (gp.parent / FRESHNESS_FILENAME).unlink(missing_ok=True)
+        except OSError:
+            pass
+        print(
+            f"warning: failed to write freshness key for {graph_path}: {exc}",
+            file=sys.stderr,
+        )
 
 
 def _check_code_drift_detailed(graph_path: Path) -> tuple[str, str | None, Path | None]:
@@ -233,6 +274,12 @@ def check_code_drift(graph_path: Path) -> tuple[bool, str | None]:
     return (status == "drifted"), (reason if status == "drifted" else None)
 
 
+def _expected_rebuild_graph_path(rebuild_root: Path) -> Path:
+    configured = Path(GRAPHIFY_OUT)
+    out_dir = configured if configured.is_absolute() else (rebuild_root / configured)
+    return (out_dir / "graph.json").resolve()
+
+
 def handle_read_freshness(graph_path: Path, *, refresh: bool = False) -> None:
     """Warn on stderr or run an incremental code-only rebuild when code has drifted."""
     status, reason, root = _check_code_drift_detailed(graph_path)
@@ -248,6 +295,14 @@ def handle_read_freshness(graph_path: Path, *, refresh: bool = False) -> None:
     if refresh:
         rebuild_root = root if root is not None else _resolve_repo_root(graph_path)
         if rebuild_root is not None:
+            expected_gp = _expected_rebuild_graph_path(rebuild_root)
+            if expected_gp != graph_path.resolve():
+                print(
+                    f"warning: --refresh only updates {expected_gp}, not {graph_path.resolve()}; "
+                    "existing graph may be stale",
+                    file=sys.stderr,
+                )
+                return
             from graphify.watch import _rebuild_code
 
             ok = _rebuild_code(

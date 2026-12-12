@@ -638,14 +638,8 @@ def to_json(G: nx.Graph, communities: dict[int, list[str]], output_path: str, *,
     _write_graph_json_atomic(output_path, data)
     out_p = Path(output_path)
     if not out_p.name.startswith("."):
-        try:
-            from graphify.freshness import write_freshness_key
-            write_freshness_key(out_p)
-        except Exception as exc:
-            print(
-                f"warning: failed to write freshness key for {output_path}: {exc}",
-                file=sys.stderr,
-            )
+        from graphify.freshness import persist_freshness_key
+        persist_freshness_key(out_p)
     return True
 
 
