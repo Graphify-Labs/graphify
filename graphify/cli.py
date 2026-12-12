@@ -2884,13 +2884,15 @@ def dispatch_command(cmd: str) -> None:
                 # can never continue on to the file that defines it, and a
                 # file-to-file dependency routed through a shared symbol finds
                 # no path at all even though both halves of the route exist
-                # (#3878). Add the implied reverse hop for traversal only — the
-                # printed segment still recovers the real stored `contains`
+                # (#3878). A `reverse_call` stamp on a kept call edge marks a
+                # mutual call whose other direction the undirected build
+                # dropped (#5944). Add both implied reverse hops for traversal
+                # only -- the printed segment still recovers the real stored
                 # edge and its true direction from G, same as any other hop.
                 _dg.add_edges_from(sorted(
                     (d.get("_tgt", v), d.get("_src", u))
                     for u, v, d in G.edges(data=True)
-                    if d.get("relation") == "contains"
+                    if d.get("relation") == "contains" or d.get("reverse_call")
                 ))
                 path_nodes, _n_routes, _routes_capped = _weakest_shortest_path(
                     _dg, G, src_nid, tgt_nid)
@@ -2925,7 +2927,14 @@ def dispatch_command(cmd: str) -> None:
             for a, b in ((u, v), (v, u)):
                 if G.has_edge(a, b):
                     for d in edge_datas(G, a, b):
-                        (fwd if d.get("_src", a) == u else bwd).append(d)
+                        # A reverse_call stamp means the dropped mutual-call
+                        # leg really runs along the traversed hop (#5944), so
+                        # it renders forward; a plain backward walk over a
+                        # stored edge keeps the backward arrow.
+                        if d.get("_src", a) == u or d.get("reverse_call"):
+                            fwd.append(d)
+                        else:
+                            bwd.append(d)
             datas = fwd or bwd
             hop_datas.append(datas)
             forward = bool(fwd)
