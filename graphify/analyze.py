@@ -138,9 +138,18 @@ def god_nodes(G: nx.Graph, top_n: int = 10,
     degree = dict(G.degree())
     hub_threshold: float | None = None
     if exclude_hubs_percentile is not None:
+        if (
+            isinstance(exclude_hubs_percentile, bool)
+            or not math.isfinite(exclude_hubs_percentile)
+            or exclude_hubs_percentile < 0
+            or exclude_hubs_percentile > 100
+        ):
+            raise ValueError(
+                f"exclude_hubs_percentile must be between 0 and 100, got {exclude_hubs_percentile!r}"
+            )
         degrees = sorted(degree.values())
         if degrees:
-            idx = max(0, int(len(degrees) * exclude_hubs_percentile / 100) - 1)
+            idx = min(len(degrees) - 1, max(0, int(len(degrees) * exclude_hubs_percentile / 100) - 1))
             hub_threshold = degrees[idx]
     sorted_nodes = sorted(degree.items(), key=lambda x: x[1], reverse=True)
     result = []

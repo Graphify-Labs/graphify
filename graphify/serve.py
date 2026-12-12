@@ -3825,6 +3825,8 @@ def _build_server(graph_path: str):
                 return "error: exclude_hubs_percentile must be a number"
             if not math.isfinite(pct_val):
                 return "error: exclude_hubs_percentile must be a finite number"
+            if pct_val < 0 or pct_val > 100:
+                return "error: exclude_hubs_percentile must be between 0 and 100"
         top_n, err = _safe_int_arg(arguments, "top_n", 10, min_val=0)
         if err is not None:
             return err

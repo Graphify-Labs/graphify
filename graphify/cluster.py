@@ -613,9 +613,18 @@ def cluster(
     # Compute hub exclusion set before removing anything so degree is based on full graph
     hub_nodes: set[str] = set()
     if exclude_hubs_percentile is not None:
+        if (
+            isinstance(exclude_hubs_percentile, bool)
+            or not math.isfinite(exclude_hubs_percentile)
+            or exclude_hubs_percentile < 0
+            or exclude_hubs_percentile > 100
+        ):
+            raise ValueError(
+                f"exclude_hubs_percentile must be between 0 and 100, got {exclude_hubs_percentile!r}"
+            )
         degrees = sorted(d for _, d in G.degree())
         if degrees:
-            idx = max(0, int(len(degrees) * exclude_hubs_percentile / 100) - 1)
+            idx = min(len(degrees) - 1, max(0, int(len(degrees) * exclude_hubs_percentile / 100) - 1))
             threshold = degrees[idx]
             hub_nodes = {n for n, d in G.degree() if d > threshold}
 

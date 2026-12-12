@@ -210,3 +210,9 @@ def test_mcp_tools_reject_malformed_numeric_arguments(mcp):
     assert "error: exclude_hubs_percentile must be a number" in _call(
         client, headers, "god_nodes", {"exclude_hubs_percentile": "bad"}, 7
     )
+    assert "error: exclude_hubs_percentile must be between 0 and 100" in _call(
+        client, headers, "god_nodes", {"exclude_hubs_percentile": 150}, 8
+    )
+    assert "error: exclude_hubs_percentile must be between 0 and 100" in _call(
+        client, headers, "god_nodes", {"exclude_hubs_percentile": -1}, 9
+    )
