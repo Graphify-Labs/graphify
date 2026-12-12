@@ -5055,14 +5055,35 @@ def _swift_in_switch_context(node) -> bool:
     return False
 
 
+def _swift_misread_modifier_parent(node) -> bool:
+    """True when ``node``'s parent marks a modifier the grammar misread.
+
+    The tree-sitter 0.25 runtime leaves the misread modifier as a direct child
+    of an ERROR node. The 0.26+ runtime recovers the same input differently: it
+    keeps the switch_statement and parses the modifier into the ``modifiers``
+    of a broken switch_entry that also holds the ERROR.
+    """
+    parent = node.parent
+    if parent is None:
+        return False
+    if parent.type == "ERROR":
+        return True
+    entry = parent.parent
+    return (
+        parent.type == "modifiers"
+        and entry is not None
+        and entry.type == "switch_entry"
+        and entry.has_error
+    )
+
+
 def _swift_switch_modifier_ranges(root, source: bytes) -> list[tuple[int, int]]:
-    """Byte ranges of modifier tokens misread as declarations under ERROR nodes."""
+    """Byte ranges of modifier tokens misread as declarations in a broken parse."""
     ranges: list[tuple[int, int]] = []
 
     def walk(node) -> None:
         if (
-            node.parent is not None
-            and node.parent.type == "ERROR"
+            _swift_misread_modifier_parent(node)
             and (node.type.endswith("_modifier") or node.type in _SWIFT_ERROR_MODIFIER_TYPES)
             and _swift_in_switch_context(node)
         ):
