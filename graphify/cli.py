@@ -2232,7 +2232,12 @@ def dispatch_command(cmd: str) -> None:
         if len(sys.argv) == 3 and sys.argv[2] in ("--help", "-h"):
             print(_query_usage)
             return
-        from graphify.serve import _QUERY_NO_MATCH, _is_ambiguity_refusal, _query_graph_text
+        from graphify.serve import (
+            _QUERY_NO_MATCH,
+            _is_ambiguity_refusal,
+            _query_graph_text,
+            _temporal_handoff_note,
+        )
         from graphify.security import sanitize_label
         from networkx.readwrite import json_graph
         from graphify import querylog
@@ -2438,7 +2443,7 @@ def dispatch_command(cmd: str) -> None:
             demote_docs=effective_demote_docs,
         )
         _touch_query_stamp(gp)
-        print(_result)
+        print(_result + _temporal_handoff_note(question))
         if _is_ambiguity_refusal(_result):
             sys.exit(EXIT_AMBIGUOUS)
         if _result == _QUERY_NO_MATCH or _result.startswith("No unique node match for --seed:"):
@@ -3366,6 +3371,7 @@ def dispatch_command(cmd: str) -> None:
         )
         from graphify.report import generate
         from graphify.export import to_json, to_html
+        from graphify.session_weights import weight_god_nodes
 
         stages = _StageTimer(co_timing)
         print("Loading existing graph...")
@@ -3407,7 +3413,7 @@ def dispatch_command(cmd: str) -> None:
             communities = remap_communities_to_previous(communities, previous_node_community)
         stages.mark("cluster")
         cohesion = score_all(G, communities)
-        gods = god_nodes(G, exclude_hubs_percentile=co_exclude_hubs)
+        gods = weight_god_nodes(G, god_nodes(G, exclude_hubs_percentile=co_exclude_hubs), watch_path)
         surprises = surprising_connections(G, communities)
         stages.mark("analyze")
         # Where outputs (GRAPH_REPORT.md, re-clustered graph.json, labels,
@@ -6283,6 +6289,8 @@ def dispatch_command(cmd: str) -> None:
             gods = _god_nodes(G, exclude_hubs_percentile=cli_exclude_hubs)
         except Exception:
             gods = []
+        from graphify.session_weights import weight_god_nodes
+        gods = weight_god_nodes(G, gods, target)
         try:
             surprises = _surprising(G, communities)
         except Exception:

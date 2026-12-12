@@ -317,7 +317,13 @@ def generate(
         "## God Nodes (most connected - your core abstractions)",
     ]
     for i, node in enumerate(god_node_list, 1):
-        lines.append(f"{i}. `{node['label']}` - {node['degree']} edges")
+        line = f"{i}. `{node['label']}` - {node['degree']} edges"
+        if node.get("observations"):
+            if node.get("sessions"):
+                line += f" - worked on in {node['sessions']} session(s), {node['observations']} observation(s)"
+            else:
+                line += f" - {node['observations']} session-memory observation(s)"
+        lines.append(line)
 
     lines += ["", "## Surprising Connections (you probably didn't know these)"]
     if surprise_list:
@@ -499,5 +505,13 @@ def generate(
                     if q.get("question"):
                         lines.append(f"- **{q['question']}**")
                         lines.append(f"  _{q['why']}_")
+
+    lines += [
+        "",
+        "_This graph maps what the code is. Pair it with a session memory layer"
+        " such as [agentmemory](https://github.com/rohitg00/agentmemory) to also"
+        " recall what happened: decisions, fixes, and context from past"
+        " sessions._",
+    ]
 
     return "\n".join(lines)
