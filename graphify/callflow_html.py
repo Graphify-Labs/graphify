@@ -1253,17 +1253,25 @@ def generate_call_table_rows(
     if not nodes:
         return ""
 
-    # Build source/target lookup from edges
-    node_by_id = {n.get("id"): n for n in (all_nodes or nodes)}
+    index = _build_call_table_index(all_nodes or nodes, all_edges if all_edges is not None else section_edges)
+    return _render_call_table_rows(nodes, lang, index)
+
+
+def _build_call_table_index(nodes: list, edges: list) -> tuple[dict, dict, dict]:
+    node_by_id = {n.get("id"): n for n in nodes}
     callers = defaultdict(set)
     callees = defaultdict(set)
-    for e in (all_edges if all_edges is not None else section_edges):
+    for e in edges:
         src = e.get("source", "")
         tgt = e.get("target", "")
         if e.get("relation") in ("calls", "imports", "imports_from", "uses", "method", "indirect_call"):
             callers[tgt].add(src)
             callees[src].add(tgt)
+    return node_by_id, callers, callees
 
+
+def _render_call_table_rows(nodes: list, lang: str, index: tuple[dict, dict, dict]) -> str:
+    node_by_id, callers, callees = index
     rows = []
     for i, n in enumerate(nodes[:30], 1):  # cap at 30 rows
         nid = n.get("id", "")
@@ -1747,6 +1755,7 @@ def write_callflow_html(
     html.append("<hr>")
 
     # ── Per-section content ──
+    call_table_index = _build_call_table_index(nodes, edges)
     section_num = 1  # overview was #1
     for sec in sections:
         if sec["id"] == "overview":
@@ -1784,7 +1793,7 @@ def write_callflow_html(
   <th style="width:20%">{callee_header}</th>
   <th style="width:20%">{desc_header}</th>
 </tr>
-{generate_call_table_rows(sec_nodes, sec_edges, lang, edges, nodes)}
+{_render_call_table_rows(sec_nodes, lang, call_table_index)}
 </table>
 
 {generate_section_cards(sec, sec_nodes, sec_edges, lang)}
