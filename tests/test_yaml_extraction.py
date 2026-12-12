@@ -283,7 +283,8 @@ def test_github_workflow_run_steps_emit_script_edges(tmp_path):
         "    runs-on: ubuntu-latest\n"
         "    steps:\n"
         "      - run: bash scripts/check.sh\n"
-        "      - run: ./scripts/lint\n",
+        "      - run: ./scripts/lint\n"
+        "      - run: export X=$(./scripts/check.sh)\n",
     )
     _write(scripts / "check.sh", "#!/usr/bin/env bash\necho checked\n")
     _write(scripts / "lint", "#!/usr/bin/env bash\necho linted\n")
@@ -297,6 +298,7 @@ def test_github_workflow_run_steps_emit_script_edges(tmp_path):
     ]
     assert ("github_workflows_ci", "scripts_check_sh__entry", "L7") in calls, result["edges"]
     assert ("github_workflows_ci", "scripts_lint__entry", "L8") in calls, result["edges"]
+    assert ("github_workflows_ci", "scripts_check_sh__entry", "L9") in calls, result["edges"]
 
     graph = build_from_json(result, directed=True)
     for seed_id in ("scripts_check", "scripts_lint"):
