@@ -3091,6 +3091,227 @@ def _keep_unchanged_clustered_graph(
     return True
 
 
+_SKILL_INTERMEDIATE_NAMES: frozenset[str] = frozenset({
+    ".graphify_detect.json",
+    ".graphify_ast.json",
+    ".graphify_extract.json",
+    ".graphify_semantic.json",
+    ".graphify_semantic_new.json",
+    ".graphify_cached.json",
+    ".graphify_incremental.json",
+    ".graphify_chunks_plan.json",
+    ".graphify_analysis.json",
+    ".graphify_old.json",
+    ".graphify_transcripts.json",
+    ".graphify_uncached.txt",
+    ".graphify_partial.txt",
+})
+
+_INTERMEDIATE_PATH_KEYS: frozenset[str] = frozenset({
+    "source_file",
+    "root",
+    "path",
+    "file",
+    "file_path",
+    "files",
+    "all_files",
+    "new_files",
+    "deleted_files",
+    "unchanged",
+    "unclassified",
+    "chunks",
+    "transcripts",
+})
+
+_WIN_DRIVE_RE = re.compile(r"^[A-Za-z]:[/\\]")
+
+
+def _norm_abs_for_root_check(raw: str) -> tuple[str, bool]:
+    """Normalize an absolute path into ``(comparable_posix, is_windows_abs)``."""
+    if _WIN_DRIVE_RE.match(raw):
+        drive = raw[:2].lower()
+        rest = posixpath.normpath("/" + raw[2:].replace("\\", "/"))
+        if rest == "/":
+            return f"{drive}/", True
+        return f"{drive}{rest.lower()}", True
+    if raw.startswith("\\\\"):
+        stripped = raw.replace("\\", "/").lstrip("/")
+        norm = posixpath.normpath("/" + stripped).lower()
+        return f"//{norm.lstrip('/')}", True
+    return posixpath.normpath("/" + raw.replace("\\", "/").lstrip("/")), False
+
+
+def _is_foreign_abs_path(
+    raw: str, allowed_roots: tuple[tuple[str, bool], ...]
+) -> bool:
+    """Return True when ``raw`` is an absolute path outside ``allowed_roots``."""
+    s = raw.strip()
+    if not s or not is_absolute_any_platform(s):
+        return False
+    norm_s, is_win = _norm_abs_for_root_check(s)
+    for root_norm, root_is_win in allowed_roots:
+        if is_win != root_is_win:
+            continue
+        prefix = root_norm if root_norm.endswith("/") else root_norm + "/"
+        if norm_s == root_norm or norm_s.startswith(prefix):
+            return False
+    return True
+
+
+def _foreign_path_exists_on_host(raw: str) -> bool:
+    """Return True when a foreign absolute path exists on this host or cannot be checked here."""
+    s = raw.strip()
+    _, is_win = _norm_abs_for_root_check(s)
+    if is_win != (os.name == "nt"):
+        return True
+    try:
+        return Path(s).exists()
+    except OSError:
+        return True
+
+
+def _is_stale_foreign_abs_path(
+    raw: str, allowed_roots: tuple[tuple[str, bool], ...]
+) -> bool:
+    """Return True when ``raw`` is an absolute path outside ``allowed_roots`` that does not exist."""
+    if not _is_foreign_abs_path(raw, allowed_roots):
+        return False
+    return not _foreign_path_exists_on_host(raw)
+
+
+def _iter_intermediate_paths(obj: object, *, in_path_field: bool = False):
+    """Yield path-bearing string values from a parsed intermediate JSON object."""
+    if isinstance(obj, str):
+        if in_path_field:
+            yield obj
+        return
+    if isinstance(obj, list):
+        for item in obj:
+            yield from _iter_intermediate_paths(item, in_path_field=in_path_field)
+        return
+    if isinstance(obj, dict):
+        for key, value in obj.items():
+            if in_path_field:
+                if isinstance(key, str) and is_absolute_any_platform(key):
+                    yield key
+                # A bare string under a non-path key (a note, a hash) is not a path; containers still are.
+                if isinstance(value, str) and key not in _INTERMEDIATE_PATH_KEYS:
+                    continue
+                yield from _iter_intermediate_paths(value, in_path_field=True)
+            elif key in _INTERMEDIATE_PATH_KEYS:
+                yield from _iter_intermediate_paths(value, in_path_field=True)
+            else:
+                yield from _iter_intermediate_paths(value, in_path_field=False)
+
+
+def _intermediate_has_foreign_paths(
+    path: Path, allowed_roots: tuple[tuple[str, bool], ...]
+) -> bool:
+    """Return True if a skill intermediate file embeds missing absolute paths outside the scan root."""
+    try:
+        text = path.read_text(encoding="utf-8-sig")
+    except (OSError, UnicodeDecodeError):
+        return False
+    try:
+        data = json.loads(text)
+        # .graphify_transcripts.json is a bare top-level list of transcript paths.
+        bare_paths = path.name == ".graphify_transcripts.json" and isinstance(data, list)
+        return any(
+            _is_stale_foreign_abs_path(candidate, allowed_roots)
+            for candidate in _iter_intermediate_paths(data, in_path_field=bare_paths)
+        )
+    except (ValueError, TypeError, RecursionError):
+        return False
+
+
+def _drop_stale_txt_entries(
+    path: Path, allowed_roots: tuple[tuple[str, bool], ...]
+) -> bool:
+    """Drop missing out-of-root paths from a one-path-per-line scratch file; return True if it changed.
+
+    Valid entries (e.g. in-root retries in ``.graphify_partial.txt``) are kept,
+    and the file is removed only when no entries remain.
+    """
+    try:
+        text = path.read_text(encoding="utf-8-sig")
+    except (OSError, UnicodeDecodeError):
+        return False
+    lines = [line for line in text.splitlines() if line.strip()]
+    kept = [line for line in lines if not _is_stale_foreign_abs_path(line, allowed_roots)]
+    if len(kept) == len(lines):
+        return False
+    try:
+        if kept:
+            path.write_text("\n".join(kept) + "\n", encoding="utf-8")
+        else:
+            path.unlink(missing_ok=True)
+    except OSError:
+        return False
+    return True
+
+
+def _prune_stale_intermediates(
+    out: Path, watch_root: Path, *, watch_path: Path | None = None
+) -> list[str]:
+    """Remove leftover skill-workflow scratch files whose absolute paths point to missing files outside ``watch_root`` (#2330).
+
+    Skill runs write temporary intermediates (``.graphify_detect.json``,
+    ``.graphify_uncached.txt``, etc.) into ``graphify-out/`` and only delete
+    them in Step 9. If a run is interrupted or ``graphify-out/`` is committed
+    and moved/cloned to another path, those files keep stale absolute paths
+    from the previous checkout across CLI ``graphify update`` runs.
+
+    Only known scratch files containing at least one missing absolute path
+    outside the current scan root and output directory are removed (one-path-
+    per-line ``.txt`` files only lose those entries); relative
+    paths, valid in-root scratch files, existing out-of-root paths (e.g.
+    external transcripts from an active skill run), symlinks, and persistent
+    outputs (``graph.json``, ``manifest.json``, ``.graphify_labels.json``,
+    ``.graphify_root``) are left untouched.
+    """
+    if not out.is_dir():
+        return []
+    roots_raw: list[str] = [str(watch_root)]
+    for extra in (watch_path, out):
+        if extra is None:
+            continue
+        for root_candidate in (extra.resolve(), extra.absolute()):
+            root_str = str(root_candidate)
+            if root_str not in roots_raw:
+                roots_raw.append(root_str)
+    allowed_roots = tuple(_norm_abs_for_root_check(r) for r in roots_raw)
+
+    pruned: list[str] = []
+    try:
+        entries = list(os.scandir(out))
+    except OSError:
+        return []
+    for entry in entries:
+        name = entry.name
+        if not (
+            name in _SKILL_INTERMEDIATE_NAMES
+            or (name.startswith(".graphify_chunk_") and name.endswith(".json"))
+        ):
+            continue
+        try:
+            if not entry.is_file(follow_symlinks=False):
+                continue
+        except OSError:
+            continue
+        candidate = Path(entry.path)
+        if candidate.suffix == ".txt":
+            if _drop_stale_txt_entries(candidate, allowed_roots):
+                pruned.append(name)
+        elif _intermediate_has_foreign_paths(candidate, allowed_roots):
+            try:
+                candidate.unlink(missing_ok=True)
+                pruned.append(name)
+            except OSError:
+                pass
+    pruned.sort()
+    return pruned
+
+
 def _rebuild_code(
     watch_path: Path,
     *,
@@ -3313,6 +3534,14 @@ def _rebuild_code_inner(
             return ok
 
     watch_root = watch_path.resolve()
+    pruned_intermediates = _prune_stale_intermediates(
+        out, watch_root, watch_path=watch_path
+    )
+    if pruned_intermediates:
+        print(
+            f"[graphify watch] Pruned {len(pruned_intermediates)} stale intermediate "
+            f"file(s) from moved root: {', '.join(pruned_intermediates)}"
+        )
     # project_root stays CWD-anchored for a relative invocation on purpose: the
     # persisted graph rehomes source_file across invocation styles against it
     # (tests/test_watch.py:1389, :1428). The manifest is a different artifact
