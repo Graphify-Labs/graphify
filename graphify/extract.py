@@ -5335,13 +5335,16 @@ _LANGUAGE_BUILTIN_BASE_CLASSES_CI: dict[str, frozenset[str]] = {
 }
 
 
+_STUB_LABEL_KEY_RE = re.compile(r"[^a-zA-Z0-9_]+")
+
+
 def _node_label_key(node: dict, fold: bool = False) -> str:
     label = str(node.get("label", "")).strip()
     # Keep underscores: they are significant identifier characters, so a private
     # `_Response` must not share a key with an external `Response` and absorb its
     # reference during stub rewiring (#4269). Only drop call/generic punctuation
     # (`()`, `<>`, `.`, whitespace) so `Foo()` and `Foo` still match.
-    key = re.sub(r"[^a-zA-Z0-9_]+", "", label)
+    key = _STUB_LABEL_KEY_RE.sub("", label)
     return key.lower() if fold else key
 
 
@@ -5918,6 +5921,9 @@ def _rewire_unique_stub_nodes(
         roots = stub.get("_rust_use_roots") or []
         return "crate" in roots or bool(set(roots) & workspace_crates)
 
+    if not remap and not file_remap:
+        return
+
     # A Rust stub bound by its label alone is a guess: no `use` that names a corpus
     # crate vouches for it (#4699).
     rust_by_name_only = {
@@ -5927,24 +5933,26 @@ def _rewire_unique_stub_nodes(
     } - {edge.get("target") for edge in edges if edge.get("_rust_use_name")}
 
     for edge in edges:
-        is_csharp_scoped_edge = (
-            _is_dotnet_source_file(str(edge.get("source_file", "")))
-            and edge.get("relation") in csharp_scoped_relations
-        )
         source = edge.get("source")
-        if source in remap:
-            remapped_source = remap[str(source)]
-            if not (
-                is_csharp_scoped_edge
-                and _is_cs_file(str(by_id.get(remapped_source, {}).get("source_file", "")))
-            ) and not _cross_language_candidate(edge, remapped_source):
-                edge["source"] = remapped_source
         target = edge.get("target")
+        remapped_source = remap.get(str(source)) if source in remap else None
         own_key = (str(target), str(edge.get("source_file", "")))
         if own_key in file_remap:
             remapped_target = file_remap[own_key]  # None: this file's stub found no match
         else:
             remapped_target = remap.get(str(target))
+        if remapped_source is None and remapped_target is None:
+            continue
+        is_csharp_scoped_edge = (
+            edge.get("relation") in csharp_scoped_relations
+            and _is_dotnet_source_file(str(edge.get("source_file", "")))
+        )
+        if remapped_source is not None:
+            if not (
+                is_csharp_scoped_edge
+                and _is_cs_file(str(by_id.get(remapped_source, {}).get("source_file", "")))
+            ) and not _cross_language_candidate(edge, remapped_source):
+                edge["source"] = remapped_source
         if remapped_target is not None:
             if not (
                 is_csharp_scoped_edge
