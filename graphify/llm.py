@@ -13,8 +13,8 @@ import shlex
 import subprocess
 import sys
 import time
-from collections.abc import Callable, Iterator
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from collections.abc import Callable, Iterator, Sequence
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, as_completed, wait
 from dataclasses import dataclass, replace
 from pathlib import Path
 
@@ -2219,7 +2219,7 @@ def _call_bedrock(model: str, user_message: str, max_tokens: int = 8192, *, deep
 
 
 def extract_files_direct(
-    files: list[Path],
+    files: Sequence[Path | FileSlice],
     backend: str | None = None,
     api_key: str | None = None,
     model: str | None = None,
@@ -2597,8 +2597,34 @@ def _strip_partial_markers(result: dict) -> None:
                 item.pop("_partial", None)
 
 
-def _extract_with_adaptive_retry(
-    chunk: list[Path],
+@dataclass(frozen=True)
+class _SplitDecision:
+    """Two child chunks produced when an adaptive-retry attempt bisects a chunk."""
+
+    left: list[Path | FileSlice]
+    right: list[Path | FileSlice]
+    model: str | None
+
+
+def _combine_split_results(left: dict, right: dict, model: str | None) -> dict:
+    """Merge the left and right child results of a bisected chunk in deterministic order."""
+    return {
+        "nodes": left.get("nodes", []) + right.get("nodes", []),
+        "edges": left.get("edges", []) + right.get("edges", []),
+        "hyperedges": left.get("hyperedges", []) + right.get("hyperedges", []),
+        "input_tokens": left.get("input_tokens", 0) + right.get("input_tokens", 0),
+        "output_tokens": left.get("output_tokens", 0) + right.get("output_tokens", 0),
+        "model": model,
+        # Both halves either succeeded or have already surfaced their own
+        # truncation warning; the merged result is no longer truncated as a
+        # logical unit.
+        "finish_reason": "stop",
+        "_partial_files": _merged_partial_files(left, right),
+    }
+
+
+def _extract_chunk_attempt(
+    chunk: Sequence[Path | FileSlice],
     backend: str,
     api_key: str | None,
     model: str | None,
@@ -2607,68 +2633,15 @@ def _extract_with_adaptive_retry(
     _depth: int = 0,
     *,
     deep_mode: bool = False,
-) -> dict:
-    """Extract a chunk; if the response is truncated (`finish_reason="length"`),
-    the API rejects the prompt as too large for the model's context window, or
-    the call times out, split the chunk in half and recurse.
+) -> tuple[dict | None, _SplitDecision | None]:
+    """Run one adaptive-retry attempt for ``chunk`` at ``_depth``.
 
-    Four signals drive the retry, all funnelled through the same code:
-
-    - `finish_reason == "length"` — the model accepted the input but ran out of
-      `max_completion_tokens` mid-output. The truncated JSON is unparseable, so
-      we discard it and re-extract on smaller inputs that produce shorter
-      outputs.
-
-    - context-window-exceeded API errors — the model rejected the input
-      outright (HTTP 400 from LM Studio, llama.cpp, vLLM, OpenAI, etc.).
-      Without a retry the whole chunk would fail with no output. Splitting in
-      half is the same recovery as for the `length` case and works for the
-      same reason.
-
-    - hollow successful responses — the model returned HTTP 200 with empty,
-      null, or unparseable content (typical of a local Ollama under load).
-      These do NOT bisect: a hollow response is a backend problem, not a size
-      problem, and both halves come back hollow from the same backend, so
-      bisection cannot converge and costs `2**max_depth` billed calls (#2880).
-      The *same* chunk is retried with backoff instead, and the chunk fails
-      loudly if it is still hollow.
-
-    - recognized timeout exceptions — dense chunks can take long enough to hit
-      `GRAPHIFY_API_TIMEOUT` before returning output. For `claude-cli`,
-      `subprocess.TimeoutExpired` is raised; for SDK backends, concrete timeout
-      classes (e.g. `openai.APITimeoutError`, `anthropic.APITimeoutError`,
-      `botocore.exceptions.ReadTimeoutError` / `ConnectTimeoutError`) are raised.
-      Adaptive bisection splits the chunk so smaller pieces finish within the timeout.
-
-    Recursion is capped at `max_depth` to bound worst-case cost. A chunk of N
-    files can split into up to 2**max_depth pieces — at depth=3 that's 8x. If
-    still failing at the cap, we surface the (likely empty) result with a
-    warning rather than infinite-loop.
-
-    A single-file chunk that overflows is recoverable only when it's a slice of
-    a splittable document: the slice is bisected and retried (#1369). A whole
-    non-splittable file (e.g. one huge code file) can't be made smaller than
-    itself, so we return what we got and warn.
+    Returns ``(result, None)`` when the attempt reached a terminal outcome
+    (success, hollow give-up, or unsplittable/max-depth partial result), or
+    ``(None, _SplitDecision(...))`` when the chunk should be bisected into two
+    sub-chunks at ``_depth + 1``. Unrecognized exceptions propagate unchanged.
     """
-    def _merge_two(left_units, right_units) -> dict:
-        left = _extract_with_adaptive_retry(
-            left_units, backend, api_key, model, root, max_depth, _depth + 1, deep_mode=deep_mode
-        )
-        right = _extract_with_adaptive_retry(
-            right_units, backend, api_key, model, root, max_depth, _depth + 1, deep_mode=deep_mode
-        )
-        return {
-            "nodes": left.get("nodes", []) + right.get("nodes", []),
-            "edges": left.get("edges", []) + right.get("edges", []),
-            "hyperedges": left.get("hyperedges", []) + right.get("hyperedges", []),
-            "input_tokens": left.get("input_tokens", 0) + right.get("input_tokens", 0),
-            "output_tokens": left.get("output_tokens", 0) + right.get("output_tokens", 0),
-            "model": model,
-            "finish_reason": "stop",
-            "_partial_files": _merged_partial_files(left, right),
-        }
-
-    def _split_lone_slice() -> "tuple[FileSlice, FileSlice] | None":
+    def _split_lone_slice() -> tuple[FileSlice, FileSlice] | None:
         # When a single-unit chunk is a slice (or an eligible splittable text file
         # below the char cap), bisect the slice so we can retry on a smaller
         # range rather than give up (#1369, #5072).
@@ -2720,7 +2693,7 @@ def _extract_with_adaptive_retry(
                     f"depth {_depth}; splitting the slice and retrying",
                     file=sys.stderr,
                 )
-                return _merge_two([halves[0]], [halves[1]])
+                return None, _SplitDecision([halves[0]], [halves[1]], model)
             fail_desc = "timed out" if is_timeout else "exceeds model context"
             print(
                 f"[graphify] single-file chunk {unit_path(chunk[0])} {fail_desc} "
@@ -2729,8 +2702,10 @@ def _extract_with_adaptive_retry(
             )
             # Mark the chunk's files partial (as the hollow give-up path does), so a
             # parent whose other slices succeeded is not cached as complete (#5099).
-            return {"nodes": [], "edges": [], "hyperedges": [], "input_tokens": 0, "output_tokens": 0,
-                    "model": model, "finish_reason": "stop", "_partial_files": _chunk_partial_files(chunk)}
+            return {
+                "nodes": [], "edges": [], "hyperedges": [], "input_tokens": 0, "output_tokens": 0,
+                "model": model, "finish_reason": "stop", "_partial_files": _chunk_partial_files(chunk),
+            }, None
         if _depth >= max_depth:
             persist_desc = "still times out" if is_timeout else "still overflows context"
             print(
@@ -2738,30 +2713,17 @@ def _extract_with_adaptive_retry(
                 f"recursion depth {_depth} (max {max_depth}) — dropping",
                 file=sys.stderr,
             )
-            return {"nodes": [], "edges": [], "hyperedges": [], "input_tokens": 0, "output_tokens": 0,
-                    "model": model, "finish_reason": "stop", "_partial_files": _chunk_partial_files(chunk)}
+            return {
+                "nodes": [], "edges": [], "hyperedges": [], "input_tokens": 0, "output_tokens": 0,
+                "model": model, "finish_reason": "stop", "_partial_files": _chunk_partial_files(chunk),
+            }, None
         print(
             f"[graphify] chunk of {len(chunk)} {reason} at depth "
             f"{_depth} ({type(exc).__name__}); splitting in half and retrying",
             file=sys.stderr,
         )
         mid = len(chunk) // 2
-        left = _extract_with_adaptive_retry(
-            chunk[:mid], backend, api_key, model, root, max_depth, _depth + 1, deep_mode=deep_mode
-        )
-        right = _extract_with_adaptive_retry(
-            chunk[mid:], backend, api_key, model, root, max_depth, _depth + 1, deep_mode=deep_mode
-        )
-        return {
-            "nodes": left.get("nodes", []) + right.get("nodes", []),
-            "edges": left.get("edges", []) + right.get("edges", []),
-            "hyperedges": left.get("hyperedges", []) + right.get("hyperedges", []),
-            "input_tokens": left.get("input_tokens", 0) + right.get("input_tokens", 0),
-            "output_tokens": left.get("output_tokens", 0) + right.get("output_tokens", 0),
-            "model": model,
-            "finish_reason": "stop",
-            "_partial_files": _merged_partial_files(left, right),
-        }
+        return None, _SplitDecision(list(chunk[:mid]), list(chunk[mid:]), model)
 
     if result.get("finish_reason") == "hollow":
         # Still hollow after every retry. Fail the chunk loudly rather than
@@ -2782,10 +2744,10 @@ def _extract_with_adaptive_retry(
             set(_chunk_partial_files(chunk)) | set(result.get("_partial_files", []) or [])
         )
         result["finish_reason"] = "stop"
-        return result
+        return result, None
 
     if result.get("finish_reason") != "length":
-        return result
+        return result, None
 
     if len(chunk) <= 1:
         halves = _split_lone_slice()
@@ -2795,7 +2757,7 @@ def _extract_with_adaptive_retry(
                 f"splitting the slice and retrying",
                 file=sys.stderr,
             )
-            return _merge_two([halves[0]], [halves[1]])
+            return None, _SplitDecision([halves[0]], [halves[1]], model)
         print(
             f"[graphify] single-file chunk {unit_path(chunk[0])} truncated at "
             f"max_completion_tokens — partial result kept (not cached as complete)",
@@ -2809,7 +2771,7 @@ def _extract_with_adaptive_retry(
         result["_partial_files"] = sorted(
             set(_chunk_partial_files(chunk)) | set(result.get("_partial_files", []) or [])
         )
-        return result
+        return result, None
 
     if _depth >= max_depth:
         print(
@@ -2825,7 +2787,7 @@ def _extract_with_adaptive_retry(
         result["_partial_files"] = sorted(
             set(_chunk_partial_files(chunk)) | set(result.get("_partial_files", []) or [])
         )
-        return result
+        return result, None
 
     print(
         f"[graphify] chunk of {len(chunk)} truncated at depth {_depth}, "
@@ -2834,26 +2796,75 @@ def _extract_with_adaptive_retry(
         file=sys.stderr,
     )
     mid = len(chunk) // 2
+    return None, _SplitDecision(list(chunk[:mid]), list(chunk[mid:]), result.get("model"))
+
+
+def _extract_with_adaptive_retry(
+    chunk: Sequence[Path | FileSlice],
+    backend: str,
+    api_key: str | None,
+    model: str | None,
+    root: Path,
+    max_depth: int,
+    _depth: int = 0,
+    *,
+    deep_mode: bool = False,
+) -> dict:
+    """Extract a chunk; if the response is truncated (`finish_reason="length"`),
+    the API rejects the prompt as too large for the model's context window, or
+    the call times out, split the chunk in half and recurse.
+
+    Four signals drive the retry, all funnelled through the same code:
+
+    - `finish_reason == "length"` — the model accepted the input but ran out of
+      `max_completion_tokens` mid-output. The truncated JSON is unparseable, so
+      we discard it and re-extract on smaller inputs that produce shorter
+      outputs.
+
+    - context-window-exceeded API errors — the model rejected the input
+      outright (HTTP 400 from LM Studio, llama.cpp, vLLM, OpenAI, etc.).
+      Without a retry the whole chunk would fail with no output. Splitting in
+      half is the same recovery as for the `length` case and works for the
+      same reason.
+
+    - hollow successful responses — the model returned HTTP 200 with empty,
+      null, or unparseable content (typical of a local Ollama under load).
+      These do NOT bisect: a hollow response is a backend problem, not a size
+      problem, and both halves come back hollow from the same backend, so
+      bisection cannot converge and costs `2**max_depth` billed calls (#2880).
+      The *same* chunk is retried with backoff instead, and the chunk fails
+      loudly if it is still hollow.
+
+    - recognized timeout exceptions — dense chunks can take long enough to hit
+      `GRAPHIFY_API_TIMEOUT` before returning output. For `claude-cli`,
+      `subprocess.TimeoutExpired` is raised; for SDK backends, concrete timeout
+      classes (e.g. `openai.APITimeoutError`, `anthropic.APITimeoutError`,
+      `botocore.exceptions.ReadTimeoutError` / `ConnectTimeoutError`) are raised.
+      Adaptive bisection splits the chunk so smaller pieces finish within the timeout.
+
+    Recursion is capped at `max_depth` to bound worst-case cost. A chunk of N
+    files can split into up to 2**max_depth pieces — at depth=3 that's 8x. If
+    still failing at the cap, we surface the (likely empty) result with a
+    warning rather than infinite-loop.
+
+    A single-file chunk that overflows is recoverable only when it's a slice of
+    a splittable document: the slice is bisected and retried (#1369). A whole
+    non-splittable file (e.g. one huge code file) can't be made smaller than
+    itself, so we return what we got and warn.
+    """
+    result, split = _extract_chunk_attempt(
+        chunk, backend, api_key, model, root, max_depth, _depth, deep_mode=deep_mode
+    )
+    if split is None:
+        assert result is not None
+        return result
     left = _extract_with_adaptive_retry(
-        chunk[:mid], backend, api_key, model, root, max_depth, _depth + 1, deep_mode=deep_mode
+        split.left, backend, api_key, model, root, max_depth, _depth + 1, deep_mode=deep_mode
     )
     right = _extract_with_adaptive_retry(
-        chunk[mid:], backend, api_key, model, root, max_depth, _depth + 1, deep_mode=deep_mode
+        split.right, backend, api_key, model, root, max_depth, _depth + 1, deep_mode=deep_mode
     )
-
-    return {
-        "nodes": left.get("nodes", []) + right.get("nodes", []),
-        "edges": left.get("edges", []) + right.get("edges", []),
-        "hyperedges": left.get("hyperedges", []) + right.get("hyperedges", []),
-        "input_tokens": left.get("input_tokens", 0) + right.get("input_tokens", 0),
-        "output_tokens": left.get("output_tokens", 0) + right.get("output_tokens", 0),
-        "model": result.get("model"),
-        # Both halves either succeeded or have already surfaced their own
-        # truncation warning; the merged result is no longer truncated as a
-        # logical unit.
-        "finish_reason": "stop",
-        "_partial_files": _merged_partial_files(left, right),
-    }
+    return _combine_split_results(left, right, split.model)
 
 
 def extract_corpus_parallel(
@@ -2881,8 +2892,12 @@ def extract_corpus_parallel(
           `chunk_size` packing for backwards compatibility.
 
     Concurrency:
-        - Chunks run in parallel via a thread pool capped at `max_concurrency`
-          (default 4 — conservative to stay under provider rate limits).
+        - Chunks (and any sub-chunks produced by adaptive retry splits) run in
+          parallel via a thread pool capped at `max_concurrency` (default 4 —
+          conservative to stay under provider rate limits).
+        - Split sub-chunks are scheduled as independent units of work on the
+          pool and aggregated back into their parent chunk in deterministic
+          left-to-right order before checkpointing and invoking `on_chunk_done`.
         - Set `max_concurrency=1` to force sequential execution.
 
     Adaptive retry on truncation:
@@ -3061,7 +3076,15 @@ def extract_corpus_parallel(
         except Exception as _exc:  # noqa: BLE001 — checkpoint is best-effort
             print(f"[graphify] incremental cache checkpoint failed: {_exc}", file=sys.stderr)
 
-    workers = max(1, min(max_concurrency, total))
+    # When splitting is enabled (max_retry_depth > 0), even a single top-level
+    # chunk can bisect into up to 2**max_retry_depth concurrent sub-chunks (#5974).
+    if total == 0:
+        workers = 1
+    elif max_retry_depth > 0:
+        max_units = total << min(max_retry_depth, 20)
+        workers = max(1, min(max_concurrency, max_units))
+    else:
+        workers = max(1, min(max_concurrency, total))
     if workers == 1:
         # Avoid thread pool overhead for single-worker runs (and keep
         # callback ordering identical to the pre-refactor sequential path).
@@ -3083,35 +3106,142 @@ def extract_corpus_parallel(
         # (and therefore graph.json) depend on which network call happened to
         # return first — so identical input churned run-to-run (#1632). Collect
         # results keyed by chunk index and merge in sorted order after the pool
-        # drains; this matches the serial path's order. The progress callback
-        # still fires in completion order so long local runs aren't silent.
-        results_by_idx: dict[int, dict] = {}
-        with ThreadPoolExecutor(max_workers=workers) as pool:
-            futures = [pool.submit(_run_one, idx, chunk) for idx, chunk in enumerate(chunks)]
+        # drains; this matches the serial path's order. Split sub-chunks are
+        # scheduled as independent pool tasks (#5974) and recombined in
+        # left-to-right tree order so their output is also completion-order
+        # independent. The progress callback still fires once per top-level
+        # chunk in completion order so long local runs aren't silent.
+        class _SplitWorkNode:
+            __slots__ = (
+                "idx", "chunk", "depth", "parent", "root_node",
+                "left", "right", "split_model", "result", "started_at", "failed",
+            )
+
+            def __init__(
+                self,
+                idx: int,
+                chunk: "list[Path | FileSlice]",
+                depth: int,
+                parent: "_SplitWorkNode | None" = None,
+            ) -> None:
+                self.idx = idx
+                self.chunk = chunk
+                self.depth = depth
+                self.parent = parent
+                self.root_node: _SplitWorkNode = self if parent is None else parent.root_node
+                self.left: _SplitWorkNode | None = None
+                self.right: _SplitWorkNode | None = None
+                self.split_model: str | None = None
+                self.result: dict | None = None
+                self.started_at: float | None = None
+                self.failed: bool = False
+
+        def _run_attempt(
+            node: _SplitWorkNode,
+        ) -> tuple[dict | None, _SplitDecision | None, Exception | None]:
+            if node.parent is None:
+                node.started_at = time.time()
             try:
-                for future in as_completed(futures):
-                    idx, result, exc = future.result()
-                    if exc is not None:
-                        print(
-                            f"[graphify] chunk {idx + 1}/{total} failed: {exc}",
-                            file=sys.stderr,
-                        )
-                        merged["failed_chunks"] += 1
-                        failed_files.update(unit_path(f) for f in chunks[idx])
-                        continue
-                    assert result is not None
-                    results_by_idx[idx] = result
-                    _checkpoint_chunk(idx, result, chunks[idx])
-                    if callable(on_chunk_done):
-                        on_chunk_done(idx, total, result)
+                result, split = _extract_chunk_attempt(
+                    node.chunk,
+                    backend=backend,
+                    api_key=api_key,
+                    model=model,
+                    root=root,
+                    max_depth=max_retry_depth,
+                    _depth=node.depth,
+                    deep_mode=deep_mode,
+                )
+                return result, split, None
+            except Exception as exc:  # noqa: BLE001 — caller-facing surface, log + continue
+                return None, None, exc
+
+        results_by_idx: dict[int, dict] = {}
+        in_flight: dict[
+            Future[tuple[dict | None, _SplitDecision | None, Exception | None]],
+            _SplitWorkNode,
+        ] = {}
+        futures_by_idx: dict[
+            int,
+            set[Future[tuple[dict | None, _SplitDecision | None, Exception | None]]],
+        ] = {}
+
+        def _submit(pool: ThreadPoolExecutor, node: _SplitWorkNode) -> None:
+            fut = pool.submit(_run_attempt, node)
+            in_flight[fut] = node
+            futures_by_idx.setdefault(node.idx, set()).add(fut)
+
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            for idx, chunk in enumerate(chunks):
+                _submit(pool, _SplitWorkNode(idx=idx, chunk=chunk, depth=0))
+            try:
+                while in_flight:
+                    done, _ = wait(in_flight, return_when=FIRST_COMPLETED)
+                    for future in done:
+                        node = in_flight.pop(future)
+                        idx_futures = futures_by_idx.get(node.idx)
+                        if idx_futures is not None:
+                            idx_futures.discard(future)
+                        result, split, exc = future.result()
+                        root_node = node.root_node
+                        if root_node.failed:
+                            # Another branch of this top-level chunk already raised a
+                            # fatal error; discard remaining in-flight siblings.
+                            continue
+                        if exc is not None:
+                            root_node.failed = True
+                            print(
+                                f"[graphify] chunk {node.idx + 1}/{total} failed: {exc}",
+                                file=sys.stderr,
+                            )
+                            merged["failed_chunks"] += 1
+                            failed_files.update(unit_path(f) for f in chunks[node.idx])
+                            for sibling in list(futures_by_idx.get(node.idx, ())):
+                                if sibling.cancel():
+                                    in_flight.pop(sibling, None)
+                                    if idx_futures is not None:
+                                        idx_futures.discard(sibling)
+                            continue
+                        if split is not None:
+                            left_node = _SplitWorkNode(
+                                idx=node.idx, chunk=split.left, depth=node.depth + 1, parent=node
+                            )
+                            right_node = _SplitWorkNode(
+                                idx=node.idx, chunk=split.right, depth=node.depth + 1, parent=node
+                            )
+                            node.left = left_node
+                            node.right = right_node
+                            node.split_model = split.model
+                            _submit(pool, left_node)
+                            _submit(pool, right_node)
+                            continue
+                        assert result is not None
+                        node.result = result
+                        cur = node.parent
+                        while cur is not None:
+                            if cur.left is None or cur.right is None:
+                                break
+                            if cur.left.result is None or cur.right.result is None:
+                                break
+                            cur.result = _combine_split_results(
+                                cur.left.result, cur.right.result, cur.split_model
+                            )
+                            cur = cur.parent
+                        if root_node.result is not None:
+                            started = root_node.started_at
+                            root_node.result["elapsed_seconds"] = (
+                                round(time.time() - started, 2) if started is not None else 0.0
+                            )
+                            results_by_idx[node.idx] = root_node.result
+                            _checkpoint_chunk(node.idx, root_node.result, chunks[node.idx])
+                            if callable(on_chunk_done):
+                                on_chunk_done(node.idx, total, root_node.result)
             except Exception:
-                # Every chunk was submitted above, and the callback runs only
-                # after one returns. Cancel work that has not started so a
-                # callback failure does not keep queued model calls running
-                # (#5184). cancel() leaves anything already running alone; the
-                # pool then drains that in-flight work and this exception
-                # propagates unchanged.
-                for pending in futures:
+                # Cancel work that has not started so a callback failure does
+                # not keep queued model calls running (#5184). cancel() leaves
+                # anything already running alone; the pool then drains that
+                # in-flight work and this exception propagates unchanged.
+                for pending in in_flight:
                     pending.cancel()
                 raise
         for idx in sorted(results_by_idx):
