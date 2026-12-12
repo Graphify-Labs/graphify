@@ -27,7 +27,8 @@ import os
 import re
 import sys
 import unicodedata
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
+from functools import cache
 from pathlib import Path
 import networkx as nx
 from .ids import STYLESHEET_REFERENCE_PREFIX
@@ -1265,6 +1266,25 @@ def _build_prune_sets(
         if a:
             prune_abs.pop(a, None)
     return prune_set, prune_abs
+
+
+def _prune_lookup(
+    prune_set: dict[str, str],
+    prune_abs: dict[str, str],
+    root: str | None,
+) -> Callable[[str | None], str | None]:
+    """Return a per-merge lookup for the prune entry matching a source path."""
+    def lookup(source: str | None) -> str | None:
+        if not source:
+            return None
+        hit = prune_set.get(source)
+        if hit is None and prune_abs:
+            identity = _prune_identity(source, root)
+            if identity:
+                hit = prune_abs.get(identity)
+        return hit
+
+    return cache(lookup) if prune_abs else lookup
 
 
 def _derive_prune_root(prune_sources: "list[str]", stored_sfs: "set[str]") -> "str | None":
@@ -3030,13 +3050,7 @@ def merge_raw_extraction(
     prune_set, prune_abs = _build_prune_sets(prune_sources, _eff_root, new_sources)
     _prune_root = _eff_root
 
-    def _prune_hit(sf: "str | None") -> bool:
-        if not sf:
-            return False
-        if sf in prune_set:
-            return True
-        a = _prune_identity(sf, _prune_root)
-        return bool(a) and a in prune_abs
+    prune_lookup = _prune_lookup(prune_set, prune_abs, _prune_root)
 
     # #2446: when NONE of the prune entries match anything stored, the guessed
     # _eff_root is usually wrong (non-standard layout, no marker) and every
@@ -3050,13 +3064,14 @@ def merge_raw_extraction(
             for item in seq if isinstance(item, dict)
         }
         _stored_sfs.discard(None)
-        if not any(_prune_hit(sf) for sf in _stored_sfs):
+        if not any(prune_lookup(sf) is not None for sf in _stored_sfs):
             _derived = _derive_prune_root(prune_sources or [], _stored_sfs)
             if _derived is not None and _derived != _prune_root:
                 _prune_root = _derived
                 prune_set, prune_abs = _build_prune_sets(
                     prune_sources, _prune_root, new_sources
                 )
+                prune_lookup = _prune_lookup(prune_set, prune_abs, _prune_root)
 
     def _dropped(item: dict) -> bool:
         if not isinstance(item, dict):
@@ -3071,7 +3086,7 @@ def merge_raw_extraction(
             return True  # re-extracted this run — replaced by the new chunk
         if not sf:
             return False  # unowned — carry forward
-        return _prune_hit(sf)
+        return prune_lookup(sf) is not None
 
     # #3203: Check for unverified semantic shrink on re-extracted sources.
     unverified_semantic_shrink: dict[str, tuple[int, int]] = {}
@@ -3280,6 +3295,7 @@ def build_merge(
     # can't resurrect the delete for a re-extracted file (#2012).
     _prune_root = _eff_root
     prune_set, prune_abs = _build_prune_sets(prune_sources, _prune_root, new_sources)
+    prune_lookup = _prune_lookup(prune_set, prune_abs, _prune_root)
     _matched_prune_entries: set[str] = set()
 
     def _prune_match(sf: "str | None") -> bool:
@@ -3288,13 +3304,7 @@ def build_merge(
         # alternate root/absolute spellings (#2012). Records
         # WHICH prune entry matched, so the prune report can count only the
         # entries that actually hit something (#2446).
-        if not sf:
-            return False
-        hit = prune_set.get(sf)
-        if hit is None:
-            a = _prune_identity(sf, _prune_root)
-            if a:
-                hit = prune_abs.get(a)
+        hit = prune_lookup(sf)
         if hit is None:
             return False
         _matched_prune_entries.add(hit)
@@ -3321,6 +3331,7 @@ def build_merge(
                 prune_set, prune_abs = _build_prune_sets(
                     prune_sources, _prune_root, new_sources
                 )
+                prune_lookup = _prune_lookup(prune_set, prune_abs, _prune_root)
 
     # Carry forward hyperedges from files that were neither re-extracted nor
     # deleted (#1574). build() only sees the new chunks' hyperedges, so without
