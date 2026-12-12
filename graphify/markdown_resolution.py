@@ -332,6 +332,16 @@ def resolve_markdown_mentions(
                 if chain & owners:
                     narrowed.append(c)
             candidates = narrowed
+        if len(candidates) > 1:
+            # A class and its constructor (e.g. C# `Widget` and `.Widget()`) share
+            # a normalized symbol label in the same file; drop candidates directly
+            # owned by another candidate so `File.cs::Class` resolves to the class
+            # while `File.cs::Class::Class` still narrows to the constructor.
+            candidate_set = set(candidates)
+            candidates = [
+                c for c in candidates
+                if not (parents.get(c, set()) & candidate_set)
+            ]
         return candidates[0] if len(candidates) == 1 else None
 
     def _target(rc: dict) -> tuple[str | None, str, float]:
