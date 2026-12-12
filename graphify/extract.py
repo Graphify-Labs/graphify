@@ -5367,12 +5367,15 @@ def _rewire_unique_stub_nodes(
     """Map unresolved no-source stubs to a unique real definition with the same label."""
     scan_root = Path(root).resolve() if root is not None else None
     crate_by_dir: dict[Path, str | None] = {}
+    crate_by_source: dict[str, str | None] = {}
 
     def crate_of(source_file: str) -> str | None:
         """The crate a Rust file belongs to: its nearest Cargo.toml with a package
         name, looking no higher than the scan root. A file under none has no crate."""
         if not source_file:
             return None
+        if source_file in crate_by_source:
+            return crate_by_source[source_file]
         path = Path(source_file)
         if not path.is_absolute() and scan_root is not None:
             path = scan_root / path
@@ -5392,6 +5395,7 @@ def _rewire_unique_stub_nodes(
             directory = directory.parent
         for seen in walked:  # every directory below a hit shares its crate
             crate_by_dir[seen] = crate
+        crate_by_source[source_file] = crate
         return crate
 
     # The crates the corpus contains: a `use` naming one of these is an edge to
@@ -5434,23 +5438,39 @@ def _rewire_unique_stub_nodes(
             return path.parent.name == module
         return path.stem == module
 
+    module_files: dict[tuple[Path, str], list[dict]] = {}
+
     def _module_file_nodes(directory: Path, module: str) -> list[dict]:
+        # Callers walk the same module paths for every `use`, and the answer
+        # only depends on the directory and the module name.
+        key = (directory, module)
+        if key in module_files:
+            return module_files[key]
         expected = {
             (directory / f"{module}.rs").resolve(),
             (directory / module / "mod.rs").resolve(),
         }
-        return [
+        found = module_files[key] = [
             node for node in _nodes_at(*expected)
             if str(node.get("source_file", "")).endswith(".rs")
             and _module_file_for_name(node.get("source_file"), module)
             and node.get("label") == Path(str(node.get("source_file", ""))).name
             and _source_path(node.get("source_file")) in expected
         ]
+        return found
 
     declared_modules_by_file: dict[Path, set[str]] = {}
+    declared_modules_by_input: dict[Path, set[str]] = {}
 
     def _declared_external_modules(source_path: Path) -> set[str]:
-        source_path = source_path.resolve()
+        # Most callers pass a path that is already resolved, and the same one
+        # many times, so skip the filesystem walk of resolve() on a repeat.
+        if source_path in declared_modules_by_input:
+            return declared_modules_by_input[source_path]
+        declared = declared_modules_by_input[source_path] = _declared_modules_of(source_path.resolve())
+        return declared
+
+    def _declared_modules_of(source_path: Path) -> set[str]:
         if source_path in declared_modules_by_file:
             return declared_modules_by_file[source_path]
         try:
