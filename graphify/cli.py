@@ -2968,7 +2968,9 @@ def dispatch_command(cmd: str) -> None:
         if len(sys.argv) == 3 and sys.argv[2] in ("--help", "-h"):
             print(_explain_usage)
             return
-        from graphify.serve import _confidence_tag, _is_ambiguity_refusal, _resolve_single_node
+        from graphify.serve import (
+            _confidence_tag, _is_ambiguity_refusal, _node_location, _resolve_single_node,
+        )
 
         label = sys.argv[2]
         graph_path = _default_graph_path()
@@ -2988,9 +2990,7 @@ def dispatch_command(cmd: str) -> None:
         d = G.nodes[nid]
         print(f"Node: {d.get('label', nid)}")
         print(f"  ID:        {nid}")
-        print(
-            f"  Source:    {d.get('source_file', '')} {d.get('source_location', '')}".rstrip()
-        )
+        print(f"  Source:    {d.get('source_file', '')} {_node_location(d)}".rstrip())
         print(f"  Type:      {d.get('file_type', '')}")
         if d.get("warning"):
             print(f"  warning: {d['warning']}")
