@@ -220,7 +220,7 @@ from graphify.extractors.resolution import (  # noqa: E402,F401
 
 from graphify.symbol_resolution import resolve_bash_source_edges, rust_scoped_call_survivors  # noqa: E402
 
-from graphify.extractors.engine import PYTEST_FIXTURE_UNTYPED, REFERENCE_CONTEXTS, _CSHARP_TYPE_PARAMETER_SCOPE_DECLARATIONS, _C_PRIMITIVE_TYPE_NODES, _JAVA_BUILTIN_TYPES, _JAVA_TYPE_PARAMETER_SCOPE_DECLARATIONS, _JS_FUNCTION_VALUE_TYPES, _JS_SCOPE_BOUNDARY, _PYTHON_ANNOTATION_NOISE, _PYTHON_TYPE_CONTAINERS, _RUBY_CLASS_FACTORIES, _c_collect_type_refs, _cpp_collect_type_refs, _cpp_declarator_name, _cpp_local_var_types, _csharp_attribute_names, _csharp_classify_base, _csharp_collect_type_refs, _csharp_extra_walk, _csharp_namespace_id, _csharp_namespace_name, _csharp_pick_overload, _csharp_pre_scan_interfaces, _csharp_type_parameters_in_scope, _dynamic_import_js, _extract_generic, _get_parser, _find_body, _find_require_call, _get_cpp_func_name, _java_annotation_names, _java_collect_type_refs, _java_extra_walk, _java_type_parameters_in_scope, _js_collect_pattern_idents, _js_dispatch_value_idents, _js_extra_walk, _js_local_bound_names, _js_member_assignment_target, _js_module_bound_names, _kotlin_collect_type_refs, _kotlin_function_return_type_node, _kotlin_property_type_node, _kotlin_user_type_name, _php_collect_type_refs, _php_method_return_type_node, _php_name_text, _python_collect_assignment_targets, _python_collect_param_refs, _python_collect_type_refs, _python_local_bound_names, _python_module_bound_names, _python_param_names, _read_csharp_type_name, _require_imports_js, _ruby_const_last_name, _ruby_extra_walk, _ruby_local_class_bindings, _ruby_new_class_name, _scala_collect_type_refs, _semantic_reference_edge, _source_location, _swift_classify_base, _swift_collect_type_refs, _swift_constructor_type, _swift_declaration_keyword, _swift_extra_walk, _swift_local_var_types, _swift_pre_scan, _swift_property_name, _swift_property_type_node, _swift_receiver_name, _swift_user_type_name, _ts_decorator_name, _ts_descendant_decorators, _ts_emit_decorator_edges, _ts_extra_walk, _ts_method_name, _ts_receiver_type_table, take_python_parse  # noqa: E402,F401
+from graphify.extractors.engine import PYTEST_FIXTURE_UNTYPED, REFERENCE_CONTEXTS, _CSHARP_TYPE_PARAMETER_SCOPE_DECLARATIONS, _C_PRIMITIVE_TYPE_NODES, _JAVA_BUILTIN_TYPES, _JAVA_TYPE_PARAMETER_SCOPE_DECLARATIONS, _JS_FUNCTION_VALUE_TYPES, _JS_SCOPE_BOUNDARY, _PYTHON_ANNOTATION_NOISE, _PYTHON_TYPE_CONTAINERS, _RUBY_CLASS_FACTORIES, _c_collect_type_refs, _cpp_collect_type_refs, _cpp_declarator_name, _cpp_local_var_types, _csharp_attribute_names, _csharp_classify_base, _csharp_collect_type_refs, _csharp_extra_walk, _csharp_namespace_id, _csharp_namespace_name, _csharp_pick_overload, _csharp_pre_scan_interfaces, _csharp_type_parameters_in_scope, _dynamic_import_js, _extract_generic, _get_parser, _find_body, _find_require_call, _first_fitting_overload, _get_cpp_func_name, _java_annotation_names, _java_collect_type_refs, _java_extra_walk, _java_type_parameters_in_scope, _js_collect_pattern_idents, _js_dispatch_value_idents, _js_extra_walk, _js_local_bound_names, _js_member_assignment_target, _js_module_bound_names, _kotlin_collect_type_refs, _kotlin_function_return_type_node, _kotlin_property_type_node, _kotlin_user_type_name, _php_collect_type_refs, _php_method_return_type_node, _php_name_text, _python_collect_assignment_targets, _python_collect_param_refs, _python_collect_type_refs, _python_local_bound_names, _python_module_bound_names, _python_param_names, _read_csharp_type_name, _require_imports_js, _ruby_const_last_name, _ruby_extra_walk, _ruby_local_class_bindings, _ruby_new_class_name, _scala_collect_type_refs, _semantic_reference_edge, _source_location, _swift_classify_base, _swift_collect_type_refs, _swift_constructor_type, _swift_declaration_keyword, _swift_extra_walk, _swift_local_var_types, _swift_pre_scan, _swift_property_name, _swift_property_type_node, _swift_receiver_name, _swift_user_type_name, _ts_decorator_name, _ts_descendant_decorators, _ts_emit_decorator_edges, _ts_extra_walk, _ts_method_name, _ts_receiver_type_table, take_python_parse  # noqa: E402,F401
 
 from graphify.extractors.pascal import _PAS_BEGIN_END_TOKEN_RE, _PAS_CALL_RE, _PAS_END_SEMI_RE, _PAS_IMPL_HEADER_RE, _PAS_KEYWORDS, _PAS_METHOD_DECL_RE, _PAS_MODULE_RE, _PAS_TOKEN_RE, _PAS_TYPE_HEADER_RE, _PAS_USES_RE, _extract_pascal_regex, _pascal_find_body, _pascal_split_bases, _pascal_split_sections, _pascal_split_uses, _pascal_strip_comments, extract_pascal  # noqa: E402,F401
 
@@ -8054,8 +8054,9 @@ def _csharp_collapse_overloads(candidates: list[str], argc: object, index: dict)
     Overloads of a name on one type are separate nodes, so a bare-name lookup
     sees them as rival definitions and, all in one file, no tie-breaker can
     choose. The call's argument count picks the overload when exactly one fits;
-    otherwise the first declared one stands for the name, as it did when the
-    overloads were a single node. ``index`` is ``_csharp_overload_index``.
+    otherwise the first declared one that fits it stands for the name (the
+    first declared at all when none fits, as when the overloads were a single
+    node, #5920). ``index`` is ``_csharp_overload_index``.
     """
     owner = index["owner"]
     groups: dict[tuple, list[str]] = {}
@@ -8068,9 +8069,10 @@ def _csharp_collapse_overloads(candidates: list[str], argc: object, index: dict)
         if len(members) == 1:
             keep.add(members[0])
             continue
-        picked = _csharp_pick_overload(
-            [index["node"][m] for m in members], argc if isinstance(argc, int) else None
-        )
+        overloads = [index["node"][m] for m in members]
+        call_argc = argc if isinstance(argc, int) else None
+        picked = (_csharp_pick_overload(overloads, call_argc)
+                  or _first_fitting_overload(overloads, call_argc))
         keep.add(picked["id"] if picked is not None else members[0])
     return [c for c in candidates if c in keep]
 
@@ -9172,9 +9174,10 @@ def _resolve_java_member_calls(
 
     def _one(hits: set[str] | list[str], argc: object) -> str | None:
         """The single method ``hits`` name, else None. Several overloads of one
-        class are one method when the call's argument count fits exactly one
-        (#5251); two that both fit, or overloads in different classes, stay
-        ambiguous, as the same-name rule has always treated them."""
+        class are one method: the one the call's argument count fits when
+        exactly one does (#5251), else the first declared (below). Overloads in
+        different classes stay ambiguous, as the same-name rule has always
+        treated them."""
         if len(hits) == 1:
             return next(iter(hits))
         owners = {enclosing_type.get(h) for h in hits}
@@ -9196,7 +9199,9 @@ def _resolve_java_member_calls(
         # Several fit (`run(String)` / `run(int)`) or none does: the first
         # declared overload stands for the name, as it did when overloads were
         # one node, and as the same-file walk and the bare-name fallback pick.
-        return min(hits, key=lambda h: (_line(h), h))
+        # Never one whose arity cannot take the call when another can: a
+        # 2-argument call does not mean `build(A)` (#5920).
+        return min(fits or hits, key=lambda h: (_line(h), h))
 
     existing_pairs = {(edge.get("source"), edge.get("target")) for edge in all_edges}
     # Inherited fields (#3151): a field declared on a superclass - possibly in
