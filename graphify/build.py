@@ -29,6 +29,7 @@ import sys
 import unicodedata
 from collections.abc import Iterable
 from pathlib import Path
+from typing import Any, Protocol
 import networkx as nx
 from .ids import STYLESHEET_REFERENCE_PREFIX
 from .ids import make_id, normalize_id as _normalize_id
@@ -1317,7 +1318,13 @@ def edge_data(G: nx.Graph, u: str, v: str) -> dict:
     return raw
 
 
-def edge_datas(G: nx.Graph, u: str, v: str) -> list[dict]:
+class EdgeLookup(Protocol):
+    """A graph read as `G[u][v]`: a networkx graph or a query snapshot."""
+
+    def __getitem__(self, node: str, /) -> Any: ...
+
+
+def edge_datas(G: EdgeLookup, u: str, v: str) -> list[dict]:
     """Return every edge attribute dict for (u, v); always a list."""
     raw = G[u][v]
     if isinstance(G, (nx.MultiGraph, nx.MultiDiGraph)):
