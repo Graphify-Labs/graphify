@@ -535,6 +535,11 @@ For precise `file:line` structural lookups (tens of tokens instead of a full sub
 - `graphify tests NAME` — test functions exercising `NAME`
 - `graphify outline FILE` — symbols defined in `FILE` in line order
 
+Repeated Python calls retain their unique file/line evidence in `also_seen`
+when dependency edges are merged, including raw/incremental graph output.
+`callers` reads those additional locations and still uses `rg` to report
+source matches whose call sites are genuinely absent from the graph.
+
 ---
 
 ## Environment variables

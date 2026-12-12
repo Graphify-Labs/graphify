@@ -11,6 +11,7 @@ skipped when the baseline is unknown.
 from __future__ import annotations
 
 import json
+import io
 import os
 import shutil
 import subprocess
@@ -128,6 +129,31 @@ def test_only_changed_files_are_re_extracted(
 
     assert len(calls) == 1
     assert calls[0] == ["a.py", "uses.py"]
+
+
+def test_incremental_repeated_calls_keep_current_sites_without_false_misses(built: Path) -> None:
+    from graphify.terse import TerseGraph, _edge_sites, cmd_callers
+
+    caller = built / "src" / "uses.py"
+    for source, expected_lines in (
+        ("from src.a import fa\n\ndef use():\n    fa()\n    fa()\n    return fa()\n", {4, 5, 6}),
+        ("from src.a import fa\n\n\ndef use():\n\n\n    return fa()\n", {7}),
+    ):
+        caller.write_text(source)
+        assert _rebuild_code(built, incremental=True, acquire_lock=False) is True
+        raw = json.loads((built / "graphify-out" / "graph.json").read_text())
+        labels = {n["id"]: n.get("label") for n in raw["nodes"]}
+        calls = [
+            edge for edge in raw["links"]
+            if labels.get(edge["source"]) == "use()"
+            and labels.get(edge["target"]) == "fa()" and edge["relation"] == "calls"
+        ]
+        assert len(calls) == 1
+        assert set(_edge_sites(calls[0])) == {("src/uses.py", line) for line in expected_lines}
+        out, err = io.StringIO(), io.StringIO()
+        assert cmd_callers(TerseGraph(raw, built), "fa", 1, out, err) == 0
+        assert "rg agrees" in out.getvalue()
+        assert "graph-miss" not in out.getvalue()
 
 
 def test_mtime_bump_with_identical_content_is_not_re_extracted(
