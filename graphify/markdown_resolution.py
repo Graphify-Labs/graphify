@@ -41,6 +41,12 @@ to the code node that defines it:
   in export languages carry sufficient evidence on their own. Links to scanned
   source files also mint doc->file references edges.
   The match is INFERRED (0.95, a named cross-file reference).
+* an inline image embed (``![alt](diagram.png)``) is cited the same deferred
+  way as a linked source file, then mints a ``references`` edge to every
+  ``image``-type node the semantic/vision pass extracted from that file,
+  matched by ``source_file`` rather than a precomputed id (an image's node id
+  comes from the LLM describing its content, not a deterministic path recipe,
+  and one image commonly yields several content nodes, not one) (#1057).
 
 An explicit relative cite (``./`` or ``../``) resolves against the document's
 directory only; it never falls through to the suffix rule, so a path that
@@ -411,7 +417,19 @@ def resolve_markdown_mentions(
         if n.get("id") and n.get("file_type") == "code"
         and n.get("source_file") and _is_file_node(n)
     }
-    citable_files = set(code_file_nodes)
+    # An embedded image (#1057) is cited the same deferred way as a linked
+    # source file, but its own node id comes from semantic/vision extraction
+    # (content-derived), not `_make_id(path)`, and a single image commonly
+    # yields several content nodes rather than one file node — so every
+    # image-type node sharing the cited source_file is a valid target, not
+    # just a sole `_is_file_node` match.
+    image_file_nodes: dict[str, list[str]] = {}
+    for n in all_nodes:
+        if n.get("id") and n.get("file_type") == "image" and n.get("source_file"):
+            image_file_nodes.setdefault(
+                _posix(str(n.get("source_file"))), []
+            ).append(n["id"])
+    citable_files = set(code_file_nodes) | set(image_file_nodes)
     # Detect path mixing in partial rebuilds (absolute doc vs relative corpus).
     corpus_has_relative_paths = any(not os.path.isabs(sf) for sf in citable_files)
     cited_files: dict[str, set[str]] = {}
@@ -459,21 +477,27 @@ def resolve_markdown_mentions(
                 form_mismatch=os.path.isabs(doc) and corpus_has_relative_paths,
                 scan_root=root,
             )
-        target = code_file_nodes.get(target_file) if target_file else None
-        if target is None or target == caller or (caller, target) in existing:
-            continue
-        existing.add((caller, target))
-        all_edges.append({
-            "source": caller,
-            "target": target,
-            "relation": "references",
-            "context": rc.get("context", ""),
-            "confidence": "EXTRACTED",
-            "confidence_score": 1.0,
-            "source_file": rc.get("source_file", ""),
-            "source_location": rc.get("source_location"),
-            "weight": 1.0,
-        })
+        targets: list[str] = []
+        if target_file:
+            code_target = code_file_nodes.get(target_file)
+            if code_target is not None:
+                targets.append(code_target)
+            targets.extend(image_file_nodes.get(target_file, ()))
+        for target in targets:
+            if target == caller or (caller, target) in existing:
+                continue
+            existing.add((caller, target))
+            all_edges.append({
+                "source": caller,
+                "target": target,
+                "relation": "references",
+                "context": rc.get("context", ""),
+                "confidence": "EXTRACTED",
+                "confidence_score": 1.0,
+                "source_file": rc.get("source_file", ""),
+                "source_location": rc.get("source_location"),
+                "weight": 1.0,
+            })
 
     def _add(rc: dict, target: str | None, confidence: str, score: float) -> None:
         caller = str(rc.get("caller_nid", ""))
