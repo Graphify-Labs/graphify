@@ -615,6 +615,51 @@ def _read_graph_for_extraction(graph_path: Path) -> dict | None:
         return None
     return data if isinstance(data, dict) else None
 
+
+def _existing_ast_file_node_ids(graph: "dict | None", root: Path) -> dict[Path, str]:
+    """Map each resolved ``source_file`` already indexed in *graph* to that
+    file's own node id — one entry per file, not per symbol.
+
+    Used to build ``extract_corpus_parallel``'s ``existing_ast_nodes`` lookup
+    (#2297) from a base graph this run already has in memory, so the semantic
+    pass can keep a doc->code edge in place of a node the model mis-attributes
+    to a file already indexed by AST, instead of discarding the link outright.
+    Callers must call this BEFORE the graph they pass is freed/dropped for
+    memory (e.g. the resolution-context pass below resets ``saved_graph`` to
+    ``None`` once it has pulled what it needs) — this function does not keep
+    its own copy, and re-reading graph.json from disk here to compensate would
+    reintroduce exactly the extra read/parse #5245-class regression tests
+    (e.g. ``test_warm_code_only_no_cluster_reads_graph_once``) exist to catch.
+
+    Only a node's OWN file node — identified the same way ``_is_file_node_label``
+    identifies one elsewhere (build.py, analyze.py, tree_html.py) — is kept as a
+    target: it is the stable, file-level anchor other cross-file ``references``
+    edges in this codebase already point at (markdown_resolution.py, extract.py's
+    doc_ref edges), not an arbitrary function/class node. Returns ``{}`` for a
+    missing/malformed graph.
+    """
+    if not isinstance(graph, dict):
+        return {}
+    from graphify.build import _is_file_node_label
+    out: dict[Path, str] = {}
+    for n in graph.get("nodes", []) or []:
+        if not isinstance(n, dict):
+            continue
+        sf = n.get("source_file")
+        nid = n.get("id")
+        if not sf or not nid or not _is_file_node_label(n.get("label"), sf):
+            continue
+        p = Path(sf)
+        if not p.is_absolute():
+            p = root / p
+        try:
+            p = p.resolve()
+        except (OSError, RuntimeError):
+            pass
+        out.setdefault(p, str(nid))
+    return out
+
+
 def _placeholder_stale_sources(
     graph_path: Path,
     manifest_path: Path,
@@ -4898,6 +4943,18 @@ def dispatch_command(cmd: str) -> None:
             )
 
         saved_graph = None
+        # #2297: resolved source_file -> existing file-node id, built eagerly
+        # (below, alongside whichever read of the base graph this run already
+        # does) so extract_corpus_parallel can keep a doc->code edge in place
+        # of a node the model mis-attributes to a file already indexed by AST,
+        # instead of discarding the link outright. Must be populated from
+        # `saved_graph`/the full-scan read BEFORE either is freed for memory
+        # further down — re-reading graph.json later to compensate would
+        # reintroduce the exact extra read/parse regression tests like
+        # test_warm_code_only_no_cluster_reads_graph_once exist to catch.
+        # Stays empty (no base graph yet, e.g. a first-ever extraction) unless
+        # one of the branches below populates it.
+        existing_ast_nodes: dict[Path, str] = {}
         if not has_path:
             detection = {}
             code_files = []
@@ -4931,6 +4988,7 @@ def dispatch_command(cmd: str) -> None:
             excluded_files = list(detection.get("excluded_files", []))
             unchanged_total = sum(len(v) for v in detection.get("unchanged_files", {}).values())
             saved_graph = _read_graph_for_extraction(existing_graph_path)
+            existing_ast_nodes = _existing_ast_file_node_ids(saved_graph, target)
             # #1909: derive the prune set from the existing graph itself, not
             # just the manifest. A file that became excluded without ever
             # being manifest-listed (every pre-#1897 graph is in this state)
@@ -5012,10 +5070,12 @@ def dispatch_command(cmd: str) -> None:
             if existing_graph_path.exists():
                 _seen_files = {f for _fl in files_by_type.values() for f in _fl}
                 _seen_files.update(detection.get("unclassified", []))
+                _full_scan_graph = _read_graph_for_extraction(existing_graph_path)
                 graph_stale_sources = _stale_graph_sources(
-                    existing_graph_path, _read_graph_for_extraction(existing_graph_path),
+                    existing_graph_path, _full_scan_graph,
                     target, _seen_files, detection=detection,
                 )
+                existing_ast_nodes = _existing_ast_file_node_ids(_full_scan_graph, target)
 
         semantic_files = doc_files + paper_files + image_files
         # --code-only: index code (pure local AST, no key) and skip the semantic
@@ -5586,6 +5646,7 @@ def dispatch_command(cmd: str) -> None:
         # the same prompt, or the write lands where the next read won't look.
         from graphify.llm import _extraction_system as _sem_prompt_for
         sem_prompt = _sem_prompt_for(deep=deep_mode)
+
         if semantic_files:
             sem_paths_str = [str(p) for p in semantic_files]
             if force:
@@ -5619,6 +5680,7 @@ def dispatch_command(cmd: str) -> None:
                     "model": model,
                     "root": target,
                     "cache_root": out_root,
+                    "existing_ast_nodes": existing_ast_nodes,
                 }
                 if deep_mode:
                     corpus_kwargs["deep_mode"] = True
