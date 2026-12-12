@@ -1,6 +1,7 @@
 import json
 import sys
 import networkx as nx
+import pytest
 from pathlib import Path
 from types import SimpleNamespace
 from graphify.build import build_from_json
@@ -734,8 +735,9 @@ def test_ambiguous_scale_env_validation(monkeypatch):
     assert sum(len(v) for v in communities.values()) == G.number_of_nodes()
 
 
-def test_exclude_hubs_percentile_clamped():
-    """exclude_hubs_percentile > 100 or < 0 must not raise IndexError."""
+def test_exclude_hubs_percentile_out_of_range_is_rejected():
+    """exclude_hubs_percentile outside [0, 100] fails closed with a clear error
+    (never an IndexError), while a valid percentile still works."""
     from graphify.cluster import cluster
 
     G = nx.Graph()
@@ -744,13 +746,9 @@ def test_exclude_hubs_percentile_clamped():
     for i in range(4):
         G.add_edge(f"n{i}", f"n{i+1}")
 
-    # Should not raise IndexError for percentile > 100
-    communities = cluster(G, exclude_hubs_percentile=105)
-    assert sum(len(v) for v in communities.values()) == G.number_of_nodes()
-
-    # Should not raise IndexError for percentile < 0
-    communities = cluster(G, exclude_hubs_percentile=-5)
-    assert sum(len(v) for v in communities.values()) == G.number_of_nodes()
+    for bad in (105, -5):
+        with pytest.raises(ValueError, match="between 0 and 100"):
+            cluster(G, exclude_hubs_percentile=bad)
 
     # Valid percentile should work
     communities = cluster(G, exclude_hubs_percentile=90)
