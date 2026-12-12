@@ -454,9 +454,8 @@ def test_pre_captured_freshness_key_detects_edits_made_during_build(tmp_path: Pa
     G.add_node("n1", label="greet", source_file="app.py", file_type="code")
     assert to_json(G, {0: ["n1"]}, str(gp), force=True, freshness_key=pre_key)
 
-    drifted, reason = check_code_drift(gp)
-    assert drifted is True
-    assert reason is not None and "uncommitted edits" in reason
+    # Mid-build edit invalidates/omits the sidecar instead of stamping stale state as clean.
+    assert not (gp.parent / FRESHNESS_FILENAME).exists()
 
 
 def test_no_cluster_update_refreshes_freshness_key(tmp_path: Path) -> None:
@@ -470,3 +469,38 @@ def test_no_cluster_update_refreshes_freshness_key(tmp_path: Path) -> None:
 
     assert _rebuild_code(tmp_path, incremental=False, force=True, no_cluster=True, block_on_lock=True)
     assert check_code_drift(gp) == (False, None)
+
+
+def test_invalid_utf8_sidecar_warns_unavailable(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    _init_git_repo(tmp_path)
+    gp = _build_sample_graph(tmp_path)
+    (gp.parent / FRESHNESS_FILENAME).write_bytes(b"\xff\xfe\x00\x80")
+
+    handle_read_freshness(gp, refresh=False)
+    captured = capsys.readouterr()
+    assert "unable to verify code drift" in captured.err
+    assert "corrupt or unreadable" in captured.err
+
+
+def test_write_freshness_key_removes_old_sidecar_when_unavailable(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from graphify.freshness import write_freshness_key
+
+    _init_git_repo(tmp_path)
+    gp = _build_sample_graph(tmp_path)
+    sidecar = gp.parent / FRESHNESS_FILENAME
+    assert sidecar.is_file()
+
+    import graphify.freshness as freshness_mod
+    monkeypatch.setattr(
+        freshness_mod,
+        "_compute_git_freshness_state",
+        lambda *_a, **_kw: ("unavailable", None, "git timed out"),
+    )
+    write_freshness_key(gp)
+    assert not sidecar.exists()

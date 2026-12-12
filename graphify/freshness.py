@@ -212,7 +212,16 @@ def write_freshness_key(
     if root is None:
         return
     if freshness_key is not None:
-        key = dict(freshness_key)
+        status, current, _ = _compute_git_freshness_state(
+            root,
+            graph_out_dir=gp.parent,
+            graph_filename=gp.name,
+        )
+        # If files changed mid-build (pre-build != post-build), do not stamp as clean.
+        if status != "ok" or current is None or current != freshness_key:
+            _freshness_sidecar_path(gp).unlink(missing_ok=True)
+            return
+        key = dict(current)
     else:
         status, computed, _ = _compute_git_freshness_state(
             root,
@@ -220,6 +229,7 @@ def write_freshness_key(
             graph_filename=gp.name,
         )
         if status != "ok" or computed is None:
+            _freshness_sidecar_path(gp).unlink(missing_ok=True)
             return
         key = computed
     key["repo_root"] = str(root)
@@ -258,7 +268,7 @@ def _check_code_drift_detailed(graph_path: Path) -> tuple[str, str | None, Path 
         return "clean", None, None
     try:
         stored = json.loads(key_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
         return "unavailable", "corrupt or unreadable freshness sidecar", _resolve_repo_root(gp)
     if not isinstance(stored, dict):
         return "unavailable", "invalid freshness sidecar", _resolve_repo_root(gp)
