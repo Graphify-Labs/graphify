@@ -352,6 +352,74 @@ def test_write_text_atomic_succeeds_near_windows_max_path(tmp_path):
     assert not any(p.name.endswith(".tmp") for p in tmp_path.iterdir())
 
 
+def test_atomic_replace_bounds_a_hanging_mkstemp_with_an_actionable_error(tmp_path, monkeypatch):
+    """#3646: on Windows, a directory held by antivirus/backup/indexing software
+    can make the os.open() syscall INSIDE tempfile.mkstemp()'s own retry loop
+    block indefinitely, rather than mkstemp's existing FileExistsError retries
+    (already bounded by TMP_MAX) ever getting a chance to run. No amount of
+    catching more exceptions around the call fixes a syscall that never
+    returns, so `_atomic_replace` bounds the call itself via a worker thread
+    and must fail fast with an actionable error instead of hanging forever."""
+    import tempfile
+    import time
+
+    import graphify.paths as paths_mod
+
+    # Shrink the production timeout so this test takes a fraction of a second
+    # instead of actually waiting out the real default.
+    monkeypatch.setattr(paths_mod, "_MKSTEMP_TIMEOUT_SECONDS", 0.2)
+
+    real_mkstemp = tempfile.mkstemp
+    completed = []
+
+    def hanging_mkstemp(*args, **kwargs):
+        # Simulate the stuck syscall: blocks well past the shrunk timeout,
+        # then eventually "returns" (the AV scan finishes / the lock clears).
+        time.sleep(1.0)
+        fd, tmp = real_mkstemp(*args, **kwargs)
+        completed.append(tmp)
+        return fd, tmp
+
+    monkeypatch.setattr(tempfile, "mkstemp", hanging_mkstemp)
+
+    target = tmp_path / "manifest.json"
+    start = time.monotonic()
+    with pytest.raises(TimeoutError) as excinfo:
+        paths_mod._atomic_replace(target, lambda f: f.write("{}"))
+    elapsed = time.monotonic() - start
+
+    assert elapsed < 0.9, (
+        f"must fail bounded by the (shrunk) timeout, not the full {1.0}s hang "
+        f"duration; took {elapsed:.2f}s"
+    )
+    message = str(excinfo.value)
+    assert str(target) in message, "error must name the actual target path"
+    assert str(tmp_path) in message, "error must name the held directory"
+
+    # The abandoned background thread eventually gets its (now useless) result
+    # back; it must clean up after itself rather than leaking a `.gfy-*.tmp`
+    # file into the destination directory or leaving an unclosed fd.
+    time.sleep(1.2)
+    assert completed, "background mkstemp never actually completed in this test"
+    assert not any(p.name.endswith(".tmp") for p in tmp_path.iterdir()), (
+        "an abandoned (too-late) mkstemp result must not leak a temp file"
+    )
+
+
+def test_atomic_replace_fast_path_is_unaffected_by_the_bounded_wrapper(tmp_path):
+    """#3646 happy-path guarantee: with nothing stuck, the bounded wrapper must
+    produce the exact same observable outcome as calling tempfile.mkstemp
+    directly -- same temp file created in the same directory, same content
+    landed, no behavior change for the overwhelming majority of writes that
+    never hit the timeout."""
+    from graphify.paths import write_text_atomic
+
+    p = tmp_path / "graph.json"
+    write_text_atomic(p, '{"ok": true}')
+    assert p.read_text(encoding="utf-8") == '{"ok": true}'
+    assert [x.name for x in tmp_path.iterdir()] == ["graph.json"]
+
+
 def test_os_replace_with_fallback_still_replaces_a_readonly_destination(tmp_path):
     """Install/cache callers replace their own copies, which can be read-only
     (e.g. a skill copied from a read-only package): only the generic atomic write
