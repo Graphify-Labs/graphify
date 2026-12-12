@@ -170,8 +170,9 @@ def _detect_default_branch(repo: str | None = None, cwd: str | Path | None = Non
         args.append(repo)
     args += ["--json", "defaultBranchRef"]
     data = _gh(*args, cwd=cwd)
-    if data and data.get("defaultBranchRef", {}).get("name"):
-        return data["defaultBranchRef"]["name"]
+    branch_ref = data.get("defaultBranchRef") if isinstance(data, dict) else None
+    if isinstance(branch_ref, dict) and branch_ref.get("name"):
+        return branch_ref["name"]
     # Fall back to git symbolic-ref for the current repo (only when repo is not specified)
     if not repo:
         try:
