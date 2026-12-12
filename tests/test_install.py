@@ -1324,6 +1324,46 @@ def test_opencode_agents_uninstall_removes_plugin(tmp_path):
     assert _json.loads(config_file.read_text()) == {}
 
 
+def test_opencode_install_writes_native_slash_command(tmp_path):
+    """#2709: OpenCode skills are not slash commands, only a markdown file
+    under <opencode_dir>/commands/ becomes a `/` menu entry. Installing only
+    the skill and plugin left /graphify absent from the TUI command menu."""
+    _agents_install(tmp_path, "opencode")
+    command_file = tmp_path / ".opencode" / "commands" / "graphify.md"
+    assert command_file.exists()
+    assert "$ARGUMENTS" in command_file.read_text()
+
+
+def test_opencode_uninstall_removes_native_slash_command(tmp_path):
+    _agents_install(tmp_path, "opencode")
+    _agents_uninstall(tmp_path, platform="opencode")
+    command_file = tmp_path / ".opencode" / "commands" / "graphify.md"
+    assert not command_file.exists()
+
+
+def test_opencode_global_install_writes_command_to_config_dir(tmp_path, monkeypatch):
+    """A global install puts the command in ~/.config/opencode/commands,
+    mirroring the global plugin placement (#3398)."""
+    from graphify.install import install
+
+    cwd = tmp_path / "some-project"
+    cwd.mkdir()
+    monkeypatch.chdir(cwd)
+
+    install("opencode")
+
+    command_file = Path.home() / ".config" / "opencode" / "commands" / "graphify.md"
+    assert command_file.exists()
+    assert not (cwd / ".opencode").exists()
+
+
+def test_opencode_command_file_exists_in_package():
+    import graphify
+
+    pkg = Path(graphify.__file__).parent
+    assert (pkg / "command-opencode.md").exists()
+
+
 def test_kilo_agents_install_writes_agents_md(tmp_path):
     _agents_install(tmp_path, "kilo")
     assert (tmp_path / "AGENTS.md").exists()
