@@ -2247,6 +2247,13 @@ def _project_uninstall(platform_name: str, project_dir: Path | None = None) -> N
     """Remove project-scoped platform skill/config files only."""
     project_dir = project_dir or Path(".")
     platform_name = _canonical_platform(platform_name)
+    if platform_name not in _PLATFORM_CONFIG and platform_name not in ("gemini", "cursor"):
+        print(
+            f"error: unknown platform '{platform_name}'. "
+            f"Choose from: {', '.join(_PLATFORM_CONFIG)}, gemini, cursor",
+            file=sys.stderr,
+        )
+        sys.exit(1)
     if platform_name in ("claude", "windows"):
         _remove_skill_file(platform_name, project=True, project_dir=project_dir)
         claude_uninstall(project_dir, project=True)
@@ -2516,20 +2523,94 @@ def _unsafe_purge_reason(out: Path, project_dir: Path) -> str | None:
     return None
 
 
+def _check_purge_target(project_dir: Path) -> Path:
+    out = project_dir / _GRAPHIFY_OUT
+    reason = _unsafe_purge_reason(out, project_dir)
+    if reason:
+        print(
+            f"error: refusing --purge: {out.resolve()} is {reason}. "
+            "Nothing was changed. Check the GRAPHIFY_OUT environment variable.",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+    return out
+
+
+def _purge_output_dir(out: Path) -> None:
+    if out.exists():
+        shutil.rmtree(out)
+        print(f"\n  {_GRAPHIFY_OUT}/  ->  deleted (--purge)")
+    else:
+        print(f"\n  {_GRAPHIFY_OUT}/  ->  not found (nothing to purge)")
+
+
+def _uninstall_platform(
+    platform_name: str, project_dir: Path | None = None, purge: bool = False
+) -> None:
+    """Remove graphify for a single platform without touching other platforms."""
+    pd = project_dir or Path(".")
+    platform_name = _canonical_platform(platform_name)
+    if platform_name not in _PLATFORM_CONFIG and platform_name not in ("gemini", "cursor", "vscode"):
+        print(
+            f"error: unknown platform '{platform_name}'. "
+            f"Choose from: {', '.join(_PLATFORM_CONFIG)}, gemini, cursor, vscode",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+
+    out = _check_purge_target(pd) if purge else None
+
+    if platform_name in ("claude", "windows"):
+        claude_uninstall(pd, remove_user_skill=True)
+    elif platform_name == "codebuddy":
+        codebuddy_uninstall(pd, remove_user_skill=True)
+    elif platform_name == "gemini":
+        gemini_uninstall(pd, remove_user_skill=True)
+    elif platform_name == "vscode":
+        vscode_uninstall(pd)
+    elif platform_name == "cursor":
+        _cursor_uninstall(pd)
+    elif platform_name == "kiro":
+        _remove_skill_file("kiro")
+        _kiro_uninstall(pd)
+    elif platform_name in ("antigravity", "antigravity-windows"):
+        _antigravity_uninstall(pd)
+    elif platform_name == "kilo":
+        _kilo_uninstall(pd)
+    elif platform_name == "amp":
+        _amp_uninstall(pd)
+    elif platform_name == "agents":
+        _agents_platform_uninstall(pd)
+    elif platform_name == "opencode":
+        _remove_skill_file("opencode")
+        _uninstall_opencode_plugin(_opencode_dir(project=False))
+        _agents_uninstall(pd, platform="opencode")
+    elif platform_name == "codex":
+        _remove_skill_file("codex")
+        _agents_uninstall(pd, platform="codex")
+        _uninstall_codex_hook(pd)
+    elif platform_name in ("aider", "claw", "droid", "trae", "trae-cn", "hermes"):
+        _remove_skill_file(platform_name)
+        _agents_uninstall(pd, platform=platform_name)
+    elif platform_name == "devin":
+        removed = _remove_skill_file("devin")
+        _devin_rules_uninstall(pd)
+        if not removed:
+            print("nothing to remove")
+    else:
+        removed = _remove_skill_file(platform_name)
+        if not removed:
+            print("nothing to remove")
+
+    if out is not None:
+        _purge_output_dir(out)
+
+
 def uninstall_all(project_dir: Path | None = None, purge: bool = False) -> None:
     """Remove graphify from every platform detected in the current project."""
     pd = project_dir or Path(".")
-    out = pd / _GRAPHIFY_OUT
-    if purge:
-        # Checked before any uninstaller runs, so a refused purge changes nothing.
-        reason = _unsafe_purge_reason(out, pd)
-        if reason:
-            print(
-                f"error: refusing --purge: {out.resolve()} is {reason}. "
-                "Nothing was changed. Check the GRAPHIFY_OUT environment variable.",
-                file=sys.stderr,
-            )
-            sys.exit(1)
+    # Checked before any uninstaller runs, so a refused purge changes nothing.
+    out = _check_purge_target(pd) if purge else None
     print("Uninstalling graphify from all detected platforms...\n")
 
     # Skill-file / config-section uninstallers. remove_user_skill=True keeps the
@@ -2566,13 +2647,8 @@ def uninstall_all(project_dir: Path | None = None, purge: bool = False) -> None:
     except Exception:
         pass
 
-    if purge:
-        import shutil as _shutil
-        if out.exists():
-            _shutil.rmtree(out)
-            print(f"\n  {_GRAPHIFY_OUT}/  ->  deleted (--purge)")
-        else:
-            print(f"\n  {_GRAPHIFY_OUT}/  ->  not found (nothing to purge)")
+    if out is not None:
+        _purge_output_dir(out)
 
     print("\nDone. Run 'pip uninstall graphifyy' to remove the package itself.")
 def claude_uninstall(project_dir: Path | None = None, *, project: bool = False, remove_user_skill: bool | None = None) -> None:
@@ -2874,25 +2950,38 @@ def dispatch_install_cli(cmd: str) -> bool:
             if arg in ("--purge", "--project"):
                 i += 1
             elif arg.startswith("--platform="):
-                selected_platform = arg.split("=", 1)[1]
+                candidate = arg.split("=", 1)[1]
+                if selected_platform is not None and selected_platform != candidate:
+                    print("error: specify uninstall platform only once", file=sys.stderr)
+                    sys.exit(1)
+                selected_platform = candidate
                 i += 1
             elif arg == "--platform":
                 if i + 1 >= len(args):
                     print("error: --platform requires a value", file=sys.stderr)
                     sys.exit(1)
-                selected_platform = args[i + 1]
+                candidate = args[i + 1]
+                if selected_platform is not None and selected_platform != candidate:
+                    print("error: specify uninstall platform only once", file=sys.stderr)
+                    sys.exit(1)
+                selected_platform = candidate
                 i += 2
             elif arg.startswith("-"):
                 print(f"error: unknown uninstall option '{arg}'", file=sys.stderr)
                 sys.exit(1)
             else:
+                if selected_platform is not None and selected_platform != arg:
+                    print("error: specify uninstall platform only once", file=sys.stderr)
+                    sys.exit(1)
                 selected_platform = arg
                 i += 1
         if project_scope:
-            if selected_platform:
+            if selected_platform is not None:
                 _project_uninstall(selected_platform, Path("."))
             else:
                 _project_uninstall_all(Path("."))
+        elif selected_platform is not None:
+            _uninstall_platform(selected_platform, Path("."), purge=purge)
         else:
             uninstall_all(purge=purge)
     elif cmd == "claude":

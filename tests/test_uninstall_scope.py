@@ -144,3 +144,91 @@ def test_windows_gemini_install_and_uninstall_leave_the_agents_skill(tmp_path, m
     assert (agents_tree / "SKILL.md").exists()
     assert (agents_tree / "references" / "x.md").exists()
     assert (agents_tree / ".graphify_version").exists()
+
+
+def test_cli_uninstall_platform_only_removes_requested_platform(tmp_path, monkeypatch):
+    """`graphify uninstall --platform <X>` (without --project) must remove only <X> (#5917)."""
+    import sys
+    from graphify.__main__ import main
+    from graphify.install import install
+
+    proj_dir = tmp_path / "proj"
+    proj_dir.mkdir()
+    monkeypatch.chdir(proj_dir)
+
+    install(platform="claude")
+    install(platform="codex")
+    install(platform="cursor")
+    claude_skill = Path.home() / ".claude" / "skills" / "graphify" / "SKILL.md"
+    codex_skill = Path.home() / ".codex" / "skills" / "graphify" / "SKILL.md"
+    cursor_rule = proj_dir / ".cursor" / "rules" / "graphify.mdc"
+    assert claude_skill.exists()
+    assert codex_skill.exists()
+    assert cursor_rule.exists()
+
+    monkeypatch.setattr(sys, "argv", ["graphify", "uninstall", "--platform", "codex"])
+    main()
+
+    assert not codex_skill.exists()
+    assert claude_skill.exists(), "claude skill was removed by --platform codex"
+    assert (Path.home() / ".claude" / "CLAUDE.md").exists(), "global CLAUDE.md registration was removed"
+    assert cursor_rule.exists(), "cursor rule was removed by --platform codex"
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["graphify", "uninstall", "--platform", "nonexistent-tool"],
+        ["graphify", "uninstall", "--project", "--platform", "nonexistent-tool"],
+        ["graphify", "uninstall", "--platform="],
+        ["graphify", "uninstall", "--platform", "codex", "--platform", "claude"],
+    ],
+)
+def test_cli_uninstall_rejects_unknown_or_conflicting_platform(tmp_path, monkeypatch, capsys, argv):
+    """Unknown, empty, or conflicting --platform values exit 1 without deleting anything (#5917)."""
+    import sys
+    from graphify.__main__ import main
+    from graphify.install import install
+
+    proj_dir = tmp_path / "proj"
+    proj_dir.mkdir()
+    monkeypatch.chdir(proj_dir)
+    install(platform="claude")
+    claude_skill = Path.home() / ".claude" / "skills" / "graphify" / "SKILL.md"
+    assert claude_skill.exists()
+
+    monkeypatch.setattr(sys, "argv", argv)
+    with pytest.raises(SystemExit) as excinfo:
+        main()
+
+    assert excinfo.value.code == 1
+    assert capsys.readouterr().err.strip()
+    assert claude_skill.exists(), "invalid uninstall invocation still removed claude skill"
+
+
+def test_cli_uninstall_platform_purge_and_alias_isolation(tmp_path, monkeypatch):
+    """`--platform <X> --purge` purges graphify-out safely and leaves other platforms intact (#5917)."""
+    import sys
+    from graphify.__main__ import main
+    from graphify.install import install
+
+    proj_dir = tmp_path / "proj"
+    (proj_dir / "graphify-out").mkdir(parents=True)
+    (proj_dir / "graphify-out" / "graph.json").write_text("{}", encoding="utf-8")
+    monkeypatch.chdir(proj_dir)
+
+    install(platform="claude")
+    install(platform="skills")
+    claude_skill = Path.home() / ".claude" / "skills" / "graphify" / "SKILL.md"
+    agents_skill = Path.home() / ".agents" / "skills" / "graphify" / "SKILL.md"
+    assert claude_skill.exists()
+    assert agents_skill.exists()
+
+    monkeypatch.setattr(sys, "argv", ["graphify", "uninstall", "--platform=skills", "--purge"])
+    main()
+
+    assert not agents_skill.exists()
+    assert not (proj_dir / "graphify-out").exists()
+    assert claude_skill.exists(), "claude skill was removed by --platform=skills --purge"
+
+
