@@ -1120,6 +1120,135 @@ def test_backup_same_day_retries_missing_sidecar(tmp_path, monkeypatch, capsys):
     assert (result / "cost.json").read_text() == '{"input_tokens": 5}'
 
 
+
+# ── GRAPHIFY_BACKUP_KEEP: bounded dated backups ──────────────────────────────
+
+def _protected_graph_with_backups(tmp_path, dates):
+    """A protected graph plus pre-existing dated backup folders."""
+    (tmp_path / "graph.json").write_text('{"nodes":[],"links":[]}')
+    (tmp_path / ".graphify_semantic_marker").write_text("{}")
+    for d in dates:
+        (tmp_path / d).mkdir()
+        (tmp_path / d / "graph.json").write_text('{"nodes":[],"links":[]}')
+
+
+def _dated_dirs(tmp_path):
+    import re
+    return sorted(p.name for p in tmp_path.iterdir()
+                  if p.is_dir() and re.fullmatch(r"\d{4}-\d{2}-\d{2}", p.name))
+
+
+def test_backup_keep_unset_keeps_every_backup(tmp_path, monkeypatch):
+    """Without GRAPHIFY_BACKUP_KEEP nothing is pruned (unchanged default)."""
+    from datetime import date
+    from graphify.export import backup_if_protected
+    monkeypatch.delenv("GRAPHIFY_BACKUP_KEEP", raising=False)
+    old = ["2026-01-01", "2026-01-02", "2026-01-03", "2026-01-04"]
+    _protected_graph_with_backups(tmp_path, old)
+    assert backup_if_protected(tmp_path) is not None
+    assert _dated_dirs(tmp_path) == sorted(old + [date.today().isoformat()])
+
+
+def test_backup_keep_prunes_oldest(tmp_path, monkeypatch, capsys):
+    """GRAPHIFY_BACKUP_KEEP=N keeps the N newest dated folders, today included."""
+    from datetime import date
+    from graphify.export import backup_if_protected
+    monkeypatch.setenv("GRAPHIFY_BACKUP_KEEP", "2")
+    _protected_graph_with_backups(tmp_path, ["2026-01-01", "2026-01-02", "2026-01-03"])
+    result = backup_if_protected(tmp_path)
+    assert result is not None and result.name == date.today().isoformat()
+    assert _dated_dirs(tmp_path) == ["2026-01-03", date.today().isoformat()]
+    assert "removed 2 older backup(s)" in capsys.readouterr().out
+
+
+def test_backup_keep_one_keeps_today(tmp_path, monkeypatch):
+    """KEEP=1 leaves exactly today's backup, which holds the pre-overwrite graph."""
+    from datetime import date
+    from graphify.export import backup_if_protected
+    monkeypatch.setenv("GRAPHIFY_BACKUP_KEEP", "1")
+    _protected_graph_with_backups(tmp_path, ["2026-01-01"])
+    result = backup_if_protected(tmp_path)
+    assert _dated_dirs(tmp_path) == [date.today().isoformat()]
+    assert (result / "graph.json").exists()
+
+
+def test_backup_keep_never_removes_today_even_if_future_dated(tmp_path, monkeypatch):
+    """A folder dated after today sorts last; today's backup is still kept."""
+    from datetime import date
+    from graphify.export import backup_if_protected
+    monkeypatch.setenv("GRAPHIFY_BACKUP_KEEP", "1")
+    _protected_graph_with_backups(tmp_path, ["2999-12-31"])
+    backup_if_protected(tmp_path)
+    assert date.today().isoformat() in _dated_dirs(tmp_path)
+
+
+def test_backup_keep_prunes_on_identical_same_day_backup(tmp_path, monkeypatch):
+    """The no-copy path (identical same-day backup) also applies the limit."""
+    from graphify.export import backup_if_protected
+    monkeypatch.delenv("GRAPHIFY_BACKUP_KEEP", raising=False)
+    _protected_graph_with_backups(tmp_path, ["2026-01-01", "2026-01-02"])
+    assert backup_if_protected(tmp_path) is not None
+    monkeypatch.setenv("GRAPHIFY_BACKUP_KEEP", "1")
+    backup_if_protected(tmp_path)
+    assert len(_dated_dirs(tmp_path)) == 1
+
+
+def test_backup_keep_leaves_non_backup_entries(tmp_path, monkeypatch):
+    """Only YYYY-MM-DD folders with a real date are pruned."""
+    from graphify.export import backup_if_protected
+    monkeypatch.setenv("GRAPHIFY_BACKUP_KEEP", "1")
+    _protected_graph_with_backups(tmp_path, ["2026-01-01"])
+    for name in ("cache", "memory", "2026-13-45", "2026-01-01-old", "backup-2026-01-01"):
+        (tmp_path / name).mkdir()
+    (tmp_path / "2026-01-02").write_text("a file, not a folder")
+    backup_if_protected(tmp_path)
+    for name in ("cache", "memory", "2026-13-45", "2026-01-01-old", "backup-2026-01-01", "2026-01-02"):
+        assert (tmp_path / name).exists(), name
+    assert not (tmp_path / "2026-01-01").exists()
+
+
+def test_backup_keep_invalid_value_warns_and_keeps_all(tmp_path, monkeypatch, capsys):
+    """A non-integer, zero or negative value warns and deletes nothing."""
+    from graphify.export import backup_if_protected
+    old = ["2026-01-01", "2026-01-02"]
+    for value in ("abc", "0", "-3", "1.5"):
+        sub = tmp_path / value.replace(".", "_")
+        sub.mkdir()
+        _protected_graph_with_backups(sub, old)
+        monkeypatch.setenv("GRAPHIFY_BACKUP_KEEP", value)
+        assert backup_if_protected(sub) is not None
+        assert set(old) <= set(_dated_dirs(sub)), value
+        assert "GRAPHIFY_BACKUP_KEEP" in capsys.readouterr().err
+
+
+def test_backup_keep_not_applied_when_backup_fails(tmp_path, monkeypatch):
+    """A failed backup never prunes: the old snapshots are the only safety net."""
+    import shutil
+    from graphify.export import backup_if_protected
+    monkeypatch.setenv("GRAPHIFY_BACKUP_KEEP", "1")
+    _protected_graph_with_backups(tmp_path, ["2026-01-01", "2026-01-02"])
+    real_copy2 = shutil.copy2
+
+    def failing_copy2(src, dst):
+        if Path(src).name == "graph.json":
+            raise PermissionError("denied")
+        return real_copy2(src, dst)
+
+    monkeypatch.setattr(shutil, "copy2", failing_copy2)
+    assert backup_if_protected(tmp_path) is None
+    assert {"2026-01-01", "2026-01-02"} <= set(_dated_dirs(tmp_path))
+
+
+def test_backup_keep_ignored_when_backups_disabled(tmp_path, monkeypatch):
+    """GRAPHIFY_NO_BACKUP=1 wins: no backup, and nothing is pruned."""
+    from graphify.export import backup_if_protected
+    monkeypatch.setenv("GRAPHIFY_NO_BACKUP", "1")
+    monkeypatch.setenv("GRAPHIFY_BACKUP_KEEP", "1")
+    _protected_graph_with_backups(tmp_path, ["2026-01-01", "2026-01-02"])
+    assert backup_if_protected(tmp_path) is None
+    assert _dated_dirs(tmp_path) == ["2026-01-01", "2026-01-02"]
+
+
 def _mkG(n):
     import networkx as nx
     G = nx.Graph()

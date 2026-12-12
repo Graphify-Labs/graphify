@@ -39,6 +39,67 @@ _BACKUP_ARTIFACTS = [
     "cost.json",
 ]
 
+# A dated backup folder: graphify-out/YYYY-MM-DD/, written by backup_if_protected.
+_BACKUP_DIR_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+
+
+def _backup_keep_limit() -> "int | None":
+    """GRAPHIFY_BACKUP_KEEP as a positive int, or None to keep every backup.
+
+    Unset or blank keeps every dated backup (the behaviour before this setting
+    existed). A value that is not an integer >= 1 warns and keeps every backup:
+    a typo must never delete snapshots.
+    """
+    raw = os.environ.get("GRAPHIFY_BACKUP_KEEP", "").strip()
+    if not raw:
+        return None
+    try:
+        keep = int(raw)
+    except ValueError:
+        keep = 0
+    if keep < 1:
+        print(
+            f"[graphify] warning: GRAPHIFY_BACKUP_KEEP={raw!r} is not an integer >= 1 - "
+            f"keeping every dated backup",
+            file=sys.stderr,
+        )
+        return None
+    return keep
+
+
+def _prune_dated_backups(out: Path, current: Path, keep: int) -> None:
+    """Delete the oldest dated backup folders so at most `keep` remain.
+
+    Only direct children named exactly YYYY-MM-DD (a real calendar date) are
+    candidates; every other file and folder in graphify-out is left alone.
+    `current` (the backup just taken or confirmed) is never deleted. Folders
+    are ordered by name, which for ISO dates is chronological. Failures warn
+    and never raise.
+    """
+    dated: list[Path] = []
+    for child in out.iterdir():
+        if not child.is_dir() or child.is_symlink() or not _BACKUP_DIR_RE.match(child.name):
+            continue
+        try:
+            date.fromisoformat(child.name)
+        except ValueError:
+            continue
+        dated.append(child)
+    dated.sort(key=lambda d: d.name)
+    excess = [d for d in dated[:-keep] if d.name != current.name] if len(dated) > keep else []
+    removed: list[str] = []
+    for old in excess:
+        try:
+            shutil.rmtree(old)
+            removed.append(old.name)
+        except OSError as exc:
+            print(f"[graphify] warning: could not remove old backup {old.name}/ ({exc})", file=sys.stderr)
+    if removed:
+        print(
+            f"[graphify] GRAPHIFY_BACKUP_KEEP={keep}: removed {len(removed)} older backup(s): "
+            f"{', '.join(removed)}"
+        )
+
 
 def backup_if_protected(out_dir: Path) -> "Path | None":
     """Snapshot graph artifacts to a dated subfolder before an overwrite.
@@ -51,6 +112,11 @@ def backup_if_protected(out_dir: Path) -> "Path | None":
     Returns the backup folder path, or None if no backup was taken.
     Never raises — backup failure prints a warning but never blocks the write.
     Set GRAPHIFY_NO_BACKUP=1 to disable.
+
+    There is one folder per day and, by default, no limit on how many are
+    kept. Set GRAPHIFY_BACKUP_KEEP=N to keep only the N most recent dated
+    folders: older ones are deleted after a backup succeeds, never after a
+    failed or skipped one, and today's folder is always kept.
     """
     if os.environ.get("GRAPHIFY_NO_BACKUP"):
         return None
@@ -98,7 +164,8 @@ def backup_if_protected(out_dir: Path) -> "Path | None":
                         hashlib.file_digest(f_src, "sha256").digest()
                         == hashlib.file_digest(f_bak, "sha256").digest()
                     ):
-                        return backup_dir  # identical content, nothing to do
+                        _apply_backup_keep(out, backup_dir)
+                        return backup_dir  # identical content, nothing to copy
         backup_dir.mkdir(parents=True, exist_ok=True)
         copied = 0
         failed: list[str] = []
@@ -122,10 +189,22 @@ def backup_if_protected(out_dir: Path) -> "Path | None":
             return None
         if copied:
             print(f"[graphify] backed up {reason} graph ({copied} files) -> {backup_dir.name}/")
+        _apply_backup_keep(out, backup_dir)
         return backup_dir
     except Exception as exc:
         print(f"[graphify] warning: backup failed ({exc}) - continuing with overwrite", file=sys.stderr)
         return None
+
+
+def _apply_backup_keep(out: Path, current: Path) -> None:
+    """Prune per GRAPHIFY_BACKUP_KEEP after a successful backup. Never raises."""
+    keep = _backup_keep_limit()
+    if keep is None:
+        return
+    try:
+        _prune_dated_backups(out, current, keep)
+    except Exception as exc:
+        print(f"[graphify] warning: pruning old backups failed ({exc})", file=sys.stderr)
 
 def _obsidian_tag(name: str) -> str:
     r"""Sanitize a community name for use as an Obsidian tag.
