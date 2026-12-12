@@ -2586,3 +2586,73 @@ def test_workspace_exports_into_dist_used_when_no_source_exists(tmp_path: Path):
     result = _extract_for([dist_target, importer], tmp_path)
 
     assert _has_edge(result, "apps/web/src/consumer.ts", "packages/pkg-a/dist/index.js")
+
+
+# --- #5956: exports into a dot-prefixed build dir, and dist/src/ subpaths ----
+
+_JS_V = "export const v = 1;\n"
+
+# (id, manifest, built files, source files, import spec, expected target)
+_DOT_BUILD_CASES = [
+    ("issue_dot_build_root",
+     {"main": ".build/src/index.js", "types": ".build/src/index.d.ts",
+      "exports": {".": {"types": "./.build/src/index.d.ts",
+                        "import": "./.build/src/index.js"}}},
+     {".build/src/index.js": _JS_V,
+      ".build/src/index.d.ts": "export declare const v: number;\n"},
+     {"src/index.ts": _JS_V}, "@scope/lib-a", "src/index.ts"),
+    ("dot_dist_root",
+     {"exports": {".": {"import": "./.dist/index.js"}}},
+     {".dist/index.js": _JS_V}, {"src/index.ts": _JS_V}, "@scope/lib-a", "src/index.ts"),
+    ("dot_out_root",
+     {"exports": {".": {"import": "./.out/index.js"}}},
+     {".out/index.js": _JS_V}, {"src/index.ts": _JS_V}, "@scope/lib-a", "src/index.ts"),
+    ("dot_build_main_only",
+     {"main": ".build/src/index.js"},
+     {".build/src/index.js": _JS_V}, {"src/index.ts": _JS_V}, "@scope/lib-a", "src/index.ts"),
+    ("dot_build_subpath_flat",
+     {"exports": {"./sub": {"import": "./.build/sub.js"}}},
+     {".build/sub.js": _JS_V}, {"src/sub.ts": _JS_V}, "@scope/lib-a/sub", "src/sub.ts"),
+    ("dot_build_subpath_nested_src",
+     {"exports": {"./sub": {"import": "./.build/src/sub.js"}}},
+     {".build/src/sub.js": _JS_V}, {"src/sub.ts": _JS_V}, "@scope/lib-a/sub", "src/sub.ts"),
+    ("dist_subpath_nested_src",
+     {"exports": {"./sub": {"import": "./dist/src/sub.js"}}},
+     {"dist/src/sub.js": _JS_V}, {"src/sub.ts": _JS_V}, "@scope/lib-a/sub", "src/sub.ts"),
+    # Guards that already pass and must keep passing.
+    ("guard_dot_build_only_no_source",
+     {"exports": {".": {"import": "./.build/index.js"}}},
+     {}, {".build/index.js": _JS_V}, "@scope/lib-a", ".build/index.js"),
+    ("guard_tracked_dot_dir_is_source",
+     {"exports": {".": {"import": "./.generated/index.ts"}}},
+     {}, {".generated/index.ts": _JS_V, "src/index.ts": _JS_V},
+     "@scope/lib-a", ".generated/index.ts"),
+    ("guard_plain_dist_root",
+     {"exports": {".": {"import": "./dist/index.js"}}},
+     {"dist/index.js": _JS_V}, {"src/index.ts": _JS_V}, "@scope/lib-a", "src/index.ts"),
+]
+
+
+@pytest.mark.parametrize(
+    "manifest,built,src,spec,expected",
+    [case[1:] for case in _DOT_BUILD_CASES],
+    ids=[case[0] for case in _DOT_BUILD_CASES],
+)
+def test_workspace_exports_into_build_output_resolve_to_source(
+    tmp_path: Path, manifest: dict, built: dict, src: dict, spec: str, expected: str
+):
+    _write(tmp_path / "pnpm-workspace.yaml", "packages:\n  - 'apps/*'\n  - 'packages/*'\n")
+    _write(tmp_path / ".gitignore", ".build\n.dist\n.out\ndist\n")
+    pkg = tmp_path / "packages/lib-a"
+    _write(pkg / "package.json", json.dumps({"name": "@scope/lib-a", **manifest}))
+    for rel, text in built.items():
+        _write(pkg / rel, text)
+    sources = [_write(pkg / rel, text) for rel, text in src.items()]
+    importer = _write(
+        tmp_path / "apps/app/src/consumer.ts",
+        f"import {{ v }} from '{spec}'\nexport const w = v\n",
+    )
+
+    result = _extract_for(sources + [importer], tmp_path)
+
+    assert _has_edge(result, "apps/app/src/consumer.ts", f"packages/lib-a/{expected}")
