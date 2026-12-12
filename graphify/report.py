@@ -159,9 +159,17 @@ def generate(
 ) -> str:
     today = date.today().isoformat()
 
+    communities = communities or {}
+    cohesion_scores = cohesion_scores or {}
+    detection_result = detection_result or {}
+    token_cost = token_cost or {}
+
     # JSON deserialization produces string keys; normalize to int so .get(cid) works.
-    if community_labels:
-        community_labels = {int(k) if isinstance(k, str) else k: v for k, v in community_labels.items()}
+    community_labels = (
+        {int(k) if isinstance(k, str) else k: v for k, v in community_labels.items()}
+        if community_labels
+        else {}
+    )
 
     total_edges = 0
     ext_count = 0
@@ -284,7 +292,7 @@ def generate(
         + (f" ({shown_count} shown, {thin_count_summary} thin omitted)" if thin_count_summary else ""),
         f"- Extraction: {ext_pct}% EXTRACTED · {inf_pct}% INFERRED · {amb_pct}% AMBIGUOUS"
         + (f" · INFERRED: {inf_count} edges (avg confidence: {inf_avg})" if inf_avg is not None else ""),
-        f"- Token cost: {token_cost.get('input', 0):,} input · {token_cost.get('output', 0):,} output",
+        f"- Token cost: {(token_cost.get('input') or 0):,} input · {(token_cost.get('output') or 0):,} output",
     ]
 
     if built_at_commit:
@@ -405,7 +413,8 @@ def generate(
     lines += ["", f"## Communities ({len(communities)} total, {thin_count_summary} thin omitted)"]
     for cid, real_nodes in community_real.items():
         label = community_labels.get(cid, f"Community {cid}")
-        score = cohesion_scores.get(cid, 0.0)
+        raw_score = cohesion_scores.get(cid)
+        score = 0.0 if raw_score is None else raw_score
         # Filter file/concept/rationale nodes from display - they're
         # structural noise or docstring prose, not a code declaration (#3794).
         if not real_nodes:

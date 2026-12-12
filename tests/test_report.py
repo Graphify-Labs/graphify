@@ -434,3 +434,41 @@ def test_report_handles_null_and_short_surprise_source_files():
     )
     assert "- `0` --related_to--> `b`  [EXTRACTED]" in out
     assert "  only_one.py → " in out
+
+
+def test_generate_handles_none_metadata_dicts():
+    import networkx as nx
+
+    G = nx.Graph()
+    for nid in ("a", "b", "c"):
+        G.add_node(nid, label=nid, file_type="code", source_file=f"{nid}.py")
+    G.add_edge("a", "b", relation="calls", confidence="EXTRACTED", confidence_score=1.0)
+
+    out = generate(
+        G,
+        {0: ["a", "b", "c"]},
+        None,
+        None,
+        [],
+        [],
+        None,
+        None,
+        "./project",
+    )
+    assert '### Community 0 - "Community 0"' in out
+    assert "Cohesion: 0.00" in out
+    assert "- Token cost: 0 input · 0 output" in out
+
+    out_null_values = generate(
+        G,
+        None,
+        {0: None},
+        None,
+        [],
+        [],
+        {"total_files": None, "total_words": None},
+        {"input": None, "output": None},
+        "./project",
+    )
+    assert "- 0 files · ~0 words" in out_null_values
+    assert "- Token cost: 0 input · 0 output" in out_null_values
