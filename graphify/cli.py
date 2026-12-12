@@ -1120,18 +1120,77 @@ def _prune_graph_json_sources(graph_path: Path, stale_sources: list[str]) -> int
         and e.get("source") not in removed_ids
         and e.get("target") not in removed_ids
     ]
-    kept_hyper = [
-        h for h in data.get("hyperedges", [])
-        if isinstance(h, dict) and h.get("source_file") not in stale
-    ]
+
+    def _prune_hyperedges(hyperedges) -> tuple[list, bool]:
+        """Drop stale-owned hyperedges and removed-node members (#5937).
+
+        Mirrors build_merge: members whose nodes no longer resolve are
+        dropped, and the hyperedge itself is dropped only when no valid
+        member remains (single-member hyperedges are legal). Returns the
+        kept list and whether anything changed, for the no-change guard.
+        """
+        if not isinstance(hyperedges, list):
+            return [], False
+        kept = []
+        changed = False
+        for h in hyperedges:
+            if not isinstance(h, dict):
+                changed = True
+                continue
+            if h.get("source_file") in stale:
+                changed = True
+                continue
+            member_keys = [
+                k
+                for k in ("nodes", "members", "node_ids")
+                if isinstance(h.get(k), list)
+            ]
+            if member_keys:
+                # Mirror build_merge: unhashable (malformed) members are
+                # dropped before the removed_ids membership test, so a bad
+                # member cannot abort the exclusion update with TypeError.
+                # Legacy aliases (members, node_ids) are filtered alongside
+                # nodes, or they keep referencing removed nodes.
+                primary = member_keys[0]
+                filtered = {}
+                for key in member_keys:
+                    valid = []
+                    for m in h[key]:
+                        try:
+                            hash(m)
+                        except TypeError:
+                            continue
+                        if m not in removed_ids:
+                            valid.append(m)
+                    filtered[key] = valid
+                if h[primary] and not filtered[primary]:
+                    changed = True
+                    continue
+                if any(filtered[k] != h[k] for k in member_keys):
+                    h = {**h, **filtered}
+                    changed = True
+            kept.append(h)
+        return kept, changed
+
+    kept_hyper, hyper_changed = _prune_hyperedges(data.get("hyperedges", []))
+    nested = data.get("graph")
+    nested_hyper: list = []
+    nested_changed = False
+    # to_json writes hyperedges twice -- top level and under
+    # graph.hyperedges -- and load_node_link_graph reads the nested slot, so
+    # both must be pruned or the excluded file's hyperedges survive (#5937).
+    if isinstance(nested, dict) and "hyperedges" in nested:
+        nested_hyper, nested_changed = _prune_hyperedges(nested.get("hyperedges"))
     if n_removed == 0 and len(kept_edges) == len(data.get(links_key, [])) and (
-        len(kept_hyper) == len(data.get("hyperedges", []))
+        not hyper_changed and not nested_changed
     ):
         return 0
     data["nodes"] = kept_nodes
     data[links_key] = kept_edges
     if "hyperedges" in data:
         data["hyperedges"] = kept_hyper
+    if isinstance(nested, dict) and "hyperedges" in nested:
+        nested["hyperedges"] = nested_hyper
     from graphify.export import backup_if_protected as _backup
     _backup(graph_path.parent)
     from graphify.paths import write_json_atomic
