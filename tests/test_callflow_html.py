@@ -394,3 +394,30 @@ def test_call_table_rows_without_whole_graph_params_unchanged(tmp_path):
     # semantics other call sites may rely on).
     export_node = [n for n in nodes if n["id"] == "export"]
     assert "External entry" in generate_call_table_rows(export_node, section_edges, "en")
+
+
+def test_node_link_payload_ignores_null_and_empty_src_tgt():
+    from graphify.callflow_html import _node_link_payload
+
+    payload = {
+        "directed": False,
+        "multigraph": False,
+        "nodes": [{"id": "a", "label": "A"}, {"id": "b", "label": "B"}],
+        "links": [{"source": "a", "target": "b", "_src": None, "_tgt": "", "relation": "calls"}],
+    }
+    res = _node_link_payload(payload)
+    assert res is not None
+    _, edges = res
+    assert len(edges) == 1
+    assert edges[0]["source"] == "a"
+    assert edges[0]["target"] == "b"
+
+    payload_zero = {
+        "directed": True,
+        "multigraph": False,
+        "nodes": [{"id": 0, "label": "Zero"}, {"id": "b", "label": "B"}],
+        "links": [{"source": 0, "target": "b", "_src": 0, "_tgt": "b", "relation": "calls"}],
+    }
+    res2 = _node_link_payload(payload_zero)
+    assert res2 is not None
+    assert res2[1][0]["source"] == 0
