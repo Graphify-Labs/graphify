@@ -1760,7 +1760,7 @@ def test_rebuild_code_is_idempotent_when_cluster_ids_flap(tmp_path, monkeypatch)
 
     calls = {"n": 0}
 
-    def flaky_cluster(G):
+    def flaky_cluster(G, cache_dir=None):
         calls["n"] += 1
         nodes = sorted(G.nodes())
         if calls["n"] % 2 == 1:
@@ -1793,7 +1793,7 @@ def test_rebuild_code_skips_cluster_when_topology_unchanged(tmp_path, monkeypatc
 
     calls = {"n": 0}
 
-    def cluster_once(G):
+    def cluster_once(G, cache_dir=None):
         calls["n"] += 1
         if calls["n"] > 1:
             raise AssertionError("cluster() should be skipped when topology is unchanged")
@@ -1862,6 +1862,64 @@ def test_watch_handler_honors_graphifyignore(tmp_path, monkeypatch):
     while time.monotonic() < deadline and not rebuild_calls:
         time.sleep(0.1)
     assert rebuild_calls, "non-ignored .py write should have triggered _rebuild_code"
+
+
+@pytest.mark.skipif(not _watchdog_available(), reason="watchdog not installed")
+def test_watch_non_linux_handler_accepts_events_without_watched_entry(
+    tmp_path, monkeypatch
+):
+    """#5075: macOS and Windows keep the recursive schedule, so their handler
+    must accept file events even though the manual `watched` map is empty."""
+    import threading
+
+    from graphify import watch as watch_mod
+    from watchdog import observers
+    from watchdog.events import FileCreatedEvent
+    from watchdog.observers import polling
+
+    watch_root = tmp_path / "corpus"
+    watch_root.mkdir()
+    target = watch_root / "app.py"
+    target.write_text("x = 1\n", encoding="utf-8")
+
+    captured = {}
+    rebuild_calls: list[Path] = []
+
+    class FakeObserver:
+        def schedule(self, handler, path, *, recursive=False, event_filter=None):
+            captured["handler"] = handler
+            captured["recursive"] = recursive
+
+        def start(self):
+            pass
+
+    fake = FakeObserver()
+    monkeypatch.setattr(observers, "Observer", lambda: fake)
+    monkeypatch.setattr(polling, "PollingObserver", lambda: fake)
+    monkeypatch.setattr(sys, "platform", "darwin")
+    monkeypatch.setattr(
+        watch_mod, "_rebuild_code", lambda p, **kw: rebuild_calls.append(p) or True
+    )
+    monkeypatch.setattr(watch_mod, "_notify_only", lambda p: None)
+
+    thread = threading.Thread(
+        target=watch_mod.watch,
+        args=(watch_root,),
+        kwargs={"debounce": 0.1},
+        daemon=True,
+    )
+    thread.start()
+
+    deadline = time.monotonic() + 5.0
+    while time.monotonic() < deadline and "handler" not in captured:
+        time.sleep(0.01)
+    assert captured.get("recursive") is True
+
+    captured["handler"].on_any_event(FileCreatedEvent(str(target)))
+    deadline = time.monotonic() + 5.0
+    while time.monotonic() < deadline and not rebuild_calls:
+        time.sleep(0.05)
+    assert rebuild_calls, "the recursive handler dropped a real file event"
 
 
 @pytest.mark.skipif(not _watchdog_available(), reason="watchdog not installed")
@@ -3853,6 +3911,40 @@ def test_rebuild_readable_graph_still_preserves_semantic_nodes(tmp_path):
     ), "semantic link must survive an incremental rebuild"
 
 
+def test_reconcile_parses_existing_graph_once(tmp_path, monkeypatch):
+    """Reconcile reads graph.json once, not once to validate and again to use."""
+    from graphify.watch import _reconcile_existing_graph
+
+    corpus = tmp_path / "corpus"
+    graph_path = _seed_graph_with_semantic_layer(corpus)
+    reads = []
+    real_read_text = Path.read_text
+
+    def counting_read_text(self, *args, **kwargs):
+        if self == graph_path:
+            reads.append(self)
+        return real_read_text(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", counting_read_text)
+    out = corpus / "graphify-out"
+    _, existing = _reconcile_existing_graph(
+        graph_path,
+        {"nodes": [], "edges": []},
+        out=out,
+        project_root=corpus,
+        watch_root=corpus,
+        code_files=[corpus / "a.py"],
+        extract_targets=[corpus / "a.py"],
+        full_rebuild=False,
+        deleted_paths=set(),
+        deleted_source_identities=set(),
+        is_ignored_always=lambda _path: False,
+        is_ignored_full=lambda _path: False,
+    )
+    assert {"notes_doc", "notes_concept"} <= {n["id"] for n in existing["nodes"]}
+    assert len(reads) == 1
+
+
 # --- #2342: `graphify update` rebuild must inherit the on-disk directed flag ---
 
 def test_rebuild_code_inherits_directed_flag_clustered(tmp_path):
@@ -4938,7 +5030,7 @@ def test_watch_schedules_change_only_event_filter(tmp_path, monkeypatch):
 
     _run_watch_with_fake_observer(tmp_path, monkeypatch, FakeObserver())
 
-    assert captured["recursive"] is True
+    assert captured["recursive"] is (not sys.platform.startswith("linux"))
     assert captured["event_filter"] == _watch_event_filter()
     assert we.FileOpenedEvent not in captured["event_filter"]
     if hasattr(we, "FileClosedNoWriteEvent"):
@@ -4957,7 +5049,10 @@ def test_watch_falls_back_when_watchdog_lacks_event_filter(tmp_path, monkeypatch
 
     _run_watch_with_fake_observer(tmp_path, monkeypatch, OldObserver())
 
-    assert captured == {"recursive": True, "called": True}
+    assert captured == {
+        "recursive": not sys.platform.startswith("linux"),
+        "called": True,
+    }
 
 
 @pytest.mark.skipif(not _watchdog_available(), reason="watchdog not installed")
@@ -4994,7 +5089,7 @@ def test_watch_warns_when_observer_hides_event_filter_in_kwargs(
     with caplog.at_level(logging.WARNING, logger="graphify.watch"):
         _run_watch_with_fake_observer(tmp_path, monkeypatch, KwargsObserver())
 
-    assert captured == {"recursive": True}
+    assert captured == {"recursive": not sys.platform.startswith("linux")}
     assert any("event_filter" in r.getMessage() for r in caplog.records)
 
 
@@ -6148,3 +6243,115 @@ def test_multiple_ast_records_colliding_with_reviewed_semantic_id(
     assert len(aliases) == 2 and aliases[0] == aliases[1]
     assert aliases[0].startswith("shared_registry__ast_")
     assert result["edges"][0]["source"] == aliases[0]
+
+
+@pytest.mark.parametrize(
+    "files,deleted_rel",
+    [
+        (
+            {
+                "a.py": "def f():\n    return 1\n",
+                "b.py": "from a import f\n\ndef g():\n    return f()\n",
+            },
+            "a.py",
+        ),
+        (
+            {
+                "lib/x.ts": "export function x() { return 1; }\n",
+                "lib/index.ts": 'export * from "./x";\n',
+                "app.ts": 'import { x } from "./lib";\nexport function run() { return x(); }\n',
+            },
+            "lib/x.ts",
+        ),
+        (
+            {
+                "foo.h": "int foo(void);\n",
+                "main.c": '#include "foo.h"\nint main(void) { return 0; }\n',
+            },
+            "foo.h",
+        ),
+        (
+            {
+                "views/partials/header.ejs": "<header>Site</header>\n",
+                "views/index.ejs": "<%- include('partials/header') %>\n<h1>Home</h1>\n",
+            },
+            "views/partials/header.ejs",
+        ),
+    ],
+)
+def test_incremental_update_keeps_unresolved_placeholder_after_delete(
+    tmp_path, files, deleted_rel,
+):
+    import json
+    import shutil
+    import subprocess
+    import sys
+
+    for rel, content in files.items():
+        path = tmp_path / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(content, encoding="utf-8")
+
+    subprocess.run(
+        [sys.executable, "-m", "graphify", "update", str(tmp_path)],
+        check=True,
+    )
+    (tmp_path / deleted_rel).unlink()
+    subprocess.run(
+        [sys.executable, "-m", "graphify", "update", str(tmp_path)],
+        check=True,
+    )
+    inc = json.loads((tmp_path / "graphify-out" / "graph.json").read_text(encoding="utf-8"))
+
+    shutil.rmtree(tmp_path / "graphify-out")
+    subprocess.run(
+        [sys.executable, "-m", "graphify", "update", str(tmp_path)],
+        check=True,
+    )
+    full = json.loads((tmp_path / "graphify-out" / "graph.json").read_text(encoding="utf-8"))
+
+    assert sorted(n["id"] for n in inc["nodes"]) == sorted(n["id"] for n in full["nodes"])
+    assert sorted(
+        (e["source"], e["target"], e["relation"]) for e in inc["links"]
+    ) == sorted(
+        (e["source"], e["target"], e["relation"]) for e in full["links"]
+    )
+
+
+def test_markdown_reconcile_code_only_update_keeps_links(tmp_path):
+    """A code-only incremental update leaves reconciled Markdown links as they were."""
+    corpus, graph_path = _markdown_reconcile_fixture(
+        tmp_path,
+        {
+            "a.md": "[link](b.md)\n",
+            "b.md": "target\n",
+            "util.py": "def helper():\n    return 1\n",
+        },
+        [_semantic_doc("b_sem", "b.md")],
+        [],
+    )
+    assert _rebuild_code(corpus, no_cluster=True, acquire_lock=False) is True
+    before = json.loads(graph_path.read_text(encoding="utf-8"))["links"]
+    assert any(
+        {edge["source"], edge["target"]} == {"a", "b_sem"}
+        for edge in before
+        if edge.get("relation") == "references"
+    )
+
+    (corpus / "util.py").write_text("def helper():\n    return 2\n", encoding="utf-8")
+    assert _rebuild_code(
+        corpus,
+        changed_paths=[corpus / "util.py"],
+        no_cluster=True,
+        acquire_lock=False,
+    ) is True
+    after = json.loads(graph_path.read_text(encoding="utf-8"))["links"]
+
+    def _refs(links):
+        return sorted(
+            json.dumps(edge, sort_keys=True)
+            for edge in links
+            if edge.get("relation") == "references"
+        )
+
+    assert _refs(after) == _refs(before)

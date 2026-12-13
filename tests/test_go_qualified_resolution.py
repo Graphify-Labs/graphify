@@ -460,3 +460,40 @@ def test_non_colliding_types_keep_their_ids_beside_a_colliding_pair(tmp_path: Pa
 
     alone = ids(_gin_corpus(tmp_path, _GIN_CONTEXT, other))
     assert ids(_gin_corpus(tmp_path, _GIN_IFACE, _GIN_STRUCT, _GIN_CONTEXT, other)) == alone
+
+
+def test_vendored_package_resolves_by_its_import_path(tmp_path: Path) -> None:
+    """A package under ``vendor/`` is imported by its path without the module prefix."""
+    (tmp_path / "go.mod").write_text("module example.com/repro\n\ngo 1.22\n")
+    lib = tmp_path / "vendor" / "example.org" / "lib"
+    lib.mkdir(parents=True)
+    (lib / "lib.go").write_text(
+        "package lib\n\ntype Store struct{}\n\nfunc Open() *Store { return nil }\n"
+    )
+    (tmp_path / "app.go").write_text(
+        'package repro\n\nimport "example.org/lib"\n\n'
+        "type App struct{ store *lib.Store }\n\n"
+        "func Run() { lib.Open() }\n"
+    )
+
+    result = _extract(tmp_path)
+    nodes = {node["id"]: node for node in result["nodes"]}
+    store_ids = _ids(result, label="Store", suffix="vendor/example.org/lib/lib.go")
+    open_ids = _ids(result, label="Open", suffix="vendor/example.org/lib/lib.go")
+    app_ids = _ids(result, label="App", suffix="app.go")
+    run_ids = _ids(result, label="Run", suffix="app.go")
+    edges = result["edges"]
+    assert any(
+        e["relation"] == "references" and e["source"] in app_ids and e["target"] in store_ids
+        for e in edges
+    ), [e for e in edges if e["source"] in app_ids]
+    assert any(
+        e["relation"] == "calls" and e["source"] in run_ids and e["target"] in open_ids
+        for e in edges
+    ), [e for e in edges if e["source"] in run_ids]
+    imported = {
+        nodes[e["target"]].get("source_file", "")
+        for e in edges
+        if e["relation"] == "imports_from" and e["target"] in nodes
+    }
+    assert any(sf.endswith("vendor/example.org/lib/lib.go") for sf in imported), imported

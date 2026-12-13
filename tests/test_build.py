@@ -1119,6 +1119,48 @@ def test_build_from_json_unambiguous_old_stem_alias_still_resolves(tmp_path):
     assert G.has_edge("dev_poker_server", "dev_monitoring_utility")
 
 
+@pytest.mark.parametrize("writer", ["raw", "clustered"])
+@pytest.mark.parametrize("directory", ["", "src/"], ids=["normalized-id", "legacy-alias"])
+def test_stylesheet_reference_does_not_bind_to_a_source_node(writer, directory):
+    from graphify.build import finalize_raw_graph_endpoints
+    from graphify.ids import STYLESHEET_REFERENCE_PREFIX, normalize_id
+
+    reference = STYLESHEET_REFERENCE_PREFIX + "card.css"
+    stem = normalize_id(reference)
+    collision = f"{directory}{stem}.ts"
+    extraction = {
+        "nodes": [
+            {"id": "page", "label": "page.ts", "file_type": "code", "source_file": "page.ts"},
+            {
+                "id": normalize_id(directory + stem),
+                "label": f"{stem}.ts",
+                "file_type": "code",
+                "source_file": collision,
+            },
+        ],
+        "edges": [
+            {
+                "source": "page",
+                "target": reference,
+                "relation": "imports_from",
+                "confidence": "EXTRACTED",
+                "source_file": "page.ts",
+            },
+        ],
+    }
+    if writer == "raw":
+        finalize_raw_graph_endpoints(extraction)
+    else:
+        graph = build_from_json(extraction, directed=True)
+        extraction = json_graph.node_link_data(graph, edges="edges")
+
+    (edge,) = extraction["edges"]
+    nodes = {node["id"]: node for node in extraction["nodes"]}
+    assert edge["target"] == reference
+    assert nodes[reference]["source_file"] == ""
+    assert nodes[reference]["external"] is True
+
+
 def test_build_from_json_unambiguous_old_stem_alias_still_needs_language_match(tmp_path):
     """#4941: an unambiguous old-stem alias is not enough on its own — the
     candidate must also be in the SAME language family as the edge naming it.
@@ -1685,6 +1727,53 @@ def test_cross_language_imports_references_are_dropped():
     G = build_from_json(ext, directed=False)
     assert not G.has_edge("backend_worker_py", "src_time_ts"), "cross-language import must be dropped"
     assert G.has_edge("src_time_ts", "src_util_ts"), "same-family (TS->TS) import must survive"
+
+
+def test_edge_lang_family_mirrors_lang_family_by_ext():
+    """#5247: build's phantom-edge guard table must not drift from
+    extract._LANG_FAMILY_BY_EXT. An extension missing from _EDGE_LANG_FAMILY has
+    no family, so a cross-language edge from or to it is never dropped. The two
+    tables use different family names, so compare the grouping, not the names.
+
+    Note: this pins build to _LANG_FAMILY_BY_EXT, not to the full parser
+    registry. Languages dispatched by extract but absent from _LANG_FAMILY_BY_EXT
+    (Fortran, OCaml, Lisp, Verilog, Pascal, Terraform, Apex, ...) are still
+    unguarded; closing that is a separate follow-up on _LANG_FAMILY_BY_EXT."""
+    from graphify.build import _EDGE_LANG_FAMILY
+    from graphify.extract import _LANG_FAMILY_BY_EXT
+
+    missing = sorted(set(_LANG_FAMILY_BY_EXT) - set(_EDGE_LANG_FAMILY))
+    assert missing == [], f"extensions unguarded in build._EDGE_LANG_FAMILY: {missing}"
+    # Every build family must sit inside a single extract family, so the guard
+    # never drops an edge that call resolution treats as same-language. (Build
+    # is deliberately stricter for Swift vs C/ObjC, which this allows.)
+    for ext_a, fam_a in _EDGE_LANG_FAMILY.items():
+        for ext_b, fam_b in _EDGE_LANG_FAMILY.items():
+            if fam_a == fam_b and ext_a in _LANG_FAMILY_BY_EXT and ext_b in _LANG_FAMILY_BY_EXT:
+                assert _LANG_FAMILY_BY_EXT[ext_a] == _LANG_FAMILY_BY_EXT[ext_b], (ext_a, ext_b)
+
+
+def test_cross_language_import_into_dart_is_dropped():
+    """#5247: a Python `from app import db` must not bind to `lib/app.dart`."""
+    ext = {
+        "nodes": [
+            {"id": "app_controller", "label": "controller.py", "file_type": "code",
+             "source_file": "app/controller.py", "source_location": "L1", "_origin": "ast"},
+            {"id": "lib_app", "label": "app.dart", "file_type": "code",
+             "source_file": "lib/app.dart", "source_location": "L1", "_origin": "ast"},
+            {"id": "lib_main", "label": "main.dart", "file_type": "code",
+             "source_file": "lib/main.dart", "source_location": "L1", "_origin": "ast"},
+        ],
+        "edges": [
+            {"source": "app_controller", "target": "lib_app", "relation": "imports_from",
+             "confidence": "EXTRACTED", "source_file": "app/controller.py", "weight": 1.0},
+            {"source": "lib_main", "target": "lib_app", "relation": "imports",
+             "confidence": "EXTRACTED", "source_file": "lib/main.dart", "weight": 1.0},
+        ],
+    }
+    G = build_from_json(ext, directed=False)
+    assert not G.has_edge("app_controller", "lib_app"), "py -> dart import must be dropped"
+    assert G.has_edge("lib_main", "lib_app"), "dart -> dart import must survive"
 
 
 def test_cross_family_reference_to_unknown_ext_is_kept():

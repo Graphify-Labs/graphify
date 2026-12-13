@@ -117,8 +117,6 @@ def test_ts_directory_import_resolves_index_ts(tmp_path: Path):
     ("specifier", "target_path"),
     [
         ("./missing", None),
-        ("./directory", "directory/index.d.ts"),
-        ("./type", "type.d.ts"),
     ],
 )
 @pytest.mark.parametrize(
@@ -151,6 +149,59 @@ def test_unresolved_ts_reexport_ids_are_portable_across_checkout_paths(
         assert _make_id(str(root)) not in serialized
 
         expected_target = _unresolved_reexport_id(Path(specifier.removeprefix("./")))
+        reexport_targets = {
+            edge["target"]
+            for edge in result["edges"]
+            if edge["relation"] == "re_exports"
+        }
+        assert expected_target in reexport_targets
+        return projection
+
+    first = build(Path("checkout-a"))
+    second = build(Path("nested/checkout-b"))
+
+    assert first == second
+
+
+@pytest.mark.parametrize(
+    ("specifier", "target_path"),
+    [
+        ("./directory", "directory/index.d.ts"),
+        ("./type", "type.d.ts"),
+    ],
+)
+@pytest.mark.parametrize("extract_target", [False, True])
+@pytest.mark.parametrize(
+    "statement",
+    [
+        "export * from {specifier!r}\n",
+        "export * as values from {specifier!r}\n",
+        "export {{ Value }} from {specifier!r}\n",
+    ],
+)
+def test_declaration_reexport_ids_are_portable_across_checkout_paths(
+    tmp_path: Path,
+    specifier: str,
+    target_path: str,
+    statement: str,
+    extract_target: bool,
+):
+    def build(checkout: Path) -> dict:
+        root = tmp_path / checkout
+        target = _write(root / target_path, "export interface Value { id: string }\n")
+        barrel = _write(root / "index.ts", statement.format(specifier=specifier))
+
+        paths = [barrel, target] if extract_target else [barrel]
+        result = _extract_for(paths, root)
+        projection = {
+            "nodes": result["nodes"],
+            "edges": result["edges"],
+        }
+        serialized = json.dumps(projection, sort_keys=True)
+        assert str(root) not in serialized
+        assert _make_id(str(root)) not in serialized
+
+        expected_target = _file_node_id(Path(target_path))
         reexport_targets = {
             edge["target"]
             for edge in result["edges"]
@@ -1030,6 +1081,80 @@ def test_pnpm_workspace_takes_precedence_over_package_json_workspaces(tmp_path: 
     result = _extract_for([target, importer], tmp_path)
 
     assert _has_edge(result, "apps/web/src/page.ts", "packages/types/src/index.ts")
+
+
+def _write_catch_all_alias_workspace(tmp_path: Path, alias_target: str) -> tuple[Path, Path]:
+    _write(
+        tmp_path / "package.json",
+        json.dumps({"private": True, "workspaces": ["apps/*", "packages/*"]}),
+    )
+    _write(
+        tmp_path / "packages/shared/package.json",
+        json.dumps({"name": "@acme/shared", "exports": {"./util": "./src/util.ts"}}),
+    )
+    target = _write(
+        tmp_path / "packages/shared/src/util.ts",
+        "export function formatPrice(n: number) { return `$${n}`; }\n",
+    )
+    _write(
+        tmp_path / "apps/web/tsconfig.json",
+        json.dumps({"compilerOptions": {"paths": {"@/*": ["./*"], "*": [alias_target]}}}),
+    )
+    importer = _write(
+        tmp_path / "apps/web/page.ts",
+        "import { formatPrice } from '@acme/shared/util';\n"
+        "export const label = () => formatPrice(1);\n",
+    )
+    return target, importer
+
+
+def test_tsconfig_alias_with_missing_target_falls_through_to_workspace_package(tmp_path: Path):
+    """A catch-all `"*": ["./*"]` alias whose target is missing must not hide a
+    workspace package: tsc falls back to normal module resolution (#5714)."""
+    target, importer = _write_catch_all_alias_workspace(tmp_path, "./*")
+
+    result = _extract_for([target, importer], tmp_path)
+
+    assert _has_edge(result, "apps/web/page.ts", "packages/shared/src/util.ts")
+    calls = {
+        (edge["source"], edge["target"])
+        for edge in result["edges"]
+        if edge["relation"] == "calls"
+    }
+    assert any(
+        src.startswith(_file_node_id(Path("apps/web/page.ts")))
+        and dst.endswith("formatprice")
+        and dst.startswith(_file_node_id(Path("packages/shared/src/util.ts")))
+        for src, dst in calls
+    ), calls
+
+
+def test_tsconfig_alias_with_existing_target_still_beats_workspace_package(tmp_path: Path):
+    target, importer = _write_catch_all_alias_workspace(tmp_path, "./vendor/*")
+    local = _write(
+        tmp_path / "apps/web/vendor/@acme/shared/util.ts",
+        "export function formatPrice(n: number) { return String(n); }\n",
+    )
+
+    result = _extract_for([target, local, importer], tmp_path)
+
+    assert _has_edge(result, "apps/web/page.ts", "apps/web/vendor/@acme/shared/util.ts")
+    assert not _has_edge(result, "apps/web/page.ts", "packages/shared/src/util.ts")
+
+
+def test_tsconfig_alias_with_missing_target_and_no_workspace_match_keeps_phantom(tmp_path: Path):
+    from graphify.extractors.resolution import _resolve_js_module_path
+
+    _write(
+        tmp_path / "apps/web/tsconfig.json",
+        json.dumps({"compilerOptions": {"paths": {"~/*": ["./missing/*"]}}}),
+    )
+    importer = _write(tmp_path / "apps/web/page.ts", "import { x } from '~/thing';\n")
+
+    resolved = _resolve_js_module_path("~/thing", importer.parent)
+
+    assert resolved is not None
+    assert resolved.as_posix().endswith("apps/web/missing/thing")
 
 
 def test_workspace_subpath_export_string_resolves(tmp_path: Path):
