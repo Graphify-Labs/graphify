@@ -1024,18 +1024,16 @@ def _notebook_fence_language(*candidates: object) -> str:
     return "code"
 
 
-def ipynb_to_markdown(path: Path) -> str:
+def ipynb_to_markdown(path: Path) -> str | None:
     """Convert a Jupyter notebook to markdown, stripping outputs.
 
     Uses the notebook's kernel language from metadata for fenced code blocks,
     falling back to ``code`` when the metadata is absent or not a safe fence
     token (empty, whitespace-only, non-str, or fence-breaking).
+
+    Return an empty string for an empty notebook and None for an unavailable
+    or malformed source. Only a successful read can retire a document.
     """
-    return _read_notebook(path) or ""
-
-
-def _read_notebook(path: Path) -> str | None:
-    """Distinguish empty content from an unavailable or malformed source."""
     if not _file_within_size_cap(path) or not _is_regular_file(path):
         return None
     try:
@@ -1103,7 +1101,7 @@ def convert_notebook_file(path: Path, out_dir: Path, root: "Path | None" = None,
     if path.suffix.lower() not in NOTEBOOK_EXTENSIONS:
         return None
 
-    text = _read_notebook(path)
+    text = ipynb_to_markdown(path)
     if text is None:
         return None
 
@@ -2864,6 +2862,7 @@ def detect(root: Path, *, follow_symlinks: bool | None = None, google_workspace:
             f"complete while representing only part of the codebase."
         )
 
+    retired_notebooks.difference_update(notebook_documents)
     return {
         "files": {k.value: v for k, v in files.items()},
         "total_files": total_files,
@@ -2877,7 +2876,7 @@ def detect(root: Path, *, follow_symlinks: bool | None = None, google_workspace:
         "ignored": sorted(ignored),
         "pruned_noise_dirs": sorted(pruned_noise),
         "resolution_inputs": sorted(set(resolution_inputs)),
-        "retired_notebooks": sorted(retired_notebooks - notebook_documents),
+        **({"retired_notebooks": sorted(retired_notebooks)} if retired_notebooks else {}),
         "graphifyignore_patterns": len(ignore_patterns),
         "scan_root": str(root.resolve()),
     }
@@ -3215,6 +3214,7 @@ def save_manifest(
     kind: str = "both",
     root: Path | None = None,
     scan_corpus: set[str] | list[str] | None = None,
+    retired_notebooks: Iterable[str] = (),
     clear_semantic: set[str] | list[str] | None = None,
     clear_ast: set[str] | list[str] | None = None,
     ast_empty: set[str] | list[str] | None = None,
@@ -3390,6 +3390,7 @@ def save_manifest(
         stale_checkout = _previous_checkout_absolute_keys(
             existing.keys(), storage_root, new_rels
         )
+    retired = {_nfc(f) for f in retired_notebooks}
     manifest: dict[str, dict] = {}
     for f, entry in existing.items():
         normalised = _normalise_entry(entry)
@@ -3402,7 +3403,7 @@ def save_manifest(
             continue
         if f in stale_checkout:
             continue  # previous checkout copied with graphify-out (#3581)
-        if scan_set is not None and not _in_scan(f) and _in_root(f):
+        if scan_set is not None and not _in_scan(f) and (_in_root(f) or _nfc(f) in retired):
             continue  # excluded-but-alive: drop the stale row (#1908)
         if clear_ast_set is not None and _in_clear_ast(f):
             # AST failure this run (missing extra / zero nodes, #2543): blank
@@ -3679,12 +3680,14 @@ def classify_manifest_deletions(
     deleted_files: list[str] = []
     excluded_files: list[str] = []
     for f in manifest:
-        if not _in_root(f):
-            continue
         if _nfc(f) in current_files:
             continue
+        # --out may place a known generated path outside the project. Only
+        # exact retirement evidence from this scan extends the root scope.
         if _nfc(f) in retired:
             deleted_files.append(f)
+            continue
+        if not _in_root(f):
             continue
         try:
             alive = Path(f).exists()

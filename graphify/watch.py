@@ -3518,7 +3518,9 @@ def _rebuild_code_inner(
         # graph must be allowed to self-heal on a full rebuild without the
         # shrink-guard refusing the smaller write.
         semantic_doc_files: set[Path] = set()
-        if ast_doc_files and existing_graph.exists():
+        retired = detected.get("retired_notebooks", ())
+        retired_sources: set[Path] = set()
+        if (ast_doc_files or retired) and existing_graph.exists():
             try:
                 check_graph_file_size_cap(existing_graph)
                 prior = json.loads(existing_graph.read_text(encoding="utf-8"))
@@ -3529,6 +3531,17 @@ def _rebuild_code_inner(
                     watch_root=watch_root,
                     normalize_source=_nsf,
                 )
+                if retired:
+                    # A cache entry can outlive the graph row. Do not mark
+                    # unrelated later rebuilds as having explicit deletions.
+                    previous_sources = {
+                        prior_paths.identity(node.get("source_file"))
+                        for node in prior.get("nodes", [])
+                    }
+                    retired_sources = {
+                        Path(p) for p in retired
+                        if prior_paths.absolute_identity(p, project_root) in previous_sources
+                    }
                 # Semantic doc nodes lack the AST origin marker. Gate on the
                 # doc-shaped subset of the six-value file_type enum
                 # (document/concept/rationale/paper AND code) rather than
@@ -3576,6 +3589,11 @@ def _rebuild_code_inner(
             deleted_source_identities.add(Path(os.path.abspath(path)).as_posix())
             for root in (project_root, watch_root):
                 deleted_paths.add(_nsf(str(path), str(root)) or str(path))
+
+        # Empty notebooks retire a document even though its cache file still
+        # exists. The normal changed-path branch preserves existing files.
+        for retired_source in retired_sources:
+            _add_deleted_source(retired_source)
 
         if changed_paths is not None:
             code_set = {Path(os.path.abspath(p)) for p in code_files}

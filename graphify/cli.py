@@ -5967,6 +5967,7 @@ def dispatch_command(cmd: str) -> None:
                 {**_manifest_files, "resolution_inputs": _resolution_inputs},
                 manifest_path=str(manifest_path), kind="both", root=target,
                 scan_corpus=_scan_corpus, clear_semantic=_cleared_semantic,
+                retired_notebooks=detection.get("retired_notebooks", ()),
                 clear_ast=_cleared_ast or None, ast_empty=_ast_empty_sources or None,
             )
 
@@ -6031,6 +6032,7 @@ def dispatch_command(cmd: str) -> None:
                         kind="both",
                         root=target,
                         scan_corpus=_scan_corpus,
+                        retired_notebooks=detection.get("retired_notebooks", ()),
                         clear_semantic=_cleared_semantic,
                         clear_ast=_cleared_ast or None,
                         restamp=False,

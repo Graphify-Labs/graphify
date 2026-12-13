@@ -3617,13 +3617,14 @@ def test_ipynb_to_markdown_empty_notebook(tmp_path):
 def test_ipynb_to_markdown_malformed_json(tmp_path):
     nb_path = tmp_path / "bad.ipynb"
     nb_path.write_text("{not valid json", encoding="utf-8")
-    assert detect_mod.ipynb_to_markdown(nb_path) == ""
+    assert detect_mod.ipynb_to_markdown(nb_path) is None
+    assert detect_mod.ipynb_to_markdown(tmp_path / "missing.ipynb") is None
 
 
 def test_ipynb_to_markdown_rejects_non_list_cells(tmp_path):
     nb_path = tmp_path / "cells.ipynb"
     nb_path.write_text('{"cells": "not-a-list", "nbformat": 4}', encoding="utf-8")
-    assert detect_mod.ipynb_to_markdown(nb_path) == ""
+    assert detect_mod.ipynb_to_markdown(nb_path) is None
 
 
 def test_ipynb_to_markdown_lengthens_fence_when_cell_contains_backticks(tmp_path):
@@ -3794,6 +3795,26 @@ def test_empty_notebook_retires_document_without_unlinking_it(tmp_path):
     assert result["deleted_files"] == [sidecar]
     assert result["excluded_files"] == []
     assert "before" in Path(sidecar).read_text()
+
+
+def test_external_notebook_retirement_preserves_other_manifest_rows(tmp_path):
+    root, cache = tmp_path / "project", tmp_path / "external"
+    root.mkdir()
+    source = root / "report.ipynb"
+    source.write_text(_minimal_ipynb([{"cell_type": "markdown", "source": "before"}]))
+    sidecar, = detect(root, cache_root=cache)["files"]["document"]
+    other = cache / "another-project.md"
+    other.write_text("keep")
+    manifest = str(cache / "graphify-out" / "manifest.json")
+    detect_mod.save_manifest({"document": [sidecar, str(other)]}, manifest, root=root)
+    source.write_text(_minimal_ipynb([]))
+    result = detect_incremental(root, manifest_path=manifest, cache_root=cache)
+    assert result["deleted_files"] == [sidecar]
+    assert not result["excluded_files"]
+    detect_mod.save_manifest(result["files"], manifest, root=root, scan_corpus=set(),
+                             retired_notebooks=result["retired_notebooks"])
+    assert set(detect_mod.load_manifest(manifest, root=root)) == {str(other)}
+    assert not detect_incremental(root, manifest_path=manifest, cache_root=cache)["deleted_files"]
 
 
 def test_notebook_alias_has_one_document_and_word_count(tmp_path):

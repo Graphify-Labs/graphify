@@ -116,6 +116,29 @@ def test_batch_mixed_deletion_and_modified_doc(tmp_path):
     assert _batch_triggers_rebuild(batch) is True
     assert _batch_needs_llm_flag(batch) is True
 
+@pytest.mark.parametrize("mode", ["manifest", "explicit", "full"])
+def test_watch_retires_empty_notebook_with_existing_cache(tmp_path, mode):
+    from graphify.watch import _rebuild_code
+
+    (tmp_path / "app.py").write_text("def keep_me(): pass\n")
+    source = tmp_path / "report.ipynb"
+    source.write_text(json.dumps({"cells": [{"cell_type": "markdown", "source": "# Old"}]}))
+    assert _rebuild_code(tmp_path, acquire_lock=False)
+    out = tmp_path / "graphify-out"
+    sidecar, = (out / "converted").glob("report_*.md")
+
+    def labels():
+        return {n["label"] for n in json.loads((out / "graph.json").read_text(encoding="utf-8"))["nodes"]}
+
+    assert sidecar.name in labels()
+    source.write_text('{"cells":[]}')
+    assert _rebuild_code(tmp_path, acquire_lock=False, incremental=mode == "manifest",
+                         changed_paths=[source] if mode == "explicit" else None)
+    assert sidecar.is_file()
+    assert sidecar.name not in labels()
+    assert "keep_me()" in labels()
+
+
 def test_doc_only_deletion_full_rebuild_evicts_md_nodes(tmp_path):
     """End-to-end pin for #2580: the full rebuild the watcher now triggers on
     a doc-only deletion actually evicts the deleted .md's nodes."""
