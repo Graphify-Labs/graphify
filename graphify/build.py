@@ -1388,11 +1388,11 @@ def dedupe_edges(edges: list[dict]) -> list[dict]:
     collapses parallel edges automatically. The ``--no-cluster`` and incremental
     ``update`` write paths bypass NetworkX and concatenate edge lists raw, so
     duplicates accumulate and edge counts become non-deterministic across build
-    modes / repeated updates (#1317). Deduping on the connectivity identity is
-    zero-signal-loss and restores idempotency. Callers that intentionally keep
-    parallel edges (multigraph output) must not use this. The one attribute that
-    is not taken from the first occurrence alone is ``type_only`` (see
-    :func:`_execution_wins`).
+    modes / repeated updates (#1317). Deduping on the connectivity identity
+    restores idempotency without losing provenance: additional locations and
+    confidence evidence are folded into ``also_seen``. Callers that intentionally
+    keep parallel edges (multigraph output) must not use this. ``type_only`` is
+    also merged rather than first-writer-wins (see :func:`_execution_wins`).
     """
     seen: dict[tuple, dict] = {}
     out: list[dict] = []
@@ -1400,6 +1400,7 @@ def dedupe_edges(edges: list[dict]) -> list[dict]:
         key = (e.get("source"), e.get("target"), e.get("relation"))
         if key in seen:
             _execution_wins(seen[key], e)
+            _fold_also_seen(seen[key], e)
             continue
         seen[key] = e
         out.append(e)
@@ -2372,6 +2373,11 @@ def build_from_json(extraction: dict, *, directed: bool = False, root: str | Pat
             )
         if "source_file" in attrs:
             attrs["source_file"] = _norm_source_file(attrs["source_file"], _root)
+        if "also_seen" in attrs:
+            for evidence in edge_evidence(attrs)[1:]:
+                if evidence.get("source_file"):
+                    evidence["source_file"] = _norm_source_file(evidence["source_file"], _root)
+            _fold_also_seen(attrs, {})
         # Relation aliases are folded before validation, but a still-missing
         # relation has no trustworthy default. Other historically tolerated edge
         # gaps have repair/default paths elsewhere in this builder; relation does
@@ -2471,6 +2477,34 @@ def build_from_json(extraction: dict, *, directed: bool = False, root: str | Pat
                     and not attrs.get("deferred")
                 ):
                     existing["reverse_import"] = True
+                elif incoming_rel in ("calls", "indirect_call"):
+                    # A dropped mutual-call leg is the other direction of a
+                    # real call pair (visitor/descender, recursive descent).
+                    # Stamp the kept edge with the dropped leg's call sites so
+                    # callees/callers/chain/path still see the dropped
+                    # direction (#5944), the way reverse_import keeps an
+                    # import cycle visible (#4839). A pair with several
+                    # dropped call sites accumulates them under also_seen
+                    # instead of keeping only the last one.
+                    new_site = {
+                        "source_file": attrs.get("source_file"),
+                        "source_location": attrs.get("source_location"),
+                    }
+                    stamp = existing.get("reverse_call")
+                    if isinstance(stamp, dict):
+                        known = [
+                            (stamp.get("source_file"), stamp.get("source_location")),
+                            *(
+                                (s.get("source_file"), s.get("source_location"))
+                                for s in stamp.get("also_seen", [])
+                                if isinstance(s, dict)
+                            ),
+                        ]
+                        key = (new_site["source_file"], new_site["source_location"])
+                        if key not in known:
+                            stamp.setdefault("also_seen", []).append(new_site)
+                    else:
+                        existing["reverse_call"] = new_site
                 continue
             # Different relations in opposite directions are two facts that only
             # share a pair because the graph is undirected. A type's
