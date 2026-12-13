@@ -3465,6 +3465,28 @@ def test_classify_ipynb():
     assert classify_file(Path("analysis.ipynb")) == FileType.DOCUMENT
 
 
+def test_ipynb_has_independent_size_limit(tmp_path, monkeypatch):
+    from graphify import detect as detector
+    source = tmp_path / "large.ipynb"
+    source.write_text('{"cells":[{"cell_type":"markdown","source":"Title"}]}')
+    stat = Path.stat
+    size = 51 * 1024 * 1024
+
+    def sized(path, *args, **kwargs):
+        result = stat(path, *args, **kwargs)
+        if path != source:
+            return result
+        import os
+        fields = list(result)
+        fields[6] = size
+        return os.stat_result(fields)
+
+    monkeypatch.setattr(Path, "stat", sized)
+    assert "Title" in detector.ipynb_to_markdown(source)
+    size = detector._NOTEBOOK_MAX_RAW_BYTES + 1
+    assert detector.ipynb_to_markdown(source) is None
+
+
 def test_ipynb_to_markdown_mixed_cells(tmp_path):
     nb_path = tmp_path / "nb.ipynb"
     nb_path.write_text(

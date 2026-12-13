@@ -74,6 +74,7 @@ UNCLASSIFIED_WARN_FRACTION = 0.2
 # are zip+XML containers: a few-KB zip-bomb can decompress to gigabytes and
 # OOM-kill the process at load_workbook/Document time. Screen the file before any
 # parser touches it.
+_NOTEBOOK_MAX_RAW_BYTES = 128 * 1024 * 1024  # JSON includes outputs before stripping
 _OFFICE_MAX_RAW_BYTES = 50 * 1024 * 1024            # 50 MiB on-disk
 _OFFICE_MAX_DECOMPRESSED_BYTES = 512 * 1024 * 1024  # 512 MiB total uncompressed
 _OFFICE_MAX_COMPRESSION_RATIO = 200                 # uncompressed : compressed
@@ -1035,7 +1036,7 @@ def ipynb_to_markdown(path: Path) -> str | None:
     Return an empty string for an empty notebook and None for an unavailable
     or malformed source. Only a successful read can retire a document.
     """
-    if not _file_within_size_cap(path) or not _is_regular_file(path):
+    if not _file_within_size_cap(path, _NOTEBOOK_MAX_RAW_BYTES) or not _is_regular_file(path):
         return None
     try:
         with open(_os_path(path), encoding="utf-8-sig") as f:
@@ -3685,6 +3686,10 @@ def _retire_missing_notebooks(detected, manifest, root, converted):
     root = root.resolve()
     scope = _notebook_scope(root)
     current = {_nfc(key) for key in detected.get("notebook_sources", {})}
+    # Match exact source spellings. Adding or removing a canonical peer
+    # changes the generated filename even for the surviving source.
+    converted_sources = set(detected.get("notebook_sources", {}).values())
+    empty_sources = set(detected.get("empty_notebooks", ()))
     converted_key = _nfc(str(converted))
     retired = set(detected.get("retired_notebooks", ()))
     for document, row in manifest.items():
@@ -3713,6 +3718,8 @@ def _retire_missing_notebooks(detected, manifest, root, converted):
                 if not Path(document).name.startswith(_nfc(relative.stem) + "_"):
                     continue
             path.lstat()
+            if source in converted_sources or str(path) in empty_sources:
+                retired.add(str(converted / Path(document).name))
         except FileNotFoundError:
             # Manifest keys use NFC. Graph nodes and filesystem operations
             # need the spelling used by the current checkout and output.

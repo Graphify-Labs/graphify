@@ -1242,7 +1242,7 @@ def test_incremental_extract_prunes_excluded_file_listed_in_manifest(
     assert any("keep.py" in s for s in sources)
 
 
-@pytest.mark.parametrize("flags", [[], ["--no-cluster"]])
+@pytest.mark.parametrize("flags", [[], ["--no-cluster"], ["--force"], ["--force", "--code-only"]])
 @pytest.mark.parametrize("remove", [True, False])
 @pytest.mark.parametrize("directory", ["project", "cafe\u0301"])
 def test_external_output_retires_notebook(tmp_path, monkeypatch, flags, remove, directory):
@@ -1267,10 +1267,11 @@ def test_external_output_retires_notebook(tmp_path, monkeypatch, flags, remove, 
     monkeypatch.setattr("graphify.llm.extract_corpus_parallel", semantic)
     monkeypatch.setattr(mainmod, "_check_skill_version", lambda _: None)
     monkeypatch.setattr(mainmod.sys, "argv", [
-        "graphify", "extract", str(project), "--backend", "claude", "--out", str(out), *flags,
+        "graphify", "extract", str(project), "--backend", "claude", "--out", str(out),
     ])
     graph = out / "graphify-out" / "graph.json"
     for active in (True, False, False):
+        mainmod.sys.argv[7:] = flags if not active or "--force" not in flags else []
         if not active:
             if remove:
                 source.unlink(missing_ok=True)

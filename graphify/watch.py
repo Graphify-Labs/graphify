@@ -3615,6 +3615,10 @@ def _rebuild_code_inner(
                         in semantic_doc_identities
                     }
             except Exception:
+                if retired:
+                    # Keep the old graph and origin rows together for retry.
+                    print("[graphify watch] Cannot verify retired notebooks in the prior graph. Retry the rebuild.")
+                    return False
                 semantic_doc_files = set()
 
         # Incremental path: when the caller passed an explicit change list,
@@ -3643,6 +3647,13 @@ def _rebuild_code_inner(
             wanted: list[Path] = []
             ignore_rules_changed = False
             change_root = Path.cwd().resolve()
+            # Explicit events name the notebook, not the generated Markdown.
+            # A deleted peer can also rename a surviving notebook's sidecar.
+            if detected.get("notebook_sources"):
+                changed_docs, _ = classify_manifest_files(
+                    {"document": list(detected["notebook_sources"])}, manifest, kind="ast",
+                )
+                changed_paths = [*changed_paths, *map(Path, changed_docs.get("document", ()))]
             for raw in changed_paths:
                 candidates = _changed_path_candidates(
                     raw,

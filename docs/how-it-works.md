@@ -19,7 +19,8 @@ Before Pass 3, converters turn supported pointer/binary/notebook formats into
 Markdown sidecars under `graphify-out/converted/`. Jupyter notebooks (`.ipynb`)
 are converted with the stdlib (code cells as fenced blocks using the kernel
 language, Markdown cells verbatim, raw cells as fenced plain text and outputs
-stripped). No extra installation is needed. Detection lists valid notebooks
+stripped). The 128 MiB JSON input limit includes stored outputs. No extra
+installation is needed. Detection lists valid notebooks
 with no cell text in `empty_notebooks`. An empty notebook retires its previous
 document on incremental updates. An unreadable notebook reports a conversion
 failure instead. Unknown cell types are skipped alongside supported cells.
