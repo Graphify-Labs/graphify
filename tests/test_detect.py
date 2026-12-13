@@ -3471,6 +3471,7 @@ def test_ipynb_to_markdown_mixed_cells(tmp_path):
         _minimal_ipynb(
             [
                 {"cell_type": "markdown", "source": "# Title\n\nIntro text."},
+                {"cell_type": "raw", "source": "literal cell"},
                 {
                     "cell_type": "code",
                     "source": "import pandas as pd\nprint('hi')",
@@ -3487,7 +3488,7 @@ def test_ipynb_to_markdown_mixed_cells(tmp_path):
     assert "```python\nimport pandas as pd" in md
     assert "hi\n" not in md  # outputs stripped
     assert "## Section" in md
-    assert md.index("# Title") < md.index("```python") < md.index("## Section")
+    assert md.index("# Title") < md.index("```text\nliteral cell") < md.index("```python") < md.index("## Section")
 
 
 def test_ipynb_to_markdown_uses_non_python_kernel_language(tmp_path):
@@ -3645,12 +3646,22 @@ def test_ipynb_to_markdown_lengthens_fence_when_cell_contains_backticks(tmp_path
     assert "````python\nprint(\"\"\"\n```\n\"\"\")\n````" in md
 
 
-def test_detect_does_not_index_empty_notebook_as_sidecar(tmp_path):
-    """Empty / whitespace-only conversion must not be treated as a real document.
+def test_raw_notebook_keeps_its_document_and_fences_literal_text(tmp_path):
+    source = tmp_path / "report.ipynb"
+    source.write_text(_minimal_ipynb([{"cell_type": "markdown", "source": "old"}]))
+    before = detect(tmp_path)["files"]["document"]
+    source.write_text(_minimal_ipynb([
+        {"cell_type": "raw", "source": ["# literal\n", "```\nend"]},
+    ]))
+    result = detect(tmp_path)
+    assert result["files"]["document"] == before
+    assert not result.get("retired_notebooks")
+    assert not result.get("empty_notebooks")
+    assert "````text\n# literal\n```\nend\n````" in Path(before[0]).read_text()
 
-    Matches the Office path: convert_* returns None and detect() records the
-    source in skipped_sensitive instead of appending a sidecar.
-    """
+
+def test_detect_does_not_index_empty_notebook_as_sidecar(tmp_path):
+    """Empty notebooks are valid. A broken cell must not retire a document."""
     empty = tmp_path / "empty.ipynb"
     empty.write_text(_minimal_ipynb([]), encoding="utf-8")
     blank = tmp_path / "blank.ipynb"
@@ -3664,11 +3675,12 @@ def test_detect_does_not_index_empty_notebook_as_sidecar(tmp_path):
         encoding="utf-8",
     )
 
+    broken = tmp_path / "broken.ipynb"
+    broken.write_text(_minimal_ipynb([{"cell_type": "raw", "source": [None]}]))
     result = detect(tmp_path)
     assert result["files"]["document"] == []
-    skipped = result["skipped_sensitive"]
-    assert any("empty.ipynb" in item and "notebook conversion failed" in item for item in skipped)
-    assert any("blank.ipynb" in item and "notebook conversion failed" in item for item in skipped)
+    assert result["empty_notebooks"] == sorted([str(empty), str(blank)])
+    assert result["skipped_sensitive"] == [str(broken) + " [notebook conversion failed]"]
     converted = tmp_path / "graphify-out" / "converted"
     assert not converted.exists() or not list(converted.glob("*.md"))
 

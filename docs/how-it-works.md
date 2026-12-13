@@ -18,7 +18,11 @@ Your assistant's subagents (or, with `graphify extract --backend`, a model such 
 Before Pass 3, converters turn supported pointer/binary/notebook formats into
 Markdown sidecars under `graphify-out/converted/`. Jupyter notebooks (`.ipynb`)
 are converted with the stdlib (code cells as fenced blocks using the kernel
-language, markdown cells verbatim, outputs stripped) — no extra install.
+language, Markdown cells verbatim, raw cells as fenced plain text and outputs
+stripped). No extra installation is needed. Detection lists valid notebooks
+with no cell text in `empty_notebooks`. An empty notebook retires its previous
+document on incremental updates. An unreadable notebook reports a conversion
+failure instead.
 The notebook path emits one document sidecar in source-cell order. Fenced code
 is input to the document pass; it is not automatically extracted as per-language
 AST code. Kernel metadata supplies the fence label, with a generic fallback;

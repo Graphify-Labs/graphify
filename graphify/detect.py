@@ -1027,7 +1027,7 @@ def _notebook_fence_language(*candidates: object) -> str:
 def ipynb_to_markdown(path: Path) -> str | None:
     """Convert a Jupyter notebook to markdown, stripping outputs.
 
-    Uses the notebook's kernel language from metadata for fenced code blocks,
+    Raw cells use literal text fences. Code cells use the kernel language,
     falling back to ``code`` when the metadata is absent or not a safe fence
     token (empty, whitespace-only, non-str, or fence-breaking).
 
@@ -1062,33 +1062,38 @@ def ipynb_to_markdown(path: Path) -> str | None:
         lines = []
         for cell in cells:
             if not isinstance(cell, dict):
-                continue
+                return None
             ct = cell.get("cell_type")
-            raw_src = cell.get("source", [])
+            if ct not in ("markdown", "code", "raw"):
+                return None
+            raw_src = cell.get("source")
             if isinstance(raw_src, list):
-                src = "".join(str(part) for part in raw_src)
+                if not all(isinstance(part, str) for part in raw_src):
+                    return None
+                src = "".join(raw_src)
             elif isinstance(raw_src, str):
                 src = raw_src
             else:
-                continue
+                return None
             if not src.strip():
                 continue
             if ct == "markdown":
                 lines.append(src)
-            elif ct == "code":
+            else:
                 # CommonMark closes a fence on a line of N+ backticks. Size the
                 # wrapper to one past the longest run in the cell so a ```
                 # (or longer) line inside the source cannot terminate it.
                 longest = max((len(m.group(0)) for m in re.finditer(r"`+", src)), default=0)
                 fence = "`" * max(3, longest + 1)
-                lines.append(f"{fence}{lang}\n{src}\n{fence}")
+                label = lang if ct == "code" else "text"
+                lines.append(f"{fence}{label}\n{src}\n{fence}")
         return "\n\n".join(lines)
     except Exception:
         return None
 
 
 def convert_notebook_file(path: Path, out_dir: Path, root: "Path | None" = None,
-                          *, peer_cache=None, retired=None) -> Path | None:
+                          *, peer_cache=None, empty_notebooks=None) -> Path | None:
     """Convert a .ipynb to a markdown sidecar in out_dir.
 
     Naming matches the Office sidecars (see _notebook_sidecar_path). The
@@ -1123,8 +1128,8 @@ def convert_notebook_file(path: Path, out_dir: Path, root: "Path | None" = None,
     if not text:
         # Retire the generated document logically. Never unlink a file based
         # solely on its name, and never retire on a failed source read.
-        if retired is not None and out_path.is_file():
-            retired.add(str(out_path))
+        if empty_notebooks is not None:
+            empty_notebooks[str(path)] = str(out_path)
         return None
     out_dir.mkdir(parents=True, exist_ok=True)
     payload = f"<!-- converted from {unicodedata.normalize('NFC', path.name)} -->\n\n{text}"
@@ -2705,7 +2710,7 @@ def detect(root: Path, *, follow_symlinks: bool | None = None, google_workspace:
     converted_dir = out_base / GRAPHIFY_OUT / "converted"
     notebook_peers = {}
     notebook_documents = set()
-    retired_notebooks = set()
+    empty_notebooks: dict[str, str] = {}
 
     for p in all_files:
         # For memory dir files, skip hidden/noise filtering
@@ -2803,7 +2808,7 @@ def detect(root: Path, *, follow_symlinks: bool | None = None, google_workspace:
             # Notebooks: same sidecar treatment as Office files
             if p.suffix.lower() in NOTEBOOK_EXTENSIONS:
                 md_path = convert_notebook_file(p, converted_dir, root=root,
-                                                peer_cache=notebook_peers, retired=retired_notebooks)
+                                                peer_cache=notebook_peers, empty_notebooks=empty_notebooks)
                 if md_path:
                     if str(md_path) in notebook_documents:
                         continue
@@ -2814,7 +2819,7 @@ def detect(root: Path, *, follow_symlinks: bool | None = None, google_workspace:
                         continue
                     files[ftype].append(str(md_path))
                     total_words += _wc(md_path)
-                else:
+                elif str(p) not in empty_notebooks:
                     skipped_sensitive.append(str(p) + " [notebook conversion failed]")
                 continue
             files[ftype].append(str(p))
@@ -2862,7 +2867,7 @@ def detect(root: Path, *, follow_symlinks: bool | None = None, google_workspace:
             f"complete while representing only part of the codebase."
         )
 
-    retired_notebooks.difference_update(notebook_documents)
+    retired_notebooks = set(empty_notebooks.values()) - notebook_documents
     return {
         "files": {k.value: v for k, v in files.items()},
         "total_files": total_files,
@@ -2877,6 +2882,7 @@ def detect(root: Path, *, follow_symlinks: bool | None = None, google_workspace:
         "pruned_noise_dirs": sorted(pruned_noise),
         "resolution_inputs": sorted(set(resolution_inputs)),
         **({"retired_notebooks": sorted(retired_notebooks)} if retired_notebooks else {}),
+        **({"empty_notebooks": sorted(empty_notebooks)} if empty_notebooks else {}),
         "graphifyignore_patterns": len(ignore_patterns),
         "scan_root": str(root.resolve()),
     }
