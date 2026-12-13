@@ -960,7 +960,8 @@ def _notebook_sidecar_path(path: Path, out_dir: Path, root: "Path | None" = None
     guards macOS NFD path drift (#1226). If distinct canonical-equivalent names
     coexist, retain their spelling in the key to avoid overwriting a peer's
     sidecar. Check parent components too: the collision can be in a directory
-    name. Sources outside the scan root keep the absolute form.
+    name. External sources use their exact absolute spelling so distinct
+    peers cannot alias and no directories outside the project need listing.
     """
     import hashlib
     import unicodedata
@@ -971,12 +972,12 @@ def _notebook_sidecar_path(path: Path, out_dir: Path, root: "Path | None" = None
     base = Path(root).resolve()
     try:
         relative = resolved.relative_to(base)
-        key = relative.as_posix()
+        key = unicodedata.normalize("NFC", relative.as_posix())
     except ValueError:
-        base = Path(resolved.anchor)
-        relative = resolved.relative_to(base)
+        # Direct callers can read a file without permission to list its
+        # ancestors. Only check for normalization collisions inside root.
+        relative = Path()
         key = str(resolved)
-    normalized_key = unicodedata.normalize("NFC", key)
     disambiguators = []
     if peer_cache is None:
         peer_cache = {}
@@ -997,7 +998,7 @@ def _notebook_sidecar_path(path: Path, out_dir: Path, root: "Path | None" = None
         base /= component
     # NUL cannot occur in a source pathname; it separates this extra identity
     # from the legacy key. Unambiguous components stay normalization-stable.
-    name_hash = hashlib.sha256((normalized_key + "".join(disambiguators)).encode()).hexdigest()[:8]
+    name_hash = hashlib.sha256((key + "".join(disambiguators)).encode()).hexdigest()[:8]
     return out_dir / f"{unicodedata.normalize('NFC', path.stem)}_{name_hash}.md"
 
 

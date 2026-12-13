@@ -3959,6 +3959,30 @@ def test_detect_incremental_ignores_notebook_output_only_changes(tmp_path):
     assert str(sidecar) in inc["unchanged_files"]["document"]
 
 
+def test_external_notebook_conversion_never_lists_ancestors(tmp_path, monkeypatch):
+    import os
+
+    root = tmp_path / "project"
+    out = root / "graphify-out" / "converted"
+    out.mkdir(parents=True)
+    source = tmp_path / "shared" / "report.ipynb"
+    source.parent.mkdir()
+    source.write_text(_minimal_ipynb([{"cell_type": "markdown", "source": "outside"}]))
+
+    def denied(path):
+        raise PermissionError("no directory listing")
+
+    cache = {}
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "scandir", denied)
+        result = detect_mod.convert_notebook_file(source, out, root=root, peer_cache=cache)
+    assert result is not None
+    assert result.read_text(encoding="utf-8").strip().endswith("\n\noutside")
+    assert not cache
+    peers = [tmp_path / name / source.name for name in ("caf\u00e9", "cafe\u0301")]
+    assert len({detect_mod._notebook_sidecar_path(p, out, root=root) for p in peers}) == 2
+
+
 def test_notebook_sidecar_path_stable_across_checkouts_and_stems(tmp_path):
     """#2059: notebook sidecar names come from scan-root-relative paths."""
     def _name(root, rel):
@@ -3984,8 +4008,7 @@ def test_notebook_sidecar_path_stable_across_checkouts_and_stems(tmp_path):
     outside.parent.mkdir(parents=True)
     outside.write_text("x", encoding="utf-8")
     import hashlib
-    import unicodedata
-    absolute = unicodedata.normalize("NFC", str(outside.resolve()))
+    absolute = str(outside.resolve())
     suffix = hashlib.sha256(absolute.encode()).hexdigest()[:8]
     assert detect_mod._notebook_sidecar_path(
         outside, out_dir, root=root
