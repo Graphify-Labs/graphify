@@ -49,8 +49,8 @@ _MD_CODE_SPAN_RE = re.compile(r'(?<!`)(`+)(?!`)(.+?)(?<!`)\1(?!`)')
 
 # A code span naming a file path (e.g. `graphify/build.py`, `setup.py`,
 # `src/über.py`, `docs/My Note.md`). Single inner spaces are allowed: a mention
-# with a space is rejected before this runs, and a document span links only a
-# file that exists in the scan root.
+# with a space is rejected before this runs, and a document span with a space
+# must also hold a `/` before it is looked up in the scan root.
 _MD_FILE_SPAN_RE = re.compile(r'^((?:[\w./\-]+ )*[\w./\-]+\.([A-Za-z0-9]+))$')
 
 # The two mention grammars a code span can carry. A path-qualified mention
@@ -573,7 +573,7 @@ def extract_markdown(path: Path) -> dict:
         }
         if cited_path is not None:
             raw_call["path"] = cited_path
-            if (not names and root_from_doc not in (None, ".")
+            if (root_from_doc not in (None, ".")
                     and not cited_path.startswith(("./", "../"))):
                 # The span read from the scan root, as a path relative to this
                 # document, for the resolver to try after the document-relative
@@ -721,6 +721,8 @@ def extract_markdown(path: Path) -> dict:
         ``graphify.markdown_resolution``.
         """
         text = span.strip()
+        if " " in text and "/" not in text:
+            return  # prose (`see the README.md`), not a path: never looked up
         fm = _MD_FILE_SPAN_RE.match(text)
         if not fm or "." + fm.group(2).lower() not in _MD_LINKABLE_EXTS or real_root is None:
             return

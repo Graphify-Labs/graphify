@@ -478,13 +478,14 @@ def resolve_markdown_mentions(
         })
 
     # Mint page --references--> file edges for code spans holding a scanned
-    # source file's path (#5224), as a link to it would: read relative to the
+    # source file's path (#5224), including a path-qualified mention
+    # (`src/mod.py::Widget`), as a link to it would: read relative to the
     # document, then (unless `./` or `../`) relative to the scan root, never by
     # suffix. Matched against the scanned corpus, not the disk, so the answer
     # does not depend on what the extraction cache saw.
     for rc in mentions:
         cited = _posix(str(rc.get("path") or ""))
-        if rc.get("file_link") or rc.get("callee") or not cited:
+        if rc.get("file_link") or not cited:
             continue
         page = next((nid for nid in _section_chain(str(rc.get("caller_nid", "")))
                      if nodes_by_id.get(nid, {}).get("node_kind") == "page"), None)

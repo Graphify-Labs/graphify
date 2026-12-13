@@ -1045,6 +1045,47 @@ def test_file_path_spans_with_spaces_or_unicode_reference_their_files(tmp_path):
     assert (page, _node(r, "My Note.md")["id"]) in refs
 
 
+def test_path_qualified_mention_also_references_its_file(tmp_path):
+    """`src/mod.py::Widget` names a scanned file as well as a symbol in it (#5224)."""
+    r = _extract_rooted(tmp_path, {
+        "src/mod.py": "class Widget:\n    def render(self):\n        return 1\n",
+        "docs/spans.md": "# Spans\n\nSee `src/mod.py::Widget::render`.\n",
+    })
+
+    assert (_node(r, "spans.md")["id"], _node(r, "mod.py", "mod.py")["id"]) in _references(r)
+
+
+def test_prose_span_with_spaces_is_never_looked_up(tmp_path, monkeypatch):
+    """A span with a space but no `/` reads as prose, so nothing is stat-ed or linked (#5224)."""
+    import graphify.extractors.markdown as md
+    from graphify.extractors.base import set_active_scan_root
+
+    corpus = tmp_path / "corpus"
+    (corpus / "docs").mkdir(parents=True)
+    (corpus / "docs" / "see the notes.md").write_text("# Notes\n")
+    doc = corpus / "docs" / "guide.md"
+    doc.write_text("# Guide\n\nWe `see the notes.md` here.\n")
+
+    probed = []
+    for name in ("stat", "lstat"):
+        real = getattr(os, name)
+
+        def spy(path, *args, _real=real, **kwargs):
+            if "see the notes" in str(path):
+                probed.append(str(path))
+            return _real(path, *args, **kwargs)
+
+        monkeypatch.setattr(os, name, spy)
+    previous = set_active_scan_root(corpus)
+    try:
+        r = md.extract_markdown(doc)
+    finally:
+        set_active_scan_root(previous)
+
+    assert probed == []
+    assert all(e["relation"] == "contains" for e in r["edges"])
+
+
 def test_file_path_span_resolves_relative_to_the_document_first(tmp_path):
     """A span names the document's sibling before a same-named file elsewhere (#5224)."""
     r = _extract_rooted(tmp_path, {
