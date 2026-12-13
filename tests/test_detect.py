@@ -3835,7 +3835,36 @@ def test_empty_notebook_retires_document_without_unlinking_it(tmp_path):
     assert "before" in Path(sidecar).read_text()
 
 
-def test_external_notebook_retirement_preserves_other_manifest_rows(tmp_path):
+def test_notebook_bom_and_null_source(tmp_path):
+    source = tmp_path / "report.ipynb"
+    empty = {"cell_type": "code", "source": None}
+    source.write_text(_minimal_ipynb([empty, {"cell_type": "markdown", "source": "kept"}]),
+                      encoding="utf-8-sig")
+    assert detect_mod.ipynb_to_markdown(source).strip() == "kept"
+    source.write_text(_minimal_ipynb([empty]))
+    assert detect_mod.ipynb_to_markdown(source) == ""
+    source.write_text(_minimal_ipynb([{"cell_type": "code"}]))
+    assert detect_mod.ipynb_to_markdown(source) is None
+
+
+def test_moved_notebook_retirement(tmp_path):
+    root = tmp_path / "before"
+    root.mkdir()
+    source = root / "report.ipynb"
+    source.write_text(_minimal_ipynb([{"cell_type": "markdown", "source": "before"}]))
+    initial = detect(root)
+    sidecar, = initial["files"]["document"]
+    manifest = Path("graphify-out/manifest.json")
+    detect_mod.save_manifest(initial["files"], str(root / manifest), root=root,
+                             notebook_sources=initial["notebook_sources"])
+    moved = root.rename(tmp_path / "after")
+    (moved / source.name).unlink()
+    result = detect_incremental(moved, manifest_path=str(moved / manifest))
+    assert result["deleted_files"] == [str(moved / Path(sidecar).relative_to(root))]
+
+
+@pytest.mark.parametrize("corpus", [None, set()])
+def test_external_notebook_retirement_preserves_other_manifest_rows(tmp_path, corpus):
     root, cache = tmp_path / "project", tmp_path / "external"
     root.mkdir()
     source = root / "report.ipynb"
@@ -3849,7 +3878,7 @@ def test_external_notebook_retirement_preserves_other_manifest_rows(tmp_path):
     result = detect_incremental(root, manifest_path=manifest, cache_root=cache)
     assert result["deleted_files"] == [sidecar]
     assert not result["excluded_files"]
-    detect_mod.save_manifest(result["files"], manifest, root=root, scan_corpus=set(),
+    detect_mod.save_manifest(result["files"], manifest, root=root, scan_corpus=corpus,
                              retired_notebooks=result["retired_notebooks"])
     assert set(detect_mod.load_manifest(manifest, root=root)) == {str(other)}
     assert not detect_incremental(root, manifest_path=manifest, cache_root=cache)["deleted_files"]

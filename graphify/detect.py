@@ -1037,7 +1037,7 @@ def ipynb_to_markdown(path: Path) -> str | None:
     if not _file_within_size_cap(path) or not _is_regular_file(path):
         return None
     try:
-        with open(_os_path(path), encoding="utf-8") as f:
+        with open(_os_path(path), encoding="utf-8-sig") as f:
             nb = json.load(f)
         # Resolve the kernel language from notebook metadata so fenced code
         # blocks use the correct language identifier (e.g. ```python) rather
@@ -1075,6 +1075,8 @@ def ipynb_to_markdown(path: Path) -> str | None:
                 unsupported = True
                 continue
             raw_src = cell.get("source", cell.get("input") if ct == "code" else None)
+            if raw_src is None and "source" in cell:
+                continue
             if isinstance(raw_src, list):
                 if not all(isinstance(part, str) for part in raw_src):
                     return None
@@ -3415,6 +3417,9 @@ def save_manifest(
             existing.keys(), storage_root, new_rels
         )
     retired = {_nfc(f) for f in retired_notebooks}
+    if retired:
+        retired.difference_update(_nfc(f) for f in all_files)
+        retired.difference_update(_nfc(f) for f in (notebook_sources or {}))
     manifest: dict[str, dict] = {}
     for f, entry in existing.items():
         normalised = _normalise_entry(entry)
@@ -3427,7 +3432,9 @@ def save_manifest(
             continue
         if f in stale_checkout:
             continue  # previous checkout copied with graphify-out (#3581)
-        if scan_set is not None and not _in_scan(f) and (_in_root(f) or _nfc(f) in retired):
+        if _nfc(f) in retired and (scan_set is None or not _in_scan(f)):
+            continue
+        if scan_set is not None and not _in_scan(f) and _in_root(f):
             continue  # excluded-but-alive: drop the stale row (#1908)
         if clear_ast_set is not None and _in_clear_ast(f):
             # AST failure this run (missing extra / zero nodes, #2543): blank
@@ -3681,7 +3688,7 @@ def _retire_missing_notebooks(detected, manifest, root, converted):
     retired = set(detected.get("retired_notebooks", ()))
     for document, row in manifest.items():
         origin = row.get("notebook_origin") if isinstance(row, dict) else None
-        if not isinstance(origin, dict) or origin.get("scope") != scope or _nfc(document) in current:
+        if not isinstance(origin, dict) or _nfc(document) in current:
             continue
         if _nfc(str(Path(document).parent)) != converted_key or not document.endswith(".md"):
             continue
@@ -3695,6 +3702,15 @@ def _retire_missing_notebooks(detected, manifest, root, converted):
             path = root / relative
             if not path.parent.resolve().is_relative_to(root):
                 continue
+            if origin.get("scope") != scope:
+                # Moved checkouts rebase local manifest keys. External caches
+                # may be shared, so never infer ownership from absence there.
+                if not origin.get("scope") or converted != root / GRAPHIFY_OUT / "converted":
+                    continue
+                if not converted.resolve().is_relative_to(root):
+                    continue
+                if not Path(document).name.startswith(_nfc(relative.stem) + "_"):
+                    continue
             path.lstat()
         except FileNotFoundError:
             # Manifest keys use NFC. Graph nodes and filesystem operations
