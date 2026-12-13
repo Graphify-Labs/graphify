@@ -1243,7 +1243,8 @@ def test_incremental_extract_prunes_excluded_file_listed_in_manifest(
 
 
 @pytest.mark.parametrize("flags", [[], ["--no-cluster"]])
-def test_external_output_retires_empty_notebook(tmp_path, monkeypatch, flags):
+@pytest.mark.parametrize("remove", [True, False])
+def test_external_output_retires_notebook(tmp_path, monkeypatch, flags, remove):
     import json
     project = _two_file_corpus(tmp_path)
     source = project / "report.ipynb"
@@ -1268,7 +1269,10 @@ def test_external_output_retires_empty_notebook(tmp_path, monkeypatch, flags):
     graph = out / "graphify-out" / "graph.json"
     for active in (True, False, False):
         if not active:
-            source.write_text('{"cells":[]}')
+            if remove:
+                source.unlink(missing_ok=True)
+            else:
+                source.write_text('{"cells":[]}')
         try:
             mainmod.main()
         except SystemExit as exit_info:

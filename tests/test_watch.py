@@ -117,11 +117,13 @@ def test_batch_mixed_deletion_and_modified_doc(tmp_path):
     assert _batch_needs_llm_flag(batch) is True
 
 @pytest.mark.parametrize("mode", ["manifest", "explicit", "full"])
-def test_watch_retires_empty_notebook_with_existing_cache(tmp_path, mode):
-    from graphify.watch import _rebuild_code
+@pytest.mark.parametrize("remove", [True, False])
+def test_watch_retires_notebook_with_existing_cache(tmp_path, mode, remove):
+    from graphify.watch import _rebuild_code, _WATCHED_EXTENSIONS
 
     (tmp_path / "app.py").write_text("def keep_me(): pass\n")
     source = tmp_path / "report.ipynb"
+    assert source.suffix in _WATCHED_EXTENSIONS
     source.write_text(json.dumps({"cells": [{"cell_type": "markdown", "source": "# Old"}]}))
     assert _rebuild_code(tmp_path, acquire_lock=False)
     out = tmp_path / "graphify-out"
@@ -131,7 +133,11 @@ def test_watch_retires_empty_notebook_with_existing_cache(tmp_path, mode):
         return {n["label"] for n in json.loads((out / "graph.json").read_text(encoding="utf-8"))["nodes"]}
 
     assert sidecar.name in labels()
-    source.write_text('{"cells":[]}')
+    if remove:
+        source.unlink()
+        assert _batch_triggers_rebuild([source])
+    else:
+        source.write_text('{"cells":[]}')
     assert _rebuild_code(tmp_path, acquire_lock=False, incremental=mode == "manifest",
                          changed_paths=[source] if mode == "explicit" else None)
     assert sidecar.is_file()

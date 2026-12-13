@@ -22,7 +22,15 @@ language, Markdown cells verbatim, raw cells as fenced plain text and outputs
 stripped). No extra installation is needed. Detection lists valid notebooks
 with no cell text in `empty_notebooks`. An empty notebook retires its previous
 document on incremental updates. An unreadable notebook reports a conversion
-failure instead.
+failure instead. Unknown cell types are skipped alongside supported cells.
+If all cells are unsupported, conversion fails so the notebook is not
+mistaken for an empty document. Legacy worksheets support heading cells
+and code stored in `input`.
+
+Newly indexed notebooks record their relative source and a project identifier
+in the manifest. This lets an incremental scan retire a deleted notebook's
+document even when `--out` is external. Older rows without that evidence
+need a scan with the original notebook present before deletion can be tracked.
 The notebook path emits one document sidecar in source-cell order. Fenced code
 is input to the document pass; it is not automatically extracted as per-language
 AST code. Kernel metadata supplies the fence label, with a generic fallback;

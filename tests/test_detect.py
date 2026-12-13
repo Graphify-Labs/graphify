@@ -3646,6 +3646,32 @@ def test_ipynb_to_markdown_lengthens_fence_when_cell_contains_backticks(tmp_path
     assert "````python\nprint(\"\"\"\n```\n\"\"\")\n````" in md
 
 
+def test_crlf_notebook_sidecar_does_not_churn(tmp_path):
+    source = tmp_path / "report.ipynb"
+    source.write_text(_minimal_ipynb([{"cell_type": "markdown", "source": "one\r\ntwo"}]))
+    sidecar, = detect(tmp_path)["files"]["document"]
+    assert b"one\r\ntwo" in Path(sidecar).read_bytes()
+    os.utime(sidecar, (946684800, 946684800))
+    before = Path(sidecar).stat().st_mtime_ns
+    assert detect(tmp_path)["files"]["document"] == [sidecar]
+    assert Path(sidecar).stat().st_mtime_ns == before
+
+
+def test_mixed_and_legacy_notebook_cells(tmp_path):
+    import json
+    source = tmp_path / "report.ipynb"
+    extension = {"cell_type": "extension", "source": "not readable"}
+    source.write_text(_minimal_ipynb([extension, {"cell_type": "markdown", "source": "keep"}]))
+    assert detect_mod.ipynb_to_markdown(source) == "keep"
+    source.write_text(_minimal_ipynb([extension]))
+    assert detect_mod.ipynb_to_markdown(source) is None
+    source.write_text(json.dumps({"nbformat": 3, "worksheets": [
+        {"cells": [{"cell_type": "heading", "level": 2, "source": "Heading"}]},
+        {"cells": [{"cell_type": "code", "input": ["a = 1"], "outputs": ["secret"]}]},
+    ]}))
+    assert detect_mod.ipynb_to_markdown(source) == "## Heading\n\n```code\na = 1\n```"
+
+
 def test_raw_notebook_keeps_its_document_and_fences_literal_text(tmp_path):
     source = tmp_path / "report.ipynb"
     source.write_text(_minimal_ipynb([{"cell_type": "markdown", "source": "old"}]))

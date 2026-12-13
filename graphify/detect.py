@@ -1057,16 +1057,24 @@ def ipynb_to_markdown(path: Path) -> str | None:
             spec.get("language") if isinstance(spec, dict) else None,
         )
         cells = nb.get("cells")
+        if cells is None and nb.get("nbformat") == 3:
+            cells = []
+            for sheet in nb["worksheets"]:
+                if not isinstance(sheet.get("cells"), list):
+                    return None
+                cells.extend(sheet["cells"])
         if not isinstance(cells, list):
             return None
         lines = []
+        unsupported = False
         for cell in cells:
             if not isinstance(cell, dict):
                 return None
             ct = cell.get("cell_type")
-            if ct not in ("markdown", "code", "raw"):
-                return None
-            raw_src = cell.get("source")
+            if ct not in ("markdown", "code", "raw", "heading"):
+                unsupported = True
+                continue
+            raw_src = cell.get("source", cell.get("input") if ct == "code" else None)
             if isinstance(raw_src, list):
                 if not all(isinstance(part, str) for part in raw_src):
                     return None
@@ -1077,7 +1085,10 @@ def ipynb_to_markdown(path: Path) -> str | None:
                 return None
             if not src.strip():
                 continue
-            if ct == "markdown":
+            if ct == "heading":
+                level = cell.get("level", 1)
+                lines.append("#" * (level if type(level) is int and 1 <= level <= 6 else 1) + " " + src)
+            elif ct == "markdown":
                 lines.append(src)
             else:
                 # CommonMark closes a fence on a line of N+ backticks. Size the
@@ -1087,6 +1098,9 @@ def ipynb_to_markdown(path: Path) -> str | None:
                 fence = "`" * max(3, longest + 1)
                 label = lang if ct == "code" else "text"
                 lines.append(f"{fence}{label}\n{src}\n{fence}")
+        # An unknown-only file is not evidence of an empty notebook.
+        if unsupported and not lines:
+            return None
         return "\n\n".join(lines)
     except Exception:
         return None
@@ -1139,7 +1153,7 @@ def convert_notebook_file(path: Path, out_dir: Path, root: "Path | None" = None,
         fd = os.open(_os_path(out_path), flags)
         if not stat.S_ISREG(os.fstat(fd).st_mode):
             return None
-        with os.fdopen(fd, encoding="utf-8") as f:
+        with os.fdopen(fd, encoding="utf-8", newline="") as f:
             fd = None
             if f.read() == payload:
                 return out_path
@@ -1152,7 +1166,7 @@ def convert_notebook_file(path: Path, out_dir: Path, root: "Path | None" = None,
     # including if a link appears after the comparison above.
     fd, temporary = tempfile.mkstemp(prefix=".notebook-", suffix=".tmp", dir=_os_path(out_dir))
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="") as f:
             f.write(payload)
         os.replace(temporary, _os_path(out_path))
     finally:
@@ -2710,6 +2724,7 @@ def detect(root: Path, *, follow_symlinks: bool | None = None, google_workspace:
     converted_dir = out_base / GRAPHIFY_OUT / "converted"
     notebook_peers = {}
     notebook_documents = set()
+    notebook_sources: dict[str, str] = {}
     empty_notebooks: dict[str, str] = {}
 
     for p in all_files:
@@ -2813,6 +2828,7 @@ def detect(root: Path, *, follow_symlinks: bool | None = None, google_workspace:
                     if str(md_path) in notebook_documents:
                         continue
                     notebook_documents.add(str(md_path))
+                    notebook_sources[str(md_path)] = p.relative_to(root).as_posix()
                     # #3504: same converted/-under-gitignored-output trap as Office
                     # and Google Workspace — do not drop sidecars this pass produced.
                     if _ignored_for_scan(md_path) and not md_path.is_relative_to(converted_dir):
@@ -2883,6 +2899,7 @@ def detect(root: Path, *, follow_symlinks: bool | None = None, google_workspace:
         "resolution_inputs": sorted(set(resolution_inputs)),
         **({"retired_notebooks": sorted(retired_notebooks)} if retired_notebooks else {}),
         **({"empty_notebooks": sorted(empty_notebooks)} if empty_notebooks else {}),
+        **({"notebook_sources": notebook_sources} if notebook_sources else {}),
         "graphifyignore_patterns": len(ignore_patterns),
         "scan_root": str(root.resolve()),
     }
@@ -3221,6 +3238,7 @@ def save_manifest(
     root: Path | None = None,
     scan_corpus: set[str] | list[str] | None = None,
     retired_notebooks: Iterable[str] = (),
+    notebook_sources: dict[str, str] | None = None,
     clear_semantic: set[str] | list[str] | None = None,
     clear_ast: set[str] | list[str] | None = None,
     ast_empty: set[str] | list[str] | None = None,
@@ -3481,7 +3499,14 @@ def save_manifest(
             entry["ast_empty"] = True
         elif not lang_changed and prev.get("ast_empty") and ast_h == prev.get("ast_hash", ""):
             entry["ast_empty"] = True
+        if "notebook_origin" in prev:
+            entry["notebook_origin"] = prev["notebook_origin"]
         manifest[key] = entry
+    if notebook_sources and root is not None:
+        scope = _notebook_scope(root)
+        for document, source in notebook_sources.items():
+            if (row := manifest.get(_nfc(document))) is not None:
+                row["notebook_origin"] = {"scope": scope, "source": source}
     if storage_root is not None:
         manifest = _collapse_manifest_duplicates(
             manifest.items(), lambda k: _nfc(_to_relative_for_storage(k, storage_root))
@@ -3639,6 +3664,45 @@ def classify_manifest_files(
     return new_files, unchanged_files
 
 
+def _notebook_scope(root: Path) -> str:
+    """Keep external conversion caches scoped without storing checkout paths."""
+    import hashlib
+    return hashlib.sha256(os.fsencode(root.resolve())).hexdigest()
+
+
+def _retire_missing_notebooks(detected, manifest, root, converted):
+    """Only retire a previous generated document on positive evidence of removal."""
+    if not manifest:
+        return
+    root = root.resolve()
+    scope = _notebook_scope(root)
+    current = detected.get("notebook_sources", {})
+    retired = set(detected.get("retired_notebooks", ()))
+    for document, row in manifest.items():
+        origin = row.get("notebook_origin") if isinstance(row, dict) else None
+        if not isinstance(origin, dict) or origin.get("scope") != scope or document in current:
+            continue
+        if Path(document).parent != converted or not document.endswith(".md"):
+            continue
+        source = origin.get("source")
+        if not isinstance(source, str) or not source.lower().endswith(".ipynb"):
+            continue
+        relative = Path(source)
+        if relative.anchor or ".." in relative.parts:
+            continue
+        try:
+            path = root / relative
+            if not path.parent.resolve().is_relative_to(root):
+                continue
+            path.lstat()
+        except FileNotFoundError:
+            retired.add(document)
+        except (OSError, RuntimeError, ValueError):
+            continue
+    if retired:
+        detected["retired_notebooks"] = sorted(retired)
+
+
 def classify_manifest_deletions(
     manifest: dict,
     scanned: Iterable[str],
@@ -3759,6 +3823,7 @@ def detect_incremental(
     # against. Legacy absolute-keyed manifests pass through unchanged.
     manifest = load_manifest(manifest_path, root=root)
 
+    _retire_missing_notebooks(full, manifest, root, (cache_root or root).resolve() / GRAPHIFY_OUT / "converted")
     if not manifest:
         # No previous run - treat everything as new
         full["incremental"] = True
