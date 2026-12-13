@@ -2546,13 +2546,23 @@ def dispatch_command(cmd: str) -> None:
         args = sys.argv[2:]
         i = 0
         while i < len(args):
-            if args[i] == "--graph" and i + 1 < len(args):
+            if args[i] == "--graph":
+                if i + 1 >= len(args) or not args[i + 1]:
+                    print("error: --graph requires a path", file=sys.stderr)
+                    sys.exit(1)
                 graph_path = args[i + 1]
                 i += 2
             elif args[i].startswith("--graph="):
-                graph_path = args[i].split("=", 1)[1]
+                val = args[i].split("=", 1)[1]
+                if not val:
+                    print("error: --graph requires a path", file=sys.stderr)
+                    sys.exit(1)
+                graph_path = val
                 i += 1
-            elif args[i] == "--top" and i + 1 < len(args):
+            elif args[i] == "--top":
+                if i + 1 >= len(args):
+                    print("error: --top requires a value", file=sys.stderr)
+                    sys.exit(1)
                 try:
                     top_n = int(args[i + 1])
                 except ValueError:
@@ -2566,7 +2576,10 @@ def dispatch_command(cmd: str) -> None:
                     print("error: --top must be an integer", file=sys.stderr)
                     sys.exit(1)
                 i += 1
-            elif args[i] == "--exclude-hubs" and i + 1 < len(args):
+            elif args[i] == "--exclude-hubs":
+                if i + 1 >= len(args):
+                    print("error: --exclude-hubs requires a value", file=sys.stderr)
+                    sys.exit(1)
                 try:
                     gn_exclude_hubs = float(args[i + 1])
                 except ValueError:
