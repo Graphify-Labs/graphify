@@ -1998,7 +1998,7 @@ def _clone_repo(
 
     # Require an anchored GitHub HTTP(S)/SSH URL and safe owner/repo segments
     m = _re.fullmatch(
-        r"(?:https?://(?:[^/@\s]+@)?(?:www\.)?github\.com/|git@github\.com:|ssh://git@github\.com/)([A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)/([A-Za-z0-9._-]+)",
+        r"(?:https?://(?:[^/@\s]+@)?(?:www\.)?github\.com/|(?:git@)?github\.com:|ssh://(?:git@)?github\.com/)([A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)/([A-Za-z0-9._-]+)",
         url,
     )
     if not m or m.group(2) in (".", ".."):

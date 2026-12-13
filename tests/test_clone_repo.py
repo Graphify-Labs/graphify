@@ -41,6 +41,8 @@ def test_clone_repo_rejects_traversal_and_non_github_urls(
         ("https://github.com/vercel/next.js.git", "https://github.com/vercel/next.js.git", ("vercel", "next.js")),
         ("git@github.com:Graphify-Labs/graphify.git", "git@github.com:Graphify-Labs/graphify.git", ("Graphify-Labs", "graphify")),
         ("ssh://git@github.com/a/b", "ssh://git@github.com/a/b.git", ("a", "b")),
+        ("ssh://github.com/a/b", "ssh://github.com/a/b.git", ("a", "b")),
+        ("github.com:a/b", "github.com:a/b.git", ("a", "b")),
         ("https://TOKEN@github.com/a/b", "https://TOKEN@github.com/a/b.git", ("a", "b")),
     ],
 )
