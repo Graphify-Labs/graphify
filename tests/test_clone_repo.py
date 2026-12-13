@@ -41,6 +41,7 @@ def test_clone_repo_rejects_traversal_and_non_github_urls(
         ("https://github.com/vercel/next.js.git", "https://github.com/vercel/next.js.git", ("vercel", "next.js")),
         ("git@github.com:Graphify-Labs/graphify.git", "git@github.com:Graphify-Labs/graphify.git", ("Graphify-Labs", "graphify")),
         ("ssh://git@github.com/a/b", "ssh://git@github.com/a/b.git", ("a", "b")),
+        ("https://TOKEN@github.com/a/b", "https://TOKEN@github.com/a/b.git", ("a", "b")),
     ],
 )
 def test_clone_repo_accepts_valid_github_urls(
@@ -61,3 +62,18 @@ def test_clone_repo_accepts_valid_github_urls(
         capture_output=True,
         text=True,
     )
+
+
+def test_clone_repo_keeps_symlinked_cache_dirs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    owner_dir = tmp_path / ".graphify" / "repos" / "a"
+    owner_dir.parent.mkdir(parents=True)
+    owner_dir.symlink_to(elsewhere, target_is_directory=True)
+    ok = subprocess.CompletedProcess(args=[], returncode=0, stdout="", stderr="")
+    with mock.patch.object(subprocess, "run", return_value=ok):
+        dest = _clone_repo("https://github.com/a/b")
+    assert dest == owner_dir / "b"
