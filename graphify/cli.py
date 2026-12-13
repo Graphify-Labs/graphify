@@ -2460,13 +2460,23 @@ def dispatch_command(cmd: str) -> None:
         args = sys.argv[3:]
         i = 0
         while i < len(args):
-            if args[i] == "--graph" and i + 1 < len(args):
+            if args[i] == "--graph":
+                if i + 1 >= len(args) or not args[i + 1]:
+                    print("error: --graph requires a path", file=sys.stderr)
+                    sys.exit(1)
                 graph_path = args[i + 1]
                 i += 2
             elif args[i].startswith("--graph="):
-                graph_path = args[i].split("=", 1)[1]
+                val = args[i].split("=", 1)[1]
+                if not val:
+                    print("error: --graph requires a path", file=sys.stderr)
+                    sys.exit(1)
+                graph_path = val
                 i += 1
-            elif args[i] == "--depth" and i + 1 < len(args):
+            elif args[i] == "--depth":
+                if i + 1 >= len(args):
+                    print("error: --depth requires a value", file=sys.stderr)
+                    sys.exit(1)
                 try:
                     depth = int(args[i + 1])
                 except ValueError:
@@ -2480,14 +2490,24 @@ def dispatch_command(cmd: str) -> None:
                     print("error: --depth must be an integer", file=sys.stderr)
                     sys.exit(1)
                 i += 1
-            elif args[i] == "--relation" and i + 1 < len(args):
+            elif args[i] == "--relation":
+                if i + 1 >= len(args) or not args[i + 1]:
+                    print("error: --relation requires a value", file=sys.stderr)
+                    sys.exit(1)
                 relations.append(args[i + 1])
                 i += 2
             elif args[i].startswith("--relation="):
-                relations.append(args[i].split("=", 1)[1])
+                val = args[i].split("=", 1)[1]
+                if not val:
+                    print("error: --relation requires a value", file=sys.stderr)
+                    sys.exit(1)
+                relations.append(val)
                 i += 1
             else:
                 i += 1
+        if depth < 1:
+            print("error: --depth must be >= 1", file=sys.stderr)
+            sys.exit(1)
         gp = Path(graph_path).resolve()
         if not gp.exists():
             print(f"error: graph file not found: {gp}", file=sys.stderr)
