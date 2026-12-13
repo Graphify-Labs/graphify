@@ -1493,6 +1493,15 @@ class _StoredSourcePaths:
                 rebased = self._rebased_cache[source_file] = self._rebased_uncached(source_file)
         if rebased is not None:
             item["source_file"] = rebased
+        # A reverse_call stamp carries its own nested call-site paths
+        # (#5944); rebase them with the edge, or terse output keeps the
+        # stale path after a source-root move.
+        stamp = item.get("reverse_call")
+        if isinstance(stamp, dict):
+            self.rebase_preserved(stamp)
+            for site in stamp.get("also_seen", []):
+                if isinstance(site, dict):
+                    self.rebase_preserved(site)
 
     def _rebased_uncached(self, source_file: str | None) -> str | None:
         """The source_file a preserved item is stored with, or None to leave it as is."""
@@ -2209,7 +2218,8 @@ def _reconcile_existing_graph(
             and not _edge_evicted(edge)
         ]
         # `reverse_import` stands for the target file's import back, which the
-        # undirected build dropped in favour of this edge (#4839). That import
+        # undirected build dropped in favour of this edge (#4839); `reverse_call`
+        # is the same for a dropped mutual-call leg (#5944). That import or call
         # is the target file's, so it goes when an edge from that file would:
         # clear the stamp then (re-extracting the file stamps it again), and
         # move it onto the fresh edge when only this edge's own file was
@@ -2223,20 +2233,42 @@ def _reconcile_existing_graph(
             return _edge_evicted({**edge, "source_file": node_files.get(edge.get("target"))})
 
         preserved_edges = [
-            {k: v for k, v in edge.items() if k != "reverse_import"}
-            if edge.get("reverse_import") and _reverse_leg_evicted(edge) else edge
+            {k: v for k, v in edge.items() if k not in ("reverse_import", "reverse_call")}
+            if (edge.get("reverse_import") or edge.get("reverse_call"))
+            and _reverse_leg_evicted(edge) else edge
             for edge in preserved_edges
         ]
         carried_reverse = {
-            (edge.get("source"), edge.get("target"), edge.get("relation"))
+            (edge.get("source"), edge.get("target"), edge.get("relation"), "reverse_import")
             for edge in existing_edges
             if edge.get("reverse_import")
             and _edge_evicted(edge)
             and not _reverse_leg_evicted(edge)
         }
+        # reverse_call carries the dropped leg's call site (#5944); keep the
+        # whole stamp, not just its presence, so terse queries don't fall
+        # back to a definition location after an incremental rebuild.
+        carried_reverse_call = {
+            (edge.get("source"), edge.get("target"), edge.get("relation")): edge.get(
+                "reverse_call"
+            )
+            for edge in existing_edges
+            if edge.get("reverse_call")
+            and _edge_evicted(edge)
+            and not _reverse_leg_evicted(edge)
+        }
         for edge in result["edges"]:
-            if (edge.get("source"), edge.get("target"), edge.get("relation")) in carried_reverse:
+            key = (edge.get("source"), edge.get("target"), edge.get("relation"))
+            if (*key, "reverse_import") in carried_reverse:
                 edge["reverse_import"] = True
+            if key in carried_reverse_call:
+                stamp = carried_reverse_call[key]
+                # The stamp lands on a fresh edge, which the rebase pass
+                # below never visits; rebase its nested call-site paths here
+                # (#5944), or a source-root move leaves stale paths.
+                if isinstance(stamp, dict):
+                    source_paths.rebase_preserved(stamp)
+                edge["reverse_call"] = stamp
 
         preserved_edges = _reconcile_markdown_links(
             result,
