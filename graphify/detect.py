@@ -949,7 +949,8 @@ def convert_office_file(path: Path, out_dir: Path, root: "Path | None" = None) -
     return out_path
 
 
-def _notebook_sidecar_path(path: Path, out_dir: Path, root: "Path | None" = None) -> Path:
+def _notebook_sidecar_path(path: Path, out_dir: Path, root: "Path | None" = None,
+                           *, peer_cache=None) -> Path:
     """Stable sidecar path for a converted notebook.
 
     Uses the same scheme convert_office_file() applies to Office sources: hash
@@ -977,14 +978,21 @@ def _notebook_sidecar_path(path: Path, out_dir: Path, root: "Path | None" = None
         key = str(resolved)
     normalized_key = unicodedata.normalize("NFC", key)
     disambiguators = []
+    if peer_cache is None:
+        peer_cache = {}
     for index, component in enumerate(relative.parts):
         normalized = unicodedata.normalize("NFC", component)
         # Count directory entries, not exists()/samefile() probes: normalizing
         # filesystems can accept both spellings for just one stored entry.
-        with os.scandir(_os_path(base)) as entries:
-            peers = [entry.name for entry in entries
-                     if unicodedata.normalize("NFC", entry.name) == normalized]
-        if len(peers) > 1:
+        # One directory scan per detect() call. Keep only collisions, keyed
+        # by exact spelling because WindowsPath folds distinct Unicode names.
+        directory = str(base)
+        if directory not in peer_cache:
+            from collections import Counter
+            with os.scandir(_os_path(base)) as entries:
+                counts = Counter(unicodedata.normalize("NFC", e.name) for e in entries)
+            peer_cache[directory] = {name for name, count in counts.items() if count > 1}
+        if normalized in peer_cache[directory]:
             disambiguators.append(f"\0{index}:{component}")
         base /= component
     # NUL cannot occur in a source pathname; it separates this extra identity
@@ -1023,12 +1031,15 @@ def ipynb_to_markdown(path: Path) -> str:
     falling back to ``code`` when the metadata is absent or not a safe fence
     token (empty, whitespace-only, non-str, or fence-breaking).
     """
-    if not _file_within_size_cap(path):
-        return ""
-    if not _is_regular_file(path):
-        return ""
+    return _read_notebook(path) or ""
+
+
+def _read_notebook(path: Path) -> str | None:
+    """Distinguish empty content from an unavailable or malformed source."""
+    if not _file_within_size_cap(path) or not _is_regular_file(path):
+        return None
     try:
-        with open(_os_path(path), encoding="utf-8", errors="ignore") as f:
+        with open(_os_path(path), encoding="utf-8") as f:
             nb = json.load(f)
         # Resolve the kernel language from notebook metadata so fenced code
         # blocks use the correct language identifier (e.g. ```python) rather
@@ -1049,7 +1060,7 @@ def ipynb_to_markdown(path: Path) -> str:
         )
         cells = nb.get("cells")
         if not isinstance(cells, list):
-            return ""
+            return None
         lines = []
         for cell in cells:
             if not isinstance(cell, dict):
@@ -1075,10 +1086,11 @@ def ipynb_to_markdown(path: Path) -> str:
                 lines.append(f"{fence}{lang}\n{src}\n{fence}")
         return "\n\n".join(lines)
     except Exception:
-        return ""
+        return None
 
 
-def convert_notebook_file(path: Path, out_dir: Path, root: "Path | None" = None) -> Path | None:
+def convert_notebook_file(path: Path, out_dir: Path, root: "Path | None" = None,
+                          *, peer_cache=None, retired=None) -> Path | None:
     """Convert a .ipynb to a markdown sidecar in out_dir.
 
     Naming matches the Office sidecars (see _notebook_sidecar_path). The
@@ -1091,16 +1103,15 @@ def convert_notebook_file(path: Path, out_dir: Path, root: "Path | None" = None)
     if path.suffix.lower() not in NOTEBOOK_EXTENSIONS:
         return None
 
-    text = ipynb_to_markdown(path)
-    if not text.strip():
+    text = _read_notebook(path)
+    if text is None:
         return None
 
     # The configured output directory is trusted (it may intentionally be a
     # symlink), but a corpus-provided sidecar must never redirect a write.
     import tempfile
-    out_dir.mkdir(parents=True, exist_ok=True)
     try:
-        out_path = _notebook_sidecar_path(path, out_dir, root=root)
+        out_path = _notebook_sidecar_path(path, out_dir, root=root, peer_cache=peer_cache)
     except (OSError, UnicodeEncodeError):
         # If sibling enumeration is denied or races with removal, do not guess
         # a name that could overwrite another notebook's converted content.
@@ -1111,6 +1122,13 @@ def convert_notebook_file(path: Path, out_dir: Path, root: "Path | None" = None)
         return None
     if out_path.is_symlink():
         return None
+    if not text:
+        # Retire the generated document logically. Never unlink a file based
+        # solely on its name, and never retire on a failed source read.
+        if retired is not None and out_path.is_file():
+            retired.add(str(out_path))
+        return None
+    out_dir.mkdir(parents=True, exist_ok=True)
     payload = f"<!-- converted from {unicodedata.normalize('NFC', path.name)} -->\n\n{text}"
     fd = None
     try:
@@ -2687,6 +2705,9 @@ def detect(root: Path, *, follow_symlinks: bool | None = None, google_workspace:
 
     out_base = Path(cache_root).resolve() if cache_root is not None else root
     converted_dir = out_base / GRAPHIFY_OUT / "converted"
+    notebook_peers = {}
+    notebook_documents = set()
+    retired_notebooks = set()
 
     for p in all_files:
         # For memory dir files, skip hidden/noise filtering
@@ -2783,8 +2804,12 @@ def detect(root: Path, *, follow_symlinks: bool | None = None, google_workspace:
                 continue
             # Notebooks: same sidecar treatment as Office files
             if p.suffix.lower() in NOTEBOOK_EXTENSIONS:
-                md_path = convert_notebook_file(p, converted_dir, root=root)
+                md_path = convert_notebook_file(p, converted_dir, root=root,
+                                                peer_cache=notebook_peers, retired=retired_notebooks)
                 if md_path:
+                    if str(md_path) in notebook_documents:
+                        continue
+                    notebook_documents.add(str(md_path))
                     # #3504: same converted/-under-gitignored-output trap as Office
                     # and Google Workspace — do not drop sidecars this pass produced.
                     if _ignored_for_scan(md_path) and not md_path.is_relative_to(converted_dir):
@@ -2852,6 +2877,7 @@ def detect(root: Path, *, follow_symlinks: bool | None = None, google_workspace:
         "ignored": sorted(ignored),
         "pruned_noise_dirs": sorted(pruned_noise),
         "resolution_inputs": sorted(set(resolution_inputs)),
+        "retired_notebooks": sorted(retired_notebooks - notebook_documents),
         "graphifyignore_patterns": len(ignore_patterns),
         "scan_root": str(root.resolve()),
     }
@@ -3611,6 +3637,7 @@ def classify_manifest_deletions(
     scanned: Iterable[str],
     *,
     root: Path | None = None,
+    retired_notebooks: Iterable[str] = (),
 ) -> tuple[list[str], list[str]]:
     """Split manifest rows that left the scan into (deleted, excluded).
 
@@ -3618,6 +3645,9 @@ def classify_manifest_deletions(
     are ghosts); a row whose file still exists but is out of the current scan was
     EXCLUDED by a changed ignore rule and must not be reported as deleted
     (#1908). Mirrors the watch-side excluded-vs-deleted distinction (#1795).
+
+    A successfully parsed notebook without readable cells has no document
+    anymore. Its former sidecar can still exist in the conversion cache.
 
     ``scanned`` must name every row the caller expects to see, including sources
     that carry manifest rows without being part of the scan corpus
@@ -3645,12 +3675,16 @@ def classify_manifest_deletions(
             return False
 
     current_files = {_nfc(f) for f in scanned}
+    retired = {_nfc(f) for f in retired_notebooks}
     deleted_files: list[str] = []
     excluded_files: list[str] = []
     for f in manifest:
         if not _in_root(f):
             continue
         if _nfc(f) in current_files:
+            continue
+        if _nfc(f) in retired:
+            deleted_files.append(f)
             continue
         try:
             alive = Path(f).exists()
@@ -3750,6 +3784,7 @@ def detect_incremental(
         ]
         + resolution_inputs,
         root=root,
+        retired_notebooks=full.get("retired_notebooks", ()),
     )
 
     new_total = sum(len(v) for v in new_files.values())

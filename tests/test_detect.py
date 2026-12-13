@@ -3672,7 +3672,7 @@ def test_detect_does_not_index_empty_notebook_as_sidecar(tmp_path):
     assert not converted.exists() or not list(converted.glob("*.md"))
 
 
-def test_detect_notebook_sidecar_survives_a_gitignored_output_dir(tmp_path, monkeypatch):
+def test_detect_notebook_sidecar_survives_a_gitignored_output_dir(tmp_path):
     """#3504: notebook sidecars land in converted/ like Office; gitignoring
     graphify-out/ must not drop them on the same pass."""
     (tmp_path / ".gitignore").write_text("graphify-out/\n", encoding="utf-8")
@@ -3682,20 +3682,12 @@ def test_detect_notebook_sidecar_survives_a_gitignored_output_dir(tmp_path, monk
         encoding="utf-8",
     )
 
-    def fake_convert(path, out_dir, root=None):
-        out_dir.mkdir(parents=True, exist_ok=True)
-        out = out_dir / "analysis_converted.md"
-        out.write_text("# Analysis\n\nNotebook sidecar.", encoding="utf-8")
-        return out
-
-    monkeypatch.setattr("graphify.detect.convert_notebook_file", fake_convert)
-
     result = detect(tmp_path)
 
     assert len(result["files"]["document"]) == 1, (
         "the notebook sidecar was dropped by the gitignore check on the tool's own output dir"
     )
-    assert result["files"]["document"][0].endswith("analysis_converted.md")
+    assert Path(result["files"]["document"][0]).match("analysis_*.md")
     assert result["total_words"] > 0
 
 
@@ -3740,6 +3732,8 @@ def test_convert_notebook_file_rewrite_semantics(tmp_path):
     )
     sidecar = detect_mod.convert_notebook_file(nb_path, out_dir)
     assert sidecar is not None
+    # Backdate the baseline so coarse filesystem clocks cannot mask a rewrite.
+    os.utime(sidecar, (946684800, 946684800))
     mtime_before = sidecar.stat().st_mtime_ns
 
     nb_path.write_text(
@@ -3764,7 +3758,7 @@ def test_convert_notebook_file_rewrite_semantics(tmp_path):
     updated = detect_mod.convert_notebook_file(nb_path, out_dir)
     assert updated == sidecar
     assert "x = 2" in updated.read_text(encoding="utf-8")
-    assert updated.stat().st_mtime_ns >= mtime_before
+    assert updated.stat().st_mtime_ns > mtime_before
 
 
 def test_detect_refreshes_notebook_sidecar_on_source_change(tmp_path):
@@ -3784,6 +3778,57 @@ def test_detect_refreshes_notebook_sidecar_on_source_change(tmp_path):
     )
     detect(tmp_path)
     assert "v2 updated" in sidecar.read_text(encoding="utf-8")
+
+
+def test_empty_notebook_retires_document_without_unlinking_it(tmp_path):
+    import json
+    source = tmp_path / "report.ipynb"
+    source.write_text(_minimal_ipynb([{"cell_type": "markdown", "source": "before"}]))
+    sidecar, = detect(tmp_path)["files"]["document"]
+    manifest = tmp_path / "graphify-out" / "manifest.json"
+    manifest.write_text(json.dumps({sidecar: {"mtime": Path(sidecar).stat().st_mtime}}))
+    source.write_text("{")
+    assert detect_incremental(tmp_path, manifest_path=str(manifest))["excluded_files"] == [sidecar]
+    source.write_text(_minimal_ipynb([]))
+    result = detect_incremental(tmp_path, manifest_path=str(manifest))
+    assert result["deleted_files"] == [sidecar]
+    assert result["excluded_files"] == []
+    assert "before" in Path(sidecar).read_text()
+
+
+def test_notebook_alias_has_one_document_and_word_count(tmp_path):
+    source = tmp_path / "report.ipynb"
+    source.write_text(_minimal_ipynb([{"cell_type": "markdown", "source": "one two three"}]))
+    baseline = detect(tmp_path, follow_symlinks=True)
+    alias = tmp_path / "nested" / source.name
+    alias.parent.mkdir()
+    try:
+        alias.symlink_to(source)
+    except OSError:
+        pytest.skip("symlink creation unavailable")
+    actual = detect(tmp_path, follow_symlinks=True)
+    assert actual["files"]["document"] == baseline["files"]["document"]
+    assert actual["total_words"] == baseline["total_words"]
+
+
+def test_notebook_peer_cache_lasts_one_scan(tmp_path, monkeypatch):
+    for i in range(12):
+        (tmp_path / f"n{i}.ipynb").write_text(
+            _minimal_ipynb([{"cell_type": "markdown", "source": "content"}]))
+    scans = []
+    original = os.scandir
+
+    def count(directory):
+        if not isinstance(directory, int) and Path(directory).resolve() == tmp_path.resolve():
+            scans.append(directory)
+        return original(directory)
+
+    monkeypatch.setattr(os, "scandir", count)
+    for _ in range(2):
+        scans.clear()
+        assert len(detect(tmp_path)["files"]["document"]) == 12
+        # os.walk and the peer lookup each need one listing, independent of N.
+        assert 1 <= len(scans) <= 2
 
 
 def test_detect_incremental_ignores_notebook_output_only_changes(tmp_path):
@@ -3850,9 +3895,13 @@ def test_notebook_sidecar_path_stable_across_checkouts_and_stems(tmp_path):
     outside = tmp_path / "elsewhere" / "analysis.ipynb"
     outside.parent.mkdir(parents=True)
     outside.write_text("x", encoding="utf-8")
+    import hashlib
+    import unicodedata
+    absolute = unicodedata.normalize("NFC", str(outside.resolve()))
+    suffix = hashlib.sha256(absolute.encode()).hexdigest()[:8]
     assert detect_mod._notebook_sidecar_path(
         outside, out_dir, root=root
-    ) == detect_mod._notebook_sidecar_path(outside, out_dir, root=root)
+    ) == out_dir / f"analysis_{suffix}.md"
 
     # No explicit root -> out_dir.parent.parent fallback matches explicit root.
     checkout = tmp_path / "checkout-a"

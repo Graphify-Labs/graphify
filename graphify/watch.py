@@ -3440,6 +3440,7 @@ def _rebuild_code_inner(
                         *(f for bucket in detected["files"].values() for f in bucket),
                     ],
                     root=watch_root,
+                    retired_notebooks=detected.get("retired_notebooks", ()),
                 )
                 if any(is_resolution_input(f) for f in (*modified, *deleted_rows, *excluded_rows)):
                     # An unchanged importer may resolve differently when its
