@@ -152,8 +152,11 @@ def test_incremental_repeated_calls_keep_current_sites_without_false_misses(buil
         assert set(_edge_sites(calls[0])) == {("src/uses.py", line) for line in expected_lines}
         out, err = io.StringIO(), io.StringIO()
         assert cmd_callers(TerseGraph(raw, built), "fa", 1, out, err) == 0
-        assert "rg agrees" in out.getvalue()
-        assert "graph-miss" not in out.getvalue()
+        # The rg cross-check only runs when a real ripgrep binary is present
+        # (CI has none); without it the command degrades gracefully.
+        if shutil.which("rg") is not None:
+            assert "rg agrees" in out.getvalue()
+            assert "graph-miss" not in out.getvalue()
 
 
 def test_mtime_bump_with_identical_content_is_not_re_extracted(

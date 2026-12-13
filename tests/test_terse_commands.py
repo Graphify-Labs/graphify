@@ -256,18 +256,26 @@ def test_repeated_python_calls_keep_all_sites_and_real_missing_callers(
     graph = terse.TerseGraph(raw, tmp_path)
     out, err = io.StringIO(), io.StringIO()
     assert terse.cmd_callers(graph, "signal", 1, out, err) == 0
-    assert "rg agrees" in out.getvalue()
-    assert "graph-miss" not in out.getvalue()
+    rendered = out.getvalue()
+    # The graph call sites are listed regardless of whether ripgrep is present.
     for line in range(start, start + 3):
-        assert f"caller.py:{line}  run()" in out.getvalue()
+        assert f"caller.py:{line}  run()" in rendered
+    # The rg cross-check only runs when a real ripgrep binary is available
+    # (CI and many dev envs have none); the mechanism itself is covered by the
+    # monkeypatched `_run_rg` tests above.
+    have_rg = shutil.which("rg") is not None
+    if have_rg:
+        assert "rg agrees" in rendered
+        assert "graph-miss" not in rendered
 
     module = "prices" if import_line else "caller"
     (tmp_path / "missing.py").write_text(f"from {module} import signal\n"
                                        "def unseen():\n    return signal(4)\n")
     out = io.StringIO()
     assert terse.cmd_callers(graph, "signal", 1, out, err) == 0
-    assert "rg found 1 call line(s)" in out.getvalue()
-    assert "missing.py:3" in out.getvalue()
+    if have_rg:
+        assert "rg found 1 call line(s)" in out.getvalue()
+        assert "missing.py:3" in out.getvalue()
 
 
 def test_callers_lists_graph_sites(graph_path):
