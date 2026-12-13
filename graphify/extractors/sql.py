@@ -1270,6 +1270,28 @@ def extract_sql(path: Path, content: str | bytes | None = None) -> dict:
             # A routine the tree already produced (a cleanly parsed function)
             # keeps its tree-based reads_from; scanning it too would double them.
             from_tree = fn_nid in seen_ids
+            # A `DO $$ ... execute $sql$ CREATE ... $sql$ ... $sql$ CREATE
+            # ... $sql$ ... $do$` block can confuse the grammar into merging
+            # several independent CREATE statements — including one that
+            # follows the DO block entirely — into a single malformed node, so
+            # the walk attached this routine's id to THAT node's start_point
+            # instead of its own CREATE line (#6036). error_routines flags
+            # exactly those ERROR-bearing structural nodes; when this match's
+            # own text position disagrees with the line the walk recorded,
+            # this is a cross-line misread, not the ordinary same-line
+            # #5236 case the dup-drop above handles, so correct the node
+            # (and its `contains` edge) in place rather than keep the stale
+            # line that _add_node's id-dedupe would otherwise lock in.
+            if (from_tree and fn_nid in error_routines
+                    and structured_routine_lines.get(fn_nid) != fn_line):
+                for n in nodes:
+                    if n["id"] == fn_nid:
+                        n["source_location"] = f"L{fn_line}"
+                        break
+                for e in edges:
+                    if e["target"] == fn_nid and e["relation"] == "contains":
+                        e["source_location"] = f"L{fn_line}"
+                structured_routine_lines[fn_nid] = fn_line
             _add_node(fn_nid, f"{_clean_ident(fn_name)}()", fn_line)
             if from_tree and fn_nid not in error_routines:
                 continue
