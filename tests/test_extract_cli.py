@@ -1244,8 +1244,11 @@ def test_incremental_extract_prunes_excluded_file_listed_in_manifest(
 
 @pytest.mark.parametrize("flags", [[], ["--no-cluster"]])
 @pytest.mark.parametrize("remove", [True, False])
-def test_external_output_retires_notebook(tmp_path, monkeypatch, flags, remove):
+@pytest.mark.parametrize("directory", ["project", "cafe\u0301"])
+def test_external_output_retires_notebook(tmp_path, monkeypatch, flags, remove, directory):
     import json
+    tmp_path = tmp_path / directory
+    tmp_path.mkdir()
     project = _two_file_corpus(tmp_path)
     source = project / "report.ipynb"
     source.write_text(json.dumps({"cells": [{"cell_type": "markdown", "source": "# Notes"}]}))

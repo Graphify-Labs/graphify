@@ -3676,13 +3676,14 @@ def _retire_missing_notebooks(detected, manifest, root, converted):
         return
     root = root.resolve()
     scope = _notebook_scope(root)
-    current = detected.get("notebook_sources", {})
+    current = {_nfc(key) for key in detected.get("notebook_sources", {})}
+    converted_key = _nfc(str(converted))
     retired = set(detected.get("retired_notebooks", ()))
     for document, row in manifest.items():
         origin = row.get("notebook_origin") if isinstance(row, dict) else None
-        if not isinstance(origin, dict) or origin.get("scope") != scope or document in current:
+        if not isinstance(origin, dict) or origin.get("scope") != scope or _nfc(document) in current:
             continue
-        if Path(document).parent != converted or not document.endswith(".md"):
+        if _nfc(str(Path(document).parent)) != converted_key or not document.endswith(".md"):
             continue
         source = origin.get("source")
         if not isinstance(source, str) or not source.lower().endswith(".ipynb"):
@@ -3696,7 +3697,9 @@ def _retire_missing_notebooks(detected, manifest, root, converted):
                 continue
             path.lstat()
         except FileNotFoundError:
-            retired.add(document)
+            # Manifest keys use NFC. Graph nodes and filesystem operations
+            # need the spelling used by the current checkout and output.
+            retired.add(str(converted / Path(document).name))
         except (OSError, RuntimeError, ValueError):
             continue
     if retired:
@@ -3746,7 +3749,7 @@ def classify_manifest_deletions(
             return False
 
     current_files = {_nfc(f) for f in scanned}
-    retired = {_nfc(f) for f in retired_notebooks}
+    retired = {_nfc(f): f for f in retired_notebooks}
     deleted_files: list[str] = []
     excluded_files: list[str] = []
     for f in manifest:
@@ -3755,7 +3758,7 @@ def classify_manifest_deletions(
         # --out may place a known generated path outside the project. Only
         # exact retirement evidence from this scan extends the root scope.
         if _nfc(f) in retired:
-            deleted_files.append(f)
+            deleted_files.append(retired[_nfc(f)])
             continue
         if not _in_root(f):
             continue

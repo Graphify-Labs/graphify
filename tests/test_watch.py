@@ -118,9 +118,12 @@ def test_batch_mixed_deletion_and_modified_doc(tmp_path):
 
 @pytest.mark.parametrize("mode", ["manifest", "explicit", "full"])
 @pytest.mark.parametrize("remove", [True, False])
-def test_watch_retires_notebook_with_existing_cache(tmp_path, mode, remove):
+@pytest.mark.parametrize("directory", ["project", "cafe\u0301"])
+def test_watch_retires_notebook_with_existing_cache(tmp_path, mode, remove, directory):
     from graphify.watch import _rebuild_code, _WATCHED_EXTENSIONS
 
+    tmp_path = tmp_path / directory
+    tmp_path.mkdir()
     (tmp_path / "app.py").write_text("def keep_me(): pass\n")
     source = tmp_path / "report.ipynb"
     assert source.suffix in _WATCHED_EXTENSIONS

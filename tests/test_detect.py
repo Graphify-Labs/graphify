@@ -5332,6 +5332,7 @@ def test_notebook_link_swapped_before_replace_cannot_overwrite_target(tmp_path, 
         real_replace(src, dst)
     monkeypatch.setattr(os, "replace", swap_link)
     result = detect_mod.convert_notebook_file(source, output, root=tmp_path)
+    assert result is not None, "sidecar replacement did not complete"
     assert target.read_text(encoding="utf-8") == "do not overwrite"
     assert not result.is_symlink()
     assert "print(1)" in result.read_text(encoding="utf-8")
