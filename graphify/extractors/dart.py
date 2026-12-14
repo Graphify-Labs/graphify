@@ -12,6 +12,90 @@ from graphify.ids import normalize_id
 # method passes skip it. Precompiled: those passes test every match they make.
 _TYPEDEF_LINE = re.compile(r"\s*typedef\b")
 
+_DART_DECL_BODY_RE = re.compile(r"\s*(?:(?:async|sync)\*?\s*)?(?:\{|=>)")
+_DART_DECL_PREFIX_RE = re.compile(r"(?:typedef|class|mixin|enum|extension\s+type)\s+$")
+_DART_EXPR_PREFIX_RE = re.compile(r"(?:\b(?:return|await|throw|yield|new|const|else)|[.=(\[,:?&|!+\-*/])$")
+
+
+def _parse_dart_type_params(raw_params: str) -> set[str]:
+    """Extract declared generic parameter names from the text inside `<...>`."""
+    names: set[str] = set()
+    if not raw_params:
+        return names
+    parts: list[str] = []
+    cur: list[str] = []
+    angle = 0
+    paren = 0
+    for ch in raw_params:
+        if ch == "<":
+            angle += 1
+        elif ch == ">" and angle > 0:
+            angle -= 1
+        elif ch == "(":
+            paren += 1
+        elif ch == ")" and paren > 0:
+            paren -= 1
+        elif ch == "," and angle == 0 and paren == 0:
+            parts.append("".join(cur))
+            cur = []
+            continue
+        cur.append(ch)
+    if cur:
+        parts.append("".join(cur))
+    for part in parts:
+        m = re.match(r"\s*(?:covariant\s+)?([A-Za-z_]\w*)", part)
+        if m:
+            names.add(m.group(1))
+    return names
+
+
+def _find_matching_paren(text: str, open_paren_pos: int) -> int:
+    """Return index just after matching `)`, or -1 if unmatched."""
+    depth = 0
+    in_dq = False
+    in_sq = False
+    escape = False
+    for i in range(open_paren_pos, len(text)):
+        ch = text[i]
+        if escape:
+            escape = False
+            continue
+        if ch == "\\":
+            escape = True
+            continue
+        if ch == '"' and not in_sq:
+            in_dq = not in_dq
+        elif ch == "'" and not in_dq:
+            in_sq = not in_sq
+        elif not in_dq and not in_sq:
+            if ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+                if depth == 0:
+                    return i + 1
+    return -1
+
+
+def _is_dart_generic_declaration(text: str, match: re.Match) -> bool:
+    """True when `name<TypeArgs>(` starts a declaration rather than an invocation."""
+    line_start = text.rfind("\n", 0, match.start()) + 1
+    prefix = text[line_start : match.start()]
+    if _DART_DECL_PREFIX_RE.search(prefix):
+        return True
+    if prefix.rstrip().endswith("."):
+        return False
+    after_paren = _find_matching_paren(text, match.end() - 1)
+    if after_paren == -1:
+        return False
+    tail = text[after_paren:]
+    if _DART_DECL_BODY_RE.match(tail):
+        return True
+    stripped_prefix = prefix.strip()
+    if tail.lstrip().startswith(";") and stripped_prefix and not _DART_EXPR_PREFIX_RE.search(stripped_prefix):
+        return True
+    return False
+
 
 def extract_dart(path: Path) -> dict:
     """Extract classes, mixins, functions, imports, generic calls, and annotations from a .dart file using regex."""
@@ -73,6 +157,16 @@ def extract_dart(path: Path) -> dict:
               "source_file": str(path), "source_location": None}]
     edges = []
     defined: set[str] = set()
+    type_param_spans: list[tuple[int, int, set[str]]] = []
+
+    def _active_type_params(offset: int) -> set[str]:
+        if not type_param_spans:
+            return set()
+        active: set[str] = set()
+        for span_start, span_end, tps in type_param_spans:
+            if span_start <= offset < span_end:
+                active |= tps
+        return active
 
     def add_node(nid: str, label: str, ftype: str = "code", source_file: str | None = str(path),
                  line: int | None = None) -> None:
@@ -176,7 +270,8 @@ def extract_dart(path: Path) -> dict:
         start_idx = m.end()
         rest = src_clean[start_idx : start_idx + 500]
 
-        # Skip class generic parameters
+        # Skip class generic parameters (recording declared names in scope)
+        class_type_params: set[str] = set()
         if rest.lstrip().startswith("<"):
             offset = rest.find("<")
             depth = 1
@@ -185,6 +280,8 @@ def extract_dart(path: Path) -> dict:
                 if rest[i] == "<": depth += 1
                 elif rest[i] == ">": depth -= 1
                 i += 1
+            if depth == 0:
+                class_type_params = _parse_dart_type_params(rest[offset + 1 : i - 1])
             rest = rest[i:]
 
         # Skip primary constructor (e.g. extension type MyExt(int id))
@@ -273,7 +370,11 @@ def extract_dart(path: Path) -> dict:
             if generics:
                 for gen in _split_types(generics):
                     gen_clean = gen.split("<")[0].strip()
-                    if gen_clean not in {"String", "int", "double", "bool", "num", "dynamic", "Object", "void"}:
+                    if (
+                        gen_clean
+                        and gen_clean not in {"String", "int", "double", "bool", "num", "dynamic", "Object", "void"}
+                        and gen_clean not in class_type_params
+                    ):
                         gen_nid = _make_id(gen_clean)
                         add_node(gen_nid, gen_clean, source_file=None)
                         add_edge(class_nid, gen_nid, "references", line=class_line)
@@ -303,6 +404,8 @@ def extract_dart(path: Path) -> dict:
 
         if has_body:
             end_pos = _find_matching_brace(src_clean, start_idx)
+            if class_type_params:
+                type_param_spans.append((brace_pos, end_pos, class_type_params))
             class_body = src_clean[brace_pos:end_pos]
 
             # Bloc event registration: on<MyEvent>()
@@ -351,7 +454,10 @@ def extract_dart(path: Path) -> dict:
             # context.read<MyBloc>() or BlocProvider.of<MyBloc>(context)
             for lm in re.finditer(r"\b(?:read|watch|select|of)\s*<([a-zA-Z0-9_]+)>", class_body):
                 bloc_name = lm.group(1)
-                if bloc_name not in {"String", "int", "double", "bool", "num", "dynamic", "Object", "void"}:
+                if (
+                    bloc_name not in {"String", "int", "double", "bool", "num", "dynamic", "Object", "void"}
+                    and bloc_name not in class_type_params
+                ):
                     bloc_nid = _make_id(bloc_name)
                     add_node(bloc_nid, bloc_name, source_file=None)
                     add_edge(class_nid, bloc_nid, "references", context="bloc_lookup",
@@ -417,7 +523,7 @@ def extract_dart(path: Path) -> dict:
     # `typedef int Compare(Object a, Object b);`. Every alias is a node in this
     # file. Only an alias of a plain named type references it: a function
     # type's leading name is its return type, not the type it aliases.
-    typedef_pattern = r"^\s*typedef\s+(\w+)\s*(?:<[^>]+>)?\s*=\s*([^;]+);"
+    typedef_pattern = r"^\s*typedef\s+(\w+)\s*(?:<([^>]+)>)?\s*=\s*([^;]+);"
     # Return-type tokens are whitespace-separated runs that cannot contain
     # whitespace themselves, so a long line that never reaches `(` fails in
     # linear time instead of trying every way to split it into tokens. A token
@@ -437,9 +543,14 @@ def extract_dart(path: Path) -> dict:
                 continue
             add_node(typedef_nid, typedef_name, line=typedef_line)
             add_edge(file_nid, typedef_nid, "defines", line=typedef_line)
-            named = re.fullmatch(r"([\w.]+)\s*(?:<.*>)?\s*\??", m.group(2).strip(), re.DOTALL) if pattern is typedef_pattern else None
+            if pattern is typedef_pattern:
+                typedef_type_params = _parse_dart_type_params(m.group(2) or "")
+                named = re.fullmatch(r"([\w.]+)\s*(?:<.*>)?\s*\??", m.group(3).strip(), re.DOTALL)
+            else:
+                typedef_type_params = set()
+                named = None
             target_type = named.group(1).split(".")[-1] if named else ""
-            if target_type and target_type not in typedef_builtins:
+            if target_type and target_type not in typedef_builtins and target_type not in typedef_type_params:
                 target_nid = _make_id(target_type)
                 add_node(target_nid, target_type, source_file=None)
                 add_edge(typedef_nid, target_nid, "references", context="typedef", line=typedef_line)
@@ -466,6 +577,22 @@ def extract_dart(path: Path) -> dict:
         add_node(target_nid, target_class, source_file=None)
         add_edge(ext_nid, target_nid, "extends", line=ext_line)
 
+    # Pre-scan generic function/method/extension-type declarations so Steps 4, 5,
+    # and 7 skip declared type parameters across their scopes without missing real calls.
+    for dm in re.finditer(r"\b\w+\s*<([^>\n;]+)>\s*\(", src_clean):
+        if _is_dart_generic_declaration(src_clean, dm):
+            decl_tps = _parse_dart_type_params(dm.group(1))
+            if decl_tps:
+                after_p = _find_matching_paren(src_clean, dm.end() - 1)
+                if after_p != -1:
+                    tail_m = _DART_DECL_BODY_RE.match(src_clean[after_p:])
+                    if tail_m and tail_m.group(0).endswith("{"):
+                        decl_end = _find_matching_brace(src_clean, after_p)
+                    else:
+                        decl_end = src_clean.find(";", after_p)
+                        decl_end = len(src_clean) if decl_end == -1 else decl_end + 1
+                    type_param_spans.append((dm.start(), decl_end, decl_tps))
+
     # 4. Top-level and class-level variable declarations (generic variables, records, late, and destructuring)
     # Restrict indentation to 0-2 spaces to avoid matching local variables inside functions or switch expressions
     var_pattern = r"^\s{0,2}(?:late\s+)?(?:(?:final|const|var)\s+)?(?:\([^)]+\)\s+|([a-zA-Z0-9_<>,.?]+(?:\s+[a-zA-Z0-9_<>,.?]+){0,3})\s+)?(?:(\w+)|(?:\w+\s*)?\(([^)]+)\))\s*(?:=|$|;)"
@@ -488,9 +615,10 @@ def extract_dart(path: Path) -> dict:
 
                 if var_type and var_type not in {"String", "int", "double", "bool", "num", "dynamic", "Object", "List", "Map", "Set", "void"}:
                     clean_type = var_type.split("<")[0].split(".")[-1].strip()
-                    type_nid = _make_id(clean_type)
-                    add_node(type_nid, clean_type, source_file=None)
-                    add_edge(file_nid, type_nid, "references", context="variable_type", line=var_line)
+                    if clean_type not in _active_type_params(m.start(1)):
+                        type_nid = _make_id(clean_type)
+                        add_node(type_nid, clean_type, source_file=None)
+                        add_edge(file_nid, type_nid, "references", context="variable_type", line=var_line)
         elif destructured_names:
             destructure_line = _line_at(m.start(3))
             for name in [n.strip() for n in destructured_names.split(",") if n.strip()]:
@@ -550,6 +678,7 @@ def extract_dart(path: Path) -> dict:
 
         if has_body:
             end_pos = _find_matching_brace(src_clean, start_idx)
+            body_type_params = _active_type_params(brace_pos)
             func_body = src_clean[brace_pos:end_pos]
 
             # Extract Riverpod provider references: ref.watch(provider)
@@ -572,7 +701,10 @@ def extract_dart(path: Path) -> dict:
             # context.read<MyBloc>() or BlocProvider.of<MyBloc>(context)
             for lm in re.finditer(r"\b(?:read|watch|select|of)\s*<([a-zA-Z0-9_]+)>", func_body):
                 bloc_name = lm.group(1)
-                if bloc_name not in {"String", "int", "double", "bool", "num", "dynamic", "Object", "void"}:
+                if (
+                    bloc_name not in {"String", "int", "double", "bool", "num", "dynamic", "Object", "void"}
+                    and bloc_name not in body_type_params
+                ):
                     bloc_nid = _make_id(bloc_name)
                     add_node(bloc_nid, bloc_name, source_file=None)
                     add_edge(nid, bloc_nid, "references", context="bloc_lookup",
@@ -630,9 +762,11 @@ def extract_dart(path: Path) -> dict:
     generic_call_pattern = r"\b\w+<([a-zA-Z0-9_.]+(?:<[a-zA-Z0-9_.,\s<>]+>)?)\s*>\s*\("
     type_blacklist = {"String", "int", "double", "bool", "num", "dynamic", "Object", "List", "Map", "Set", "Future", "Stream", "void"}
     for m in re.finditer(generic_call_pattern, src_clean):
+        if _is_dart_generic_declaration(src_clean, m):
+            continue
         type_name = m.group(1).split(".")[-1].strip()
         clean_name = type_name.split("<")[0].strip()
-        if clean_name not in type_blacklist:
+        if clean_name not in type_blacklist and clean_name not in _active_type_params(m.start(1)):
             target_nid = _make_id(clean_name)
             add_node(target_nid, clean_name, source_file=None)
             add_edge(file_nid, target_nid, "references", context="type_lookup",

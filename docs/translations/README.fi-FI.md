@@ -203,7 +203,7 @@ winget install astral-sh.uv
 
 **Ubuntu/Debian:**
 ```bash
-sudo apt install python3.12 python3-pip pipx
+sudo apt install python3 python3-pip pipx
 # or install uv:
 curl -LsSf https://astral.sh/uv/install.sh | sh
 ```
@@ -427,7 +427,7 @@ graphify prs --triage              # AI ranks your review queue (uses whatever b
 graphify prs --conflicts           # PRs sharing graph subsystems: merge-order risk
 ```
 
-Katso [täydellinen komentoviite](#full-command-reference) alta.
+Katso [täydellinen komentoviite](#täydellinen-komentoviite) alta.
 
 ---
 

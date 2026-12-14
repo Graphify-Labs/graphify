@@ -6,6 +6,122 @@ Full release notes with details on each version: [GitHub Releases](https://githu
 
 - Fix: **explain** neighbour ranking prefers EXTRACTED edges and lower-degree nodes, so a growing graph's hubs no longer crowd the default top-20 list (#3143).
 
+## 0.9.130 (2026-12-13)
+
+A batch of extractor-accuracy and graph-integrity fixes across Java, Go, Python, C/C++, SQL, JavaScript and Markdown, plus build/export correctness. The Java overload-arity, Python repeated-call-site, Go embedded-method, C/C++ macro-body, SQL DO-block and Markdown image-reference changes alter extraction output, so the AST cache schema bumps (66 to 67) and those inputs re-extract on the first build after upgrading; everything else needs no rebuild.
+
+### Extractor fixes
+- **java** a call never binds an overload its arity rules out — the fallback picks the first-declared overload among those whose arity can take the call (#5968, thanks @ishyverma); a `java.lang` annotation (`@Override`, `@Deprecated`, ...) is dropped from references only once it is still a sourceless stub after resolution, so a project annotation of the same name keeps its edge (#5970, thanks @ishyverma); and a simple same-package type name resolves through enclosing type scopes then package level (JLS 6.4.1), removing the file-order nondeterminism (#5998, thanks @crubn).
+- **go** a method call through an embedded type resolves to the promoted method (shallowest-depth, exactly-one, field-hides-method, opaque outside the type) (#6031, thanks @FazeelUsmani).
+- **python** a function that calls the same callee more than once keeps every call site instead of collapsing them to one (#5969, thanks @rajeshkumarsecure); and `pkg.Name()` resolves through a name re-exported in the package's `__init__.py`, fail-closed on ambiguity (#6030, thanks @FazeelUsmani).
+- **c/c++** a function-like block macro the grammar misparses inside a body has its inner calls walked with the enclosing function instead of dropped (#6006, thanks @Yi-111-a).
+- **sql** a routine created right after a `DO $$...$$` block takes its line from its own name rather than the merged node's start (#6046, thanks @ayushcodes10).
+- **javascript** a workspace export pointing into a dot-prefixed build output dir (`.build/`, `.dist/`, `.out/`) or a `dist/src/` nesting resolves to the source file (#5957, thanks @Deepjyoti-Sarmah).
+- **markdown** an embedded image is recorded as a citable file reference (#5887, thanks @ayushcodes10); and a path-qualified mention (`File.cs::Widget`) prefers the class over its same-named constructor (#5883, thanks @Gaurav-meena95).
+
+### Graph integrity
+- **build** both directions of a mutual call stay visible in undirected builds — the dropped leg is stamped as a `reverse_call` and surfaced through callers/callees/chain and the cli path/explain traversal (#5966, thanks @somdipto).
+- **extract** the `--no-cluster` exclusion path prunes dangling members from surviving hyperedges, drops emptied hyperedges, and prunes the nested `graph.hyperedges` slot (#5961, thanks @somdipto).
+- **serve** a bare class-name query resolves to the class instead of tying with its constructor (#5971, thanks @ishyverma).
+- **pg_introspect** FK DDL is emitted right after the tables so an unparseable view body can no longer swallow the following FK `ALTER TABLE`s and drop their references edges (#6040, thanks @oolonek).
+
+### LLM extraction
+- **llm** an edge or hyperedge whose endpoints are not all AST-derived is never stamped EXTRACTED confidence (#6045, thanks @ayushcodes10); and counter-id rationale stubs (`_rationale_N`) are dropped from the chunked semantic merge (#5884, thanks @ayushcodes10).
+
+## 0.9.129 (2026-12-09)
+
+More terse-command hardening and a batch of extractor accuracy fixes across Python, Java, Kotlin, TypeScript and JavaScript. The Python (`@overload`-nested, `Cls().m()`), Java (method references, parameter shadowing) and Kotlin (function references) resolver changes alter extraction output, so the AST cache schema bumps (65 to 66) and those inputs re-extract on the first build after upgrading; the JS/TS fixes and the Python package-import fix need no rebuild.
+
+### Terse command fixes
+- **terse** `importers` and `outline` match a file target by its `source_file` rather than symbol labels, preferring an exact file name over stem matches and handling dotted stems and dotted module names (#5952, #5946, #5950, thanks @imsoumya18). `callers --depth` groups each row's descendants under that row's own caller and guards against cycles (#5921, thanks @samyyy2311). `chain` finds a path that returns to a recursive FROM (#5948, thanks @imsoumya18). `tests` now fails closed on an ambiguous name, matching `callers` (#5943, thanks @imsoumya18). Null or empty `_src`/`_tgt` edge markers are ignored (#5905, thanks @Gaurav-meena95), and extra real-rg path cases were added (#5919, thanks @Deepjyoti-Sarmah).
+- **cli** `--graph=PATH` (the equals form) is honored in `section`, `diagnose`, `cluster-only`, `tree` and `export` (#5940, thanks @StuartMVG).
+
+### Extractor fixes
+- **python** an `@overload`-ed nested function is located at its implementation rather than the first stub (#5955, thanks @Fatal777); a method call on a fresh instance (`Cls().m()`) resolves to the class's method, fail-closed when the name is rebound or shadowed (#5927, thanks @ishyverma); and `import pkg` + `pkg.func()` resolves into `pkg/__init__.py` (#5894, thanks @FazeelUsmani).
+- **java** a method reference (`Type::method`, including a qualified `pkg.Type::method`) links to the method it names (#5924), and a parameter hides a same-named field whatever its type (#5925). Thanks @ishyverma.
+- **kotlin** a function reference (`::name`, including inherited and imported functions) links to the function it names, fail-closed on overload or cross-class ambiguity (#5926, thanks @ishyverma).
+- **typescript** `Type.method()` resolves when the corpus has no type table (#5928, thanks @ishyverma), and a receiver assigned from a static factory call is typed so its member calls resolve (#5889, thanks @ayushcodes10).
+- **javascript** a rescued dynamic `import()` specifier with a `?query`/`#fragment` suffix binds to the real module (#5907, thanks @Yi-111-a), and named nested functions see their enclosing function's bindings (#5935, thanks @Deepjyoti-Sarmah).
+
+## 0.9.128 (2026-12-07)
+
+Follow-ups to the new terse lookup commands (a Windows-path fix for the `callers` rg cross-check), Go and Python extractor accuracy, incremental-extraction correctness, and same-output performance work. The Python `@overload` and Go vendored-package/blank-function changes alter extraction output, so the AST cache schema bumps (63 to 65) and those inputs re-extract on the first build after upgrading; everything else needs no rebuild.
+
+### Terse command fixes
+- **terse** the `callers` rg cross-check now handles Windows drive paths and colons in file paths, normalizing both the rg hits and the graph's own call sites so a known caller is never mis-reported as a graph-miss (#5863, thanks @samyyy2311), and runs over the target's whole language family so a cross-extension caller is no longer hidden (#5848, thanks @imsoumya18). The commands are documented in the README (#5885, thanks @Gaurav-meena95).
+- **cli** `--graph=PATH` (the equals form) is honored in `query`, `path` and `explain` (#5898, thanks @StuartMVG).
+
+### Extractor fixes
+- **python** an `@overload`-ed function or method is located at its implementation rather than the first `@overload` stub (#5892, thanks @hementhu).
+- **go** a file under the module-root `vendor/` resolves its package by the import path so member calls into vendored code bind to the real definition (#5837); an imported type is matched against Go declarations only, so a same-named key in a non-Go file no longer makes it ambiguous (#5838); and a file whose declaration is a blank identifier (`func _()`, as in generated `_string.go`) keeps its own file node (#5858). Thanks @Max17190.
+
+### Incremental correctness
+- **incremental** a definition in an unchanged file is kept over a same-id copy minted by an edited file (#5839), collision partners are found for the files the widening itself adds (#5840), and Go `embeds` edges and type constraints are handed to the incremental resolver context (#5841). Thanks @Max17190.
+
+### Performance (same output)
+- **watch** the existing graph is parsed once during reconcile (#5854), and the Markdown link reconcile is skipped when no Markdown was re-extracted (#5853); **labels** index previous community members once when checking saved labels (#5852). Thanks @Max17190.
+
+## 0.9.127 (2026-12-05)
+
+A new set of terse `file:line` lookup commands (with agent instructions that route precise lookups to them), plus twenty-five community pull requests across extractor accuracy, incremental correctness, same-output performance, and robustness. The C++, bash, JavaScript, Python, Dart and Rust extractor changes alter extraction output, so the AST cache schema bumps (62 to 63) and those inputs re-extract on the first build after upgrading; everything else needs no rebuild.
+
+### Features
+- **cli** new terse lookup subcommands that return `file:line` answers in tens of tokens, a cheaper alternative to `graphify query` for precise structural lookups: `graphify def/callers/callees/chain/importers/tests/outline`. `callers` runs an rg cross-check and reports the call sites the graph has no edge for, so a lookup never silently under-reports. The install templates and skill now route precise lookups to these commands and keep `query` for broad "how does this feature span files" questions.
+
+### Extractor fixes
+- **cpp** a project-qualified type reference (`ns::Clock::duration`) binds only to a matching definition instead of over-binding onto an unrelated same-named symbol (#5776, thanks @ishyverma).
+- **bash** a `source` resolves through a variable a loaded file itself sets, last-load-wins and fail-closed on unknown bases (#5775, thanks @ishyverma).
+- **javascript** a `require()` outside a declarator (nested in an expression, an array, or returned) emits an import edge attributed to its enclosing callable (#5799, thanks @ishyverma).
+- **python** a call no longer fabricates an `indirect_call` to an unrelated same-named nested function when an enclosing-function variable shadows the name (#5798, thanks @ishyverma).
+- **csharp** extension calls on a static member (`Category.Modifier.Probe()`) resolve again (#5767, thanks @JensD-git).
+- **extract** a code-referenced stub never binds to a YAML mapping key (#5778, thanks @ishyverma).
+
+### Incremental correctness
+- **build** a carried-over external stub yields to the node a cold build resolves, so an incremental import does not stick to a stale stub after the file it names is added (#5768, thanks @0xkaushik-ai).
+- **watch** incremental widening re-extracts the right unchanged files when a Rust `use` item's module is added (#5751, thanks @ayushcodes10), a Python module or package joins or shadows a package (#5796, thanks @m3lonxd), and a co-indexed sourceless type stub must keep its salted id (#5800, thanks @0xkaushik-ai).
+
+### Performance (same output)
+- **resolution** JS/TS symbol facts fan out to a process pool (#5786, thanks @Max17190); Python cross-file uses resolve without a full tree walk (#5782, thanks @Max17190).
+- **java** package and import declarations are found with a tree-sitter query (#5784, thanks @Max17190).
+- **watch** per-source lookups in the incremental-partner scan are memoized (#5792, thanks @Max17190).
+- **cache** large raw-content hashes are streamed (#5755, thanks @sdivyanshu90).
+- **affected** base-class methods are indexed by label (#5756, thanks @sdivyanshu90).
+
+### Robustness
+- **export** null or empty `_src`/`_tgt` markers are ignored in `to_canvas` and `to_html` (#5789), and a hull toggle with `--no-hulls`, dense-graph auto-hide and alpha scaling are added (#5788). Thanks @Gaurav-meena95 and @m3lonxd.
+- **analyze** null or empty `_src`/`_tgt` markers are ignored in `graph_diff` (#5790, thanks @Gaurav-meena95).
+
+### Docs
+- Translation link and LICENSE-badge fixes across the READMEs, plus accuracy fixes to the contributing, extractors and security docs (#5758, #5759, #5760, #5761, #5762, #5763, thanks @nothariharan).
+
+## 0.9.126 (2026-12-03)
+
+Legacy-language resolution (Java interface dispatch, VB.NET cross-file calls), generic-type-parameter accuracy for Dart and Rust, more TypeScript and incremental-extraction correctness, and a batch of same-output performance work, from twenty community pull requests. The Dart, Rust, Java, VB.NET and TypeScript extractor changes alter extraction output, so the AST cache schema bumps (61 to 62) and those inputs re-extract on the first build after upgrading; everything else needs no rebuild.
+
+### Extractor fixes
+- **java** an interface method call additively dispatches to its implementers, arity-matched and constructor-excluded, matching the C#/Kotlin/Go/Swift dispatch passes (#5323, thanks @livingforelvis).
+- **vbnet** a call resolves cross-file to a Module member, a typed local's member, or a C# static, fail-closed on ambiguity, with a cross-language guard so a bare C# name never falsely reaches a VB Module member (#4573, thanks @Deepjyoti-Sarmah).
+- **dart** a generic type parameter (`class Box<T extends Base>`) is no longer emitted as a spurious type reference (#5683, thanks @m3lonxd).
+- **rust** a generic type parameter (`struct Box<T: Trait>`, including associated items under an `impl`/`trait`) is skipped when collecting type references, leaving lifetimes and const generics alone (#5680, thanks @Max17190).
+- **csharp** a simple type name resolves to an enclosing type's nested type before namespace lookup, and a `new X()` call is no longer suppressed by a sibling `references` edge (#5249, thanks @JensD-git).
+- **typescript** a call binds through an optional typed property (`deps.port?.inspect()`), requiring a guard or assertion for each optional hop (#5655, thanks @rvitaliy).
+- **js** a tsconfig `paths` alias whose target file is missing falls through to a workspace package instead of a dangling stub (#5717, thanks @Yi-111-a).
+- **extract** a same-stem stylesheet import (`Card.tsx` importing `./Card.css`) no longer creates a false self-cycle (#5653, thanks @rvitaliy).
+
+### Incremental correctness
+- **watch** an unchanged importer whose import an added file now takes over is re-extracted (#5729), a neighbour-re-extracted file is parsed fresh rather than replayed from a stale cache hit (#5728), and a JS/TS re-export with comments between its tokens is seen (#5650). Thanks @0xkaushik-ai.
+
+### Performance (same output)
+- **analyze** sampled betweenness is vectorized with numpy, bit-identical to the scalar path even where path counts exceed 2^53 (#5670, thanks @Max17190).
+- **rust** file nodes are indexed by path once per rewiring pass instead of rescanned per `use` (#5711, thanks @Deepjyoti-Sarmah).
+- **build** AST file labels are indexed during mention deduplication (#5673, thanks @sdivyanshu90).
+- **hashing** SHA-256 is streamed instead of reading whole files in `_content_hash` (#5715), `_file_hash` (#5713), and the protected-backup check (#5712); all byte-identical. Thanks @Gaurav-meena95.
+- **extract** the spawn-pool guard judges by the platform default start method, fixing a stdin-caller `BrokenProcessPool` on macOS while keeping the serial fallback (#5721, thanks @imsoumya18).
+
+### Robustness
+- **report** null and short surprise `source_files` are handled safely (#5716, thanks @Gaurav-meena95).
+- **export** null, non-numeric and non-finite edge weights are handled in `to_svg` (#5684, thanks @m3lonxd).
+
 ## 0.9.125 (2026-12-02)
 
 A faster cold build with byte-identical output, two TypeScript/incremental resolution reworks, generic-type-parameter accuracy, and a wide robustness pass that hardens the export, report, serve and post-processing paths against malformed graph data. The TypeScript and Python generic-parameter changes alter extraction output, so the AST cache schema bumps (60 to 61) and those inputs re-extract on the first build after upgrading; everything else needs no rebuild.

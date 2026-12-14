@@ -95,13 +95,29 @@ ALWAYS_ON_BLOCKS = {
 # Query-first rule: name the exact moment to query (before the first raw grep,
 # search or read) instead of "for codebase questions", which agents read as
 # optional once they have a specific file in mind.
+# Routing text (report: terse-routing). An independent eval showed the terse
+# file:line subcommands are far cheaper than `graphify query` for precise
+# structural lookups (query dumps a subgraph the agent then greps anyway), and
+# that `graphify callers` already runs an rg cross-check. The old "query first for
+# every codebase question" framing is replaced across the always-on blocks with:
+# terse commands for a precise lookup, query for a broad "how does this feature
+# span files" question. This compact clause is shared verbatim by every always-on
+# block's sanctioned edit so the six stay in lockstep.
+_TERSE_CLAUSE = (
+    "For a precise structural lookup, run a terse `file:line` command — `graphify "
+    "def NAME`, `graphify callers NAME` / `graphify callees NAME` (add `--depth 3` "
+    "for callers of callers), `graphify chain FROM TO`, `graphify importers FILE`, "
+    "`graphify tests NAME`, or `graphify outline FILE`; `callers` already cross-checks "
+    "with rg, so do not grep again to confirm."
+)
 _QUERY_FIRST_EDIT = (
     'For codebase questions, first run `graphify query "<question>"` when '
     "graphify-out/graph.json exists.",
-    'When graphify-out/graph.json exists, run `graphify query "<question>"` before '
-    "your first grep, search or source-file read for a codebase question, and put "
-    "this rule in every subagent prompt that explores code. Read raw files only for "
-    "lines the graph or an earlier read already located.",
+    "When graphify-out/graph.json exists, use the graph before your first grep, "
+    "search or source-file read for a codebase question, and put this rule in every "
+    "subagent prompt that explores code. " + _TERSE_CLAUSE + " Use "
+    '`graphify query "<question>"` for a broad question about how a feature spans '
+    "files. Read raw files only for the lines these commands point to.",
 )
 
 # Sanctioned divergences from the frozen always-on baseline above. The roundtrip
@@ -137,6 +153,31 @@ _ANTIGRAVITY_SECTION_EDIT = (
     " `graphify section \"<heading>\"` / `get_section` returns that section's text,"
     " so the .md need not be opened.",
 )
+# The terse-routing rewrite for the three always-on blocks that keep their own
+# query-first wording (antigravity names MCP tool aliases; kiro and vscode have no
+# subagent framing). Each swaps "first run query" for "use the graph first" plus the
+# shared terse clause, then routes a broad question to query as before.
+_ANTIGRAVITY_QUERY_FIRST_EDIT = (
+    'For codebase or architecture questions, when `graphify-out/graph.json` exists, '
+    'first run `graphify query "<question>"` (CLI) or `query_graph` (MCP).',
+    "For codebase or architecture questions, when `graphify-out/graph.json` exists, "
+    "use the graph first. " + _TERSE_CLAUSE + " For a broad question about how a "
+    'feature spans files, run `graphify query "<question>"` (CLI) or `query_graph` (MCP).',
+)
+_KIRO_QUERY_FIRST_EDIT = (
+    'For codebase, architecture, or dependency questions, when '
+    '`graphify-out/graph.json` exists, first run `graphify query "<question>"` (or '
+    '`graphify path "<A>" "<B>"` / `graphify explain "<concept>"`).',
+    "For codebase, architecture, or dependency questions, when "
+    "`graphify-out/graph.json` exists, use the graph first. " + _TERSE_CLAUSE + " For a "
+    'broad question about how a feature spans files, run `graphify query "<question>"` '
+    '(or `graphify path "<A>" "<B>"` / `graphify explain "<concept>"`).',
+)
+_VSCODE_QUERY_FIRST_EDIT = (
+    'your first action should be `graphify query "<question>"` when',
+    "use the graph first. " + _TERSE_CLAUSE + " For a broad question about how a "
+    'feature spans files, run `graphify query "<question>"` when',
+)
 ALWAYS_ON_SANCTIONED_EDITS: dict[str, tuple[tuple[str, str], ...]] = {
     # #1530: install guidance must stay host-generic — do not tell agents to
     # invoke a literal `skill` tool with `skill: "graphify"`, which is
@@ -154,7 +195,9 @@ ALWAYS_ON_SANCTIONED_EDITS: dict[str, tuple[tuple[str, str], ...]] = {
     ),
     "_CLAUDE_MD_SECTION": (_QUERY_FIRST_EDIT, _GRAPH_DIFF_EDIT, _SECTION_EDIT),
     "_GEMINI_MD_SECTION": (_QUERY_FIRST_EDIT, _GRAPH_DIFF_EDIT, _SECTION_EDIT),
-    "_ANTIGRAVITY_RULES": (_ANTIGRAVITY_SECTION_EDIT,),
+    "_ANTIGRAVITY_RULES": (_ANTIGRAVITY_QUERY_FIRST_EDIT, _ANTIGRAVITY_SECTION_EDIT),
+    "_KIRO_STEERING": (_KIRO_QUERY_FIRST_EDIT,),
+    "_VSCODE_INSTRUCTIONS_SECTION": (_VSCODE_QUERY_FIRST_EDIT,),
 }
 
 # The full six-value file_type enum (Decision A). Every rendered platform — split
@@ -1471,11 +1514,37 @@ def _is_get_section_tool_line(line: str) -> bool:
     }
 
 
+# The terse-routing block (report: terse-routing) inserted at the top of each
+# monolith's `## For /graphify query` section. It routes a precise structural
+# lookup to the terse file:line subcommands and keeps `graphify query` for broad
+# "how does a feature span files" questions. Every line is a pure addition vs the
+# pristine v8 body, so each must be sanctioned here; blank lines are already
+# allowed by _is_sanctioned_monolith_diff.
+_TERSE_ROUTING_BLOCK_LINES = frozenset({
+    "For a precise structural lookup, use the terse commands — each prints a few `file:line` lines (tens of tokens), like rg:",
+    "- `graphify def NAME` — where NAME is defined (`Class.method` or `FILE:NAME` picks one of several)",
+    "- `graphify callers NAME` / `graphify callees NAME` — call sites into / out of NAME",
+    '- `graphify callers NAME --depth 3` — callers of callers, indented per hop ("what reaches X", "what breaks if X changes")',
+    "- `graphify chain FROM TO` — the call path from FROM down to TO, one hop per line with file:line",
+    "- `graphify importers FILE_OR_MODULE` — files that import it",
+    "- `graphify tests NAME` — test files that exercise NAME",
+    "- `graphify outline FILE` — a file's symbols with line numbers, instead of reading the whole file",
+    '`callers` already runs an rg cross-check for every name it prints: it ends with "rg agrees" or lists the call lines the graph has no edge for, so do not grep again to confirm. Use rg for literal strings, config values and comments.',
+    'Use `graphify query "<question>"` for broad questions about how a feature spans many files; it returns a scoped subgraph. Then read only the lines these commands point to.',
+})
+
+
+def _is_terse_routing_line(line: str) -> bool:
+    """Whether a line is part of the terse-routing block added to the query section."""
+    return line.strip() in _TERSE_ROUTING_BLOCK_LINES
+
+
 # Every line that may differ between a rendered monolith and its pristine v8
 # baseline. Each predicate documents one sanctioned change-class; a blank line is
 # allowed because the multi-line fix blocks insert spacing. Anything else failing
 # all of these is an unsanctioned drift the round-trip must catch.
 _SANCTIONED_MONOLITH_DIFFS = (
+    _is_terse_routing_line,
     _is_enum_line,
     _is_frontmatter_description_line,
     _is_chunk_cleanup_line,

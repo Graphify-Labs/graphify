@@ -322,19 +322,28 @@ def generate(
     lines += ["", "## Surprising Connections (you probably didn't know these)"]
     if surprise_list:
         for s in surprise_list:
-            relation = s.get("relation", "related_to")
-            note = s.get("note", "")
-            files = s.get("source_files", ["", ""])
-            conf = s.get("confidence", "EXTRACTED")
+            if not isinstance(s, dict):
+                continue
+            relation = s.get("relation") or "related_to"
+            note = s.get("note") or ""
+            raw_files = s.get("source_files")
+            files = list(raw_files) if isinstance(raw_files, (list, tuple)) else []
+            src_file = "" if len(files) < 1 or files[0] is None else str(files[0])
+            tgt_file = "" if len(files) < 2 or files[1] is None else str(files[1])
+            conf = s.get("confidence") or "EXTRACTED"
             cscore = _valid_score(s.get("confidence_score")) if conf == "INFERRED" else None
             if cscore is not None:
                 conf_tag = f"INFERRED {cscore:.2f}"
             else:
-                conf_tag = conf
+                conf_tag = str(conf)
             sem_tag = " [semantically similar]" if relation == "semantically_similar_to" else ""
+            raw_src = s.get("source")
+            raw_tgt = s.get("target")
+            src_name = "" if raw_src is None else str(raw_src)
+            tgt_name = "" if raw_tgt is None else str(raw_tgt)
             lines += [
-                f"- `{s['source']}` --{relation}--> `{s['target']}`  [{conf_tag}]{sem_tag}",
-                f"  {files[0]} → {files[1]}" + (f"  _{note}_" if note else ""),
+                f"- `{src_name}` --{relation}--> `{tgt_name}`  [{conf_tag}]{sem_tag}",
+                f"  {src_file} → {tgt_file}" + (f"  _{note}_" if note else ""),
             ]
     else:
         lines.append("- None detected - all connections are within the same source files.")

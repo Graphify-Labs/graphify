@@ -1,6 +1,6 @@
 ---
 name: graphify
-description: "Use for any question about a codebase, its architecture, file relationships, or project content — especially when graphify-out/ exists, where the question should be treated as a graphify query first. Turns any input (code, docs, papers, images, videos) into a persistent knowledge graph with god nodes, community detection, and query/path/explain tools."
+description: "Use for any question about a codebase, its architecture, file relationships, or project content — especially when graphify-out/ exists, where the existing graph should answer the question before any raw file search. Turns any input (code, docs, papers, images, videos) into a persistent knowledge graph with god nodes, community detection, and query/path/explain tools."
 argument-hint: "[path|query|subcommand]"
 model: sonnet
 allowed-tools:
@@ -1120,6 +1120,18 @@ Then run Steps 5-9 as normal (label communities, generate viz, benchmark, clean 
 ---
 
 ## For /graphify query
+
+For a precise structural lookup, use the terse commands — each prints a few `file:line` lines (tens of tokens), like rg:
+- `graphify def NAME` — where NAME is defined (`Class.method` or `FILE:NAME` picks one of several)
+- `graphify callers NAME` / `graphify callees NAME` — call sites into / out of NAME
+- `graphify callers NAME --depth 3` — callers of callers, indented per hop ("what reaches X", "what breaks if X changes")
+- `graphify chain FROM TO` — the call path from FROM down to TO, one hop per line with file:line
+- `graphify importers FILE_OR_MODULE` — files that import it
+- `graphify tests NAME` — test files that exercise NAME
+- `graphify outline FILE` — a file's symbols with line numbers, instead of reading the whole file
+
+`callers` already runs an rg cross-check for every name it prints: it ends with "rg agrees" or lists the call lines the graph has no edge for, so do not grep again to confirm. Use rg for literal strings, config values and comments.
+Use `graphify query "<question>"` for broad questions about how a feature spans many files; it returns a scoped subgraph. Then read only the lines these commands point to.
 
 Two traversal modes - choose based on the question:
 

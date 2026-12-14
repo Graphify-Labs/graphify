@@ -1140,6 +1140,32 @@ _MAX_OBJECT_CANDIDATES = 64
 _THINK_BLOCK_RE = re.compile(r"<(think|thinking|reasoning)>.*?</\1>", re.S | re.I)
 _FENCE_RE = re.compile(r"```[ \t]*([A-Za-z0-9_+-]*)[ \t]*\r?\n(.*?)```", re.S)
 
+# Rationale-stub id shape (#751). The extraction prompt tells the model to store
+# WHY-type prose as a `rationale` attribute on the relevant concept node rather
+# than as its own node, but chunked semantic extraction still emits a
+# sentence-fragment "rationale" node at a high rate (measured ~30% of a
+# docs-heavy corpus's post-merge nodes). Lacking a named entity to derive a
+# label-based id from, the model falls back to a plain counter: `{stem}_rationale_{n}`.
+# AST-emitted rationale nodes (graphify.extract._add_rationale) use the exact same
+# id shape via `make_id(stem, "rationale", line)`, but never reach
+# `extract_corpus_parallel` — this pattern is only ever matched against chunked
+# LLM merge output, never the combined AST+semantic graph, so it can't drop one.
+_RATIONALE_STUB_ID_RE = re.compile(r"_rationale_\d+$")
+
+
+def _is_rationale_stub(item: dict) -> bool:
+    """True for a chunked semantic-extraction node that is a rationale stub.
+
+    A stub is a `file_type: "rationale"` node whose id still carries the
+    model's counter-style fallback (#751) rather than a label-derived id —
+    the tell that it is prose serialized as a node, not a named concept the
+    extraction prompt's schema intends `file_type: "rationale"` for.
+    """
+    return (
+        item.get("file_type") == "rationale"
+        and bool(_RATIONALE_STUB_ID_RE.search(str(item.get("id") or "")))
+    )
+
 
 def _balanced_object(text: str, start: int) -> str | None:
     """Return the balanced ``{...}`` substring starting at ``start``, else None."""
@@ -3224,6 +3250,35 @@ def extract_corpus_parallel(
             file=sys.stderr,
         )
 
+    # Rationale-stub filter (#751): drop chunked semantic-extraction nodes that
+    # serialized WHY-type prose as its own node instead of a `rationale`
+    # attribute, despite the extraction prompt instructing otherwise. See
+    # `_is_rationale_stub` for the id-shape tell this relies on, and why it is
+    # safe to apply only here rather than on the combined AST+semantic graph.
+    stub_ids = {
+        n.get("id") for n in merged.get("nodes", [])
+        if _is_rationale_stub(n) and n.get("id") is not None
+    }
+    merged["rationale_stubs_dropped"] = len(stub_ids)
+    if stub_ids:
+        merged["nodes"] = [
+            n for n in merged.get("nodes", []) if n.get("id") not in stub_ids
+        ]
+        merged["edges"] = [
+            e for e in merged.get("edges", [])
+            if e.get("source") not in stub_ids and e.get("target") not in stub_ids
+        ]
+        merged["hyperedges"] = [
+            h for h in merged.get("hyperedges", [])
+            if not (stub_ids & set(h.get("nodes", []) or []))
+        ]
+        print(
+            f"[graphify] WARNING: dropped {len(stub_ids)} rationale-stub node(s) "
+            "prose serialized as its own node instead of a `rationale` attribute "
+            "on the relevant concept node, per the extraction prompt (#751).",
+            file=sys.stderr,
+        )
+
     covered: set[Path] = set()
     for n in merged.get("nodes", []):
         sf = n.get("source_file")
@@ -3236,6 +3291,7 @@ def extract_corpus_parallel(
     )
     merged["uncovered_files"] = [str(p) for p in uncovered]
     _stamp_semantic_origin(merged)
+    _downgrade_non_ast_extracted_confidence(merged)
     # Split the gap by cause (#3616): a file whose chunk raised never got a
     # response, so only the rest were actually omitted by the model.
     unanswered = [p for p in uncovered if p in failed_files]
@@ -3278,6 +3334,37 @@ def _stamp_semantic_origin(result: dict) -> dict:
             if isinstance(item, dict):
                 item.setdefault("_origin", "semantic")
     return result
+
+
+def _downgrade_non_ast_extracted_confidence(result: dict) -> None:
+    """A model reporting ``confidence: EXTRACTED`` means the relationship it
+    read is literal, verbatim text — not that the node it names was parsed
+    from real code. A doc describing a planned method and a real class in
+    the same file attributes the method to that code file, and the model
+    reads the method name verbatim there, so the edge still comes back
+    EXTRACTED even though the method itself was never implemented (#2270).
+    Downstream consumers read EXTRACTED as "AST derived, deterministic",
+    so an edge incident to anything but a genuinely AST origin node must
+    not claim it. Runs after ``_stamp_semantic_origin``, so every node this
+    pass itself produced already carries an ``_origin``; an id this result
+    does not define at all (an edge to a node from an earlier pass) is
+    treated the same as non AST, the safe default when its tier is unknown.
+    """
+    origins = {
+        n.get("id"): n.get("_origin")
+        for n in result.get("nodes", []) or []
+        if isinstance(n, dict) and n.get("id") is not None
+    }
+
+    def _all_ast(node_ids) -> bool:
+        return all(origins.get(nid) == "ast" for nid in node_ids)
+
+    for e in result.get("edges", []) or []:
+        if e.get("confidence") == "EXTRACTED" and not _all_ast((e.get("source"), e.get("target"))):
+            e["confidence"] = "INFERRED"
+    for h in result.get("hyperedges", []) or []:
+        if h.get("confidence") == "EXTRACTED" and not _all_ast(h.get("nodes", []) or []):
+            h["confidence"] = "INFERRED"
 
 
 def _merge_into(merged: dict, result: dict) -> None:

@@ -49,6 +49,9 @@ from pathlib import Path
 
 __all__ = ["normalize_id", "make_id", "decl_salt", "DeclIdRegistry"]
 
+# The colon keeps unindexed stylesheets distinct from canonical file/symbol IDs.
+STYLESHEET_REFERENCE_PREFIX = "ref:stylesheet:"
+
 # Pre-compiled at module level so the hot path (hundreds of thousands of calls
 # per large-repo extract) doesn't re-parse the pattern on every call. ``re`` caches
 # compiled patterns internally, but compiling once here skips even the cache lookup
