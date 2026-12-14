@@ -12,6 +12,7 @@ import subprocess
 import sys
 import time
 import unicodedata
+import warnings
 from concurrent.futures import ThreadPoolExecutor
 from enum import Enum
 from pathlib import Path
@@ -1686,9 +1687,15 @@ def _load_dir_own_ignore(d: Path, *, gitignore: bool = True) -> list[tuple[Path,
     for fname in ((".gitignore", ".graphifyignore") if gitignore else (".graphifyignore",)):
         ignore_file = d / fname
         if ignore_file.exists():
-            for raw in _read_ignore_text(ignore_file).splitlines():
+            for number, raw in enumerate(_read_ignore_text(ignore_file).splitlines(), 1):
                 line = _parse_gitignore_line(raw)
                 if line:
+                    if (fname == ".graphifyignore" and " " in line
+                            and line[0] in ("'", '"') and line.endswith(line[0])):
+                        warnings.warn(
+                            f"{ignore_file}:{number}: surrounding quotes are literal. "
+                            "Write paths containing spaces without quotes.",
+                        )
                     patterns.append((d, line))
     return patterns
 
