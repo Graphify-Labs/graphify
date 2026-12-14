@@ -251,11 +251,15 @@ def test_classify_attention_paper():
         assert result == FileType.PAPER
 
 
-def test_quoted_graphifyignore_pattern_warns_without_changing_git_syntax(tmp_path):
+@pytest.mark.filterwarnings("error")
+def test_quoted_graphifyignore_pattern_warns_without_changing_git_syntax(tmp_path, capsys):
     ignore = tmp_path / ".graphifyignore"
     ignore.write_text('# comment\n"team notes/"\n', encoding="utf-8")
-    with pytest.warns(UserWarning, match=r"\.graphifyignore:2.*quotes.*spaces"):
-        patterns = _load_graphifyignore(tmp_path)
+    patterns = _load_graphifyignore(tmp_path)
+    _load_graphifyignore(tmp_path, gitignore=False)
+    warning = capsys.readouterr().err
+    assert warning.count(".graphifyignore:2:") == 1
+    assert "quotes are literal" in warning
     assert (tmp_path, '"team notes/"') in patterns
 
     ignore.write_text("team notes/\n", encoding="utf-8")
