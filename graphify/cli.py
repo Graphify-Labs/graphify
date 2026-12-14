@@ -3537,9 +3537,9 @@ def dispatch_command(cmd: str) -> None:
             # label) is renamed by its current hub — deterministic and
             # correct-by-construction — and the user
             # is told to `graphify label` for fresh LLM names. Unchanged communities keep
-            # their saved label. When no signature sidecar exists (labels predate this),
-            # an equal community count still hub-fills only communities missing a
-            # label; a changed count keeps a label only on majority overlap.
+            # their saved label. When no signature sidecar exists (labels predate this,
+            # or a hand edit to the labels file left it behind), the same majority
+            # overlap check runs against the raw previous assignment instead (#2542).
             from graphify.cluster import (
                 community_member_sigs,
                 label_communities_by_hub,
@@ -3559,7 +3559,6 @@ def dispatch_command(cmd: str) -> None:
                 except Exception:
                     saved_sigs = {}
             cur_sigs = community_member_sigs(communities)
-            count_mismatch = len(existing_labels) != len(communities)
             labels = {}
             hub_labels: dict[int, str] | None = None
             changed = 0
@@ -3583,9 +3582,18 @@ def dispatch_command(cmd: str) -> None:
                         cur_sigs.get(cid),
                         previous_members,
                     )
-                elif count_mismatch:
-                    # No signature sidecar. A changed count used to drop every
-                    # label; keep one only on that same majority overlap.
+                else:
+                    # No signature sidecar. An equal community count is not
+                    # itself evidence the membership is unchanged:
+                    # remap_communities_to_previous matches new cids to old
+                    # ones by greedy overlap, and a tie between two small
+                    # communities (or a mostly new community whose only shared
+                    # member happens to be the best available match) can assign
+                    # an old id to a community that shares no majority of its
+                    # members with it, while the total count stays the same.
+                    # Require the same majority overlap check used when the
+                    # count visibly changed, so a near total membership swap
+                    # cannot silently keep its old name (#2542).
                     fresh = have_label and label_still_applies(
                         cid,
                         communities[cid],
@@ -3594,10 +3602,6 @@ def dispatch_command(cmd: str) -> None:
                         None,
                         previous_members,
                     )
-                else:
-                    # No signature sidecar and an equal community count: that
-                    # count is still the best available "unchanged" signal.
-                    fresh = have_label
                 if fresh:
                     labels[cid] = existing_labels[cid]
                 else:
