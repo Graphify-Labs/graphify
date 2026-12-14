@@ -4060,8 +4060,8 @@ def _python_target_names(target, source: bytes) -> list[str]:
 def _python_module_bindings(root_node, source: bytes) -> dict[str, list]:
     """Module-level statements by each name they bind, those in ``if``/``try``/``for``/
     ``with`` blocks included: ``def``, ``class``, imports, assignments (``=``, ``+=``,
-    ``:=``), ``for`` and ``with``/``except`` targets, ``del`` and ``type`` aliases.
-    A bare annotation (``x: int``) binds nothing; a ``match`` capture is not followed."""
+    ``:=``), ``for`` and ``with``/``except`` targets, ``match`` captures, ``del`` and
+    ``type`` aliases. A bare annotation (``x: int``) binds nothing."""
     found: dict[str, list] = {}
 
     def bind(names, node) -> None:
@@ -4086,6 +4086,8 @@ def _python_module_bindings(root_node, source: bytes) -> dict[str, list]:
             left = node.child_by_field_name("left")
             if left is not None and left.type == "type":  # `type helper = ...`
                 left = left.named_children[0] if left.named_child_count else None
+            if left is not None and left.type == "generic_type":  # `type Pair[T] = ...`
+                left = left.named_children[0] if left.named_child_count else None
             bind(_python_target_names(left, source), node)
         elif kind == "named_expression":
             bind(_python_target_names(node.child_by_field_name("name"), source), node)
@@ -4102,8 +4104,32 @@ def _python_module_bindings(root_node, source: bytes) -> dict[str, list]:
                     bind([_read_text(imported.named_children[0], source)], node)
         elif kind == "import_from_statement":
             bind([local for _, local in _python_imported_names(node, source)], node)
+        elif kind == "case_clause":
+            bind(_python_match_captures(node, source), node)
         stack.extend(node.children)
     return found
+
+
+def _python_match_captures(case_clause, source: bytes) -> list[str]:
+    """The names a ``case`` pattern binds: ``helper`` in ``case helper:``,
+    ``case [helper, *rest]:``, ``case {"k": helper}:``, ``case Point(x=helper):``
+    and ``case ... as helper:``. A dotted value pattern (``Color.RED``), a class
+    name and the wildcard ``_`` bind nothing."""
+    names: list[str] = []
+    pending = [c for c in case_clause.named_children if c.type == "case_pattern"]
+    while pending:
+        node = pending.pop()
+        if node.type == "dotted_name":
+            if node.named_child_count == 1:
+                names.append(_read_text(node, source))
+            continue
+        if node.type in ("splat_pattern", "as_pattern"):
+            names.extend(_read_text(c, source) for c in node.named_children if c.type == "identifier")
+        children = node.named_children
+        if node.type == "class_pattern" and children and children[0].type == "dotted_name":
+            children = children[1:]  # the class being matched, not a capture
+        pending.extend(children)
+    return [name for name in names if name != "_"]
 
 
 def _python_import_stays_bound(node, name: str, source: bytes, bindings: dict[str, list]) -> bool:
