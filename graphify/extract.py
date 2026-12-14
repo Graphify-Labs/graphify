@@ -3486,8 +3486,20 @@ def extract_groovy(path: Path) -> dict:
 
 
 def extract_c(path: Path) -> dict:
-    """Extract functions and includes from a .c/.h file."""
-    return _extract_generic(path, _C_CONFIG)
+    """Extract functions and includes from a .c/.h file.
+
+    tree-sitter-c ends a ``#define`` value at a ``/* ... */`` comment, as
+    tree-sitter-cpp does, so those comments are blanked first; see
+    :func:`_normalize_cpp_directive_comments`.
+    """
+    try:
+        source = _read_source_bytes(path)
+    except OSError:
+        # Let _extract_generic report the read failure in its usual shape.
+        return _extract_generic(path, _C_CONFIG)
+    return _extract_generic(
+        path, _C_CONFIG, source_override=_normalize_cpp_directive_comments(source)
+    )
 
 
 # doctest / Catch2 name each test case with a string literal
@@ -3864,6 +3876,12 @@ _CPP_DIRECTIVE_COMMENT_RE = re.compile(
 )
 
 
+# A ``define`` that gives its name no value (spaces and line splices only).
+_CPP_DEFINE_WITHOUT_VALUE_RE = re.compile(
+    rb"[ \t\v\f]*#[ \t]*define(?:\\\r?\n|\s)+[^\s(\\]+(?:\([^)]*\))?(?:\\\r?\n|\s)*"
+)
+
+
 def _blank_cpp_comment_keeping_splices(comment: bytes) -> bytes:
     """Blank a comment while preserving newlines and line-splice backslashes."""
     out = bytearray(comment)
@@ -3882,7 +3900,9 @@ def _normalize_cpp_directive_comments(source: bytes) -> bytes:
     """Blank closed block comments inside ``define`` directive spans.
 
     Unterminated comments and comments spanning an unspliced newline are left
-    unchanged.
+    unchanged. So is a comment that is all a macro has (``#define X /* on */``):
+    the grammars read the line after ``#define X`` and trailing spaces as the
+    value of ``X``, which would drop that line from the graph.
     """
     if b"/*" not in source:
         return source
@@ -3897,14 +3917,16 @@ def _normalize_cpp_directive_comments(source: bytes) -> bytes:
         text = directive.group()
         if b"/*" not in text:
             continue
-        for token in _CPP_DIRECTIVE_COMMENT_RE.finditer(text):
-            if token.group("comment") is None:
-                continue
-            if out is None:
-                out = bytearray(source)
-            start = directive.start() + token.start()
-            end = directive.start() + token.end()
-            out[start:end] = _blank_cpp_comment_keeping_splices(token.group())
+        blanked = _CPP_DIRECTIVE_COMMENT_RE.sub(
+            lambda token: token.group() if token.group("comment") is None
+            else _blank_cpp_comment_keeping_splices(token.group()),
+            text,
+        )
+        if blanked == text or _CPP_DEFINE_WITHOUT_VALUE_RE.fullmatch(blanked):
+            continue
+        if out is None:
+            out = bytearray(source)
+        out[directive.start():directive.end()] = blanked
     return bytes(out) if out is not None else source
 
 

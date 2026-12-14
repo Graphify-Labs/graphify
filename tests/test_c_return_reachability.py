@@ -1779,12 +1779,13 @@ _HIDDEN_JUMP_CASES: dict[str, tuple[str, str, set[str], set[str]]] = {
         {"b()", "after()"}, {"a()"},
     ),
     "case_macro_with_colon": (
+        # `CASE(2):` is a parse error, and an error in a switch may hold a case.
         "", "  switch (x) { case 1: return; CASE(2): a(); break; default: b(); }\n",
-        {"b()"}, {"a()"},
+        {"a()", "b()"}, set(),
     ),
     "case_macro_blocks": (
         "", "  switch (x) { CASE(1) { a(); return; } CASE(2) { b(); break; } default: body(); }\n",
-        {"body()"}, {"a()", "b()"},
+        {"a()", "b()", "body()"}, set(),
     ),
     "default_macro_label": (
         "", "  switch (x) { case 1: return; OTHERWISE: a(); }\n", set(), {"a()"},
@@ -2203,17 +2204,15 @@ def test_leading_macro_of_a_misread_statement_loses_no_call(
     without_pass = _targets_for(tmp_path / "off", suffix, src)
     assert with_pass == without_pass
 
-# A condition with a known value: only what is written counts. (defines, body,
-# live, dead)
+# A condition written out as zero or nonzero: a literal, this file's macros, and
+# the operators that need no type width. (defines, body, live, dead)
 _CONSTANT_CONDITION_CASES: dict[str, tuple[str, str, set[str], set[str]]] = {
     "if_zero": ("", "  if (0) { dead(); } else { a(); }\n  after();\n", {"a()", "after()"}, {"dead()"}),
     "if_one_else": ("", "  if (1) { a(); } else { dead(); }\n", {"a()"}, {"dead()"}),
-    "if_expression": ("", "  if (2 * 3 - 6) { dead(); }\n  a();\n", {"a()"}, {"dead()"}),
     "if_zero_entered_by_label": (
         "", "  goto L;\n  if (0) { L: a(); }\n  after();\n", {"a()", "after()"}, set(),
     ),
     "while_not_zero": ("", "  while (!0) { a(); }\n  dead();\n", {"a()"}, {"dead()"}),
-    "while_comparison": ("", "  while (1 == 1) { a(); }\n  dead();\n", {"a()"}, {"dead()"}),
     "while_zero": ("", "  while (0) { dead(); }\n  a();\n", {"a()"}, {"dead()"}),
     "for_zero": ("", "  for (; 0; tick()) { dead(); }\n  a();\n", {"a()"}, {"dead()", "tick()"}),
     "do_while_zero_runs_once": ("", "  do { a(); } while (0);\n  after();\n", {"a()", "after()"}, set()),
@@ -2225,14 +2224,28 @@ _CONSTANT_CONDITION_CASES: dict[str, tuple[str, str, set[str], set[str]]] = {
         "", "  if (x && 0) { dead(); }\n  while (x || 1) { a(); }\n  after();\n",
         {"a()"}, {"dead()", "after()"},
     ),
-    "char_and_shift": ("", "  if ('a' - 97 + (1 << 0) - 1) { dead(); }\n  a();\n", {"a()"}, {"dead()"}),
+    "conditional_operator": (
+        "", "  if (1 ? 0 : x) { dead(); }\n  while (0 ? x : 2) { a(); }\n  after();\n",
+        {"a()"}, {"dead()", "after()"},
+    ),
+    "comma_and_signs": (
+        "", "  if (x, -0) { dead(); }\n  while (x, +1) { a(); }\n  after();\n", {"a()"}, {"dead()", "after()"},
+    ),
+    "characters": (
+        "", "  if ('\\0') { dead(); }\n  if ('\\x00' || L'\\0') { two(); }\n  while ('\\xff') { a(); }\n  after();\n",
+        {"a()"}, {"dead()", "two()", "after()"},
+    ),
+    "unsigned_and_long_literals": (
+        "", "  if (0UL) { dead(); } else { b(); }\n  while (0xFFFFFFFFu) { a(); }\n  after();\n",
+        {"a()", "b()"}, {"dead()", "after()"},
+    ),
     "same_file_macro": (
-        "#define DEBUG 0\n#define FOREVER (DEBUG + 1)\n",
+        "#define DEBUG 0\n#define FOREVER (!DEBUG)\n",
         "  if (DEBUG) { dead(); }\n  while (FOREVER) { a(); }\n  after();\n",
         {"a()"}, {"dead()", "after()"},
     ),
     "same_file_function_like_macro": (
-        "#define ON(v) ((v) != 0)\n", "  if (ON(0)) { dead(); }\n  a();\n", {"a()"}, {"dead()"},
+        "#define ON(v) (!!(v))\n", "  if (ON(0)) { dead(); }\n  a();\n", {"a()"}, {"dead()"},
     ),
     "macro_of_another_file_is_unknown": ("", "  if (DEBUG) { a(); }\n  b();\n", {"a()", "b()"}, set()),
     "macro_in_if_is_unknown": (
@@ -2243,7 +2256,6 @@ _CONSTANT_CONDITION_CASES: dict[str, tuple[str, str, set[str], set[str]]] = {
         "  if ((char)256) { q(); }\n",
         {"a()", "b()", "two()", "q()"}, set(),
     ),
-    "division_by_zero_is_unknown": ("", "  if (1 / 0) { a(); }\n", {"a()"}, set()),
 }
 
 
@@ -2256,6 +2268,160 @@ def test_conditions_with_known_values(tmp_path: Path, suffix: str, case: str) ->
     assert not dead & targets, (case, targets)
 
 
+# The block of a macro that is not expanded reads as a nested function. Its calls
+# are the enclosing function's (#5999), so they follow the same reachability.
+# (defines, body, live, dead)
+_MACRO_BLOCK_CALL_CASES: dict[str, tuple[str, str, set[str], set[str]]] = {
+    "reached": ("", "  EACH(x) { a(); }\n  after();\n", {"a()", "after()"}, set()),
+    "after_return": ("", "  a();\n  return;\n  EACH(x) { dead(); }\n", {"a()"}, {"dead()"}),
+    "dead_code_in_the_block": (
+        "", "  EACH(x) { a(); return; dead(); }\n  after();\n", {"a()", "after()"}, {"dead()"},
+    ),
+    "nested_blocks": ("", "  EACH(x) { EACH(y) { a(); } b(); }\n", {"a()", "b()"}, set()),
+    "same_file_macro_never_enters": (
+        "#define WHEN(c) if (c)\n", "  WHEN(0) { dead(); }\n  after();\n", {"after()"}, {"dead()"},
+    ),
+    "same_file_switch": (
+        "#define SWITCH(e) switch (e)\n",
+        "  SWITCH(x) { dead(); case 1: a(); break; two(); case 2: return; default: b(); }\n  after();\n",
+        {"a()", "b()", "after()"}, {"dead()", "two()"},
+    ),
+    "same_file_switch_in_a_loop": (
+        "#define SWITCH(e) switch (e)\n",
+        "  while (x) { SWITCH(x) { case 1: return; default: b(); continue; } a(); }\n  after();\n",
+        {"a()", "b()", "after()"}, set(),
+    ),
+    # A header's macro: only a switch it hides can hold these cases.
+    "cases_without_a_visible_switch": (
+        "", "  EACH(x) { case 1: a(); break; two(); case 2: return; default: b(); }\n  after();\n",
+        {"a()", "b()", "after()"}, {"two()"},
+    ),
+    "cases_in_a_dead_block": (
+        "", "  return;\n  EACH(x) { case 1: dead(); break; default: two(); }\n", set(), {"dead()", "two()"},
+    ),
+}
+
+
+@pytest.mark.parametrize("suffix", [".c", ".cpp"])
+@pytest.mark.parametrize("case", list(_MACRO_BLOCK_CALL_CASES))
+def test_calls_in_the_block_of_a_macro(tmp_path: Path, suffix: str, case: str) -> None:
+    defines, body, live, dead = _MACRO_BLOCK_CALL_CASES[case]
+    targets = _targets_for(tmp_path, suffix, defines + "int x, y;\nvoid f(void) {\n" + body + "}\n")
+    assert live <= targets, (case, targets)
+    assert not dead & targets, (case, targets)
+
+
+# The preprocessor reads a comment as a space; tree-sitter ends the value of a
+# `#define` there. What follows the comment is still part of the macro.
+_DEFINE_COMMENT_CASES: dict[str, tuple[str, str, set[str], set[str]]] = {
+    "break_after_comment": (
+        "#define LEAVE two(); /* out */ break\n",
+        "  while (1) { a(); LEAVE; }\n  b();\n",
+        {"a()", "b()"}, set(),
+    ),
+    "break_on_the_next_line": (
+        "#define LEAVE two(); /* out */ \\\n  break\n",
+        "  while (1) { a(); LEAVE; }\n  b();\n",
+        {"a()", "b()"}, set(),
+    ),
+    "comment_over_spliced_lines": (
+        "#define LEAVE two(); /* way \\\n  out */ break\n",
+        "  while (1) { a(); LEAVE; }\n  b();\n",
+        {"a()", "b()"}, set(),
+    ),
+    "goto_after_comment": (
+        "#define FAIL two(); /* out */ goto L\n",
+        "  if (x) { FAIL; }\n  return;\nL: b();\n",
+        {"b()"}, set(),
+    ),
+    "return_after_comment": (
+        "#define STOP two(); /* out */ return\n",
+        "  a();\n  STOP;\n  dead();\n",
+        {"a()"}, {"dead()"},
+    ),
+    "value_after_comment": (
+        "#define ON 0 /* or */ + 1\n",
+        "  if (ON) { a(); } else { b(); }\n",
+        {"a()", "b()"}, set(),
+    ),
+    "parameters_and_comment": (
+        "#define CHK(c, l) if (!(c)) { two(); /* bad */ goto l; }\n",
+        "  CHK(x, L)\n  return;\nL: b();\n",
+        {"b()"}, set(),
+    ),
+    "define_in_the_function": (
+        "",
+        "#define LEAVE two(); /* out */ break\n  while (1) { a(); LEAVE; }\n  b();\n",
+        {"a()", "b()"}, set(),
+    ),
+}
+
+
+@pytest.mark.parametrize("suffix", [".c", ".cpp"])
+@pytest.mark.parametrize("case", sorted(_DEFINE_COMMENT_CASES))
+def test_comment_inside_a_define(tmp_path: Path, suffix: str, case: str) -> None:
+    defines, body, live, dead = _DEFINE_COMMENT_CASES[case]
+    targets = _targets_for(tmp_path, suffix, defines + "int x, y;\nvoid f(void) {\n" + body + "}\n")
+    assert live <= targets, (case, targets)
+    assert not dead & targets, (case, targets)
+
+
+# What arithmetic, a comparison, a shift or `~` gives depends on type widths and
+# signedness. graphify reads no compiler options, so these are not evaluated,
+# even where every target agrees: both ways stay possible. (#5338 review:
+# unsigned wraparound cut the code a 32-bit target runs.)
+_NOT_EVALUATED = {
+    "unsigned_sum": "0xFFFFFFFFu + 1u",
+    "unsigned_difference": "0u - 1u > 5u",
+    "hex_sum": "0xFFFFFFFF + 1",
+    "negative_meets_unsigned": "-1 < 0u",
+    "negative_is_not_less": "0u <= -1",
+    "complement": "~0u == 0xFFFFFFFF",
+    "complement_alone": "~0xFFFFu",
+    "signed_overflow": "32767 + 1 > 0",
+    "shift": "1 << 16",
+    "char_signedness": "'\\xff' > 0",
+    "char_out_of_range": "'\\x100'",
+    "conditional_operator_type": "(1 ? -1 : 0u) < 0",
+    "plain_comparison": "1 == 1",
+    "plain_arithmetic": "2 * 3 - 6",
+    "bitwise_and": "2 & 1",
+    "remainder": "39 % 4 == 1",
+    "division_by_zero": "1 / 0",
+    "inside_a_logical_operator": "x || (1 == 1)",
+}
+
+
+@pytest.mark.parametrize("suffix", [".c", ".cpp"])
+@pytest.mark.parametrize("case", list(_NOT_EVALUATED))
+def test_arithmetic_in_a_condition_is_not_evaluated(tmp_path: Path, suffix: str, case: str) -> None:
+    cond = _NOT_EVALUATED[case]
+    targets = _targets_for(
+        tmp_path, suffix,
+        "int x, y;\nvoid f(void) {\n"
+        f"  if ({cond}) {{ a(); }} else {{ b(); }}\n"
+        f"  do {{ one(); if (x) continue; two(); }} while ({cond});\n"
+        f"  while ({cond}) {{ q(); }}\n"
+        "  after();\n}\n",
+    )
+    assert {"a()", "b()", "one()", "two()", "q()", "after()"} <= targets, (case, targets)
+
+
+@pytest.mark.parametrize("suffix", [".c", ".cpp"])
+def test_arithmetic_in_a_macro_or_an_enum_is_not_evaluated(tmp_path: Path, suffix: str) -> None:
+    targets = _targets_for(
+        tmp_path, suffix,
+        "#define LAST (0xFFFFFFFFu + 1u)\n#define IS(v, n) ((v) == (n))\nenum { NONE = LAST, SOME = 1 + 1 };\n"
+        "void f(void) {\n"
+        "  if (LAST) { a(); } else { b(); }\n"
+        "  if (IS(1, 2)) { one(); } else { two(); }\n"
+        "  if (NONE) { q(); } else { r(); }\n"
+        "  while (SOME) { tick(); }\n"
+        "  after();\n}\n",
+    )
+    assert {"a()", "b()", "one()", "two()", "q()", "r()", "tick()", "after()"} <= targets
+
+
 def test_c_true_is_unknown_unless_this_file_defines_it(tmp_path: Path) -> None:
     targets = _targets_for(tmp_path, ".c", "void f(void) {\n  while (TRUE) { a(); }\n  after();\n}\n")
     assert "after()" in targets
@@ -2265,8 +2431,8 @@ def test_c_true_is_unknown_unless_this_file_defines_it(tmp_path: Path) -> None:
     assert "after()" not in defined
 
 
-# switch: a default takes every value no case takes; a known value takes one
-# case. (body, live, dead)
+# switch: a default takes every value no case takes. Which case a value takes is
+# a comparison, so every case stays an entry. (body, live, dead)
 _SWITCH_CASES: dict[str, tuple[str, set[str], set[str]]] = {
     "every_case_returns": (
         "  switch (x) { case 0: return; default: return; }\n  dead();\n", set(), {"dead()"},
@@ -2280,19 +2446,27 @@ _SWITCH_CASES: dict[str, tuple[str, set[str], set[str]]] = {
         {"after()"}, set(),
     ),
     "default_falls_off": ("  switch (x) { case 0: return; default: a(); }\n  after();\n", {"a()", "after()"}, set()),
-    "known_value": (
-        "  switch (2) { case 1: dead(); break; case 2: a(); break; default: two(); }\n  after();\n",
-        {"a()", "after()"}, {"dead()", "two()"},
+    "constant_takes_any_case": (
+        "  switch (2) { case 1: a(); break; case 2: b(); break; default: two(); }\n  after();\n",
+        {"a()", "b()", "two()", "after()"}, set(),
     ),
-    "known_value_takes_default": (
-        "  switch (3) { case 1: dead(); return; default: a(); return; }\n  after();\n",
-        {"a()"}, {"dead()", "after()"},
+    # `goto *p;` reads as an ERROR too, but a known one: it is no case label.
+    "computed_goto_after_return": (
+        "  void *p = &&L;\n  switch (x) { case 1: return; goto *p; default: a(); return; }\n  dead();\nL: two();\n",
+        {"a()"}, {"dead()", "two()"},
     ),
-    "known_value_no_case": (
-        "  switch (3) { case 1: dead(); return; }\n  after();\n", {"after()"}, {"dead()"},
+    "constant_past_16_bits": (
+        "  switch (1) { case 0x10001: a(); break; default: b(); }\n", {"a()", "b()"}, set(),
     ),
-    "unknown_case_value_takes_all": (
-        "  switch (2) { case 1: a(); break; case MODE: b(); break; }\n", {"a()", "b()"}, set(),
+    "constant_every_case_returns": (
+        "  switch (3) { case 1: a(); return; default: b(); return; }\n  dead();\n",
+        {"a()", "b()"}, {"dead()"},
+    ),
+    "constant_no_default": (
+        "  switch (3) { case 1: a(); return; }\n  after();\n", {"a()", "after()"}, set(),
+    ),
+    "default_of_an_inner_switch": (
+        "  switch (x) { case 0: switch (y) { default: a(); } return; }\n  after();\n", {"a()", "after()"}, set(),
     ),
     "case_in_if_takes_all": (
         "  switch (2) {\n#ifdef X\n  case 2: a(); break;\n#endif\n  case 1: b(); break;\n  }\n",
@@ -2303,23 +2477,60 @@ _SWITCH_CASES: dict[str, tuple[str, set[str], set[str]]] = {
 
 @pytest.mark.parametrize("suffix", [".c", ".cpp"])
 @pytest.mark.parametrize("case", list(_SWITCH_CASES))
-def test_switch_default_and_known_values(tmp_path: Path, suffix: str, case: str) -> None:
+def test_switch_default_and_constant_values(tmp_path: Path, suffix: str, case: str) -> None:
     body, live, dead = _SWITCH_CASES[case]
     targets = _targets_for(tmp_path, suffix, "int x, y;\nvoid f(void) {\n" + body + "}\n")
     assert live <= targets, (case, targets)
     assert not dead & targets, (case, targets)
 
 
-# Enum constants this file defines once, outside any #if, have known values.
+# A statement tree-sitter cannot read takes the case labels around it into an
+# ERROR, so the switch seems to have none. It is reachable with its switch, and
+# then nothing in the function is cut. (body)
+_UNREADABLE_IN_A_SWITCH = {
+    "visible_switch": "switch (x)",
+    "same_file_macro": "SWITCH(x)",
+    "macro_of_a_header": "HSWITCH(x)",
+}
+
+
+@pytest.mark.parametrize("suffix", [".c", ".cpp"])
+@pytest.mark.parametrize("head", list(_UNREADABLE_IN_A_SWITCH))
+def test_parse_error_in_a_switch_may_hold_its_cases(tmp_path: Path, suffix: str, head: str) -> None:
+    defines = "#define SWITCH(e) switch (e)\n#define CASE(n) case n:\n"
+    body = (
+        f"  {_UNREADABLE_IN_A_SWITCH[head]} {{ CASE(1) _Pragma(\"foo\") goto L; break; CASE(2) if (x)\n"
+        "#pragma foo\nbreak;\n_Pragma(\"foo\") goto L; }\n"
+        "  a();\n  return;\nL: b();\n"
+    )
+    targets = _targets_for(tmp_path, suffix, defines + "int x;\nvoid f(void) {\n" + body + "}\n")
+    assert {"a()", "b()"} <= targets
+    # Behind a return the switch is not entered, so neither is the error in it.
+    dead = _targets_for(tmp_path, suffix, defines + "int x;\nvoid f(void) {\n  one();\n  return;\n" + body + "}\n")
+    assert dead == {"one()"}
+
+
+# An enum constant this file defines once, outside any #if, is known to be zero
+# or not when its initializer says so, or when it is the first (0). Counting on
+# from the one before is arithmetic, so the others are not known.
 # (top, function, live, dead)
 _ENUM_CASES: dict[str, tuple[str, str, set[str], set[str]]] = {
-    "explicit_and_implicit": (
-        "enum { OFF, ON, MANY = ON + 4 };\n",
-        "void f(void) {\n  if (OFF) { dead(); }\n  if (MANY == 5) { a(); } else { two(); }\n}\n",
-        {"a()"}, {"dead()", "two()"},
+    "first_and_written_out": (
+        "enum { OFF, /* on */ ON, MANY = 5, NONE = OFF, SAME = MANY };\n",
+        "void f(void) {\n  if (OFF) { dead(); }\n  if (MANY) { a(); } else { two(); }\n"
+        "  if (NONE) { q(); }\n  while (SAME) { b(); }\n  after();\n}\n",
+        {"a()", "b()"}, {"dead()", "two()", "q()", "after()"},
+    ),
+    "counted_on_is_unknown": (
+        "enum { LOW = -1, ZERO, ONE };\n",
+        "void f(void) {\n  if (ZERO) { a(); } else { b(); }\n  if (ONE) { one(); } else { two(); }\n}\n",
+        {"a()", "b()", "one()", "two()"}, set(),
+    ),
+    "first_after_an_if_is_unknown": (
+        "enum {\n#ifdef X\n  A0,\n#endif\n  A1 };\n", "void f(void) {\n  if (A1) { a(); }\n}\n", {"a()"}, set(),
     ),
     "uses_a_macro": (
-        "#define BASE 2\nenum { X0 = BASE - 2 };\n",
+        "#define BASE 0\nenum { X0 = BASE };\n",
         "void f(void) {\n  if (X0) { dead(); }\n  a();\n}\n", {"a()"}, {"dead()"},
     ),
     "unknown_before_implicit": (
@@ -2330,7 +2541,7 @@ _ENUM_CASES: dict[str, tuple[str, str, set[str], set[str]]] = {
     ),
     "if_inside_the_list": (
         "enum { A0,\n#ifdef X\n  A1,\n#endif\n  A2 };\n",
-        "void f(void) {\n  if (A2 == 1) { a(); }\n}\n", {"a()"}, set(),
+        "void f(void) {\n  if (A2) { a(); } else { b(); }\n}\n", {"a()", "b()"}, set(),
     ),
     "defined_twice_is_unknown": (
         "enum e1 { OFF };\nenum e2 { OFF = 1 };\n", "void f(void) {\n  if (OFF) { a(); }\n}\n",

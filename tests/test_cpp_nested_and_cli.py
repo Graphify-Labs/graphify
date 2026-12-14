@@ -7,6 +7,7 @@ from graphify.extract import (
     _normalize_cpp_cli,
     _normalize_cpp_directive_comments,
     extract,
+    extract_c,
     extract_cpp,
 )
 
@@ -551,6 +552,10 @@ def test_cpp_directive_block_comment_does_not_hide_following_function(tmp_path, 
             True,
         ),
         (b"#include <a/*b*/c.h>\ninline void f() {}\n", False, True),
+        (b"#define ONLY /* c */\ninline void f() {}\n", False, True),
+        (b"#define ONLY(x, /* n */ y) /* c */\ninline void f() {}\n", False, True),
+        (b"#define ONLY /* c */ \\\r\n  /* d */\r\ninline void f() {}\r\n", False, True),
+        (b"#define FIRST /* c */ 1\ninline void f() {}\n", True, True),
     ],
     ids=[
         "continued-macro",
@@ -570,6 +575,10 @@ def test_cpp_directive_block_comment_does_not_hide_following_function(tmp_path, 
         "directive-after-splice",
         "conditional-continuation",
         "include-path",
+        "comment-is-all",
+        "comment-is-all-function-like",
+        "comment-is-all-continued",
+        "comment-before-value",
     ],
 )
 def test_cpp_directive_block_comment_normalization(tmp_path, source, changed, parses):
@@ -588,6 +597,39 @@ def test_cpp_directive_block_comment_normalization(tmp_path, source, changed, pa
     path = tmp_path / "directive.hpp"
     path.write_bytes(source)
     assert (extract_cpp(path).get("parse_errors") is None) is parses
+
+
+@pytest.mark.parametrize("suffix", [".c", ".h", ".cpp", ".hpp"])
+@pytest.mark.parametrize("define", ["#define ONLY /* c */", "#define ONLY(x) /* c */"])
+def test_line_after_a_define_with_only_a_comment_is_kept(tmp_path, suffix, define):
+    """With the comment blanked, the grammars read the next line as the value."""
+    source = tmp_path / f"only{suffix}"
+    source.write_text(
+        f"{define}\nvoid first(void) {{}}\n{define}\n#include \"x.h\"\n", encoding="utf-8",
+    )
+    result = extract([source], root=tmp_path, cache_root=tmp_path, parallel=False)
+    assert "first()" in {n["label"] for n in result["nodes"]}
+    extracted = (extract_c if suffix in (".c", ".h") else extract_cpp)(source)
+    assert "imports" in {e["relation"] for e in extracted["edges"]}
+
+
+@pytest.mark.parametrize("suffix", [".c", ".h"])
+def test_c_directive_block_comment_is_not_a_syntax_error(tmp_path, capsys, suffix):
+    source = tmp_path / f"c{suffix}"
+    source.write_text(
+        "#define RUN_ONCE(x) \\\n"
+        "  do { \\\n"
+        "    run(x); /* the comment */ \\\n"
+        "  } while(0)\n"
+        "void real_function(void) {}\n",
+        encoding="utf-8",
+    )
+    result = extract_c(source)
+    assert result.get("parse_errors") is None
+    node = next(n for n in result["nodes"] if n["label"] == "real_function()")
+    assert node["source_location"] == "L5"
+    extract([source], root=tmp_path, cache_root=tmp_path, parallel=False)
+    assert "syntax errors" not in capsys.readouterr().err
 
 
 def test_cpp_directive_comment_normalization_preserves_byte_offsets():

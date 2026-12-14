@@ -9735,14 +9735,17 @@ def _build_parser(ts_module: str, ts_language_fn: str):
 # The pass follows the statement tree in source order:
 # - `return`, `goto`, `break`, `continue` (C++ also `throw` and `co_return`, MSVC
 #   `__leave`) end fall-through to the next statement.
-# - A condition whose value is written out decides which way the code goes, as
-#   a compiler would: integer and character literals, operators, this file's
-#   macros and enum constants (`_CFileMacros`). `if (0)` and `while (0)` bodies
-#   are entered only through a label in them, `do ... while (0)` does not loop
-#   back, and a loop on a nonzero value (`for (;;)`, `while (!0)`; C++ also
-#   `true`) is left only by a reachable `break` aimed at it. A variable, a call,
-#   `sizeof`, a cast or a name of another file has no known value, so both ways
-#   stay possible. A `break` is judged with the same reachability: one after
+# - A condition that is written out as zero or nonzero decides which way the
+#   code goes: an integer or character literal, this file's macros and enum
+#   constants (`_CFileMacros`), and `!`, `&&`, `||`, `?:` on them. `if (0)` and
+#   `while (0)` bodies are entered only through a label in them, `do ... while
+#   (0)` does not loop back, and a loop on a nonzero constant (`for (;;)`,
+#   `while (!0)`; C++ also `true`) is left only by a reachable `break` aimed at
+#   it. Anything else keeps both ways possible: a variable, a call, `sizeof`, a
+#   cast, a name of another file, and arithmetic, comparisons and shifts even
+#   of constants (`1 == 1`), whose result depends on type widths and
+#   signedness (`0xFFFFFFFFu + 1u`, `-1 < 0u`). Those are the target's, and
+#   graphify reads no compiler options. A `break` is judged with the same reachability: one after
 #   `return` does not count.
 # - Unreachable code is still scanned. A label there becomes an entry point
 #   once a *reachable* `goto` names it, and reachability then flows on from
@@ -9774,10 +9777,9 @@ def _build_parser(ts_module: str, ts_language_fn: str):
 #   tree-sitter cannot read (GNU `args...`), or one of another file included,
 #   is not expanded: a call to it is an ordinary call, as tree-sitter reads it.
 #   Assembler may jump to the labels it names.
-# - `switch` cases are entries whenever the switch is reachable, or only the
-#   one its value takes when the value and every case are known. With a
-#   `default` outside any `#if`, the code after the switch is reached only
-#   through a case that ends or breaks. Each `#elif` / `#else` arm is an entry
+# - `switch` cases are entries whenever the switch is reachable, whatever its
+#   value. With a `default` outside any `#if`, the code after the switch is
+#   reached only through a case that ends or breaks. Each `#elif` / `#else` arm is an entry
 #   whenever its `#if` is, since it is another build configuration rather than
 #   code after the arm's `return` (#5357); `#if` expressions are not evaluated.
 #
@@ -9788,7 +9790,8 @@ def _build_parser(ts_module: str, ts_language_fn: str):
 #   the grammar lacks (C2y `break outer;`, MSVC `__asm { }`) all show up as one,
 #   and how tree-sitter recovers from it says nothing about the real flow. An
 #   error behind an early `return;` is not reachable, so that `return;` still
-#   cuts. The GNU computed goto and case range are known and do not count;
+#   cuts; one in a `switch` that is entered is, as it may hold a case label. The
+#   GNU computed goto and case range are known and do not count;
 # - after `#endif`, or a call that does not return (`exit`, `longjmp`,
 #   `Error_Handler`); in an operand whose value is known (`0 && f()`).
 # Not modeled, so a call may be lost there: a macro that is not expanded (one of
@@ -9797,11 +9800,12 @@ def _build_parser(ts_module: str, ts_language_fn: str):
 # the only way to a label), is a case or a label, opens or closes a block
 # (`BEGIN` / `END`), or skips its arguments; and the block of such a macro
 # (`NETIF_FOREACH(n) { ... }`), which reads as a nested function, so a `break`
-# in it does not leave the loop around it. An enum constant of this file is
-# read by its name whatever scope declares it (a block, a namespace), as
-# graphify does not resolve which entity a name in an expression is; and
-# where tree-sitter cannot read an `#if` that splits a statement, a `#define`
-# under it may look unconditional.
+# in it does not leave the loop around it and a `goto` outside it does not find
+# a label in it (a `case` in it, outside any `switch` there, is an entry). An
+# enum constant of this file is read by its name whatever scope declares it (a
+# block, a namespace), as graphify does not resolve which entity a name in an
+# expression is; and where tree-sitter cannot read an `#if` that splits a
+# statement, a `#define` under it may look unconditional.
 #
 # Warnings for skipped unreachable calls default ON. There is no CLI/UI for this;
 # callers may flip the module flag via set_c_cpp_unreachable_warnings().
@@ -10132,8 +10136,9 @@ def _c_stringize(toks: list[str]) -> str:
     return '"' + " ".join(toks).replace("\\", "\\\\").replace('"', '\\"') + '"'
 
 
-def _c_int_literal_value(raw: str) -> int | None:
-    """Value of a C/C++ integer literal spelling, or None (floats and the like)."""
+def _c_number_truth(raw: str) -> bool | None:
+    """Whether a C/C++ integer literal is nonzero; None for anything else
+    (floats and the like)."""
     s = raw.strip().lower().replace("'", "")
     for suf in ("ull", "llu", "ul", "lu", "ll", "zu", "uz", "u", "l", "z"):
         if s.endswith(suf) and len(s) > len(suf):
@@ -10141,80 +10146,36 @@ def _c_int_literal_value(raw: str) -> int | None:
             break
     try:
         if s.startswith("0x"):
-            return int(s, 16)
+            return int(s, 16) != 0
         if s.startswith("0b"):
-            return int(s, 2)
+            return int(s, 2) != 0
         if len(s) > 1 and s[0] == "0":
-            return int(s, 8)
-        return int(s, 10)
+            return int(s, 8) != 0
+        return int(s, 10) != 0
     except ValueError:
         return None
 
 
-_C_SIMPLE_ESCAPES = {
-    "n": 10, "t": 9, "r": 13, "0": 0, "a": 7, "b": 8, "f": 12, "v": 11,
-    "\\": 92, "'": 39, '"': 34, "?": 63,
-}
-
-
-def _c_char_value(raw: str) -> int | None:
-    """Value of a one-character literal (``'a'``, ``'\\n'``, ``'\\x41'``)."""
+def _c_char_truth(raw: str) -> bool | None:
+    """Whether a one-character literal (``'a'``, ``'\\0'``, ``'\\x41'``) is
+    nonzero, or None. Whether ``char`` is signed does not matter here."""
     m = re.fullmatch(r"(?:u8|[uUL])?'(.*)'", raw.strip(), re.DOTALL)
     if not m:
         return None
     body = m[1]
     if len(body) == 1 and body != "\\":
-        return ord(body)
-    if not body.startswith("\\") or len(body) < 2:
-        return None
-    rest = body[1:]
-    if rest[0] == "x":
-        return int(rest[1:], 16) if re.fullmatch(r"[0-9a-fA-F]+", rest[1:]) else None
-    if re.fullmatch(r"[0-7]{1,3}", rest):
-        return int(rest, 8)
-    return _C_SIMPLE_ESCAPES.get(rest) if len(rest) == 1 else None
-
-
-_C_VALUE_LIMIT = 1 << 64
-
-
-def _c_binary_value(op: str, a: int | None, b: int | None) -> int | None:
-    if op == "&&":
-        if a == 0 or b == 0:
-            return 0
-        return None if a is None or b is None else 1
-    if op == "||":
-        if (a is not None and a != 0) or (b is not None and b != 0):
-            return 1
-        return None if a is None or b is None else 0
-    if a is None or b is None:
-        return None
-    if op in ("/", "%"):
-        if b == 0:
-            return None
-        q = abs(a) // abs(b)
-        q = q if (a >= 0) == (b >= 0) else -q
-        value = q if op == "/" else a - b * q
-    elif op in ("<<", ">>"):
-        if b < 0 or b >= 64 or (op == ">>" and a < 0):
-            return None
-        value = a << b if op == "<<" else a >> b
-    else:
-        value = {
-            "+": lambda: a + b, "-": lambda: a - b, "*": lambda: a * b,
-            "&": lambda: a & b, "|": lambda: a | b, "^": lambda: a ^ b,
-            "<": lambda: int(a < b), ">": lambda: int(a > b),
-            "<=": lambda: int(a <= b), ">=": lambda: int(a >= b),
-            "==": lambda: int(a == b), "!=": lambda: int(a != b),
-        }.get(op, lambda: None)()
-    if value is None or not -_C_VALUE_LIMIT < value < _C_VALUE_LIMIT:
-        return None
-    return value
+        return body != "\0"
+    code = re.fullmatch(r"\\(?:x([0-9a-fA-F]+)|([0-7]{1,3}))", body)
+    if code:
+        value = int(code[1], 16) if code[1] else int(code[2], 8)
+        # Past 8 bits, what is left of it is up to the target's char.
+        return value != 0 if value <= 0xFF else None
+    return True if re.fullmatch(r"\\[ntrabfv\\'\"?]", body) else None
 
 
 class _CFileMacros:
     """What one file defines and the pass may read: its macros and enum
-    constants, and the value of a condition written with them.
+    constants, and whether a condition written with them is zero.
 
     graphify does not run the preprocessor. The ``#define`` and ``#undef``
     lines are read as tree-sitter reads them (one in a comment is none), and,
@@ -10224,7 +10185,7 @@ class _CFileMacros:
     ``#undef`` in an ``#if`` region leaves the macro unknown from there, since
     whether an ``#if`` holds is not known. An unknown macro, or one of
     another file included, is not expanded: a call to it is an ordinary call.
-    Enum constants in an ``#if`` region have no known value either.
+    Enum constants in an ``#if`` region are not known either.
     """
 
     def __init__(self, node, *, cpp: bool = False) -> None:
@@ -10235,7 +10196,7 @@ class _CFileMacros:
         # Per name, the directives in file order: (byte, state), the state an
         # expandable macro, None (a macro, not expandable) or _C_UNDEFINED.
         self._macros: dict[str, tuple[list[int], list]] | None = None
-        self._enums: dict[str, int | None] | None = None
+        self._enums: dict[str, bool | None] | None = None
         # `_cpp_is_header_guard` per `preproc_` node (`_c_in_conditional`).
         self._guards: dict[tuple[int, int, str], bool] = {}
         # Parsed expansions; the trees are kept so their nodes stay valid.
@@ -10425,6 +10386,23 @@ class _CFileMacros:
             self._parsed[key] = body
         return self._parsed[key]
 
+    def with_following(self, toks: list[str], at: int):
+        """``statements`` of a macro use and the statement or block that follows
+        it, for which ``_C_BLOCK_MARK();`` stands."""
+        mark = [_C_BLOCK_MARK, "(", ")", ";"]
+        block = self.statements(toks + mark, at)
+        if block is not None:
+            return block
+        # tree-sitter reads only a `{ ... }` as the body of a `switch`.
+        block = self.statements([*toks, "{", *mark, "}"], at)
+        stack = [block] if block is not None else []
+        while stack:
+            node = stack.pop()
+            if node.type == "expression_statement" and _c_text(node).startswith(_C_BLOCK_MARK):
+                return block if node.parent.parent.type == "switch_statement" else None
+            stack.extend(node.children)
+        return None
+
     def _expression(self, toks: list[str], at: int):
         expanded = self.expand(toks, at)
         if expanded is None:
@@ -10444,7 +10422,10 @@ class _CFileMacros:
 
     # -- enum constants ----------------------------------------------------
 
-    def enum_value(self, name: str) -> int | None:
+    def enum_truth(self, name: str) -> bool | None:
+        """Whether the enum constant ``name`` is nonzero, or None: one with a
+        written initializer (``truth``), or the first of its list without one,
+        which is 0. Counting on from there is arithmetic, so it is not done."""
         if self._enums is None:
             raw = self._root.text or b""
             self._enums = {}
@@ -10461,44 +10442,44 @@ class _CFileMacros:
                 scoped = spec is not None and any(
                     ch.type in ("class", "struct") for ch in spec.children
                 )
-                prev: int | None = -1
+                first = True
                 for ch in lst.named_children:
-                    if ch.type != "enumerator":
-                        if ch.type != "comment":
-                            prev = None  # an #if inside the list
+                    if ch.type == "comment":
                         continue
+                    implicit = False if first else None
+                    first = False
                     name_node = ch.child_by_field_name("name")
-                    if name_node is None:
-                        prev = None
-                        continue
+                    if ch.type != "enumerator" or name_node is None:
+                        continue  # an #if inside the list
                     enumerator = _c_text(name_node)
                     counts[enumerator] = counts.get(enumerator, 0) + 1
                     value_node = ch.child_by_field_name("value")
-                    if value_node is not None:
-                        value = self.value(value_node)
-                    else:
-                        value = prev + 1 if prev is not None else None
-                    prev = value
+                    truth = self.truth(value_node) if value_node is not None else implicit
                     if scoped or _c_in_conditional(ch, raw, self._guards):
-                        value = None
-                    self._enums[enumerator] = value
+                        truth = None
+                    self._enums[enumerator] = truth
             for enumerator, count in counts.items():
                 if count > 1:
                     self._enums[enumerator] = None
         return self._enums.get(name)
 
-    # -- constant values -----------------------------------------------------
+    # -- conditions ----------------------------------------------------------
 
-    def value(
+    def truth(
         self, node, *, at: int | None = None, shadow=frozenset(),
         allow_true: bool = False, depth: int = 0,
-    ):
-        """The integer a condition always has, or None. Only what is written
-        counts: literals, operators, this file's expandable macros and enum
-        constants. A variable, a call, ``sizeof``, a cast or a name of another
-        file has no known value. ``at`` is the byte of the file where the
-        condition is (the node's own by default; a node of an expansion is
-        read where the macro is used)."""
+    ) -> bool | None:
+        """Whether a condition is always nonzero (True) or always zero (False),
+        or None. Only what is written counts: a literal, this file's expandable
+        macros and enum constants, and ``!``, ``&&``, ``||``, ``?:``, ``,`` and
+        a sign on them. None of these needs the width of a type or its
+        signedness: a nonzero constant is nonzero on every target. Arithmetic,
+        comparisons, shifts and ``~`` do (``0xFFFFFFFFu + 1u``, ``-1 < 0u``), and
+        graphify does not know the target, so they are not evaluated. A
+        variable, a call, ``sizeof``, a cast or a name of another file is not
+        known either. ``at`` is the byte of the file where the condition is (the
+        node's own by default; a node of an expansion is read where the macro
+        is used)."""
         if node is None or depth > 16:
             return None
         if at is None:
@@ -10506,43 +10487,46 @@ class _CFileMacros:
         t = node.type
         kw = {"at": at, "shadow": shadow, "allow_true": allow_true, "depth": depth}
         if t == "condition_clause":
-            return self.value(node.child_by_field_name("value"), **kw)
+            return self.truth(node.child_by_field_name("value"), **kw)
         if t == "parenthesized_expression":
             kids = [ch for ch in node.named_children if ch.type != "comment"]
-            return self.value(kids[0], **kw) if len(kids) == 1 else None
+            return self.truth(kids[0], **kw) if len(kids) == 1 else None
         if t == "number_literal":
-            return _c_int_literal_value(_c_text(node))
+            return _c_number_truth(_c_text(node))
         if t == "char_literal":
-            return _c_char_value(_c_text(node))
+            return _c_char_truth(_c_text(node))
         if t in ("true", "false"):
             if allow_true:
-                return 1 if t == "true" else 0
-            return self._name_value(_c_text(node), at, shadow, allow_true, depth)
+                return t == "true"
+            return self._name_truth(_c_text(node), at, shadow, allow_true, depth)
         if t == "identifier":
-            return self._name_value(_c_text(node), at, shadow, allow_true, depth)
+            return self._name_truth(_c_text(node), at, shadow, allow_true, depth)
         if t == "unary_expression":
             op = node.child_by_field_name("operator")
-            v = self.value(node.child_by_field_name("argument"), **kw)
-            if op is None or v is None:
+            if op is None or op.type not in ("!", "-", "+"):
                 return None
-            return {"!": int(v == 0), "~": ~v, "-": -v, "+": v}.get(op.type)
+            truth = self.truth(node.child_by_field_name("argument"), **kw)
+            return not truth if op.type == "!" and truth is not None else truth
         if t == "binary_expression":
             op = node.child_by_field_name("operator")
-            if op is None:
+            if op is None or op.type not in ("&&", "||"):
                 return None
-            return _c_binary_value(
-                op.type,
-                self.value(node.child_by_field_name("left"), **kw),
-                self.value(node.child_by_field_name("right"), **kw),
+            sides = (
+                self.truth(node.child_by_field_name("left"), **kw),
+                self.truth(node.child_by_field_name("right"), **kw),
             )
+            decides = op.type == "||"  # one such side settles it
+            if decides in sides:
+                return decides
+            return None if None in sides else not decides
         if t == "conditional_expression":
-            cond = self.value(node.child_by_field_name("condition"), **kw)
+            cond = self.truth(node.child_by_field_name("condition"), **kw)
             if cond is None:
                 return None
             arm = node.child_by_field_name("consequence" if cond else "alternative")
-            return self.value(arm, **kw)
+            return self.truth(arm, **kw)
         if t == "comma_expression":
-            return self.value(node.child_by_field_name("right"), **kw)
+            return self.truth(node.child_by_field_name("right"), **kw)
         if t == "call_expression":
             callee = node.child_by_field_name("function")
             if callee is None or callee.type != "identifier":
@@ -10551,20 +10535,18 @@ class _CFileMacros:
             if m is None or m.params is None:
                 return None
             expr = self._expression(_c_pp_tokens(_c_text(node)), at)
-            return self.value(expr, at=at, shadow=shadow, allow_true=allow_true, depth=depth + 1)
+            return self.truth(expr, at=at, shadow=shadow, allow_true=allow_true, depth=depth + 1)
         return None
 
-    def _name_value(self, name: str, at: int, shadow, allow_true: bool, depth: int) -> int | None:
+    def _name_truth(self, name: str, at: int, shadow, allow_true: bool, depth: int) -> bool | None:
         if self.is_macro(name, at):
             m = self.macro(name, at)
             if m is None or m.params is not None:
                 return None
             expr = self._expression([name], at)
-            return self.value(expr, at=at, shadow=shadow, allow_true=allow_true, depth=depth + 1)
-        value = self.enum_value(name)
-        if value is None or name in shadow:
-            return None
-        return value
+            return self.truth(expr, at=at, shadow=shadow, allow_true=allow_true, depth=depth + 1)
+        truth = self.enum_truth(name)
+        return None if truth is None or name in shadow else truth
 
 
 class _CLazyNames:
@@ -10640,15 +10622,12 @@ def _c_has_own_labels(node, macros: _CFileMacros | None = None) -> bool:
 class _CJumpTarget:
     """Where a ``break`` / ``continue`` lands: an enclosing loop or switch."""
 
-    __slots__ = ("is_switch", "reachable", "broke", "continued", "only")
+    __slots__ = ("is_switch", "reachable", "broke", "continued")
 
     def __init__(self, *, is_switch: bool, reachable: bool = False) -> None:
         self.is_switch = is_switch
         # Switch only: its case / default labels are entries when it is reachable.
         self.reachable = reachable
-        # Switch only, with a condition of known value: the key of the one case
-        # / default it takes, or False when it takes none. None: any of them.
-        self.only = None
         # A reachable break leaves this construct.
         self.broke = False
         # Loop only: a reachable continue goes back to the loop head.
@@ -10670,9 +10649,12 @@ class _CReachability:
     """
 
     def __init__(
-        self, body, *, allow_true_keyword: bool, names: _CFileMacros | None = None
+        self, body, *, allow_true_keyword: bool, names: _CFileMacros | None = None,
+        nested: bool = False,
     ) -> None:
         self._body = body
+        # A body inside another one, as `NAME(x) { ... }` reads.
+        self._nested = nested
         self._allow_true = allow_true_keyword
         self._macros = names if names is not None else _CFileMacros(
             body, cpp=allow_true_keyword
@@ -10704,7 +10686,12 @@ class _CReachability:
         self._header_dead: dict[tuple[int, int, str], object] = {}
         self._header_live: set[tuple[int, int, str]] = set()
         self._regions: dict[tuple[int, int, str], object] = {}
-        self._targets: list[_CJumpTarget] = []
+        # C allows a `case` only in a `switch`, so one in the block of a macro that
+        # is not expanded, outside any `switch` there, belongs to one the macro
+        # hides. Its labels are entries, as the block is reached.
+        self._targets: list[_CJumpTarget] = (
+            [_CJumpTarget(is_switch=True, reachable=True)] if self._nested else []
+        )
         # Enclosing `__try` blocks: whether a reachable `__leave` ends them.
         self._seh_left: list[bool] = []
         # Statements read through a macro's expansion (`_expanded`).
@@ -10827,9 +10814,9 @@ class _CReachability:
             return node.start_byte
         return self._expansion_at
 
-    def _value(self, node) -> int | None:
-        """The value a condition always has (``_CFileMacros.value``), or None."""
-        return self._macros.value(
+    def _truth(self, node) -> bool | None:
+        """Whether a condition is always nonzero / zero (``_CFileMacros.truth``)."""
+        return self._macros.truth(
             node, at=self._at(node), shadow=self._shadow, allow_true=self._allow_true
         )
 
@@ -10871,9 +10858,7 @@ class _CReachability:
             block = self._macros.statements(head + [";"], at) if head else None
             return (block, False) if block is not None else None
         if t == "function_definition" and _c_macro_block_name(node, self._macros, at):
-            block = self._macros.statements(
-                _c_pp_tokens(_c_block_head(node)) + [_C_BLOCK_MARK, "(", ")", ";"], at
-            )
+            block = self._macros.with_following(_c_pp_tokens(_c_block_head(node)), at)
             return (block, True) if block is not None else None
         return None
 
@@ -10886,7 +10871,7 @@ class _CReachability:
         m = self._macros.macro(name, at) if name else None
         if m is None or m.params is not None:
             return None
-        return self._macros.statements([name, ":", _C_BLOCK_MARK, "(", ")", ";"], at)
+        return self._macros.with_following([name, ":"], at)
 
     def _prefix_expansion(self, node, following):
         """``WHEN(x)`` / ``LABEL(1)`` with no `;` in front of a statement, when
@@ -10909,7 +10894,7 @@ class _CReachability:
         toks = _c_pp_tokens(_c_text(node))
         if m.params is not None and (len(toks) < 2 or toks[1] != "("):
             return None
-        return self._macros.statements(toks + [_C_BLOCK_MARK, "(", ")", ";"], at)
+        return self._macros.with_following(toks, at)
 
     def _expanded(self, node, block, entry: bool, original=None, exact: bool = True) -> bool:
         """Walk the expansion of the macro ``node`` uses, in place; ``original``
@@ -11184,12 +11169,10 @@ class _CReachability:
             label_block = self._label_expansion(node)
             if label_block is None:
                 entry = entry or _c_label_name(node) in self._activated
-        elif t == "case_statement":
+        elif t == "case_statement" or (t == "ERROR" and _c_unreadable(node)):
+            # What tree-sitter could not read may hold a case label too.
             switch = self._nearest(switch=True)
-            if switch is not None and switch.reachable and (
-                switch.only is None
-                or (self._recording and switch.only == _c_node_key(node))
-            ):
+            if switch is not None and switch.reachable:
                 entry = True
         if self._recording:
             key = _c_node_key(node)
@@ -11225,13 +11208,13 @@ class _CReachability:
             cond = node.child_by_field_name("condition")
             entry = self._header(cond, entry)
             self._stray_errors(node, entry)
-            # A condition of known value takes one arm; the other is entered
-            # only through a label in it.
-            value = self._value(cond)
+            # A known condition takes one arm; the other is entered only through
+            # a label in it.
+            truth = self._truth(cond)
             cons = node.child_by_field_name("consequence")
             alt = node.child_by_field_name("alternative")
-            cons_ft = self._arm(cons, entry and value != 0)
-            alt_entry = entry and (value is None or value == 0)
+            cons_ft = self._arm(cons, entry and truth is not False)
+            alt_entry = entry and truth is not True
             alt_ft = self._stmt(alt, alt_entry) if alt is not None else alt_entry
             return cons_ft or alt_ft
         if t == "switch_statement":
@@ -11322,33 +11305,19 @@ class _CReachability:
         body = node.child_by_field_name("body")
         return self._stmt(body, entry) if body is not None else entry
 
-    def _switch_cases(self, body) -> tuple[list, bool]:
-        """This switch's case / default labels, each with whether an ``#if``
-        holds it, and whether the body uses a macro that expands (it may hold
-        more of them)."""
-        cases: list = []
-        opaque = False
-        stack = [(body, False)] if body is not None else []
+    @staticmethod
+    def _has_default(body) -> bool:
+        """Whether this switch has a ``default`` label outside any ``#if``."""
+        stack = [body] if body is not None else []
         while stack:
-            node, in_if = stack.pop()
-            for ch in node.children:
-                t = ch.type
-                if t == "case_statement":
-                    cases.append((ch, in_if))
-                if t in ("switch_statement", "lambda_expression"):
-                    continue
-                if t in ("function_definition", "expression_statement", "declaration", "ERROR") and (
-                    self._expansion(ch) is not None or self._macros.macro(
-                        (_C_WORD_RE.match(_c_text(ch)) or [None, ""])[1], self._at(ch)
-                    ) is not None
+            for ch in stack.pop().children:
+                if ch.type == "case_statement" and ch.child_by_field_name("value") is None:
+                    return True
+                if ch.type not in _C_PREPROC_BRANCH_TYPES and ch.type not in (
+                    "switch_statement", "lambda_expression", "function_definition",
                 ):
-                    opaque = True
-                if t == "labeled_statement" and self._label_expansion(ch) is not None:
-                    opaque = True
-                if t == "function_definition":
-                    continue
-                stack.append((ch, in_if or t in _C_PREPROC_BRANCH_TYPES))
-        return cases, opaque
+                    stack.append(ch)
+        return False
 
     def _switch(self, node, entry: bool) -> bool:
         target = _CJumpTarget(is_switch=True)
@@ -11356,28 +11325,14 @@ class _CReachability:
         entry = self._loop_header(cond, entry, target)
         target.reachable = entry
         body = node.child_by_field_name("body")
-        cases, opaque = self._switch_cases(body)
-        defaults = [c for c, in_if in cases if c.child_by_field_name("value") is None and not in_if]
-        value = self._value(cond)
-        if value is not None and not opaque and not any(in_if for _, in_if in cases):
-            labelled = [c for c, _ in cases if c.child_by_field_name("value") is not None]
-            values = [self._value(c.child_by_field_name("value")) for c in labelled]
-            ranges = any(ch.type == "ERROR" for c in labelled for ch in c.children)
-            if not ranges and None not in values:
-                match = next((c for c, v in zip(labelled, values) if v == value), None)
-                if match is None and defaults:
-                    match = defaults[0]
-                target.only = _c_node_key(match) if match is not None else False
         self._targets.append(target)
         try:
             # The body is entered only through its case / default labels.
             body_ft = self._stmt(body, False) if body is not None else False
         finally:
             self._targets.pop()
-        # Without a default (outside #if), or with a known value no case takes,
-        # the switch may take no case at all.
-        taken = target.only is not None and target.only is not False
-        passes = entry and not taken and (target.only is False or not defaults)
+        # Without a default (outside #if) the switch may take no case at all.
+        passes = entry and not self._has_default(body)
         return passes or body_ft or target.broke
 
     def _loop(self, node, entry: bool) -> bool:
@@ -11385,15 +11340,15 @@ class _CReachability:
         body = node.child_by_field_name("body")
         cond = node.child_by_field_name("condition")
         if t == "for_range_loop":
-            value = None
+            truth = None
         elif t == "for_statement" and cond is None:
-            value = 1
+            truth = True
         else:
-            value = self._value(cond)
-        infinite = value is not None and value != 0
+            truth = self._truth(cond)
+        infinite = truth is True
         # The condition is known to be false: a do body runs once, a while / for
         # body only when entered through a label in it, and nothing loops back.
-        never = value == 0
+        never = truth is False
         is_do = t == "do_statement"
         target = _CJumpTarget(is_switch=False)
 
@@ -11490,7 +11445,10 @@ def _c_cpp_unreachable_keys(
         if region_key in seen:
             continue
         seen.add(region_key)
-        flow = _CReachability(region, allow_true_keyword=allow_true_keyword, names=names)
+        flow = _CReachability(
+            region, allow_true_keyword=allow_true_keyword, names=names,
+            nested=region is not body,
+        )
         flow.run()
         maximal, region_skip, nested = flow.results()
         skip |= region_skip
