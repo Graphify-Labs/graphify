@@ -7454,6 +7454,7 @@ def _resolve_typescript_member_calls(
 
     if not has_legacy_receiver_evidence and not any(
         call.get("_ts_property_receiver") or call.get("_ts_property_path")
+        or call.get("_ts_super")
         or (call.get("is_member_call") and _names_its_type(call))
         for result in per_file for call in result.get("raw_calls", ())
     ):
@@ -7612,6 +7613,37 @@ def _resolve_typescript_member_calls(
                 return hit
         return None
 
+    def _lookup_method(type_nid: str, callee_name: str, *, allow_fuzzy: bool = True) -> tuple[str | None, bool]:
+        method_nid = method_exact.get((type_nid, callee_name))
+        if method_nid is not None:
+            return method_nid, True
+        if allow_fuzzy and (type_nid, _key(callee_name)) not in method_key_ambiguous:
+            return method_index.get((type_nid, _key(callee_name))), False
+        return None, False
+
+    def _resolve_super_method(owner_nid: str, callee_name: str) -> str | None:
+        seen = {owner_nid}
+        level = list(dict.fromkeys(b for b in bases.get(owner_nid, ()) if b not in seen))
+        while level:
+            seen.update(level)
+            hits: set[str] = set()
+            for base_nid in level:
+                method_nid, exact = _lookup_method(base_nid, callee_name)
+                if not method_nid:
+                    continue
+                method_node = node_by_id.get(method_nid, {})
+                if (not exact and str(method_node.get("label", "")).lstrip(".").startswith("#")
+                        and not callee_name.startswith("#")
+                        and not method_node.get("_ts_public_twin")):
+                    continue
+                hits.add(method_nid)
+            if hits:
+                return hits.pop() if len(hits) == 1 else None
+            level = list(dict.fromkeys(
+                nb for b in level for nb in bases.get(b, ()) if nb not in seen
+            ))
+        return None
+
     all_raw_calls: list[dict] = []
     for result in per_file:
         all_raw_calls.extend(result.get("raw_calls", []))
@@ -7626,6 +7658,28 @@ def _resolve_typescript_member_calls(
         property_path = rc.get("_ts_property_path")
         property_receiver = rc.get("_ts_property_receiver")
         if not (receiver or property_path or property_receiver) or not callee or not caller:
+            continue
+        if rc.get("_ts_super"):
+            if _lang_family(rc.get("source_file")) != "jsts":
+                continue
+            owner_nid = class_of_method.get(caller)
+            if owner_nid is None:
+                continue
+            method_nid = _resolve_super_method(owner_nid, str(callee))
+            if not method_nid or method_nid == caller or (caller, method_nid) in existing_pairs:
+                continue
+            existing_pairs.add((caller, method_nid))
+            all_edges.append({
+                "source": caller,
+                "target": method_nid,
+                "relation": "calls",
+                "context": "call",
+                "confidence": "EXTRACTED",
+                "confidence_score": 1.0,
+                "source_file": rc.get("source_file", ""),
+                "source_location": rc.get("source_location"),
+                "weight": 1.0,
+            })
             continue
         property_file = None
         if property_path is not None:
