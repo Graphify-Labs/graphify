@@ -748,6 +748,10 @@ def suggest_questions(
                 "why": f"Edge tagged AMBIGUOUS (relation: {relation}) - confidence is low.",
                 "low_confidence": True,
             })
+            # Interleaving preserves order within each type, so later hints
+            # cannot reach the result even if no other category contributes.
+            if 0 < top_n == len(questions):
+                break
 
     # 2. Bridge nodes (high betweenness) → cross-cutting concern questions
     if G.number_of_edges() > 0:
