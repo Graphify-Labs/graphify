@@ -122,17 +122,20 @@ _HELPER = [("src/Child.php", "{closure#1}()", "src/Child.php", ".helper()")]
     # A new class scope, or one that may be new: nothing is known.
     ("Str::macro('shout', fn () => parent::boot());", []),
     ("$this->builder->macro('shout', function () { return parent::boot(); });", []),
-    ("\\Closure::bind(function () { return parent::boot(); }, null, Other::class);", []),
-    ("(function () { return parent::boot(); })->bindTo($other, Other::class);", []),
+    ("$b = \\Closure::bind(function () { return parent::boot(); }, null, Other::class);", []),
+    ("$b = (function () { return parent::boot(); })->bindTo($other, Other::class);", []),
     ("(function () { return parent::boot(); })->call($other);", []),
     # A new object only: `$this` and `static::` follow it...
-    ("(fn () => $this->boot())->bindTo($other);", []),
-    ("\\Closure::bind(fn () => $this->boot(), $other);", []),
-    ("(fn () => static::helper())->bindTo($other);", []),
+    ("$b = (fn () => $this->boot())->bindTo($other);", []),
+    ("$b = \\Closure::bind(fn () => $this->boot(), $other);", []),
+    ("$b = (fn () => static::helper())->bindTo($other);", []),
     # ...while `self::` and `parent::` keep the class the closure is written in.
-    ("(fn () => parent::boot())->bindTo($other);", _BOOT),
-    ("\\Closure::bind(fn () => parent::boot(), $other);", _BOOT),
-    ("(fn () => self::helper())->bindTo(null);", _HELPER),
+    ("$b = (fn () => parent::boot())->bindTo($other);", _BOOT),
+    ("$b = \\Closure::bind(fn () => parent::boot(), $other);", _BOOT),
+    ("$b = (fn () => self::helper())->bindTo(null);", _HELPER),
+    # A rebound copy nobody keeps never runs; the closure itself is unchanged.
+    ("(function () { return parent::boot(); })->bindTo($other, Other::class);", _BOOT),
+    ("\\Closure::bind(function () { return parent::boot(); }, null, Other::class);", _BOOT),
 ])
 def test_a_rebound_closure_resolves_only_what_keeps_its_class(
     tmp_path: Path, rebound: str, expected: list,
@@ -144,19 +147,47 @@ def test_a_rebound_closure_resolves_only_what_keeps_its_class(
 
 @pytest.mark.parametrize(("body", "expected"), [
     # Stored in a variable first, then rebound later in the same method.
-    ("$fn = fn () => $this->boot(); $fn->bindTo($other);", []),
+    ("$fn = fn () => $this->boot(); $b = $fn->bindTo($other);", []),
     ("$fn = function () { return parent::boot(); }; $fn->call($other);", []),
     ("$fn = fn () => parent::boot(); Str::macro('shout', $fn);", []),
     ("$fn = fn () => parent::boot(); $bound = \\Closure::bind($fn, $other, Other::class);", []),
     # ...rebound to a new object only, or not rebound at all: `parent::` still links.
     ("$fn = fn () => parent::boot(); $bound = \\Closure::bind($fn, $other);", _BOOT),
     ("$fn = fn () => parent::boot(); $fn();", _BOOT),
+    ("$fn = fn () => parent::boot(); $fn->bindTo($other, Other::class); $fn();", _BOOT),
+    # A nested closure sees `$fn` only through `use ($fn)` (an arrow function
+    # captures it), and never through a parameter of its own with that name.
+    ("$fn = fn () => parent::boot(); $g = function () use ($fn) { $fn->call($this); };", []),
+    ("$fn = fn () => parent::boot(); $g = fn () => $fn->call($this);", []),
+    ("$fn = fn () => parent::boot(); $g = function ($fn) { $fn->call($this); }; $fn();", _BOOT),
+    ("$fn = fn () => parent::boot(); $g = function () { $fn = null; $fn->call($this); }; $fn();", _BOOT),
+    ("$fn = fn () => parent::boot(); $g = fn ($fn) => $fn->call($this); $fn();", _BOOT),
 ])
 def test_a_closure_stored_in_a_variable_is_rebound_through_it(
     tmp_path: Path, body: str, expected: list,
 ):
     child = _child(f"    public function run(): void {{ {body} }}\n")
     assert _calls(tmp_path, {"src/Child.php": child, "src/Base.php": _BASE, "src/Other.php": _OTHER}) == expected
+
+
+def test_closure_bind_under_an_imported_alias_is_still_a_rebinding(tmp_path: Path):
+    child = ("<?php\nnamespace App;\n\nuse Closure as C;\n\nclass Child extends Base\n{\n"
+             "    public function run(): void { $b = C::bind(function () { return parent::boot(); }, null, Other::class); }\n}\n")
+    assert _calls(tmp_path, {"src/Child.php": child, "src/Base.php": _BASE, "src/Other.php": _OTHER}) == []
+
+
+@pytest.mark.parametrize(("methods", "expected"), [
+    # Two route closures with one label share a node. In one method they share
+    # its context too, and keep the edge...
+    ("    public function a($r): void { $r->get('/x', fn () => $this->boot()); $r->get('/x', fn () => $this->boot()); }\n",
+     [("src/Child.php", "GET /x()", "src/Base.php", ".boot()")]),
+    # ...in two methods, which the node cannot tell apart (here one is static and
+    # has no `$this`), they resolve nothing.
+    ("    public static function a($r): void { $r->get('/x', fn () => $this->boot()); }\n"
+     "    public function b($r): void { $r->get('/x', fn () => $this->boot()); }\n", []),
+])
+def test_route_closures_sharing_one_node(tmp_path: Path, methods: str, expected: list):
+    assert _calls(tmp_path, {"src/Child.php": _child(methods), "src/Base.php": _BASE}) == expected
 
 
 def test_a_closure_in_a_trait_resolves_nothing(tmp_path: Path):

@@ -9596,6 +9596,14 @@ def _php_rebinding_use(value_node, src: bytes) -> str | None:
         args = call.child_by_field_name("arguments")
         return sum(1 for c in args.named_children if c.type == "argument") if args is not None else 0
 
+    def discarded(call) -> bool:
+        # `bindTo()` and `bind()` return a rebound copy and leave the closure
+        # itself as it was: a copy nobody keeps never runs.
+        up = call.parent
+        while up is not None and up.type == "parenthesized_expression":
+            up = up.parent
+        return up is not None and up.type == "expression_statement"
+
     if parent.type == "member_call_expression":
         receiver, name_node = parent.child_by_field_name("object"), parent.child_by_field_name("name")
         if receiver is None or receiver.id != child.id or name_node is None:
@@ -9603,7 +9611,7 @@ def _php_rebinding_use(value_node, src: bytes) -> str | None:
         name = _read_text(name_node, src).lower()
         if name == "call":
             return "scope"
-        if name == "bindto":
+        if name == "bindto" and not discarded(parent):
             return "scope" if argc(parent) >= 2 else "this"
         return None
     if parent.type != "argument" or parent.parent is None or parent.parent.type != "arguments":
@@ -9615,10 +9623,11 @@ def _php_rebinding_use(value_node, src: bytes) -> str | None:
     name = _read_text(name_node, src).lower() if name_node is not None else ""
     if name == "macro":
         return "scope"
-    scope = call.child_by_field_name("scope") if call.type == "scoped_call_expression" else None
+    # `Closure::bind(fn, ...)`, under whatever name the file imports `Closure`
+    # as (`use Closure as C;`): any static `bind` given the closure first.
     first = next((c for c in parent.parent.named_children if c.type == "argument"), None)
-    if (name == "bind" and scope is not None and first is not None and first.id == parent.id
-            and _read_text(scope, src).lstrip("\\").lower() == "closure"):
+    if (name == "bind" and call.type == "scoped_call_expression" and first is not None
+            and first.id == parent.id and not discarded(call)):
         return "scope" if argc(call) >= 3 else "this"
     return None
 
@@ -9640,7 +9649,9 @@ def _php_closure_rebinding(closure_node, src: bytes) -> str | None:
 
     The closure may be handed over directly, or stored in a variable first
     (``$fn = function () {...}; $fn->bindTo($obj)``): every use of that
-    variable in the same callable counts, and the strongest rebinding wins.
+    variable in the same callable counts, and the strongest rebinding wins. A
+    nested function or closure that does not share the variable (a parameter
+    of the same name, or a closure without ``use ($fn)``) is not searched.
     """
     kind = _php_rebinding_use(closure_node, src)
     child, parent = closure_node, closure_node.parent
@@ -9655,9 +9666,39 @@ def _php_closure_rebinding(closure_node, src: bytes) -> str | None:
     body = parent.parent
     while body is not None and body.type not in _PHP_CALLABLE_TYPES and body.type != "program":
         body = body.parent
-    pending = [body] if body is not None else []
+    def shares_variable(callable_node) -> bool:
+        # Does a nested callable see the outer variable? Not through a parameter
+        # of the same name; an anonymous function only through `use ($fn)`; an
+        # arrow function captures it unless shadowed; any other has its own scope.
+        params = callable_node.child_by_field_name("parameters")
+        for param in params.named_children if params is not None else ():
+            name_node = param.child_by_field_name("name")
+            if name_node is not None and _read_text(name_node, src) == variable:
+                return False
+        if callable_node.type == "arrow_function":
+            return True
+        if callable_node.type != "anonymous_function":
+            return False
+        captured = [c for c in callable_node.children if c.type == "anonymous_function_use_clause"]
+        stack = list(captured)
+        while stack:
+            node = stack.pop()
+            if node.type == "variable_name" and _read_text(node, src) == variable:
+                return True
+            stack.extend(node.children)
+        return False
+
+    if body is None:
+        return kind
+    pending = [body]
     while pending:
         node = pending.pop()
+        if node.id != body.id and (
+                node.type in _PHP_CALLABLE_TYPES
+                or node.type in ("class_declaration", "anonymous_class", "trait_declaration",
+                                 "interface_declaration", "enum_declaration")):
+            if node.type not in ("anonymous_function", "arrow_function") or not shares_variable(node):
+                continue
         if node.type == "variable_name" and node.id != left.id and _read_text(node, src) == variable:
             use = _php_rebinding_use(node, src)
             if use == "scope":
@@ -12447,13 +12488,23 @@ def _extract_generic(
                 # it sits in, whether it has a `$this` at all (not when it or the
                 # callable around it is `static`), and how it is rebound.
                 parent_nid, parent_no_this, parent_in_trait = php_callable_stack[-1]
-                php_closure_scopes[func_nid] = {
+                scope_record = {
                     "parent": parent_nid,
                     "no_this": parent_no_this or any(
                         c.type == "static_modifier" for c in node.children),
                     "in_trait": parent_in_trait,
                     "rebound": _php_closure_rebinding(node, source),
                 }
+                earlier = php_closure_scopes.get(func_nid)
+                if earlier is not None:
+                    # Two closures share one node (route closures with the same
+                    # label). Its calls come from either, so the stronger
+                    # rebinding holds, and a different context resolves nothing.
+                    rank = {None: 0, "this": 1, "scope": 2}
+                    same = all(earlier[k] == scope_record[k] for k in ("parent", "no_this", "in_trait"))
+                    scope_record["rebound"] = "scope" if not same else max(
+                        earlier["rebound"], scope_record["rebound"], key=rank.__getitem__)
+                php_closure_scopes[func_nid] = scope_record
             if config.ts_module == "tree_sitter_cpp" and (parent_class_nid or "::" in func_name):
                 qualified = _cpp_qualified_name(node, func_name, source)
                 cpp_qualified_names[func_nid] = (
