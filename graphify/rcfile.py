@@ -31,6 +31,8 @@ typos from silently disabling classification.
 """
 from __future__ import annotations
 
+import functools
+import os
 import sys
 import threading
 from pathlib import Path
@@ -113,11 +115,17 @@ def parse_language_value(value: str) -> str:
         ) from None
 
 
+_BOOL_VALUES = {
+    "true": True, "1": True, "yes": True, "on": True,
+    "false": False, "0": False, "no": False, "off": False,
+}
+
+
 def load_graphifyrc(root: Path) -> dict:
     """Parse ``<root>/.graphifyrc``. Returns ``{}`` when absent.
 
     Returned keys: ``viz_node_limit``, ``query_budget``, ``query_depth`` (ints),
-    and ``languages``
+    ``demote_docs`` / ``query_demote_docs`` / ``viz_hulls`` (bools), and ``languages``
     (``{".inc": ".php", ...}``) — each present only when the file sets it.
     Unknown keys are ignored so a newer graphify's options do not break an
     older one. Malformed lines raise ``ValueError`` naming the line.
@@ -164,6 +172,14 @@ def load_graphifyrc(root: Path) -> dict:
                     f"Invalid {key} in {rc_path} at line {line_num}: {val!r}. "
                     f"Must be {requirement}."
                 ) from exc
+        elif key in {"demote_docs", "query_demote_docs", "viz_hulls"}:
+            flag = _BOOL_VALUES.get(val.lower())
+            if flag is None:
+                raise ValueError(
+                    f"Invalid {key} in {rc_path} at line {line_num}: {val!r}. "
+                    f"Must be true or false."
+                )
+            cfg[key] = flag
         elif key.startswith("language."):
             ext_part = key[len("language."):].strip()
             if not ext_part or any(ch.isspace() for ch in ext_part):
@@ -244,6 +260,19 @@ def activate_language_overrides(root: Path) -> dict[str, str]:
     return get_language_overrides()
 
 
+@functools.lru_cache(maxsize=65536)
+def _raw_suffix(path_str: str) -> str:
+    """``Path(path_str).suffix`` memoized.
+
+    ``effective_suffix`` is called ~830k times in a build of graphify's own
+    source (``_is_cs_file`` alone accounts for 485k of those in a corpus with no
+    C# files), always on a few thousand distinct path strings. pathlib's suffix
+    builds a Path and walks its parts on every call; the result is a pure
+    function of the string, so cache it.
+    """
+    return Path(path_str).suffix
+
+
 def effective_suffix(path: Path | str) -> str:
     """The suffix graphify should treat ``path`` as having.
 
@@ -251,7 +280,7 @@ def effective_suffix(path: Path | str) -> str:
     the real suffix untouched (case preserved, so callers that distinguish
     ``.F90`` from ``.f90`` keep doing so).
     """
-    suffix = Path(path).suffix
+    suffix = _raw_suffix(os.fspath(path))
     active = _active()
     if not active:
         return suffix

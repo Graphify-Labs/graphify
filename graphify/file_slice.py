@@ -44,7 +44,7 @@ from graphify.extractors.base import _read_source_text
 _SPLITTABLE_TEXT_SUFFIXES = frozenset({
     ".md", ".mdx", ".markdown", ".txt", ".rst",
     ".qmd", ".skill", ".html",
-    ".j2", ".jinja", ".jinja2",
+    ".j2", ".jinja", ".jinja2", ".tpl",
 })
 
 # Document types whose BYTES are not what the model is shown. `llm._file_to_text`

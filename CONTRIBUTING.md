@@ -27,7 +27,7 @@ Graphify is a graph-building system whose correctness depends on preserving prov
 15. **Use Graphify itself to understand Graphify**, except when the graph is the thing being debugged. 
 
 ## Repository Architecture
-- **Pipeline**: `detect()` → `extract()` → `build()` → `cluster()` → `analyze()` → `report.generate()` → `export.to_*()`
+- **Pipeline**: `detect()` → `extract()` → `build()` → `cluster()` → analyze helpers → `report.generate()` → `export.to_*()`
 - **Where extractors live**: `graphify/extractors/`
 - **Generated skills vs source fragments**: Skill files in `graphify/` are generated from fragments in `tools/skillgen/`. 
 - **What is generated and what is authoritative**: `tools/skillgen/fragments/` is authoritative.
@@ -55,7 +55,7 @@ uv run ruff check .
 uv run pyright
 ```
 
-- **Python versions**: 3.11+
+- **Python versions**: 3.11.5–3.14 (set by `requires-python` in `pyproject.toml`)
 - **uv**: We use `uv` for dependency management.
 
 ## Working on the Codebase
@@ -158,4 +158,5 @@ Focus on the problem first, proposed behavior, alternatives, and compatibility c
 - [ARCHITECTURE.md](ARCHITECTURE.md)
 - [SECURITY.md](SECURITY.md)
 - [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md)
+- [VISION_VALUES.md](VISION_VALUES.md)
 - [RELEASING.md](RELEASING.md) (maintainers)

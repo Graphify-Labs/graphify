@@ -49,7 +49,7 @@ DEFAULT_MAX_CHILDREN = 200
 def _common_root(paths: List[str]) -> str:
     if not paths:
         return ""
-    parts = [Path(p).parent.parts for p in paths if p]
+    parts = [Path(p).parent.parts for p in paths if isinstance(p, str) and p]
     if not parts:
         return ""
     common = parts[0]
@@ -90,7 +90,11 @@ def _attach_files(
 
     by_file: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
     for n in file_nodes:
-        by_file[n["source_file"]].append(n)
+        if not isinstance(n, dict):
+            continue
+        src_val = n.get("source_file")
+        if isinstance(src_val, str) and src_val.strip():
+            by_file[src_val.strip()].append(n)
 
     # Build dir tree.
     dir_index: Dict[str, Dict[str, Any]] = {}
@@ -129,7 +133,10 @@ def _attach_files(
         # File node — children are the symbols.
         sym_children: List[Dict[str, Any]] = []
         for n in syms:
-            label = n.get("label", n.get("id", "?"))
+            raw_label = n.get("label")
+            if raw_label is None:
+                raw_label = n.get("id")
+            label = str(raw_label) if raw_label is not None else "?"
             # Skip the redundant file-name node graphify emits (bare basename or
             # the directory-qualified form from the #2032 disambiguation pass).
             if n.get("file_type") == "code":
@@ -213,9 +220,14 @@ def build_tree(
     if max_children < 0:
         raise ValueError("--max-children must be nonnegative")
     directory_ids: set[int] = set()
-    nodes: List[Dict[str, Any]] = list(graph.get("nodes", []))
+    raw_nodes = graph.get("nodes", []) if isinstance(graph, dict) else []
+    nodes: List[Dict[str, Any]] = [
+        n for n in (raw_nodes if isinstance(raw_nodes, list) else [])
+        if isinstance(n, dict)
+    ]
     for n in nodes:
-        if not n.get("source_file"):
+        raw_src = n.get("source_file")
+        if not isinstance(raw_src, str) or not raw_src.strip():
             # Same alias order as build._fold_node_aliases (`src` last), so a node
             # carrying two conflicting aliases resolves to the identical
             # source_file in the built graph and in this viewer.
@@ -224,7 +236,10 @@ def build_tree(
                 if isinstance(val, str) and val.strip():
                     n["source_file"] = n.pop(alias).strip()
                     break
-    file_nodes = [n for n in nodes if n.get("source_file")]
+    file_nodes = [
+        n for n in nodes
+        if isinstance(n.get("source_file"), str) and n["source_file"].strip()
+    ]
     if not file_nodes:
         return {"name": "(empty graph)", "total_count": 0, "children": []}
 
@@ -710,6 +725,8 @@ def write_tree_html(
     from graphify.security import check_graph_file_size_cap
     check_graph_file_size_cap(graph_path)
     graph = json.loads(graph_path.read_text(encoding="utf-8"))
+    if not isinstance(graph, dict):
+        graph = {}
     tree = build_tree(graph, root=root, max_children=max_children,
                       project_label=project_label)
     title = f"{tree['name']} — graphify tree viewer"

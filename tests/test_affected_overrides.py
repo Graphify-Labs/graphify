@@ -257,3 +257,30 @@ def test_a_variadic_overrides_the_array_form_but_not_the_empty_one(tmp_path: Pat
     hits = _hits(g, impl_var)
     assert _node(g, ".r()", "arr_r") in hits
     assert _node(g, ".e()", "empty_e") not in hits
+
+
+def test_affected_indexes_base_members_once_per_walk(monkeypatch):
+    size = 100
+    graph = nx.DiGraph()
+    graph.add_edge("Derived", "Base", relation="inherits")
+    for i in range(size):
+        label = f"run_{i}"
+        graph.add_node(f"base_{i}", label=label)
+        graph.add_node(f"derived_{i}", label=label)
+        graph.add_edge("Base", f"base_{i}", relation="method")
+        graph.add_edge("Derived", f"derived_{i}", relation="method")
+        graph.add_edge(f"caller_{i}", f"base_{i}", relation="calls")
+
+    base_scans = 0
+    out_edges = graph.out_edges
+
+    def count_base_scans(node, **kwargs):
+        nonlocal base_scans
+        if node == "Base":
+            base_scans += 1
+        return out_edges(node, **kwargs)
+
+    monkeypatch.setattr(graph, "out_edges", count_base_scans)
+    assert _hits(graph, "Derived", depth=1) == {f"caller_{i}": 1 for i in range(size)}
+    # The base can also be visited by the inheritance walk.
+    assert base_scans <= 3

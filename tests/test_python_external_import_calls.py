@@ -154,3 +154,36 @@ def test_function_local_import_shadows_module_alias(tmp_path: Path) -> None:
     )
 
     assert _calls(result) == {("check()", "text()", "replacement.py", "EXTRACTED")}
+
+
+def test_nested_function_call_does_not_bind_to_same_file_definition(tmp_path: Path) -> None:
+    # Review of #5428: a call inside a nested function, to a name its enclosing function
+    # imported, must not bind to the same-named definition in this file.
+    _write(tmp_path, "pkg/__init__.py", "")
+    helper = _write(tmp_path, "pkg/helper.py", "def run(): pass\n")
+    module = _write(
+        tmp_path, "pkg/mod.py",
+        "def run(): pass\n\n"
+        "def outer():\n"
+        "    from .helper import run\n"
+        "    def inner():\n"
+        "        run()\n"
+        "    return inner\n",
+    )
+
+    result = extract([module, helper], root=tmp_path, cache_root=tmp_path / "out", parallel=False)
+
+    calls = _calls(result)
+    assert any(target == "run()" and path == "pkg/helper.py" for _, target, path, _ in calls)
+    assert not any(target == "run()" and path == "pkg/mod.py" for _, target, path, _ in calls)
+
+
+def test_function_local_import_is_not_a_package_reexport(tmp_path: Path) -> None:
+    # Review of #5428: an import inside a function in __init__.py must not re-export the name.
+    init = _write(tmp_path, "pkg/__init__.py", "def setup():\n    from .helper import run\n    return run\n")
+    helper = _write(tmp_path, "pkg/helper.py", "def run(): pass\n")
+    consumer = _write(tmp_path, "app.py", "from pkg import run\ndef main():\n    run()\n")
+
+    result = extract([consumer, helper, init], root=tmp_path, cache_root=tmp_path / "out", parallel=False)
+
+    assert _calls(result) == set()

@@ -41,6 +41,12 @@ to the code node that defines it:
   in export languages carry sufficient evidence on their own. Links to scanned
   source files also mint doc->file references edges.
   The match is INFERRED (0.95, a named cross-file reference).
+* an inline image embed (``![alt](diagram.png)``) is cited the same deferred
+  way as a linked source file, then mints a ``references`` edge to every
+  ``image``-type node the semantic/vision pass extracted from that file,
+  matched by ``source_file`` rather than a precomputed id (an image's node id
+  comes from the LLM describing its content, not a deterministic path recipe,
+  and one image commonly yields several content nodes, not one) (#1057).
 
 An explicit relative cite (``./`` or ``../``) resolves against the document's
 directory only; it never falls through to the suffix rule, so a path that
@@ -309,6 +315,17 @@ def resolve_markdown_mentions(
         for e in all_edges if e.get("relation") == "references"
     }
 
+    # _evidence is a pure function of the node id here: nodes_by_id and parents
+    # are fixed for the rest of this call. A bare mention is checked against
+    # every same-named callable, so the same ids recur across mentions.
+    evidence_memo: dict[str, set[str]] = {}
+
+    def _evidence_of(node_id: str) -> set[str]:
+        got = evidence_memo.get(node_id)
+        if got is None:
+            got = evidence_memo[node_id] = _evidence(node_id, nodes_by_id, parents)
+        return got
+
     def _resolve_chain(file_labels: dict[str, list[str]], names: list[str]) -> str | None:
         candidates = list(file_labels.get(names[-1], []))
         for depth, owner_name in enumerate(reversed(names[:-1]), start=1):
@@ -321,6 +338,16 @@ def resolve_markdown_mentions(
                 if chain & owners:
                     narrowed.append(c)
             candidates = narrowed
+        if len(candidates) > 1:
+            # A class and its constructor (e.g. C# `Widget` and `.Widget()`) share
+            # a normalized symbol label in the same file; drop candidates directly
+            # owned by another candidate so `File.cs::Class` resolves to the class
+            # while `File.cs::Class::Class` still narrows to the constructor.
+            candidate_set = set(candidates)
+            candidates = [
+                c for c in candidates
+                if not (parents.get(c, set()) & candidate_set)
+            ]
         return candidates[0] if len(candidates) == 1 else None
 
     def _target(rc: dict) -> tuple[str | None, str, float]:
@@ -346,7 +373,7 @@ def resolve_markdown_mentions(
         by_name = by_label.get(callee, [])
         candidates = [
             c for c in by_name
-            if qualifiers <= _evidence(c, nodes_by_id, parents)
+            if not qualifiers or qualifiers <= _evidence_of(c)
         ]
         if not candidates and ns_chain:
             # A PSR-4 namespace root (`App\`) maps to the scan directory and has
@@ -355,7 +382,7 @@ def resolve_markdown_mentions(
             # (#4610). Only then: a qualifier that does match a candidate keeps
             # discriminating (`Mailer::send()` still picks the right `send`).
             def _dropped(c: str) -> bool:
-                evidence = _evidence(c, nodes_by_id, parents)
+                evidence = _evidence_of(c)
                 wanted = list(names[:-1])
                 while wanted and wanted[0] not in evidence:
                     wanted.pop(0)
@@ -400,7 +427,19 @@ def resolve_markdown_mentions(
         if n.get("id") and n.get("file_type") == "code"
         and n.get("source_file") and _is_file_node(n)
     }
-    citable_files = set(code_file_nodes)
+    # An embedded image (#1057) is cited the same deferred way as a linked
+    # source file, but its own node id comes from semantic/vision extraction
+    # (content-derived), not `_make_id(path)`, and a single image commonly
+    # yields several content nodes rather than one file node — so every
+    # image-type node sharing the cited source_file is a valid target, not
+    # just a sole `_is_file_node` match.
+    image_file_nodes: dict[str, list[str]] = {}
+    for n in all_nodes:
+        if n.get("id") and n.get("file_type") == "image" and n.get("source_file"):
+            image_file_nodes.setdefault(
+                _posix(str(n.get("source_file"))), []
+            ).append(n["id"])
+    citable_files = set(code_file_nodes) | set(image_file_nodes)
     # Detect path mixing in partial rebuilds (absolute doc vs relative corpus).
     corpus_has_relative_paths = any(not os.path.isabs(sf) for sf in citable_files)
     cited_files: dict[str, set[str]] = {}
@@ -448,21 +487,27 @@ def resolve_markdown_mentions(
                 form_mismatch=os.path.isabs(doc) and corpus_has_relative_paths,
                 scan_root=root,
             )
-        target = code_file_nodes.get(target_file) if target_file else None
-        if target is None or target == caller or (caller, target) in existing:
-            continue
-        existing.add((caller, target))
-        all_edges.append({
-            "source": caller,
-            "target": target,
-            "relation": "references",
-            "context": rc.get("context", ""),
-            "confidence": "EXTRACTED",
-            "confidence_score": 1.0,
-            "source_file": rc.get("source_file", ""),
-            "source_location": rc.get("source_location"),
-            "weight": 1.0,
-        })
+        targets: list[str] = []
+        if target_file:
+            code_target = code_file_nodes.get(target_file)
+            if code_target is not None:
+                targets.append(code_target)
+            targets.extend(image_file_nodes.get(target_file, ()))
+        for target in targets:
+            if target == caller or (caller, target) in existing:
+                continue
+            existing.add((caller, target))
+            all_edges.append({
+                "source": caller,
+                "target": target,
+                "relation": "references",
+                "context": rc.get("context", ""),
+                "confidence": "EXTRACTED",
+                "confidence_score": 1.0,
+                "source_file": rc.get("source_file", ""),
+                "source_location": rc.get("source_location"),
+                "weight": 1.0,
+            })
 
     def _add(rc: dict, target: str | None, confidence: str, score: float) -> None:
         caller = str(rc.get("caller_nid", ""))

@@ -11,6 +11,7 @@ from networkx.readwrite import json_graph
 
 from graphify.serve import (
     _node_arg,
+    _int_arg,
     _strip_diacritics,
     _communities_from_graph,
     _score_nodes,
@@ -38,6 +39,7 @@ from graphify.serve import (
     _community_header,
     _search_tokens,
     _shortest_path_text,
+    _import_cycles_text,
 )
 
 
@@ -347,6 +349,18 @@ def test_trigram_candidates_falls_back_on_common_term():
 def test_trigram_candidates_falls_back_on_short_token():
     G = _make_big_graph()
     assert _trigram_candidates(G, ["ab"]) is None   # <3 chars -> can't trigram-filter
+
+
+def test_pruning_absent_terms_preserves_full_scan_scores_and_seeds(monkeypatch):
+    stock = _make_big_graph()
+    one_shot = stock.copy()
+    monkeypatch.setattr(one_shot, "_graphify_one_shot_query", True, raising=False)
+    terms = ["item", "zebraquokkawidget", "absentxyzzyg"]
+
+    assert _trigram_candidates(stock, terms) is None
+    expected = _score_query(stock, terms, collect_per_term_seeds=True)
+
+    assert _score_query(one_shot, terms, collect_per_term_seeds=True) == expected
 
 
 def test_score_nodes_prefilter_is_identical_to_full_scan(monkeypatch):
@@ -1586,6 +1600,20 @@ def test_subgraph_to_text_truncation_notice_at_top():
     assert "truncated" in text  # end marker still present
 
 
+def test_budget_hint_for_document_edges_without_call_context():
+    from itertools import combinations
+
+    nodes = {f"doc{n}" for n in range(12)}
+    edges = list(combinations(sorted(nodes), 2))
+    graph = nx.Graph()
+    graph.add_edges_from(edges, relation="references")
+    for budget, notice in [(20, "TRUNCATED"), (240, "Complete answer over budget")]:
+        text = _subgraph_to_text(graph, nodes, edges, token_budget=budget)
+        assert notice in text
+        assert "get_node" in text
+        assert "context_filter=['call']" not in text
+
+
 def test_subgraph_to_text_no_notice_when_under_budget():
     G = _make_graph()
     text = _subgraph_to_text(G, {"n1", "n2"}, [("n1", "n2")], token_budget=2000)
@@ -2380,3 +2408,124 @@ def test_who_calls_question_reaches_a_caller_in_another_repo():
     text = _query_graph_text(_make_two_repo_graph(), "who calls charge", mode="bfs", depth=1, token_budget=2000)
     assert "Context: call (heuristic)" in text
     assert "Checkout" in text
+
+
+def test_int_arg_and_shortest_path_handle_null_arguments():
+    assert _int_arg({"depth": None}, "depth", 3, min_val=1, max_val=6) == 3
+    assert _int_arg({}, "depth", 3, min_val=1, max_val=6) == 3
+    assert _int_arg({"depth": 0}, "depth", 3, min_val=1, max_val=6) == 1
+    assert _int_arg({"depth": 99}, "depth", 3, min_val=1, max_val=6) == 6
+
+    out = _shortest_path_text(
+        _make_graph(),
+        {"source": "extract", "target": "build", "max_hops": None, "undirected": None},
+    )
+    assert "extract" in out and "build" in out
+def test_strip_diacritics_ascii_fast_path_and_unicode_folding():
+    assert _strip_diacritics("") == ""
+    assert _strip_diacritics("hello_world_123") == "hello_world_123"
+    assert _strip_diacritics(None) == ""
+    assert _strip_diacritics(123) == "123"
+    assert _strip_diacritics("café naïve résumé") == "cafe naive resume"
+
+
+def test_shortest_path_handles_mixed_int_and_str_node_ids():
+    """Mixed int/str node IDs must not raise TypeError in _path_search_graph."""
+    G = nx.DiGraph()
+    G.add_node(1, label="alpha", source_file="a.py")
+    G.add_node("n2", label="beta", source_file="b.py")
+    G.add_node(3, label="gamma", source_file="c.py")
+    G.add_edge(1, "n2", relation="calls", confidence="EXTRACTED")
+    G.add_edge("n2", 3, relation="contains", confidence="EXTRACTED")
+
+    directed_out = _shortest_path_text(G, {"source": "alpha", "target": "gamma"})
+    assert "alpha" in directed_out and "gamma" in directed_out
+
+    # Reverse `contains` hop also works in directed mode: gamma -> n2
+    rev_out = _shortest_path_text(G, {"source": "gamma", "target": "beta"})
+    assert "gamma" in rev_out and "beta" in rev_out
+
+    undirected_out = _shortest_path_text(G, {"source": "gamma", "target": "alpha", "undirected": True})
+    assert "gamma" in undirected_out and "alpha" in undirected_out
+def test_import_cycles_text_reports_cycles_and_respects_bounds():
+    G = nx.DiGraph()
+    G.add_node("a", label="a.py", source_file="a.py")
+    G.add_node("b", label="b.py", source_file="b.py")
+    G.add_node("c", label="c.py", source_file="c.py")
+    G.add_edge("a", "b", relation="imports_from", source_file="a.py")
+    G.add_edge("b", "a", relation="imports_from", source_file="b.py")
+    G.add_edge("b", "c", relation="imports_from", source_file="b.py")
+    G.add_edge("c", "a", relation="imports_from", source_file="c.py")
+
+    out = _import_cycles_text(G, {"max_cycle_length": 5, "top_n": 10})
+    assert "Import cycles (2 found):" in out
+    assert "a.py -> b.py -> a.py (length 2)" in out
+    assert "a.py -> b.py -> c.py -> a.py (length 3)" in out
+
+    bounded = _import_cycles_text(G, {"max_cycle_length": 2, "top_n": 10})
+    assert "Import cycles (1 found):" in bounded
+    assert "length 3" not in bounded
+
+    null_args = _import_cycles_text(G, {"max_cycle_length": None, "top_n": None})
+    assert "Import cycles (2 found):" in null_args
+
+    zero_top = _import_cycles_text(G, {"top_n": 0})
+    assert zero_top == "No circular import dependencies detected."
+
+    acyclic = nx.DiGraph()
+    acyclic.add_node("a", label="a.py", source_file="a.py")
+    acyclic.add_node("b", label="b.py", source_file="b.py")
+    acyclic.add_edge("a", "b", relation="imports_from", source_file="a.py")
+    assert _import_cycles_text(acyclic, {}) == "No circular import dependencies detected."
+
+
+def test_query_graph_and_induced_edges_handle_mixed_int_and_str_node_ids():
+    from graphify.serve import _complete_induced_edges, _query_graph_text
+
+    G = nx.DiGraph()
+    G.add_node(1, label="alpha", file_type="code", source_file="a.py")
+    G.add_node("2", label="beta", file_type="code", source_file="b.py")
+    G.add_edge(1, "2", relation="calls", confidence="EXTRACTED")
+    G.add_edge("2", 1, relation="calls", confidence="EXTRACTED")
+
+    bfs_out = _query_graph_text(G, "alpha", mode="bfs", depth=2)
+    dfs_out = _query_graph_text(G, "alpha", mode="dfs", depth=2)
+    assert "beta" in bfs_out
+    assert "beta" in dfs_out
+
+    edges_seen: list[tuple] = []
+    _complete_induced_edges(G, {1, "2"}, edges_seen)
+    assert set(edges_seen) == {(1, "2"), ("2", 1)}
+
+
+def test_shortest_path_handles_null_empty_and_non_string_labels():
+    from graphify.serve import _shortest_path_text
+
+    G = nx.DiGraph()
+    G.add_node(1, label=None, file_type="code", source_file="a.py")
+    G.add_node("2", label=0, file_type="code", source_file="b.py")
+    G.add_node("3", label="", file_type="code", source_file="c.py")
+    G.add_edge(1, "2", relation=None, confidence=None)
+    G.add_edge("2", "3", relation="calls", confidence="EXTRACTED")
+
+    out = _shortest_path_text(G, {"source": "1", "target": "3"})
+    assert "Shortest path (2 hops):" in out
+    assert "1 --related--> 0 --calls [EXTRACTED]--> 3" in out
+
+
+def test_import_cycles_rejects_malformed_and_bool_values():
+    from graphify.serve import _import_cycles_text
+
+    G = nx.DiGraph()
+    G.add_node("a", label="a.py", source_file="a.py")
+    G.add_node("b", label="b.py", source_file="b.py")
+    G.add_edge("a", "b", relation="imports_from", source_file="a.py")
+    G.add_edge("b", "a", relation="imports_from", source_file="b.py")
+
+    assert _import_cycles_text(G, {"max_cycle_length": "bad"}) == "error: max_cycle_length must be an integer"
+    assert _import_cycles_text(G, {"top_n": True}) == "error: top_n must be an integer"
+    assert _import_cycles_text(G, {"max_cycle_length": float("inf")}) == "error: max_cycle_length must be an integer"
+
+    out = _import_cycles_text(G, {"max_cycle_length": "3", "top_n": "5"})
+    assert "Import cycles (1 found):" in out
+    assert "a.py -> b.py -> a.py (length 2)" in out
