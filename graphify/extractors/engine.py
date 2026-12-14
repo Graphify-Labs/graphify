@@ -9581,6 +9581,12 @@ _PHP_LANGUAGE_CONSTRUCTS = frozenset({
 
 _PHP_CALLABLE_TYPES = ("method_declaration", "function_definition", "anonymous_function", "arrow_function")
 
+# Calls that are handed a closure but only look at it, never run it (#6080).
+_PHP_CLOSURE_INSPECTORS = _PHP_LANGUAGE_CONSTRUCTS | frozenset({
+    "get_class", "gettype", "get_debug_type", "is_callable", "is_null", "is_object",
+    "print_r", "spl_object_hash", "spl_object_id", "var_dump", "var_export",
+})
+
 
 def _php_rebinding_use(value_node, src: bytes) -> str | None:
     """How the call a closure value (the closure itself, or a variable holding
@@ -9652,6 +9658,10 @@ def _php_closure_rebinding(closure_node, src: bytes) -> str | None:
     variable in the same callable counts, and the strongest rebinding wins. A
     nested function or closure that does not share the variable (a parameter
     of the same name, or a closure without ``use ($fn)``) is not searched.
+    ``bindTo()`` and ``bind()`` make a copy, so if the variable is never
+    assigned again and the original visibly still runs as well (``$fn()``,
+    ``$fn->__invoke()``, handed to another call, or returned), its own calls are
+    real and it counts as not rebound.
     """
     kind = _php_rebinding_use(closure_node, src)
     child, parent = closure_node, closure_node.parent
@@ -9690,6 +9700,33 @@ def _php_closure_rebinding(closure_node, src: bytes) -> str | None:
 
     if body is None:
         return kind
+    def runs_original(use) -> bool:
+        # A use that runs the closure itself rather than a rebound copy of it.
+        up = use.parent
+        while up is not None and up.type == "parenthesized_expression":
+            use, up = up, up.parent
+        if up is None:
+            return False
+        if up.type == "function_call_expression":
+            return up.child_by_field_name("function") is not None and up.child_by_field_name("function").id == use.id
+        if up.type == "member_call_expression":
+            name_node = up.child_by_field_name("name")
+            return (up.child_by_field_name("object") is not None and up.child_by_field_name("object").id == use.id
+                    and name_node is not None and _read_text(name_node, src).lower() == "__invoke")
+        if up.type in ("return_statement", "yield_expression"):
+            return True
+        if up.type == "argument" and up.parent is not None and up.parent.parent is not None:
+            call = up.parent.parent
+            if call.type not in ("function_call_expression", "member_call_expression",
+                                 "scoped_call_expression", "nullsafe_member_call_expression"):
+                return False
+            name_node = call.child_by_field_name(
+                "function" if call.type == "function_call_expression" else "name")
+            name = _read_text(name_node, src).lstrip("\\").lower() if name_node is not None else ""
+            return name not in _PHP_CLOSURE_INSPECTORS and name not in ("bind", "bindto", "call", "macro")
+        return False
+
+    runs = reassigned = False
     pending = [body]
     while pending:
         node = pending.pop()
@@ -9699,12 +9736,22 @@ def _php_closure_rebinding(closure_node, src: bytes) -> str | None:
                                  "interface_declaration", "enum_declaration")):
             if node.type not in ("anonymous_function", "arrow_function") or not shares_variable(node):
                 continue
-        if node.type == "variable_name" and node.id != left.id and _read_text(node, src) == variable:
+        if (node.type == "variable_name" and node.id != left.id and _read_text(node, src) == variable
+                and (node.parent is None or node.parent.type != "anonymous_function_use_clause")):
             use = _php_rebinding_use(node, src)
-            if use == "scope":
-                return use
-            kind = kind or use
+            if use == "scope" or (use == "this" and kind is None):
+                kind = use
+            outer = node.parent
+            if (outer is not None and outer.type in ("assignment_expression", "reference_assignment_expression",
+                                                    "augmented_assignment_expression")
+                    and outer.child_by_field_name("left") is not None
+                    and outer.child_by_field_name("left").id == node.id):
+                reassigned = True
+            elif use is None and runs_original(node):
+                runs = True
         pending.extend(node.children)
+    if kind is not None and runs and not reassigned:
+        return None
     return kind
 
 

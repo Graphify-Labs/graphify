@@ -162,6 +162,16 @@ def test_a_rebound_closure_resolves_only_what_keeps_its_class(
     ("$fn = fn () => parent::boot(); $g = function ($fn) { $fn->call($this); }; $fn();", _BOOT),
     ("$fn = fn () => parent::boot(); $g = function () { $fn = null; $fn->call($this); }; $fn();", _BOOT),
     ("$fn = fn () => parent::boot(); $g = fn ($fn) => $fn->call($this); $fn();", _BOOT),
+    # A kept rebound copy does not change the original: when the original still
+    # runs (called, or handed to a call), its own calls are real...
+    ("$fn = fn () => parent::boot(); $b = $fn->bindTo($other, Other::class); $fn();", _BOOT),
+    ("$fn = fn () => parent::boot(); $b = $fn->bindTo($other, Other::class); array_map($fn, [1]);", _BOOT),
+    ("$fn = fn () => $this->boot(); $b = $fn->bindTo($other); $fn->__invoke();", _BOOT),
+    # ...but not when `$fn` itself is replaced by the copy, or nothing shows the
+    # original running.
+    ("$fn = fn () => parent::boot(); $fn = $fn->bindTo($other, Other::class); $fn();", []),
+    ("$fn = fn () => parent::boot(); $b = $fn->bindTo($other, Other::class); isset($fn); $b();", []),
+    ("$fn = fn () => parent::boot(); $b = \\Closure::bind($fn, $other, Other::class); $b();", []),
 ])
 def test_a_closure_stored_in_a_variable_is_rebound_through_it(
     tmp_path: Path, body: str, expected: list,
