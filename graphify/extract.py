@@ -12833,10 +12833,12 @@ _CPP_HEADER_MARKERS = (
 # Lexer states for _objc_marker_scan. The file is either MATLAB or ObjC, so
 # both lexers run in one pass and a marker counts only in CODE state.
 _OC_CODE, _OC_SQ, _OC_DQ, _OC_ML_LINE, _OC_ML_BLOCK, _OC_C_LINE, _OC_C_BLOCK = range(7)
-# A `'` opens a MATLAB string only after an operator/opening delimiter (or at
-# line start / right after a closing quote); after an operand it is the
-# transpose operator and code continues. `@`/`#` inside strings/comments in
-# either dialect therefore never reach the marker check.
+# A `'` opens a MATLAB string after an operator/opening delimiter (or at line
+# start / right after a closing quote) and in command form: an identifier,
+# whitespace, then `'` (`disp '...'`). With no whitespace before it, a `'`
+# after an operand is the transpose operator and code continues. `@`/`#`
+# inside strings/comments in either dialect therefore never reach the
+# marker check.
 _OC_SQ_PREV = frozenset(b"=(:,[{;!&|+-*/%<>~^")
 _OC_KEEP = max(len(m) for m in _OBJC_HEADER_MARKERS)
 # Operand-ending / operand-starting bytes for the `%` modulo heuristic.
@@ -12883,9 +12885,14 @@ def _percent_is_modulo(buf: bytes, i: int) -> bool:
 
 
 def _objc_marker_scan(
-    buf: bytes, state: int, prev_sig: int, final: bool
+    buf: bytes, state: int, prev_sig: int, final: bool, prev_char: int = -1
 ) -> tuple[bool, int, int, int]:
     """Scan ``buf`` for an ObjC marker in code position.
+
+    ``prev_char`` is the raw byte just before ``buf`` (or -1): the byte at
+    ``buf[i - 1]`` is visible directly, but a chunk boundary needs the
+    carried value to know whether a `'` at position 0 had whitespace
+    before it (command-form string vs transpose).
 
     Returns (found, state, prev_sig, consumed). Unless ``final``, the last
     _OC_KEEP bytes stay unconsumed so a marker or two-byte delimiter split
@@ -12915,7 +12922,16 @@ def _objc_marker_scan(
                     state, i = _OC_C_BLOCK, i + 2
                     continue
             elif c == 0x27:  # '
-                if prev_sig == -1 or prev_sig == 0x27 or prev_sig in _OC_SQ_PREV:
+                imm_prev = buf[i - 1] if i > 0 else prev_char
+                if (
+                    prev_sig == -1
+                    or prev_sig == 0x27
+                    or prev_sig in _OC_SQ_PREV
+                    # Command form: `disp '...'` -- whitespace before the
+                    # quote after an identifier starts a string. No
+                    # whitespace (`x'`) is transpose and stays code.
+                    or (imm_prev in (0x20, 0x09, 0x0D) and prev_sig in _OC_WORD)
+                ):
                     state = _OC_SQ
             elif c == 0x22:  # "
                 state = _OC_DQ
@@ -12982,23 +12998,30 @@ def _is_objc_source(path: Path) -> bool:
     in code position: markers inside MATLAB strings/comments (% line, %{ %}
     block, ''-escaped quotes) or ObjC strings/comments (//, /* */, "...")
     do not count, in the head window either. Lexer limits: a MATLAB command
-    -form string (``disp '...'``) follows transpose handling, an ObjC ``%``
+    -form string (``disp '...'``) is recognized only as identifier +
+    whitespace + ``'`` -- a spaced transpose (``x = a '``) is misread as a
+    string start and swallows code up to the next ``'`` -- an ObjC ``%``
     modulo operator counts as code only under the operand heuristic in
     ``_percent_is_modulo`` (any other ``%`` starts a MATLAB line comment),
     and ``\\`` is an escape only in double-quoted strings. The `.h`
     sniff (_is_objc_header) still raw-matches; it is unchanged here.
     """
-    state, prev_sig, pending = _OC_CODE, -1, b""
+    state, prev_sig, pending, prev_char = _OC_CODE, -1, b"", -1
     try:
         with open(path, "rb") as fh:
             while chunk := fh.read(_SNIFF_BYTES):
+                data = pending + chunk
                 found, state, prev_sig, consumed = _objc_marker_scan(
-                    pending + chunk, state, prev_sig, final=False
+                    data, state, prev_sig, final=False, prev_char=prev_char
                 )
                 if found:
                     return True
-                pending = (pending + chunk)[consumed:]
-            found, _, _, _ = _objc_marker_scan(pending, state, prev_sig, final=True)
+                if consumed:
+                    prev_char = data[consumed - 1]
+                pending = data[consumed:]
+            found, _, _, _ = _objc_marker_scan(
+                pending, state, prev_sig, final=True, prev_char=prev_char
+            )
             return found
     except OSError:
         return False

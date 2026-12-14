@@ -225,6 +225,18 @@ def test_absolute_in_repo_private_below_shared_prefix_still_rejected():
     assert _matlab_inheritance_edges(child + base) == []
 
 
+def test_relative_all_under_private_rejected():
+    child = _class("private/Child.m", "Child", bases=("Base",))
+    base = _class("private/Base.m", "Base")
+    assert _matlab_inheritance_edges(child + base) == []
+
+
+def test_relative_all_under_at_folder_rejected():
+    child = _class("@scope/Child.m", "Child", bases=("Base",))
+    base = _class("@scope/Base.m", "Base")
+    assert _matlab_inheritance_edges(child + base) == []
+
+
 def test_mixed_absolute_private_ancestor_child_and_relative_base_stay_unmatched():
     child = _class("/x/private/proj/src/Child.m", "Child", bases=("Base",))
     base = _class("src/Base.m", "Base")

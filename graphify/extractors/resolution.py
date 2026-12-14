@@ -1466,14 +1466,21 @@ def _matlab_inheritance_edges(nodes: list[dict]) -> list[dict]:
             classes.setdefault(key, []).append(node)
 
     # No checkout root reaches this function (repo is an opaque merge tag,
-    # and the build.py refresh passes only nodes), so estimate the root per
-    # repo group as the longest directory prefix shared by every indexed
-    # source. Only the remainder is scanned for private/@ segments: an
-    # ancestor above that prefix (e.g. a checkout under .../private/proj)
-    # cannot disqualify every class, while a private/@ segment below it is
-    # in-repo and still rejects. With no shared prefix the scan is the full
-    # directory, as before. Class folders (@Stem) are stripped first so
-    # sibling class folders do not truncate the shared prefix.
+    # and the build.py refresh passes only nodes), so for absolute paths
+    # estimate the root per repo group as the longest directory prefix
+    # shared by every indexed absolute source. Only the remainder is scanned
+    # for private/@ segments: an ancestor above that prefix (e.g. a checkout
+    # under .../private/proj) cannot disqualify every class, while a
+    # private/@ segment below it is in-repo and still rejects. Relative
+    # paths already start at the scan root, so scan their full directory:
+    # stripping a shared relative prefix would absorb a genuine in-repo
+    # private/@ segment when every source lives under it. Class folders
+    # (@Stem) are stripped first so sibling class folders do not truncate
+    # the shared prefix.
+    # Residual: an absolute genuine in-repo private/ shared by every source
+    # (all files under /repo/private/...) is indistinguishable from a
+    # checkout ancestor without the real root, which callers do not forward
+    # here, so such paths remain eligible.
     stripped_dirs: dict[tuple[str | None, str], Path] = {}
     for key in files.keys() | classes.keys():
         _repo, source = key
@@ -1487,7 +1494,8 @@ def _matlab_inheritance_edges(nodes: list[dict]) -> list[dict]:
     shared_prefix: dict[str | None, tuple[str, ...]] = {}
     dirs_by_repo: dict[str | None, list[tuple[str, ...]]] = {}
     for (repo, _source), directory in stripped_dirs.items():
-        dirs_by_repo.setdefault(repo, []).append(directory.parts)
+        if directory.is_absolute():
+            dirs_by_repo.setdefault(repo, []).append(directory.parts)
     for repo, part_lists in dirs_by_repo.items():
         prefix: list[str] = []
         for parts in zip(*part_lists):
@@ -1505,7 +1513,11 @@ def _matlab_inheritance_edges(nodes: list[dict]) -> list[dict]:
         if directory is None:
             continue
         path = Path(source)
-        scan_parts = directory.parts[len(shared_prefix.get(repo, ())):]
+        scan_parts = (
+            directory.parts[len(shared_prefix.get(repo, ())):]
+            if directory.is_absolute()
+            else directory.parts
+        )
         if any(part == "private" or part.startswith("@") for part in scan_parts):
             continue
         parts = []

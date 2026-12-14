@@ -591,6 +591,71 @@ def test_large_matlab_comment_marker_after_operand_stays_matlab(tmp_path):
     assert _get_extractor(path) is extract_matlab
 
 
+def test_large_m_command_form_string_marker_stays_matlab(tmp_path):
+    from graphify.extract import _SNIFF_BYTES, _get_extractor, extract_matlab
+
+    padding = "% padding\n" * ((_SNIFF_BYTES // 10) + 1)
+    path = tmp_path / "solver.m"
+    path.write_text(
+        "function y = solver(x)\n"
+        + padding
+        + "  disp '#import <X>'\n"
+        + "  disp '@implementation Foo'\n"
+        + "  y = x + 1;\nend\n"
+    )
+    assert _get_extractor(path) is extract_matlab
+
+
+def test_large_m_command_quote_at_chunk_boundary_stays_matlab(tmp_path):
+    from graphify.extract import _OC_KEEP, _SNIFF_BYTES, _get_extractor, extract_matlab
+
+    # The space before the quote is the last consumed byte of a chunk and
+    # the quote is the first held-back byte: whitespace-before-quote state
+    # must survive the chunk boundary.
+    quote_at = _SNIFF_BYTES - _OC_KEEP
+    disp_at = quote_at - 5
+    filler = b"%" + b"a" * (disp_at - 2) + b"\n"
+    assert len(filler) == disp_at
+    path = tmp_path / "solver.m"
+    path.write_bytes(filler + b"disp '#import <X>'\ny = x + 1;\nend\n")
+    assert _get_extractor(path) is extract_matlab
+
+
+def test_large_m_transpose_then_genuine_marker_is_objc(tmp_path):
+    from graphify.extract import _SNIFF_BYTES, _get_extractor, extract_matlab, extract_objc
+
+    padding = "% padding\n" * ((_SNIFF_BYTES // 10) + 1)
+    path = tmp_path / "Foo.m"
+    path.write_text(
+        "function y = solver(x)\n"
+        + padding
+        + "  y = x'; % see notes\n"
+        + "@implementation Foo\n- (void)bar {}\n@end\n"
+    )
+    assert _get_extractor(path) is extract_objc
+    assert _get_extractor(path) is not extract_matlab
+
+
+@pytest.mark.parametrize(
+    ("source", "is_objc"),
+    [
+        # Transpose (no space before '), then a marker in code on the line.
+        ("x = a'; disp @implementation Foo\n@end\n", True),
+        ("y = x' @implementation Foo\n@end\n", True),
+        # Command-form strings after a transpose line stay MATLAB strings.
+        ("x = a';\ndisp '@implementation Foo'\n", False),
+        ("disp '#import <X>'\n", False),
+    ],
+)
+def test_m_transpose_and_command_form_variants(tmp_path, source, is_objc):
+    from graphify.extract import _get_extractor, extract_matlab, extract_objc
+
+    path = tmp_path / "main.m"
+    path.write_text(source)
+    expected = extract_objc if is_objc else extract_matlab
+    assert _get_extractor(path) is expected
+
+
 @pytest.mark.parametrize("bad_metadata", ["bad", ["bad"]])
 def test_non_dict_metadata_does_not_crash_stub_rewiring(bad_metadata):
     from graphify.extract import _rewire_unique_stub_nodes
