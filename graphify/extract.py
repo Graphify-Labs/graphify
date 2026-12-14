@@ -9070,11 +9070,15 @@ def _resolve_php_member_calls(
         # Up through nested closures to the method. `self::`/`parent::` keep the
         # class unless a closure's scope is rebound; `static::` and `$this` follow
         # the bound object, so any rebinding loses them. A closure that is, or
-        # sits in, something `static` has no `$this`.
+        # sits in, something `static` has no `$this`. In a trait every one of
+        # them names the class that uses the trait, which may override the
+        # trait's method, so a closure there resolves nothing.
         seen: set[str] = set()
         while caller in closure_scopes and caller not in seen:
             seen.add(caller)
             scope = closure_scopes[caller]
+            if scope.get("in_trait"):
+                return None
             rebound = scope.get("rebound")
             if rebound == "scope" or (rebound and receiver in ("static", "this")):
                 return None

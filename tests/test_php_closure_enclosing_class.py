@@ -142,6 +142,37 @@ def test_a_rebound_closure_resolves_only_what_keeps_its_class(
     assert _calls(tmp_path, {"src/Child.php": child, "src/Base.php": _BASE, "src/Other.php": _OTHER}) == expected
 
 
+@pytest.mark.parametrize(("body", "expected"), [
+    # Stored in a variable first, then rebound later in the same method.
+    ("$fn = fn () => $this->boot(); $fn->bindTo($other);", []),
+    ("$fn = function () { return parent::boot(); }; $fn->call($other);", []),
+    ("$fn = fn () => parent::boot(); Str::macro('shout', $fn);", []),
+    ("$fn = fn () => parent::boot(); $bound = \\Closure::bind($fn, $other, Other::class);", []),
+    # ...rebound to a new object only, or not rebound at all: `parent::` still links.
+    ("$fn = fn () => parent::boot(); $bound = \\Closure::bind($fn, $other);", _BOOT),
+    ("$fn = fn () => parent::boot(); $fn();", _BOOT),
+])
+def test_a_closure_stored_in_a_variable_is_rebound_through_it(
+    tmp_path: Path, body: str, expected: list,
+):
+    child = _child(f"    public function run(): void {{ {body} }}\n")
+    assert _calls(tmp_path, {"src/Child.php": child, "src/Base.php": _BASE, "src/Other.php": _OTHER}) == expected
+
+
+def test_a_closure_in_a_trait_resolves_nothing(tmp_path: Path):
+    # In a trait, `self::`, `static::` and `$this` name the class using it, which
+    # may override the trait's method (Greeter::shout() here), so no closure edge.
+    greets = ("<?php\nnamespace App;\n\ntrait Greets\n{\n"
+              "    public function viaSelf(): string { return (fn () => self::shout())(); }\n"
+              "    public function viaStatic(): string { return (fn () => static::shout())(); }\n"
+              "    public function viaParent(): void { (function () { parent::boot(); })(); }\n"
+              "    public static function shout(): string { return 'T'; }\n}\n")
+    greeter = ("<?php\nnamespace App;\n\nfinal class Greeter extends Base\n{\n    use Greets;\n"
+               "    public static function shout(): string { return 'G'; }\n}\n")
+    calls = _calls(tmp_path, {"src/Greets.php": greets, "src/Greeter.php": greeter, "src/Base.php": _BASE})
+    assert [c for c in calls if c[1].startswith("{closure")] == []
+
+
 @pytest.mark.parametrize("source", [
     "<?php\nnamespace App;\n\n$top = fn () => self::helper(1);\n",
     "<?php\nnamespace App;\n\nfunction run() { return (fn () => self::helper(1))(); }\n",

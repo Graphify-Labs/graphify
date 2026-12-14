@@ -9579,22 +9579,14 @@ _PHP_LANGUAGE_CONSTRUCTS = frozenset({
     "array", "die", "empty", "eval", "exit", "isset", "list", "unset",
 })
 
-def _php_closure_rebinding(closure_node, src: bytes) -> str | None:
-    """How a closure handed straight to a call is rebound (#6080), or None.
+_PHP_CALLABLE_TYPES = ("method_declaration", "function_definition", "anonymous_function", "arrow_function")
 
-    ``"this"``: only its object changes, so ``$this`` and ``static::`` are no
-    longer the enclosing class's while ``self::`` and ``parent::`` still are.
-    That is ``(fn)->bindTo($obj)`` and ``Closure::bind(fn, $obj)``, whose scope
-    argument defaults to keeping the current class.
 
-    ``"scope"``: its class scope may change too, so none of them is known:
-    ``bindTo``/``Closure::bind`` given a scope, ``(fn)->call($obj)`` (which runs
-    it in ``$obj``'s class), and any ``macro(...)`` call. Laravel's
-    ``Macroable::macro`` binds the closure to the macro's class, and it can be
-    called statically or on an instance whose class is usually outside the
-    corpus, so every call named ``macro`` counts and fails closed.
-    """
-    child, parent = closure_node, closure_node.parent
+def _php_rebinding_use(value_node, src: bytes) -> str | None:
+    """How the call a closure value (the closure itself, or a variable holding
+    it) is handed to rebinds it: ``"this"``, ``"scope"`` or None. See
+    ``_php_closure_rebinding``."""
+    child, parent = value_node, value_node.parent
     while parent is not None and parent.type == "parenthesized_expression":
         child, parent = parent, parent.parent
     if parent is None:
@@ -9624,9 +9616,55 @@ def _php_closure_rebinding(closure_node, src: bytes) -> str | None:
     if name == "macro":
         return "scope"
     scope = call.child_by_field_name("scope") if call.type == "scoped_call_expression" else None
-    if name == "bind" and scope is not None and _read_text(scope, src).lstrip("\\").lower() == "closure":
+    first = next((c for c in parent.parent.named_children if c.type == "argument"), None)
+    if (name == "bind" and scope is not None and first is not None and first.id == parent.id
+            and _read_text(scope, src).lstrip("\\").lower() == "closure"):
         return "scope" if argc(call) >= 3 else "this"
     return None
+
+
+def _php_closure_rebinding(closure_node, src: bytes) -> str | None:
+    """How a closure is rebound before it runs (#6080), or None.
+
+    ``"this"``: only its object changes, so ``$this`` and ``static::`` are no
+    longer the enclosing class's while ``self::`` and ``parent::`` still are.
+    That is ``(fn)->bindTo($obj)`` and ``Closure::bind(fn, $obj)``, whose scope
+    argument defaults to keeping the current class.
+
+    ``"scope"``: its class scope may change too, so none of them is known:
+    ``bindTo``/``Closure::bind`` given a scope, ``(fn)->call($obj)`` (which runs
+    it in ``$obj``'s class), and any ``macro(...)`` call. Laravel's
+    ``Macroable::macro`` binds the closure to the macro's class, and it can be
+    called statically or on an instance whose class is usually outside the
+    corpus, so every call named ``macro`` counts and fails closed.
+
+    The closure may be handed over directly, or stored in a variable first
+    (``$fn = function () {...}; $fn->bindTo($obj)``): every use of that
+    variable in the same callable counts, and the strongest rebinding wins.
+    """
+    kind = _php_rebinding_use(closure_node, src)
+    child, parent = closure_node, closure_node.parent
+    while parent is not None and parent.type == "parenthesized_expression":
+        child, parent = parent, parent.parent
+    if kind == "scope" or parent is None or parent.type != "assignment_expression":
+        return kind
+    left, right = parent.child_by_field_name("left"), parent.child_by_field_name("right")
+    if left is None or left.type != "variable_name" or right is None or right.id != child.id:
+        return kind
+    variable = _read_text(left, src)
+    body = parent.parent
+    while body is not None and body.type not in _PHP_CALLABLE_TYPES and body.type != "program":
+        body = body.parent
+    pending = [body] if body is not None else []
+    while pending:
+        node = pending.pop()
+        if node.type == "variable_name" and node.id != left.id and _read_text(node, src) == variable:
+            use = _php_rebinding_use(node, src)
+            if use == "scope":
+                return use
+            kind = kind or use
+        pending.extend(node.children)
+    return kind
 
 
 def _php_get_route_name(closure_node, src: bytes) -> str | None:
@@ -9977,7 +10015,7 @@ def _extract_generic(
     # PHP only: the callable each closure is declared in (#6080), and the stack
     # of callables whose bodies are being walked for nested closures.
     php_closure_scopes: dict[str, dict] = {}
-    php_callable_stack: list[tuple[str, bool]] = []  # (callable id, has no `$this`)
+    php_callable_stack: list[tuple[str, bool, bool]] = []  # (id, has no `$this`, in a trait)
     pending_listen_edges: list[tuple[str, str, int]] = []
 
     # tree-sitter-swift parses both `class Foo` and `extension Foo` as
@@ -12408,11 +12446,12 @@ def _extract_generic(
                 # are the enclosing method's class (#6080): record which callable
                 # it sits in, whether it has a `$this` at all (not when it or the
                 # callable around it is `static`), and how it is rebound.
-                parent_nid, parent_no_this = php_callable_stack[-1]
+                parent_nid, parent_no_this, parent_in_trait = php_callable_stack[-1]
                 php_closure_scopes[func_nid] = {
                     "parent": parent_nid,
                     "no_this": parent_no_this or any(
                         c.type == "static_modifier" for c in node.children),
+                    "in_trait": parent_in_trait,
                     "rebound": _php_closure_rebinding(node, source),
                 }
             if config.ts_module == "tree_sitter_cpp" and (parent_class_nid or "::" in func_name):
@@ -12864,10 +12903,17 @@ def _extract_generic(
                     # body node itself so `walk()` visits its children.
                     if func_nid in php_closure_scopes:
                         no_this = php_closure_scopes[func_nid]["no_this"]
+                        in_trait = php_closure_scopes[func_nid]["in_trait"]
                     else:  # a plain function, or a static method, has no `$this`
                         no_this = t != "method_declaration" or any(
                             c.type == "static_modifier" for c in node.children)
-                    php_callable_stack.append((func_nid, no_this))
+                        owner = node.parent
+                        while owner is not None and owner.type not in (
+                                "class_declaration", "trait_declaration", "interface_declaration",
+                                "enum_declaration", "anonymous_class", "program"):
+                            owner = owner.parent
+                        in_trait = owner is not None and owner.type == "trait_declaration"
+                    php_callable_stack.append((func_nid, no_this, in_trait))
                     try:
                         walk(body, parent_class_nid=parent_class_nid)
                     finally:
@@ -15944,7 +15990,8 @@ def _extract_generic(
                 own, parent = php_node_ref(closure_nid), php_node_ref(scope["parent"])
                 if own and parent:
                     php_closures.append({"closure": own, "parent": parent,
-                                         "no_this": scope["no_this"], "rebound": scope["rebound"]})
+                                         "no_this": scope["no_this"], "in_trait": scope["in_trait"],
+                                         "rebound": scope["rebound"]})
             if php_closures:
                 result["php_closure_scopes"] = {"path": str_path, "closures": php_closures}
     if config.ts_module == "tree_sitter_swift":
