@@ -12829,6 +12829,98 @@ _CPP_HEADER_MARKERS = (
 )
 
 
+# Lexer states for _objc_marker_scan. The file is either MATLAB or ObjC, so
+# both lexers run in one pass and a marker counts only in CODE state.
+_OC_CODE, _OC_SQ, _OC_DQ, _OC_ML_LINE, _OC_ML_BLOCK, _OC_C_LINE, _OC_C_BLOCK = range(7)
+# A `'` opens a MATLAB string only after an operator/opening delimiter (or at
+# line start / right after a closing quote); after an operand it is the
+# transpose operator and code continues. `@`/`#` inside strings/comments in
+# either dialect therefore never reach the marker check.
+_OC_SQ_PREV = frozenset(b"=(:,[{;!&|+-*/%<>~^")
+_OC_KEEP = max(len(m) for m in _OBJC_HEADER_MARKERS)
+
+
+def _objc_marker_scan(
+    buf: bytes, state: int, prev_sig: int, final: bool
+) -> tuple[bool, int, int, int]:
+    """Scan ``buf`` for an ObjC marker in code position.
+
+    Returns (found, state, prev_sig, consumed). Unless ``final``, the last
+    _OC_KEEP bytes stay unconsumed so a marker or two-byte delimiter split
+    across a chunk boundary is seen whole on the next chunk. Bounded: callers
+    feed fixed-size chunks, so memory is one chunk plus _OC_KEEP bytes.
+    """
+    limit = len(buf) if final else max(0, len(buf) - _OC_KEEP)
+    i = 0
+    while i < limit:
+        c = buf[i]
+        if state == _OC_CODE:
+            if c == 0x25:  # %: MATLAB comment (%{ = block comment)
+                if buf[i + 1 : i + 2] == b"{":
+                    state, i = _OC_ML_BLOCK, i + 2
+                else:
+                    state, i = _OC_ML_LINE, i + 1
+                continue
+            if c == 0x2F:  # /: // line comment, /* block comment, else division
+                nxt = buf[i + 1 : i + 2]
+                if nxt == b"/":
+                    state, i = _OC_C_LINE, i + 2
+                    continue
+                if nxt == b"*":
+                    state, i = _OC_C_BLOCK, i + 2
+                    continue
+            elif c == 0x27:  # '
+                if prev_sig == -1 or prev_sig == 0x27 or prev_sig in _OC_SQ_PREV:
+                    state = _OC_SQ
+            elif c == 0x22:  # "
+                state = _OC_DQ
+            elif c in (0x40, 0x23):  # @, #
+                if any(buf.startswith(m, i) for m in _OBJC_HEADER_MARKERS):
+                    return True, state, c, i
+            if c == 0x0A:
+                prev_sig = -1
+            elif c not in (0x20, 0x09, 0x0D):
+                prev_sig = c
+            i += 1
+        elif state in (_OC_ML_LINE, _OC_C_LINE):
+            j = buf.find(b"\n", i, limit)
+            if j == -1:
+                i = limit
+            else:
+                i = j  # loop consumes the newline and returns to CODE
+                state, prev_sig = _OC_CODE, -1
+        elif state == _OC_ML_BLOCK:
+            j = buf.find(b"%}", i, limit + 1)
+            if j == -1:
+                i = limit
+            else:
+                i, state, prev_sig = j + 2, _OC_CODE, 0x25
+        elif state == _OC_C_BLOCK:
+            j = buf.find(b"*/", i, limit + 1)
+            if j == -1:
+                i = limit
+            else:
+                i, state, prev_sig = j + 2, _OC_CODE, 0x2F
+        elif state == _OC_SQ:  # MATLAB '...' string; '' is an escaped quote
+            if c == 0x27:
+                if buf[i + 1 : i + 2] == b"'":
+                    i += 2
+                    continue
+                state, prev_sig = _OC_CODE, c
+            i += 1
+        else:  # _OC_DQ: ObjC "..." string; \" escapes, "" doubled quote also stays in
+            if c == 0x5C:
+                i += 2
+                continue
+            if c == 0x22:
+                if buf[i + 1 : i + 2] == b'"':
+                    i += 2
+                    continue
+                state, prev_sig = _OC_CODE, c
+            i += 1
+    return False, state, prev_sig, i
+
+
 def _is_objc_source(path: Path) -> bool:
     """Whether a `.m` file is Objective-C rather than MATLAB/Octave (#1702).
 
@@ -12836,33 +12928,34 @@ def _is_objc_source(path: Path) -> bool:
     The suffix map routes `.m` to extract_objc unconditionally, which force-parses
     MATLAB through the Objective-C tree-sitter grammar and emits garbage nodes/edges
     (worse than skipping). A genuine ObjC `.m` always carries an ObjC directive
-    (@implementation/@interface/@import/#import); MATLAB has none of them. Reuses
-    the same marker set as the `.h` sniff. `.mm` is unambiguously Objective-C++
-    and is not sniffed.
+    (@implementation/@interface/@import/#import) in code position; MATLAB has
+    none of them. `.mm` is unambiguously Objective-C++ and is not sniffed.
+
+    The directive may sit anywhere in the file (past a long banner comment,
+    past the 256 KiB head window), so the whole file is streamed in bounded
+    _SNIFF_BYTES chunks through _objc_marker_scan, which only counts a marker
+    in code position: markers inside MATLAB strings/comments (% line, %{ %}
+    block, ''-escaped quotes) or ObjC strings/comments (//, /* */, "...")
+    do not count, in the head window either. Lexer limits: a MATLAB command
+    -form string (``disp '...'``) follows transpose handling, an ObjC ``%``
+    modulo operator starts a MATLAB-style line comment for the rest of its
+    line, and ``\\`` is an escape only in double-quoted strings. The `.h`
+    sniff (_is_objc_header) still raw-matches; it is unchanged here.
     """
-    head = _sniff_head(path)
-    if _is_objc_header(path, head):
-        return True
-    if len(head) < _SNIFF_BYTES:
-        return False  # whole file fit in the head window (or was unreadable)
-    # Head window inconclusive: the sole ObjC directive may sit beyond it (past
-    # a long banner comment) and anywhere mid-file, which a head+tail sample
-    # can miss. Stream the remainder in bounded chunks instead of loading the
-    # file: the chosen extractor parses the whole file anyway, so this stays
-    # linear IO, and small files (the common case) never reach here.
-    overlap = max(len(m) for m in _OBJC_HEADER_MARKERS) - 1
-    tail = head[-overlap:]
+    state, prev_sig, pending = _OC_CODE, -1, b""
     try:
         with open(path, "rb") as fh:
-            fh.seek(_SNIFF_BYTES)
             while chunk := fh.read(_SNIFF_BYTES):
-                window = tail + chunk
-                if any(marker in window for marker in _OBJC_HEADER_MARKERS):
+                found, state, prev_sig, consumed = _objc_marker_scan(
+                    pending + chunk, state, prev_sig, final=False
+                )
+                if found:
                     return True
-                tail = window[-overlap:]
+                pending = (pending + chunk)[consumed:]
+            found, _, _, _ = _objc_marker_scan(pending, state, prev_sig, final=True)
+            return found
     except OSError:
         return False
-    return False
 
 
 def _is_cpp_header(path: Path, head: bytes | None = None) -> bool:

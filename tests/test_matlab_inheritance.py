@@ -178,6 +178,42 @@ def test_sibling_files_differing_only_in_suffix_case_are_ambiguous():
 
 
 @pytest.mark.parametrize(
+    ("child_path", "base_path"),
+    [
+        ("src/Child.m", "./src/Base.m"),
+        ("src/Child.m", "src//Base.m"),
+        ("./src//Child.m", "./src//Base.m"),
+        ("./src/Child.m", "./src/@Base/Base.m"),
+        ("src\\Child.m", "src\\Base.m"),
+    ],
+)
+def test_sibling_lookup_normalizes_stored_source_paths(child_path, base_path):
+    child = _class(child_path, "Child", bases=("Base",))
+    base = _class(base_path, "Base")
+    edges = _matlab_inheritance_edges(child + base)
+    assert [(edge["source"], edge["target"]) for edge in edges] == [
+        (child[1]["id"], base[1]["id"])
+    ]
+
+
+def test_absolute_sibling_paths_normalize_without_merging_relative_paths():
+    child = _class("/src/Child.m", "Child", bases=("Base",))
+    base = _class("/src//Base.m", "Base")
+    edges = _matlab_inheritance_edges(child + base)
+    assert [(edge["source"], edge["target"]) for edge in edges] == [
+        (child[1]["id"], base[1]["id"])
+    ]
+    relative_base = _class("src/Base.m", "Base")
+    assert _matlab_inheritance_edges(child + relative_base) == []
+
+
+def test_mixed_spelling_duplicate_siblings_stay_ambiguous():
+    child = _class("src/Child.m", "Child", bases=("Base",))
+    bases = _class("src/Base.m", "Base") + _class("./src/Base.m", "Base")
+    assert _matlab_inheritance_edges(child + bases) == []
+
+
+@pytest.mark.parametrize(
     ("base_paths", "namespace", "written"),
     [
         (("src/Base.m", "src/@Base/Base.m"), "", "Base"),

@@ -194,6 +194,27 @@ end
     assert call_sites(result) == [("run", "helper", "L4")]
 
 
+def test_plain_caller_resolves_to_plain_helper_despite_unrelated_method(tmp_path):
+    result = extract_source(tmp_path, """classdef C
+ methods
+  function run(obj)
+   helper();
+  end
+  function helper(obj)
+  end
+ end
+end
+function caller()
+ helper();
+end
+function helper()
+end
+""", "C.m")
+    # run() resolves to C's own method (suppressed); caller() is outside
+    # C, so its helper() resolves to the plain file function.
+    assert call_sites(result) == [("caller", "helper", "L11")]
+
+
 def test_repeated_call_sites_remain_distinct(tmp_path):
     result = extract_source(tmp_path, "function main()\n helper();\n helper();\nend\nfunction helper()\nend\n")
     assert call_sites(result) == [("main", "helper", "L2"), ("main", "helper", "L3")]
@@ -472,6 +493,63 @@ def test_large_m_with_late_objc_marker_is_not_matlab(tmp_path):
     )
     assert _get_extractor(path) is extract_objc
     assert _get_extractor(path) is not extract_matlab
+
+
+def test_m_marker_only_in_string_or_comment_stays_matlab(tmp_path):
+    # Head window too: markers in a MATLAB string/comment are not ObjC code.
+    from graphify.extract import _get_extractor, extract_matlab
+
+    for name, source in (
+        ("a.m", "s = '#import \"Foo.h\" @implementation Foo';\n"),
+        ("b.m", "% #import @implementation Foo\nx = 1;\n"),
+        ("c.m", "%{\n#import @implementation Foo\n%}\nx = 1;\n"),
+    ):
+        path = tmp_path / name
+        path.write_text(source)
+        assert _get_extractor(path) is extract_matlab, name
+
+
+def test_large_m_marker_only_in_late_string_stays_matlab(tmp_path):
+    from graphify.extract import _SNIFF_BYTES, _get_extractor, extract_matlab
+
+    padding = "% padding\n" * ((_SNIFF_BYTES // 10) + 1)
+    path = tmp_path / "solver.m"
+    path.write_text(
+        "function y = solver(x)\n"
+        + padding
+        + "  s = '#import \"Foo.h\" @implementation Foo';\n"
+        + "  t = 'don''t #import';\n"
+        + '  u = "see @interface";\n'
+        + "  y = x + 1;\nend\n"
+    )
+    assert _get_extractor(path) is extract_matlab
+
+
+def test_large_m_marker_only_in_late_comment_stays_matlab(tmp_path):
+    from graphify.extract import _SNIFF_BYTES, _get_extractor, extract_matlab
+
+    padding = "% padding\n" * ((_SNIFF_BYTES // 10) + 1)
+    path = tmp_path / "solver.m"
+    path.write_text(
+        "function y = solver(x)\n"
+        + padding
+        + "  % #import @implementation Foo\n"
+        + "%{\n#import @interface Foo\n%}\n"
+        + "  y = x + 1;\nend\n"
+    )
+    assert _get_extractor(path) is extract_matlab
+
+
+def test_large_m_marker_split_across_chunk_boundary_is_objc(tmp_path):
+    from graphify.extract import _SNIFF_BYTES, _get_extractor, extract_objc
+
+    # Marker starts 3 bytes before the 256 KiB chunk boundary: #im|port...
+    offset = _SNIFF_BYTES - 3
+    filler = b"%" + b"a" * (offset - 2) + b"\n"
+    assert len(filler) == offset
+    path = tmp_path / "Foo.m"
+    path.write_bytes(filler + b'#import "Foo.h"\n@implementation Foo\n@end\n')
+    assert _get_extractor(path) is extract_objc
 
 
 def test_large_genuine_matlab_m_stays_matlab(tmp_path):

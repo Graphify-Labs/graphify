@@ -1437,6 +1437,18 @@ def _matlab_inheritance_edges(nodes: list[dict]) -> list[dict]:
     read-only; callers own final-ID remapping and inheritance refreshes.
     """
     identifier = re.compile(r"[A-Za-z][A-Za-z0-9_]*\Z")
+
+    def _matlab_source_path(source: str) -> str:
+        # Lexical only (no root, no filesystem): apply the refresh path's
+        # separator normalization (_norm_source_file) plus normpath so "./",
+        # "//" and ".." spellings share one key at index-build and lookup.
+        # Absolute stays absolute; normpath keeps a leading "//", which the
+        # Path-rebuilt sibling lookup never produces, so collapse it too.
+        normalized = os.path.normpath(source.replace("\\", "/"))
+        while normalized.startswith("//"):
+            normalized = normalized[1:]
+        return normalized
+
     files: dict[tuple[str | None, str], list[dict]] = {}
     classes: dict[tuple[str | None, str], list[dict]] = {}
     for node in nodes:
@@ -1447,7 +1459,7 @@ def _matlab_inheritance_edges(nodes: list[dict]) -> list[dict]:
         repo = node.get("repo")
         if not isinstance(source, str) or not source or not (repo is None or isinstance(repo, str)):
             continue
-        key = (repo, source)
+        key = (repo, _matlab_source_path(source))
         if metadata.get("kind") == "matlab_file":
             files.setdefault(key, []).append(node)
         elif metadata.get("kind") == "matlab_class":
@@ -1535,7 +1547,9 @@ def _matlab_inheritance_edges(nodes: list[dict]) -> list[dict]:
                     sibling
                     for folder in ("", f"@{name}")
                     for suffix in (".m", ".M")
-                    if (sibling := (repo, str(directory / folder / (name + suffix)))) in sibling_dirs
+                    if (sibling := (repo, _matlab_source_path(
+                        str(directory / folder / (name + suffix))
+                    ))) in sibling_dirs
                 ]
             else:
                 continue

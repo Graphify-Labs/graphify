@@ -296,16 +296,23 @@ def _analyze_lexical_calls(
             return None
         return target
 
+    def resolves_to_enclosing_class(scope: _Scope, name: str) -> bool:
+        """True if `name` is caller's enclosing class or one of its methods."""
+        current: _Scope | None = scope
+        while current is not None and current.kind != "file":
+            if current.kind == "class":
+                return current.name == name or any(
+                    child.kind == "method" and child.name == name
+                    for child in current.children
+                )
+            current = current.owner
+        return False
+
     call_facts = []
-    excluded_callable_names = {
-        scope.name for scope in scopes if scope.kind in {"class", "method"} and scope.name
-    }
     for caller, sites in calls_by_scope:
         if not caller.valid or caller_is_unsafe(caller):
             continue
         for name, syntax in sites:
-            if name in excluded_callable_names:
-                continue
             if any(name in ancestor.bindings for ancestor in callable_ancestors(caller)):
                 continue
             target = None
@@ -318,6 +325,11 @@ def _analyze_lexical_calls(
                         target = declarations[0]
                     break
             if not found_nearest:
+                # Lexical tiers stop at the enclosing class; a same-class
+                # method/constructor shadows a same-named file function,
+                # but unrelated classes' methods do not.
+                if resolves_to_enclosing_class(caller, name):
+                    continue
                 target = file_target(name)
             if target is not None and target.valid:
                 call_facts.append((caller, target, syntax))
