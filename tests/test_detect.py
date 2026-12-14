@@ -3679,6 +3679,64 @@ def test_crlf_notebook_sidecar_does_not_churn(tmp_path):
     assert Path(sidecar).stat().st_mtime_ns == before
 
 
+def test_legacy_notebook_null_input(tmp_path):
+    import json
+    source = tmp_path / "legacy.ipynb"
+    cells = [{"cell_type": "code", "input": None}, {"cell_type": "markdown", "source": "keep"}]
+    notebook = {"nbformat": 3, "worksheets": [{"cells": cells}]}
+    source.write_text(json.dumps(notebook))
+    assert detect_mod.ipynb_to_markdown(source) == "keep"
+    cells.pop()
+    source.write_text(json.dumps(notebook))
+    assert detect_mod.ipynb_to_markdown(source) == ""
+    del cells[0]["input"]
+    source.write_text(json.dumps(notebook))
+    assert detect_mod.ipynb_to_markdown(source) is None
+
+
+@pytest.mark.parametrize("failure", ["mkdir", "temporary", "fdopen", "write", "replace"])
+def test_notebook_output_failure_is_local(tmp_path, monkeypatch, failure):
+    import os
+    import tempfile
+
+    source = tmp_path / "report.ipynb"
+    other = tmp_path / "other.md"
+    other.write_text("# Keep")
+    source.write_text(_minimal_ipynb([{"cell_type": "markdown", "source": "before"}]))
+    prior = detect_mod.convert_notebook_file(source, tmp_path / "graphify-out" / "converted")
+    before = prior.read_bytes()
+    source.write_text(_minimal_ipynb([{"cell_type": "markdown", "source": "after"}]))
+
+    def fail(*args, **kwargs):
+        raise OSError("synthetic output failure")
+
+    mkdir, fdopen, replace, mkstemp = Path.mkdir, os.fdopen, os.replace, tempfile.mkstemp
+    if failure == "mkdir":
+        monkeypatch.setattr(Path, "mkdir", lambda p, *a, **kw:
+                            fail() if p == prior.parent else mkdir(p, *a, **kw))
+    elif failure == "temporary":
+        monkeypatch.setattr(tempfile, "mkstemp", lambda *a, **kw:
+                            fail() if kw.get("prefix") == ".notebook-" else mkstemp(*a, **kw))
+    elif failure in ("fdopen", "write"):
+        def open_output(fd, mode="r", **kwargs):
+            if mode == "w" and failure == "fdopen":
+                fail()
+            result = fdopen(fd, mode, **kwargs)
+            if mode == "w":
+                result.write = fail
+            return result
+        monkeypatch.setattr(os, "fdopen", open_output)
+    else:
+        monkeypatch.setattr(os, "replace", lambda src, dst:
+                            fail() if Path(dst).name == prior.name else replace(src, dst))
+    result = detect(tmp_path)
+    assert str(other) in result["files"]["document"]
+    assert str(source) + " [notebook conversion failed]" in result["skipped_sensitive"]
+    assert not result.get("retired_notebooks")
+    assert prior.read_bytes() == before
+    assert not list(prior.parent.glob(".notebook-*.tmp"))
+
+
 def test_mixed_and_legacy_notebook_cells(tmp_path):
     import json
     source = tmp_path / "report.ipynb"

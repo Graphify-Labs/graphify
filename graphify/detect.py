@@ -1077,7 +1077,9 @@ def ipynb_to_markdown(path: Path) -> str | None:
                 unsupported = True
                 continue
             raw_src = cell.get("source", cell.get("input") if ct == "code" else None)
-            if raw_src is None and "source" in cell:
+            if raw_src is None and ("source" in cell or (
+                ct == "code" and nb.get("nbformat") == 3 and "input" in cell
+            )):
                 continue
             if isinstance(raw_src, list):
                 if not all(isinstance(part, str) for part in raw_src):
@@ -1130,9 +1132,10 @@ def convert_notebook_file(path: Path, out_dir: Path, root: "Path | None" = None,
 
     # The configured output directory is trusted (it may intentionally be a
     # symlink), but a corpus-provided sidecar must never redirect a write.
-    import tempfile
     try:
         out_path = _notebook_sidecar_path(path, out_dir, root=root, peer_cache=peer_cache)
+        if out_path.is_symlink():
+            return None
     except (OSError, UnicodeEncodeError):
         # If sibling enumeration is denied or races with removal, do not guess
         # a name that could overwrite another notebook's converted content.
@@ -1141,16 +1144,25 @@ def convert_notebook_file(path: Path, out_dir: Path, root: "Path | None" = None,
         # refuse this notebook so detect() reports it and continues the scan.
         # Lossy replacement could alias distinct source names.
         return None
-    if out_path.is_symlink():
-        return None
     if not text:
         # Retire the generated document logically. Never unlink a file based
         # solely on its name, and never retire on a failed source read.
         if empty_notebooks is not None:
             empty_notebooks[str(path)] = str(out_path)
         return None
-    out_dir.mkdir(parents=True, exist_ok=True)
     payload = f"<!-- converted from {unicodedata.normalize('NFC', path.name)} -->\n\n{text}"
+    try:
+        return _write_notebook_sidecar(out_path, payload)
+    except OSError:
+        # A full or read-only cache must not abort the rest of the scan.
+        return None
+
+
+def _write_notebook_sidecar(out_path: Path, payload: str) -> Path | None:
+    import tempfile
+
+    out_dir = out_path.parent
+    out_dir.mkdir(parents=True, exist_ok=True)
     fd = None
     try:
         flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
@@ -1171,11 +1183,16 @@ def convert_notebook_file(path: Path, out_dir: Path, root: "Path | None" = None,
     fd, temporary = tempfile.mkstemp(prefix=".notebook-", suffix=".tmp", dir=_os_path(out_dir))
     try:
         with os.fdopen(fd, "w", encoding="utf-8", newline="") as f:
+            fd = None
             f.write(payload)
         os.replace(temporary, _os_path(out_path))
-    finally:
-        if os.path.exists(temporary):
-            os.unlink(temporary)
+    except BaseException:
+        try:
+            if fd is not None:
+                os.close(fd)
+        finally:
+            Path(temporary).unlink(missing_ok=True)
+        raise
     return out_path
 
 

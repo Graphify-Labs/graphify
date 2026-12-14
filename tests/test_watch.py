@@ -179,6 +179,7 @@ def test_watch_notebook_prior_read_failure_retries(tmp_path, monkeypatch):
 
 @pytest.mark.parametrize("mode", ["full", "explicit", "manifest"])
 def test_watch_notebook_peer_removal(tmp_path, mode):
+    from graphify.detect import _notebook_sidecar_path
     from graphify.watch import _rebuild_code
 
     (tmp_path / "app.py").write_text("def keep_me(): pass\n")
@@ -190,15 +191,22 @@ def test_watch_notebook_peer_removal(tmp_path, mode):
     peer.write_text('{"cells":[{"cell_type":"markdown","source":"Second"}]}')
     assert _rebuild_code(tmp_path, acquire_lock=False)
     out = tmp_path / "graphify-out"
-    old = {p.name for p in (out / "converted").glob("*.md")}
+    converted = out / "converted"
+    old = {p.name for p in converted.glob("*.md")}
     assert len(old) == 2
+    graph = out / "graph.json"
+    assert old <= {n["label"] for n in json.loads(graph.read_text(encoding="utf-8"))["nodes"]}
     peer.unlink()
     assert _rebuild_code(tmp_path, acquire_lock=False, incremental=mode == "manifest",
                          changed_paths=[peer] if mode == "explicit" else None)
-    new, = {p.name for p in (out / "converted").glob("*.md")} - old
-    labels = {n["label"] for n in json.loads((out / "graph.json").read_text(encoding="utf-8"))["nodes"]}
+    # Without a canonical peer the survivor returns to its single-file key.
+    # Cache files may remain on disk. The graph must drop both old names.
+    current = _notebook_sidecar_path(survivor, converted, root=tmp_path)
+    assert current.name not in old
+    assert "First" in current.read_text(encoding="utf-8")
+    labels = {n["label"] for n in json.loads(graph.read_text(encoding="utf-8"))["nodes"]}
     assert not old.intersection(labels)
-    assert new in labels
+    assert current.name in labels
     assert "keep_me()" in labels
 
 
