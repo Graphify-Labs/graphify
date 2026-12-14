@@ -176,7 +176,7 @@ Path('graphify-out/.graphify_semantic.json').write_text(json.dumps({'nodes':[],'
 "
 ```
 
-In Step B2, use the Agent tool to start one general-purpose subagent per uncached chunk in a single message. Each subagent writes a separate chunk file, so the chunks can run in parallel and Step B3 can merge the results.
+Use the dispatch tool described in Step B2 to start one subagent per uncached chunk in a single message. Each subagent writes a separate chunk file, so the chunks can run in parallel and Step B3 can merge the results.
 
 Before dispatching subagents, print a timing estimate:
 - Load `total_words` and file counts from `graphify-out/.graphify_detect.json`
