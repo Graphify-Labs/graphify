@@ -759,24 +759,17 @@ def cmd_tests(graph: TerseGraph, name: str, out, err) -> int:
     node = _resolve_one(graph, name, out, err)
     if isinstance(node, int):
         return node
-    target_ids = {str(node["id"])}
     rows: list[tuple[str, int | None, str]] = []
     seen: set[tuple[str, int | None, str]] = set()
-    for e in graph.links:
-        if e.get("relation") not in CALL_RELATIONS:
+    for f, ln, caller_label, caller_id in _caller_rows(graph, str(node["id"])):
+        caller = graph.nodes.get(caller_id, {})
+        caller_file = f or str(caller.get("source_file") or "")
+        if not _is_test_path(caller_file):
             continue
-        if graph.edge_tgt(e) not in target_ids:
-            continue
-        caller = graph.nodes.get(graph.edge_src(e), {})
-        caller_label = str(caller.get("label") or graph.edge_src(e))
-        for f, ln in _edge_sites(e):
-            caller_file = f or str(caller.get("source_file") or "")
-            if not _is_test_path(caller_file):
-                continue
-            key = (caller_file, ln, caller_label)
-            if key not in seen:
-                seen.add(key)
-                rows.append(key)
+        key = (caller_file, ln, caller_label)
+        if key not in seen:
+            seen.add(key)
+            rows.append(key)
     if not rows:
         print(f"no tests found exercising {node.get('label')}", file=out)
         return EXIT_OK
