@@ -7439,10 +7439,15 @@ def _resolve_typescript_member_calls(
     # A property alias requires an exact type binding. Keep named symbol
     # imports distinct from the weaker module-import evidence used elsewhere.
     imported_by_filenode: dict[str, set[str]] = {}
+    module_imports_by_filenode: dict[str, set[str]] = {}
     symbol_imports_by_filenode: dict[str, set[str]] = {}
     for e in all_edges:
         if e.get("relation") in ("imports", "imports_from"):
             imported_by_filenode.setdefault(e.get("source"), set()).add(e.get("target"))
+        if e.get("relation") == "imports_from":
+            source, target = e.get("source"), e.get("target")
+            if isinstance(source, str) and isinstance(target, str):
+                module_imports_by_filenode.setdefault(source, set()).add(target)
         if e.get("relation") == "imports":
             source, target = e.get("source"), e.get("target")
             if isinstance(source, str) and isinstance(target, str):
@@ -7545,8 +7550,8 @@ def _resolve_typescript_member_calls(
         elif not receiver:
             continue
         elif rc.get("_ts_new_receiver"):
-            if rc.get("_js_type_receiver_shadowed"):
-                continue  # a parameter or local of that name, not the class
+            if rc.get("_js_type_receiver_shadowed") or rc.get("_ts_new_namespace_shadowed"):
+                continue  # a parameter, local, or external import shadows the ctor/namespace
             type_name = receiver
             type_qualified = False
         elif receiver[:1].isupper():
@@ -7582,6 +7587,7 @@ def _resolve_typescript_member_calls(
             # default imports, and node_modules is unscanned, so those are npm names.
             # The caller's family stands in for the `lang` tag TS raw_calls do not carry.
             if (property_receiver is None and not type_qualified
+                    and not (rc.get("_ts_new_receiver") and type_name[:1].isupper())
                     and _lang_family(rc.get("source_file")) == "jsts"):
                 _park_unresolved_member_call(
                     node_by_id.get(caller), callee, type_name, "typescript", rc,
@@ -7599,9 +7605,15 @@ def _resolve_typescript_member_calls(
         # `class Child extends Base` need not import what `Base` holds.
         caller_file = file_of_node.get(declaring_nid or caller)
         imported = imported_by_filenode.get(caller_file, set())
+        mod_imported = module_imports_by_filenode.get(caller_file, set())
 
         def _visible(nid: str) -> bool:
             type_file = file_of_node.get(nid)
+            if rc.get("_ts_new_namespace"):
+                return (
+                    (caller_file is not None and caller_file == type_file)
+                    or (type_file is not None and type_file in mod_imported)
+                )
             return (
                 (caller_file is not None and caller_file == type_file)
                 or nid in imported
@@ -10702,13 +10714,26 @@ def _resolve_go_member_calls(
     package_vars_by_file: dict[str, dict[str, str | None]] = {}
     imports_by_file: dict[str, dict[str, str]] = {}
     package_path_by_file: dict[str, str] = {}
+    func_returns_by_pkg: dict[tuple[str, str], tuple[str, str] | None] = {}
     for result in per_file:
         tt = result.get("go_type_table")
         if tt and tt.get("path"):
             package_vars_by_file[tt["path"]] = tt.get("package_vars", {})
             imports_by_file[tt["path"]] = result.get("go_imports") or {}
-            if tt.get("package_path"):
-                package_path_by_file[tt["path"]] = tt["package_path"]
+            pkg_path = tt.get("package_path")
+            if pkg_path:
+                package_path_by_file[tt["path"]] = pkg_path
+                for fname, ret_type in (tt.get("func_returns") or {}).items():
+                    if "." in ret_type:
+                        rpkg, _, rbare = ret_type.rpartition(".")
+                        val = (rpkg, rbare)
+                    else:
+                        val = (pkg_path, ret_type)
+                    key = (pkg_path, fname)
+                    if key not in func_returns_by_pkg:
+                        func_returns_by_pkg[key] = val
+                    elif func_returns_by_pkg[key] != val:
+                        func_returns_by_pkg[key] = None
 
     def _key(label: object) -> str:
         return str(label or "").strip().removeprefix(".").removesuffix("()")
@@ -10818,9 +10843,29 @@ def _resolve_go_member_calls(
                 from_sibling = True
         elif not type_name and not rc.get("receiver_bound"):
             type_name = package_vars_by_file.get(rc.get("source_file", ""), {}).get(receiver)
-        if not type_name or type_name in _LANGUAGE_BUILTIN_GLOBALS:
+        factory_hit: tuple[str, str] | None = None
+        if not type_name and rc.get("_go_receiver_factory"):
+            try:
+                pkg_alias, func_name = rc["_go_receiver_factory"]
+            except (TypeError, ValueError):
+                pkg_alias, func_name = None, ""
+            target_pkg = (
+                imports_by_file.get(rc.get("source_file", ""), {}).get(pkg_alias)
+                if pkg_alias else caller_package
+            )
+            if target_pkg and func_name:
+                factory_hit = func_returns_by_pkg.get((target_pkg, func_name))
+        if factory_hit is not None:
+            ret_pkg, ret_bare = factory_hit
+            if not ret_bare or ret_bare in _LANGUAGE_BUILTIN_GLOBALS:
+                continue
+            type_defs = [
+                nid for nid in type_def_nids.get(_key(ret_bare), [])
+                if ret_pkg in package_paths_by_nid.get(nid, ())
+            ]
+        elif not type_name or type_name in _LANGUAGE_BUILTIN_GLOBALS:
             continue
-        if "." in type_name:
+        elif "." in type_name:
             # `pkg.T`: bind only to the `T` declared at the path this file imports `pkg`
             # from. That is exact import evidence, so it also settles two packages that
             # both declare `T`. No match means stdlib or a module outside this corpus,

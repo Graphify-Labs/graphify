@@ -13910,6 +13910,7 @@ def _extract_generic(
             ts_property_path: list | None = None
             ts_destructured_method = False
             ts_new_receiver = False
+            ts_new_namespace: str | None = None
             ts_destructured_scope = None
             kotlin_qualified_prefix: str | None = None
             kotlin_object_receiver: str | None = None
@@ -14547,8 +14548,10 @@ def _extract_generic(
                                 if ctor is not None and ctor.type == "identifier":
                                     member_receiver = _read_text(ctor, source)
                                 elif ctor is not None and ctor.type == "member_expression":
+                                    ctor_obj = ctor.child_by_field_name("object")
                                     prop = ctor.child_by_field_name("property")
-                                    if prop is not None:
+                                    if ctor_obj is not None and ctor_obj.type == "identifier" and prop is not None:
+                                        ts_new_namespace = _read_text(ctor_obj, source)
                                         member_receiver = _read_text(prop, source)
                                 if member_receiver:
                                     ts_new_receiver = True
@@ -14976,6 +14979,15 @@ def _extract_generic(
                                 rc_entry["_ts_destructured_method"] = True
                             if ts_new_receiver:
                                 rc_entry["_ts_new_receiver"] = True
+                                if ts_new_namespace:
+                                    rc_entry["_ts_new_namespace"] = ts_new_namespace
+                                    if (
+                                        ts_new_namespace in js_external_imports
+                                        or _js_type_receiver_shadowed(
+                                            node, ts_new_namespace, source, js_receiver_bindings,
+                                        )
+                                    ):
+                                        rc_entry["_ts_new_namespace_shadowed"] = True
                         if python_receiver_shadowed is not None and is_member_call:
                             rc_entry["_python_receiver_shadowed"] = python_receiver_shadowed(
                                 node, member_receiver or ""

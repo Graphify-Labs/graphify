@@ -69,3 +69,40 @@ def test_ts_external_new_chained_method_does_not_fabricate_edge(tmp_path):
         "main.ts": "export function run() { return new ExternalBase().ping(); }\n",
     })
     assert calls == []
+
+
+def test_ts_new_this_property_ctor_does_not_bind_top_level_class(tmp_path):
+    calls = _calls(tmp_path, {
+        "base.ts": "export class Base {\n  ping() { return 1; }\n}\n",
+        "main.ts": (
+            'import { Base } from "./base";\n'
+            "export class Runner {\n"
+            "  Base = Base;\n"
+            "  run() { return new this.Base().ping(); }\n"
+            "}\n"
+        ),
+    })
+    assert ("main_runner_run", "base_base_ping", "INFERRED") not in calls
+
+
+def test_ts_new_external_namespace_does_not_bind_local_imported_class(tmp_path):
+    calls = _calls(tmp_path, {
+        "base.ts": "export class Base {\n  ping() { return 1; }\n}\n",
+        "main.ts": (
+            'import { Base } from "./base";\n'
+            'import * as ext from "external-pkg";\n'
+            "export function run() {\n"
+            "  void Base;\n"
+            "  return new ext.Base().ping();\n"
+            "}\n"
+        ),
+    })
+    assert ("main_run", "base_base_ping", "INFERRED") not in calls
+
+
+def test_ts_new_undeclared_uppercase_ctor_is_not_parked(tmp_path):
+    p = tmp_path / "main.ts"
+    p.write_text("export function run() { return new ExternalBase().ping(); }\n", encoding="utf-8")
+    res = extract([p], root=tmp_path, cache_root=tmp_path)
+    run_node = next(n for n in res["nodes"] if n["id"] == "main_run")
+    assert not run_node.get("_unresolved_calls")
