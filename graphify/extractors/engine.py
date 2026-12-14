@@ -14943,6 +14943,9 @@ def _extract_generic(
                         if config.ts_module in (
                             "tree_sitter_javascript", "tree_sitter_typescript",
                         ) and is_member_call:
+                            if self_receiver == "this":
+                                rc_entry["receiver"] = "this"
+                                rc_entry["_ts_this"] = True
                             rc_entry["_js_receiver_shadowed"] = bool(
                                 member_receiver and _js_receiver_binding_scope(
                                     node, member_receiver, source, js_receiver_bindings,
