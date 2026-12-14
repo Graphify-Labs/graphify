@@ -212,6 +212,95 @@ def _go_literal_element_value(element):
     return element
 
 
+def _go_single_factory_return_type(
+    result_node, source: bytes, go_imported_pkgs: dict[str, str],
+) -> str | None:
+    """Return the single non-error return type of a Go function, or None."""
+    if result_node is None:
+        return None
+    type_node = None
+    if result_node.type != "parameter_list":
+        type_node = result_node
+    else:
+        params = [c for c in result_node.children if c.type == "parameter_declaration"]
+        if len(params) == 1:
+            type_node = params[0].child_by_field_name("type") or next(
+                (c for c in params[0].children if c.is_named), None,
+            )
+        elif len(params) == 2:
+            second_type = params[1].child_by_field_name("type") or next(
+                (c for c in params[1].children if c.is_named), None,
+            )
+            if second_type is not None and _read_text(second_type, source) == "error":
+                type_node = params[0].child_by_field_name("type") or next(
+                    (c for c in params[0].children if c.is_named), None,
+                )
+    if type_node is None:
+        return None
+    ret = _go_single_type_name(type_node, source)
+    if not ret:
+        return None
+    if "." in ret:
+        alias, _, bare = ret.partition(".")
+        imp = go_imported_pkgs.get(alias)
+        return f"{imp}.{bare}" if imp else None
+    return ret
+
+
+def _go_call_factory_target(call_node, source: bytes) -> tuple[str | None, str] | None:
+    """Extract ``(pkg_alias_or_None, func_name)`` from a Go call expression."""
+    fn = call_node.child_by_field_name("function")
+    if fn is None:
+        return None
+    if fn.type == "identifier":
+        name = _read_text(fn, source)
+        return (None, name) if name else None
+    if fn.type == "selector_expression":
+        operand = fn.child_by_field_name("operand")
+        field = fn.child_by_field_name("field")
+        if operand is not None and operand.type == "identifier" and field is not None:
+            pkg = _read_text(operand, source)
+            name = _read_text(field, source)
+            if pkg and name:
+                return (pkg, name)
+    return None
+
+
+def _go_inferred_factory_bindings(
+    node, source: bytes,
+) -> dict[str, tuple[str | None, str] | None]:
+    """Bind ``x := pkg.NewFoo()`` / ``x, err := NewFoo()`` to ``(pkg_alias, func_name)``."""
+    t = node.type
+    if t == "short_var_declaration":
+        left, right = node.child_by_field_name("left"), node.child_by_field_name("right")
+        if left is None or right is None:
+            return {}
+        names = [c for c in left.children if c.type == "identifier"]
+        values = [c for c in right.children if c.is_named]
+    elif t == "var_spec":
+        if node.child_by_field_name("type") is not None:
+            return {}
+        names = [c for c in node.children if c.type in ("field_identifier", "identifier")]
+        value = node.child_by_field_name("value")
+        values = [c for c in value.children if c.is_named] if value is not None else []
+    elif t in ("range_clause", "receive_statement") and any(c.type == ":=" for c in node.children):
+        left = node.child_by_field_name("left")
+        return {
+            _read_text(c, source): None
+            for c in (left.named_children if left is not None else ())
+            if c.type == "identifier"
+        }
+    else:
+        return {}
+    if len(values) == 1 and values[0].type == "call_expression" and len(names) in (1, 2):
+        target = _go_call_factory_target(values[0], source)
+        out: dict[str, tuple[str | None, str] | None] = {_read_text(names[0], source): target}
+        if len(names) == 2:
+            out[_read_text(names[1], source)] = None
+        return out
+    return {_read_text(n, source): None for n in names}
+
+
 def _go_inferred_composite_bindings(names, values, source: bytes):
     """Pair same-position declared names with composite-literal values.
 
@@ -685,6 +774,8 @@ def extract_go(path: Path) -> dict:
             return decl_registry.resolve(plain_nid, name, "type", seen_ids)
         return symbol_nid(plain_nid, name, "type")
 
+    func_returns: dict[str, str] = {}
+
     def walk(node) -> None:
         t = node.type
 
@@ -698,6 +789,11 @@ def extract_go(path: Path) -> dict:
                 callable_nids.add(func_nid)
                 add_edge(file_nid, func_nid, "contains", line)
                 emit_go_method_refs(node, func_nid, line)
+                ret_type = _go_single_factory_return_type(
+                    node.child_by_field_name("result"), source, go_imported_pkgs,
+                )
+                if ret_type:
+                    func_returns[func_name] = ret_type
                 body = node.child_by_field_name("body")
                 if body:
                     function_bodies.append(
@@ -972,7 +1068,10 @@ def extract_go(path: Path) -> dict:
     raw_calls: list[dict] = []
 
     def walk_calls(node, caller_nid: str, self_name: str | None,
-                   self_type: str | None, scope_types: dict[str, str | None]) -> None:
+                   self_type: str | None, scope_types: dict[str, str | None],
+                   scope_factories: dict[str, tuple[str | None, str] | None] | None = None) -> None:
+        if scope_factories is None:
+            scope_factories = {}
         if node.type in ("function_declaration", "method_declaration"):
             return
         if node.type in (
@@ -981,8 +1080,14 @@ def extract_go(path: Path) -> dict:
             "communication_case", "default_case", "func_literal",
         ):
             scope_types = scope_types.copy()
+            scope_factories = scope_factories.copy()
             if node.type == "func_literal":
-                scope_types.update(_go_receiver_type_table(node, source))
+                new_types = _go_receiver_type_table(node, source)
+                scope_types.update(new_types)
+                for k, v in new_types.items():
+                    if v is not None:
+                        scope_factories.pop(k, None)
+                scope_factories.update(_go_inferred_factory_bindings(node, source))
             elif (node.type in ("type_case", "default_case") and node.parent is not None
                   and node.parent.type == "type_switch_statement"):
                 # Each clause declares its own alias. A multi-type, nil or default
@@ -995,6 +1100,9 @@ def extract_go(path: Path) -> dict:
                         if name.type == "identifier":
                             binding = _read_text(name, source)
                             scope_types[binding] = None if narrowed == "nil" else narrowed
+                            # The alias is a fresh type-switch variable, so any factory
+                            # binding the outer scope gave this name no longer applies.
+                            scope_factories.pop(binding, None)
         if node.type == "call_expression":
             func_node = node.child_by_field_name("function")
             callee_name: str | None = None
@@ -1003,6 +1111,7 @@ def extract_go(path: Path) -> dict:
             package_receiver: str | None = None
             member_receiver: str | None = None
             member_receiver_type: str | None = None
+            factory_receiver: tuple[str | None, str] | None = None
             field_owner: str | None = None
             import_path: str | None = None
             if func_node:
@@ -1024,6 +1133,8 @@ def extract_go(path: Path) -> dict:
                     elif operand is not None and operand.type == "identifier":
                         member_receiver = receiver_name
                         member_receiver_type = scope_types.get(receiver_name)
+                        if member_receiver_type is None:
+                            factory_receiver = scope_factories.get(receiver_name)
                         if receiver_name not in scope_types and receiver_name in local_type_names:
                             member_receiver_type = receiver_name
                     elif operand is not None and operand.type == "composite_literal":
@@ -1033,6 +1144,10 @@ def extract_go(path: Path) -> dict:
                         if type_name:
                             member_receiver = type_name
                             member_receiver_type = type_name
+                    elif operand is not None and operand.type == "call_expression":
+                        factory_receiver = _go_call_factory_target(operand, source)
+                        if factory_receiver is not None:
+                            member_receiver = factory_receiver[1]
                     elif operand is not None and operand.type == "parenthesized_expression":
                         expression = operand
                         while (expression.type == "parenthesized_expression"
@@ -1093,7 +1208,7 @@ def extract_go(path: Path) -> dict:
                             "weight": 1.0,
                         })
                 elif callee_name:
-                    raw_calls.append({
+                    rc_entry = {
                         "caller_nid": caller_nid,
                         "callee": callee_name,
                         "is_member_call": is_member_call,
@@ -1112,7 +1227,10 @@ def extract_go(path: Path) -> dict:
                         "import_path": import_path,
                         "source_file": str_path,
                         "source_location": f"L{node.start_point[0] + 1}",
-                    })
+                    }
+                    if factory_receiver is not None:
+                        rc_entry["_go_receiver_factory"] = list(factory_receiver)
+                    raw_calls.append(rc_entry)
         # A method passed as an argument or stored in a handler table is an
         # indirect call (#1566). Both use the same scoped receiver and field
         # lookup. Never treat a map key as a stored handler.
@@ -1161,11 +1279,16 @@ def extract_go(path: Path) -> dict:
                     "source_location": f"L{arg.start_point[0] + 1}",
                 })
         for child in node.children:
-            walk_calls(child, caller_nid, self_name, self_type, scope_types)
+            walk_calls(child, caller_nid, self_name, self_type, scope_types, scope_factories)
             # A select receive declaration takes effect only after its channel
             # expression. Its element type is unknown to the receiver table.
             if child.type in ("short_var_declaration", "var_spec", "range_clause", "receive_statement"):
-                scope_types.update(_go_receiver_type_table(child, source))
+                new_types = _go_receiver_type_table(child, source)
+                scope_types.update(new_types)
+                for k, v in new_types.items():
+                    if v is not None:
+                        scope_factories.pop(k, None)
+                scope_factories.update(_go_inferred_factory_bindings(child, source))
 
     for caller_nid, body_node, self_name, self_type, scope_types in function_bodies:
         walk_calls(body_node, caller_nid, self_name, self_type, scope_types)
@@ -1184,6 +1307,6 @@ def extract_go(path: Path) -> dict:
         "go_imports": dict(go_imported_pkgs),
         "go_type_table": {
             "path": str_path, "table": type_table, "package_vars": package_types,
-            "package_path": package_path,
+            "package_path": package_path, "func_returns": func_returns,
         },
     }

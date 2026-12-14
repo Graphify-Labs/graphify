@@ -11226,6 +11226,7 @@ def _resolve_go_member_calls(
     package_vars_by_file: dict[str, dict[str, str | None]] = {}
     imports_by_file: dict[str, dict[str, str]] = {}
     package_path_by_file: dict[str, str] = {}
+    func_returns_by_pkg: dict[tuple[str, str], tuple[str, str] | None] = {}
     for result in per_file:
         tt = result.get("go_type_table")
         if tt and tt.get("path"):
@@ -11234,6 +11235,17 @@ def _resolve_go_member_calls(
             pkg_path = tt.get("package_path")
             if pkg_path:
                 package_path_by_file[tt["path"]] = pkg_path
+                for fname, ret_type in (tt.get("func_returns") or {}).items():
+                    if "." in ret_type:
+                        rpkg, _, rbare = ret_type.rpartition(".")
+                        val = (rpkg, rbare)
+                    else:
+                        val = (pkg_path, ret_type)
+                    key = (pkg_path, fname)
+                    if key not in func_returns_by_pkg:
+                        func_returns_by_pkg[key] = val
+                    elif func_returns_by_pkg[key] != val:
+                        func_returns_by_pkg[key] = None
 
     def _key(label: object) -> str:
         return str(label or "").strip().removeprefix(".").removesuffix("()")
@@ -11343,7 +11355,27 @@ def _resolve_go_member_calls(
                 from_sibling = True
         elif not type_name and not rc.get("receiver_bound"):
             type_name = package_vars_by_file.get(rc.get("source_file", ""), {}).get(receiver)
-        if not type_name or type_name in _LANGUAGE_BUILTIN_GLOBALS:
+        factory_hit: tuple[str, str] | None = None
+        if not type_name and rc.get("_go_receiver_factory"):
+            try:
+                pkg_alias, func_name = rc["_go_receiver_factory"]
+            except (TypeError, ValueError):
+                pkg_alias, func_name = None, ""
+            target_pkg = (
+                imports_by_file.get(rc.get("source_file", ""), {}).get(pkg_alias)
+                if pkg_alias else caller_package
+            )
+            if target_pkg and func_name:
+                factory_hit = func_returns_by_pkg.get((target_pkg, func_name))
+        if factory_hit is not None:
+            ret_pkg, ret_bare = factory_hit
+            if not ret_bare or ret_bare in _LANGUAGE_BUILTIN_GLOBALS:
+                continue
+            type_defs = [
+                nid for nid in type_def_nids.get(_key(ret_bare), [])
+                if ret_pkg in package_paths_by_nid.get(nid, ())
+            ]
+        elif not type_name or type_name in _LANGUAGE_BUILTIN_GLOBALS:
             continue
         elif "." in type_name:
             # `pkg.T`: bind only to the `T` declared at the path this file imports `pkg`
