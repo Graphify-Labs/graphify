@@ -136,5 +136,35 @@ def test_css_is_registered_for_extraction_and_detection(tmp_path: Path) -> None:
     assert {".top", ".btn"} <= labels
 
 
+def test_named_css_reexport_keeps_only_the_stylesheet_dependency(tmp_path: Path) -> None:
+    from graphify.analyze import find_import_cycles
+    from graphify.build import build_from_json
+    from graphify.extract import extract
+
+    script = tmp_path / "card.ts"
+    script.write_text(
+        'export { name as styleName } from "./card.css";\nexport const name = "code";\n',
+        encoding="utf-8",
+    )
+    stylesheet = tmp_path / "card.css"
+    stylesheet.write_text(".name {}\n", encoding="utf-8")
+
+    result = extract([script, stylesheet], root=tmp_path, cache_root=tmp_path, parallel=False)
+    dependencies = [
+        edge
+        for edge in result["edges"]
+        if edge["relation"] in {"imports", "imports_from", "re_exports"}
+    ]
+    assert sorted((edge["relation"], edge["source_location"]) for edge in dependencies) == [
+        ("imports_from", "L1"),
+        ("re_exports", "L1"),
+    ]
+    (target,) = {edge["target"] for edge in dependencies}
+    graph = build_from_json(result, root=tmp_path)
+    assert graph.nodes[target]["external"] is True
+    assert graph.nodes[target]["source_file"] == ""
+    assert find_import_cycles(graph) == []
+
+
 def test_escaped_class_names_are_returned_unescaped():
     assert css_selectors(".md\\:flex { a: b }\n.w-1\\/2 { a: b }\n") == [(".md:flex", 1), (".w-1/2", 2)]

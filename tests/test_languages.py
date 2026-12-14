@@ -4890,6 +4890,50 @@ def test_apex_method_extraction():
     assert any("createAccounts" in l for l in labels)
     assert any("deleteOldAccounts" in l for l in labels)
 
+def test_apex_method_return_type_with_comma_dot_or_nesting_is_not_dropped(tmp_path):
+    """A bare `[\\w<>\\[\\]]+` return-type token cannot admit the comma/space in
+    `Map<String, Object>` or the dot in `Database.QueryLocator`, so every such
+    method vanished with no node, no edges, no warning (#3217)."""
+    source = tmp_path / "Repro.cls"
+    source.write_text(
+        "public with sharing class Repro {\n"
+        "    public static String simpleReturn() { return ''; }\n"
+        "    public static Map<String, Object> commaGeneric() { return null; }\n"
+        "    public Database.QueryLocator dottedReturn(Database.BatchableContext bc) { return null; }\n"
+        "    private static List<Map<String, Id>> nestedGeneric() { return null; }\n"
+        "}\n"
+    )
+    labels = {n["label"] for n in extract_apex(source)["nodes"]}
+    assert labels == {
+        "Repro.cls", "Repro",
+        ".simpleReturn()", ".commaGeneric()", ".dottedReturn()", ".nestedGeneric()",
+    }
+
+
+def test_apex_method_return_type_fix_does_not_match_initializers_or_control_flow(tmp_path):
+    """The widened return-type token must stay anchored to a real method
+    signature: a generic local declared with an initializer, or a
+    control-flow line reusing the same `<...>` shape, must not start
+    matching just because the base token now admits dots too."""
+    source = tmp_path / "Repro2.cls"
+    source.write_text(
+        "public with sharing class Repro2 {\n"
+        "    public void run() {\n"
+        "        Map<Id, Repro2> m = new Map<Id, Repro2>();\n"
+        "        if (m != null) {\n"
+        "            for (Id k : m.keySet()) {\n"
+        "                System.debug(k);\n"
+        "            }\n"
+        "        }\n"
+        "        List<String> names = new List<String>();\n"
+        "    }\n"
+        "    public static Map<String, List<Object>> deepGeneric() { return null; }\n"
+        "}\n"
+    )
+    labels = {n["label"] for n in extract_apex(source)["nodes"]}
+    assert labels == {"Repro2.cls", "Repro2", ".run()", ".deepGeneric()"}
+
+
 def test_apex_contains_and_method_relations():
     r = extract_apex(FIXTURES / "sample.cls")
     relations = _relations(r)

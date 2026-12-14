@@ -535,6 +535,129 @@ def test_out_of_scope_nodes_are_dropped_from_merged_result(tmp_path, capsys):
     assert result["uncovered_files"] == []
 
 
+def test_rationale_stub_nodes_are_dropped_from_merged_result(tmp_path, capsys):
+    """#751: the extraction prompt tells the model to store WHY-type prose as a
+    `rationale` attribute on the relevant concept node, not as its own node, but
+    chunked semantic extraction still emits sentence-fragment "rationale" nodes
+    at a high rate. Each stub falls back to a plain counter id
+    (`{stem}_rationale_{n}`) since it has no named entity to derive a
+    label-based id from. The merged result must drop such nodes (and
+    edges/hyperedges touching them), warn once, and record the count — while
+    keeping a `rationale` node whose id does NOT carry that counter shape (a
+    well-labeled, genuinely concept-like rationale node the schema intends)."""
+    from graphify.llm import extract_corpus_parallel
+
+    a = tmp_path / "ADR.md"; a.write_text("# adr\n")
+
+    def rationale_heavy(chunk, **kwargs):
+        return {
+            "nodes": [
+                {"id": "adr_offline_first", "source_file": "ADR.md", "file_type": "concept"},
+                # stub: counter id, sentence-fragment label
+                {
+                    "id": "adr_rationale_14",
+                    "label": "Offline first was chosen because mobile",
+                    "source_file": "ADR.md",
+                    "file_type": "rationale",
+                },
+                {
+                    "id": "adr_rationale_27",
+                    "label": "connectivity in target markets is unreliable",
+                    "source_file": "ADR.md",
+                    "file_type": "rationale",
+                },
+                # kept: rationale file_type, but a genuinely concept-shaped id/label
+                {
+                    "id": "adr_eventual_consistency",
+                    "label": "Eventual Consistency",
+                    "source_file": "ADR.md",
+                    "file_type": "rationale",
+                },
+            ],
+            "edges": [
+                {"source": "adr_rationale_14", "target": "adr_offline_first", "source_file": "ADR.md"},
+                {"source": "adr_eventual_consistency", "target": "adr_offline_first", "source_file": "ADR.md"},
+            ],
+            "hyperedges": [
+                {
+                    "id": "h_bad",
+                    "nodes": ["adr_offline_first", "adr_rationale_14", "adr_rationale_27"],
+                    "source_file": "ADR.md",
+                },
+                {
+                    "id": "h_ok",
+                    "nodes": ["adr_offline_first", "adr_eventual_consistency"],
+                    "source_file": "ADR.md",
+                },
+            ],
+            "input_tokens": 1, "output_tokens": 1,
+        }
+
+    with patch("graphify.llm.extract_files_direct", side_effect=rationale_heavy):
+        result = extract_corpus_parallel(
+            [a], backend="kimi", root=tmp_path,
+            token_budget=None, chunk_size=2, max_concurrency=1,
+        )
+
+    ids = {n["id"] for n in result["nodes"]}
+    assert "adr_rationale_14" not in ids and "adr_rationale_27" not in ids, (
+        f"rationale stub leaked into the merged graph (#751): {ids}"
+    )
+    assert {"adr_offline_first", "adr_eventual_consistency"} <= ids, (
+        f"genuine concept and concept-shaped rationale nodes must be kept: {ids}"
+    )
+    assert result["rationale_stubs_dropped"] == 2
+    assert all(
+        "adr_rationale_14" not in (e.get("source"), e.get("target"))
+        and "adr_rationale_27" not in (e.get("source"), e.get("target"))
+        for e in result["edges"]
+    ), f"edge to dropped stub survived: {result['edges']}"
+    assert any(
+        e["source"] == "adr_eventual_consistency" and e["target"] == "adr_offline_first"
+        for e in result["edges"]
+    )
+    assert [h["id"] for h in result["hyperedges"]] == ["h_ok"]
+    err = capsys.readouterr().err
+    assert "rationale-stub" in err and "2" in err
+
+
+def test_rationale_stub_drop_count_is_zero_when_no_stub_shaped_ids(tmp_path, capsys):
+    """Counter-test: a run with no counter-shaped rationale ids records
+    rationale_stubs_dropped == 0, no warning, and an AST-style rationale id
+    (which legitimately has the same `_rationale_<digits>` shape, since this
+    filter only ever runs on chunked semantic output) is never at risk here
+    because extract_corpus_parallel never receives AST results at all."""
+    from graphify.llm import extract_corpus_parallel
+
+    a = tmp_path / "ADR.md"; a.write_text("# adr\n")
+
+    def clean(chunk, **kwargs):
+        return {
+            "nodes": [
+                {"id": "adr_offline_first", "source_file": "ADR.md", "file_type": "concept"},
+                {
+                    "id": "adr_eventual_consistency",
+                    "label": "Eventual Consistency",
+                    "source_file": "ADR.md",
+                    "file_type": "rationale",
+                },
+            ],
+            "edges": [], "hyperedges": [],
+            "input_tokens": 1, "output_tokens": 1,
+        }
+
+    with patch("graphify.llm.extract_files_direct", side_effect=clean):
+        result = extract_corpus_parallel(
+            [a], backend="kimi", root=tmp_path,
+            token_budget=None, chunk_size=2, max_concurrency=1,
+        )
+
+    assert result["rationale_stubs_dropped"] == 0
+    assert {n["id"] for n in result["nodes"]} == {"adr_offline_first", "adr_eventual_consistency"}
+    err = capsys.readouterr().err
+    assert "rationale-stub" not in err
+
+
 def test_edge_between_kept_nodes_survives_when_source_file_was_not_dispatched(tmp_path):
     """#2276: a references edge between two re-extracted pages is kept when the
     model stamps it with a real file this run did not dispatch, and a node
@@ -653,6 +776,84 @@ def test_out_of_scope_drop_count_is_zero_when_all_in_scope(tmp_path, capsys):
     assert result["out_of_scope_dropped"] == 0
     assert [n["id"] for n in result["nodes"]] == ["a_ok"]
     assert "out-of-scope" not in capsys.readouterr().err
+
+
+def test_extracted_confidence_is_downgraded_for_a_non_ast_node(tmp_path):
+    """#2270: a doc describes a planned method on a real class and names the
+    class's own code file as the method node's source_file. The model reads
+    the method name verbatim from the doc, so it still reports the edge as
+    EXTRACTED even though the method was never implemented. EXTRACTED reads
+    downstream as "AST derived, deterministic" (graphify/report.py), which
+    this pass never is, so the merged result must downgrade it to INFERRED
+    whenever either endpoint is not a genuinely AST origin node."""
+    from graphify.llm import extract_corpus_parallel
+
+    doc = tmp_path / "plan.md"
+    doc.write_text("# plan\nSvc.ghostMethod() will acquire a lock.\n")
+
+    def planned(chunk, **kwargs):
+        return {
+            "nodes": [
+                {"id": "svc_class", "source_file": "src/svc.ts", "file_type": "code"},
+                {"id": "ghost_method", "source_file": "src/svc.ts", "file_type": "code"},
+            ],
+            "edges": [
+                {
+                    "source": "svc_class", "target": "ghost_method",
+                    "relation": "method", "confidence": "EXTRACTED",
+                    "source_file": "plan.md",
+                },
+            ],
+            "hyperedges": [], "input_tokens": 1, "output_tokens": 1,
+        }
+
+    with patch("graphify.llm.extract_files_direct", side_effect=planned):
+        result = extract_corpus_parallel(
+            [doc], backend="kimi", root=tmp_path,
+            token_budget=None, chunk_size=1, max_concurrency=1,
+        )
+
+    edge = result["edges"][0]
+    assert edge["confidence"] == "INFERRED", (
+        f"a semantic origin node's edge must not keep EXTRACTED: {edge}"
+    )
+
+
+def test_extracted_confidence_survives_when_both_endpoints_are_ast(tmp_path):
+    """Counter-test: an edge whose endpoints are already stamped AST origin
+    (e.g. carried forward from a prior AST pass) keeps its EXTRACTED
+    confidence untouched — the downgrade only targets non AST nodes."""
+    from graphify.llm import extract_corpus_parallel
+
+    doc = tmp_path / "plan.md"
+    doc.write_text("# plan\n")
+
+    def already_ast(chunk, **kwargs):
+        return {
+            "nodes": [
+                {"id": "real_a", "source_file": "src/a.ts", "file_type": "code", "_origin": "ast"},
+                {"id": "real_b", "source_file": "src/a.ts", "file_type": "code", "_origin": "ast"},
+            ],
+            "edges": [
+                {
+                    "source": "real_a", "target": "real_b",
+                    "relation": "calls", "confidence": "EXTRACTED",
+                    "source_file": "src/a.ts",
+                },
+            ],
+            "hyperedges": [], "input_tokens": 1, "output_tokens": 1,
+        }
+
+    with patch("graphify.llm.extract_files_direct", side_effect=already_ast):
+        result = extract_corpus_parallel(
+            [doc], backend="kimi", root=tmp_path,
+            token_budget=None, chunk_size=1, max_concurrency=1,
+        )
+
+    edge = result["edges"][0]
+    assert edge["confidence"] == "EXTRACTED", (
+        f"an edge between two genuinely AST origin nodes must keep EXTRACTED: {edge}"
+    )
 
 
 def test_checkpoint_caches_sliced_document_chunks(tmp_path, capsys):

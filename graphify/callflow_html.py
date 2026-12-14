@@ -283,7 +283,8 @@ def load_graph(path: str | Path) -> tuple:
     else:
         raw_nodes = first_list(data.get("nodes"), data.get("vertices"), graph_block.get("nodes"), graph_block.get("vertices"))
         raw_edges = first_list(data.get("links"), data.get("edges"), graph_block.get("links"), graph_block.get("edges"))
-    hyperedges = first_list(data.get("hyperedges"), graph_block.get("hyperedges"), data.get("groups"), graph_block.get("groups"))
+    raw_hyperedges = first_list(data.get("hyperedges"), graph_block.get("hyperedges"), data.get("groups"), graph_block.get("groups"))
+    hyperedges = [h for h in raw_hyperedges if isinstance(h, dict)]
 
     nodes = [normalize_node(n, i) for i, n in enumerate(raw_nodes) if isinstance(n, dict)]
     edges = []
@@ -318,7 +319,11 @@ def load_labels(path: str | Path | None) -> dict:
     for key, value in data.items():
         if isinstance(value, dict):
             value = first_present(value, "label", "name", "title", default=key)
-        labels[str(key)] = str(value)
+        if value is None:
+            continue
+        text = str(value).strip()
+        if text:
+            labels[str(key)] = text
     return labels
 
 
@@ -1792,10 +1797,16 @@ def write_callflow_html(
 <div class="grid">
 """)
         for he in hyperedges[:9]:
-            hid = he.get("id", "?")
-            hlabel = he.get("label", hid)
-            hnodes = he.get("nodes", [])
-            hrel = he.get("relation", "")
+            if not isinstance(he, dict):
+                continue
+            raw_hid = he.get("id")
+            hid = str(raw_hid) if raw_hid not in (None, "") else "?"
+            raw_hlabel = he.get("label")
+            hlabel = str(raw_hlabel) if raw_hlabel not in (None, "") else hid
+            raw_hnodes = he.get("nodes")
+            hnodes = list(raw_hnodes) if isinstance(raw_hnodes, (list, tuple, set)) else []
+            raw_hrel = he.get("relation")
+            hrel = str(raw_hrel) if raw_hrel is not None else ""
             html.append(f"""  <div class="card">
     <h4>{escape(str(hlabel))}</h4>
     <p><code>{escape(str(hrel))}</code> — {len(hnodes)} participants</p>

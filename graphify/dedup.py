@@ -1164,6 +1164,9 @@ def deduplicate_entities(
     # Guard: cross-project dedup is not supported — nodes from different repos
     # share label names by coincidence and must never be merged by string similarity.
     # If you need to dedup a global graph, run deduplicate_entities per-repo first.
+    nodes = [n for n in nodes if isinstance(n, dict)]
+    edges = [e for e in edges if isinstance(e, dict)]
+    valid_hyperedges = [h for h in hyperedges if isinstance(h, dict)] if isinstance(hyperedges, list) else None
     repos_seen = {n.get("repo") for n in nodes if n.get("repo")}
     if len(repos_seen) > 1:
         raise ValueError(
@@ -1189,10 +1192,10 @@ def deduplicate_entities(
     # passing cross-reference's. Missing attributes from same-source records are
     # retained so AST structure and semantic enrichment can coexist (#2091).
     # Genuine cross-file ID collisions stay isolated and are reported below (#1504).
-    nodes, edges = _disambiguate_defining_collisions(nodes, edges, hyperedges, root_resolved)
-    nodes, edges = _path_qualify_dropped_collisions(nodes, edges, hyperedges, root_resolved)
+    nodes, edges = _disambiguate_defining_collisions(nodes, edges, valid_hyperedges, root_resolved)
+    nodes, edges = _path_qualify_dropped_collisions(nodes, edges, valid_hyperedges, root_resolved)
     nodes, edges = _namespace_reference_stub_collisions(
-        nodes, edges, hyperedges, root_resolved,
+        nodes, edges, valid_hyperedges, root_resolved,
     )
     mentions = _mentions(nodes, edges, root_resolved) | _slice_references(nodes, root_resolved)
     outranked = _outranked_by_ast(nodes, root_resolved, mentions)
@@ -1245,7 +1248,8 @@ def deduplicate_entities(
         # distinct same-named symbols are never merged by string similarity (#1205).
         if _is_code(node):
             continue
-        key = _norm(node.get("label", node.get("id", "")))
+        raw_label = node.get("label")
+        key = _norm(node.get("id", "") if raw_label is None else raw_label)
         if key:
             norm_to_nodes[key].append(node)
 
@@ -1389,7 +1393,8 @@ def deduplicate_entities(
         # not transitively union two distinct code symbols via a concept (#1205).
         if _is_code(node):
             continue
-        key = _norm(node.get("label", node.get("id", "")))
+        raw_label = node.get("label")
+        key = _norm(node.get("id", "") if raw_label is None else raw_label)
         if key and key not in seen_norms:
             seen_norms.add(key)
             if _entropy(node.get("label", "")) >= _ENTROPY_THRESHOLD:
@@ -1605,8 +1610,8 @@ def deduplicate_entities(
     # group lost a participant silently, could fall under the 3-member threshold
     # that makes it a hyperedge at all, and left NO dangling reference, so a
     # referential-integrity check saw nothing wrong (#2805).
-    if hyperedges:
-        _remap_hyperedge_members(hyperedges, remap)
+    if valid_hyperedges:
+        _remap_hyperedge_members(valid_hyperedges, remap)
 
     deduped_nodes = [
         enriched_by_id.get(n["id"], n) for n in unique_nodes if n["id"] not in remap
