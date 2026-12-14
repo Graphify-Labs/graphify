@@ -103,17 +103,43 @@ def test_a_static_closure_has_the_class_scope_but_no_this(tmp_path: Path):
         ("src/Child.php", "{closure#1}()", "src/Child.php", ".helper()")]
 
 
-@pytest.mark.parametrize("rebound", [
-    "Str::macro('shout', fn () => $this->boot());",
-    "$this->builder->macro('shout', function () { return parent::boot(); });",
-    "\\Closure::bind(function () { return parent::boot(); }, null, Other::class);",
-    "(fn () => $this->boot())->bindTo($other);",
-    "(function () { return $this->boot(); })->call($other);",
+def test_a_closure_in_a_static_method_has_no_this(tmp_path: Path):
+    # Nor does a closure nested in one: `$this` is never bound there.
+    child = _child("""
+    public static function helper(): void {}
+    public static function scoped(): void { (fn () => self::helper())(); }
+    public static function instance(): void { (function () { (fn () => $this->boot())(); })(); }
+""")
+    assert _calls(tmp_path, {"src/Child.php": child, "src/Base.php": _BASE}) == [
+        ("src/Child.php", "{closure#1}()", "src/Child.php", ".helper()")]
+
+
+_BOOT = [("src/Child.php", "{closure#1}()", "src/Base.php", ".boot()")]
+_HELPER = [("src/Child.php", "{closure#1}()", "src/Child.php", ".helper()")]
+
+
+@pytest.mark.parametrize(("rebound", "expected"), [
+    # A new class scope, or one that may be new: nothing is known.
+    ("Str::macro('shout', fn () => parent::boot());", []),
+    ("$this->builder->macro('shout', function () { return parent::boot(); });", []),
+    ("\\Closure::bind(function () { return parent::boot(); }, null, Other::class);", []),
+    ("(function () { return parent::boot(); })->bindTo($other, Other::class);", []),
+    ("(function () { return parent::boot(); })->call($other);", []),
+    # A new object only: `$this` and `static::` follow it...
+    ("(fn () => $this->boot())->bindTo($other);", []),
+    ("\\Closure::bind(fn () => $this->boot(), $other);", []),
+    ("(fn () => static::helper())->bindTo($other);", []),
+    # ...while `self::` and `parent::` keep the class the closure is written in.
+    ("(fn () => parent::boot())->bindTo($other);", _BOOT),
+    ("\\Closure::bind(fn () => parent::boot(), $other);", _BOOT),
+    ("(fn () => self::helper())->bindTo(null);", _HELPER),
 ])
-def test_a_closure_rebound_to_another_object_gets_no_edge(tmp_path: Path, rebound: str):
-    # Its `$this` and `parent` are then whatever it is bound to, not Child's.
-    child = _child(f"    public function run(): void {{ {rebound} }}\n")
-    assert _calls(tmp_path, {"src/Child.php": child, "src/Base.php": _BASE, "src/Other.php": _OTHER}) == []
+def test_a_rebound_closure_resolves_only_what_keeps_its_class(
+    tmp_path: Path, rebound: str, expected: list,
+):
+    child = _child("    public static function helper(): void {}\n"
+                   f"    public function run(): void {{ {rebound} }}\n")
+    assert _calls(tmp_path, {"src/Child.php": child, "src/Base.php": _BASE, "src/Other.php": _OTHER}) == expected
 
 
 @pytest.mark.parametrize("source", [

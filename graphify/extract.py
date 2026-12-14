@@ -9066,14 +9066,19 @@ def _resolve_php_member_calls(
             if own and parent:
                 closure_scopes[own] = {**scope, "parent": parent}
 
-    def class_of(caller: str, needs_this: bool) -> str | None:
-        # Up through nested closures to the method. A closure rebound to another
-        # object binds nothing, and a `static` one has no `$this`.
+    def class_of(caller: str, receiver: str) -> str | None:
+        # Up through nested closures to the method. `self::`/`parent::` keep the
+        # class unless a closure's scope is rebound; `static::` and `$this` follow
+        # the bound object, so any rebinding loses them. A closure that is, or
+        # sits in, something `static` has no `$this`.
         seen: set[str] = set()
         while caller in closure_scopes and caller not in seen:
             seen.add(caller)
             scope = closure_scopes[caller]
-            if scope.get("rebound") or (needs_this and scope.get("static")):
+            rebound = scope.get("rebound")
+            if rebound == "scope" or (rebound and receiver in ("static", "this")):
+                return None
+            if receiver == "this" and scope.get("no_this"):
                 return None
             caller = scope["parent"]
         return enclosing_type.get(caller)
@@ -9128,17 +9133,17 @@ def _resolve_php_member_calls(
             inferred = False
             receiver_lower = receiver.lower()
             if receiver_lower in ("self", "static"):
-                type_nid = class_of(caller, needs_this=False)
+                type_nid = class_of(caller, receiver_lower)
                 if not type_nid:
                     continue
             elif receiver_lower == "parent":
-                bases = inherits_bases.get(class_of(caller, needs_this=False) or "", [])
+                bases = inherits_bases.get(class_of(caller, "parent") or "", [])
                 if len(bases) != 1:
                     continue
                 type_nid = bases[0]
             elif receiver_lower == "this" and not raw_call.get("php_scoped"):
                 # `$this->m()`: the enclosing class, exact like `self::`.
-                type_nid = class_of(caller, needs_this=True)
+                type_nid = class_of(caller, "this")
                 if not type_nid:
                     continue
             elif not raw_call.get("php_scoped") and not receiver.startswith("$"):
