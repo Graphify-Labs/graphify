@@ -3489,7 +3489,8 @@ def extract_c(path: Path) -> dict:
     """Extract functions and includes from a .c/.h file.
 
     tree-sitter-c ends a ``#define`` value at a ``/* ... */`` comment, as
-    tree-sitter-cpp does, so those comments are blanked first; see
+    tree-sitter-cpp does, and reads the next line as the value of a ``#define``
+    that has none but ends in blanks; see
     :func:`_normalize_cpp_directive_comments`.
     """
     try:
@@ -3876,9 +3877,12 @@ _CPP_DIRECTIVE_COMMENT_RE = re.compile(
 )
 
 
-# A ``define`` that gives its name no value (spaces and line splices only).
+# A ``define`` that gives its name no value: ``#define``, the name with its
+# parameters, and what ends the line (blanks and line splices only).
 _CPP_DEFINE_WITHOUT_VALUE_RE = re.compile(
-    rb"[ \t\v\f]*#[ \t]*define(?:\\\r?\n|\s)+[^\s(\\]+(?:\([^)]*\))?(?:\\\r?\n|\s)*"
+    rb"([ \t\v\f]*#[ \t]*define)"
+    rb"((?:\\\r?\n|[ \t\v\f])+[^\s(\\]+(?:\((?:\\\r?\n|[^)\r\n])*\))?)"
+    rb"((?:\\\r?\n|[ \t\v\f])*)"
 )
 
 
@@ -3897,14 +3901,16 @@ def _blank_cpp_comment_keeping_splices(comment: bytes) -> bytes:
 
 
 def _normalize_cpp_directive_comments(source: bytes) -> bytes:
-    """Blank closed block comments inside ``define`` directive spans.
+    """Blank closed block comments inside ``define`` directive spans, and leave
+    no blanks behind a macro without a value.
 
     Unterminated comments and comments spanning an unspliced newline are left
-    unchanged. So is a comment that is all a macro has (``#define X /* on */``):
-    the grammars read the line after ``#define X`` and trailing spaces as the
-    value of ``X``, which would drop that line from the graph.
+    unchanged. After ``#define X`` and trailing blanks (which may be a blanked
+    comment, or a line splice) the grammars read the next line as the value of
+    ``X``, which drops that line from the graph. Those blanks are moved in front
+    of the name, so offsets and lines after the directive stay as they are.
     """
-    if b"/*" not in source:
+    if b"define" not in source:
         return source
     out: bytearray | None = None
     for directive, _ in _cpp_conditional_tokens(source):
@@ -3915,14 +3921,17 @@ def _normalize_cpp_directive_comments(source: bytes) -> bytes:
         ):
             continue
         text = directive.group()
-        if b"/*" not in text:
-            continue
-        blanked = _CPP_DIRECTIVE_COMMENT_RE.sub(
-            lambda token: token.group() if token.group("comment") is None
-            else _blank_cpp_comment_keeping_splices(token.group()),
-            text,
-        )
-        if blanked == text or _CPP_DEFINE_WITHOUT_VALUE_RE.fullmatch(blanked):
+        blanked = text
+        if b"/*" in text:
+            blanked = _CPP_DIRECTIVE_COMMENT_RE.sub(
+                lambda token: token.group() if token.group("comment") is None
+                else _blank_cpp_comment_keeping_splices(token.group()),
+                text,
+            )
+        bare = _CPP_DEFINE_WITHOUT_VALUE_RE.fullmatch(blanked)
+        if bare is not None:
+            blanked = bare[1] + bare[3] + bare[2]
+        if blanked == text:
             continue
         if out is None:
             out = bytearray(source)

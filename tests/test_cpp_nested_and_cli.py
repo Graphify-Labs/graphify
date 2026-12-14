@@ -552,9 +552,10 @@ def test_cpp_directive_block_comment_does_not_hide_following_function(tmp_path, 
             True,
         ),
         (b"#include <a/*b*/c.h>\ninline void f() {}\n", False, True),
-        (b"#define ONLY /* c */\ninline void f() {}\n", False, True),
-        (b"#define ONLY(x, /* n */ y) /* c */\ninline void f() {}\n", False, True),
-        (b"#define ONLY /* c */ \\\r\n  /* d */\r\ninline void f() {}\r\n", False, True),
+        (b"#define ONLY /* c */\ninline void f() {}\n", True, True),
+        (b"#define ONLY(x, /* n */ y) /* c */\ninline void f() {}\n", True, True),
+        (b"#define ONLY \t\r\ninline void f() {}\r\n", True, True),
+        (b"#define ONLY\ninline void f() {}\n", False, True),
         (b"#define FIRST /* c */ 1\ninline void f() {}\n", True, True),
     ],
     ids=[
@@ -577,7 +578,8 @@ def test_cpp_directive_block_comment_does_not_hide_following_function(tmp_path, 
         "include-path",
         "comment-is-all",
         "comment-is-all-function-like",
-        "comment-is-all-continued",
+        "only-blanks",
+        "nothing-after-the-name",
         "comment-before-value",
     ],
 )
@@ -600,16 +602,29 @@ def test_cpp_directive_block_comment_normalization(tmp_path, source, changed, pa
 
 
 @pytest.mark.parametrize("suffix", [".c", ".h", ".cpp", ".hpp"])
-@pytest.mark.parametrize("define", ["#define ONLY /* c */", "#define ONLY(x) /* c */"])
-def test_line_after_a_define_with_only_a_comment_is_kept(tmp_path, suffix, define):
-    """With the comment blanked, the grammars read the next line as the value."""
+@pytest.mark.parametrize("newline", ["\n", "\r\n"], ids=["lf", "crlf"])
+@pytest.mark.parametrize("name", ["ONLY", "ONLY(x, y)"])
+@pytest.mark.parametrize(
+    "tail",
+    ["", " ", "\t \t", " /* c */", "/* c */", " /* c */ ", " /* c */ /* d */\t", " // c",
+     " \\\n", " \\\n  ", " /* c \\\n  d */", " /* c */ \\\n  /* d */ "],
+    ids=["none", "blank", "tabs", "comment", "comment-next-to-name", "comment-blank",
+         "two-comments", "line-comment", "splice", "splice-blanks", "spliced-comment",
+         "comments-and-splice"],
+)
+def test_line_after_a_define_without_a_value_is_kept(tmp_path, suffix, tail, name, newline):
+    """The grammars read it as the value when blanks, or a blanked comment,
+    follow the name."""
+    define = f"#define {name}{tail}"
     source = tmp_path / f"only{suffix}"
-    source.write_text(
-        f"{define}\nvoid first(void) {{}}\n{define}\n#include \"x.h\"\n", encoding="utf-8",
+    source.write_bytes(
+        f"{define}\nvoid first(void) {{}}\n{define}\n\n#include \"x.h\"\n"
+        .replace("\n", newline).encode("utf-8"),
     )
-    result = extract([source], root=tmp_path, cache_root=tmp_path, parallel=False)
-    assert "first()" in {n["label"] for n in result["nodes"]}
     extracted = (extract_c if suffix in (".c", ".h") else extract_cpp)(source)
+    assert extracted.get("parse_errors") is None
+    lines = {n["label"]: n["source_location"] for n in extracted["nodes"]}
+    assert lines["first()"] == f"L{2 + define.count(chr(10))}"
     assert "imports" in {e["relation"] for e in extracted["edges"]}
 
 

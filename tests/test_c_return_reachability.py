@@ -2349,6 +2349,16 @@ _DEFINE_COMMENT_CASES: dict[str, tuple[str, str, set[str], set[str]]] = {
         "  CHK(x, L)\n  return;\nL: b();\n",
         {"b()"}, set(),
     ),
+    "blanks_after_the_name_in_front": (
+        "#define GUARD  \n#define LEAVE break\n",
+        "  while (1) { a(); LEAVE; }\n  b();\n",
+        {"a()", "b()"}, set(),
+    ),
+    "comment_and_blanks_after_the_name_in_front": (
+        "#define GUARD /* on */ \n#define STOP return\n",
+        "  a();\n  STOP;\n  dead();\n",
+        {"a()"}, {"dead()"},
+    ),
     "define_in_the_function": (
         "",
         "#define LEAVE two(); /* out */ break\n  while (1) { a(); LEAVE; }\n  b();\n",
