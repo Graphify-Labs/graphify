@@ -232,3 +232,86 @@ def test_cli_uninstall_platform_purge_and_alias_isolation(tmp_path, monkeypatch)
     assert claude_skill.exists(), "claude skill was removed by --platform=skills --purge"
 
 
+def test_uninstall_platform_preserves_shared_agents_md_while_other_agent_installed(
+    tmp_path, monkeypatch, capsys
+):
+    """Uninstalling one AGENTS.md platform keeps AGENTS.md while another remains installed."""
+    import sys
+    from graphify.__main__ import main
+    from graphify.install import _agents_install, install
+
+    proj_dir = tmp_path / "proj"
+    proj_dir.mkdir()
+    monkeypatch.chdir(proj_dir)
+
+    install(platform="codex")
+    _agents_install(proj_dir, "codex")
+    install(platform="opencode")
+    _agents_install(proj_dir, "opencode")
+
+    codex_skill = Path.home() / ".codex" / "skills" / "graphify" / "SKILL.md"
+    opencode_skill = Path.home() / ".config" / "opencode" / "skills" / "graphify" / "SKILL.md"
+    opencode_plugin = proj_dir / ".opencode" / "plugins" / "graphify.js"
+    agents_md = proj_dir / "AGENTS.md"
+    assert codex_skill.exists()
+    assert opencode_skill.exists()
+    assert opencode_plugin.exists()
+    assert "## graphify" in agents_md.read_text(encoding="utf-8")
+
+    capsys.readouterr()
+    monkeypatch.setattr(sys, "argv", ["graphify", "uninstall", "--platform", "codex"])
+    main()
+    out = capsys.readouterr().out
+
+    assert not codex_skill.exists()
+    assert "graphify" not in (proj_dir / ".codex" / "hooks.json").read_text(encoding="utf-8")
+    assert opencode_skill.exists()
+    assert opencode_plugin.exists()
+    assert agents_md.exists() and "## graphify" in agents_md.read_text(encoding="utf-8")
+    assert "AGENTS.md" in out and "opencode" in out
+
+    monkeypatch.setattr(sys, "argv", ["graphify", "uninstall", "--platform", "opencode"])
+    main()
+
+    assert not opencode_skill.exists()
+    assert not opencode_plugin.exists()
+    assert not agents_md.exists()
+
+
+def test_uninstall_platform_preserves_agents_md_when_claude_reads_it(tmp_path, monkeypatch):
+    """Uninstalling Codex keeps AGENTS.md when Claude is installed and reading AGENTS.md."""
+    import sys
+    from graphify.__main__ import main
+    from graphify.install import _agents_install, claude_install, install
+
+    proj_dir = tmp_path / "proj"
+    proj_dir.mkdir()
+    agents_md = proj_dir / "AGENTS.md"
+    agents_md.write_text("# Rules\n", encoding="utf-8")
+    monkeypatch.chdir(proj_dir)
+
+    install(platform="claude")
+    claude_install(proj_dir)
+    install(platform="codex")
+    _agents_install(proj_dir, "codex")
+
+    monkeypatch.setattr(sys, "argv", ["graphify", "uninstall", "--platform", "codex"])
+    main()
+
+    assert not (Path.home() / ".codex" / "skills" / "graphify" / "SKILL.md").exists()
+    assert "## graphify" in agents_md.read_text(encoding="utf-8")
+
+    # Once CLAUDE.md exists, Claude reads CLAUDE.md instead of AGENTS.md.
+    (proj_dir / "CLAUDE.md").write_text("# Claude\n", encoding="utf-8")
+    install(platform="codex")
+    _agents_install(proj_dir, "codex")
+
+    monkeypatch.setattr(sys, "argv", ["graphify", "uninstall", "--platform", "codex"])
+    main()
+
+    body = agents_md.read_text(encoding="utf-8")
+    assert "## graphify" not in body
+    assert "# Rules" in body
+
+
+

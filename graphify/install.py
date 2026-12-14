@@ -2294,40 +2294,107 @@ def _project_uninstall_all(project_dir: Path | None = None) -> None:
     for platform_name in ("gemini", "cursor"):
         _project_uninstall(platform_name, project_dir)
     print("\nDone.")
+_AGENTS_MD_PLATFORMS = (
+    "codex",
+    "opencode",
+    "kilo",
+    "amp",
+    "agents",
+    "aider",
+    "claw",
+    "droid",
+    "trae",
+    "trae-cn",
+    "hermes",
+)
+
+
+def _codex_hook_installed(project_dir: Path) -> bool:
+    hooks_path = project_dir / ".codex" / "hooks.json"
+    if not hooks_path.exists():
+        return False
+    try:
+        existing = json.loads(hooks_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return False
+    pre_tool = existing.get("hooks", {}).get("PreToolUse", [])
+    return isinstance(pre_tool, list) and _strip_graphify_hooks(pre_tool) != pre_tool
+
+
+def _other_agents_md_platforms(project_dir: Path, exclude: str) -> list[str]:
+    """Return other installed platforms that still read the project's AGENTS.md."""
+    excluded = _canonical_platform(exclude)
+    remaining: list[str] = []
+    for name in _AGENTS_MD_PLATFORMS:
+        if name == excluded:
+            continue
+        installed = _platform_skill_destination(name, project=False).exists()
+        if not installed and name not in ("agents", "kilo"):
+            installed = _platform_skill_destination(
+                name, project=True, project_dir=project_dir
+            ).exists()
+        if not installed:
+            if name == "codex":
+                installed = _codex_hook_installed(project_dir)
+            elif name == "opencode":
+                rel = _OPENCODE_PLUGIN_PATH.relative_to(".opencode")
+                installed = (
+                    (_opencode_dir(project=True, project_dir=project_dir) / rel).exists()
+                    or (_opencode_dir(project=False) / rel).exists()
+                )
+            elif name == "kilo":
+                installed = (
+                    (project_dir / _KILO_PLUGIN_PATH).exists()
+                    or (Path.home() / ".config" / "kilo" / "command" / "graphify.md").exists()
+                )
+        if installed:
+            remaining.append(name)
+    if excluded not in ("claude", "windows"):
+        claude_installed = (
+            _platform_skill_destination("claude", project=False).exists()
+            or _platform_skill_destination("claude", project=True, project_dir=project_dir).exists()
+        )
+        agents_md = project_dir / "AGENTS.md"
+        if claude_installed and agents_md.is_file() and _claude_instructions_file(project_dir) == agents_md:
+            remaining.append("claude")
+    return remaining
+
+
 def _agents_uninstall(project_dir: Path, platform: str = "") -> None:
     """Remove the graphify section from the local AGENTS.md."""
-    target = (project_dir or Path(".")) / "AGENTS.md"
+    pd = project_dir or Path(".")
+    target = pd / "AGENTS.md"
+    others = _other_agents_md_platforms(pd, platform) if platform else []
 
-    if not target.exists():
+    if others:
+        if target.exists():
+            try:
+                if _AGENTS_MD_MARKER in target.read_text(encoding="utf-8", errors="replace"):
+                    print(
+                        f"graphify section in {target.resolve()} left in place: "
+                        f"still used by {', '.join(others)}"
+                    )
+            except OSError:
+                pass
+    elif not target.exists():
         print("No AGENTS.md found in current directory - nothing to do")
-        if platform == "opencode":
-            _uninstall_opencode_plugin(_opencode_dir(project=True, project_dir=project_dir))
-        elif platform == "kilo":
-            _uninstall_kilo_plugin(project_dir or Path("."))
-        return
-
-    content, newline = _read_keep_newline(target)
-    cleaned = _remove_marker_section(content, _AGENTS_MD_MARKER)
-    if cleaned is None:
-        print("graphify section not found in AGENTS.md - nothing to do")
-        if platform == "opencode":
-            _uninstall_opencode_plugin(_opencode_dir(project=True, project_dir=project_dir))
-        elif platform == "kilo":
-            _uninstall_kilo_plugin(project_dir or Path("."))
-        return
-
-    # A symlink stays: writing through it cleans the file it points to.
-    if cleaned or target.is_symlink():
-        _write_keep_newline(target, cleaned + "\n", newline)
-        print(f"graphify section removed from {target.resolve()}")
     else:
-        target.unlink()
-        print(f"AGENTS.md was empty after removal - deleted {target.resolve()}")
+        content, newline = _read_keep_newline(target)
+        cleaned = _remove_marker_section(content, _AGENTS_MD_MARKER)
+        if cleaned is None:
+            print("graphify section not found in AGENTS.md - nothing to do")
+        elif cleaned or target.is_symlink():
+            # A symlink stays: writing through it cleans the file it points to.
+            _write_keep_newline(target, cleaned + "\n", newline)
+            print(f"graphify section removed from {target.resolve()}")
+        else:
+            target.unlink()
+            print(f"AGENTS.md was empty after removal - deleted {target.resolve()}")
 
     if platform == "opencode":
-        _uninstall_opencode_plugin(_opencode_dir(project=True, project_dir=project_dir))
+        _uninstall_opencode_plugin(_opencode_dir(project=True, project_dir=pd))
     elif platform == "kilo":
-        _uninstall_kilo_plugin(project_dir or Path("."))
+        _uninstall_kilo_plugin(pd)
 def _kilo_uninstall_global() -> list[str]:
     removed = []
     command_dst = Path.home() / ".config" / "kilo" / "command" / "graphify.md"
