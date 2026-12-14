@@ -493,6 +493,14 @@ def finalize_raw_graph_endpoints(data: dict) -> None:
         (n.get("id"), n) for n in nodes
         if isinstance(n, dict) and isinstance(n.get("id"), str)
     )
+    # MATLAB provenance of an edge's own source_file, by exact node match.
+    _sf_matlab_raw: dict[str, bool] = {}
+    for _n in nodes:
+        if (
+            isinstance(_n, dict) and isinstance(_n.get("id"), str)
+            and _n.get("id") not in stub_ids and _n.get("source_file")
+        ):
+            _sf_matlab_raw[str(_n["source_file"])] = _node_is_matlab(_n)
 
     # Re-point every endpoint that has a canonical form BEFORE stubbing, so an
     # import that names a real file is not frozen onto a stub minted for its
@@ -519,6 +527,27 @@ def finalize_raw_graph_endpoints(data: dict) -> None:
             if isinstance(_tgt_ep0, str) and _tgt_ep0 in declared and _tgt_ep0 not in stub_ids
             else None
         )
+        # Both endpoints' alias-target provenance, peeked before either
+        # resolution (declared target above, alias candidates here), plus
+        # the edge file's own provenance. Declared other-endpoint keeps
+        # precedence; unknown stays permissive (None).
+        _src_declared0 = (
+            node_by_id.get(_src_ep0)
+            if isinstance(_src_ep0, str) and _src_ep0 in declared and _src_ep0 not in stub_ids
+            else None
+        )
+        _tgt_cand_attrs0 = _tgt_attrs0
+        if _tgt_cand_attrs0 is None and isinstance(_tgt_ep0, str):
+            _tc0 = alias_to_id.get(_normalize_id(_tgt_ep0))
+            if _tc0 is not None:
+                _tgt_cand_attrs0 = node_by_id.get(_tc0)
+        _edge_file_matlab_raw: bool | None = None
+        if e.get("source_file"):
+            _edge_file_matlab_raw = _sf_matlab_raw.get(str(e.get("source_file")))
+            if _edge_file_matlab_raw is None:
+                _eext_raw = Path(str(e.get("source_file"))).suffix.lower()
+                if _eext_raw in _EDGE_LANG_FAMILY and _eext_raw not in (".m", ".mm"):
+                    _edge_file_matlab_raw = False
         for primary, alias in (("source", "from"), ("target", "to")):
             field = primary if primary in e else alias
             endpoint = e.get(field)
@@ -536,11 +565,31 @@ def finalize_raw_graph_endpoints(data: dict) -> None:
                 # alias, the declared target's for a source alias. Without
                 # the mirror, a source-primary alias bound cross-family
                 # against a declared target on the shared .m extension.
-                _other_attrs = _src_attrs0 if primary == "target" else _tgt_attrs0
+                # Declared other-endpoint wins, then the edge file's own
+                # provenance, then the other endpoint's alias candidate
+                # (peeked above, before either resolution is accepted).
+                if primary == "target":
+                    if _src_declared0 is not None:
+                        _gate_raw: bool | None = _node_is_matlab(_src_declared0)
+                    elif _edge_file_matlab_raw is not None:
+                        _gate_raw = _edge_file_matlab_raw
+                    elif _src_attrs0 is not None:
+                        _gate_raw = _node_is_matlab(_src_attrs0)
+                    else:
+                        _gate_raw = None
+                else:
+                    if _tgt_attrs0 is not None:
+                        _gate_raw = _node_is_matlab(_tgt_attrs0)
+                    elif _edge_file_matlab_raw is not None:
+                        _gate_raw = _edge_file_matlab_raw
+                    elif _tgt_cand_attrs0 is not None:
+                        _gate_raw = _node_is_matlab(_tgt_cand_attrs0)
+                    else:
+                        _gate_raw = None
                 if alias_target is not None and _alias_lang_compatible(
                     e.get("source_file"),
                     (node_by_id.get(alias_target) or {}).get("source_file"),
-                    edge_is_matlab=_node_is_matlab(_other_attrs) if _other_attrs is not None else None,
+                    edge_is_matlab=_gate_raw,
                     alias_is_matlab=_node_is_matlab(node_by_id.get(alias_target)),
                 ):
                     target_attrs = node_by_id.get(alias_target) or {}
@@ -2381,6 +2430,31 @@ def build_from_json(extraction: dict, *, directed: bool = False, root: str | Pat
             _ext_cache[s] = ext
         return ext
 
+    # MATLAB provenance of an edge's own source_file, by exact node match.
+    # .m/.mm stay unknown (shared MATLAB/ObjC); any other known extension is
+    # definitively non-MATLAB. Unknown stays None (permissive fallback).
+    _sf_matlab: dict[str, bool] = {}
+    for _nid in node_set:
+        if _nid in stub_ids:
+            continue
+        _sf = G.nodes[_nid].get("source_file")
+        if _sf:
+            _sf_matlab[str(_sf)] = _node_is_matlab(G.nodes[_nid])
+            _nsf = _norm_source_file(str(_sf), _root)
+            if _nsf:
+                _sf_matlab.setdefault(_nsf, _sf_matlab[str(_sf)])
+
+    def _peek_matlab(raw_id: object) -> bool | None:
+        """Alias/norm candidate's MATLAB provenance, before accepting it."""
+        if not isinstance(raw_id, str):
+            return None
+        if raw_id in node_set and raw_id not in stub_ids:
+            return _node_is_matlab(G.nodes[raw_id])
+        cand = norm_to_id.get(_normalize_id(raw_id)) or alias_to_id.get(_normalize_id(raw_id))
+        if cand is not None and cand not in stub_ids:
+            return _node_is_matlab(G.nodes[cand])
+        return None
+
     for edge in sorted(
         extraction.get("edges", []),
         key=lambda e: (
@@ -2419,17 +2493,44 @@ def build_from_json(extraction: dict, *, directed: bool = False, root: str | Pat
             _node_is_matlab(G.nodes[tgt])
             if isinstance(tgt, str) and tgt in node_set and tgt not in stub_ids else None
         )
+        # Both endpoints' alias-target provenance, peeked BEFORE either
+        # resolution is accepted: with both endpoints undeclared aliases the
+        # target status is otherwise None for the source check, so a MATLAB
+        # source candidate binds unchecked and the refreshed status then
+        # launders a MATLAB target candidate into a same-family pair even
+        # when the edge's own file is the other family. Declared-node
+        # fast paths keep precedence; unknown stays permissive (None).
+        _src_peek_matlab = _peek_matlab(src)
+        _tgt_peek_matlab = _tgt_is_matlab if _tgt_is_matlab is not None else _peek_matlab(tgt)
+        _edge_sf = edge.get("source_file")
+        _edge_file_matlab: bool | None = None
+        if _edge_sf:
+            _edge_file_matlab = _sf_matlab.get(str(_edge_sf))
+            if _edge_file_matlab is None:
+                _nsf = _norm_source_file(str(_edge_sf), _root)
+                if _nsf:
+                    _edge_file_matlab = _sf_matlab.get(_nsf)
+            if _edge_file_matlab is None:
+                _eext = _sf_ext(_edge_sf)
+                if _eext in _EDGE_LANG_FAMILY and _eext not in (".m", ".mm"):
+                    _edge_file_matlab = False
         if src not in node_set or src in stub_ids:
-            src = _resolve_endpoint(src, edge.get("source_file"), _edge_rel, edge_is_matlab=_tgt_is_matlab)
+            _src_gate = _tgt_is_matlab if _tgt_is_matlab is not None else (
+                _edge_file_matlab if _edge_file_matlab is not None else _tgt_peek_matlab
+            )
+            src = _resolve_endpoint(src, edge.get("source_file"), _edge_rel, edge_is_matlab=_src_gate)
             if src in node_set and src not in stub_ids:
                 # Source may have just alias-resolved: refresh provenance so
                 # the target check below sees the resolved node's language.
                 _edge_is_matlab = _node_is_matlab(G.nodes[src])
         if tgt not in node_set or tgt in stub_ids:
+            _tgt_gate = _edge_is_matlab if _edge_is_matlab is not None else (
+                _edge_file_matlab if _edge_file_matlab is not None else _src_peek_matlab
+            )
             tgt = _resolve_endpoint(
                 tgt, edge.get("source_file"), _edge_rel,
                 allow_alias=not _is_std_angle_include(edge),
-                edge_is_matlab=_edge_is_matlab,
+                edge_is_matlab=_tgt_gate,
             )
         if src not in node_set or tgt not in node_set:
             # An import/re-export whose target is not a declared node points at
@@ -2529,7 +2630,14 @@ def build_from_json(extraction: dict, *, directed: bool = False, root: str | Pat
                     non_matlab.get("file_type") in {"document", "paper", "image"}
                     or non_matlab_ext not in _EDGE_LANG_FAMILY
                 )
-                if _edge_rel == "calls" or not source_backed_doc_or_config:
+                # An external stub endpoint (no source_file) is exempt: a
+                # MATLAB import of an outside module legitimately ends on a
+                # minted stub, exactly as the pre-boundary family gate kept
+                # it (stub ext has no family). Source-backed cross-family
+                # endpoints still drop below.
+                if _is_external_stub(non_matlab):
+                    pass
+                elif _edge_rel == "calls" or not source_backed_doc_or_config:
                     continue
             src_fam = _EDGE_LANG_FAMILY.get(src_ext)
             tgt_fam = _EDGE_LANG_FAMILY.get(tgt_ext)

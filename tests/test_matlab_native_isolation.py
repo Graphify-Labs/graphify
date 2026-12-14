@@ -405,3 +405,135 @@ def test_alias_source_still_bound_to_declared_same_matlab_target(writer, matlab)
         finalize_raw_graph_endpoints(data)
         assert data["edges"][0]["source"] == nodes[0]["id"]
         assert data["edges"][0]["target"] == nodes[1]["id"]
+
+
+def _external_import_edge(source_id, source_file, relation="imports"):
+    return {"source": source_id, "target": "toolkit", "relation": relation,
+            "source_file": source_file, "confidence": "EXTRACTED",
+            "confidence_score": 1.0, "weight": 1.0}
+
+
+@pytest.mark.parametrize("writer", ["clustered", "raw"])
+@pytest.mark.parametrize("relation", ["imports", "imports_from"])
+def test_matlab_import_to_external_stub_kept(writer, relation):
+    nodes = [_node("matlab_caller_m", "Caller.m", "matlab/Caller.m", matlab=True)]
+    edge = _external_import_edge("matlab_caller_m", "matlab/Caller.m", relation)
+    if writer == "clustered":
+        G = build_from_json({"nodes": nodes, "edges": [edge]})
+        assert G.has_edge("matlab_caller_m", "toolkit")
+        assert G.nodes["toolkit"].get("source_file") == ""
+    else:
+        data = {"nodes": nodes, "edges": [edge]}
+        finalize_raw_graph_endpoints(data)
+        assert data["edges"][0]["source"] == "matlab_caller_m"
+        assert data["edges"][0]["target"] == "toolkit"
+        assert "toolkit" in {n["id"] for n in data["nodes"]}
+
+
+def test_external_stub_import_to_matlab_kept_clustered():
+    stub = {"id": "extlib", "label": "extlib", "file_type": "concept",
+            "type": "external", "external": True, "source_file": ""}
+    nodes = [stub, _node("matlab_toolkit_m", "ToolKit.m", "matlab/ToolKit.m", matlab=True)]
+    edge = {"source": "extlib", "target": "matlab_toolkit_m", "relation": "imports",
+            "source_file": "matlab/ToolKit.m", "confidence": "EXTRACTED",
+            "confidence_score": 1.0, "weight": 1.0}
+    G = build_from_json({"nodes": nodes, "edges": [edge]})
+    assert G.has_edge("extlib", "matlab_toolkit_m")
+
+
+def test_matlab_import_to_native_source_file_still_dropped_clustered():
+    nodes = [
+        _node("matlab_caller_m", "Caller.m", "matlab/Caller.m", matlab=True),
+        _node("objc_toolkit_m", "ToolKit.m", "native/ToolKit.m"),
+    ]
+    edge = {"source": "matlab_caller_m", "target": "objc_toolkit_m", "relation": "imports",
+            "source_file": "matlab/Caller.m", "confidence": "EXTRACTED",
+            "confidence_score": 1.0, "weight": 1.0}
+    G = build_from_json({"nodes": nodes, "edges": [edge]})
+    assert not G.has_edge("matlab_caller_m", "objc_toolkit_m")
+
+
+def _both_alias_case(source_matlab, target_matlab, edge_matlab=None):
+    # Both endpoints are undeclared aliases ("caller" / "toolkit") over .m
+    # files, so only MATLAB provenance (never the extension family) can
+    # separate the candidates. edge_matlab is the provenance of the edge's
+    # own source_file, named by a third declared node when it differs from
+    # both candidates.
+    if edge_matlab is None:
+        edge_matlab = source_matlab
+    source_node = _node(
+        "matlab_caller_m" if source_matlab else "objc_caller_m",
+        "Caller.m", "matlab/Caller.m" if source_matlab else "native/Caller.m",
+        matlab=source_matlab,
+    )
+    target_node = _node(
+        "matlab_toolkit_m" if target_matlab else "objc_toolkit_m",
+        "ToolKit.m", "matlab/ToolKit.m" if target_matlab else "native/ToolKit.m",
+        matlab=target_matlab,
+    )
+    nodes = [source_node, target_node]
+    if edge_matlab == source_matlab and source_node["source_file"]:
+        edge_file = source_node["source_file"]
+    elif edge_matlab:
+        widget = _node("matlab_widget_m", "Widget.m", "matlab/Widget.m", matlab=True)
+        nodes.append(widget)
+        edge_file = widget["source_file"]
+    else:
+        widget = _node("native_widget_h", "Widget.h", "native/Widget.h")
+        nodes.append(widget)
+        edge_file = widget["source_file"]
+    edge = {"source": "caller", "target": "toolkit", "relation": "imports",
+            "source_file": edge_file, "confidence": "EXTRACTED",
+            "confidence_score": 1.0, "weight": 1.0}
+    return nodes, edge
+
+
+@pytest.mark.parametrize("writer", ["clustered", "raw"])
+@pytest.mark.parametrize("candidate_matlab", [True, False])
+def test_both_alias_chained_not_bound_when_edge_file_other_family(writer, candidate_matlab):
+    # Both alias candidates share one provenance, but the edge's own file is
+    # the other family: neither candidate may bind (chained refresh must not
+    # launder the first wrong bind into a same-family pair).
+    nodes, edge = _both_alias_case(candidate_matlab, candidate_matlab, edge_matlab=not candidate_matlab)
+    cand_ids = {nodes[0]["id"], nodes[1]["id"]}
+    if writer == "clustered":
+        G = build_from_json({"nodes": nodes, "edges": [edge]})
+        assert not G.has_edge(nodes[0]["id"], nodes[1]["id"])
+        assert not any(u in cand_ids and v in cand_ids for u, v in G.edges)
+    else:
+        data = {"nodes": nodes, "edges": [edge]}
+        finalize_raw_graph_endpoints(data)
+        assert not any(
+            e.get("source") in cand_ids and e.get("target") in cand_ids
+            for e in data["edges"] if isinstance(e, dict)
+        )
+
+
+@pytest.mark.parametrize("writer", ["clustered", "raw"])
+@pytest.mark.parametrize("source_matlab,target_matlab", [(True, False), (False, True)])
+def test_both_alias_cross_candidates_not_bound_to_target_node(writer, source_matlab, target_matlab):
+    nodes, edge = _both_alias_case(source_matlab, target_matlab)
+    if writer == "clustered":
+        G = build_from_json({"nodes": nodes, "edges": [edge]})
+        assert not G.has_edge(nodes[0]["id"], nodes[1]["id"])
+        assert G.has_edge(nodes[0]["id"], "toolkit")
+    else:
+        data = {"nodes": nodes, "edges": [edge]}
+        finalize_raw_graph_endpoints(data)
+        assert data["edges"][0]["source"] == nodes[0]["id"]
+        assert data["edges"][0]["target"] == "toolkit"
+        assert nodes[1]["id"] not in {e.get("target") for e in data["edges"]}
+
+
+@pytest.mark.parametrize("writer", ["clustered", "raw"])
+@pytest.mark.parametrize("matlab", [True, False])
+def test_both_alias_same_family_still_resolves(writer, matlab):
+    nodes, edge = _both_alias_case(matlab, matlab)
+    if writer == "clustered":
+        G = build_from_json({"nodes": nodes, "edges": [edge]})
+        assert G.has_edge(nodes[0]["id"], nodes[1]["id"])
+    else:
+        data = {"nodes": nodes, "edges": [edge]}
+        finalize_raw_graph_endpoints(data)
+        assert data["edges"][0]["source"] == nodes[0]["id"]
+        assert data["edges"][0]["target"] == nodes[1]["id"]

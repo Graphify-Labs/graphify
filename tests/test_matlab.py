@@ -459,6 +459,32 @@ end
     ] == [("contains", file_id, method_id)]
 
 
+def test_large_m_with_late_objc_marker_is_not_matlab(tmp_path):
+    from graphify.extract import _SNIFF_BYTES, _get_extractor, extract_matlab, extract_objc
+
+    padding = ("// padding\n" * ((_SNIFF_BYTES // 11) + 1)).encode()
+    assert len(padding) > _SNIFF_BYTES
+    path = tmp_path / "Foo.m"
+    # Marker sits mid-file, past the 256 KiB head window and far from the tail,
+    # so a head/tail sample cannot see it.
+    path.write_bytes(
+        padding + b'#import "Foo.h"\n@implementation Foo\n- (void)bar {}\n@end\n' + padding
+    )
+    assert _get_extractor(path) is extract_objc
+    assert _get_extractor(path) is not extract_matlab
+
+
+def test_large_genuine_matlab_m_stays_matlab(tmp_path):
+    from graphify.extract import _get_extractor, extract_matlab
+
+    padding = "% padding\n" * (300 * 1024 // 10 + 1)
+    path = tmp_path / "solver.m"
+    path.write_text(
+        "function y = solver(x)\n" + padding + "  y = x + 1;\nend\n"
+    )
+    assert _get_extractor(path) is extract_matlab
+
+
 def test_pinned_grammar_rejects_unicode_identifiers():
     # tree-sitter-matlab 1.3.1 tokenizes identifiers as ASCII only, so the
     # extractor can never emit a Unicode class/superclass name for the

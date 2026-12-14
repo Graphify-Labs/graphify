@@ -12837,10 +12837,32 @@ def _is_objc_source(path: Path) -> bool:
     MATLAB through the Objective-C tree-sitter grammar and emits garbage nodes/edges
     (worse than skipping). A genuine ObjC `.m` always carries an ObjC directive
     (@implementation/@interface/@import/#import); MATLAB has none of them. Reuses
-    the same marker set as the `.h` sniff. `.mm` is unambiguously Objective-C++ and
-    is not sniffed.
+    the same marker set as the `.h` sniff. `.mm` is unambiguously Objective-C++
+    and is not sniffed.
     """
-    return _is_objc_header(path)
+    head = _sniff_head(path)
+    if _is_objc_header(path, head):
+        return True
+    if len(head) < _SNIFF_BYTES:
+        return False  # whole file fit in the head window (or was unreadable)
+    # Head window inconclusive: the sole ObjC directive may sit beyond it (past
+    # a long banner comment) and anywhere mid-file, which a head+tail sample
+    # can miss. Stream the remainder in bounded chunks instead of loading the
+    # file: the chosen extractor parses the whole file anyway, so this stays
+    # linear IO, and small files (the common case) never reach here.
+    overlap = max(len(m) for m in _OBJC_HEADER_MARKERS) - 1
+    tail = head[-overlap:]
+    try:
+        with open(path, "rb") as fh:
+            fh.seek(_SNIFF_BYTES)
+            while chunk := fh.read(_SNIFF_BYTES):
+                window = tail + chunk
+                if any(marker in window for marker in _OBJC_HEADER_MARKERS):
+                    return True
+                tail = window[-overlap:]
+    except OSError:
+        return False
+    return False
 
 
 def _is_cpp_header(path: Path, head: bytes | None = None) -> bool:

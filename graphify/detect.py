@@ -51,6 +51,13 @@ def _is_m_source(path: str) -> bool:
     return effective_suffix(path).lower() == ".m"
 
 
+# Sentinel stamped when the schema cannot be imported (`_current_ast_schema`
+# is None): proves the file was attempted under the broken import, so
+# classify does not requeue it forever, yet a recovered schema mismatches
+# it once and requeues.
+_AST_SCHEMA_UNKNOWN = -1
+
+
 def _current_ast_schema() -> int | None:
     try:
         from graphify.cache import _AST_CACHE_SCHEMA
@@ -3247,8 +3254,9 @@ def save_manifest(
         if _is_m_source(f):
             if kind in ("ast", "both"):
                 schema = _current_ast_schema()
-                if schema is not None:
-                    entry["ast_schema"] = schema
+                entry["ast_schema"] = (
+                    schema if schema is not None else _AST_SCHEMA_UNKNOWN
+                )
             elif (
                 not lang_changed
                 and prev.get("ast_schema") is not None
@@ -3391,15 +3399,17 @@ def classify_manifest_files(
                 kind in ("ast", "both")
                 and _is_m_source(f)
                 and not (
-                    m_schema is not None
-                    and isinstance(stored, dict)
-                    and stored.get("ast_schema") == m_schema
+                    isinstance(stored, dict)
+                    and stored.get("ast_schema")
+                    == (m_schema if m_schema is not None else _AST_SCHEMA_UNKNOWN)
                 )
             ):
                 # Pre-dispatch `.m` stamps prove bytes, not AST coverage:
                 # requeue once so the file reaches the MATLAB/ObjC dispatch.
-                # Unknown schema (import failure) also requeues: fail closed
-                # so the migration is visible every run, not silently skipped.
+                # Unknown schema also requeues on first encounter (fail
+                # visible), but its save stamps the sentinel, so a row
+                # already attempted under the broken import is unchanged
+                # until the schema recovers and mismatches once.
                 changed = True
             elif isinstance(stored, (int, float)):
                 changed = current_mtime != stored

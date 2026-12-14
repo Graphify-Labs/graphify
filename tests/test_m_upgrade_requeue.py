@@ -61,14 +61,61 @@ def test_unknown_ast_schema_requeues_m_only(tmp_path, monkeypatch):
     }
     save_manifest(files, manifest_path, kind="both", root=tmp_path)
 
-    # Schema import failure: coverage unknown. Fail closed for `.m` only;
-    # other files and the semantic kind stay on the normal path.
+    # Schema import failure: coverage unknown. Fail closed for `.m` only on
+    # first encounter; other files and semantic stay on the normal path.
+    # The save stamps a sentinel so the broken-import state cannot
+    # requeue the same unchanged file every run.
     monkeypatch.setattr(detect, "_current_ast_schema", lambda: None)
     result = detect_incremental(tmp_path, manifest_path, kind="ast")
     assert _queued(result) == [str(tmp_path / "Controller.m")]
 
     semantic = detect_incremental(tmp_path, manifest_path, kind="semantic")
     assert _queued(semantic) == []
+
+    save_manifest(files, manifest_path, kind="ast", root=tmp_path)
+    raw = json.loads(Path(manifest_path).read_text(encoding="utf-8"))
+    m_key = next(k for k in raw if k.endswith("Controller.m"))
+    assert raw[m_key]["ast_schema"] == detect._AST_SCHEMA_UNKNOWN
+
+    again = detect_incremental(tmp_path, manifest_path, kind="ast")
+    assert _queued(again) == []
+    semantic = detect_incremental(tmp_path, manifest_path, kind="semantic")
+    assert _queued(semantic) == []
+
+
+def test_schema_recovery_after_sentinel_requeues_m_once(tmp_path, monkeypatch):
+    from graphify import detect
+
+    real_schema = detect._current_ast_schema
+    assert real_schema is not None
+    (tmp_path / "Controller.m").write_text(
+        "classdef Controller\nend\n", encoding="utf-8"
+    )
+    manifest_path = str(tmp_path / "graphify-out" / "manifest.json")
+    Path(manifest_path).parent.mkdir(parents=True)
+    files = {"code": [str(tmp_path / "Controller.m")]}
+
+    # Attempted under broken import: sentinel stamp. `both` so the
+    # semantic hash is stamped too and semantic stays quiet throughout.
+    monkeypatch.setattr(detect, "_current_ast_schema", lambda: None)
+    save_manifest(files, manifest_path, kind="both", root=tmp_path)
+    assert _queued(detect_incremental(tmp_path, manifest_path, kind="ast")) == []
+
+    # Schema recovers: sentinel row is changed once, then stamped, then quiet.
+    monkeypatch.setattr(detect, "_current_ast_schema", real_schema)
+    assert _queued(detect_incremental(tmp_path, manifest_path, kind="ast")) == [
+        str(tmp_path / "Controller.m")
+    ]
+    assert _queued(
+        detect_incremental(tmp_path, manifest_path, kind="semantic")
+    ) == []
+
+    save_manifest(files, manifest_path, kind="ast", root=tmp_path)
+    raw = json.loads(Path(manifest_path).read_text(encoding="utf-8"))
+    m_key = next(k for k in raw if k.endswith("Controller.m"))
+    assert raw[m_key]["ast_schema"] == real_schema()
+    assert _queued(detect_incremental(tmp_path, manifest_path, kind="ast")) == []
+
 
 def test_blank_m_row_honors_unstamped_is_changed(tmp_path):
 
