@@ -9047,6 +9047,37 @@ def _resolve_php_member_calls(
         if tt and tt.get("path"):
             type_table_by_file[str(tt["path"])] = tt.get("table", {})
 
+    # A closure's node hangs off the file, not the class, so `enclosing_type`
+    # does not know it. Its `self::`/`static::`/`parent::` and `$this` are the
+    # class of the method it is declared in (#6080), found here through the
+    # labels and lines the extractor recorded for both nodes.
+    node_by_ref: dict[tuple[str, str, str], str | None] = {}
+    for node in all_nodes:
+        ref = (str(node.get("source_file", "")), str(node.get("label", "")),
+               str(node.get("source_location", "")))
+        node_by_ref[ref] = None if ref in node_by_ref else node.get("id")
+    closure_scopes: dict[str, dict] = {}
+    for result in per_file:
+        scopes = result.get("php_closure_scopes") or {}
+        path = str(scopes.get("path", ""))
+        for scope in scopes.get("closures", []):
+            own = node_by_ref.get((path, str(scope["closure"][0]), str(scope["closure"][1])))
+            parent = node_by_ref.get((path, str(scope["parent"][0]), str(scope["parent"][1])))
+            if own and parent:
+                closure_scopes[own] = {**scope, "parent": parent}
+
+    def class_of(caller: str, needs_this: bool) -> str | None:
+        # Up through nested closures to the method. A closure rebound to another
+        # object binds nothing, and a `static` one has no `$this`.
+        seen: set[str] = set()
+        while caller in closure_scopes and caller not in seen:
+            seen.add(caller)
+            scope = closure_scopes[caller]
+            if scope.get("rebound") or (needs_this and scope.get("static")):
+                return None
+            caller = scope["parent"]
+        return enclosing_type.get(caller)
+
     def provided_by(type_nid: str, name: str) -> set[str]:
         # PHP precedence: the class's own method, then its traits' (nearest
         # `use` first, through traits that use traits), then the parent's.
@@ -9097,17 +9128,17 @@ def _resolve_php_member_calls(
             inferred = False
             receiver_lower = receiver.lower()
             if receiver_lower in ("self", "static"):
-                type_nid = enclosing_type.get(caller)
+                type_nid = class_of(caller, needs_this=False)
                 if not type_nid:
                     continue
             elif receiver_lower == "parent":
-                bases = inherits_bases.get(enclosing_type.get(caller), [])
+                bases = inherits_bases.get(class_of(caller, needs_this=False) or "", [])
                 if len(bases) != 1:
                     continue
                 type_nid = bases[0]
             elif receiver_lower == "this" and not raw_call.get("php_scoped"):
                 # `$this->m()`: the enclosing class, exact like `self::`.
-                type_nid = enclosing_type.get(caller)
+                type_nid = class_of(caller, needs_this=True)
                 if not type_nid:
                     continue
             elif not raw_call.get("php_scoped") and not receiver.startswith("$"):

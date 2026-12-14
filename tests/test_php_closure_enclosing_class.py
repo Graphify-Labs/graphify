@@ -1,0 +1,146 @@
+"""A PHP closure or arrow function inside a method calls through the method's
+class: its `self::`, `static::`, `parent::` and `$this` are that class's (#6080).
+
+The closure's node hangs off the file, not the class, so the resolver did not
+know which class those receivers named and every such call got no edge.
+"""
+from __future__ import annotations
+
+from pathlib import Path
+
+import pytest
+
+from graphify.extract import extract
+
+_OTHER = """<?php
+namespace App;
+
+final class Other
+{
+    public static function helper(int $n): int { return $n; }
+    public function boot(): void {}
+}
+"""
+
+
+def _calls(tmp_path: Path, files: dict[str, str], cache: Path | None = None) -> list[tuple[str, str, str, str]]:
+    """(caller file, caller label, callee file, callee label) for every `calls` edge."""
+    for name, text in files.items():
+        path = tmp_path / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+    result = extract(sorted(tmp_path / name for name in files), root=tmp_path,
+                     cache_root=cache or tmp_path / "graphify-out", parallel=False)
+    nodes = {node["id"]: node for node in result["nodes"]}
+
+    def where(nid: str) -> tuple[str, str]:
+        node = nodes[nid]
+        return Path(node.get("source_file", "")).as_posix(), node["label"]
+
+    return sorted((*where(e["source"]), *where(e["target"]))
+                  for e in result["edges"] if e["relation"] == "calls")
+
+
+def _seeder(body: str, head: str = "final class Seeder") -> str:
+    return ("<?php\nnamespace App;\n\n" + head + "\n{\n" + body
+            + "\n    public static function helper(int $n): int { return $n; }\n"
+            + "    public function own(): int { return 0; }\n}\n")
+
+
+def test_the_issue_repro_links_each_closure_to_the_method(tmp_path: Path):
+    # Other::helper() is a same-named decoy in another class.
+    seeder = _seeder("""
+    public function direct(): int { return self::helper(1); }
+    public function viaArrow(): int { return (fn () => self::helper(2))(); }
+    public function viaClosure(): int { return (function () { return self::helper(3); })(); }
+    public function viaArg(): array { return array_map(fn ($n) => self::helper($n), [1]); }
+    public function viaClosureArg(): array { return array_map(function ($n) { return self::helper($n); }, [1]); }
+""")
+    calls = _calls(tmp_path, {"src/Seeder.php": seeder, "src/Other.php": _OTHER})
+    assert calls == [
+        ("src/Seeder.php", ".direct()", "src/Seeder.php", ".helper()"),
+        *[("src/Seeder.php", f"{{closure#{n}}}()", "src/Seeder.php", ".helper()") for n in (1, 2, 3, 4)],
+    ]
+
+
+@pytest.mark.parametrize("call", ["self::helper(1)", "static::helper(1)", "$this->own()",
+                                  "Seeder::helper(1)"])
+def test_every_receiver_of_the_enclosing_class_resolves(tmp_path: Path, call: str):
+    seeder = _seeder(f"    public function run(): mixed {{ return (fn () => {call})(); }}\n")
+    target = ".own()" if "own" in call else ".helper()"
+    assert _calls(tmp_path, {"src/Seeder.php": seeder, "src/Other.php": _OTHER}) == [
+        ("src/Seeder.php", "{closure#1}()", "src/Seeder.php", target)]
+
+
+_BASE = "<?php\nnamespace App;\n\nclass Base\n{\n    public function boot(): void {}\n}\n"
+
+
+def _child(body: str) -> str:
+    return "<?php\nnamespace App;\n\nclass Child extends Base\n{\n" + body + "}\n"
+
+
+@pytest.mark.parametrize("call", ["parent::boot()", "$this->boot()"])
+def test_a_method_inherited_from_another_file_resolves(tmp_path: Path, call: str):
+    # The same-file pass cannot see Base::boot(), so only the resolver links it.
+    child = _child(f"    public function run(): void {{ (function () {{ {call}; }})(); }}\n")
+    assert _calls(tmp_path, {"src/Child.php": child, "src/Base.php": _BASE, "src/Other.php": _OTHER}) == [
+        ("src/Child.php", "{closure#1}()", "src/Base.php", ".boot()")]
+
+
+def test_a_nested_closure_resolves_through_every_enclosing_closure(tmp_path: Path):
+    seeder = _seeder("    public function run(): int { return (fn () => (function () { return self::helper(1); })())(); }\n")
+    assert _calls(tmp_path, {"src/Seeder.php": seeder}) == [
+        ("src/Seeder.php", "{closure#2}()", "src/Seeder.php", ".helper()")]
+
+
+def test_a_static_closure_has_the_class_scope_but_no_this(tmp_path: Path):
+    child = _child("""
+    public static function helper(): void {}
+    public function scoped(): void { (static fn () => self::helper())(); }
+    public function instance(): void { (static function () { $this->boot(); })(); }
+""")
+    assert _calls(tmp_path, {"src/Child.php": child, "src/Base.php": _BASE}) == [
+        ("src/Child.php", "{closure#1}()", "src/Child.php", ".helper()")]
+
+
+@pytest.mark.parametrize("rebound", [
+    "Str::macro('shout', fn () => $this->boot());",
+    "$this->builder->macro('shout', function () { return parent::boot(); });",
+    "\\Closure::bind(function () { return parent::boot(); }, null, Other::class);",
+    "(fn () => $this->boot())->bindTo($other);",
+    "(function () { return $this->boot(); })->call($other);",
+])
+def test_a_closure_rebound_to_another_object_gets_no_edge(tmp_path: Path, rebound: str):
+    # Its `$this` and `parent` are then whatever it is bound to, not Child's.
+    child = _child(f"    public function run(): void {{ {rebound} }}\n")
+    assert _calls(tmp_path, {"src/Child.php": child, "src/Base.php": _BASE, "src/Other.php": _OTHER}) == []
+
+
+@pytest.mark.parametrize("source", [
+    "<?php\nnamespace App;\n\n$top = fn () => self::helper(1);\n",
+    "<?php\nnamespace App;\n\nfunction run() { return (fn () => self::helper(1))(); }\n",
+])
+def test_a_closure_outside_any_class_still_gets_no_edge(tmp_path: Path, source: str):
+    assert _calls(tmp_path, {"src/run.php": source, "src/Other.php": _OTHER}) == []
+
+
+def test_same_named_files_keep_their_closures_apart(tmp_path: Path):
+    # Both files mint the same closure, class and method ids, which are then
+    # salted by path: each closure must still reach its own class's helper().
+    a = _seeder("    public function run(): int { return (fn () => self::helper(1))(); }\n").replace(
+        "namespace App;", "namespace App\\A;")
+    b = _seeder("    public function run(): int { return (fn () => self::helper(2))(); }\n").replace(
+        "namespace App;", "namespace App\\B;")
+    assert _calls(tmp_path, {"a/Seeder.php": a, "b/Seeder.php": b}) == [
+        ("a/Seeder.php", "{closure#1}()", "a/Seeder.php", ".helper()"),
+        ("b/Seeder.php", "{closure#1}()", "b/Seeder.php", ".helper()"),
+    ]
+
+
+def test_a_cached_rebuild_keeps_the_closure_edge(tmp_path: Path):
+    seeder = _seeder("    public function run(): int { return (fn () => self::helper(1))(); }\n")
+    files = {"src/Seeder.php": seeder}
+    cache = tmp_path / "cache"
+    first = _calls(tmp_path / "p", files, cache=cache)
+    assert first == [("src/Seeder.php", "{closure#1}()", "src/Seeder.php", ".helper()")]
+    assert _calls(tmp_path / "p", files, cache=cache) == first

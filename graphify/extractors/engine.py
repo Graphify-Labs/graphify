@@ -9579,6 +9579,36 @@ _PHP_LANGUAGE_CONSTRUCTS = frozenset({
     "array", "die", "empty", "eval", "exit", "isset", "list", "unset",
 })
 
+def _php_closure_is_rebound(closure_node, src: bytes) -> bool:
+    """True when a closure is handed straight to a call that gives it another
+    ``$this`` and class scope (#6080): ``X::macro('name', fn () => ...)`` (a
+    Laravel macro runs bound to the object it is called on), ``Closure::bind(fn,
+    ...)``, and ``(fn)->bindTo(...)`` / ``(fn)->call(...)``. Its ``self::`` and
+    ``$this`` are then not the enclosing class's.
+    """
+    child, parent = closure_node, closure_node.parent
+    while parent is not None and parent.type == "parenthesized_expression":
+        child, parent = parent, parent.parent
+    if parent is None:
+        return False
+    if parent.type == "member_call_expression":
+        receiver, name = parent.child_by_field_name("object"), parent.child_by_field_name("name")
+        return (receiver is not None and receiver.id == child.id and name is not None
+                and _read_text(name, src).lower() in ("bindto", "call"))
+    if parent.type != "argument" or parent.parent is None or parent.parent.type != "arguments":
+        return False
+    call = parent.parent.parent
+    if call is None or call.type not in ("member_call_expression", "scoped_call_expression"):
+        return False
+    name_node = call.child_by_field_name("name")
+    name = _read_text(name_node, src).lower() if name_node is not None else ""
+    if name == "macro":
+        return True
+    scope = call.child_by_field_name("scope") if call.type == "scoped_call_expression" else None
+    return (name == "bind" and scope is not None
+            and _read_text(scope, src).lstrip("\\").lower() == "closure")
+
+
 def _php_get_route_name(closure_node, src: bytes) -> str | None:
     """Walk up the AST to extract grouped routing prefixes (#3409)."""
     prefixes = []
@@ -9924,6 +9954,10 @@ def _extract_generic(
     # PHP only: ordinal counter for anonymous closures, keyed by scope id
     # (parent_class_nid or stem). Stable across line-only edits (#3409).
     php_closure_counts: dict[str, int] = {}
+    # PHP only: the callable each closure is declared in (#6080), and the stack
+    # of callables whose bodies are being walked for nested closures.
+    php_closure_scopes: dict[str, dict] = {}
+    php_callable_stack: list[str] = []
     pending_listen_edges: list[tuple[str, str, int]] = []
 
     # tree-sitter-swift parses both `class Foo` and `extension Foo` as
@@ -12348,6 +12382,16 @@ def _extract_generic(
                                          f"{func_name}()", line, overload_stub=overload_stub)
                 add_edge(file_nid, func_nid, "contains", line)
             callable_def_nids.add(func_nid)  # function / method def is callable
+            if (config.ts_module == "tree_sitter_php" and php_callable_stack
+                    and t in ("anonymous_function", "arrow_function")):
+                # A closure's node hangs off the file, but its `self::`/`$this`
+                # are the enclosing method's class (#6080): record which callable
+                # it sits in, and whether it can have a `$this` at all.
+                php_closure_scopes[func_nid] = {
+                    "parent": php_callable_stack[-1],
+                    "static": any(c.type == "static_modifier" for c in node.children),
+                    "rebound": _php_closure_is_rebound(node, source),
+                }
             if config.ts_module == "tree_sitter_cpp" and (parent_class_nid or "::" in func_name):
                 qualified = _cpp_qualified_name(node, func_name, source)
                 cpp_qualified_names[func_nid] = (
@@ -12795,7 +12839,11 @@ def _extract_generic(
                 if config.ts_module == "tree_sitter_php":
                     # Manually walk the body to find nested closures, passing the 
                     # body node itself so `walk()` visits its children.
-                    walk(body, parent_class_nid=parent_class_nid)
+                    php_callable_stack.append(func_nid)
+                    try:
+                        walk(body, parent_class_nid=parent_class_nid)
+                    finally:
+                        php_callable_stack.pop()
                 if config.ts_module == "tree_sitter_kotlin":
                     # #2347: Kotlin anonymous objects (`object : Foo { … }`,
                     # node type `object_literal`). The function branch never
@@ -15852,6 +15900,23 @@ def _extract_generic(
          file_node["_cpp_include_paths"]) = _cpp_resolution_facts(root, source)
     if config.ts_module == "tree_sitter_php":
         _php_receiver_type_table(root, source, type_table)
+        if php_closure_scopes:
+            # By label and line, not by id: a colliding id is salted after this
+            # pass (_disambiguate_colliding_node_ids), and neither field is.
+            php_node_by_id = {n["id"]: n for n in nodes}
+
+            def php_node_ref(nid: str) -> list | None:
+                found = php_node_by_id.get(nid)
+                return [found.get("label"), found.get("source_location")] if found else None
+
+            php_closures = []
+            for closure_nid, scope in php_closure_scopes.items():
+                own, parent = php_node_ref(closure_nid), php_node_ref(scope["parent"])
+                if own and parent:
+                    php_closures.append({"closure": own, "parent": parent,
+                                         "static": scope["static"], "rebound": scope["rebound"]})
+            if php_closures:
+                result["php_closure_scopes"] = {"path": str_path, "closures": php_closures}
     if config.ts_module == "tree_sitter_swift":
         if type_table or swift_factory_bindings:
             result["swift_type_table"] = {"path": str_path, "table": type_table}
