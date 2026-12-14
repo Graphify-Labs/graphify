@@ -7356,6 +7356,7 @@ def _resolve_typescript_member_calls(
 
     if not has_legacy_receiver_evidence and not any(
         call.get("_ts_property_receiver") or call.get("_ts_property_path")
+        or call.get("_ts_new_receiver")
         or (call.get("is_member_call") and _names_its_type(call))
         for result in per_file for call in result.get("raw_calls", ())
     ):
@@ -7543,6 +7544,11 @@ def _resolve_typescript_member_calls(
             type_qualified = False
         elif not receiver:
             continue
+        elif rc.get("_ts_new_receiver"):
+            if rc.get("_js_type_receiver_shadowed"):
+                continue  # a parameter or local of that name, not the class
+            type_name = receiver
+            type_qualified = False
         elif receiver[:1].isupper():
             if rc.get("_js_type_receiver_shadowed"):
                 continue  # a parameter or local of that name, not the class
