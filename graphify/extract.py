@@ -5323,7 +5323,8 @@ def _node_label_key(node: dict, fold: bool = False) -> str:
 
 def _is_matlab_node(node: dict) -> bool:
     """Use explicit provenance; `.m` also denotes native Objective-C sources."""
-    return (node.get("metadata") or {}).get("language") == "matlab"
+    metadata = node.get("metadata")
+    return isinstance(metadata, dict) and metadata.get("language") == "matlab"
 
 
 def _is_top_level_function_definition(node: dict) -> bool:
@@ -12838,6 +12839,47 @@ _OC_CODE, _OC_SQ, _OC_DQ, _OC_ML_LINE, _OC_ML_BLOCK, _OC_C_LINE, _OC_C_BLOCK = r
 # either dialect therefore never reach the marker check.
 _OC_SQ_PREV = frozenset(b"=(:,[{;!&|+-*/%<>~^")
 _OC_KEEP = max(len(m) for m in _OBJC_HEADER_MARKERS)
+# Operand-ending / operand-starting bytes for the `%` modulo heuristic.
+_OC_WORD = frozenset(
+    b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_"
+)
+_OC_OPERAND_END = _OC_WORD | frozenset(b")]}'\"")
+_OC_OPERAND_START = _OC_WORD | frozenset(b"([{.-+~!*&")
+_OC_WORD_OR_MARKER = _OC_WORD | frozenset(b"@#")
+
+
+def _percent_is_modulo(buf: bytes, i: int) -> bool:
+    """Whether the `%` at ``buf[i]`` reads as binary modulo, not a MATLAB comment.
+
+    Heuristic (caller has already checked the previous significant byte ends
+    an operand): `%` is modulo only when the next significant byte starts a
+    single operand -- an identifier/number token not followed by a second
+    word or a marker, a bracketed operand, or a unary operator. An immediate
+    `%=` also counts (C/ObjC compound assignment; MATLAB has no such token).
+    A following `@`/`#` means a marker-bearing comment (e.g. MATLAB
+    ``x = 1 % @implementation ...``), never a modulo operand here.
+    Limits: a MATLAB ``% word ;`` comment after an operand mimics modulo
+    syntax and is misread as code, and a modulo RHS of the form ``@(x)`` is
+    misread as a comment. Both are ambiguous without a full parse.
+    """
+    if buf[i + 1 : i + 2] == b"=":
+        return True
+    j = i + 1
+    while j < len(buf) and buf[j] in (0x20, 0x09, 0x0D):
+        j += 1
+    if j >= len(buf) or buf[j] in (0x40, 0x23):
+        return False
+    nxt = buf[j]
+    if nxt not in _OC_OPERAND_START:
+        return False
+    if nxt in _OC_WORD:
+        while j < len(buf) and buf[j] in _OC_WORD:
+            j += 1
+        while j < len(buf) and buf[j] in (0x20, 0x09, 0x0D):
+            j += 1
+        if j < len(buf) and buf[j] in _OC_WORD_OR_MARKER:
+            return False  # second word/marker: comment prose, not an operand
+    return True
 
 
 def _objc_marker_scan(
@@ -12855,12 +12897,15 @@ def _objc_marker_scan(
     while i < limit:
         c = buf[i]
         if state == _OC_CODE:
-            if c == 0x25:  # %: MATLAB comment (%{ = block comment)
+            if c == 0x25:  # %: MATLAB comment (%{ = block comment), unless modulo
                 if buf[i + 1 : i + 2] == b"{":
                     state, i = _OC_ML_BLOCK, i + 2
+                    continue
+                if prev_sig in _OC_OPERAND_END and _percent_is_modulo(buf, i):
+                    pass  # binary modulo: fall through, prev_sig becomes `%`
                 else:
                     state, i = _OC_ML_LINE, i + 1
-                continue
+                    continue
             if c == 0x2F:  # /: // line comment, /* block comment, else division
                 nxt = buf[i + 1 : i + 2]
                 if nxt == b"/":
@@ -12938,8 +12983,9 @@ def _is_objc_source(path: Path) -> bool:
     block, ''-escaped quotes) or ObjC strings/comments (//, /* */, "...")
     do not count, in the head window either. Lexer limits: a MATLAB command
     -form string (``disp '...'``) follows transpose handling, an ObjC ``%``
-    modulo operator starts a MATLAB-style line comment for the rest of its
-    line, and ``\\`` is an escape only in double-quoted strings. The `.h`
+    modulo operator counts as code only under the operand heuristic in
+    ``_percent_is_modulo`` (any other ``%`` starts a MATLAB line comment),
+    and ``\\`` is an escape only in double-quoted strings. The `.h`
     sniff (_is_objc_header) still raw-matches; it is unchanged here.
     """
     state, prev_sig, pending = _OC_CODE, -1, b""

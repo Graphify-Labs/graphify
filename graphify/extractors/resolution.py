@@ -1465,18 +1465,48 @@ def _matlab_inheritance_edges(nodes: list[dict]) -> list[dict]:
         elif metadata.get("kind") == "matlab_class":
             classes.setdefault(key, []).append(node)
 
-    qualified: dict[tuple[str | None, str], list[tuple[str | None, str]]] = {}
-    eligible: dict[tuple[str | None, str], dict] = {}
-    sibling_dirs: dict[tuple[str | None, str], Path | None] = {}
+    # No checkout root reaches this function (repo is an opaque merge tag,
+    # and the build.py refresh passes only nodes), so estimate the root per
+    # repo group as the longest directory prefix shared by every indexed
+    # source. Only the remainder is scanned for private/@ segments: an
+    # ancestor above that prefix (e.g. a checkout under .../private/proj)
+    # cannot disqualify every class, while a private/@ segment below it is
+    # in-repo and still rejects. With no shared prefix the scan is the full
+    # directory, as before. Class folders (@Stem) are stripped first so
+    # sibling class folders do not truncate the shared prefix.
+    stripped_dirs: dict[tuple[str | None, str], Path] = {}
     for key in files.keys() | classes.keys():
-        repo, source = key
+        _repo, source = key
         path = Path(source)
         if path.suffix.lower() != ".m" or not identifier.fullmatch(path.stem):
             continue
         directory = path.parent
         if directory.name == f"@{path.stem}":
             directory = directory.parent
-        if any(part == "private" or part.startswith("@") for part in directory.parts):
+        stripped_dirs[key] = directory
+    shared_prefix: dict[str | None, tuple[str, ...]] = {}
+    dirs_by_repo: dict[str | None, list[tuple[str, ...]]] = {}
+    for (repo, _source), directory in stripped_dirs.items():
+        dirs_by_repo.setdefault(repo, []).append(directory.parts)
+    for repo, part_lists in dirs_by_repo.items():
+        prefix: list[str] = []
+        for parts in zip(*part_lists):
+            if len(set(parts)) != 1:
+                break
+            prefix.append(parts[0])
+        shared_prefix[repo] = tuple(prefix)
+
+    qualified: dict[tuple[str | None, str], list[tuple[str | None, str]]] = {}
+    eligible: dict[tuple[str | None, str], dict] = {}
+    sibling_dirs: dict[tuple[str | None, str], Path | None] = {}
+    for key in files.keys() | classes.keys():
+        repo, source = key
+        directory = stripped_dirs.get(key)
+        if directory is None:
+            continue
+        path = Path(source)
+        scan_parts = directory.parts[len(shared_prefix.get(repo, ())):]
+        if any(part == "private" or part.startswith("@") for part in scan_parts):
             continue
         parts = []
         for part in reversed(directory.parts):

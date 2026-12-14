@@ -207,6 +207,30 @@ def test_absolute_sibling_paths_normalize_without_merging_relative_paths():
     assert _matlab_inheritance_edges(child + relative_base) == []
 
 
+@pytest.mark.parametrize(
+    "prefix", ["/x/private/proj/src", "/x/@scope/proj/src"]
+)
+def test_absolute_checkout_ancestor_private_or_at_does_not_disqualify(prefix):
+    child = _class(f"{prefix}/Child.m", "Child", bases=("Base",))
+    base = _class(f"{prefix}/Base.m", "Base")
+    edges = _matlab_inheritance_edges(child + base)
+    assert [(edge["source"], edge["target"]) for edge in edges] == [
+        (child[1]["id"], base[1]["id"])
+    ]
+
+
+def test_absolute_in_repo_private_below_shared_prefix_still_rejected():
+    child = _class("/x/proj/src/Child.m", "Child", bases=("pkg.Base",))
+    base = _class("/x/proj/private/+pkg/Base.m", "Base", namespace="pkg")
+    assert _matlab_inheritance_edges(child + base) == []
+
+
+def test_mixed_absolute_private_ancestor_child_and_relative_base_stay_unmatched():
+    child = _class("/x/private/proj/src/Child.m", "Child", bases=("Base",))
+    base = _class("src/Base.m", "Base")
+    assert _matlab_inheritance_edges(child + base) == []
+
+
 def test_mixed_spelling_duplicate_siblings_stay_ambiguous():
     child = _class("src/Child.m", "Child", bases=("Base",))
     bases = _class("src/Base.m", "Base") + _class("./src/Base.m", "Base")

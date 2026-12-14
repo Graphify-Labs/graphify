@@ -563,6 +563,46 @@ def test_large_genuine_matlab_m_stays_matlab(tmp_path):
     assert _get_extractor(path) is extract_matlab
 
 
+def test_objc_modulo_before_marker_on_same_line_is_objc(tmp_path):
+    from graphify.extract import _get_extractor, extract_matlab, extract_objc
+
+    for name, source in (
+        ("a.m", "int r = a % b; @implementation X\n@end\n"),
+        ("b.m", "int r = a; r %= b; @implementation X\n@end\n"),
+    ):
+        path = tmp_path / name
+        path.write_text(source)
+        assert _get_extractor(path) is extract_objc, name
+        assert _get_extractor(path) is not extract_matlab, name
+
+
+def test_large_matlab_comment_marker_after_operand_stays_matlab(tmp_path):
+    from graphify.extract import _SNIFF_BYTES, _get_extractor, extract_matlab
+
+    padding = "% padding\n" * ((_SNIFF_BYTES // 10) + 1)
+    path = tmp_path / "solver.m"
+    path.write_text(
+        "function y = solver(x)\n"
+        + padding
+        + "  y = x + 1 % @implementation in comment\n"
+        + "  z = x + 2 % trailing words @implementation in comment\n"
+        + "end\n"
+    )
+    assert _get_extractor(path) is extract_matlab
+
+
+@pytest.mark.parametrize("bad_metadata", ["bad", ["bad"]])
+def test_non_dict_metadata_does_not_crash_stub_rewiring(bad_metadata):
+    from graphify.extract import _rewire_unique_stub_nodes
+
+    nodes = [
+        {"id": "ctx", "label": "Widget", "file_type": "code",
+         "source_file": "ctx.m", "metadata": bad_metadata},
+    ]
+    _rewire_unique_stub_nodes(nodes, [])
+    assert nodes[0]["id"] == "ctx"
+
+
 def test_pinned_grammar_rejects_unicode_identifiers():
     # tree-sitter-matlab 1.3.1 tokenizes identifiers as ASCII only, so the
     # extractor can never emit a Unicode class/superclass name for the
