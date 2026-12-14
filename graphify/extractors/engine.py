@@ -14681,6 +14681,24 @@ def _extract_generic(
                 # call, not a guess, and resolving it here (not through
                 # raw_calls, which only sees whole-file state) keeps that
                 # existing, already-scoped factory-object behavior intact.
+                # PHP: `$this->service->post()` or `$svc->post()` names a method
+                # of the receiver's type. The bare-name map picked whichever
+                # `post` this file declares, so a controller action delegating
+                # to a same-named service method bound to itself: a false
+                # EXTRACTED self-loop, and the service method lost its caller
+                # (#6081). Defer every member call whose receiver is not
+                # `$this` itself to raw_calls, where _resolve_php_member_calls
+                # types the receiver from properties, parameters and locals.
+                _php_obj = (
+                    node.child_by_field_name("object")
+                    if config.ts_module == "tree_sitter_php"
+                    and node.type == "member_call_expression"
+                    else None
+                )
+                _php_member_defer = _php_obj is not None and not (
+                    _php_obj.type == "variable_name"
+                    and _php_variable_text(_php_obj, source) == "this"
+                )
                 _js_factory_sibling_call = False
                 if (
                     config.ts_module in (
@@ -14762,7 +14780,7 @@ def _extract_generic(
                             ts_callable_scopes.local_alias_calls.append(
                                 (caller_nid, local_target, node.start_point[0] + 1)
                             )
-                elif _python_defer or _java_defer or _csharp_defer or _kotlin_member_defer or _swift_defer or _js_member_defer or _cpp_member_defer or (_builtin_member_call and not php_builtin_self_call) or _lua_member_defer or is_scoped_call or (
+                elif _python_defer or _java_defer or _csharp_defer or _kotlin_member_defer or _swift_defer or _js_member_defer or _cpp_member_defer or _php_member_defer or (_builtin_member_call and not php_builtin_self_call) or _lua_member_defer or is_scoped_call or (
                     is_member_call
                     and member_receiver
                     and (
