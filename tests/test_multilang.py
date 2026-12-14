@@ -1670,6 +1670,44 @@ def test_sql_escaped_quote_function_name_yields_one_node(tmp_path):
     assert labels == ['"a""b"()']
 
 
+def test_sql_routine_after_a_do_block_keeps_its_own_line(tmp_path):
+    """#6036: a DO block executing dollar quoted dynamic SQL right before a
+    real top level CREATE FUNCTION merges both into one create_function node.
+    The grammar keeps the trailing statement's own name, args and body as
+    direct children of that node but anchors the node's start at the DO
+    block's first embedded statement, so a naive node.start_point line put
+    the real routine at the DO block's line instead of its own."""
+    pytest.importorskip("tree_sitter_sql")
+    p = tmp_path / "fn.sql"
+    p.write_text(
+        "do $do$\n"
+        "begin\n"
+        "  execute $sql$\n"
+        "    create table api.t (\n"
+        "      id int\n"
+        "    )\n"
+        "  $sql$;\n"
+        "  execute 'grant select on table api.t to x';\n"
+        "  execute $sql$\n"
+        "    create or replace function api.f(who uuid) returns boolean\n"
+        "    language plpgsql as $f$ begin return true; end $f$\n"
+        "  $sql$;\n"
+        "end\n"
+        "$do$;\n"
+        "\n"
+        "create or replace function api.g() returns int language sql as $$ select 1 $$;\n"
+    )
+    r = extract_sql(p)
+    by_label = {n["label"]: n["source_location"] for n in r["nodes"]}
+    # api.t is really on line 4, inside the DO block's first embedded statement.
+    assert by_label["api.t"] == "L4"
+    # api.f is really on line 10, inside the DO block's second embedded statement.
+    assert by_label["api.f()"] == "L10"
+    # api.g is the real, syntactically clean top level statement on line 16.
+    # Before the fix it was anchored at line 4, the DO block's own start.
+    assert by_label["api.g()"] == "L16"
+
+
 def test_sql_cte_is_not_read_as_a_table():
     """#2577: a name bound by WITH ... AS (...) is scoped to its statement, not a table.
 

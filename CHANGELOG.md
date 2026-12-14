@@ -2,6 +2,28 @@
 
 Full release notes with details on each version: [GitHub Releases](https://github.com/Graphify-Labs/graphify/releases)
 
+## 0.9.130 (2026-12-13)
+
+A batch of extractor-accuracy and graph-integrity fixes across Java, Go, Python, C/C++, SQL, JavaScript and Markdown, plus build/export correctness. The Java overload-arity, Python repeated-call-site, Go embedded-method, C/C++ macro-body, SQL DO-block and Markdown image-reference changes alter extraction output, so the AST cache schema bumps (66 to 67) and those inputs re-extract on the first build after upgrading; everything else needs no rebuild.
+
+### Extractor fixes
+- **java** a call never binds an overload its arity rules out — the fallback picks the first-declared overload among those whose arity can take the call (#5968, thanks @ishyverma); a `java.lang` annotation (`@Override`, `@Deprecated`, ...) is dropped from references only once it is still a sourceless stub after resolution, so a project annotation of the same name keeps its edge (#5970, thanks @ishyverma); and a simple same-package type name resolves through enclosing type scopes then package level (JLS 6.4.1), removing the file-order nondeterminism (#5998, thanks @crubn).
+- **go** a method call through an embedded type resolves to the promoted method (shallowest-depth, exactly-one, field-hides-method, opaque outside the type) (#6031, thanks @FazeelUsmani).
+- **python** a function that calls the same callee more than once keeps every call site instead of collapsing them to one (#5969, thanks @rajeshkumarsecure); and `pkg.Name()` resolves through a name re-exported in the package's `__init__.py`, fail-closed on ambiguity (#6030, thanks @FazeelUsmani).
+- **c/c++** a function-like block macro the grammar misparses inside a body has its inner calls walked with the enclosing function instead of dropped (#6006, thanks @Yi-111-a).
+- **sql** a routine created right after a `DO $$...$$` block takes its line from its own name rather than the merged node's start (#6046, thanks @ayushcodes10).
+- **javascript** a workspace export pointing into a dot-prefixed build output dir (`.build/`, `.dist/`, `.out/`) or a `dist/src/` nesting resolves to the source file (#5957, thanks @Deepjyoti-Sarmah).
+- **markdown** an embedded image is recorded as a citable file reference (#5887, thanks @ayushcodes10); and a path-qualified mention (`File.cs::Widget`) prefers the class over its same-named constructor (#5883, thanks @Gaurav-meena95).
+
+### Graph integrity
+- **build** both directions of a mutual call stay visible in undirected builds — the dropped leg is stamped as a `reverse_call` and surfaced through callers/callees/chain and the cli path/explain traversal (#5966, thanks @somdipto).
+- **extract** the `--no-cluster` exclusion path prunes dangling members from surviving hyperedges, drops emptied hyperedges, and prunes the nested `graph.hyperedges` slot (#5961, thanks @somdipto).
+- **serve** a bare class-name query resolves to the class instead of tying with its constructor (#5971, thanks @ishyverma).
+- **pg_introspect** FK DDL is emitted right after the tables so an unparseable view body can no longer swallow the following FK `ALTER TABLE`s and drop their references edges (#6040, thanks @oolonek).
+
+### LLM extraction
+- **llm** an edge or hyperedge whose endpoints are not all AST-derived is never stamped EXTRACTED confidence (#6045, thanks @ayushcodes10); and counter-id rationale stubs (`_rationale_N`) are dropped from the chunked semantic merge (#5884, thanks @ayushcodes10).
+
 ## 0.9.129 (2026-12-09)
 
 More terse-command hardening and a batch of extractor accuracy fixes across Python, Java, Kotlin, TypeScript and JavaScript. The Python (`@overload`-nested, `Cls().m()`), Java (method references, parameter shadowing) and Kotlin (function references) resolver changes alter extraction output, so the AST cache schema bumps (65 to 66) and those inputs re-extract on the first build after upgrading; the JS/TS fixes and the Python package-import fix need no rebuild.

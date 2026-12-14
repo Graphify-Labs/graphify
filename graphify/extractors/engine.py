@@ -105,6 +105,16 @@ _PYTHON_DECORATOR_NOISE = frozenset({
     "final", "no_type_check", "runtime_checkable", "dataclass",
 })
 
+# The annotations `java.lang` declares (`@Override`, `@Deprecated`, ...) are
+# compiler markers every Java file sees without an import. Left unresolved, each
+# is a sourceless stub that every overriding method in the corpus points at
+# (#5920); `_drop_java_lang_annotation_stubs` removes those once resolution has
+# run, so a project annotation of the same name that resolved keeps its edge.
+_JAVA_ANNOTATION_NOISE = frozenset({
+    "Override", "Deprecated", "SuppressWarnings", "FunctionalInterface",
+    "SafeVarargs",
+})
+
 # `@x.setter` / `@x.getter` / `@x.deleter` are the property-descriptor protocol,
 # not references to corpus symbols named setter/getter/deleter. Emitting a
 # decorator edge for them fabricates a sourceless stub on nearly every file with
@@ -416,6 +426,26 @@ def _csharp_pick_overload(overloads: list[dict], argc: int | None) -> dict | Non
         if low <= argc and (argc <= arity or meta.get("variadic")):
             fits.append(n)
     return fits[0] if len(fits) == 1 else None
+
+
+def _first_fitting_overload(overloads: list[dict], argc: int | None) -> dict | None:
+    """The first of ``overloads`` a call with ``argc`` arguments fits, or None.
+
+    The fallback when ``_csharp_pick_overload`` cannot decide: the first
+    declared overload stands for the name, but never one whose parameter count
+    cannot take the call. ``build(a, b)`` against ``build(A)`` /
+    ``build(A, B)`` / ``build(A, C)`` binds ``build(A, B)``, not ``build(A)``
+    (#5920). ``overloads`` must be in declaration order.
+    """
+    if argc is None:
+        return None
+    for n in overloads:
+        meta = n.get("metadata") or {}
+        arity = meta.get("arity")
+        if (isinstance(arity, int) and meta.get("min_arity", arity) <= argc
+                and (argc <= arity or meta.get("variadic"))):
+            return n
+    return None
 
 
 def _csharp_pre_scan_name_collisions(
@@ -13450,7 +13480,7 @@ def _extract_generic(
             return
         if (scope_nid, ref_nid) in seen_call_pairs:
             return  # already a direct call to this target
-        if (scope_nid, ref_nid) in seen_indirect_pairs:
+        if not preserve_call_sites and (scope_nid, ref_nid) in seen_indirect_pairs:
             return
         seen_indirect_pairs.add((scope_nid, ref_nid))
         edges.append({
@@ -13793,6 +13823,20 @@ def _extract_generic(
                     closure_locals = extra_locals | _js_local_bound_names(node, source)
                     for child in node.children:
                         walk_calls(child, caller_nid, receiver_types, closure_locals)
+            # C/C++: tree-sitter does not expand macros, so a block macro such
+            # as `FOR_EACH_ITEM(it) { work(it); }` inside a function body can
+            # parse as a nested `function_definition`. C has no nested
+            # functions and graphify makes no node for this one, so its calls
+            # would be lost. Walk its body with the enclosing caller (#5999).
+            # Only a definition sitting directly in a block qualifies, so a
+            # method of a local class keeps its own boundary.
+            elif (config.ts_module in ("tree_sitter_c", "tree_sitter_cpp")
+                    and node.type == "function_definition"
+                    and node.parent is not None
+                    and node.parent.type == "compound_statement"):
+                body = node.child_by_field_name("body")
+                if body is not None and body not in _tracked_body_ids:
+                    walk_calls(body, caller_nid, receiver_types, extra_locals)
             return
 
         # CommonJS imports are valid at any lexical depth.  The module-level
@@ -14827,13 +14871,13 @@ def _extract_generic(
                 # call still goes to raw_calls for cross-file resolution, which
                 # skips source-less candidates on its own (#3888).
                 # C#: the name found one overload; the argument count picks
-                # the one this call means, else the first declared (#4584).
+                # the one this call means, else the first declared that fits
+                # it (#4584, #5920).
                 if tgt_nid in csharp_overload_peers:
                     peers = csharp_overload_peers[tgt_nid]
-                    picked = _csharp_pick_overload(
-                        peers,
-                        _java_argc(node) if config.ts_module == "tree_sitter_java" else _csharp_argc(node),
-                    )
+                    call_argc = _java_argc(node) if config.ts_module == "tree_sitter_java" else _csharp_argc(node)
+                    picked = (_csharp_pick_overload(peers, call_argc)
+                              or _first_fitting_overload(peers, call_argc))
                     tgt_nid = (picked or peers[0])["id"]
                 if (config.ts_module == "tree_sitter_c_sharp"
                         and node.type == "object_creation_expression" and callee_name):
