@@ -79,9 +79,11 @@ def test_ts_new_this_property_ctor_does_not_bind_top_level_class(tmp_path):
             "export class Runner {\n"
             "  Base = Base;\n"
             "  run() { return new this.Base().ping(); }\n"
+            "  runControl() { return new Base().ping(); }\n"
             "}\n"
         ),
     })
+    assert ("main_runner_runcontrol", "base_base_ping", "INFERRED") in calls
     assert ("main_runner_run", "base_base_ping", "INFERRED") not in calls
 
 
@@ -105,4 +107,32 @@ def test_ts_new_undeclared_uppercase_ctor_is_not_parked(tmp_path):
     p.write_text("export function run() { return new ExternalBase().ping(); }\n", encoding="utf-8")
     res = extract([p], root=tmp_path, cache_root=tmp_path)
     run_node = next(n for n in res["nodes"] if n["id"] == "main_run")
-    assert not run_node.get("_unresolved_calls")
+    assert not (run_node.get("metadata") or {}).get("unresolved_calls")
+
+
+def test_ts_new_lowercase_param_does_not_bind_class(tmp_path):
+    calls = _calls(tmp_path, {
+        "base.ts": "export class Foo {\n  ping() { return 1; }\n}\n",
+        "main.ts": (
+            'import { Foo } from "./base";\n'
+            "export function run(foo: any) { return new foo().ping(); }\n"
+            "export function runControl() { return new Foo().ping(); }\n"
+        ),
+    })
+    assert ("main_runcontrol", "base_foo_ping", "INFERRED") in calls
+    assert ("main_run", "base_foo_ping", "INFERRED") not in calls
+
+
+def test_ts_new_namespace_not_hidden_by_local_class_named_var(tmp_path):
+    calls = _calls(tmp_path, {
+        "base.ts": "export class Base {\n  ping() { return 1; }\n}\n",
+        "main.ts": (
+            'import * as ns from "./base";\n'
+            "export function run() {\n"
+            "  const Base = 1;\n"
+            "  void Base;\n"
+            "  return new ns.Base().ping();\n"
+            "}\n"
+        ),
+    })
+    assert ("main_run", "base_base_ping", "INFERRED") in calls

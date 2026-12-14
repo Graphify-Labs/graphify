@@ -14966,8 +14966,14 @@ def _extract_generic(
                                     node, member_receiver, source, js_receiver_bindings,
                                 )
                             )
-                            if member_receiver and member_receiver[:1].isupper() and _js_type_receiver_shadowed(
-                                node, member_receiver, source, js_receiver_bindings,
+                            if member_receiver and not ts_new_namespace and (
+                                (member_receiver[:1].isupper() or ts_new_receiver)
+                                and (
+                                    (ts_new_receiver and member_receiver in js_external_imports)
+                                    or _js_type_receiver_shadowed(
+                                        node, member_receiver, source, js_receiver_bindings,
+                                    )
+                                )
                             ):
                                 rc_entry["_js_type_receiver_shadowed"] = True
                             rc_entry["_js_construct"] = node.type == "new_expression"
