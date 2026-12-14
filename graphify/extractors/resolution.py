@@ -4132,14 +4132,34 @@ def _python_match_captures(case_clause, source: bytes) -> list[str]:
     return [name for name in names if name != "_"]
 
 
+def _python_branches(node) -> dict[int, int]:
+    """The branch ``node`` sits in, for each ``if`` or ``match`` around it: the
+    statement's id -> the id of its ``if``/``elif``/``else`` or ``case`` block."""
+    branches: dict[int, int] = {}
+    while node is not None:
+        parent = node.parent
+        if node.type == "block" and parent is not None:
+            if parent.type == "if_statement":
+                branches[parent.id] = node.id
+            elif parent.type in ("elif_clause", "else_clause") and (
+                    parent.parent is not None and parent.parent.type == "if_statement"):
+                branches[parent.parent.id] = node.id
+            elif parent.type == "case_clause" and parent.parent is not None:
+                branches[parent.parent.id] = node.id  # keyed by the `match` body
+        node = parent
+    return branches
+
+
 def _python_import_stays_bound(node, name: str, source: bytes, bindings: dict[str, list]) -> bool:
     """True when import ``node`` is what leaves ``name`` bound once the module has run.
 
     Not for an import local to a function or class, nor one under ``TYPE_CHECKING``,
     which never runs. Any later binding of the name at module level (see
-    ``_python_module_bindings``) rebinds it, except one under ``TYPE_CHECKING`` and
-    one in an ``except`` clause of the import's own ``try``: that is the fallback for
-    when the import fails, and so is an import in that ``except`` clause.
+    ``_python_module_bindings``) rebinds it, except one under ``TYPE_CHECKING``, one
+    in an ``except`` clause of the import's own ``try`` (that is the fallback for when
+    the import fails, and so is an import in that ``except`` clause), and an import in
+    another branch of the same ``if`` or ``match``: only one of the two runs, so both
+    stay candidates.
     """
     if _python_under_type_checking(node, source):
         return False
@@ -4158,10 +4178,19 @@ def _python_import_stays_bound(node, name: str, source: bytes, bindings: dict[st
             ):
                 return False  # the fallback for an import in the `try` body, which runs first
         scope, child = scope.parent, scope
+    branches = _python_branches(node)
+
+    def other_branch(binding) -> bool:
+        if binding.type not in ("import_statement", "import_from_statement"):
+            return False
+        return any(branches.get(statement, block) != block
+                   for statement, block in _python_branches(binding).items())
+
     return not any(
         binding.start_byte > node.start_byte
         and not any(start <= binding.start_byte < end for start, end in fallbacks)
         and not _python_under_type_checking(binding, source)
+        and not other_branch(binding)
         for binding in bindings.get(name, ())
     )
 

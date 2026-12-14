@@ -148,6 +148,21 @@ _TYPING = "from typing import TYPE_CHECKING\n\n"
     (_IMPORT + "match 1:\n    case Color.helper | _:\n        pass\n", ["core.py"]),
     # An import in the `except` clause is the fallback for the one in `try`.
     ("try:\n    " + _IMPORT + "except ImportError:\n    from .alt import helper\n", ["core.py"]),
+    # Only one branch of an `if` or `match` runs, so imports in two of them are both
+    # what the package may leave bound: the call is ambiguous. A later import outside
+    # the branches, or in a loop's `else`, still rebinds it.
+    ("import sys\nif sys.platform == 'win32':\n    " + _IMPORT + "else:\n    from .alt import helper\n", []),
+    ("import sys\nif sys.platform == 'win32':\n    " + _IMPORT + "elif sys.platform == 'darwin':\n"
+     "    from .alt import helper\n", []),
+    ("import sys\nmatch sys.platform:\n    case 'win32':\n        " + _IMPORT + "    case _:\n"
+     "        from .alt import helper\n", []),
+    # msgpack's layout: the pure-Python module in one branch, a compiled one (no .py
+    # here) with that same fallback in the other.
+    ("import os\nif os.environ.get('PURE'):\n    from .alt import helper\nelse:\n    try:\n"
+     "        from ._speedups import helper\n    except ImportError:\n        from .alt import helper\n",
+     ["alt.py"]),
+    ("import sys\nif sys.platform == 'win32':\n    " + _IMPORT + "from .alt import helper\n", ["alt.py"]),
+    ("for _ in []:\n    " + _IMPORT + "else:\n    from .alt import helper\n", ["alt.py"]),
     # A guard that `and`s TYPE_CHECKING never runs either; one that `or`s it can.
     (_TYPING + "DEBUG = True\nif TYPE_CHECKING and DEBUG:\n    " + _IMPORT, []),
     (_TYPING + "DEBUG = True\nif TYPE_CHECKING or DEBUG:\n    " + _IMPORT, ["core.py"]),
