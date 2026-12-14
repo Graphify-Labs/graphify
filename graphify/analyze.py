@@ -1,5 +1,6 @@
 """Graph analysis: god nodes (most connected), surprising connections (cross-community), suggested questions."""
 from __future__ import annotations
+import heapq
 import itertools
 import math
 import random
@@ -352,7 +353,7 @@ def _cross_file_surprises(G: nx.Graph, communities: dict[int, list[str]], top_n:
     """
     node_community = _node_community_map(communities)
     degrees = dict(G.degree())
-    candidates = []
+    scored = []
 
     for u, v, data in G.edges(data=True):
         relation = data.get("relation", "")
@@ -370,6 +371,19 @@ def _cross_file_surprises(G: nx.Graph, communities: dict[int, list[str]], top_n:
             continue
 
         score, reasons = _surprise_score(G, u, v, data, node_community, u_source, v_source, degrees)
+        scored.append((score, u, v, data, relation, reasons))
+
+    if not scored:
+        return _cross_community_surprises(G, communities, top_n)
+
+    # Only the top_n candidates ever reach the caller, so rank with a bounded
+    # heap instead of formatting every eligible edge into a row and sorting
+    # the full list (#6059). heapq.nlargest keeps original iteration order
+    # for tied scores, matching the previous stable sort.
+    winners = heapq.nlargest(top_n, scored, key=lambda item: item[0])
+
+    candidates = []
+    for score, u, v, data, relation, reasons in winners:
         src_id = data.get("_src", u)
         if src_id not in G.nodes:
             src_id = u
@@ -377,7 +391,6 @@ def _cross_file_surprises(G: nx.Graph, communities: dict[int, list[str]], top_n:
         if tgt_id not in G.nodes:
             tgt_id = v
         candidates.append({
-            "_score": score,
             "source": G.nodes[src_id].get("label", src_id),
             "target": G.nodes[tgt_id].get("label", tgt_id),
             "source_files": [
@@ -389,14 +402,7 @@ def _cross_file_surprises(G: nx.Graph, communities: dict[int, list[str]], top_n:
             "why": "; ".join(reasons) if reasons else "cross-file semantic connection",
         })
 
-    candidates.sort(key=lambda x: x["_score"], reverse=True)
-    for c in candidates:
-        c.pop("_score")
-
-    if candidates:
-        return candidates[:top_n]
-
-    return _cross_community_surprises(G, communities, top_n)
+    return candidates
 
 
 def _cross_community_surprises(
