@@ -82,6 +82,10 @@ def test_detect_keeps_media_without_counting_it(tmp_path, monkeypatch, cached_co
     (tmp_path / "notes.txt").write_text("three real words", encoding="utf-8")
     word_cache = Mock(wraps=cache.cached_word_count)
     monkeypatch.setattr(cache, "cached_word_count", word_cache)
+    # Plain-text files are counted by the fused read-once path (which also
+    # primes the cache key); either entry point counts a file.
+    fused_cache = Mock(wraps=cache.cached_word_count_and_hash)
+    monkeypatch.setattr(cache, "cached_word_count_and_hash", fused_cache)
 
     result = detect_mod.detect(tmp_path)
 
@@ -91,4 +95,5 @@ def test_detect_keeps_media_without_counting_it(tmp_path, monkeypatch, cached_co
     assert videos == {p for p in media_paths if p.suffix.lower() in detect_mod.VIDEO_EXTENSIONS}
     assert result["total_files"] == len(media_paths) + 2
     assert result["total_words"] == 5
-    assert {call.args[0] for call in word_cache.call_args_list} == {svg, tmp_path / "notes.txt"}
+    counted = [call.args[0] for call in word_cache.call_args_list + fused_cache.call_args_list]
+    assert set(counted) == {svg, tmp_path / "notes.txt"}
