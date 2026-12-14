@@ -117,13 +117,40 @@ _TYPING = "from typing import TYPE_CHECKING\n\n"
     (_TYPING + "if TYPE_CHECKING:\n    helper = None\nelse:\n    " + _IMPORT, ["core.py"]),
     # A class body is its own namespace.
     ("class Box:\n    " + _IMPORT, []),
+    # Every other module-level binding rebinds the name too (#6030 follow-up)...
+    (_IMPORT + "import json as helper\n", []),
+    (_IMPORT + "from . import alt as helper\n", []),
+    (_IMPORT + "for helper in []:\n    pass\n", []),
+    (_IMPORT + "with open(__file__) as helper:\n    pass\n", []),
+    (_IMPORT + "try:\n    pass\nexcept Exception as helper:\n    pass\n", []),
+    (_IMPORT + "del helper\n", []),
+    (_IMPORT + "if (helper := None):\n    pass\n", []),
+    (_IMPORT + "names = [(helper := v) for v in []]\n", []),
+    (_IMPORT + "helper += 1\n", []),
+    (_IMPORT + "first, *helper = [1, 2]\n", []),
+    # ...and a later import of it is what the package leaves bound.
+    (_IMPORT + "from .alt import helper\n", ["alt.py"]),
+    # Not a module-level binding: a comprehension variable, a lambda's `:=`, a
+    # function's or a class's own name, nor one that only type checkers see.
+    (_IMPORT + "names = [helper for helper in []]\n", ["core.py"]),
+    (_IMPORT + "f = lambda: (helper := 1)\n", ["core.py"]),
+    (_IMPORT + "def setup():\n    helper = 1\n    return helper\n", ["core.py"]),
+    (_IMPORT + "class Box:\n    helper = None\n", ["core.py"]),
+    (_TYPING + _IMPORT + "if TYPE_CHECKING:\n    from .alt import helper\n", ["core.py"]),
+    (_IMPORT + "import os.helper\n", ["core.py"]),  # binds `os`
+    # An import in the `except` clause is the fallback for the one in `try`.
+    ("try:\n    " + _IMPORT + "except ImportError:\n    from .alt import helper\n", ["core.py"]),
+    # A guard that `and`s TYPE_CHECKING never runs either; one that `or`s it can.
+    (_TYPING + "DEBUG = True\nif TYPE_CHECKING and DEBUG:\n    " + _IMPORT, []),
+    (_TYPING + "DEBUG = True\nif TYPE_CHECKING or DEBUG:\n    " + _IMPORT, ["core.py"]),
 ])
 def test_a_name_resolves_to_what_the_package_leaves_it_bound_to(
     tmp_path: Path, init: str, expected: list[str],
 ):
     # `pkg.load()` is the control: go()'s other call through the package resolves.
     main = "import pkg\n\n\ndef go():\n    pkg.load()\n    return pkg.helper()\n"
-    calls = _calls(tmp_path, init + "\n\ndef load():\n    return 2\n", main)
+    calls = _calls(tmp_path, init + "\n\ndef load():\n    return 2\n", main,
+                   extra={"pkg/alt.py": "def helper():\n    return 3\n"})
     assert calls == sorted([("helper()", f) for f in expected] + [("load()", "__init__.py")])
 
 
