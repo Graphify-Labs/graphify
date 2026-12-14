@@ -70,6 +70,79 @@ def test_detect_incremental_requeues_changed_verilog_header(tmp_path):
         Path(path).resolve() for path in changed["new_files"]["code"]
     }
 
+def test_save_manifest_reuses_the_detect_read(tmp_path, monkeypatch):
+    """detect()'s word-count read also supplies the manifest MD5, so a cold
+    build does not open every source file a second time to hash it."""
+    import hashlib
+    import json
+
+    mod = tmp_path / "mod.py"
+    mod.write_text("x = 1\n", encoding="utf-8")
+    # Settle the mtime past the racily-clean window so the recorded MD5 is
+    # allowed to be served (see cache._stat_sig_fresh).
+    old = mod.stat().st_mtime_ns - 10_000_000_000
+    os.utime(mod, ns=(old, old))
+
+    full = detect(tmp_path)
+
+    def _boom(path):
+        raise AssertionError("save_manifest re-read a file detect() already hashed")
+
+    monkeypatch.setattr(detect_mod, "_md5_file", _boom)
+
+    manifest_path = tmp_path / "graphify-out" / "manifest.json"
+    save_manifest(full["files"], str(manifest_path), root=tmp_path, kind="ast")
+
+    data = json.loads(manifest_path.read_text(encoding="utf-8"))
+    assert data["mod.py"]["ast_hash"] == hashlib.md5(mod.read_bytes()).hexdigest()
+
+
+def test_save_manifest_reuses_prior_hash_for_unchanged_rows(tmp_path, monkeypatch):
+    """A manifest re-save on an unchanged file must not open it again: the
+    previous row's ast_hash is provably current by mtime, the same rule the
+    incremental gate trusts."""
+    import json
+
+    mod = tmp_path / "mod.py"
+    mod.write_text("x = 1\n", encoding="utf-8")
+    old = mod.stat().st_mtime_ns - 10_000_000_000
+    os.utime(mod, ns=(old, old))
+
+    manifest_path = tmp_path / "graphify-out" / "manifest.json"
+    files = {"code": [str(mod)]}
+    save_manifest(files, str(manifest_path), root=tmp_path, kind="ast")
+    first = json.loads(manifest_path.read_text(encoding="utf-8"))
+
+    def _boom(path):
+        raise AssertionError("unchanged manifest row was re-hashed from disk")
+
+    monkeypatch.setattr(detect_mod, "_md5_file", _boom)
+    save_manifest(files, str(manifest_path), root=tmp_path, kind="ast")
+    assert json.loads(manifest_path.read_text(encoding="utf-8")) == first
+
+
+def test_save_manifest_rehashes_a_row_whose_mtime_moved(tmp_path, monkeypatch):
+    import hashlib
+    import json
+
+    mod = tmp_path / "mod.py"
+    mod.write_text("x = 1\n", encoding="utf-8")
+    old = mod.stat().st_mtime_ns - 10_000_000_000
+    os.utime(mod, ns=(old, old))
+    manifest_path = tmp_path / "graphify-out" / "manifest.json"
+    files = {"code": [str(mod)]}
+    save_manifest(files, str(manifest_path), root=tmp_path, kind="ast")
+
+    mod.write_text("x = 2\n", encoding="utf-8")
+    older = mod.stat().st_mtime_ns - 20_000_000_000
+    os.utime(mod, ns=(older, older))
+    expected = hashlib.md5(mod.read_bytes()).hexdigest()
+
+    save_manifest(files, str(manifest_path), root=tmp_path, kind="ast")
+    data = json.loads(manifest_path.read_text(encoding="utf-8"))
+    assert data["mod.py"]["ast_hash"] == expected
+
+
 def test_classify_powershell_module():
     # #1315: .psm1 modules were never indexed (CODE_EXTENSIONS gap).
     assert classify_file(Path("Utils.psm1")) == FileType.CODE
@@ -2499,6 +2572,7 @@ _USER_FILES_GRAPHIFY_EDITS = {
 }
 
 
+@pytest.mark.serial  # runs `graphify install` and scans HOME; unsafe under xdist workers
 def test_detect_skips_every_file_graphify_install_writes(tmp_path, monkeypatch):
     """Run every project install in install.py (plus the CLI installers that
     write into the project directly) and check that nothing graphify wrote
@@ -3655,6 +3729,49 @@ def test_detect_unclassified_empty_when_all_supported(tmp_path):
     (tmp_path / "README.md").write_text("# hi\n")
     res = detect(tmp_path)
     assert res.get("unclassified", []) == []
+
+
+def test_unclassified_warning_fires_when_most_of_the_corpus_has_no_extractor(tmp_path):
+    # #2942: a repo whose business logic lives in a language graphify cannot
+    # parse (here: generic .xml) produces a graph that looks complete but
+    # represents only part of the codebase. Past the absolute-count floor
+    # and the fraction threshold, detect() must say so plainly, not just
+    # report a bare count that reads as routine lockfile/binary noise.
+    for i in range(30):
+        (tmp_path / f"doc{i}.xml").write_text("<root/>\n")
+    for i in range(10):
+        (tmp_path / f"code{i}.py").write_text("x = 1\n")
+    res = detect(tmp_path)
+    assert len(res["unclassified"]) == 30
+    warning = res.get("unclassified_warning")
+    assert warning is not None
+    assert "30 of 40" in warning
+    assert "75%" in warning
+
+
+def test_unclassified_warning_silent_under_the_absolute_floor(tmp_path):
+    # Two stray unsupported files out of many is routine, not a structural
+    # gap -- the loud warning must not fire just because SOME fraction of a
+    # tiny handful of unclassified files happens to be large.
+    (tmp_path / "odd1.xml").write_text("<root/>\n")
+    (tmp_path / "odd2.xml").write_text("<root/>\n")
+    for i in range(20):
+        (tmp_path / f"code{i}.py").write_text("x = 1\n")
+    res = detect(tmp_path)
+    assert len(res["unclassified"]) == 2
+    assert res.get("unclassified_warning") is None
+
+
+def test_unclassified_warning_silent_under_the_fraction_threshold(tmp_path):
+    # Past the absolute floor but still a small share of a large, mostly
+    # supported corpus -- still routine, must stay silent.
+    for i in range(25):
+        (tmp_path / f"odd{i}.xml").write_text("<root/>\n")
+    for i in range(400):
+        (tmp_path / f"code{i}.py").write_text("x = 1\n")
+    res = detect(tmp_path)
+    assert len(res["unclassified"]) == 25
+    assert res.get("unclassified_warning") is None
 
 
 def test_graphifyinclude_is_inert_and_not_unclassified(tmp_path, capsys):

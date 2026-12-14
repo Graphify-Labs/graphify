@@ -138,7 +138,13 @@ def _ci_icon(status: str) -> str:
 
 # ── GitHub data fetching ──────────────────────────────────────────────────────
 
-def _gh(*args: str) -> list | dict | None:
+def _gh(*args: str, cwd: str | Path | None = None) -> list | dict | None:
+    """Run ``gh`` and parse JSON stdout. Returns None on any failure.
+
+    ``cwd`` selects the repository when ``--repo`` is not in *args*. Without it,
+    gh resolves the repo from the process working directory, which breaks MCP
+    servers started outside the graph's repo (#5535).
+    """
     try:
         result = subprocess.run(
             ["gh", *args],
@@ -146,7 +152,8 @@ def _gh(*args: str) -> list | dict | None:
             # Decode gh's output as UTF-8, not the Windows cp1252 locale codec: gh
             # emits UTF-8 JSON with non-Latin1 titles/logins (emoji, فارسی), and the
             # default text=True decode crashes on those (#1505 fixed the same in llm).
-            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30
+            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30,
+            cwd=str(cwd) if cwd is not None else None,
         )
         if result.returncode != 0:
             return None
@@ -155,14 +162,14 @@ def _gh(*args: str) -> list | dict | None:
         return None
 
 
-def _detect_default_branch(repo: str | None = None) -> str:
+def _detect_default_branch(repo: str | None = None, cwd: str | Path | None = None) -> str:
     """Auto-detect the repo's default branch via gh, then git, then fall back to 'main'."""
     # Try gh first — works for any repo, not just the current directory
     args = ["repo", "view"]
     if repo:
         args.append(repo)
     args += ["--json", "defaultBranchRef"]
-    data = _gh(*args)
+    data = _gh(*args, cwd=cwd)
     if data and data.get("defaultBranchRef", {}).get("name"):
         return data["defaultBranchRef"]["name"]
     # Fall back to git symbolic-ref for the current repo (only when repo is not specified)
@@ -171,7 +178,8 @@ def _detect_default_branch(repo: str | None = None) -> str:
             result = subprocess.run(
                 ["git", "symbolic-ref", "refs/remotes/origin/HEAD"],
                 stdin=subprocess.DEVNULL,
-                capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=5
+                capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=5,
+                cwd=str(cwd) if cwd is not None else None,
             )
             if result.returncode == 0:
                 # refs/remotes/origin/main → main. Strip the prefix rather than
@@ -239,8 +247,13 @@ def _parse_pr_dict(item: dict, expected_base: str) -> PRInfo:
     )
 
 
-def fetch_prs(repo: str | None = None, base: str | None = None, limit: int = 50) -> list[PRInfo]:
-    resolved_base = base or _detect_default_branch(repo)
+def fetch_prs(
+    repo: str | None = None,
+    base: str | None = None,
+    limit: int = 50,
+    cwd: str | Path | None = None,
+) -> list[PRInfo]:
+    resolved_base = base or _detect_default_branch(repo, cwd=cwd)
     args = [
         "pr", "list", "--state", "open", "--limit", str(limit),
         "--json", _PR_JSON_FIELDS,
@@ -248,15 +261,20 @@ def fetch_prs(repo: str | None = None, base: str | None = None, limit: int = 50)
     if repo:
         args += ["--repo", repo]
 
-    raw = _gh(*args)
+    raw = _gh(*args, cwd=cwd)
     if raw is None:
         raise RuntimeError("gh CLI not found or not authenticated. Run: gh auth login")
 
     return [_parse_pr_dict(item, resolved_base) for item in raw]
 
 
-def fetch_pr(number: int, repo: str | None = None, base: str | None = None) -> PRInfo | None:
-    resolved_base = base or _detect_default_branch(repo)
+def fetch_pr(
+    number: int,
+    repo: str | None = None,
+    base: str | None = None,
+    cwd: str | Path | None = None,
+) -> PRInfo | None:
+    resolved_base = base or _detect_default_branch(repo, cwd=cwd)
     args = [
         "pr", "view", str(number),
         "--json", _PR_JSON_FIELDS,
@@ -264,7 +282,7 @@ def fetch_pr(number: int, repo: str | None = None, base: str | None = None) -> P
     if repo:
         args += ["--repo", repo]
 
-    raw = _gh(*args)
+    raw = _gh(*args, cwd=cwd)
     if raw is None or not isinstance(raw, dict):
         return None
     if raw.get("state") != "OPEN":
@@ -274,7 +292,11 @@ def fetch_pr(number: int, repo: str | None = None, base: str | None = None) -> P
 
 
 
-def fetch_pr_files(number: int, repo: str | None = None) -> list[str]:
+def fetch_pr_files(
+    number: int,
+    repo: str | None = None,
+    cwd: str | Path | None = None,
+) -> list[str]:
     args = ["pr", "diff", str(number), "--name-only"]
     if repo:
         args += ["--repo", repo]
@@ -282,7 +304,8 @@ def fetch_pr_files(number: int, repo: str | None = None) -> list[str]:
         result = subprocess.run(
             ["gh", *args],
             stdin=subprocess.DEVNULL,
-            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30
+            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30,
+            cwd=str(cwd) if cwd is not None else None,
         )
         if result.returncode != 0:
             return []
@@ -300,37 +323,67 @@ def _path_match(graph_src: str, pr_file: str) -> bool:
     return graph_src.endswith("/" + pr_file) or pr_file.endswith("/" + graph_src)
 
 
+def _parse_community_id(value: object) -> int | None:
+    """Parse an integer community id while rejecting booleans and invalid strings."""
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, str):
+        try:
+            return int(value.strip())
+        except ValueError:
+            return None
+    return None
+
+
+def _index_file_communities(node_dicts) -> tuple[dict[str, set[int]], dict[str, int]]:
+    """Index {source_file: set[community_id]} and {source_file: node_count}."""
+    file_comms: dict[str, set[int]] = {}
+    file_count: dict[str, int] = {}
+    for data in node_dicts:
+        if not isinstance(data, dict):
+            continue
+        src = data.get("source_file")
+        if not isinstance(src, str) or not src:
+            continue
+        if src not in file_comms:
+            file_comms[src] = set()
+            file_count[src] = 0
+        cid = _parse_community_id(data.get("community"))
+        if cid is not None:
+            file_comms[src].add(cid)
+        file_count[src] += 1
+    return file_comms, file_count
+
+
+def _match_file_impact(
+    files: list[str],
+    file_comms: dict[str, set[int]],
+    file_count: dict[str, int],
+) -> tuple[list[int], int]:
+    comms: set[int] = set()
+    nodes = 0
+    matched: set[str] = set()
+    for f in files:
+        if not isinstance(f, str) or not f:
+            continue
+        for src, src_comms in file_comms.items():
+            if src not in matched and _path_match(src, f):
+                comms |= src_comms
+                nodes += file_count.get(src, 0)
+                matched.add(src)
+    return sorted(comms), nodes
+
+
 def compute_pr_impact(files: list[str], G: "nx.Graph") -> tuple[list[int], int]:
     """Return (communities_touched, nodes_affected) for a set of changed files.
 
     Builds a file→(communities, count) index first so lookup is O(nodes + files)
     rather than O(nodes × files).
     """
-    # Build index once
-    file_comms: dict[str, set[int]] = {}
-    file_count: dict[str, int] = {}
-    for _, data in G.nodes(data=True):
-        src = data.get("source_file") or ""
-        if not src:
-            continue
-        if src not in file_comms:
-            file_comms[src] = set()
-            file_count[src] = 0
-        c = data.get("community")
-        if c is not None:
-            file_comms[src].add(int(c))
-        file_count[src] += 1
-
-    comms: set[int] = set()
-    nodes = 0
-    matched: set[str] = set()
-    for f in files:
-        for src, src_comms in file_comms.items():
-            if src not in matched and _path_match(src, f):
-                comms |= src_comms
-                nodes += file_count[src]
-                matched.add(src)
-    return sorted(comms), nodes
+    file_comms, file_count = _index_file_communities(data for _, data in G.nodes(data=True))
+    return _match_file_impact(files, file_comms, file_count)
 
 
 def format_prs_text(prs: list["PRInfo"], base: str) -> str:
@@ -349,13 +402,18 @@ def format_prs_text(prs: list["PRInfo"], base: str) -> str:
 
 # ── Worktree mapping ──────────────────────────────────────────────────────────
 
-def fetch_worktrees() -> dict[str, str]:
-    """Returns {branch: worktree_path}."""
+def fetch_worktrees(cwd: str | Path | None = None) -> dict[str, str]:
+    """Returns {branch: worktree_path}.
+
+    ``cwd`` selects the repository when the process working directory is not
+    the graph's repo (MCP servers started outside the project, #5535).
+    """
     try:
         result = subprocess.run(
             ["git", "worktree", "list", "--porcelain"],
             stdin=subprocess.DEVNULL,
-            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=10
+            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=10,
+            cwd=str(cwd) if cwd is not None else None,
         )
         if result.returncode != 0:
             return {}
@@ -389,14 +447,24 @@ def _load_graph_json(graph_path: Path) -> dict | None:
 
 def build_community_labels(data: dict, top_n: int = 4) -> dict[int, list[str]]:
     """Return {community_id: [top_labels]} extracted from graph node data."""
+    if not isinstance(data, dict):
+        return {}
+    raw_nodes = data.get("nodes", [])
+    if not isinstance(raw_nodes, list):
+        return {}
     comm_labels: dict[int, list[str]] = defaultdict(list)
-    for node in data.get("nodes", []):
-        c = node.get("community")
-        if c is None:
+    for node in raw_nodes:
+        if not isinstance(node, dict):
             continue
-        label = node.get("label") or node.get("id") or ""
+        cid = _parse_community_id(node.get("community"))
+        if cid is None:
+            continue
+        raw_label = node.get("label")
+        if raw_label in (None, ""):
+            raw_label = node.get("id")
+        label = "" if raw_label is None else str(raw_label).strip()
         if label:
-            comm_labels[int(c)].append(label)
+            comm_labels[cid].append(label)
     return {c: labels[:top_n] for c, labels in comm_labels.items()}
 
 
@@ -408,23 +476,13 @@ def attach_graph_impact(
 ) -> dict[int, list[str]]:
     """Fetch PR file lists concurrently, compute graph impact, return community labels."""
     data = _load_graph_json(graph_path)
-    if not data:
+    if not isinstance(data, dict) or not data:
         return {}
 
+    raw_nodes = data.get("nodes", [])
+    node_list = raw_nodes if isinstance(raw_nodes, list) else []
     # Build file → {community, node_count} index
-    file_to_communities: dict[str, set[int]] = {}
-    file_to_nodes: dict[str, int] = {}
-    for node in data.get("nodes", []):
-        src = node.get("source_file") or ""
-        if not src:
-            continue
-        comm = node.get("community")
-        if src not in file_to_communities:
-            file_to_communities[src] = set()
-            file_to_nodes[src] = 0
-        if comm is not None:
-            file_to_communities[src].add(int(comm))
-        file_to_nodes[src] += 1
+    file_to_communities, file_to_nodes = _index_file_communities(node_list)
 
     # Fetch diffs concurrently — gh pr diff is the bottleneck (network I/O)
     actionable = [pr for pr in prs if include_wrong_base or pr.status != "WRONG-BASE"]
@@ -442,17 +500,9 @@ def attach_graph_impact(
                 files = []
             pr.files_changed = files
 
-            comms: set[int] = set()
-            nodes = 0
-            matched: set[str] = set()
-            for f in files:
-                for gf, gcomms in file_to_communities.items():
-                    if gf not in matched and _path_match(gf, f):
-                        comms |= gcomms
-                        nodes += file_to_nodes.get(gf, 0)
-                        matched.add(gf)
-            pr.communities_touched = sorted(comms)
-            pr.nodes_affected = nodes
+            pr.communities_touched, pr.nodes_affected = _match_file_impact(
+                files, file_to_communities, file_to_nodes
+            )
 
     return build_community_labels(data)
 
