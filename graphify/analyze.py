@@ -737,7 +737,10 @@ def suggest_questions(
     # intact but downstream renderers (report.py) move these into a
     # separate "Low-confidence Hints" section so they do not compete
     # with EXTRACTED/INFERRED bridges in the main list.
+    ambiguous_count = 0
     for u, v, data in G.edges(data=True):
+        if top_n > 0 and ambiguous_count >= top_n:
+            break
         if data.get("confidence") == "AMBIGUOUS":
             ul = G.nodes[u].get("label", u)
             vl = G.nodes[v].get("label", v)
@@ -748,6 +751,7 @@ def suggest_questions(
                 "why": f"Edge tagged AMBIGUOUS (relation: {relation}) - confidence is low.",
                 "low_confidence": True,
             })
+            ambiguous_count += 1
 
     # 2. Bridge nodes (high betweenness) → cross-cutting concern questions
     if G.number_of_edges() > 0:
