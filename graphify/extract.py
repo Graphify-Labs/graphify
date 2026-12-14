@@ -12962,7 +12962,10 @@ def _objc_marker_scan(
                 i = limit
             else:
                 i, state, prev_sig = j + 2, _OC_CODE, 0x2F
-        elif state == _OC_SQ:  # MATLAB '...' string; '' is an escaped quote
+        elif state == _OC_SQ:  # MATLAB '...' string; '' escaped quote, \' ObjC char escape
+            if c == 0x5C and buf[i + 1 : i + 2]:
+                i += 2
+                continue
             if c == 0x27:
                 if buf[i + 1 : i + 2] == b"'":
                     i += 2
@@ -13003,7 +13006,8 @@ def _is_objc_source(path: Path) -> bool:
     string start and swallows code up to the next ``'`` -- an ObjC ``%``
     modulo operator counts as code only under the operand heuristic in
     ``_percent_is_modulo`` (any other ``%`` starts a MATLAB line comment),
-    and ``\\`` is an escape only in double-quoted strings. The `.h`
+    and ``\\`` escapes the next byte in double-quoted strings and in
+    single-quoted spans (ObjC char literals such as ``'\''``). The `.h`
     sniff (_is_objc_header) still raw-matches; it is unchanged here.
     """
     state, prev_sig, pending, prev_char = _OC_CODE, -1, b"", -1

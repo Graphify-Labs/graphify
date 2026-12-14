@@ -417,6 +417,30 @@ def test_raw_graph_prune_refreshes_matlab_inheritance(tmp_path):
     assert _targets(after, child) == []
     assert not any(node.get("source_file") == "Base.m" for node in after["nodes"])
 
+
+def test_raw_graph_prune_no_removal_still_refreshes_stale_matlab_inheritance(tmp_path):
+    root = tmp_path / "src"
+    root.mkdir()
+    graph_path = tmp_path / "graph.json"
+    base_path = _write(root, "Base.m", _class_source("Base"))
+    child_path = _write(root, "Child.m", _class_source("Child", "Base"))
+    _start_graph("raw", root, graph_path, [base_path, child_path])
+    before = _read_graph(graph_path)
+    child = _matlab_class(before, "Child", "Child.m")
+    for edge in _edges(before):
+        if edge.get("relation") == "inherits" and edge.get("source") == child["id"]:
+            edge["target"] = "stale"
+    graph_path.write_text(json.dumps(before), encoding="utf-8")
+
+    from graphify.cli import _prune_graph_json_sources
+
+    # No node is pruned, but the stale inherits edge must still be refreshed.
+    assert _prune_graph_json_sources(graph_path, ["Nonexistent.m"]) == 0
+    after = _read_graph(graph_path)
+    assert not any(edge.get("target") == "stale" for edge in _edges(after))
+    assert [node["label"] for node in _targets(after, child)] == ["Base"]
+
+
 def test_raw_graph_prune_preserves_unrelated_duplicates_and_keeps_inheritance(tmp_path):
     root = tmp_path / "src"
     root.mkdir()

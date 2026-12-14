@@ -126,3 +126,32 @@ def test_incremental_watch_refreshes_unchanged_child_for_base_lifecycle(tmp_path
     assert child["id"] == child_id
     assert _inheritance_targets(removed, child) == []
     assert not any(node.get("source_file") == "+pkg/Base.m" for node in removed["nodes"])
+
+
+def test_watch_rebuild_skips_matlab_refresh_without_matlab_nodes(tmp_path, monkeypatch):
+    import graphify.build as build_module
+
+    root = tmp_path / "project"
+    root.mkdir()
+    _write(root, "mod.py", "def foo():\n    return 1\n")
+
+    calls = []
+    original = build_module._refresh_matlab_inheritance
+
+    def counting_refresh(*args, **kwargs):
+        calls.append((args, kwargs))
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(build_module, "_refresh_matlab_inheritance", counting_refresh)
+
+    assert _rebuild_code(root, no_cluster=True, acquire_lock=False) is True
+    graph = _graph(root / "graphify-out" / "graph.json")
+    assert graph["nodes"]
+    assert all(
+        not (
+            isinstance(node.get("metadata"), dict)
+            and node["metadata"].get("language") == "matlab"
+        )
+        for node in graph["nodes"]
+    )
+    assert calls == []

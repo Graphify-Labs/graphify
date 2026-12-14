@@ -636,6 +636,30 @@ def test_large_m_transpose_then_genuine_marker_is_objc(tmp_path):
     assert _get_extractor(path) is not extract_matlab
 
 
+def test_objc_escaped_apostrophe_char_literal_before_marker_is_objc(tmp_path):
+    from graphify.extract import _get_extractor, extract_matlab, extract_objc
+
+    path = tmp_path / "Foo.m"
+    path.write_bytes(b"char c = '\\'';\n@implementation Foo\n@end\n")
+    assert _get_extractor(path) is extract_objc
+    assert _get_extractor(path) is not extract_matlab
+
+
+def test_large_matlab_doubled_quote_string_and_comment_marker_stays_matlab(tmp_path):
+    from graphify.extract import _SNIFF_BYTES, _get_extractor, extract_matlab
+
+    padding = "% padding\n" * ((_SNIFF_BYTES // 10) + 1)
+    path = tmp_path / "solver.m"
+    path.write_text(
+        "function y = solver(x)\n"
+        + padding
+        + "  s = 'it''s fine';\n"
+        + "  % @implementation Foo\n"
+        + "  y = x + 1;\nend\n"
+    )
+    assert _get_extractor(path) is extract_matlab
+
+
 @pytest.mark.parametrize(
     ("source", "is_objc"),
     [
