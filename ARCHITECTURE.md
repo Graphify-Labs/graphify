@@ -134,6 +134,9 @@ Linux watch reconciles the corpus after a watched subtree moves or is
 removed, even when watchdog sends only a directory event.
 Markdown AST cache keys include frontmatter because extraction records
 page metadata and wikilinks. Semantic keys retain the body-only digest.
+A body line such as `- is_a::[[Pattern Form]]` records the author's predicate
+and line in `declared_predicates` on the page's `references` edge. Multiple
+declarations to one page share that edge and retain their original spelling.
 
 Full AST extraction keeps co-indexed symlink aliases and their targets
 as distinct source identities. An explicit resolved import target

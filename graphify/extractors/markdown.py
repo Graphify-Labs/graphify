@@ -33,6 +33,8 @@ _MD_REF_DEF_RE = re.compile(
 # carries the citation evidence for its section (#4804).
 _MD_REF_LINK_RE = re.compile(r'(?<!\!)\[([^\]]*)\]\[([^\]]*)\]')
 
+# Only a declaration at the start of a body line can label a wikilink.
+_MD_PREDICATE_RE = re.compile(r"^\s*(?:[-*+]\s+)?([\w][\w.-]*)::\s*$")
 _MD_WIKILINK_RE = re.compile(r'(?<!\!)\[\[([^\]|#]+?)(?:\\?\|[^\]]*|#[^\]]*)?\]\]')
 
 # An inline image embed: ``![alt](target)``. Same destination grammar as
@@ -583,13 +585,14 @@ def extract_markdown(path: Path) -> dict:
 
     def add_edge(src: str, tgt: str, relation: str, line: int,
                  confidence: str = "EXTRACTED", weight: float = 1.0,
-                 target_file: "str | None" = None) -> None:
+                 target_file: "str | None" = None) -> dict:
         edge = {"source": src, "target": tgt, "relation": relation,
                 "confidence": confidence, "source_file": str_path,
                 "source_location": f"L{line}", "weight": weight}
         if target_file is not None:
             edge["target_file"] = target_file
         edges.append(edge)
+        return edge
 
     lines = source.splitlines()
     fm_lines, body_start = _split_frontmatter(lines)
@@ -629,11 +632,11 @@ def extract_markdown(path: Path) -> dict:
 
     # Dedup link edges by resolved target node so a hub doc that links to the
     # same sibling many times yields one edge, not N (keeps weights meaningful).
-    linked_targets: set[str] = set()
+    linked_targets: dict[str, dict] = {}
     seeded_citations: set[tuple[str, str]] = set()
 
     def add_link(raw: str, line: int, owner: str = file_nid,
-                 wikilink: bool = False) -> None:
+                 wikilink: bool = False, predicate: str | None = None) -> None:
         resolved = _resolve_markdown_link(raw, source_dir, wikilink=wikilink,
                                           exts=_MD_CITEABLE_EXTS)
         if resolved is None:
@@ -649,9 +652,18 @@ def extract_markdown(path: Path) -> dict:
         # resolved path means both endpoints get remapped identically, so the
         # edge merges into the existing doc node instead of spawning a ghost.
         tgt_nid = _make_id(str(resolved))
-        if tgt_nid == file_nid or tgt_nid in linked_targets:
+        if tgt_nid == file_nid:
             return
-        linked_targets.add(tgt_nid)
+        # Keep a single page reference, including when a plain link occurs
+        # before one or more author-declared predicates for the same target.
+        if tgt_nid not in linked_targets:
+            linked_targets[tgt_nid] = add_page_reference(resolved, tgt_nid, line)
+        if predicate:
+            linked_targets[tgt_nid].setdefault("declared_predicates", []).append(
+                {"predicate": predicate, "source_location": f"L{line}"}
+            )
+
+    def add_page_reference(resolved: Path, tgt_nid: str, line: int) -> dict:
         # Stamp the resolved target file (mirroring the JS/Python import
         # stamps, #1814/#2213) so the #2169 remap pass can canonicalize this
         # edge's target on an incremental run where the linked doc is not in
@@ -666,7 +678,7 @@ def extract_markdown(path: Path) -> dict:
                 target_file = str(resolved)
         except OSError:
             pass
-        add_edge(file_nid, tgt_nid, "references", line, target_file=target_file)
+        return add_edge(file_nid, tgt_nid, "references", line, target_file=target_file)
 
     def _record_file_citation(resolved: Path, line: int, owner: str,
                               wikilink: bool = False) -> None:
@@ -799,7 +811,9 @@ def extract_markdown(path: Path) -> dict:
             if _label in ref_defs:
                 add_link(ref_defs[_label], line_num, owner=owner)
         for m in _MD_WIKILINK_RE.finditer(line_text):
-            add_link(m.group(1), line_num, owner=owner, wikilink=True)
+            declaration = _MD_PREDICATE_RE.fullmatch(line_text, 0, m.start())
+            add_link(m.group(1), line_num, owner=owner, wikilink=True,
+                     predicate=declaration.group(1) if declaration else None)
         for m in _MD_IMAGE_RE.finditer(line_text):
             add_image_link(m.group(1) or m.group(2), line_num, owner=owner)
         ref_def = _MD_REF_DEF_RE.match(line_text)
