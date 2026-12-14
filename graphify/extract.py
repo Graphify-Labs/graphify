@@ -12944,7 +12944,17 @@ def _objc_marker_scan(
                 prev_sig = c
             i += 1
         elif state in (_OC_ML_LINE, _OC_C_LINE):
-            j = buf.find(b"\n", i, limit)
+            # Lone CR, LF, and CRLF all end a line comment. The search stops
+            # at limit, so a CR in the _OC_KEEP holdback stays pending (still
+            # in comment state) and is re-scanned whole on the next chunk.
+            j_lf = buf.find(b"\n", i, limit)
+            j_cr = buf.find(b"\r", i, limit)
+            if j_lf == -1:
+                j = j_cr
+            elif j_cr == -1:
+                j = j_lf
+            else:
+                j = min(j_lf, j_cr)
             if j == -1:
                 i = limit
             else:
@@ -13007,7 +13017,8 @@ def _is_objc_source(path: Path) -> bool:
     modulo operator counts as code only under the operand heuristic in
     ``_percent_is_modulo`` (any other ``%`` starts a MATLAB line comment),
     and ``\\`` escapes the next byte in double-quoted strings and in
-    single-quoted spans (ObjC char literals such as ``'\''``). The `.h`
+    single-quoted spans (ObjC char literals such as ``'\''``), and line
+    comments end at a lone CR, an LF, or a CRLF. The `.h`
     sniff (_is_objc_header) still raw-matches; it is unchanged here.
     """
     state, prev_sig, pending, prev_char = _OC_CODE, -1, b"", -1

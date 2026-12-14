@@ -680,6 +680,38 @@ def test_m_transpose_and_command_form_variants(tmp_path, source, is_objc):
     assert _get_extractor(path) is expected
 
 
+def test_m_lone_cr_line_endings(tmp_path):
+    from graphify.extract import _get_extractor, extract_matlab, extract_objc
+
+    cases = (
+        # Lone CR ends an ObjC // comment: the marker after it is code.
+        ("cr_objc.m", b"// comment\r@implementation Foo\n@end\n", extract_objc),
+        ("crlf_objc.m", b"// comment\r\n@implementation Foo\n@end\n", extract_objc),
+        # Lone CR ends a MATLAB % comment, but the following command-form
+        # string still hides its marker.
+        ("cr_matlab.m", b"x = 1; % comment\rdisp '@implementation'\n", extract_matlab),
+        ("crlf_matlab.m", b"x = 1; % comment\r\ndisp '@implementation'\n", extract_matlab),
+    )
+    for name, source, expected in cases:
+        path = tmp_path / name
+        path.write_bytes(source)
+        assert _get_extractor(path) is expected, name
+
+
+def test_m_lone_cr_at_chunk_boundary_is_objc(tmp_path):
+    from graphify.extract import _OC_KEEP, _SNIFF_BYTES, _get_extractor, extract_objc
+
+    # CR is the first held-back byte of the first chunk (position
+    # _SNIFF_BYTES - _OC_KEEP): the line-comment state and the CR must
+    # survive the re-scan of the pending tail on the next chunk.
+    cr_at = _SNIFF_BYTES - _OC_KEEP
+    filler = b"//" + b"a" * (cr_at - 2) + b"\r"
+    assert len(filler) == cr_at + 1
+    path = tmp_path / "Foo.m"
+    path.write_bytes(filler + b"@implementation Foo\n@end\n")
+    assert _get_extractor(path) is extract_objc
+
+
 @pytest.mark.parametrize("bad_metadata", ["bad", ["bad"]])
 def test_non_dict_metadata_does_not_crash_stub_rewiring(bad_metadata):
     from graphify.extract import _rewire_unique_stub_nodes
