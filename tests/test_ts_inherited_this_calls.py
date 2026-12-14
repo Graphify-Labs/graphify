@@ -103,3 +103,24 @@ def test_ts_inherited_this_method_on_external_base_does_not_fabricate_edge(tmp_p
         ),
     })
     assert edges == []
+
+
+def test_ts_static_this_method_does_not_bind_instance_only_base_method(tmp_path):
+    _, edges = _calls(tmp_path, {
+        "base.ts": (
+            "export class Base {\n"
+            "  instanceOnly() { return 1; }\n"
+            "  static shared() { return 2; }\n"
+            "}\n"
+        ),
+        "child.ts": (
+            'import { Base } from "./base";\n'
+            "export class Child extends Base {\n"
+            "  static callInstance() { return this.instanceOnly(); }\n"
+            "  static callStatic() { return this.shared(); }\n"
+            "}\n"
+        ),
+    })
+    assert [(e["source"], e["target"]) for e in edges] == [
+        ("child_child_callstatic", "base_base_shared"),
+    ]

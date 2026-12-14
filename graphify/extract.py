@@ -7515,7 +7515,7 @@ def _resolve_typescript_member_calls(
                 return hit
         return None
 
-    def _resolve_inherited_method(owner_nid: str, callee_name: str) -> str | None:
+    def _resolve_inherited_method(owner_nid: str, callee_name: str, *, is_static: bool = False) -> str | None:
         seen: set[str] = set()
         level = [owner_nid]
         while level:
@@ -7529,6 +7529,8 @@ def _resolve_typescript_member_calls(
                 if not method_nid:
                     continue
                 method_node = node_by_id.get(method_nid, {})
+                if bool(method_node.get("_ts_static_method")) != is_static:
+                    continue
                 if (not exact and str(method_node.get("label", "")).lstrip(".").startswith("#")
                         and not callee_name.startswith("#")
                         and not method_node.get("_ts_public_twin")):
@@ -7562,7 +7564,9 @@ def _resolve_typescript_member_calls(
             owner_nid = class_of_method.get(caller)
             if owner_nid is None:
                 continue
-            method_nid = _resolve_inherited_method(owner_nid, str(callee))
+            method_nid = _resolve_inherited_method(
+                owner_nid, str(callee), is_static=bool(rc.get("ts_static_this")),
+            )
             if not method_nid or method_nid == caller or (caller, method_nid) in existing_pairs:
                 continue
             existing_pairs.add((caller, method_nid))
