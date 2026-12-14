@@ -540,6 +540,8 @@ when dependency edges are merged, including raw/incremental graph output.
 `callers` reads those additional locations and still uses `rg` to report
 source matches whose call sites are genuinely absent from the graph.
 
+To read one Markdown section instead of the whole file, `graphify section "HEADING"` prints that heading's text and its subsections, with the same `0`/`3`/`4` exit codes. When several files share the heading, pick one with `FILE.md::HEADING`.
+
 ---
 
 ## Environment variables
@@ -566,6 +568,8 @@ Backends, API keys, hook behavior, and tuning are controlled by environment vari
 ## Troubleshooting
 
 Common install and extraction issues and their fixes: **[Troubleshooting](https://docs.graphify.com/troubleshooting)**.
+
+If `graphify` is not found after `pip install graphifyy`, the folder pip installed it into is not on your `PATH`; pip's install output names that folder in a warning. Add it to `PATH`, or install with `uv tool install` or `pipx install` and run `uv tool update-shell` or `pipx ensurepath`.
 
 ---
 
