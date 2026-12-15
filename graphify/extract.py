@@ -9081,11 +9081,12 @@ def _resolve_php_member_calls(
                 closure_scopes.setdefault(own, []).append({**scope, "parent": parent})
 
     def scope_at(caller: str, line: int | None) -> dict | None:
-        # Route closures with one label share a node: the one whose lines hold
-        # the call is the context. Several left (one line holds both, or no
-        # line is known) must agree, or nothing is known.
+        # Route closures with one label share a node, also with one at file
+        # level that has no record: the closure whose lines hold the call is the
+        # context. None (the call is in the file-level one), or several that
+        # disagree (one line holds both, or no line is known), and nothing is.
         records = closure_scopes[caller]
-        if len(records) > 1 and line is not None:
+        if line is not None:
             records = [r for r in records
                        if not r.get("lines") or r["lines"][0] <= line <= r["lines"][1]]
         if not records:

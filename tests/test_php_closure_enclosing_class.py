@@ -229,6 +229,84 @@ def test_the_scope_argument_of_a_rebinding(tmp_path: Path, body: str, expected: 
     assert _calls(tmp_path, {"src/Child.php": child, "src/Base.php": _BASE, "src/Other.php": _OTHER}) == expected
 
 
+@pytest.mark.parametrize("body", [
+    # Nullsafe calls rebind like plain ones.
+    "$fn = fn () => parent::boot(); $b = $fn?->bindTo($o, Other::class); $b();",
+    "$fn = fn () => parent::boot(); $fn?->call($o);",
+    "$b?->macro('x', fn () => parent::boot());",
+    "macro('x', fn () => parent::boot());",
+    # The closure reaches a variable some other way than a plain `$v = fn`, or
+    # the variable is copied, aliased or captured by reference: not followed,
+    # so nothing resolves rather than a possibly wrong edge.
+    "$fn = fn () => parent::boot(); $g = $fn; $g->call($o);",
+    "$fn = fn () => parent::boot(); $g = &$fn; $g->call($o);",
+    "$a = $fn = fn () => parent::boot(); $a->call($o);",
+    "$fn = $o ? fn () => parent::boot() : null; $fn->call($o);",
+    "$fn = $o ?? fn () => parent::boot(); $fn->call($o);",
+    "[$fn] = [fn () => parent::boot()]; $fn->call($o);",
+    "$hs = ['a' => fn () => parent::boot()]; foreach ($hs as $h) { $h->call($o); }",
+    "$make = function () use (&$fn) { $fn = fn () => parent::boot(); }; $make(); $fn->call($o);",
+    "static $fn; $fn = fn () => parent::boot(); $fn->call($o);",
+    # Replaced or copied in ways a plain `$fn = ...` check would miss.
+    "$fn = fn () => parent::boot(); [$fn] = [$fn->bindTo($o, Other::class)]; $fn();",
+    "$fn = fn () => parent::boot(); foreach ([$fn->bindTo($o, Other::class)] as $fn) { $fn(); }",
+    "$fn = fn () => parent::boot(); $b = $fn->bindTo($o, Other::class); $c = $fn(...); $b();",
+    "$b = ($fn = fn () => parent::boot())->bindTo($o, Other::class); $b();",
+    # Named or spread arguments, and `Closure::fromCallable`, are not matched up.
+    "$b = \\Closure::bind(newThis: $o, closure: fn () => parent::boot(), newScope: Other::class); $b();",
+    "$b = (fn () => parent::boot())->bindTo(newScope: Other::class, newThis: $o); $b();",
+    "$args = [$o, Other::class]; $b = (fn () => parent::boot())->bindTo(...$args); $b();",
+    "$b = \\Closure::fromCallable(fn () => parent::boot())->bindTo($o, Other::class); $b();",
+])
+def test_a_closure_whose_path_is_not_followed_resolves_nothing(tmp_path: Path, body: str):
+    child = _child(f"    public function run($o): void {{ {body} }}\n")
+    assert _calls(tmp_path, {"src/Child.php": child, "src/Base.php": _BASE, "src/Other.php": _OTHER}) == []
+
+
+@pytest.mark.parametrize(("body", "expected"), [
+    # A scope argument naming the closure's own class keeps it, like 'static'.
+    ("$b = (fn () => parent::boot())->bindTo($o, self::class); $b();", _BOOT),
+    ("$b = \\Closure::bind(fn () => parent::boot(), $o, __CLASS__); $b();", _BOOT),
+    ("$b = (fn () => parent::boot())->bindTo(null, Child::class); $b();", _BOOT),
+    # A nullsafe `?->bindTo($o)` keeps the class like `->bindTo($o)`.
+    ("$fn = fn () => parent::boot(); $b = $fn?->bindTo($o); $b();", _BOOT),
+    # `static::class` is the runtime class, which may be a subclass.
+    ("$b = (fn () => parent::boot())->bindTo($o, static::class); $b();", []),
+    # Comparing or testing the variable neither runs nor hands it on.
+    ("$fn = fn () => parent::boot(); if ($fn !== null && !$fn instanceof \\Closure) {} $fn();", _BOOT),
+])
+def test_scope_arguments_and_harmless_uses(tmp_path: Path, body: str, expected: list):
+    child = _child(f"    public function run($o): void {{ {body} }}\n")
+    assert _calls(tmp_path, {"src/Child.php": child, "src/Base.php": _BASE, "src/Other.php": _OTHER}) == expected
+
+
+@pytest.mark.parametrize("file_level", [
+    # A route closure at file level shares its node with the method's one, but
+    # its calls are not in the method's closure and resolve nothing.
+    "$router->get('/x', fn () => $this->other());",
+    "$router->get('/x', function () { return (fn () => $this->other())(); });",
+])
+def test_a_file_level_route_closure_sharing_a_node(tmp_path: Path, file_level: str):
+    child = _child("    public function a($r): void { $r->get('/x', fn () => $this->boot()); }\n") + file_level + "\n"
+    base = "<?php\nnamespace App;\n\nclass Base\n{\n    public function boot(): void {}\n    public function other(): void {}\n}\n"
+    assert _calls(tmp_path, {"src/Child.php": child, "src/Base.php": base}) == [
+        ("src/Child.php", "GET /x()", "src/Base.php", ".boot()")]
+
+
+@pytest.mark.parametrize(("head", "expected"), [
+    # In the global braced namespace a bare `Closure` is PHP's, whatever other
+    # namespaces the file has...
+    ("namespace App { }\nnamespace {\n", []),
+    # ...and an import counts only in the namespace it is in.
+    ("namespace Lib { use Closure; }\nnamespace App {\n", None),
+])
+def test_closure_in_braced_namespaces(tmp_path: Path, head: str, expected: list | None):
+    child = ("<?php\n" + head + "class Child extends \\App\\Base\n{\n"
+             "    public function run(): void { $b = Closure::bind(function () { return parent::boot(); }, null, \\App\\Other::class); $b(); }\n}\n}\n")
+    want = _BOOT if expected is None else expected
+    assert _calls(tmp_path, {"src/Child.php": child, "src/Base.php": _BASE, "src/Other.php": _OTHER}) == want
+
+
 def test_another_class_bind_is_not_a_rebinding(tmp_path: Path):
     # Only `Closure::bind` (or an alias of `Closure`) rebinds; `Binder::bind`
     # is an ordinary static method that may hand the closure back unchanged.
