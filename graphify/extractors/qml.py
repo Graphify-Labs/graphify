@@ -137,6 +137,7 @@ def extract_qml(path: Path) -> dict:
     file_root = _make_id(stem, component_label)
     deferred_exprs: list[tuple[str, object, str]] = []  # (owner_nid, expr_node, context)
     raw_calls: list[dict] = []
+    context_refs = []
 
     def add_node(nid: str, label: str, line: int, *, stub_kind: str | None = None) -> None:
         if nid in seen_ids:
@@ -497,6 +498,12 @@ def extract_qml(path: Path) -> dict:
                 if tgt and tgt != owner_nid:
                     line = node.start_point[0] + 1
                     add_edge(owner_nid, tgt, "references", line, context=ctx)
+                elif not tgt and recv not in _LANGUAGE_BUILTIN_GLOBALS:
+                    prop = node.child_by_field_name("property")
+                    if prop is not None:
+                        is_call = node.parent is not None and node.parent.type == "call_expression"
+                        context_refs.append((owner_nid, recv, _read_text(prop, source),
+                                             node.start_point[0] + 1, is_call))
                 return  # leftmost identifier handled; don't also treat it as a bare identifier below
             if obj_node is not None:
                 scan_expr(owner_nid, obj_node, ctx)
@@ -527,4 +534,7 @@ def extract_qml(path: Path) -> dict:
         if src in valid_ids and (tgt in valid_ids or edge["relation"] == "imports_from"):
             clean_edges.append(edge)
 
-    return {"nodes": nodes, "edges": clean_edges, "raw_calls": raw_calls}
+    result = {"nodes": nodes, "edges": clean_edges, "raw_calls": raw_calls}
+    if context_refs:
+        result["qml_context_refs"] = context_refs
+    return result

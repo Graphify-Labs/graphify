@@ -94,6 +94,7 @@ from graphify.extractors.markdown import extract_markdown, _MD_LINK_INDEX_CACHE 
 from graphify.extractors.ocaml import extract_ocaml  # noqa: F401
 from graphify.extractors.pascal_forms import extract_delphi_form, extract_lazarus_form  # noqa: F401
 from graphify.extractors.powershell import extract_powershell, extract_powershell_manifest  # noqa: F401
+from graphify.extractors.python_qt import extract_python_qt, resolve_python_qt
 from graphify.extractors.qml import extract_qml  # noqa: F401
 from graphify.extractors.r import extract_r, resolve_r_sourced_calls  # noqa: F401
 from graphify.extractors.razor import extract_razor  # noqa: F401
@@ -2450,6 +2451,8 @@ def extract_python(path: Path, *, root: Path | None = None) -> dict:
     parsed = take_python_parse(str(path))
     if "error" not in result:
         _extract_python_rationale(path, result, parsed)
+        if parsed is not None:
+            extract_python_qt(parsed[0], result)
     return result
 
 
@@ -9836,7 +9839,7 @@ def _resolve_cpp_qml_aliases(
     all_nodes: list[dict],
     all_edges: list[dict],
 ) -> None:
-    """Repoint QML type stubs onto C++ classes via QML_NAMED_ELEMENT / qmlRegisterType (#1716).
+    """Repoint QML type stubs onto registered C++ and Python classes (#1716).
 
     Same-name links are already handled by ``_rewire_unique_stub_nodes``. This
     pass covers aliases only, and only when the alias maps to exactly one class
@@ -9856,6 +9859,7 @@ def _resolve_cpp_qml_aliases(
             class_label = entry.get("class_label")
             if class_label:
                 label_lookups.append((alias, class_label))
+    resolve_python_qt(per_file, all_nodes, all_edges, alias_to_class_nids)
     if not alias_to_class_nids and not label_lookups:
         return
 
@@ -11389,7 +11393,7 @@ register_language_resolver(
 register_language_resolver(
     LanguageResolver(
         "cpp_qml_aliases",
-        frozenset({".cpp", ".cc", ".cxx", ".hpp", ".cu", ".cuh", ".metal", ".h"}),
+        frozenset({".cpp", ".cc", ".cxx", ".hpp", ".cu", ".cuh", ".metal", ".h", ".qml"}),
         _resolve_cpp_qml_aliases,
     )
 )
@@ -14383,6 +14387,10 @@ def extract(
                         ext["nid"] = sym_remap[en]
             _remap_objc_field_tables(per_file, sym_remap)
             for result in per_file:
+                if "qml_context_refs" in result:
+                    result["qml_context_refs"] = [
+                        (sym_remap.get(src, src), *rest) for src, *rest in result["qml_context_refs"]
+                    ]
                 for alias_entry in result.get("cpp_qml_aliases", []):
                     cn = alias_entry.get("class_nid")
                     if cn in sym_remap:
