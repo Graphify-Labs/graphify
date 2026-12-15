@@ -2528,6 +2528,113 @@ def _kotlin_in_companion(node) -> bool:
         n = n.parent
     return False
 
+
+def _kotlin_param_types(node, source: bytes) -> list[str]:
+    """Parameter types of a Kotlin function in order, ``vararg`` ones prefixed."""
+    params = next((c for c in node.children if c.type == "function_value_parameters"), None)
+    types: list[str] = []
+    pending_vararg = False
+    for c in (params.children if params is not None else []):
+        if c.type == "parameter_modifiers":
+            pending_vararg = any(
+                _read_text(m, source).strip() == "vararg"
+                for m in c.children if m.type == "parameter_modifier"
+            )
+        elif c.type == "parameter":
+            type_node = next(
+                (x for x in c.children if x.is_named and x.type not in ("identifier", "simple_identifier")),
+                None,
+            )
+            text = "".join(_read_text(type_node, source).split()) if type_node is not None else ""
+            types.append(("vararg " if pending_vararg else "") + text)
+            pending_vararg = False
+    return types
+
+
+# Integer literals also fit the narrower and wider integer types when that is
+# the expected type, but Kotlin prefers the exact one.
+_KOTLIN_LITERAL_FITS = {
+    "Int": ("Int", "Long", "Short", "Byte"),
+    "Long": ("Long",),
+    "Double": ("Double",),
+    "Float": ("Float",),
+    "String": ("String",),
+    "Char": ("Char",),
+    "Boolean": ("Boolean",),
+}
+_KOTLIN_LITERAL_TYPES = {"Int", "Long", "Short", "Byte", "Double", "Float",
+                         "String", "Char", "Boolean"}
+
+
+def _kotlin_literal_type(arg, source: bytes) -> str | None:
+    """The type of a literal argument (``"s"``, ``1``, ``2L``, ``true``), else None."""
+    t = arg.type
+    text = _read_text(arg, source).strip()
+    if t in ("string_literal", "multiline_string_literal"):
+        return "String"
+    if t == "character_literal":
+        return "Char"
+    if t == "number_literal":
+        if text.rstrip("lL").endswith(("u", "U")):
+            return None  # unsigned
+        return "Long" if text.endswith(("L", "l")) else "Int"
+    if t == "float_literal":
+        return "Float" if text.endswith(("f", "F")) else "Double"
+    if t == "identifier" and text in ("true", "false"):
+        return "Boolean"
+    return None
+
+
+def _kotlin_pick_by_literals(overloads: list[dict], call_node, source: bytes,
+                             param_types: dict[str, list[str]]) -> dict | None:
+    """The one overload the literal arguments of a call fit, or None.
+
+    Same-arity overloads (``show(Int)`` / ``show(String)``) differ only by
+    type. Where an argument is a literal its type is known, which rules out
+    overloads whose parameter there is a different basic type. Anything else
+    (a variable, an expression, a named argument) is not judged.
+    """
+    if call_node.type != "call_expression":
+        return None
+    args = next((c for c in call_node.children if c.type == "value_arguments"), None)
+    if args is None:
+        return None
+    arg_types: list[str | None] = []
+    for a in args.children:
+        if a.type != "value_argument":
+            continue
+        if any(not c.is_named for c in a.children):
+            return None  # named argument: positions no longer line up
+        expr = next((c for c in a.children if c.is_named), None)
+        arg_types.append(_kotlin_literal_type(expr, source) if expr is not None else None)
+    if not any(arg_types):
+        return None
+
+    def fit(n: dict, exact: bool) -> bool:
+        types = param_types.get(n["id"])
+        if types is None:
+            return False
+        for i, at in enumerate(arg_types):
+            if at is None:
+                continue
+            if i < len(types):
+                pt = types[i]
+            elif types and types[-1].startswith("vararg "):
+                pt = types[-1]
+            else:
+                continue
+            pt = pt.removeprefix("vararg ").removesuffix("?").removeprefix("kotlin.")
+            if pt not in _KOTLIN_LITERAL_TYPES:
+                continue  # Any, generics, own types: not judged
+            if pt != at if exact else pt not in _KOTLIN_LITERAL_FITS[at]:
+                return False
+        return True
+
+    fits = [n for n in overloads if fit(n, False)]
+    if len(fits) > 1:
+        fits = [n for n in fits if fit(n, True)]
+    return fits[0] if len(fits) == 1 else None
+
 _KOTLIN_MEMBER_BODY_TYPES = ("class_body", "enum_class_body")
 
 
@@ -10130,6 +10237,8 @@ def _extract_generic(
     kotlin_member_groups: dict = {}
     # plain method nid -> {signature: node}, the Kotlin twin of java_overloads.
     kotlin_overloads: dict[str, dict[str, dict]] = {}
+    # Kotlin method nid -> parameter types, to tell same-arity overloads apart.
+    kotlin_param_types: dict[str, list[str]] = {}
     # Swift type (class body and same-file extensions) -> method collision groups.
     swift_member_groups: dict = {}
     # C++ class body -> member-function collision groups, filled lazily.
@@ -12446,6 +12555,7 @@ def _extract_generic(
                 if (config.ts_module == "tree_sitter_kotlin" and t == "function_declaration"
                         and kotlin_sig not in kotlin_group and nodes and nodes[-1]["id"] == func_nid):
                     kotlin_group[kotlin_sig] = nodes[-1]
+                    kotlin_param_types[func_nid] = _kotlin_param_types(node, source)
                 add_edge(parent_class_nid, func_nid, "method", line)
                 if config.ts_module == "tree_sitter_c_sharp" and t == "method_declaration":
                     csharp_method_returns.setdefault(parent_class_nid, {}).setdefault(
@@ -15015,6 +15125,7 @@ def _extract_generic(
                 if tgt_nid in csharp_overload_peers:
                     peers = csharp_overload_peers[tgt_nid]
                     picked = None
+                    kotlin_pools: list[list[dict]] = []
                     if config.ts_module == "tree_sitter_java":
                         call_argc = _java_argc(node)
                     elif config.ts_module == "tree_sitter_kotlin":
@@ -15028,21 +15139,32 @@ def _extract_generic(
                                   if str((p.get("metadata") or {}).get("signature", "")
                                          ).startswith("companion ") == in_companion]
                         if scoped and len(scoped) < len(peers):
-                            picked = (_csharp_pick_overload(scoped, call_argc)
-                                      or _first_fitting_overload(scoped, call_argc))
                             if in_companion:
                                 peers = scoped
+                            kotlin_pools.append(scoped)
+                        kotlin_pools.append(peers)
+                        for pool in kotlin_pools:
+                            argc_fits = ([p for p in pool
+                                          if _first_fitting_overload([p], call_argc)]
+                                         if call_argc is not None else pool)
+                            # Same-arity overloads differ by type: a literal
+                            # argument can still tell them apart.
+                            picked = (_csharp_pick_overload(pool, call_argc)
+                                      or (_kotlin_pick_by_literals(argc_fits, node, source,
+                                                                   kotlin_param_types)
+                                          if len(argc_fits) > 1 else None)
+                                      or _first_fitting_overload(pool, call_argc))
+                            if picked is None and call_argc is None and node.type == "call_expression":
+                                # Only a spread (`many(*items)`) leaves the count
+                                # unknown, and it can only fill a vararg parameter.
+                                picked = next((p for p in pool
+                                               if (p.get("metadata") or {}).get("variadic")), None)
+                            if picked is not None:
+                                break
                     else:
                         call_argc = _csharp_argc(node)
                     picked = (picked or _csharp_pick_overload(peers, call_argc)
                               or _first_fitting_overload(peers, call_argc))
-                    if (picked is None and call_argc is None
-                            and config.ts_module == "tree_sitter_kotlin"
-                            and node.type == "call_expression"):
-                        # Only a spread (`many(*items)`) leaves the count
-                        # unknown, and it can only fill a vararg parameter.
-                        picked = next((p for p in peers
-                                       if (p.get("metadata") or {}).get("variadic")), None)
                     tgt_nid = (picked or peers[0])["id"]
                 if (config.ts_module == "tree_sitter_c_sharp"
                         and node.type == "object_creation_expression" and callee_name):

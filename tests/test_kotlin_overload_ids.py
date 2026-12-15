@@ -195,3 +195,44 @@ class Store {
     assert (load["id"], member["id"]) in calls
     assert (boot["id"], companion["id"]) in calls
     assert (boot["id"], member["id"]) not in calls
+
+
+def test_spread_call_in_the_class_prefers_the_class_vararg(tmp_path: Path) -> None:
+    src = """package demo
+class Batch {
+    companion object {
+        fun many(vararg xs: Int) {}
+    }
+    fun many(vararg xs: Int, flag: Boolean = false) {}
+    fun many(a: Int, b: Int) {}
+    fun caller(items: IntArray) { many(*items) }
+}
+"""
+    result = _extract(tmp_path, "Batch.kt", src)
+    companion, member_vararg, _member_two = _methods(result, ".many()")
+    (caller,) = _methods(result, ".caller()")
+    calls = {(s, t) for s, t, _ in _calls(result)}
+    assert (caller["id"], member_vararg["id"]) in calls
+    assert (caller["id"], companion["id"]) not in calls
+
+
+def test_literal_argument_types_pick_a_same_arity_overload(tmp_path: Path) -> None:
+    src = """package demo
+class Show {
+    fun show(n: Int) {}
+    fun show(s: String) {}
+    fun show(b: Boolean, tag: String?) {}
+    fun show(n: Long, tag: String?) {}
+    fun caller(x: Int) { show("hi"); show(1); show(2L, null); show(x) }
+}
+"""
+    result = _extract(tmp_path, "Show.kt", src)
+    by_int, by_string, by_bool, by_long = _methods(result, ".show()")
+    (caller,) = _methods(result, ".caller()")
+    targets = {t for s, t, _ in _calls(result) if s == caller["id"]}
+    # `show("hi")` means show(String), `show(2L, null)` show(Long, String?).
+    assert by_string["id"] in targets
+    assert by_long["id"] in targets
+    assert by_bool["id"] not in targets
+    # `show(1)` fits only show(Int); `show(x)` falls back to the first.
+    assert by_int["id"] in targets
