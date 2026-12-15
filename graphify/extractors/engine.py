@@ -13401,6 +13401,7 @@ def _extract_generic(
     # and how many declarations share each callable name.
     kotlin_types_by_label: dict[str, list[str]] = {}
     kotlin_methods_by_owner: dict[tuple[str, str], str] = {}
+    kotlin_overloaded_methods: set[str] = set()
     kotlin_callable_counts: dict[str, int] = {}
     kotlin_method_owner: dict[str, str] = {}
     kotlin_return_types: dict[str, str] = {}
@@ -13409,7 +13410,12 @@ def _extract_generic(
         for e in edges:
             if e["relation"] == "method":
                 name = kotlin_labels.get(e["target"], "").strip("()").lstrip(".")
-                kotlin_methods_by_owner.setdefault((e["source"], name), e["target"])
+                # Overloads can share a node ID. Check for repeated method edges on the same owner.
+                key = (e["source"], name)
+                if key in kotlin_methods_by_owner:
+                    kotlin_overloaded_methods.add(kotlin_methods_by_owner[key])
+                else:
+                    kotlin_methods_by_owner[key] = e["target"]
                 kotlin_method_owner.setdefault(e["target"], e["source"])
             elif e.get("context") == "return_type":
                 kotlin_return_types[e["source"]] = e["target"]
@@ -14889,7 +14895,7 @@ def _extract_generic(
                             name = kotlin_call_receiver
                             owner = kotlin_method_owner.get(caller_nid)
                             method = kotlin_methods_by_owner.get((owner, name)) if owner else None
-                            if (not method or kotlin_callable_counts.get(name) != 1
+                            if (not method or method in kotlin_overloaded_methods
                                     or kotlin_return_types.get(method) != owner):
                                 tgt_nid = None
                     # A qualified `new A.B.Foo()` whose bare name matches only a

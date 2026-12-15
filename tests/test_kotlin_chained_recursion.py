@@ -27,7 +27,8 @@ class Router {{
 
 
 @pytest.mark.parametrize("factory", ["current(): Router = this", "current() = this"])
-def test_recursion_through_the_current_instance_is_preserved(tmp_path, factory):
+@pytest.mark.parametrize("extra", ["", "class Other {\n    fun current() = this\n}\n"])
+def test_recursion_through_the_current_instance_is_preserved(tmp_path, factory, extra):
     router = tmp_path / "Router.kt"
     router.write_text(f"""package demo
 class Router {{
@@ -38,9 +39,27 @@ class Router {{
     fun again(n: Int): Int = if (n <= 0) 0 else this.current().again(n - 1)
     fun wrapped(n: Int): Int = if (n <= 0) 0 else (current()!!).wrapped(n - 1)
 }}
-""")
+{extra}""")
     result = extract([router], cache_root=tmp_path, parallel=False)
     labels = {n["id"]: n["label"] for n in result["nodes"]}
     recursive = {labels[e["source"]] for e in result["edges"]
                  if e["relation"] == "calls" and e["source"] == e["target"]}
     assert recursive == {".countdown()", ".explicit()", ".retry()", ".again()", ".wrapped()"}
+
+
+def test_overloaded_factory_does_not_prove_recursion(tmp_path):
+    provider = tmp_path / "Provider.kt"
+    provider.write_text("package demo\nclass Provider {\n    fun value(): Int = 1\n}\n")
+    router = tmp_path / "Router.kt"
+    router.write_text("""package demo
+class Router {
+    fun current(): Provider = Provider()
+    fun current(index: Int): Router = this
+    fun value(): Int = current().value()
+}
+""")
+    result = extract([provider, router], cache_root=tmp_path, parallel=False)
+    labels = {n["id"]: n["label"] for n in result["nodes"]}
+    calls = [e for e in result["edges"] if e["relation"] == "calls"]
+    assert any(labels[e["source"]] == ".value()" and labels[e["target"]] == ".current()" for e in calls)
+    assert not any(e["source"] == e["target"] for e in calls)
