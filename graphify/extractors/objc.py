@@ -727,12 +727,9 @@ def extract_objc(path: Path) -> dict:
     local_classes = {n["label"]: n["id"] for n in nodes if n.get("_callable_class")}
     bases = {e["source"]: e["target"] for e in edges if e["relation"] == "inherits"}
 
-    # The cross-file resolver folds case and punctuation. Do not let it
-    # retry a local selector rejected for its spelling, arity or method kind.
-    def folded(name: str) -> str:
-        return re.sub(r"[^a-zA-Z0-9]+", "", name).lower()
-
-    local_names = {(owner, folded("".join(parts))) for owner, _, parts, _ in selectors}
+    # The cross-file index lacks arity and method kind. Do not let it
+    # retry a local declaration rejected on those grounds.
+    local_names = {(owner, "".join(parts)) for owner, _, parts, _ in selectors}
     class_method_nids: dict[str, set[str]] = {}
     for m_nid, _, container_nid in method_bodies:
         class_method_nids.setdefault(container_nid, set()).add(m_nid)
@@ -799,7 +796,7 @@ def extract_objc(path: Path) -> dict:
                                 and selector is not None and _read(selector) == "alloc"):
                             owner = local_classes.get(_read(inner))
                     arity = sum(c.type == ":" for c in n.children)
-                    local_name = (owner, folded(method_name)) in local_names
+                    local_name = (owner, method_name) in local_names
                     candidate = None
                     visited: set[str] = set()
                     while owner and owner not in visited:

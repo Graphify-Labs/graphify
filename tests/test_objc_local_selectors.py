@@ -52,3 +52,19 @@ def test_local_selector_mismatch_cannot_fall_back_to_the_flat_name(tmp_path):
 """)
     result = extract([path], cache_root=tmp_path, parallel=False)
     assert not any(e["relation"] == "calls" for e in result["edges"])
+
+
+def test_local_spelling_does_not_hide_an_exact_header_selector(tmp_path):
+    header = tmp_path / "Worker.h"
+    header.write_text("@interface Worker\n- (void)run;\n@end\n")
+    source = tmp_path / "Worker.m"
+    source.write_text("""#import "Worker.h"
+@implementation Worker
+- (void)r_un {}
+- (void)show { [self run]; }
+@end
+""")
+    result = extract([header, source], cache_root=tmp_path, parallel=False)
+    labels = {n["id"]: n["label"] for n in result["nodes"]}
+    calls = {(labels[e["source"]], labels[e["target"]]) for e in result["edges"] if e["relation"] == "calls"}
+    assert calls == {("-show", "-run")}
