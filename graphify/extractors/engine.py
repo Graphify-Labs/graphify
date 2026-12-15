@@ -13369,6 +13369,7 @@ def _extract_generic(
     kotlin_methods_by_owner: dict[tuple[str, str], str] = {}
     kotlin_callable_counts: dict[str, int] = {}
     kotlin_method_owner: dict[str, str] = {}
+    kotlin_return_types: dict[str, str] = {}
     if config.ts_module == "tree_sitter_kotlin":
         kotlin_labels = {n["id"]: n["label"] for n in nodes}
         for e in edges:
@@ -13376,6 +13377,8 @@ def _extract_generic(
                 name = kotlin_labels.get(e["target"], "").strip("()").lstrip(".")
                 kotlin_methods_by_owner.setdefault((e["source"], name), e["target"])
                 kotlin_method_owner.setdefault(e["target"], e["source"])
+            elif e.get("context") == "return_type":
+                kotlin_return_types[e["source"]] = e["target"]
         for owner in {owner for owner, _ in kotlin_methods_by_owner}:
             kotlin_types_by_label.setdefault(kotlin_labels.get(owner, ""), []).append(owner)
         for n in nodes:
@@ -13915,6 +13918,7 @@ def _extract_generic(
             # Kotlin `x.m()` / `this.x.m()`: the receiver variable and its declared type.
             kotlin_receiver: str | None = None
             kotlin_receiver_type: str | None = None
+            kotlin_call_receiver: str | None = None
             csharp_qualified_prefix: str | None = None
             csharp_receiver_chain: list[str] | None = None
             # `N.T.M()` / `N.T.P.M()`: the receiver as a dotted type path,
@@ -14017,6 +14021,11 @@ def _extract_generic(
                             kotlin_receiver = segments[0] if not segments[0][:1].isupper() else None
                         else:
                             head = next((c for c in first.children if c.is_named), None)
+                            if head is not None and head.type == "call_expression":
+                                factory = next(iter(head.named_children), None)
+                                kotlin_call_receiver = ""
+                                if factory is not None and factory.type in _KOTLIN_IDENTIFIERS:
+                                    kotlin_call_receiver = _read_text(factory, source)
                             parts = [c for c in head.children if c.is_named] if head is not None else []
                             if (head is not None and head.type == "navigation_expression" and len(parts) == 2
                                     and parts[0].type == "this_expression" and parts[1].type in _KOTLIN_IDENTIFIERS):
@@ -14840,6 +14849,16 @@ def _extract_generic(
                         )
                     else:
                         tgt_nid = label_to_nid.get(callee_name)
+                        # In value() = active().value(), the last name alone cannot
+                        # prove recursion. Keep it only for a unique local factory
+                        # explicitly returning the caller's class.
+                        if kotlin_call_receiver is not None and tgt_nid == caller_nid:
+                            name = kotlin_call_receiver
+                            owner = kotlin_method_owner.get(caller_nid)
+                            method = kotlin_methods_by_owner.get((owner, name)) if owner else None
+                            if (not method or kotlin_callable_counts.get(name) != 1
+                                    or kotlin_return_types.get(method) != owner):
+                                tgt_nid = None
                     # A qualified `new A.B.Foo()` whose bare name matches only a
                     # sourceless stub in this file would bind the call to the stub
                     # and never reach _resolve_csharp_qualified_calls, the one pass
