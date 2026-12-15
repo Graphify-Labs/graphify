@@ -113,3 +113,28 @@ def test_extension_overloads_differ_by_receiver(tmp_path: Path) -> None:
     calls = _calls(result)
     assert (on_string["id"], "greeter_greeter_first", "L3") in calls
     assert (on_int["id"], "greeter_greeter_second", "L4") in calls
+
+
+PICKER = """package demo
+class Picker {
+    fun many() {}
+    fun many(vararg xs: Int) {}
+    fun pad(a: Int, b: Int) {}
+    fun pad(a: Int, b: Int = 0, c: Int = 0) {}
+    fun caller(items: IntArray) { many(*items); pad(1) }
+}
+"""
+
+
+def test_spread_and_default_calls_pick_a_fitting_overload(tmp_path: Path) -> None:
+    result = _extract(tmp_path, "Picker.kt", PICKER)
+    many_none, many_vararg = _methods(result, ".many()")
+    pad_two, pad_defaults = _methods(result, ".pad()")
+    (caller,) = _methods(result, ".caller()")
+    calls = {(src, tgt) for src, tgt, _ in _calls(result)}
+    # `*items` can only fill a vararg parameter.
+    assert (caller["id"], many_vararg["id"]) in calls
+    assert (caller["id"], many_none["id"]) not in calls
+    # `pad(1)` fits only the overload whose later parameters have defaults.
+    assert (caller["id"], pad_defaults["id"]) in calls
+    assert (caller["id"], pad_two["id"]) not in calls

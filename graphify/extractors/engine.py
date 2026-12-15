@@ -2441,7 +2441,9 @@ def _kotlin_function_signature(node, source: bytes) -> tuple[str, dict]:
                 None,
             )
             text = "".join(_read_text(type_node, source).split()) if type_node is not None else ""
-            has_default = i + 1 < len(children) and children[i + 1].type == "="
+            # The default follows the parameter node; accept it inside too.
+            has_default = ((i + 1 < len(children) and children[i + 1].type == "=")
+                           or any(x.type == "=" for x in c.children))
             if pending_vararg:
                 parts.append("vararg " + text)
                 variadic = True
@@ -14992,6 +14994,13 @@ def _extract_generic(
                         call_argc = _csharp_argc(node)
                     picked = (_csharp_pick_overload(peers, call_argc)
                               or _first_fitting_overload(peers, call_argc))
+                    if (picked is None and call_argc is None
+                            and config.ts_module == "tree_sitter_kotlin"
+                            and node.type == "call_expression"):
+                        # Only a spread (`many(*items)`) leaves the count
+                        # unknown, and it can only fill a vararg parameter.
+                        picked = next((p for p in peers
+                                       if (p.get("metadata") or {}).get("variadic")), None)
                     tgt_nid = (picked or peers[0])["id"]
                 if (config.ts_module == "tree_sitter_c_sharp"
                         and node.type == "object_creation_expression" and callee_name):
