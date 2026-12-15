@@ -152,3 +152,91 @@ def test_a_method_value_through_a_field_of_unknown_type_links_and_parks_nothing(
                      cache_root=tmp_path / "graphify-out", parallel=False)
     caller = next(n for n in result["nodes"] if n["label"] == ".addMiddlewares()")
     assert not (caller.get("metadata") or {}).get("unresolved_calls"), caller
+
+
+@pytest.mark.parametrize("literal", [
+    "[]routing.Handler{s.Health}",
+    "[2]routing.Handler{1: s.Health}",
+    'map[string]routing.Handler{"health": s.Health}',
+    "struct{ H routing.Handler }{H: s.Health}",
+    "struct{ H routing.Handler }{s.Health}",
+    "[]struct{ H routing.Handler }{{H: (/* callback */ s.Health)}}",
+    'map[string][]routing.Handler{"nested": {s.Health}}',
+])
+def test_go_method_values_in_composite_literals(tmp_path, literal):
+    edges = _edges(tmp_path, _files(
+        f"func Routes(s *Server) any {{\n\treturn {literal}\n}}\n"))
+    edge = edges["Routes()", "indirect_call", ".Health()"]
+    assert edge["context"] == "collection"
+    assert edge["confidence"] == "INFERRED"
+    assert edge["source_location"] == "L6"
+    assert ("Routes()", "calls", ".Health()") not in edges
+
+
+def test_go_handler_table_affects_routes_across_a_caller_rebuild(tmp_path):
+    from graphify.affected import affected_nodes
+    from graphify.build import build_from_json
+
+    server = tmp_path / "server.go"
+    server.write_text(SERVER + "\ntype Router struct{ S *Server }\n", encoding="utf-8")
+    routes = tmp_path / "routes.go"
+    body = """package api
+func (r *Router) Routes() map[string]func(string) string {
+    return map[string]func(string) string{
+        "health": r.S.Health,
+    }
+}
+"""
+    routes.write_text(body, encoding="utf-8")
+    full = extract([server, routes], root=tmp_path, cache_root=tmp_path, parallel=False)
+    ids = {n["label"]: n["id"] for n in full["nodes"]}
+    graph = build_from_json(full, directed=True)
+    hits = affected_nodes(graph, ids[".Health()"], depth=1)
+    assert (ids[".Routes()"], "indirect_call", "routes.go", "L4") in {
+        (h.node_id, h.via_relation, h.via_file, h.via_location) for h in hits
+    }
+
+    # The receiver's field and method now come from the unchanged server.go.
+    routes.write_text("\n" + body, encoding="utf-8")
+    changed = extract(
+        [routes], root=tmp_path, cache_root=tmp_path, parallel=False,
+        resolution_context_nodes=[n for n in full["nodes"] if n["source_file"] == "server.go"],
+        resolution_context_edges=[e for e in full["edges"] if e["source_file"] == "server.go"],
+    )
+    assert [(e["source"], e["target"], e["source_location"]) for e in changed["edges"]
+            if e["relation"] == "indirect_call"] == [(ids[".Routes()"], ids[".Health()"], "L5")]
+
+
+def test_go_package_initializer_owns_its_handler_table(tmp_path):
+    files = _files("var s = &Server{}\nvar routes = []routing.Handler{s.Health}\n")
+    edges = _edges(tmp_path, files)
+    assert ("routes.go", "indirect_call", ".Health()") in edges
+
+
+def test_go_literal_selectors_require_a_unique_method_in_scope(tmp_path):
+    files = _files("""
+type Other struct{}
+func (Other) Health(name string) string { return name }
+type Ambiguous struct { Server; Other }
+type Hidden struct { Server; Health routing.Handler }
+var s = &Server{}
+func Table(a *Ambiguous, h *Hidden, u *Unknown) []any {
+    var s struct{ Health routing.Handler }
+    return []any{a.Health, h.Health, u.Health, s.Health, routing.Wrap}
+}
+""")
+    assert not [key for key in _edges(tmp_path, files) if key[1] == "indirect_call"]
+
+
+def test_go_literal_keys_and_expressions_are_not_handler_values(tmp_path):
+    edges = _edges(tmp_path, _files("""
+func Keys(s *Server) any { return map[any]routing.Handler{s.Health: nil} }
+func Call(s *Server) any { return []string{s.Health("ok")} }
+func Both(s *Server) {
+    _ = []routing.Handler{s.Health}
+    s.Health("ok")
+}
+"""))
+    assert not [key for key in edges if key[1] == "indirect_call"]
+    assert ("Call()", "calls", ".Health()") in edges
+    assert edges["Both()", "calls", ".Health()"]["source_location"] == "L10"
