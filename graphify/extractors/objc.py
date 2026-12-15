@@ -277,7 +277,7 @@ def extract_objc(path: Path) -> dict:
 
         The Objective-C grammar does not expose these bodies as enum_specifiers.
         Its macro header still has structural fields and tokens; use those to
-        select a declaration, then parse only its unchanged brace-delimited body
+        select a declaration, then parse only its brace-delimited body
         as a standalone enum. Every member must map back to the same source bytes.
         """
         def descendants(node, kind: str):
@@ -382,6 +382,23 @@ def extract_objc(path: Path) -> dict:
             prefix = b"enum " + name_bytes + b" "
             fragment = prefix + body_bytes + b";"
             fragment_root = parser.parse(fragment).root_node
+            if fragment_root.has_error and b"__attribute__" in fragment:
+                # The grammar splits "Name __attribute__((...)) = value" into
+                # an enumerator, a valid attribute and an error at the assignment.
+                # Mask just that attribute, preserving byte offsets and lines, then
+                # require the entire enum to pass the same checks as a plain body.
+                masked = bytearray(fragment)
+                for attr in descendants(fragment_root, "attribute_specifier"):
+                    prev = attr.prev_named_sibling
+                    if (attr.has_error or attr.parent is None or attr.parent.type != "enumerator_list"
+                            or prev is None or prev.type != "enumerator"
+                            or prev.child_by_field_name("value") is not None
+                            or not fragment[attr.end_byte:].lstrip().startswith(b"=")):
+                        continue
+                    span = slice(attr.start_byte, attr.end_byte)
+                    masked[span] = re.sub(rb"[^\r\n]", b" ", fragment[span])
+                if masked != fragment:
+                    fragment_root = parser.parse(bytes(masked)).root_node
             enum_specs = list(descendants(fragment_root, "enum_specifier"))
             if fragment_root.has_error or len(enum_specs) != 1:
                 continue
