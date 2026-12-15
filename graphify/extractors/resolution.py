@@ -1660,7 +1660,11 @@ def _apply_symbol_resolution_facts(
         for edge in edges
     }
 
-    def add_edge(source: str, target: str, relation: str, context: str, line: int, source_path: Path, target_file: str | None = None, local_alias: str | None = None, type_only: bool = False, python_reexport_name: str | None = None) -> None:
+    def add_edge(
+        source: str, target: str, relation: str, context: str, line: int, source_path: Path,
+        target_file: str | None = None, local_alias: str | None = None, type_only: bool = False,
+        python_reexport_name: str | None = None, deferred: bool = False,
+    ) -> None:
         key = (source, target, relation, context or "", js_source_path(str(source_path)))
         if key in existing_edges:
             # One edge per symbol, but `from .core import helper` and `from .core
@@ -1699,6 +1703,8 @@ def _apply_symbol_resolution_facts(
         # Erased at compile time (#3123): Import Cycles skips these edges.
         if type_only:
             edge["type_only"] = True
+        if deferred:
+            edge["deferred"] = True
         existing_edges[key] = edge
         edges.append(edge)
 
@@ -1981,6 +1987,7 @@ def _apply_symbol_resolution_facts(
                     edge["target_file"] = str(path_by_resolved.get(origin[0], origin[0]))
             break
 
+    unresolved_package_imports: list[tuple[str, Path, Path, int]] = []
     for import_fact in facts.imports:
         source_id = source_file_id.get(_resolve_cached(import_fact.file_path))
         if source_id is None:
@@ -1991,6 +1998,15 @@ def _apply_symbol_resolution_facts(
         )
         target_id = symbol_nodes.get((origin_path, origin_symbol))
         if target_id is None:
+            # A local `from pkg import f` has no module-level import edge. If
+            # f is unresolved (e.g. a wildcard re-export), keep the dependency
+            # on the indexed package so a later explicit export refreshes it.
+            if import_fact.scope_id is not None and import_fact.target_path.name == "__init__.py":
+                package = _resolve_cached(import_fact.target_path)
+                if package != _resolve_cached(import_fact.file_path):
+                    unresolved_package_imports.append(
+                        (import_fact.scope_id, package, import_fact.file_path, import_fact.line)
+                    )
             continue
         add_edge(
             source_id,
@@ -2284,6 +2300,25 @@ def _apply_symbol_resolution_facts(
         if not enclosing:
             return source_id
         return str(max(enclosing, key=_start)["id"])
+
+    if unresolved_package_imports:
+        from graphify.build import _is_file_node_label
+
+        # A stored initializer can have a directory-qualified label (#2032).
+        # Require an indexed file at the exact path, including on a warm run.
+        package_ids: dict[Path, set[str]] = {p: set() for _, p, _, _ in unresolved_package_imports}
+        for (path, label), nid in symbol_nodes.items():
+            if path in package_ids and _is_file_node_label(label, str(path)):
+                package_ids[path].add(nid)
+        for scope_id, package, source_path, line in unresolved_package_imports:
+            caller = _collision_aware(scope_id, _resolve_cached(source_path), line)
+            if caller in owned and len(package_ids[package]) == 1:
+                # Keep the dependency local to this function. Deferred imports
+                # don't establish a module-load cycle or bind a sibling's call.
+                add_edge(
+                    caller, next(iter(package_ids[package])), "imports_from", "import", line, source_path,
+                    target_file=str(path_by_resolved.get(package, package)), deferred=True,
+                )
 
     for use_fact in facts.uses:
         file_path = _resolve_cached(use_fact.file_path)
@@ -4470,14 +4505,14 @@ def _package_export_context(
     paths: list[Path], root: Path, nodes: list[dict], facts: _SymbolResolutionFacts,
     ambiguous_python_modules: set[str] | None,
 ) -> None:
-    """Preserve other package bindings when an initializer edit refreshes its clients.
+    """Preserve package bindings when an initializer or its client is refreshed.
 
     An edited initializer can switch to an unchanged package, and its clients
     can import from several packages. Read just their reachable export bindings.
     The unchanged initializers retain ownership of their nodes and edges.
     """
     pending = [f.target_path for f in facts.imports if f.target_path.name == "__init__.py"]
-    if not pending or not any(p.name == "__init__.py" for p in paths):
+    if not pending:
         return
     root = _resolve_cached(root)
     live: set[Path] = set()
@@ -4494,6 +4529,8 @@ def _package_export_context(
         if path not in live:
             continue
         live.remove(path)
+        # The Python collector emits named bindings only. A wildcard alone
+        # supplies no known symbol to follow, just as in a clean extraction.
         context, _, _ = _collect_python_facts_for_path(path, root, ambiguous_python_modules or set())
         facts.exports.extend(context.exports)
         pending.extend(e.target_path for e in context.exports if e.target_path is not None)

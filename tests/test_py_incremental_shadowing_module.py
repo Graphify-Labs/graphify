@@ -257,6 +257,58 @@ def test_changed_initializer_refreshes_unchanged_clients(
     assert _shape(inc) == expected
 
 
+@pytest.mark.parametrize("command", sorted(_COMMANDS))
+def test_local_import_survives_switch_from_wildcard_to_named_export(
+    tmp_path: Path, command: str, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("GRAPHIFY_OUT", raising=False)
+    monkeypatch.delenv("GRAPHIFY_FORCE", raising=False)
+    files = {
+        "pkg/__init__.py": "from .legacy import *\n",
+        "pkg/legacy.py": "def connect(): return 1\n",
+        "pkg/current.py": "def connect(): return 2\n",
+        "pkg/init.py": "# The file ID collides with pkg/__init__.py before disambiguation.\n",
+        "other/__init__.py": "from .extras import *\nfrom .util import ping\n",
+        "other/util.py": "def ping(): return 3\n",
+        "other/extras.py": "def pong(): return 4\n",
+        "client.py": (
+            "from other import ping, pong\n"
+            "def run():\n"
+            "    from pkg import connect\n"
+            "    return connect() + ping() + pong()\n"
+        ),
+    }
+    inc, full = tmp_path / "incremental", tmp_path / "full"
+    _write(inc, files)
+    # Exercise both fresh IDs and the qualified labels saved by a previous run.
+    for client_edit in (False, True):
+        if client_edit:
+            files["client.py"] += "# client-only edit\n"
+            _write(inc, {"client.py": files["client.py"]})
+        _run(inc, command)
+        graph = json.loads((inc / "graphify-out/graph.json").read_text(encoding="utf-8"))
+        package_id, = (
+            n["id"] for n in graph["nodes"] if Path(n["source_file"]).as_posix() == "pkg/__init__.py"
+        )
+        dependencies = [
+            (edge["source"], edge["source_location"], edge.get("deferred"))
+            for edge in graph.get("links", graph.get("edges", []))
+            if edge["target"] == package_id and edge["relation"] == "imports_from"
+        ]
+        assert dependencies == [("client_run", "L3", True)]
+        assert ("client_run", "other_util_ping", "calls") in _shape(inc)[1]
+    change = {"pkg/__init__.py": "from .current import connect\n"}
+    _write(inc, change)
+    _run(inc, command)
+    _write(full, {**files, **change})
+    _run(full, command)
+
+    expected = _shape(full)
+    assert ("client_run", "pkg_current_connect", "calls") in expected[1]
+    assert ("client_run", "other_util_ping", "calls") in expected[1]
+    assert _shape(inc) == expected
+
+
 def test_reexport_refresh_stays_in_scope_and_stops_at_clients(tmp_path: Path) -> None:
     from graphify.watch import _py_shadowed_importers
 
