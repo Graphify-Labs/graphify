@@ -215,6 +215,28 @@ def test_read_resource_warms_default_graph_on_lazy_creation(tmp_path, monkeypatc
     assert "Nodes: 1" in result
 
 
+def test_read_resource_handles_corrupt_default_graph(tmp_path, monkeypatch):
+    """A corrupt default graph.json returns the no-graph message instead of
+    raising RuntimeError."""
+    import json
+    import anyio
+    from graphify import serve as serve_mod
+
+    # Create a corrupt graph.json
+    graph_path = tmp_path / "graph.json"
+    graph_path.write_text("{not valid json")
+
+    # Start server with corrupt graph
+    server = serve_mod._build_server(str(graph_path))
+
+    # Reading any graph resource should return the no-graph message
+    # without raising RuntimeError
+    for uri in ["graphify://stats", "graphify://surprises", "graphify://audit",
+                "graphify://god-nodes", "graphify://questions"]:
+        result = anyio.run(_send, server, *_read_params(uri))
+        assert "No graph loaded" in result, f"URI {uri} raised instead of returning no-graph message"
+
+
 def test_read_resource_report_uses_default_graph_path(tmp_path, monkeypatch):
     """graphify://report returns the default project's report even after
     active_graph_path pointed to another project via a tool call."""

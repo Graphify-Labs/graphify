@@ -4054,7 +4054,8 @@ def _build_server(graph_path: str):
             try:
                 await _warm_graph(None)
                 _select_graph(None)  # resources read the server's default graph
-            except FileNotFoundError:
+            except (FileNotFoundError, RuntimeError):
+                # Corrupt graph.json raises RuntimeError from _load_graph/_read_graph.
                 return "No graph loaded. Run graphify extract to generate graphify-out/graph.json first."
         if G is None:
             # Still None after attempting to load (e.g., corrupted graph.json).
