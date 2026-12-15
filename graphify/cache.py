@@ -1855,18 +1855,36 @@ def save_cached(path: Path, result: dict, root: Path = Path("."), kind: str = "a
     prompt_fp = _resolve_prompt_fp(prompt, prompt_file)
     entry = _os_long_path(_cache_entry_path(location, kind, h, prompt_fp, for_write=True))
     target_dir = os.path.dirname(entry)
-    if kind.startswith("semantic"):
-        os.makedirs(target_dir, exist_ok=True)
+    # Ensure target_dir exists for all cache kinds (not just semantic).
+    # Fixes: non-semantic kinds (e.g., "ast") could fail with FileNotFoundError
+    # in tempfile.mkstemp if the directory doesn't exist yet.
+    os.makedirs(target_dir, exist_ok=True)
     fd, tmp_path = tempfile.mkstemp(dir=target_dir, prefix=f"{h}.", suffix=".tmp")
+    # Track whether fd ownership has been transferred to os.fdopen.
+    # Once transferred, fd must not be closed again (EBADF on double-close).
+    fd_owned_by_f = False
     try:
-        os.write(fd, json.dumps(on_disk).encode())
-        os.close(fd)
+        # Wrap the raw fd with os.fdopen to guarantee full writes (handles
+        # short writes automatically) and single close on context exit.
+        # Fixes: raw os.write() called once without handling short writes,
+        # risking silent JSON truncation on large payloads.
+        with os.fdopen(fd, "wb") as f:
+            fd_owned_by_f = True
+            f.write(json.dumps(on_disk).encode())
+        # Atomic replace happens AFTER the fd is closed by the context manager.
+        # Fixes: os.close(fd) was called before _os_replace_with_fallback(),
+        # and except block would call os.close(fd) a second time on failure,
+        # causing EBADF double-close (and in multi-threaded extraction,
+        # risking closing another thread's newly allocated FD).
         _os_replace_with_fallback(tmp_path, entry)
     except Exception:
-        try:
-            os.close(fd)
-        except OSError:
-            pass
+        # fd is already closed by the with-block if fd_owned_by_f is True.
+        # Only close if ownership was NOT transferred (e.g., fdopen failed).
+        if not fd_owned_by_f:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
         try:
             os.unlink(tmp_path)
         except OSError:

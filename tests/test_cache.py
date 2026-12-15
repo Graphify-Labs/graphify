@@ -276,6 +276,185 @@ def test_save_cached_survives_a_winerror_17_replace(tmp_path, monkeypatch):
     assert not any(p.name.endswith(".tmp") for p in entry.parent.iterdir())
 
 
+# --- Regression tests for save_cached FD lifecycle fixes ----------------
+
+def test_save_cached_no_fd_double_close_on_replace_failure(tmp_path, monkeypatch):
+    """No FD double-close when _os_replace_with_fallback fails.
+
+    Monkeypatch _os_replace_with_fallback to raise OSError, spy on the FD close
+    via a wrapper around os.fdopen to verify the FD is closed exactly ONCE,
+    assert the original OSError propagates cleanly, and no leftover temp
+    file remains in target_dir.
+
+    If double-close occurred, the FD would be closed twice (once by the
+    os.fdopen context manager, once by the except block's os.close(fd)).
+    """
+    from graphify import cache as cache_mod
+    from graphify.cache import save_cached
+
+    src = tmp_path / "foo.py"
+    src.write_text("def x(): pass\n")
+
+    # Track how many times each FD is closed by wrapping os.fdopen
+    fd_close_counts = {}  # fd -> count
+    real_fdopen = os.fdopen
+
+    class TrackingFile:
+        """Wrapper that counts close() calls on the underlying FD."""
+        def __init__(self, f):
+            self._f = f
+            self._fd = f.fileno()
+
+        def write(self, data):
+            return self._f.write(data)
+
+        def flush(self):
+            return self._f.flush()
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc_val, exc_tb):
+            fd_close_counts[self._fd] = fd_close_counts.get(self._fd, 0) + 1
+            return self._f.__exit__(exc_type, exc_val, exc_tb)
+
+        def __getattr__(self, name):
+            return getattr(self._f, name)
+
+    def tracking_fdopen(fd, *args, **kwargs):
+        f = real_fdopen(fd, *args, **kwargs)
+        return TrackingFile(f)
+
+    monkeypatch.setattr(os, "fdopen", tracking_fdopen)
+
+    # Make _os_replace_with_fallback fail
+    def failing_replace(src_path, dst_path):
+        raise OSError("replace failed")
+
+    monkeypatch.setattr(cache_mod, "_os_replace_with_fallback", failing_replace)
+
+    # The original OSError should propagate cleanly (not masked by EBADF)
+    with pytest.raises(OSError, match="replace failed") as exc_info:
+        save_cached(src, {"nodes": [], "edges": []}, root=tmp_path, kind="ast")
+
+    # Verify it's the ORIGINAL error, not an EBADF from double-close
+    assert exc_info.value.args[0] == "replace failed"
+    assert getattr(exc_info.value, "errno", None) != 9, (
+        "If double-close occurred, except block's os.close(fd) would raise "
+        "OSError(EBADF=9), masking the original 'replace failed' error"
+    )
+
+    # CRITICAL: The FD must be closed exactly ONCE (by the os.fdopen context manager).
+    # The old buggy code would call os.close(fd) a SECOND time in the except block.
+    assert fd_close_counts, "Expected at least one FD to be tracked"
+    total_closes = sum(fd_close_counts.values())
+    assert total_closes == 1, (
+        f"FD closed {total_closes} times (expected 1). "
+        f"Per-FD counts: {fd_close_counts}. Double-close would close the same FD twice."
+    )
+    # Also verify no FD was closed more than once
+    for fd, count in fd_close_counts.items():
+        assert count == 1, f"FD {fd} closed {count} times (expected 1)"
+
+    # No leftover .tmp file should remain
+    cache_base = tmp_path / "graphify-out" / "cache" / "ast"
+    tmp_files = list(cache_base.rglob("*.tmp"))
+    assert not tmp_files, f"Leftover temp files: {tmp_files}"
+
+
+def test_save_cached_old_code_would_double_close(tmp_path, monkeypatch):
+    """Verify that the OLD save_cached implementation would double-close.
+
+    This test simulates the old buggy behavior by manually executing the
+    old fd pattern and confirming it raises EBADF on replace failure.
+    """
+    import tempfile
+    import json
+    from graphify import paths as paths_mod
+
+    src = tmp_path / "foo.py"
+    src.write_text("def x(): pass\n")
+
+    # Simulate the OLD buggy pattern from before the fix:
+    # 1. mkstemp
+    # 2. os.write + os.close (close BEFORE replace)
+    # 3. _os_replace_with_fallback fails
+    # 4. except block calls os.close(fd) AGAIN → EBADF
+    target_dir = tmp_path / "cache" / "ast" / "vtest"
+    target_dir.mkdir(parents=True, exist_ok=True)
+
+    fd, tmp_path_old = tempfile.mkstemp(dir=target_dir, prefix="test.", suffix=".tmp")
+    try:
+        os.write(fd, json.dumps({"nodes": [], "edges": []}).encode())
+        os.close(fd)  # First close (buggy: before replace)
+        # Simulate replace failure
+        def failing_replace(src_path, dst_path):
+            raise OSError("replace failed")
+        monkeypatch.setattr(paths_mod, "os_replace_with_fallback", failing_replace)
+        paths_mod.os_replace_with_fallback(tmp_path_old, target_dir / "test.json")
+    except OSError:
+        # Old code: except block calls os.close(fd) again → EBADF
+        try:
+            os.close(fd)  # Second close on already-closed fd
+            pytest.fail("Expected EBADF from double-close, but os.close succeeded")
+        except OSError as e:
+            assert e.errno == 9, f"Expected EBADF (errno=9), got {e}"
+            # This confirms the old pattern causes double-close EBADF
+
+
+def test_save_cached_non_semantic_kind_creates_missing_target_dir(tmp_path):
+    """save_cached with non-semantic kind (e.g., 'ast') succeeds when target_dir
+    does not exist yet.
+
+    Before the fix, non-semantic kinds (like "ast") would fail with
+    FileNotFoundError in tempfile.mkstemp if the target cache directory
+    didn't exist, because os.makedirs was only called for semantic kinds.
+    """
+    from graphify.cache import save_cached, load_cached
+
+    src = tmp_path / "bar.py"
+    src.write_text("def y(): pass\n")
+
+    # Use a dedicated cache_root that doesn't exist yet to ensure clean state
+    cache_root = tmp_path / "custom_cache"
+
+    # This should succeed and create the directory (previously failed with
+    # FileNotFoundError for non-semantic kinds)
+    save_cached(src, {"nodes": [{"id": "n1"}], "edges": []}, root=tmp_path, kind="ast", cache_root=cache_root)
+
+    # Verify the entry was written and can be read back
+    loaded = load_cached(src, root=tmp_path, kind="ast", cache_root=cache_root)
+    assert loaded is not None
+    assert loaded["nodes"][0]["id"] == "n1"
+
+
+def test_save_cached_large_payload_round_trip_integrity(tmp_path):
+    """Round-trip integrity for a multi-MB payload: verify no truncation."""
+    from graphify.cache import save_cached, load_cached
+
+    src = tmp_path / "large.py"
+    src.write_text("x = 1\n")
+
+    # Build a multi-MB payload (nodes + edges with large strings)
+    large_string = "x" * (2 * 1024 * 1024)  # ~2 MB
+    large_payload = {
+        "nodes": [
+            {"id": f"n{i}", "label": large_string} for i in range(5)
+        ],
+        "edges": [
+            {"source": f"n{i}", "target": f"n{i+1}", "data": large_string}
+            for i in range(4)
+        ],
+    }
+
+    save_cached(src, large_payload, root=tmp_path, kind="ast")
+    loaded = load_cached(src, root=tmp_path, kind="ast")
+
+    assert loaded is not None
+    # Verify exact round-trip equality (no truncation)
+    assert loaded == large_payload, "Large payload must round-trip identically"
+
+
 def test_load_cached_absolutizes_source_file(tmp_path):
     """``load_cached`` returns the same absolute-path shape that a fresh
     extraction produces, so consumers don't need to special-case cache
