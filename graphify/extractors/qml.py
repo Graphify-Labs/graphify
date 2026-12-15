@@ -130,13 +130,15 @@ def extract_qml(path: Path) -> dict:
     edges: list[dict] = []
     seen_ids: set[str] = set()
     seen_edge_keys: set[tuple] = set()
-    id_table: dict[str, str] = {}       # QML `id:` value -> node id
-    func_table: dict[str, str] = {}     # function/signal name -> node id (last decl wins on same-name collision)
-    func_owner: dict[str, str] = {}     # function/signal node id -> the object node id it's defined on
+    id_table: dict[tuple[str, str], str] = {}
+    methods: dict[tuple[str, str], str] = {}
+    member_owner: dict[str, str] = {}
+    component_root: dict[str, str] = {}
+    file_root = _make_id(stem, component_label)
     deferred_exprs: list[tuple[str, object, str]] = []  # (owner_nid, expr_node, context)
     raw_calls: list[dict] = []
 
-    def add_node(nid: str, label: str, line: int, *, sourceless: bool = False) -> None:
+    def add_node(nid: str, label: str, line: int, *, stub_kind: str | None = None) -> None:
         if nid in seen_ids:
             return
         seen_ids.add(nid)
@@ -144,10 +146,11 @@ def extract_qml(path: Path) -> dict:
             "id": nid,
             "label": label,
             "file_type": "code",
-            "source_file": "" if sourceless else str_path,
-            "source_location": "" if sourceless else f"L{line}",
+            "source_file": "" if stub_kind else str_path,
+            "source_location": "" if stub_kind else f"L{line}",
         }
-        if sourceless:
+        if stub_kind:
+            node["_qml_stub"] = stub_kind
             node["origin_file"] = str_path
         nodes.append(node)
 
@@ -181,7 +184,7 @@ def extract_qml(path: Path) -> dict:
         if not seg or seg in _QML_BUILTIN_TYPES:
             return None
         nid = _make_id(seg)
-        add_node(nid, seg, line, sourceless=True)
+        add_node(nid, seg, line, stub_kind="type")
         return nid
 
     file_nid = _make_id(str(path))
@@ -236,7 +239,8 @@ def extract_qml(path: Path) -> dict:
         if forced_name is not None:
             nid, label = _make_id(stem, forced_name), forced_name
         elif id_value:
-            nid, label = _make_id(stem, id_value), id_value
+            scope = component_root[parent_nid]
+            nid, label = _make_id(stem if scope == file_root else scope, id_value), id_value
         else:
             # Column, not just line, disambiguates two same-typed anonymous
             # siblings that start on the same source line (e.g. a compact
@@ -247,8 +251,11 @@ def extract_qml(path: Path) -> dict:
             label = _last_segment(type_name)
 
         add_node(nid, label, line)
+        component_root[nid] = nid if is_root else component_root[parent_nid]
         if id_value:
-            id_table[id_value] = nid
+            id_table[component_root[nid], id_value] = nid
+            if is_root and parent_nid != file_nid:
+                id_table.setdefault((component_root[parent_nid], id_value), nid)
         add_edge(parent_nid, nid, "contains", line)
 
         stub = ensure_type_stub(type_name, line)
@@ -268,6 +275,7 @@ def extract_qml(path: Path) -> dict:
         type_name = _read_text(type_name_node, source) if type_name_node else "Behavior"
         nid = _make_id(stem, type_name, f"L{line}C{col}")
         add_node(nid, _last_segment(type_name), line)
+        component_root[nid] = component_root[parent_nid]
         add_edge(parent_nid, nid, "contains", line)
         stub = ensure_type_stub(type_name, line)
         if stub is not None and stub != nid:
@@ -301,6 +309,16 @@ def extract_qml(path: Path) -> dict:
                 continue
             walk_members_single(m, owner_nid)
 
+    def walk_value(val, owner_nid: str, source_nid: str, ctx: str) -> None:
+        if val.type == "ui_object_definition":
+            walk_object(val, owner_nid)
+        elif val.type == "ui_object_array":
+            for el in val.named_children:
+                if el.type == "ui_object_definition":
+                    walk_object(el, owner_nid)
+        else:
+            deferred_exprs.append((source_nid, unwrap_expr(val), ctx))
+
     def walk_members_single(m, owner_nid: str) -> None:
         t = m.type
         line = m.start_point[0] + 1
@@ -321,16 +339,8 @@ def extract_qml(path: Path) -> dict:
                 return  # already consumed when the owner object was created
             if val is None:
                 return
-            if val.type == "ui_object_definition":
-                walk_object(val, owner_nid)
-                return
-            if val.type == "ui_object_array":
-                for el in val.named_children:
-                    if el.type == "ui_object_definition":
-                        walk_object(el, owner_nid)
-                return
             ctx = "event" if re.match(r"^on[A-Z]", name) else "value"
-            deferred_exprs.append((owner_nid, unwrap_expr(val), ctx))
+            walk_value(val, owner_nid, owner_nid, ctx)
             return
 
         if t == "ui_property":
@@ -344,10 +354,8 @@ def extract_qml(path: Path) -> dict:
             add_property_type_ref(pnid, m.child_by_field_name("type"), line)
             val = m.child_by_field_name("value")
             if val is not None:
-                if val.type == "ui_object_definition":
-                    walk_object(val, owner_nid)
-                else:
-                    deferred_exprs.append((pnid, unwrap_expr(val), "value"))
+                member_owner[pnid] = owner_nid
+                walk_value(val, owner_nid, pnid, "value")
             return
 
         if t == "ui_signal":
@@ -358,8 +366,7 @@ def extract_qml(path: Path) -> dict:
             nid = _make_id(owner_nid, name)
             add_node(nid, f"{name}()", line)
             add_edge(owner_nid, nid, "defines", line, context="signal")
-            func_table[name] = nid
-            func_owner[nid] = owner_nid
+            methods[owner_nid, name] = nid
             params = m.child_by_field_name("parameters")
             if params is not None:
                 for p in params.named_children:
@@ -375,8 +382,8 @@ def extract_qml(path: Path) -> dict:
             nid = _make_id(owner_nid, name)
             add_node(nid, f"{name}()", line)
             add_edge(owner_nid, nid, "defines", line)
-            func_table[name] = nid
-            func_owner[nid] = owner_nid
+            methods[owner_nid, name] = nid
+            member_owner[nid] = owner_nid
             body = m.child_by_field_name("body")
             if body is not None:
                 deferred_exprs.append((nid, body, "value"))
@@ -420,8 +427,8 @@ def extract_qml(path: Path) -> dict:
             if not label:
                 continue
             line = child.start_point[0] + 1
-            tgt_nid = _make_id(label)
-            add_node(tgt_nid, label, line, sourceless=True)
+            tgt_nid = _make_id("qml_import", label)
+            add_node(tgt_nid, label, line, stub_kind="import")
             add_edge(file_nid, tgt_nid, "imports_from", line, context="import")
         elif child.type in ("ui_object_definition", "ui_annotated_object") and root_object is None:
             root_object = child
@@ -430,10 +437,15 @@ def extract_qml(path: Path) -> dict:
         walk_object(root_object, file_nid, is_root=True, forced_name=component_label)
 
     # ---- pass 2: scan deferred JS expressions for id references + calls ----
+    def local_method(owner: str, name: str) -> str | None:
+        return methods.get((owner, name)) or methods.get((component_root[owner], name))
+
     def scan_expr(owner_nid: str, node, ctx: str) -> None:
         if node is None:
             return
         t = node.type
+        owner = member_owner.get(owner_nid, owner_nid)
+        scope = component_root[owner]
 
         if t == "call_expression":
             func_node = node.child_by_field_name("function")
@@ -449,28 +461,20 @@ def extract_qml(path: Path) -> dict:
                     prop_node = func_node.child_by_field_name("property")
                     if prop_node is not None:
                         callee_name = _read_text(prop_node, source)
-                    # If the receiver is a known id, emit a references edge to
-                    # it (e.g. `root.refresh()` references `root`) before
-                    # treating the call itself.
                     if obj_node is not None and obj_node.type == "identifier":
                         recv = _read_text(obj_node, source)
-                        receiver_nid = id_table.get(recv)
-                        if receiver_nid and receiver_nid != owner_nid:
-                            line = node.start_point[0] + 1
-                            add_edge(owner_nid, receiver_nid, "references", line, context=ctx)
+                        receiver_nid = id_table.get((scope, recv))
+                if func_node.type != "identifier":
+                    scan_expr(owner_nid, func_node, ctx)
             line = node.start_point[0] + 1
-            if callee_name and callee_name not in _LANGUAGE_BUILTIN_GLOBALS:
-                tgt_nid = func_table.get(callee_name)
-                # For a member call (`x.method()`), only trust the same-file
-                # name lookup when `method` is actually defined ON the node
-                # `x` resolved to -- func_table is a flat, whole-file dict, so
-                # without this check two same-named methods on different
-                # objects/components in the same file would let one silently
-                # shadow the other and produce a wrong `calls` edge (#1).
-                owner_matches = not is_member_call or (receiver_nid is not None and func_owner.get(tgt_nid) == receiver_nid)
-                if tgt_nid and tgt_nid != owner_nid and owner_matches:
+            if callee_name:
+                if is_member_call:
+                    tgt_nid = methods.get((receiver_nid, callee_name)) if receiver_nid else None
+                else:
+                    tgt_nid = local_method(owner, callee_name)
+                if tgt_nid and tgt_nid != owner_nid:
                     add_edge(owner_nid, tgt_nid, "calls", line, context="call")
-                elif not is_member_call:
+                elif not tgt_nid and not is_member_call and callee_name not in _LANGUAGE_BUILTIN_GLOBALS:
                     raw_calls.append({
                         "caller_nid": owner_nid,
                         "callee": callee_name,
@@ -489,7 +493,7 @@ def extract_qml(path: Path) -> dict:
             obj_node = node.child_by_field_name("object")
             if obj_node is not None and obj_node.type == "identifier":
                 recv = _read_text(obj_node, source)
-                tgt = id_table.get(recv)
+                tgt = id_table.get((scope, recv))
                 if tgt and tgt != owner_nid:
                     line = node.start_point[0] + 1
                     add_edge(owner_nid, tgt, "references", line, context=ctx)
@@ -504,7 +508,7 @@ def extract_qml(path: Path) -> dict:
             # by-reference assignment with no call parens (e.g.
             # `onClicked: doSomethingWithoutParens`, a valid QML idiom) still
             # links to its target instead of silently producing no edge (#3).
-            tgt = id_table.get(name) or func_table.get(name)
+            tgt = id_table.get((scope, name)) or local_method(owner, name)
             if tgt and tgt != owner_nid:
                 line = node.start_point[0] + 1
                 add_edge(owner_nid, tgt, "references", line, context=ctx)

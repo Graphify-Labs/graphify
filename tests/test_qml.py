@@ -186,14 +186,7 @@ def test_qml_builtin_types_never_get_stubs(tmp_path):
 
 @_needs_qml
 def test_qml_member_call_does_not_cross_wire_same_named_methods(tmp_path):
-    """`x.refresh()` must resolve to the `refresh` defined ON `x`, not just any
-    same-named function elsewhere in the file. func_table is a flat,
-    whole-file dict keyed only by name, so `other`'s `refresh()` (declared
-    later) overwrites `root`'s entry -- without an owner check, calling
-    `root.refresh()` would then wrongly resolve to `other`'s function.
-    The safe behavior is: the receiver that actually owns the resolved
-    function gets a `calls` edge, and the other gets none (rather than a
-    wrong one)."""
+    """Each qualified call must reach the named receiver's own method."""
     path = _write(tmp_path, "sample.qml", """
         Item {
             id: root
@@ -221,9 +214,67 @@ def test_qml_member_call_does_not_cross_wire_same_named_methods(tmp_path):
         if by_id.get(e["source"]) == "other" and by_id.get(e["target"]) == "refresh()"
     )
     calls = {(by_id.get(e["source"]), e["target"]) for e in _edges(r, "calls")}
+    root_refresh_nid = next(
+        e["target"] for e in _edges(r, "defines")
+        if by_id.get(e["source"]) == "sample" and by_id.get(e["target"]) == "refresh()"
+    )
     assert ("panelA", other_refresh_nid) in calls
-    # root.refresh() must NOT resolve to other's refresh() -- no wrong edge.
+    assert ("panelB", root_refresh_nid) in calls
     assert ("panelB", other_refresh_nid) not in calls
+    assert ("panelA", root_refresh_nid) not in calls
+
+
+@_needs_qml
+def test_qml_unqualified_calls_and_references_use_the_enclosing_scope(tmp_path):
+    r = extract_qml(_write(tmp_path, "Sample.qml", """
+        Item {
+            function refresh() {}
+            function load() { refresh() }
+            Item { id: child; onClicked: refresh() }
+            Item {
+                id: other
+                function refresh() {}
+                property int value: refresh()
+            }
+            Item { id: button; onClicked: refresh }
+        }
+    """))
+    labels = _label_by_id(r)
+    methods = {labels[e["source"]]: e["target"] for e in _edges(r, "defines")
+               if labels[e["target"]] == "refresh()"}
+    calls = {(labels[e["source"]], e["target"]) for e in _edges(r, "calls")}
+    assert calls == {("load()", methods["Sample"]), ("child", methods["Sample"]),
+                     ("value", methods["other"])}
+    assert any(labels[e["source"]] == "button" and e["target"] == methods["Sample"]
+               for e in _edges(r, "references"))
+
+
+@_needs_qml
+def test_qml_scan_chained_receivers_without_calling_unrelated_methods(tmp_path):
+    r = extract_qml(_write(tmp_path, "Sample.qml", """
+        Item {
+            id: root
+            property string title: "hello"
+            function toUpperCase() {}
+            function getTitle() { return title }
+            Text { id: label; text: root.title.toUpperCase() }
+            Text { id: nested; text: root.getTitle().trim() }
+        }
+    """))
+    assert ("label", "Sample") in _edge_labels(r, "references")
+    assert ("label", "toUpperCase()") not in _edge_labels(r, "calls")
+    assert ("nested", "getTitle()") in _edge_labels(r, "calls")
+
+
+@_needs_qml
+def test_qml_list_property_preserves_child_objects(tmp_path):
+    r = extract_qml(_write(tmp_path, "Sample.qml", """
+        Item {
+            property list<Item> panels: [CustomPanel { id: one }, CustomPanel { id: two }]
+        }
+    """))
+    assert {("Sample", "one"), ("Sample", "two")} <= _edge_labels(r, "contains")
+    assert {("one", "CustomPanel"), ("two", "CustomPanel")} <= _edge_labels(r, "instantiates")
 
 
 @_needs_qml

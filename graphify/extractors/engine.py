@@ -6083,14 +6083,9 @@ _CPP_QPROPERTY_KW_RE = re.compile(
 )
 _CPP_QML_NAMED_ELEMENT_RE = re.compile(r'QML_NAMED_ELEMENT\s*\(\s*"([^"]+)"\s*\)')
 _CPP_QML_REGISTER_FUNCS = frozenset({
-    "qmlRegisterType", "qmlRegisterSingletonType", "qmlRegisterAnonymousType",
+    "qmlRegisterType", "qmlRegisterSingletonType",
     "qmlRegisterUncreatableType", "qmlRegisterExtendedType",
     "qmlRegisterExtendedUncreatableType",
-})
-# Uncreatable forms end with a reason string after the QML name, so the alias
-# is the second-to-last string_literal, not the last.
-_CPP_QML_REGISTER_UNCREATABLE = frozenset({
-    "qmlRegisterUncreatableType", "qmlRegisterExtendedUncreatableType",
 })
 
 
@@ -6131,9 +6126,8 @@ def _cpp_parse_q_property(text: str) -> dict | None:
 def _cpp_scan_qml_registrations(root, source: bytes) -> list[dict]:
     """Collect qmlRegisterType<T>(..., "Alias") as {class_label, alias} (#1716).
 
-    Alias is normally the last string_literal (singleton's trailing callback is
-    not a string). Uncreatable forms append a reason string after the name, so
-    those use the second-to-last string. Same-name registrations are skipped.
+    Named registrations take (uri, major, minor, name, ...). Ignore the
+    optional callback or reason and registrations without a literal name.
     """
     out: list[dict] = []
     stack = [root]
@@ -6160,18 +6154,10 @@ def _cpp_scan_qml_registrations(root, source: bytes) -> list[dict]:
                         if inner is not None:
                             class_label = _read_text(inner, source)
                     args = n.child_by_field_name("arguments")
-                    strings: list[str] = []
-                    for c in (args.children if args is not None else []):
-                        if c.type == "string_literal":
-                            content = next(
-                                (g for g in c.children if g.type == "string_content"), None
-                            )
-                            if content is not None:
-                                strings.append(_read_text(content, source))
-                    if fn_name in _CPP_QML_REGISTER_UNCREATABLE:
-                        alias = strings[-2] if len(strings) >= 2 else None
-                    else:
-                        alias = strings[-1] if strings else None
+                    values = [c for c in args.named_children if not c.is_extra] if args else []
+                    alias = None
+                    if len(values) >= 4 and values[3].type == "string_literal":
+                        alias = _read_text(values[3], source).strip('"')
                     if class_label and alias and class_label != alias:
                         out.append({"class_label": class_label, "alias": alias})
         stack.extend(n.children)
@@ -6254,8 +6240,7 @@ def _cpp_emit_q_property(
         add_edge_fn(prop_nid, acc_nid, "references", line, context=ctx)
 
 
-def _cpp_tag_or_add_member(nodes, seen_ids, add_node, add_edge, class_nid, field_nid,
-                           name, line, node_type: str, context: str) -> None:
+def _cpp_tag_or_add_member(nodes, seen_ids, add_node, field_nid, name, line, node_type: str) -> None:
     """Add a signal/slot node, or upgrade a prior Q_PROPERTY accessor stub."""
     if field_nid in seen_ids:
         for n in nodes:
@@ -6265,7 +6250,6 @@ def _cpp_tag_or_add_member(nodes, seen_ids, add_node, add_edge, class_nid, field
                 break
     else:
         add_node(field_nid, f"{name}()", line, node_type=node_type)
-    add_edge(class_nid, field_nid, "defines", line, context=context)
 
 def _swift_local_var_types(body_node, source: bytes, table: dict[str, str],
                            factory: dict[str, tuple[str, str]] | None = None) -> None:
@@ -12268,14 +12252,14 @@ def _extract_generic(
                     member_nid = _cpp_member_nid(
                         parent_class_nid, node, name, source, cpp_member_groups
                     )
-                    if section in ("signal", "slot"):
+                    qt_kind = section if section in ("signal", "slot") else None
+                    if qt_kind:
                         _cpp_tag_or_add_member(
-                            nodes, seen_ids, add_node, add_edge, parent_class_nid,
-                            member_nid, name, line, section, section,
+                            nodes, seen_ids, add_node, member_nid, name, line, qt_kind,
                         )
                     else:
                         add_node(member_nid, f".{name}()", line)
-                    add_edge(parent_class_nid, member_nid, "method", line)
+                    add_edge(parent_class_nid, member_nid, "method", line, context=qt_kind)
                     callable_def_nids.add(member_nid)
                     cpp_qualified_names[member_nid] = _cpp_qualified_name(node, name, source)
                     member_node = next(n for n in nodes if n["id"] == member_nid)

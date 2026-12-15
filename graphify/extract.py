@@ -5724,6 +5724,8 @@ def _rewire_unique_stub_nodes(
             continue
         if node.get("_cpp_std"):
             continue  # the standard library's own type: never a project symbol (#5219)
+        if node.get("_qml_stub") == "import":
+            continue
         stubs.append(node)
     # A stub whose id a definition already holds is that definition: an incremental
     # run sees both when the definition sits in an unchanged file. Rewiring it by
@@ -9876,11 +9878,9 @@ def _resolve_cpp_qml_aliases(
             if candidates:
                 valid_alias_to_class.setdefault(alias, set()).update(candidates)
 
-    # Only QML type stubs carry origin_file; import-module nodes are sourceless
-    # too but must not be remapped if an alias collides with their label.
     stub_ids_by_label: dict[str, set[str]] = {}
     for n in all_nodes:
-        if n.get("source_file") or not n.get("origin_file"):
+        if n.get("source_file") or n.get("_qml_stub") != "type":
             continue
         label, nid = n.get("label"), n.get("id")
         if isinstance(label, str) and isinstance(nid, str):

@@ -7,7 +7,7 @@ from pathlib import Path
 import pytest
 
 from graphify.build import build_from_json
-from graphify.extract import extract
+from graphify.extract import extract, extract_cpp
 
 _needs_qml = pytest.mark.skipif(
     _ilu.find_spec("tree_sitter_qmljs") is None,
@@ -179,6 +179,30 @@ def test_qml_register_type_alias_resolves_to_real_cpp_class(tmp_path: Path):
     assert any(e["target"] == socket_nid for e in _edges(result))
 
 
+@_needs_qml
+def test_import_and_type_with_same_alias_remain_distinct(tmp_path):
+    header = _write(tmp_path / "Backend.hpp", "class Backend : public QObject {};\n")
+    cpp = _write(tmp_path / "main.cpp", 'void init() { qmlRegisterType<Backend>("Demo", 1, 0, "Widgets"); }')
+    qml = _write(tmp_path / "Screen.qml", 'import Widgets 1.0\nItem { Widgets { id: instance } }')
+    result = extract([header, cpp, qml], cache_root=tmp_path / "cache")
+    labels = {n["id"]: n["label"] for n in result["nodes"]}
+    assert [labels[e["target"]] for e in _edges(result, ("imports_from",))] == ["Widgets"]
+    assert any(labels[e["target"]] == "Backend" for e in _edges(result))
+
+
+@pytest.mark.parametrize(("registration", "alias"), [
+    ('qmlRegisterUncreatableType<Backend>("Demo", 1, 0, "Widgets", QStringLiteral("abstract"))', "Widgets"),
+    ('qmlRegisterUncreatableType<Backend>("Demo", 1, 0, "Widgets", "abstract")', "Widgets"),
+    ('qmlRegisterAnonymousType<Backend>("Demo", 1)', None),
+    ('qmlRegisterType<Backend>("Demo", 1, 0, name)', None),
+    ('qmlRegisterType<Backend>("Demo", 1, /* minor */ 0, "Widgets")', "Widgets"),
+])
+def test_qml_registration_uses_only_the_type_name_argument(tmp_path, registration, alias):
+    cpp = _write(tmp_path / "main.cpp", f"void init() {{ {registration}; }}")
+    expected = [{"class_label": "Backend", "alias": alias}] if alias else []
+    assert extract_cpp(cpp).get("cpp_qml_aliases", []) == expected
+
+
 def test_signal_prototype_gets_signal_node(tmp_path: Path):
     """signals: bodyless prototypes become type=signal nodes."""
     base = tmp_path / "src"
@@ -225,6 +249,13 @@ def test_slot_after_signals_section_tagged_as_slot(tmp_path: Path):
         "onTick()", "onInternal()",
     }
     assert sum(1 for e in result["edges"] if e.get("context") == "slot") == 2
+    owner = next(n["id"] for n in result["nodes"] if n["label"] == "Backend")
+    for member in result["nodes"]:
+        if member.get("type") in {"signal", "slot"}:
+            assert [(e["relation"], e.get("context")) for e in result["edges"]
+                    if e["source"] == owner and e["target"] == member["id"]] == [
+                ("method", member["type"])
+            ]
 
 
 def test_q_property_emits_property_node_and_accessor_edges(tmp_path: Path):
