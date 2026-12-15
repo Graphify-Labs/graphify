@@ -96,6 +96,7 @@ from graphify.extractors.pascal_forms import extract_delphi_form, extract_lazaru
 from graphify.extractors.powershell import extract_powershell, extract_powershell_manifest  # noqa: F401
 from graphify.extractors.python_qt import extract_python_qt, resolve_python_qt
 from graphify.extractors.qml import extract_qml  # noqa: F401
+from graphify.extractors.qt_events import resolve_cpp_qt_event
 from graphify.extractors.r import extract_r, resolve_r_sourced_calls  # noqa: F401
 from graphify.extractors.razor import extract_razor  # noqa: F401
 from graphify.extractors.robot import extract_robot  # noqa: F401
@@ -3494,12 +3495,6 @@ def extract_c(path: Path) -> dict:
     return _extract_generic(path, _C_CONFIG)
 
 
-# Bare Q_OBJECT/Q_GADGET (no semicolon) fuse with the next declaration under
-# tree-sitter-cpp error recovery, mangling a following signals:/slots: section.
-# Insert a semicolon so those sections parse as normal field_declarations (#1716).
-_CPP_BARE_QOBJECT_MACRO_RE = re.compile(rb"\b(Q_OBJECT|Q_GADGET)\b(?!\s*;)")
-
-
 # doctest / Catch2 name each test case with a string literal
 # (``TEST_CASE("name")``), which tree-sitter-cpp cannot parse: the construct
 # becomes an ERROR node and the whole test function is dropped from the graph
@@ -4231,7 +4226,6 @@ def extract_cpp(path: Path) -> dict:
     source_override = _normalize_cpp_cli(source) or source
     source_override = _normalize_cpp_export_macros(source_override)
     source_override = _normalize_cpp_directive_comments(source_override)
-    source_override = _CPP_BARE_QOBJECT_MACRO_RE.sub(rb"\1;", source_override)
     result = _extract_generic(
         path, _CPP_CONFIG, source_override=source_override
     )
@@ -7905,6 +7899,10 @@ def _resolve_cpp_member_calls(
 
     existing_pairs = {(e.get("source"), e.get("target")) for e in all_edges}
     for rc in all_raw_calls:
+        if rc.get("qt_event"):
+            if edge := resolve_cpp_qt_event(rc, type_lookup, exact_methods):
+                all_edges.append(edge)
+            continue
         if not rc.get("is_member_call"):
             continue
         receiver = rc.get("receiver")
