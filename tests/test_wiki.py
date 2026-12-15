@@ -768,3 +768,17 @@ def test_god_node_article_no_direction_marker_on_undirected_graph():
     G.add_edge("b", "hub", relation="calls")
     article = _god_node_article(G, "hub", {})
     assert "(incoming)" not in article
+
+
+def test_to_wiki_none_label_does_not_crash(tmp_path):
+    """Nodes and communities with None labels must not crash to_wiki (#5462)."""
+    G = nx.Graph()
+    G.add_node("n1", label=None, file_type="code", source_file="a.py", community=0)
+    G.add_node("n2", label="auth", file_type="code", source_file="b.py", community=0)
+    G.add_edge("n1", "n2", relation="calls", weight=1.0)
+    communities = {0: ["n1", "n2"]}
+    labels = {0: None}
+    n = to_wiki(G, communities, tmp_path, community_labels=labels)
+    assert n > 0
+    index = (tmp_path / "index.md").read_text(encoding="utf-8")
+    assert "Community 0" in index

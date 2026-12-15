@@ -56,6 +56,8 @@ def _safe_filename(name: str, limit: int = 200) -> str:
     ``__init__`` intact. Two labels that collapse to one slug are still
     separated by ``_unique_slug``.
     """
+    if not isinstance(name, str):
+        name = str(name) if name is not None else "unnamed"
     s = name.replace("/", "-").replace(" ", "_").replace(":", "-")
     s = s.replace("(", "").replace(")", "")
     s = _UNSAFE_SLUG_CHARS.sub('_', s)
@@ -68,6 +70,8 @@ def _safe_filename(name: str, limit: int = 200) -> str:
 
 def _md_link_to(label: str, slug: str | None) -> str:
     """Link to the exact on-disk filename (#2597), or render plain text."""
+    if not isinstance(label, str):
+        label = str(label) if label is not None else "unnamed"
     text = label.replace("[", r"\[").replace("]", r"\]")
     if slug is None:
         return text
@@ -177,7 +181,7 @@ def _god_node_article(
     node_label = d.get("label", nid)
     src = d.get("source_file", "")
     cid = (node_community or {}).get(nid)
-    community_name = labels.get(cid, f"Community {cid}") if cid is not None else None
+    community_name = (labels.get(cid) or f"Community {cid}") if cid is not None else None
 
     lines: list[str] = []
     lines += [f"# {node_label}", ""]
@@ -264,7 +268,7 @@ def _index_md(
     ]
 
     for cid, nodes in sorted(communities.items(), key=lambda x: -len(x[1])):
-        label = labels.get(cid, f"Community {cid}")
+        label = labels.get(cid) or f"Community {cid}"
         slug = community_slugs.get(cid)
         lines.append(f"- {_md_link_to(label, slug)} — {len(nodes)} nodes")
     lines.append("")
@@ -390,7 +394,7 @@ def to_wiki(
     # suffix from collision dedup — so the final slug must be known up front.
     community_slugs: dict[int, str] = {}
     for cid in communities:
-        label = labels.get(cid, f"Community {cid}")
+        label = labels.get(cid) or f"Community {cid}"
         slug = _unique_slug(_safe_filename(label, _slug_limit))
         community_slugs[cid] = slug
 
@@ -398,13 +402,13 @@ def to_wiki(
     for node_data in god_nodes_data:
         nid = node_data.get("id")
         if nid and nid in G:
-            slug = _unique_slug(_safe_filename(node_data['label'], _slug_limit))
+            slug = _unique_slug(_safe_filename(node_data.get('label') or nid, _slug_limit))
             god_articles.append((nid, slug))
 
     # Resolve body links by community and node ID, since labels can repeat.
     god_slugs = dict(god_articles)
     for cid, nodes in communities.items():
-        label = labels.get(cid, f"Community {cid}")
+        label = labels.get(cid) or f"Community {cid}"
         article = _community_article(
             G, cid, nodes, label, labels, cohesion.get(cid), node_community, community_slugs,
         )
