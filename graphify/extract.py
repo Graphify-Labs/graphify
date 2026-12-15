@@ -432,10 +432,13 @@ def _suppress_ambiguous_python_imports(
         is_module_binding = edge.pop("_python_import_module_binding", False)
         if is_module_binding is True:
             edge["_python_plain_import"] = True
-            if isinstance(module_name, str) and module_name and "." not in module_name:
-                # `import pkg` binds `pkg`; `import pkg.sub` binds `pkg` too, not
-                # `sub`, so only an undotted import binds its target's own name.
-                edge["_python_plain_import_undotted"] = True
+            if isinstance(module_name, str) and module_name:
+                if "." not in module_name:
+                    # `import pkg` binds `pkg`; `import pkg.sub` binds `pkg` too, not
+                    # `sub`, so only an undotted import binds its target's own name.
+                    edge["_python_plain_import_undotted"] = True
+                elif not edge.get("local_alias"):
+                    edge["_python_plain_import_dotted"] = module_name
         marker_only = edge.pop("_python_import_marker_only", False)
         if not module_name:
             if not marker_only:
@@ -6837,6 +6840,9 @@ def _resolve_python_member_calls(
     # form binds a package's own name: `import pkg.sub` binds `pkg`, not `sub`,
     # and `from pkg import x` / `from . import x` never bind the package.
     plain_imported_by_filenode: dict[str, set[str]] = {}
+    # Targets of a plain, unaliased, dotted `import pkg.sub` keyed by the exact
+    # dotted module string so `pkg.sub.fn()` resolves without binding bare `sub`.
+    dotted_imported_by_filenode: dict[str, dict[str, set[str]]] = {}
     # Names a package __init__.py binds by re-export (`from .core import Engine`,
     # `from .core import helper as assist`), to the defining symbols, so
     # `pkg.Engine()` resolves although __init__.py does not contain Engine.
@@ -6860,6 +6866,9 @@ def _resolve_python_member_calls(
                 continue
             if not e.get("local_alias") and e.get("_python_plain_import_undotted") is True:
                 plain_imported_by_filenode.setdefault(src, set()).add(target)
+            dotted_mod = e.get("_python_plain_import_dotted")
+            if isinstance(dotted_mod, str) and dotted_mod and not e.get("local_alias"):
+                dotted_imported_by_filenode.setdefault(src, {}).setdefault(dotted_mod, set()).add(target)
             if target in node_by_id or target in contains_children or target in file_of_node:
                 continue
             binding = e.get("local_alias") or target
@@ -7114,6 +7123,23 @@ def _resolve_python_member_calls(
             cls = base
         return None
 
+    def _resolve_module_callee(mod_nid: str, callee_name: str) -> str | None:
+        children = contains_children.get(mod_nid, {}).get(_key(callee_name), [])
+        if len(children) > 1:
+            # The key folds case and drops `_`, so `dataclass_schema()` and
+            # `class DataclassSchema` share it; Python names are exact. Among
+            # them, the one named exactly `callee` is the call's target.
+            children = contains_exact.get((mod_nid, callee_name), [])
+        reexported = reexports_by_filenode.get(mod_nid, {}).get(callee_name)
+        if reexported:
+            # Recorded only when __init__.py leaves exactly this name bound to the
+            # import (see _python_import_stays_bound). That beats its own
+            # definitions: one of the same name was rebound by the import, and any
+            # other matched only by the folded key (`pkg.engine()` is not the
+            # package's own `class Engine`).
+            children = sorted(t for t in reexported if t in node_by_id)
+        return children[0] if len(children) == 1 else None
+
     factory_receivers: list[dict] = []
     # Dispatch-table values (`indirect`) go last, so a direct call to the same target
     # claims the pair as `calls` whichever comes first in the body. Both halves keep
@@ -7162,6 +7188,19 @@ def _resolve_python_member_calls(
             ctor_module = rc.get("_python_ctor_module")
             if cls is not None and (not ctor_module or _module_holds(ctor_module, cls)):
                 _emit_call(caller, _method_of(cls, callee), rc, inferred=True)
+            continue
+        dotted_recv = rc.get("_python_dotted_receiver")
+        if dotted_recv and not receiver and callee and caller and not rc.get("indirect"):
+            caller_file = _file_node(caller)
+            mods = [
+                t for t in dotted_imported_by_filenode.get(caller_file or "", {}).get(dotted_recv, ())
+                if (t in contains_children or t in reexports_by_filenode)
+                and t not in file_of_node
+            ]
+            if len(mods) == 1:
+                target_nid = _resolve_module_callee(mods[0], callee)
+                if target_nid is not None:
+                    _emit_call(caller, target_nid, rc)
             continue
         if not receiver or not callee or not caller:
             continue
@@ -7240,23 +7279,10 @@ def _resolve_python_member_calls(
                          or (t in plain_imports and _package_key(t) == rkey))]
             if len(mods) != 1:  # not an imported module, or ambiguous -> bail
                 continue
-            children = contains_children.get(mods[0], {}).get(_key(callee), [])
-            if len(children) > 1:
-                # The key folds case and drops `_`, so `dataclass_schema()` and
-                # `class DataclassSchema` share it; Python names are exact. Among
-                # them, the one named exactly `callee` is the call's target.
-                children = contains_exact.get((mods[0], callee), [])
-            reexported = reexports_by_filenode.get(mods[0], {}).get(callee)
-            if reexported:
-                # Recorded only when __init__.py leaves exactly this name bound to the
-                # import (see _python_import_stays_bound). That beats its own
-                # definitions: one of the same name was rebound by the import, and any
-                # other matched only by the folded key (`pkg.engine()` is not the
-                # package's own `class Engine`).
-                children = sorted(t for t in reexported if t in node_by_id)
-            if len(children) != 1:  # absent or ambiguous callable -> bail
+            target_nid = _resolve_module_callee(mods[0], callee)
+            if target_nid is None:  # absent or ambiguous callable -> bail
                 continue
-            _emit_call(caller, children[0], rc)
+            _emit_call(caller, target_nid, rc)
 
     # A local bound to a uniquely resolved method call may take the method's
     # scalar return annotation. Container/union/unknown return types do not name

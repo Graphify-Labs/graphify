@@ -2049,6 +2049,75 @@ def test_python_dotted_import_alias_module_call_resolves(tmp_path):
     assert edges[0]["confidence"] == "EXTRACTED"
 
 
+def test_python_dotted_import_chained_module_call_resolves(tmp_path):
+    """`import pkg.gate` binds `pkg` so `pkg.gate.validate()` (and deeper chains
+    like `a.b.c.compute()`) must resolve to the target module's callable."""
+    pkg = tmp_path / "pkg"
+    pkg.mkdir()
+    (pkg / "__init__.py").write_text("")
+    (pkg / "gate.py").write_text("def validate(rows):\n    return bool(rows)\n")
+    deep = tmp_path / "a" / "b"
+    deep.mkdir(parents=True)
+    (tmp_path / "a" / "__init__.py").write_text("")
+    (deep / "__init__.py").write_text("")
+    (deep / "c.py").write_text("def compute():\n    return 42\n")
+    caller = tmp_path / "caller_chain.py"
+    caller.write_text(
+        "import pkg.gate\n"
+        "import a.b.c\n\n"
+        "def use_dotted_chain(rows):\n"
+        "    return pkg.gate.validate(rows) or a.b.c.compute()\n"
+    )
+    result = extract(
+        [
+            caller, pkg / "gate.py", pkg / "__init__.py",
+            tmp_path / "a" / "__init__.py", deep / "__init__.py", deep / "c.py",
+        ],
+        cache_root=tmp_path,
+        root=tmp_path,
+        parallel=False,
+    )
+    nodes = {n["id"]: n for n in result["nodes"]}
+    calls = {
+        (nodes[e["source"]]["label"], nodes[e["target"]]["label"]): e["confidence"]
+        for e in result["edges"]
+        if e["relation"] == "calls"
+    }
+    assert calls.get(("use_dotted_chain()", "validate()")) == "EXTRACTED"
+    assert calls.get(("use_dotted_chain()", "compute()")) == "EXTRACTED"
+
+
+def test_python_dotted_import_chained_module_call_shadowed_by_param(tmp_path):
+    """When the root identifier `pkg` is shadowed by a parameter, `pkg.gate.validate()`
+    must not resolve to the imported module."""
+    pkg = tmp_path / "pkg"
+    pkg.mkdir()
+    (pkg / "__init__.py").write_text("")
+    (pkg / "gate.py").write_text("def validate(rows):\n    return bool(rows)\n")
+    caller = tmp_path / "caller_shadowed.py"
+    caller.write_text(
+        "import pkg.gate\n\n"
+        "def use_unshadowed():\n"
+        "    return pkg.gate.validate([])\n\n"
+        "def use_shadowed(pkg):\n"
+        "    return pkg.gate.validate([])\n"
+    )
+    result = extract(
+        [caller, pkg / "gate.py", pkg / "__init__.py"],
+        cache_root=tmp_path,
+        root=tmp_path,
+        parallel=False,
+    )
+    nodes = {n["id"]: n for n in result["nodes"]}
+    calls = {
+        (nodes[e["source"]]["label"], nodes[e["target"]]["label"])
+        for e in result["edges"]
+        if e["relation"] == "calls"
+    }
+    assert ("use_unshadowed()", "validate()") in calls
+    assert ("use_shadowed()", "validate()") not in calls
+
+
 def test_python_relative_from_import_alias_module_call_resolves(tmp_path):
     """`from . import mod as alias` -- a relative sibling-module import with an
     alias -- must resolve `alias.func()` the same way the absolute `from pkg
