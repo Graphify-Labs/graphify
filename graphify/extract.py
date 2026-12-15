@@ -9880,7 +9880,7 @@ def _jvm_imports_by_file(path: Path, result: dict) -> dict[str, str]:
             md = edge.get("metadata") or {}
             fqn = md.get("target_fqn")
             if fqn:
-                imports[str(fqn).split(".")[-1]] = str(fqn)
+                imports[str(md.get("alias") or str(fqn).split(".")[-1])] = str(fqn)
         return imports
     if suffix != ".java":
         return imports
@@ -9956,6 +9956,14 @@ def _resolve_jvm_references(
         target_node = node_by_id.get(target) or {}
         fqn = str((edge.get("metadata") or {}).get("target_fqn") or "")
         simple = ""
+        supertype = edge.pop("_kotlin_supertype", None)
+        if supertype:
+            if "." in supertype:
+                fqn = supertype
+            else:
+                package = pkg_by_file.get(source_file, "")
+                local = f"{package}.{supertype}" if package else supertype
+                fqn = imports_by_file.get(source_file, {}).get(supertype, local)
         if not fqn:
             label = str(target_node.get("label") or "")
             if target_node and not target_node.get("source_file") and "." in label:
@@ -9978,6 +9986,8 @@ def _resolve_jvm_references(
         if len(candidates) != 1:
             continue
         candidate = candidates[0]
+        if supertype and node_by_id.get(candidate, {}).get("_kotlin_class"):
+            edge["relation"] = "inherits"
         if candidate == target:
             continue
         # Keep the file-level import edge so `affected <File>` still reaches
