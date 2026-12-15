@@ -9588,6 +9588,26 @@ _PHP_CLOSURE_INSPECTORS = _PHP_LANGUAGE_CONSTRUCTS | frozenset({
 })
 
 
+def _php_closure_class_names(node, src: bytes) -> frozenset[str]:
+    """Lowercased names that mean ``\\Closure`` in ``node``'s file: ``closure``
+    plus every alias from ``use Closure as C;`` (#6080)."""
+    root = node
+    while root.parent is not None:
+        root = root.parent
+    names = {"closure"}
+    pending = [root]
+    while pending:
+        current = pending.pop()
+        if current.type == "namespace_use_clause":
+            parts = [c for c in current.named_children if c.type in ("name", "qualified_name")]
+            if len(parts) == 2 and _read_text(parts[0], src).lstrip("\\").lower() == "closure":
+                names.add(_read_text(parts[1], src).lower())
+        elif current.type in ("program", "namespace_definition", "compound_statement",
+                              "namespace_use_declaration", "namespace_use_group"):
+            pending.extend(current.named_children)
+    return frozenset(names)
+
+
 def _php_rebinding_use(value_node, src: bytes) -> str | None:
     """How the call a closure value (the closure itself, or a variable holding
     it) is handed to rebinds it: ``"this"``, ``"scope"`` or None. See
@@ -9629,11 +9649,13 @@ def _php_rebinding_use(value_node, src: bytes) -> str | None:
     name = _read_text(name_node, src).lower() if name_node is not None else ""
     if name == "macro":
         return "scope"
-    # `Closure::bind(fn, ...)`, under whatever name the file imports `Closure`
-    # as (`use Closure as C;`): any static `bind` given the closure first.
+    # `Closure::bind(fn, ...)`, also under a name the file imports `Closure` as
+    # (`use Closure as C;`). Another class's `bind()` is not a rebinding.
     first = next((c for c in parent.parent.named_children if c.type == "argument"), None)
-    if (name == "bind" and call.type == "scoped_call_expression" and first is not None
-            and first.id == parent.id and not discarded(call)):
+    scope = call.child_by_field_name("scope") if call.type == "scoped_call_expression" else None
+    if (name == "bind" and scope is not None and first is not None and first.id == parent.id
+            and _read_text(scope, src).lstrip("\\").lower() in _php_closure_class_names(call, src)
+            and not discarded(call)):
         return "scope" if argc(call) >= 3 else "this"
     return None
 
@@ -16073,15 +16095,20 @@ def _extract_generic(
     if config.ts_module == "tree_sitter_php":
         _php_receiver_type_table(root, source, type_table)
         if php_closure_scopes:
-            # By label and line, not by id. Ids are unique within this file
-            # (add_node keeps the first node per id), but one that collides with
-            # another file's is salted after this pass
-            # (_disambiguate_colliding_node_ids), while label and line are not.
-            php_node_by_id = {n["id"]: n for n in nodes}
+            # By position in this file's node list, checked against label and
+            # line, not by id. Ids are unique within this file (add_node keeps
+            # the first node per id), but one that collides with another file's
+            # is salted after this pass (_disambiguate_colliding_node_ids), which
+            # rewrites the node in place. Label and line alone can repeat: two
+            # one-line methods `f` on the same line.
+            php_node_index = {n["id"]: i for i, n in enumerate(nodes)}
 
             def php_node_ref(nid: str) -> list | None:
-                found = php_node_by_id.get(nid)
-                return [found.get("label"), found.get("source_location")] if found else None
+                index = php_node_index.get(nid)
+                if index is None:
+                    return None
+                found = nodes[index]
+                return [found.get("label"), found.get("source_location"), index]
 
             php_closures = []
             for closure_nid, scope in php_closure_scopes.items():

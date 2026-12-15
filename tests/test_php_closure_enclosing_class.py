@@ -186,6 +186,25 @@ def test_closure_bind_under_an_imported_alias_is_still_a_rebinding(tmp_path: Pat
     assert _calls(tmp_path, {"src/Child.php": child, "src/Base.php": _BASE, "src/Other.php": _OTHER}) == []
 
 
+def test_another_class_bind_is_not_a_rebinding(tmp_path: Path):
+    # Only `Closure::bind` (or an alias of `Closure`) rebinds; `Binder::bind`
+    # is an ordinary static method that may hand the closure back unchanged.
+    child = _child("    public function run(): void { $b = Binder::bind(function () { return parent::boot(); }, null, Other::class); }\n")
+    assert _calls(tmp_path, {"src/Child.php": child, "src/Base.php": _BASE, "src/Other.php": _OTHER}) == _BOOT
+
+
+def test_closures_in_same_line_methods_of_two_classes(tmp_path: Path):
+    # Both methods are `.f()` on line 4, so label and line alone cannot tell the
+    # two closures' enclosing methods apart.
+    two = ("<?php\nnamespace App;\n\n"
+           "class A extends Base { public function f() { return fn () => parent::boot(); } } "
+           "class B { public function f() { return fn () => self::helper(); } public static function helper() {} }\n")
+    assert _calls(tmp_path, {"src/Two.php": two, "src/Base.php": _BASE}) == [
+        ("src/Two.php", "{closure#1}()", "src/Base.php", ".boot()"),
+        ("src/Two.php", "{closure#2}()", "src/Two.php", ".helper()"),
+    ]
+
+
 @pytest.mark.parametrize(("methods", "expected"), [
     # Two route closures with one label share a node. In one method they share
     # its context too, and keep the edge...

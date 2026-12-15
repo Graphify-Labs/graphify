@@ -9060,9 +9060,23 @@ def _resolve_php_member_calls(
     for result in per_file:
         scopes = result.get("php_closure_scopes") or {}
         path = str(scopes.get("path", ""))
+        file_nodes = result.get("nodes") or []
+
+        def node_id(ref: list) -> str | None:
+            # The node at the recorded position in this file's node list (ids
+            # may since have been salted in place), if it still has that label
+            # and line; otherwise the only node with them, if there is one.
+            label, location = str(ref[0]), str(ref[1])
+            index = ref[2] if len(ref) > 2 else None
+            if isinstance(index, int) and 0 <= index < len(file_nodes):
+                node = file_nodes[index]
+                if (str(node.get("label", "")) == label
+                        and str(node.get("source_location", "")) == location):
+                    return node.get("id")
+            return node_by_ref.get((path, label, location))
+
         for scope in scopes.get("closures", []):
-            own = node_by_ref.get((path, str(scope["closure"][0]), str(scope["closure"][1])))
-            parent = node_by_ref.get((path, str(scope["parent"][0]), str(scope["parent"][1])))
+            own, parent = node_id(scope["closure"]), node_id(scope["parent"])
             if own and parent:
                 closure_scopes[own] = {**scope, "parent": parent}
 
