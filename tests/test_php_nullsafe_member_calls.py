@@ -15,6 +15,7 @@ goes to the receiver-typed resolver, like C#, Java, Python, JS/TS and C++ calls.
 from __future__ import annotations
 
 import importlib
+import json
 
 import pytest
 
@@ -420,6 +421,9 @@ def test_a_property_any_other_code_can_write_stays_untyped(tmp_path, arrow):
     ("$r = &$this->p; $r = new Other();", None),
     ("$a = [&$this->p]; $a[0] = new Other();", None),
     ("$k = 'p'; $this->$k = new Other();", None),
+    # The callee may take it by reference (`function fill(&$x)`), in another file.
+    ("fill($this->p);", None),
+    ("fill(($this->p));", None),
 ])
 def test_a_reference_or_computed_property_write_untypes_it(tmp_path, extra, typed):
     source = (
@@ -429,3 +433,40 @@ def test_a_reference_or_computed_property_write_untypes_it(tmp_path, extra, type
         "    public function run() { $this->p->bar(); }\n}\n"
     )
     assert _bar_owner_by_method(tmp_path, source) == {"init": None, "run": typed}
+
+
+def test_a_php_file_cached_before_per_call_types_resolves_as_it_did(tmp_path):
+    # A cache entry written before raw calls carried `php_receiver_type` (same
+    # graphify version, e.g. an editable install between releases) still holds
+    # the flat per-file table that typed its receivers then. The entry below
+    # is rewritten to that shape, with a table that names `Other`, so only a
+    # served entry read through the table can produce the `Other` edge.
+    from graphify.cache import _ROOT_MARKER
+
+    src = tmp_path / "src"
+    src.mkdir()
+    (src / "Greeter.php").write_text(
+        "<?php\nclass Greeter { public function greet(): void {} }\n", encoding="utf-8")
+    (src / "Other.php").write_text(
+        "<?php\nclass Other { public function greet(): void {} }\n", encoding="utf-8")
+    (src / "App.php").write_text(
+        "<?php\nclass App {\n    private Greeter $g;\n"
+        "    public function run(): void { $this->g->greet(); }\n}\n", encoding="utf-8")
+    files = sorted(src.glob("*.php"))
+    cache = tmp_path / "cache"
+    extract(files, root=src, cache_root=cache, parallel=False)
+
+    entries = [e for e in cache.rglob("*.json") if "php_receiver_type" in e.read_text(encoding="utf-8")]
+    assert len(entries) == 1, entries
+    data = json.loads(entries[0].read_text(encoding="utf-8"))
+    for raw_call in data["raw_calls"]:
+        raw_call.pop("php_receiver_type", None)
+        raw_call.pop("php_this", None)
+    data["php_type_table"] = {"path": f"{_ROOT_MARKER}/App.php", "table": {"g": "Other"}}
+    entries[0].write_text(json.dumps(data), encoding="utf-8")
+
+    result = extract(files, root=src, cache_root=cache, parallel=False)
+    node = {n["id"]: n for n in result["nodes"]}
+    calls = {(node[e["source"]]["label"], str(node[e["target"]].get("source_file", "")).replace("\\", "/").rsplit("/", 1)[-1])
+             for e in result["edges"] if e["relation"] == "calls"}
+    assert (".run()", "Other.php") in calls, calls

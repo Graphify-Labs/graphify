@@ -9043,6 +9043,15 @@ def _resolve_php_member_calls(
         elif edge.get("relation") == "mixes_in":
             used_traits.setdefault(edge["source"], []).append(edge["target"])
 
+    # A raw call cached before receivers were typed per call has no
+    # `php_receiver_type`; its file's cached result still carries the flat
+    # per-file table that typed it then, so it resolves as it did before.
+    legacy_type_tables: dict[str, dict[str, str]] = {}
+    for result in per_file:
+        tt = result.get("php_type_table")
+        if tt and tt.get("path"):
+            legacy_type_tables[str(tt["path"])] = tt.get("table", {})
+
     def provided_by(type_nid: str, name: str) -> set[str]:
         # PHP precedence: the class's own method, then its traits' (nearest
         # `use` first, through traits that use traits), then the parent's.
@@ -9117,7 +9126,11 @@ def _resolve_php_member_calls(
                 # (_php_receiver_types_at_calls), never the call site, so this rung
                 # is INFERRED. An untyped, union or longer-chain receiver has no
                 # type ("") and stays unresolved rather than guessing a class name.
-                typed = raw_call.get("php_receiver_type") or None
+                if "php_receiver_type" in raw_call:
+                    typed = raw_call["php_receiver_type"] or None
+                else:
+                    typed = legacy_type_tables.get(
+                        str(raw_call.get("source_file", "")), {}).get(receiver)
                 if typed is None:
                     continue
                 inferred = True

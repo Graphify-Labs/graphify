@@ -1386,8 +1386,8 @@ def _php_receiver_types_at_calls(root, source: bytes) -> dict[int, tuple[str, st
     assigns to it (`$this->p = new T()`, or `$this->p = $v` with `$v` typed in
     that function), unless the class is a trait or uses one, or the file writes
     it any other way (`$other->p = ...`, a destructuring or foreach target,
-    `&$this->p`) or writes any property by a computed name (`$this->$k = $v`).
-    A by-reference argument (`fill($this->p)` with `fill(&$x)`) is not seen.
+    `&$this->p`, a call argument the callee may take by reference) or writes any
+    property by a computed name (`$this->$k = $v`).
 
     A name bound to two types, or to anything but `new T()` (a call result, a
     foreach value, a catch, a destructuring, `global`, `static`, `.=`, `=&`), is
@@ -1500,9 +1500,13 @@ def _php_receiver_types_at_calls(root, source: bytes) -> dict[int, tuple[str, st
             if t == "reference_assignment_expression":
                 # `$r = &$this->p`: every later write to `$r` writes `p`.
                 untype_targets(n.child_by_field_name("right"), scope)  # type: ignore[attr-defined]
-        elif t == "by_ref":
-            # `&$this->p` (`[&$this->p] = ...`, `foreach (... as &$this->p)`).
+        elif t in ("by_ref", "argument"):
+            # `&$this->p` (`[&$this->p] = ...`, `foreach (... as &$this->p)`), and
+            # `fill($this->p)`: the callee may take it by reference (`fill(&$x)`)
+            # and the signature is usually in another file.
             for c in n.named_children:  # type: ignore[attr-defined]
+                while c.type == "parenthesized_expression" and c.named_children:
+                    c = c.named_children[0]  # `fill(($this->p))` still passes it by reference
                 prop = _php_property_name(c, source)
                 if prop:
                     foreign_writes.add(prop[0])
