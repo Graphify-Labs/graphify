@@ -227,12 +227,22 @@ def _node_link_payload(data: dict) -> tuple[list, list] | None:
         return None
 
     try:
-        from networkx.readwrite import json_graph
+        # Shared loader normalizes the raw writer's "edges" key to "links"
+        # before parsing; without it an edges-keyed payload raised
+        # KeyError: 'links' and this function silently returned None even
+        # though the shape check above accepts "edges" (#2212).
+        from graphify.paths import load_node_link_graph
 
-        try:
-            graph = json_graph.node_link_graph(data, edges="links")
-        except TypeError:
-            graph = json_graph.node_link_graph(data)
+        # Force directed/multigraph so the stored caller->callee direction and
+        # parallel edges survive the round-trip; mirrors affected.py,
+        # serve.py and cli.py (#1174) and the directed-view fix for
+        # path/shortest_path (#2487, #2309). graph.json is written with
+        # "directed": false for backward compatibility, so without this
+        # networkx returns an undirected Graph and edge orientation becomes
+        # arbitrary -- which silently swaps the Caller and Callee columns of
+        # the call table and drops parallel edges. The _src/_tgt override
+        # below still wins on legacy marker files.
+        graph = load_node_link_graph({**data, "directed": True, "multigraph": True})
     except Exception:
         return None
 
@@ -273,7 +283,8 @@ def load_graph(path: str | Path) -> tuple:
     else:
         raw_nodes = first_list(data.get("nodes"), data.get("vertices"), graph_block.get("nodes"), graph_block.get("vertices"))
         raw_edges = first_list(data.get("links"), data.get("edges"), graph_block.get("links"), graph_block.get("edges"))
-    hyperedges = first_list(data.get("hyperedges"), graph_block.get("hyperedges"), data.get("groups"), graph_block.get("groups"))
+    raw_hyperedges = first_list(data.get("hyperedges"), graph_block.get("hyperedges"), data.get("groups"), graph_block.get("groups"))
+    hyperedges = [h for h in raw_hyperedges if isinstance(h, dict)]
 
     nodes = [normalize_node(n, i) for i, n in enumerate(raw_nodes) if isinstance(n, dict)]
     edges = []
@@ -308,7 +319,11 @@ def load_labels(path: str | Path | None) -> dict:
     for key, value in data.items():
         if isinstance(value, dict):
             value = first_present(value, "label", "name", "title", default=key)
-        labels[str(key)] = str(value)
+        if value is None:
+            continue
+        text = str(value).strip()
+        if text:
+            labels[str(key)] = text
     return labels
 
 
@@ -796,6 +811,10 @@ SECTION_ARCHETYPES = [
 ]
 
 
+_ARCHETYPE_KEYWORDS = frozenset().union(*(keywords for _, _, _, keywords in SECTION_ARCHETYPES))
+_MAX_KEYWORD_LENGTH = max(map(len, _ARCHETYPE_KEYWORDS))
+
+
 def _community_text(nodes: list, label: str = "") -> str:
     parts = [label]
     for node in nodes[:80]:
@@ -806,11 +825,15 @@ def _community_text(nodes: list, label: str = "") -> str:
     return " ".join(parts).lower()
 
 
-def _keyword_score(text: str, keywords: set[str]) -> int:
-    score = 0
-    for keyword in keywords:
-        score += len(re.findall(rf"(?<![a-z0-9]){re.escape(keyword)}(?![a-z0-9])", text))
-    return score
+def _count_archetype_keywords(text: str) -> Counter[str]:
+    # Archetype keywords are whole ASCII alphanumeric words.
+    counts: Counter[str] = Counter()
+    for match in re.finditer(r"[a-z0-9]+", text):
+        if match.end() - match.start() <= _MAX_KEYWORD_LENGTH:
+            word = match.group()
+            if word in _ARCHETYPE_KEYWORDS:
+                counts[word] += 1
+    return counts
 
 
 def _rank_grouped_sections(grouped: dict, max_sections: int) -> tuple[list, list]:
@@ -837,11 +860,11 @@ def derive_sections_from_communities(nodes: list, labels: dict, lang: str, max_s
 
     for cid, community_nodes in sorted(comm_idx.items(), key=lambda item: (-len(item[1]), str(item[0]))):
         label = label_for_community(cid, labels, community_nodes, lang)
-        text = _community_text(community_nodes, label)
+        words = _count_archetype_keywords(_community_text(community_nodes, label))
         best = None
         best_score = 0
         for priority, (sid, zh_name, en_name, keywords) in enumerate(SECTION_ARCHETYPES):
-            score = _keyword_score(text, keywords)
+            score = sum(words[keyword] for keyword in keywords)
             if score > best_score:
                 best = (priority, sid, zh_name, en_name)
                 best_score = score
@@ -1206,19 +1229,38 @@ def format_node_refs(node_ids: set, node_by_id: dict, lang: str, empty_text: str
     return "<br>".join(parts)
 
 
-def generate_call_table_rows(nodes: list, section_edges: list, lang: str) -> str:
-    """Generate call table row scaffolding for a section's nodes."""
+def generate_call_table_rows(
+    nodes: list,
+    section_edges: list,
+    lang: str,
+    all_edges: list | None = None,
+    all_nodes: list | None = None,
+) -> str:
+    """Generate call table row scaffolding for a section's nodes.
+
+    The Caller/Callee columns make a claim about the whole graph ("External
+    entry / no inbound edge"), so they must be computed from the whole graph.
+    Built from ``section_edges`` alone they only see edges whose *both*
+    endpoints sit in this section, so a node called from anywhere else is
+    mislabelled an entry point. Section coverage makes that the common case
+    rather than a corner case: only ``max_sections`` communities are rendered,
+    so most callers are not in any rendered section at all.
+
+    ``all_edges``/``all_nodes`` are the full graph; ``all_nodes`` also lets
+    out-of-section callers render as labels instead of raw node ids. Both
+    default to None, preserving the previous behaviour for other callers.
+    """
     if not nodes:
         return ""
 
     # Build source/target lookup from edges
-    node_by_id = {n.get("id"): n for n in nodes}
+    node_by_id = {n.get("id"): n for n in (all_nodes or nodes)}
     callers = defaultdict(set)
     callees = defaultdict(set)
-    for e in section_edges:
+    for e in (all_edges if all_edges is not None else section_edges):
         src = e.get("source", "")
         tgt = e.get("target", "")
-        if e.get("relation") in ("calls", "imports", "imports_from", "uses", "method"):
+        if e.get("relation") in ("calls", "imports", "imports_from", "uses", "method", "indirect_call"):
             callers[tgt].add(src)
             callees[src].add(tgt)
 
@@ -1742,7 +1784,7 @@ def write_callflow_html(
   <th style="width:20%">{callee_header}</th>
   <th style="width:20%">{desc_header}</th>
 </tr>
-{generate_call_table_rows(sec_nodes, sec_edges, lang)}
+{generate_call_table_rows(sec_nodes, sec_edges, lang, edges, nodes)}
 </table>
 
 {generate_section_cards(sec, sec_nodes, sec_edges, lang)}
@@ -1755,10 +1797,16 @@ def write_callflow_html(
 <div class="grid">
 """)
         for he in hyperedges[:9]:
-            hid = he.get("id", "?")
-            hlabel = he.get("label", hid)
-            hnodes = he.get("nodes", [])
-            hrel = he.get("relation", "")
+            if not isinstance(he, dict):
+                continue
+            raw_hid = he.get("id")
+            hid = str(raw_hid) if raw_hid not in (None, "") else "?"
+            raw_hlabel = he.get("label")
+            hlabel = str(raw_hlabel) if raw_hlabel not in (None, "") else hid
+            raw_hnodes = he.get("nodes")
+            hnodes = list(raw_hnodes) if isinstance(raw_hnodes, (list, tuple, set)) else []
+            raw_hrel = he.get("relation")
+            hrel = str(raw_hrel) if raw_hrel is not None else ""
             html.append(f"""  <div class="card">
     <h4>{escape(str(hlabel))}</h4>
     <p><code>{escape(str(hrel))}</code> — {len(hnodes)} participants</p>

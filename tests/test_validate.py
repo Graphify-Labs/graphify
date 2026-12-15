@@ -1,4 +1,5 @@
 import pytest
+from copy import deepcopy
 from graphify.validate import validate_extraction, assert_valid
 
 VALID = {
@@ -14,6 +15,51 @@ VALID = {
 
 def test_valid_passes():
     assert validate_extraction(VALID) == []
+
+
+@pytest.mark.parametrize("value", [[], {}, ["code"], {"value": "code"}])
+@pytest.mark.parametrize("collection,field", [("nodes", "file_type"), ("edges", "confidence")])
+def test_structured_enum_values_reported_not_raised(collection, field, value):
+    data = deepcopy(VALID)
+    data[collection][0][field] = value
+    errors = validate_extraction(data)
+    assert any(f"invalid {field}" in error for error in errors)
+    with pytest.raises(ValueError, match=f"invalid {field}"):
+        assert_valid(data)
+
+
+@pytest.mark.parametrize("value", [[], {}, ["code"], {"value": "code"}])
+@pytest.mark.parametrize("entry_point", ["build", "build_from_json"])
+def test_build_repairs_structured_enum_values(entry_point, value):
+    from graphify.build import build, build_from_json
+
+    data = deepcopy(VALID)
+    data["nodes"][0]["file_type"] = value
+    data["edges"][0]["confidence"] = value
+    graph = build([data]) if entry_point == "build" else build_from_json(data)
+    assert graph.number_of_nodes() == 2
+    assert graph.number_of_edges() == 1
+    assert graph.nodes["n1"]["file_type"] == "concept"
+    assert graph.nodes["n2"]["file_type"] == "document"
+    edge = next(iter(graph.edges(data=True)))[2]
+    assert edge["confidence"] == "INFERRED"
+    assert "confidence_score" not in edge
+    assert edge["relation"] == "references"
+    assert edge["source_file"] == "foo.py"
+
+
+@pytest.mark.parametrize("value", [["EXTRACTED"], {"value": "EXTRACTED"}])
+def test_build_repairs_structured_confidence_on_hyperedges(value):
+    from graphify.build import build_from_json
+
+    data = deepcopy(VALID)
+    data["nodes"].append(
+        {"id": "n3", "label": "Baz", "file_type": "document", "source_file": "baz.md"}
+    )
+    data["hyperedges"] = [{"nodes": ["n1", "n2", "n3"], "confidence": value}]
+    graph = build_from_json(data)
+    assert graph.graph["hyperedges"][0]["confidence"] == "INFERRED"
+    assert set(graph.graph["hyperedges"][0]["nodes"]) == {"n1", "n2", "n3"}
 
 def test_missing_nodes_key():
     errors = validate_extraction({"edges": []})
@@ -85,6 +131,27 @@ def test_assert_valid_raises_on_errors():
 
 def test_assert_valid_passes_silently():
     assert_valid(VALID)  # should not raise
+
+
+def test_legacy_aliases_valid_after_build_canonicalization():
+    # #2194: build_from_json folds legacy aliases (name->label,
+    # path->source_file, type->relation, confidence_score->confidence) in
+    # place BEFORE validation, so an alias-only extraction that fails
+    # validation raw is fully schema-valid after canonicalization.
+    from graphify.build import build_from_json
+    data = {
+        "nodes": [
+            {"id": "n1", "name": "Foo", "path": "a/b.md", "file_type": "concept"},
+            {"id": "n2", "label": "Bar", "file_type": "code", "source_file": "bar.py"},
+        ],
+        "edges": [
+            {"source": "n1", "target": "n2", "type": "references",
+             "confidence_score": 0.9, "source_file": "a/b.md"},
+        ],
+    }
+    assert any("missing required field" in e for e in validate_extraction(data))
+    build_from_json(data)
+    assert validate_extraction(data) == []
 
 
 def test_non_hashable_node_id_reported_not_raised():

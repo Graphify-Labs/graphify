@@ -1,9 +1,12 @@
+import gc
 import json
+import re
 import subprocess
 import sys
+import weakref
 from pathlib import Path
 
-from graphify.callflow_html import derive_sections_from_communities, write_callflow_html
+from graphify.callflow_html import SECTION_ARCHETYPES, derive_sections_from_communities, write_callflow_html
 
 
 def _make_graphify_out(tmp_path: Path) -> Path:
@@ -170,6 +173,52 @@ def test_derive_sections_groups_by_architecture_keywords():
     assert "tests-fixtures" in ids
 
 
+def test_archetype_keywords_are_single_ascii_words():
+    for _, _, _, keywords in SECTION_ARCHETYPES:
+        assert keywords
+        assert all(re.fullmatch(r"[a-z0-9]+", keyword) for keyword in keywords)
+
+
+def test_derive_sections_preserves_keyword_boundaries_and_ties():
+    nodes = [
+        {"id": "a", "label": "éTREE_树tree", "community": 1},
+        {"id": "b", "label": "subgraph graph2 pretest tests9", "community": 2},
+        {"id": "c", "label": "api.api.api test test", "community": 3},
+        {"id": "d", "label": "tree tree html", "community": 4},
+    ]
+    labels = {"1": "First", "2": "Second", "3": "Third", "4": "Fourth"}
+    sections = derive_sections_from_communities(nodes, labels, "en", 6)
+    assigned = {cid: section["id"] for section in sections for cid in section["communities"]}
+
+    # "tree" occurs twice and scores for both extraction and output. Extraction
+    # wins their tie by priority. Only whole ASCII words contribute.
+    assert assigned == {"1": "extract-pipeline", "2": "Second", "3": "serve-api", "4": "outputs-docs"}
+
+
+def test_derive_sections_releases_previous_community_text(monkeypatch):
+    class CommunityText(str):
+        pass
+
+    texts = []
+
+    def community_text(nodes, label):
+        if len(texts) == 2:
+            gc.collect()
+            assert texts[0]() is None
+        text = CommunityText(nodes[0]["label"])
+        texts.append(weakref.ref(text))
+        return text
+
+    monkeypatch.setattr("graphify.callflow_html._community_text", community_text)
+    nodes = [
+        {"id": "a", "label": "parse", "community": 1},
+        {"id": "b", "label": "!", "community": 2},
+        {"id": "c", "label": "last", "community": 3},
+    ]
+    derive_sections_from_communities(nodes, {}, "en", 6)
+    assert len(texts) == len(nodes)
+
+
 def test_load_graph_rejects_oversized_file(monkeypatch, tmp_path):
     """#F4: callflow_html.load_graph must refuse to read a graph.json that
     exceeds the size cap (SystemExit via translated ValueError)."""
@@ -185,3 +234,163 @@ def test_load_graph_rejects_oversized_file(monkeypatch, tmp_path):
     with pytest.raises(SystemExit) as excinfo:
         load_graph(graph_path)
     assert "exceeds" in str(excinfo.value)
+
+
+def _write_graph(tmp_path: Path, nodes: list, links: list) -> Path:
+    graph_path = tmp_path / "graph.json"
+    graph_path.write_text(
+        json.dumps(
+            {
+                "directed": False,
+                "multigraph": False,
+                "graph": {},
+                "nodes": nodes,
+                "links": links,
+                "hyperedges": [],
+            }
+        ),
+        encoding="utf-8",
+    )
+    return graph_path
+
+
+def test_load_graph_preserves_edge_direction(tmp_path):
+    """#1174/#2487: graph.json is written with "directed": false, so the
+    node-link parser must be told otherwise or networkx returns an undirected
+    Graph and caller->callee orientation becomes arbitrary."""
+    from graphify.callflow_html import generate_call_table_rows, load_graph
+
+    # Callee node inserted first: an undirected round-trip deterministically
+    # yields the flipped (api, run) arc, so this fails without the forced
+    # directed load.
+    graph_path = _write_graph(
+        tmp_path,
+        nodes=[
+            {"id": "api", "label": "ApiClient", "source_file": "src/api.py", "file_type": "code", "community": 0},
+            {"id": "run", "label": "run()", "source_file": "src/main.py", "file_type": "code", "community": 0},
+        ],
+        links=[
+            {"source": "run", "target": "api", "relation": "calls", "confidence": "EXTRACTED", "confidence_score": 1.0},
+        ],
+    )
+    nodes, edges, _hyper, _meta = load_graph(graph_path)
+
+    directed = {(e["source"], e["target"]) for e in edges}
+    assert ("run", "api") in directed
+    assert ("api", "run") not in directed, "edge direction was lost (undirected load)"
+
+    api_node = [n for n in nodes if n["id"] == "api"]
+    rows = generate_call_table_rows(api_node, edges, "en", edges, nodes)
+    assert "run()" in rows, "api's Caller column should list run()"
+    assert "External entry" not in rows
+    assert "No direct outbound edge" in rows, "api has no callees"
+
+
+def test_load_graph_legacy_markers_override_arc_order(tmp_path):
+    """Legacy graph.json files carry _src/_tgt markers on each link; they must
+    override the stored arc even under the forced-directed load."""
+    from graphify.callflow_html import generate_call_table_rows, load_graph
+
+    graph_path = _write_graph(
+        tmp_path,
+        nodes=[
+            {"id": "A", "label": "alpha()", "source_file": "src/a.py", "file_type": "code", "community": 0},
+            {"id": "B", "label": "beta()", "source_file": "src/b.py", "file_type": "code", "community": 0},
+        ],
+        links=[
+            {"source": "B", "target": "A", "_src": "A", "_tgt": "B", "relation": "calls", "confidence": "EXTRACTED", "confidence_score": 1.0},
+        ],
+    )
+    nodes, edges, _hyper, _meta = load_graph(graph_path)
+
+    assert len(edges) == 1
+    assert (edges[0]["source"], edges[0]["target"]) == ("A", "B")
+
+    b_node = [n for n in nodes if n["id"] == "B"]
+    rows = generate_call_table_rows(b_node, edges, "en", edges, nodes)
+    assert "alpha()" in rows, "B's Caller column should list alpha()"
+    assert "External entry" not in rows
+
+
+def test_call_table_counts_indirect_call_relation():
+    """indirect_call edges are real callers (affected.py's relation set); a
+    node reached only via indirect_call must not be an "External entry"."""
+    from graphify.callflow_html import generate_call_table_rows
+
+    nodes = [
+        {"id": "A", "label": "alpha()", "source_file": "src/a.py", "file_type": "code"},
+        {"id": "B", "label": "beta()", "source_file": "src/b.py", "file_type": "code"},
+    ]
+    edges = [{"source": "A", "target": "B", "relation": "indirect_call"}]
+
+    rows = generate_call_table_rows([nodes[1]], edges, "en", edges, nodes)
+    assert "External entry" not in rows
+    assert "alpha()" in rows, "indirect caller should appear in the Caller column"
+
+
+def test_load_graph_preserves_parallel_edges(tmp_path):
+    """Forcing multigraph keeps parallel edges between the same endpoints, and
+    the caller set still dedupes so the table does not double-count."""
+    from graphify.callflow_html import generate_call_table_rows, load_graph
+
+    graph_path = _write_graph(
+        tmp_path,
+        nodes=[
+            {"id": "A", "label": "alpha()", "source_file": "src/a.py", "file_type": "code", "community": 0},
+            {"id": "B", "label": "beta()", "source_file": "src/b.py", "file_type": "code", "community": 0},
+        ],
+        links=[
+            {"source": "A", "target": "B", "relation": "calls", "confidence": "EXTRACTED", "confidence_score": 1.0},
+            {"source": "A", "target": "B", "relation": "references", "confidence": "EXTRACTED", "confidence_score": 1.0},
+        ],
+    )
+    nodes, edges, _hyper, _meta = load_graph(graph_path)
+
+    parallel = [e for e in edges if (e["source"], e["target"]) == ("A", "B")]
+    assert len(parallel) == 2, "parallel edges were collapsed (multigraph forcing lost)"
+    assert {e["relation"] for e in parallel} == {"calls", "references"}
+
+    b_node = [n for n in nodes if n["id"] == "B"]
+    rows = generate_call_table_rows(b_node, edges, "en", edges, nodes)
+    assert rows.count("alpha()") == 1, "caller set should dedupe parallel edges"
+
+
+def test_call_table_caller_column_sees_other_sections(tmp_path):
+    """A node called from a different section is not an "External entry".
+
+    ``export`` is used by ``api``, which lives in another community. Computing
+    the Caller column from section-local edges alone mislabels it an entry
+    point -- a whole-graph claim made from partial data.
+    """
+    from graphify.callflow_html import generate_call_table_rows, load_graph
+
+    out = _make_graphify_out(tmp_path)
+    nodes, edges, _hyper, _meta = load_graph(out / "graph.json")
+    export_node = [n for n in nodes if n["id"] == "export"]
+
+    rows = generate_call_table_rows(export_node, [], "en", edges, nodes)
+    assert "External entry" not in rows
+    assert "ApiClient" in rows, "cross-section caller should render as a label"
+
+
+def test_call_table_rows_without_whole_graph_params_unchanged(tmp_path):
+    """The new all_edges/all_nodes params default to None, so existing
+    three-argument callers keep the previous section-local behaviour."""
+    from graphify.callflow_html import generate_call_table_rows, load_graph
+
+    out = _make_graphify_out(tmp_path)
+    nodes, edges, _hyper, _meta = load_graph(out / "graph.json")
+    section_nodes = [n for n in nodes if n["community"] == 0]
+    section_ids = {n["id"] for n in section_nodes}
+    section_edges = [e for e in edges if e["source"] in section_ids and e["target"] in section_ids]
+
+    legacy = generate_call_table_rows(section_nodes, section_edges, "en")
+    # Section-local fixture: the whole graph *is* the section, so the new
+    # path must be byte-identical to the legacy three-argument call.
+    explicit = generate_call_table_rows(section_nodes, section_edges, "en", section_edges, section_nodes)
+    assert legacy == explicit
+
+    # And without the params, out-of-section callers stay invisible (the old
+    # semantics other call sites may rely on).
+    export_node = [n for n in nodes if n["id"] == "export"]
+    assert "External entry" in generate_call_table_rows(export_node, section_edges, "en")

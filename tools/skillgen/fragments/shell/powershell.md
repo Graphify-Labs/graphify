@@ -3,7 +3,7 @@
 New-Item -ItemType Directory -Force -Path graphify-out | Out-Null
 $GRAPHIFY_PYTHON = $null
 
-function Find-GraphifyPython {
+function Find-GraphifyPython([switch]$ForInstall) {
     # 1. uv tool install — 'uv tool dir' is authoritative, respects UV_TOOL_DIR automatically
     if (Get-Command uv -ErrorAction SilentlyContinue) {
         $uvDir = (uv tool dir 2>$null).Trim()
@@ -26,12 +26,27 @@ function Find-GraphifyPython {
             }
         }
     }
-    # 3. Active venv / conda / pip-into-current-env
+    # 3. Active environment, Python Install Manager shim, and registered runtimes
     $pyCmd = Get-Command python -ErrorAction SilentlyContinue
-    if ($pyCmd) {
-        & $pyCmd.Source -c "import graphify" 2>$null
-        if ($LASTEXITCODE -eq 0) {
-            return (& $pyCmd.Source -c "import sys; print(sys.executable)").Trim()
+    $candidates = @(
+        if ($pyCmd) { $pyCmd.Source }
+        if ($env:LOCALAPPDATA) { Join-Path $env:LOCALAPPDATA "Python\bin\python.exe" }
+        if (Get-Command py -ErrorAction SilentlyContinue) {
+            foreach ($line in (py -0p 2>$null)) {
+                if ($line -match '^\s*-\S+\s+(?:\*\s*)?(.+?)\s*$') {
+                    $Matches[1].Trim('"')
+                }
+            }
+        }
+    )
+    $probe = "import graphify, sys; print(sys.executable)"
+    if ($ForInstall) {
+        $probe = "import sys; sys.exit(1) if not (3,11,5) <= sys.version_info[:3] < (3,15) else print(sys.executable)"
+    }
+    foreach ($candidate in $candidates) {
+        if (Test-Path -LiteralPath $candidate -PathType Leaf) {
+            $exe = & $candidate -c $probe 2>$null
+            if ($LASTEXITCODE -eq 0 -and $exe) { return $exe.Trim() }
         }
     }
     return $null
@@ -45,15 +60,30 @@ if (-not $GRAPHIFY_PYTHON) {
     if (Get-Command uv -ErrorAction SilentlyContinue) {
         uv tool install --upgrade graphifyy -q 2>&1 | Select-Object -Last 3
     } else {
-        pip install graphifyy -q 2>&1 | Select-Object -Last 3
+        $installPython = Find-GraphifyPython -ForInstall
+        if (-not $installPython) { throw "Graphify needs Python 3.11.5 through 3.14." }
+        & $installPython -m pip install graphifyy -q 2>&1 | Select-Object -Last 3
     }
     $GRAPHIFY_PYTHON = Find-GraphifyPython
+    if (-not $GRAPHIFY_PYTHON) { throw "Could not find an interpreter with graphify installed." }
 }
 
-# Save interpreter path — all subsequent steps read this
-$GRAPHIFY_PYTHON | Out-File -FilePath graphify-out\.graphify_python -Encoding utf8 -NoNewline
-# Save scan root so `graphify update` (no args) knows where to look next time
-(Resolve-Path INPUT_PATH).Path | Out-File -FilePath graphify-out\.graphify_root -Encoding utf8 -NoNewline
+# Save interpreter path — all subsequent steps read this.
+# `Out-File -Encoding utf8` always writes a BOM on Windows PowerShell 5.1 (utf8NoBOM
+# only exists from PowerShell 6), and that BOM rides into the saved path, so the hook
+# rebuild fails with WinError 123 (#3028). WriteAllText with an explicit BOM-less
+# encoding writes the bytes POSIX writes, and adds no trailing newline.
+$Utf8NoBom = New-Object System.Text.UTF8Encoding $false
+[System.IO.File]::WriteAllText((Join-Path $PWD 'graphify-out\.graphify_python'), [string]$GRAPHIFY_PYTHON, $Utf8NoBom)
+# Save scan root so `graphify update` (no args) knows where to look next time.
+# INPUT_PATH is captured through a single-quoted (literal) here-string, never
+# substituted directly into the command line: an unquoted bareword argument
+# substituted here would let a malicious path (a stray `;`, `|`, or `$(...)`)
+# execute as script code the moment this line runs.
+$InputPathRaw = @'
+INPUT_PATH
+'@
+[System.IO.File]::WriteAllText((Join-Path $PWD 'graphify-out\.graphify_root'), (Resolve-Path $InputPathRaw.Trim()).Path, $Utf8NoBom)
 ```
 
 If the import succeeds, print nothing and move straight to Step 2.
