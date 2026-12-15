@@ -3802,10 +3802,17 @@ def prune_repo_from_graph(G: nx.Graph, repo_tag: str) -> int:
             if not isinstance(members, list):
                 kept.append(he)
                 continue
-            valid = [m for m in members if m not in removed_set]
+            valid = []
+            for m in members:
+                try:
+                    drop = m in removed_set
+                except TypeError:
+                    drop = False
+                if not drop:
+                    valid.append(m)
             if valid:
                 if valid != members:
-                    he["nodes"] = valid
+                    he = dict(he, nodes=valid)
                 kept.append(he)
         G.graph["hyperedges"] = kept
     return len(to_remove)
