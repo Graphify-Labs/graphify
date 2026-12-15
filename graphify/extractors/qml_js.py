@@ -155,6 +155,7 @@ def _script_facts(result: dict) -> tuple[dict, list[dict], list]:
             functions[key] = node["id"] if key not in functions else None
     owners = {root: file_node["id"]}
     locals_by_name = defaultdict(list)
+    overwritten = set()
     exports = defaultdict(list)
     for statement in root.named_children:
         exported = statement.type == "export_statement"
@@ -173,12 +174,23 @@ def _script_facts(result: dict) -> tuple[dict, list[dict], list]:
         if declaration.type in ("function_declaration", "generator_function_declaration"):
             definitions = [declaration]
         elif declaration.type in ("lexical_declaration", "variable_declaration"):
-            definitions = [
-                d for d in declaration.named_children
-                if d.type == "variable_declarator" and (value := d.child_by_field_name("value"))
-                and value.type in _JS_FUNCTION_VALUE_TYPES
-            ]
+            definitions = []
+            for d in declaration.named_children:
+                value = d.child_by_field_name("value")
+                ident = d.child_by_field_name("name")
+                if value is None or ident is None:
+                    continue
+                if value.type in _JS_FUNCTION_VALUE_TYPES and ident.type == "identifier":
+                    definitions.append(d)
+                else:
+                    _js_collect_pattern_idents(ident, source, overwritten)
         else:
+            if declaration.type == "expression_statement":
+                for expr in declaration.named_children:
+                    if expr.type in ("assignment_expression", "augmented_assignment_expression"):
+                        lhs = expr.child_by_field_name("left")
+                        if lhs and lhs.type in ("identifier", "array_pattern", "object_pattern"):
+                            _js_collect_pattern_idents(lhs, source, overwritten)
             continue
         for definition in definitions:
             ident = definition.child_by_field_name("name")
@@ -191,7 +203,8 @@ def _script_facts(result: dict) -> tuple[dict, list[dict], list]:
             if exported:
                 exports[name].append(name)
 
-    visible = {name: ids[0] for name, ids in locals_by_name.items() if len(ids) == 1 and ids[0]}
+    visible = {name: ids[0] for name, ids in locals_by_name.items()
+               if name not in overwritten and len(ids) == 1 and ids[0]}
     if path.suffix == ".mjs":
         visible = {alias: visible[names[0]] for alias, names in exports.items()
                    if len(names) == 1 and names[0] in visible}
@@ -202,7 +215,8 @@ def _path_key(path: str) -> str:
     return os.path.abspath(path).replace("\\", "/")
 
 
-def resolve_qml_js(per_file: list[dict], all_nodes: list[dict], all_edges: list[dict]) -> None:
+def resolve_qml_js(per_file: list[dict], all_nodes: list[dict], all_edges: list[dict],
+                   resources: dict | None = None) -> None:
     """Resolve each script namespace against its importing file, never by basename."""
     pending = deque((r, r["qml_imports"], r.get("qml_js_refs", ())) for r in per_file
                     if r.get("nodes") and any(map(is_script_import, r.get("qml_imports", ()))))
@@ -252,9 +266,19 @@ def resolve_qml_js(per_file: list[dict], all_nodes: list[dict], all_edges: list[
         aliases = {}
         for item in imports:
             spec = item["source"]
-            if not is_script_import(item) or spec.startswith("/") or ":" in spec or "\\" in spec:
+            if not is_script_import(item) or spec.startswith("/") or "\\" in spec:
                 continue
-            path = posixpath.normpath(posixpath.join(directory, spec))
+            if spec.startswith(("qrc:/", ":/")):
+                key = posixpath.normpath(spec.partition(":")[2])
+                ids = resources.get(key, ()) if resources else ()
+                target = sources.get(next(iter(ids))) if len(ids) == 1 else None
+                if not target:
+                    continue
+                path = _path_key(target)
+            elif ":" in spec:
+                continue
+            else:
+                path = posixpath.normpath(posixpath.join(directory, spec))
             candidates = scripts.get(path, ())
             if len(candidates) != 1:
                 continue

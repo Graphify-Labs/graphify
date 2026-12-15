@@ -47,11 +47,22 @@ def _argument(call, index, *names):
     return args[0] if len(args) == 1 else None
 
 
-def _literal(expr):
+def _literal(expr, *, dotted=False):
     value = expr.value if isinstance(expr, ast.Constant) else None
     if isinstance(value, bytes) and value.isascii():
         value = value.decode("ascii")
-    return value if isinstance(value, str) and value.isidentifier() else ""
+    if not isinstance(value, str):
+        return ""
+    parts = value.split(".") if dotted else [value]
+    return value if all(part.isidentifier() for part in parts) else ""
+
+
+def _qml_version(major, minor):
+    if not isinstance(major, ast.Constant) or not isinstance(minor, ast.Constant):
+        return ""
+    if any(type(v) is not int or not 0 <= v <= 65535 for v in (major.value, minor.value)):
+        return ""
+    return f"{major.value}.{minor.value}"
 
 
 def _imports(stmt):
@@ -247,9 +258,11 @@ def _registration(call, api, scope):
         return
     instance_only = api == "qmlRegisterSingletonInstance" and nargs == 5
     start = 0 if instance_only else 1
-    for index, names in enumerate(_VERSION_ARGS, start):
-        if _argument(call, index, *names) is None:
-            return
+    module, major, minor = (_argument(call, i, *names) for i, names in enumerate(_VERSION_ARGS, start))
+    uri = _literal(module, dotted=True)
+    version = _qml_version(major, minor)
+    if not uri or not version:
+        return
     alias = _literal(_argument(call, start + 3, "qml_name", "qmlName", "typeName", "name"))
     if not alias:
         return
@@ -266,9 +279,8 @@ def _registration(call, api, scope):
             instance = _argument(call, 5, *_INSTANCE_ARGS)
             if instance is None or scope.instance(instance) not in ("", ref):
                 ref = ""
-    yield "type", alias, ref
-    if api.startswith("qmlRegisterSingleton"):
-        yield "context", alias, ref
+    kind = "singleton" if api.startswith("qmlRegisterSingleton") else "type"
+    yield kind, alias, ref, uri, version
 
 
 def _context_property(call, scope):
@@ -281,7 +293,7 @@ def _context_property(call, scope):
         return None
     alias = _literal(_argument(call, 0, "name"))
     if alias:
-        return "context", alias, scope.instance(_argument(call, 1, "value", "object", "obj"))
+        return "context", alias, scope.instance(_argument(call, 1, "value", "object", "obj")), "", ""
     return None
 
 
@@ -334,6 +346,17 @@ def extract_python_qt(source: bytes, result: dict) -> None:
             methods[edge["source"]][edge["source_location"]] = edge
     bindings = []
     members = {}
+    module = _Scope(tree)
+    constants = {
+        target.id: stmt.value
+        for stmt in tree.body if isinstance(stmt, _ASSIGNMENTS)
+        for target in (stmt.targets if isinstance(stmt, ast.Assign) else [stmt.target])
+        if isinstance(target, ast.Name) and module.writes[target.id] == 1
+    }
+    uri = _literal(constants.get("QML_IMPORT_NAME"), dotted=True)
+    major = constants.get("QML_IMPORT_MAJOR_VERSION")
+    minor = constants.get("QML_IMPORT_MINOR_VERSION", ast.Constant(0))
+    version = _qml_version(major, minor)
 
     def scan_class(cls, outer, lexical):
         owner = classes.get((cls.name, f"L{cls.lineno}"))
@@ -345,10 +368,9 @@ def extract_python_qt(source: bytes, result: dict) -> None:
         alias = _literal(_argument(named, 0, "name")) if named else ""
         if "QmlElement" in decorators and not named:
             alias = cls.name
-        if alias:
-            bindings.append(("type", alias, path))
-            if "QmlSingleton" in decorators:
-                bindings.append(("context", alias, path))
+        if alias and (uri or not module.writes["QML_IMPORT_NAME"]):
+            kind = "singleton" if "QmlSingleton" in decorators else "type"
+            bindings.append((kind, alias, path, uri, version))
 
         outer.names[cls.name] = path
         scope = _Scope(cls, lexical)
@@ -421,11 +443,11 @@ def extract_python_qt(source: bytes, result: dict) -> None:
                         scan_call(call, scope, caller)
                 scope.bind(stmt)
 
-    scan(tree.body, _Scope(tree), result["nodes"][0] if result["nodes"] else None)
+    scan(tree.body, module, result["nodes"][0] if result["nodes"] else None)
     if bindings:
         result["python_qml_bindings"] = [
-            (kind, alias, name if "." in name else name.removeprefix(_LOCAL))
-            for kind, alias, name in bindings
+            (kind, alias, name if "." in name else name.removeprefix(_LOCAL), uri, version)
+            for kind, alias, name, uri, version in bindings
         ]
 
 
@@ -454,7 +476,7 @@ def _targets(name, here, classes, modules):
     return targets
 
 
-def resolve_python_qt(per_file, nodes, edges, aliases):
+def python_qt_bindings(per_file, nodes):
     bindings = [(result["nodes"][0]["source_file"].replace("\\", "/"), b)
                 for result in per_file if result.get("nodes")
                 for b in result.get("python_qml_bindings", ())]
@@ -475,21 +497,11 @@ def resolve_python_qt(per_file, nodes, edges, aliases):
         if posixpath.basename(module) == "__init__":
             module = posixpath.dirname(module)
         modules[posixpath.basename(module)].add((module, path))
-    candidates = defaultdict(set)
-    for here, (kind, alias, name) in bindings:
-        candidates[kind, alias].update(_targets(name, here, classes, modules) or {None})
-    contexts = {}
-    for (kind, alias), targets in candidates.items():
-        if None in targets:
-            continue
-        if kind == "type":
-            aliases.setdefault(alias, set()).update(targets)
-        elif len(targets) == 1:
-            claims = candidates.get(("type", alias), set()) | aliases.get(alias, set())
-            if claims <= targets:
-                contexts[alias] = next(iter(targets))
-    if not contexts:
-        return
+    for here, (kind, alias, name, uri, version) in bindings:
+        yield here, kind, alias, uri, version, _targets(name, here, classes, modules) or {None}
+
+
+def resolve_python_qt(per_file, nodes, edges, context_owner):
     by_id = {n["id"]: n for n in nodes}
     members = defaultdict(set)
     for edge in edges:
@@ -503,9 +515,11 @@ def resolve_python_qt(per_file, nodes, edges, aliases):
     seen = set()
     for result in per_file:
         for src, receiver, member, line, is_call in result.get("qml_context_refs", ()):
-            owner = contexts.get(receiver)
+            if src not in by_id:
+                continue
+            owner = context_owner(by_id[src]["source_file"], receiver)
             targets = members.get((owner, member), ())
-            if not owner or len(targets) > 1 or src not in by_id:
+            if not owner or len(targets) > 1:
                 continue
             target = next(iter(targets), owner)
             callable_member = by_id[target].get("type") in {"slot", "signal"}

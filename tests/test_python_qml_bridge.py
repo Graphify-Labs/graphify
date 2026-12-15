@@ -5,7 +5,7 @@ from pathlib import Path
 import pytest
 
 from graphify.extract import extract, extract_python
-from graphify.extractors.python_qt import resolve_python_qt
+from graphify.extractors.python_qt import python_qt_bindings
 
 
 needs_qml = pytest.mark.skipif(
@@ -105,7 +105,7 @@ def test_registered_type_uses_imported_class_not_a_namesake(tmp_path):
 from backend import Backend
 type_id = qmlRegisterType(Backend, "Demo", 1, 0, "Controller")
 """)
-    files[3].write_text("Item { Controller { id: controller } }")
+    files[3].write_text("import Demo 1.0\nItem { Controller { id: controller } }")
     result = extract(files, cache_root=tmp_path / "cache")
     targets = {e["target"] for e in result["edges"] if e["relation"] == "instantiates"}
     assert [Path(n["source_file"]).name for n in result["nodes"] if n["id"] in targets] == ["backend.py"]
@@ -130,7 +130,7 @@ def _bridge(tmp_path, python, qml, *others):
     py = tmp_path / "app.py"
     py.write_text(python, encoding="utf-8")
     screen = tmp_path / "Screen.qml"
-    screen.write_text(f"Item {{ {qml} }}", encoding="utf-8")
+    screen.write_text(f"import Demo 1.0\nItem {{ {qml} }}", encoding="utf-8")
     return extract([py, screen, *others], root=tmp_path, cache_root=tmp_path / "cache")
 
 
@@ -177,17 +177,22 @@ class Service(QObject): pass
 register(Service, "Example", 1, 0, "Outside")
 """)
     facts = extract_python(py).get("python_qml_bindings", [])
-    assert set(facts) == {("context", "service", "Service"), ("type", "Controller", "Service")}
+    assert set(facts) == {
+        ("context", "service", "Service", "", ""),
+        ("type", "Controller", "Service", "Example", "1.0"),
+    }
 
 
 def test_windows_imported_class_is_matched_by_module_path():
     source = {"id": "app", "source_file": r"C:\work\app.py"}
     cls = {"id": "backend", "label": "Backend", "source_file": r"C:\work\ui\model.py",
            "_callable_class": True}
-    bindings = [{"nodes": [source], "python_qml_bindings": [("type", "Model", "ui.model.Backend")]}]
-    aliases = {}
-    resolve_python_qt(bindings, [source, cls], [], aliases)
-    assert aliases == {"Model": {"backend"}}
+    bindings = [{"nodes": [source], "python_qml_bindings": [
+        ("type", "Model", "ui.model.Backend", "Demo", "1.0"),
+    ]}]
+    assert list(python_qt_bindings(bindings, [source, cls])) == [
+        ("C:/work/app.py", "type", "Model", "Demo", "1.0", {"backend"}),
+    ]
 
 
 @needs_qml

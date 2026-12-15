@@ -166,6 +166,7 @@ def test_qml_register_type_alias_resolves_to_real_cpp_class(tmp_path: Path):
     ))
     _write(base / "Main.qml", (
         "import QtQuick\n"
+        "import xuper.chat 1.0\n"
         "Item {\n"
         "    WebSocket {\n"
         "        id: ws\n"
@@ -182,7 +183,7 @@ def test_qml_register_type_alias_resolves_to_real_cpp_class(tmp_path: Path):
 @_needs_qml
 def test_import_and_type_with_same_alias_remain_distinct(tmp_path):
     header = _write(tmp_path / "Backend.hpp", "class Backend : public QObject {};\n")
-    cpp = _write(tmp_path / "main.cpp", 'void init() { qmlRegisterType<Backend>("Demo", 1, 0, "Widgets"); }')
+    cpp = _write(tmp_path / "main.cpp", 'void init() { qmlRegisterType<Backend>("Widgets", 1, 0, "Widgets"); }')
     qml = _write(tmp_path / "Screen.qml", 'import Widgets 1.0\nItem { Widgets { id: instance } }')
     result = extract([header, cpp, qml], cache_root=tmp_path / "cache")
     labels = {n["id"]: n["label"] for n in result["nodes"]}
@@ -199,7 +200,7 @@ def test_import_and_type_with_same_alias_remain_distinct(tmp_path):
 ])
 def test_qml_registration_uses_only_the_type_name_argument(tmp_path, registration, alias):
     cpp = _write(tmp_path / "main.cpp", f"void init() {{ {registration}; }}")
-    expected = [{"class_label": "Backend", "alias": alias}] if alias else []
+    expected = [{"class_label": "Backend", "alias": alias, "uri": "Demo", "version": "1.0"}] if alias else []
     assert extract_cpp(cpp).get("cpp_qml_aliases", []) == expected
 
 

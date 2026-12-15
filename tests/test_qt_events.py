@@ -124,7 +124,9 @@ def test_singleton_registration_and_commented_property_accessor(tmp_path):
             qmlRegisterSingletonInstance<Backend>("Demo", 1, 0, "AppBackend", backend);
         }
     """))
-    assert result.get("cpp_qml_aliases") == [{"class_label": "Backend", "alias": "AppBackend"}]
+    assert result.get("cpp_qml_aliases") == [
+        {"class_label": "Backend", "alias": "AppBackend", "uri": "Demo", "version": "1.0"}
+    ]
     assert [n["label"] for n in result["nodes"] if n.get("type") == "property"] == ["value"]
     assert not any(e.get("context") == "property_notify" for e in result["edges"])
 

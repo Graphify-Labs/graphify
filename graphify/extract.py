@@ -97,7 +97,6 @@ from graphify.extractors.pascal_forms import extract_delphi_form, extract_lazaru
 from graphify.extractors.powershell import extract_powershell, extract_powershell_manifest  # noqa: F401
 from graphify.extractors.python_qt import extract_python_qt
 from graphify.extractors.qml import extract_qml  # noqa: F401
-from graphify.extractors.qml_js import resolve_qml_js
 from graphify.extractors.qt_events import resolve_cpp_qt_event
 from graphify.extractors.qt_metadata import extract_qt_metadata
 from graphify.extractors.qt_modules import resolve_qt_modules
@@ -11308,7 +11307,6 @@ register_language_resolver(
         _resolve_objc_member_calls,
     )
 )
-register_language_resolver(LanguageResolver("qml_js", frozenset({".qml"}), resolve_qml_js))
 register_language_resolver(
     LanguageResolver("qt_modules", QT_METADATA_SUFFIXES | {".qml"}, resolve_qt_modules)
 )
@@ -15378,6 +15376,12 @@ def extract(
     _stamp_python_fixture_paths(per_file, root)
     if resolution_context_nodes or resolution_context_edges:
         _rl_nodes = list(resolution_nodes)
+        # Stored exports use scan-relative paths, while fresh QML imports use their walked paths.
+        for index in range(len(all_nodes), len(_rl_nodes)):
+            stored = _rl_nodes[index]
+            if stored.get("_qml_exports") and (qt_path := stored.get("source_file")):
+                if not _is_absolute_path_str(qt_path):
+                    _rl_nodes[index] = {**stored, "source_file": str(root / qt_path)}
         # A changed `_test.go` that declares a method on an unchanged file's Go struct
         # mints its own node for it, which `_fold_go_types_into_context` leaves alone
         # and which shadows the declaration's above. The field names live only on the

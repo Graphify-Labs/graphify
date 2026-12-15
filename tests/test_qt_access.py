@@ -52,6 +52,36 @@ def _links(qml, cpp, *, resources=None, modules=None):
     return {(e["relation"], e["target"], e["source_location"], e["confidence"]) for e in access}
 
 
+@pytest.mark.parametrize("argument", [
+    r'QUrl::fromLocalFile("C:\\app\\qml\\Panel.qml")',
+    r'R"win(C:\app\qml\Panel.qml)win"',
+    '"C:/app/qml/Panel.qml"',
+])
+def test_windows_drive_paths_resolve_from_cpp_literals(qml, argument):
+    for node in qml[0]:
+        node["source_file"] = "C:\\app\\" + node["source_file"].replace("/", "\\")
+    assert _links(qml, f"""
+        void main() {{
+            QQmlApplicationEngine engine;
+            engine.load({argument});
+        }}
+    """) == {("loads", "a", "L3", "EXTRACTED")}
+
+
+def test_windows_drive_path_does_not_guess_different_drives_or_schemes(qml):
+    for node in qml[0]:
+        node["source_file"] = "C:/app/" + node["source_file"]
+    assert not _links(qml, r"""
+        void main() {
+            QQmlApplicationEngine engine;
+            engine.load("D:\\app\\qml\\Panel.qml");
+            engine.load("C:app\\qml\\Panel.qml");
+            engine.load("https://example.org/Panel.qml");
+            engine.load("C:\\app\nqml\\Panel.qml");
+        }
+    """)
+
+
 @pytest.mark.parametrize("load", [
     'load(QUrl("qrc:/views/Panel.qml"))',
     'loadFromModule("Example.Views", "Panel")',

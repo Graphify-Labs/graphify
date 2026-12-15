@@ -7,7 +7,8 @@ from collections import defaultdict
 from functools import cache
 from pathlib import Path
 
-from graphify.extractors.python_qt import resolve_python_qt
+from graphify.extractors.python_qt import python_qt_bindings, resolve_python_qt
+from graphify.extractors.qml_js import resolve_qml_js
 from graphify.extractors.qt_access import resolve_qt_access
 from graphify.rcfile import QT_METADATA_SUFFIXES, effective_suffix
 
@@ -50,21 +51,19 @@ def _select(entries, version):
     return entries[max(allowed)] if allowed else set()
 
 
-def _native_aliases(per_file, nodes, edges):
-    aliases = defaultdict(set)
+def _cpp_bindings(per_file, nodes):
     cpp_classes = defaultdict(set)
     for node in nodes:
         for alias in node.get("_qml_exports", ()):
-            aliases[alias].add(node["id"])
+            yield node["source_file"], "type", alias, "", "", {node["id"]}
         if node.get("_cpp_class_kind") and node.get("source_file") and node.get("_cpp_qualified"):
             cpp_classes[node["label"]].add(node["id"])
             cpp_classes[node["_cpp_qualified"]].add(node["id"])
     for result in per_file:
         for entry in result.get("cpp_qml_aliases", ()):
             if entry.get("class_label"):
-                aliases[entry["alias"]].update(cpp_classes.get(entry["class_label"], ()))
-    resolve_python_qt(per_file, nodes, edges, aliases)
-    return aliases
+                targets = cpp_classes.get(entry["class_label"]) or {None}
+                yield "", "type", entry["alias"], entry["uri"], entry["version"], targets
 
 
 def resolve_qt_modules(per_file, nodes, edges):
@@ -107,6 +106,7 @@ def resolve_qt_modules(per_file, nodes, edges):
     # Keys are either a module URI or an absolute directory (quoted imports).
     exports = defaultdict(lambda: defaultdict(set))
     providers = defaultdict(set)
+    membership = defaultdict(set)
     singletons = set()
     resources = defaultdict(set)
     modules = defaultdict(set)
@@ -125,15 +125,15 @@ def resolve_qt_modules(per_file, nodes, edges):
                 rel = item["path"]
                 path = posixpath.normpath(posixpath.join(base, rel))
                 target = files.get(path)
+                if uri and item["kind"] in {"source", "header", "qml"}:
+                    membership[path].add((uri, group.get("version", "")))
                 if target and target != file["id"]:
                     edges.append(dict(
                         source=file["id"], target=target, relation="references", context="qt_" + kind,
                         source_file=file["source_file"], source_location=f"L{item['line']}",
                         confidence="EXTRACTED", weight=1.0,
                     ))
-                if not path.endswith(".qml"):
-                    continue
-                if item["kind"] == "qml" and kind in {"qmldir", "qml_module"}:
+                if path.endswith(".qml") and item["kind"] == "qml" and kind in {"qmldir", "qml_module"}:
                     name = item.get("name") or posixpath.basename(path)[:-4]
                     version = _version(item.get("version", group.get("version", "")))
                     if uri:
@@ -142,7 +142,9 @@ def resolve_qt_modules(per_file, nodes, edges):
                         exports[base, name][version].add(target)
                     if item.get("singleton") and target:
                         singletons.add(target)
-                if kind in {"qrc", "resources"} or (kind == "qml_module" and "prefix" in group):
+                if kind in {"qrc", "resources"} or (
+                    kind == "qml_module" and "prefix" in group and item["kind"] in {"qml", "resource"}
+                ):
                     prefix = group.get("prefix", "/")
                     if kind == "qml_module":
                         prefix = posixpath.join(prefix, uri.replace(".", "/"))
@@ -156,11 +158,34 @@ def resolve_qt_modules(per_file, nodes, edges):
         if "/" not in namespace and namespace in providers:
             modules[namespace, name].update(_select(versions, ""))
 
-    aliases = _native_aliases(per_file, nodes, edges)
+    resolve_qml_js(per_file, nodes, edges, resources)
+    native = defaultdict(lambda: defaultdict(set))
+    contexts = defaultdict(set)
+    python_singletons = set()
+    for bindings in (_cpp_bindings(per_file, nodes), python_qt_bindings(per_file, nodes)):
+        for source, kind, alias, uri, version, targets in bindings:
+            if kind == "context":
+                contexts[alias].update(targets)
+                continue
+            if kind == "singleton":
+                python_singletons.add(alias)
+            if uri:
+                scopes = {(uri, version)}
+            else:
+                here = _path(source)
+                scopes = membership.get(here) or {(posixpath.dirname(here), "")}
+            for scope, revision in scopes:
+                parsed = _version(revision)
+                if revision and not parsed:
+                    continue
+                native[scope, alias][parsed].update(
+                    (target, kind == "singleton") for target in targets
+                )
     imports = defaultdict(list)
     for path, result in qml.items():
         folder = posixpath.dirname(path)
         imports[path, ""].append((folder, ""))
+        imports[path, ""].extend(membership.get(path, ()))
         for entry in result["qml_imports"]:
             spec = entry["source"]
             if entry["is_path"]:
@@ -173,22 +198,34 @@ def resolve_qt_modules(per_file, nodes, edges):
     def lookup(path, qualified):
         prefix, _, name = qualified.rpartition(".")
         if not prefix and (local := inline.get((path, name))):
-            return next(iter(local)) if len(local) == 1 else None
+            return (next(iter(local)) if len(local) == 1 else None), False
         choices = set()
         for namespace, version in imports.get((path, prefix), ()):
             entries = exports.get((namespace, name))
             if entries:
-                choices.update(_select(entries, version) or {None})
+                choices.update((roots.get(target), False) for target in _select(entries, version) or {None})
             elif namespace not in providers and (candidate := files.get(
                 posixpath.join(namespace, name + ".qml")
             )):
-                choices.add(candidate)
-        if choices:
-            return roots.get(next(iter(choices))) if len(choices) == 1 else None
-        candidates = aliases.get(name)
-        if not prefix and candidates and len(candidates) == 1:
-            return next(iter(candidates))
-        return None
+                choices.add((roots.get(candidate), False))
+            registered = native.get((namespace, name))
+            if registered:
+                choices.update(_select(registered, version))
+        return next(iter(choices)) if len(choices) == 1 else (None, False)
+
+    def context_owner(source, name):
+        if name not in contexts and name not in python_singletons:
+            return None
+        target, singleton = lookup(_path(source), name)
+        if name in contexts:
+            owners = contexts[name]
+            if len(owners) == 1 and (not target or target in owners):
+                return next(iter(owners))
+            return None
+        return target if singleton else None
+
+    if contexts or python_singletons:
+        resolve_python_qt(per_file, nodes, edges, context_owner)
 
     replaced = set()
     for edge in edges:
@@ -199,7 +236,7 @@ def resolve_qt_modules(per_file, nodes, edges):
         if path not in qml:
             continue
         if stub["_qml_stub"] == "type":
-            target = lookup(path, stub["label"])
+            target, _ = lookup(path, stub["label"])
         else:
             line = edge["source_location"]
             entries = [e for e in qml[path]["qml_imports"] if line == f"L{e['line']}"]
@@ -222,7 +259,7 @@ def resolve_qt_modules(per_file, nodes, edges):
     if singleton_roots:
         for path, result in qml.items():
             for src, name, member, line, call in result.get("qml_context_refs", ()):
-                owner = lookup(path, name)
+                owner, _ = lookup(path, name)
                 if src not in real or owner not in singleton_roots:
                     continue
                 targets = members.get((owner, member + "()" if call else member), ())

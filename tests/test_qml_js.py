@@ -81,6 +81,52 @@ def test_public_extract_resolves_nested_script_imports_after_id_remap(tmp_path):
         assert ("format()", "calls", "ui/dates.js", "today()") not in links
 
 
+@pytest.mark.parametrize("replacement", [
+    "var text = 0, draw = 5;",
+    "var { draw } = data;",
+    "draw = false;",
+])
+def test_overwritten_script_function_is_not_callable_or_a_callback(tmp_path, replacement):
+    view = _write(tmp_path, "View.qml", """
+        import "tools.js" as Tools
+        Item {
+            onClicked: { Tools.draw(); Tools.keep() }
+            property var callback: Tools.draw
+        }
+    """)
+    script = _write(tmp_path, "tools.js", f"""
+        function draw() {{}}
+        {replacement}
+        function keep() {{ var draw = 1; }}
+        var keep;
+    """)
+    links = _resolve(tmp_path, view, script)
+    assert [e for e in links if e[1] != "imports_from"] == [
+        ("View", "calls", "tools.js", "keep()", "L3"),
+    ]
+
+
+@pytest.mark.parametrize("manifest,source", [
+    ("ui.qrc", '<RCC><qresource prefix="/assets"><file alias="tools.js">src/util.js</file></qresource></RCC>'),
+    ("CMakeLists.txt", "qt_add_resources(app js PREFIX /assets BASE src FILES src/tools.js)"),
+])
+def test_resource_script_import_uses_indexed_file_not_basename(tmp_path, manifest, source):
+    metadata = _write(tmp_path, manifest, source)
+    path = "src/util.js" if manifest == "ui.qrc" else "src/tools.js"
+    script = _write(tmp_path, path, "function render() {}")
+    other = _write(tmp_path, "tools.js", "function render() {}")
+    view = _write(tmp_path, "View.qml", """
+        import "qrc:/assets/tools.js" as Tools
+        Item { onClicked: Tools.render() }
+    """)
+    result = extract([view, metadata, script, other], root=tmp_path, cache_root=tmp_path / "cache")
+    nodes = {n["id"]: n for n in result["nodes"]}
+    assert {(e["relation"], nodes[e["target"]]["source_file"]) for e in result["edges"]
+            if e["source_file"] == "View.qml" and e["relation"] in {"calls", "imports_from"}} == {
+        ("imports_from", path), ("calls", path),
+    }
+
+
 def test_exact_relative_script_owns_calls_and_callback_references(tmp_path):
     view = _write(tmp_path, "ui/View.qml", """
         import "../one/./tool.js" as A

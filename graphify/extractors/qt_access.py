@@ -44,11 +44,20 @@ def _literal(node, source, *, url=False):
             if len(parts) != 2 or _read_text(parts[1], source) not in {"_qs", "_s", "_L1"}:
                 break
             node = parts[0]
+        if url and node.type == "raw_string_literal":
+            text = next((_read_text(c, source) for c in node.named_children
+                         if c.type == "raw_string_content"), "")
+            return "" if local and text.startswith(("qrc:", ":/")) else text
         if node.type == "string_literal":
             parts = _args(node)
-            if len(parts) != 1 or parts[0].type != "string_content":
+            if len(parts) == 1 and parts[0].type == "string_content":
+                text = _read_text(parts[0], source)
+            elif url and all(c.type == "string_content" or (
+                c.type == "escape_sequence" and _read_text(c, source) == "\\\\"
+            ) for c in parts):
+                text = "".join(_read_text(c, source) for c in parts).replace("\\\\", "\\")
+            else:
                 break
-            text = _read_text(parts[0], source)
             return "" if local and text.startswith(("qrc:", ":/")) else text
         if node.type in {"call_expression", "compound_literal_expression"}:
             fn = _constructor(node, source)
@@ -231,6 +240,17 @@ def _unique(ids):
     return next(iter(ids)) if len(ids) == 1 else None
 
 
+def _local_path(path: str) -> str:
+    path = path.replace("\\", "/")
+    if path.startswith("//") or "://" in path:
+        return ""
+    if ":" in path:
+        if path[1:3] != ":/" or not path[0].isalpha() or ":" in path[2:]:
+            return ""
+        return path[0].upper() + ":" + posixpath.normpath(path[2:])
+    return posixpath.normpath(path)
+
+
 def resolve_qt_access(per_file, all_nodes, all_edges, resources, modules) -> None:
     """Resolve those facts against source-backed QML declarations."""
     sites = [site for result in per_file for site in result.get("raw_calls", ())
@@ -240,9 +260,9 @@ def resolve_qt_access(per_file, all_nodes, all_edges, resources, modules) -> Non
     nodes = {n["id"]: n for n in all_nodes if n.get("source_file") and not n.get("_qml_stub")}
     files = defaultdict(set)
     for nid, node in nodes.items():
-        path = node["source_file"].replace("\\", "/")
+        path = _local_path(node["source_file"])
         if path.endswith(".qml") and node["label"] == posixpath.basename(path):
-            files[posixpath.normpath(path)].add(nid)
+            files[path].add(nid)
     file_ids = {nid for ids in files.values() for nid in ids}
     children, members = defaultdict(set), defaultdict(set)
     for edge in all_edges:
@@ -277,12 +297,14 @@ def resolve_qt_access(per_file, all_nodes, all_edges, resources, modules) -> Non
             ids = modules.get((path, typ), ())
         elif path.startswith(("qrc:/", ":/")):
             ids = resources.get(posixpath.normpath(path.partition(":")[2]), ())
-        elif ":" in path and path[1:3] != ":/":
-            continue
         else:
-            base = posixpath.dirname(site["source_file"].replace("\\", "/"))
-            ids = files.get(posixpath.normpath(path), set()) | files.get(
-                posixpath.normpath(posixpath.join(base, path)), set())
+            path = _local_path(path)
+            if not path:
+                continue
+            ids = files.get(path, set())
+            if not path.startswith("/") and path[1:3] != ":/":
+                base = posixpath.dirname(_local_path(site["source_file"]))
+                ids = ids | files.get(_local_path(posixpath.join(base, path)), set())
         target = _unique(ids)
         if target not in file_ids or caller not in nodes:
             continue

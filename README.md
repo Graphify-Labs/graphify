@@ -414,7 +414,9 @@ From a checkout, run `uv sync --extra qml` and then `uv run --extra qml graphify
 
 Scan both sides of a binding together. For example, if PySide6 registers `backend = Backend()` with `engine.rootContext().setContextProperty("backend", backend)`, a QML handler such as `Keys.onPressed: backend.refresh()` can link to the Python `@Slot()` method. PySide2, PyQt5 and PyQt6 use the same static analysis. Qt `connects`, `disconnects` and `emits` are separate relationships, not direct method calls.
 
-Graphify uses literal `qmldir`, CMake, qmake and QRC declarations and follows explicit `.js` and `.mjs` imports within the scanned files. On the C++ side, literal loads can lead through `rootObjects()` and `findChild` to declared QML members. `findChild` matches `objectName`, not a QML `id`. The extractor does not run build scripts, expand variables or guess dynamic names and ambiguous targets.
+Graphify uses literal `qmldir`, CMake, qmake and QRC declarations and follows explicit `.js` and `.mjs` imports, including `qrc:/` aliases, within the scanned files. Registrations such as `qmlRegisterType` require a matching module import or module membership. `import App.Model 1.2 as Data` exposes `Data.Panel`, not bare `Panel`. Declarations without module metadata are local to their directory.
+
+On the C++ side, literal loads, including Windows drive paths, can lead through `rootObjects()` and `findChild` to declared QML members. `findChild` matches `objectName`, not a QML `id`. The extractor does not run build scripts, expand variables or guess dynamic names and ambiguous targets.
 
 ---
 

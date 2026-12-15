@@ -23,13 +23,14 @@ def _bindings(data):
                   if e["relation"] == "instantiates")
 
 
-def test_prior_ast_entries_without_qt_metadata_are_not_reused(tmp_path, monkeypatch):
+@pytest.mark.parametrize("schema", [67, 68])
+def test_prior_ast_entries_without_qt_metadata_are_not_reused(tmp_path, monkeypatch, schema):
     header = tmp_path / "Backend.hpp"
     header.write_text("class Backend { Q_OBJECT\n QML_NAMED_ELEMENT(Panel)\n};\n")
     qml = tmp_path / "Screen.qml"
     qml.write_text("Item { Panel { id: panel } }")
     with monkeypatch.context() as old:
-        old.setattr(cache, "_AST_CACHE_SCHEMA", 67)
+        old.setattr(cache, "_AST_CACHE_SCHEMA", schema)
         cache.save_cached(header, {"nodes": [], "edges": []}, root=tmp_path)
         assert cache.load_cached(header, root=tmp_path) is not None
     assert cache.load_cached(header, root=tmp_path) is None

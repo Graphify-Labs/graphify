@@ -3,6 +3,7 @@ from pathlib import Path
 
 import pytest
 
+from graphify.build import mint_external_stubs_in_data
 from graphify.detect import detect
 from graphify.extract import collect_files, extract
 from graphify.validate import assert_valid
@@ -20,6 +21,7 @@ def _write(root, files):
 def _extract(root, reverse=False):
     paths = collect_files(root)
     result = extract(paths[::-1] if reverse else paths, root=root, cache_root=root.parent / "cache")
+    mint_external_stubs_in_data(result)
     assert_valid(result)
     return result
 
@@ -117,3 +119,72 @@ def test_each_qml_user_of_a_registered_alias_resolves_without_unregistered_types
     assert {("first", "model.hpp", "Backend"), ("second", "model.hpp", "Backend"),
             ("service", "model.hpp", "Service")} <= links
     assert not any(path for obj, path, _ in links if obj == "unregistered")
+
+
+@pytest.mark.parametrize("language", ["cpp", "py"])
+def test_native_registrations_obey_import_uri_alias_and_version(tmp_path, language):
+    root = tmp_path / "project"
+    cpp = """
+        class Backend {};
+        void setup() { qmlRegisterType<Backend>("App.Model", 1, 2, "Panel"); }
+    """
+    py = """from PySide6.QtQml import qmlRegisterType
+from PySide6.QtCore import QObject
+class Backend(QObject): pass
+qmlRegisterType(Backend, "App.Model", 1, 2, "Panel")
+"""
+    provider = "provider." + language
+    _write(root, {
+        provider: cpp if language == "cpp" else py,
+        "View.qml": "import App.Model 1.2\nItem { Panel { id: visible } }",
+        "Named.qml": "import App.Model 1.3 as Data\nItem { Data.Panel { id: named } Panel { id: bare } }",
+        "Older.qml": "import App.Model 1.1\nItem { Panel { id: older } }",
+        "Other.qml": "import Unrelated 1.2\nItem { Panel { id: unrelated } }",
+        "None.qml": "Item { Panel { id: missing } }",
+    })
+    for reverse in (False, True):
+        links = _links(_extract(root, reverse), "instantiates")
+        assert {(name, path, label) for name, path, label in links if path} == {
+            ("visible", provider, "Backend"), ("named", provider, "Backend"),
+        }
+        assert {name for name, path, _ in links if not path} == {"bare", "older", "unrelated", "missing"}
+
+
+def test_native_aliases_are_ambiguous_only_in_the_importing_scope(tmp_path):
+    root = tmp_path / "project"
+    _write(root, {
+        "model.cpp": """class A {}; class B {};
+            void init() {
+                qmlRegisterType<A>("First", 1, 0, "Panel");
+                qmlRegisterType<B>("Second", 1, 0, "Panel");
+            }""",
+        "View.qml": "import First as X\nimport Second as Y\nItem { X.Panel { id: a } Y.Panel { id: b } }",
+        "Ambiguous.qml": "import First\nimport Second\nItem { Panel { id: both } }",
+    })
+    links = _links(_extract(root), "instantiates")
+    assert links == {("a", "model.cpp", "A"), ("b", "model.cpp", "B"), ("both", "", "Panel")}
+
+
+def test_declarative_native_types_and_singletons_are_not_globally_visible(tmp_path):
+    root = tmp_path / "project"
+    _write(root, {
+        "native/CMakeLists.txt": "qt_add_qml_module(app URI App.UI SOURCES backend.hpp)",
+        "native/backend.hpp": "class Backend { Q_OBJECT\n QML_NAMED_ELEMENT(Panel)\n };",
+        "models.py": """from PySide6.QtCore import QObject, Slot
+from PySide6.QtQml import QmlElement, QmlSingleton
+QML_IMPORT_NAME = "App.UI"
+QML_IMPORT_MAJOR_VERSION = 1
+@QmlElement
+@QmlSingleton
+class Store(QObject):
+    @Slot()
+    def reset(self): pass
+""",
+        "View.qml": "import App.UI 1.0\nItem { Panel { id: right; onClicked: Store.reset() } }",
+        "Wrong.qml": "import Other\nItem { Panel { id: wrong; onClicked: Store.reset() } }",
+    })
+    result = _extract(root)
+    assert _links(result, "instantiates") == {
+        ("right", "native/backend.hpp", "Backend"), ("wrong", "", "Panel"),
+    }
+    assert _links(result, "calls") == {("right", "models.py", ".reset()")}

@@ -6130,7 +6130,7 @@ def _cpp_parse_q_property(text: str) -> dict | None:
 
 
 def _cpp_scan_qml_registrations(root, source: bytes) -> list[dict]:
-    """Collect qmlRegisterType<T>(..., "Alias") as {class_label, alias} (#1716).
+    """Collect qmlRegisterType<T>(uri, major, minor, name, ...) registrations.
 
     Named registrations take (uri, major, minor, name, ...). Ignore the
     optional callback or reason and registrations without a literal name.
@@ -6161,12 +6161,14 @@ def _cpp_scan_qml_registrations(root, source: bytes) -> list[dict]:
                             class_label = re.sub(r"\s*::\s*", "::", _read_text(inner, source)).removeprefix("::")
                     args = n.child_by_field_name("arguments")
                     values = [c for c in args.named_children if not c.is_extra] if args else []
-                    alias = None
-                    if (len(values) >= 4 and values[3].type == "string_literal"
+                    if (class_label and len(values) >= 4
                             and (fn_name != "qmlRegisterSingletonInstance" or len(values) == 5)):
-                        alias = _read_text(values[3], source).strip('"')
-                    if class_label and alias:
-                        out.append({"class_label": class_label, "alias": alias})
+                        uri, major, minor, alias = (_read_text(v, source) for v in values[:4])
+                        if (re.fullmatch(r'"[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*"', uri)
+                                and re.fullmatch(r'"[A-Za-z_]\w*"', alias)
+                                and major.isdecimal() and minor.isdecimal()):
+                            out.append({"class_label": class_label, "alias": alias[1:-1],
+                                        "uri": uri[1:-1], "version": f"{major}.{minor}"})
         stack.extend(n.children)
     return out
 
