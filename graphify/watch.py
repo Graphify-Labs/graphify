@@ -589,6 +589,114 @@ def _added_import_partners(
     return [corpus[key] for key in sorted(partners)]
 
 
+# Go declarations a file in the same package can name without an import:
+# `type T`, each line of a `type (...)` group, and `func F` / `func (r R) M`.
+# Over-matching (a name in a comment, say) only widens the re-extraction.
+_GO_TYPE_RE = re.compile(r"^type[ \t]+([A-Za-z_]\w*)", re.M)
+_GO_TYPE_GROUP_RE = re.compile(r"^type[ \t]*\(([\s\S]*?)^\)", re.M)
+_GO_GROUP_NAME_RE = re.compile(r"^[ \t]+([A-Za-z_]\w*)", re.M)
+_GO_FUNC_RE = re.compile(r"^func[ \t]*(?:\([^)]*\)[ \t]*)?([A-Za-z_]\w*)", re.M)
+_GO_LABEL_RE = re.compile(r"^\.?([A-Za-z_]\w*)")
+
+
+def _go_declared_names(path: str) -> "set[str]":
+    try:
+        text = Path(path).read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return set()
+    names = set(_GO_TYPE_RE.findall(text)) | set(_GO_FUNC_RE.findall(text))
+    for group in _GO_TYPE_GROUP_RE.findall(text):
+        names.update(_GO_GROUP_NAME_RE.findall(group))
+    return names
+
+
+def _go_package_partners(
+    targets: list[Path],
+    deleted: "set[str]",
+    code_files: list[Path],
+    stored_nodes: list[dict],
+    stored_edges: list[dict],
+    identity: "Callable[[str], str | None]",
+    exclude: "set[Path]",
+) -> list[Path]:
+    """Unchanged Go files whose same-package reference a changed file moves.
+
+    A Go file names the types and functions of its own package with no
+    import, and their ids are scoped to the package, not the file
+    (``proj_base`` for ``type Base`` in any file of the package). So no import
+    edge ties ``b.go``'s ``embeds`` / ``references`` edge to the ``a.go`` that
+    declares the type, and none of the other passes re-extract ``b.go`` when
+    ``a.go`` changes:
+
+    * ``a.go`` is added, or edited to declare ``Base``: ``b.go`` stays on the
+      bare ``base`` placeholder it got while nothing declared the type.
+    * ``a.go`` is deleted, or edited to drop ``Base``: ``b.go``'s edge to
+      ``proj_base`` goes with the node, where a full build keeps the
+      placeholder.
+
+    A sibling in a changed file's directory is re-extracted only when one of
+    its AST edges ends on a placeholder that a changed file now declares, or
+    on a node of a changed or deleted file whose name that file no longer
+    declares. Moving ``Base`` between two files keeps its id and widens
+    nothing.
+    """
+    from graphify.build import _is_ast_tier
+    from graphify.ids import make_id
+
+    def _is_go(key: str) -> bool:
+        return key.lower().endswith(".go")
+
+    have = {key for p in targets if (key := identity(str(p))) and _is_go(key)}
+    gone = {key for key in deleted if _is_go(key)}
+    if not have and not gone:
+        return []
+    dirs = {str(Path(key).parent) for key in have | gone}
+
+    corpus: dict[str, Path] = {}
+    for path in code_files:
+        absolute = Path(os.path.abspath(path))
+        if absolute in exclude or not absolute.is_file():
+            continue
+        key = identity(str(absolute))
+        if key and _is_go(key) and key not in have and str(Path(key).parent) in dirs:
+            corpus[key] = absolute
+    if not corpus:
+        return []
+
+    declared: dict[str, set[str]] = {key: _go_declared_names(key) for key in have}
+    declared_ids = {make_id(name) for names in declared.values() for name in names}
+    declared_ids.discard("")
+
+    placeholders: set[str] = set()
+    dropped: set[str] = set()
+    for node in stored_nodes:
+        nid = node.get("id")
+        if not isinstance(nid, str) or not nid:
+            continue
+        source = identity(str(node.get("source_file"))) if node.get("source_file") else None
+        if not source:
+            if nid in declared_ids:
+                placeholders.add(nid)
+            continue
+        if source in gone:
+            dropped.add(nid)
+        elif source in declared:
+            match = _GO_LABEL_RE.match(str(node.get("label") or ""))
+            if match and match.group(1) not in declared[source]:
+                dropped.add(nid)
+    if not placeholders and not dropped:
+        return []
+
+    partners: set[str] = set()
+    for edge in stored_edges:
+        if not _is_ast_tier(edge) or edge.get("target") not in placeholders | dropped:
+            continue
+        owner = identity(str(edge.get("source_file"))) if edge.get("source_file") else None
+        if owner in corpus:
+            partners.add(owner)
+    return [corpus[key] for key in sorted(partners)]
+
+
 _BARREL_IMPORT_RELATIONS = frozenset({"imports", "imports_from", "re_exports"})
 
 # `export * from`, `export * as ns from`, `export { a, b as c } from`,
@@ -919,6 +1027,10 @@ def _incremental_partners(
         widened, code_files, nodes, edges, identity, exclude,
     )
     widened = widened + added_importers
+    go_package = _go_package_partners(
+        widened, deleted, code_files, nodes, edges, identity, exclude,
+    )
+    widened = widened + go_package
     shadowed = _js_shadowed_importers(
         widened, code_files, nodes, edges, identity, exclude,
     )
@@ -932,14 +1044,14 @@ def _incremental_partners(
     )
     # A file the chain adds after the collision pass needs its own collision
     # partners, or it is re-extracted alone and loses the salt a full build gives.
-    later = [*deleted_importers, *added_importers, *shadowed, *py_shadowed, *barrel]
+    later = [*deleted_importers, *added_importers, *go_package, *shadowed, *py_shadowed, *barrel]
     if later:
         collision += _id_collision_partners(
             widened + barrel, deleted, code_files, nodes, identity, root, exclude, edges,
         )
     seen = {Path(os.path.abspath(p)).as_posix() for p in targets}
     out: list[Path] = []
-    for p in (*collision, *deleted_importers, *added_importers, *shadowed, *py_shadowed, *barrel):
+    for p in (*collision, *deleted_importers, *added_importers, *go_package, *shadowed, *py_shadowed, *barrel):
         key = Path(os.path.abspath(p)).as_posix()
         if key not in seen:
             seen.add(key)
