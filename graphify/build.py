@@ -3789,4 +3789,23 @@ def prune_repo_from_graph(G: nx.Graph, repo_tag: str) -> int:
     """Remove all nodes tagged with repo_tag from G in-place. Returns count removed."""
     to_remove = [n for n, d in G.nodes(data=True) if d.get("repo") == repo_tag]
     G.remove_nodes_from(to_remove)
+    # Revalidate hyperedge members so removed ids don't dangle (#5452).
+    hyperedges = G.graph.get("hyperedges")
+    if hyperedges and to_remove:
+        removed_set = set(to_remove)
+        kept: list = []
+        for he in hyperedges:
+            if not isinstance(he, dict):
+                kept.append(he)
+                continue
+            members = he.get("nodes")
+            if not isinstance(members, list):
+                kept.append(he)
+                continue
+            valid = [m for m in members if m not in removed_set]
+            if valid:
+                if valid != members:
+                    he["nodes"] = valid
+                kept.append(he)
+        G.graph["hyperedges"] = kept
     return len(to_remove)
