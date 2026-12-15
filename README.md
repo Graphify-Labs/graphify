@@ -525,6 +525,12 @@ Commit or share the graph so your whole team queries the same context, and revie
 
 Beyond your AI assistant, query `graph.json` straight from the CLI with `graphify query`, `graphify path`, and `graphify explain`. A name that matches several nodes is refused with the candidates listed rather than guessed. Scripts can read the outcome from the exit code: `0` an answer, `3` an ambiguous name, `4` no matching node. See **[Ask better graph questions](https://docs.graphify.com/guides/querying)** and the **[query reference](https://docs.graphify.com/reference/query)**.
 
+`graphify path` and the MCP `shortest_path` tool consider every shortest route.
+They prefer routes with the fewest intermediate nodes lacking a source file,
+such as shared external dependencies. If several routes still tie, they show
+the one with the weakest evidence. The summary counts those tied routes,
+displaying `256+` when more than 256 qualify.
+
 For precise `file:line` structural lookups (tens of tokens instead of a full subgraph), use the terse lookup subcommands (`--graph path` supported on all of them; same `0`/`3`/`4` exit codes):
 
 - `graphify def NAME` — where a symbol is defined

@@ -3008,11 +3008,7 @@ def dispatch_command(cmd: str) -> None:
             else:
                 segments.append(f"<--{rel}{conf_str}-- {G.nodes[v].get('label', v)}")
         print(f"Shortest path ({hops} hops):\n  " + " ".join(segments))
-        _summary = _path_confidence_line(hop_datas)
-        if _summary and _n_routes > 1:
-            # Several routes tie on length; report the weakest's confidence so it
-            # never overstates how sure the connection is (#4881).
-            _summary += f" (weakest of {'256+' if _routes_capped else _n_routes} equal-length routes)"
+        _summary = _path_confidence_line(hop_datas, _n_routes, _routes_capped)
         if _summary:
             print(_summary)
         from graphify import querylog
