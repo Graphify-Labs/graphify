@@ -370,3 +370,20 @@ class Pair {
     (caller,) = _methods(result, ".caller()")
     targets = {t for s, t, _ in _calls(result) if s == caller["id"]}
     assert targets == {by_bool["id"]}
+
+
+def test_trailing_lambda_skips_an_overload_whose_last_parameter_is_not_a_function(tmp_path: Path) -> None:
+    src = """package demo
+class Proc {
+    fun process(n: Int) {}
+    fun process(block: () -> Unit) {}
+    fun caller() { process { } }
+}
+"""
+    result = _extract(tmp_path, "Proc.kt", src)
+    by_int, by_block = _methods(result, ".process()")
+    (caller,) = _methods(result, ".caller()")
+    calls = {(s, t) for s, t, _ in _calls(result)}
+    # A lambda cannot be an Int.
+    assert (caller["id"], by_block["id"]) in calls
+    assert (caller["id"], by_int["id"]) not in calls

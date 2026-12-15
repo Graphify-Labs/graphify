@@ -2655,6 +2655,10 @@ def _kotlin_bind_args(args: list[tuple[str | None, object]], lambdas: int,
     if lambdas:
         if lambdas > 1 or n == 0 or (bound[n - 1] and n - 1 != vararg):
             return None
+        # A lambda cannot be an Int or a String; other types may be function types.
+        last = types[n - 1].removeprefix("vararg ").removesuffix("?").removeprefix("kotlin.")
+        if last in _KOTLIN_LITERAL_TYPES:
+            return None
         bound[n - 1] = True
     if any(r and not b for r, b in zip(required, bound)):
         return None
