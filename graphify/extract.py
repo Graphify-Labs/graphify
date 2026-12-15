@@ -9056,7 +9056,7 @@ def _resolve_php_member_calls(
         ref = (str(node.get("source_file", "")), str(node.get("label", "")),
                str(node.get("source_location", "")))
         node_by_ref[ref] = None if ref in node_by_ref else node.get("id")
-    closure_scopes: dict[str, dict] = {}
+    closure_scopes: dict[str, list[dict]] = {}
     for result in per_file:
         scopes = result.get("php_closure_scopes") or {}
         path = str(scopes.get("path", ""))
@@ -9078,9 +9078,25 @@ def _resolve_php_member_calls(
         for scope in scopes.get("closures", []):
             own, parent = node_id(scope["closure"]), node_id(scope["parent"])
             if own and parent:
-                closure_scopes[own] = {**scope, "parent": parent}
+                closure_scopes.setdefault(own, []).append({**scope, "parent": parent})
 
-    def class_of(caller: str, receiver: str) -> str | None:
+    def scope_at(caller: str, line: int | None) -> dict | None:
+        # Route closures with one label share a node: the one whose lines hold
+        # the call is the context. Several left (one line holds both, or no
+        # line is known) must agree, or nothing is known.
+        records = closure_scopes[caller]
+        if len(records) > 1 and line is not None:
+            records = [r for r in records
+                       if not r.get("lines") or r["lines"][0] <= line <= r["lines"][1]]
+        if not records:
+            return None
+        keys = ("parent", "no_this", "in_trait", "rebound")
+        first = records[0]
+        if any(tuple(r.get(k) for k in keys) != tuple(first.get(k) for k in keys) for r in records[1:]):
+            return None
+        return first
+
+    def class_of(caller: str, receiver: str, line: int | None = None) -> str | None:
         # Up through nested closures to the method. `self::`/`parent::` keep the
         # class unless a closure's scope is rebound; `static::` and `$this` follow
         # the bound object, so any rebinding loses them. A closure that is, or
@@ -9090,7 +9106,9 @@ def _resolve_php_member_calls(
         seen: set[str] = set()
         while caller in closure_scopes and caller not in seen:
             seen.add(caller)
-            scope = closure_scopes[caller]
+            scope = scope_at(caller, line)
+            if scope is None:
+                return None
             if scope.get("in_trait"):
                 return None
             rebound = scope.get("rebound")
@@ -9150,18 +9168,20 @@ def _resolve_php_member_calls(
 
             inferred = False
             receiver_lower = receiver.lower()
+            location = str(raw_call.get("source_location") or "")
+            line = int(location[1:]) if location[:1] == "L" and location[1:].isdigit() else None
             if receiver_lower in ("self", "static"):
-                type_nid = class_of(caller, receiver_lower)
+                type_nid = class_of(caller, receiver_lower, line)
                 if not type_nid:
                     continue
             elif receiver_lower == "parent":
-                bases = inherits_bases.get(class_of(caller, "parent") or "", [])
+                bases = inherits_bases.get(class_of(caller, "parent", line) or "", [])
                 if len(bases) != 1:
                     continue
                 type_nid = bases[0]
             elif receiver_lower == "this" and not raw_call.get("php_scoped"):
                 # `$this->m()`: the enclosing class, exact like `self::`.
-                type_nid = class_of(caller, "this")
+                type_nid = class_of(caller, "this", line)
                 if not type_nid:
                     continue
             elif not raw_call.get("php_scoped") and not receiver.startswith("$"):

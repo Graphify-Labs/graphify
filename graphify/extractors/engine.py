@@ -9589,22 +9589,36 @@ _PHP_CLOSURE_INSPECTORS = _PHP_LANGUAGE_CONSTRUCTS | frozenset({
 
 
 def _php_closure_class_names(node, src: bytes) -> frozenset[str]:
-    """Lowercased names that mean ``\\Closure`` in ``node``'s file: ``closure``
-    plus every alias from ``use Closure as C;`` (#6080)."""
+    """Lowercased names, as written, that mean PHP's ``\\Closure`` in ``node``'s
+    file (#6080): ``\\closure`` always; bare ``closure`` outside any namespace
+    (inside one it names ``<namespace>\\Closure``) or once ``use Closure;``
+    imports it; and every alias from ``use Closure as C;``."""
     root = node
     while root.parent is not None:
         root = root.parent
-    names = {"closure"}
+    names = {"\\closure"}
+    namespaced = False
     pending = [root]
     while pending:
         current = pending.pop()
-        if current.type == "namespace_use_clause":
-            parts = [c for c in current.named_children if c.type in ("name", "qualified_name")]
-            if len(parts) == 2 and _read_text(parts[0], src).lstrip("\\").lower() == "closure":
-                names.add(_read_text(parts[1], src).lower())
-        elif current.type in ("program", "namespace_definition", "compound_statement",
-                              "namespace_use_declaration", "namespace_use_group"):
+        if current.type == "namespace_definition":
+            namespaced = namespaced or current.child_by_field_name("name") is not None or any(
+                c.type == "namespace_name" for c in current.named_children)
             pending.extend(current.named_children)
+        elif current.type == "namespace_use_declaration":
+            # `use function`/`use const` import no class, and a group's clauses
+            # (`use Foo\{Closure}`) are relative to its prefix.
+            for clause in current.named_children:
+                if clause.type != "namespace_use_clause" or any(
+                        c.type in ("function", "const") for c in clause.children):
+                    continue
+                parts = [c for c in clause.named_children if c.type in ("name", "qualified_name")]
+                if parts and _read_text(parts[0], src).lstrip("\\").lower() == "closure":
+                    names.add(_read_text(parts[-1], src).lower() if len(parts) == 2 else "closure")
+        elif current.type in ("program", "compound_statement"):
+            pending.extend(current.named_children)
+    if not namespaced:
+        names.add("closure")
     return frozenset(names)
 
 
@@ -9618,9 +9632,16 @@ def _php_rebinding_use(value_node, src: bytes) -> str | None:
     if parent is None:
         return None
 
-    def argc(call) -> int:
+    def changes_scope(call, position: int) -> bool:
+        # Is a scope argument given at POSITION? Leaving it out, or passing the
+        # string 'static', keeps the closure's class (an explicit null clears it).
         args = call.child_by_field_name("arguments")
-        return sum(1 for c in args.named_children if c.type == "argument") if args is not None else 0
+        given = [c for c in args.named_children if c.type == "argument"] if args is not None else []
+        if len(given) <= position:
+            return False
+        value = given[position].named_children
+        return not (len(value) == 1 and value[0].type in ("string", "encapsed_string")
+                    and _read_text(value[0], src)[1:-1] == "static")
 
     def discarded(call) -> bool:
         # `bindTo()` and `bind()` return a rebound copy and leave the closure
@@ -9638,7 +9659,7 @@ def _php_rebinding_use(value_node, src: bytes) -> str | None:
         if name == "call":
             return "scope"
         if name == "bindto" and not discarded(parent):
-            return "scope" if argc(parent) >= 2 else "this"
+            return "scope" if changes_scope(parent, 1) else "this"
         return None
     if parent.type != "argument" or parent.parent is None or parent.parent.type != "arguments":
         return None
@@ -9654,9 +9675,9 @@ def _php_rebinding_use(value_node, src: bytes) -> str | None:
     first = next((c for c in parent.parent.named_children if c.type == "argument"), None)
     scope = call.child_by_field_name("scope") if call.type == "scoped_call_expression" else None
     if (name == "bind" and scope is not None and first is not None and first.id == parent.id
-            and _read_text(scope, src).lstrip("\\").lower() in _php_closure_class_names(call, src)
+            and _read_text(scope, src).lower() in _php_closure_class_names(call, src)
             and not discarded(call)):
-        return "scope" if argc(call) >= 3 else "this"
+        return "scope" if changes_scope(call, 2) else "this"
     return None
 
 
@@ -10124,7 +10145,7 @@ def _extract_generic(
     php_closure_counts: dict[str, int] = {}
     # PHP only: the callable each closure is declared in (#6080), and the stack
     # of callables whose bodies are being walked for nested closures.
-    php_closure_scopes: dict[str, dict] = {}
+    php_closure_scopes: dict[str, list[dict]] = {}
     php_callable_stack: list[tuple[str, bool, bool]] = []  # (id, has no `$this`, in a trait)
     pending_listen_edges: list[tuple[str, str, int]] = []
 
@@ -12557,23 +12578,17 @@ def _extract_generic(
                 # it sits in, whether it has a `$this` at all (not when it or the
                 # callable around it is `static`), and how it is rebound.
                 parent_nid, parent_no_this, parent_in_trait = php_callable_stack[-1]
-                scope_record = {
+                # Route closures with the same label share one node, so a node
+                # may hold several closures: each keeps its own record and
+                # lines, and the resolver picks one by the line of each call.
+                php_closure_scopes.setdefault(func_nid, []).append({
                     "parent": parent_nid,
                     "no_this": parent_no_this or any(
                         c.type == "static_modifier" for c in node.children),
                     "in_trait": parent_in_trait,
                     "rebound": _php_closure_rebinding(node, source),
-                }
-                earlier = php_closure_scopes.get(func_nid)
-                if earlier is not None:
-                    # Two closures share one node (route closures with the same
-                    # label). Its calls come from either, so the stronger
-                    # rebinding holds, and a different context resolves nothing.
-                    rank = {None: 0, "this": 1, "scope": 2}
-                    same = all(earlier[k] == scope_record[k] for k in ("parent", "no_this", "in_trait"))
-                    scope_record["rebound"] = "scope" if not same else max(
-                        earlier["rebound"], scope_record["rebound"], key=rank.__getitem__)
-                php_closure_scopes[func_nid] = scope_record
+                    "lines": [node.start_point[0] + 1, node.end_point[0] + 1],
+                })
             if config.ts_module == "tree_sitter_cpp" and (parent_class_nid or "::" in func_name):
                 qualified = _cpp_qualified_name(node, func_name, source)
                 cpp_qualified_names[func_nid] = (
@@ -13021,9 +13036,9 @@ def _extract_generic(
                 if config.ts_module == "tree_sitter_php":
                     # Manually walk the body to find nested closures, passing the 
                     # body node itself so `walk()` visits its children.
-                    if func_nid in php_closure_scopes:
-                        no_this = php_closure_scopes[func_nid]["no_this"]
-                        in_trait = php_closure_scopes[func_nid]["in_trait"]
+                    if func_nid in php_closure_scopes:  # this closure's own record
+                        no_this = php_closure_scopes[func_nid][-1]["no_this"]
+                        in_trait = php_closure_scopes[func_nid][-1]["in_trait"]
                     else:  # a plain function, or a static method, has no `$this`
                         no_this = t != "method_declaration" or any(
                             c.type == "static_modifier" for c in node.children)
@@ -16111,12 +16126,13 @@ def _extract_generic(
                 return [found.get("label"), found.get("source_location"), index]
 
             php_closures = []
-            for closure_nid, scope in php_closure_scopes.items():
-                own, parent = php_node_ref(closure_nid), php_node_ref(scope["parent"])
-                if own and parent:
-                    php_closures.append({"closure": own, "parent": parent,
-                                         "no_this": scope["no_this"], "in_trait": scope["in_trait"],
-                                         "rebound": scope["rebound"]})
+            for closure_nid, records in php_closure_scopes.items():
+                for scope in records:
+                    own, parent = php_node_ref(closure_nid), php_node_ref(scope["parent"])
+                    if own and parent:
+                        php_closures.append({"closure": own, "parent": parent,
+                                             "no_this": scope["no_this"], "in_trait": scope["in_trait"],
+                                             "rebound": scope["rebound"], "lines": scope["lines"]})
             if php_closures:
                 result["php_closure_scopes"] = {"path": str_path, "closures": php_closures}
     if config.ts_module == "tree_sitter_swift":

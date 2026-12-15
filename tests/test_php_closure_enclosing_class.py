@@ -186,6 +186,49 @@ def test_closure_bind_under_an_imported_alias_is_still_a_rebinding(tmp_path: Pat
     assert _calls(tmp_path, {"src/Child.php": child, "src/Base.php": _BASE, "src/Other.php": _OTHER}) == []
 
 
+@pytest.mark.parametrize(("head", "expected"), [
+    # Inside a namespace a bare `Closure` names `App\\Closure`, not PHP's...
+    ("", _BOOT),
+    ("use Foo\\{Closure};\n", _BOOT),
+    ("use function Closure;\n", _BOOT),
+    # ...unless the file imports PHP's own.
+    ("use Closure;\n", []),
+    ("use \\Closure;\n", []),
+])
+def test_bare_closure_inside_a_namespace(tmp_path: Path, head: str, expected: list):
+    child = ("<?php\nnamespace App;\n\n" + head + "\nclass Child extends Base\n{\n"
+             "    public function run(): void { $b = Closure::bind(function () { return parent::boot(); }, null, Other::class); }\n}\n")
+    assert _calls(tmp_path, {"src/Child.php": child, "src/Base.php": _BASE, "src/Other.php": _OTHER}) == expected
+
+
+def test_bare_closure_outside_a_namespace_is_php_closure(tmp_path: Path):
+    child = ("<?php\n\nclass Child extends Base\n{\n"
+             "    public function run(): void { $b = Closure::bind(function () { return parent::boot(); }, null, Other::class); }\n}\n")
+    base = "<?php\n\nclass Base\n{\n    public function boot(): void {}\n}\n"
+    assert _calls(tmp_path, {"src/Child.php": child, "src/Base.php": base}) == []
+
+
+def test_a_group_import_alias_is_not_php_closure(tmp_path: Path):
+    child = ("<?php\nnamespace App;\n\nuse Foo\\{Closure as Z};\n\nclass Child extends Base\n{\n"
+             "    public function run(): void { $b = Z::bind(function () { return parent::boot(); }, null, Other::class); }\n}\n")
+    assert _calls(tmp_path, {"src/Child.php": child, "src/Base.php": _BASE, "src/Other.php": _OTHER}) == _BOOT
+
+
+@pytest.mark.parametrize(("body", "expected"), [
+    # The string 'static' as the scope keeps the class, like leaving it out...
+    ("$b = (function () { return parent::boot(); })->bindTo($other, 'static');", _BOOT),
+    ("$b = \\Closure::bind(fn () => parent::boot(), $other, \"static\");", _BOOT),
+    # ...while `$this` still follows the new object...
+    ("$b = (fn () => $this->boot())->bindTo($other, 'static');", []),
+    # ...and an explicit null clears the class scope.
+    ("$b = (function () { return parent::boot(); })->bindTo($other, null);", []),
+    ("$b = \\Closure::bind(fn () => parent::boot(), $other, null);", []),
+])
+def test_the_scope_argument_of_a_rebinding(tmp_path: Path, body: str, expected: list):
+    child = _child(f"    public function run(): void {{ {body} }}\n")
+    assert _calls(tmp_path, {"src/Child.php": child, "src/Base.php": _BASE, "src/Other.php": _OTHER}) == expected
+
+
 def test_another_class_bind_is_not_a_rebinding(tmp_path: Path):
     # Only `Closure::bind` (or an alias of `Closure`) rebinds; `Binder::bind`
     # is an ordinary static method that may hand the closure back unchanged.
@@ -210,10 +253,17 @@ def test_closures_in_same_line_methods_of_two_classes(tmp_path: Path):
     # its context too, and keep the edge...
     ("    public function a($r): void { $r->get('/x', fn () => $this->boot()); $r->get('/x', fn () => $this->boot()); }\n",
      [("src/Child.php", "GET /x()", "src/Base.php", ".boot()")]),
-    # ...in two methods, which the node cannot tell apart (here one is static and
-    # has no `$this`), they resolve nothing.
+    # ...in two methods, each call takes the context of the closure on its line:
+    # the one in the static method has no `$this`, the other links.
     ("    public static function a($r): void { $r->get('/x', fn () => $this->boot()); }\n"
-     "    public function b($r): void { $r->get('/x', fn () => $this->boot()); }\n", []),
+     "    public function b($r): void { $r->get('/x', fn () => $this->boot()); }\n",
+     [("src/Child.php", "GET /x()", "src/Base.php", ".boot()")]),
+    ("    public function b($r): void { $r->get('/x', fn () => $this->boot()); }\n"
+     "    public static function a($r): void { $r->get('/x', fn () => $this->boot()); }\n",
+     [("src/Child.php", "GET /x()", "src/Base.php", ".boot()")]),
+    # On one line the calls cannot be told apart, and the contexts disagree.
+    ("    public static function a($r): void { $r->get('/x', fn () => $this->boot()); }"
+     " public function b($r): void { $r->get('/x', fn () => $this->boot()); }\n", []),
 ])
 def test_route_closures_sharing_one_node(tmp_path: Path, methods: str, expected: list):
     assert _calls(tmp_path, {"src/Child.php": _child(methods), "src/Base.php": _BASE}) == expected
