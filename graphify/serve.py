@@ -4047,21 +4047,13 @@ def _build_server(graph_path: str):
                 return report_path.read_text(encoding="utf-8")
             return "GRAPH_REPORT.md not found. Run graphify extract first."
         # All other resources need a loaded graph.
-        # If no default graph is loaded yet, attempt to load it (e.g., graph.json
-        # was created after server startup). Fall back to the no-graph message
-        # only if loading still fails.
-        if G is None:
-            try:
-                await _warm_graph(None)
-                _select_graph(None)  # resources read the server's default graph
-            except (FileNotFoundError, RuntimeError):
-                # Corrupt graph.json raises RuntimeError from _load_graph/_read_graph.
-                return "No graph loaded. Run graphify extract to generate graphify-out/graph.json first."
-        if G is None:
-            # Still None after attempting to load (e.g., corrupted graph.json).
+        try:
+            await _warm_graph(None)
+            _select_graph(None)  # resources read the server's default graph
+        except (OSError, RuntimeError):
             return "No graph loaded. Run graphify extract to generate graphify-out/graph.json first."
-        await _warm_graph(None)
-        _select_graph(None)  # resources read the server's default graph
+        if G is None:
+            return "No graph loaded. Run graphify extract to generate graphify-out/graph.json first."
         if uri_str == "graphify://stats":
             return _tool_graph_stats({})
         if uri_str == "graphify://god-nodes":
