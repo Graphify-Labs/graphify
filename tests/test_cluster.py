@@ -2,6 +2,7 @@ import json
 import sys
 import networkx as nx
 from pathlib import Path
+from types import SimpleNamespace
 from graphify.build import build_from_json
 from graphify.cluster import cluster, cohesion_score, remap_communities_to_previous, score_all
 
@@ -633,10 +634,9 @@ def test_topology_hash_undirected_insertion_order_invariant():
     assert h1 == h2, "Undirected insertion order must not affect hash"
 
 
-def test_native_leiden_fallback_applies_ambiguous_scale():
+def test_native_leiden_fallback_applies_ambiguous_scale(monkeypatch):
     """_native_leiden fallback path must apply ambiguous_scale to AMBIGUOUS edges."""
     import graphify.cluster as cl
-    from types import SimpleNamespace
 
     # Force fallback by making _sorted_native_edges return None
     G = nx.Graph()
@@ -645,36 +645,30 @@ def test_native_leiden_fallback_applies_ambiguous_scale():
     G.add_edge("b", "c", weight=1.0, confidence="EXTRACTED")
 
     # Monkeypatch graspologic_native to not be available
-    import sys
-    original_modules = {}
-    for mod in ["graspologic_native", "graspologic.partition"]:
-        if mod in sys.modules:
-            original_modules[mod] = sys.modules[mod]
-        sys.modules[mod] = None
+    monkeypatch.setitem(sys.modules, "graspologic_native", None)
+    monkeypatch.setitem(sys.modules, "graspologic.partition", None)
 
-    try:
-        # Call _native_leiden with ambiguous_scale=0.25
-        # The fallback path should use _effective_weight which applies ambiguous_scale
-        # We can't easily test the native call without the binding, but we can
-        # verify _effective_weight is used by checking the edge list passed to
-        # the native binding. Since we mocked the binding out, we check that
-        # the fallback edge list uses _effective_weight.
-        # Actually, the test for this is in test_partition_passes_canonical_weighted_edges_to_native_leiden
-        # which verifies the primary path. For the fallback, we ensure the
-        # edge list comprehension uses _effective_weight.
-        pass  # Verified by code inspection of the fix
-    finally:
-        # Restore modules
-        for mod, val in original_modules.items():
-            if val is None:
-                del sys.modules[mod]
-            else:
-                sys.modules[mod] = val
+    # Call _native_leiden with ambiguous_scale=0.25
+    # The fallback path should use _effective_weight which applies ambiguous_scale
+    # We capture the edges passed to the native binding by mocking the binding
+    calls = []
+
+    def mock_leiden(*, edges, **kwargs):
+        calls.append(edges)
+        return 0.0, {"a": 1, "b": 1, "c": 1}
+
+    monkeypatch.setitem(sys.modules, "graspologic_native", SimpleNamespace(leiden=mock_leiden))
+
+    # Call _native_leiden with the fallback path
+    cl._native_leiden(G, 1.0, ambiguous_scale=0.25)
+
+    # Verify the fallback path uses _effective_weight (which applies ambiguous_scale)
+    # AMBIGUOUS edge weight should be scaled: 1.0 * 0.25 = 0.25
+    assert calls == [[("a", "b", 0.25), ("b", "c", 1.0)]], f"Expected scaled weights, got {calls}"
 
 
-def test_ambiguous_scale_env_validation():
+def test_ambiguous_scale_env_validation(monkeypatch):
     """GRAPHIFY_AMBIGUOUS_SCALE must reject NaN, inf, and negative values."""
-    import os
     from graphify.cluster import cluster
 
     G = nx.Graph()
@@ -682,28 +676,25 @@ def test_ambiguous_scale_env_validation():
     G.add_edge("b", "c", weight=1.0, confidence="EXTRACTED")
 
     # Test NaN
-    os.environ["GRAPHIFY_AMBIGUOUS_SCALE"] = "nan"
+    monkeypatch.setenv("GRAPHIFY_AMBIGUOUS_SCALE", "nan")
     communities = cluster(G, ambiguous_scale=0.5)
     # Should fall back to default 0.5, not crash
     assert sum(len(v) for v in communities.values()) == G.number_of_nodes()
 
     # Test inf
-    os.environ["GRAPHIFY_AMBIGUOUS_SCALE"] = "inf"
+    monkeypatch.setenv("GRAPHIFY_AMBIGUOUS_SCALE", "inf")
     communities = cluster(G, ambiguous_scale=0.5)
     assert sum(len(v) for v in communities.values()) == G.number_of_nodes()
 
     # Test negative
-    os.environ["GRAPHIFY_AMBIGUOUS_SCALE"] = "-1.0"
+    monkeypatch.setenv("GRAPHIFY_AMBIGUOUS_SCALE", "-1.0")
     communities = cluster(G, ambiguous_scale=0.5)
     assert sum(len(v) for v in communities.values()) == G.number_of_nodes()
 
     # Valid value should work
-    os.environ["GRAPHIFY_AMBIGUOUS_SCALE"] = "0.25"
+    monkeypatch.setenv("GRAPHIFY_AMBIGUOUS_SCALE", "0.25")
     communities = cluster(G, ambiguous_scale=0.5)
     assert sum(len(v) for v in communities.values()) == G.number_of_nodes()
-
-    # Clean up
-    del os.environ["GRAPHIFY_AMBIGUOUS_SCALE"]
 
 
 def test_exclude_hubs_percentile_clamped():
