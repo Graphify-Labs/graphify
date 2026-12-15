@@ -434,6 +434,15 @@ class TestDetectDefaultBranch:
         ):
             assert _detect_default_branch() == "trunk"
 
+    def test_gh_returns_null_default_branch_ref(self):
+        """gh returns data but defaultBranchRef is null (#6012)."""
+        mock_result = MagicMock()
+        mock_result.returncode = 0
+        mock_result.stdout = "refs/remotes/origin/develop\n"
+        with patch("graphify.prs._gh", return_value={"defaultBranchRef": None}), \
+             patch("graphify.prs.subprocess.run", return_value=mock_result):
+            assert _detect_default_branch() == "develop"
+
     def test_git_timeout_returns_main(self):
         with patch("graphify.prs._gh", return_value=None), patch(
             "graphify.prs.subprocess.run",
