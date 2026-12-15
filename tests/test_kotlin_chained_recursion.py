@@ -26,7 +26,13 @@ class Router {{
     assert not any(e["source"] == e["target"] for e in calls)
 
 
-@pytest.mark.parametrize("factory", ["current(): Router = this", "current() = this"])
+@pytest.mark.parametrize("factory", [
+    "current(): Router = this",
+    "current() = this",
+    "current() = (this)",
+    "current() = this@Router",
+    "current() = ((/* owner */ this@Router))",
+])
 @pytest.mark.parametrize("extra", ["", "class Other {\n    fun current() = this\n}\n"])
 def test_recursion_through_the_current_instance_is_preserved(tmp_path, factory, extra):
     router = tmp_path / "Router.kt"
@@ -45,6 +51,26 @@ class Router {{
     recursive = {labels[e["source"]] for e in result["edges"]
                  if e["relation"] == "calls" and e["source"] == e["target"]}
     assert recursive == {".countdown()", ".explicit()", ".retry()", ".again()", ".wrapped()"}
+
+
+@pytest.mark.parametrize("factory", ["current() = (this@Outer)", "Outer.current() = (this)"])
+def test_other_receivers_do_not_prove_recursion(tmp_path, factory):
+    provider = tmp_path / "Provider.kt"
+    provider.write_text("package demo\nopen class Provider {\n    fun value(): Int = 1\n}\n")
+    router = tmp_path / "Router.kt"
+    router.write_text(f"""package demo
+class Outer : Provider() {{
+    inner class Router {{
+        fun {factory}
+        fun value(): Int = current().value()
+    }}
+}}
+""")
+    result = extract([provider, router], cache_root=tmp_path, parallel=False)
+    labels = {n["id"]: n["label"] for n in result["nodes"]}
+    calls = [e for e in result["edges"] if e["relation"] == "calls"]
+    assert any(labels[e["source"]] == ".value()" and labels[e["target"]] == ".current()" for e in calls)
+    assert not any(e["source"] == e["target"] for e in calls)
 
 
 def test_overloaded_factory_does_not_prove_recursion(tmp_path):

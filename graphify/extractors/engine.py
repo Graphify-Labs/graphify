@@ -8707,15 +8707,23 @@ def _kotlin_receiver_call_name(call, source: bytes) -> str | None:
     return ""
 
 
-def _kotlin_returns_this(body) -> bool:
-    """A member declared as fun current() = this returns its owner, except inside an extension."""
+def _kotlin_returns_this(body, owner_name: str, source: bytes) -> bool:
+    """Recognize an inferred expression body returning the declaring instance."""
     if body.type != "function_body" or body.parent is None:
         return False
     parts = [c for c in body.children if not c.is_extra]
-    if len(parts) != 2 or parts[0].type != "=" or parts[1].type != "this_expression":
+    if len(parts) != 2 or parts[0].type != "=" or parts[1].has_error:
         return False
+    expr = parts[1]
+    while expr.type == "parenthesized_expression":
+        inner = [c for c in expr.named_children if not c.is_extra]
+        if len(inner) != 1:
+            return False
+        expr = inner[0]
+    # A label can name an outer instance, and an extension's plain this is its receiver.
     decl = body.parent
-    return (not parts[1].named_children and not any(c.type == "." for c in decl.children)
+    return (expr.type == "this_expression" and _read_text(expr, source) in ("this", f"this@{owner_name}")
+            and not any(c.type == "." for c in decl.children)
             and _kotlin_function_return_type_node(decl) is None)
 
 
@@ -13420,8 +13428,9 @@ def _extract_generic(
             elif e.get("context") == "return_type":
                 kotlin_return_types[e["source"]] = e["target"]
         for method, body in function_bodies:
-            if method in kotlin_method_owner and _kotlin_returns_this(body):
-                kotlin_return_types[method] = kotlin_method_owner[method]
+            owner = kotlin_method_owner.get(method)
+            if owner and _kotlin_returns_this(body, kotlin_labels.get(owner, ""), source):
+                kotlin_return_types[method] = owner
         for owner in {owner for owner, _ in kotlin_methods_by_owner}:
             kotlin_types_by_label.setdefault(kotlin_labels.get(owner, ""), []).append(owner)
         for n in nodes:
