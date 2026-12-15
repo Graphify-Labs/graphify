@@ -589,24 +589,79 @@ def _added_import_partners(
     return [corpus[key] for key in sorted(partners)]
 
 
-# Go declarations a file in the same package can name without an import:
-# `type T`, each line of a `type (...)` group, and `func F` / `func (r R) M`.
-# Over-matching (a name in a comment, say) only widens the re-extraction.
-_GO_TYPE_RE = re.compile(r"^type[ \t]+([A-Za-z_]\w*)", re.M)
-_GO_TYPE_GROUP_RE = re.compile(r"^type[ \t]*\(([\s\S]*?)^\)", re.M)
-_GO_GROUP_NAME_RE = re.compile(r"^[ \t]+([A-Za-z_]\w*)", re.M)
-_GO_FUNC_RE = re.compile(r"^func[ \t]*(?:\([^)]*\)[ \t]*)?([A-Za-z_]\w*)", re.M)
-_GO_LABEL_RE = re.compile(r"^\.?([A-Za-z_]\w*)")
+# Comments and string/rune literals, blanked before the Go declarations scan so
+# a `type T` inside one is not taken for a declaration. Newlines are kept.
+_GO_SKIP_RE = re.compile(
+    r"//[^\n]*|/\*[\s\S]*?\*/|\"(?:\\.|[^\"\\\n])*\"|`[^`]*`|'(?:\\.|[^'\\\n])*'"
+)
+# A Go identifier starts with a Unicode letter or `_` (not a digit).
+_GO_TOKEN_RE = re.compile(r"[^\W\d]\w*|[{}()\[\];\n]")
+_GO_LABEL_RE = re.compile(r"^\.?([^\W\d]\w*)")
 
 
 def _go_declared_names(path: str) -> "set[str]":
+    """Top-level names a Go file declares that its package can use unimported.
+
+    `type T`, each spec of a `type ( ... )` group, `func F` and `func (r R) M`,
+    at any indentation. Struct fields and interface methods (inside braces),
+    and anything in a comment or literal, are not declarations.
+    """
     try:
         text = Path(path).read_text(encoding="utf-8", errors="replace")
     except OSError:
         return set()
-    names = set(_GO_TYPE_RE.findall(text)) | set(_GO_FUNC_RE.findall(text))
-    for group in _GO_TYPE_GROUP_RE.findall(text):
-        names.update(_GO_GROUP_NAME_RE.findall(group))
+    text = _GO_SKIP_RE.sub(lambda m: "\n" * m.group(0).count("\n") or " ", text)
+    tokens = _GO_TOKEN_RE.findall(text)
+    names: set[str] = set()
+    braces = 0  # { } nesting
+    parens = 0  # ( ) and [ ] nesting
+    group = None  # paren depth inside an open `type ( ... )` group
+    spec_start = False  # next identifier in the group starts a spec
+    i = 0
+    while i < len(tokens):
+        tok = tokens[i]
+        if tok == "{":
+            braces += 1
+        elif tok == "}":
+            braces = max(braces - 1, 0)
+        elif tok in "([":
+            parens += 1
+        elif tok in ")]":
+            parens = max(parens - 1, 0)
+            if group is not None and parens < group:
+                group = None
+        if braces:
+            i += 1
+            continue
+        if group is not None:
+            if tok in ("\n", ";") or (tok == "(" and parens == group):
+                spec_start = parens == group
+            elif spec_start and tok not in "()[]":
+                names.add(tok)
+                spec_start = False
+            i += 1
+            continue
+        if parens == 0 and tok in ("type", "func") and (i == 0 or tokens[i - 1] in ("\n", ";")):
+            j = i + 1
+            while j < len(tokens) and tokens[j] == "\n":
+                j += 1
+            if tok == "type" and j < len(tokens) and tokens[j] == "(":
+                parens += 1
+                group, spec_start = parens, True
+                i = j + 1
+                continue
+            if tok == "func" and j < len(tokens) and tokens[j] == "(":
+                depth = 0  # skip the receiver `(r *R)`
+                while j < len(tokens):
+                    depth += {"(": 1, ")": -1}.get(tokens[j], 0)
+                    j += 1
+                    if depth == 0:
+                        break
+            if j < len(tokens) and tokens[j] not in "{}()[];\n":
+                names.add(tokens[j])
+            i = j
+            continue
+        i += 1
     return names
 
 
@@ -618,6 +673,7 @@ def _go_package_partners(
     stored_edges: list[dict],
     identity: "Callable[[str], str | None]",
     exclude: "set[Path]",
+    already: "list[Path] | None" = None,
 ) -> list[Path]:
     """Unchanged Go files whose same-package reference a changed file moves.
 
@@ -651,6 +707,8 @@ def _go_package_partners(
     if not have and not gone:
         return []
     dirs = {str(Path(key).parent) for key in have | gone}
+    # Files the run already re-extracts need no widening of their own.
+    skip = have | {key for p in already or () if (key := identity(str(p)))}
 
     corpus: dict[str, Path] = {}
     for path in code_files:
@@ -658,7 +716,7 @@ def _go_package_partners(
         if absolute in exclude or not absolute.is_file():
             continue
         key = identity(str(absolute))
-        if key and _is_go(key) and key not in have and str(Path(key).parent) in dirs:
+        if key and _is_go(key) and key not in skip and str(Path(key).parent) in dirs:
             corpus[key] = absolute
     if not corpus:
         return []
@@ -681,7 +739,10 @@ def _go_package_partners(
         if source in gone:
             dropped.add(nid)
         elif source in declared:
-            match = _GO_LABEL_RE.match(str(node.get("label") or ""))
+            label = str(node.get("label") or "")
+            if label == Path(source).name:
+                continue  # the file node itself, not a declaration
+            match = _GO_LABEL_RE.match(label)
             if match and match.group(1) not in declared[source]:
                 dropped.add(nid)
     if not placeholders and not dropped:
@@ -1027,8 +1088,11 @@ def _incremental_partners(
         widened, code_files, nodes, edges, identity, exclude,
     )
     widened = widened + added_importers
+    # Only the changed files: an importer the chain widened has the same
+    # declarations as last time, so it neither declares nor drops a name.
     go_package = _go_package_partners(
-        widened, deleted, code_files, nodes, edges, identity, exclude,
+        targets, deleted, code_files, nodes, edges, identity, exclude,
+        already=widened,
     )
     widened = widened + go_package
     shadowed = _js_shadowed_importers(

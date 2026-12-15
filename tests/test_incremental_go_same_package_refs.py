@@ -92,6 +92,14 @@ _CASES: "dict[str, tuple[dict[str, str], dict[str, str | None]]]" = {
     "delete-declaring-file": ({"go.mod": _GO_MOD, "a.go": _BASE, "b.go": _EMBED}, {"a.go": None}),
     "edit-drops-type": ({"go.mod": _GO_MOD, "a.go": _OTHER + "\ntype Base struct{}\n", "b.go": _FIELD},
                         {"a.go": _OTHER}),
+    "edit-drops-type-keeps-commented-copy": (
+        {"go.mod": _GO_MOD, "a.go": _OTHER + "\ntype Base struct{}\n", "b.go": _EMBED},
+        {"a.go": _OTHER + "\n/*\ntype Base struct{}\n*/\n"},
+    ),
+    "add-unicode-type": (
+        {"go.mod": _GO_MOD, "b.go": "package ex\n\ntype Child struct {\n\t\u00c4rger\n}\n"},
+        {"a.go": "package ex\n\ntype \u00c4rger struct{}\n"},
+    ),
     "move-type-between-files": ({"go.mod": _GO_MOD, "a.go": _BASE, "c.go": _OTHER, "b.go": _EMBED},
                                 {"a.go": None, "c.go": _OTHER + "\n" + _BASE.split("\n", 2)[2]}),
 }
@@ -172,3 +180,52 @@ def test_other_directory_and_non_go_files_are_not_widened(tmp_path: Path) -> Non
         "links": [dict(_STORED["links"][0], source_file="q/b.go")],
     }
     assert _partners(tmp_path, files, stored, ["a.go"]) == []
+
+
+@pytest.mark.parametrize(("source", "expected"), [
+    ("type Base struct{}\n\nfunc (b *Base) Hello() int { return 1 }\nfunc F[T any](x T) {}\n",
+     {"Base", "Hello", "F"}),
+    # Struct fields inside a type group are not declarations.
+    ("type (\n\tBase struct {\n\t\tOther int\n\t}\n\tG[T any] struct{}\n\tA = int; B int\n)\n",
+     {"Base", "G", "A", "B"}),
+    ("type I interface {\n\tM()\n}\n", {"I"}),
+    # Comments and literals hide nothing and declare nothing.
+    ("/*\ntype Base struct{}\n*/\nfunc f() {}\n", {"f"}),
+    ("// type Base int\nvar s = \"\\ntype Str int\"\nvar r = `\ntype Raw int\n`\nfunc f() {}\n", {"f"}),
+    ("type \u00c4rger struct{}\nfunc \u00f1() {}\n", {"\u00c4rger", "\u00f1"}),
+    ("  type Base struct{}\n\tfunc Run() {}\n", {"Base", "Run"}),
+    # A function literal and a type local to a function are not package-level.
+    ("var h = func() int { type Local int; return 1 }\n", set()),
+])
+def test_go_declared_names(tmp_path: Path, source: str, expected: "set[str]") -> None:
+    from graphify.watch import _go_declared_names
+
+    path = tmp_path / "a.go"
+    path.write_text("package ex\n\n" + source, encoding="utf-8")
+    assert _go_declared_names(str(path)) == expected
+
+
+def test_file_node_does_not_count_as_a_dropped_declaration(tmp_path: Path) -> None:
+    stored = {
+        "nodes": [*_STORED["nodes"], {"id": "a", "label": "a.go", "source_file": "a.go"}],
+        "links": [{"source": "proj_child", "target": "a", "relation": "references",
+                   "confidence": "EXTRACTED", "source_file": "b.go", "_origin": "ast"}],
+    }
+    files = {"a.go": _BASE + "// edited\n", "b.go": _EMBED}
+    assert _partners(tmp_path, files, stored, ["a.go"]) == []
+
+
+def test_unchanged_importer_in_the_run_is_not_a_changed_file(tmp_path: Path) -> None:
+    from graphify.watch import _go_package_partners
+
+    # c.go is re-extracted by another pass but did not change: it must not be
+    # read as declaring or dropping anything, nor be widened again.
+    files = {"a.go": _BASE + "// edited\n", "b.go": _EMBED, "c.go": _OTHER}
+    _apply(tmp_path, files)
+    found = _go_package_partners(
+        [tmp_path / "a.go"], set(), [tmp_path / rel for rel in files],
+        _STORED["nodes"], _STORED["links"],
+        lambda sf: os.path.abspath(sf) if os.path.isabs(sf) else str(tmp_path / sf),
+        set(), already=[tmp_path / "a.go", tmp_path / "c.go"],
+    )
+    assert found == []
