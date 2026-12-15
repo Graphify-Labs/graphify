@@ -48,31 +48,42 @@ def _topology_hash(
     partition: the node set, the weighted + confidence-tagged edge set, and the
     clustering parameters.
 
-    Node and edge contributions are folded in by XORing each element's SHA-256,
-    so the result is independent of NetworkX's (hash-seed-dependent) iteration
-    order without paying for a global sort of nodes or edges - the whole point is
-    to be dramatically cheaper than the community detection it guards. Edge
-    endpoints are canonicalised as an unordered pair so the (A,B)/(B,A)
-    adjacency-order flip #1667 describes does not change the hash.
-
+    Node and edge contributions are folded in by 128-bit modular addition
+    of each element's SHA-256, so the result is independent of NetworkX's
+    (hash-seed-dependent) iteration order without paying for a global sort
+    of nodes or edges - the whole point is to be dramatically cheaper than
+    the community detection it guards. For undirected graphs, edge endpoints
+    are canonicalised as an unordered pair; for directed graphs the orientation
+    is preserved so reciprocal edges (A,B) and (B,A) contribute separately.
     Raw ``weight`` and ``confidence`` are hashed (not the post-scaling effective
     weight) together with ``ambiguous_scale``; since the reweight in cluster() is
     a deterministic function of exactly those, equal inputs here mean an
     identical effective graph, hence an identical partition.
+
+    -0.0 is normalised to 0.0 before hashing so weight sign variations don't
+    produce spurious topology changes.
     """
+    MOD = (1 << 128) - 1  # 128-bit modular addition, no cancellation
     acc_nodes = 0
     for n in G.nodes():
         d = hashlib.sha256(b"n\x00" + str(n).encode("utf-8", "replace")).digest()
-        acc_nodes ^= int.from_bytes(d, "big")
+        acc_nodes = (acc_nodes + int.from_bytes(d, "big")) & MOD
     acc_edges = 0
     for u, v, attrs in G.edges(data=True):
-        a, b = sorted((str(u), str(v)))
-        w = repr(_safe_edge_weight(attrs.get("weight", 1.0)))
+        # Preserve orientation for directed graphs; canonicalise for undirected.
+        if G.is_directed():
+            a, b = str(u), str(v)
+        else:
+            a, b = sorted((str(u), str(v)))
+        w_raw = _safe_edge_weight(attrs.get("weight", 1.0))
+        # Normalise -0.0 to 0.0 before repr so the topology hash doesn't
+        # change on a weight sign that has no effect on partitioning.
+        w = repr(0.0 if w_raw == 0.0 else w_raw)
         c = str(attrs.get("confidence", ""))
         payload = ("e\x00" + a + "\x01" + b + "\x01" + w + "\x01" + c).encode(
             "utf-8", "replace"
         )
-        acc_edges ^= int.from_bytes(hashlib.sha256(payload).digest(), "big")
+        acc_edges = (acc_edges + int.from_bytes(hashlib.sha256(payload).digest(), "big")) & MOD
     h = hashlib.sha256()
     h.update(
         repr(
@@ -107,7 +118,15 @@ def _load_cached_partition(
     if not isinstance(comms, dict):
         return None
     try:
-        return {int(cid): list(nodes) for cid, nodes in comms.items()}
+        result: dict[int, list[str]] = {}
+        for cid, nodes in comms.items():
+            # Guard against corrupted cache entries where `nodes` is a string
+            # (e.g., "abc") instead of a list. `list("abc")` would produce
+            # ["a", "b", "c"], silently corrupting the partition. Require list.
+            if not isinstance(nodes, list):
+                return None
+            result[int(cid)] = [str(n) for n in nodes]
+        return result
     except (TypeError, ValueError):
         return None
 
@@ -245,7 +264,7 @@ def _native_leiden(
             id_to_node[key] = node
 
         edges = [
-            (str(u), str(v), _safe_edge_weight(attrs.get("weight", 1.0)))
+            (str(u), str(v), _effective_weight(attrs, ambiguous_scale))
             for u, v, attrs in G.edges(data=True)
         ]
 
@@ -584,7 +603,9 @@ def cluster(
     env_scale = os.environ.get("GRAPHIFY_AMBIGUOUS_SCALE")
     if env_scale is not None:
         try:
-            ambiguous_scale = float(env_scale)
+            val = float(env_scale)
+            if math.isfinite(val) and val >= 0.0:
+                ambiguous_scale = val
         except ValueError:
             pass
 
@@ -615,7 +636,9 @@ def cluster(
     if exclude_hubs_percentile is not None:
         degrees = sorted(d for _, d in G.degree())
         if degrees:
-            idx = max(0, int(len(degrees) * exclude_hubs_percentile / 100) - 1)
+            # Clamp percentile to valid range [0, 100] before computing index.
+            pct = max(0.0, min(100.0, exclude_hubs_percentile))
+            idx = max(0, min(len(degrees) - 1, int(len(degrees) * pct / 100) - 1))
             threshold = degrees[idx]
             hub_nodes = {n for n, d in G.degree() if d > threshold}
 
