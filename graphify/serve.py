@@ -82,7 +82,7 @@ def _read_graph(graph_path: str) -> nx.Graph:
     except Exception:
         pass
     G = json_graph.node_link_graph(
-        dict(data, nodes=consumed(data["nodes"]), links=consumed(data["links"])), edges="links",
+        dict(data, nodes=consumed(data["nodes"]), links=consumed(data["links"])), link="links",
     )
     G.graph["_logical_directed"] = _logical_directed
     # node_link_graph drops top-level keys other than data["graph"], so the
@@ -4037,6 +4037,10 @@ def _build_server(graph_path: str):
         ]
 
     async def read_resource(uri: AnyUrl) -> str:
+        # If no default graph is loaded, return a clear message instead of
+        # crashing with AttributeError when trying to access G/communities.
+        if G is None:
+            return "No graph loaded. Run graphify extract first, or use project_path parameter with tools."
         await _warm_graph(None)
         _select_graph(None)  # resources read the server's default graph
         uri_str = str(uri)

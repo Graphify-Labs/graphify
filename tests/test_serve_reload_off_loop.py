@@ -122,3 +122,68 @@ def test_project_call_during_default_reload_answers_its_own_graph(tmp_path, monk
     assert "Nodes: 1" in out[0], out
     assert "Nodes: 3" in out[1], out
     assert took[1] < DELAY / 2, took
+
+
+def _server_no_graph(tmp_path, monkeypatch):
+    """Build an MCP server with no default graph.json (G is None)."""
+    # Don't create graph.json - the server should start with G=None
+    server = serve_mod._build_server(str(tmp_path / "graph.json"))
+    return server
+
+
+def test_read_resource_no_graph_surprises(tmp_path, monkeypatch):
+    """graphify://surprises returns a clear message when no graph is loaded,
+    instead of raising AttributeError."""
+    server = _server_no_graph(tmp_path, monkeypatch)
+    result = anyio.run(_send, server, *_read_params("graphify://surprises"))
+    assert "No graph loaded" in result
+
+
+def test_read_resource_no_graph_audit(tmp_path, monkeypatch):
+    """graphify://audit returns a clear message when no graph is loaded,
+    instead of raising AttributeError."""
+    server = _server_no_graph(tmp_path, monkeypatch)
+    result = anyio.run(_send, server, *_read_params("graphify://audit"))
+    assert "No graph loaded" in result
+
+
+def test_read_resource_no_graph_stats(tmp_path, monkeypatch):
+    """graphify://stats returns a clear message when no graph is loaded."""
+    server = _server_no_graph(tmp_path, monkeypatch)
+    result = anyio.run(_send, server, *_read_params("graphify://stats"))
+    assert "No graph loaded" in result
+
+
+def test_read_resource_no_graph_god_nodes(tmp_path, monkeypatch):
+    """graphify://god-nodes returns a clear message when no graph is loaded."""
+    server = _server_no_graph(tmp_path, monkeypatch)
+    result = anyio.run(_send, server, *_read_params("graphify://god-nodes"))
+    assert "No graph loaded" in result
+
+
+def test_read_resource_no_graph_questions(tmp_path, monkeypatch):
+    """graphify://questions returns a clear message when no graph is loaded."""
+    server = _server_no_graph(tmp_path, monkeypatch)
+    result = anyio.run(_send, server, *_read_params("graphify://questions"))
+    assert "No graph loaded" in result
+
+
+def test_read_resource_with_graph_works(tmp_path, monkeypatch):
+    """When a valid graph IS loaded, all resources return their normal results."""
+    server = _server(tmp_path, monkeypatch)
+
+    surprises = anyio.run(_send, server, *_read_params("graphify://surprises"))
+    assert "No graph loaded" not in surprises
+    assert "Surprising cross-community connections" in surprises or "No surprising connections" in surprises
+
+    audit = anyio.run(_send, server, *_read_params("graphify://audit"))
+    assert "No graph loaded" not in audit
+    assert "Total edges" in audit
+
+    stats = anyio.run(_send, server, *_read_params("graphify://stats"))
+    assert "No graph loaded" not in stats
+    assert "Nodes:" in stats
+
+    god_nodes = anyio.run(_send, server, *_read_params("graphify://god-nodes"))
+    assert "No graph loaded" not in god_nodes
+    assert "God nodes" in god_nodes

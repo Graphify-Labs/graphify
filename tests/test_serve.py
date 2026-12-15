@@ -738,7 +738,7 @@ def test_query_graph_text_heuristic_context_filter_changes_traversal():
 
 def test_load_graph_roundtrip(tmp_path):
     G = _make_graph()
-    data = json_graph.node_link_data(G, edges="links")
+    data = json_graph.node_link_data(G, link="links")
     p = tmp_path / "graph.json"
     p.write_text(json.dumps(data))
     G2 = _load_graph(str(p))
@@ -781,7 +781,7 @@ def test_load_graph_generic_value_error_message_unchanged(tmp_path, capsys):
 def test_load_graph_rejects_oversized_file(monkeypatch, tmp_path, capsys):
     # #F4: oversized graph.json must fail fast (SystemExit) with a clear error.
     G = _make_graph()
-    data = json_graph.node_link_data(G, edges="links")
+    data = json_graph.node_link_data(G, link="links")
     p = tmp_path / "graph.json"
     p.write_text(json.dumps(data))
     monkeypatch.setattr("graphify.security._MAX_GRAPH_FILE_BYTES", 16)
@@ -795,7 +795,7 @@ def test_load_graph_rejects_oversized_file(monkeypatch, tmp_path, capsys):
 def test_load_graph_accepts_under_cap(monkeypatch, tmp_path):
     # Verifies the cap path does not regress the normal load.
     G = _make_graph()
-    data = json_graph.node_link_data(G, edges="links")
+    data = json_graph.node_link_data(G, link="links")
     p = tmp_path / "graph.json"
     p.write_text(json.dumps(data))
     # Cap well above the actual file size — load proceeds.
@@ -811,7 +811,7 @@ def _write_graph(path, nodes: list[str]) -> None:
     G = nx.DiGraph()
     for n in nodes:
         G.add_node(n, label=n, community=0)
-    data = json_graph.node_link_data(G, edges="links")
+    data = json_graph.node_link_data(G, link="links")
     path.write_text(json.dumps(data), encoding="utf-8")
 
 
