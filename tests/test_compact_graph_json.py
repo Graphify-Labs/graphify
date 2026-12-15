@@ -161,6 +161,92 @@ def test_prune_output_is_one_line(tmp_path):
     assert [n["id"] for n in pruned["nodes"]] == ["keep"]
 
 
+def test_prune_filters_nested_hyperedges(tmp_path):
+    """#5937: the prune must scrub graph.hyperedges (the slot loaders read),
+    not only the top-level list, and surviving hyperedges must not keep
+    members whose nodes were just removed."""
+    from graphify.cli import _prune_graph_json_sources
+
+    graph = tmp_path / "graph.json"
+    data = _graph_file(graph, ["keep", "drop"])
+    data["nodes"][0]["source_file"] = "keep.py"
+    data["nodes"][1]["source_file"] = "gone.py"
+    hyper = [
+        {"id": "owned_by_gone", "label": "x", "nodes": ["keep"], "source_file": "gone.py"},
+        {"id": "owned_by_keep", "label": "k", "nodes": ["drop", "keep"], "source_file": "keep.py"},
+    ]
+    data["hyperedges"] = [dict(h) for h in hyper]
+    data["graph"]["hyperedges"] = [dict(h) for h in hyper]
+    graph.write_text(json.dumps(data), encoding="utf-8")
+
+    assert _prune_graph_json_sources(graph, ["gone.py"]) == 1
+
+    pruned = json.loads(graph.read_text(encoding="utf-8"))
+    for slot in (pruned["hyperedges"], pruned["graph"]["hyperedges"]):
+        assert [h["id"] for h in slot] == ["owned_by_keep"]
+        assert slot[0]["nodes"] == ["keep"]
+
+
+def test_prune_drops_hyperedge_when_no_member_survives(tmp_path):
+    """#5937: a kept hyperedge whose members were all pruned is dropped
+    (single-member hyperedges are legal, so only empty ones drop)."""
+    from graphify.cli import _prune_graph_json_sources
+
+    graph = tmp_path / "graph.json"
+    data = _graph_file(graph, ["keep", "drop"])
+    data["nodes"][0]["source_file"] = "keep.py"
+    data["nodes"][1]["source_file"] = "gone.py"
+    data["hyperedges"] = [
+        {"id": "empty_after", "label": "e", "nodes": ["drop"], "source_file": "keep.py"},
+    ]
+    graph.write_text(json.dumps(data), encoding="utf-8")
+
+    assert _prune_graph_json_sources(graph, ["gone.py"]) == 1
+
+    pruned = json.loads(graph.read_text(encoding="utf-8"))
+    assert pruned["hyperedges"] == []
+
+
+def test_prune_tolerates_malformed_hyperedge_member(tmp_path):
+    """Review finding on #5937's fix: a non-hashable member (list/dict) in
+    hyperedge.nodes must not abort pruning with TypeError; it is dropped,
+    mirroring build_merge's member validation."""
+    from graphify.cli import _prune_graph_json_sources
+
+    graph = tmp_path / "graph.json"
+    data = _graph_file(graph, ["keep", "drop"])
+    data["nodes"][0]["source_file"] = "keep.py"
+    data["nodes"][1]["source_file"] = "gone.py"
+    data["hyperedges"] = [
+        {"id": "kept", "label": "k", "nodes": [["malformed"], "drop", "keep"], "source_file": "keep.py"},
+    ]
+    graph.write_text(json.dumps(data), encoding="utf-8")
+
+    assert _prune_graph_json_sources(graph, ["gone.py"]) == 1
+
+    pruned = json.loads(graph.read_text(encoding="utf-8"))
+    assert pruned["hyperedges"][0]["nodes"] == ["keep"]
+
+
+def test_prune_writes_nested_only_change(tmp_path):
+    """#5937: the no-change guard must not skip the write when only the
+    nested hyperedge slot changes (no nodes/edges/top-level changes)."""
+    from graphify.cli import _prune_graph_json_sources
+
+    graph = tmp_path / "graph.json"
+    data = _graph_file(graph, ["keep"])
+    data["nodes"][0]["source_file"] = "keep.py"
+    data["graph"]["hyperedges"] = [
+        {"id": "stale", "label": "s", "nodes": ["keep"], "source_file": "gone.py"},
+    ]
+    graph.write_text(json.dumps(data), encoding="utf-8")
+
+    assert _prune_graph_json_sources(graph, ["gone.py"]) == 0
+
+    pruned = json.loads(graph.read_text(encoding="utf-8"))
+    assert pruned["graph"]["hyperedges"] == []
+
+
 def test_extract_no_cluster_output_is_one_line(tmp_path):
     (tmp_path / "corpus").mkdir()
     corpus = _corpus(tmp_path / "corpus")
@@ -185,3 +271,29 @@ def test_global_graph_output_is_one_line(tmp_path, monkeypatch):
 
     data = _assert_one_line(tmp_path / "global-graph.json")
     assert {n["id"] for n in data["nodes"]} == {"r::a", "r::b"}
+
+
+def test_prune_filters_legacy_hyperedge_member_fields(tmp_path):
+    """Review finding on #5937's fix: hyperedges whose membership lives in
+    the legacy `members` or `node_ids` fields must be filtered too, not
+    only `nodes`, or the saved graph keeps references to removed nodes."""
+    from graphify.cli import _prune_graph_json_sources
+
+    for field in ("members", "node_ids"):
+        graph = tmp_path / f"graph_{field}.json"
+        data = _graph_file(graph, ["keep", "drop"])
+        data["nodes"][0]["source_file"] = "keep.py"
+        data["nodes"][1]["source_file"] = "gone.py"
+        data["hyperedges"] = [
+            {"id": "legacy", "label": "l", field: ["drop", "keep"],
+             "source_file": "keep.py"},
+            {"id": "legacy_empty", "label": "e", field: ["drop"],
+             "source_file": "keep.py"},
+        ]
+        graph.write_text(json.dumps(data), encoding="utf-8")
+
+        assert _prune_graph_json_sources(graph, ["gone.py"]) == 1
+
+        pruned = json.loads(graph.read_text(encoding="utf-8"))
+        assert [h["id"] for h in pruned["hyperedges"]] == ["legacy"]
+        assert pruned["hyperedges"][0][field] == ["keep"]
