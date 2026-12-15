@@ -1,6 +1,6 @@
 import pytest
 
-from graphify.extract import _get_extractor, extract, extract_c, extract_cpp
+from graphify.extract import _get_extractor, extract, extract_c, extract_cpp, extract_objc
 
 
 @pytest.mark.parametrize("macro", ["NS_ENUM", "NS_OPTIONS", "NS_CLOSED_ENUM"])
@@ -34,6 +34,15 @@ def test_c_header_stays_c(tmp_path, text):
     header = tmp_path / "Api.h"
     header.write_text(text + "\nint api(void);\n")
     assert _get_extractor(header) is extract_c
+
+
+@pytest.mark.parametrize("intro", [b"// The class uses a template\n", b"#pragma once\r"])
+def test_comment_and_directive_do_not_hide_enum(tmp_path, intro):
+    header = tmp_path / "State.h"
+    header.write_bytes(intro + b"typedef NS_ENUM(int, State) { Open };\r")
+    assert _get_extractor(header) is extract_objc
+    result = extract([header], cache_root=tmp_path, parallel=False)
+    assert any(e["relation"] == "case_of" and e["source_location"] == "L2" for e in result["edges"])
 
 
 def test_cpp_header_keeps_its_class(tmp_path):
