@@ -275,7 +275,7 @@ def _go_receiver_type_table(
                 for name_node in names:
                     name = _read_text(name_node, source)
                     table.setdefault(name, inferred.get(name))
-        elif t == "range_clause" and any(c.type == ":=" for c in n.children):
+        elif t in ("range_clause", "receive_statement") and any(c.type == ":=" for c in n.children):
             left = n.child_by_field_name("left")
             for name_node in left.named_children if left is not None else ():
                 if name_node.type == "identifier":
@@ -342,7 +342,7 @@ def _go_receiver_type_tables(
                     all_table.setdefault(name, bound)
                     if package_ok:
                         package_table.setdefault(name, bound)
-        elif t == "range_clause" and any(c.type == ":=" for c in n.children):
+        elif t in ("range_clause", "receive_statement") and any(c.type == ":=" for c in n.children):
             left = n.child_by_field_name("left")
             for name_node in left.named_children if left is not None else ():
                 if name_node.type == "identifier":
@@ -983,6 +983,18 @@ def extract_go(path: Path) -> dict:
             scope_types = scope_types.copy()
             if node.type == "func_literal":
                 scope_types.update(_go_receiver_type_table(node, source))
+            elif (node.type in ("type_case", "default_case") and node.parent is not None
+                  and node.parent.type == "type_switch_statement"):
+                # Each clause declares its own alias. A multi-type, nil or default
+                # clause still hides the outer name but proves no concrete type.
+                alias = node.parent.child_by_field_name("alias")
+                if alias is not None:
+                    types = node.children_by_field_name("type")
+                    narrowed = _go_single_type_name(types[0], source) if len(types) == 1 else None
+                    for name in alias.named_children:
+                        if name.type == "identifier":
+                            binding = _read_text(name, source)
+                            scope_types[binding] = None if narrowed == "nil" else narrowed
         if node.type == "call_expression":
             func_node = node.child_by_field_name("function")
             callee_name: str | None = None
@@ -1134,7 +1146,9 @@ def extract_go(path: Path) -> dict:
                 })
         for child in node.children:
             walk_calls(child, caller_nid, self_name, self_type, scope_types)
-            if child.type in ("short_var_declaration", "var_spec", "range_clause"):
+            # A select receive declaration takes effect only after its channel
+            # expression. Its element type is unknown to the receiver table.
+            if child.type in ("short_var_declaration", "var_spec", "range_clause", "receive_statement"):
                 scope_types.update(_go_receiver_type_table(child, source))
 
     for caller_nid, body_node, self_name, self_type, scope_types in function_bodies:

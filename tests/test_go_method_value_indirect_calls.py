@@ -240,3 +240,58 @@ func Both(s *Server) {
     assert not [key for key in edges if key[1] == "indirect_call"]
     assert ("Call()", "calls", ".Health()") in edges
     assert edges["Both()", "calls", ".Health()"]["source_location"] == "L10"
+
+
+def _handler_sites(tmp_path, body):
+    # Both types have the same method label, so check the declaring type too.
+    types = tmp_path / "types.go"
+    types.write_text("""package api
+type Server struct{}
+type Other struct{}
+func (*Server) Ready() {}
+func (*Other) Ready() {}
+""", encoding="utf-8")
+    routes = tmp_path / "routes.go"
+    routes.write_text(body, encoding="utf-8")
+    result = extract([types, routes], root=tmp_path, cache_root=tmp_path, parallel=False)
+    labels = {n["id"]: n["label"] for n in result["nodes"]}
+    owners = {e["target"]: labels[e["source"]] for e in result["edges"] if e["relation"] == "method"}
+    return {(labels[e["source"]], owners[e["target"]], e["source_location"])
+            for e in result["edges"] if e["relation"] == "indirect_call"}
+
+
+def test_go_type_switch_alias_binds_only_in_its_case(tmp_path):
+    sites = _handler_sites(tmp_path, """package api
+func Routes(s *Server, v any) []func() {
+    switch s := v.(type) {
+    case *Other: return []func(){s.Ready}
+    }
+    return []func(){s.Ready}
+}
+func Uncertain(s *Server, v interface{ Ready() }) []func() {
+    switch s := v.(type) {
+    case *Other, *Server: return []func(){s.Ready}
+    default: return []func(){s.Ready}
+    }
+}
+""")
+    assert sites == {("Routes()", "Other", "L4"), ("Routes()", "Server", "L6")}
+
+
+def test_go_select_receive_shadows_only_for_a_declaration(tmp_path):
+    sites = _handler_sites(tmp_path, """package api
+func Receive(s *Server, ch <-chan *Other) []func() {
+    select {
+    case s, ok := <-ch:
+        if ok { return []func(){s.Ready} }
+    default:
+    }
+    return []func(){s.Ready}
+}
+func Assign(s *Server, ch <-chan *Server) []func() {
+    select {
+    case s = <-ch: return []func(){s.Ready}
+    }
+}
+""")
+    assert sites == {("Receive()", "Server", "L8"), ("Assign()", "Server", "L12")}
