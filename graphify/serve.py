@@ -3023,7 +3023,7 @@ def _path_weakest(hop_datas: list[list[dict]]):
 
 
 def _path_confidence_line(
-    hop_datas: list[list[dict]], n_routes: int = 1, routes_capped: bool = False,
+    hop_datas: list[list[dict]], eligible: int = 1, excluded: int = 0,
 ) -> str:
     """Overall confidence of a path: its weakest hop (#4885).
 
@@ -3040,14 +3040,22 @@ def _path_confidence_line(
     else:
         score_str = f", score {score:g}" if score is not None else ""
         summary = f"Path confidence: {conf} (weakest hop {hop}: {rel}{score_str})"
-    if n_routes > 1:
-        summary += f" (weakest of {n_routes}{'+' if routes_capped else ''} equal-length routes)"
+    if excluded:
+        total = _route_count_text(eligible + excluded)
+        choice = "only 1" if eligible == 1 else f"weakest of {_route_count_text(eligible)}"
+        summary += f" ({total} equal-length routes, {choice} with the fewest hubs)"
+    elif eligible > 1:
+        summary += f" (weakest of {_route_count_text(eligible)} equal-length routes)"
     return summary
 
 
 # Bound the displayed count and the size of intermediate integers. Every
 # shortest route still participates in selection (#4881).
 _PATH_COUNT_LIMIT = 256
+
+
+def _route_count_text(count: int) -> str:
+    return f"{_PATH_COUNT_LIMIT}+" if count > _PATH_COUNT_LIMIT else str(count)
 
 
 def _path_hop_datas(G: nx.Graph, path_nodes: list[str]) -> list[list[dict]]:
@@ -3074,7 +3082,8 @@ def _path_confidence_key(hop_datas: list[list[dict]]):
 
 class _PathPrefix(NamedTuple):
     hubs: int
-    count: int
+    eligible: int
+    excluded: int
     weakest_key: tuple
     first_parent: str
     weakest_parent: str
@@ -3084,8 +3093,9 @@ def _weakest_shortest_path(search_graph: nx.Graph, G: nx.Graph, src_nid: str, tg
     """Prefer the fewest sourceless hubs (#5153), then the weakest hop (#4881).
 
     Work on the shortest-path predecessor DAG in linear time, even when the
-    number of routes is exponential. Return the path, the count of routes tied
-    on distance and hub count, and whether that count exceeded the display limit.
+    number of routes is exponential. Return the path and counts of shortest
+    routes eligible and excluded by the hub rule. Bound each count separately
+    so a capped total cannot hide the fact that some routes were excluded.
     """
     pred = nx.predecessor(search_graph, src_nid)
     if tgt_nid not in pred:
@@ -3097,17 +3107,21 @@ def _weakest_shortest_path(search_graph: nx.Graph, G: nx.Graph, src_nid: str, tg
     while src_nid not in layers[-1]:
         layers.append({p for node in layers[-1] for p in pred[node]})
 
-    prefixes = {src_nid: _PathPrefix(0, 1, (math.inf,), src_nid, src_nid)}
+    prefixes = {src_nid: _PathPrefix(0, 1, 0, (math.inf,), src_nid, src_nid)}
     for hop, layer in enumerate(reversed(layers[:-1]), 1):
         for node in layer:
             fewest = min(prefixes[p].hubs for p in pred[node])
             parents = [p for p in pred[node] if prefixes[p].hubs == fewest]
-            count = 0
+            # A shared suffix can't undo a prefix's extra hubs. Count those
+            # routes as well as all routes via a newly disfavoured parent.
+            excluded = sum(prefixes[p].excluded for p in pred[node])
+            excluded += sum(prefixes[p].eligible for p in pred[node] if prefixes[p].hubs > fewest)
+            eligible = 0
             weakest_key: tuple = (math.inf,)
             weakest_parent = parents[0]
             for parent in parents:
                 prefix = prefixes[parent]
-                count = min(_PATH_COUNT_LIMIT + 1, count + prefix.count)
+                eligible += prefix.eligible
                 # Rank the single edge with its actual hop number. Earlier
                 # occurrences of equally weak evidence break ties.
                 edge_key = _path_confidence_key(_path_hop_datas(G, [parent, node]))
@@ -3117,7 +3131,10 @@ def _weakest_shortest_path(search_graph: nx.Graph, G: nx.Graph, src_nid: str, tg
             # A sourceless node is usually a shared external import. Endpoints
             # were explicitly requested and never contribute a hub penalty.
             hub = node != tgt_nid and not G.nodes[node].get("source_file")
-            prefixes[node] = _PathPrefix(fewest + hub, count, weakest_key, parents[0], weakest_parent)
+            prefixes[node] = _PathPrefix(
+                fewest + hub, min(eligible, _PATH_COUNT_LIMIT + 1), min(excluded, _PATH_COUNT_LIMIT + 1),
+                weakest_key, parents[0], weakest_parent,
+            )
 
     result = prefixes[tgt_nid]
     path = [tgt_nid]
@@ -3128,7 +3145,7 @@ def _weakest_shortest_path(search_graph: nx.Graph, G: nx.Graph, src_nid: str, tg
         step = prefixes[path[-1]]
         path.append(step.weakest_parent if hop >= result.weakest_key[-1] else step.first_parent)
     path.reverse()
-    return path, min(result.count, _PATH_COUNT_LIMIT), result.count > _PATH_COUNT_LIMIT
+    return path, result.eligible, result.excluded
 
 
 def _confidence_tag(d: dict) -> str:
@@ -3211,7 +3228,7 @@ def _shortest_path_text(G: nx.Graph, arguments: dict) -> str:
     max_hops = _int_arg(arguments, "max_hops", 8, min_val=1)
     undirected = bool(arguments.get("undirected", False))
     try:
-        path_nodes, n_routes, routes_capped = _weakest_shortest_path(
+        path_nodes, eligible, excluded = _weakest_shortest_path(
             _path_search_graph(G, undirected), G, src_nid, tgt_nid
         )
     except (nx.NetworkXNoPath, nx.NodeNotFound):
@@ -3257,7 +3274,7 @@ def _shortest_path_text(G: nx.Graph, arguments: dict) -> str:
         else:
             segments.append(f"<--{rel}{conf_str}-- {v_label}")
     prefix = ("\n".join(warnings) + "\n") if warnings else ""
-    summary = _path_confidence_line(hop_datas, n_routes, routes_capped)
+    summary = _path_confidence_line(hop_datas, eligible, excluded)
     return (
         prefix + f"Shortest path ({hops} hops):\n  " + " ".join(segments)
         + (f"\n{summary}" if summary else "")

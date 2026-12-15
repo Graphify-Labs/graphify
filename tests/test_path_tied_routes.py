@@ -30,10 +30,7 @@ def _layered_graph(depth=4, extra=True):
     return graph
 
 
-@pytest.mark.parametrize("surface", ["cli", "mcp"])
-@pytest.mark.parametrize("extra", [False, True], ids=["256", "257"])
-def test_confidence_includes_every_route(surface, extra, monkeypatch, tmp_path, capsys):
-    graph = _layered_graph(extra=extra)
+def _render(graph, surface, monkeypatch, tmp_path, capsys):
     if surface == "cli":
         path = tmp_path / "graph.json"
         path.write_text(json.dumps(nx.node_link_data(graph, edges="links")), encoding="utf-8")
@@ -42,14 +39,33 @@ def test_confidence_includes_every_route(surface, extra, monkeypatch, tmp_path, 
             "graphify", "path", "start", "finish", "--graph", str(path),
         ])
         mainmod.main()
-        out = capsys.readouterr().out
-    else:
-        out = _shortest_path_text(graph, {"source": "start", "target": "finish"})
+        return capsys.readouterr().out
+    return _shortest_path_text(graph, {"source": "start", "target": "finish"})
+
+
+@pytest.mark.parametrize("surface", ["cli", "mcp"])
+@pytest.mark.parametrize("extra", [False, True], ids=["256", "257"])
+def test_confidence_includes_every_route(surface, extra, monkeypatch, tmp_path, capsys):
+    out = _render(_layered_graph(extra=extra), surface, monkeypatch, tmp_path, capsys)
     if extra:
         assert "z3" in out
         assert "AMBIGUOUS (weakest hop 5: calls, score 0.3) (weakest of 256+ equal-length routes)" in out
     else:
         assert "EXTRACTED (weakest hop 1: calls) (weakest of 256 equal-length routes)" in out
+
+
+@pytest.mark.parametrize("surface", ["cli", "mcp"])
+def test_count_includes_routes_excluded_by_hub_preference(surface, monkeypatch, tmp_path, capsys):
+    graph = nx.DiGraph()
+    for mid in ("a", "b", "hub"):
+        nx.add_path(graph, ["start", mid, "join", "finish"], relation="calls", confidence="EXTRACTED")
+    for node in graph:
+        graph.nodes[node].update(label=node, source_file="example.py", file_type="code")
+    graph.nodes["hub"]["source_file"] = ""
+    graph["start"]["hub"].update(confidence="AMBIGUOUS", confidence_score=0.3)
+    out = _render(graph, surface, monkeypatch, tmp_path, capsys)
+    assert "Path confidence: EXTRACTED" in out
+    assert "(3 equal-length routes, weakest of 2 with the fewest hubs)" in out
 
 
 def test_late_hub_free_route_beats_256_routes_through_hubs():
@@ -61,9 +77,19 @@ def test_late_hub_free_route_beats_256_routes_through_hubs():
     out = _shortest_path_text(graph, {"source": "start", "target": "finish", "undirected": True})
     assert "z3" in out
     assert "Path confidence: EXTRACTED" in out
+    assert "(256+ equal-length routes, only 1 with the fewest hubs)" in out
     # A weaker route was excluded by the hub rule. Do not claim that EXTRACTED
     # was the weakest confidence across all 257 routes.
     assert "weakest of" not in out
+
+
+@pytest.mark.parametrize("depth, eligible", [(4, "256"), (5, "256+")])
+def test_hub_preference_is_visible_even_when_both_counts_reach_the_limit(depth, eligible):
+    graph = _layered_graph(depth)
+    graph.nodes["z0"]["source_file"] = ""
+    out = _shortest_path_text(graph, {"source": "start", "target": "finish"})
+    assert "Path confidence: EXTRACTED" in out
+    assert f"(256+ equal-length routes, weakest of {eligible} with the fewest hubs)" in out
 
 
 def test_tied_prefixes_match_exhaustive_selection():
@@ -84,14 +110,16 @@ def test_tied_prefixes_match_exhaustive_selection():
             fewest = min(sum(n in hubs for n in path) for path in paths)
             tied = [path for path in paths if sum(n in hubs for n in path) == fewest]
             chosen = min(tied, key=lambda path: _path_confidence_key(_path_hop_datas(graph, path)))
-            assert _weakest_shortest_path(search, graph, "start", "finish") == (chosen, len(tied), False)
+            assert _weakest_shortest_path(search, graph, "start", "finish") == (
+                chosen, len(tied), len(paths) - len(tied),
+            )
 
 
 def test_trillion_routes_do_not_require_enumeration(monkeypatch):
     graph = _layered_graph(depth=20)
     monkeypatch.setattr(nx, "all_shortest_paths", lambda *a, **kw: pytest.fail("enumerated routes"))
-    chosen, count, capped = _weakest_shortest_path(
+    chosen, eligible, excluded = _weakest_shortest_path(
         _path_search_graph(graph, False), graph, "start", "finish"
     )
     assert chosen[-2] == "z19"
-    assert count == 256 and capped
+    assert (eligible, excluded) == (257, 0)

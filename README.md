@@ -528,8 +528,9 @@ Beyond your AI assistant, query `graph.json` straight from the CLI with `graphif
 `graphify path` and the MCP `shortest_path` tool consider every shortest route.
 They prefer routes with the fewest intermediate nodes lacking a source file,
 such as shared external dependencies. If several routes still tie, they show
-the one with the weakest evidence. The summary counts those tied routes,
-displaying `256+` when more than 256 qualify.
+the one with the weakest evidence. The summary counts all shortest routes.
+When some pass through more of these hubs, it also shows how many routes
+qualified for the confidence comparison. Counts above 256 appear as `256+`.
 
 For precise `file:line` structural lookups (tens of tokens instead of a full subgraph), use the terse lookup subcommands (`--graph path` supported on all of them; same `0`/`3`/`4` exit codes):
 
