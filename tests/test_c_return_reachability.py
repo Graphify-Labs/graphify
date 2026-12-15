@@ -1593,9 +1593,11 @@ def test_other_jump_forms(tmp_path: Path, suffix: str, case: str) -> None:
     assert not dead & targets, (case, targets)
 
 
-def test_c_nested_function_labels_are_its_own(tmp_path: Path) -> None:
-    """GNU nested function: same-named labels stay apart, but a goto to an
-    outer label (non-local goto) opens it."""
+def test_c_nested_function_shares_the_labels(tmp_path: Path) -> None:
+    """A function definition in a body reads like `NAME(x) { ... }`, whose
+    calls graphify takes as the enclosing function's (#5999), so a GNU nested
+    function shares the labels too: its `goto L` opens the outer `L` (kept,
+    not cut), and a goto to an outer label (non-local goto) opens it."""
     targets = _targets_for(
         tmp_path,
         ".c",
@@ -1609,8 +1611,7 @@ def test_c_nested_function_labels_are_its_own(tmp_path: Path) -> None:
         "  out: release();\n"
         "}\n",
     )
-    assert "release()" in targets
-    assert "dead()" not in targets
+    assert {"release()", "dead()"} <= targets
 
 
 def test_cpp_lambda_inside_statement_expression_is_separate(tmp_path: Path) -> None:
@@ -1983,10 +1984,11 @@ def test_cpp_throw_and_co_return_end_fall_through(tmp_path: Path, case: str) -> 
 def test_macro_blocks_of_another_file_read_as_nested_functions(
     tmp_path: Path, suffix: str, macros: str
 ) -> None:
-    """`GUARD UNLESS(x, y) { ... }` reads like `TYPE name(params) { ... }`: a
-    macro of another file is taken as tree-sitter reads it, so its `break` is no
-    way out of the loop (out of scope). Where the reading is a parse error,
-    nothing is cut."""
+    """`GUARD UNLESS(x, y) { ... }` reads like `TYPE name(params) { ... }`: the
+    block of a macro of another file is a block of the function, as graphify
+    reads its calls (#5999), and its `break` is the block's own, no way out of
+    the loop (out of scope). Where the reading is a parse error, nothing is
+    cut."""
     src = "int x, y;\nvoid f(void) {\n  while (1) { a(); " + macros + " { break; } }\n  after();\n}\n"
     targets = _targets_for(tmp_path, suffix, src)
     parser, _ = _get_parser("tree_sitter_cpp" if suffix == ".cpp" else "tree_sitter_c", "language")
@@ -2005,8 +2007,8 @@ def test_c_nested_function_is_not_a_macro(tmp_path: Path) -> None:
 
 
 # A macro this file defines once, outside any #if, is expanded where a statement
-# uses it. graphify extracts no call inside a macro's block (it reads as a nested
-# function), so only the code around one is checked. (defines, body, live, dead)
+# uses it. Only the code around a macro's block is checked here; the calls in
+# the block are in _MACRO_BLOCK_CALL_CASES. (defines, body, live, dead)
 _SAME_FILE_MACRO_CASES: dict[str, tuple[str, str, set[str], set[str]]] = {
     "object_like_return": (
         "#define RET return\n", "  a();\n  RET;\n  dead();\n", {"a()"}, {"dead()"},
@@ -2269,7 +2271,8 @@ def test_conditions_with_known_values(tmp_path: Path, suffix: str, case: str) ->
 
 
 # The block of a macro that is not expanded reads as a nested function. Its calls
-# are the enclosing function's (#5999), so they follow the same reachability.
+# are the enclosing function's (#5999), so it is part of that function's flow,
+# with its labels and gotos; what the macro is stays unknown.
 # (defines, body, live, dead)
 _MACRO_BLOCK_CALL_CASES: dict[str, tuple[str, str, set[str], set[str]]] = {
     "reached": ("", "  EACH(x) { a(); }\n  after();\n", {"a()", "after()"}, set()),
@@ -2298,6 +2301,31 @@ _MACRO_BLOCK_CALL_CASES: dict[str, tuple[str, str, set[str], set[str]]] = {
     ),
     "cases_in_a_dead_block": (
         "", "  return;\n  EACH(x) { case 1: dead(); break; default: two(); }\n", set(), {"dead()", "two()"},
+    ),
+    # A goto into the block: when the macro loops, the block runs again from
+    # its start.
+    "goto_into_the_block": (
+        "", "  goto L;\n  EACH(x) { a(); L: b(); }\n  after();\n", {"a()", "b()", "after()"}, set(),
+    ),
+    "goto_into_a_block_after_return": (
+        "", "  if (x) goto L;\n  return;\n  EACH(x) { a(); L: b(); }\n  after();\n",
+        {"a()", "b()", "after()"}, set(),
+    ),
+    "goto_into_a_block_that_returns": (
+        "", "  goto L;\n  EACH(x) { L: a(); return; }\n  dead();\n", {"a()"}, {"dead()"},
+    ),
+    "goto_into_a_nested_block": (
+        "", "  goto L;\n  EACH(x) { EACH(y) { L: a(); } }\n  after();\n", {"a()", "after()"}, set(),
+    ),
+    "goto_into_the_block_reaches_its_cases": (
+        "", "  goto L;\n  EACH(x) { case 1: a(); break; L: b(); }\n  after();\n",
+        {"a()", "b()", "after()"}, set(),
+    ),
+    "goto_out_of_the_block": (
+        "", "  EACH(x) { if (y) goto out; }\n  return;\n  dead();\nout:\n  b();\n", {"b()"}, {"dead()"},
+    ),
+    "goto_into_a_dead_block_from_a_dead_goto": (
+        "", "  return;\n  goto L;\n  EACH(x) { L: dead(); }\n", set(), {"dead()"},
     ),
 }
 

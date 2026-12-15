@@ -9758,9 +9758,12 @@ def _build_parser(ts_module: str, ts_language_fn: str):
 # - A GNU computed goto (`goto *p;`) may land on any label whose address is
 #   taken (`&&label`) in the function, or on any label if none is.
 #   An `asm goto` may land on any label it lists.
-# - A C++ lambda (or nested function) is a function of its own: it is analyzed
-#   separately and its labels and `&&label` addresses never count for the
-#   enclosing function. A GNU statement expression `({ ... })` is part of the
+# - A C++ lambda is a function of its own: it is analyzed separately and its
+#   labels and `&&label` addresses never count for the enclosing function. A
+#   function definition right inside a block of a body is how tree-sitter reads
+#   `NAME(x) { ... }`; graphify extracts its calls as the enclosing function's
+#   (#5999), so it is walked in place with its labels and gotos, as a block that
+#   may not run or may run again. A GNU statement expression `({ ... })` is part of the
 #   enclosing function, so it is walked in place, in the same pass: a `return`,
 #   `goto`, `break` or `continue` in it acts on the code around it. Where an
 #   operand may not be evaluated (`&&`, `||`, `?:`, `sizeof`), not completing it
@@ -9775,7 +9778,8 @@ def _build_parser(ts_module: str, ts_language_fn: str):
 #   for an `#include` (any `preproc_` node of tree-sitter's tree but a whole-file
 #   include guard; whether an `#if` holds is not known), one whose parameters
 #   tree-sitter cannot read (GNU `args...`), or one of another file included,
-#   is not expanded: a call to it is an ordinary call, as tree-sitter reads it.
+#   is not expanded: a call to it is an ordinary call, as tree-sitter reads it,
+#   and its block (`FOREACH(i) { ... }`) is a block of the function, as above.
 #   Assembler may jump to the labels it names.
 # - `switch` cases are entries whenever the switch is reachable, whatever its
 #   value. With a `default` outside any `#if`, the code after the switch is
@@ -9798,10 +9802,10 @@ def _build_parser(ts_module: str, ts_language_fn: str):
 # another file, as headers are not read, or one defined under `#if`) and jumps
 # (`break_if(x);` as the only way out of an infinite loop, `CHECK(x, fail);` as
 # the only way to a label), is a case or a label, opens or closes a block
-# (`BEGIN` / `END`), or skips its arguments; and the block of such a macro
-# (`NETIF_FOREACH(n) { ... }`), which reads as a nested function, so a `break`
-# in it does not leave the loop around it and a `goto` outside it does not find
-# a label in it (a `case` in it, outside any `switch` there, is an entry). An
+# (`BEGIN` / `END`), or skips its arguments; and in the block of such a macro
+# (`NETIF_FOREACH(n) { ... }`) a `break` or `continue` is the block's own, so
+# it does not leave the loop around it (a `case` in it, outside any `switch`
+# there, is an entry). An
 # enum constant of this file is read by its name whatever scope declares it (a
 # block, a namespace), as graphify does not resolve which entity a name in an
 # expression is; and where tree-sitter cannot read an `#if` that splits a
@@ -10611,12 +10615,25 @@ def _c_macro_block_name(
     return lead[1]
 
 
+def _c_block_in_body(node) -> bool:
+    """A function definition right inside a block of a body: C and C++ have
+    none, so it is how tree-sitter reads ``NAME(x) { ... }``. graphify extracts
+    its calls as the enclosing function's (#5999), so its labels and jumps are
+    that function's too."""
+    up = node.parent
+    return node.type == "function_definition" and up is not None and up.type == "compound_statement"
+
+
 def _c_has_own_labels(node, macros: _CFileMacros | None = None) -> bool:
     """Nested nodes whose labels belong to themselves, not to this function:
-    a lambda, or a function definition that is no macro block of this file."""
+    a lambda, or a function definition that is neither in a block of the body
+    (``_c_block_in_body``) nor a macro block of this file."""
     if node.type == "lambda_expression":
         return True
-    return node.type == "function_definition" and _c_macro_block_name(node, macros) is None
+    return (
+        node.type == "function_definition" and not _c_block_in_body(node)
+        and _c_macro_block_name(node, macros) is None
+    )
 
 
 class _CJumpTarget:
@@ -11086,6 +11103,8 @@ class _CReachability:
         found = self._expansion(node)
         if found is not None:
             return self._expanded(node, found[0], entry, body)
+        if _c_block_in_body(node):
+            return self._block_in_body(body, entry)
         if entry:
             if self._recording:
                 self._regions.setdefault(_c_node_key(body), body)
@@ -11101,6 +11120,31 @@ class _CReachability:
             for name in sorted(wanted - own):
                 self._activate(name)
         return entry
+
+    def _block_in_body(self, body, entry: bool) -> bool:
+        """The block of ``NAME(x) { ... }`` (``_c_block_in_body``) when ``NAME``
+        is no macro of this file that expands: part of this function, with its
+        labels and gotos. What ``NAME`` is stays unknown, so the block may not
+        run, or run again; a `break` or `continue` in it ends or repeats the
+        block, and a `case` in it, outside any `switch` there, belongs to one
+        that ``NAME`` hides and is an entry when the block is reached."""
+        repeat = _CJumpTarget(is_switch=False)
+        hidden = _CJumpTarget(is_switch=True, reachable=entry)
+
+        def walk(reachable: bool) -> bool:
+            self._targets.extend((repeat, hidden))
+            try:
+                return self._stmt(body, reachable)
+            finally:
+                del self._targets[-2:]
+
+        done = walk(entry)
+        if not entry and (done or repeat.continued):
+            # Entered through a label in it: when NAME loops, the block runs
+            # again from its start.
+            hidden.reachable = True
+            done = walk(True)
+        return entry or done or repeat.continued or hidden.broke
 
     def _seq(self, node, entry: bool, *, skip=(), skip_types=frozenset()) -> bool:
         """Walk the statements under ``node`` in order; ``skip`` / ``skip_types``
@@ -11430,7 +11474,8 @@ def _c_cpp_unreachable_keys(
     """Keys of the nodes in a C/C++ function body that no execution path enters.
 
     Lambda bodies and nested functions in reachable code are analyzed as regions
-    of their own. ``seen`` dedupes regions across the bodies of one file, and
+    of their own, but for a function definition right inside a block, which is
+    walked in place (``_c_block_in_body``). ``seen`` dedupes regions across the bodies of one file, and
     ``names`` is shared by them. Warns once per block that loses calls.
     """
     if seen is None:
