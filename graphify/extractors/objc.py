@@ -55,13 +55,15 @@ def _objc_is_category(node) -> bool:
     return any(c.type == "(" for c in node.children)
 
 
-def _objc_local_var_types(body_node, source: bytes, table: dict[str, str]) -> None:
+def _objc_local_var_types(body_node, source: bytes, table: dict[str, str]) -> dict[Any, tuple[str, str]]:
     """Collect ``var -> ClassName`` from ObjC local declarations (``Foo *f = ...;``)
     in a method body, for receiver typing in the cross-file message-send pass
     (#1556). Only a capitalized ``type_identifier`` with a single named declarator
     is recorded; a built-in/lower-cased type or an un-nameable declarator is skipped
-    (precision over recall). Reuses the C++ declarator unwrapper (identical grammar).
+    (precision over recall). Keep the declaration sites of capitalized locals
+    so a variable can shadow a class only inside its own scope.
     """
+    declarations = {}
     stack = [body_node]
     while stack:
         n = stack.pop()
@@ -82,10 +84,13 @@ def _objc_local_var_types(body_node, source: bytes, table: dict[str, str]) -> No
                 ]
                 if type_name and type_name[:1].isupper() and len(declarators) == 1:
                     var = _cpp_declarator_name(declarators[0], source)
-                    if var and var not in table:
-                        table[var] = type_name
+                    if var:
+                        table.setdefault(var, type_name)
+                        if var[:1].isupper():
+                            declarations[n] = (var, type_name)
         for c in n.children:
             stack.append(c)
+    return declarations
 
 def extract_objc(path: Path) -> dict:
     """Extract interfaces, implementations, protocols, methods, and imports from .m/.mm/.h files."""
@@ -734,16 +739,19 @@ def extract_objc(path: Path) -> dict:
     for m_nid, _, container_nid in method_bodies:
         class_method_nids.setdefault(container_nid, set()).add(m_nid)
     seen_calls: set[tuple[str, str]] = set()
-    # #1556: per-file `var -> ClassName` table from local declarations in every
-    # method body, so the cross-file resolver can type a `[f doThing]` receiver.
-    for _m_nid, body_node, _container in method_bodies:
-        _objc_local_var_types(body_node, source, objc_type_table)
 
     for caller_nid, body_node, container_nid in method_bodies:
+        declarations = _objc_local_var_types(body_node, source, objc_type_table)
         sibling_nids = class_method_nids.get(container_nid, set())
         caller_kind = next((c.type for c in body_node.children if c.type in ("+", "-")), "-")
 
-        def walk_calls(n) -> None:
+        def walk_calls(n, local_types: dict[str, str]) -> None:
+            if declarations:
+                if n.type in ("compound_statement", "for_statement"):
+                    local_types = local_types.copy()
+                if n in declarations:
+                    var, type_name = declarations[n]
+                    local_types[var] = type_name
             if n.type == "message_expression":
                 # `[[Foo alloc] init]` is a message_expression whose method is the
                 # identifier `alloc` and whose receiver is the bare class identifier
@@ -754,11 +762,12 @@ def extract_objc(path: Path) -> dict:
                 # unknown/ambiguous class produces no false resolved edge (#1475).
                 meth = n.child_by_field_name("method")
                 recv = n.child_by_field_name("receiver")
-                if (meth is not None and meth.type == "identifier" and _read(meth) == "alloc"
-                        and recv is not None and recv.type == "identifier"):
-                    tname = _read(recv)
+                name = _read(recv) if recv is not None and recv.type == "identifier" else ""
+                local_type = local_types.get(name)
+                if (name and not local_type and meth is not None and meth.type == "identifier"
+                        and _read(meth) == "alloc"):
                     ref_line = n.start_point[0] + 1
-                    type_nid = ensure_named_node(tname, ref_line)
+                    type_nid = ensure_named_node(name, ref_line)
                     if type_nid != caller_nid:
                         edges.append(_semantic_reference_edge(
                             caller_nid, type_nid, "type", str_path, ref_line))
@@ -781,18 +790,19 @@ def extract_objc(path: Path) -> dict:
                     # Match the written selector on a known receiver. An id suffix
                     # such as "init" also matches unrelated methods like "tabInit".
                     owner, kind = None, "-"
-                    if recv is not None and recv.type == "identifier":
-                        name = _read(recv)
+                    if name:
                         if name == "self":
                             owner, kind = container_nid, caller_kind
                         elif name == "super":
                             owner, kind = bases.get(container_nid), caller_kind
+                        elif local_type:
+                            owner = local_classes.get(local_type)
                         elif name in local_classes:
                             owner, kind = local_classes[name], "+"
                     elif recv is not None and recv.type == "message_expression":
                         inner = recv.child_by_field_name("receiver")
                         selector = recv.child_by_field_name("method")
-                        if (inner is not None and inner.type == "identifier"
+                        if (inner is not None and inner.type == "identifier" and _read(inner) not in local_types
                                 and selector is not None and _read(selector) == "alloc"):
                             owner = local_classes.get(_read(inner))
                     arity = sum(c.type == ":" for c in n.children)
@@ -813,16 +823,18 @@ def extract_objc(path: Path) -> dict:
                     # identifier receiver (`f`, `self`, `Foo`) is captured; a nested
                     # message send (`[[Foo alloc] init]`) has no simple receiver name
                     # to type, so it is left to the alloc/init `references` edge above.
-                    if recv is not None and recv.type == "identifier" and not local_name and not candidate:
+                    if name and not local_name and not candidate:
                         raw_calls.append({
                             "caller_nid": caller_nid,
                             "callee": method_name,
                             "is_member_call": True,
                             "source_file": str_path,
                             "source_location": f"L{n.start_point[0] + 1}",
-                            "receiver": _read(recv),
+                            "receiver": name,
                             "lang": "objc",
                         })
+                        if local_type:
+                            raw_calls[-1]["objc_local_type"] = local_type
                     elif recv is not None and recv.type == "field_expression":
                         # `[self.bar doIt]`: capture ONLY the exact `self.<field>`
                         # shape and stamp the BARE field name, typed via the class's
@@ -886,8 +898,8 @@ def extract_objc(path: Path) -> dict:
                                      confidence="EXTRACTED", weight=1.0,
                                      context="call")
             for child in n.children:
-                walk_calls(child)
-        walk_calls(body_node)
+                walk_calls(child, local_types)
+        walk_calls(body_node, {})
 
     result = {"nodes": nodes, "edges": edges, "raw_calls": raw_calls,
               "input_tokens": 0, "output_tokens": 0}

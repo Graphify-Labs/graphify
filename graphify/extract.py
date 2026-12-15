@@ -9780,7 +9780,7 @@ def _resolve_objc_member_calls(
                 continue
             type_defs = [enc]
             type_qualified = True
-        elif receiver[:1].isupper():
+        elif receiver[:1].isupper() and not rc.get("objc_local_type"):
             type_defs = type_def_nids.get(_key(receiver), [])
             if not type_defs:
                 _park_absent(caller, callee, receiver, rc)
@@ -9789,7 +9789,7 @@ def _resolve_objc_member_calls(
         else:
             # Locals shadow fields: the file's `Foo *f` local table first, then the
             # enclosing class's @property/ivar table (covers `[_ivarBar doIt]`).
-            type_name = type_table_by_file.get(src_file, {}).get(receiver)
+            type_name = rc.get("objc_local_type") or type_table_by_file.get(src_file, {}).get(receiver)
             if not type_name:
                 cls = enclosing_type.get(caller)
                 type_name = _field_type_up_chain(cls, receiver) if cls else None

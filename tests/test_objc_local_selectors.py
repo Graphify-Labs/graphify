@@ -51,6 +51,7 @@ def test_local_selector_mismatch_cannot_fall_back_to_the_flat_name(tmp_path):
 @end
 """)
     result = extract([path], cache_root=tmp_path, parallel=False)
+    assert {"-run", "-show"} <= {n["label"] for n in result["nodes"]}
     assert not any(e["relation"] == "calls" for e in result["edges"])
 
 
@@ -68,3 +69,49 @@ def test_local_spelling_does_not_hide_an_exact_header_selector(tmp_path):
     labels = {n["id"]: n["label"] for n in result["nodes"]}
     calls = {(labels[e["source"]], labels[e["target"]]) for e in result["edges"] if e["relation"] == "calls"}
     assert calls == {("-show", "-run")}
+
+
+def test_local_receiver_shadows_class_only_in_its_scope(tmp_path):
+    path = tmp_path / "Demo.m"
+    path.write_text("""@implementation Guide
++ (void)run {}
+@end
+@implementation Worker
+- (void)run {}
+@end
+@implementation Caller
+- (void)show {
+    {
+        Worker *Guide = nil;
+        [Guide run];
+    }
+    [Guide run];
+}
+- (void)other { [Guide run]; }
+@end
+""")
+    result = extract([path], cache_root=tmp_path, parallel=False)
+    labels = {n["id"]: n["label"] for n in result["nodes"]}
+    calls = {(labels[e["source"]], labels[e["target"]], e["source_location"])
+             for e in result["edges"] if e["relation"] == "calls"}
+    assert calls == {("-show", "-run", "L11"), ("-show", "+run", "L13"), ("-other", "+run", "L15")}
+
+
+def test_shadowing_local_can_be_typed_from_another_file(tmp_path):
+    worker = tmp_path / "Worker.m"
+    worker.write_text("@implementation Worker\n- (void)run {}\n@end\n")
+    path = tmp_path / "Demo.m"
+    path.write_text("""@implementation Guide
++ (void)run {}
+@end
+@implementation Caller
+- (void)show {
+    Worker *Guide = nil;
+    [Guide run];
+}
+@end
+""")
+    result = extract([path, worker], cache_root=tmp_path, parallel=False)
+    labels = {n["id"]: n["label"] for n in result["nodes"]}
+    targets = [labels[e["target"]] for e in result["edges"] if e["relation"] == "calls"]
+    assert targets == ["-run"]
