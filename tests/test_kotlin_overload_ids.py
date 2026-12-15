@@ -94,3 +94,22 @@ def test_argument_count_picks_the_overload(tmp_path: Path) -> None:
     assert (caller["id"], log_message["id"]) not in calls
     assert (caller["id"], many_vararg["id"]) in calls
     assert (caller["id"], many_none["id"]) not in calls
+
+
+GREETER = """package demo
+class Greeter {
+    fun String.greet() { first() }
+    fun Int.greet() { second() }
+    fun first() {}
+    fun second() {}
+}
+"""
+
+
+def test_extension_overloads_differ_by_receiver(tmp_path: Path) -> None:
+    result = _extract(tmp_path, "Greeter.kt", GREETER)
+    on_string, on_int = _methods(result, ".greet()")
+    assert on_string["id"] != on_int["id"]
+    calls = _calls(result)
+    assert (on_string["id"], "greeter_greeter_first", "L3") in calls
+    assert (on_int["id"], "greeter_greeter_second", "L4") in calls

@@ -2417,8 +2417,8 @@ def _java_argc(call_node) -> int | None:
 def _kotlin_function_signature(node, source: bytes) -> tuple[str, dict]:
     """A Kotlin function's parameter-type signature and the argument counts it accepts.
 
-    The signature (``"String,Int,vararg Int"``) tells overloads of one name
-    apart. The metadata (``arity``, plus ``min_arity`` for parameters with a
+    The signature (``"String,Int,vararg Int"``, prefixed with ``"Recv."`` for an
+    extension function) tells overloads of one name apart. The metadata (``arity``, plus ``min_arity`` for parameters with a
     default value and ``variadic`` for a ``vararg``) lets a call site pick the
     overload its argument count fits, as for Java (#5251) and C# (#4584).
     """
@@ -2456,7 +2456,15 @@ def _kotlin_function_signature(node, source: bytes) -> tuple[str, dict]:
         meta["variadic"] = True
     if variadic or required != arity:
         meta["min_arity"] = required
-    return ",".join(parts), meta
+    signature = ",".join(parts)
+    # An extension function's receiver is part of what tells it apart:
+    # ``fun String.greet()`` and ``fun Int.greet()`` can sit side by side.
+    kids = list(node.children)
+    dot = next((i for i, c in enumerate(kids) if c.type == "."), None)
+    if dot is not None and dot > 0 and kids[dot - 1].is_named:
+        receiver = "".join(_read_text(kids[dot - 1], source).split())
+        signature = receiver + "." + signature
+    return signature, meta
 
 
 def _kotlin_argc(call_node) -> int | None:
