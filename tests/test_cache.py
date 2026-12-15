@@ -282,9 +282,9 @@ def test_save_cached_no_fd_double_close_on_replace_failure(tmp_path, monkeypatch
     """No FD double-close when _os_replace_with_fallback fails.
 
     Monkeypatch _os_replace_with_fallback to raise OSError, spy on the FD close
-    via a wrapper around os.fdopen to verify the FD is closed exactly ONCE,
-    assert the original OSError propagates cleanly, and no leftover temp
-    file remains in target_dir.
+    via a wrapper around os.fdopen AND spy on os.close to verify the FD is
+    closed exactly ONCE, assert the original OSError propagates cleanly, and
+    no leftover temp file remains in target_dir.
 
     If double-close occurred, the FD would be closed twice (once by the
     os.fdopen context manager, once by the except block's os.close(fd)).
@@ -327,6 +327,16 @@ def test_save_cached_no_fd_double_close_on_replace_failure(tmp_path, monkeypatch
 
     monkeypatch.setattr(os, "fdopen", tracking_fdopen)
 
+    # ALSO spy on os.close to catch any direct calls to os.close(fd)
+    close_calls = []
+    real_close = os.close
+
+    def tracking_close(fd):
+        close_calls.append(fd)
+        return real_close(fd)
+
+    monkeypatch.setattr(os, "close", tracking_close)
+
     # Make _os_replace_with_fallback fail
     def failing_replace(src_path, dst_path):
         raise OSError("replace failed")
@@ -356,50 +366,16 @@ def test_save_cached_no_fd_double_close_on_replace_failure(tmp_path, monkeypatch
     for fd, count in fd_close_counts.items():
         assert count == 1, f"FD {fd} closed {count} times (expected 1)"
 
+    # ALSO verify os.close was never called directly (the context manager handles it)
+    assert not close_calls, (
+        f"os.close called {len(close_calls)} times directly (expected 0). "
+        f"Called with FDs: {close_calls}. The context manager should handle the close."
+    )
+
     # No leftover .tmp file should remain
     cache_base = tmp_path / "graphify-out" / "cache" / "ast"
     tmp_files = list(cache_base.rglob("*.tmp"))
     assert not tmp_files, f"Leftover temp files: {tmp_files}"
-
-
-def test_save_cached_old_code_would_double_close(tmp_path, monkeypatch):
-    """Verify that the OLD save_cached implementation would double-close.
-
-    This test simulates the old buggy behavior by manually executing the
-    old fd pattern and confirming it raises EBADF on replace failure.
-    """
-    import tempfile
-    import json
-    from graphify import paths as paths_mod
-
-    src = tmp_path / "foo.py"
-    src.write_text("def x(): pass\n")
-
-    # Simulate the OLD buggy pattern from before the fix:
-    # 1. mkstemp
-    # 2. os.write + os.close (close BEFORE replace)
-    # 3. _os_replace_with_fallback fails
-    # 4. except block calls os.close(fd) AGAIN → EBADF
-    target_dir = tmp_path / "cache" / "ast" / "vtest"
-    target_dir.mkdir(parents=True, exist_ok=True)
-
-    fd, tmp_path_old = tempfile.mkstemp(dir=target_dir, prefix="test.", suffix=".tmp")
-    try:
-        os.write(fd, json.dumps({"nodes": [], "edges": []}).encode())
-        os.close(fd)  # First close (buggy: before replace)
-        # Simulate replace failure
-        def failing_replace(src_path, dst_path):
-            raise OSError("replace failed")
-        monkeypatch.setattr(paths_mod, "os_replace_with_fallback", failing_replace)
-        paths_mod.os_replace_with_fallback(tmp_path_old, target_dir / "test.json")
-    except OSError:
-        # Old code: except block calls os.close(fd) again → EBADF
-        try:
-            os.close(fd)  # Second close on already-closed fd
-            pytest.fail("Expected EBADF from double-close, but os.close succeeded")
-        except OSError as e:
-            assert e.errno == 9, f"Expected EBADF (errno=9), got {e}"
-            # This confirms the old pattern causes double-close EBADF
 
 
 def test_save_cached_non_semantic_kind_creates_missing_target_dir(tmp_path):
