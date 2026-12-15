@@ -2620,8 +2620,8 @@ def _kotlin_bind_args(args: list[tuple[str | None, object]], lambdas: int,
                       params: tuple[list[str], list[str], list[bool]]) -> list[int] | None:
     """The parameter each argument of a call lands on, or None when the overload cannot take it.
 
-    Positional arguments fill the parameters in order (a ``vararg`` takes all
-    the rest), named ones go to their parameter and a trailing lambda to the
+    Positional arguments fill the free parameters in order (a ``vararg`` takes
+    all the rest), named ones go to their parameter and a trailing lambda to the
     last. Every parameter without a default must end up with an argument:
     ``f(1)`` cannot skip a defaulted first parameter to reach a required
     second one.
@@ -2633,6 +2633,10 @@ def _kotlin_bind_args(args: list[tuple[str | None, object]], lambdas: int,
     out: list[int] = []
     pos = 0
     for name, _ in args:
+        if name is None:
+            # A named argument in its own position lets positional ones follow it.
+            while pos < n and bound[pos] and pos != vararg:
+                pos += 1
         if name is not None:
             if name not in names:
                 return None

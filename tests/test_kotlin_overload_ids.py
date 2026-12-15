@@ -331,3 +331,18 @@ class Batch {
     (caller,) = _methods(result, ".caller()")
     targets = {t for s, t, _ in _calls(result) if s == caller["id"]}
     assert targets == {by_bool["id"]}
+
+
+def test_positional_argument_after_named_one_takes_the_next_parameter(tmp_path: Path) -> None:
+    src = """package demo
+class Pair {
+    fun put(key: Int, value: String) {}
+    fun put(key: Int, value: Boolean) {}
+    fun caller() { put(key = 1, true) }
+}
+"""
+    result = _extract(tmp_path, "Pair.kt", src)
+    by_string, by_bool = _methods(result, ".put()")
+    (caller,) = _methods(result, ".caller()")
+    targets = {t for s, t, _ in _calls(result) if s == caller["id"]}
+    assert targets == {by_bool["id"]}
