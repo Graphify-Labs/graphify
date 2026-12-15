@@ -157,3 +157,41 @@ class Cache {
     calls = _calls(result)
     assert any(s == companion["id"] and t.endswith("_reset") for s, t, _ in calls)
     assert any(s == member["id"] and t.endswith("_flush") for s, t, _ in calls)
+
+
+def test_curried_call_counts_only_its_own_arguments(tmp_path: Path) -> None:
+    src = """package demo
+class Curry {
+    fun f(a: Int): (Int) -> Int = { it + a }
+    fun f(a: Int, b: Int): (Int) -> Int = { it + a + b }
+    fun caller() { f(1)(2) }
+}
+"""
+    result = _extract(tmp_path, "Curry.kt", src)
+    one, two = _methods(result, ".f()")
+    (caller,) = _methods(result, ".caller()")
+    calls = {(s, t) for s, t, _ in _calls(result)}
+    # `(2)` goes to the lambda `f(1)` returns, so `f` gets one argument.
+    assert (caller["id"], one["id"]) in calls
+    assert (caller["id"], two["id"]) not in calls
+
+
+def test_calls_bind_to_the_function_in_their_own_scope(tmp_path: Path) -> None:
+    src = """package demo
+class Store {
+    fun load(key: String) { save(key) }
+    fun save(key: String) {}
+    companion object {
+        fun save(name: String) {}
+        fun boot() { save("x") }
+    }
+}
+"""
+    result = _extract(tmp_path, "Store.kt", src)
+    member, companion = _methods(result, ".save()")
+    (load,) = _methods(result, ".load()")
+    (boot,) = _methods(result, ".boot()")
+    calls = {(s, t) for s, t, _ in _calls(result)}
+    assert (load["id"], member["id"]) in calls
+    assert (boot["id"], companion["id"]) in calls
+    assert (boot["id"], member["id"]) not in calls

@@ -2484,16 +2484,19 @@ def _kotlin_argc(call_node) -> int | None:
     if call_node.type != "call_expression":
         return None
     # `run(a) { }` parses as a call_expression wrapping `run(a)`; the walk
-    # meets the inner one, so count from the outermost.
-    while (call_node.parent is not None and call_node.parent.type == "call_expression"
-           and call_node.parent.children and call_node.parent.children[0] == call_node):
+    # meets the inner one, so count from the outermost. Only a bare trailing
+    # lambda wraps a call that way: in `f(1)(2)` the outer call passes its
+    # arguments to whatever `f(1)` returns, not to `f`.
+    while (call_node.parent is not None and _kotlin_is_lambda_wrapper(call_node.parent)
+           and call_node.parent.children[0] == call_node):
         call_node = call_node.parent
     argc = 0
     while call_node is not None:
         inner = None
         for c in call_node.children:
             if c.type == "call_expression":
-                inner = c
+                if _kotlin_is_lambda_wrapper(call_node):
+                    inner = c
             elif c.type == "value_arguments":
                 for a in c.children:
                     if a.type != "value_argument":
@@ -2505,6 +2508,25 @@ def _kotlin_argc(call_node) -> int | None:
                 argc += 1
         call_node = inner
     return argc
+
+
+def _kotlin_is_lambda_wrapper(node) -> bool:
+    """True for the ``call_expression`` a bare trailing lambda adds around a call."""
+    kids = node.children
+    return (node.type == "call_expression" and len(kids) == 2
+            and kids[0].type == "call_expression" and kids[1].type == "annotated_lambda")
+
+
+def _kotlin_in_companion(node) -> bool:
+    """True when ``node`` sits in a companion object rather than its class."""
+    n = node.parent
+    while n is not None:
+        if n.type == "companion_object":
+            return True
+        if n.type in ("class_declaration", "object_declaration", "object_literal"):
+            return False
+        n = n.parent
+    return False
 
 _KOTLIN_MEMBER_BODY_TYPES = ("class_body", "enum_class_body")
 
@@ -14992,13 +15014,27 @@ def _extract_generic(
                 # it (#4584, #5920).
                 if tgt_nid in csharp_overload_peers:
                     peers = csharp_overload_peers[tgt_nid]
+                    picked = None
                     if config.ts_module == "tree_sitter_java":
                         call_argc = _java_argc(node)
                     elif config.ts_module == "tree_sitter_kotlin":
                         call_argc = _kotlin_argc(node)
+                        # A class and its companion may both declare the name.
+                        # Inside the companion only its own functions are in
+                        # scope; inside the class, `this` wins over the
+                        # companion, which is reached only when nothing fits.
+                        in_companion = _kotlin_in_companion(node)
+                        scoped = [p for p in peers
+                                  if str((p.get("metadata") or {}).get("signature", "")
+                                         ).startswith("companion ") == in_companion]
+                        if scoped and len(scoped) < len(peers):
+                            picked = (_csharp_pick_overload(scoped, call_argc)
+                                      or _first_fitting_overload(scoped, call_argc))
+                            if in_companion:
+                                peers = scoped
                     else:
                         call_argc = _csharp_argc(node)
-                    picked = (_csharp_pick_overload(peers, call_argc)
+                    picked = (picked or _csharp_pick_overload(peers, call_argc)
                               or _first_fitting_overload(peers, call_argc))
                     if (picked is None and call_argc is None
                             and config.ts_module == "tree_sitter_kotlin"
