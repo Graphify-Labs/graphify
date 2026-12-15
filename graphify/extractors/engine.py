@@ -13878,6 +13878,31 @@ def _extract_generic(
             if chain:
                 rc_entry["java_receiver_chain"] = chain
 
+    def _java_enclosing_field(caller_nid: str, name: str) -> bool:
+        cls = class_parent.get(method_owner.get(caller_nid, ""), "")
+        seen: set[str] = set()
+        while cls and cls not in seen:
+            seen.add(cls)
+            if name in _fields_up_chain(_java_field_name_tables, cls):
+                return True
+            cls = class_parent.get(cls, "")
+        return False
+
+    def _java_stamp_qualified_type(rc_entry: dict, expr_node, caller_nid: str,
+                                   receiver_types, extra_locals: frozenset[str]) -> None:
+        """Stamp `java_qualified_type` for `pkg.Type.m()` / `pkg.Type::m` when unshadowed."""
+        if expr_node is None or rc_entry.get("receiver"):
+            return
+        dotted = _java_dotted_name(expr_node, source)
+        if not dotted:
+            return
+        head = dotted.split(".", 1)[0]
+        if (head != "this" and head not in extra_locals
+                and head not in (receiver_types or {})
+                and head not in java_bound_names.get(caller_nid, ())
+                and not _java_enclosing_field(caller_nid, head)):
+            rc_entry["java_qualified_type"] = dotted
+
     def _emit_kotlin_function_reference(name: str, loc_node, caller_nid: str) -> None:
         """`::name` is a method of the caller's own class, else one it inherits, else a
         top-level function of this file, else one in another file. The cross-file
@@ -15265,6 +15290,11 @@ def _extract_generic(
                                 rc_entry, caller_nid, is_this_field_call,
                                 java_receiver_chain, receiver_types, extra_locals,
                             )
+                            if is_member_call and node.type == "method_invocation":
+                                _java_stamp_qualified_type(
+                                    rc_entry, node.child_by_field_name("object"),
+                                    caller_nid, receiver_types, extra_locals,
+                                )
                         # Kotlin fully-qualified call (#2550): the dotted prefix +
                         # lang tag let _resolve_kotlin_qualified_calls claim it.
                         if kotlin_qualified_prefix:
@@ -15479,12 +15509,9 @@ def _extract_generic(
                 )
                 # `demo.Svc::stat` parses like a field read. It can name a type
                 # unless a local, parameter or field has its first name.
-                dotted = _java_dotted_name(reference[0], source)
-                if dotted:
-                    head = dotted.split(".", 1)[0]
-                    if (head not in extra_locals and head not in (receiver_types or {})
-                            and head not in java_bound_names.get(caller_nid, ())):
-                        rc_entry["java_qualified_type"] = dotted
+                _java_stamp_qualified_type(
+                    rc_entry, reference[0], caller_nid, receiver_types, extra_locals,
+                )
                 raw_calls.append(rc_entry)
 
         # Kotlin function reference (`xs.filter(::isOk)`): the function is handed
