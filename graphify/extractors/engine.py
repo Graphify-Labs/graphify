@@ -2413,6 +2413,83 @@ def _java_argc(call_node) -> int | None:
     return sum(1 for c in args.children if c.is_named and c.type not in ("line_comment", "block_comment")) if args is not None else 0
 
 
+
+def _kotlin_function_signature(node, source: bytes) -> tuple[str, dict]:
+    """A Kotlin function's parameter-type signature and the argument counts it accepts.
+
+    The signature (``"String,Int,vararg Int"``) tells overloads of one name
+    apart. The metadata (``arity``, plus ``min_arity`` for parameters with a
+    default value and ``variadic`` for a ``vararg``) lets a call site pick the
+    overload its argument count fits, as for Java (#5251) and C# (#4584).
+    """
+    params = next((c for c in node.children if c.type == "function_value_parameters"), None)
+    parts: list[str] = []
+    arity = 0
+    required = 0
+    variadic = False
+    pending_vararg = False
+    children = list(params.children) if params is not None else []
+    for i, c in enumerate(children):
+        if c.type == "parameter_modifiers":
+            pending_vararg = any(
+                _read_text(m, source).strip() == "vararg"
+                for m in c.children if m.type == "parameter_modifier"
+            )
+        elif c.type == "parameter":
+            type_node = next(
+                (x for x in c.children if x.is_named and x.type not in ("identifier", "simple_identifier")),
+                None,
+            )
+            text = "".join(_read_text(type_node, source).split()) if type_node is not None else ""
+            has_default = i + 1 < len(children) and children[i + 1].type == "="
+            if pending_vararg:
+                parts.append("vararg " + text)
+                variadic = True
+            else:
+                parts.append(text)
+                if not has_default:
+                    required += 1
+            arity += 1
+            pending_vararg = False
+    meta: dict = {"arity": arity}
+    if variadic:
+        meta["variadic"] = True
+    if variadic or required != arity:
+        meta["min_arity"] = required
+    return ",".join(parts), meta
+
+
+def _kotlin_argc(call_node) -> int | None:
+    """Argument count of a Kotlin ``call_expression``, or None for anything else.
+
+    A trailing lambda (``run(a) { }``) is one more argument. A spread
+    (``run(*items)``) passes an unknown number, so it gives None.
+    """
+    if call_node.type != "call_expression":
+        return None
+    # `run(a) { }` parses as a call_expression wrapping `run(a)`; the walk
+    # meets the inner one, so count from the outermost.
+    while (call_node.parent is not None and call_node.parent.type == "call_expression"
+           and call_node.parent.children and call_node.parent.children[0] == call_node):
+        call_node = call_node.parent
+    argc = 0
+    while call_node is not None:
+        inner = None
+        for c in call_node.children:
+            if c.type == "call_expression":
+                inner = c
+            elif c.type == "value_arguments":
+                for a in c.children:
+                    if a.type != "value_argument":
+                        continue
+                    if any(x.type in ("*", "spread_expression") for x in a.children):
+                        return None
+                    argc += 1
+            elif c.type == "annotated_lambda":
+                argc += 1
+        call_node = inner
+    return argc
+
 _KOTLIN_MEMBER_BODY_TYPES = ("class_body", "enum_class_body")
 
 
@@ -10013,6 +10090,8 @@ def _extract_generic(
     java_overloads: dict[str, dict[str, dict]] = {}
     # Kotlin class body (with its companion object) -> method collision groups.
     kotlin_member_groups: dict = {}
+    # plain method nid -> {signature: node}, the Kotlin twin of java_overloads.
+    kotlin_overloads: dict[str, dict[str, dict]] = {}
     # Swift type (class body and same-file extensions) -> method collision groups.
     swift_member_groups: dict = {}
     # C++ class body -> member-function collision groups, filled lazily.
@@ -12244,6 +12323,17 @@ def _extract_generic(
                     func_nid = _kotlin_member_nid(
                         parent_class_nid, node, sanitized_name, source, kotlin_member_groups
                     )
+                    # Overloads share a name, so they minted one id and the
+                    # later ones vanished into the first, taking their calls
+                    # with them (#6117). The first declaration keeps the plain
+                    # id; each other signature gets its own, as for Java.
+                    kotlin_sig, kotlin_sig_meta = _kotlin_function_signature(node, source)
+                    kotlin_group = kotlin_overloads.setdefault(func_nid, {})
+                    if kotlin_group and kotlin_sig not in kotlin_group:
+                        salt = hashlib.sha1(
+                            kotlin_sig.encode("utf-8"), usedforsecurity=False
+                        ).hexdigest()[:6]
+                        func_nid = _make_id(func_nid, salt)
                 elif (config.ts_module == "tree_sitter_swift"
                       and t in _SWIFT_MEMBER_CALLABLE_TYPES):
                     func_nid = _swift_member_nid(
@@ -12291,6 +12381,8 @@ def _extract_generic(
                     method_metadata = {**java_sig_meta, "signature": java_sig}
                 elif config.ts_module == "tree_sitter_java" and t == "constructor_declaration":
                     method_metadata = {"kind": "constructor"}
+                elif config.ts_module == "tree_sitter_kotlin" and t == "function_declaration":
+                    method_metadata = {**kotlin_sig_meta, "signature": kotlin_sig}
                 if ts_merged_methods and func_nid not in seen_ids and node in ts_merged_methods:
                     # A member must own the emitted node. A same-named method
                     # from a nested type can already have claimed its graph ID.
@@ -12313,6 +12405,9 @@ def _extract_generic(
                 if (config.ts_module == "tree_sitter_java" and t == "method_declaration"
                         and java_sig not in java_group and nodes and nodes[-1]["id"] == func_nid):
                     java_group[java_sig] = nodes[-1]
+                if (config.ts_module == "tree_sitter_kotlin" and t == "function_declaration"
+                        and kotlin_sig not in kotlin_group and nodes and nodes[-1]["id"] == func_nid):
+                    kotlin_group[kotlin_sig] = nodes[-1]
                 add_edge(parent_class_nid, func_nid, "method", line)
                 if config.ts_module == "tree_sitter_c_sharp" and t == "method_declaration":
                     csharp_method_returns.setdefault(parent_class_nid, {}).setdefault(
@@ -13276,6 +13371,12 @@ def _extract_generic(
         if len(_java_peers) > 1:
             for _peer in _java_peers:
                 csharp_overload_peers[_peer["id"]] = _java_peers
+    # Kotlin overloads (#6117) too.
+    for _kotlin_group in kotlin_overloads.values():
+        _kotlin_peers = list(_kotlin_group.values())
+        if len(_kotlin_peers) > 1:
+            for _peer in _kotlin_peers:
+                csharp_overload_peers[_peer["id"]] = _kotlin_peers
 
     seen_call_pairs: set[tuple[str, str]] = set()
     seen_indirect_pairs: set[tuple[str, str]] = set()  # Python indirect_call dedup
@@ -14875,7 +14976,12 @@ def _extract_generic(
                 # it (#4584, #5920).
                 if tgt_nid in csharp_overload_peers:
                     peers = csharp_overload_peers[tgt_nid]
-                    call_argc = _java_argc(node) if config.ts_module == "tree_sitter_java" else _csharp_argc(node)
+                    if config.ts_module == "tree_sitter_java":
+                        call_argc = _java_argc(node)
+                    elif config.ts_module == "tree_sitter_kotlin":
+                        call_argc = _kotlin_argc(node)
+                    else:
+                        call_argc = _csharp_argc(node)
                     picked = (_csharp_pick_overload(peers, call_argc)
                               or _first_fitting_overload(peers, call_argc))
                     tgt_nid = (picked or peers[0])["id"]

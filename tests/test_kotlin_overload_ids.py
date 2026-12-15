@@ -1,0 +1,96 @@
+"""Kotlin overloads of one class keep a node each (#6117).
+
+Overloads share a name, so they minted one node id: the later declarations
+vanished into the first, a delegating overload looked recursive, and the calls
+made in the later bodies were credited to the first. As for Java (#5251) and
+C# (#4584), the first declaration keeps the plain id and each other signature
+gets a salted one, and a same-file call picks the overload its argument count
+fits.
+"""
+from __future__ import annotations
+
+from pathlib import Path
+
+from graphify.extract import extract
+
+WRITER = """package demo
+class Writer {
+    fun update(a: String, b: Int) { update(a, b, true) }
+    fun update(a: String, b: Int, c: Boolean) { notifyUser() }
+    fun notifyUser() {}
+}
+"""
+
+RUNNER = """package demo
+class Runner {
+    fun run(a: Int) { run(a) { } }
+    fun run(a: Int, block: () -> Unit) { block() }
+    fun log(level: Int, message: String = "", tag: String = "") {}
+    fun log(message: String) {}
+    fun many(vararg xs: Int) {}
+    fun many() {}
+    fun caller() { log(1, "x"); many(1, 2, 3) }
+}
+"""
+
+
+def _extract(tmp_path: Path, name: str, text: str) -> dict:
+    p = tmp_path / name
+    p.write_text(text, encoding="utf-8")
+    return extract([p], cache_root=tmp_path, root=tmp_path, parallel=False)
+
+
+def _methods(result: dict, label: str) -> list[dict]:
+    nodes = [n for n in result["nodes"] if n.get("label") == label]
+    return sorted(nodes, key=lambda n: int(n["source_location"].lstrip("L")))
+
+
+def _calls(result: dict) -> set[tuple[str, str, str]]:
+    return {
+        (e["source"], e["target"], e["source_location"])
+        for e in result["edges"] if e["relation"] == "calls"
+    }
+
+
+def test_overloads_keep_a_node_each(tmp_path: Path) -> None:
+    result = _extract(tmp_path, "Writer.kt", WRITER)
+    two, three = _methods(result, ".update()")
+    assert two["id"] == "writer_writer_update"  # the first keeps the plain id
+    assert two["source_location"] == "L3"
+    assert three["id"] != two["id"]
+    assert three["source_location"] == "L4"
+    assert (two["metadata"]["arity"], three["metadata"]["arity"]) == (2, 3)
+    method_targets = {
+        e["target"] for e in result["edges"]
+        if e["relation"] == "method" and e["source"] == "writer_writer"
+    }
+    assert {two["id"], three["id"]} <= method_targets
+
+
+def test_delegation_is_not_recursion(tmp_path: Path) -> None:
+    result = _extract(tmp_path, "Writer.kt", WRITER)
+    two, three = _methods(result, ".update()")
+    (notify,) = _methods(result, ".notifyUser()")
+    calls = _calls(result)
+    assert (two["id"], three["id"], "L3") in calls
+    assert (three["id"], notify["id"], "L4") in calls
+    assert not any(src == tgt for src, tgt, _ in calls)
+
+
+def test_argument_count_picks_the_overload(tmp_path: Path) -> None:
+    result = _extract(tmp_path, "Runner.kt", RUNNER)
+    run_one, run_lambda = _methods(result, ".run()")
+    log_levels, log_message = _methods(result, ".log()")
+    many_vararg, many_none = _methods(result, ".many()")
+    (caller,) = _methods(result, ".caller()")
+    assert log_levels["metadata"]["min_arity"] == 1
+    assert many_vararg["metadata"]["variadic"] is True
+    calls = {(src, tgt) for src, tgt, _ in _calls(result)}
+    # A trailing lambda is an argument.
+    assert (run_one["id"], run_lambda["id"]) in calls
+    assert (run_one["id"], run_one["id"]) not in calls
+    # Default parameters make `log(1, "x")` fit only the three-parameter one.
+    assert (caller["id"], log_levels["id"]) in calls
+    assert (caller["id"], log_message["id"]) not in calls
+    assert (caller["id"], many_vararg["id"]) in calls
+    assert (caller["id"], many_none["id"]) not in calls
