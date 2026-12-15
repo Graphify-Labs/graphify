@@ -4782,11 +4782,9 @@ def test_unreadable_git_file_is_skipped(tmp_path, monkeypatch):
     assert detect_mod._is_valid_git_marker(tmp_path / ".git") is False
 
 
-docx = pytest.importorskip("docx")
-
-
 def test_docx_to_markdown_none_style_name(tmp_path, monkeypatch):
     """A paragraph whose style.name is None must not lose its text (#6001)."""
+    docx = pytest.importorskip("docx")
     from docx.text.paragraph import Paragraph
 
     d = docx.Document()
