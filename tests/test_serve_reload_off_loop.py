@@ -187,3 +187,75 @@ def test_read_resource_with_graph_works(tmp_path, monkeypatch):
     god_nodes = anyio.run(_send, server, *_read_params("graphify://god-nodes"))
     assert "No graph loaded" not in god_nodes
     assert "God nodes" in god_nodes
+
+
+def test_read_resource_warms_default_graph_on_lazy_creation(tmp_path, monkeypatch):
+    """Creating graph.json AFTER server startup allows read_resource to warm
+    and return graph data without needing a tool call first."""
+    import json
+    import anyio
+    from graphify import serve as serve_mod
+    from mcp import types
+
+    # Start server WITHOUT a graph.json
+    server = serve_mod._build_server(str(tmp_path / "graph.json"))
+
+    # Verify no graph initially
+    result = anyio.run(_send, server, *_read_params("graphify://stats"))
+    assert "No graph loaded" in result
+
+    # Now create the graph.json
+    graph_path = tmp_path / "graph.json"
+    graph_data = {"directed": True, "nodes": [{"id": "a", "label": "A", "community": 0}], "edges": []}
+    graph_path.write_text(json.dumps(graph_data))
+
+    # Read resource again - should now warm and return graph data
+    result = anyio.run(_send, server, *_read_params("graphify://stats"))
+    assert "No graph loaded" not in result
+    assert "Nodes: 1" in result
+
+
+def test_read_resource_report_uses_default_graph_path(tmp_path, monkeypatch):
+    """graphify://report returns the default project's report even after
+    active_graph_path pointed to another project via a tool call."""
+    import json
+    import anyio
+    from graphify import serve as serve_mod
+    from mcp import types
+
+    # Create default project with graph and report in graphify-out/
+    default_out = tmp_path / "graphify-out"
+    default_graph_path = default_out / "graph.json"
+    default_out.mkdir(parents=True, exist_ok=True)
+    graph_data = {"directed": True, "nodes": [{"id": "a", "label": "A", "community": 0}], "edges": []}
+    default_graph_path.write_text(json.dumps(graph_data))
+
+    default_report_path = default_out / "GRAPH_REPORT.md"
+    default_report_path.write_text("# Default Project Report\n\nContent from default.")
+
+    # Create a second project with different report
+    proj = tmp_path / "proj"
+    (proj / "graphify-out").mkdir(parents=True, exist_ok=True)
+    proj_graph_data = {"directed": True, "nodes": [{"id": "b", "label": "B", "community": 1}], "edges": []}
+    (proj / "graphify-out" / "graph.json").write_text(json.dumps({"directed": True, "nodes": [{"id": "b", "label": "B", "community": 1}], "edges": []}))
+    (proj / "graphify-out" / "GRAPH_REPORT.md").write_text("# Project Report\n\nContent from project.")
+
+    # Start server with default graph
+    server = serve_mod._build_server(str(default_graph_path))
+
+    # Read report from default project - should work
+    result = anyio.run(_send, server, *_read_params("graphify://report"))
+    assert "Default Project Report" in result
+
+    # Now make a tool call with project_path=proj, which mutates active_graph_path
+    # to point to the project's graph
+    tool_result = anyio.run(_send, server, *_call_params({"project_path": str(proj)}))
+    assert "Nodes: 1" in tool_result  # project has 1 node
+
+    # Now read report again - should STILL return default project's report
+    # (not the project's report), because report is anchored to _default_graph_path
+    result = anyio.run(_send, server, *_read_params("graphify://report"))
+    assert "Default Project Report" in result
+    assert "Content from default" in result
+    # The project's report should NOT be returned
+    assert "Content from project" not in result

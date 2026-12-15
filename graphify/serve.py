@@ -4039,14 +4039,26 @@ def _build_server(graph_path: str):
     async def read_resource(uri: AnyUrl) -> str:
         uri_str = str(uri)
         # graphify://report reads a markdown file from disk — works without a graph.
+        # Use _default_graph_path (not active_graph_path, which may have been mutated
+        # by a prior project-specific tool call).
         if uri_str == "graphify://report":
-            report_path = Path(active_graph_path).parent / "GRAPH_REPORT.md"
+            report_path = Path(_default_graph_path).parent / "GRAPH_REPORT.md"
             if report_path.exists():
                 return report_path.read_text(encoding="utf-8")
             return "GRAPH_REPORT.md not found. Run graphify extract first."
         # All other resources need a loaded graph.
+        # If no default graph is loaded yet, attempt to load it (e.g., graph.json
+        # was created after server startup). Fall back to the no-graph message
+        # only if loading still fails.
         if G is None:
-            return "No graph loaded. Run graphify extract first, or use project_path parameter with tools."
+            try:
+                await _warm_graph(None)
+                _select_graph(None)  # resources read the server's default graph
+            except FileNotFoundError:
+                return "No graph loaded. Run graphify extract to generate graphify-out/graph.json first."
+        if G is None:
+            # Still None after attempting to load (e.g., corrupted graph.json).
+            return "No graph loaded. Run graphify extract to generate graphify-out/graph.json first."
         await _warm_graph(None)
         _select_graph(None)  # resources read the server's default graph
         if uri_str == "graphify://stats":
