@@ -8685,8 +8685,18 @@ def _kotlin_nav_identifier_segments(nav, source: bytes) -> list[str] | None:
 _KOTLIN_IDENTIFIERS = ("identifier", "simple_identifier", "type_identifier")
 
 
-def _kotlin_receiver_call_name(call, source: bytes) -> str:
-    """Local method name for current().f() or this.current().f(), empty for other call receivers."""
+def _kotlin_receiver_call_name(call, source: bytes) -> str | None:
+    """Return the local factory name, an empty string for other calls, or None for non-call receivers."""
+    while call is not None and call.type in ("parenthesized_expression", "unary_expression"):
+        if call.type == "parenthesized_expression":
+            call = next((c for c in call.named_children if not c.is_extra), None)
+        else:
+            operator = call.child_by_field_name("operator")
+            if operator is None or operator.type != "!!":
+                return None
+            call = call.child_by_field_name("argument")
+    if call is None or call.type != "call_expression":
+        return None
     factory = next(iter(call.named_children), None)
     if factory is not None and factory.type == "navigation_expression":
         parts = factory.named_children
@@ -8695,6 +8705,18 @@ def _kotlin_receiver_call_name(call, source: bytes) -> str:
     if factory is not None and factory.type in _KOTLIN_IDENTIFIERS:
         return _read_text(factory, source)
     return ""
+
+
+def _kotlin_returns_this(body) -> bool:
+    """A member declared as fun current() = this returns its owner, except inside an extension."""
+    if body.type != "function_body" or body.parent is None:
+        return False
+    parts = [c for c in body.children if not c.is_extra]
+    if len(parts) != 2 or parts[0].type != "=" or parts[1].type != "this_expression":
+        return False
+    decl = body.parent
+    return (not parts[1].named_children and not any(c.type == "." for c in decl.children)
+            and _kotlin_function_return_type_node(decl) is None)
 
 
 def _kotlin_type_name(type_node, source: bytes) -> str | None:
@@ -13391,6 +13413,9 @@ def _extract_generic(
                 kotlin_method_owner.setdefault(e["target"], e["source"])
             elif e.get("context") == "return_type":
                 kotlin_return_types[e["source"]] = e["target"]
+        for method, body in function_bodies:
+            if method in kotlin_method_owner and _kotlin_returns_this(body):
+                kotlin_return_types[method] = kotlin_method_owner[method]
         for owner in {owner for owner, _ in kotlin_methods_by_owner}:
             kotlin_types_by_label.setdefault(kotlin_labels.get(owner, ""), []).append(owner)
         for n in nodes:
@@ -14033,8 +14058,7 @@ def _extract_generic(
                             kotlin_receiver = segments[0] if not segments[0][:1].isupper() else None
                         else:
                             head = next((c for c in first.children if c.is_named), None)
-                            if head is not None and head.type == "call_expression":
-                                kotlin_call_receiver = _kotlin_receiver_call_name(head, source)
+                            kotlin_call_receiver = _kotlin_receiver_call_name(head, source)
                             parts = [c for c in head.children if c.is_named] if head is not None else []
                             if (head is not None and head.type == "navigation_expression" and len(parts) == 2
                                     and parts[0].type == "this_expression" and parts[1].type in _KOTLIN_IDENTIFIERS):
@@ -14860,7 +14884,7 @@ def _extract_generic(
                         tgt_nid = label_to_nid.get(callee_name)
                         # In value() = active().value(), the last name alone cannot
                         # prove recursion. Keep it only for a unique local factory
-                        # explicitly returning the caller's class.
+                        # known to return the caller's class.
                         if kotlin_call_receiver is not None and tgt_nid == caller_nid:
                             name = kotlin_call_receiver
                             owner = kotlin_method_owner.get(caller_nid)

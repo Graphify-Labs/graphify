@@ -1,7 +1,10 @@
+import pytest
+
 from graphify.extract import extract
 
 
-def test_delegation_through_call_result_is_not_recursion(tmp_path):
+@pytest.mark.parametrize("receiver", ["active()", "(active())", "active()!!", "((active())!!)", "this.active()!!"])
+def test_foreign_call_result_does_not_prove_recursion(tmp_path, receiver):
     provider = tmp_path / "Provider.kt"
     provider.write_text("""package demo
 class Provider {
@@ -9,21 +12,35 @@ class Provider {
 }
 """)
     router = tmp_path / "Router.kt"
-    router.write_text("""package demo
-class Router {
+    router.write_text(f"""package demo
+class Router {{
     private fun active(): Provider = Provider()
-    fun value(): Int = active().value()
-    fun countdown(n: Int): Int = if (n <= 0) 0 else countdown(n - 1)
-    fun explicit(n: Int): Int = if (n <= 0) 0 else this.explicit(n - 1)
+    fun value(): Int = {receiver}.value()
     fun unknown(): Int = external().unknown()
-    fun current(): Router = this
-    fun retry(n: Int): Int = if (n <= 0) 0 else current().retry(n - 1)
-    fun again(n: Int): Int = if (n <= 0) 0 else this.current().again(n - 1)
-}
+}}
 """)
     result = extract([provider, router], cache_root=tmp_path, parallel=False)
     labels = {n["id"]: n["label"] for n in result["nodes"]}
     calls = [e for e in result["edges"] if e["relation"] == "calls"]
     assert any(labels[e["source"]] == ".value()" and labels[e["target"]] == ".active()" for e in calls)
-    recursive = {labels[e["source"]] for e in calls if e["source"] == e["target"]}
-    assert recursive == {".countdown()", ".explicit()", ".retry()", ".again()"}
+    assert not any(e["source"] == e["target"] for e in calls)
+
+
+@pytest.mark.parametrize("factory", ["current(): Router = this", "current() = this"])
+def test_recursion_through_the_current_instance_is_preserved(tmp_path, factory):
+    router = tmp_path / "Router.kt"
+    router.write_text(f"""package demo
+class Router {{
+    fun countdown(n: Int): Int = if (n <= 0) 0 else countdown(n - 1)
+    fun explicit(n: Int): Int = if (n <= 0) 0 else this.explicit(n - 1)
+    fun {factory}
+    fun retry(n: Int): Int = if (n <= 0) 0 else current().retry(n - 1)
+    fun again(n: Int): Int = if (n <= 0) 0 else this.current().again(n - 1)
+    fun wrapped(n: Int): Int = if (n <= 0) 0 else (current()!!).wrapped(n - 1)
+}}
+""")
+    result = extract([router], cache_root=tmp_path, parallel=False)
+    labels = {n["id"]: n["label"] for n in result["nodes"]}
+    recursive = {labels[e["source"]] for e in result["edges"]
+                 if e["relation"] == "calls" and e["source"] == e["target"]}
+    assert recursive == {".countdown()", ".explicit()", ".retry()", ".again()", ".wrapped()"}
