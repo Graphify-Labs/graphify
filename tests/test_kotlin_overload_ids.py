@@ -279,3 +279,55 @@ class Batch {
     calls = {(s, t) for s, t, _ in _calls(result)}
     assert (caller["id"], flagged["id"]) in calls
     assert (caller["id"], plain["id"]) not in calls
+
+
+def test_a_defaulted_parameter_cannot_be_skipped_positionally(tmp_path: Path) -> None:
+    src = """package demo
+class Fmt {
+    fun fmt(width: Int = 0, text: String) {}
+    fun fmt(text: String) {}
+    fun caller(s: String) { fmt(s) }
+    fun named(s: String) { fmt(text = s) }
+}
+"""
+    result = _extract(tmp_path, "Fmt.kt", src)
+    padded, plain = _methods(result, ".fmt()")
+    (caller,) = _methods(result, ".caller()")
+    (named,) = _methods(result, ".named()")
+    calls = {(s, t) for s, t, _ in _calls(result)}
+    # `fmt(s)` would leave fmt(Int, String)'s `text` without an argument.
+    assert (caller["id"], plain["id"]) in calls
+    assert (caller["id"], padded["id"]) not in calls
+    # Both fit `fmt(text = s)`; the first declared stands in.
+    assert (named["id"], padded["id"]) in calls
+
+
+def test_named_argument_literal_types_pick_the_overload(tmp_path: Path) -> None:
+    src = """package demo
+class Opt {
+    fun put(level: Int) {}
+    fun put(name: String) {}
+    fun put(flag: Boolean) {}
+    fun caller() { put(name = "x"); put(flag = true) }
+}
+"""
+    result = _extract(tmp_path, "Opt.kt", src)
+    by_int, by_string, by_bool = _methods(result, ".put()")
+    (caller,) = _methods(result, ".caller()")
+    targets = {t for s, t, _ in _calls(result) if s == caller["id"]}
+    assert targets == {by_string["id"], by_bool["id"]}
+
+
+def test_spread_call_named_argument_type_picks_the_overload(tmp_path: Path) -> None:
+    src = """package demo
+class Batch {
+    fun many(vararg xs: Int, flag: Int) {}
+    fun many(vararg xs: Int, flag: Boolean) {}
+    fun caller(items: IntArray) { many(*items, flag = true) }
+}
+"""
+    result = _extract(tmp_path, "Batch.kt", src)
+    by_int, by_bool = _methods(result, ".many()")
+    (caller,) = _methods(result, ".caller()")
+    targets = {t for s, t, _ in _calls(result) if s == caller["id"]}
+    assert targets == {by_bool["id"]}

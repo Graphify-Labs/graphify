@@ -2562,6 +2562,101 @@ def _kotlin_param_names(node, source: bytes) -> list[str]:
     return names
 
 
+def _kotlin_param_required(node, source: bytes) -> list[bool]:
+    """Whether each parameter of a Kotlin function must be passed (no default, not ``vararg``)."""
+    params = next((c for c in node.children if c.type == "function_value_parameters"), None)
+    children = list(params.children) if params is not None else []
+    required: list[bool] = []
+    vararg = False
+    for i, c in enumerate(children):
+        if c.type == "parameter_modifiers":
+            vararg = any(_read_text(m, source).strip() == "vararg"
+                         for m in c.children if m.type == "parameter_modifier")
+        elif c.type == "parameter":
+            has_default = ((i + 1 < len(children) and children[i + 1].type == "=")
+                           or any(x.type == "=" for x in c.children))
+            required.append(not has_default and not vararg)
+            vararg = False
+    return required
+
+
+def _kotlin_call_args(call_node, source: bytes) -> tuple[list[tuple[str | None, object]], int] | None:
+    """The value arguments of a Kotlin call as ``(name, expression)`` and its trailing lambda count.
+
+    ``name`` is None for a positional argument; a spread (``*items``) has
+    ``"*"`` as its expression. None for anything but a ``call_expression``.
+    """
+    if call_node.type != "call_expression":
+        return None
+    while (call_node.parent is not None and _kotlin_is_lambda_wrapper(call_node.parent)
+           and call_node.parent.children[0] == call_node):
+        call_node = call_node.parent
+    levels = []
+    while call_node is not None:
+        levels.append(call_node)
+        call_node = (call_node.children[0] if _kotlin_is_lambda_wrapper(call_node) else None)
+    args: list[tuple[str | None, object]] = []
+    lambdas = 0
+    for level in reversed(levels):
+        for c in level.children:
+            if c.type == "annotated_lambda":
+                lambdas += 1
+            elif c.type == "value_arguments":
+                for a in c.children:
+                    if a.type != "value_argument":
+                        continue
+                    kids = a.children
+                    if any(x.type in ("*", "spread_expression") for x in kids):
+                        args.append((None, "*"))
+                    elif (len(kids) >= 3 and kids[1].type == "="
+                          and kids[0].type in ("identifier", "simple_identifier")):
+                        args.append((_read_text(kids[0], source).strip(), kids[2]))
+                    else:
+                        args.append((None, next((x for x in kids if x.is_named), None)))
+    return args, lambdas
+
+
+def _kotlin_bind_args(args: list[tuple[str | None, object]], lambdas: int,
+                      params: tuple[list[str], list[str], list[bool]]) -> list[int] | None:
+    """The parameter each argument of a call lands on, or None when the overload cannot take it.
+
+    Positional arguments fill the parameters in order (a ``vararg`` takes all
+    the rest), named ones go to their parameter and a trailing lambda to the
+    last. Every parameter without a default must end up with an argument:
+    ``f(1)`` cannot skip a defaulted first parameter to reach a required
+    second one.
+    """
+    names, types, required = params
+    n = len(types)
+    vararg = next((i for i, t in enumerate(types) if t.startswith("vararg ")), None)
+    bound = [False] * n
+    out: list[int] = []
+    pos = 0
+    for name, _ in args:
+        if name is not None:
+            if name not in names:
+                return None
+            i = names.index(name)
+            if bound[i]:
+                return None
+        elif vararg is not None and pos >= vararg:
+            i = vararg
+        elif pos < n:
+            i = pos
+            pos += 1
+        else:
+            return None
+        bound[i] = True
+        out.append(i)
+    if lambdas:
+        if lambdas > 1 or n == 0 or (bound[n - 1] and n - 1 != vararg):
+            return None
+        bound[n - 1] = True
+    if any(r and not b for r, b in zip(required, bound)):
+        return None
+    return out
+
+
 def _kotlin_named_args(call_node, source: bytes) -> list[str]:
     """Names used by the named arguments (``flag = true``) of a Kotlin call."""
     args = next((c for c in call_node.children if c.type == "value_arguments"), None)
@@ -2635,48 +2730,56 @@ def _kotlin_literal_type(arg, source: bytes) -> str | None:
     return None
 
 
+def _kotlin_applicable(overloads: list[dict], call_node, source: bytes,
+                       params: dict[str, tuple[list[str], list[str], list[bool]]]) -> list[dict]:
+    """The overloads whose parameters can take the arguments of a call.
+
+    Empty when the call cannot be read or none fit (the target may then live
+    outside the file); the caller falls back to the argument count.
+    """
+    call = _kotlin_call_args(call_node, source)
+    if call is None:
+        return []
+    args, lambdas = call
+    return [n for n in overloads
+            if n["id"] in params and _kotlin_bind_args(args, lambdas, params[n["id"]]) is not None]
+
+
 def _kotlin_pick_by_literals(overloads: list[dict], call_node, source: bytes,
-                             param_types: dict[str, list[str]]) -> dict | None:
+                             params: dict[str, tuple[list[str], list[str], list[bool]]]) -> dict | None:
     """The one overload the literal arguments of a call fit, or None.
 
     Same-arity overloads (``show(Int)`` / ``show(String)``) differ only by
     type. Where an argument is a literal its type is known, which rules out
-    overloads whose parameter there is a different basic type. Anything else
-    (a variable, an expression, a named argument) is not judged.
+    overloads whose parameter there is a different basic type. A named
+    argument (``show(flag = true)``) is checked against the parameter it
+    names. Anything else (a variable, an expression) is not judged.
     """
-    if call_node.type != "call_expression":
+    call = _kotlin_call_args(call_node, source)
+    if call is None:
         return None
-    args = next((c for c in call_node.children if c.type == "value_arguments"), None)
-    if args is None:
-        return None
+    args, lambdas = call
     arg_types: list[str | None] = []
     arg_values: list[int | None] = []
-    for a in args.children:
-        if a.type != "value_argument":
-            continue
-        if any(not c.is_named for c in a.children):
-            return None  # named argument: positions no longer line up
-        expr = next((c for c in a.children if c.is_named), None)
-        arg_types.append(_kotlin_literal_type(expr, source) if expr is not None else None)
-        arg_values.append(_kotlin_int_value(_read_text(expr, source).strip())
-                          if arg_types[-1] == "Int" else None)
-    if not any(arg_types):
+    for _, expr in args:
+        at = _kotlin_literal_type(expr, source) if expr not in (None, "*") else None
+        arg_types.append(at)
+        arg_values.append(_kotlin_int_value(_read_text(expr, source).strip()) if at == "Int" else None)
+    if not any(arg_types) and not any(name for name, _ in args):
         return None
 
     def fit(n: dict, exact: bool) -> bool:
-        types = param_types.get(n["id"])
-        if types is None:
+        info = params.get(n["id"])
+        if info is None:
             return False
+        slots = _kotlin_bind_args(args, lambdas, info)
+        if slots is None:
+            return False
+        types = info[1]
         for i, at in enumerate(arg_types):
             if at is None:
                 continue
-            if i < len(types):
-                pt = types[i]
-            elif types and types[-1].startswith("vararg "):
-                pt = types[-1]
-            else:
-                continue
-            pt = pt.removeprefix("vararg ").removesuffix("?").removeprefix("kotlin.")
+            pt = types[slots[i]].removeprefix("vararg ").removesuffix("?").removeprefix("kotlin.")
             if pt not in _KOTLIN_LITERAL_TYPES:
                 continue  # Any, generics, own types: not judged
             if pt != at if exact else pt not in _KOTLIN_LITERAL_FITS[at]:
@@ -10295,8 +10398,8 @@ def _extract_generic(
     # plain method nid -> {signature: node}, the Kotlin twin of java_overloads.
     kotlin_overloads: dict[str, dict[str, dict]] = {}
     # Kotlin method nid -> parameter types, to tell same-arity overloads apart.
-    kotlin_param_types: dict[str, list[str]] = {}
-    kotlin_param_names: dict[str, list[str]] = {}
+    # Kotlin method nid -> parameter names, types and which ones lack a default.
+    kotlin_params: dict[str, tuple[list[str], list[str], list[bool]]] = {}
     # Swift type (class body and same-file extensions) -> method collision groups.
     swift_member_groups: dict = {}
     # C++ class body -> member-function collision groups, filled lazily.
@@ -12613,8 +12716,9 @@ def _extract_generic(
                 if (config.ts_module == "tree_sitter_kotlin" and t == "function_declaration"
                         and kotlin_sig not in kotlin_group and nodes and nodes[-1]["id"] == func_nid):
                     kotlin_group[kotlin_sig] = nodes[-1]
-                    kotlin_param_types[func_nid] = _kotlin_param_types(node, source)
-                    kotlin_param_names[func_nid] = _kotlin_param_names(node, source)
+                    kotlin_params[func_nid] = (_kotlin_param_names(node, source),
+                                               _kotlin_param_types(node, source),
+                                               _kotlin_param_required(node, source))
                 add_edge(parent_class_nid, func_nid, "method", line)
                 if config.ts_module == "tree_sitter_c_sharp" and t == "method_declaration":
                     csharp_method_returns.setdefault(parent_class_nid, {}).setdefault(
@@ -15203,6 +15307,10 @@ def _extract_generic(
                             kotlin_pools.append(scoped)
                         kotlin_pools.append(peers)
                         for pool in kotlin_pools:
+                            # Drop overloads the arguments cannot bind to (a
+                            # named argument they lack, a required parameter
+                            # left without an argument).
+                            pool = _kotlin_applicable(pool, node, source, kotlin_params) or pool
                             argc_fits = ([p for p in pool
                                           if _first_fitting_overload([p], call_argc)]
                                          if call_argc is not None else pool)
@@ -15210,18 +15318,22 @@ def _extract_generic(
                             # argument can still tell them apart.
                             picked = (_csharp_pick_overload(pool, call_argc)
                                       or (_kotlin_pick_by_literals(argc_fits, node, source,
-                                                                   kotlin_param_types)
+                                                                   kotlin_params)
                                           if len(argc_fits) > 1 else None)
                                       or _first_fitting_overload(pool, call_argc))
                             if picked is None and call_argc is None and node.type == "call_expression":
                                 # Only a spread (`many(*items)`) leaves the count
                                 # unknown, and it can only fill a vararg parameter;
-                                # its named arguments must name real parameters.
+                                # its named arguments must name real parameters,
+                                # and their literal types can tell two apart.
                                 named = _kotlin_named_args(node, source)
-                                picked = next((p for p in pool
+                                spread_fits = [p for p in pool
                                                if (p.get("metadata") or {}).get("variadic")
-                                               and all(n in kotlin_param_names.get(p["id"], ())
-                                                       for n in named)), None)
+                                               and all(n in kotlin_params.get(p["id"], ((),))[0]
+                                                       for n in named)]
+                                picked = ((_kotlin_pick_by_literals(spread_fits, node, source, kotlin_params)
+                                           if len(spread_fits) > 1 else None)
+                                          or next(iter(spread_fits), None))
                             if picked is not None:
                                 break
                     else:
