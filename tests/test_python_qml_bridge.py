@@ -123,3 +123,309 @@ two.setContextProperty("backend", Second())
     qml.write_text("Item { visible: backend.ready }")
     result = extract([py, qml], cache_root=tmp_path / "cache")
     assert not any(e.get("context") == "qml_context" for e in result["edges"])
+
+
+def _bridge(tmp_path, python, qml, *others):
+    py = tmp_path / "app.py"
+    py.write_text(python, encoding="utf-8")
+    screen = tmp_path / "Screen.qml"
+    screen.write_text(f"Item {{ {qml} }}", encoding="utf-8")
+    return extract([py, screen, *others], root=tmp_path, cache_root=tmp_path / "cache")
+
+
+def _links(result, context):
+    labels = {n["id"]: n["label"] for n in result["nodes"]}
+    return {(labels[e["source"]], e["relation"], labels[e["target"]])
+            for e in result["edges"] if e.get("context") == context}
+
+
+@needs_qml
+def test_qt_registration_keywords_and_singleton_access(tmp_path):
+    result = _bridge(tmp_path, """import PySide6.QtQml as Q
+from PySide6.QtQml import qmlRegisterSingletonInstance as publish
+from PySide6.QtCore import QObject, Slot
+@Q.QmlNamedElement(name="Named")
+@Q.QmlSingleton
+class Data(QObject):
+    @Slot(name="reload")
+    def refresh(self): pass
+data = Data()
+Q.qmlRegisterType(type_obj=Data, uri="Demo", version_major=1, version_minor=0, qml_name="View")
+Q.qmlRegisterUncreatableType(Data, "Demo", 1, 0, typeName="Base", reason="abstract")
+Q.qmlRegisterSingletonType(Data, "Demo", 1, 0, "Provided", factory)
+publish(Data, "Demo", 1, 0, "State", data)
+publish(uri="Demo", major=1, minor=0, qmlName="App", instance=data)
+""", """
+    View { id: view }
+    Base { id: base }
+    Item { id: named; onClicked: Named.reload() }
+    Item { id: provided; onClicked: Provided.reload() }
+    Item { id: state; onClicked: State.reload() }
+    Item { id: app; onClicked: App.reload() }
+""")
+    labels = {n["id"]: n["label"] for n in result["nodes"]}
+    assert {labels[e["source"]] for e in result["edges"]
+            if e["relation"] == "instantiates" and labels[e["target"]] == "Data"} == {"view", "base"}
+    assert _links(result, "qml_context") == {
+        (src, "calls", ".refresh()") for src in ("named", "provided", "state", "app")
+    }
+
+
+@needs_qml
+def test_module_imports_and_registration_overloads_require_static_targets(tmp_path):
+    result = _bridge(tmp_path, """import PySide6.QtCore
+import PySide6.QtQml
+Q = PySide6.QtQml
+class Model(PySide6.QtCore.QObject):
+    ready = PySide6.QtCore.Signal()
+class Other: pass
+model = Model()
+Q.qmlRegisterSingletonInstance("Demo", 1, 0, "Settings", model)
+Q.qmlRegisterSingletonInstance(Model, "Demo", 1, 0, b"Options", instance=model)
+Q.qmlRegisterUncreatableMetaObject(Model.staticMetaObject, "Demo", 1, 0, "States", "enum")
+Q.qmlRegisterSingletonInstance(Other, "Demo", 1, 0, "Mismatch", model)
+Q.qmlRegisterUncreatableType(Model, "Demo", 1, 0, dynamic, "NotTheName")
+Q.qmlRegisterType(Model, "Demo", 1, 0, "Duplicate", qmlName="Different")
+Q.qmlRegisterType(Model, wrong="Demo", major=1, minor=0, qmlName="Invalid")
+Q.qmlRegisterSingletonInstance("Demo", 1, 0, "Collision", model)
+Q.qmlRegisterType(Other, "Demo", 1, 0, "Collision")
+""", """
+    Item { id: btn; onClicked: Settings.ready() }
+    Item { id: opt; onClicked: Options.ready() }
+    Item { id: ambiguous; onClicked: Collision.ready() }
+    States { id: states }
+    Mismatch { id: bad }
+    NotTheName { id: reason }
+    Duplicate { id: duplicate }
+    Different { id: different }
+    Invalid { id: invalid }
+""")
+    assert _links(result, "qml_context") == {
+        ("btn", "calls", "ready()"), ("opt", "calls", "ready()"),
+    }
+    labels = {n["id"]: n["label"] for n in result["nodes"]}
+    assert [(labels[e["source"]], labels[e["target"]]) for e in result["edges"]
+            if e["relation"] == "instantiates" and labels[e["target"]] in {"Model", "Other"}] == [
+        ("states", "Model")
+    ]
+
+
+@needs_qml
+def test_context_tracks_self_fields_and_named_instances_in_scope(tmp_path):
+    model = tmp_path / "model.py"
+    model.write_text("""from PyQt5.QtCore import QObject, pyqtSlot
+class Service(QObject):
+    @pyqtSlot()
+    def run(self): pass
+""")
+    other = tmp_path / "other" / "model.py"
+    other.parent.mkdir()
+    other.write_text("class Service: pass\n")
+    result = _bridge(tmp_path, """from PyQt5.QtCore import QObject, pyqtSlot
+from .model import Service as Backend
+class Window(QObject):
+    def __init__(self):
+        self.model: Backend = Backend()
+    @pyqtSlot()
+    def show(self): pass
+    def expose(self, ctx):
+        ctx.setContextProperty(name="win", value=self)
+        ctx.setContextProperty("service", self.model)
+        local = self.model
+        ctx.setContextProperty("copy", object=local)
+        named = self.other = Backend()
+        ctx.setContextProperty("another", named)
+""", """
+    Item { id: window; onClicked: win.show() }
+    Item { id: one; onClicked: service.run() }
+    Item { id: two; onClicked: copy.run() }
+    Item { id: three; onClicked: another.run() }
+""", model, other)
+    assert _links(result, "qml_context") == {
+        ("window", "calls", ".show()"), ("one", "calls", ".run()"),
+        ("two", "calls", ".run()"), ("three", "calls", ".run()"),
+    }
+
+
+@needs_qml
+def test_scoped_classes_keep_their_own_members_and_qml_names(tmp_path):
+    result = _bridge(tmp_path, """from PySide6.QtCore import QObject, Signal, Slot
+class Backend(QObject):
+    @Slot()
+    def run(self): pass
+class Left:
+    class Backend(QObject):
+        changed = Signal(name="updated")
+class Right:
+    class Backend(QObject):
+        @Slot(name="run")
+        def refresh(self): pass
+ctx.setContextProperty("top", Backend())
+ctx.setContextProperty("left", Left.Backend())
+ctx.setContextProperty("right", Right.Backend())
+""", """
+    Item { id: rootButton; onClicked: top.run() }
+    Item { id: leftButton; onClicked: left.updated() }
+    Item { id: rightButton; onClicked: right.run() }
+""")
+    assert _links(result, "qml_context") == {
+        ("rootButton", "calls", ".run()"), ("leftButton", "calls", "changed()"),
+        ("rightButton", "calls", ".refresh()"),
+    }
+
+
+@needs_qml
+def test_uncertain_and_shadowed_bindings_do_not_create_links(tmp_path):
+    result = _bridge(tmp_path, """from PySide2.QtCore import QObject, Signal, Slot
+from PySide2.QtQml import qmlRegisterType as register
+class Service(QObject):
+    Signal = fake
+    changed = Signal()
+    @Slot(name="shared")
+    def first(self): pass
+    @Slot(name="shared")
+    def second(self): pass
+def unrelated(register):
+    register(Service, "Demo", 1, 0, "Shadow")
+def wire(ctx, Service):
+    ctx.setContextProperty("param", Service())
+def setup(ctx):
+    item = Service()
+    if replace:
+        item = other()
+    ctx.setContextProperty("maybe", item)
+    ctx.setContextProperty("mixed", Service())
+    ctx.setContextProperty("mixed", unknown)
+    ctx.setContextProperty("ok", Service())
+register(Service, "Demo", 1, 0, "Packed", **options)
+""", """
+    Shadow { id: shadow }
+    Packed { id: packed }
+    Item { id: hidden; visible: param.enabled }
+    Item { id: conditional; visible: maybe.enabled }
+    Item { id: dynamic; visible: mixed.enabled }
+    Item { id: ambiguous; onClicked: ok.shared() }
+    Item { id: valid; visible: ok.enabled }
+""")
+    assert not any(n.get("type") == "signal" for n in result["nodes"])
+    service = next(n["id"] for n in result["nodes"] if n["label"] == "Service")
+    assert not any(e["relation"] == "instantiates" and e["target"] == service
+                   for e in result["edges"])
+    assert _links(result, "qml_context") == {("valid", "references", "Service")}
+
+
+@needs_qml
+def test_duplicate_module_and_reassigned_field_are_not_proof_of_a_type(tmp_path):
+    first, second = [tmp_path / sub / "model.py" for sub in ("a", "b")]
+    for file in (first, second):
+        file.parent.mkdir()
+    first.write_text("class Service: pass\n")
+    second.write_text("class Other: pass\n")
+    result = _bridge(tmp_path, """from PySide6.QtCore import QObject
+from model import Service
+class Controller(QObject): pass
+class Window(QObject):
+    def __init__(self):
+        self.instance = Controller()
+    def expose(self, ctx):
+        ctx.setContextProperty("ambiguous", Service())
+        ctx.setContextProperty("replaced", self.instance)
+    def replace(self, value):
+        self.instance = value
+""", "visible: ambiguous.enabled && replaced.enabled", first, second)
+    assert not _links(result, "qml_context")
+
+
+@needs_qml
+def test_context_requires_visible_qt_import_and_respects_module_boundaries(tmp_path):
+    result = _bridge(tmp_path, """class Service: pass
+class NotQt:
+    def setContextProperty(self, name, value): pass
+class Missing:
+    class Backend: pass
+def expose(ctx):
+    from PyQt6.QtQml import QQmlContext
+    from Missing import Backend
+    ctx.setContextProperty("actual", Service())
+    ctx.setContextProperty("external", Backend())
+    NotQt().setContextProperty("fake", Service())
+ctx.setContextProperty("outside", Service())
+""", """
+    Item { id: valid; visible: actual.one && actual.two }
+    Item { id: missing; visible: external.ready }
+    Item { id: unrelated; visible: fake.ready }
+    Item { id: invisible; visible: outside.ready }
+""")
+    assert _links(result, "qml_context") == {("valid", "references", "Service")}
+    assert sum(e.get("context") == "qml_context" for e in result["edges"]) == 1
+
+
+def test_qt_property_accessors_only_reference_declared_members(tmp_path):
+    path = tmp_path / "backend.py"
+    path.write_text("""from PyQt6.QtCore import pyqtProperty as Prop, pyqtSignal as Signal
+class Backend:
+    changed = Signal()
+    def read(self): return 1
+    def update(self, value): pass
+    def reset(self): pass
+    count = Prop(int, read, update, notify=changed)
+    size = Prop(int, fget=read, fset=external, freset=reset, notify=other)
+    @Prop(int, notify=changed)
+    def scale(self): return 2
+    @scale.setter
+    def scale(self, v): self.changed.emit()
+""")
+    result = extract_python(path)
+    assert _links(result, "property_read") == {
+        ("count", "references", ".read()"), ("size", "references", ".read()"),
+    }
+    assert _links(result, "property_write") == {("count", "references", ".update()")}
+    assert _links(result, "property_reset") == {("size", "references", ".reset()")}
+    assert _links(result, "property_notify") == {
+        (".scale()", "references", "changed()"), ("count", "references", "changed()"),
+    }
+    assert _links(result, "qt_emit") == {(".scale()", "emits", "changed()")}
+
+
+def test_python_signal_connections_and_emissions_are_receiver_specific(tmp_path):
+    path = tmp_path / "backend.py"
+    path.write_text("""from PySide6.QtCore import QObject, Signal, Slot
+class Backend(QObject):
+    changed = Signal(int)
+    def setup(self, unknown):
+        self.changed[int].connect(self.refresh)
+        self.changed.disconnect(self.refresh)
+        self.changed.emit(1)
+        unknown.changed.connect(self.refresh)
+        self.changed.connect(unknown.refresh)
+        unknown.changed.emit(2)
+    @Slot(int)
+    def refresh(self, value): pass
+class Consumer:
+    def wire(self):
+        source = Backend()
+        source.changed.connect(self.receive)
+    def receive(self, value): pass
+def handler(value): pass
+backend = Backend()
+backend.changed.connect(handler)
+backend.changed.emit(2)
+backend.changed.disconnect()
+decoy = Backend()
+decoy.changed = fake
+decoy.changed.connect(handler)
+""")
+    result = extract_python(path)
+    assert _links(result, "qt_connect") == {
+        ("changed()", "connects", ".refresh()"), ("changed()", "connects", ".receive()"),
+        ("changed()", "connects", "handler()"),
+    }
+    assert _links(result, "qt_disconnect") == {("changed()", "disconnects", ".refresh()")}
+    assert _links(result, "qt_emit") == {
+        (".setup()", "emits", "changed()"), ("backend.py", "emits", "changed()"),
+    }
+    assert sorted((e["source_location"], e["confidence"]) for e in result["edges"]
+                  if e["relation"] in {"connects", "disconnects", "emits"}) == [
+        ("L16", "INFERRED"), ("L20", "INFERRED"), ("L21", "INFERRED"),
+        ("L5", "EXTRACTED"), ("L6", "EXTRACTED"), ("L7", "EXTRACTED"),
+    ]

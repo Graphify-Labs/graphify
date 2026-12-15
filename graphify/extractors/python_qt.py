@@ -2,7 +2,9 @@
 from __future__ import annotations
 
 import ast
-from collections import defaultdict
+import posixpath
+from collections import Counter, defaultdict
+from copy import copy
 
 from graphify.extractors.base import _make_id
 
@@ -10,182 +12,489 @@ from graphify.extractors.base import _make_id
 _PACKAGES = {"PySide2", "PySide6", "PyQt5", "PyQt6"}
 _MEMBERS = {"Signal": "signal", "pyqtSignal": "signal", "Slot": "slot",
             "pyqtSlot": "slot", "Property": "property", "pyqtProperty": "property"}
+_REGISTRATIONS = {
+    "qmlRegisterType", "qmlRegisterUncreatableType", "qmlRegisterUncreatableMetaObject",
+    "qmlRegisterSingletonType", "qmlRegisterSingletonInstance",
+}
+_VERSION_ARGS = (("uri",), ("major", "version_major", "versionMajor", "majorVersion"),
+                 ("minor", "version_minor", "versionMinor", "minorVersion"))
+_INSTANCE_ARGS = ("instance", "singletonInstance", "singleton_instance")
+_FUNCTIONS = (ast.FunctionDef, ast.AsyncFunctionDef)
+_ASSIGNMENTS = (ast.Assign, ast.AnnAssign)
+_SCOPES = (*_FUNCTIONS, ast.ClassDef, ast.Lambda, ast.ListComp,
+           ast.SetComp, ast.DictComp, ast.GeneratorExp)
+_LOCAL = "local:"
 
 
-def _name(expr, imports):
-    if isinstance(expr, ast.Name):
-        return imports.get(expr.id, expr.id)
-    if isinstance(expr, ast.Attribute):
-        return f"{_name(expr.value, imports)}.{expr.attr}"
-    return ""
+def _path(expr):
+    parts = []
+    while isinstance(expr, ast.Attribute):
+        parts.append(expr.attr)
+        expr = expr.value
+    return ".".join([expr.id, *reversed(parts)]) if isinstance(expr, ast.Name) else ""
 
 
-def _qt_name(expr, imports):
-    path = _name(expr.func if isinstance(expr, ast.Call) else expr, imports)
-    return path.split(".")[-1] if path.partition(".")[0] in _PACKAGES else ""
+def _argument(call, index, *names):
+    if not isinstance(call, ast.Call) or any(isinstance(a, ast.Starred) for a in call.args):
+        return None
+    args = [call.args[index]] if index is not None and index < len(call.args) else []
+    for kw in call.keywords:
+        if kw.arg is None:
+            return None
+        if kw.arg in names:
+            args.append(kw.value)
+    return args[0] if len(args) == 1 else None
 
 
-def _literal(call, index):
-    if isinstance(call, ast.Call) and len(call.args) > index:
-        arg = call.args[index]
-        if isinstance(arg, ast.Constant) and isinstance(arg.value, str):
-            return arg.value
+def _literal(expr):
+    value = expr.value if isinstance(expr, ast.Constant) else None
+    if isinstance(value, bytes) and value.isascii():
+        value = value.decode("ascii")
+    return value if isinstance(value, str) and value.isidentifier() else ""
+
+
+def _imports(stmt):
+    if isinstance(stmt, ast.Import):
+        for item in stmt.names:
+            root = item.name.partition(".")[0]
+            yield item.asname or root, item.name if item.asname else root
+    elif isinstance(stmt, ast.ImportFrom):
+        prefix = "." * stmt.level + (stmt.module + "." if stmt.module else "")
+        for item in stmt.names:
+            yield item.asname or item.name, prefix + item.name
+
+
+def _local_nodes(body):
+    pending = list(reversed(body))
+    while pending:
+        node = pending.pop()
+        yield node
+        if not isinstance(node, _SCOPES):
+            pending.extend(reversed(list(ast.iter_child_nodes(node))))
+
+
+def _writes(node):
+    writes = Counter()
+    imports = set()
+    if isinstance(node, _FUNCTIONS):
+        args = ast.iter_child_nodes(node.args)
+        writes.update(arg.arg for arg in args if isinstance(arg, ast.arg))
+    for item in _local_nodes(node.body):
+        if isinstance(item, (*_FUNCTIONS, ast.ClassDef)):
+            if not any(_path(d) == f"{item.name}.setter" for d in item.decorator_list):
+                writes[item.name] += 1
+        elif isinstance(item, (ast.Name, ast.Attribute)) and not isinstance(item.ctx, ast.Load):
+            writes[_path(item)] += 1
+        elif isinstance(item, (ast.Import, ast.ImportFrom)):
+            imports.update(_imports(item))
+        elif isinstance(item, (ast.Global, ast.Nonlocal)):
+            writes.update(item.names)
+        elif isinstance(item, (ast.ExceptHandler, ast.MatchAs, ast.MatchStar)) and item.name:
+            writes[item.name] += 1
+        elif isinstance(item, ast.MatchMapping) and item.rest:
+            writes[item.rest] += 1
+    writes.update(name for name, _ in imports)
+    return writes
+
+
+class _Scope:
+    """Only a single preceding binding can prove a name or an instance."""
+
+    def __init__(self, node, outer=None):
+        self.writes = _writes(node)
+        self.names = {}
+        self.instances = {}
+        self.callbacks = {}
+        if outer is not None and "*" not in self.writes:
+            self.names = {k: v for k, v in outer.names.items() if k not in self.writes}
+            self.instances = {k: v for k, v in outer.instances.items()
+                              if k.partition(".")[0] not in self.writes and k not in self.writes}
+            self.callbacks = {k: v for k, v in outer.callbacks.items() if k not in self.writes}
+
+    def branch(self):
+        child = copy(self)
+        child.names = self.names.copy()
+        child.instances = self.instances.copy()
+        child.callbacks = self.callbacks.copy()
+        return child
+
+    def name(self, expr):
+        path = _path(expr)
+        head, dot, tail = path.partition(".")
+        if head not in self.names or (dot and path in self.writes):
+            return ""
+        return self.names[head] + dot + tail
+
+    def qt(self, expr):
+        path = self.name(expr.func if isinstance(expr, ast.Call) else expr).split(".")
+        if len(path) != 3 or path[0] not in _PACKAGES:
+            return ""
+        package, module, name = path
+        expected = "QtCore" if name in _MEMBERS else "QtQml"
+        if module == expected or (module == "Qt" and package.startswith("PyQt")):
+            return name
+        return ""
+
+    def instance(self, expr):
+        if isinstance(expr, ast.Call):
+            return self.name(expr.func)
+        return self.instances.get(_path(expr), "")
+
+    def bind(self, stmt):
+        if "*" in self.writes:
+            return
+        for name, path in _imports(stmt):
+            if self.writes[name] == 1:
+                self.names[name] = path
+        if not isinstance(stmt, _ASSIGNMENTS):
+            return
+        targets = stmt.targets if isinstance(stmt, ast.Assign) else [stmt.target]
+        for target in targets:
+            key = _path(target)
+            if not key or self.writes[key] != 1:
+                continue
+            if isinstance(target, ast.Name) and (name := self.name(stmt.value)):
+                self.names[key] = name
+            elif isinstance(target, ast.Name) or (
+                key.rpartition(".")[0] == "self" and "self" in self.instances
+            ):
+                if instance := self.instance(stmt.value):
+                    self.instances[key] = instance
+
+
+def _edge(source, target, context, line, relation="references", confidence="EXTRACTED"):
+    return dict(source=source["id"], target=target, relation=relation, context=context,
+                source_file=source["source_file"], source_location=f"L{line}",
+                confidence=confidence, weight=1.0)
+
+
+def _property_edges(member, spec, line, members):
+    for index, arg, role in ((1, "fget", "read"), (2, "fset", "write"),
+                             (3, "freset", "reset"), (4, "fdel", "delete"),
+                             (None, "notify", "notify")):
+        value = _argument(spec, index, arg)
+        target = members.get(value.id) if isinstance(value, ast.Name) else None
+        if not target or target.get("type") == "property":
+            continue
+        matches = target.get("type") == "signal" if role == "notify" else target.get("_callable")
+        if matches:
+            yield _edge(member, target["id"], f"property_{role}", line)
+
+
+def _public_name(spec, default):
+    if isinstance(spec, ast.Call) and any(k.arg in {"name", None} for k in spec.keywords):
+        return _literal(_argument(spec, None, "name"))
+    return default
+
+
+def _members(result, cls, owner, scope, nodes, methods):
+    members = {}
+    for stmt in cls.body:
+        scope.bind(stmt)
+        if isinstance(stmt, _FUNCTIONS):
+            name = stmt.name
+            edge = methods.get(f"L{stmt.lineno}")
+            if not edge or scope.writes[name] != 1:
+                continue
+            member = nodes[edge["target"]]
+            if (member["label"] != f".{name}()"
+                    or member["source_location"] != edge["source_location"]):
+                continue
+            specs = [d for d in stmt.decorator_list
+                     if _MEMBERS.get(scope.qt(d)) in {"slot", "property"}]
+            if not specs:
+                members[name] = member
+                continue
+        elif isinstance(stmt, _ASSIGNMENTS):
+            targets = stmt.targets if isinstance(stmt, ast.Assign) else [stmt.target]
+            if len(targets) != 1 or not isinstance(targets[0], ast.Name):
+                continue
+            name, spec = targets[0].id, stmt.value
+            if scope.writes[name] != 1 or not isinstance(spec, ast.Call):
+                continue
+            kind = _MEMBERS.get(scope.qt(spec))
+            nid = _make_id(owner["id"], name)
+            if kind not in {"signal", "property"} or nid in nodes:
+                continue
+            label = name + ("()" if kind == "signal" else "")
+            member = dict(id=nid, label=label, file_type="code",
+                          source_file=owner["source_file"], source_location=f"L{stmt.lineno}")
+            edge = _edge(owner, nid, kind, stmt.lineno, "defines")
+            nodes[nid] = member
+            result["nodes"].append(member)
+            result["edges"].append(edge)
+            specs = [spec]
+        else:
+            continue
+        kind = _MEMBERS[scope.qt(specs[0])]
+        member["type"] = edge["context"] = kind
+        if kind == "property":
+            result["edges"].extend(_property_edges(member, specs[0], stmt.lineno, members))
+        else:
+            public = {_public_name(d, name) for d in specs} - {""}
+            if public != {name}:
+                member.setdefault("metadata", {})["qt_names"] = sorted(public)
+        members[name] = member
+    return members
+
+
+def _registration(call, api, scope):
+    nargs = len(call.args) + len(call.keywords)
+    if nargs not in (5, 6):
+        return
+    instance_only = api == "qmlRegisterSingletonInstance" and nargs == 5
+    start = 0 if instance_only else 1
+    for index, names in enumerate(_VERSION_ARGS, start):
+        if _argument(call, index, *names) is None:
+            return
+    alias = _literal(_argument(call, start + 3, "qml_name", "qmlName", "typeName", "name"))
+    if not alias:
+        return
+    if instance_only:
+        ref = scope.instance(_argument(call, 4, *_INSTANCE_ARGS))
+    elif api == "qmlRegisterUncreatableMetaObject":
+        meta = _argument(call, 0, "staticMetaObject", "metaObject")
+        if not isinstance(meta, ast.Attribute) or meta.attr != "staticMetaObject":
+            return
+        ref = scope.name(meta.value)
+    else:
+        ref = scope.name(_argument(call, 0, "type", "type_obj", "typeObject"))
+        if api == "qmlRegisterSingletonInstance":
+            instance = _argument(call, 5, *_INSTANCE_ARGS)
+            if instance is None or scope.instance(instance) not in ("", ref):
+                ref = ""
+    yield "type", alias, ref
+    if api.startswith("qmlRegisterSingleton"):
+        yield "context", alias, ref
+
+
+def _context_property(call, scope):
+    if len(call.args) + len(call.keywords) != 2:
+        return None
+    if not any(path.partition(".")[0] in _PACKAGES for path in scope.names.values()):
+        return None
+    receiver = scope.instance(call.func.value)
+    if receiver and not receiver.endswith((".QQmlContext", ".rootContext")):
+        return None
+    alias = _literal(_argument(call, 0, "name"))
+    if alias:
+        return "context", alias, scope.instance(_argument(call, 1, "value", "object", "obj"))
     return None
 
 
-def _members(result, cls, owner, imports, nodes, methods):
-    signals = {}
-    notifications = []
-    for stmt in cls.body:
-        if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            edge = methods.get(f".{stmt.name}()")
-            if not edge:
-                continue
-            spec = next((d for d in stmt.decorator_list if _qt_name(d, imports) in _MEMBERS), None)
-            if spec is None:
-                continue
-            member = nodes[edge["target"]]
-        elif isinstance(stmt, (ast.Assign, ast.AnnAssign)):
-            target = stmt.targets[0] if isinstance(stmt, ast.Assign) else stmt.target
-            spec = stmt.value
-            if not isinstance(target, ast.Name) or not isinstance(spec, ast.Call):
-                continue
-            kind = _MEMBERS.get(_qt_name(spec, imports))
-            if kind not in {"signal", "property"}:
-                continue
-            nid = _make_id(owner["id"], target.id)
-            if nid in nodes:
-                continue
-            src = dict(source_file=owner["source_file"], source_location=f"L{stmt.lineno}")
-            label = target.id + ("()" if kind == "signal" else "")
-            member = dict(id=nid, label=label, file_type="code", **src)
-            edge = dict(source=owner["id"], target=nid, relation="defines",
-                        confidence="EXTRACTED", weight=1.0, **src)
-            result["nodes"].append(member)
-            nodes[nid] = member
-            result["edges"].append(edge)
-            if kind == "signal":
-                signals[target.id] = nid
+def _signal_edge(call, scope, caller, members):
+    operation = call.func.attr
+    signal = call.func.value
+    if isinstance(signal, ast.Subscript):
+        signal = signal.value
+    if not isinstance(signal, ast.Attribute) or _path(signal) in scope.writes:
+        return None
+    sender = scope.instance(signal.value)
+    source = members.get(sender, {}).get(signal.attr)
+    if not source or source.get("type") != "signal":
+        return None
+    direct = _path(signal.value) == "self"
+    if operation == "emit":
+        source, target = caller, source
+    else:
+        slot = _argument(call, 0, "slot")
+        if isinstance(slot, ast.Name):
+            target = scope.callbacks.get(slot.id)
+        elif isinstance(slot, ast.Attribute) and _path(slot) not in scope.writes:
+            receiver = scope.instance(slot.value)
+            target = members.get(receiver, {}).get(slot.attr)
+            direct = direct and _path(slot.value) == "self"
         else:
-            continue
-        member["type"] = edge["context"] = _MEMBERS[_qt_name(spec, imports)]
-        if member["type"] == "property" and isinstance(spec, ast.Call):
-            for kw in spec.keywords:
-                if kw.arg == "notify" and isinstance(kw.value, ast.Name):
-                    notifications.append((member, kw.value.id))
-    for member, signal in notifications:
-        if signal in signals:
-            result["edges"].append(dict(
-                source=member["id"], target=signals[signal], relation="references",
-                context="property_notify", confidence="EXTRACTED", weight=1.0,
-                source_file=owner["source_file"], source_location=member["source_location"],
-            ))
+            return None
+        if not target or not target.get("_callable") or target.get("type") == "property":
+            return None
+    if not source or source["id"] == target["id"]:
+        return None
+    return _edge(source, target["id"], "qt_" + operation, call.lineno, operation + "s",
+                 "EXTRACTED" if direct else "INFERRED")
 
 
 def extract_python_qt(source: bytes, result: dict) -> None:
     if b"PySide" not in source and b"PyQt" not in source:
         return
     try:
-        tree = ast.parse(source)
+        tree = ast.parse(source.decode("utf-8-sig"))
     except (SyntaxError, ValueError, RecursionError):
         return
-    imports = {}
-    for stmt in tree.body:
-        if isinstance(stmt, ast.ImportFrom):
-            for a in stmt.names:
-                imports[a.asname or a.name] = f"{stmt.module or ''}.{a.name}"
-        elif isinstance(stmt, ast.Import):
-            for a in stmt.names:
-                root = a.name.split(".")[0]
-                imports[a.asname or root] = a.name if a.asname else root
-    if not any(path.partition(".")[0] in _PACKAGES for path in imports.values()):
-        return
-
     nodes = {n["id"]: n for n in result["nodes"]}
-    classes = {n["label"]: n for n in nodes.values() if n.get("_callable_class")}
+    classes = {(n["label"], n["source_location"]): n for n in nodes.values()
+               if n.get("_callable_class")}
+    functions = {n["source_location"]: n for n in nodes.values() if n.get("_callable")}
     methods = defaultdict(dict)
     for edge in result["edges"]:
         if edge["relation"] == "method" and edge["target"] in nodes:
-            methods[edge["source"]][nodes[edge["target"]]["label"]] = edge
+            methods[edge["source"]][edge["source_location"]] = edge
     bindings = []
-    for cls in tree.body:
-        if not isinstance(cls, ast.ClassDef) or cls.name not in classes:
-            continue
-        owner = classes[cls.name]
-        _members(result, cls, owner, imports, nodes, methods[owner["id"]])
-        for decorator in cls.decorator_list:
-            name = _qt_name(decorator, imports)
-            if name in {"QmlElement", "QmlNamedElement"}:
-                alias = cls.name if name == "QmlElement" else _literal(decorator, 0)
-                if alias:
-                    bindings.append(("type", alias, cls.name))
+    members = {}
 
-    def scan(block, instances):
+    def scan_class(cls, outer, lexical):
+        owner = classes.get((cls.name, f"L{cls.lineno}"))
+        if not owner or outer.writes[cls.name] != 1:
+            return
+        path = _LOCAL + owner.get("metadata", {}).get("type_path", cls.name)
+        decorators = {outer.qt(d): d for d in cls.decorator_list}
+        named = decorators.get("QmlNamedElement")
+        alias = _literal(_argument(named, 0, "name")) if named else ""
+        if "QmlElement" in decorators and not named:
+            alias = cls.name
+        if alias:
+            bindings.append(("type", alias, path))
+            if "QmlSingleton" in decorators:
+                bindings.append(("context", alias, path))
+
+        outer.names[cls.name] = path
+        scope = _Scope(cls, lexical)
+        members[path] = _members(result, cls, owner, scope, nodes, methods[owner["id"]])
+        bodies = []
+        fields = Counter()
+        for stmt in cls.body:
+            if isinstance(stmt, ast.ClassDef):
+                scan_class(stmt, scope, lexical)
+            elif isinstance(stmt, _FUNCTIONS):
+                local = _Scope(stmt, lexical)
+                args = stmt.args.posonlyargs + stmt.args.args
+                method_decorators = {_path(d) for d in stmt.decorator_list}
+                if (args and args[0].arg == "self" and local.writes["self"] == 1
+                        and not method_decorators.intersection({"staticmethod", "classmethod"})):
+                    local.instances["self"] = path
+                    fields.update({k: v for k, v in local.writes.items() if k.startswith("self.")})
+                bodies.append((stmt, local))
+        for field in fields:
+            members[path].pop(field.removeprefix("self."), None)
+        init_fields = {}
+        for method, local in sorted(bodies, key=lambda pair: pair[0].name != "__init__"):
+            if "self" in local.instances:
+                local.instances.update(init_fields)
+            edge = methods[owner["id"]].get(f"L{method.lineno}")
+            scan(method.body, local, nodes[edge["target"]] if edge else None)
+            if method.name == "__init__":
+                init_fields = {k: v for k, v in local.instances.items() if fields[k] == 1}
+
+    def scan_call(call, scope, caller):
+        api = scope.qt(call)
+        if api in _REGISTRATIONS:
+            bindings.extend(_registration(call, api, scope))
+        elif isinstance(call.func, ast.Attribute):
+            if call.func.attr == "setContextProperty":
+                if binding := _context_property(call, scope):
+                    bindings.append(binding)
+            elif call.func.attr in {"connect", "disconnect", "emit"}:
+                if edge := _signal_edge(call, scope, caller, members):
+                    result["edges"].append(edge)
+
+    def scan(block, scope, caller):
         for stmt in block:
-            if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-                scan(stmt.body, {})
+            if isinstance(stmt, ast.ClassDef):
+                scan_class(stmt, scope, scope)
+            elif isinstance(stmt, _FUNCTIONS):
+                function = functions.get(f"L{stmt.lineno}")
+                if function and scope.writes[stmt.name] == 1:
+                    scope.callbacks[stmt.name] = function
+                scan(stmt.body, _Scope(stmt, scope), function)
             elif isinstance(stmt, ast.If):
-                scan(stmt.body, instances.copy())
-                scan(stmt.orelse, instances.copy())
-            elif isinstance(stmt, (ast.Assign, ast.AnnAssign)):
-                target = stmt.targets[0] if isinstance(stmt, ast.Assign) else stmt.target
-                if isinstance(target, ast.Name):
-                    value = stmt.value
-                    instances[target.id] = _name(value.func, imports) if isinstance(value, ast.Call) else ""
-            if isinstance(stmt, (ast.Expr, ast.Assign, ast.AnnAssign)) and isinstance(stmt.value, ast.Call):
-                call = stmt.value
-                if _qt_name(call, imports) in {"qmlRegisterType", "qmlRegisterSingletonType",
-                                               "qmlRegisterUncreatableType"}:
-                    alias = _literal(call, 4)
-                    if alias:
-                        bindings.append(("type", alias, _name(call.args[0], imports)))
-                elif (isinstance(call.func, ast.Attribute) and call.func.attr == "setContextProperty"
-                      and len(call.args) == 2 and (alias := _literal(call, 0))):
-                    value = call.args[1]
-                    cls_name = (_name(value.func, imports) if isinstance(value, ast.Call)
-                                else instances.get(value.id) if isinstance(value, ast.Name) else None)
-                    if cls_name:
-                        bindings.append(("context", alias, cls_name))
+                scan(stmt.body, scope.branch(), caller)
+                scan(stmt.orelse, scope.branch(), caller)
+            else:
+                for call in _local_nodes([stmt]):
+                    if isinstance(call, ast.Call):
+                        scan_call(call, scope, caller)
+                scope.bind(stmt)
 
-    scan(tree.body, {})
+    scan(tree.body, _Scope(tree), result["nodes"][0] if result["nodes"] else None)
     if bindings:
-        result["python_qml_bindings"] = bindings
+        result["python_qml_bindings"] = [
+            (kind, alias, name if "." in name else name.removeprefix(_LOCAL))
+            for kind, alias, name in bindings
+        ]
+
+
+def _targets(name, here, classes, modules):
+    """A nested class path is not an import of a same-named module."""
+    if name.startswith(_LOCAL) or "." not in name:
+        return classes.get((here, name.removeprefix(_LOCAL)), set())
+    qualified = name.lstrip(".")
+    level = len(name) - len(qualified)
+    base = here
+    for _ in range(level):
+        if not base:
+            return set()
+        base = posixpath.dirname(base)
+    parts = qualified.split(".")
+    targets = set()
+    for split in range(0 if level else 1, len(parts)):
+        module = "/".join(parts[:split])
+        if level:
+            module = posixpath.join(base, module) if module else base
+        files = {path for key, path in modules.get(posixpath.basename(module), ())
+                 if key == module or not level and key.endswith("/" + module)}
+        if len(files) == 1:
+            type_path = ".".join(parts[split:])
+            targets.update(classes.get((next(iter(files)), type_path), ()))
+    return targets
 
 
 def resolve_python_qt(per_file, nodes, edges, aliases):
-    bindings = [(result, b) for result in per_file for b in result.get("python_qml_bindings", ())]
+    bindings = [(result["nodes"][0]["source_file"].replace("\\", "/"), b)
+                for result in per_file if result.get("nodes")
+                for b in result.get("python_qml_bindings", ())]
     if not bindings:
         return
-    classes = defaultdict(set)
+    classes, modules = defaultdict(set), defaultdict(set)
+    files = set()
     for n in nodes:
-        if n.get("_callable_class") and n.get("source_file", "").endswith(".py"):
-            classes[n["label"]].add((n["id"], n["source_file"]))
-    contexts = defaultdict(set)
-    for result, (kind, alias, name) in bindings:
-        module, _, label = name.rpartition(".")
-        if module:
-            suffix = "/" + module.replace(".", "/") + ".py"
-            targets = {nid for nid, path in classes[label] if ("/" + path).endswith(suffix)}
-        else:
-            targets = {n["id"] for n in result["nodes"]
-                       if n.get("_callable_class") and n.get("label") == label}
-        if targets:
-            index = aliases if kind == "type" else contexts
-            index.setdefault(alias, set()).update(targets)
+        if not (n.get("source_file") or "").endswith(".py"):
+            continue
+        path = n["source_file"].replace("\\", "/")
+        files.add(path)
+        if n.get("_callable_class"):
+            type_path = n.get("metadata", {}).get("type_path", n["label"])
+            classes[path, type_path].add(n["id"])
+    for path in files:
+        module = path.removesuffix(".py")
+        if posixpath.basename(module) == "__init__":
+            module = posixpath.dirname(module)
+        modules[posixpath.basename(module)].add((module, path))
+    candidates = defaultdict(set)
+    for here, (kind, alias, name) in bindings:
+        candidates[kind, alias].update(_targets(name, here, classes, modules) or {None})
+    contexts = {}
+    for (kind, alias), targets in candidates.items():
+        if None in targets:
+            continue
+        if kind == "type":
+            aliases.setdefault(alias, set()).update(targets)
+        elif len(targets) == 1:
+            claims = candidates.get(("type", alias), set()) | aliases.get(alias, set())
+            if claims <= targets:
+                contexts[alias] = next(iter(targets))
     if not contexts:
         return
     by_id = {n["id"]: n for n in nodes}
-    members = {(e["source"], by_id[e["target"]]["label"].strip(".()")): e["target"]
-               for e in edges if e.get("context") in {"slot", "property", "signal"}
-               and e["target"] in by_id}
+    members = defaultdict(set)
+    for edge in edges:
+        if edge.get("context") not in {"slot", "property", "signal"}:
+            continue
+        node = by_id.get(edge.get("target"))
+        if node:
+            names = node.get("metadata", {}).get("qt_names", [node["label"].strip(".()")])
+            for name in names:
+                members[edge["source"], name].add(node["id"])
+    seen = set()
     for result in per_file:
         for src, receiver, member, line, is_call in result.get("qml_context_refs", ()):
-            targets = contexts.get(receiver)
-            if not targets or len(targets) != 1 or src not in by_id:
+            owner = contexts.get(receiver)
+            targets = members.get((owner, member), ())
+            if not owner or len(targets) > 1 or src not in by_id:
                 continue
-            owner = next(iter(targets))
-            target = members.get((owner, member))
-            relation = "calls" if target and is_call else "references"
-            edges.append(dict(source=src, target=target or owner, relation=relation,
-                              source_file=by_id[src]["source_file"], source_location=f"L{line}",
-                              confidence="INFERRED", weight=1.0, context="qml_context"))
+            target = next(iter(targets), owner)
+            callable_member = by_id[target].get("type") in {"slot", "signal"}
+            relation = "calls" if is_call and callable_member else "references"
+            key = src, target, line, relation
+            if key not in seen:
+                seen.add(key)
+                edges.append(_edge(by_id[src], target, "qml_context", line, relation, "INFERRED"))
