@@ -12551,14 +12551,21 @@ def _extract_generic(
                                          f"{func_name}()", line, overload_stub=overload_stub)
                 add_edge(file_nid, func_nid, "contains", line)
             callable_def_nids.add(func_nid)  # function / method def is callable
-            if config.ts_module == "tree_sitter_cpp" and (parent_class_nid or "::" in func_name):
-                qualified = _cpp_qualified_name(node, func_name, source)
-                cpp_qualified_names[func_nid] = (
-                    qualified if cpp_qualified_names.get(func_nid, qualified) == qualified else ""
-                )
-                member_node = next(n for n in nodes if n["id"] == func_nid)
-                member_node.setdefault("_cpp_member_records", []).append(
-                    _cpp_member_record(node, declarator, func_name, source))
+            if config.ts_module == "tree_sitter_cpp":
+                if parent_class_nid or "::" in func_name:
+                    qualified = _cpp_qualified_name(node, func_name, source)
+                    cpp_qualified_names[func_nid] = (
+                        qualified if cpp_qualified_names.get(func_nid, qualified) == qualified else ""
+                    )
+                    member_node = next(n for n in nodes if n["id"] == func_nid)
+                    member_node.setdefault("_cpp_member_records", []).append(
+                        _cpp_member_record(node, declarator, func_name, source))
+                else:
+                    qualified = _cpp_qualified_name(node, func_name, source)
+                    if "::" in qualified:
+                        cpp_qualified_names[func_nid] = (
+                            qualified if cpp_qualified_names.get(func_nid, qualified) == qualified else ""
+                        )
             if config.ts_module == "tree_sitter_python":
                 local_bound_names[func_nid] = _python_local_bound_names(node, source)
             elif config.ts_module in ("tree_sitter_javascript", "tree_sitter_typescript"):

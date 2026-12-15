@@ -7777,12 +7777,28 @@ def _resolve_cpp_member_calls(
     # excluding non-contained nodes keeps them from making a real type ambiguous.
     contained = {e.get("target") for e in all_edges if e.get("relation") == "contains"}
 
+    qualified_callable_nids: dict[str, list[str]] = {}
     type_def_nids: dict[str, list[str]] = {}
     node_by_id: dict[str, dict] = {}
     for n in all_nodes:
         node_by_id[n.get("id")] = n
         if n.get("source_file") and n.get("id") in contained and _is_type_like_definition(n):
             type_def_nids.setdefault(_key(n.get("label", "")), []).append(n["id"])
+        qname = n.get("_cpp_qualified")
+        if isinstance(qname, str) and "::" in qname and n.get("_callable") and n.get("id") in contained:
+            qualified_callable_nids.setdefault(qname, []).append(n["id"])
+
+    def _resolve_cpp_namespace_callee(receiver: str, callee: str, call_scope: str) -> str | None:
+        if receiver.startswith("::"):
+            cands = qualified_callable_nids.get(f"{receiver.lstrip(':')}::{callee}", [])
+            return cands[0] if len(cands) == 1 else None
+        scope_parts = [p for p in call_scope.split("::") if p]
+        for depth in range(len(scope_parts), -1, -1):
+            prefix = "::".join([*scope_parts[:depth], receiver])
+            cands = qualified_callable_nids.get(f"{prefix}::{callee}", [])
+            if cands:
+                return cands[0] if len(cands) == 1 else None
+        return None
 
     # (type_node_id, method_key) -> method_node_id, and caller -> enclosing type
     # (the owning class) for `this->` calls. A C++ class owns its members via
@@ -7917,6 +7933,7 @@ def _resolve_cpp_member_calls(
             continue
         # Determine the receiver's type and the resulting confidence.
         qualified_fallback_label: str | None = None
+        ns_target: str | None = None
         if "cpp_receiver_chain" in rc:
             type_nid = resolve_chain(rc)
             if type_nid is None:
@@ -7948,11 +7965,19 @@ def _resolve_cpp_member_calls(
                     receiver, rc.get("cpp_call_scope", ""), src_file,
                     rc.get("cpp_call_byte", 0),
                 )
-                if receiver[:1].isupper() and not alias and not type_def_nids.get(_key(receiver)):
-                    _park_unresolved_member_call(node_by_id.get(caller), callee, receiver, "cpp", rc)
-                continue
-            qualified_fallback_label = f"{receiver}::{callee}()"
-            type_qualified = True
+                if not alias:
+                    ns_target = _resolve_cpp_namespace_callee(
+                        receiver, callee, rc.get("cpp_call_scope", ""),
+                    )
+                if ns_target is not None:
+                    type_qualified = True
+                else:
+                    if receiver[:1].isupper() and not alias and not type_def_nids.get(_key(receiver)):
+                        _park_unresolved_member_call(node_by_id.get(caller), callee, receiver, "cpp", rc)
+                    continue
+            else:
+                qualified_fallback_label = f"{receiver}::{callee}()"
+                type_qualified = True
         elif receiver == "this":
             # this->bar(): receiver is the caller's own enclosing class.
             type_nid = enclosing_type.get(caller)
@@ -8006,27 +8031,31 @@ def _resolve_cpp_member_calls(
                 continue
             type_nid = type_defs[0]
             type_qualified = False
-        if "cpp_receiver_chain" in rc or rc.get("cpp_scoped_call"):
-            methods = exact_methods.get((type_nid, callee), set())
-            method_nid = next(iter(methods)) if len(methods) == 1 else None
+        if ns_target is not None:
+            target = ns_target
+            relation = "calls"
         else:
-            # The folded key joins `bar` / `_bar` / `bar_` / `Bar`, which are
-            # separate member nodes of one class: the exact spelling wins when
-            # the type has exactly one member so named.
-            methods = exact_methods.get((type_nid, callee), set())
-            method_nid = (next(iter(methods)) if len(methods) == 1
-                          else method_index.get((type_nid, _key(callee))))
-        if method_nid is None:
-            inherited_owner = type_lookup.member_owner(type_nid, callee, "method")
-            if isinstance(inherited_owner, str) and inherited_owner != type_nid:
-                methods = exact_methods.get((inherited_owner, callee), set())
+            if "cpp_receiver_chain" in rc or rc.get("cpp_scoped_call"):
+                methods = exact_methods.get((type_nid, callee), set())
                 method_nid = next(iter(methods)) if len(methods) == 1 else None
-        if method_nid is None and qualified_fallback_label is not None:
-            candidates = qualified_method_nids.get(qualified_fallback_label, [])
-            if len(candidates) == 1:
-                method_nid = candidates[0]
-        target = method_nid or type_nid
-        relation = "calls" if method_nid else "references"
+            else:
+                # The folded key joins `bar` / `_bar` / `bar_` / `Bar`, which are
+                # separate member nodes of one class: the exact spelling wins when
+                # the type has exactly one member so named.
+                methods = exact_methods.get((type_nid, callee), set())
+                method_nid = (next(iter(methods)) if len(methods) == 1
+                              else method_index.get((type_nid, _key(callee))))
+            if method_nid is None:
+                inherited_owner = type_lookup.member_owner(type_nid, callee, "method")
+                if isinstance(inherited_owner, str) and inherited_owner != type_nid:
+                    methods = exact_methods.get((inherited_owner, callee), set())
+                    method_nid = next(iter(methods)) if len(methods) == 1 else None
+            if method_nid is None and qualified_fallback_label is not None:
+                candidates = qualified_method_nids.get(qualified_fallback_label, [])
+                if len(candidates) == 1:
+                    method_nid = candidates[0]
+            target = method_nid or type_nid
+            relation = "calls" if method_nid else "references"
         if target == caller or (caller, target) in existing_pairs:
             continue
         existing_pairs.add((caller, target))
