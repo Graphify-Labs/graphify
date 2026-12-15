@@ -2418,7 +2418,7 @@ def _kotlin_function_signature(node, source: bytes) -> tuple[str, dict]:
     """A Kotlin function's parameter-type signature and the argument counts it accepts.
 
     The signature (``"String,Int,vararg Int"``, prefixed with ``"Recv."`` for an
-    extension function) tells overloads of one name apart. The metadata (``arity``, plus ``min_arity`` for parameters with a
+    extension function and ``"companion "`` for a companion object member) tells overloads of one name apart. The metadata (``arity``, plus ``min_arity`` for parameters with a
     default value and ``variadic`` for a ``vararg``) lets a call site pick the
     overload its argument count fits, as for Java (#5251) and C# (#4584).
     """
@@ -2466,6 +2466,12 @@ def _kotlin_function_signature(node, source: bytes) -> tuple[str, dict]:
     if dot is not None and dot > 0 and kids[dot - 1].is_named:
         receiver = "".join(_read_text(kids[dot - 1], source).split())
         signature = receiver + "." + signature
+    # A companion object's members take the class's id, and a companion
+    # ``fun clear()`` may sit beside the class's own ``fun clear()``.
+    body = node.parent
+    if (body is not None and body.type in _KOTLIN_MEMBER_BODY_TYPES
+            and body.parent is not None and body.parent.type == "companion_object"):
+        signature = "companion " + signature
     return signature, meta
 
 

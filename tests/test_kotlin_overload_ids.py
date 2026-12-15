@@ -138,3 +138,22 @@ def test_spread_and_default_calls_pick_a_fitting_overload(tmp_path: Path) -> Non
     # `pad(1)` fits only the overload whose later parameters have defaults.
     assert (caller["id"], pad_defaults["id"]) in calls
     assert (caller["id"], pad_two["id"]) not in calls
+
+
+def test_companion_member_with_the_same_signature_keeps_its_own_node(tmp_path: Path) -> None:
+    src = """package demo
+class Cache {
+    fun clear() { flush() }
+    fun flush() {}
+    companion object {
+        fun clear() { reset() }
+        fun reset() {}
+    }
+}
+"""
+    result = _extract(tmp_path, "Cache.kt", src)
+    member, companion = _methods(result, ".clear()")
+    assert member["id"] != companion["id"]
+    calls = _calls(result)
+    assert any(s == companion["id"] and t.endswith("_reset") for s, t, _ in calls)
+    assert any(s == member["id"] and t.endswith("_flush") for s, t, _ in calls)
