@@ -265,6 +265,30 @@ class Pick {
     assert (huge["id"], by_byte["id"]) not in calls
 
 
+def test_negative_integer_literal_skips_an_overload_too_narrow_for_it(tmp_path: Path) -> None:
+    src = """package demo
+class Pick {
+    fun pick(b: Byte) {}
+    fun pick(n: Long) {}
+    fun small() { pick(-100) }
+    fun big() { pick(-1000) }
+    fun hex() { pick(-0x7FFF) }
+}
+"""
+    result = _extract(tmp_path, "Pick.kt", src)
+    by_byte, by_long = _methods(result, ".pick()")
+    (small,) = _methods(result, ".small()")
+    (big,) = _methods(result, ".big()")
+    (hex_,) = _methods(result, ".hex()")
+    calls = {(s, t) for s, t, _ in _calls(result)}
+    # -100 fits a Byte; -1000 and -0x7FFF do not.
+    assert (small["id"], by_byte["id"]) in calls
+    assert (big["id"], by_long["id"]) in calls
+    assert (big["id"], by_byte["id"]) not in calls
+    assert (hex_["id"], by_long["id"]) in calls
+    assert (hex_["id"], by_byte["id"]) not in calls
+
+
 def test_spread_call_with_a_named_argument_needs_that_parameter(tmp_path: Path) -> None:
     src = """package demo
 class Batch {

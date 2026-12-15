@@ -2698,21 +2698,33 @@ _KOTLIN_INT_RANGES = {
 
 def _kotlin_int_value(text: str) -> int | None:
     """Value of a Kotlin integer literal (``1_000``, ``0x7F``, ``0b101``, ``2L``)."""
-    t = text.replace("_", "").rstrip("lL").lower()
+    t = text.replace("_", "").replace(" ", "").rstrip("lL").lower()
+    sign = -1 if t.startswith("-") else 1
+    t = t.lstrip("+-")
     try:
         if t.startswith("0x"):
-            return int(t[2:], 16)
+            return sign * int(t[2:], 16)
         if t.startswith("0b"):
-            return int(t[2:], 2)
-        return int(t, 10)
+            return sign * int(t[2:], 2)
+        return sign * int(t, 10)
     except ValueError:
         return None
 
 
 def _kotlin_literal_type(arg, source: bytes) -> str | None:
-    """The type of a literal argument (``"s"``, ``1``, ``2L``, ``true``), else None."""
+    """The type of a literal argument (``"s"``, ``1``, ``-2L``, ``true``), else None."""
     t = arg.type
     text = _read_text(arg, source).strip()
+    if t == "unary_expression" and arg.child_count == 2 and arg.children[0].type in ("-", "+"):
+        # `-1000`: a signed number literal has the type of the number.
+        operand = arg.children[1]
+        if operand.type not in ("number_literal", "float_literal"):
+            return None
+        at = _kotlin_literal_type(operand, source)
+        value = _kotlin_int_value(text) if at == "Int" else None
+        if value is not None and value < _KOTLIN_INT_RANGES["Int"][0]:
+            return "Long"
+        return at
     if t in ("string_literal", "multiline_string_literal"):
         return "String"
     if t == "character_literal":
@@ -2729,7 +2741,7 @@ def _kotlin_literal_type(arg, source: bytes) -> str | None:
         return "Int"
     if t == "float_literal":
         return "Float" if text.endswith(("f", "F")) else "Double"
-    if t == "identifier" and text in ("true", "false"):
+    if t == "boolean_literal" or (t == "identifier" and text in ("true", "false")):
         return "Boolean"
     return None
 
