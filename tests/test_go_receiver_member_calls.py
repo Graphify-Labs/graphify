@@ -429,3 +429,51 @@ def test_a_sibling_files_qualified_field_survives_a_rebuild_of_the_method_file_o
     calls = {(label.get(e["source"]), label.get(e["target"]))
              for e in g.get("links", g.get("edges", [])) if e["relation"] == "calls"}
     assert (".Run()", ".Greet()") in calls, calls
+
+
+@pytest.mark.parametrize(
+    "files",
+    [
+        {
+            "go.mod": GO_MOD,
+            "svc/greeter.go": GREETER,
+            "svc/run.go": "package svc\n\nfunc Run() { Greeter{}.Greet() }\n",
+        },
+        {
+            "go.mod": GO_MOD,
+            "svc/greeter.go": GREETER,
+            "api/app.go": "package api\n\n" + SVC_IMPORT + "func Run() { svc.Greeter{}.Greet() }\n",
+        },
+        {
+            "go.mod": GO_MOD,
+            "svc/greeter.go": GREETER,
+            "svc/run.go": "package svc\n\nfunc Run() { (&Greeter{}).Greet() }\n",
+        },
+        {
+            "go.mod": GO_MOD,
+            "svc/greeter.go": GREETER,
+            "api/app.go": "package api\n\n" + SVC_IMPORT + "func Run() { (&svc.Greeter{}).Greet() }\n",
+        },
+    ],
+)
+def test_struct_literal_value_and_pointer_receiver_calls_resolve(tmp_path, files):
+    calls, _ = _calls(tmp_path, files)
+    edge = _greet_edge(calls)
+    assert edge is not None, calls
+    assert edge["confidence"] == "INFERRED"
+
+
+def test_struct_literal_external_package_does_not_resolve(tmp_path):
+    calls, _ = _calls(tmp_path, {
+        "go.mod": GO_MOD,
+        "svc/greeter.go": GREETER,
+        "api/app.go": (
+            "package api\n\n"
+            "import \"example.org/other\"\n"
+            + SVC_IMPORT
+            + "func Control() { svc.Greeter{}.Greet() }\n"
+            "func Run() { (&other.Greeter{}).Greet() }\n"
+        ),
+    })
+    assert ("Control()", ".Greet()") in calls, calls
+    assert _greet_edge(calls) is None, calls
