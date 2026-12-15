@@ -2551,6 +2551,30 @@ def _kotlin_param_types(node, source: bytes) -> list[str]:
     return types
 
 
+def _kotlin_param_names(node, source: bytes) -> list[str]:
+    """Parameter names of a Kotlin function in order."""
+    params = next((c for c in node.children if c.type == "function_value_parameters"), None)
+    names: list[str] = []
+    for c in (params.children if params is not None else []):
+        if c.type == "parameter":
+            name = next((x for x in c.children if x.type in ("identifier", "simple_identifier")), None)
+            names.append(_read_text(name, source).strip() if name is not None else "")
+    return names
+
+
+def _kotlin_named_args(call_node, source: bytes) -> list[str]:
+    """Names used by the named arguments (``flag = true``) of a Kotlin call."""
+    args = next((c for c in call_node.children if c.type == "value_arguments"), None)
+    names: list[str] = []
+    for a in (args.children if args is not None else []):
+        if a.type != "value_argument":
+            continue
+        kids = a.children
+        if len(kids) >= 3 and kids[1].type == "=" and kids[0].type in ("identifier", "simple_identifier"):
+            names.append(_read_text(kids[0], source).strip())
+    return names
+
+
 # Integer literals also fit the narrower and wider integer types when that is
 # the expected type, but Kotlin prefers the exact one.
 _KOTLIN_LITERAL_FITS = {
@@ -2566,6 +2590,26 @@ _KOTLIN_LITERAL_TYPES = {"Int", "Long", "Short", "Byte", "Double", "Float",
                          "String", "Char", "Boolean"}
 
 
+_KOTLIN_INT_RANGES = {
+    "Byte": (-(2 ** 7), 2 ** 7 - 1),
+    "Short": (-(2 ** 15), 2 ** 15 - 1),
+    "Int": (-(2 ** 31), 2 ** 31 - 1),
+}
+
+
+def _kotlin_int_value(text: str) -> int | None:
+    """Value of a Kotlin integer literal (``1_000``, ``0x7F``, ``0b101``, ``2L``)."""
+    t = text.replace("_", "").rstrip("lL").lower()
+    try:
+        if t.startswith("0x"):
+            return int(t[2:], 16)
+        if t.startswith("0b"):
+            return int(t[2:], 2)
+        return int(t, 10)
+    except ValueError:
+        return None
+
+
 def _kotlin_literal_type(arg, source: bytes) -> str | None:
     """The type of a literal argument (``"s"``, ``1``, ``2L``, ``true``), else None."""
     t = arg.type
@@ -2577,7 +2621,13 @@ def _kotlin_literal_type(arg, source: bytes) -> str | None:
     if t == "number_literal":
         if text.rstrip("lL").endswith(("u", "U")):
             return None  # unsigned
-        return "Long" if text.endswith(("L", "l")) else "Int"
+        if text.endswith(("L", "l")):
+            return "Long"
+        value = _kotlin_int_value(text)
+        # A literal past Int's range is a Long literal even without `L`.
+        if value is not None and value > _KOTLIN_INT_RANGES["Int"][1]:
+            return "Long"
+        return "Int"
     if t == "float_literal":
         return "Float" if text.endswith(("f", "F")) else "Double"
     if t == "identifier" and text in ("true", "false"):
@@ -2600,6 +2650,7 @@ def _kotlin_pick_by_literals(overloads: list[dict], call_node, source: bytes,
     if args is None:
         return None
     arg_types: list[str | None] = []
+    arg_values: list[int | None] = []
     for a in args.children:
         if a.type != "value_argument":
             continue
@@ -2607,6 +2658,8 @@ def _kotlin_pick_by_literals(overloads: list[dict], call_node, source: bytes,
             return None  # named argument: positions no longer line up
         expr = next((c for c in a.children if c.is_named), None)
         arg_types.append(_kotlin_literal_type(expr, source) if expr is not None else None)
+        arg_values.append(_kotlin_int_value(_read_text(expr, source).strip())
+                          if arg_types[-1] == "Int" else None)
     if not any(arg_types):
         return None
 
@@ -2627,6 +2680,10 @@ def _kotlin_pick_by_literals(overloads: list[dict], call_node, source: bytes,
             if pt not in _KOTLIN_LITERAL_TYPES:
                 continue  # Any, generics, own types: not judged
             if pt != at if exact else pt not in _KOTLIN_LITERAL_FITS[at]:
+                return False
+            # `pick(1000)` cannot mean pick(Byte): the value has to fit.
+            low_high = _KOTLIN_INT_RANGES.get(pt)
+            if low_high and arg_values[i] is not None and not low_high[0] <= arg_values[i] <= low_high[1]:
                 return False
         return True
 
@@ -10239,6 +10296,7 @@ def _extract_generic(
     kotlin_overloads: dict[str, dict[str, dict]] = {}
     # Kotlin method nid -> parameter types, to tell same-arity overloads apart.
     kotlin_param_types: dict[str, list[str]] = {}
+    kotlin_param_names: dict[str, list[str]] = {}
     # Swift type (class body and same-file extensions) -> method collision groups.
     swift_member_groups: dict = {}
     # C++ class body -> member-function collision groups, filled lazily.
@@ -12556,6 +12614,7 @@ def _extract_generic(
                         and kotlin_sig not in kotlin_group and nodes and nodes[-1]["id"] == func_nid):
                     kotlin_group[kotlin_sig] = nodes[-1]
                     kotlin_param_types[func_nid] = _kotlin_param_types(node, source)
+                    kotlin_param_names[func_nid] = _kotlin_param_names(node, source)
                 add_edge(parent_class_nid, func_nid, "method", line)
                 if config.ts_module == "tree_sitter_c_sharp" and t == "method_declaration":
                     csharp_method_returns.setdefault(parent_class_nid, {}).setdefault(
@@ -15156,9 +15215,13 @@ def _extract_generic(
                                       or _first_fitting_overload(pool, call_argc))
                             if picked is None and call_argc is None and node.type == "call_expression":
                                 # Only a spread (`many(*items)`) leaves the count
-                                # unknown, and it can only fill a vararg parameter.
+                                # unknown, and it can only fill a vararg parameter;
+                                # its named arguments must name real parameters.
+                                named = _kotlin_named_args(node, source)
                                 picked = next((p for p in pool
-                                               if (p.get("metadata") or {}).get("variadic")), None)
+                                               if (p.get("metadata") or {}).get("variadic")
+                                               and all(n in kotlin_param_names.get(p["id"], ())
+                                                       for n in named)), None)
                             if picked is not None:
                                 break
                     else:

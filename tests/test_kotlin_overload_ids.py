@@ -153,10 +153,12 @@ class Cache {
 """
     result = _extract(tmp_path, "Cache.kt", src)
     member, companion = _methods(result, ".clear()")
+    (reset,) = _methods(result, ".reset()")
+    (flush,) = _methods(result, ".flush()")
     assert member["id"] != companion["id"]
-    calls = _calls(result)
-    assert any(s == companion["id"] and t.endswith("_reset") for s, t, _ in calls)
-    assert any(s == member["id"] and t.endswith("_flush") for s, t, _ in calls)
+    calls = {(s, t) for s, t, _ in _calls(result)}
+    assert (companion["id"], reset["id"]) in calls
+    assert (member["id"], flush["id"]) in calls
 
 
 def test_curried_call_counts_only_its_own_arguments(tmp_path: Path) -> None:
@@ -223,16 +225,57 @@ class Show {
     fun show(s: String) {}
     fun show(b: Boolean, tag: String?) {}
     fun show(n: Long, tag: String?) {}
-    fun caller(x: Int) { show("hi"); show(1); show(2L, null); show(x) }
+    fun caller(x: Int) { show("hi"); show(1); show(2L, null) }
+    fun other(x: Int) { show(x) }
 }
 """
     result = _extract(tmp_path, "Show.kt", src)
     by_int, by_string, by_bool, by_long = _methods(result, ".show()")
     (caller,) = _methods(result, ".caller()")
+    (other,) = _methods(result, ".other()")
     targets = {t for s, t, _ in _calls(result) if s == caller["id"]}
     # `show("hi")` means show(String), `show(2L, null)` show(Long, String?).
     assert by_string["id"] in targets
     assert by_long["id"] in targets
     assert by_bool["id"] not in targets
-    # `show(1)` fits only show(Int); `show(x)` falls back to the first.
+    # `show(1)` fits only show(Int).
     assert by_int["id"] in targets
+    # `show(x)` has no literal to go by, so the first that fits stands in.
+    assert {t for s, t, _ in _calls(result) if s == other["id"]} == {by_int["id"]}
+
+
+def test_integer_literal_skips_an_overload_too_narrow_for_it(tmp_path: Path) -> None:
+    src = """package demo
+class Pick {
+    fun pick(b: Byte) {}
+    fun pick(n: Long) {}
+    fun big() { pick(1000) }
+    fun huge() { pick(3_000_000_000) }
+}
+"""
+    result = _extract(tmp_path, "Pick.kt", src)
+    by_byte, by_long = _methods(result, ".pick()")
+    (big,) = _methods(result, ".big()")
+    (huge,) = _methods(result, ".huge()")
+    calls = {(s, t) for s, t, _ in _calls(result)}
+    # 1000 does not fit a Byte; 3_000_000_000 is a Long literal.
+    assert (big["id"], by_long["id"]) in calls
+    assert (big["id"], by_byte["id"]) not in calls
+    assert (huge["id"], by_long["id"]) in calls
+    assert (huge["id"], by_byte["id"]) not in calls
+
+
+def test_spread_call_with_a_named_argument_needs_that_parameter(tmp_path: Path) -> None:
+    src = """package demo
+class Batch {
+    fun many(vararg xs: Int) {}
+    fun many(vararg xs: Int, flag: Boolean) {}
+    fun caller(items: IntArray) { many(*items, flag = true) }
+}
+"""
+    result = _extract(tmp_path, "Batch.kt", src)
+    plain, flagged = _methods(result, ".many()")
+    (caller,) = _methods(result, ".caller()")
+    calls = {(s, t) for s, t, _ in _calls(result)}
+    assert (caller["id"], flagged["id"]) in calls
+    assert (caller["id"], plain["id"]) not in calls
