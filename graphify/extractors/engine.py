@@ -10735,6 +10735,8 @@ def _extract_generic(
 
             # Kotlin-specific: delegation_specifiers → inherits (constructor_invocation) / implements (user_type)
             if config.ts_module == "tree_sitter_kotlin":
+                if any(c.type == "class" for c in node.children):
+                    class_node["_kotlin_class"] = True
                 for child in node.children:
                     if child.type != "delegation_specifiers":
                         continue
@@ -10772,6 +10774,13 @@ def _extract_generic(
                             continue
                         base_nid = ensure_named_node(base, line)
                         add_edge(class_nid, base_nid, relation, line)
+                        # A secondary constructor calls super() in the body. Keep
+                        # the written name until the JVM index can tell whether
+                        # this bare supertype is a class or an interface.
+                        if user_type_node.parent == spec and class_node.get("_kotlin_class"):
+                            edges[-1]["_kotlin_supertype"] = ".".join(
+                                _read_text(c, source) for c in user_type_node.children if c.type in _KOTLIN_IDENTIFIERS
+                            )
                         for arg_child in user_type_node.children:
                             if arg_child.type != "type_arguments":
                                 continue
