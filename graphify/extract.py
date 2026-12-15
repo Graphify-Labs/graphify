@@ -12769,7 +12769,9 @@ def _is_foundation_enum_header(head: bytes) -> bool:
     # expose a fake typedef. Leave mixed C headers with their existing parser.
     text = head.replace(b"\r\n", b"\n").replace(b"\r", b"\n")
     text = text.replace(b"\\\n", b"")
-    text = re.sub(rb"/\*.*?\*/|//[^\n]*", b" ", text, flags=re.DOTALL)
+    # A bounded sample may end inside a comment. Consume that suffix once
+    # instead of searching for a missing terminator from each later opener.
+    text = re.sub(rb"/\*.*?(?:\*/|\Z)|//[^\n]*", b" ", text, flags=re.DOTALL)
     text = re.sub(rb"^[ \t]*#[^\n]*", b"", text, flags=re.MULTILINE)
     return re.fullmatch(
         rb"\s*(?:typedef\s+NS_(?:ENUM|OPTIONS|CLOSED_ENUM)\s*"

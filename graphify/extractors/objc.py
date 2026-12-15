@@ -99,8 +99,8 @@ def extract_objc(path: Path) -> dict:
         language = Language(tsobjc.language())
         parser = Parser(language)
         source = _read_source_bytes(path)
-        # A directive in a CR-only header otherwise consumes the entire file.
-        if path.suffix.lower() == ".h" and b"\r" in source and b"\n" not in source:
+        # A directive in a CR-only source file otherwise consumes the entire file.
+        if b"\r" in source and b"\n" not in source:
             source = source.replace(b"\r", b"\n")
         # tree-sitter-objc cannot expand these argument-less annotation macros (no
         # trailing ';'), and their presence before @interface makes the parser fail to

@@ -49,3 +49,23 @@ def test_cpp_header_keeps_its_class(tmp_path):
     header = tmp_path / "Api.h"
     header.write_text("class Api {};\ntypedef NS_ENUM(int, State) { Open };\n")
     assert _get_extractor(header) is extract_cpp
+
+
+def test_unterminated_block_comment_in_header_sample(tmp_path):
+    header = tmp_path / "Api.h"
+    comment = b"/* " * 4096
+    typedef = b"typedef NS_ENUM(int, State) { Open };"
+    header.write_bytes(comment + typedef)
+    assert _get_extractor(header) is extract_c
+    header.write_bytes(typedef + comment)
+    assert _get_extractor(header) is extract_objc
+
+
+@pytest.mark.parametrize("suffix", [".m", ".mm"])
+def test_cr_only_implementation_keeps_lines_after_import(tmp_path, suffix):
+    source = tmp_path / ("Example" + suffix)
+    source.write_bytes(b'#import "Example.h"\r@implementation Example\r- (void)run {}\r@end\r')
+    result = extract([source], cache_root=tmp_path, parallel=False)
+    locations = {n["label"]: n["source_location"] for n in result["nodes"]}
+    assert locations["Example"] == "L2"
+    assert locations["-run"] == "L3"
