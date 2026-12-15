@@ -1475,6 +1475,27 @@ def _is_hub_bypass_check_fix_line(line: str) -> bool:
     return line.strip().startswith("**Bypass check (hub/bridge questions only, #4426).**")
 
 
+def _is_community_label_full_read_fix_line(line: str) -> bool:
+    """Whether a line is part of the #2101 full member list labeling fix.
+
+    Step 5 told the agent to "look at its node labels" without saying to read
+    the full member list of a large community rather than a sample. Member
+    order reflects extraction insertion order, not relevance, so a partial
+    read produced a confident but wrong label on communities that mix several
+    topics (most visibly in dated journal/session log corpora). Both the
+    removed old sentence and the added replacement paragraph (which also adds
+    a compound label option for genuinely mixed communities) are sanctioned
+    here, for each of the aider and devin path variants.
+    """
+    stripped = line.strip()
+    return stripped in {
+        'Read `graphify-out/.graphify_analysis.json`. For each community key, look at its node labels and write a 2-5 word plain-language name (e.g. "Attention Mechanism", "Training Pipeline", "Data Loading").',
+        'Read `.graphify_analysis.json`. For each community key, look at its node labels and write a 2-5 word plain-language name (e.g. "Attention Mechanism", "Training Pipeline", "Data Loading").',
+        'Read `graphify-out/.graphify_analysis.json`. For each community key, read its full member list from `communities[cid]`, not just a sample or the first few entries: member order reflects extraction insertion order, not relevance, so a partial read of a large community can miss most of its real composition and produce a confident but wrong label (#2101). Write a 2-5 word plain-language name from the full list (e.g. "Attention Mechanism", "Training Pipeline", "Data Loading"). When the full list shows the community is a genuine mix of unrelated topics rather than one coherent theme (a corpus of dated journal or session log entries is a common source of this, since a single dated entry can link everything touched that day into one community through narrative adjacency rather than topic similarity), prefer a compound label like "Topic A and Topic B" over forcing a single theme name onto a mixed community.',
+        'Read `.graphify_analysis.json`. For each community key, read its full member list from `communities[cid]`, not just a sample or the first few entries: member order reflects extraction insertion order, not relevance, so a partial read of a large community can miss most of its real composition and produce a confident but wrong label (#2101). Write a 2-5 word plain-language name from the full list (e.g. "Attention Mechanism", "Training Pipeline", "Data Loading"). When the full list shows the community is a genuine mix of unrelated topics rather than one coherent theme (a corpus of dated journal or session log entries is a common source of this, since a single dated entry can link everything touched that day into one community through narrative adjacency rather than topic similarity), prefer a compound label like "Topic A and Topic B" over forcing a single theme name onto a mixed community.',
+    }
+
+
 def _is_cloud_cta_section_line(line: str) -> bool:
     """Whether a line is part of the added Graphify Cloud (hosted) section (A1).
 
@@ -1575,6 +1596,7 @@ _SANCTIONED_MONOLITH_DIFFS = (
     _is_when_to_build_guidance_line,
     _is_hub_bypass_check_fix_line,
     _is_get_section_tool_line,
+    _is_community_label_full_read_fix_line,
 )
 
 
@@ -1593,7 +1615,8 @@ def monolith_roundtrip(platform: Platform) -> list[str]:
     unification, the unified frontmatter description, the chunk-cleanup rewrite
     (#1172), the four #1392 runbook fixes (directed propagation, content-only
     semantic scope, stale-cache unlink, and the zero-node/shrink-guard ordering),
-    semantic-cache source scoping (#1757), and the hub bypass check (#4426).
+    semantic-cache source scoping (#1757), the hub bypass check (#4426), and the
+    full member list community labeling fix (#2101).
 
     The comparison is a multiset diff, not a positional zip: a line whose text is
     unchanged but merely *moved* (the report-write line shifted below ``to_json``
