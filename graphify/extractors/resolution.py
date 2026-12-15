@@ -1813,12 +1813,14 @@ def _apply_symbol_resolution_facts(
     for namespace_fact in facts.namespace_exports:
         source_path = _resolve_cached(namespace_fact.file_path)
         target_path = _resolve_cached(namespace_fact.target_path)
-        if has_scoped_import_calls and not namespace_fact.type_only:
-            key = (source_path, namespace_fact.exported_name)
-            value_export_origins.setdefault(key, set()).add(key)
+        key = (source_path, namespace_fact.exported_name)
+        if not namespace_fact.type_only:
+            if has_scoped_import_calls:
+                value_export_origins.setdefault(key, set()).add(key)
+            export_origins.setdefault(key, set()).add(key)
         named_exports_by_file.setdefault(source_path, {})[
             namespace_fact.exported_name
-        ] = (source_path, namespace_fact.exported_name)
+        ] = key
         source_id = source_file_id.get(source_path)
         if source_id is not None:
             namespace_id = ensure_symbol_node(
@@ -2026,10 +2028,17 @@ def _apply_symbol_resolution_facts(
             python_reexport_name=import_fact.local_name if import_fact.python_reexport else None,
         )
 
-    if raw_calls and any(
-        fact.imported_name in ("default", "*")
-        and effective_suffix(fact.file_path) in _JS_CACHE_BYPASS_SUFFIXES
-        for fact in facts.imports
+    if raw_calls and (
+        any(
+            fact.imported_name in ("default", "*")
+            and effective_suffix(fact.file_path) in _JS_CACHE_BYPASS_SUFFIXES
+            for fact in facts.imports
+        )
+        or any(
+            not ns_fact.type_only
+            and effective_suffix(ns_fact.file_path) in _JS_CACHE_BYPASS_SUFFIXES
+            for ns_fact in facts.namespace_exports
+        )
     ):
         default_imports = {
             (_resolve_cached(fact.file_path), fact.local_name): _resolve_cached(fact.target_path)
@@ -2043,6 +2052,30 @@ def _apply_symbol_resolution_facts(
             if fact.imported_name == "*"
             and effective_suffix(fact.file_path) in _JS_CACHE_BYPASS_SUFFIXES
         }
+        namespace_export_targets = {
+            (_resolve_cached(ns_fact.file_path), ns_fact.exported_name): _resolve_cached(ns_fact.target_path)
+            for ns_fact in facts.namespace_exports
+            if not ns_fact.type_only
+            and effective_suffix(ns_fact.file_path) in _JS_CACHE_BYPASS_SUFFIXES
+        }
+        if namespace_export_targets:
+            for fact in facts.imports:
+                if (
+                    fact.imported_name in ("*", "default")
+                    or effective_suffix(fact.file_path) not in _JS_CACHE_BYPASS_SUFFIXES
+                ):
+                    continue
+                origin_candidates, _ = exported_candidates(
+                    (_resolve_cached(fact.target_path), fact.imported_name),
+                    frozenset(),
+                )
+                if len(origin_candidates) == 1:
+                    origin = next(iter(origin_candidates))
+                    if origin in namespace_export_targets:
+                        namespace_imports.setdefault(
+                            (_resolve_cached(fact.file_path), fact.local_name),
+                            namespace_export_targets[origin],
+                        )
         member_nodes: dict[tuple[Path, str, str], set[str]] = {}
         # Every id this loop collects is already gated on _callable (below), so
         # it doubles as the namespace branch's own non-callable guard (#5144):
