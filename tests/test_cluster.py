@@ -648,6 +648,9 @@ def test_native_leiden_fallback_applies_ambiguous_scale(monkeypatch):
     monkeypatch.setitem(sys.modules, "graspologic_native", None)
     monkeypatch.setitem(sys.modules, "graspologic.partition", None)
 
+    # Force the fallback path by making _sorted_native_edges return None
+    monkeypatch.setattr(cl, "_sorted_native_edges", lambda *a, **kw: None)
+
     # Call _native_leiden with ambiguous_scale=0.25
     # The fallback path should use _effective_weight which applies ambiguous_scale
     # We capture the edges passed to the native binding by mocking the binding

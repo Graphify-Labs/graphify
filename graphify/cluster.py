@@ -60,6 +60,12 @@ def _topology_hash(
     a deterministic function of exactly those, equal inputs here mean an
     identical effective graph, hence an identical partition.
 
+    Note: cluster() converts directed graphs to undirected before calling
+    _topology_hash, so this function only preserves edge orientation when a
+    DiGraph is passed directly to _topology_hash without prior conversion.
+    The boolean G.is_directed() is included in the hash to distinguish
+    topologically identical graphs that differ only in directedness.
+
     -0.0 is normalised to 0.0 before hashing so weight sign variations don't
     produce spurious topology changes.
     """
