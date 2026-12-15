@@ -8675,6 +8675,12 @@ def _kotlin_nav_identifier_segments(nav, source: bytes) -> list[str] | None:
             return None
         segments.append(_read_text(tail, source))
         node = head
+    # The Kotlin grammar attaches the prefix in !Rule.ready() to Rule.
+    # Leave postfix !! and an explicitly grouped (!value) receiver alone.
+    if node is not None and node.type == "unary_expression":
+        operator = node.child_by_field_name("operator")
+        if operator is not None and operator.type == "!":
+            node = node.child_by_field_name("argument")
     if node is None or node.type not in ("simple_identifier", "identifier"):
         return None
     segments.append(_read_text(node, source))
