@@ -1,7 +1,7 @@
 # Docker MCP Toolkit + SQLite MCP server
 
 A reproducible runbook for installing the **SQLite MCP server** into the
-[Docker MCP Toolkit](https://docs.docker.com/desktop/features/mcp/) so any
+[Docker MCP Toolkit](https://docs.docker.com/ai/mcp-catalog-and-toolkit/toolkit/) so any
 connected MCP client (Claude Code, Claude Desktop, Cursor, VS Code, etc.) gains
 six SQLite tools: `read_query`, `write_query`, `create_table`, `list_tables`,
 `describe_table`, and `append_insight`.
