@@ -18,9 +18,7 @@ A ``.qml`` file is itself a reusable component named after its filename
 (``LiquidGlassTabsView.qml`` defines a component usable elsewhere as
 ``LiquidGlassTabsView { ... }``), so the root object becomes the file's
 "component" node, and instantiations of known-custom (non-builtin) type
-names become sourceless stubs that graphify's existing corpus-wide
-stub-rewire pass resolves onto the real cross-file definition when the
-label is unique.
+names become sourceless stubs resolved in the importing file's Qt scope.
 """
 from __future__ import annotations
 
@@ -138,17 +136,17 @@ def extract_qml(path: Path) -> dict:
     signal_params: dict[tuple[str, str], set[str]] = {}
     member_owner: dict[str, str] = {}
     component_root: dict[str, str] = {}
-    file_root = _make_id(stem, component_label)
     deferred_exprs: list[tuple[str, object, str, str]] = []
     raw_calls: list[dict] = []
     context_refs = []
     qml_imports: list[dict] = []
+    builtin_namespaces: set[str] = set()
     script_aliases: set[str] = set()
     script_refs = []
 
-    def add_node(nid: str, label: str, line: int, *, stub_kind: str | None = None) -> None:
+    def add_node(nid: str, label: str, line: int, *, stub_kind: str | None = None) -> dict | None:
         if nid in seen_ids:
-            return
+            return None
         seen_ids.add(nid)
         node: dict = {
             "id": nid,
@@ -161,6 +159,7 @@ def extract_qml(path: Path) -> dict:
             node["_qml_stub"] = stub_kind
             node["origin_file"] = str_path
         nodes.append(node)
+        return node
 
     def add_edge(src: str, tgt: str, relation: str, line: int,
                  confidence: str = "EXTRACTED", weight: float = 1.0,
@@ -189,10 +188,11 @@ def extract_qml(path: Path) -> dict:
         corpus, so a stub would just be inert noise or an accidental god-node).
         """
         seg = _last_segment(type_name)
-        if not seg or seg in _QML_BUILTIN_TYPES:
+        prefix = type_name.rpartition(".")[0]
+        if not seg or (seg in _QML_BUILTIN_TYPES and (not prefix or prefix in builtin_namespaces)):
             return None
-        nid = _make_id(seg)
-        add_node(nid, seg, line, stub_kind="type")
+        nid = _make_id("qml_type", type_name, decl_salt(type_name))
+        add_node(nid, type_name, line, stub_kind="type")
         return nid
 
     file_nid = _make_id(str(path))
@@ -245,10 +245,11 @@ def extract_qml(path: Path) -> dict:
                 id_value = _read_text(expr, source)
 
         if forced_name is not None:
-            nid, label = _make_id(stem, forced_name), forced_name
+            base = stem if parent_nid == file_nid else parent_nid
+            nid, label = _make_id(base, forced_name), forced_name
         elif id_value:
             scope = component_root[parent_nid]
-            nid, label = _make_id(stem if scope == file_root else scope, id_value), id_value
+            nid, label = _make_id(scope, "id", id_value, decl_salt(id_value)), id_value
         else:
             # Column, not just line, disambiguates two same-typed anonymous
             # siblings that start on the same source line (e.g. a compact
@@ -258,7 +259,15 @@ def extract_qml(path: Path) -> dict:
             nid = _make_id(stem, type_name, f"L{line}C{col}")
             label = _last_segment(type_name)
 
-        add_node(nid, label, line)
+        obj = add_node(nid, label, line)
+        if obj is not None:
+            if is_root and parent_nid != file_nid:
+                obj["_qml_inline"] = True
+            value = unwrap_expr(find_binding(init, "objectName"))
+            if value and value.type == "string" and not value.has_error:
+                text = _read_text(value, source)[1:-1]
+                if text and "\\" not in text:
+                    obj["_qml_object_name"] = text
         component_root[nid] = nid if is_root else component_root[parent_nid]
         if id_value:
             id_table[component_root[nid], id_value] = nid
@@ -300,10 +309,9 @@ def extract_qml(path: Path) -> dict:
                 add_property_type_ref(owner_nid, c, line)
             return
         text = _read_text(type_node, source)
-        seg = _last_segment(text)
-        if not seg or seg in _QML_VALUE_TYPES:
+        if not text or text in _QML_VALUE_TYPES:
             return
-        tgt = ensure_type_stub(seg, line)
+        tgt = ensure_type_stub(text, line)
         if tgt is not None and tgt != owner_nid:
             add_edge(owner_nid, tgt, "references", line, context="type")
 
@@ -326,6 +334,8 @@ def extract_qml(path: Path) -> dict:
                     walk_object(el, owner_nid)
         else:
             expr = unwrap_expr(val)
+            if expr is None:
+                return
             if expr.type in ("function_expression", "arrow_function"):
                 handler = ""
             deferred_exprs.append((source_nid, expr, ctx, handler))
@@ -350,7 +360,7 @@ def extract_qml(path: Path) -> dict:
                 return  # already consumed when the owner object was created
             if val is None:
                 return
-            ctx = "event" if re.match(r"^on[A-Z]", name) else "value"
+            ctx = "event" if re.match(r"^on[A-Z]", _last_segment(name)) else "value"
             walk_value(val, owner_nid, owner_nid, ctx, name)
             return
 
@@ -421,7 +431,7 @@ def extract_qml(path: Path) -> dict:
                 name = _read_text(name_node, source)
                 nid = _make_id(owner_nid, name)
                 add_node(nid, name, line)
-                add_edge(owner_nid, nid, "defines", line)
+                add_edge(owner_nid, nid, "defines", line, context="enum")
             return
 
         # ui_required, ui_pragma, variable_declaration, comments, etc. --
@@ -448,6 +458,8 @@ def extract_qml(path: Path) -> dict:
                 "line": line, "is_path": is_string,
             }
             qml_imports.append(entry)
+            if not is_string and entry["alias"] and raw.split(".")[0] in {"QtQuick", "QtQml"}:
+                builtin_namespaces.add(entry["alias"])
             if is_script_import(entry):
                 if entry["alias"]:
                     script_aliases.add(entry["alias"])

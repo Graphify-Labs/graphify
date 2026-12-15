@@ -18,6 +18,7 @@ from graphify.extractors.base import (
 from graphify.ids import DeclIdRegistry, decl_salt, normalize_id
 from graphify.extractors.models import LanguageConfig
 from graphify.extractors.python_scope import _python_param_names, _python_param_shadow_checker
+from graphify.extractors.qt_access import collect_qt_access
 from graphify.extractors.qt_events import (
     normalize_qt_macros, qt_call, qt_member_kind, qt_parameter_types,
 )
@@ -6157,14 +6158,14 @@ def _cpp_scan_qml_registrations(root, source: bytes) -> list[dict]:
                             None,
                         )
                         if inner is not None:
-                            class_label = _read_text(inner, source)
+                            class_label = re.sub(r"\s*::\s*", "::", _read_text(inner, source)).removeprefix("::")
                     args = n.child_by_field_name("arguments")
                     values = [c for c in args.named_children if not c.is_extra] if args else []
                     alias = None
                     if (len(values) >= 4 and values[3].type == "string_literal"
                             and (fn_name != "qmlRegisterSingletonInstance" or len(values) == 5)):
                         alias = _read_text(values[3], source).strip('"')
-                    if class_label and alias and class_label != alias:
+                    if class_label and alias:
                         out.append({"class_label": class_label, "alias": alias})
         stack.extend(n.children)
     return out
@@ -6196,8 +6197,7 @@ def _cpp_emit_q_property(
             continue
         acc_nid = _make_id(parent_class_nid, accessor)
         if acc_nid not in seen_ids:
-            label = f"{accessor}()" if role == "notify" else accessor
-            add_node_fn(acc_nid, label, line)
+            add_node_fn(acc_nid, f".{accessor}()", line)
         add_edge_fn(prop_nid, acc_nid, "references", line, context=ctx)
 
 
@@ -6205,7 +6205,7 @@ def _cpp_attach_member_record(member: dict, node, decl, name: str, source: bytes
                               qt_kind: str | None) -> None:
     record = _cpp_member_record(node, decl, name, source)
     if qt_kind and not member.get("_cpp_member_records"):
-        member.update(type=qt_kind, label=f"{name}()", source_location=record["source_location"])
+        member.update(type=qt_kind, label=f".{name}()", source_location=record["source_location"])
         if qt_kind in {"signal", "slot"}:
             record["qt_parameters"] = qt_parameter_types(decl, source)
     member.setdefault("_cpp_member_records", []).append(record)
@@ -9914,8 +9914,8 @@ def _extract_generic(
     pass ``tree`` must pass that same padded source as ``source_override``.
     """
     parser, parser_error = _get_parser(config.ts_module, config.ts_language_fn)
-    if parser_error is not None:
-        return {"nodes": [], "edges": [], "error": parser_error}
+    if parser_error is not None or parser is None:
+        return {"nodes": [], "edges": [], "error": parser_error or f"No parser for {config.ts_module}"}
 
     try:
         source = _read_source_bytes(path) if source_override is None else source_override
@@ -13204,9 +13204,12 @@ def _extract_generic(
                     cpp_section_state[parent_class_nid] = "signal" if label in _CPP_SIGNAL_LABELS else "slot"
                     return
             elif t == ";" and (macro := qt_annotations.get(node.start_byte)):
-                if match := _CPP_QML_NAMED_ELEMENT_RE.fullmatch(macro):
+                match = _CPP_QML_NAMED_ELEMENT_RE.fullmatch(macro)
+                if match or macro == "QML_ELEMENT":
+                    alias = (match[1] or match[2]) if match else cpp_qualified_names.get(
+                        parent_class_nid, "").rsplit("::", 1)[-1]
                     cpp_qml_aliases.append({
-                        "class_nid": parent_class_nid, "alias": match[1] or match[2], "source_file": str_path,
+                        "class_nid": parent_class_nid, "alias": alias, "source_file": str_path,
                     })
                 elif macro.startswith("Q_PROPERTY"):
                     _cpp_emit_q_property(macro, node, parent_class_nid, seen_ids, add_node, add_edge)
@@ -16050,6 +16053,13 @@ def _extract_generic(
         result["swift_extensions"] = swift_extensions
     if cpp_qml_aliases:
         result["cpp_qml_aliases"] = cpp_qml_aliases
+        exports: dict[str, list[str]] = {}
+        for entry in cpp_qml_aliases:
+            if entry.get("class_nid") and entry["alias"]:
+                exports.setdefault(entry["class_nid"], []).append(entry["alias"])
+        for n in nodes:
+            if n["id"] in exports:
+                n["_qml_exports"] = exports[n["id"]]
     # TS/JS: augment the constructor-injection type table with local `new`
     # bindings and type-annotated parameters, so `const s = new Svc(); s.m()` and
     # a call on a typed param (incl. inside a closure) resolve (#1630). The
@@ -16070,6 +16080,7 @@ def _extract_generic(
         file_node = next(n for n in nodes if n["id"] == file_nid)
         (file_node["_cpp_type_bindings"], file_node["_cpp_include_positions"],
          file_node["_cpp_include_paths"]) = _cpp_resolution_facts(root, source)
+        collect_qt_access(root, source, result)
     if config.ts_module == "tree_sitter_php":
         _php_receiver_type_table(root, source, type_table)
     if config.ts_module == "tree_sitter_swift":

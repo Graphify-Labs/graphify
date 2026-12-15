@@ -135,7 +135,7 @@ def _script_facts(result: dict) -> tuple[dict, list[dict], list]:
     file_node = result["nodes"][0]
     path = Path(file_node["source_file"])
     parser, error = _get_parser("tree_sitter_javascript", "language")
-    if error:
+    if error or parser is None:
         return {}, [], []
     try:
         source = _read_source_bytes(path, warn=False)

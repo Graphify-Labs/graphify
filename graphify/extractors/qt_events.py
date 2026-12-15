@@ -38,9 +38,14 @@ def normalize_qt_macros(root, source: bytes) -> tuple[bytes, dict[int, str]]:
                 or token.start_byte != start or token.end_byte != start + len(name)):
             continue
         scope = token.parent
-        while scope is not None and scope.type not in {"compound_statement", "field_declaration_list"}:
+        while scope is not None and scope.type not in {
+            "compound_statement", "field_declaration", "field_declaration_list",
+            "preproc_def", "preproc_function_def", "preproc_call",
+        }:
             scope = scope.parent
-        if scope is None or scope.type != ("compound_statement" if match[3] else "field_declaration_list"):
+        if scope is None or scope.type.startswith("preproc_"):
+            continue
+        if (scope.type == "compound_statement") != bool(match[3]):
             continue
         if normalized is None:
             normalized = bytearray(source)
@@ -51,6 +56,8 @@ def normalize_qt_macros(root, source: bytes) -> tuple[bytes, dict[int, str]]:
         elif name in _MEMBER_KINDS:
             replacement = b"inline"
             annotations[start] = _MEMBER_KINDS[name]
+        elif name == b"QML_ELEMENT":
+            annotations[start] = "QML_ELEMENT"
         elif match[1]:
             annotations[start] = re.sub(_COMMENT, b" ", match[0]).decode("utf-8", errors="replace")
         normalized[start:match.end()] = re.sub(rb"[^\r\n]", b" ", match[0])

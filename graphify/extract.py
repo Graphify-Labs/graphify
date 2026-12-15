@@ -42,6 +42,7 @@ from .markdown_resolution import MARKDOWN_MENTION_SUFFIXES, resolve_markdown_men
 
 # --- migrated to graphify/extractors/ (see graphify/extractors/MIGRATION.md) ---
 from graphify.rcfile import (
+    QT_METADATA_SUFFIXES,
     activate_language_overrides,
     cache_salt,
     effective_suffix,
@@ -94,10 +95,12 @@ from graphify.extractors.markdown import extract_markdown, _MD_LINK_INDEX_CACHE 
 from graphify.extractors.ocaml import extract_ocaml  # noqa: F401
 from graphify.extractors.pascal_forms import extract_delphi_form, extract_lazarus_form  # noqa: F401
 from graphify.extractors.powershell import extract_powershell, extract_powershell_manifest  # noqa: F401
-from graphify.extractors.python_qt import extract_python_qt, resolve_python_qt
+from graphify.extractors.python_qt import extract_python_qt
 from graphify.extractors.qml import extract_qml  # noqa: F401
 from graphify.extractors.qml_js import resolve_qml_js
 from graphify.extractors.qt_events import resolve_cpp_qt_event
+from graphify.extractors.qt_metadata import extract_qt_metadata
+from graphify.extractors.qt_modules import resolve_qt_modules
 from graphify.extractors.r import extract_r, resolve_r_sourced_calls  # noqa: F401
 from graphify.extractors.razor import extract_razor  # noqa: F401
 from graphify.extractors.robot import extract_robot  # noqa: F401
@@ -5245,6 +5248,7 @@ _LANG_FAMILY_BY_EXT: dict[str, str] = {
     ".sh": "shell", ".bash": "shell",
     ".ps1": "powershell", ".psm1": "powershell", ".psd1": "powershell",
     ".qml": "qml",
+    **dict.fromkeys(QT_METADATA_SUFFIXES, "qml"),
 }
 
 
@@ -5722,7 +5726,7 @@ def _rewire_unique_stub_nodes(
             continue
         if node.get("_cpp_std"):
             continue  # the standard library's own type: never a project symbol (#5219)
-        if node.get("_qml_stub") == "import":
+        if node.get("_qml_stub"):
             continue
         stubs.append(node)
     # A stub whose id a definition already holds is that definition: an incremental
@@ -9833,90 +9837,6 @@ def _resolve_objc_member_calls(
         })
 
 
-def _resolve_cpp_qml_aliases(
-    per_file: list[dict],
-    all_nodes: list[dict],
-    all_edges: list[dict],
-) -> None:
-    """Repoint QML type stubs onto registered C++ and Python classes (#1716).
-
-    Same-name links are already handled by ``_rewire_unique_stub_nodes``. This
-    pass covers aliases only, and only when the alias maps to exactly one class
-    and one stub (god-node guard). Runs after rewire + id-disambiguation.
-    """
-    alias_to_class_nids: dict[str, set[str]] = {}
-    label_lookups: list[tuple[str, str]] = []
-    for result in per_file:
-        for entry in result.get("cpp_qml_aliases", []):
-            alias = entry.get("alias")
-            if not alias:
-                continue
-            class_nid = entry.get("class_nid")
-            if class_nid:
-                alias_to_class_nids.setdefault(alias, set()).add(class_nid)
-                continue
-            class_label = entry.get("class_label")
-            if class_label:
-                label_lookups.append((alias, class_label))
-    resolve_python_qt(per_file, all_nodes, all_edges, alias_to_class_nids)
-    if not alias_to_class_nids and not label_lookups:
-        return
-
-    node_by_id = {n.get("id"): n for n in all_nodes if n.get("id")}
-    valid_alias_to_class: dict[str, set[str]] = {
-        alias: real
-        for alias, nids in alias_to_class_nids.items()
-        if (real := {nid for nid in nids if nid in node_by_id})
-    }
-
-    if label_lookups:
-        contained = {e.get("target") for e in all_edges if e.get("relation") == "contains"}
-        class_nids_by_label: dict[str, set[str]] = {}
-        for n in all_nodes:
-            if (n.get("source_file") and n.get("id") in contained
-                    and _is_type_like_definition(n)):
-                class_nids_by_label.setdefault(n.get("label", ""), set()).add(n["id"])
-        for alias, class_label in label_lookups:
-            candidates = class_nids_by_label.get(class_label)
-            if candidates:
-                valid_alias_to_class.setdefault(alias, set()).update(candidates)
-
-    stub_ids_by_label: dict[str, set[str]] = {}
-    for n in all_nodes:
-        if n.get("source_file") or n.get("_qml_stub") != "type":
-            continue
-        label, nid = n.get("label"), n.get("id")
-        if isinstance(label, str) and isinstance(nid, str):
-            stub_ids_by_label.setdefault(label, set()).add(nid)
-
-    remap: dict[str, str] = {}
-    for alias, class_nids in valid_alias_to_class.items():
-        if len(class_nids) != 1:
-            continue
-        stub_ids = stub_ids_by_label.get(alias)
-        if not stub_ids or len(stub_ids) != 1:
-            continue
-        target_nid = next(iter(class_nids))
-        stub_id = next(iter(stub_ids))
-        if stub_id != target_nid:
-            remap[stub_id] = target_nid
-
-    if not remap:
-        return
-
-    for edge in all_edges:
-        src, tgt = edge.get("source"), edge.get("target")
-        if src in remap:
-            edge["source"] = remap[src]
-        if tgt in remap:
-            edge["target"] = remap[tgt]
-
-    referenced = {x for e in all_edges for x in (e.get("source"), e.get("target"))}
-    drop_ids = {stub_id for stub_id in remap if stub_id not in referenced}
-    if drop_ids:
-        all_nodes[:] = [n for n in all_nodes if n.get("id") not in drop_ids]
-
-
 def _kotlin_package_index(per_file: list[dict]) -> dict[str, list[dict]]:
     """Group per-file results by the Kotlin package they declare.
 
@@ -11389,13 +11309,8 @@ register_language_resolver(
     )
 )
 register_language_resolver(LanguageResolver("qml_js", frozenset({".qml"}), resolve_qml_js))
-# C++/QML alias bridge (#1716).
 register_language_resolver(
-    LanguageResolver(
-        "cpp_qml_aliases",
-        frozenset({".cpp", ".cc", ".cxx", ".hpp", ".cu", ".cuh", ".metal", ".h", ".qml"}),
-        _resolve_cpp_qml_aliases,
-    )
+    LanguageResolver("qt_modules", QT_METADATA_SUFFIXES | {".qml"}, resolve_qt_modules)
 )
 # C# receiver-typed member-call resolution (#1609): `field/param/local.Method()`
 # bound to the receiver's declared type instead of a bare same-named match.
@@ -12749,6 +12664,7 @@ _DISPATCH: dict[str, Any] = {
     ".cls": extract_apex,
     ".trigger": extract_apex,
     ".qml": extract_qml,
+    **dict.fromkeys(QT_METADATA_SUFFIXES, extract_qt_metadata),
 }
 
 
@@ -14387,6 +14303,8 @@ def extract(
                         ext["nid"] = sym_remap[en]
             _remap_objc_field_tables(per_file, sym_remap)
             for result in per_file:
+                if not result:
+                    continue
                 for key in ("qml_context_refs", "qml_js_refs"):
                     if key in result:
                         result[key] = [(sym_remap.get(src, src), *rest) for src, *rest in result[key]]
@@ -15813,7 +15731,7 @@ def collect_files(target: Path, *, follow_symlinks: bool = False, root: Path | N
             ]
             for fname in filenames:
                 p = dp / fname
-                suffix = p.suffix
+                suffix = effective_suffix(p)
                 if (suffix in _EXTENSIONS or suffix.lower() in _EXTENSIONS) and not _ignored(p) and not _is_installed_graphify_file(p) and _resolves_under_root(p, containment_root):
                     results.append(p)
         return sorted(results)
@@ -15834,7 +15752,7 @@ def collect_files(target: Path, *, follow_symlinks: bool = False, root: Path | N
         ]
         for fname in filenames:
             p = dp / fname
-            suffix = p.suffix
+            suffix = effective_suffix(p)
             if (suffix in _EXTENSIONS or suffix.lower() in _EXTENSIONS) and not _ignored(p) and not _is_installed_graphify_file(p) and _resolves_under_root(p, containment_root):
                 results.append(p)
     return sorted(results)

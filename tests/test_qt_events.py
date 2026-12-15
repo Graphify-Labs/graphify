@@ -29,7 +29,7 @@ def test_named_element_does_not_consume_following_members(tmp_path, alias):
         (owner["id"], "AppBackend"),
     ]
     assert [(n["label"], n["source_location"]) for n in result["nodes"]
-            if n.get("type") == "signal"] == [("countChanged()", "L6")]
+            if n.get("type") == "signal"] == [(".countChanged()", "L6")]
     assert not any(n["label"] == "AppBackend" for n in result["nodes"])
 
 
@@ -53,18 +53,18 @@ def test_invokable_prototype_and_inline_members_keep_real_types(tmp_path):
     nodes = {n["id"]: n for n in result["nodes"]}
     assert {(nodes[e["target"]]["label"], nodes[e["target"]].get("type"), e.get("context"))
             for e in result["edges"] if e["relation"] == "method"} == {
-        ("View()", "invokable", "invokable"),
-        ("launch()", "invokable", "invokable"),
-        ("title()", "invokable", "invokable"),
-        ("changed()", "signal", "signal"),
-        ("stop()", "slot", "slot"),
-        ("refresh()", "slot", "slot"),
+        (".View()", "invokable", "invokable"),
+        (".launch()", "invokable", "invokable"),
+        (".title()", "invokable", "invokable"),
+        (".changed()", "signal", "signal"),
+        (".stop()", "slot", "slot"),
+        (".refresh()", "slot", "slot"),
         (".internal()", None, None),
     }
     assert [nodes[e["target"]]["label"] for e in result["edges"]
             if e.get("context") == "return_type"] == ["QString"]
     assert [nodes[e["target"]]["label"] for e in result["edges"]
-            if e["relation"] == "calls"] == ["launch()"]
+            if e["relation"] == "calls"] == [".launch()"]
 
 
 def test_comments_and_literals_are_not_qt_declarations(tmp_path):
@@ -83,6 +83,7 @@ def test_comments_and_literals_are_not_qt_declarations(tmp_path):
 
 def test_bare_qt_macros_do_not_shift_call_offsets(tmp_path):
     header = _write(tmp_path / "Panel.hpp", """
+        #define MARKER Q_OBJECT
         const char *label = "Q_OBJECT";
         // Q_GADGET
         class Panel : public QObject {
@@ -94,6 +95,21 @@ def test_bare_qt_macros_do_not_shift_call_offsets(tmp_path):
     result = extract_cpp(header)
     call, = (c for c in result["raw_calls"] if c["callee"] == "render")
     assert call["cpp_call_byte"] == header.read_bytes().index(b"render()")
+
+
+def test_qt_macro_masking_leaves_preprocessor_and_literal_text_unchanged():
+    from tree_sitter import Language, Parser
+    import tree_sitter_cpp
+    from graphify.extractors.qt_events import normalize_qt_macros
+
+    source = b"""class Plain {
+    #define Q_OBJECT
+    #define OTHER Q_GADGET
+    const char *text = "Q_OBJECT";
+    // Q_GADGET
+};"""
+    root = Parser(Language(tree_sitter_cpp.language())).parse(source).root_node
+    assert normalize_qt_macros(root, source) == (source, {})
 
 
 def test_singleton_registration_and_commented_property_accessor(tmp_path):

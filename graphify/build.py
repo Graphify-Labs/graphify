@@ -34,6 +34,7 @@ from .ids import STYLESHEET_REFERENCE_PREFIX
 from .ids import make_id, normalize_id as _normalize_id
 from .paths import default_graph_json as _default_graph_json
 from .paths import is_absolute_any_platform as _is_abs
+from .rcfile import QT_METADATA_SUFFIXES
 from .validate import VALID_CONFIDENCES, validate_extraction
 
 
@@ -621,7 +622,20 @@ _EDGE_LANG_FAMILY: dict[str, str] = {
     ".dart": "dart", ".sql": "sql",
     ".sh": "shell", ".bash": "shell",
     ".ps1": "powershell", ".psm1": "powershell", ".psd1": "powershell",
+    ".qml": "qml",
+    **dict.fromkeys(QT_METADATA_SUFFIXES, "qml"),
 }
+
+
+def _qt_bridge(src: str, tgt: str, context: object) -> bool:
+    if src == ".qml":
+        if tgt in {".js", ".mjs"}:
+            return context in ("import", "value", "event", "call")
+        if _EDGE_LANG_FAMILY.get(tgt) in ("py", "c"):
+            return context in ("type", "qml_context")
+    if tgt == ".qml" and _EDGE_LANG_FAMILY.get(src) == "c":
+        return context in ("qml_invoke", "qml_root", "qml_find_child")
+    return src in QT_METADATA_SUFFIXES and context in ("qt_qmldir", "qt_qml_module", "qt_qmake", "qt_qrc", "qt_resources")
 
 
 # Synonym mapper for known invalid file_type values that LLM subagents commonly
@@ -2275,6 +2289,7 @@ def build_from_json(extraction: dict, *, directed: bool = False, root: str | Pat
             _ext_cache[s] = ext
         return ext
 
+    qt_events: list[dict] = []
     for edge in sorted(
         extraction.get("edges", []),
         key=lambda e: (
@@ -2414,6 +2429,7 @@ def build_from_json(extraction: dict, *, directed: bool = False, root: str | Pat
                     attrs.get("confidence") == "INFERRED"
                     and src_ext and tgt_ext and src_call_fam != tgt_call_fam
                     and not attrs.get("_vbnet_resolved")
+                    and not _qt_bridge(src_ext, tgt_ext, attrs.get("context"))
                 ):
                     continue
             else:
@@ -2425,6 +2441,7 @@ def build_from_json(extraction: dict, *, directed: bool = False, root: str | Pat
                 if (
                     src_fam is not None and tgt_fam is not None and src_fam != tgt_fam
                     and src_fam != "liquid"
+                    and not _qt_bridge(src_ext, tgt_ext, attrs.get("context"))
                 ):
                     continue
         # A file-level import or re-export cannot carry useful connectivity when
@@ -2441,6 +2458,10 @@ def build_from_json(extraction: dict, *, directed: bool = False, root: str | Pat
         # causing display functions to show edges backwards.
         attrs["_src"] = src
         attrs["_tgt"] = tgt
+        if attrs.get("context") in ("qt_connect", "qt_disconnect", "qt_emit",
+                                    "qml_property_read", "qml_property_write"):
+            qt_events.append(dict(source=src, target=tgt, **attrs))
+            continue
         # Before the drops below, so a runtime import that folds into a
         # type-only edge still clears its marker (#3159). The reverse-direction
         # duplicate that the undirected graph drops (#1061) is another file's
@@ -2584,6 +2605,13 @@ def build_from_json(extraction: dict, *, directed: bool = False, root: str | Pat
                 if _key not in attrs:
                     existing_attrs.pop(_key, None)
         G.add_edge(src, tgt, **attrs)
+    # Wiring and unwiring the same pair are different facts, not duplicate sites.
+    for event in dedupe_edges(qt_events):
+        src, tgt = event.pop("source"), event.pop("target")
+        event.pop("key", None)
+        if not G.is_multigraph() and G.has_edge(src, tgt):
+            G = nx.MultiDiGraph(G) if directed else nx.MultiGraph(G)
+        G.add_edge(src, tgt, **event)
     if dropped_schema_edges:
         print(
             f"[graphify] WARNING: dropped {dropped_schema_edges} schema-invalid edge(s) "

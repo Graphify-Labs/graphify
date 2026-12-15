@@ -203,6 +203,19 @@ def test_qml_registration_uses_only_the_type_name_argument(tmp_path, registratio
     assert extract_cpp(cpp).get("cpp_qml_aliases", []) == expected
 
 
+@_needs_qml
+@pytest.mark.parametrize("name", ["app::Backend", "::app::Backend", "app :: Backend"])
+def test_registration_preserves_explicit_namespace(tmp_path, name):
+    right = _write(tmp_path / "right.hpp", "namespace app { class Backend {}; }")
+    wrong = _write(tmp_path / "wrong.hpp", "namespace other { class Backend {}; }")
+    cpp = _write(tmp_path / "main.cpp",
+                 f'void init() {{ qmlRegisterType<{name}>("Demo", 1, 0, "Controller"); }}')
+    qml = _write(tmp_path / "View.qml", "import Demo 1.0\nItem { Controller { id: ctrl } }")
+    result = extract([right, wrong, cpp, qml], root=tmp_path, cache_root=tmp_path / "cache")
+    nodes = {n["id"]: n for n in result["nodes"]}
+    assert [nodes[e["target"]]["source_file"] for e in _edges(result)] == ["right.hpp"]
+
+
 def test_signal_prototype_gets_signal_node(tmp_path: Path):
     """signals: bodyless prototypes become type=signal nodes."""
     base = tmp_path / "src"
@@ -220,7 +233,7 @@ def test_signal_prototype_gets_signal_node(tmp_path: Path):
     result = extract([base / "Backend.h"], cache_root=tmp_path / "cache")
 
     assert {n["label"] for n in result["nodes"] if n.get("type") == "signal"} == {
-        "userNameChanged()", "somethingHappened()",
+        ".userNameChanged()", ".somethingHappened()",
     }
     assert sum(1 for e in result["edges"] if e.get("context") == "signal") == 2
 
@@ -243,10 +256,10 @@ def test_slot_after_signals_section_tagged_as_slot(tmp_path: Path):
     result = extract([base / "Backend.h"], cache_root=tmp_path / "cache")
 
     assert {n["label"] for n in result["nodes"] if n.get("type") == "signal"} == {
-        "userNameChanged()",
+        ".userNameChanged()",
     }
     assert {n["label"] for n in result["nodes"] if n.get("type") == "slot"} == {
-        "onTick()", "onInternal()",
+        ".onTick()", ".onInternal()",
     }
     assert sum(1 for e in result["edges"] if e.get("context") == "slot") == 2
     owner = next(n["id"] for n in result["nodes"] if n["label"] == "Backend")
@@ -283,7 +296,7 @@ def test_q_property_emits_property_node_and_accessor_edges(tmp_path: Path):
         "userName", "count",
     }
     assert {n["label"] for n in result["nodes"] if n.get("type") == "signal"} == {
-        "userNameChanged()", "countChanged()",
+        ".userNameChanged()", ".countChanged()",
     }
 
     by_id = {n["id"]: n for n in result["nodes"]}
@@ -294,11 +307,11 @@ def test_q_property_emits_property_node_and_accessor_edges(tmp_path: Path):
             for e in result["edges"] if e.get("context") == ctx
         }
 
-    assert ("userName", "userName") in labeled("property_read")
-    assert ("count", "count") in labeled("property_read")
-    assert ("userName", "setUserName") in labeled("property_write")
-    assert ("userName", "userNameChanged()") in labeled("property_notify")
-    assert ("count", "countChanged()") in labeled("property_notify")
+    assert ("userName", ".userName()") in labeled("property_read")
+    assert ("count", ".count()") in labeled("property_read")
+    assert ("userName", ".setUserName()") in labeled("property_write")
+    assert ("userName", ".userNameChanged()") in labeled("property_notify")
+    assert ("count", ".countChanged()") in labeled("property_notify")
     assert not any(src == "count" for src, _ in labeled("property_write"))
     assert not any(n.get("label") == "Q_PROPERTY" for n in result["nodes"])
 
