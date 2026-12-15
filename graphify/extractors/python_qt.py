@@ -7,6 +7,7 @@ from collections import Counter, defaultdict
 from copy import copy
 
 from graphify.extractors.base import _make_id
+from graphify.ids import DeclIdRegistry
 
 
 _PACKAGES = {"PySide2", "PySide6", "PyQt5", "PyQt6"}
@@ -213,12 +214,14 @@ def _members(result, cls, owner, scope, nodes, methods):
             if scope.writes[name] != 1 or not isinstance(spec, ast.Call):
                 continue
             kind = _MEMBERS.get(scope.qt(spec))
-            nid = _make_id(owner["id"], name)
-            if kind not in {"signal", "property"} or nid in nodes:
+            if kind not in {"signal", "property"}:
                 continue
+            nid = _make_id(owner["id"], name)
+            if nid in nodes:
+                nid = DeclIdRegistry().resolve(nid, name, kind, nodes)
             label = name + ("()" if kind == "signal" else "")
-            member = dict(id=nid, label=label, file_type="code",
-                          source_file=owner["source_file"], source_location=f"L{stmt.lineno}")
+            member: dict = dict(id=nid, label=label, file_type="code",
+                                source_file=owner["source_file"], source_location=f"L{stmt.lineno}")
             edge = _edge(owner, nid, kind, stmt.lineno, "defines")
             nodes[nid] = member
             result["nodes"].append(member)
@@ -396,9 +399,22 @@ def extract_python_qt(source: bytes, result: dict) -> None:
                 if function and scope.writes[stmt.name] == 1:
                     scope.callbacks[stmt.name] = function
                 scan(stmt.body, _Scope(stmt, scope), function)
-            elif isinstance(stmt, ast.If):
+            elif isinstance(stmt, (ast.Try, ast.TryStar)):
+                success = scope.branch()
+                scan(stmt.body, success, caller)
+                scan(stmt.orelse, success, caller)
+                for handler in stmt.handlers:
+                    scan(handler.body, scope.branch(), caller)
+                scan(stmt.finalbody, scope.branch(), caller)
+            elif isinstance(stmt, (ast.If, ast.For, ast.AsyncFor, ast.While, ast.With, ast.AsyncWith)):
+                for expr in ast.iter_child_nodes(stmt):
+                    if not isinstance(expr, ast.stmt):
+                        for call in _local_nodes([expr]):
+                            if isinstance(call, ast.Call):
+                                scan_call(call, scope, caller)
                 scan(stmt.body, scope.branch(), caller)
-                scan(stmt.orelse, scope.branch(), caller)
+                if not isinstance(stmt, (ast.With, ast.AsyncWith)):
+                    scan(stmt.orelse, scope.branch(), caller)
             else:
                 for call in _local_nodes([stmt]):
                     if isinstance(call, ast.Call):

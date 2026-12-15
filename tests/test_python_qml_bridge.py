@@ -5,6 +5,7 @@ from pathlib import Path
 import pytest
 
 from graphify.extract import extract, extract_python
+from graphify.extractors.python_qt import resolve_python_qt
 
 
 needs_qml = pytest.mark.skipif(
@@ -137,6 +138,56 @@ def _links(result, context):
     labels = {n["id"]: n["label"] for n in result["nodes"]}
     return {(labels[e["source"]], e["relation"], labels[e["target"]])
             for e in result["edges"] if e.get("context") == context}
+
+
+def test_signal_and_underscored_callback_keep_separate_ids(tmp_path):
+    py = tmp_path / "picker.py"
+    py.write_text("""from PySide6.QtCore import QObject, Signal
+class Picker(QObject):
+    changed = Signal()
+    def _changed(self): pass
+    def update(self):
+        self.changed.connect(self._changed)
+        self.changed.emit()
+""")
+    for _ in range(2):
+        result = extract([py], root=tmp_path, cache_root=tmp_path / "cache")
+        ids = {n["label"]: n["id"] for n in result["nodes"]}
+        assert "changed()" in ids and ids["changed()"] != ids["._changed()"]
+        assert _links(result, "qt_connect") == {("changed()", "connects", "._changed()")}
+        assert _links(result, "qt_emit") == {(".update()", "emits", "changed()")}
+
+
+@pytest.mark.parametrize("header,tail", [
+    ("try:", "except RuntimeError: pass"),
+    ("with session():", ""),
+    ("for row in values:", ""),
+    ("while ready:", ""),
+])
+def test_qt_registrations_inside_scoped_blocks(tmp_path, header, tail):
+    py = tmp_path / "setup.py"
+    py.write_text(f"""from PySide6.QtCore import QObject
+class Service(QObject): pass
+{header}
+    from PySide6.QtQml import qmlRegisterType as register
+    instance = Service()
+    engine.rootContext().setContextProperty("service", instance)
+    register(Service, "Example", 1, 0, "Controller")
+{tail}
+register(Service, "Example", 1, 0, "Outside")
+""")
+    facts = extract_python(py).get("python_qml_bindings", [])
+    assert set(facts) == {("context", "service", "Service"), ("type", "Controller", "Service")}
+
+
+def test_windows_imported_class_is_matched_by_module_path():
+    source = {"id": "app", "source_file": r"C:\work\app.py"}
+    cls = {"id": "backend", "label": "Backend", "source_file": r"C:\work\ui\model.py",
+           "_callable_class": True}
+    bindings = [{"nodes": [source], "python_qml_bindings": [("type", "Model", "ui.model.Backend")]}]
+    aliases = {}
+    resolve_python_qt(bindings, [source, cls], [], aliases)
+    assert aliases == {"Model": {"backend"}}
 
 
 @needs_qml
