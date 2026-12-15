@@ -117,6 +117,7 @@ def extract_objc(path: Path) -> dict:
     edges: list[dict] = []
     seen_ids: set[str] = set()
     method_bodies: list[tuple[str, Any, str]] = []
+    selectors: dict[tuple[str, str, tuple[str, ...], int], str] = {}
     # #1556: unresolved message sends saved for the cross-file ObjC resolver, plus a
     # per-file `var -> ClassName` table from `Foo *f = ...;` local declarations.
     raw_calls: list[dict] = []
@@ -673,6 +674,8 @@ def extract_objc(path: Path) -> dict:
                     _make_id(container, method_name), method_name, method_name_groups,
                 )
                 add_node(method_nid, f"{prefix}{method_name}", line, _CALLABLE)
+                arity = sum(c.type == "method_parameter" for c in node.children)
+                selectors[container, prefix, tuple(parts), arity] = method_nid
                 add_edge(container, method_nid, "method", line)
                 if t == "method_definition":
                     method_bodies.append((method_nid, node, container))
@@ -721,7 +724,15 @@ def extract_objc(path: Path) -> dict:
         _emit_enum(None, name, line, members)
 
     # Second pass: resolve calls inside method bodies
-    all_method_nids = {n["id"] for n in nodes if n["id"] != file_nid}
+    local_classes = {n["label"]: n["id"] for n in nodes if n.get("_callable_class")}
+    bases = {e["source"]: e["target"] for e in edges if e["relation"] == "inherits"}
+
+    # The cross-file resolver folds case and punctuation. Do not let it
+    # retry a local selector rejected for its spelling, arity or method kind.
+    def folded(name: str) -> str:
+        return re.sub(r"[^a-zA-Z0-9]+", "", name).lower()
+
+    local_names = {(owner, folded("".join(parts))) for owner, _, parts, _ in selectors}
     class_method_nids: dict[str, set[str]] = {}
     for m_nid, _, container_nid in method_bodies:
         class_method_nids.setdefault(container_nid, set()).add(m_nid)
@@ -733,6 +744,7 @@ def extract_objc(path: Path) -> dict:
 
     for caller_nid, body_node, container_nid in method_bodies:
         sibling_nids = class_method_nids.get(container_nid, set())
+        caller_kind = next((c.type for c in body_node.children if c.type in ("+", "-")), "-")
 
         def walk_calls(n) -> None:
             if n.type == "message_expression":
@@ -769,20 +781,42 @@ def extract_objc(path: Path) -> dict:
                 ]
                 method_name = "".join(sel_parts)
                 if method_name:
-                    needle = _make_id("", method_name).lstrip("_")
-                    for candidate in all_method_nids:
-                        if candidate.endswith(needle):
-                            pair = (caller_nid, candidate)
-                            if pair not in seen_calls and caller_nid != candidate:
-                                seen_calls.add(pair)
-                                add_edge(caller_nid, candidate, "calls", n.start_point[0] + 1,
-                                         confidence="EXTRACTED", weight=1.0, context="call")
+                    # Match the written selector on a known receiver. An id suffix
+                    # such as "init" also matches unrelated methods like "tabInit".
+                    owner, kind = None, "-"
+                    if recv is not None and recv.type == "identifier":
+                        name = _read(recv)
+                        if name == "self":
+                            owner, kind = container_nid, caller_kind
+                        elif name == "super":
+                            owner, kind = bases.get(container_nid), caller_kind
+                        elif name in local_classes:
+                            owner, kind = local_classes[name], "+"
+                    elif recv is not None and recv.type == "message_expression":
+                        inner = recv.child_by_field_name("receiver")
+                        selector = recv.child_by_field_name("method")
+                        if (inner is not None and inner.type == "identifier"
+                                and selector is not None and _read(selector) == "alloc"):
+                            owner = local_classes.get(_read(inner))
+                    arity = sum(c.type == ":" for c in n.children)
+                    local_name = (owner, folded(method_name)) in local_names
+                    candidate = None
+                    visited: set[str] = set()
+                    while owner and owner not in visited:
+                        visited.add(owner)
+                        candidate = selectors.get((owner, kind, tuple(sel_parts), arity))
+                        if candidate:
+                            break
+                        owner = bases.get(owner)
+                    if candidate and candidate != caller_nid and (caller_nid, candidate) not in seen_calls:
+                        seen_calls.add((caller_nid, candidate))
+                        add_edge(caller_nid, candidate, "calls", n.start_point[0] + 1, context="call")
                     # #1556: also emit a raw_call so the cross-file resolver can type
                     # the receiver and link to a method in ANOTHER file. A bare
                     # identifier receiver (`f`, `self`, `Foo`) is captured; a nested
                     # message send (`[[Foo alloc] init]`) has no simple receiver name
                     # to type, so it is left to the alloc/init `references` edge above.
-                    if recv is not None and recv.type == "identifier":
+                    if recv is not None and recv.type == "identifier" and not local_name and not candidate:
                         raw_calls.append({
                             "caller_nid": caller_nid,
                             "callee": method_name,
