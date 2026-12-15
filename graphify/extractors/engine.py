@@ -9941,6 +9941,14 @@ def _extract_generic(
         if tree is None:
             tree = parser.parse(source)
         root = tree.root_node
+        if (config.ts_module == "tree_sitter_javascript" and root.has_error
+                and (b".pragma" in source or b".import" in source)):
+            from graphify.extractors.qml_js import qml_js_header
+            normalized, _ = qml_js_header(source)
+            if normalized is not source:
+                source = normalized
+                tree = parser.parse(source)
+                root = tree.root_node
         qt_annotations: dict[int, str] = {}
         if config.ts_module == "tree_sitter_cpp":
             normalized, qt_annotations = normalize_qt_macros(root, source)

@@ -96,6 +96,7 @@ from graphify.extractors.pascal_forms import extract_delphi_form, extract_lazaru
 from graphify.extractors.powershell import extract_powershell, extract_powershell_manifest  # noqa: F401
 from graphify.extractors.python_qt import extract_python_qt, resolve_python_qt
 from graphify.extractors.qml import extract_qml  # noqa: F401
+from graphify.extractors.qml_js import resolve_qml_js
 from graphify.extractors.qt_events import resolve_cpp_qt_event
 from graphify.extractors.r import extract_r, resolve_r_sourced_calls  # noqa: F401
 from graphify.extractors.razor import extract_razor  # noqa: F401
@@ -11387,6 +11388,7 @@ register_language_resolver(
         _resolve_objc_member_calls,
     )
 )
+register_language_resolver(LanguageResolver("qml_js", frozenset({".qml"}), resolve_qml_js))
 # C++/QML alias bridge (#1716).
 register_language_resolver(
     LanguageResolver(
@@ -14385,10 +14387,9 @@ def extract(
                         ext["nid"] = sym_remap[en]
             _remap_objc_field_tables(per_file, sym_remap)
             for result in per_file:
-                if "qml_context_refs" in result:
-                    result["qml_context_refs"] = [
-                        (sym_remap.get(src, src), *rest) for src, *rest in result["qml_context_refs"]
-                    ]
+                for key in ("qml_context_refs", "qml_js_refs"):
+                    if key in result:
+                        result[key] = [(sym_remap.get(src, src), *rest) for src, *rest in result[key]]
                 for alias_entry in result.get("cpp_qml_aliases", []):
                     cn = alias_entry.get("class_nid")
                     if cn in sym_remap:
