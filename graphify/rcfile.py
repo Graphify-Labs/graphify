@@ -54,6 +54,7 @@ LANGUAGE_ALIASES: dict[str, str] = {
     "objc": ".mm", "objective-c": ".mm", "objectivec": ".mm",
     "java": ".java",
     "kotlin": ".kt",
+    "qml": ".qml",
     "scala": ".scala",
     "groovy": ".groovy",
     "go": ".go", "golang": ".go",
@@ -260,9 +261,12 @@ def activate_language_overrides(root: Path) -> dict[str, str]:
     return get_language_overrides()
 
 
+QT_METADATA_SUFFIXES = frozenset({".qmldir", ".cmake", ".pro", ".pri", ".qrc"})
+
+
 @functools.lru_cache(maxsize=65536)
 def _raw_suffix(path_str: str) -> str:
-    """``Path(path_str).suffix`` memoized.
+    """Memoize source suffixes, including Qt's filename-based source formats.
 
     ``effective_suffix`` is called ~830k times in a build of graphify's own
     source (``_is_cs_file`` alone accounts for 485k of those in a corpus with no
@@ -270,14 +274,19 @@ def _raw_suffix(path_str: str) -> str:
     builds a Path and walks its parts on every call; the result is a pure
     function of the string, so cache it.
     """
-    return Path(path_str).suffix
+    path = Path(path_str)
+    if path.name == "qmldir":
+        return ".qmldir"
+    if path.name == "CMakeLists.txt":
+        return ".cmake"
+    return path.suffix
 
 
 def effective_suffix(path: Path | str) -> str:
     """The suffix graphify should treat ``path`` as having.
 
     Returns the override target when the file's extension is remapped, else
-    the real suffix untouched (case preserved, so callers that distinguish
+    the source suffix (case preserved, so callers that distinguish
     ``.F90`` from ``.f90`` keep doing so).
     """
     suffix = _raw_suffix(os.fspath(path))
