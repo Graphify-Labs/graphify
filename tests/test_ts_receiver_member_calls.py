@@ -558,6 +558,30 @@ def test_constructor_declared_fields_stay_with_their_class(tmp_path):
     assert not {p for p in pairs if p[0] == "D"}, pairs
 
 
+def test_capitalized_this_field_is_not_a_type_qualified_call(tmp_path):
+    # Only bare Host.endGame() names the class. The same spelling after
+    # `this.` needs a field type, even when a class named Host is visible.
+    _, r = _calls(tmp_path, {
+        "room.ts": "export class GameRoom { endGame() {} }\n",
+        "manager.ts": ('import type { GameRoom } from "./room";\n'
+                       "class Host { static endGame() {} }\n"
+                       "export class DisconnectManager {\n"
+                       "  constructor(private Host: GameRoom) {}\n"
+                       "  disconnect() { this.Host.endGame(); }\n"
+                       "  direct() { Host.endGame(); }\n"
+                       "}\n"
+                       "export class Untyped {\n"
+                       "  Host: any;\n"
+                       "  run() { this.Host.endGame(); }\n"
+                       "}\n"),
+    })
+    labels = {n["id"]: n["label"] for n in r["nodes"]}
+    owner = {e["target"]: labels[e["source"]] for e in r["edges"] if e["relation"] == "method"}
+    calls = {(labels[e["source"]], owner[e["target"]], e["confidence"]) for e in r["edges"]
+             if e["relation"] == "calls" and labels[e["target"]] == ".endGame()"}
+    assert calls == {(".disconnect()", "GameRoom", "INFERRED"), (".direct()", "Host", "EXTRACTED")}
+
+
 def test_unnamed_class_field_still_types_this_field_calls(tmp_path):
     calls, _ = _calls(tmp_path, {
         "repos.ts": _REPOS,

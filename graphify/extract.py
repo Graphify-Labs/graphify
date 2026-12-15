@@ -7349,9 +7349,10 @@ def _resolve_typescript_member_calls(
 
     def _names_its_type(call: dict) -> bool:
         # `Type.method()` names the receiver's type in source, so it needs no type
-        # table: a corpus with no annotation (plain JS) still resolves it.
+        # table. In `this.Type.method()`, Type is a field regardless of case.
         receiver = call.get("receiver")
         return (isinstance(receiver, str) and receiver[:1].isupper()
+                and not call.get("ts_this_field")
                 and _lang_family(call.get("source_file")) == "jsts")
 
     if not has_legacy_receiver_evidence and not any(
@@ -7543,7 +7544,7 @@ def _resolve_typescript_member_calls(
             type_qualified = False
         elif not receiver:
             continue
-        elif receiver[:1].isupper():
+        elif _names_its_type(rc):
             if rc.get("_js_type_receiver_shadowed"):
                 continue  # a parameter or local of that name, not the class
             type_name = receiver
