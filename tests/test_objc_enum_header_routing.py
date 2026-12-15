@@ -69,3 +69,40 @@ def test_cr_only_implementation_keeps_lines_after_import(tmp_path, suffix):
     locations = {n["label"]: n["source_location"] for n in result["nodes"]}
     assert locations["Example"] == "L2"
     assert locations["-run"] == "L3"
+
+
+@pytest.mark.parametrize(("wrap", "suffix"), [
+    (True, ""),
+    (False, " API_AVAILABLE(macos(10.10), ios(13.0))"),
+    (False, " NS_SWIFT_NAME(SwiftState)"),
+    (False, " /* since */ API_AVAILABLE(macos(11.2.3)) /* name */ NS_SWIFT_NAME(Swift.State)"),
+    (True, " API_AVAILABLE(ios(13.0)) NS_SWIFT_NAME(SwiftState)"),
+])
+def test_foundation_enum_annotations_keep_members_and_lines(tmp_path, wrap, suffix):
+    header = tmp_path / "State.h"
+    text = "typedef NS_ENUM(int, State) {\n    StateOpen,\n    StateIdle\n}" + suffix + ";\n"
+    if wrap:
+        text = "NS_ASSUME_NONNULL_BEGIN\n" + text + "NS_ASSUME_NONNULL_END\n"
+    header.write_text(text)
+    assert _get_extractor(header) is extract_objc
+    result = extract([header], cache_root=tmp_path, parallel=False)
+    labels = {n["id"]: n["label"] for n in result["nodes"]}
+    cases = {(labels[e["source"]], labels[e["target"]], e["source_location"])
+             for e in result["edges"] if e["relation"] == "case_of"}
+    assert cases == {
+        ("State", "StateOpen", "L3" if wrap else "L2"),
+        ("State", "StateIdle", "L4" if wrap else "L3"),
+    }
+
+
+@pytest.mark.parametrize("text", [
+    "NS_ASSUME_NONNULL_BEGIN_EXTRA\ntypedef NS_ENUM(int, State) { Open };\nNS_ASSUME_NONNULL_END",
+    "NS_ASSUME_NONNULL_BEGIN\ntypedef NS_ENUM(int, State) { Open };\nint api(void);\nNS_ASSUME_NONNULL_END",
+    "typedef NS_ENUM(int, State) { Open } OTHER_NAME(State);",
+    "typedef NS_ENUM(int, State) { Open } API_AVAILABLE(ios(13.0);",
+    "typedef NS_ENUM(int, State) { Open } NS_SWIFT_NAME(SwiftState); int api(void);",
+])
+def test_annotation_lookalikes_and_mixed_headers_stay_c(tmp_path, text):
+    header = tmp_path / "Api.h"
+    header.write_text(text)
+    assert _get_extractor(header) is extract_c

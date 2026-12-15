@@ -17,6 +17,16 @@ import re
 # `C++Bridge.h` and `Foo+.h` are left intact.
 _OBJC_STEM_PART = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 
+# Header routing and member extraction must agree on annotations between the closing brace and semicolon.
+# API_AVAILABLE can contain a comma-separated list of platform versions, e.g. ios(13.0), macos(10.15).
+_ENUM_PLATFORM_VERSION = rb"[a-zA-Z_]\w*\s*\(\s*\d+(?:\.\d+)*\s*\)"
+_OBJC_ENUM_TRAILER_RE = re.compile(
+    rb"\}(?:\s*(?:"
+    rb"API_AVAILABLE\s*\(\s*" + _ENUM_PLATFORM_VERSION + rb"(?:\s*,\s*" + _ENUM_PLATFORM_VERSION + rb")*\s*\)"
+    rb"|NS_SWIFT_NAME\s*\(\s*[a-zA-Z_]\w*(?:\.[a-zA-Z_]\w*)*\s*\)"
+    rb"))*\s*;"
+)
+
 # Declaration markers, matching what the generic engine puts on every other
 # language's definitions (#2438): `_callable` says "a real callable, not a
 # same-named data symbol", and `_callable_class` narrows that to a type, which is
@@ -24,6 +34,15 @@ _OBJC_STEM_PART = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 # these, so a node without them is invisible to them.
 _CALLABLE = ("_callable",)
 _CALLABLE_CLASS = ("_callable", "_callable_class")
+
+
+def _objc_enum_text(data: bytes) -> bytes:
+    """Splice lines and strip comments for matching only. Keep the parser's source bytes intact."""
+    text = data.replace(b"\r\n", b"\n").replace(b"\r", b"\n")
+    text = text.replace(b"\\\n", b"")
+    # A bounded sample may end inside a comment. Consume that suffix once
+    # instead of searching for a missing terminator from each later opener.
+    return re.sub(rb"/\*.*?(?:\*/|\Z)|//[^\n]*", b" ", text, flags=re.DOTALL)
 
 
 def _objc_category_base_stem(stem: str) -> str:
@@ -375,9 +394,13 @@ def extract_objc(path: Path) -> dict:
                     break
             if close_brace is None:
                 continue
-            after_body = [token for token in source_leaves
-                          if token.start_byte >= close_brace.end_byte]
-            if not after_body or after_body[0].type != ";":
+            # Between two annotations the grammar can insert a missing semicolon.
+            end = next((t.end_byte for t in following
+                        if t.start_byte >= close_brace.end_byte and t.type == ";" and not t.is_missing), None)
+            if end is None:
+                continue
+            trailer = _objc_enum_text(source[close_brace.start_byte:end])
+            if not _OBJC_ENUM_TRAILER_RE.fullmatch(trailer):
                 continue
 
             name_bytes = source[names[0].start_byte:names[0].end_byte]
