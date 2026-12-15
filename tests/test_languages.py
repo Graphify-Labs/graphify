@@ -3601,6 +3601,65 @@ def test_powershell_functions_in_file_scope_begin_block_are_extracted(tmp_path):
     assert ("Get-Foo", "Get-Bar") in _edge_labels(r, "calls")
 
 
+@pytest.mark.parametrize("scope", ["global:", "script:", "local:", "private:", "SCRIPT:"])
+def test_powershell_scope_qualified_function_is_named_without_its_scope(tmp_path, scope):
+    """`function script:Write-Log` declares `Write-Log`, so a bare call reaches it."""
+    f = tmp_path / "mod.ps1"
+    f.write_text(
+        f"function {scope}Write-Log {{ param($m) $m }}\n"
+        "function Start-Work { Write-Log 'hi' }\n"
+    )
+    r = extract_powershell(f)
+    labels = {n["label"] for n in r["nodes"]}
+    assert "Write-Log()" in labels, f"Scope modifier kept in the name; labels={labels}"
+    assert ("Start-Work", "Write-Log") in _edge_labels(r, "calls")
+
+
+def test_powershell_scope_qualified_call_resolves(tmp_path):
+    """`script:Write-Log` calls the same function a bare `Write-Log` does."""
+    f = tmp_path / "mod.ps1"
+    f.write_text(
+        "function Write-Log { param($m) $m }\n"
+        "function Start-Work { script:Write-Log 'hi' }\n"
+        "function Stop-Work { global:Get-External }\n"
+    )
+    r = extract_powershell(f)
+    assert ("Start-Work", "Write-Log") in _edge_labels(r, "calls")
+    assert "Get-External" in {c["callee"] for c in r["raw_calls"]}
+
+
+def test_powershell_scope_qualified_function_resolves_across_files(tmp_path):
+    from graphify.extract import extract
+
+    lib = tmp_path / "log.ps1"
+    lib.write_text("function global:Write-Log { param($m) $m }\n")
+    main = tmp_path / "main.ps1"
+    main.write_text(". .\\log.ps1\nfunction Start-Work { Write-Log 'hi' }\n")
+    r = extract([lib, main], cache_root=tmp_path, parallel=False)
+    assert ("Start-Work", "Write-Log") in _edge_labels(r, "calls")
+
+
+def test_powershell_non_scope_prefix_is_kept(tmp_path):
+    """Only a scope modifier is dropped. `function env:Write-Log` and a
+    module-qualified `Logger\\Write-Log` do not name the local `Write-Log`."""
+    f = tmp_path / "mod.ps1"
+    f.write_text(
+        "function env:Write-Log { 1 }\n"
+        "function Start-Work { Write-Log 'hi' }\n"
+        "function Stop-Work { Logger\\Write-Log 'hi' }\n"
+    )
+    r = extract_powershell(f)
+    assert "env:Write-Log()" in {n["label"] for n in r["nodes"]}
+    assert not _edge_labels(r, "calls")
+
+
+def test_powershell_scope_modifier_without_a_name_is_kept(tmp_path):
+    """`function script:` parses but names nothing, so it must not become `()`."""
+    f = tmp_path / "mod.ps1"
+    f.write_text("function script: { 1 }\n")
+    assert "script:()" in {n["label"] for n in extract_powershell(f)["nodes"]}
+
+
 # ── TypeScript dynamic imports ───────────────────────────────────────────────
 
 def test_ts_dynamic_import_no_error():
