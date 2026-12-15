@@ -165,9 +165,11 @@ def test_source_qualified_static_call_resolves_in_plain_js(tmp_path):
     calls, _ = _calls(tmp_path, {
         "repo.js": "export class Repo {\n  static staticSave() {}\n}\n",
         "app.js": ('import { Repo } from "./repo.js";\n'
+                   "export class App { untyped() { this.Repo.staticSave(); } }\n"
                    "export function run() { Repo.staticSave(); }\n"),
     })
     assert ("run()", ".staticSave()") in calls
+    assert (".untyped()", ".staticSave()") not in calls
 
 
 def test_source_qualified_static_call_of_an_unimported_class_emits_no_edge(tmp_path):
@@ -573,13 +575,28 @@ def test_capitalized_this_field_is_not_a_type_qualified_call(tmp_path):
                        "export class Untyped {\n"
                        "  Host: any;\n"
                        "  run() { this.Host.endGame(); }\n"
-                       "}\n"),
+                       "}\n"
+                       "export function loose(this: any, Host: GameRoom) { this.Host.endGame(); }\n"),
     })
     labels = {n["id"]: n["label"] for n in r["nodes"]}
     owner = {e["target"]: labels[e["source"]] for e in r["edges"] if e["relation"] == "method"}
     calls = {(labels[e["source"]], owner[e["target"]], e["confidence"]) for e in r["edges"]
              if e["relation"] == "calls" and labels[e["target"]] == ".endGame()"}
     assert calls == {(".disconnect()", "GameRoom", "INFERRED"), (".direct()", "Host", "EXTRACTED")}
+
+
+def test_capitalized_js_field_uses_its_constructor_assignment(tmp_path):
+    _, r = _calls(tmp_path, {
+        "repo.js": "export class Repo { save() {} }\n",
+        "app.js": ('import { Repo } from "./repo.js";\n'
+                   "export class App {\n"
+                   "  constructor() { this.Repo = new Repo(); }\n"
+                   "  run() { this.Repo.save(); }\n"
+                   "}\n"),
+    })
+    labels = {n["id"]: n["label"] for n in r["nodes"]}
+    assert [(labels[e["target"]], e["confidence"]) for e in r["edges"]
+            if e["relation"] == "calls" and labels[e["source"]] == ".run()"] == [(".save()", "INFERRED")]
 
 
 def test_unnamed_class_field_still_types_this_field_calls(tmp_path):

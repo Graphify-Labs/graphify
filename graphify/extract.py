@@ -7560,6 +7560,10 @@ def _resolve_typescript_member_calls(
                 # field or a local that merely shares the name.
                 hit = _field_type(owner_nid, str(receiver), bool(rc.get("ts_static_this")))
                 type_name, declaring_nid = hit if hit else (None, None)
+            elif rc.get("ts_this_field") and receiver[:1].isupper():
+                # Only a known class can type a capitalized field. A parameter
+                # or local named Host says nothing about `this.Host`.
+                continue
             else:
                 type_name = type_table_by_file.get(rc.get("source_file", ""), {}).get(receiver)
         if not type_name:
