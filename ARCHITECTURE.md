@@ -111,6 +111,16 @@ preserves existing semantic records. Recognized lockfiles are tracked in the
 manifest and stay outside the extraction corpus. An incomplete AST refresh
 leaves the previous manifest in place so the refresh can retry.
 
+Editing a Python package's `__init__.py` refreshes its live importers in
+both incremental commands. The walk continues through package initializers
+that can re-export a binding, stopping at ordinary clients. A function-local
+import or a reciprocal package import may retain only the resolved symbol
+edge. Importers of a previously re-exported symbol are therefore rechecked
+too, including direct imports of the same definition. The resolver reads
+export bindings from reachable unchanged initializers without replacing
+their graph records. An import with neither a saved package link nor a
+resolved symbol cannot be recovered by this walk.
+
 Wiki community audits and relationships on directed graphs include incoming
 and outgoing edges. Each incident edge contributes once per community,
 including distinct reciprocal and parallel edges.

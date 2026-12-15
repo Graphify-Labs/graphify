@@ -4466,6 +4466,39 @@ def _collect_js_reexport_context(
         facts.js_module_function_lines.update(exports.js_module_function_lines)
 
 
+def _package_export_context(
+    paths: list[Path], root: Path, nodes: list[dict], facts: _SymbolResolutionFacts,
+    ambiguous_python_modules: set[str] | None,
+) -> None:
+    """Preserve other package bindings when an initializer edit refreshes its clients.
+
+    An edited initializer can switch to an unchanged package, and its clients
+    can import from several packages. Read just their reachable export bindings.
+    The unchanged initializers retain ownership of their nodes and edges.
+    """
+    pending = [f.target_path for f in facts.imports if f.target_path.name == "__init__.py"]
+    if not pending or not any(p.name == "__init__.py" for p in paths):
+        return
+    root = _resolve_cached(root)
+    live: set[Path] = set()
+    sources = {s for node in nodes if isinstance(s := node.get("source_file"), str)}
+    for source in sources:
+        if Path(source).name != "__init__.py":
+            continue
+        path = _resolve_cached(root / source)
+        if path.is_relative_to(root):
+            live.add(path)
+    live.difference_update(_resolve_cached(p) for p in paths)
+    while pending:
+        path = _resolve_cached(pending.pop())
+        if path not in live:
+            continue
+        live.remove(path)
+        context, _, _ = _collect_python_facts_for_path(path, root, ambiguous_python_modules or set())
+        facts.exports.extend(context.exports)
+        pending.extend(e.target_path for e in context.exports if e.target_path is not None)
+
+
 def _augment_symbol_resolution_edges(
     paths: list[Path],
     nodes: list[dict],
@@ -4488,6 +4521,7 @@ def _augment_symbol_resolution_edges(
         raw_calls=raw_calls,
     )
     if resolution_context_nodes:
+        _package_export_context(paths, root, resolution_context_nodes, facts, ambiguous_python_modules)
         _apply_symbol_resolution_facts(
             paths, nodes, edges, root, facts,
             resolution_context_nodes=resolution_context_nodes,
