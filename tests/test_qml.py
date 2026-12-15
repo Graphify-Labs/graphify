@@ -12,8 +12,6 @@ from graphify.extract import extract_qml
 
 FIXTURES = Path(__file__).parent / "fixtures"
 
-# tree-sitter-qmljs is an optional extra (the [qml] extra / dev group git pin) --
-# skip gracefully for anyone who ran a bare `uv sync` without it.
 _needs_qml = pytest.mark.skipif(
     _ilu.find_spec("tree_sitter_qmljs") is None,
     reason="tree-sitter-qmljs not installed (optional [qml] extra)",
@@ -437,6 +435,39 @@ def test_qml_inline_component(tmp_path):
 
 
 @_needs_qml
+def test_attached_handlers_keep_event_context(tmp_path):
+    result = extract_qml(_write(tmp_path, "Sample.qml", """
+        Item {
+            id: root
+            Item { id: press; Keys.onPressed: root.title }
+            Item { id: complete; Component.onCompleted: root.visible }
+            Item { id: ordinary; anchors.left: root.left }
+        }
+    """))
+    names = _label_by_id(result)
+    assert {(names[e["source"]], e["context"]) for e in _edges(result, "references")} == {
+        ("press", "event"), ("complete", "event"), ("ordinary", "value")
+    }
+
+
+def test_qml_javascript_links_share_a_runtime():
+    from graphify.analyze import _cross_language
+
+    assert not _cross_language("View.qml", "helpers.js")
+    assert not _cross_language("helpers.mjs", "View.qml")
+    assert _cross_language("View.qml", "app.py")
+
+
+def test_qml_grammar_is_opt_in_for_development():
+    import tomllib
+
+    project = tomllib.loads((Path(__file__).parents[1] / "pyproject.toml").read_text(encoding="utf-8"))
+    extras = project["project"]["optional-dependencies"]
+    for deps in (project["project"]["dependencies"], project["dependency-groups"]["dev"]):
+        assert not any(dep.startswith("tree-sitter-qmljs") for dep in deps)
+    assert any(dep.startswith("tree-sitter-qmljs") and dep in extras["all"] for dep in extras["qml"])
+
+
 def test_qml_missing_grammar_reports_error(monkeypatch, tmp_path):
     """When tree-sitter-qmljs isn't installed, extract_qml degrades to an explicit error, not a crash."""
     import graphify.extractors.qml as qmlmod

@@ -1157,6 +1157,9 @@ postgres = [
     { name = "psycopg", extra = ["binary"] },
     { name = "tree-sitter-sql" },
 ]
+qml = [
+    { name = "tree-sitter-qmljs" },
+]
 r = [
     { name = "tree-sitter-language-pack" },
 ]
@@ -1165,9 +1168,6 @@ robot = [
 ]
 solidity = [
     { name = "tree-sitter-solidity" },
-]
-qml = [
-    { name = "tree-sitter-qmljs" },
 ]
 sql = [
     { name = "tree-sitter-sql" },
@@ -1210,7 +1210,6 @@ dev = [
     { name = "tree-sitter-commonlisp" },
     { name = "tree-sitter-hcl" },
     { name = "tree-sitter-ocaml" },
-    { name = "tree-sitter-qmljs" },
     { name = "wheel" },
 ]
 
@@ -1349,7 +1348,6 @@ dev = [
     { name = "tree-sitter-commonlisp", specifier = ">=0.4.1" },
     { name = "tree-sitter-hcl", specifier = ">=1.2.0" },
     { name = "tree-sitter-ocaml", specifier = ">=0.25.0" },
-    { name = "tree-sitter-qmljs", specifier = ">=0.3.1" },
     { name = "wheel", specifier = ">=0.47.0" },
 ]
 

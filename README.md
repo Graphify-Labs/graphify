@@ -323,6 +323,7 @@ Pi has no `PreToolUse` hook, so `graphify pi guard install` registers a native P
 | `ocaml` | OCaml `.ml`/`.mli` AST extraction | `uv tool install "graphifyy[ocaml]"` |
 | `commonlisp` | Common Lisp `.lisp`/`.cl`/`.lsp`/`.asd` AST extraction | `uv tool install "graphifyy[commonlisp]"` |
 | `robot` | Robot Framework `.robot`/`.resource` extraction (suites, test cases, keywords, keyword-call and resource/library import edges) | `uv tool install "graphifyy[robot]"` |
+| `qml` | Qt Quick `.qml` files and their JavaScript, C++ and Python bindings. Building `tree-sitter-qmljs` from source requires a C compiler. | `uv tool install "graphifyy[qml]"` |
 | `chinese` | Chinese query segmentation (jieba) | `uv tool install "graphifyy[chinese]"` |
 | `all` | Everything above | `uv tool install "graphifyy[all]"` |
 
@@ -406,6 +407,14 @@ The server also exposes PR tooling (`list_prs`, `get_pr_impact`, `triage_prs`) s
 ## What files it handles: ~40 languages
 
 graphify parses ~40 programming languages locally with tree-sitter AST, and maps docs, PDFs, images, and audio/video through an optional semantic pass. Full list: **[Supported inputs](https://docs.graphify.com/concepts/supported-inputs)**.
+
+### Qt and QML
+
+From a checkout, run `uv sync --extra qml` and then `uv run --extra qml graphify extract /path/to/app --code-only`. A plain `uv sync` does not install the QML grammar. Qt C++ and Python source analysis does not require a Qt runtime.
+
+Scan both sides of a binding together. For example, if PySide6 registers `backend = Backend()` with `engine.rootContext().setContextProperty("backend", backend)`, a QML handler such as `Keys.onPressed: backend.refresh()` can link to the Python `@Slot()` method. PySide2, PyQt5 and PyQt6 use the same static analysis. Qt `connects`, `disconnects` and `emits` are separate relationships, not direct method calls.
+
+Graphify uses literal `qmldir`, CMake, qmake and QRC declarations and follows explicit `.js` and `.mjs` imports within the scanned files. On the C++ side, literal loads can lead through `rootObjects()` and `findChild` to declared QML members. `findChild` matches `objectName`, not a QML `id`. The extractor does not run build scripts, expand variables or guess dynamic names and ambiguous targets.
 
 ---
 

@@ -172,9 +172,6 @@ dev = [
     "wheel>=0.47.0",
     "tomli>=2.0 ; python_version < '3.11'",
     "tree-sitter-hcl>=1.2.0",
-    # tree-sitter-qmljs is on PyPI as of 0.3.1 (see the `qml` extra above);
-    # the dev group pins it so our own tests/CI stay green.
-    "tree-sitter-qmljs>=0.3.1",
     "tree-sitter-ocaml>=0.25.0",
     "tree-sitter-commonlisp>=0.4.1",
 ]
