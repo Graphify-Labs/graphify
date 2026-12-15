@@ -8685,6 +8685,18 @@ def _kotlin_nav_identifier_segments(nav, source: bytes) -> list[str] | None:
 _KOTLIN_IDENTIFIERS = ("identifier", "simple_identifier", "type_identifier")
 
 
+def _kotlin_receiver_call_name(call, source: bytes) -> str:
+    """Local method name for current().f() or this.current().f(), empty for other call receivers."""
+    factory = next(iter(call.named_children), None)
+    if factory is not None and factory.type == "navigation_expression":
+        parts = factory.named_children
+        if len(parts) == 2 and parts[0].type == "this_expression":
+            factory = parts[1]
+    if factory is not None and factory.type in _KOTLIN_IDENTIFIERS:
+        return _read_text(factory, source)
+    return ""
+
+
 def _kotlin_type_name(type_node, source: bytes) -> str | None:
     """`Greeter`, `a.b.Greeter`, `Greeter?` and `Box<T>` name `Greeter`/`Box`; other types name nothing."""
     if type_node is not None and type_node.type == "nullable_type":
@@ -14022,10 +14034,7 @@ def _extract_generic(
                         else:
                             head = next((c for c in first.children if c.is_named), None)
                             if head is not None and head.type == "call_expression":
-                                factory = next(iter(head.named_children), None)
-                                kotlin_call_receiver = ""
-                                if factory is not None and factory.type in _KOTLIN_IDENTIFIERS:
-                                    kotlin_call_receiver = _read_text(factory, source)
+                                kotlin_call_receiver = _kotlin_receiver_call_name(head, source)
                             parts = [c for c in head.children if c.is_named] if head is not None else []
                             if (head is not None and head.type == "navigation_expression" and len(parts) == 2
                                     and parts[0].type == "this_expression" and parts[1].type in _KOTLIN_IDENTIFIERS):

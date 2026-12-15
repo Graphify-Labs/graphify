@@ -18,6 +18,7 @@ class Router {
     fun unknown(): Int = external().unknown()
     fun current(): Router = this
     fun retry(n: Int): Int = if (n <= 0) 0 else current().retry(n - 1)
+    fun again(n: Int): Int = if (n <= 0) 0 else this.current().again(n - 1)
 }
 """)
     result = extract([provider, router], cache_root=tmp_path, parallel=False)
@@ -25,4 +26,4 @@ class Router {
     calls = [e for e in result["edges"] if e["relation"] == "calls"]
     assert any(labels[e["source"]] == ".value()" and labels[e["target"]] == ".active()" for e in calls)
     recursive = {labels[e["source"]] for e in calls if e["source"] == e["target"]}
-    assert recursive == {".countdown()", ".explicit()", ".retry()"}
+    assert recursive == {".countdown()", ".explicit()", ".retry()", ".again()"}
