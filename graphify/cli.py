@@ -5349,11 +5349,12 @@ def dispatch_command(cmd: str) -> None:
             print("[graphify extract] JS/TS resolution inputs changed; re-extracting all code.")
             code_files = [Path(p) for p in files_by_type.get("code", [])]
         elif incremental_mode:
+            from graphify.extractors.qt_modules import refresh_qt_paths
             from graphify.extractors.terraform import refresh_terraform_paths
-            code_files = refresh_terraform_paths(
-                code_files, [Path(p) for p in files_by_type.get("code", [])],
-                [Path(p) for p in [*deleted_files, *excluded_files, *graph_stale_sources]],
-            )
+            corpus = [Path(p) for p in files_by_type.get("code", [])]
+            invalidated = [Path(p) for p in [*deleted_files, *excluded_files, *graph_stale_sources]]
+            code_files = refresh_terraform_paths(code_files, corpus, invalidated)
+            code_files = refresh_qt_paths(code_files, corpus, invalidated)
 
         # AST extraction on code files. Empty code list (docs-only corpus) is
         # the issue #698 case — skip cleanly instead of crashing inside extract().
@@ -5482,6 +5483,7 @@ def dispatch_command(cmd: str) -> None:
                         for _marker in (
                             "_callable", "_callable_class", "_elixir_module", "_cpp_qualified",
                             "_cpp_class_kind", "_cpp_fields", "_cpp_reconcile_files",
+                            "_qml_exports",
                             "_cpp_member_records", "_cpp_lookup", "_cpp_field_positions",
                             "_cpp_type_bindings", "_cpp_include_positions", "_cpp_include_paths",
                             "_rust_impl_key", "_rust_declaration_count",

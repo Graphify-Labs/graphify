@@ -3666,8 +3666,10 @@ def _rebuild_code_inner(
                     # File was deleted or renamed away inside the watched root.
                     # Evict preserved nodes that still claim this source path.
                     _add_deleted_source(deleted_in_root)
+            from graphify.extractors.qt_modules import refresh_qt_paths
             from graphify.extractors.terraform import refresh_terraform_paths
             wanted = refresh_terraform_paths(wanted, code_files, changed_paths)
+            wanted = refresh_qt_paths(wanted, code_files, changed_paths)
             # Ignore changes can introduce sources absent from the prior graph.
             # Cached extraction still avoids reparsing unchanged ASTs.
             if ignore_rules_changed:
@@ -3793,6 +3795,7 @@ def _rebuild_code_inner(
                     for marker in (
                         "_callable", "_callable_class", "_elixir_module", "_cpp_qualified",
                         "_cpp_class_kind", "_cpp_fields", "_cpp_reconcile_files",
+                        "_qml_exports",
                         "_cpp_member_records", "_cpp_lookup", "_cpp_field_positions",
                         "_cpp_type_bindings", "_cpp_include_positions", "_cpp_include_paths",
                         "_rust_impl_key", "_rust_declaration_count",
