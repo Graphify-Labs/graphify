@@ -352,6 +352,13 @@ def test_cache_salt_exists_only_for_remapped_files():
     assert cache_salt(Path("b.php")) is None
 
 
+def test_cache_salt_follows_filename_based_suffixes():
+    set_language_overrides({".cmake": ".php", ".qmldir": ".php"})
+    assert cache_salt(Path("src/CMakeLists.txt")) == "language=.php"
+    assert cache_salt(Path("qml/qmldir")) == "language=.php"
+    assert cache_salt(Path("notes.txt")) is None
+
+
 def test_changing_the_declaration_does_not_serve_the_stale_entry(php_pair):
     """Extract as Pascal (cached), declare PHP, extract again: the PHP graph,
     not the Pascal entry keyed by the same bytes."""

@@ -306,5 +306,5 @@ def cache_salt(path: Path | str) -> str | None:
     active = _active()
     if not active:
         return None
-    target = active.get(Path(path).suffix.lower())
+    target = active.get(_raw_suffix(os.fspath(path)).lower())
     return f"language={target}" if target else None
