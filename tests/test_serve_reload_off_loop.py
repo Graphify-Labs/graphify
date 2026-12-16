@@ -11,9 +11,9 @@ import json
 import os
 import time
 
-import anyio
 import pytest
 
+anyio = pytest.importorskip("anyio")
 pytest.importorskip("mcp")
 from mcp import types  # noqa: E402
 
