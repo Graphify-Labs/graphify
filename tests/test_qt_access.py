@@ -101,6 +101,10 @@ Item {
         function refresh() {}
     }
     Item { objectName: dynamicName; function refresh() {} }
+    component Unused: Item {
+        objectName: "template"
+        Item { objectName: "dial"; function refresh() {} }
+    }
 }
 """)
     (root / "Other.qml").write_text('Item { objectName: "dial"; function refresh() {} }')
@@ -117,6 +121,7 @@ Item {
     const auto count = dial->property("count");
     dial->setProperty("count", 2);
     root->findChild<QObject *>("child")->property("count");
+    root->findChild<QObject *>("template");
 }}""")
     paths = collect_files(root)
     for inputs in (paths, paths[::-1]):

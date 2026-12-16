@@ -22,10 +22,22 @@ def _resolve(root, *paths):
     nodes = [n for result in results for n in result["nodes"]]
     edges = [e for result in results for e in result["edges"]]
     resolve_qml_js(results, nodes, edges)
+    return _script_links(root, nodes, edges)
+
+
+def _public_links(root, *paths):
+    result = extract(list(paths), root=root, cache_root=root / "cache")
+    return _script_links(Path("."), result["nodes"], result["edges"])
+
+
+def _script_links(root, nodes, edges):
     by_id = {n["id"]: n for n in nodes}
     links = []
     for edge in edges:
         if edge["relation"] not in ("calls", "references", "imports_from"):
+            continue
+        if edge["relation"] == "imports_from" and edge["target"] not in by_id:
+            assert edge["target"].startswith("ref_")
             continue
         target = by_id[edge["target"]]
         if not target["source_file"].endswith((".js", ".mjs")):
@@ -54,7 +66,7 @@ def test_qml_import_facts_preserve_path_module_version_and_alias(tmp_path):
         dict(source="./helpers.js", alias="Helper", version="", line=4, is_path=True),
     ]
     owner = next(n["id"] for n in result["nodes"] if n["label"] == "View")
-    assert result["qml_context_refs"] == [(owner, "controller", "active", 5, False)]
+    assert result["qml_context_refs"] == [[owner, "controller", "active", 5, False]]
 
 
 def test_public_extract_resolves_nested_script_imports_after_id_remap(tmp_path):
@@ -81,10 +93,175 @@ def test_public_extract_resolves_nested_script_imports_after_id_remap(tmp_path):
         assert ("format()", "calls", "ui/dates.js", "today()") not in links
 
 
+@pytest.mark.parametrize("function", ["view", "load"])
+def test_script_call_owner_survives_id_collisions_and_relocated_cache(tmp_path, function):
+    cache_root = tmp_path / "cache"
+    for folder in ("first", "second"):
+        root = tmp_path / folder
+        view = _write(root, "View.qml", f"""
+            import "view.js" as V
+            Item {{ Component.onCompleted: V.{function}() }}
+        """)
+        script = _write(root, "view.js", f"function {function}() {{}}")
+        files = [view, script] if folder == "first" else [script, view]
+        result = extract(files, root=root, cache_root=cache_root)
+        assert _script_links(Path("."), result["nodes"], result["edges"]) == [
+            ("View", "calls", "view.js", function + "()", "L2"),
+            ("View.qml", "imports_from", "view.js", "view.js", "L1"),
+        ]
+
+
+def test_public_extract_recovers_only_intact_script_statements(tmp_path):
+    view = _write(tmp_path, "View.qml", """
+        import "scripts/outer.js" as Lib
+        Item {
+            function load() { Lib.before(); Lib.damaged() }
+            property var callback: Lib.after
+        }
+    """)
+    outer = _write(tmp_path, "scripts/outer.js", """
+        .pragma library
+        .import "leaf.js" as Leaf
+        function before() { Leaf.start() }
+        function damaged(;) { Leaf.bad() }
+        const wrong = ;
+        const after = () => Leaf.finish;
+        Leaf.ready();
+        Leaf(???);
+        Leaf.bad(;
+    """)
+    leaf = _write(tmp_path, "scripts/leaf.js", """
+        function start() {}
+        function finish() {}
+        function ready() {}
+        function bad() {}
+    """)
+    expected = sorted([
+        ("View.qml", "imports_from", "scripts/outer.js", "outer.js", "L1"),
+        ("load()", "calls", "scripts/outer.js", "before()", "L3"),
+        ("callback", "references", "scripts/outer.js", "after()", "L4"),
+        ("outer.js", "imports_from", "scripts/leaf.js", "leaf.js", "L2"),
+        ("before()", "calls", "scripts/leaf.js", "start()", "L3"),
+        ("after()", "references", "scripts/leaf.js", "finish()", "L6"),
+        ("outer.js", "calls", "scripts/leaf.js", "ready()", "L7"),
+    ])
+    assert _public_links(tmp_path, view, outer, leaf) == expected
+    assert _public_links(tmp_path, leaf, outer, view) == expected
+
+
+@pytest.mark.parametrize("conflict", [
+    "export { first as clash;",
+    "export { first as clash",
+    "export const clash = ;",
+    "export const clash =",
+    "export function clash(",
+    "export class clash {}",
+    'export { first as clash } from "external";',
+    'export * as clash from "external";',
+])
+def test_public_extract_rejects_damaged_or_ambiguous_exports(tmp_path, conflict):
+    view = _write(tmp_path, "View.qml", """
+        import "lib.mjs" as Lib
+        Item {
+            function run() {
+                Lib.visible(); Lib.last()
+                Lib.hidden(); Lib.bad(); Lib.damaged(); Lib.clash()
+            }
+        }
+    """)
+    script = _write(tmp_path, "lib.mjs", f"""
+        function first() {{}}
+        export {{ first as visible }};
+        function hidden() {{}}
+        export {{ hidden as bad;
+        export function damaged(;) {{}}
+        export const last = () => {{}};
+        export {{ hidden as clash }};
+        {conflict}
+    """)
+    assert _public_links(tmp_path, view, script) == sorted([
+        ("View.qml", "imports_from", "lib.mjs", "lib.mjs", "L1"),
+        ("run()", "calls", "lib.mjs", "first()", "L4"),
+        ("run()", "calls", "lib.mjs", "last()", "L4"),
+    ])
+
+
+def test_public_extract_hoists_var_in_body_but_not_parameter_defaults(tmp_path):
+    view = _write(tmp_path, "View.qml", """
+        import "tools.js" as Tools
+        import "outer.js" as Outer
+        Item {
+            function load(x = Tools.init()) { Tools.bad(); if (x) { var Tools } }
+        }
+    """)
+    outer = _write(tmp_path, "outer.js", """
+        .import "tools.js" as Tools
+        function start(x = Tools.init()) { Tools.bad(); for (var Tools of xs) {} }
+        function shadow(x = Tools.bad(), Tools) {}
+    """)
+    tools = _write(tmp_path, "tools.js", "function init() {}\nfunction bad() {}")
+    links = _public_links(tmp_path, view, outer, tools)
+    assert [e for e in links if e[1] != "imports_from"] == [
+        ("load()", "calls", "tools.js", "init()", "L4"),
+        ("start()", "calls", "tools.js", "init()", "L2"),
+    ]
+
+
+@pytest.mark.parametrize("binding", [
+    "var Tools = ;",
+    "Tools = other;",
+    "Tools = ;",
+    'import { other as Tools } from "external";',
+    'import * as Tools from "external";',
+    'import Tools from "external";',
+])
+def test_public_extract_does_not_trust_a_rebound_script_alias(tmp_path, binding):
+    view = _write(tmp_path, "View.qml", 'import "outer.js" as Lib\nItem { onClicked: Lib.run() }')
+    outer = _write(tmp_path, "outer.js", f"""
+        .import "tools.js" as Tools
+        function run() {{ Tools.act() }}
+        {binding}
+    """)
+    tools = _write(tmp_path, "tools.js", "function act() {}")
+    assert _public_links(tmp_path, view, outer, tools) == sorted([
+        ("View.qml", "imports_from", "outer.js", "outer.js", "L1"),
+        ("View", "calls", "outer.js", "run()", "L2"),
+        ("outer.js", "imports_from", "tools.js", "tools.js", "L1"),
+    ])
+
+
+def test_public_extract_does_not_attribute_calls_to_a_duplicate_owner(tmp_path):
+    view = _write(tmp_path, "View.qml", 'import "outer.js" as Lib\nItem { onClicked: Lib.run() }')
+    outer = _write(tmp_path, "outer.js", """
+        .import "tools.js" as Tools
+        function run() { Tools.act() }
+        function run() {}
+    """)
+    tools = _write(tmp_path, "tools.js", "function act() {}")
+    assert _public_links(tmp_path, view, outer, tools) == sorted([
+        ("View.qml", "imports_from", "outer.js", "outer.js", "L1"),
+        ("outer.js", "imports_from", "tools.js", "tools.js", "L1"),
+    ])
+
+
 @pytest.mark.parametrize("replacement", [
     "var text = 0, draw = 5;",
     "var { draw } = data;",
     "draw = false;",
+    "var draw = ;",
+    "draw = ;",
+    "var draw =",
+    "var { draw } =",
+    "function draw(;) {}",
+    "function draw(",
+    "function draw() {",
+    "let draw;",
+    "if (ok) { var draw = other; }",
+    "if (ok) { draw = other; }",
+    "for (var draw of values) {}",
+    "for (draw of values) {}",
+    "({ draw } = data);",
+    "draw++;",
 ])
 def test_overwritten_script_function_is_not_callable_or_a_callback(tmp_path, replacement):
     view = _write(tmp_path, "View.qml", """
@@ -96,11 +273,12 @@ def test_overwritten_script_function_is_not_callable_or_a_callback(tmp_path, rep
     """)
     script = _write(tmp_path, "tools.js", f"""
         function draw() {{}}
-        {replacement}
         function keep() {{ var draw = 1; }}
         var keep;
+        if (ok) {{ let keep; keep = other; }}
+        {replacement}
     """)
-    links = _resolve(tmp_path, view, script)
+    links = _public_links(tmp_path, view, script)
     assert [e for e in links if e[1] != "imports_from"] == [
         ("View", "calls", "tools.js", "keep()", "L3"),
     ]
@@ -249,7 +427,7 @@ def test_embedded_locals_do_not_bind_to_qml_ids_methods_or_qt_context(tmp_path):
     """)
     result = extract_qml(view)
     visible = next(n["id"] for n in result["nodes"] if n["label"] == "visible()")
-    assert result.get("qml_context_refs") == [(visible, "controller", "go", 7, True)]
+    assert result.get("qml_context_refs") == [[visible, "controller", "go", 7, True]]
     assert not result["raw_calls"]
     assert {e["source"] for e in result["edges"]
             if e["relation"] in ("calls", "references")} == {visible}

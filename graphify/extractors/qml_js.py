@@ -11,7 +11,10 @@ from graphify.extractors.base import _read_source_bytes, _read_text
 from graphify.extractors.engine import (
     _JS_FUNCTION_VALUE_TYPES, _JS_SCOPE_BOUNDARY, _get_parser, _js_collect_pattern_idents,
 )
-from graphify.extractors.resolution import _js_default_export_name, _js_named_specifiers
+from graphify.extractors.resolution import (
+    _js_default_export_name, _js_default_import_name, _js_named_specifiers,
+    _js_namespace_export_name, _js_namespace_import_name,
+)
 
 
 def is_script_import(entry: dict) -> bool:
@@ -26,7 +29,7 @@ def is_js_call(node) -> bool:
             and parent.child_by_field_name("function") == node)
 
 
-def js_bindings(root, source: bytes) -> dict:
+def js_bindings(root, source: bytes, *, include_bodies: bool = True) -> dict:
     """Index lexical blocks and hoisted names before visiting uses, including bare QML handlers."""
     bindings = defaultdict(set)
     stack = [(root, root, root)]
@@ -37,10 +40,14 @@ def js_bindings(root, source: bytes) -> dict:
             name = node.child_by_field_name("name")
             if name and kind != "method_definition":
                 ident = _read_text(name, source)
-                bindings[node].add(ident)
                 if kind.endswith("_declaration"):
                     bindings[block].add(ident)
-            block = function = node
+                if include_bodies:
+                    bindings[node].add(ident)
+            if not include_bodies:
+                continue
+            block = node
+            function = node.child_by_field_name("body") or node
             params = node.child_by_field_name("parameters")
             if params:
                 for param in params.named_children:
@@ -99,11 +106,67 @@ def qml_js_header(source: bytes) -> tuple[bytes, list[dict]]:
     return source, imports
 
 
-def _script_uses(root, source: bytes, imports: list[dict], owners: dict) -> list:
-    aliases = {item["alias"] for item in imports if is_script_import(item)}
+def _damaged_binding(node, source: bytes):
+    """Accept recovery evidence of a binding or write, never just a malformed read."""
+    expr = next((c for c in node.named_children if c.type != "comment"), None)
+    if expr and expr.type in _JS_FUNCTION_VALUE_TYPES:
+        return expr.child_by_field_name("name")
+    if any(c.type in ("function", "class", "var", "let", "const", "=")
+           or (c.type == "ERROR" and _read_text(c, source) == "=") for c in node.children):
+        return expr
+    return None
+
+
+def _binding_names(target, source: bytes) -> set[str]:
+    names = set()
+    if target and target.type in ("identifier", "array_pattern", "object_pattern"):
+        _js_collect_pattern_idents(target, source, names)
+    return names
+
+
+def _script_writes(root, source: bytes, owners: dict, bindings: dict) -> set[str]:
+    """Collect possible script-level replacements, excluding writes to block locals."""
+    written = set()
+    stack = [(root, frozenset())]
+    while stack:
+        node, bound = stack.pop()
+        kind = node.type
+        if kind in _JS_SCOPE_BOUNDARY:
+            continue
+        if kind == "import_statement":
+            named = _js_named_specifiers(node, source, "import_specifier")
+            written.update(alias for _, alias in named)
+            for name in (_js_default_import_name(node, source),
+                         _js_namespace_import_name(node, source)):
+                if name:
+                    written.add(name)
+            continue
+        target = None
+        if kind == "variable_declarator" and node not in owners:
+            if (node.parent.type == "lexical_declaration" or node.parent.has_error
+                    or node.child_by_field_name("value")):
+                target = node.child_by_field_name("name")
+        elif kind == "for_in_statement":
+            keyword = node.child_by_field_name("kind")
+            if keyword is None or keyword.type == "var":
+                target = node.child_by_field_name("left")
+        elif kind in ("assignment_expression", "augmented_assignment_expression"):
+            target = node.child_by_field_name("left")
+        elif kind == "update_expression":
+            target = node.child_by_field_name("argument")
+        elif node.has_error and kind in ("ERROR", "expression_statement"):
+            target = _damaged_binding(node, source)
+        if target:
+            written.update(_binding_names(target, source) - bound)
+        if node != root and node in bindings:
+            bound = bound.union(bindings[node])
+        stack.extend((child, bound) for child in node.named_children)
+    return written
+
+
+def _script_uses(root, source: bytes, aliases: set[str], owners: dict, bindings: dict) -> list:
     if not aliases:
         return []
-    bindings = js_bindings(root, source)
     refs = []
     stack = [(root, owners[root], frozenset())]
     while stack:
@@ -116,7 +179,7 @@ def _script_uses(root, source: bytes, imports: list[dict], owners: dict) -> list
                            "method_definition"):
             continue
         if node in bindings:
-            bound = bound.union(bindings[node])
+            bound = bound.union(aliases.intersection(bindings[node]))
         if node.type == "member_expression":
             obj = node.child_by_field_name("object")
             prop = node.child_by_field_name("property")
@@ -143,8 +206,6 @@ def _script_facts(result: dict) -> tuple[dict, list[dict], list]:
         return {}, [], []
     source, imports = qml_js_header(source)
     root = parser.parse(source).root_node
-    if root.has_error:
-        return {}, [], []
 
     direct = {e["target"] for e in result["edges"]
               if e["source"] == file_node["id"] and e["relation"] == "contains"}
@@ -154,61 +215,69 @@ def _script_facts(result: dict) -> tuple[dict, list[dict], list]:
             key = (node["label"], node.get("source_location"))
             functions[key] = node["id"] if key not in functions else None
     owners = {root: file_node["id"]}
-    locals_by_name = defaultdict(list)
-    overwritten = set()
+    locals_by_name = {}
     exports = defaultdict(list)
     for statement in root.named_children:
-        exported = statement.type == "export_statement"
-        declaration = statement
-        if exported:
-            if statement.child_by_field_name("source"):
-                continue
-            if default := _js_default_export_name(statement, source):
-                exports["default"].append(default)
-                exported = False
-            declaration = statement.child_by_field_name("declaration")
-            if not declaration:
-                for local, alias in _js_named_specifiers(statement, source, "export_specifier"):
-                    exports[alias].append(local)
-                continue
-        if declaration.type in ("function_declaration", "generator_function_declaration"):
+        # Damaged statements can block a name, but cannot supply a target or own uses.
+        if statement.has_error:
+            owners[statement] = None
+        recovered_export = statement.type == "ERROR" and any(
+            c.type == "export" for c in statement.children
+        )
+        exported = statement.type == "export_statement" or recovered_export
+        declaration = statement.child_by_field_name("declaration") if exported else statement
+        if exported and any(c.type == "default" for c in statement.children):
+            default = None if statement.has_error else _js_default_export_name(statement, source)
+            exports["default"].append(default)
+            exported = False
+        elif recovered_export:
+            for name in _binding_names(_damaged_binding(statement, source), source):
+                exports[name].append(None)
+        if not declaration or (statement.has_error and statement.type == "expression_statement"):
+            valid = not statement.has_error and not statement.child_by_field_name("source")
+            for local, alias in _js_named_specifiers(statement, source, "export_specifier"):
+                exports[alias].append(local if valid else None)
+            if namespace := _js_namespace_export_name(statement, source):
+                exports[namespace].append(None)
+            continue
+        if declaration.type in ("function_declaration", "generator_function_declaration",
+                                "class_declaration"):
             definitions = [declaration]
         elif declaration.type in ("lexical_declaration", "variable_declaration"):
-            definitions = []
-            for d in declaration.named_children:
-                value = d.child_by_field_name("value")
-                ident = d.child_by_field_name("name")
-                if value is None or ident is None:
-                    continue
-                if value.type in _JS_FUNCTION_VALUE_TYPES and ident.type == "identifier":
-                    definitions.append(d)
-                else:
-                    _js_collect_pattern_idents(ident, source, overwritten)
+            definitions = [d for d in declaration.named_children if d.type == "variable_declarator"]
         else:
-            if declaration.type == "expression_statement":
-                for expr in declaration.named_children:
-                    if expr.type in ("assignment_expression", "augmented_assignment_expression"):
-                        lhs = expr.child_by_field_name("left")
-                        if lhs and lhs.type in ("identifier", "array_pattern", "object_pattern"):
-                            _js_collect_pattern_idents(lhs, source, overwritten)
             continue
         for definition in definitions:
             ident = definition.child_by_field_name("name")
-            if not ident or ident.type != "identifier":
+            if not ident:
                 continue
-            name = _read_text(ident, source)
-            location = f"L{definition.start_point[0] + 1}"
-            owners[definition] = functions.get((name + "()", location))
-            locals_by_name[name].append(owners[definition])
             if exported:
-                exports[name].append(name)
+                for name in _binding_names(ident, source):
+                    exports[name].append(name if not statement.has_error else None)
+            if ident.type != "identifier" or definition.type == "class_declaration":
+                continue
+            if definition.type == "variable_declarator":
+                value = definition.child_by_field_name("value")
+                if not value or value.type not in _JS_FUNCTION_VALUE_TYPES:
+                    continue
+            name = _read_text(ident, source)
+            if name in locals_by_name:
+                owners[definition] = owners[locals_by_name[name]] = None
+                continue
+            locals_by_name[name] = definition
+            location = f"L{definition.start_point[0] + 1}"
+            owner = functions.get((name + "()", location))
+            owners[definition] = None if statement.has_error else owner
 
-    visible = {name: ids[0] for name, ids in locals_by_name.items()
-               if name not in overwritten and len(ids) == 1 and ids[0]}
+    aliases = {item["alias"] for item in imports if is_script_import(item)}
+    bindings = js_bindings(root, source, include_bodies=bool(aliases))
+    overwritten = _script_writes(root, source, owners, bindings)
+    visible = {name: owners[node] for name, node in locals_by_name.items()
+               if name not in overwritten and owners[node]}
     if path.suffix == ".mjs":
         visible = {alias: visible[names[0]] for alias, names in exports.items()
                    if len(names) == 1 and names[0] in visible}
-    return visible, imports, _script_uses(root, source, imports, owners)
+    return visible, imports, _script_uses(root, source, aliases - overwritten, owners, bindings)
 
 
 def _path_key(path: str) -> str:

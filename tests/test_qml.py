@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 
-from graphify.extract import extract_qml
+from graphify.extract import extract, extract_qml
 
 FIXTURES = Path(__file__).parent / "fixtures"
 
@@ -248,6 +248,54 @@ def test_qml_unqualified_calls_and_references_use_the_enclosing_scope(tmp_path):
 
 
 @_needs_qml
+def test_qml_bare_calls_do_not_bind_globally_or_through_shadowing_properties(tmp_path):
+    main = _write(tmp_path, "Main.qml", """
+        Timer {
+            function reset() {}
+            Component.onCompleted: start()
+            Item { id: shadow; property var reset; onClicked: reset() }
+            Item { id: valid; onClicked: reset() }
+        }
+    """)
+    other = _write(tmp_path, "Other.qml", "QtObject { property int start: 0 }")
+    result = extract([main, other], root=tmp_path, cache_root=tmp_path / "cache")
+    assert _edge_labels(result, "calls") == {("valid", "reset()")}
+
+
+@_needs_qml
+def test_qml_signals_methods_and_properties_keep_distinct_spellings(tmp_path):
+    result = extract_qml(_write(tmp_path, "Page.qml", """
+        Item {
+            signal changed()
+            function _changed() {}
+            property string userName: ""
+            function username() {}
+            function run() { changed(); _changed(); username() }
+        }
+    """))
+    assert _edge_labels(result, "calls") == {
+        ("run()", "changed()"), ("run()", "_changed()"), ("run()", "username()"),
+    }
+    assert ("Page", "userName") in _edge_labels(result, "defines")
+
+
+@_needs_qml
+def test_duplicate_qml_ids_and_callables_do_not_supply_a_guessed_target(tmp_path):
+    result = extract_qml(_write(tmp_path, "Page.qml", """
+        Item {
+            signal save()
+            function save() {}
+            Item { id: repeated; function load() {} }
+            Item { id: repeated }
+            Item { id: real; function run() {} }
+            Item { id: button; onClicked: { repeated.load(); save(); real.run() } }
+        }
+    """))
+    assert _edge_labels(result, "calls") == {("button", "run()")}
+    assert _edge_labels(result, "references") == {("button", "real")}
+
+
+@_needs_qml
 def test_qml_scan_chained_receivers_without_calling_unrelated_methods(tmp_path):
     r = extract_qml(_write(tmp_path, "Sample.qml", """
         Item {
@@ -412,8 +460,10 @@ def test_qml_inline_component(tmp_path):
                 id: badge
                 color: "red"
                 function paint() {}
+                Item { id: inside; visible: badge.visible }
             }
             CustomUser {
+                id: outside
                 target: badge
             }
         }
@@ -429,9 +479,8 @@ def test_qml_inline_component(tmp_path):
     contains = _edge_labels(r, "contains")
     assert ("sample", "InlineBadge") in contains
     assert ("InlineBadge", "paint()") in _edge_labels(r, "defines")
-    # A reference elsewhere in the file to `badge` resolves onto InlineBadge.
-    refs = _edges(r, "references")
-    assert any(e["target"] == badge_node["id"] for e in refs)
+    assert ("inside", "InlineBadge") in _edge_labels(r, "references")
+    assert ("outside", "InlineBadge") not in _edge_labels(r, "references")
 
 
 @_needs_qml

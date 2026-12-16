@@ -272,7 +272,7 @@ def resolve_qt_access(per_file, all_nodes, all_edges, resources, modules) -> Non
         path = nodes[owner]["source_file"]
         if not path.endswith(".qml") or nodes[child]["source_file"] != path:
             continue
-        if edge["relation"] == "contains":
+        if edge["relation"] == "contains" and not nodes[child].get("_qml_inline"):
             children[owner].add(child)
         elif edge["relation"] == "defines" and edge.get("context") not in {"signal", "enum"}:
             members[owner, nodes[child]["label"]].add(child)

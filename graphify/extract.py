@@ -13752,10 +13752,18 @@ def extract(
     all_nodes: list[dict] = []
     all_edges: list[dict] = []
     all_raw_calls: list[dict] = []
+    qml_owners = []
     for result in per_file:
+        if result is None:
+            continue
         all_nodes.extend(result.get("nodes", []))
         all_edges.extend(result.get("edges", []))
         all_raw_calls.extend(result.get("raw_calls", []))
+        if result.get("qml_context_refs") or result.get("qml_js_refs"):
+            local_nodes = {n["id"]: n for n in result["nodes"]}
+            for key in ("qml_context_refs", "qml_js_refs"):
+                qml_owners.extend((ref, local_nodes[ref[0]]) for ref in result.get(key, ())
+                                  if ref[0] in local_nodes)
     # Newly introduced pairs have no persisted proof group yet. Reparse only
     # exact-identity candidates from the caller's permitted unchanged corpus.
     cpp_names = {n.get("_cpp_qualified") for n in all_nodes
@@ -14300,16 +14308,6 @@ def extract(
                     if en in sym_remap:
                         ext["nid"] = sym_remap[en]
             _remap_objc_field_tables(per_file, sym_remap)
-            for result in per_file:
-                if not result:
-                    continue
-                for key in ("qml_context_refs", "qml_js_refs"):
-                    if key in result:
-                        result[key] = [(sym_remap.get(src, src), *rest) for src, *rest in result[key]]
-                for alias_entry in result.get("cpp_qml_aliases", []):
-                    cn = alias_entry.get("class_nid")
-                    if cn in sym_remap:
-                        alias_entry["class_nid"] = sym_remap[cn]
         if edge_alias_candidates:
             def _edge_key(edge: dict) -> bytes:
                 # target_file is a transient stamp (#1814/#1983); exclude it
@@ -14451,6 +14449,10 @@ def extract(
         all_nodes, all_edges, all_raw_calls, root, context_nodes=resolution_context_nodes,
         context_stub_ids=resolution_context_stub_ids,
     )
+    # Follow each file's own node through both path remapping and collision salting.
+    for ref, owner in qml_owners:
+        ref[0] = owner["id"]
+    del qml_owners
     _merge_csharp_partial_class_nodes(per_file, all_nodes, all_edges, paths, root)
     _canonicalize_csharp_namespace_nodes(all_nodes, all_edges)
     # PHP namespace/use disambiguation must run BEFORE the unique-stub rewire:
