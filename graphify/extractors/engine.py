@@ -5988,6 +5988,10 @@ def _cpp_local_binding_ranges(body, source: bytes) -> dict[str, list[tuple[int, 
         declarator = function.child_by_field_name("declarator")
         if declarator is not None:
             stack.append(declarator)
+        # A constructor's member-initializer list sits beside the body and is
+        # walked for calls with this function's table, so the lambda parameters
+        # and captures declared in it must be bound here too.
+        stack.extend(c for c in function.children if c.type == "field_initializer_list")
     while stack:
         node = stack.pop()
         if node.type in {"class_specifier", "struct_specifier", "function_definition"}:
@@ -12748,6 +12752,22 @@ def _extract_generic(
                 )
 
             body = _find_body(node, config)
+            # C++: a constructor's member-initializer list (`S() : v(make()) {}`)
+            # sits beside the body, not inside it, so its calls were never
+            # walked. Walk it as an initializer owned by the constructor, as a
+            # Kotlin `init` block is (#4935), not as a second body: per-body
+            # tables keyed by the function id (local bindings) stay the body's.
+            # A constructor written as a function-try-block (`S::S() try : v(make())
+            # {} catch (...) {}`) has no return type, and tree-sitter-cpp then
+            # leaves its `try_statement` off the `body` field, so the whole
+            # constructor had no body; that statement holds the list, the body
+            # and the handlers, and is the body, as it is for `void f() try {}`.
+            if config.ts_module == "tree_sitter_cpp" and node.type == "function_definition":
+                for child in node.children:
+                    if child.type == "field_initializer_list":
+                        initializer_nodes.append((func_nid, child))
+                    elif body is None and child.type == "try_statement":
+                        body = child
             # JS/TS: capture callable members assigned directly in a function
             # body. Besides constructor-style `this.X = fn`, factories commonly
             # create an object literal and assign its public surface with
@@ -15517,7 +15537,14 @@ def _extract_generic(
             _cpp_local_var_types(body_node, source, fn_table)
             _cpp_parameter_types(body_node, source, fn_table)
             _fold(fn_table)
-            cpp_local_bindings[_caller_nid] = _cpp_local_binding_ranges(body_node, source)
+            # Overloads share one id (`S(const std::string& s)`, `S(const char* s)`).
+            # Assigning here let the last overload's table replace the others,
+            # so `s.data()` in the first one found no binding for `s` and bound
+            # by bare name to the file's `data()`. Each range covers only its own
+            # declaration's scope, so merging the overloads' tables is exact.
+            overload_bindings = cpp_local_bindings.setdefault(_caller_nid, {})
+            for name, ranges in _cpp_local_binding_ranges(body_node, source).items():
+                overload_bindings.setdefault(name, []).extend(ranges)
         field_table: dict[str, str] = {}
         _cpp_field_types(root, source, field_table)
         _fold(field_table)
