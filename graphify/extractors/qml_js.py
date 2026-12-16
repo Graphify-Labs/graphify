@@ -30,7 +30,7 @@ def is_js_call(node) -> bool:
             and parent.child_by_field_name("function") == node)
 
 
-def js_bindings(root, source: bytes, *, include_bodies: bool = True) -> dict:
+def js_bindings(root, source: bytes) -> dict:
     """Index lexical blocks and hoisted names before visiting uses, including bare QML handlers."""
     bindings = defaultdict(set)
     stack = [(root, root, root)]
@@ -41,12 +41,7 @@ def js_bindings(root, source: bytes, *, include_bodies: bool = True) -> dict:
             name = node.child_by_field_name("name")
             if name and kind != "method_definition":
                 ident = _read_text(name, source)
-                if kind.endswith("_declaration"):
-                    bindings[block].add(ident)
-                if include_bodies:
-                    bindings[node].add(ident)
-            if not include_bodies:
-                continue
+                bindings[block if kind.endswith("_declaration") else node].add(ident)
             block = node
             function = node.child_by_field_name("body") or node
             params = node.child_by_field_name("parameters")
@@ -56,10 +51,12 @@ def js_bindings(root, source: bytes, *, include_bodies: bool = True) -> dict:
                     _js_collect_pattern_idents(pattern, source, bindings[node])
             elif param := node.child_by_field_name("parameter"):
                 _js_collect_pattern_idents(param, source, bindings[node])
+        elif kind == "class_static_block":
+            block = function = node
         elif kind in ("statement_block", "for_statement", "switch_body",
                       "catch_clause", "for_in_statement"):
             block = node
-            if kind in ("catch_clause", "for_in_statement"):
+            if kind == "catch_clause" or node.child_by_field_name("kind"):
                 field = "parameter" if kind == "catch_clause" else "left"
                 pattern = node.child_by_field_name(field)
                 if pattern:
@@ -132,8 +129,6 @@ def _script_writes(root, source: bytes, owners: dict, bindings: dict) -> set[str
     while stack:
         node, bound = stack.pop()
         kind = node.type
-        if kind in _JS_SCOPE_BOUNDARY:
-            continue
         if kind == "import_statement":
             named = _js_named_specifiers(node, source, "import_specifier")
             written.update(alias for _, alias in named)
@@ -271,7 +266,7 @@ def _script_facts(result: dict) -> tuple[dict, list[dict], list]:
             owners[definition] = None if statement.has_error else owner
 
     aliases = {item["alias"] for item in imports if is_script_import(item)}
-    bindings = js_bindings(root, source, include_bodies=bool(aliases))
+    bindings = js_bindings(root, source)
     overwritten = _script_writes(root, source, owners, bindings)
     visible = {name: owners[node] for name, node in locals_by_name.items()
                if name not in overwritten and owners[node]}

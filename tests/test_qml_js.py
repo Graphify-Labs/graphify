@@ -277,6 +277,12 @@ def test_public_extract_does_not_attribute_calls_to_a_duplicate_owner(tmp_path):
     "for (draw of values) {}",
     "({ draw } = data);",
     "draw++;",
+    "function reset() { draw = other; }",
+    "function reset() { if (ok) { draw = other; } }",
+    "var reset = () => { ({ draw } = data); };",
+    "class Reset { run() { draw++; } }",
+    "class Reset { static { var draw; } run() { draw = other; } }",
+    "function reset(o) { for (draw.k in o) { draw = other; } }",
 ])
 def test_overwritten_script_function_is_not_callable_or_a_callback(tmp_path, replacement):
     view = _write(tmp_path, "View.qml", """
@@ -296,6 +302,27 @@ def test_overwritten_script_function_is_not_callable_or_a_callback(tmp_path, rep
     links = _public_links(tmp_path, view, script)
     assert [e for e in links if e[1] != "imports_from"] == [
         ("View", "calls", "tools.js", "keep()", "L3"),
+    ]
+
+
+def test_writes_to_function_locals_keep_the_script_function(tmp_path):
+    view = _write(tmp_path, "View.qml", """
+        import "tools.js" as Tools
+        Item { onClicked: Tools.draw() }
+    """)
+    script = _write(tmp_path, "tools.js", """
+        function draw() {}
+        function param(draw) { draw = 1; }
+        function hoisted() { draw = 1; var draw; }
+        function inner() { function draw() {} draw = 2; }
+        var arrow = draw => { draw++; };
+        var named = function draw() { draw = 3; };
+        function block() { if (ok) { let draw; draw = 4; } }
+        function caught() { try {} catch (draw) { draw = 5; } }
+    """)
+    links = _public_links(tmp_path, view, script)
+    assert [e for e in links if e[1] != "imports_from"] == [
+        ("View", "calls", "tools.js", "draw()", "L2"),
     ]
 
 
