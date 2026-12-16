@@ -8,6 +8,14 @@ from typing import Any
 from graphify.extractors.base import _file_stem, _make_id, _read_source_bytes, _read_text
 
 
+_PS_SCOPE_PREFIX = re.compile(r"^(?:global|local|script|private):", re.IGNORECASE)
+
+
+def _strip_scope(name: str) -> str:
+    """Drop a function scope modifier: `script:Foo` is callable as `Foo`."""
+    return _PS_SCOPE_PREFIX.sub("", name, count=1)
+
+
 def extract_powershell(path: Path) -> dict:
     """Extract functions, classes, methods, and using statements from a .ps1 file."""
     try:
@@ -120,7 +128,7 @@ def extract_powershell(path: Path) -> dict:
         if t == "function_statement":
             name_node = next((c for c in node.children if c.type == "function_name"), None)
             if name_node:
-                func_name = _read_text(name_node, source)
+                func_name = _strip_scope(_read_text(name_node, source))
                 line = node.start_point[0] + 1
                 func_nid = _make_id(stem, func_name)
                 add_node(func_nid, f"{func_name}()", line)
@@ -364,7 +372,7 @@ def extract_powershell(path: Path) -> dict:
         if node.type == "command":
             cmd_name_node = next((c for c in node.children if c.type == "command_name"), None)
             if cmd_name_node:
-                cmd_text = _read_text(cmd_name_node, source)
+                cmd_text = _strip_scope(_read_text(cmd_name_node, source))
                 if cmd_text.lower() not in _PS_SKIP:
                     tgt_nid = label_to_nid.get(cmd_text.lower())
                     if tgt_nid and tgt_nid != caller_nid:
