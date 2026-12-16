@@ -12,7 +12,7 @@ import textwrap
 import functools
 from bisect import bisect_right
 from collections import Counter
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace as _dataclass_replace
 from pathlib import Path, PurePath
 from typing import Any, Callable, Iterable
 
@@ -4954,6 +4954,24 @@ def extract_php(path: Path) -> dict:
 def extract_lua(path: Path) -> dict:
     """Extract functions, methods, require() imports, and calls from a .lua file."""
     return _extract_generic(path, _LUA_CONFIG)
+
+
+# Luau (Roblox) is Lua plus type annotations, casts (`::`), generics, `type`
+# aliases, compound assignment and `continue`. tree-sitter-lua reads those as
+# syntax errors, so a typed file loses whatever falls inside the broken spans
+# (a generic `function f<T>()` disappears entirely). tree-sitter-luau is built
+# on tree-sitter-lua's grammar and keeps its node names, so the Lua config
+# applies unchanged; only the grammar differs. It is an optional extra
+# (`graphifyy[luau]`): without it, .luau files keep the Lua grammar.
+_LUAU_CONFIG = _dataclass_replace(_LUA_CONFIG, ts_module="tree_sitter_luau")
+
+
+def extract_luau(path: Path) -> dict:
+    """Extract a .luau file with tree-sitter-luau, or tree-sitter-lua when it is absent."""
+    parser, parser_error = _get_parser(_LUAU_CONFIG.ts_module, _LUAU_CONFIG.ts_language_fn)
+    if parser is None or parser_error is not None:
+        return _extract_generic(path, _LUA_CONFIG)
+    return _extract_generic(path, _LUAU_CONFIG)
 
 
 # tree-sitter-swift 0.7.4 (the newest pin under ``>=0.7,<0.9``) reads a
@@ -12564,7 +12582,7 @@ _DISPATCH: dict[str, Any] = {
     ".php": extract_php,
     ".swift": extract_swift,
     ".lua": extract_lua,
-    ".luau": extract_lua,
+    ".luau": extract_luau,
     ".toc": extract_lua,
     ".zig": extract_zig,
     ".ps1": extract_powershell,
