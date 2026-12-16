@@ -11,6 +11,10 @@ from graphify.ids import DeclIdRegistry
 
 
 _PACKAGES = {"PySide2", "PySide6", "PyQt5", "PyQt6"}
+_ROOT_CONTEXT_TYPES = {
+    "QQmlEngine": "QtQml", "QQmlApplicationEngine": "QtQml",
+    "QQuickView": "QtQuick", "QQuickWidget": "QtQuickWidgets",
+}
 _MEMBERS = {"Signal": "signal", "pyqtSignal": "signal", "Slot": "slot",
             "pyqtSlot": "slot", "Property": "property", "pyqtProperty": "property"}
 _REGISTRATIONS = {
@@ -33,6 +37,17 @@ def _path(expr):
         parts.append(expr.attr)
         expr = expr.value
     return ".".join([expr.id, *reversed(parts)]) if isinstance(expr, ast.Name) else ""
+
+
+def _qt_symbol(path):
+    parts = path.split(".")
+    if len(parts) != 3 or parts[0] not in _PACKAGES:
+        return ""
+    package, module, name = parts
+    expected = "QtCore" if name in _MEMBERS else _ROOT_CONTEXT_TYPES.get(name, "QtQml")
+    if module == expected or (module == "Qt" and package.startswith("PyQt")):
+        return name
+    return ""
 
 
 def _argument(call, index, *names):
@@ -96,7 +111,8 @@ def _writes(node):
             if not any(_path(d) == f"{item.name}.setter" for d in item.decorator_list):
                 writes[item.name] += 1
         elif isinstance(item, (ast.Name, ast.Attribute)) and not isinstance(item.ctx, ast.Load):
-            writes[_path(item)] += 1
+            if path := _path(item):
+                writes[path] += 1
         elif isinstance(item, (ast.Import, ast.ImportFrom)):
             imports.update(_imports(item))
         elif isinstance(item, (ast.Global, ast.Nonlocal)):
@@ -122,6 +138,15 @@ class _Scope:
             self.instances = {k: v for k, v in outer.instances.items()
                               if k.partition(".")[0] not in self.writes and k not in self.writes}
             self.callbacks = {k: v for k, v in outer.callbacks.items() if k not in self.writes}
+            if isinstance(node, _FUNCTIONS):
+                args = node.args
+                for arg in (*args.posonlyargs, *args.args, *args.kwonlyargs):
+                    if arg.annotation is None or self.writes[arg.arg] != 1:
+                        continue
+                    annotation = outer.name(arg.annotation)
+                    symbol = _qt_symbol(annotation)
+                    if symbol == "QQmlContext" or symbol in _ROOT_CONTEXT_TYPES:
+                        self.instances[arg.arg] = annotation
 
     def branch(self):
         child = copy(self)
@@ -138,17 +163,17 @@ class _Scope:
         return self.names[head] + dot + tail
 
     def qt(self, expr):
-        path = self.name(expr.func if isinstance(expr, ast.Call) else expr).split(".")
-        if len(path) != 3 or path[0] not in _PACKAGES:
-            return ""
-        package, module, name = path
-        expected = "QtCore" if name in _MEMBERS else "QtQml"
-        if module == expected or (module == "Qt" and package.startswith("PyQt")):
-            return name
-        return ""
+        return _qt_symbol(self.name(expr.func if isinstance(expr, ast.Call) else expr))
 
     def instance(self, expr):
         if isinstance(expr, ast.Call):
+            if isinstance(expr.func, ast.Attribute) and expr.func.attr == "rootContext":
+                if expr.args or expr.keywords or _path(expr.func) in self.writes:
+                    return ""
+                host = self.instance(expr.func.value)
+                if _qt_symbol(host) in _ROOT_CONTEXT_TYPES:
+                    return host.partition(".")[0] + ".QtQml.QQmlContext"
+                return ""
             return self.name(expr.func)
         return self.instances.get(_path(expr), "")
 
@@ -286,10 +311,7 @@ def _registration(call, api, scope):
 def _context_property(call, scope):
     if len(call.args) + len(call.keywords) != 2:
         return None
-    if not any(path.partition(".")[0] in _PACKAGES for path in scope.names.values()):
-        return None
-    receiver = scope.instance(call.func.value)
-    if receiver and not receiver.endswith((".QQmlContext", ".rootContext")):
+    if _path(call.func) in scope.writes or _qt_symbol(scope.instance(call.func.value)) != "QQmlContext":
         return None
     alias = _literal(_argument(call, 0, "name"))
     if alias:

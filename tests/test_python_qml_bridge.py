@@ -115,8 +115,11 @@ type_id = qmlRegisterType(Backend, "Demo", 1, 0, "Controller")
 def test_ambiguous_context_is_not_resolved(tmp_path):
     py = tmp_path / "app.py"
     py.write_text("""from PySide6.QtCore import QObject
+from PySide6.QtQml import QQmlEngine
 class First(QObject): pass
 class Second(QObject): pass
+one = QQmlEngine().rootContext()
+two = QQmlEngine().rootContext()
 one.setContextProperty("backend", First())
 two.setContextProperty("backend", Second())
 """)
@@ -167,7 +170,9 @@ class Picker(QObject):
 def test_qt_registrations_inside_scoped_blocks(tmp_path, header, tail):
     py = tmp_path / "setup.py"
     py.write_text(f"""from PySide6.QtCore import QObject
+from PySide6.QtQml import QQmlApplicationEngine
 class Service(QObject): pass
+engine = QQmlApplicationEngine()
 {header}
     from PySide6.QtQml import qmlRegisterType as register
     instance = Service()
@@ -278,13 +283,14 @@ class Service(QObject):
     other.parent.mkdir()
     other.write_text("class Service: pass\n")
     result = _bridge(tmp_path, """from PyQt5.QtCore import QObject, pyqtSlot
+from PyQt5.QtQml import QQmlContext
 from .model import Service as Backend
 class Window(QObject):
     def __init__(self):
         self.model: Backend = Backend()
     @pyqtSlot()
     def show(self): pass
-    def expose(self, ctx):
+    def expose(self, ctx: QQmlContext):
         ctx.setContextProperty(name="win", value=self)
         ctx.setContextProperty("service", self.model)
         local = self.model
@@ -306,6 +312,8 @@ class Window(QObject):
 @needs_qml
 def test_scoped_classes_keep_their_own_members_and_qml_names(tmp_path):
     result = _bridge(tmp_path, """from PySide6.QtCore import QObject, Signal, Slot
+from PySide6.QtQml import QQmlEngine
+ctx = QQmlEngine().rootContext()
 class Backend(QObject):
     @Slot()
     def run(self): pass
@@ -333,7 +341,7 @@ ctx.setContextProperty("right", Right.Backend())
 @needs_qml
 def test_uncertain_and_shadowed_bindings_do_not_create_links(tmp_path):
     result = _bridge(tmp_path, """from PySide2.QtCore import QObject, Signal, Slot
-from PySide2.QtQml import qmlRegisterType as register
+from PySide2.QtQml import QQmlContext, qmlRegisterType as register
 class Service(QObject):
     Signal = fake
     changed = Signal()
@@ -343,9 +351,9 @@ class Service(QObject):
     def second(self): pass
 def unrelated(register):
     register(Service, "Demo", 1, 0, "Shadow")
-def wire(ctx, Service):
+def wire(ctx: QQmlContext, Service):
     ctx.setContextProperty("param", Service())
-def setup(ctx):
+def setup(ctx: QQmlContext):
     item = Service()
     if replace:
         item = other()
@@ -378,12 +386,13 @@ def test_duplicate_module_and_reassigned_field_are_not_proof_of_a_type(tmp_path)
     first.write_text("class Service: pass\n")
     second.write_text("class Other: pass\n")
     result = _bridge(tmp_path, """from PySide6.QtCore import QObject
+from PySide6.QtQml import QQmlContext
 from model import Service
 class Controller(QObject): pass
 class Window(QObject):
     def __init__(self):
         self.instance = Controller()
-    def expose(self, ctx):
+    def expose(self, ctx: QQmlContext):
         ctx.setContextProperty("ambiguous", Service())
         ctx.setContextProperty("replaced", self.instance)
     def replace(self, value):
@@ -399,9 +408,10 @@ class NotQt:
     def setContextProperty(self, name, value): pass
 class Missing:
     class Backend: pass
-def expose(ctx):
-    from PyQt6.QtQml import QQmlContext
+def expose():
+    from PyQt6.QtQml import QQmlEngine
     from Missing import Backend
+    ctx = QQmlEngine().rootContext()
     ctx.setContextProperty("actual", Service())
     ctx.setContextProperty("external", Backend())
     NotQt().setContextProperty("fake", Service())
@@ -414,6 +424,67 @@ ctx.setContextProperty("outside", Service())
 """)
     assert _links(result, "qml_context") == {("valid", "references", "Service")}
     assert sum(e.get("context") == "qml_context" for e in result["edges"]) == 1
+
+
+@needs_qml
+def test_only_proven_qt_contexts_expose_objects_to_qml(tmp_path):
+    result = _bridge(tmp_path, """from PySide6 import QtQml as Q
+from other import QQmlContext as Lookalike
+class Backend: pass
+def expose(unknown, typed: Q.QQmlContext, engine: Q.QQmlEngine):
+    unknown.setContextProperty("fake", Backend())
+    unknown.rootContext().setContextProperty("unproven", Backend())
+    Lookalike().setContextProperty("wrongPackage", Backend())
+    typed.setContextProperty("direct", Backend())
+    ctx = engine.rootContext()
+    alias = ctx
+    alias.setContextProperty("indirect", Backend())
+    Q.QQmlContext(engine).setContextProperty("constructed", Backend())
+    engine.setContextProperty("notContext", Backend())
+    reassigned = Q.QQmlContext(engine)
+    reassigned = unknown
+    reassigned.setContextProperty("rebound", Backend())
+""", """
+    Item { id: a; visible: fake.ready }
+    Item { id: b; visible: unproven.ready }
+    Item { id: c; visible: wrongPackage.ready }
+    Item { id: d; visible: direct.ready }
+    Item { id: e; visible: indirect.ready }
+    Item { id: f; visible: constructed.ready }
+    Item { id: g; visible: notContext.ready }
+    Item { id: h; visible: rebound.ready }
+""")
+    assert _links(result, "qml_context") == {
+        (src, "references", "Backend") for src in ("d", "e", "f")
+    }
+
+
+def test_untyped_receiver_does_not_register_a_unique_class(tmp_path):
+    py = tmp_path / "app.py"
+    py.write_text("""from PyQt6.QtQml import QQmlContext
+class Service: pass
+def expose(ctx):
+    ctx.setContextProperty("anything", Service())
+""")
+    assert not extract_python(py).get("python_qml_bindings")
+
+
+@pytest.mark.parametrize("module,host", [
+    ("QtQml", "QQmlEngine"), ("QtQml", "QQmlApplicationEngine"),
+    ("QtQuick", "QQuickView"), ("QtQuickWidgets", "QQuickWidget"),
+])
+def test_known_root_context_survives_unrelated_attribute_writes(tmp_path, module, host):
+    py = tmp_path / "app.py"
+    py.write_text(f"""from PySide6.{module} import {host} as Host
+from model import Backend
+def setup():
+    host = Host()
+    settings().flag = True
+    host.rootContext().setContextProperty("service", Backend())
+""")
+    assert extract_python(py).get("python_qml_bindings") == [
+        ("context", "service", "model.Backend", "", "")
+    ]
 
 
 def test_qt_property_accessors_only_reference_declared_members(tmp_path):

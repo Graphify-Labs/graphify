@@ -57,10 +57,12 @@ def test_resolved_python_slot_survives_cross_language_filter(tmp_path):
     pytest.importorskip("tree_sitter_qmljs")
     py = tmp_path / "app.py"
     py.write_text("""from PySide6.QtCore import QObject, Slot
+from PySide6.QtQml import QQmlApplicationEngine
 class Service(QObject):
     @Slot()
     def reset(self): pass
-ctx.setContextProperty("service", Service())
+engine = QQmlApplicationEngine()
+engine.rootContext().setContextProperty("service", Service())
 """)
     view = tmp_path / "View.qml"
     view.write_text("Item { onClicked: service.reset() }")
