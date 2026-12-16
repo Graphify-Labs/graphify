@@ -1064,31 +1064,74 @@ def _java_in_anonymous_class(member_node) -> bool:
 
 
 def _java_bound_names(method_node, source: bytes) -> set[str]:
-    """Every name a Java method binds itself, typed or not: parameters, locals
-    (`var` too), lambda, catch, for-each, resource and pattern variables.
+    """Every name a Java method binds for its whole body, typed or not:
+    parameters, locals (`var` too), catch, for-each, resource and pattern
+    variables.
 
     A receiver outside this set and the class's own fields can only be a field
     the class inherits (or one of an enclosing class), never a local. A method
     or constructor of an anonymous or local class declared inside is walked as
-    a scope of its own: its parameters and locals are not in scope here."""
+    a scope of its own: its parameters and locals are not in scope here. A
+    lambda's parameters and a nested type body's fields are in scope only
+    inside that lambda or body; walk_calls adds them there
+    (`_java_subtree_names`)."""
     names: set[str] = set()
     stack = list(_java_scope_parts(method_node))
     while stack:
         node = stack.pop()
         if node is None or node.type in _JAVA_WALK_BOUNDARIES:
             continue
-        if node.type in _JAVA_NAMED_BINDINGS:
-            name_node = node.child_by_field_name("name")
-            if name_node is not None and name_node.type == "identifier":
-                names.add(_read_text(name_node, source))
-        elif node.type in _JAVA_LISTED_BINDINGS:
-            names.update(_read_text(c, source) for c in node.children if c.type == "identifier")
-        elif node.type == "lambda_expression":
-            params = node.child_by_field_name("parameters")
-            if params is not None and params.type == "identifier":
-                names.add(_read_text(params, source))
+        if node.type == "lambda_expression":
+            stack.append(node.child_by_field_name("body"))
+            continue
+        if node.type in ("field_declaration", "constant_declaration"):
+            stack.extend(declarator.child_by_field_name("value")
+                         for declarator in node.children_by_field_name("declarator"))
+            continue
+        names.update(_java_binding_names_at(node, source))
         stack.extend(node.children)
     return names
+
+
+def _java_binding_names_at(node, source: bytes) -> list[str]:
+    """The names one Java node itself binds (not its descendants)."""
+    if node.type in _JAVA_NAMED_BINDINGS:
+        name_node = node.child_by_field_name("name")
+        if name_node is not None and name_node.type == "identifier":
+            return [_read_text(name_node, source)]
+    elif node.type in _JAVA_LISTED_BINDINGS:
+        return [_read_text(c, source) for c in node.children if c.type == "identifier"]
+    return []
+
+
+# The bodies whose members a nested type declares: an anonymous or local
+# class, record, enum or interface walked in place keeps its fields here.
+_JAVA_TYPE_BODIES = frozenset({
+    "class_body", "interface_body", "enum_body_declarations", "annotation_type_body",
+})
+
+
+def _java_subtree_names(node, source: bytes) -> frozenset[str]:
+    """Names in scope only inside ``node``: a lambda's parameters, or the
+    fields of a type body (an anonymous or local type walked in place)."""
+    if node.type == "lambda_expression":
+        params = node.child_by_field_name("parameters")
+        if params is None:
+            return frozenset()
+        if params.type == "identifier":
+            return frozenset({_read_text(params, source)})
+        found: set[str] = set()
+        stack = [params]
+        while stack:
+            current = stack.pop()
+            found.update(_java_binding_names_at(current, source))
+            stack.extend(current.children)
+        return frozenset(found)
+    if node.type in _JAVA_TYPE_BODIES:
+        return frozenset(name for member in node.children
+                         if member.type in ("field_declaration", "constant_declaration")
+                         for name in _java_declarator_names(member, source))
+    return frozenset()
 
 
 def _java_lambda_parameters(
@@ -15575,6 +15618,14 @@ def _extract_generic(
                 _js_collect_pattern_idents(left, source, loop_locals)
                 if loop_locals:
                     extra_locals = extra_locals | frozenset(loop_locals)
+
+        # Java: a lambda's parameters and a nested class body's fields are in
+        # scope only inside it, so they shadow a field for that subtree alone.
+        if config.ts_module == "tree_sitter_java" and (
+                node.type == "lambda_expression" or node.type in _JAVA_TYPE_BODIES):
+            subtree_names = _java_subtree_names(node, source)
+            if subtree_names:
+                extra_locals = extra_locals | subtree_names
 
         for child in node.children:
             walk_calls(child, caller_nid, receiver_types, extra_locals)

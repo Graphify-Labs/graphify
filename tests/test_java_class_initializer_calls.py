@@ -218,3 +218,45 @@ def test_a_compact_constructor_walked_in_place_keeps_its_locals(tmp_path, scope)
     calls = _calls(tmp_path, {"Base.java": _BASE, "A.java": (
         "package p;\npublic class A extends Base {\n" + scope + "}\n")})
     assert all(tgt != "Helper.java:.run()" for _, tgt in _pairs(calls)), calls
+
+
+_USE = ("  static int use(Object o, int v) { return v; }\n"
+        "  static int use(java.util.function.IntUnaryOperator f, int v) { return v; }\n")
+
+
+@pytest.mark.parametrize("scope", [
+    # A field of a nested anonymous class is in scope only in its body.
+    "  int g = use(new Object() { Other inh = new Other(); }, inh.make());\n",
+    "  int m() { return use(new Object() { Other inh = new Other(); }, inh.make()); }\n",
+    # A lambda parameter is in scope only in its lambda.
+    "  int g = use(inh -> inh, inh.make());\n",
+    "  int m() { return use(inh -> inh, inh.make()); }\n",
+])
+def test_a_name_scoped_to_a_subtree_does_not_hide_an_inherited_field_outside_it(tmp_path, scope):
+    calls = _calls(tmp_path, {"Base.java": _BASE, "A.java": (
+        "package p;\npublic class A extends Base {\n" + _USE + scope + "}\n")})
+    assert any(tgt == "Helper.java:.make()" for _, tgt in _pairs(calls)), calls
+
+
+@pytest.mark.parametrize("scope", [
+    "  Object o = new Object() { Other inh = new Other(); { inh.run(); } };\n",
+    "  void m() { new Object() { Other inh = new Other(); { inh.run(); } }; }\n",
+    "  void m() { java.util.List.of(new Other()).forEach(inh -> inh.run()); }\n",
+    "  Runnable r = () -> java.util.List.of(new Other()).forEach(inh -> inh.run());\n",
+])
+def test_a_name_scoped_to_a_subtree_still_shadows_the_field_inside_it(tmp_path, scope):
+    calls = _calls(tmp_path, {"Base.java": _BASE, "A.java": (
+        "package p;\npublic class A extends Base {\n" + scope + "}\n")})
+    assert all(tgt != "Helper.java:.run()" for _, tgt in _pairs(calls)), calls
+
+
+@pytest.mark.parametrize("scope", [
+    "  void m() { enum L { A; Other inh = new Other(); int g = inh.run(); } }\n",
+    "  void m() { enum L { A; Other inh = new Other(); { inh.run(); } } }\n",
+    "  void m() { interface I { Other inh = new Other(); int g = inh.run(); } }\n",
+    "  static { interface I { Other inh = new Other(); int g = inh.run(); } }\n",
+])
+def test_a_local_enum_or_interface_field_still_shadows_the_inherited_field(tmp_path, scope):
+    calls = _calls(tmp_path, {"Base.java": _BASE, "A.java": (
+        "package p;\npublic class A extends Base {\n" + scope + "}\n")})
+    assert all(tgt != "Helper.java:.run()" for _, tgt in _pairs(calls)), calls
