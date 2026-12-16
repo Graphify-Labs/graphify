@@ -14,6 +14,7 @@ from graphify.extractors.base import _make_id, _read_source_text
 from graphify.rcfile import effective_suffix
 
 _URI = re.compile(r"[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*")
+_VERSION = re.compile(r"\d{1,5}(?:\.\d{1,5})?")  # Match qt_modules._version's bounds.
 _LITERAL = re.compile(r"(?!.*@\w+@)[\w./ +,#&@-]+")
 _EXPORT = re.compile(r"(?:(singleton)\s+)?([A-Z]\w*)\s+(?:(\d+\.\d+)\s+)?(\S+\.(?:qml|m?js))")
 _KINDS = {"QML_FILES": "qml", "RESOURCES": "resource", "SOURCES": "source", "HEADERS": "header"}
@@ -38,7 +39,7 @@ def _qmldir(text: str) -> list[dict]:
             group.update(uri=parts[1], line=line)
         elif match := _EXPORT.fullmatch(entry):
             singleton, name, version, path = match.groups()
-            if not _relative(path):
+            if not _relative(path) or (version and not _VERSION.fullmatch(version)):
                 continue
             item: dict = {"kind": "qml", "name": name, "path": path, "line": line}
             if singleton:
@@ -52,6 +53,13 @@ def _qmldir(text: str) -> list[dict]:
 _CMAKE_TOKEN = re.compile(
     r'\s+|#?\[(=*)\[|#[^\n]*|[()]|(?:[^\s#"()\\]|"(?:[^"\\]|\\.)*"|\\.)+', re.S
 )
+_TARGET_COMMANDS = {
+    "ecm_add_qml_module": "qml_module", "ecm_target_qml_sources": "qml_sources",
+    "add_library": "native_target", "add_executable": "native_target",
+}
+_MODULE_OPTIONS = {
+    "GENERATE_PLUGIN_SOURCE", "NO_PLUGIN", "STATIC", "SHARED", "IMPORTS", "DEPENDENCIES",
+}
 
 
 def _cmake_tokens(text: str):
@@ -64,11 +72,15 @@ def _cmake_tokens(text: str):
             stop = text.find(close, end)
             if stop < 0:
                 return
+            after = stop + len(close)
             if not token.startswith("#"):
-                # Use the quoted-token path so a literal ')' cannot close the command.
-                content, skipped = re.subn(r"^\r?\n", "", text[end:stop])
-                yield f'"{content}"', line + skipped
-            end = stop + len(close)
+                if after < len(text) and not text[after].isspace() and text[after] not in "()#":
+                    yield None, line
+                else:
+                    # Use the quoted-token path so a literal ')' cannot close the command.
+                    content, skipped = re.subn(r"^\r?\n", "", text[end:stop])
+                    yield f'"{content}"', line + skipped
+            end = after
         elif not token.isspace() and not token.startswith("#"):
             yield token, line
         line += text.count("\n", pos, end)
@@ -78,33 +90,53 @@ def _cmake_tokens(text: str):
 def _cmake_group(kind: str, line: int, args: list[tuple[str, int]]) -> dict | None:
     group: dict = {"kind": kind, "line": line, "files": []}
     module = kind == "qml_module"
-    fields = ({"URI": "uri", "VERSION": "version", "RESOURCE_PREFIX": "prefix"}
-              if module else {"PREFIX": "prefix", "BASE": "base"})
-    lists = ("QML_FILES", "RESOURCES", "SOURCES") if module else ("FILES",)
-    positional = not module and not any(word == "FILES" for word, _ in args)
-    section = "qrc" if positional else ""
-    for word, number in args[1:]:
+    section = ""
+    if module:
+        fields = {"URI": "uri", "VERSION": "version", "RESOURCE_PREFIX": "prefix"}
+        lists = ("QML_FILES", "RESOURCES", "SOURCES")
+    elif kind == "resources":
+        fields = {"PREFIX": "prefix", "BASE": "base"}
+        lists = ("FILES",)
+        if not any(word == "FILES" for word, _ in args):
+            section = "qrc"
+        elif args[0][0] in {"", "FILES", "PREFIX", "BASE", "OPTIONS"}:
+            return None
+        else:
+            args = args[1:]  # Resource name
+    else:
+        fields = {}
+        lists = ("SOURCES",)
+        if kind == "native_target":
+            section = "SOURCES"
+    for word, number in args:
         if word.count("$<") > word.count(">"):
             return None
         if section in fields:
             key = fields[section]
             if key in group or word in fields or word in lists:
                 return None
-            if key == "uri" and not _URI.fullmatch(word):
+            if key == "uri" and (word in _MODULE_OPTIONS or not _URI.fullmatch(word)):
                 return None
-            if key == "version" and not re.fullmatch(r"\d+(?:\.\d+)?", word):
+            if key == "version" and not _VERSION.fullmatch(word):
                 return None
             if _LITERAL.fullmatch(word) and (key != "base" or not word.startswith("/")):
                 group[key] = word
+            elif kind == "resources":
+                return None
             section = ""
-        elif re.fullmatch(r"[A-Z][A-Z0-9_]*", word):
+        elif kind != "native_target" and re.fullmatch(r"[A-Z][A-Z0-9_]*", word):
             section = word
         elif (section in lists or section == "qrc") and "$<" not in word:
+            file_kind = "qml" if kind == "qml_sources" else _KINDS.get(section, "resource")
             for path in word.split(";"):
+                if path.count("{") != path.count("}"):
+                    return None
+                if file_kind == "qml" and not path.lower().endswith((".qml", ".js", ".mjs")):
+                    continue
+                if kind == "native_target" and not path.lower().endswith((".cpp", ".cc", ".cxx", ".hpp", ".h")):
+                    continue
                 if _relative(path) and (section != "qrc" or path.lower().endswith(".qrc")):
-                    group["files"].append({
-                        "kind": _KINDS.get(section, "resource"), "path": path, "line": number,
-                    })
+                    group["files"].append({"kind": file_kind, "path": path, "line": number})
     if section in fields or (module and "uri" not in group):
         return None
     return group if module or group["files"] else None
@@ -112,61 +144,103 @@ def _cmake_group(kind: str, line: int, args: list[tuple[str, int]]) -> dict | No
 
 def _cmake(text: str) -> list[dict]:
     groups = []
+    modules: dict[str, dict | None] = {}
+    native: dict[str, dict | None] = {}
+    ecm = set()
+    additions = []
     tokens = _cmake_tokens(text)
     for command, line in tokens:
-        if next(tokens, ("", 0))[0] != "(":
+        if not command or next(tokens, ("", 0))[0] != "(":
             break
-        qt = re.fullmatch(r"qt[56]?_add_(qml_module|resources)", command.lower())
+        command = command.lower()
+        qt = re.fullmatch(r"qt[56]?_add_(qml_module|resources)", command)
+        kind = qt[1] if qt else _TARGET_COMMANDS.get(command)
         depth, args = 1, []
         for token, number in tokens:
             if token == "(":
                 depth += 1
-                qt = None
+                kind = None
             elif token == ")":
                 depth -= 1
                 if depth == 0:
-                    if qt and (group := _cmake_group(qt[1], line, args)):
-                        groups.append(group)
                     break
-            elif qt:
+            elif token is None:
+                kind = None
+            elif kind:
                 if token.startswith('"') and token.endswith('"'):
                     token = token[1:-1]
                 args.append((token, number))
+        if depth or not kind or not args or not args[0][0].strip():
+            continue
+        target = args[0][0]
+        if command in _TARGET_COMMANDS and not re.fullmatch(r"[A-Za-z0-9_.+-]+", target):
+            continue
+        group = _cmake_group(kind, line, args[1:])
+        if kind == "native_target":
+            native[target] = group if target not in native else None
+            continue
+        if kind == "qml_module":
+            modules[target] = group if target not in modules else None
+            if command == "ecm_add_qml_module":
+                ecm.add(target)
+        if group and kind == "qml_sources":
+            if target in ecm:
+                additions.append((target, group["files"]))
+        elif group:
+            groups.append(group)
+
+    # A later declaration can make even an earlier source list ambiguous.
+    for target, module in modules.items():
+        sources = native.get(target)
+        if module and sources and sources["line"] < module["line"]:
+            module["files"][:0] = sources["files"]
+    for target, files in additions:
+        if owner := modules[target]:
+            owner["files"].extend(files)
     return groups
 
 
 def _qmake(text: str) -> list[dict]:
     groups = []
-    continued = False
+    group: dict | None = None
     for line, raw in enumerate(text.splitlines(), 1):
-        if not continued:
-            assignment = re.match(r"\s*(QML_FILES|RESOURCES|SOURCES|HEADERS)\s*[+*]?=(?!=)", raw)
-            start, depth, files = line, 0, []
-            if assignment:
-                raw = raw[assignment.end():]
-        lexer = shlex.shlex(raw, posix=True)
+        raw = raw.strip()
+        if assignment := re.match(r"((?:[^#=]*:\s*)?[\w.-]+)\s*([+*~-]?=+)", raw):
+            if group and group["files"]:
+                groups.append(group)
+            name, op = assignment.groups()
+            kind = _KINDS.get(name) if op in {"=", "+=", "*="} else None
+            group = {"kind": "qmake", "line": line, "files": []} if kind else None
+            depth, bad_quote = 0, False
+            raw = raw[assignment.end():]
+        if not group:
+            continue
+        continued = raw.endswith("\\")
+        lexer = shlex.shlex(raw.removesuffix("\\"), posix=True)
         lexer.whitespace_split = True
         lexer.escape = ""
+        unquoted_hashes = raw.count("#")
+        initial_depth = depth
         try:
-            words = list(lexer)
+            for word in lexer:
+                unquoted_hashes -= word.count("#")
+                if not depth and _relative(word) and "." in word.rsplit("/", 1)[-1]:
+                    group["files"].append({"kind": kind, "path": word, "line": line})
+                depth += word.count("(") - word.count(")")
         except ValueError:
-            words, depth = [], 0
-        continued = bool(words and words[-1].endswith("\\"))
-        if not assignment:
-            continue
-        if continued:
-            words[-1] = words[-1][:-1]
-        for word in words:
-            if not depth and _relative(word) and "." in word.rsplit("/", 1)[-1]:
-                files.append({"kind": _KINDS[assignment[1]], "path": word, "line": line})
-            depth += word.count("(") - word.count(")")
-        if not continued and not depth and files:
-            groups.append({"kind": "qmake", "line": start, "files": files})
+            bad_quote = True
+            # The unfinished token can contain an opening call before the bad quote.
+            if prefix := re.match(r"""(?:[^"']++|"[^"]*"|'[^']*')*""", raw):
+                depth = initial_depth + prefix[0].count("(") - prefix[0].count(")")
+        if not continued or unquoted_hashes:
+            if group["files"] and (not depth or bad_quote):
+                groups.append(group)
+            group = None
     return groups
 
 
 def _qrc(text: str) -> list[dict]:
-    parser = expat.ParserCreate()
+    parser = expat.ParserCreate(namespace_separator=" ")
     groups: list[dict] = []
     files: list[dict] = []
     stack: list[str] = []

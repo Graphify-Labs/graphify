@@ -75,6 +75,79 @@ def test_cmake_groups_files_by_literal_module_without_evaluating_lists(tmp_path,
     ]
 
 
+def test_ecm_modules_keep_explicit_qml_files_and_target_sources_together(tmp_path):
+    result = _extract(tmp_path / "CMakeLists.txt", """
+        set(kclock_SRCS alarm.cpp)
+        add_executable(kclock main.cpp ${kclock_SRCS})
+        ecm_add_qml_module(kclock URI org.kde.kclock QML_FILES
+            qml/Main.qml qml/time/TimePage.qml
+        )
+        add_library(kalklib STATIC historymanager.cpp)
+        ecm_add_qml_module(kalklib
+            URI "org.kde.kalk"
+            GENERATE_PLUGIN_SOURCE
+        )
+        ecm_target_qml_sources(kalklib SOURCES
+            qml/NumberPad.qml ${generated} # Disabled.qml
+        )
+        ECM_TARGET_QML_SOURCES(kalklib SOURCES [[qml/About Page.qml]])
+        target_sources(kalklib PRIVATE Other.qml)
+        ecm_target_qml_sources(unrelated SOURCES Hidden.qml)
+    """)
+    assert result["qt_metadata"] == [
+        {"kind": "qml_module", "uri": "org.kde.kclock", "line": 3, "files": [
+            {"kind": "source", "path": "main.cpp", "line": 2},
+            {"kind": "qml", "path": "qml/Main.qml", "line": 4},
+            {"kind": "qml", "path": "qml/time/TimePage.qml", "line": 4},
+        ]},
+        {"kind": "qml_module", "uri": "org.kde.kalk", "line": 7, "files": [
+            {"kind": "source", "path": "historymanager.cpp", "line": 6},
+            {"kind": "qml", "path": "qml/NumberPad.qml", "line": 12},
+            {"kind": "qml", "path": "qml/About Page.qml", "line": 14},
+        ]},
+    ]
+
+
+def test_cmake_native_sources_ignore_ambiguous_or_dynamic_target_membership(tmp_path):
+    result = _extract(tmp_path / "CMakeLists.txt", """
+        add_library(shared src/Left.cpp)
+        add_library(shared src/Right.cpp)
+        qt_add_qml_module(shared URI Shared)
+        add_library(${name} STATIC src/Unclear.cpp)
+        qt_add_qml_module(${name} URI Variable)
+        add_library(demo STATIC $<IF:$<BOOL:1>, Fake.h ,Other.h>)
+        qt_add_qml_module(demo URI Demo)
+    """)
+    assert [(g["uri"], g["files"]) for g in result["qt_metadata"]] == [
+        ("Shared", []), ("Variable", []), ("Demo", []),
+    ]
+
+
+def test_ecm_sources_require_one_prior_literal_ecm_module_for_that_target(tmp_path):
+    result = _extract(tmp_path / "views.cmake", """
+        ecm_target_qml_sources(only SOURCES Early.qml)
+        ecm_add_qml_module(only URI Single)
+        ecm_add_qml_module(shared URI First)
+        ecm_target_qml_sources(shared SOURCES Ambiguous.qml)
+        ecm_add_qml_module(shared URI Second)
+        ecm_target_qml_sources(shared SOURCES StillAmbiguous.qml)
+        ecm_add_qml_module(${target} URI Unknown)
+        ecm_target_qml_sources(${target} SOURCES Dynamic.qml)
+        ecm_add_qml_module(missing URI ${uri})
+        ecm_target_qml_sources(missing SOURCES NoUri.qml)
+        qt_add_qml_module(native URI Native)
+        ecm_target_qml_sources(native SOURCES NotEcm.qml)
+        ecm_target_qml_sources(only QML_FILES WrongKeyword.qml)
+        ecm_target_qml_sources(only SOURCES not-a-view.cpp)
+    """)
+    assert result["qt_metadata"] == [
+        {"kind": "qml_module", "uri": "Single", "line": 2, "files": []},
+        {"kind": "qml_module", "uri": "First", "line": 3, "files": []},
+        {"kind": "qml_module", "uri": "Second", "line": 5, "files": []},
+        {"kind": "qml_module", "uri": "Native", "line": 11, "files": []},
+    ]
+
+
 def test_cmake_resource_signatures_distinguish_qrc_inputs_from_target_files(tmp_path):
     result = _extract(tmp_path / "assets.cmake", """
         qt_add_resources(out app.qrc;extra.qrc ${generated} OPTIONS -name ignored.qrc)
@@ -208,6 +281,65 @@ def test_qmake_bad_quoted_expression_keeps_earlier_literal(tmp_path):
     ]
 
 
+def test_qmake_bad_quote_mid_continuation_keeps_complete_tokens_and_lines(tmp_path):
+    result = _extract(tmp_path / "demo.pro", r"""
+        SOURCES += first.cpp \
+            second.cpp "bad.cpp \
+            third.cpp # ignored.cpp \
+            stray.cpp
+    """)
+    assert result["qt_metadata"] == [
+        {"kind": "qmake", "line": 1, "files": [
+            {"kind": "source", "path": "first.cpp", "line": 1},
+            {"kind": "source", "path": "second.cpp", "line": 2},
+            {"kind": "source", "path": "third.cpp", "line": 3},
+        ]},
+    ]
+
+
+def test_qmake_bad_quote_does_not_expose_expression_arguments(tmp_path):
+    result = _extract(tmp_path / "shared.pri", r"""
+        SOURCES += first.cpp $$files( \
+            argument.cpp $$other("broken ) \
+            nested.cpp ) still_nested.cpp ) last.cpp
+    """)
+    assert result["qt_metadata"] == [
+        {"kind": "qmake", "line": 1, "files": [
+            {"kind": "source", "path": "first.cpp", "line": 1},
+            {"kind": "source", "path": "last.cpp", "line": 3},
+        ]},
+    ]
+
+
+def test_qmake_quote_recovery_stops_at_new_assignments_and_comments(tmp_path):
+    result = _extract(tmp_path / "demo.pro", r"""
+        SOURCES += "good file.cpp" partial.cpp"bad \
+        HEADERS += model.h "bad \
+        DISTFILES += ignore.h
+        RESOURCES += ui.qrc "broken # ignored.qrc \
+            stray.qrc
+        QML_FILES += Main.qml "bad \
+        contains(CONFIG, debug):HEADERS += ignored.h
+        SOURCES += "view#1.cpp" \
+            last.cpp \ # disabled.cpp \
+            stray.cpp
+    """)
+    assert result["qt_metadata"] == [
+        {"kind": "qmake", "line": 1,
+         "files": [{"kind": "source", "path": "good file.cpp", "line": 1}]},
+        {"kind": "qmake", "line": 2,
+         "files": [{"kind": "header", "path": "model.h", "line": 2}]},
+        {"kind": "qmake", "line": 4,
+         "files": [{"kind": "resource", "path": "ui.qrc", "line": 4}]},
+        {"kind": "qmake", "line": 6,
+         "files": [{"kind": "qml", "path": "Main.qml", "line": 6}]},
+        {"kind": "qmake", "line": 8, "files": [
+            {"kind": "source", "path": "view#1.cpp", "line": 8},
+            {"kind": "source", "path": "last.cpp", "line": 9},
+        ]},
+    ]
+
+
 def test_qrc_reads_only_direct_file_elements_and_keeps_alias_separate(tmp_path):
     path = tmp_path / "ui.qrc"
     text = """
@@ -238,9 +370,28 @@ def test_qrc_reads_only_direct_file_elements_and_keeps_alias_separate(tmp_path):
     assert _extract(path, text) == result
 
 
+def test_qrc_keeps_competing_aliases_but_not_nested_or_foreign_files(tmp_path):
+    result = _extract(tmp_path / "ui.qrc", """
+        <RCC><qresource prefix="/ui">
+          <file alias="Panel.qml">First.qml</file>
+          <file alias="Panel.qml">Second.qml</file>
+          <file>Other<nested/>.qml</file>
+          <file xmlns="urn:other">Foreign.qml</file>
+        </qresource></RCC>
+    """)
+    assert result["qt_metadata"] == [
+        {"kind": "qrc", "line": 1, "prefix": "/ui", "files": [
+            {"kind": "resource", "path": "First.qml", "alias": "Panel.qml", "line": 2},
+            {"kind": "resource", "path": "Second.qml", "alias": "Panel.qml", "line": 3},
+        ]},
+    ]
+
+
 @pytest.mark.parametrize(("name", "text"), [
     ("example.pro", 'QML_FILES += "$${dir}"Page.qml Real.qml'),
     ("example.cmake", 'qt_add_qml_module(app URI App QML_FILES views/"${name}".qml Real.qml)'),
+    ("example.cmake", "qt_add_resources(app res FILES [[${name}]]Fragment.qml)\n"
+                      "qt_add_resources(app other FILES Real.qml)"),
     ("example.qrc", '<RCC><qresource prefix="$generated"><file>Bad.qml</file></qresource>'
                     '<qresource prefix="/"><file>Real.qml</file></qresource></RCC>'),
 ])
@@ -251,8 +402,17 @@ def test_dynamic_fragments_do_not_turn_into_paths_or_hide_other_literals(tmp_pat
 
 @pytest.mark.parametrize(("name", "text"), [
     ("qmldir", "module A\nmodule B\nDuplicate A.qml"),
+    ("qmldir", "Bad 1.123456 Bad.qml"),
     ("broken.cmake", "qt_add_qml_module(app URI Invalid QML_FILES Invalid.qml"),
     ("example.cmake", "qt_add_qml_module(app URI ${module} QML_FILES Dynamic.qml)"),
+    ("example.cmake", "qt_add_qml_module(app URI Demo VERSION 123456.0 QML_FILES Bad.qml)"),
+    ("example.cmake", 'qt_add_qml_module("" URI NoTarget QML_FILES Bad.qml)'),
+    ("example.cmake", "qt_add_qml_module(app URI NO_PLUGIN QML_FILES Bad.qml)"),
+    ("example.cmake", "ecm_add_qml_module(app URI GENERATE_PLUGIN_SOURCE QML_FILES Bad.qml)"),
+    ("example.cmake", "qt_add_resources(app res PREFIX ${prefix} FILES Bad.qml)"),
+    ("example.cmake", "qt_add_resources(app res BASE ${root} FILES Bad.qml)"),
+    ("example.cmake", "qt_add_resources(app FILES MissingName.qml)"),
+    ("example.cmake", "qt_add_resources(app res FILES ${broken;Fake.qml;part})"),
     ("example.cmake", 'qt_add_resources(app res FILES "unterminated.qml)'),
     ("example.cmake", "qt_add_resources(app res FILES $<IF:$<BOOL:1>, Fake.qml ,Other.qml>)"),
     ("test.pro", "QML_FILES += /absolute.qml C:/drive.qml *.qml $$PWD/Test.qml"),
