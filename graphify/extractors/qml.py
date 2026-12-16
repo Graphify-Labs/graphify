@@ -30,10 +30,8 @@ from graphify.extractors.qml_js import is_js_call, is_script_import, js_bindings
 from graphify.ids import decl_salt
 
 # Common Qt Quick / Qt Quick Controls / Qt Quick Layouts built-in type names.
-# Instantiating one of these should never produce a cross-file stub node --
-# they aren't defined anywhere in the corpus, so the stub would just be an
-# inert (or, worse, an accidental god-) node. Anything NOT in this list is
-# treated as a possible custom, in-repo component.
+# Bare names can also be project components. Resolve those uses against the
+# admitted corpus without creating shared stubs for actual framework types.
 _QML_BUILTIN_TYPES: frozenset[str] = frozenset({
     # QtQuick basics
     "Item", "Rectangle", "Text", "TextInput", "TextEdit", "Image",
@@ -126,9 +124,8 @@ def extract_qml(path: Path) -> dict:
     str_path = str(path)
     component_label = path.stem
 
-    nodes: list[dict] = []
+    nodes: dict[str, dict] = {}
     edges: list[dict] = []
-    seen_ids: set[str] = set()
     seen_edge_keys: set[tuple] = set()
     id_table: dict[tuple[str, str], str] = {}
     methods: dict[tuple[str, str], str] = {}
@@ -145,9 +142,8 @@ def extract_qml(path: Path) -> dict:
     script_refs = []
 
     def add_node(nid: str, label: str, line: int, *, stub_kind: str | None = None) -> dict | None:
-        if nid in seen_ids:
+        if nid in nodes:
             return None
-        seen_ids.add(nid)
         node: dict = {
             "id": nid,
             "label": label,
@@ -158,7 +154,7 @@ def extract_qml(path: Path) -> dict:
         if stub_kind:
             node["_qml_stub"] = stub_kind
             node["origin_file"] = str_path
-        nodes.append(node)
+        nodes[nid] = node
         return node
 
     def add_edge(src: str, tgt: str, relation: str, line: int,
@@ -181,19 +177,21 @@ def extract_qml(path: Path) -> dict:
             edge["context"] = context
         edges.append(edge)
 
-    def ensure_type_stub(type_name: str, line: int) -> str | None:
-        """Sourceless stub for a possible cross-file custom-component reference.
-
-        Returns None for known Qt Quick builtins (they're never defined in the
-        corpus, so a stub would just be inert noise or an accidental god-node).
-        """
-        seg = _last_segment(type_name)
-        prefix = type_name.rpartition(".")[0]
-        if not seg or (seg in _QML_BUILTIN_TYPES and (not prefix or prefix in builtin_namespaces)):
-            return None
+    def add_type_use(owner: str, type_name: str, relation: str, line: int) -> None:
+        prefix, _, name = type_name.rpartition(".")
+        if not name:
+            return
+        if name in _QML_BUILTIN_TYPES:
+            if not prefix:
+                uses = nodes[owner].setdefault("_qml_builtin_uses", {})
+                uses.setdefault(name, (relation, line))
+                return
+            if prefix in builtin_namespaces:
+                return
         nid = _make_id("qml_type", type_name, decl_salt(type_name))
         add_node(nid, type_name, line, stub_kind="type")
-        return nid
+        if nid != owner:
+            add_edge(owner, nid, relation, line, context="type" if relation == "references" else None)
 
     file_nid = _make_id(str(path))
     add_node(file_nid, path.name, 1)
@@ -275,9 +273,7 @@ def extract_qml(path: Path) -> dict:
                 id_table.setdefault((component_root[parent_nid], id_value), nid)
         add_edge(parent_nid, nid, "contains", line)
 
-        stub = ensure_type_stub(type_name, line)
-        if stub is not None and stub != nid:
-            add_edge(nid, stub, "inherits" if is_root else "instantiates", line)
+        add_type_use(nid, type_name, "inherits" if is_root else "instantiates", line)
 
         if init is not None:
             walk_members(init, nid)
@@ -294,9 +290,7 @@ def extract_qml(path: Path) -> dict:
         add_node(nid, _last_segment(type_name), line)
         component_root[nid] = component_root[parent_nid]
         add_edge(parent_nid, nid, "contains", line)
-        stub = ensure_type_stub(type_name, line)
-        if stub is not None and stub != nid:
-            add_edge(nid, stub, "instantiates", line)
+        add_type_use(nid, type_name, "instantiates", line)
         init = node.child_by_field_name("initializer")
         if init is not None:
             walk_members(init, nid)
@@ -311,9 +305,7 @@ def extract_qml(path: Path) -> dict:
         text = _read_text(type_node, source)
         if not text or text in _QML_VALUE_TYPES:
             return
-        tgt = ensure_type_stub(text, line)
-        if tgt is not None and tgt != owner_nid:
-            add_edge(owner_nid, tgt, "references", line, context="type")
+        add_type_use(owner_nid, text, "references", line)
 
     def walk_members(init_node, owner_nid: str) -> None:
         for m in init_node.named_children:
@@ -569,14 +561,13 @@ def extract_qml(path: Path) -> dict:
         params = signal_params.get((owner_nid, handler), ())
         scan_expr(owner_nid, expr_node, ctx, frozenset(params))
 
-    valid_ids = seen_ids
     clean_edges = []
     for edge in edges:
         src, tgt = edge["source"], edge["target"]
-        if src in valid_ids and (tgt in valid_ids or edge["relation"] == "imports_from"):
+        if src in nodes and (tgt in nodes or edge["relation"] == "imports_from"):
             clean_edges.append(edge)
 
-    result = {"nodes": nodes, "edges": clean_edges, "raw_calls": raw_calls,
+    result = {"nodes": list(nodes.values()), "edges": clean_edges, "raw_calls": raw_calls,
               "qml_imports": qml_imports}
     if context_refs:
         result["qml_context_refs"] = context_refs

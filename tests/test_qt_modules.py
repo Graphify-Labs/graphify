@@ -79,6 +79,56 @@ def test_qmldir_resolves_by_namespace_and_version_not_basename(tmp_path):
         assert ("View.qml", "one/qmldir", "qmldir") in _links(result, "imports_from")
 
 
+def test_project_types_can_shadow_builtins_without_linking_real_qt_types(tmp_path):
+    root = tmp_path / "project"
+    _write(root, {
+        "Button.qml": "import QtQuick.Controls as Controls\nControls.Button {}",
+        "Settings.qml": "QtObject {}",
+        "other/Label.qml": "Text {}",
+        "Main.qml": """import QtQuick
+import QtQuick.Controls as Controls
+Settings {
+    property Button selected
+    Button { id: projectButton }
+    Controls.Button { id: qtButton }
+    Label { id: unrelated }
+}""",
+    })
+    for reverse in (False, True):
+        result = _extract(root, reverse)
+        assert _links(result, "instantiates") == {("projectButton", "Button.qml", "Button")}
+        assert _links(result, "inherits") == {("Main", "Settings.qml", "Settings")}
+        assert _links(result, "references") == {("selected", "Button.qml", "Button")}
+        assert not any(n.get("_qml_stub") == "type" for n in result["nodes"])
+
+
+def test_builtin_collision_uses_only_unambiguous_visible_exports(tmp_path):
+    root = tmp_path / "project"
+    _write(root, {
+        "one/qmldir": "module First\nIcon 1.0 FirstIcon.qml",
+        "one/FirstIcon.qml": "Item {}",
+        "two/qmldir": "module Second\nIcon 1.0 SecondIcon.qml",
+        "two/SecondIcon.qml": "Item {}",
+        "View.qml": "import First 1.0\nItem { Icon { id: visible } }",
+        "Other.qml": "import First 1.0\nimport Second 1.0\nItem { Icon { id: ambiguous } }",
+        "Screen.qml": "Item { component Label: Text {} Label { id: local } }",
+    })
+    result = _extract(root)
+    assert _links(result, "instantiates") == {
+        ("visible", "one/FirstIcon.qml", "FirstIcon"), ("local", "Screen.qml", "Label"),
+    }
+
+
+def test_cached_builtin_use_tracks_component_addition_and_removal(tmp_path):
+    root = tmp_path / "project"
+    _write(root, {"View.qml": "Item { Button { id: action } }"})
+    assert not _links(_extract(root), "instantiates")
+    _write(root, {"Button.qml": "Item {}"})
+    assert _links(_extract(root), "instantiates") == {("action", "Button.qml", "Button")}
+    (root / "Button.qml").unlink()
+    assert not _links(_extract(root), "instantiates")
+
+
 def test_cmake_module_and_qmldir_singleton(tmp_path):
     root = tmp_path / "project"
     _write(root, {

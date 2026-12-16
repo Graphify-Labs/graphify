@@ -227,6 +227,19 @@ def resolve_qt_modules(per_file, nodes, edges):
     if contexts or python_singletons:
         resolve_python_qt(per_file, nodes, edges, context_owner)
 
+    for path, result in qml.items():
+        for node in result["nodes"]:
+            for name, (relation, line) in node.pop("_qml_builtin_uses", {}).items():
+                target, _ = lookup(path, name)
+                if target not in real or target == node["id"]:
+                    continue
+                edge = dict(source=node["id"], target=target, relation=relation,
+                            source_file=node["source_file"], source_location=f"L{line}",
+                            confidence="EXTRACTED", weight=1.0)
+                if relation == "references":
+                    edge["context"] = "type"
+                edges.append(edge)
+
     replaced = set()
     for edge in edges:
         stub = stubs.get(edge["target"])
