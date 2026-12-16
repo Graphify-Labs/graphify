@@ -95,7 +95,7 @@ from graphify.extractors.markdown import extract_markdown, _MD_LINK_INDEX_CACHE 
 from graphify.extractors.ocaml import extract_ocaml  # noqa: F401
 from graphify.extractors.pascal_forms import extract_delphi_form, extract_lazarus_form  # noqa: F401
 from graphify.extractors.powershell import extract_powershell, extract_powershell_manifest  # noqa: F401
-from graphify.extractors.python_qt import extract_python_qt
+from graphify.extractors.python_qt import resolve_python_qt_events
 from graphify.extractors.qml import extract_qml  # noqa: F401
 from graphify.extractors.qt_events import resolve_cpp_qt_event
 from graphify.extractors.qt_metadata import extract_qt_metadata
@@ -2455,8 +2455,6 @@ def extract_python(path: Path, *, root: Path | None = None) -> dict:
     parsed = take_python_parse(str(path))
     if "error" not in result:
         _extract_python_rationale(path, result, parsed)
-        if parsed is not None:
-            extract_python_qt(parsed[0], result)
     return result
 
 
@@ -11310,6 +11308,9 @@ register_language_resolver(
 register_language_resolver(
     LanguageResolver("qt_modules", QT_METADATA_SUFFIXES | {".qml"}, resolve_qt_modules)
 )
+register_language_resolver(
+    LanguageResolver("python_qt_events", frozenset({".py"}), resolve_python_qt_events)
+)
 # C# receiver-typed member-call resolution (#1609): `field/param/local.Method()`
 # bound to the receiver's declared type instead of a bare same-named match.
 register_language_resolver(
@@ -15378,10 +15379,12 @@ def extract(
     _stamp_python_fixture_paths(per_file, root)
     if resolution_context_nodes or resolution_context_edges:
         _rl_nodes = list(resolution_nodes)
-        # Stored exports use scan-relative paths, while fresh QML imports use their walked paths.
+        # Stored exports use scan-relative paths, while fresh Qt imports use their walked paths.
+        python_qt = any(r.get("python_qt_events") or r.get("python_qml_bindings") for r in per_file if r)
         for index in range(len(all_nodes), len(_rl_nodes)):
             stored = _rl_nodes[index]
-            if stored.get("_qml_exports") and (qt_path := stored.get("source_file")):
+            qt_path = stored.get("source_file")
+            if qt_path and (stored.get("_qml_exports") or (python_qt and qt_path.endswith(".py"))):
                 if not _is_absolute_path_str(qt_path):
                     _rl_nodes[index] = {**stored, "source_file": str(root / qt_path)}
         # A changed `_test.go` that declares a method on an unchanged file's Go struct

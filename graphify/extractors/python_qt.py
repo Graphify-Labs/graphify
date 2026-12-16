@@ -3,8 +3,10 @@ from __future__ import annotations
 
 import ast
 import posixpath
+import re
 from collections import Counter, defaultdict
 from copy import copy
+from functools import cache
 
 from graphify.extractors.base import _make_id
 from graphify.ids import DeclIdRegistry
@@ -231,9 +233,12 @@ def _members(result, cls, owner, scope, nodes, methods):
         if isinstance(stmt, _FUNCTIONS):
             name = stmt.name
             edge = methods.get(f"L{stmt.lineno}")
-            if not edge or scope.writes[name] != 1:
+            if not edge:
                 continue
             member = nodes[edge["target"]]
+            if scope.writes[name] != 1:
+                member["_qt_shadowed"] = True
+                continue
             if (member["label"] != f".{name}()"
                     or member["source_location"] != edge["source_location"]):
                 continue
@@ -319,7 +324,25 @@ def _context_property(call, scope):
     return None
 
 
-def _signal_edge(call, scope, caller, members):
+def _event_edge(signal, callback, operation, line, direct=False):
+    if not signal or signal.get("type") != "signal" or not callback:
+        return None
+    if operation == "emit":
+        source, target = callback, signal
+    else:
+        if not callback.get("_callable") or callback.get("type") == "property":
+            return None
+        source, target = signal, callback
+    if source["id"] != target["id"]:
+        return _edge(source, target["id"], "qt_" + operation, line, operation + "s",
+                     "EXTRACTED" if direct else "INFERRED")
+
+
+def _imported(path):
+    return "." in path and not path.startswith(_LOCAL)
+
+
+def _signal_edge(call, scope, caller, members, pending):
     operation = call.func.attr
     signal = call.func.value
     if isinstance(signal, ast.Subscript):
@@ -328,32 +351,44 @@ def _signal_edge(call, scope, caller, members):
         return None
     sender = scope.instance(signal.value)
     source = members.get(sender, {}).get(signal.attr)
-    if not source or source.get("type") != "signal":
+    if not _imported(sender) and (not source or source.get("type") != "signal"):
         return None
     direct = _path(signal.value) == "self"
+    receiver = name = ""
     if operation == "emit":
-        source, target = caller, source
+        target = caller
     else:
         slot = _argument(call, 0, "slot")
         if isinstance(slot, ast.Name):
             target = scope.callbacks.get(slot.id)
         elif isinstance(slot, ast.Attribute) and _path(slot) not in scope.writes:
             receiver = scope.instance(slot.value)
-            target = members.get(receiver, {}).get(slot.attr)
+            name = slot.attr
+            target = members.get(receiver, {}).get(name)
             direct = direct and _path(slot.value) == "self"
         else:
             return None
-        if not target or not target.get("_callable") or target.get("type") == "property":
-            return None
-    if not source or source["id"] == target["id"]:
+    if source and target:
+        return _event_edge(source, target, operation, call.lineno, direct)
+    if not target and not _imported(receiver):
         return None
-    return _edge(source, target["id"], "qt_" + operation, call.lineno, operation + "s",
-                 "EXTRACTED" if direct else "INFERRED")
+    # Local node ids can change during corpus-wide collision resolution.
+    if target:
+        receiver, name = "", (target["label"], target["source_location"])
+    pending.append((operation, call.lineno, sender, signal.attr, receiver, name))
 
 
 def extract_python_qt(source: bytes, result: dict) -> None:
-    if b"PySide" not in source and b"PyQt" not in source:
-        return
+    if (b"PySide" not in source and b"PyQt" not in source
+            and not re.search(rb"\.(?:connect|disconnect|emit)\s*\(", source)):
+        # A plain Python class can supply an imported handler. Only inspect it
+        # for shadowing if an assignment could replace one of its methods.
+        if b"class" not in source or b"=" not in source:
+            return
+        names = {n["label"][1:-2].encode() for n in result["nodes"]
+                 if n.get("_callable") and n["label"].startswith(".")}
+        if not names or not any(m[1] in names for m in re.finditer(rb"\b(\w+)\s*[:=]", source)):
+            return
     try:
         tree = ast.parse(source.decode("utf-8-sig"))
     except (SyntaxError, ValueError, RecursionError):
@@ -367,6 +402,7 @@ def extract_python_qt(source: bytes, result: dict) -> None:
         if edge["relation"] == "method" and edge["target"] in nodes:
             methods[edge["source"]][edge["source_location"]] = edge
     bindings = []
+    events = []
     members = {}
     module = _Scope(tree)
     constants = {
@@ -412,7 +448,8 @@ def extract_python_qt(source: bytes, result: dict) -> None:
                     fields.update({k: v for k, v in local.writes.items() if k.startswith("self.")})
                 bodies.append((stmt, local))
         for field in fields:
-            members[path].pop(field.removeprefix("self."), None)
+            if hidden := members[path].pop(field.removeprefix("self."), None):
+                hidden["_qt_shadowed"] = True
         init_fields = {}
         for method, local in sorted(bodies, key=lambda pair: pair[0].name != "__init__"):
             if "self" in local.instances:
@@ -431,7 +468,7 @@ def extract_python_qt(source: bytes, result: dict) -> None:
                 if binding := _context_property(call, scope):
                     bindings.append(binding)
             elif call.func.attr in {"connect", "disconnect", "emit"}:
-                if edge := _signal_edge(call, scope, caller, members):
+                if edge := _signal_edge(call, scope, caller, members, events):
                     result["edges"].append(edge)
 
     def scan(block, scope, caller):
@@ -466,6 +503,9 @@ def extract_python_qt(source: bytes, result: dict) -> None:
                 scope.bind(stmt)
 
     scan(tree.body, module, result["nodes"][0] if result["nodes"] else None)
+    if events and result["nodes"]:
+        result["python_qt_events"] = events
+        result["nodes"][0]["_qt_event_sites"] = True
     if bindings:
         result["python_qml_bindings"] = [
             (kind, alias, name if "." in name else name.removeprefix(_LOCAL), uri, version)
@@ -498,12 +538,7 @@ def _targets(name, here, classes, modules):
     return targets
 
 
-def python_qt_bindings(per_file, nodes):
-    bindings = [(result["nodes"][0]["source_file"].replace("\\", "/"), b)
-                for result in per_file if result.get("nodes")
-                for b in result.get("python_qml_bindings", ())]
-    if not bindings:
-        return
+def _python_type_index(nodes):
     classes, modules = defaultdict(set), defaultdict(set)
     files = set()
     for n in nodes:
@@ -519,34 +554,61 @@ def python_qt_bindings(per_file, nodes):
         if posixpath.basename(module) == "__init__":
             module = posixpath.dirname(module)
         modules[posixpath.basename(module)].add((module, path))
+    return classes, modules
+
+
+def python_qt_bindings(per_file, nodes):
+    bindings = [(result["nodes"][0]["source_file"].replace("\\", "/"), b)
+                for result in per_file if result.get("nodes")
+                for b in result.get("python_qml_bindings", ())]
+    if not bindings:
+        return
+    classes, modules = _python_type_index(nodes)
     for here, (kind, alias, name, uri, version) in bindings:
         yield here, kind, alias, uri, version, _targets(name, here, classes, modules) or {None}
 
 
-def resolve_python_qt(per_file, nodes, edges, context_owner):
-    by_id = {n["id"]: n for n in nodes}
+def resolve_python_qt_events(per_file, nodes, edges):
+    """Resolve imported event endpoints after ids settle, keeping evidence at the wiring site."""
+    pending = [r for r in per_file if r and r.get("python_qt_events")]
+    if not pending:
+        return
+    wanted = set()
+    for result in pending:
+        for _, _, _, signal, receiver, name in result["python_qt_events"]:
+            wanted.add(f"{signal}()")
+            if receiver:
+                wanted.add(f".{name}()")
+    by_id = {n["id"]: n for n in nodes if n.get("label") in wanted
+             and (n.get("source_file") or "").endswith(".py")
+             and not n.get("_qt_shadowed") and not n.get("_py_property")}
+    if not any(n.get("type") == "signal" for n in by_id.values()):
+        return
+    classes, modules = _python_type_index(nodes)
     members = defaultdict(set)
     for edge in edges:
-        if edge.get("context") not in {"slot", "property", "signal"}:
+        if edge.get("relation") not in {"defines", "method"}:
             continue
-        node = by_id.get(edge.get("target"))
-        if node:
-            names = node.get("metadata", {}).get("qt_names", [node["label"].strip(".()")])
-            for name in names:
-                members[edge["source"], name].add(node["id"])
-    seen = set()
-    for result in per_file:
-        for src, receiver, member, line, is_call in result.get("qml_context_refs", ()):
-            if src not in by_id:
-                continue
-            owner = context_owner(by_id[src]["source_file"], receiver)
-            targets = members.get((owner, member), ())
-            if not owner or len(targets) > 1:
-                continue
-            target = next(iter(targets), owner)
-            callable_member = by_id[target].get("type") in {"slot", "signal"}
-            relation = "calls" if is_call and callable_member else "references"
-            key = src, target, line, relation
-            if key not in seen:
-                seen.add(key)
-                edges.append(_edge(by_id[src], target, "qml_context", line, relation, "INFERRED"))
+        node = by_id.get(edge["target"])
+        if node and (edge["relation"] == "method" or node.get("type") == "signal"):
+            name = node["label"].removeprefix(".").removesuffix("()")
+            members[edge["source"], name].add(node["id"])
+
+    @cache
+    def member(here, path, name):
+        owners = _targets(path, here, classes, modules)
+        if len(owners) != 1:
+            return None
+        targets = members.get((next(iter(owners)), name), ())
+        return by_id[next(iter(targets))] if len(targets) == 1 else None
+
+    for result in pending:
+        site = result["nodes"][0]["source_file"]
+        here = site.replace("\\", "/")
+        local = {(n["label"], n.get("source_location")): n for n in result["nodes"]}
+        for operation, line, sender, signal, receiver, name in result["python_qt_events"]:
+            source = member(here, sender, signal)
+            target = member(here, receiver, name) if receiver else local.get(tuple(name))
+            if event := _event_edge(source, target, operation, line):
+                event["source_file"] = site
+                edges.append(event)

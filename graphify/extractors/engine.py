@@ -17,6 +17,7 @@ from graphify.extractors.base import (
 )
 from graphify.ids import DeclIdRegistry, decl_salt, normalize_id
 from graphify.extractors.models import LanguageConfig
+from graphify.extractors.python_qt import extract_python_qt
 from graphify.extractors.python_scope import _python_param_names, _python_param_shadow_checker
 from graphify.extractors.qt_access import collect_qt_access
 from graphify.extractors.qt_events import (
@@ -16093,10 +16094,14 @@ def _extract_generic(
         ts_static_returns = _ts_static_factory_returns(root, source)
         _ts_mark_public_twins(root, source, result)
         _ts_attach_class_fields(result, ts_field_types, str_path)
+    if config.ts_module == "tree_sitter_python":
+        extract_python_qt(source_as_read, result)
     if config.ts_module == "tree_sitter_cpp":
         file_node = next(n for n in nodes if n["id"] == file_nid)
         (file_node["_cpp_type_bindings"], file_node["_cpp_include_positions"],
          file_node["_cpp_include_paths"]) = _cpp_resolution_facts(root, source)
+        if has_qt_events and any(call.get("qt_event") for call in raw_calls):
+            file_node["_qt_event_sites"] = True
         collect_qt_access(root, source, result)
     if config.ts_module == "tree_sitter_php":
         _php_receiver_type_table(root, source, type_table)

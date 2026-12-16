@@ -144,6 +144,67 @@ def test_cmake_module_and_qmldir_singleton(tmp_path):
     assert ("hue", "theme/Colors.qml", "accent") in _links(result, "references")
 
 
+@pytest.mark.parametrize("module", [
+    "ecm_add_qml_module(client URI Demo)\necm_target_qml_sources(client SOURCES ui/Page.qml)",
+    "qt_add_qml_module(client URI Demo QML_FILES ui/Page.qml)",
+])
+def test_native_singletons_require_their_module_and_a_visible_member(tmp_path, module):
+    root = tmp_path / "project"
+    _write(root, {
+        "CMakeLists.txt": "add_library(client STATIC src/Input.h ${generated})\n"
+                          "add_library(other STATIC src/Other.h)\n" + module,
+        "src/Input.h": """class Input : public QObject {
+            Q_OBJECT
+            QML_ELEMENT
+            QML_SINGLETON
+            Q_PROPERTY(bool active READ active)
+        public:
+            Q_INVOKABLE void clear();
+            void internal();
+        };""",
+        "src/Other.h": """class Other : public QObject {
+            Q_OBJECT
+            QML_SINGLETON
+            QML_ELEMENT
+            Q_INVOKABLE void clear();
+        };""",
+        "ui/Page.qml": """Item {
+            property bool enabled: Input.active
+            function reset() { Input.clear(); Input.internal(); Other.clear() }
+        }""",
+        "outside/Other.qml": "Item { Component.onCompleted: Input.clear() }",
+        "outside/Named.qml": "import Demo as Client\n"
+                             "Item { Component.onCompleted: { Client.Input.clear(); Input.clear() } }",
+    })
+    for reverse in (False, True):
+        result = _extract(root, reverse)
+        assert _links(result, "calls") == {
+            ("reset()", "src/Input.h", ".clear()"), ("Named", "src/Input.h", ".clear()"),
+        }
+        assert {link for link in _links(result, "references") if link[0] == "enabled"} == {
+            ("enabled", "src/Input.h", "active"),
+        }
+
+
+def test_registered_cpp_singletons_do_not_grant_static_access_to_regular_types(tmp_path):
+    root = tmp_path / "project"
+    _write(root, {
+        "native.cpp": """class Store : public QObject {
+            Q_OBJECT
+        public slots:
+            void update();
+        };
+        void install(Store *store) {
+            qmlRegisterSingletonInstance<Store>("Example", 1, 1, "Prefs", store);
+            qmlRegisterType<Store>("Example", 1, 1, "Ordinary");
+        }""",
+        "Page.qml": "import Example 1.1\nItem { onClicked: Prefs.update() }",
+        "Other.qml": "import Example 1.1\nItem { onClicked: Ordinary.update() }",
+        "Old.qml": "import Example 1.0\nItem { onClicked: Prefs.update() }",
+    })
+    assert _links(_extract(root), "calls") == {("Page", "native.cpp", ".update()")}
+
+
 def test_missing_or_excluded_export_never_binds_a_namesake(tmp_path):
     root = tmp_path / "project"
     _write(root, {

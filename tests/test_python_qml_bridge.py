@@ -35,6 +35,15 @@ class Backend(Core.QObject):
     assert sum(e.get("context") == "property_notify" for e in result["edges"]) == 2
 
 
+def test_qt_members_do_not_depend_on_the_final_newline(tmp_path):
+    source = tmp_path / "model.py"
+    source.write_bytes(b"from PySide6.QtCore import QObject, Signal\n"
+                       b"class Model(QObject):\n    ready = Signal()")
+    assert [n["label"] for n in extract_python(source)["nodes"] if n.get("type") == "signal"] == [
+        "ready()",
+    ]
+
+
 @needs_qml
 def test_qt_decorators_and_registration(tmp_path):
     py = tmp_path / "controller.py"
@@ -88,6 +97,28 @@ def main():
     assert ("label", "references", "Backend") in edges
     assert ("shadow", "references", "local") in edges
     assert ("shadow", "calls", ".reset()") not in edges
+
+
+@needs_qml
+def test_same_stem_python_class_cannot_steal_the_qml_caller_id(tmp_path):
+    main = tmp_path / "main.py"
+    main.write_text("""from PySide6.QtCore import QObject, Slot
+from PySide6.QtQml import QQmlApplicationEngine
+class Main(QObject):
+    @Slot()
+    def refresh(self): pass
+engine = QQmlApplicationEngine()
+engine.rootContext().setContextProperty("backend", Main())
+""")
+    view = tmp_path / "Main.qml"
+    view.write_text("Item { Component.onCompleted: backend.refresh() }")
+    for files in ([main, view], [view, main]):
+        result = extract(files, root=tmp_path, cache_root=tmp_path / "cache")
+        nodes = {n["id"]: (n["source_file"], n["label"]) for n in result["nodes"]}
+        assert [(nodes[e["source"]], nodes[e["target"]]) for e in result["edges"]
+                if e["relation"] == "calls" and e.get("context") == "qml_context"] == [
+            (("Main.qml", "Main"), ("main.py", ".refresh()")),
+        ]
 
 
 def test_non_qt_signal_and_property_are_ignored(tmp_path):
@@ -556,3 +587,159 @@ decoy.changed.connect(handler)
         ("L16", "INFERRED"), ("L20", "INFERRED"), ("L21", "INFERRED"),
         ("L5", "EXTRACTED"), ("L6", "EXTRACTED"), ("L7", "EXTRACTED"),
     ]
+
+
+def test_imported_qt_events_keep_python_members_and_wiring_sites(tmp_path):
+    pkg = tmp_path / "pkg"
+    pkg.mkdir()
+    sender, receiver, wire = [pkg / name for name in ("source.py", "sink.py", "wire.py")]
+    sender.write_text("""from PyQt6.QtCore import QObject, pyqtSignal
+class Source(QObject):
+    ready = pyqtSignal([int], [str], name="published")
+""")
+    receiver.write_text("""from PyQt6.QtCore import QObject, pyqtSlot
+class Sink(QObject):
+    @pyqtSlot(int, name="display")
+    def receive(self, value): pass
+""")
+    wire.write_text("""from .source import Source as Worker
+import pkg.sink as ui
+def wire():
+    worker = Worker()
+    alias = worker
+    view = ui.Sink()
+    alias.ready[int].connect(view.receive)
+    worker.ready[int].emit(1)
+    worker.ready[int].disconnect(view.receive)
+""")
+    decoy = tmp_path / "source.py"
+    decoy.write_text(sender.read_text() + receiver.read_text())
+    files = [wire, receiver, sender, decoy]
+    for order in (files, files[::-1]):
+        result = extract(order, root=tmp_path, cache_root=tmp_path / "cache")
+        nodes = {n["id"]: (n["source_file"], n["label"]) for n in result["nodes"]}
+        events = [e for e in result["edges"] if e["relation"] in {"connects", "disconnects", "emits"}]
+        signal = ("pkg/source.py", "ready()")
+        slot = ("pkg/sink.py", ".receive()")
+        assert sorted((e["source_location"], e["relation"], nodes[e["source"]], nodes[e["target"]])
+                      for e in events) == [
+            ("L7", "connects", signal, slot), ("L8", "emits", ("pkg/wire.py", "wire()"), signal),
+            ("L9", "disconnects", signal, slot),
+        ]
+        assert all(e["source_file"] == "pkg/wire.py" and e["confidence"] == "INFERRED"
+                   for e in events)
+
+    sender.write_text("class Source:\n    ready = object()\n")
+    fresh = extract(files, root=tmp_path, cache_root=tmp_path / "cache")
+    assert not any(e["relation"] in {"connects", "disconnects", "emits"} for e in fresh["edges"])
+    assert [n["source_file"] for n in fresh["nodes"] if n.get("_qt_event_sites")] == ["pkg/wire.py"]
+
+
+def test_imported_qt_events_support_local_callbacks_and_imported_receivers(tmp_path):
+    worker = tmp_path / "worker.py"
+    worker.write_text("""from PySide6.QtCore import QObject, Signal
+class Worker(QObject):
+    done = Signal()
+    def start(self): pass
+""")
+    app = tmp_path / "app.py"
+    app.write_text("""from PySide6.QtCore import QObject, Signal
+from worker import Worker
+def finish(): pass
+class App(QObject):
+    begin = Signal()
+    def __init__(self):
+        self.worker = Worker()
+    def wire(self):
+        self.begin.connect(self.worker.start)
+        self.worker.done.connect(self.close)
+    def close(self): pass
+job = Worker()
+job.done.connect(finish)
+job.done.emit()
+""")
+    result = extract([app, worker], root=tmp_path, cache_root=tmp_path / "cache")
+    assert _links(result, "qt_connect") == {
+        ("begin()", "connects", ".start()"), ("done()", "connects", ".close()"),
+        ("done()", "connects", "finish()"),
+    }
+    assert _links(result, "qt_emit") == {("app.py", "emits", "done()")}
+
+
+def test_plain_imported_handler_must_still_be_callable(tmp_path):
+    worker = tmp_path / "worker.py"
+    worker.write_text("""from PySide6.QtCore import QObject, Signal
+class Worker(QObject):
+    done = Signal()
+""")
+    handler = tmp_path / "handler.py"
+    handler.write_text("""class View:
+    def __init__(self):
+        self.hidden = None
+    def hidden(self): pass
+    def replaced(self): pass
+    replaced = False
+    def display(self): pass
+""")
+    app = tmp_path / "app.py"
+    app.write_text("""from worker import Worker
+from handler import View
+job = Worker()
+view = View()
+job.done.connect(view.hidden)
+job.done.connect(view.replaced)
+job.done.connect(view.display)
+""")
+    result = extract([app, worker, handler], root=tmp_path, cache_root=tmp_path / "cache")
+    assert _links(result, "qt_connect") == {("done()", "connects", ".display()")}
+
+
+def test_imported_qt_events_reject_ambiguous_and_rebound_names(tmp_path):
+    sources = [tmp_path / package / "model.py" for package in ("a", "b")]
+    for path in sources:
+        path.parent.mkdir()
+        path.write_text("""from PySide6.QtCore import QObject, Signal, Property
+class Model(QObject):
+    changed = Signal()
+    hidden = Signal()
+    title = Property(str)
+    def apply(self): pass
+    def overridden(self): pass
+    def replaced(self): pass
+    replaced = None
+    def __init__(self):
+        self.hidden = None
+        self.overridden = None
+""")
+    app = tmp_path / "app.py"
+    app.write_text("""from a.model import Model as Known
+from model import Model as Ambiguous
+from missing import Model as External
+def wire(unknown, other):
+    sender = Known()
+    receiver = Known()
+    sender.changed.connect(receiver.apply)
+    sender.changed.connect(receiver.title)
+    sender.changed.connect(Ambiguous().apply)
+    sender.changed.connect(unknown.apply)
+    sender.changed.connect(receiver.overridden)
+    sender.changed.connect(receiver.replaced)
+    sender.hidden.emit()
+    Ambiguous().changed.emit()
+    External().changed.emit()
+    replaced = Known()
+    replaced = other
+    replaced.changed.emit()
+    sender.changed.disconnect(replaced.apply)
+    shadow = Known()
+    shadow.changed = other
+    shadow.changed.emit()
+    receiver2 = Known()
+    receiver2.apply = other
+    sender.changed.disconnect(receiver2.apply)
+def hidden(Known):
+    Known().changed.emit()
+""")
+    result = extract([app, *sources], root=tmp_path, cache_root=tmp_path / "cache")
+    assert [(e["relation"], e["source_location"]) for e in result["edges"]
+            if e["relation"] in {"connects", "disconnects", "emits"}] == [("connects", "L7")]

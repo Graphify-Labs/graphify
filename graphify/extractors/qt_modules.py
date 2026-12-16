@@ -4,28 +4,40 @@ from __future__ import annotations
 import os
 import posixpath
 from collections import defaultdict
+from collections.abc import Callable
 from functools import cache
 from pathlib import Path
 
-from graphify.extractors.python_qt import python_qt_bindings, resolve_python_qt
+from graphify.extractors.python_qt import python_qt_bindings
 from graphify.extractors.qml_js import resolve_qml_js
 from graphify.extractors.qt_access import resolve_qt_access
 from graphify.rcfile import QT_METADATA_SUFFIXES, effective_suffix
 
 
-_QT_INPUTS = QT_METADATA_SUFFIXES | {
-    ".qml", ".py", ".js", ".mjs", ".cpp", ".cc", ".cxx", ".hpp", ".h", ".cu", ".cuh", ".metal",
-}
+_CPP_INPUTS = {".cpp", ".cc", ".cxx", ".hpp", ".h", ".cu", ".cuh", ".metal"}
+_QT_INPUTS = QT_METADATA_SUFFIXES | _CPP_INPUTS | {".qml", ".py", ".js", ".mjs"}
 
 
-def refresh_qt_paths(changed: list[Path], corpus: list[Path], invalidated=()) -> list[Path]:
+def refresh_qt_paths(changed: list[Path], corpus: list[Path], invalidated=(), *,
+                     stored_nodes=(), identity: Callable[[str], str | None] = str) -> list[Path]:
     """Replay local syntax facts together when a Qt consumer or provider changes."""
-    edits = [*changed, *invalidated]
-    if not any(effective_suffix(p).lower() in _QT_INPUTS for p in edits):
+    edits = {effective_suffix(p).lower() for p in (*changed, *invalidated)}
+    if not edits & _QT_INPUTS:
         return changed
-    if not any(effective_suffix(p).lower() == ".qml" for p in (*edits, *corpus)):
-        return changed
-    inputs = (p for p in corpus if effective_suffix(p).lower() in _QT_INPUTS)
+    if ".qml" in edits or any(effective_suffix(p).lower() == ".qml" for p in corpus):
+        inputs = (p for p in corpus if effective_suffix(p).lower() in _QT_INPUTS)
+    else:
+        affected = edits & {".py"}
+        if edits & _CPP_INPUTS:
+            affected.update(_CPP_INPUTS)
+        if not affected:
+            return changed
+        sites = {key for n in stored_nodes if n.get("_qt_event_sites") and n.get("source_file")
+                 and effective_suffix(n["source_file"]).lower() in affected
+                 and (key := identity(n["source_file"]))}
+        if not sites:
+            return changed
+        inputs = (p for p in corpus if identity(str(p)) in sites)
     return list(dict.fromkeys([*changed, *inputs]))
 
 
@@ -55,7 +67,8 @@ def _cpp_bindings(per_file, nodes):
     cpp_classes = defaultdict(set)
     for node in nodes:
         for alias in node.get("_qml_exports", ()):
-            yield node["source_file"], "type", alias, "", "", {node["id"]}
+            kind = "singleton" if node.get("_qml_singleton") else "type"
+            yield node["source_file"], kind, alias, "", "", {node["id"]}
         if node.get("_cpp_class_kind") and node.get("source_file") and node.get("_cpp_qualified"):
             cpp_classes[node["label"]].add(node["id"])
             cpp_classes[node["_cpp_qualified"]].add(node["id"])
@@ -63,7 +76,8 @@ def _cpp_bindings(per_file, nodes):
         for entry in result.get("cpp_qml_aliases", ()):
             if entry.get("class_label"):
                 targets = cpp_classes.get(entry["class_label"]) or {None}
-                yield "", "type", entry["alias"], entry["uri"], entry["version"], targets
+                kind = "singleton" if entry.get("singleton") else "type"
+                yield "", kind, entry["alias"], entry["uri"], entry["version"], targets
 
 
 def resolve_qt_modules(per_file, nodes, edges):
@@ -90,11 +104,16 @@ def resolve_qt_modules(per_file, nodes, edges):
     members = defaultdict(set)
     inline = defaultdict(set)
     for edge in edges:
-        if edge.get("relation") not in {"contains", "defines"}:
+        if edge.get("relation") not in {"contains", "defines", "method"}:
             continue
         src, dst = edge["source"], edge["target"]
         child = real.get(dst)
-        if not child or not child["source_file"].endswith(".qml"):
+        if not child:
+            continue
+        if not child["source_file"].endswith(".qml"):
+            if edge.get("context") in {"slot", "invokable", "property", "signal"}:
+                for name in child.get("metadata", {}).get("qt_names", [child["label"].strip(".()")]):
+                    members[src, name].add(dst)
             continue
         if edge["relation"] == "defines":
             members[src, child["label"]].add(dst)
@@ -161,14 +180,14 @@ def resolve_qt_modules(per_file, nodes, edges):
     resolve_qml_js(per_file, nodes, edges, resources)
     native = defaultdict(lambda: defaultdict(set))
     contexts = defaultdict(set)
-    python_singletons = set()
+    native_singletons = set()
     for bindings in (_cpp_bindings(per_file, nodes), python_qt_bindings(per_file, nodes)):
         for source, kind, alias, uri, version, targets in bindings:
             if kind == "context":
                 contexts[alias].update(targets)
                 continue
             if kind == "singleton":
-                python_singletons.add(alias)
+                native_singletons.add(alias)
             if uri:
                 scopes = {(uri, version)}
             else:
@@ -213,20 +232,6 @@ def resolve_qt_modules(per_file, nodes, edges):
                 choices.update(_select(registered, version))
         return next(iter(choices)) if len(choices) == 1 else (None, False)
 
-    def context_owner(source, name):
-        if name not in contexts and name not in python_singletons:
-            return None
-        target, singleton = lookup(_path(source), name)
-        if name in contexts:
-            owners = contexts[name]
-            if len(owners) == 1 and (not target or target in owners):
-                return next(iter(owners))
-            return None
-        return target if singleton else None
-
-    if contexts or python_singletons:
-        resolve_python_qt(per_file, nodes, edges, context_owner)
-
     for path, result in qml.items():
         for node in result["nodes"]:
             for name, (relation, line) in node.pop("_qml_builtin_uses", {}).items():
@@ -269,18 +274,37 @@ def resolve_qt_modules(per_file, nodes, edges):
         nodes[:] = [n for n in nodes if not n.get("_qml_stub") or n["id"] not in replaced]
 
     singleton_roots = {roots[key] for key in singletons if key in roots}
-    if singleton_roots:
+    if singleton_roots or contexts or native_singletons:
+        seen = set()
         for path, result in qml.items():
             for src, name, member, line, call in result.get("qml_context_refs", ()):
-                owner, _ = lookup(path, name)
-                if src not in real or owner not in singleton_roots:
+                if src not in real:
                     continue
-                targets = members.get((owner, member + "()" if call else member), ())
-                if len(targets) == 1:
-                    edges.append(dict(
-                        source=src, target=next(iter(targets)), relation="calls" if call else "references",
-                        context="qml_singleton", source_file=real[src]["source_file"],
-                        source_location=f"L{line}", confidence="INFERRED", weight=1.0,
-                    ))
+                owner, singleton = lookup(path, name)
+                if name in contexts:
+                    owners = contexts[name]
+                    if len(owners) != 1 or (owner and owner not in owners):
+                        continue
+                    owner = next(iter(owners))
+                elif not singleton and owner not in singleton_roots:
+                    continue
+                if owner not in real:
+                    continue
+                qml_owner = owner in singleton_roots
+                targets = members.get((owner, member + "()" if qml_owner and call else member), ())
+                if len(targets) > 1 or (not targets and name not in contexts):
+                    continue
+                target = next(iter(targets), owner)
+                callable_member = qml_owner or real[target].get("type") in {"slot", "invokable", "signal"}
+                relation = "calls" if call and callable_member else "references"
+                key = src, target, line, relation
+                if key in seen:
+                    continue
+                seen.add(key)
+                edges.append(dict(
+                    source=src, target=target, relation=relation,
+                    context="qml_singleton" if qml_owner else "qml_context", source_file=real[src]["source_file"],
+                    source_location=f"L{line}", confidence="INFERRED", weight=1.0,
+                ))
 
     resolve_qt_access(per_file, nodes, edges, resources, modules)
