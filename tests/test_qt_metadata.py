@@ -95,6 +95,40 @@ def test_cmake_resource_signatures_distinguish_qrc_inputs_from_target_files(tmp_
     ]
 
 
+def test_cmake_bracket_arguments_are_literal_and_keep_following_arguments(tmp_path):
+    result = _extract(tmp_path / "CMakeLists.txt", """
+        qt_add_qml_module(app URI [=[Acme.Views]=] VERSION [[1.2]]
+            QML_FILES [[Main.qml]] #[=[Ignore.qml]=] [==[ui/Other View.qml]==]
+            [[)]] Last.qml
+        )
+        qt_add_resources(app res PREFIX [[/ui]] FILES [[#logo.png]] icons/next.png)
+    """)
+    assert result["qt_metadata"] == [
+        {"kind": "qml_module", "uri": "Acme.Views", "version": "1.2", "line": 1, "files": [
+            {"kind": "qml", "path": "Main.qml", "line": 2},
+            {"kind": "qml", "path": "ui/Other View.qml", "line": 2},
+            {"kind": "qml", "path": "Last.qml", "line": 3},
+        ]},
+        {"kind": "resources", "prefix": "/ui", "line": 5, "files": [
+            {"kind": "resource", "path": "#logo.png", "line": 5},
+            {"kind": "resource", "path": "icons/next.png", "line": 5},
+        ]},
+    ]
+
+
+def test_cmake_multiline_brackets_do_not_swallow_the_next_command(tmp_path):
+    result = _extract(tmp_path / "views.cmake", """
+        qt_add_qml_module(app URI Demo QML_FILES [=[
+        View.qml]=] Next.qml)
+        qt_add_resources(out [[app.qrc]])
+    """)
+    assert [[item["path"] for item in group["files"]] for group in result["qt_metadata"]] == [
+        ["View.qml", "Next.qml"], ["app.qrc"],
+    ]
+    assert [group["line"] for group in result["qt_metadata"]] == [1, 3]
+    assert [item["line"] for item in result["qt_metadata"][0]["files"]] == [2, 2]
+
+
 def test_unrelated_cmake_is_only_a_file_even_with_qt_examples(tmp_path):
     path = tmp_path / "CMakeLists.txt"
     result = _extract(path, '''
@@ -141,6 +175,36 @@ def test_qmake_assignments_keep_physical_lines_and_skip_other_commands(tmp_path,
             {"kind": "qml", "path": "Main.qml", "line": 5},
             {"kind": "qml", "path": "ui/My Page.qml", "line": 6},
         ]},
+    ]
+
+
+def test_qmake_bad_continuation_keeps_complete_lines_and_recovers(tmp_path):
+    result = _extract(tmp_path / "demo.pro", r"""
+        SOURCES += first.cpp \
+            "second file.cpp" \
+            "unterminated.cpp
+        HEADERS += next.h
+        SOURCES += "also broken
+    """)
+    assert result["qt_metadata"] == [
+        {"kind": "qmake", "line": 1, "files": [
+            {"kind": "source", "path": "first.cpp", "line": 1},
+            {"kind": "source", "path": "second file.cpp", "line": 2},
+        ]},
+        {"kind": "qmake", "line": 4, "files": [
+            {"kind": "header", "path": "next.h", "line": 4},
+        ]},
+    ]
+
+
+def test_qmake_bad_quoted_expression_keeps_earlier_literal(tmp_path):
+    result = _extract(tmp_path / "shared.pri", r"""
+        SOURCES += first.cpp \
+            $$files( \
+                "unterminated.cpp
+    """)
+    assert result["qt_metadata"] == [
+        {"kind": "qmake", "line": 1, "files": [{"kind": "source", "path": "first.cpp", "line": 1}]}
     ]
 
 

@@ -64,8 +64,12 @@ def _cmake_tokens(text: str):
             stop = text.find(close, end)
             if stop < 0:
                 return
+            if not token.startswith("#"):
+                # Use the quoted-token path so a literal ')' cannot close the command.
+                content, skipped = re.subn(r"^\r?\n", "", text[end:stop])
+                yield f'"{content}"', line + skipped
             end = stop + len(close)
-        if not token.isspace() and not token.startswith("#"):
+        elif not token.isspace() and not token.startswith("#"):
             yield token, line
         line += text.count("\n", pos, end)
         pos = end
@@ -146,8 +150,7 @@ def _qmake(text: str) -> list[dict]:
         try:
             words = list(lexer)
         except ValueError:
-            continued = False
-            continue
+            words, depth = [], 0
         continued = bool(words and words[-1].endswith("\\"))
         if not assignment:
             continue
