@@ -944,6 +944,19 @@ def _java_dotted_name(node, source: bytes) -> str | None:
     return ".".join([_read_text(node, source), *reversed(parts)])
 
 
+class _JavaNameUnion:
+    """Names bound by either of two sets, read in place instead of copied."""
+
+    __slots__ = ("first", "second")
+
+    def __init__(self, first, second) -> None:
+        self.first = first
+        self.second = second
+
+    def __contains__(self, name: object) -> bool:
+        return name in self.first or name in self.second
+
+
 class _JavaFieldNames:
     """The field names a Java receiver can be: a class's fields minus the
     scope's own names, read in place instead of copied for every call."""
@@ -961,7 +974,7 @@ class _JavaFieldNames:
 def _java_type_chain_leaf(
     chain: list,
     receiver_types: dict,
-    bound_names: set[str] | None = None,
+    bound_names: set[str] | _JavaNameUnion | None = None,
     field_names: set[str] | _JavaFieldNames | None = None,
 ) -> list | None:
     """Replace the ["name", x] leaf of a receiver chain with x's declared type
@@ -1027,6 +1040,12 @@ _JAVA_CALLABLE_DECLARATIONS = frozenset({
 })
 
 
+# What walk_calls leaves to a body of its own (the Java config's
+# function_boundary_types). A compact constructor is not one: walk_calls walks
+# it as part of the code around it, so its names belong to that scope.
+_JAVA_WALK_BOUNDARIES = frozenset({"method_declaration", "constructor_declaration"})
+
+
 def _java_scope_parts(scope_node):
     """``(parameters, body)`` of a Java method scope. A field initializer value
     or an initializer block is its own body and has no parameters."""
@@ -1049,12 +1068,14 @@ def _java_bound_names(method_node, source: bytes) -> set[str]:
     (`var` too), lambda, catch, for-each, resource and pattern variables.
 
     A receiver outside this set and the class's own fields can only be a field
-    the class inherits (or one of an enclosing class), never a local."""
+    the class inherits (or one of an enclosing class), never a local. A method
+    or constructor of an anonymous or local class declared inside is walked as
+    a scope of its own: its parameters and locals are not in scope here."""
     names: set[str] = set()
     stack = list(_java_scope_parts(method_node))
     while stack:
         node = stack.pop()
-        if node is None:
+        if node is None or node.type in _JAVA_WALK_BOUNDARIES:
             continue
         if node.type in _JAVA_NAMED_BINDINGS:
             name_node = node.child_by_field_name("name")
@@ -13513,21 +13534,25 @@ def _extract_generic(
         for body_id, (method_node, class_nid) in java_method_scopes.items()
     }
     # Names a Java receiver can be without being an inherited field. Keyed by
-    # caller node: overloads share one node, so their names are pooled.
+    # caller node: overloads share one node, so their names are pooled. A
+    # class's initializers share the class's node but not their locals: each
+    # one's own names reach walk_calls as its extra_locals instead.
     java_bound_names: dict[str, set[str]] = {}
     java_local_names_by_body = {
         body_id: _java_bound_names(method_node, source)
         for body_id, (method_node, _) in java_method_scopes.items()
     }
     _java_body_caller = {id(body): nid for nid, body in function_bodies}
+    _java_initializer_ids = {id(init) for _, init in initializer_nodes}
     _java_body_caller.update((id(init), owner) for owner, init in initializer_nodes)
     _java_field_name_tables = {c: dict.fromkeys(names, "") for c, names in java_field_names.items()}
     _java_caller_classes: set = set()
-    for body_id, (method_node, class_nid) in java_method_scopes.items():
+    for body_id, (_, class_nid) in java_method_scopes.items():
         caller = _java_body_caller.get(body_id)
         if caller:
             bound_names = java_bound_names.setdefault(caller, set())
-            bound_names.update(java_local_names_by_body[body_id])
+            if body_id not in _java_initializer_ids:
+                bound_names.update(java_local_names_by_body[body_id])
             if (caller, class_nid) not in _java_caller_classes:
                 _java_caller_classes.add((caller, class_nid))
                 bound_names.update(_fields_up_chain(_java_field_name_tables, class_nid))
@@ -13857,7 +13882,8 @@ def _extract_generic(
             rc_entry["receiver_type"] = receiver_type
         elif (rc_entry["is_member_call"] and member_receiver
                 and member_receiver.isidentifier()
-                and member_receiver not in java_bound_names.get(caller_nid, ())):
+                and member_receiver not in java_bound_names.get(caller_nid, ())
+                and member_receiver not in extra_locals):
             # Not a local, a parameter or a field of the class
             # here: a field it inherits from another file, whose
             # type only the resolver can see.
@@ -13866,7 +13892,7 @@ def _extract_generic(
             chain = _java_type_chain_leaf(
                 receiver_chain,
                 receiver_types if isinstance(receiver_types, dict) else {},
-                java_bound_names.get(caller_nid),
+                _JavaNameUnion(java_bound_names.get(caller_nid, ()), extra_locals),
                 field_names,
             )
             if chain:

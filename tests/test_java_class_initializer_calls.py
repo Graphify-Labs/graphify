@@ -164,3 +164,57 @@ def test_an_anonymous_class_body_is_not_counted_twice(tmp_path):
     pairs = _pairs(calls)
     assert (".meth()", "A.java:.other()") in pairs, calls
     assert {src for src, tgt in pairs if tgt == "A.java:.other()"} == {".meth()"}, calls
+
+
+_BASE = "package p;\npublic class Base {\n  protected Helper inh = new Helper();\n}\n"
+
+
+def test_one_initializers_local_does_not_hide_an_inherited_field_in_another(tmp_path):
+    calls = _calls(tmp_path, {"Base.java": _BASE, "A.java": (
+        "package p;\npublic class A extends Base {\n"
+        "  static { Other inh = new Other(); inh.run(); }\n  int g = inh.make();\n}\n")})
+    pairs = _pairs(calls)
+    assert ("A", "Helper.java:.make()") in pairs, calls
+    assert ("A", "Other.java:.run()") in pairs, calls
+    assert ("A", "Helper.java:.run()") not in pairs, calls
+
+
+@pytest.mark.parametrize("scope", [
+    "  int g = use(new Sink() { public void on(Other inh) {} }, inh.make());\n",
+    "  int m() { return use(new Sink() { public void on(Other inh) {} }, inh.make()); }\n",
+])
+def test_a_nested_methods_parameter_does_not_hide_an_inherited_field(tmp_path, scope):
+    calls = _calls(tmp_path, {
+        "Base.java": _BASE,
+        "Sink.java": "package p;\npublic interface Sink {\n  void on(Other o);\n}\n",
+        "A.java": ("package p;\npublic class A extends Base {\n"
+                   "  static int use(Sink s, int v) { return v; }\n" + scope + "}\n"),
+    })
+    assert any(tgt == "Helper.java:.make()" for _, tgt in _pairs(calls)), calls
+
+
+@pytest.mark.parametrize("scope", [
+    "  Sink s = new Sink() { public void on(Other inh) { inh.run(); } };\n",
+    "  void m() { new Sink() { public void on(Other inh) { inh.run(); } }; }\n",
+    "  void m() { class L { void on(Other inh) { inh.run(); } } }\n",
+    "  static { new Sink() { public void on(Other inh) { inh.run(); } }; }\n",
+])
+def test_a_nested_methods_own_parameter_is_never_the_inherited_field(tmp_path, scope):
+    calls = _calls(tmp_path, {
+        "Base.java": _BASE,
+        "Sink.java": "package p;\npublic interface Sink {\n  void on(Other o);\n}\n",
+        "A.java": "package p;\npublic class A extends Base {\n" + scope + "}\n",
+    })
+    assert all(tgt != "Helper.java:.run()" for _, tgt in _pairs(calls)), calls
+
+
+@pytest.mark.parametrize("scope", [
+    "  void m() { record R(int x) { R { Other inh = new Other(); inh.run(); } } }\n",
+    "  static { record R(int x) { R { Other inh = new Other(); inh.run(); } } }\n",
+])
+def test_a_compact_constructor_walked_in_place_keeps_its_locals(tmp_path, scope):
+    # walk_calls walks a local record's compact constructor as part of the code
+    # around it, so its locals stay names of that scope, never the field.
+    calls = _calls(tmp_path, {"Base.java": _BASE, "A.java": (
+        "package p;\npublic class A extends Base {\n" + scope + "}\n")})
+    assert all(tgt != "Helper.java:.run()" for _, tgt in _pairs(calls)), calls
