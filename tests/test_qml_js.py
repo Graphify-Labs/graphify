@@ -4,7 +4,8 @@ from textwrap import dedent
 
 import pytest
 
-from graphify.extract import extract, extract_js, extract_qml
+from graphify.build import build_from_json
+from graphify.extract import collect_files, extract, extract_js, extract_qml
 from graphify.extractors.qml_js import resolve_qml_js
 
 pytest.importorskip("tree_sitter_qmljs")
@@ -28,6 +29,20 @@ def _resolve(root, *paths):
 def _public_links(root, *paths):
     result = extract(list(paths), root=root, cache_root=root / "cache")
     return _script_links(Path("."), result["nodes"], result["edges"])
+
+
+def _graph_links(root, reverse=False):
+    paths = collect_files(root)
+    result = extract(paths[::-1] if reverse else paths, root=root, cache_root=root.parent / "cache")
+    graph = build_from_json(result, root=root, directed=True)
+    return sorted(
+        (graph.nodes[src]["label"], edge["relation"], graph.nodes[tgt]["source_file"],
+         graph.nodes[tgt]["label"], edge["source_location"])
+        for src, tgt, edge in graph.edges(data=True)
+        if edge["relation"] in {"calls", "references"}
+        and graph.nodes[src]["source_file"].endswith((".qml", ".js"))
+        and graph.nodes[src]["source_file"] != graph.nodes[tgt]["source_file"]
+    )
 
 
 def _script_links(root, nodes, edges):
@@ -66,7 +81,7 @@ def test_qml_import_facts_preserve_path_module_version_and_alias(tmp_path):
         dict(source="./helpers.js", alias="Helper", version="", line=4, is_path=True),
     ]
     owner = next(n["id"] for n in result["nodes"] if n["label"] == "View")
-    assert result["qml_context_refs"] == [[owner, "controller", "active", 5, False]]
+    assert result["qml_context_refs"] == [[owner, "controller", "active", 5, "value"]]
 
 
 def test_public_extract_resolves_nested_script_imports_after_id_remap(tmp_path):
@@ -427,7 +442,7 @@ def test_embedded_locals_do_not_bind_to_qml_ids_methods_or_qt_context(tmp_path):
     """)
     result = extract_qml(view)
     visible = next(n["id"] for n in result["nodes"] if n["label"] == "visible()")
-    assert result.get("qml_context_refs") == [[visible, "controller", "go", 7, True]]
+    assert result.get("qml_context_refs") == [[visible, "controller", "go", 7, "call"]]
     assert not result["raw_calls"]
     assert {e["source"] for e in result["edges"]
             if e["relation"] in ("calls", "references")} == {visible}
@@ -493,3 +508,195 @@ def test_out_of_corpus_import_is_not_read_or_matched_by_basename(tmp_path, monke
         ("View.qml", "imports_from", "ui/lib.js", "lib.js", "L1"),
         ("View", "calls", "ui/lib.js", "run()", "L3"),
     ])
+
+
+def _write_helpers_module(root, qmldir="module Example.Helpers\nTheme 1.1 Theme.js"):
+    _write(root, "utils/qmldir", qmldir)
+    _write(root, "utils/Theme.js", """
+        .pragma library
+        .import "colors.js" as Colors
+        function colorFor(x) { return Colors.pick(x) }
+        function outer() { function hidden() {} }
+    """)
+    _write(root, "utils/colors.js", "function pick(x) { return x }")
+
+
+def test_single_level_namespace_uses_stay_in_the_imported_namespace(tmp_path):
+    root = tmp_path / "project"
+    _write(root, "lib/qmldir", "module Colors\nsingleton Palette 1.0 Palette.qml")
+    _write(root, "lib/Palette.qml", "pragma Singleton\nQtObject { function colorFor(x) { return x } }")
+    view = _write(root, "Page.qml", """
+        import Colors 1.0 as Theme
+        Item {
+            property var palette: Theme.Palette
+            function run(x) { Theme.colorFor(x); Theme.Palette.colorFor(x) }
+            function local(Theme) { Theme.colorFor(1) }
+        }
+    """)
+    result = extract_qml(view)
+    labels = {n["id"]: n["label"] for n in result["nodes"]}
+    assert [(labels[src], name, member, line, context)
+            for src, name, member, line, context in result["qml_context_refs"]] == [
+        ("palette", "Theme", "Palette", 3, "value"),
+        ("run()", "Theme", "colorFor", 4, "call"),
+        ("run()", "Theme.Palette", "colorFor", 4, "call"),
+    ]
+    assert _graph_links(root) == [
+        ("palette", "references", "lib/Palette.qml", "Palette", "L3"),
+        ("run()", "calls", "lib/Palette.qml", "colorFor()", "L4"),
+    ]
+
+
+def test_module_script_resolves_unqualified_qualified_and_directory_imports(tmp_path):
+    root = tmp_path / "project"
+    _write_helpers_module(root)
+    _write(root, "Page.qml", """
+        import QtQuick
+        import Example.Helpers 1.1
+        Item { Component.onCompleted: Theme.colorFor(1) }
+    """)
+    _write(root, "Named.qml", """
+        import QtQuick
+        import Example.Helpers 1.2 as App
+        Item {
+            property var callback: App.Theme.colorFor
+            Component.onCompleted: App.Theme.colorFor(1)
+        }
+    """)
+    _write(root, "Folder.qml", 'import "utils" as U\nItem { Component.onCompleted: U.Theme.colorFor(1) }')
+    _write(root, "utils/Inside.qml", "Item { Component.onCompleted: Theme.colorFor(1) }")
+    expected = sorted([
+        ("Page", "calls", "utils/Theme.js", "colorFor()", "L3"),
+        ("callback", "references", "utils/Theme.js", "colorFor()", "L4"),
+        ("Named", "calls", "utils/Theme.js", "colorFor()", "L5"),
+        ("Folder", "calls", "utils/Theme.js", "colorFor()", "L2"),
+        ("Inside", "calls", "utils/Theme.js", "colorFor()", "L1"),
+        ("colorFor()", "calls", "utils/colors.js", "pick()", "L3"),
+    ])
+    for reverse in (False, True, False):
+        assert _graph_links(root, reverse) == expected
+
+
+def test_relative_qmldir_script_preserves_event_context_and_module_exports(tmp_path):
+    root = tmp_path / "project"
+    _write(root, "lib/qmldir", "Theme helpers.mjs")
+    _write(root, "lib/helpers.mjs", """
+        function internal() {}
+        function paint() {}
+        export { paint as colorFor }
+    """)
+    _write(root, "Page.qml", """
+        import "lib" as Helpers
+        Item {
+            onClicked: Helpers.Theme.colorFor
+            property var callback: Helpers.Theme.colorFor
+            function run() { Helpers.Theme.colorFor(); Helpers.Theme.internal() }
+        }
+    """)
+    result = extract(collect_files(root), root=root, cache_root=tmp_path / "cache")
+    graph = build_from_json(result, root=root, directed=True)
+    assert {(graph.nodes[src]["label"], e["relation"], graph.nodes[dst]["label"], e["context"])
+            for src, dst, e in graph.edges(data=True)
+            if graph.nodes[src]["source_file"] == "Page.qml"
+            and graph.nodes[dst]["source_file"] == "lib/helpers.mjs"} == {
+        ("Page", "references", "paint()", "event"),
+        ("callback", "references", "paint()", "value"),
+        ("run()", "calls", "paint()", "call"),
+    }
+
+
+def test_module_script_needs_one_visible_versioned_export_and_an_unshadowed_name(tmp_path):
+    root = tmp_path / "project"
+    _write_helpers_module(root, "module Example.Helpers\nTheme 1.1 Theme.js\nMissing 1.0 Missing.js")
+    _write(root, "Missing.js", "function colorFor(x) { return x }")
+    _write(root, "other/qmldir", "module Example.Other\nTheme 1.0 Theme.js")
+    _write(root, "other/Theme.js", "function colorFor(x) { return x }")
+    _write(root, "style/qmldir", "module Example.Style\nsingleton Theme 1.0 Style.qml")
+    _write(root, "style/Style.qml", "pragma Singleton\nQtObject { function colorFor(x) { return x } }")
+    _write(root, "Older.qml", "import Example.Helpers 1.0\nItem { Component.onCompleted: Theme.colorFor(1) }")
+    _write(root, "Absent.qml", "import Example.Helpers 1.1\nItem { Component.onCompleted: Missing.colorFor(1) }")
+    _write(root, "Ambiguous.qml", """
+        import Example.Helpers 1.1
+        import Example.Other 1.0
+        Item { Component.onCompleted: Theme.colorFor(1) }
+    """)
+    _write(root, "Collision.qml", """
+        import Example.Helpers 1.1
+        import Example.Style 1.0
+        Item { Component.onCompleted: Theme.colorFor(1) }
+    """)
+    _write(root, "Aliased.qml", """
+        import Example.Helpers 1.1 as App
+        Item { Component.onCompleted: { Theme.colorFor(1); App.colorFor(1); App.Theme.hidden() } }
+    """)
+    _write(root, "Namespace.qml", """
+        import Example.Helpers 1.1 as Theme
+        import Example.Other 1.0
+        Item { Component.onCompleted: Theme.colorFor(1) }
+    """)
+    _write(root, "Shadowed.qml", """
+        import Example.Helpers 1.1
+        Item {
+            function param(Theme) { return Theme.colorFor(1) }
+            function local() { const Theme = other; return Theme.colorFor(1) }
+        }
+    """)
+    _write(root, "Inline.qml", """
+        import Example.Helpers 1.1
+        Item {
+            component Theme: Item {}
+            Component.onCompleted: Theme.colorFor(1)
+        }
+    """)
+    _write(root, "Quoted.qml", """
+        import Example.Helpers 1.1
+        import "other/Theme.js" as Theme
+        Item { Component.onCompleted: Theme.colorFor(1) }
+    """)
+    for reverse in (False, True):
+        assert _graph_links(root, reverse) == sorted([
+            ("Quoted", "calls", "other/Theme.js", "colorFor()", "L3"),
+            ("colorFor()", "calls", "utils/colors.js", "pick()", "L3"),
+        ])
+
+
+def test_module_script_shadows_a_context_object_but_a_namespace_binds_neither(tmp_path):
+    root = tmp_path / "project"
+    _write_helpers_module(root)
+    _write(root, "app.py", """
+        from PySide6.QtCore import QObject, Slot
+        from PySide6.QtQml import QQmlApplicationEngine
+        class Palette(QObject):
+            @Slot()
+            def colorFor(self): pass
+        engine = QQmlApplicationEngine()
+        engine.rootContext().setContextProperty("Theme", Palette())
+    """)
+    _write(root, "Page.qml", "import Example.Helpers 1.1\nItem { Component.onCompleted: Theme.colorFor(1) }")
+    _write(root, "Namespace.qml", """
+        import Example.Helpers 1.1 as Theme
+        Item { Component.onCompleted: Theme.colorFor(1) }
+    """)
+    _write(root, "Plain.qml", "Item { Component.onCompleted: Theme.colorFor(1) }")
+    _write(root, "newer/qmldir", "module Later\nBase 1.0 Base.qml\nsingleton Theme 1.1 Palette.qml")
+    _write(root, "newer/Base.qml", "Item {}")
+    _write(root, "newer/Palette.qml", "pragma Singleton\nQtObject { function colorFor(x) { return x } }")
+    _write(root, "Older.qml", "import Later 1.0\nItem { onClicked: Theme.colorFor(1) }")
+    _write(root, "Current.qml", "import Later 1.1\nItem { onClicked: Theme.colorFor(1) }")
+    _write(root, "missing/qmldir", "module Unavailable\nTheme 1.0 missing.js")
+    _write(root, "Unavailable.qml", "import Unavailable 1.0\nItem { onClicked: Theme.colorFor(1) }")
+    _write(root, "other/qmldir", "module Other\nTheme 1.0 other.js")
+    _write(root, "other/other.js", "function colorFor(x) { return x }")
+    _write(root, "Ambiguous.qml", """
+        import Example.Helpers 1.1
+        import Other 1.0
+        Item { onClicked: Theme.colorFor(1) }
+    """)
+    for reverse in (False, True):
+        assert _graph_links(root, reverse) == sorted([
+            ("Page", "calls", "utils/Theme.js", "colorFor()", "L2"),
+            ("Plain", "calls", "app.py", ".colorFor()", "L1"),
+            ("Older", "calls", "app.py", ".colorFor()", "L2"),
+            ("Current", "calls", "newer/Palette.qml", "colorFor()", "L2"),
+            ("colorFor()", "calls", "utils/colors.js", "pick()", "L3"),
+        ])

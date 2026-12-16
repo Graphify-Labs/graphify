@@ -5,6 +5,7 @@ import os
 import posixpath
 import re
 from collections import Counter, defaultdict, deque
+from itertools import chain
 from pathlib import Path
 
 from graphify.extractors.base import _read_source_bytes, _read_text
@@ -285,10 +286,18 @@ def _path_key(path: str) -> str:
 
 
 def resolve_qml_js(per_file: list[dict], all_nodes: list[dict], all_edges: list[dict],
-                   resources: dict | None = None) -> None:
-    """Resolve each script namespace against its importing file, never by basename."""
-    pending = deque((r, r["qml_imports"], r.get("qml_js_refs", ())) for r in per_file
-                    if r.get("nodes") and any(map(is_script_import, r.get("qml_imports", ()))))
+                   resources: dict | None = None, module_uses: dict | None = None) -> None:
+    """Resolve each script namespace against its importing file, never by basename.
+
+    ``module_uses`` maps a QML file id to uses of module scripts, each naming
+    the script path its import scope already selected.
+    """
+    module_uses = module_uses or {}
+    pending = deque(
+        (r, r["qml_imports"], r.get("qml_js_refs", ())) for r in per_file
+        if r.get("nodes") and "qml_imports" in r
+        and (r["nodes"][0]["id"] in module_uses or any(map(is_script_import, r["qml_imports"])))
+    )
     if not pending:
         return
 
@@ -325,6 +334,20 @@ def resolve_qml_js(per_file: list[dict], all_nodes: list[dict], all_edges: list[
             "source_file": sources[src], "source_location": location,
         })
 
+    def load(path):
+        candidates = scripts.get(path, ())
+        if len(candidates) != 1:
+            return None
+        script = candidates[0]
+        target_id = script["nodes"][0]["id"]
+        if sources.get(target_id) != script["nodes"][0]["source_file"]:
+            return None
+        if path not in loaded:
+            loaded[path], nested, refs = _script_facts(script)
+            if nested:
+                pending.append((script, nested, refs))
+        return target_id
+
     while pending:
         caller, imports, uses = pending.popleft()
         file_node = caller["nodes"][0]
@@ -348,26 +371,22 @@ def resolve_qml_js(per_file: list[dict], all_nodes: list[dict], all_edges: list[
                 continue
             else:
                 path = posixpath.normpath(posixpath.join(directory, spec))
-            candidates = scripts.get(path, ())
-            if len(candidates) != 1:
-                continue
-            script = candidates[0]
-            target_id = script["nodes"][0]["id"]
-            if sources.get(target_id) != script["nodes"][0]["source_file"]:
+            target_id = load(path)
+            if not target_id:
                 continue
             if "qml_imports" in caller:
                 resolved[file_node["id"], spec] = target_id
             else:
                 link(file_node["id"], target_id, "imports_from", "import", f"L{item['line']}")
-            if path not in loaded:
-                loaded[path], nested, refs = _script_facts(script)
-                if nested:
-                    pending.append((script, nested, refs))
             alias = item["alias"]
             if alias and counts[alias] == 1:
                 aliases[alias] = loaded[path]
 
-        for src, alias, member, line, context in uses:
+        module_refs = module_uses.get(file_node["id"], ())
+        for src, path, member, line, context in module_refs:
+            if path not in aliases and load(path):
+                aliases[path] = loaded[path]
+        for src, alias, member, line, context in chain(uses, module_refs):
             if sources.get(src) != file_node["source_file"]:
                 continue
             if target := aliases.get(alias, {}).get(member):

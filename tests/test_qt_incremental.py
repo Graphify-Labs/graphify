@@ -23,7 +23,7 @@ def _bindings(data):
                   if e["relation"] == "instantiates")
 
 
-@pytest.mark.parametrize("schema", [67, 68, 69, 70])
+@pytest.mark.parametrize("schema", [67, 68, 69, 70, 71])
 def test_prior_ast_entries_without_qt_metadata_are_not_reused(tmp_path, monkeypatch, schema):
     header = tmp_path / "Backend.hpp"
     header.write_text("class Backend { Q_OBJECT\n QML_NAMED_ELEMENT(Panel)\n};\n")
@@ -183,6 +183,46 @@ def bind():
     assert not events(signal)
     signal.write_text(source)
     assert events(signal) == both
+
+
+@pytest.mark.parametrize("mode", ["watch", "watch-raw", "cli"])
+def test_qml_calls_follow_module_exports_and_overload_changes(project, mode):
+    lib = project / "lib"
+    lib.mkdir()
+    manifest = lib / "qmldir"
+    manifest.write_text("module Utils\nColors 1.0 first.js\n")
+    for name in ("first.js", "second.js"):
+        (lib / name).write_text("function pick() { return true }\n")
+    header = project / "Model.hpp"
+    source = """class Model : public QObject {
+    Q_OBJECT
+    QML_ELEMENT
+    QML_SINGLETON
+public:
+    Q_SLOT void setColor(bool);
+    Q_INVOKABLE void setColor(int, int);
+};
+"""
+    header.write_text(source)
+    (project / "Page.qml").write_text(
+        "import Utils 1.0 as Helpers\nItem { function run() { Model.setColor(Helpers.Colors.pick()) } }"
+    )
+
+    def calls(*changed):
+        data = _rebuild(project, mode, *changed)
+        nodes = {n["id"]: n for n in data["nodes"]}
+        return sorted((nodes[e["target"]]["source_file"], nodes[e["target"]]["label"])
+                      for e in data.get("links", data.get("edges", ()))
+                      if e["relation"] == "calls" and nodes[e["source"]]["label"] == "run()")
+
+    native = ("Model.hpp", ".setColor()")
+    assert calls() == [native, ("lib/first.js", "pick()")]
+    manifest.write_text("module Utils\nColors 1.0 second.js\n")
+    assert calls(manifest) == [native, ("lib/second.js", "pick()")]
+    header.write_text(source.replace("Q_SLOT ", "").replace("Q_INVOKABLE ", ""))
+    assert calls(header) == [("lib/second.js", "pick()")]
+    (lib / "second.js").unlink()
+    assert calls(lib / "second.js") == []
 
 
 @pytest.mark.parametrize("mode", ["watch", "watch-raw", "cli"])

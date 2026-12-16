@@ -537,14 +537,14 @@ def extract_qml(path: Path) -> dict:
                     if recv in script_aliases:
                         context = "call" if is_call else ctx
                         script_refs.append([owner_nid, recv, member, line, context])
-                    elif recv in namespaces:
+                    elif recv in namespaces or recv not in _LANGUAGE_BUILTIN_GLOBALS:
                         outer = node.parent
-                        if outer and outer.type == "member_expression" and outer.child_by_field_name("object") == node:
-                            if field := outer.child_by_field_name("property"):
-                                context_refs.append([owner_nid, f"{recv}.{member}", _read_text(field, source),
-                                                     line, is_js_call(outer)])
-                    elif recv not in _LANGUAGE_BUILTIN_GLOBALS:
-                        context_refs.append([owner_nid, recv, member, line, is_call])
+                        if (recv in namespaces and outer and outer.type == "member_expression"
+                                and outer.child_by_field_name("object") == node
+                                and (field := outer.child_by_field_name("property"))):
+                            recv, member = f"{recv}.{member}", _read_text(field, source)
+                            is_call = is_js_call(outer)
+                        context_refs.append([owner_nid, recv, member, line, "call" if is_call else ctx])
                 return  # leftmost identifier handled; don't also treat it as a bare identifier below
             if obj_node is not None:
                 scan_expr(owner_nid, obj_node, ctx, bound)

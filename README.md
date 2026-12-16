@@ -414,11 +414,13 @@ From a checkout, run `uv sync --extra qml` and then `uv run --extra qml graphify
 
 Scan both sides of a binding together. For example, given `engine = QQmlApplicationEngine()` and `backend = Backend()`, `engine.rootContext().setContextProperty("backend", backend)` can link `Keys.onPressed: backend.refresh()` to the Python `@Slot()` method. This requires a known Qt context, such as a `QQmlContext` parameter or a Qt engine's `rootContext()`. PySide2, PySide6, PyQt5 and PyQt6 use the same static analysis.
 
-`connects`, `disconnects` and `emits` are separate relationships. For Python, Graphify follows simple instances of uniquely imported classes across files. For C++, a legacy `SIGNAL`/`SLOT` signature can select an overload, including nested template types. An ambiguous member pointer or bare emission cannot.
+`connects`, `disconnects` and `emits` are separate relationships. For Python, Graphify follows simple instances of uniquely imported classes across files. C++ overloads with different Qt roles share a `qt_method` node, with each declaration's role and signature retained. A legacy `SIGNAL`/`SLOT` signature can select an overload, including nested template types. An ambiguous member pointer or bare emission cannot. `Q_PROPERTY` accessors link to exactly named methods declared in the class.
 
 Graphify reads literal `qmldir`, CMake, qmake and QRC declarations, including `qt_add_qml_module`, `ecm_add_qml_module` and `ecm_target_qml_sources`. Registrations such as `qmlRegisterType` require a matching module import or module membership. `import App.Model 1.2 as Data` exposes `Data.Panel`, not bare `Panel`. Declarations without module metadata are local to their directory. Calls and properties on visible singletons can link to QML, Python or C++ members.
 
-Explicit `.js` and `.mjs` imports, including `qrc:/` aliases, resolve only within the scan. A malformed script statement or qmake token does not discard unrelated intact declarations. Literal C++ loads, including Windows drive paths, can lead through `rootObjects()` and `findChild` to QML members. `findChild` matches `objectName`, not a QML `id` or an uninstantiated inline component. Graphify does not run build scripts, expand variables or guess dynamic names and ambiguous targets.
+Explicit `.js` and `.mjs` imports, including `qrc:/` aliases, resolve only within the scan. A `qmldir` entry such as `Theme 1.0 colors.js` exposes `Theme.colorFor(x)` with an unqualified module import, or `UI.Theme.colorFor(x)` with an `as UI` import. A malformed script statement or qmake token does not discard unrelated intact declarations.
+
+Literal C++ loads, including Windows drive paths, can lead through `rootObjects()` and `findChild` to QML members. `findChild` matches `objectName`, not a QML `id` or an uninstantiated inline component. Graphify does not run build scripts, expand variables or guess dynamic names and ambiguous targets.
 
 ---
 
