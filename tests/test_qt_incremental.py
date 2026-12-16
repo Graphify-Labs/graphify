@@ -23,7 +23,7 @@ def _bindings(data):
                   if e["relation"] == "instantiates")
 
 
-@pytest.mark.parametrize("schema", [67, 68, 69])
+@pytest.mark.parametrize("schema", [67, 68, 69, 70])
 def test_prior_ast_entries_without_qt_metadata_are_not_reused(tmp_path, monkeypatch, schema):
     header = tmp_path / "Backend.hpp"
     header.write_text("class Backend { Q_OBJECT\n QML_NAMED_ELEMENT(Panel)\n};\n")
@@ -52,13 +52,142 @@ def test_changed_qml_uses_unchanged_class_from_direct_resolution_context(tmp_pat
     assert _bindings({**fresh, "nodes": old + fresh["nodes"]}) == [("second", "Backend", "Backend.hpp")]
 
 
-@pytest.mark.parametrize("mode", ["watch", "watch-raw", "cli"])
-def test_incremental_qt_links_match_fresh_extraction(tmp_path, monkeypatch, mode):
-    root = tmp_path / "src"
+@pytest.fixture
+def project(tmp_path, monkeypatch):
+    root = (tmp_path / "src").resolve()
     root.mkdir()
     monkeypatch.chdir(root)
     monkeypatch.setenv("PYTHONPATH", str(Path(__file__).resolve().parents[1]))
     monkeypatch.setenv("GRAPHIFY_MAX_WORKERS", "1")
+    return root
+
+
+def _rebuild(root, mode, *changed):
+    if mode == "cli":
+        subprocess.run([sys.executable, "-m", "graphify", "extract", str(root),
+                        "--code-only", "--no-cluster"], check=True, env=os.environ.copy())
+    else:
+        assert _rebuild_code(root, changed_paths=list(changed) or None,
+                             no_cluster=mode == "watch-raw", acquire_lock=False)
+    return json.loads((root / "graphify-out/graph.json").read_text(encoding="utf-8"))
+
+
+def test_qt_replay_keeps_collision_partners_without_refreshing_unrelated_inputs(project):
+    from graphify.watch import _incremental_batch
+
+    files = [project / name for name in ("View.qml", "lib.py", "lib.ts", "other.go")]
+    for path in files:
+        path.touch()
+    view, python, typescript, other = files
+
+    def batch(changed):
+        return _incremental_batch([changed], set(), files, {}, str, project, set())
+
+    assert batch(other) == ([other], [])
+    assert batch(view) == ([view, python, typescript], [])
+
+
+@pytest.mark.parametrize("mode", ["watch-raw", "cli"])
+def test_qt_replay_does_not_cache_a_shadowed_python_import(project, mode):
+    (project / "View.qml").write_text("Item {}")
+    (project / "pkg.py").write_text("def f(): return 1\n")
+    (project / "b.py").write_text("import pkg\ndef g(): return pkg.f()\n")
+
+    def targets(*changed):
+        data = _rebuild(project, mode, *changed)
+        files = {n["id"]: n["source_file"] for n in data["nodes"]}
+        return sorted((e["relation"], files[e["target"]])
+                      for e in data.get("links", data.get("edges", ()))
+                      if e["source_file"] == "b.py" and e["relation"] in {"imports", "calls"})
+
+    assert targets() == [("calls", "pkg.py"), ("imports", "pkg.py")]
+    package = project / "pkg/__init__.py"
+    package.parent.mkdir()
+    package.write_text("def f(): return 2\n")
+    assert targets(package) == [("calls", "pkg/__init__.py"), ("imports", "pkg/__init__.py")]
+
+
+@pytest.mark.parametrize("mode", ["watch", "watch-raw", "cli"])
+def test_removing_one_cpp_connection_keeps_the_other_file(project, mode):
+    (project / "types.hpp").write_text("""class Sender : public QObject {
+    Q_OBJECT
+signals: void ready();
+};
+class Receiver : public QObject {
+    Q_OBJECT
+public slots: void apply();
+};
+""")
+    for name in ("a", "b"):
+        (project / f"{name}.cpp").write_text(f"""#include "types.hpp"
+void {name}(Sender *s, Receiver *r) {{
+    QObject::connect(s, &Sender::ready, r, &Receiver::apply);
+}}
+""")
+
+    def connection(*changed):
+        data = _rebuild(project, mode, *changed)
+        edges = [e for e in data.get("links", data.get("edges", ())) if e["relation"] == "connects"]
+        assert len(edges) == 1
+        return edges[0]
+
+    first = connection()
+    surviving, = first["also_seen"]
+    assert {first["source_file"], surviving["source_file"]} == {"a.cpp", "b.cpp"}
+    removed = project / first["source_file"]
+    removed.unlink()
+    current = connection(removed)
+    assert current["source_file"] == surviving["source_file"]
+    assert "also_seen" not in current
+    header = project / "types.hpp"
+    original = header.read_text()
+    header.write_text(original.replace("signals:", "public:"))
+    changed = _rebuild(project, mode, header)
+    assert not any(e["relation"] == "connects" for e in changed.get("links", changed.get("edges", ())))
+    header.write_text(original)
+    assert connection(header)["source_file"] == surviving["source_file"]
+
+
+@pytest.mark.parametrize("mode", ["watch", "watch-raw", "cli"])
+def test_python_only_event_links_track_both_endpoints_and_wiring(project, mode):
+    pkg = project / "pkg"
+    pkg.mkdir()
+    signal, slot, wire = (pkg / name for name in ("source.py", "view.py", "wire.py"))
+    source = "from PySide6.QtCore import QObject, Signal\nclass Source(QObject):\n    ready = Signal()\n"
+    signal.write_text(source)
+    slot.write_text("class View:\n    def onReady(self): pass\n")
+    wiring = """from .source import Source
+from .view import View
+def bind():
+    job = Source()
+    view = View()
+    job.ready.connect(view.onReady)
+"""
+    wire.write_text(wiring)
+
+    def events(*changed):
+        data = _rebuild(project, mode, *changed)
+        return sorted((e["relation"], e["source_file"]) for e in data.get("links", data.get("edges", ()))
+                      if e.get("context") in {"qt_connect", "qt_disconnect", "qt_emit"})
+
+    connected = [("connects", "pkg/wire.py")]
+    assert events() == connected
+    slot.write_text("class View:\n    def onHold(self): pass\n")
+    assert not events(slot)
+    slot.write_text("class View:\n    def onReady(self): pass\n")
+    assert events(slot) == connected
+    wire.write_text(wiring + "    job.ready.disconnect(view.onReady)\n")
+    both = connected + [("disconnects", "pkg/wire.py")]
+    assert events(wire) == both
+    signal.write_text(source.replace("Signal()", "None"))
+    assert not events(signal)
+    signal.write_text(source)
+    assert events(signal) == both
+
+
+@pytest.mark.parametrize("mode", ["watch", "watch-raw", "cli"])
+def test_incremental_qt_links_match_fresh_extraction(tmp_path, project, mode):
+    root = project
     header = root / "native.hpp"
     header.write_text("class Native { Q_OBJECT\n QML_NAMED_ELEMENT(Widget)\n};\n")
     py = root / "model.py"
@@ -69,13 +198,7 @@ def test_incremental_qt_links_match_fresh_extraction(tmp_path, monkeypatch, mode
     view.write_text("Item { Widget { id: native } Panel { id: panel } }")
 
     def rebuild(*changed):
-        if mode == "cli":
-            subprocess.run([sys.executable, "-m", "graphify", "extract", str(root),
-                            "--code-only", "--no-cluster"], check=True, env=os.environ.copy())
-        else:
-            assert _rebuild_code(root, changed_paths=list(changed) or None,
-                                 no_cluster=mode == "watch-raw", acquire_lock=False)
-        graph = json.loads((root / "graphify-out/graph.json").read_text(encoding="utf-8"))
+        graph = _rebuild(root, mode, *changed)
         paths = [p for p in (header, py, view) if p.exists()]
         fresh = extract(paths, root=root, cache_root=tmp_path / "control")
         assert _bindings(graph) == _bindings(fresh)

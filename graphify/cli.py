@@ -1099,6 +1099,8 @@ def _prune_graph_json_sources(graph_path: Path, stale_sources: list[str]) -> int
     ``stale_sources`` comes from :func:`_stale_graph_sources`, i.e. the
     graph's own ``source_file`` spellings, so exact string matching is enough.
     """
+    from graphify.build import _surviving_edge
+
     try:
         data = json.loads(graph_path.read_text(encoding="utf-8"))
     except Exception:
@@ -1113,12 +1115,16 @@ def _prune_graph_json_sources(graph_path: Path, stale_sources: list[str]) -> int
         n.get("id") for n in nodes if n.get("source_file") in stale
     }
     n_removed = len(nodes) - len(kept_nodes)
+
+    def _stale(edge: dict) -> bool:
+        return edge.get("source_file") in stale
+
     kept_edges = [
-        e for e in data.get(links_key, [])
+        kept for e in data.get(links_key, [])
         if isinstance(e, dict)
-        and e.get("source_file") not in stale
         and e.get("source") not in removed_ids
         and e.get("target") not in removed_ids
+        and (kept := _surviving_edge(e, _stale)) is not None
     ]
 
     def _prune_hyperedges(hyperedges) -> tuple[list, bool]:
@@ -1181,7 +1187,7 @@ def _prune_graph_json_sources(graph_path: Path, stale_sources: list[str]) -> int
     # both must be pruned or the excluded file's hyperedges survive (#5937).
     if isinstance(nested, dict) and "hyperedges" in nested:
         nested_hyper, nested_changed = _prune_hyperedges(nested.get("hyperedges"))
-    if n_removed == 0 and len(kept_edges) == len(data.get(links_key, [])) and (
+    if n_removed == 0 and kept_edges == data.get(links_key, []) and (
         not hyper_changed and not nested_changed
     ):
         return 0
@@ -5349,12 +5355,10 @@ def dispatch_command(cmd: str) -> None:
             print("[graphify extract] JS/TS resolution inputs changed; re-extracting all code.")
             code_files = [Path(p) for p in files_by_type.get("code", [])]
         elif incremental_mode:
-            from graphify.extractors.qt_modules import refresh_qt_paths
             from graphify.extractors.terraform import refresh_terraform_paths
             corpus = [Path(p) for p in files_by_type.get("code", [])]
             invalidated = [Path(p) for p in [*deleted_files, *excluded_files, *graph_stale_sources]]
             code_files = refresh_terraform_paths(code_files, corpus, invalidated)
-            code_files = refresh_qt_paths(code_files, corpus, invalidated)
 
         # AST extraction on code files. Empty code list (docs-only corpus) is
         # the issue #698 case — skip cleanly instead of crashing inside extract().
@@ -5419,8 +5423,8 @@ def dispatch_command(cmd: str) -> None:
                     from graphify.extractors.resolution import _cpp_reconciliation_paths
                     code_files = _cpp_reconciliation_paths(
                         list(code_files), saved_graph.get("nodes", []), _ctx_root,
-                        available_paths=[Path(p) for p in files_by_type.get("code", [])],
-                        changed_paths=[Path(p) for p in [*deleted_files, *excluded_files, *graph_stale_sources]],
+                        available_paths=corpus,
+                        changed_paths=invalidated,
                     )
                     # Files whose ids collide with a changed or deleted one are
                     # salted apart only when extracted in one batch; the unchanged
@@ -5431,23 +5435,17 @@ def dispatch_command(cmd: str) -> None:
                     # importers are widened like a deleted file's.
                     from graphify.watch import (
                         _context_salted_stub_ids,
-                        _incremental_partners,
+                        _incremental_batch,
                     )
-                    _neighbour_partners = _incremental_partners(
-                        list(code_files),
-                        {
-                            _i for _i in (
-                                _ctx_identity(p)
-                                for p in [*deleted_files, *excluded_files, *graph_stale_sources]
-                            ) if _i
-                        },
-                        [Path(p) for p in files_by_type.get("code", [])],
+                    code_files, _neighbour_partners = _incremental_batch(
+                        code_files,
+                        {_i for p in invalidated if (_i := _ctx_identity(p))},
+                        corpus,
                         saved_graph,
                         _ctx_identity,
                         _ctx_root,
                         set(),
                     )
-                    code_files = list(code_files) + _neighbour_partners
                     # Unchanged files re-extracted because a neighbour changed:
                     # their AST cache entry replays the old resolution.
                     if _neighbour_partners:
@@ -5483,7 +5481,7 @@ def dispatch_command(cmd: str) -> None:
                         for _marker in (
                             "_callable", "_callable_class", "_elixir_module", "_cpp_qualified",
                             "_cpp_class_kind", "_cpp_fields", "_cpp_reconcile_files",
-                            "_qml_exports",
+                            "_qml_exports", "_qml_singleton", "_qt_shadowed",
                             "_cpp_member_records", "_cpp_lookup", "_cpp_field_positions",
                             "_cpp_type_bindings", "_cpp_include_positions", "_cpp_include_paths",
                             "_rust_impl_key", "_rust_declaration_count",
@@ -5541,8 +5539,9 @@ def dispatch_command(cmd: str) -> None:
                             "contains", "method", "inherits", "imports", "imports_from",
                             "embeds",
                         ):
-                            if not (_edge.get("relation") == "references"
-                                    and _edge.get("context") in ("return_type", "type_constraint")):
+                            if not ((_edge.get("relation") == "references"
+                                     and _edge.get("context") in ("return_type", "type_constraint"))
+                                    or (_edge.get("relation") == "defines" and _edge.get("context") == "signal")):
                                 continue
                         if not _ctx_is_ast_tier(_edge):
                             continue
@@ -5563,7 +5562,7 @@ def dispatch_command(cmd: str) -> None:
                         if _edge.get("relation") == "imports" and isinstance(_edge.get("_python_reexport_names"), list):
                             # A package __init__.py's re-exports, for `pkg.Name()` calls.
                             _ctx_edge["_python_reexport_names"] = _edge["_python_reexport_names"]
-                        if _edge.get("context") in ("return_type", "type_constraint"):
+                        if _edge.get("context") in ("return_type", "type_constraint", "signal", "slot", "invokable", "property"):
                             _ctx_edge["context"] = _edge["context"]
                         _edge_metadata = _edge.get("metadata")
                         if (
