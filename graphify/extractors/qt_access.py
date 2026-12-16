@@ -106,9 +106,12 @@ def _postorder(body):
             pending.extend((c, False) for c in reversed(node.named_children))
 
 
-def _collect_body(body, source, calls):
+def _collect_body(owner, source, calls):
     from graphify.extractors.engine import _cpp_call_name, _cpp_local_binding_ranges
 
+    body = owner.child_by_field_name("body")
+    if not body:
+        return
     bindings = _cpp_local_binding_ranges(body, source)
     engines, urls, objects = {}, {}, {}
 
@@ -182,7 +185,9 @@ def _collect_body(body, source, calls):
                         target = _Target(uri, name)
                 block = node.parent.parent
                 if (engine not in engines and node.parent.type == "expression_statement"
-                        and block.type == "compound_statement"):
+                        and block.type == "compound_statement"
+                        and (owner.type != "lambda_expression"
+                             or owner.start_byte <= engine < owner.end_byte)):
                     engines[engine] = target, block.end_byte
                 else:
                     engines[engine] = None, 0
@@ -211,7 +216,7 @@ def collect_qt_access(root, source: bytes, result: dict) -> None:
     """Keep facts on raw calls so caller ID remaps and cache relocation apply to them."""
     if b"QQmlApplicationEngine" not in source:
         return
-    bodies = {}
+    owners = {}
     calls = defaultdict(list)
     for site in result.get("raw_calls", ()):
         method, offset = site.get("callee"), site.get("cpp_call_byte")
@@ -229,11 +234,10 @@ def collect_qt_access(root, source: bytes, result: dict) -> None:
             owner = root.descendant_for_byte_range(offset, offset)
             while owner and owner.type not in {"function_definition", "lambda_expression"}:
                 owner = owner.parent
-            if owner and owner.type == "function_definition":
-                bodies[owner.start_byte] = owner.child_by_field_name("body")
-    for body in bodies.values():
-        if body:
-            _collect_body(body, source, calls)
+            if owner:
+                owners[owner.start_byte] = owner
+    for owner in owners.values():
+        _collect_body(owner, source, calls)
 
 
 def _unique(ids):

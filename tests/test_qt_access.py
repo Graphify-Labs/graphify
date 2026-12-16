@@ -267,6 +267,56 @@ def test_shadowing_reassignment_and_other_functions_cannot_supply_receivers(qml)
     }
 
 
+@pytest.mark.parametrize("second", [
+    'engine.load("qml/Other.qml");',
+    'if (engine.rootObjects().isEmpty()) engine.load("qml/Other.qml");',
+    'delete engine.rootObjects().first(); engine.load("qml/Other.qml");',
+])
+def test_a_second_load_makes_the_first_root_unknown(qml, second):
+    """A failed first load or a destroyed root makes a later load the first root."""
+    links = _links(qml, f"""
+        void main() {{
+            QQmlApplicationEngine engine;
+            engine.load(":/ui/Foo.qml");
+            {second}
+            engine.rootObjects().first()->property("count");
+        }}
+    """)
+    assert ("loads", "a", "L3", "EXTRACTED") in links
+    assert not any(link[2] == "L5" for link in links)
+
+
+def test_lambdas_resolve_only_engines_they_own(qml):
+    assert _links(qml, """
+        void main() {
+            QQmlApplicationEngine engine;
+            engine.load("qml/Other.qml");
+            auto captured = [&engine]() {
+                engine.load(":/ui/Foo.qml");
+                engine.rootObjects().first()->property("count");
+            };
+            auto owned = []() {
+                QQmlApplicationEngine local;
+                local.load(":/ui/Foo.qml");
+                local.rootObjects().first()->property("count");
+            };
+            auto param = [](QQmlApplicationEngine &other) {
+                other.load(":/ui/Foo.qml");
+                QMetaObject::invokeMethod(other.rootObjects().first(), "refresh");
+            };
+        }
+    """) == {
+        ("loads", "b", "L3", "EXTRACTED"),
+        ("loads", "a", "L5", "EXTRACTED"),
+        ("loads", "a", "L10", "EXTRACTED"),
+        ("references", "a_root", "L11", "INFERRED"),
+        ("reads_from", "a_count", "L11", "INFERRED"),
+        ("loads", "a", "L14", "EXTRACTED"),
+        ("references", "a_root", "L15", "INFERRED"),
+        ("calls", "a_run", "L15", "INFERRED"),
+    }
+
+
 def test_ambiguous_children_members_and_wrong_kinds_are_not_targets(qml):
     nodes, edges = qml
     nodes.extend([
