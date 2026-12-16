@@ -8685,8 +8685,8 @@ def _kotlin_nav_identifier_segments(nav, source: bytes) -> list[str] | None:
 _KOTLIN_IDENTIFIERS = ("identifier", "simple_identifier", "type_identifier")
 
 
-def _kotlin_receiver_call_name(call, source: bytes) -> str | None:
-    """Return the local factory name, an empty string for other calls, or None for non-call receivers."""
+def _kotlin_receiver_call_parts(call, source: bytes) -> list[str] | None:
+    """Return a factory's name segments, [] for an unknown call, or None for a non-call receiver."""
     while call is not None and call.type in ("parenthesized_expression", "unary_expression"):
         if call.type == "parenthesized_expression":
             call = next((c for c in call.named_children if not c.is_extra), None)
@@ -8702,9 +8702,11 @@ def _kotlin_receiver_call_name(call, source: bytes) -> str | None:
         parts = factory.named_children
         if len(parts) == 2 and parts[0].type == "this_expression":
             factory = parts[1]
+        else:
+            return _kotlin_nav_identifier_segments(factory, source) or []
     if factory is not None and factory.type in _KOTLIN_IDENTIFIERS:
-        return _read_text(factory, source)
-    return ""
+        return [_read_text(factory, source)]
+    return []
 
 
 def _kotlin_returns_this(body, owner_name: str, source: bytes) -> bool:
@@ -13438,6 +13440,28 @@ def _extract_generic(
                 name = n["label"].strip("()").lstrip(".")
                 kotlin_callable_counts[name] = kotlin_callable_counts.get(name, 0) + 1
 
+    def _kotlin_factory_returns_owner(parts: list[str], call, caller_nid: str) -> bool:
+        owner = kotlin_method_owner.get(caller_nid)
+        if not owner:
+            return False
+        if len(parts) == 1:
+            factory_owner = owner
+        elif len(parts) == 2:
+            # A binding can shadow the object in Registry.active().value().
+            qualifier = parts[0]
+            type_name = _kotlin_receiver_type(call, qualifier, source)
+            if type_name is None and qualifier[:1].isupper():
+                type_name = qualifier
+            candidates = kotlin_types_by_label.get(type_name, []) if type_name else []
+            if len(candidates) != 1:
+                return False
+            factory_owner = candidates[0]
+        else:
+            return False
+        method = kotlin_methods_by_owner.get((factory_owner, parts[-1]))
+        return (method is not None and method not in kotlin_overloaded_methods
+                and kotlin_return_types.get(method) == owner)
+
     def _fields_up_chain(tables: dict, class_nid) -> dict:
         if not class_nid:
             return {}
@@ -13970,7 +13994,7 @@ def _extract_generic(
             # Kotlin `x.m()` / `this.x.m()`: the receiver variable and its declared type.
             kotlin_receiver: str | None = None
             kotlin_receiver_type: str | None = None
-            kotlin_call_receiver: str | None = None
+            kotlin_call_receiver: list[str] | None = None
             csharp_qualified_prefix: str | None = None
             csharp_receiver_chain: list[str] | None = None
             # `N.T.M()` / `N.T.P.M()`: the receiver as a dotted type path,
@@ -14073,7 +14097,7 @@ def _extract_generic(
                             kotlin_receiver = segments[0] if not segments[0][:1].isupper() else None
                         else:
                             head = next((c for c in first.children if c.is_named), None)
-                            kotlin_call_receiver = _kotlin_receiver_call_name(head, source)
+                            kotlin_call_receiver = _kotlin_receiver_call_parts(head, source)
                             parts = [c for c in head.children if c.is_named] if head is not None else []
                             if (head is not None and head.type == "navigation_expression" and len(parts) == 2
                                     and parts[0].type == "this_expression" and parts[1].type in _KOTLIN_IDENTIFIERS):
@@ -14900,13 +14924,9 @@ def _extract_generic(
                         # In value() = active().value(), the last name alone cannot
                         # prove recursion. Keep it only for a unique local factory
                         # known to return the caller's class.
-                        if kotlin_call_receiver is not None and tgt_nid == caller_nid:
-                            name = kotlin_call_receiver
-                            owner = kotlin_method_owner.get(caller_nid)
-                            method = kotlin_methods_by_owner.get((owner, name)) if owner else None
-                            if (not method or method in kotlin_overloaded_methods
-                                    or kotlin_return_types.get(method) != owner):
-                                tgt_nid = None
+                        if (kotlin_call_receiver is not None and tgt_nid == caller_nid
+                                and not _kotlin_factory_returns_owner(kotlin_call_receiver, node, caller_nid)):
+                            tgt_nid = None
                     # A qualified `new A.B.Foo()` whose bare name matches only a
                     # sourceless stub in this file would bind the call to the stub
                     # and never reach _resolve_csharp_qualified_calls, the one pass
