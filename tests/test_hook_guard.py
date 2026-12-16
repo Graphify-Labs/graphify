@@ -131,6 +131,9 @@ def test_search_non_dict_tool_input_is_silent(tmp_path, monkeypatch):
     {"file_path": "scripts/Module.psm1"},         # #4271
     {"file_path": "scripts/Module.psd1"},         # #4271
     {"file_path": "scripts/DEPLOY.PS1"},          # #4271: uppercase extension
+    {"file_path": "src/shared/Module.luau"},     # Luau (Roblox) sources nudge like .lua
+    {"file_path": "src/Server.server.LUAU"},     # Rojo multi-dot name, uppercase extension
+    {"pattern": "**/*.luau", "path": "src"},
     {"file_path": r"src\components\app.py"},     # windows backslashes
     {"pattern": "**/*.py", "path": "src"},       # glob pattern
     {"pattern": "**/*.astro"},
