@@ -8,6 +8,7 @@ from graphify.extractors.base import _read_text
 
 
 _MEMBER_KINDS = {b"Q_INVOKABLE": "invokable", b"Q_SIGNAL": "signal", b"Q_SLOT": "slot"}
+QT_METHOD_KINDS = frozenset(_MEMBER_KINDS.values()) | {"qt_method"}
 _COMMENT = rb"//[^\n]*\n|/\*(?:[^*]|\*(?!/))*\*/"
 _MACRO = re.compile(
     rb"\b(?:(QML_NAMED_ELEMENT|Q_PROPERTY|Q_CLASSINFO|QML_UNCREATABLE|QML_FOREIGN|QML_ATTACHED)"
@@ -79,6 +80,25 @@ def qt_member_kind(node, annotations: dict[int, str], section: str | None) -> st
             if child.type == "storage_class_specifier" and child.start_byte in annotations:
                 return annotations[child.start_byte]
     return section
+
+
+def reconcile_qt_members(nodes: list[dict], edges: list[dict]) -> None:
+    """C++ overloads share a node and a membership edge, not a Qt signature."""
+    roles = {}
+    for member in nodes:
+        if not (records := member.get("_cpp_member_records")):
+            continue
+        declarations = [r for r in records if "qt_kind" in r]
+        if not declarations:
+            continue
+        kinds = {r["qt_kind"] for r in declarations}
+        role = next(iter(kinds)) if len(kinds) == 1 else "qt_method"
+        member.update(type=role, source_location=declarations[0]["source_location"])
+        roles[member["id"]] = role
+    if roles:
+        for edge in edges:
+            if edge["relation"] == "method" and edge["target"] in roles:
+                edge["context"] = roles[edge["target"]]
 
 
 def _qt_type(text: str) -> str:

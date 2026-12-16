@@ -11,6 +11,7 @@ from pathlib import Path
 from graphify.extractors.python_qt import python_qt_bindings
 from graphify.extractors.qml_js import resolve_qml_js
 from graphify.extractors.qt_access import resolve_qt_access
+from graphify.extractors.qt_events import QT_METHOD_KINDS
 from graphify.rcfile import QT_METADATA_SUFFIXES, effective_suffix
 
 
@@ -111,7 +112,8 @@ def resolve_qt_modules(per_file, nodes, edges):
         if not child:
             continue
         if not child["source_file"].endswith(".qml"):
-            if edge.get("context") in {"slot", "invokable", "property", "signal"}:
+            kind = child.get("type")
+            if edge["relation"] != "contains" and (kind in QT_METHOD_KINDS or kind == "property"):
                 for name in child.get("metadata", {}).get("qt_names", [child["label"].strip(".()")]):
                     members[src, name].add(dst)
             continue
@@ -295,7 +297,7 @@ def resolve_qt_modules(per_file, nodes, edges):
                 if len(targets) > 1 or (not targets and name not in contexts):
                     continue
                 target = next(iter(targets), owner)
-                callable_member = qml_owner or real[target].get("type") in {"slot", "invokable", "signal"}
+                callable_member = qml_owner or real[target].get("type") in QT_METHOD_KINDS
                 relation = "calls" if call and callable_member else "references"
                 key = src, target, line, relation
                 if key in seen:

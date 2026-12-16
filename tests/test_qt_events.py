@@ -174,6 +174,33 @@ def test_singleton_registration_and_commented_property_accessor(tmp_path):
     assert not any(e.get("context") == "property_notify" for e in result["edges"])
 
 
+@pytest.mark.parametrize(("sibling", "label"), [
+    ("enum class Status { Ready };", "Status"),
+    ("int _status;", "_status"),
+])
+@pytest.mark.parametrize("getter_first", [True, False])
+def test_property_getter_keeps_an_identity_distinct_from_its_siblings(
+        tmp_path, sibling, label, getter_first):
+    getter = "Q_INVOKABLE int status() const;"
+    first, second = (getter, sibling) if getter_first else (sibling, getter)
+    result = extract_cpp(_write(tmp_path / "Clock.hpp", f"""
+        class Clock : public QObject {{
+            Q_OBJECT
+            Q_PROPERTY(int status READ status)
+        public:
+            {first}
+            {second}
+        }};
+    """))
+    nodes = {n["id"]: n for n in result["nodes"]}
+    sibling_node, = (n for n in nodes.values() if n["label"] == label)
+    assert sibling_node.get("type") != "invokable" and "_cpp_member_records" not in sibling_node
+    read, = (e for e in result["edges"] if e.get("context") == "property_read")
+    accessor = nodes[read["target"]]
+    assert (accessor["label"], accessor["type"]) == (".status()", "invokable")
+    assert accessor["source_location"] == ("L5" if getter_first else "L6")
+
+
 def _relationships(result):
     names = {n["id"]: n.get("_cpp_qualified", n["label"]) for n in result["nodes"]}
     return [(e["relation"], names[e["source"]], names[e["target"]], e["source_location"])
