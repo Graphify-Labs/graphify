@@ -514,7 +514,8 @@ def test_qml_grammar_is_opt_in_for_development():
     extras = project["project"]["optional-dependencies"]
     for deps in (project["project"]["dependencies"], project["dependency-groups"]["dev"]):
         assert not any(dep.startswith("tree-sitter-qmljs") for dep in deps)
-    assert any(dep.startswith("tree-sitter-qmljs") and dep in extras["all"] for dep in extras["qml"])
+    assert extras["qml"] == ["tree-sitter-qmljs>=0.3.1"]
+    assert not any(dep.startswith("tree-sitter-qmljs") for dep in extras["all"])
 
 
 def test_qml_missing_grammar_reports_error(monkeypatch, tmp_path):

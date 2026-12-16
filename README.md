@@ -325,7 +325,7 @@ Pi has no `PreToolUse` hook, so `graphify pi guard install` registers a native P
 | `robot` | Robot Framework `.robot`/`.resource` extraction (suites, test cases, keywords, keyword-call and resource/library import edges) | `uv tool install "graphifyy[robot]"` |
 | `qml` | Qt Quick `.qml` files and their JavaScript, C++ and Python bindings. Building `tree-sitter-qmljs` from source requires a C compiler. | `uv tool install "graphifyy[qml]"` |
 | `chinese` | Chinese query segmentation (jieba) | `uv tool install "graphifyy[chinese]"` |
-| `all` | Everything above | `uv tool install "graphifyy[all]"` |
+| `all` | Everything above except `qml`, which needs a C compiler | `uv tool install "graphifyy[all]"` |
 
 </details>
 
