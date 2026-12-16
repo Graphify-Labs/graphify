@@ -6169,6 +6169,8 @@ def _cpp_scan_qml_registrations(root, source: bytes) -> list[dict]:
                                 and major.isdecimal() and minor.isdecimal()):
                             out.append({"class_label": class_label, "alias": alias[1:-1],
                                         "uri": uri[1:-1], "version": f"{major}.{minor}"})
+                            if fn_name.startswith("qmlRegisterSingleton"):
+                                out[-1]["singleton"] = True
         stack.extend(n.children)
     return out
 
@@ -6206,11 +6208,15 @@ def _cpp_emit_q_property(
 def _cpp_attach_member_record(member: dict, node, decl, name: str, source: bytes,
                               qt_kind: str | None) -> None:
     record = _cpp_member_record(node, decl, name, source)
-    if qt_kind and not member.get("_cpp_member_records"):
-        member.update(type=qt_kind, label=f".{name}()", source_location=record["source_location"])
-        if qt_kind in {"signal", "slot"}:
-            record["qt_parameters"] = qt_parameter_types(decl, source)
-    member.setdefault("_cpp_member_records", []).append(record)
+    records = member.setdefault("_cpp_member_records", [])
+    if qt_kind:
+        record["qt_kind"] = qt_kind
+        record["qt_parameters"] = qt_parameter_types(decl, source)
+        if not any("qt_kind" in prior for prior in records):
+            member.update(type=qt_kind, label=f".{name}()", source_location=record["source_location"])
+        elif member.get("type") != qt_kind:
+            member.pop("type", None)
+    records.append(record)
 
 
 def _swift_local_var_types(body_node, source: bytes, table: dict[str, str],
@@ -9953,11 +9959,17 @@ def _extract_generic(
                 root = tree.root_node
         qt_annotations: dict[int, str] = {}
         if config.ts_module == "tree_sitter_cpp":
-            normalized, qt_annotations = normalize_qt_macros(root, source)
-            if normalized is not source:
+            # An opaque class annotation can hide the rest of the class on the first parse.
+            for _ in range(2):
+                normalized, annotations = normalize_qt_macros(root, source)
+                if normalized is source:
+                    break
+                qt_annotations.update(annotations)
                 source = normalized
                 tree = parser.parse(source)
                 root = tree.root_node
+                if not root.has_error:
+                    break
         if (config.ts_module == "tree_sitter_python" and source_override is None
                 and source is source_as_read):
             _stash_python_parse(str(path), source, tree)
@@ -13213,6 +13225,9 @@ def _extract_generic(
                     cpp_qml_aliases.append({
                         "class_nid": parent_class_nid, "alias": alias, "source_file": str_path,
                     })
+                elif macro == "QML_SINGLETON":
+                    owner = next(n for n in nodes if n["id"] == parent_class_nid)
+                    owner["_qml_singleton"] = True
                 elif macro.startswith("Q_PROPERTY"):
                     _cpp_emit_q_property(macro, node, parent_class_nid, seen_ids, add_node, add_edge)
                 return

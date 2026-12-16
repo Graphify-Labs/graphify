@@ -112,6 +112,48 @@ def test_qt_macro_masking_leaves_preprocessor_and_literal_text_unchanged():
     assert normalize_qt_macros(root, source) == (source, {})
 
 
+def test_qt_scriptable_annotations_keep_real_signal_and_slot_sections(tmp_path):
+    result = extract_cpp(_write(tmp_path / "Clock.hpp", """
+        class Clock : public QObject {
+            Q_OBJECT
+            Q_CLASSINFO("D-Bus Interface", "org.example.Clock")
+            Q_PROPERTY(bool enabled READ enabled NOTIFY enabledChanged)
+        public:
+            bool enabled() const;
+        public Q_SLOTS:
+            Q_SCRIPTABLE void start();
+        Q_SIGNALS:
+            Q_SCRIPTABLE void enabledChanged();
+            Q_SCRIPTABLE void fired(int id);
+        };
+    """))
+    assert {(n["label"], n["type"]) for n in result["nodes"] if n.get("type")} == {
+        ("enabled", "property"), (".start()", "slot"), (".enabledChanged()", "signal"),
+        (".fired()", "signal"),
+    }
+    assert not any(n["label"].startswith(".Q_CLASSINFO") for n in result["nodes"])
+
+
+def test_uncreatable_attached_type_keeps_properties_and_signals(tmp_path):
+    result = extract_cpp(_write(tmp_path / "Exposure.h", """
+        class Exposure : public QObject
+        {
+            Q_OBJECT
+            QML_ELEMENT
+            QML_UNCREATABLE("Only available as an attached property")
+            QML_ATTACHED(Exposure)
+            Q_PROPERTY(bool exposed READ isExposed NOTIFY exposedChanged)
+        public:
+            bool isExposed() const;
+            Q_SIGNAL void exposedChanged();
+        };
+    """))
+    assert [(n["label"], n.get("type")) for n in result["nodes"] if n.get("type")] == [
+        ("exposed", "property"), (".exposedChanged()", "signal"),
+    ]
+    assert [e["alias"] for e in result["cpp_qml_aliases"]] == ["Exposure"]
+
+
 def test_singleton_registration_and_commented_property_accessor(tmp_path):
     result = extract_cpp(_write(tmp_path / "Backend.cpp", """
         class Backend : public QObject {
@@ -125,7 +167,8 @@ def test_singleton_registration_and_commented_property_accessor(tmp_path):
         }
     """))
     assert result.get("cpp_qml_aliases") == [
-        {"class_label": "Backend", "alias": "AppBackend", "uri": "Demo", "version": "1.0"}
+        {"class_label": "Backend", "alias": "AppBackend", "uri": "Demo", "version": "1.0",
+         "singleton": True}
     ]
     assert [n["label"] for n in result["nodes"] if n.get("type") == "property"] == ["value"]
     assert not any(e.get("context") == "property_notify" for e in result["edges"])
@@ -243,6 +286,115 @@ def test_legacy_signatures_are_not_nested_calls(tmp_path):
     assert {e["confidence"] for e in result["edges"] if e["relation"] in {
         "connects", "disconnects",
     }} == {"INFERRED"}
+
+
+@pytest.mark.parametrize(("declaration", "signature"), [
+    ("QMap<int, int> data", "QMap<int,int>"),
+    ("const QMap<int, QList<QPair<int, QString>>> &data, bool ok",
+     "QMap<int,QList<QPair<int,QString> > >,bool"),
+])
+def test_legacy_template_parameters_resolve_across_headers(tmp_path, declaration, signature):
+    header = _write(tmp_path / "events.hpp", f"""
+        class Events : public QObject {{
+            Q_OBJECT
+        signals:
+            void changed({declaration});
+        public slots:
+            void show({declaration});
+            void clear();
+        }};
+    """)
+    wire = _write(tmp_path / "wire.cpp", f"""
+        #include "events.hpp"
+        void wire(Events *e) {{
+            QObject::connect(e, SIGNAL(changed({signature})), e, SLOT(show({signature})));
+            QObject::disconnect(e, SIGNAL(changed({signature})), e, SLOT(clear()));
+            QObject::connect(e, SIGNAL(changed(QMap<int,bool>)), e, SLOT(clear()));
+        }}
+    """)
+    for files in ([header, wire], [wire, header]):
+        result = extract(files, root=tmp_path, cache_root=tmp_path / "cache")
+        assert sorted(_relationships(result)) == [
+            ("connects", "Events::changed", "Events::show", "L3"),
+            ("disconnects", "Events::changed", "Events::clear", "L4"),
+        ]
+
+
+@pytest.mark.parametrize("parameters", [
+    "QMap<int,int", "QMap<int,int>>", "QPair<,int>", "QPair<int,>", "int,,bool", "bool,",
+])
+def test_incomplete_legacy_parameters_do_not_produce_signature_facts(parameters):
+    from graphify.extractors.qt_events import _LEGACY, _legacy
+
+    match = _LEGACY.fullmatch(f"SIGNAL(changed({parameters}))")
+    assert match is not None
+    assert _legacy(match, "this", {}, 0) is None
+
+
+@pytest.mark.parametrize("ordinary_first", [True, False])
+def test_legacy_overloads_require_a_unique_signature_of_the_right_kind(tmp_path, ordinary_first):
+    ordinary = "public: void fired(int); void handle(int);"
+    cpp = _write(tmp_path / "Worker.cpp", f"""
+        class Worker : public QObject {{
+            Q_OBJECT
+            {ordinary if ordinary_first else ""}
+        signals:
+            void fired(bool);
+            void fired(QMap<int, int>);
+        public slots:
+            void handle(bool);
+            void handle(QMap<int, int>);
+            {"" if ordinary_first else ordinary}
+        public:
+            void bind(Worker *peer) {{
+                connect(peer, SIGNAL(fired(bool)), this, SLOT(handle(bool)));
+                disconnect(peer, SIGNAL(fired(QMap<int,int>)), this, SLOT(handle(QMap<int,int>)));
+                connect(peer, SIGNAL(fired(int)), this, SLOT(handle(int)));
+                connect(peer, SIGNAL(fired(bool)), this, SLOT(handle(QMap<int,int>)));
+                connect(peer, &Worker::fired, this, &Worker::handle);
+                emit fired(true);
+            }}
+        }};
+    """)
+    result = extract([cpp], root=tmp_path, cache_root=tmp_path / "cache")
+    for label, kind in [(".fired()", "signal"), (".handle()", "slot")]:
+        node, = (n for n in result["nodes"] if n["label"] == label)
+        assert node["type"] == kind
+        records = node["_cpp_member_records"]
+        assert [(r["qt_kind"], r["qt_parameters"]) for r in records if "qt_kind" in r] == [
+            (kind, ["bool"]), (kind, ["QMap<int,int>"]),
+        ]
+        assert "qt_kind" not in records[0 if ordinary_first else -1]
+    assert sorted(_relationships(result)) == [
+        ("connects", "Worker::fired", "Worker::handle", "L13"),
+        ("disconnects", "Worker::fired", "Worker::handle", "L14"),
+    ]
+
+
+def test_same_name_signal_and_slot_are_not_interchangeable(tmp_path):
+    cpp = _write(tmp_path / "Mixed.cpp", """
+        class Mixed : public QObject {
+            Q_OBJECT
+            Q_SIGNAL void change(int);
+            Q_SLOT void change(bool);
+            Q_SLOT void receive(int);
+            Q_SIGNAL void ready(bool);
+            Q_SIGNAL void duplicate(int n);
+            Q_SIGNAL void duplicate(int other);
+            void wire() {
+                connect(this, SIGNAL(change(int)), this, SLOT(receive(int)));
+                connect(this, SIGNAL(ready(bool)), this, SLOT(change(bool)));
+                connect(this, SIGNAL(change(bool)), this, SLOT(clear()));
+                connect(this, SIGNAL(duplicate(int)), this, SLOT(receive(int)));
+            }
+            Q_SLOT void clear();
+        };
+    """)
+    result = extract([cpp], root=tmp_path, cache_root=tmp_path / "cache")
+    assert sorted(_relationships(result)) == [
+        ("connects", "Mixed::change", "Mixed::receive", "L10"),
+        ("connects", "Mixed::ready", "Mixed::change", "L11"),
+    ]
 
 
 def test_shadowing_connect_method_remains_a_direct_call(tmp_path):

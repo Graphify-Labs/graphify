@@ -10,8 +10,9 @@ from graphify.extractors.base import _read_text
 _MEMBER_KINDS = {b"Q_INVOKABLE": "invokable", b"Q_SIGNAL": "signal", b"Q_SLOT": "slot"}
 _COMMENT = rb"//[^\n]*\n|/\*(?:[^*]|\*(?!/))*\*/"
 _MACRO = re.compile(
-    rb"\b(?:(QML_NAMED_ELEMENT|Q_PROPERTY)\s*\((?:[^();{}]|\([^();{}]*\))*\)"
-    rb"|(Q_OBJECT|Q_GADGET|QML_ELEMENT|QML_ANONYMOUS|QML_SINGLETON|Q_INVOKABLE|Q_SIGNAL|Q_SLOT)\b(?!\s*\()"
+    rb"\b(?:(QML_NAMED_ELEMENT|Q_PROPERTY|Q_CLASSINFO|QML_UNCREATABLE|QML_FOREIGN|QML_ATTACHED)"
+    rb"\s*\((?:[^();{}]|\([^();{}]*\))*\)"
+    rb"|(Q_OBJECT|Q_GADGET|QML_ELEMENT|QML_ANONYMOUS|QML_SINGLETON|Q_INVOKABLE|Q_SCRIPTABLE|Q_SIGNAL|Q_SLOT)\b(?!\s*\()"
     rb"|(emit|Q_EMIT)\b(?:\s|" + _COMMENT + rb")+(?=[A-Za-z_]\w*(?:\s*(?:->|\.)\s*[A-Za-z_]\w*)?\s*\())"
 )
 _CONNECT = re.compile(r"(?:(?:::)?QObject\s*::\s*|this\s*->\s*)?(connect|disconnect)")
@@ -30,6 +31,7 @@ def normalize_qt_macros(root, source: bytes) -> tuple[bytes, dict[int, str]]:
     if b"Q_" not in source and b"QML_" not in source and b"emit" not in source:
         return source, annotations
     normalized = None
+    class_macro_end = 0
     for match in _MACRO.finditer(source):
         name = match[1] or match[2] or match[3]
         start = match.start()
@@ -43,10 +45,14 @@ def normalize_qt_macros(root, source: bytes) -> tuple[bytes, dict[int, str]]:
             "preproc_def", "preproc_function_def", "preproc_call",
         }:
             scope = scope.parent
-        if scope is None or scope.type.startswith("preproc_"):
+        if scope is None:
+            # Recovery can split a contiguous class macro block across several ERROR nodes.
+            if match[3] or not class_macro_end or source[class_macro_end:start].strip():
+                continue
+        elif scope.type.startswith("preproc_") or (scope.type == "compound_statement") != bool(match[3]):
             continue
-        if (scope.type == "compound_statement") != bool(match[3]):
-            continue
+        if not match[3]:
+            class_macro_end = match.end()
         if normalized is None:
             normalized = bytearray(source)
         replacement = b";"
@@ -56,9 +62,11 @@ def normalize_qt_macros(root, source: bytes) -> tuple[bytes, dict[int, str]]:
         elif name in _MEMBER_KINDS:
             replacement = b"inline"
             annotations[start] = _MEMBER_KINDS[name]
-        elif name == b"QML_ELEMENT":
-            annotations[start] = "QML_ELEMENT"
-        elif match[1]:
+        elif name == b"Q_SCRIPTABLE":
+            replacement = b""
+        elif name in {b"QML_ELEMENT", b"QML_SINGLETON"}:
+            annotations[start] = name.decode()
+        elif name in {b"QML_NAMED_ELEMENT", b"Q_PROPERTY"}:
             annotations[start] = re.sub(_COMMENT, b" ", match[0]).decode("utf-8", errors="replace")
         normalized[start:match.end()] = re.sub(rb"[^\r\n]", b" ", match[0])
         normalized[start:start + len(replacement)] = replacement
@@ -73,10 +81,17 @@ def qt_member_kind(node, annotations: dict[int, str], section: str | None) -> st
     return section
 
 
+def _qt_type(text: str) -> str:
+    value = re.sub(r" ?(::|[<>,*&]) ?", r"\1", " ".join(text.split()))
+    if value.startswith("const ") and value.endswith("&") and not value.endswith("&&"):
+        return value[6:-1]
+    return value
+
+
 def qt_parameter_types(decl, source: bytes) -> list[str] | None:
-    """Literal by-value signatures only; legacy macros must match both endpoints."""
+    """Literal values and const references have the same Qt meta-object signature."""
     params = decl.child_by_field_name("parameters")
-    if params is None or params.has_error:
+    if params is None or params.has_error or any(c.type == "..." for c in params.children):
         return None
     types = []
     for param in params.named_children:
@@ -84,9 +99,16 @@ def qt_parameter_types(decl, source: bytes) -> list[str] | None:
             continue
         t = param.child_by_field_name("type")
         d = param.child_by_field_name("declarator")
-        if t is None or (d is not None and d.type != "identifier"):
+        if t is None:
             return None
-        types.append(_read_text(t, source))
+        if d is not None and d.type != "identifier":
+            if (d.type not in {"reference_declarator", "abstract_reference_declarator"}
+                    or d.children[0].type != "&"
+                    or any(c.type != "identifier" for c in d.named_children)
+                    or not any(c.type == "type_qualifier" and _read_text(c, source) == "const"
+                               for c in param.named_children)):
+                return None
+        types.append(_qt_type(_read_text(t, source)))
     return types
 
 
@@ -114,8 +136,26 @@ def _pointer(arg, source: bytes) -> dict | None:
 def _legacy(match: re.Match[str], receiver: str, bindings: dict, at: int) -> dict | None:
     operator = "." if receiver.startswith("&") else "->"
     ref = _instance(match[2], receiver.removeprefix("&").strip(), operator, bindings, at)
-    if ref:
-        ref["parameters"] = [p.strip() for p in match[3].split(",")] if match[3].strip() else []
+    if not ref:
+        return None
+    text = match[3].strip()
+    parameters = []
+    depth = start = 0
+    for index, char in enumerate(text):
+        if char == "<":
+            depth += 1
+        elif char == ">":
+            depth -= 1
+            if depth < 0:
+                return None
+        elif char == "," and not depth:
+            parameters.append(_qt_type(text[start:index]))
+            start = index + 1
+    if text:
+        parameters.append(_qt_type(text[start:]))
+    if depth or any(not p or "<," in p or ",>" in p or ",," in p for p in parameters):
+        return None
+    ref["parameters"] = parameters
     return ref
 
 
@@ -196,19 +236,21 @@ def resolve_cpp_qt_event(call: dict, lookup: CppTypeLookup,
                              ref.get("operator", "."), use_source=path, use_position=at)
         if cls is None:
             return None
-        declaring = lookup.member_owner(cls, name, "method")
+        legacy = "parameters" in ref
+        declaring = lookup.member_owner(cls, name, "method_set" if legacy else "method")
         if not isinstance(declaring, str):
             return None
         candidates = methods.get((declaring, name), set())
         if len(candidates) != 1:
             return None
         target = lookup.nodes[next(iter(candidates))]
-        if kind and target.get("type") != kind:
-            return None
-        if "parameters" in ref:
-            records = target.get("_cpp_member_records", [])
-            if not records or ref["parameters"] != records[0].get("qt_parameters"):
+        if legacy:
+            matches = sum(r.get("qt_kind") == kind and r.get("qt_parameters") == ref["parameters"]
+                          for r in target.get("_cpp_member_records", ()))
+            if matches != 1:
                 return None
+        elif kind and target.get("type") != kind:
+            return None
         return target["id"]
 
     event = call["qt_event"]
@@ -221,6 +263,10 @@ def resolve_cpp_qt_event(call: dict, lookup: CppTypeLookup,
     else:
         inferred = "parameters" in call["qt_signal"]
         src, dst = signal, member(call["qt_handler"], "slot" if inferred else None)
+        if inferred and dst:
+            slot_params = call["qt_handler"]["parameters"]
+            if call["qt_signal"]["parameters"][:len(slot_params)] != slot_params:
+                return None
     if not dst or src == dst:
         return None
     return {"source": src, "target": dst, "relation": event + "s", "context": "qt_" + event,
