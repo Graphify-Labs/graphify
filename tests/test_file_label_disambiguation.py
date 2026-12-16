@@ -198,20 +198,26 @@ def test_incremental_run_drops_the_qualifier_when_the_sibling_is_deleted(
     import sys
 
     args = {"update": ["update", "."], "extract": ["extract", ".", "--code-only", "--no-cluster"]}[command]
+    # No ambient GRAPHIFY_* setting (GRAPHIFY_FORCE would turn both runs into
+    # full builds) and no LLM credentials.
     env = {k: v for k, v in os.environ.items()
-           if not k.endswith("_API_KEY") and k not in ("OLLAMA_BASE_URL", "AWS_PROFILE")}
+           if not k.startswith("GRAPHIFY_") and not k.endswith("_API_KEY")
+           and k not in ("OLLAMA_BASE_URL", "AWS_PROFILE")}
     env["GRAPHIFY_BACKEND"] = "none"
-    body = "int u(void) { return 1; }\n" if name.endswith(".c") else (
-        "export function u() { return 1; }\n" if name.endswith(".ts") else "def u():\n    return 1\n")
+    body = "int FN(void) { return 1; }\n" if name.endswith(".c") else (
+        "export function FN() { return 1; }\n" if name.endswith(".ts") else "def FN():\n    return 1\n")
     for d in ("x", "y"):
         (tmp_path / d).mkdir()
-        (tmp_path / d / name).write_text(body.replace("u", "u" + d), encoding="utf-8")
+        (tmp_path / d / name).write_text(body.replace("FN", f"fn_{d}"), encoding="utf-8")
 
     def run() -> dict:
         result = subprocess.run([sys.executable, "-m", "graphify", *args], cwd=tmp_path,
                                 capture_output=True, text=True, env=env)
         assert result.returncode == 0, result.stderr
         graph = json.loads((tmp_path / "graphify-out" / "graph.json").read_text(encoding="utf-8"))
+        # The fixture parsed: each live file's function is in the graph.
+        functions = {n["label"] for n in graph["nodes"]}
+        assert "fn_x()" in functions, sorted(functions)
         return {n.get("source_file"): n["label"] for n in graph["nodes"]
                 if n.get("source_file") and n["label"] in (name, f"x/{name}", f"y/{name}")}
 
