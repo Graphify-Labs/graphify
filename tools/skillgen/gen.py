@@ -472,7 +472,7 @@ def _render_frontmatter(platform: Platform) -> str:
 # untranslated bash to the Windows variant. ``_POWERSHELL_BANNED_TOKENS`` is the
 # belt-and-braces post-check on the final body.
 
-_PY_INVOKE_POSIX = '$(cat graphify-out/.graphify_python) -c "'
+_PY_INVOKE_POSIX = '"$(cat graphify-out/.graphify_python)" -c "'
 _PY_INVOKE_PS_OPEN = "@'"
 _PY_INVOKE_PS_CLOSE = "'@ | & (Get-Content graphify-out\\.graphify_python) -"
 _MKDIR_POSIX = "mkdir -p graphify-out"
@@ -1262,6 +1262,37 @@ def _is_step1_root_marker_fix_line(line: str) -> bool:
     )
 
 
+_GRAPHIFY_PYTHON_QUOTE_FIX_LINES = frozenset({
+    '$(cat graphify-out/.graphify_python) -c "',
+    '"$(cat graphify-out/.graphify_python)" -c "',
+    '**In every subsequent bash block, replace `python3` with `$(cat graphify-out/.graphify_python)` to use the correct interpreter.**',
+    '**In every subsequent bash block, replace `python3` with `"$(cat graphify-out/.graphify_python)"` to use the correct interpreter.**',
+    '$(cat graphify-out/.graphify_python) -m graphify save-result --question "QUESTION" --answer "ANSWER" --type query --nodes NODE1 NODE2',
+    '"$(cat graphify-out/.graphify_python)" -m graphify save-result --question "QUESTION" --answer "ANSWER" --type query --nodes NODE1 NODE2',
+    '$(cat graphify-out/.graphify_python) -m graphify save-result --question "Path from NODE_A to NODE_B" --answer "ANSWER" --type path_query --nodes NODE_A NODE_B',
+    '"$(cat graphify-out/.graphify_python)" -m graphify save-result --question "Path from NODE_A to NODE_B" --answer "ANSWER" --type path_query --nodes NODE_A NODE_B',
+    '$(cat graphify-out/.graphify_python) -m graphify save-result --question "Explain NODE_NAME" --answer "ANSWER" --type explain --nodes NODE_NAME',
+    '"$(cat graphify-out/.graphify_python)" -m graphify save-result --question "Explain NODE_NAME" --answer "ANSWER" --type explain --nodes NODE_NAME',
+})
+
+
+def _is_graphify_python_quote_fix_line(line: str) -> bool:
+    """Whether a line is part of the unquoted .graphify_python invocation fix (#2856).
+
+    Every monolith invoked the saved interpreter as a bare
+    ``$(cat graphify-out/.graphify_python)`` command word. Unquoted command
+    substitution is subject to word splitting, so an interpreter path containing
+    a space (a `uv tool`/pipx venv under a username with a space, or a Windows
+    install under ``C:\\Program Files\\...`` reached through Git Bash or WSL)
+    broke into multiple words and the invocation failed. Quoting it as
+    ``"$(cat graphify-out/.graphify_python)"`` keeps the path one shell word.
+    The indented variant inside the update runbook's fast-path block matches via
+    plain substring containment below, since its leading whitespace varies.
+    """
+    stripped = line.strip()
+    return stripped in _GRAPHIFY_PYTHON_QUOTE_FIX_LINES
+
+
 def _is_watch_injection_fix_line(line: str) -> bool:
     """Whether a line is part of the --watch INPUT_PATH injection fix (#3844).
 
@@ -1274,7 +1305,7 @@ def _is_watch_injection_fix_line(line: str) -> bool:
     stripped = line.strip()
     return (
         stripped == "python3 -m graphify.watch INPUT_PATH --debounce 3"
-        or stripped == '$(cat graphify-out/.graphify_python) -m graphify.watch "$(cat graphify-out/.graphify_root)" --debounce 3'
+        or stripped == '"$(cat graphify-out/.graphify_python)" -m graphify.watch "$(cat graphify-out/.graphify_root)" --debounce 3'
         or stripped == "Replace INPUT_PATH with the folder to watch. Behavior depends on what changed:"
         or stripped == "This watches the same folder graphify extracted, read from the trusted `graphify-out/.graphify_root` that Step 1 resolved - there is no path to substitute, so a scan root containing shell metacharacters can never be re-interpreted here. Behavior depends on what changed:"
     )
@@ -1397,7 +1428,7 @@ def _is_code_only_fast_path_fix_line(line: str) -> bool:
             'import json',
             'from pathlib import Path',
             '"',
-            '$(cat graphify-out/.graphify_python) -c "',
+            '"$(cat graphify-out/.graphify_python)" -c "',
             "if [ ! -f .graphify_extract.json ]; then",
             "if [ ! -f graphify-out/.graphify_extract.json ]; then",
         )
@@ -1575,6 +1606,7 @@ _SANCTIONED_MONOLITH_DIFFS = (
     _is_when_to_build_guidance_line,
     _is_hub_bypass_check_fix_line,
     _is_get_section_tool_line,
+    _is_graphify_python_quote_fix_line,
 )
 
 
