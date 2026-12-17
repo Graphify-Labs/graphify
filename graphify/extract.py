@@ -229,6 +229,8 @@ from graphify.extractors.objc import _objc_category_base_stem, _objc_local_var_t
 
 from graphify.extractors.julia import extract_julia  # noqa: E402,F401
 
+from graphify.extractors.vue_template import prepare_vue_template_extraction, resolve_vue_template_calls  # noqa: E402
+
 _RECURSION_LIMIT = 10_000
 
 # Language built-in globals that AST may classify as call targets when used as
@@ -3359,6 +3361,10 @@ def extract_vue(path: Path) -> dict:
                 result, existing_ids, file_node_id, path, raw,
                 "dynamic_import", aliases, base_url,
             )
+    except Exception:
+        pass
+    try:
+        prepare_vue_template_extraction(src, path, _make_id(str(path)), result)
     except Exception:
         pass
     return result
@@ -13781,6 +13787,7 @@ def extract(
         all_edges, all_nodes, all_raw_calls, ambiguous_python_modules,
         python_module_alias_files, root,
     )
+    vue_import_origins: dict[tuple[Path, str], tuple[Path, str]] = {}
     _augment_symbol_resolution_edges(
         paths, all_nodes, all_edges, root,
         ambiguous_python_modules=ambiguous_python_modules,
@@ -13794,6 +13801,7 @@ def extract(
             if result and (result.get("_ts_owned_callable_bodies") or result.get("_ts_local_call_offsets")
                            or result.get("_ts_local_alias_calls"))
         },
+        vue_import_origins=vue_import_origins,
     )
 
     # Merge a header-declared class (and its methods) with its sibling-impl
@@ -15366,6 +15374,13 @@ def extract(
         all_edges.extend(_rl_edges[_e0:])
     else:
         run_language_resolvers(paths, per_file, all_nodes, all_edges)
+    resolve_vue_template_calls(
+        paths, per_file, resolution_nodes, all_edges, root,
+        vue_import_origins=vue_import_origins,
+        existing_pairs=existing_pairs,
+        call_like_pairs=call_like_pairs,
+        call_edges=call_edges,
+    )
     # Every call is resolved. Half of the corpus's rows are these.
     del all_raw_calls, per_file
 

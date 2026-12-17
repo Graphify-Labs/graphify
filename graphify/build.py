@@ -2540,6 +2540,12 @@ def build_from_json(extraction: dict, *, directed: bool = False, root: str | Pat
                 and existing_rel not in _GENERIC_RELATIONS
             ):
                 continue
+            if (
+                existing_rel in ("calls", "indirect_call")
+                and attrs.get("relation") in ("imports", "imports_from", "re_exports")
+                and attrs.get("type_only")
+            ):
+                continue
             if existing_rel == attrs.get("relation"):
                 existing_conf = existing_attrs.get("confidence")
                 incoming_conf = attrs.get("confidence")
