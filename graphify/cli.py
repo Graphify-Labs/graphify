@@ -1181,12 +1181,29 @@ def _prune_graph_json_sources(graph_path: Path, stale_sources: list[str]) -> int
     # both must be pruned or the excluded file's hyperedges survive (#5937).
     if isinstance(nested, dict) and "hyperedges" in nested:
         nested_hyper, nested_changed = _prune_hyperedges(nested.get("hyperedges"))
-    if n_removed == 0 and len(kept_edges) == len(data.get(links_key, [])) and (
-        not hyper_changed and not nested_changed
-    ):
+    prune_changed = bool(
+        n_removed
+        or len(kept_edges) != len(data.get(links_key, []))
+        or hyper_changed
+        or nested_changed
+    )
+    has_matlab = any(
+        isinstance(n.get("metadata"), dict)
+        and n["metadata"].get("language") == "matlab"
+        for n in kept_nodes
+    )
+    if not prune_changed and not has_matlab:
+        return 0
+    from graphify.build import _refresh_matlab_inheritance, dedupe_nodes
+    # Deduped view only for the inheritance refresh; kept_nodes (and the
+    # stale-only n_removed) stay untouched so unrelated duplicates survive.
+    refreshed_edges = _refresh_matlab_inheritance(
+        dedupe_nodes(kept_nodes), kept_edges
+    )
+    if not prune_changed and refreshed_edges == kept_edges:
         return 0
     data["nodes"] = kept_nodes
-    data[links_key] = kept_edges
+    data[links_key] = refreshed_edges
     if "hyperedges" in data:
         data["hyperedges"] = kept_hyper
     if isinstance(nested, dict) and "hyperedges" in nested:

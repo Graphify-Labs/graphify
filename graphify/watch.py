@@ -4027,6 +4027,20 @@ def _rebuild_code_inner(
             # graph".
             print(f"error: {exc}", file=sys.stderr)
             return False
+        # Refresh after reconciliation so unchanged MATLAB classes are in scope.
+        # Skip when no MATLAB node exists: the helper keys on
+        # metadata.language == "matlab", so it cannot keep or add any edge then,
+        # and running it only rewrites the edge list for non-MATLAB projects.
+        if any(
+            isinstance(node, dict)
+            and isinstance(node.get("metadata"), dict)
+            and node["metadata"].get("language") == "matlab"
+            for node in result.get("nodes", [])
+        ):
+            from graphify.build import _refresh_matlab_inheritance
+            result["edges"] = _refresh_matlab_inheritance(
+                result.get("nodes", []), result.get("edges", [])
+            )
 
         # The equality skips below compare parsed data, not layout; an existing
         # multi-line graph.json must still be rewritten compact (#3413).

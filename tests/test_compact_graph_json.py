@@ -247,6 +247,17 @@ def test_prune_writes_nested_only_change(tmp_path):
     assert pruned["graph"]["hyperedges"] == []
 
 
+def test_prune_no_change_no_matlab_leaves_file_unchanged(tmp_path):
+    from graphify.cli import _prune_graph_json_sources
+
+    graph = tmp_path / "graph.json"
+    _graph_file(graph, ["keep"], indent=2)
+    before = graph.read_bytes()
+
+    assert _prune_graph_json_sources(graph, ["gone.py"]) == 0
+    assert graph.read_bytes() == before
+
+
 def test_extract_no_cluster_output_is_one_line(tmp_path):
     (tmp_path / "corpus").mkdir()
     corpus = _corpus(tmp_path / "corpus")

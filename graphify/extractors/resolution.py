@@ -1428,6 +1428,190 @@ def _disambiguate_colliding_node_ids(
             elif raw_call.get("evidence_owner") in unambiguous_remaps:
                 raw_call["evidence_owner"] = unambiguous_remaps[str(raw_call["evidence_owner"])]
 
+def _matlab_inheritance_edges(nodes: list[dict]) -> list[dict]:
+    """Match written bases to exact repository source, never MATLAB's runtime path.
+
+    File context must establish a unique primary class. Keep uncertain source
+    candidates in the index so malformed duplicate package roots cannot make a
+    different root appear uniquely resolvable. Inputs and reference metadata are
+    read-only; callers own final-ID remapping and inheritance refreshes.
+    """
+    identifier = re.compile(r"[A-Za-z][A-Za-z0-9_]*\Z")
+
+    def _matlab_source_path(source: str) -> str:
+        # Lexical only (no root, no filesystem): apply the refresh path's
+        # separator normalization (_norm_source_file) plus normpath so "./",
+        # "//" and ".." spellings share one key at index-build and lookup.
+        # Absolute stays absolute; normpath keeps a leading "//", which the
+        # Path-rebuilt sibling lookup never produces, so collapse it too.
+        normalized = os.path.normpath(source.replace("\\", "/"))
+        while normalized.startswith("//"):
+            normalized = normalized[1:]
+        return normalized
+
+    files: dict[tuple[str | None, str], list[dict]] = {}
+    classes: dict[tuple[str | None, str], list[dict]] = {}
+    for node in nodes:
+        metadata = node.get("metadata") or {}
+        if not isinstance(metadata, dict) or metadata.get("language") != "matlab":
+            continue
+        source = node.get("source_file")
+        repo = node.get("repo")
+        if not isinstance(source, str) or not source or not (repo is None or isinstance(repo, str)):
+            continue
+        key = (repo, _matlab_source_path(source))
+        if metadata.get("kind") == "matlab_file":
+            files.setdefault(key, []).append(node)
+        elif metadata.get("kind") == "matlab_class":
+            classes.setdefault(key, []).append(node)
+
+    # No checkout root reaches this function (repo is an opaque merge tag,
+    # and the build.py refresh passes only nodes), so for absolute paths
+    # estimate the root per repo group as the longest directory prefix
+    # shared by every indexed absolute source. Only the remainder is scanned
+    # for private/@ segments: an ancestor above that prefix (e.g. a checkout
+    # under .../private/proj) cannot disqualify every class, while a
+    # private/@ segment below it is in-repo and still rejects. Relative
+    # paths already start at the scan root, so scan their full directory:
+    # stripping a shared relative prefix would absorb a genuine in-repo
+    # private/@ segment when every source lives under it. Class folders
+    # (@Stem) are stripped first so sibling class folders do not truncate
+    # the shared prefix.
+    # Residual: an absolute genuine in-repo private/ shared by every source
+    # (all files under /repo/private/...) is indistinguishable from a
+    # checkout ancestor without the real root, which callers do not forward
+    # here, so such paths remain eligible.
+    stripped_dirs: dict[tuple[str | None, str], Path] = {}
+    for key in files.keys() | classes.keys():
+        _repo, source = key
+        path = Path(source)
+        if path.suffix.lower() != ".m" or not identifier.fullmatch(path.stem):
+            continue
+        directory = path.parent
+        if directory.name == f"@{path.stem}":
+            directory = directory.parent
+        stripped_dirs[key] = directory
+    shared_prefix: dict[str | None, tuple[str, ...]] = {}
+    dirs_by_repo: dict[str | None, list[tuple[str, ...]]] = {}
+    for (repo, _source), directory in stripped_dirs.items():
+        if directory.is_absolute():
+            dirs_by_repo.setdefault(repo, []).append(directory.parts)
+    for repo, part_lists in dirs_by_repo.items():
+        prefix: list[str] = []
+        for parts in zip(*part_lists):
+            if len(set(parts)) != 1:
+                break
+            prefix.append(parts[0])
+        shared_prefix[repo] = tuple(prefix)
+
+    qualified: dict[tuple[str | None, str], list[tuple[str | None, str]]] = {}
+    eligible: dict[tuple[str | None, str], dict] = {}
+    sibling_dirs: dict[tuple[str | None, str], Path | None] = {}
+    for key in files.keys() | classes.keys():
+        repo, source = key
+        directory = stripped_dirs.get(key)
+        if directory is None:
+            continue
+        path = Path(source)
+        scan_parts = (
+            directory.parts[len(shared_prefix.get(repo, ())):]
+            if directory.is_absolute()
+            else directory.parts
+        )
+        if any(part == "private" or part.startswith("@") for part in scan_parts):
+            continue
+        parts = []
+        for part in reversed(directory.parts):
+            if not part.startswith("+"):
+                break
+            parts.append(part[1:])
+        if any(not identifier.fullmatch(part) for part in parts):
+            continue
+        namespace = ".".join(reversed(parts))
+        file_nodes = files.get(key, [])
+        class_nodes = classes.get(key, [])
+        if not namespace and len(file_nodes) == 1 and len(class_nodes) == 1:
+            metadata_namespace = file_nodes[0]["metadata"].get("namespace", "")
+            if (
+                isinstance(metadata_namespace, str)
+                and metadata_namespace
+                and metadata_namespace == class_nodes[0]["metadata"].get("namespace", "")
+                and all(identifier.fullmatch(part) for part in metadata_namespace.split("."))
+            ):
+                # Scan root relativized away a leading +pkg directory; the
+                # extractor-stamped namespace is the only source for it here.
+                namespace = metadata_namespace
+        sibling_dirs[key] = None if namespace else directory
+        if namespace:
+            qualified.setdefault((repo, f"{namespace}.{path.stem}"), []).append(key)
+        if len(file_nodes) != 1 or len(class_nodes) != 1:
+            continue
+        file_node, class_node = file_nodes[0], class_nodes[0]
+        file_metadata, class_metadata = file_node["metadata"], class_node["metadata"]
+        if (
+            file_metadata.get("kind") != "matlab_file"
+            or class_metadata.get("kind") != "matlab_class"
+            or file_node.get("file_type") != "code"
+            or class_node.get("file_type") != "code"
+            or file_node.get("external")
+            or class_node.get("external")
+            or not isinstance(class_node.get("id"), str)
+            or not class_node["id"]
+            or file_metadata.get("matlab_file_kind") != "class"
+            or file_metadata.get("matlab_primary_name") != path.stem
+            or class_node.get("label") != path.stem
+            or class_metadata.get("scope_chain") != []
+            or file_metadata.get("namespace", "") != namespace
+            or class_metadata.get("namespace", "") != namespace
+        ):
+            continue
+        eligible[key] = class_node
+
+    edges = []
+    for key, child in eligible.items():
+        repo, source = key
+        directory = sibling_dirs[key]
+        bases = child["metadata"].get("matlab_superclasses", [])
+        if not isinstance(bases, list):
+            continue
+        for base in bases:
+            if not isinstance(base, dict):
+                continue
+            name, location = base.get("name"), base.get("source_location")
+            if not isinstance(name, str) or not all(identifier.fullmatch(part) for part in name.split(".")):
+                continue
+            if not isinstance(location, str) or not re.fullmatch(r"L[1-9][0-9]*", location):
+                continue
+            if "." in name:
+                matches = qualified.get((repo, name), [])
+            elif directory is not None:
+                matches = [
+                    sibling
+                    for folder in ("", f"@{name}")
+                    for suffix in (".m", ".M")
+                    if (sibling := (repo, _matlab_source_path(
+                        str(directory / folder / (name + suffix))
+                    ))) in sibling_dirs
+                ]
+            else:
+                continue
+            if len(matches) != 1:
+                continue
+            target = eligible.get(matches[0])
+            if target is None or target["id"] == child["id"]:
+                continue
+            edges.append({
+                "source": child["id"],
+                "target": target["id"],
+                "relation": "inherits",
+                "confidence": "EXTRACTED",
+                "source_file": source,
+                "source_location": location,
+                "weight": 1.0,
+            })
+    return sorted(edges, key=lambda edge: (edge["source"], edge["source_location"], edge["target"]))
+
+
 def _is_type_like_definition(node: dict) -> bool:
     if node.get("type") == "namespace":
         return False

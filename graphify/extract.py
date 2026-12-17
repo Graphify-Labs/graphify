@@ -91,6 +91,7 @@ from graphify.extractors.json_config import extract_json  # noqa: F401
 from graphify.extractors.yaml_config import extract_yaml  # noqa: F401
 from graphify.extractors.commonlisp import extract_commonlisp  # noqa: F401
 from graphify.extractors.markdown import extract_markdown, _MD_LINK_INDEX_CACHE  # noqa: F401
+from graphify.extractors.matlab import extract_matlab  # noqa: F401
 from graphify.extractors.ocaml import extract_ocaml  # noqa: F401
 from graphify.extractors.pascal_forms import extract_delphi_form, extract_lazarus_form  # noqa: F401
 from graphify.extractors.powershell import extract_powershell, extract_powershell_manifest  # noqa: F401
@@ -161,6 +162,7 @@ from graphify.extractors.resolution import (  # noqa: E402,F401
     _js_top_level_function_bodies,
     _load_tsconfig_aliases,
     _load_tsconfig_base_url,
+    _matlab_inheritance_edges,
     _load_workspace_packages,
     _match_tsconfig_alias,
     _merge_decl_def_classes,
@@ -5319,6 +5321,12 @@ def _node_label_key(node: dict, fold: bool = False) -> str:
     return key.lower() if fold else key
 
 
+def _is_matlab_node(node: dict) -> bool:
+    """Use explicit provenance; `.m` also denotes native Objective-C sources."""
+    metadata = node.get("metadata")
+    return isinstance(metadata, dict) and metadata.get("language") == "matlab"
+
+
 def _is_top_level_function_definition(node: dict) -> bool:
     """A free/top-level function def (label ``name()``), not a method or type.
 
@@ -5696,8 +5704,11 @@ def _rewire_unique_stub_nodes(
     real_by_label_ci: dict[str, list[dict]] = {}    # case-INSENSITIVE-language reals only
     func_by_label: dict[str, list[dict]] = {}       # top-level function defs (#1781)
     stubs: list[dict] = []
+    matlab_ids = {node.get("id") for node in nodes if _is_matlab_node(node)}
 
     for node in nodes:
+        if node.get("id") in matlab_ids:
+            continue
         key = _node_label_key(node)
         if not key:
             continue
@@ -5733,6 +5744,8 @@ def _rewire_unique_stub_nodes(
     supertype_stub_ids: set[str] = set()  # stubs used as a base type — never a function
     _SUPERTYPE_RELATIONS = {"inherits", "implements", "extends"}
     for edge in edges:
+        if edge.get("source") in matlab_ids:
+            continue
         rel = edge.get("relation")
         for endpoint in ("source", "target"):
             nid = edge.get(endpoint)
@@ -5901,6 +5914,8 @@ def _rewire_unique_stub_nodes(
     } - {edge.get("target") for edge in edges if edge.get("_rust_use_name")}
 
     for edge in edges:
+        if edge.get("source") in matlab_ids:
+            continue
         is_csharp_scoped_edge = (
             _is_dotnet_source_file(str(edge.get("source_file", "")))
             and edge.get("relation") in csharp_scoped_relations
@@ -5999,10 +6014,18 @@ def _merge_swift_extensions(
     # bare-reference shadow nodes (`let x: Foo`) carry a source_file but are NOT
     # contained, so excluding them keeps a stub from making a real type look
     # ambiguous — same predicate the Swift member-call resolver uses (#2538).
-    contained = {e.get("target") for e in all_edges if e.get("relation") == "contains"}
+    matlab_ids = {n.get("id") for n in all_nodes if _is_matlab_node(n)}
+    contained = {
+        e.get("target") for e in all_edges
+        if e.get("relation") == "contains"
+        and e.get("source") not in matlab_ids
+        and e.get("target") not in matlab_ids
+    }
 
     label_to_canonical: dict[str, list[str]] = {}
     for n in all_nodes:
+        if _is_matlab_node(n):
+            continue
         if n.get("id") in extension_nids:
             continue
         label = n.get("label")
@@ -6487,7 +6510,13 @@ def _resolve_swift_member_calls(
     # Bare type references create a same-label shadow node (via ensure_named_node)
     # that carries a source_file but is NOT contained; excluding non-contained
     # nodes keeps that shadow from making a real type name look ambiguous.
-    contained = {e.get("target") for e in all_edges if e.get("relation") == "contains"}
+    matlab_ids = {n.get("id") for n in all_nodes if _is_matlab_node(n)}
+    contained = {
+        e.get("target") for e in all_edges
+        if e.get("relation") == "contains"
+        and e.get("source") not in matlab_ids
+        and e.get("target") not in matlab_ids
+    }
 
     # Type name -> definition node ids (real, source-backed, type-like defs only).
     # len != 1 is the god-node guard: an ambiguous type name bails.
@@ -6495,6 +6524,8 @@ def _resolve_swift_member_calls(
     top_level_type_nids: dict[str, list[str]] = {}
     node_by_id: dict[str, dict] = {}
     for n in all_nodes:
+        if _is_matlab_node(n):
+            continue
         node_by_id[n.get("id")] = n
         if (str(n.get("source_file", "")).lower().endswith(".swift")
                 and n.get("id") in contained and _is_type_like_definition(n)):
@@ -6545,7 +6576,7 @@ def _resolve_swift_member_calls(
     # `_bar` / `Bar`, which are separate member nodes of one type.
     exact_methods: dict[tuple[str, str], set[str]] = {}
     for e in all_edges:
-        if e.get("relation") != "method":
+        if e.get("relation") != "method" or e.get("source") in matlab_ids:
             continue
         src, tgt = e.get("source"), e.get("target")
         tnode = node_by_id.get(tgt)
@@ -6578,9 +6609,13 @@ def _resolve_swift_member_calls(
         # method nid -> marked plain-return target nids (must be exactly one).
         return_targets_by_method: dict[str, set[str]] = {}
         for e in all_edges:
-            if (e.get("relation") == "references"
-                    and e.get("context") == "return_type"
-                    and (e.get("metadata") or {}).get("swift_plain_return")):
+            if (
+                e.get("relation") == "references"
+                and e.get("context") == "return_type"
+                and (e.get("metadata") or {}).get("swift_plain_return")
+                and e.get("source") not in matlab_ids
+                and e.get("target") not in matlab_ids
+            ):
                 return_targets_by_method.setdefault(
                     e.get("source"), set()).add(e.get("target"))
         for path, pending in factory_by_file.items():
@@ -7762,13 +7797,19 @@ def _resolve_cpp_member_calls(
         return re.sub(r"[^a-zA-Z0-9]+", "", str(label)).lower()
 
     # A genuine C++ type is the target of a `contains` edge from its file node;
-    # bare-reference shadow nodes (ensure_named_node stubs) are not contained, so
-    # excluding non-contained nodes keeps them from making a real type ambiguous.
-    contained = {e.get("target") for e in all_edges if e.get("relation") == "contains"}
+    matlab_ids = {n.get("id") for n in all_nodes if _is_matlab_node(n)}
+    contained = {
+        e.get("target") for e in all_edges
+        if e.get("relation") == "contains"
+        and e.get("source") not in matlab_ids
+        and e.get("target") not in matlab_ids
+    }
 
     type_def_nids: dict[str, list[str]] = {}
     node_by_id: dict[str, dict] = {}
     for n in all_nodes:
+        if _is_matlab_node(n):
+            continue
         node_by_id[n.get("id")] = n
         if n.get("source_file") and n.get("id") in contained and _is_type_like_definition(n):
             type_def_nids.setdefault(_key(n.get("label", "")), []).append(n["id"])
@@ -7782,7 +7823,7 @@ def _resolve_cpp_member_calls(
     enclosing_type: dict[str, str] = {}
     for rel in ("defines", "method"):
         for e in all_edges:
-            if e.get("relation") != rel:
+            if e.get("relation") != rel or e.get("source") in matlab_ids:
                 continue
             src, tgt = e.get("source"), e.get("target")
             tnode = node_by_id.get(tgt)
@@ -7804,6 +7845,8 @@ def _resolve_cpp_member_calls(
     # exactly-one-candidate.
     qualified_method_nids: dict[str, list[str]] = {}
     for n in all_nodes:
+        if _is_matlab_node(n):
+            continue
         label = str(n.get("label", ""))
         if n.get("source_file") and label.endswith("()") and "::" in label:
             qualified_method_nids.setdefault(label, []).append(n["id"])
@@ -9196,14 +9239,23 @@ def _resolve_java_member_calls(
     def key(label: str) -> str:
         return str(label).strip().removeprefix(".").removesuffix("()")
 
-    contained = {edge.get("target") for edge in all_edges
-                 if edge.get("relation") == "contains"}
-    node_by_id = {node.get("id"): node for node in all_nodes}
+    matlab_ids = {node.get("id") for node in all_nodes if _is_matlab_node(node)}
+    contained = {
+        edge.get("target") for edge in all_edges
+        if edge.get("relation") == "contains"
+        and edge.get("source") not in matlab_ids
+        and edge.get("target") not in matlab_ids
+    }
+    node_by_id = {
+        node.get("id"): node for node in all_nodes
+        if node.get("id") not in matlab_ids
+    }
 
     type_def_nids: dict[str, list[str]] = {}
     for node in all_nodes:
         if (
-            node.get("source_file")
+            node.get("id") not in matlab_ids
+            and node.get("source_file")
             and node.get("id") in contained
             and _is_type_like_definition(node)
         ):
@@ -9212,7 +9264,11 @@ def _resolve_java_member_calls(
     method_index: dict[tuple[str, str], set[str]] = {}
     enclosing_type: dict[str, str] = {}
     for edge in all_edges:
-        if edge.get("relation") != "method":
+        if (
+            edge.get("relation") != "method"
+            or edge.get("source") in matlab_ids
+            or edge.get("target") in matlab_ids
+        ):
             continue
         owner, method = edge.get("source"), edge.get("target")
         method_node = node_by_id.get(method)
@@ -9232,6 +9288,7 @@ def _resolve_java_member_calls(
         owners = {enclosing_type.get(h) for h in hits}
         if len(owners) != 1 or not isinstance(argc, int):
             return None
+
         def _line(h: str) -> int:
             loc = str((node_by_id.get(h) or {}).get("source_location") or "")
             return int(loc[1:]) if loc[1:].isdigit() else 0
@@ -9648,7 +9705,13 @@ def _resolve_objc_member_calls(
     def _key(label: str) -> str:
         return re.sub(r"[^a-zA-Z0-9]+", "", str(label)).lower()
 
-    contained = {e.get("target") for e in all_edges if e.get("relation") == "contains"}
+    matlab_ids = {n.get("id") for n in all_nodes if _is_matlab_node(n)}
+    contained = {
+        e.get("target") for e in all_edges
+        if e.get("relation") == "contains"
+        and e.get("source") not in matlab_ids
+        and e.get("target") not in matlab_ids
+    }
 
     def _is_protocol_declaration(n: dict) -> bool:
         """A ``@protocol`` declaration, which the ObjC extractor labels ``<Name>``.
@@ -9663,6 +9726,8 @@ def _resolve_objc_member_calls(
     type_def_nids: dict[str, list[str]] = {}
     node_by_id: dict[str, dict] = {}
     for n in all_nodes:
+        if _is_matlab_node(n):
+            continue
         node_by_id[n.get("id")] = n
         if (n.get("source_file") and n.get("id") in contained
                 and _is_type_like_definition(n) and not _is_protocol_declaration(n)):
@@ -9671,12 +9736,12 @@ def _resolve_objc_member_calls(
     method_index: dict[tuple[str, str], str] = {}
     enclosing_type: dict[str, str] = {}
     for e in all_edges:
-        if e.get("relation") != "method":
+        if e.get("relation") != "method" or e.get("source") in matlab_ids:
             continue
         src, tgt = e.get("source"), e.get("target")
-        enclosing_type.setdefault(tgt, src)
         tnode = node_by_id.get(tgt)
         if tnode is not None:
+            enclosing_type.setdefault(tgt, src)
             # ObjC method labels carry a +/- sigil (`-doThing`); strip it so the
             # selector `doThing` keys to the method.
             method_index[(src, _key(tnode.get("label", "")))] = tgt
@@ -9690,7 +9755,9 @@ def _resolve_objc_member_calls(
     # subclass too (#3151): walk the inherits chain, nearest table first.
     _objc_bases: dict[str, list[str]] = {}
     for e in all_edges:
-        if e.get("relation") == "inherits":
+        if (e.get("relation") == "inherits"
+                and e.get("source") not in matlab_ids
+                and e.get("target") not in matlab_ids):
             _objc_bases.setdefault(e["source"], []).append(e["target"])
 
     def _field_type_up_chain(cls, receiver):
@@ -12763,6 +12830,171 @@ _CPP_HEADER_MARKERS = (
 )
 
 
+# Lexer states for _objc_marker_scan. The file is either MATLAB or ObjC, so
+# both lexers run in one pass and a marker counts only in CODE state.
+_OC_CODE, _OC_SQ, _OC_DQ, _OC_ML_LINE, _OC_ML_BLOCK, _OC_C_LINE, _OC_C_BLOCK = range(7)
+# A `'` opens a MATLAB string after an operator/opening delimiter (or at line
+# start / right after a closing quote) and in command form: an identifier,
+# whitespace, then `'` (`disp '...'`). With no whitespace before it, a `'`
+# after an operand is the transpose operator and code continues. `@`/`#`
+# inside strings/comments in either dialect therefore never reach the
+# marker check.
+_OC_SQ_PREV = frozenset(b"=(:,[{;!&|+-*/%<>~^")
+_OC_KEEP = max(len(m) for m in _OBJC_HEADER_MARKERS)
+# Operand-ending / operand-starting bytes for the `%` modulo heuristic.
+_OC_WORD = frozenset(
+    b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_"
+)
+_OC_OPERAND_END = _OC_WORD | frozenset(b")]}'\"")
+_OC_OPERAND_START = _OC_WORD | frozenset(b"([{.-+~!*&")
+_OC_WORD_OR_MARKER = _OC_WORD | frozenset(b"@#")
+
+
+def _percent_is_modulo(buf: bytes, i: int) -> bool:
+    """Whether the `%` at ``buf[i]`` reads as binary modulo, not a MATLAB comment.
+
+    Heuristic (caller has already checked the previous significant byte ends
+    an operand): `%` is modulo only when the next significant byte starts a
+    single operand -- an identifier/number token not followed by a second
+    word or a marker, a bracketed operand, or a unary operator. An immediate
+    `%=` also counts (C/ObjC compound assignment; MATLAB has no such token).
+    A following `@`/`#` means a marker-bearing comment (e.g. MATLAB
+    ``x = 1 % @implementation ...``), never a modulo operand here.
+    Limits: a MATLAB ``% word ;`` comment after an operand mimics modulo
+    syntax and is misread as code, and a modulo RHS of the form ``@(x)`` is
+    misread as a comment. Both are ambiguous without a full parse.
+    """
+    if buf[i + 1 : i + 2] == b"=":
+        return True
+    j = i + 1
+    while j < len(buf) and buf[j] in (0x20, 0x09, 0x0D):
+        j += 1
+    if j >= len(buf) or buf[j] in (0x40, 0x23):
+        return False
+    nxt = buf[j]
+    if nxt not in _OC_OPERAND_START:
+        return False
+    if nxt in _OC_WORD:
+        while j < len(buf) and buf[j] in _OC_WORD:
+            j += 1
+        while j < len(buf) and buf[j] in (0x20, 0x09, 0x0D):
+            j += 1
+        if j < len(buf) and buf[j] in _OC_WORD_OR_MARKER:
+            return False  # second word/marker: comment prose, not an operand
+    return True
+
+
+def _objc_marker_scan(
+    buf: bytes, state: int, prev_sig: int, final: bool, prev_char: int = -1
+) -> tuple[bool, int, int, int]:
+    """Scan ``buf`` for an ObjC marker in code position.
+
+    ``prev_char`` is the raw byte just before ``buf`` (or -1): the byte at
+    ``buf[i - 1]`` is visible directly, but a chunk boundary needs the
+    carried value to know whether a `'` at position 0 had whitespace
+    before it (command-form string vs transpose).
+
+    Returns (found, state, prev_sig, consumed). Unless ``final``, the last
+    _OC_KEEP bytes stay unconsumed so a marker or two-byte delimiter split
+    across a chunk boundary is seen whole on the next chunk. Bounded: callers
+    feed fixed-size chunks, so memory is one chunk plus _OC_KEEP bytes.
+    """
+    limit = len(buf) if final else max(0, len(buf) - _OC_KEEP)
+    i = 0
+    while i < limit:
+        c = buf[i]
+        if state == _OC_CODE:
+            if c == 0x25:  # %: MATLAB comment (%{ = block comment), unless modulo
+                if buf[i + 1 : i + 2] == b"{":
+                    state, i = _OC_ML_BLOCK, i + 2
+                    continue
+                if prev_sig in _OC_OPERAND_END and _percent_is_modulo(buf, i):
+                    pass  # binary modulo: fall through, prev_sig becomes `%`
+                else:
+                    state, i = _OC_ML_LINE, i + 1
+                    continue
+            if c == 0x2F:  # /: // line comment, /* block comment, else division
+                nxt = buf[i + 1 : i + 2]
+                if nxt == b"/":
+                    state, i = _OC_C_LINE, i + 2
+                    continue
+                if nxt == b"*":
+                    state, i = _OC_C_BLOCK, i + 2
+                    continue
+            elif c == 0x27:  # '
+                imm_prev = buf[i - 1] if i > 0 else prev_char
+                if (
+                    prev_sig == -1
+                    or prev_sig == 0x27
+                    or prev_sig in _OC_SQ_PREV
+                    # Command form: `disp '...'` -- whitespace before the
+                    # quote after an identifier starts a string. No
+                    # whitespace (`x'`) is transpose and stays code.
+                    or (imm_prev in (0x20, 0x09, 0x0D) and prev_sig in _OC_WORD)
+                ):
+                    state = _OC_SQ
+            elif c == 0x22:  # "
+                state = _OC_DQ
+            elif c in (0x40, 0x23):  # @, #
+                if any(buf.startswith(m, i) for m in _OBJC_HEADER_MARKERS):
+                    return True, state, c, i
+            if c == 0x0A:
+                prev_sig = -1
+            elif c not in (0x20, 0x09, 0x0D):
+                prev_sig = c
+            i += 1
+        elif state in (_OC_ML_LINE, _OC_C_LINE):
+            # Lone CR, LF, and CRLF all end a line comment. The search stops
+            # at limit, so a CR in the _OC_KEEP holdback stays pending (still
+            # in comment state) and is re-scanned whole on the next chunk.
+            j_lf = buf.find(b"\n", i, limit)
+            j_cr = buf.find(b"\r", i, limit)
+            if j_lf == -1:
+                j = j_cr
+            elif j_cr == -1:
+                j = j_lf
+            else:
+                j = min(j_lf, j_cr)
+            if j == -1:
+                i = limit
+            else:
+                i = j  # loop consumes the newline and returns to CODE
+                state, prev_sig = _OC_CODE, -1
+        elif state == _OC_ML_BLOCK:
+            j = buf.find(b"%}", i, limit + 1)
+            if j == -1:
+                i = limit
+            else:
+                i, state, prev_sig = j + 2, _OC_CODE, 0x25
+        elif state == _OC_C_BLOCK:
+            j = buf.find(b"*/", i, limit + 1)
+            if j == -1:
+                i = limit
+            else:
+                i, state, prev_sig = j + 2, _OC_CODE, 0x2F
+        elif state == _OC_SQ:  # MATLAB '...' string; '' escaped quote, \' ObjC char escape
+            if c == 0x5C and buf[i + 1 : i + 2]:
+                i += 2
+                continue
+            if c == 0x27:
+                if buf[i + 1 : i + 2] == b"'":
+                    i += 2
+                    continue
+                state, prev_sig = _OC_CODE, c
+            i += 1
+        else:  # _OC_DQ: ObjC "..." string; \" escapes, "" doubled quote also stays in
+            if c == 0x5C:
+                i += 2
+                continue
+            if c == 0x22:
+                if buf[i + 1 : i + 2] == b'"':
+                    i += 2
+                    continue
+                state, prev_sig = _OC_CODE, c
+            i += 1
+    return False, state, prev_sig, i
+
+
 def _is_objc_source(path: Path) -> bool:
     """Whether a `.m` file is Objective-C rather than MATLAB/Octave (#1702).
 
@@ -12770,11 +13002,44 @@ def _is_objc_source(path: Path) -> bool:
     The suffix map routes `.m` to extract_objc unconditionally, which force-parses
     MATLAB through the Objective-C tree-sitter grammar and emits garbage nodes/edges
     (worse than skipping). A genuine ObjC `.m` always carries an ObjC directive
-    (@implementation/@interface/@import/#import); MATLAB has none of them. Reuses
-    the same marker set as the `.h` sniff. `.mm` is unambiguously Objective-C++ and
-    is not sniffed.
+    (@implementation/@interface/@import/#import) in code position; MATLAB has
+    none of them. `.mm` is unambiguously Objective-C++ and is not sniffed.
+
+    The directive may sit anywhere in the file (past a long banner comment,
+    past the 256 KiB head window), so the whole file is streamed in bounded
+    _SNIFF_BYTES chunks through _objc_marker_scan, which only counts a marker
+    in code position: markers inside MATLAB strings/comments (% line, %{ %}
+    block, ''-escaped quotes) or ObjC strings/comments (//, /* */, "...")
+    do not count, in the head window either. Lexer limits: a MATLAB command
+    -form string (``disp '...'``) is recognized only as identifier +
+    whitespace + ``'`` -- a spaced transpose (``x = a '``) is misread as a
+    string start and swallows code up to the next ``'`` -- an ObjC ``%``
+    modulo operator counts as code only under the operand heuristic in
+    ``_percent_is_modulo`` (any other ``%`` starts a MATLAB line comment),
+    and ``\\`` escapes the next byte in double-quoted strings and in
+    single-quoted spans (ObjC char literals such as ``'\''``), and line
+    comments end at a lone CR, an LF, or a CRLF. The `.h`
+    sniff (_is_objc_header) still raw-matches; it is unchanged here.
     """
-    return _is_objc_header(path)
+    state, prev_sig, pending, prev_char = _OC_CODE, -1, b"", -1
+    try:
+        with open(path, "rb") as fh:
+            while chunk := fh.read(_SNIFF_BYTES):
+                data = pending + chunk
+                found, state, prev_sig, consumed = _objc_marker_scan(
+                    data, state, prev_sig, final=False, prev_char=prev_char
+                )
+                if found:
+                    return True
+                if consumed:
+                    prev_char = data[consumed - 1]
+                pending = data[consumed:]
+            found, _, _, _ = _objc_marker_scan(
+                pending, state, prev_sig, final=True, prev_char=prev_char
+            )
+            return found
+    except OSError:
+        return False
 
 
 def _is_cpp_header(path: Path, head: bytes | None = None) -> bool:
@@ -12840,13 +13105,11 @@ def _get_extractor(path: Path, *, sniff_headers: bool = True) -> Any | None:
         # grammar has no class_specifier). Reroute to extract_cpp (#1547).
         if _is_cpp_header(path, head):
             return extract_cpp
-    # `.m` is Objective-C OR MATLAB. extract_objc unconditionally would force-parse
-    # MATLAB through the ObjC grammar into garbage (#1702). Route to extract_objc
-    # only when the file actually looks like Objective-C; otherwise leave it without
-    # an extractor (surfaced by the no-AST-extractor warning, #1689) rather than
-    # mis-parsed. `.mm` is unambiguously Objective-C++ and stays on extract_objc.
+    # `.m` is Objective-C OR MATLAB. Explicit remaps above retain priority, and
+    # Objective-C `.m` files keep their current extractor; all other `.m` files
+    # use the MATLAB frontend. `.mm` remains unambiguously Objective-C++.
     if suffix == ".m" and not _is_objc_source(path):
-        return None
+        return extract_matlab
     # Extensionless files: resolve by shebang, mirroring detect.classify_file.
     # Without this, detect labels e.g. `#!/usr/bin/env bash` CLIs as code but
     # extraction returns no extractor and the file silently contributes nothing.
@@ -14639,11 +14902,13 @@ def extract(
     #     are frequently passed as descriptive values (`select(Model)`, exception
     #     tuples), not invoked. Excluded from the indirect_call guard below to
     #     avoid false edges (#2137).
-    # The callable/class markers are read for EVERY node (no rationale/namespace
-    # or C#-constructor skip), so they are collected before the label-index skips.
+    # Exclude MATLAB from all shared call indexes. For other languages, collect
+    # callable/class markers before the label-index skips.
     callable_nids: set[str] = set()
     class_nids: set[str] = set()
     for n in resolution_nodes:
+        if _is_matlab_node(n):
+            continue
         if n.get("_callable"):
             callable_nids.add(n["id"])
         if n.get("_callable_class"):
@@ -15616,6 +15881,38 @@ def extract(
         if _df and "\\" in str(_df):
             _item["definition_file"] = PurePath(_df).as_posix()
 
+    # Resolve MATLAB inheritance only after IDs and source paths are canonical.
+    # Unchanged context contributes class/file candidates, never output edges.
+    _matlab_kinds = {"matlab_file", "matlab_class"}
+    _fresh_matlab_nodes = [
+        n for n in all_nodes
+        if isinstance(n.get("metadata"), dict)
+        and n["metadata"].get("language") == "matlab"
+        and n["metadata"].get("kind") in _matlab_kinds
+    ]
+    _fresh_matlab_class_ids = {
+        n["id"] for n in _fresh_matlab_nodes
+        if n["metadata"].get("kind") == "matlab_class"
+        and isinstance(n.get("id"), str)
+    }
+    if _fresh_matlab_class_ids:
+        _fresh_matlab_ids = {n.get("id") for n in _fresh_matlab_nodes}
+        _matlab_context_nodes = [
+            n for n in resolution_context_nodes or []
+            if isinstance(n.get("metadata"), dict)
+            and n["metadata"].get("language") == "matlab"
+            and n["metadata"].get("kind") in _matlab_kinds
+            and n.get("id") not in _fresh_matlab_ids
+        ]
+        _matlab_edges = [
+            edge for edge in _matlab_inheritance_edges(
+                _fresh_matlab_nodes + _matlab_context_nodes
+            )
+            if edge["source"] in _fresh_matlab_class_ids
+        ]
+        for edge in _matlab_edges:
+            edge["_origin"] = "ast"
+        all_edges.extend(_matlab_edges)
     from .build import _fold_also_seen
     for edge in all_edges:
         if "also_seen" in edge:
