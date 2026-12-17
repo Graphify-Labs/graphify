@@ -53,7 +53,7 @@ _WORKSPACE_ROOT_DIR_CACHE: "dict[str, Path | None]" = {}
 # only on the directory and the tree, so one probe per directory per run.
 _GO_MODULE_DIR_CACHE: "dict[Path, tuple[Path | None, str | None]]" = {}
 
-_JS_RESOLVE_EXTS = (".ts", ".tsx", ".mts", ".cts", ".vue", ".svelte", ".ejs", ".js", ".jsx", ".mjs", ".cjs")
+_JS_RESOLVE_EXTS = (".ts", ".tsx", ".mts", ".cts", ".svelte", ".ejs", ".js", ".jsx", ".mjs", ".cjs", ".vue")
 
 _JS_INDEX_FILES = ("index.ts", "index.tsx", "index.svelte", "index.ejs", "index.js", "index.jsx", "index.mjs")
 

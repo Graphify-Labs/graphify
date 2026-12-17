@@ -20,7 +20,7 @@ def _extract_repo(tmp_path: Path, files: dict[str, str], *, parallel: bool = Fal
     paths = [_write(tmp_path / rel, body) for rel, body in files.items()]
     code_paths = [
         p for p in paths
-        if p.suffix.lower() in (".vue", ".ts", ".tsx", ".js", ".jsx", ".mts", ".cts", ".mjs", ".cjs")
+        if p.suffix.lower() in (".vue", ".svelte", ".ts", ".tsx", ".js", ".jsx", ".mts", ".cts", ".mjs", ".cjs")
         and ".nuxt" not in p.parts
         and p.name != "nuxt.config.ts"
         and not p.name.endswith(".d.ts")
@@ -262,21 +262,29 @@ def test_nuxt_config_path_prefix_false_and_ambiguity_fail_closed(tmp_path: Path)
             "})\n"
         ),
         "app/components/common/Typography.vue": "<template><p /></template>\n",
-        "app/components/common/Item.vue": "<template><div /></template>\n",
+        "app/components/common/a/Card.vue": "<template><div /></template>\n",
+        "app/components/common/b/Card.vue": "<template><div /></template>\n",
         "app/components/front/Item.vue": "<template><div /></template>\n",
         "app/pages/index.vue": (
             "<template>\n"
             "  <Typography />\n"
             "  <CommonTypography />\n"
             "  <FrontItem />\n"
+            "  <Card />\n"
             "</template>\n"
         ),
     })
     nodes = _node_by_sf(result)
     page_id = nodes["app/pages/index.vue"]["id"]
-    calls = {(e["source"], e["target"]) for e in _call_edges(result)}
+    calls = {(e["source"], e["target"]): e for e in _call_edges(result)}
     assert (page_id, nodes["app/components/common/Typography.vue"]["id"]) in calls
+    # Only `<Typography />` (L2) resolved under `pathPrefix: false`; `<CommonTypography />` (L3) did not.
+    assert calls[(page_id, nodes["app/components/common/Typography.vue"]["id"])]["source_location"] == "L2"
+    assert not calls[(page_id, nodes["app/components/common/Typography.vue"]["id"])].get("also_seen")
     assert (page_id, nodes["app/components/front/Item.vue"]["id"]) in calls
+    # Ambiguous <Card /> (matches both common/a/Card.vue and common/b/Card.vue) must fail closed
+    assert (page_id, nodes["app/components/common/a/Card.vue"]["id"]) not in calls
+    assert (page_id, nodes["app/components/common/b/Card.vue"]["id"]) not in calls
 
 
 def test_type_only_import_does_not_mask_template_call_in_build_and_callers(tmp_path: Path):
@@ -477,3 +485,64 @@ def test_vue_alias_import_does_not_escape_repo_boundary_to_outer_nuxt_project(tm
         and e["target"] == nodes["app/components/OuterComp.vue"]["id"]
         for e in _call_edges(outer_result)
     )
+
+
+def test_destructuring_default_rhs_does_not_shadow_nuxt_auto_import(tmp_path: Path):
+    """Identifiers on the RHS default of destructuring patterns must not shadow components."""
+    result = _extract_repo(tmp_path, {
+        "nuxt.config.ts": "export default defineNuxtConfig({})\n",
+        "app/components/CommonBadge.vue": "<template><span /></template>\n",
+        "app/components/DefaultTag.vue": "<template><span /></template>\n",
+        "app/components/ShadowedCard.vue": "<template><div /></template>\n",
+        "app/pages/index.vue": (
+            "<template>\n"
+            "  <CommonBadge />\n"
+            "  <DefaultTag />\n"
+            "  <ShadowedCard />\n"
+            "</template>\n"
+            "<script setup lang=\"ts\">\n"
+            "const { label: localLabel = CommonBadge, card: ShadowedCard } = {} as Record<string, unknown>\n"
+            "const [first = DefaultTag] = [] as unknown[]\n"
+            "</script>\n"
+        ),
+    })
+    nodes = _node_by_sf(result)
+    page_id = nodes["app/pages/index.vue"]["id"]
+    calls = {(e["source"], e["target"]) for e in _call_edges(result)}
+    assert (page_id, nodes["app/components/CommonBadge.vue"]["id"]) in calls
+    assert (page_id, nodes["app/components/DefaultTag.vue"]["id"]) in calls
+    # Real destructured target `ShadowedCard` must still shadow the Nuxt component.
+    assert (page_id, nodes["app/components/ShadowedCard.vue"]["id"]) not in calls
+
+
+def test_extensionless_js_and_svelte_take_precedence_over_vue_sibling(tmp_path: Path):
+    """Adding .vue to _JS_RESOLVE_EXTS must not steal extensionless .js or .svelte imports."""
+    js_dir = tmp_path / "js_case"
+    result_js = _extract_repo(js_dir, {
+        "name.js": "export default function name() {}\n",
+        "name.vue": "<template><div /></template>\n",
+        "caller.ts": "import x from './name'\nexport const v = x\n",
+    })
+    js_nodes = _node_by_sf(result_js)
+    js_imports = {
+        (e["source"], e["target"])
+        for e in result_js["edges"]
+        if e.get("relation") == "imports_from"
+    }
+    assert (js_nodes["caller.ts"]["id"], js_nodes["name.js"]["id"]) in js_imports
+    assert (js_nodes["caller.ts"]["id"], js_nodes["name.vue"]["id"]) not in js_imports
+
+    sv_dir = tmp_path / "svelte_case"
+    result_sv = _extract_repo(sv_dir, {
+        "Widget.svelte": "<p>svelte</p>\n",
+        "Widget.vue": "<template><p>vue</p></template>\n",
+        "Host.ts": "import Widget from './Widget'\nexport const w = Widget\n",
+    })
+    sv_nodes = _node_by_sf(result_sv)
+    sv_imports = {
+        (e["source"], e["target"])
+        for e in result_sv["edges"]
+        if e.get("relation") == "imports_from"
+    }
+    assert (sv_nodes["Host.ts"]["id"], sv_nodes["Widget.svelte"]["id"]) in sv_imports
+    assert (sv_nodes["Host.ts"]["id"], sv_nodes["Widget.vue"]["id"]) not in sv_imports

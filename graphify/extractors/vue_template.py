@@ -15,6 +15,7 @@ from pathlib import Path
 import re
 
 from graphify.extractors.base import _make_id, _read_source_text, _read_text, active_scan_root
+from graphify.extractors.engine import _js_collect_pattern_idents
 from graphify.extractors.resolution import (
     _js_default_import_name,
     _js_has_type_keyword,
@@ -258,28 +259,6 @@ def _is_bound_name(raw_tag: str, bound_names: set[str]) -> bool:
     return False
 
 
-def _collect_pattern_identifiers(node, source: bytes, out: set[str]) -> None:
-    stack = [node]
-    while stack:
-        cur = stack.pop()
-        if cur is None:
-            continue
-        if cur.type == "identifier":
-            name = _read_text(cur, source)
-            if name:
-                out.add(name)
-            continue
-        if cur.type == "pair":
-            stack.append(cur.child_by_field_name("value"))
-            continue
-        if cur.type in ("shorthand_property_identifier_pattern", "shorthand_property_identifier"):
-            name = _read_text(cur, source)
-            if name:
-                out.add(name)
-            continue
-        stack.extend(cur.children)
-
-
 def _find_inline_dynamic_import(node, source: bytes) -> str | None:
     """Extract module specifier from ``defineAsyncComponent(() => import('...'))`` or ``() => import('...')``."""
     stack = [node]
@@ -429,7 +408,7 @@ def extract_vue_script_bindings(
                     else:
                         imports[local_name] = _VueBinding("local_symbol", _resolve_cached(path), local_name, line, local_name)
                 else:
-                    _collect_pattern_identifiers(name_node, source_bytes, bound_names)
+                    _js_collect_pattern_idents(name_node, source_bytes, bound_names)
             continue
 
         if node.type in ("function_declaration", "generator_function_declaration", "class_declaration"):
