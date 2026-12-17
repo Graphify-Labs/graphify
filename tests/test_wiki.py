@@ -4,7 +4,7 @@ import re
 import pytest
 from pathlib import Path
 import networkx as nx
-from graphify.wiki import to_wiki, _index_md, _community_article, _god_node_article
+from graphify.wiki import to_wiki, _index_md, _community_article, _god_node_article, _display_label
 
 _MD_LINK = re.compile(r"\[([^\]]+)\]\(([^)]+)\)")
 
@@ -56,6 +56,35 @@ def test_to_wiki_returns_article_count(tmp_path):
     # 2 communities + 1 god node = 3
     n = to_wiki(G, COMMUNITIES, tmp_path, community_labels=LABELS, cohesion=COHESION, god_nodes_data=GOD_NODES)
     assert n == 3
+
+
+def test_to_wiki_tolerates_none_and_non_string_labels(tmp_path):
+    # #5462: a JSON-null community or god-node label, or a numeric label from
+    # an LLM extraction, must not abort the whole wiki export.
+    G = nx.Graph()
+    G.add_node("n1", label=None)
+    G.add_node("n2", label=123)
+    G.add_node("n3", label="render")
+    G.add_edge("n1", "n2", relation="calls", confidence="EXTRACTED")
+    communities = {0: ["n1", "n2"], 1: ["n3"]}
+    labels = {0: None, 1: 7}
+    gods = [{"id": "n1", "label": None, "degree": 1}]
+
+    n = to_wiki(G, communities, tmp_path, community_labels=labels, god_nodes_data=gods)
+    assert n == 3
+    assert (tmp_path / "index.md").exists()
+    # Unlabelled articles exist under the fallback slug; the numeric label
+    # still produces a resolvable filename and index link.
+    assert (tmp_path / "unnamed.md").exists()
+    assert (tmp_path / "7.md").exists()
+    assert "[unnamed](unnamed.md)" in (tmp_path / "index.md").read_text()
+    # Body text uses the same fallback as the filename: a null label must not
+    # surface as the literal text "None" in the article heading or key concepts.
+    community_text = (tmp_path / "unnamed.md").read_text(encoding="utf-8")
+    assert community_text.startswith("# unnamed\n")
+    assert "- **unnamed**" in community_text
+    god_text = (tmp_path / "unnamed_2.md").read_text(encoding="utf-8")
+    assert god_text.startswith("# unnamed\n")
 
 
 def test_to_wiki_community_articles_created(tmp_path):
@@ -200,6 +229,24 @@ def test_god_node_article_links_community(tmp_path):
     to_wiki(G, COMMUNITIES, tmp_path, community_labels=LABELS, god_nodes_data=GOD_NODES)
     article = (tmp_path / "parse.md").read_text()
     assert "[Parsing Layer](Parsing_Layer.md)" in article
+
+
+def test_god_node_article_links_zero_label_community(tmp_path):
+    G = _make_graph()
+    to_wiki(G, COMMUNITIES, tmp_path, community_labels={0: 0, 1: "Rendering Layer"}, god_nodes_data=GOD_NODES)
+    article = (tmp_path / "parse.md").read_text()
+    assert "**Community:** [0](0.md)" in article
+
+
+def test_god_node_article_links_null_label_community(tmp_path):
+    G = _make_graph()
+    to_wiki(G, COMMUNITIES, tmp_path, community_labels={0: None, 1: "Rendering Layer"}, god_nodes_data=GOD_NODES)
+    article = (tmp_path / "parse.md").read_text()
+    assert "**Community:** [unnamed](unnamed.md)" in article
+
+
+def test_display_label_treats_empty_string_as_unnamed():
+    assert _display_label("") == "unnamed"
 
 
 def test_to_wiki_skips_missing_god_node_ids(tmp_path):
