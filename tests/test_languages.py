@@ -6544,3 +6544,99 @@ def test_julia_qualified_functor_uses_type_not_variable(tmp_path):
     call_nodes = [n for n in r["nodes"] if n["id"].endswith("_call")]
     # Module-qualified receiver types resolve to the bare type, never the variable.
     assert [n["label"] for n in call_nodes] == ["(Box)()"]
+
+
+# ── Classic Visual Basic 6 (#5735) ────────────────────────────────────────────
+from graphify.extract import extract_vb6, resolve_vb6_calls, _get_extractor
+
+
+def _resolved_vb6_calls(results):
+    nodes = [node for result in results for node in result["nodes"]]
+    edges = [edge for result in results for edge in result["edges"]]
+    resolve_vb6_calls(results, nodes, edges)
+    labels = {node["id"]: node["label"] for node in nodes}
+    return {
+        (labels.get(edge["source"]), labels.get(edge["target"]))
+        for edge in edges if edge.get("relation") == "calls"
+    }
+
+
+def test_vb6_bas_extracts_procedures_declarations_and_calls():
+    result = extract_vb6(FIXTURES / "sample.bas")
+    assert "error" not in result
+    labels = _labels(result)
+    assert "Utilities" in labels
+    assert "StartWork()" in labels
+    assert "PrepareWork()" in labels
+    assert "FinishWork()" in labels
+    assert "Counter" in labels
+    assert "GetTickCount" in labels
+    calls = _resolved_vb6_calls([result])
+    assert ("StartWork()", "PrepareWork()") in calls
+    assert ("StartWork()", "FinishWork()") in calls
+
+
+def test_vb6_cls_extracts_property_accessors():
+    result = extract_vb6(FIXTURES / "issue_5735_class.cls")
+    assert "error" not in result
+    accessors = {
+        node["metadata"].get("accessor")
+        for node in result["nodes"]
+        if node.get("metadata", {}).get("kind") == "property"
+    }
+    assert accessors == {"property get", "property let", "property set"}
+    assert any(node["label"] == "Customer" for node in result["nodes"])
+
+
+def test_vb6_frm_extracts_code_after_designer_boundary():
+    result = extract_vb6(FIXTURES / "issue_5735_form.frm")
+    assert "error" not in result
+    labels = _labels(result)
+    assert "MainForm" in labels
+    assert "Form_Load()" in labels
+    assert "InitializeForm()" in labels
+    assert "Caption" not in labels  # designer properties are not source declarations
+    assert ("Form_Load()", "InitializeForm()") in _resolved_vb6_calls([result])
+
+
+def test_vb6_cross_module_call_resolves_only_unique_target():
+    caller = extract_vb6(FIXTURES / "issue_5735_caller.bas")
+    library = extract_vb6(FIXTURES / "issue_5735_library.bas")
+    calls = _resolved_vb6_calls([caller, library])
+    assert ("RunTask()", "SharedRoutine()") in calls
+
+
+def test_vb6_cls_content_sniff_preserves_apex_routing(tmp_path):
+    vb6 = FIXTURES / "issue_5735_class.cls"
+    apex = tmp_path / "ApexClass.cls"
+    apex.write_text("public class ApexClass { public void run() {} }", encoding="utf-8")
+    assert _get_extractor(vb6) is extract_vb6
+    assert _get_extractor(apex) is extract_apex
+
+
+def test_vb6_module_and_form_extensions_are_code():
+    from graphify.detect import FileType, classify_file
+
+    assert classify_file(FIXTURES / "sample.bas") == FileType.CODE
+    assert classify_file(FIXTURES / "issue_5735_form.frm") == FileType.CODE
+
+
+def test_vb6_ambiguous_cross_module_call_is_not_guessed(tmp_path):
+    caller_path = tmp_path / "caller.bas"
+    first_path = tmp_path / "first.bas"
+    second_path = tmp_path / "second.bas"
+    caller_path.write_text(
+        'Attribute VB_Name = "Caller"\nPublic Sub RunTask()\n SharedRoutine\nEnd Sub\n',
+        encoding="utf-8",
+    )
+    first_path.write_text(
+        'Attribute VB_Name = "First"\nPublic Sub SharedRoutine()\nEnd Sub\n',
+        encoding="utf-8",
+    )
+    second_path.write_text(
+        'Attribute VB_Name = "Second"\nPublic Sub SharedRoutine()\nEnd Sub\n',
+        encoding="utf-8",
+    )
+    results = [extract_vb6(path) for path in (caller_path, first_path, second_path)]
+    calls = _resolved_vb6_calls(results)
+    assert ("RunTask()", "SharedRoutine()") not in calls
