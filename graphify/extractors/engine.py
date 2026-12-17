@@ -8685,8 +8685,8 @@ def _kotlin_nav_identifier_segments(nav, source: bytes) -> list[str] | None:
 _KOTLIN_IDENTIFIERS = ("identifier", "simple_identifier", "type_identifier")
 
 
-def _kotlin_receiver_call_parts(call, source: bytes) -> list[str] | None:
-    """Return a factory's name segments, [] for an unknown call, or None for a non-call receiver."""
+def _kotlin_receiver_call_parts(call, source: bytes) -> tuple[Node, list[str]] | None:
+    """Return the receiver call and its name segments, or None for a non-call receiver."""
     while call is not None and call.type in ("parenthesized_expression", "unary_expression"):
         if call.type == "parenthesized_expression":
             call = next((c for c in call.named_children if not c.is_extra), None)
@@ -8703,10 +8703,10 @@ def _kotlin_receiver_call_parts(call, source: bytes) -> list[str] | None:
         if len(parts) == 2 and parts[0].type == "this_expression":
             factory = parts[1]
         else:
-            return _kotlin_nav_identifier_segments(factory, source) or []
+            return call, _kotlin_nav_identifier_segments(factory, source) or []
     if factory is not None and factory.type in _KOTLIN_IDENTIFIERS:
-        return [_read_text(factory, source)]
-    return []
+        return call, [_read_text(factory, source)]
+    return call, []
 
 
 def _kotlin_returns_this(body, owner_name: str, source: bytes) -> bool:
@@ -10057,6 +10057,7 @@ def _extract_generic(
     java_overloads: dict[str, dict[str, dict]] = {}
     # Kotlin class body (with its companion object) -> method collision groups.
     kotlin_member_groups: dict = {}
+    kotlin_aliases: dict[str, str] = {}
     # Swift type (class body and same-file extensions) -> method collision groups.
     swift_member_groups: dict = {}
     # C++ class body -> member-function collision groups, filled lazily.
@@ -10773,6 +10774,15 @@ def _extract_generic(
 
             # Kotlin-specific: delegation_specifiers → inherits (constructor_invocation) / implements (user_type)
             if config.ts_module == "tree_sitter_kotlin":
+                if t == "type_alias" and node.parent == root:
+                    target = next((c for c in node.named_children if c.type in ("user_type", "nullable_type")), None)
+                    if target is not None and target.type == "nullable_type":
+                        target = next((c for c in target.named_children if c.type == "user_type"), None)
+                    # A qualified other.Router must not bind to a local Router by its last segment.
+                    if target is not None and not any(c.type == "." for c in target.children):
+                        alias_type = _kotlin_type_name(target, source)
+                        if alias_type and alias_type not in _kotlin_type_parameters_in_scope(node, source):
+                            kotlin_aliases[class_name] = alias_type
                 for child in node.children:
                     if child.type != "delegation_specifiers":
                         continue
@@ -13415,6 +13425,7 @@ def _extract_generic(
     kotlin_callable_counts: dict[str, int] = {}
     kotlin_method_owner: dict[str, str] = {}
     kotlin_return_types: dict[str, str] = {}
+    kotlin_factory_targets: dict[Node, str] = {}
     if config.ts_module == "tree_sitter_kotlin":
         kotlin_labels = {n["id"]: n["label"] for n in nodes}
         for e in edges:
@@ -13428,7 +13439,19 @@ def _extract_generic(
                     kotlin_methods_by_owner[key] = e["target"]
                 kotlin_method_owner.setdefault(e["target"], e["source"])
             elif e.get("context") == "return_type":
-                kotlin_return_types[e["source"]] = e["target"]
+                # A later declaration may still have a temporary ID here. Follow aliases by name
+                # for call resolution only, keeping the original return-type edge intact.
+                target = e["target"]
+                name = type_paths.get(target, kotlin_labels.get(target, ""))
+                if name in kotlin_aliases:
+                    visited: set[str] = set()
+                    while name in kotlin_aliases and name not in visited:
+                        visited.add(name)
+                        name = kotlin_aliases[name]
+                    resolved = decl_registry.lookup(name, kinds=("type",))
+                    if resolved and type_paths.get(resolved) == name and name not in visited:
+                        target = resolved
+                kotlin_return_types[e["source"]] = target
         for method, body in function_bodies:
             owner = kotlin_method_owner.get(method)
             if owner and _kotlin_returns_this(body, kotlin_labels.get(owner, ""), source):
@@ -13440,10 +13463,7 @@ def _extract_generic(
                 name = n["label"].strip("()").lstrip(".")
                 kotlin_callable_counts[name] = kotlin_callable_counts.get(name, 0) + 1
 
-    def _kotlin_factory_returns_owner(parts: list[str], call, caller_nid: str) -> bool:
-        owner = kotlin_method_owner.get(caller_nid)
-        if not owner:
-            return False
+    def _kotlin_factory_method(parts: list[str], call, owner: str) -> str | None:
         if len(parts) == 1:
             factory_owner = owner
         elif len(parts) == 2:
@@ -13454,13 +13474,11 @@ def _extract_generic(
                 type_name = qualifier
             candidates = kotlin_types_by_label.get(type_name, []) if type_name else []
             if len(candidates) != 1:
-                return False
+                return None
             factory_owner = candidates[0]
         else:
-            return False
-        method = kotlin_methods_by_owner.get((factory_owner, parts[-1]))
-        return (method is not None and method not in kotlin_overloaded_methods
-                and kotlin_return_types.get(method) == owner)
+            return None
+        return kotlin_methods_by_owner.get((factory_owner, parts[-1]))
 
     def _fields_up_chain(tables: dict, class_nid) -> dict:
         if not class_nid:
@@ -13994,7 +14012,7 @@ def _extract_generic(
             # Kotlin `x.m()` / `this.x.m()`: the receiver variable and its declared type.
             kotlin_receiver: str | None = None
             kotlin_receiver_type: str | None = None
-            kotlin_call_receiver: list[str] | None = None
+            kotlin_call_receiver: tuple[Node, list[str]] | None = None
             csharp_qualified_prefix: str | None = None
             csharp_receiver_chain: list[str] | None = None
             # `N.T.M()` / `N.T.P.M()`: the receiver as a dotted type path,
@@ -14830,7 +14848,9 @@ def _extract_generic(
                             ts_callable_scopes.local_alias_calls.append(
                                 (caller_nid, local_target, node.start_point[0] + 1)
                             )
-                if ts_local_binding is not None and ts_callable_scopes is not None:
+                if kotlin_factory_targets and node in kotlin_factory_targets:
+                    tgt_nid = kotlin_factory_targets.pop(node)
+                elif ts_local_binding is not None and ts_callable_scopes is not None:
                     tgt_nid = ts_callable_scopes.bindings.get(ts_local_binding, {}).get(callee_name)
                     if (tgt_nid is None and caller_nid in ts_callable_scopes.body_owners
                             and node.type == "call_expression"):
@@ -14924,9 +14944,16 @@ def _extract_generic(
                         # In value() = active().value(), the last name alone cannot
                         # prove recursion. Keep it only for a unique local factory
                         # known to return the caller's class.
-                        if (kotlin_call_receiver is not None and tgt_nid == caller_nid
-                                and not _kotlin_factory_returns_owner(kotlin_call_receiver, node, caller_nid)):
-                            tgt_nid = None
+                        if kotlin_call_receiver is not None and tgt_nid == caller_nid:
+                            factory, parts = kotlin_call_receiver
+                            owner = kotlin_method_owner.get(caller_nid)
+                            method = _kotlin_factory_method(parts, factory, owner) if owner else None
+                            if method:
+                                # Use the same owner when the walk visits the inner call next.
+                                kotlin_factory_targets[factory] = method
+                            if (not method or method in kotlin_overloaded_methods
+                                    or kotlin_return_types.get(method) != owner):
+                                tgt_nid = None
                     # A qualified `new A.B.Foo()` whose bare name matches only a
                     # sourceless stub in this file would bind the call to the stub
                     # and never reach _resolve_csharp_qualified_calls, the one pass

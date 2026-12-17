@@ -3,6 +3,14 @@ import pytest
 from graphify.extract import extract
 
 
+def _method_calls(result):
+    labels = {n["id"]: n["label"] for n in result["nodes"]}
+    methods = {e["target"]: labels[e["source"]] + labels[e["target"]]
+               for e in result["edges"] if e["relation"] == "method"}
+    return {(methods[e["source"]], methods[e["target"]]) for e in result["edges"]
+            if e["relation"] == "calls" and e["source"] in methods and e["target"] in methods}
+
+
 @pytest.mark.parametrize("receiver", ["active()", "(active())", "active()!!", "((active())!!)", "this.active()!!"])
 def test_foreign_call_result_does_not_prove_recursion(tmp_path, receiver):
     provider = tmp_path / "Provider.kt"
@@ -20,10 +28,7 @@ class Router {{
 }}
 """)
     result = extract([provider, router], cache_root=tmp_path, parallel=False)
-    labels = {n["id"]: n["label"] for n in result["nodes"]}
-    calls = [e for e in result["edges"] if e["relation"] == "calls"]
-    assert any(labels[e["source"]] == ".value()" and labels[e["target"]] == ".active()" for e in calls)
-    assert not any(e["source"] == e["target"] for e in calls)
+    assert _method_calls(result) == {("Router.value()", "Router.active()")}
 
 
 @pytest.mark.parametrize("factory", [
@@ -47,10 +52,14 @@ class Router {{
 }}
 {extra}""")
     result = extract([router], cache_root=tmp_path, parallel=False)
-    labels = {n["id"]: n["label"] for n in result["nodes"]}
-    recursive = {labels[e["source"]] for e in result["edges"]
-                 if e["relation"] == "calls" and e["source"] == e["target"]}
-    assert recursive == {".countdown()", ".explicit()", ".retry()", ".again()", ".wrapped()"}
+    calls = _method_calls(result)
+    recursive = {src for src, dst in calls if src == dst}
+    assert recursive == {
+        "Router.countdown()", "Router.explicit()", "Router.retry()", "Router.again()", "Router.wrapped()",
+    }
+    assert ("Router.retry()", "Router.current()") in calls
+    assert ("Router.again()", "Router.current()") in calls
+    assert ("Router.wrapped()", "Router.current()") in calls
 
 
 @pytest.mark.parametrize("factory", ["current() = (this@Outer)", "Outer.current() = (this)"])
@@ -67,10 +76,7 @@ class Outer : Provider() {{
 }}
 """)
     result = extract([provider, router], cache_root=tmp_path, parallel=False)
-    labels = {n["id"]: n["label"] for n in result["nodes"]}
-    calls = [e for e in result["edges"] if e["relation"] == "calls"]
-    assert any(labels[e["source"]] == ".value()" and labels[e["target"]] == ".current()" for e in calls)
-    assert not any(e["source"] == e["target"] for e in calls)
+    assert _method_calls(result) == {("Router.value()", "Router.current()")}
 
 
 def test_overloaded_factory_does_not_prove_recursion(tmp_path):
@@ -85,10 +91,8 @@ class Router {
 }
 """)
     result = extract([provider, router], cache_root=tmp_path, parallel=False)
-    labels = {n["id"]: n["label"] for n in result["nodes"]}
-    calls = [e for e in result["edges"] if e["relation"] == "calls"]
-    assert any(labels[e["source"]] == ".value()" and labels[e["target"]] == ".current()" for e in calls)
-    assert not any(e["source"] == e["target"] for e in calls)
+    # The two overloads can share an ID (#6117). This test only checks the recursion guard.
+    assert _method_calls(result) == {("Router.value()", "Router.current()")}
 
 
 @pytest.mark.parametrize(("owner", "factory", "receiver"), [
@@ -110,11 +114,10 @@ def test_qualified_factory_preserves_same_method_calls(tmp_path, owner, factory,
 {factory}
 """)
     result = extract([router], cache_root=tmp_path, parallel=False)
-    labels = {n["id"]: n["label"] for n in result["nodes"]}
-    value = next(nid for nid, label in labels.items() if label == ".value()")
-    targets = {e["target"] for e in result["edges"] if e["relation"] == "calls" and e["source"] == value}
-    assert any(labels[target] == ".active()" for target in targets)
-    assert value in targets
+    assert _method_calls(result) == {
+        ("Router.value()", "Registry.active()"),
+        ("Router.value()", "Router.value()"),
+    }
 
 
 @pytest.mark.parametrize(("declarations", "parameter"), [
@@ -139,7 +142,56 @@ class Other {{
 }}
 """)
     result = extract([provider, router], cache_root=tmp_path, parallel=False)
+    owner = "Other" if parameter else "Registry"
+    assert _method_calls(result) == {("Router.value()", f"{owner}.active()")}
+
+
+@pytest.mark.parametrize(("target", "owner"), [
+    ("Router", "Router"),
+    ("Next", "Router"),
+    ("Router?", "Router"),
+    ("Router<Int>", "Router<T>"),
+])
+def test_local_alias_preserves_recursion_and_return_reference(tmp_path, target, owner):
+    router = tmp_path / "Router.kt"
+    expression = "Router<Int>()" if owner == "Router<T>" else "this"
+    receiver = "current()!!" if target.endswith("?") else "current()"
+    next_alias = "typealias Next = Router" if target == "Next" else ""
+    router.write_text(f"""package demo
+typealias Local = {target}
+class {owner} {{
+    fun current(): Local = {expression}
+    fun retry(n: Int): Int = if (n <= 0) 0 else {receiver}.retry(n - 1)
+}}
+{next_alias}
+""")
+    result = extract([router], cache_root=tmp_path, parallel=False)
+    assert _method_calls(result) == {
+        ("Router.retry()", "Router.current()"),
+        ("Router.retry()", "Router.retry()"),
+    }
     labels = {n["id"]: n["label"] for n in result["nodes"]}
-    calls = [e for e in result["edges"] if e["relation"] == "calls"]
-    assert any(labels[e["source"]] == ".value()" and labels[e["target"]] == ".active()" for e in calls)
-    assert not any(e["source"] == e["target"] for e in calls)
+    assert any(e.get("context") == "return_type" and labels[e["target"]] == "Local" for e in result["edges"])
+
+
+@pytest.mark.parametrize(("target", "recursive"), [
+    ("Router", True),
+    ("other.Router", False),
+    ("Local", False),
+])
+def test_qualified_factory_returning_an_alias(tmp_path, target, recursive):
+    router = tmp_path / "Router.kt"
+    expression = "Router" if recursive else "TODO()"
+    router.write_text(f"""package demo
+object Router {{
+    fun value(): Int = Registry.active().value()
+}}
+object Registry {{
+    fun active(): Local = {expression}
+}}
+typealias Local = {target}
+""")
+    result = extract([router], cache_root=tmp_path, parallel=False)
+    calls = _method_calls(result)
+    assert ("Router.value()", "Registry.active()") in calls
+    assert (("Router.value()", "Router.value()") in calls) == recursive
