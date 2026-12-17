@@ -710,6 +710,40 @@ def test_suggest_questions_excludes_rationale_nodes_from_isolated_count():
     assert "Explains service" not in isolated["question"]
 
 
+def test_suggest_questions_handles_none_communities_and_labels():
+    G, communities = _question_diversity_graph()
+    qs_none_labels = suggest_questions(G, communities, None, top_n=10)
+    assert any(q["type"] == "bridge_node" for q in qs_none_labels)
+    assert any(q["type"] == "low_cohesion" for q in qs_none_labels)
+
+    qs_none_both = suggest_questions(G, None, None, top_n=10)
+    assert isinstance(qs_none_both, list)
+    assert qs_none_both
+
+
+@pytest.mark.parametrize("top_n", [0, -1, -5])
+def test_suggest_questions_non_positive_top_n_returns_empty(top_n):
+    G, communities = _question_diversity_graph()
+    assert suggest_questions(G, communities, {}, top_n=top_n) == []
+    assert suggest_questions(nx.Graph(), {}, {}, top_n=top_n) == []
+
+
+def test_suggest_questions_bridge_skips_unassigned_neighbor_and_sorts_deterministically():
+    G = nx.Graph()
+    for nid in ("n0", "hub", "n2", "n10", "orphan"):
+        G.add_node(nid, label=nid, source_file=f"{nid}.py", file_type="code")
+    G.add_edge("n0", "hub", relation="calls", confidence="EXTRACTED")
+    G.add_edge("hub", "n2", relation="calls", confidence="EXTRACTED")
+    G.add_edge("hub", "n10", relation="calls", confidence="EXTRACTED")
+    G.add_edge("hub", "orphan", relation="calls", confidence="EXTRACTED")
+    communities = {0: ["n0", "hub"], 10: ["n10"], 2: ["n2"]}
+
+    questions = suggest_questions(G, communities, {}, top_n=10)
+    bridge = next(q for q in questions if q["type"] == "bridge_node" and "`hub`" in q["question"])
+    assert "Community None" not in bridge["question"]
+    assert "`Community 2`, `Community 10`" in bridge["question"]
+
+
 # ── find_import_cycles tests ──────────────────────────────────────────────────
 
 
