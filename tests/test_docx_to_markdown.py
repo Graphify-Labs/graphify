@@ -96,6 +96,23 @@ def test_a_nested_table_is_flattened_into_its_cell_once(tmp_path):
     assert _markdown(document, tmp_path)[0] == "| Outer | Inner A Inner B |"
 
 
+def test_a_style_with_no_name_element_does_not_drop_the_document(tmp_path):
+    # A style definition missing its w:name child makes para.style.name None
+    # (python-docx's own BaseStyle.name returns None, not ""). The .startswith
+    # calls right after would raise on that, and the broad except around the
+    # whole function would then silently drop every paragraph, not just this
+    # one (#6001).
+    document = docx.Document()
+    styles_element = document.styles.element
+    style_xml = parse_xml(
+        f'<w:style {_NAMESPACES} w:type="paragraph" w:styleId="Unnamed"></w:style>'
+    )
+    styles_element.append(style_xml)
+    _append_xml(document, f'<w:p><w:pPr><w:pStyle w:val="Unnamed"/></w:pPr>{_run("Body text.")}</w:p>')
+
+    assert _markdown(document, tmp_path) == ["Body text."]
+
+
 def test_tracked_changes_content_controls_and_text_boxes(tmp_path):
     box = "<w:txbxContent><w:p>" + _run("Callout") + "</w:p></w:txbxContent>"
     document = docx.Document()
