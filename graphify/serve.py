@@ -2026,6 +2026,10 @@ def _query_graph_text(
     seed_root: Path | None = None,
     demote_docs: bool = True,
 ) -> str:
+    if isinstance(depth, bool) or not isinstance(depth, int) or depth < 0:
+        return "error: depth must be an integer >= 0"
+    if isinstance(token_budget, bool) or not isinstance(token_budget, int) or token_budget < 1:
+        return "error: token_budget must be an integer >= 1"
     # Explicit start nodes: an external ranker -- embeddings, a learned
     # retriever, grep -- can choose where the traversal begins instead of the
     # question's keyword matches. Each value resolves exactly as `affected`

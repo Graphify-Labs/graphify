@@ -2529,3 +2529,17 @@ def test_import_cycles_rejects_malformed_and_bool_values():
     out = _import_cycles_text(G, {"max_cycle_length": "3", "top_n": "5"})
     assert "Import cycles (1 found):" in out
     assert "a.py -> b.py -> a.py (length 2)" in out
+
+
+def test_query_graph_text_rejects_invalid_depth_and_token_budget():
+    G = nx.DiGraph()
+    G.add_node("a", label="foo", file_type="code", source_file="a.py")
+
+    assert _query_graph_text(G, "foo", depth=-1) == "error: depth must be an integer >= 0"
+    assert _query_graph_text(G, "foo", depth=True) == "error: depth must be an integer >= 0"
+    assert _query_graph_text(G, "foo", token_budget=0) == "error: token_budget must be an integer >= 1"
+    assert _query_graph_text(G, "foo", token_budget=-5) == "error: token_budget must be an integer >= 1"
+    assert _query_graph_text(G, "foo", token_budget=False) == "error: token_budget must be an integer >= 1"
+
+    ok = _query_graph_text(G, "foo", depth=0, token_budget=50)
+    assert "Traversal: BFS depth=0" in ok
