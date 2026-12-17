@@ -174,6 +174,10 @@ dev = [
 # Install via: uv tool install graphifyy
 # Run without installing: uvx graphifyy install
 package = true
+# filelock is a transitive dependency (virtualenv/distlib, fsspec, ...). Floor it
+# at the fix for the CVE-2026-1443xx batch (25 low-severity Dependabot alerts),
+# so a future `uv lock` can't resolve it back below 4.3.0.
+constraint-dependencies = ["filelock>=4.3.0"]
 
 [tool.setuptools]
 packages = ["graphify", "graphify.extractors", "graphify.exporters"]
