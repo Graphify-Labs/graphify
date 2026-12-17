@@ -14,7 +14,7 @@ import json
 from pathlib import Path
 import re
 
-from graphify.extractors.base import _make_id, _read_source_text, _read_text
+from graphify.extractors.base import _make_id, _read_source_text, _read_text, active_scan_root
 from graphify.extractors.resolution import (
     _js_default_import_name,
     _js_has_type_keyword,
@@ -319,7 +319,12 @@ def _parse_vue_script_root(masked: str, lang: str | None):
         return None
 
 
-def _resolve_vue_import_specifier(raw: str, path: Path) -> Path | None:
+def _resolve_vue_import_specifier(
+    raw: str,
+    path: Path,
+    *,
+    boundary: Path | None = None,
+) -> Path | None:
     target_path = _resolve_js_module_path(raw, path.parent)
     if target_path is not None:
         try:
@@ -332,7 +337,8 @@ def _resolve_vue_import_specifier(raw: str, path: Path) -> Path | None:
         is_root_alias = raw.startswith(("~~/", "@@/"))
         subpath = raw[3:] if is_root_alias else raw[2:]
         if subpath:
-            nuxt_root = _find_nuxt_project_root(path.parent)
+            scan_boundary = boundary if boundary is not None else active_scan_root()
+            nuxt_root = _find_nuxt_project_root(path.parent, boundary=scan_boundary)
             if nuxt_root is not None:
                 roots = [nuxt_root] if is_root_alias else [nuxt_root / "app", nuxt_root]
                 for base in roots:
@@ -346,7 +352,12 @@ def _resolve_vue_import_specifier(raw: str, path: Path) -> Path | None:
     return None
 
 
-def extract_vue_script_bindings(src: str, path: Path) -> _VueScriptBindings:
+def extract_vue_script_bindings(
+    src: str,
+    path: Path,
+    *,
+    boundary: Path | None = None,
+) -> _VueScriptBindings:
     """Collect runtime component bindings and shadowed names from ``<script>`` blocks."""
     imports: dict[str, _VueBinding] = {}
     bound_names: set[str] = set()
@@ -372,7 +383,7 @@ def extract_vue_script_bindings(src: str, path: Path) -> _VueScriptBindings:
                     imports[local_name] = _VueBinding("nuxt_virtual", None, imported_name, line, local_name)
                     bound_names.add(local_name)
                 continue
-            resolved = _resolve_vue_import_specifier(raw_module, path)
+            resolved = _resolve_vue_import_specifier(raw_module, path, boundary=boundary)
             kind = "module_import" if resolved is not None else "external"
             type_specs = set(_js_named_specifiers(node, source_bytes, "import_specifier", type_only=True))
             for imported_name, local_name in _js_named_specifiers(node, source_bytes, "import_specifier"):
@@ -412,7 +423,7 @@ def extract_vue_script_bindings(src: str, path: Path) -> _VueScriptBindings:
                     bound_names.add(local_name)
                     dyn_spec = _find_inline_dynamic_import(val_node, source_bytes) if val_node else None
                     if dyn_spec:
-                        resolved = _resolve_vue_import_specifier(dyn_spec, path)
+                        resolved = _resolve_vue_import_specifier(dyn_spec, path, boundary=boundary)
                         kind = "module_import" if resolved is not None else "external"
                         imports[local_name] = _VueBinding(kind, resolved, "default", line, local_name)
                     else:
@@ -437,7 +448,9 @@ def extract_vue_script_bindings(src: str, path: Path) -> _VueScriptBindings:
             # or `export default defineComponent({ components: { ... } })`.
             obj_node = _find_options_object(node)
             if obj_node is not None:
-                _extract_options_components(obj_node, source_bytes, path, imports, bound_names)
+                _extract_options_components(
+                    obj_node, source_bytes, path, imports, bound_names, boundary=boundary
+                )
 
     return _VueScriptBindings(imports, bound_names)
 
@@ -461,6 +474,8 @@ def _extract_options_components(
     path: Path,
     imports: dict[str, _VueBinding],
     bound_names: set[str],
+    *,
+    boundary: Path | None = None,
 ) -> None:
     for prop in obj_node.children:
         if prop.type != "pair":
@@ -490,7 +505,7 @@ def _extract_options_components(
             else:
                 dyn_spec = _find_inline_dynamic_import(c_val, source_bytes)
                 if dyn_spec:
-                    resolved = _resolve_vue_import_specifier(dyn_spec, path)
+                    resolved = _resolve_vue_import_specifier(dyn_spec, path, boundary=boundary)
                     kind = "module_import" if resolved is not None else "external"
                     imports[comp_name] = _VueBinding(kind, resolved, "default", entry.start_point[0] + 1, comp_name)
 
@@ -527,13 +542,13 @@ def _find_nuxt_project_root(start_dir: Path, boundary: Path | None = None) -> Pa
     cur = _resolve_cached(start_dir)
     bound = _resolve_cached(boundary) if boundary is not None else None
     while True:
+        if bound is not None and not cur.is_relative_to(bound):
+            return None
         if _has_components_dts(cur) is not None or _is_nuxt_root(cur):
             return cur
         if bound is not None and cur == bound:
             return None
         if cur.parent == cur:
-            return None
-        if bound is not None and not cur.is_relative_to(bound):
             return None
         cur = cur.parent
 

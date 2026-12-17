@@ -437,3 +437,43 @@ def test_vue_template_local_script_component_and_nuxt_ui_clustering(tmp_path: Pa
     typo_comm = next(cid for cid, members in communities.items() if typo_id in members)
     assert nodes["app/components/common/TagList.vue"]["id"] in communities[typo_comm]
     assert nodes["app/components/common/Description.vue"]["id"] in communities[typo_comm]
+
+
+def test_vue_alias_import_does_not_escape_repo_boundary_to_outer_nuxt_project(tmp_path: Path):
+    """Nuxt alias fallback (`~/...`, `@/...`) must stop at the repo root boundary."""
+    _write(tmp_path / "nuxt.config.ts", "export default defineNuxtConfig({})\n")
+    _write(tmp_path / "app/components/OuterComp.vue", "<template><div /></template>\n")
+    inner_repo = tmp_path / "repo"
+    app_vue = _write(
+        inner_repo / "App.vue",
+        "<template><OuterComp /></template>\n"
+        "<script setup lang=\"ts\">\n"
+        "import OuterComp from '~/components/OuterComp.vue'\n"
+        "</script>\n",
+    )
+
+    inner_result = extract(
+        [app_vue],
+        root=inner_repo,
+        cache_root=inner_repo / "graphify-out",
+        parallel=False,
+    )
+    assert _call_edges(inner_result) == []
+
+    # Positive control: when the outer Nuxt root IS the repo root, `~/...` resolves.
+    outer_result = _extract_repo(tmp_path, {
+        "nuxt.config.ts": "export default defineNuxtConfig({})\n",
+        "app/components/OuterComp.vue": "<template><div /></template>\n",
+        "repo/App.vue": (
+            "<template><OuterComp /></template>\n"
+            "<script setup lang=\"ts\">\n"
+            "import OuterComp from '~/components/OuterComp.vue'\n"
+            "</script>\n"
+        ),
+    })
+    nodes = _node_by_sf(outer_result)
+    assert any(
+        e["source"] == nodes["repo/App.vue"]["id"]
+        and e["target"] == nodes["app/components/OuterComp.vue"]["id"]
+        for e in _call_edges(outer_result)
+    )
