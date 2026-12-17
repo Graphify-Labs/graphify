@@ -9260,11 +9260,17 @@ def _resolve_java_member_calls(
     # (never node id, see #3150); bind each to its class node, ambiguity skips.
     inherits_bases: dict[str, list[str]] = {}
     supertypes: dict[str, list[str]] = {}
+    enum_constants: dict[tuple[str, str], str] = {}
     for edge in all_edges:
         if edge.get("relation") == "inherits":
             inherits_bases.setdefault(edge["source"], []).append(edge["target"])
         if edge.get("relation") in ("inherits", "implements"):
             supertypes.setdefault(edge["source"], []).append(edge["target"])
+        if edge.get("relation") == "case_of":
+            src, tgt = edge.get("source"), edge.get("target")
+            tgt_node = node_by_id.get(tgt)
+            if src and tgt and tgt_node is not None and tgt_node.get("label"):
+                enum_constants[(src, str(tgt_node["label"]))] = tgt
     class_fields = _bind_member_field_tables(per_file, all_nodes, lang="java")
     static_fields = _bind_member_field_tables(per_file, all_nodes, lang="java_static")
     qualified_types: dict[str, list[str]] = {}
@@ -9487,7 +9493,11 @@ def _resolve_java_member_calls(
             declared = (
                 _inherited_field_type(owner, chain[1], tables=static_fields) if owner else None
             )
-            return _type_named(*declared) if declared else None
+            if declared:
+                return _type_named(*declared)
+            if owner and (owner, chain[1]) in enum_constants:
+                return owner
+            return None
         return None
 
     for result in per_file:
