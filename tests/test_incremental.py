@@ -550,3 +550,34 @@ def test_update_does_not_resurrect_a_dropped_cross_file_edge_via_context(tmp_pat
         and e.get("relation") in ("imports", "calls")
     ]
     assert not stale, f"dropped cross-file edge resurrected via context index: {stale}"
+
+
+def test_advpl_update_replaces_changed_symbols(tmp_path):
+    project = tmp_path / "advpl-project"
+    project.mkdir()
+    source = project / "main.prw"
+    header = project / "common.ch"
+    source.write_text(
+        '#include "common.ch"\nUser Function BeforeChange()\nReturn HeaderValue()\n',
+        encoding="utf-8",
+    )
+    header.write_text("Function HeaderValue()\nReturn 1\n", encoding="utf-8")
+
+    first = _run(["extract", str(project), "--no-cluster"], tmp_path)
+    assert first.returncode == 0, first.stderr
+    graph_path = project / "graphify-out" / "graph.json"
+    before = json.loads(graph_path.read_text(encoding="utf-8"))
+    assert "BeforeChange()" in {node["label"] for node in before["nodes"]}
+
+    source.write_text(
+        '#include "common.ch"\nUser Function AfterChange()\nReturn HeaderValue()\n',
+        encoding="utf-8",
+    )
+    second = _run(["update", str(project), "--no-cluster"], tmp_path)
+    assert second.returncode == 0, second.stderr
+    after = json.loads(graph_path.read_text(encoding="utf-8"))
+    labels = {node["label"] for node in after["nodes"]}
+
+    assert "AfterChange()" in labels
+    assert "BeforeChange()" not in labels
+    assert "common.ch" in labels

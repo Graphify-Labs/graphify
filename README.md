@@ -405,6 +405,8 @@ The server also exposes PR tooling (`list_prs`, `get_pr_impact`, `triage_prs`) s
 
 ## What files it handles: ~40 languages
 
+The built-in TOTVS AdvPL / TLPP scanner covers `.prw`, `.tlpp`, `.ch`, and `.th` files in UTF-8 and CP1252, including functions, basic classes and methods, inheritance, local includes, and direct calls.
+
 graphify parses ~40 programming languages locally with tree-sitter AST, and maps docs, PDFs, images, and audio/video through an optional semantic pass. Full list: **[Supported inputs](https://docs.graphify.com/concepts/supported-inputs)**.
 
 ---
