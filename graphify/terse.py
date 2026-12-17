@@ -96,6 +96,15 @@ class TerseGraph:
             if nid is not None:
                 self.nodes[str(nid)] = n
         self.links: list[dict] = list(raw.get("links") or raw.get("edges") or [])
+        # Files the extractor flagged as partially extracted (a syntax-error
+        # region cost them symbols). The record rides on the file node (see
+        # extract()); keyed by normalized source_file so lookups can warn
+        # instead of presenting an incomplete map as whole.
+        self.partial_files: dict[str, dict] = {}
+        for n in raw.get("nodes") or []:
+            info = n.get("partial_extraction")
+            if isinstance(info, dict) and n.get("source_file"):
+                self.partial_files[_norm_path(n["source_file"])] = info
         # Cache the source text of files we have already read for line lookups.
         self._line_cache: dict[str, list[str]] = {}
 
@@ -289,6 +298,25 @@ def _fmt_def(graph: TerseGraph, node: dict, with_text: bool = True) -> str:
     return loc
 
 
+def _partial_note(graph: TerseGraph, source_file: str) -> "str | None":
+    """The partial-extraction warning for ``source_file``, or None.
+
+    A file in this state lost symbols to a syntax-error region, so any
+    answer drawn from it (a def, an outline) may be incomplete even
+    though it looks authoritative.
+    """
+    info = graph.partial_files.get(_norm_path(source_file))
+    if not info:
+        return None
+    line = info.get("error_line")
+    kept = info.get("symbols_extracted")
+    where = f"syntax error at line {line}" if line else "syntax error"
+    return (
+        f"note: {source_file} was partially extracted ({where}; "
+        f"{kept} symbol(s) kept) — its symbols may be missing from this graph"
+    )
+
+
 def _not_found(out, name: str) -> int:
     file_filter, sym = _parse_name(name)
     sym = _symbol_of_label(sym)
@@ -403,10 +431,25 @@ def _run_rg(
 def cmd_def(graph: TerseGraph, name: str, out, err) -> int:
     nodes = resolve(graph, name)
     if not nodes:
-        return _not_found(err, name)
+        code = _not_found(err, name)
+        if graph.partial_files:
+            print(
+                f"note: this graph has {len(graph.partial_files)} partially "
+                "extracted file(s); the symbol may be among their missing "
+                "symbols",
+                file=err,
+            )
+        return code
     # def LISTS every definition (ambiguity is the answer here, not a refusal).
+    noted: set[str] = set()
     for n in nodes:
         print(_fmt_def(graph, n), file=out)
+        sf = str(n.get("source_file") or "")
+        if sf and sf not in noted:
+            note = _partial_note(graph, sf)
+            if note:
+                print(note, file=err)
+                noted.add(sf)
     return EXIT_OK
 
 
@@ -832,10 +875,14 @@ def cmd_outline(graph: TerseGraph, target: str, out, err) -> int:
         rows.append((line, sf, label))
     if not rows:
         print(f"no symbols recorded for '{target}'", file=out)
-        return EXIT_OK
-    for line, sf, label in sorted(rows, key=lambda r: (r[1], r[0], r[2])):
-        loc = f"{sf}:{line}" if line else sf
-        print(f"{loc}  {label}", file=out)
+    else:
+        for line, sf, label in sorted(rows, key=lambda r: (r[1], r[0], r[2])):
+            loc = f"{sf}:{line}" if line else sf
+            print(f"{loc}  {label}", file=out)
+    for sf in sorted(source_files):
+        note = _partial_note(graph, sf)
+        if note:
+            print(note, file=err)
     return EXIT_OK
 
 
