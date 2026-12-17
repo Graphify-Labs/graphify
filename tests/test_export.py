@@ -3,6 +3,8 @@ import math
 import re
 import tempfile
 from pathlib import Path
+
+import pytest
 from graphify.build import build_from_json
 from graphify.cluster import cluster
 from graphify.export import to_json, to_cypher, to_graphml, to_html, to_canvas, to_obsidian, to_svg
