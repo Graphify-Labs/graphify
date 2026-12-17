@@ -28,6 +28,7 @@ from .resolver_registry import (
     run_language_resolvers,
 )
 from .ruby_resolution import resolve_ruby_member_calls
+from .moonbit_resolution import resolve_moonbit
 from .csharp_dispatch import resolve_csharp_interface_dispatch
 from .go_dispatch import resolve_go_interface_dispatch
 from .kotlin_dispatch import resolve_kotlin_interface_dispatch
@@ -42,6 +43,8 @@ from .markdown_resolution import MARKDOWN_MENTION_SUFFIXES, resolve_markdown_men
 
 # --- migrated to graphify/extractors/ (see graphify/extractors/MIGRATION.md) ---
 from graphify.rcfile import (
+    MOONBIT_MANIFEST_SUFFIXES,
+    MOONBIT_SUFFIXES,
     activate_language_overrides,
     cache_salt,
     effective_suffix,
@@ -91,6 +94,7 @@ from graphify.extractors.json_config import extract_json  # noqa: F401
 from graphify.extractors.yaml_config import extract_yaml  # noqa: F401
 from graphify.extractors.commonlisp import extract_commonlisp  # noqa: F401
 from graphify.extractors.markdown import extract_markdown, _MD_LINK_INDEX_CACHE  # noqa: F401
+from graphify.extractors.moonbit import extract_moonbit
 from graphify.extractors.ocaml import extract_ocaml  # noqa: F401
 from graphify.extractors.pascal_forms import extract_delphi_form, extract_lazarus_form  # noqa: F401
 from graphify.extractors.powershell import extract_powershell, extract_powershell_manifest  # noqa: F401
@@ -5221,6 +5225,7 @@ _LANG_FAMILY_BY_EXT: dict[str, str] = {
     ".py": "python",
     ".go": "go",
     ".rs": "rust",
+    **dict.fromkeys(MOONBIT_SUFFIXES, "moonbit"),
     ".cbl": "cobol", ".cob": "cobol", ".cobol": "cobol", ".cpy": "cobol",
     ".liquid": "liquid",
     ".r": "r",
@@ -11312,6 +11317,9 @@ register_language_resolver(
     LanguageResolver("rust_self_member_calls", frozenset({".rs"}), _resolve_rust_self_member_calls)
 )
 register_language_resolver(
+    LanguageResolver("moonbit", MOONBIT_SUFFIXES, resolve_moonbit)
+)
+register_language_resolver(
     LanguageResolver("vbnet_partial_calls", frozenset({".vb"}), resolve_vbnet_calls)
 )
 register_language_resolver(
@@ -12595,6 +12603,7 @@ _DISPATCH: dict[str, Any] = {
     ".dart": extract_dart,
     ".ml": extract_ocaml,
     ".mli": extract_ocaml,
+    **dict.fromkeys(MOONBIT_SUFFIXES, extract_moonbit),
     ".lisp": extract_commonlisp,
     ".cl": extract_commonlisp,
     ".lsp": extract_commonlisp,
@@ -12800,6 +12809,8 @@ def _get_extractor(path: Path, *, sniff_headers: bool = True) -> Any | None:
     """
     if path.name.lower().endswith(".blade.php"):
         return extract_blade
+    if path.name in MOONBIT_MANIFEST_SUFFIXES:
+        return _DISPATCH.get(effective_suffix(path))
     # MCP config files (.mcp.json, claude_desktop_config.json, ...) are routed
     # by filename before generic .json dispatch so they get MCP-aware nodes
     # (servers, commands, packages, env vars) instead of opaque JSON keys.
@@ -13537,7 +13548,12 @@ def extract(
                 _failed_seen.add(_key)
             # Do not let a failed producer's partial payload overwrite saved
             # definitions later when the successful files are merged.
-            per_file[i] = {"nodes": [], "edges": [], "error": _res["error"]}
+            _kept_failure: dict = {"nodes": [], "edges": [], "error": _res["error"]}
+            if _res.get("parse_errors"):
+                # A producer that refused a file for its syntax still names
+                # the line in the syntax-error warning below.
+                _kept_failure["parse_errors"] = _res["parse_errors"]
+            per_file[i] = _kept_failure
             continue
         if _res.get("skipped"):
             # The extractor declined this file by design (data JSON, #1224), so
@@ -15698,7 +15714,7 @@ def collect_files(target: Path, *, follow_symlinks: bool = False, root: Path | N
             ]
             for fname in filenames:
                 p = dp / fname
-                suffix = p.suffix
+                suffix = MOONBIT_MANIFEST_SUFFIXES.get(fname, p.suffix)
                 if (suffix in _EXTENSIONS or suffix.lower() in _EXTENSIONS) and not _ignored(p) and not _is_installed_graphify_file(p) and _resolves_under_root(p, containment_root):
                     results.append(p)
         return sorted(results)
@@ -15719,7 +15735,7 @@ def collect_files(target: Path, *, follow_symlinks: bool = False, root: Path | N
         ]
         for fname in filenames:
             p = dp / fname
-            suffix = p.suffix
+            suffix = MOONBIT_MANIFEST_SUFFIXES.get(fname, p.suffix)
             if (suffix in _EXTENSIONS or suffix.lower() in _EXTENSIONS) and not _ignored(p) and not _is_installed_graphify_file(p) and _resolves_under_root(p, containment_root):
                 results.append(p)
     return sorted(results)

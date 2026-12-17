@@ -6544,3 +6544,75 @@ def test_julia_qualified_functor_uses_type_not_variable(tmp_path):
     call_nodes = [n for n in r["nodes"] if n["id"].endswith("_call")]
     # Module-qualified receiver types resolve to the bare type, never the variable.
     assert [n["label"] for n in call_nodes] == ["(Box)()"]
+
+
+# ── MoonBit ──────────────────────────────────────────────────────────────────
+# tree-sitter-moonbit has no PyPI release compatible with the extractor (1.0.0
+# predates its node types), so the grammar tests run only when a source build is
+# installed. Manifests use no tree-sitter and are always tested. Cross-package
+# resolution is covered in tests/test_moonbit.py.
+
+def _moonbit_grammar_ok() -> bool:
+    from graphify.extractors.moonbit import GrammarUnavailable, _moonbit_language
+    try:
+        _moonbit_language()
+    except (ImportError, GrammarUnavailable):
+        return False
+    return True
+
+
+_needs_moonbit = pytest.mark.skipif(
+    not _moonbit_grammar_ok(),
+    reason="compatible tree-sitter-moonbit grammar not installed",
+)
+_MOONBIT = FIXTURES / "moonbit_packages"
+
+
+@_needs_moonbit
+def test_moonbit_finds_declarations():
+    from graphify.extract import extract_moonbit
+    r = extract_moonbit(_MOONBIT / "lib" / "math.mbt")
+    assert "error" not in r
+    kinds = {(n["moonbit_kind"], n["label"]) for n in r["nodes"]}
+    assert kinds >= {
+        ("struct", "Box"), ("trait", "Value"), ("enum", "Choice"), ("type", "Id"),
+        ("fn", "read()"), ("method", "Box::zero()"), ("const", "Limit"),
+        ("let", "answer"), ("test", 'test "one"'),
+        ("impl", "impl Value for Box with get"),
+    }
+
+
+@_needs_moonbit
+def test_moonbit_typealias():
+    from graphify.extract import extract_moonbit
+    r = extract_moonbit(_MOONBIT / "lib" / "math.mbt")
+    kinds = {(n["moonbit_kind"], n["label"]) for n in r["nodes"]}
+    assert ("type", "Score") in kinds  # typealias Score = Int
+    assert ("type", "Tag") in kinds  # typealias @pkg.Tag re-exports Tag
+    assert not any(label.startswith("@") for _, label in kinds)
+
+
+@_needs_moonbit
+def test_moonbit_defers_calls_and_impls():
+    """Per-file results hold contains edges only; calls, references and
+    implements wait for the package-wide resolver (tests/test_moonbit.py)."""
+    from graphify.extract import extract_moonbit
+    r = extract_moonbit(_MOONBIT / "lib" / "math.mbt")
+    assert _relations(r) == {"contains"}
+    refs = {(rel, name) for n in r["nodes"] for rel, name, _ in n.get("moonbit_refs", [])}
+    assert {("calls", "read"), ("implements", "Value"), ("references", "Box")} <= refs
+
+
+@_needs_moonbit
+def test_moonbit_interface_signatures():
+    from graphify.extract import extract_moonbit
+    r = extract_moonbit(_MOONBIT / "lib" / "pkg.generated.mbti")
+    assert "error" not in r
+    assert "read()" in _labels(r)
+
+
+def test_moonbit_manifest_package():
+    from graphify.extract import extract_moonbit
+    r = extract_moonbit(_MOONBIT / "app" / "moon.pkg.json")
+    assert "error" not in r
+    assert any(n["moonbit_kind"] == "package" for n in r["nodes"])

@@ -39,6 +39,13 @@ from pathlib import Path
 
 RC_FILENAME = ".graphifyrc"
 
+# Use exact basenames so ordinary .mod, .pkg and .json files retain their
+# existing handlers. The synthetic suffixes also gate cross-file resolution.
+MOONBIT_MANIFEST_SUFFIXES = {
+    name: f".{name}" for name in ("moon.pkg", "moon.mod", "moon.pkg.json", "moon.mod.json")
+}
+MOONBIT_SUFFIXES = frozenset({".mbt", ".mbti", *MOONBIT_MANIFEST_SUFFIXES.values()})
+
 # Language name -> the canonical extension graphify dispatches it under.
 # Deliberately a short list of names a user is likely to type; any known
 # extension can be given directly instead (``language.inc=.php``).
@@ -73,6 +80,7 @@ LANGUAGE_ALIASES: dict[str, str] = {
     "verilog": ".v", "systemverilog": ".sv",
     "terraform": ".tf", "hcl": ".hcl",
     "ocaml": ".ml",
+    "moonbit": ".mbt",
     "lisp": ".lisp", "commonlisp": ".lisp",
     "markdown": ".md",
     "json": ".json",
@@ -262,7 +270,7 @@ def activate_language_overrides(root: Path) -> dict[str, str]:
 
 @functools.lru_cache(maxsize=65536)
 def _raw_suffix(path_str: str) -> str:
-    """``Path(path_str).suffix`` memoized.
+    """Memoized suffix, including filename-specific manifest suffixes.
 
     ``effective_suffix`` is called ~830k times in a build of graphify's own
     source (``_is_cs_file`` alone accounts for 485k of those in a corpus with no
@@ -270,14 +278,15 @@ def _raw_suffix(path_str: str) -> str:
     builds a Path and walks its parts on every call; the result is a pure
     function of the string, so cache it.
     """
-    return Path(path_str).suffix
+    path = Path(path_str)
+    return MOONBIT_MANIFEST_SUFFIXES.get(path.name, path.suffix)
 
 
 def effective_suffix(path: Path | str) -> str:
     """The suffix graphify should treat ``path`` as having.
 
     Returns the override target when the file's extension is remapped, else
-    the real suffix untouched (case preserved, so callers that distinguish
+    the default suffix untouched (case preserved, so callers that distinguish
     ``.F90`` from ``.f90`` keep doing so).
     """
     suffix = _raw_suffix(os.fspath(path))
@@ -288,14 +297,18 @@ def effective_suffix(path: Path | str) -> str:
 
 
 def cache_salt(path: Path | str) -> str | None:
-    """Extra cache-key material for a remapped file, else ``None``.
+    """Extra cache-key material for a remapped file or MoonBit manifest.
 
     An AST cache entry is keyed by content, and the same bytes parse to a
     different graph under a different extractor — so a ``.inc`` cached as
     Pascal must not be served once the project declares it PHP.
     """
+    suffix = _raw_suffix(os.fspath(path))
+    if suffix in MOONBIT_MANIFEST_SUFFIXES.values():
+        # Avoid serving older generic JSON results for moon.*.json.
+        return f"language={effective_suffix(path)}"
     active = _active()
     if not active:
         return None
-    target = active.get(Path(path).suffix.lower())
+    target = active.get(suffix.lower())
     return f"language={target}" if target else None
