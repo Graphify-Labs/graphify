@@ -1119,11 +1119,11 @@ def install(
         shutil.copy(command_src, command_dst)
         print(f"  command installed ->  {command_dst}")
 
+    # Skill-only opt-out (#6029): skip the instruction-file registrations below
+    # entirely; the skill files above install either way.
+    should_skip = skip_claude_md or _skip_claude_md_from_env()
+
     if cfg["claude_md"]:
-        # Skill-only opt-out (#6029): skip the CLAUDE.md registration entirely,
-        # but still install the skill files above. Do not create, touch, or write
-        # through CLAUDE.md (including a symlinked CLAUDE.md).
-        should_skip = skip_claude_md or _skip_claude_md_from_env()
         if should_skip:
             print("  CLAUDE.md        ->  skipped")
         else:
@@ -1151,11 +1151,14 @@ def install(
 
     if platform == "codebuddy":
         # Register in ~/.codebuddy/CODEBUDDY.md (CodeBuddy only)
-        _register_always_on_block(
-            Path.home() / ".codebuddy" / "CODEBUDDY.md",
-            "  CODEBUDDY.md     ->  ",
-            _skill_registration("~/.codebuddy/skills/graphify/SKILL.md"),
-        )
+        if should_skip:
+            print("  CODEBUDDY.md     ->  skipped")
+        else:
+            _register_always_on_block(
+                Path.home() / ".codebuddy" / "CODEBUDDY.md",
+                "  CODEBUDDY.md     ->  ",
+                _skill_registration("~/.codebuddy/skills/graphify/SKILL.md"),
+            )
 
     if platform == "opencode":
         _install_opencode_plugin(_opencode_dir(project=project, project_dir=project_dir))
@@ -2287,7 +2290,10 @@ def _project_install(
         skill_dst = _copy_skill_file(platform_name, project=True, project_dir=project_dir)
         _print_project_git_add_hint([_project_scope_root(skill_dst, project_dir)])
     else:
-        install(platform=platform_name, project=True, project_dir=project_dir)
+        install(
+            platform=platform_name, project=True, project_dir=project_dir,
+            skip_claude_md=skip_claude_md,
+        )
 def _project_uninstall(platform_name: str, project_dir: Path | None = None) -> None:
     """Remove project-scoped platform skill/config files only."""
     project_dir = project_dir or Path(".")

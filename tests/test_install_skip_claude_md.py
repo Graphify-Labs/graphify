@@ -18,6 +18,8 @@ from graphify.install import (
 
 
 CLAUDE_SKILL = Path(".claude") / "skills" / "graphify" / "SKILL.md"
+CODEBUDDY_MD = Path(".codebuddy") / "CODEBUDDY.md"
+CODEBUDDY_SKILL = Path(".codebuddy") / "skills" / "graphify" / "SKILL.md"
 
 
 def _install(tmp_path, monkeypatch, platform="claude", *, skip_claude_md=False, env_value=None):
@@ -261,6 +263,8 @@ def test_non_claude_platform_skip_prints_no_claude_md_line(tmp_path, monkeypatch
     _install(tmp_path, monkeypatch, "codex", skip_claude_md=True)
     out = capsys.readouterr().out
     assert "CLAUDE.md" not in out
+    # Platforms without an always-on instruction file stay strictly silent.
+    assert "skipped" not in out
     assert (tmp_path / ".codex" / "skills" / "graphify" / "SKILL.md").exists()
 
 
@@ -279,3 +283,84 @@ def test_claude_install_skip_writes_no_section_but_installs_hook(tmp_path, monke
 
     assert not (tmp_path / "CLAUDE.md").exists()
     assert (tmp_path / ".claude" / "settings.json").exists()
+
+
+# ---------------------------------------------------------------------------
+# 9. CodeBuddy instruction file obeys the same opt-out (#6147 P2)
+# ---------------------------------------------------------------------------
+
+def test_codebuddy_skip_installs_skill_but_not_instruction_file(
+    tmp_path, monkeypatch, capsys
+):
+    _install(tmp_path, monkeypatch, "codebuddy", skip_claude_md=True)
+    assert (tmp_path / CODEBUDDY_SKILL).exists()
+    assert not (tmp_path / CODEBUDDY_MD).exists()
+    out = capsys.readouterr().out
+    assert "  CODEBUDDY.md     ->  skipped" in out
+
+
+def test_codebuddy_skip_leaves_existing_instruction_file_untouched(
+    tmp_path, monkeypatch
+):
+    cb_md = tmp_path / CODEBUDDY_MD
+    cb_md.parent.mkdir()
+    original = "# my codebuddy rules\n\nkeep me exactly as-is\n"
+    cb_md.write_text(original, encoding="utf-8")
+
+    _install(tmp_path, monkeypatch, "codebuddy", skip_claude_md=True)
+
+    assert cb_md.read_text(encoding="utf-8") == original
+    assert (tmp_path / CODEBUDDY_SKILL).exists()
+
+
+def test_codebuddy_env_var_skips_instruction_file(tmp_path, monkeypatch):
+    _install(tmp_path, monkeypatch, "codebuddy", env_value="1")
+    assert not (tmp_path / CODEBUDDY_MD).exists()
+    assert (tmp_path / CODEBUDDY_SKILL).exists()
+
+
+def test_codebuddy_default_install_still_writes_instruction_file(
+    tmp_path, monkeypatch
+):
+    _install(tmp_path, monkeypatch, "codebuddy")
+    md = tmp_path / CODEBUDDY_MD
+    assert md.exists()
+    assert _SKILL_REGISTRATION_MARKER in md.read_text(encoding="utf-8")
+    assert (tmp_path / CODEBUDDY_SKILL).exists()
+
+
+@pytest.mark.parametrize("flag", ["--skill-only", "--no-claude-md"])
+def test_cli_codebuddy_skill_only_skips_instruction_file(
+    tmp_path, monkeypatch, flag
+):
+    assert _dispatch_install(
+        monkeypatch, tmp_path, ["--platform", "codebuddy", flag]
+    ) is True
+    assert not (tmp_path / CODEBUDDY_MD).exists()
+    assert (tmp_path / CODEBUDDY_SKILL).exists()
+
+
+def test_cli_project_codebuddy_skill_only_skips_instruction_file(
+    tmp_path, monkeypatch
+):
+    """_project_install routes codebuddy through its else branch; the opt-out
+    flag must reach install() there too (project skill lands in the project,
+    the user-global CODEBUDDY.md is never written)."""
+    from graphify.install import dispatch_install_cli
+
+    project = tmp_path / "project"
+    project.mkdir()
+    monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
+    monkeypatch.delenv("GRAPHIFY_NO_CLAUDE_MD", raising=False)
+    monkeypatch.chdir(project)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["graphify", "install", "--project", "--platform", "codebuddy",
+         "--skill-only"],
+    )
+    with patch("graphify.__main__.Path.home", return_value=tmp_path / "home"):
+        assert dispatch_install_cli("install") is True
+
+    assert not (tmp_path / "home" / CODEBUDDY_MD).exists()
+    assert (project / CODEBUDDY_SKILL).exists()
