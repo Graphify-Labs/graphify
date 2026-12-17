@@ -413,6 +413,9 @@ _BODY_CALL_DECL_RX = re.compile(
     r"\b(?:INTO|PROCEDURE|FUNCTION|CURSOR|TYPE|SUBTYPE|TABLE|VIEW|INDEX|ON|END|OF|REF)\s+$",
     re.IGNORECASE,
 )
+# What a bare `name;` must follow to be a statement (`>` closes a `<<label>>`);
+# after anything else it is a variable, cursor or label (`RETURN x;`, `OPEN c;`).
+_BODY_STMT_START_RX = re.compile(r"(?:\A|[;>]|\b(?:BEGIN|THEN|ELSE|LOOP))\Z", re.IGNORECASE)
 _BODY_CALL_SKIP_PREFIX = ("dbms_", "utl_", "sys.")
 _BODY_COLLECTION_METHODS = frozenset({
     "exists", "count", "delete", "extend", "trim", "first", "last", "next", "prior", "limit",
@@ -431,6 +434,8 @@ def _routine_call_refs(masked: str, known: dict[str, str]) -> list[tuple[str, in
             while prev and masked[prev - 1].isspace():
                 prev -= 1
             if _BODY_CALL_DECL_RX.search(masked[max(0, prev - 20):m.start()]):
+                continue
+            if m.group(2) and not _BODY_STMT_START_RX.search(masked[max(0, prev - 6):prev]):
                 continue
         norm = _norm_ident(name)
         if m.group(2) and norm not in known:
@@ -1459,12 +1464,16 @@ def extract_sql(path: Path, content: str | bytes | None = None) -> dict:
     # resolve to a routine defined later in the file. A package member also
     # sees its siblings by bare name.
     seen_calls: set[tuple[str, str]] = set()
+    pkg_scopes: dict[str, dict[str, str]] = {}
     for caller_nid, pkg_norm, base, body in call_bodies:
         scope = known_routines
         if pkg_norm:
-            prefix = pkg_norm + "."
-            scope = {**known_routines, **{k[len(prefix):]: v for k, v in known_routines.items()
-                                          if k.startswith(prefix)}}
+            if pkg_norm not in pkg_scopes:
+                prefix = pkg_norm + "."
+                pkg_scopes[pkg_norm] = {**known_routines,
+                                        **{k[len(prefix):]: v for k, v in known_routines.items()
+                                           if k.startswith(prefix)}}
+            scope = pkg_scopes[pkg_norm]
         for callee, pos in _routine_call_refs(body, scope):
             callee_nid = scope.get(_norm_ident(callee)) or _ref_stub(callee, f"{_clean_ident(callee)}()", "routine")
             if callee_nid == caller_nid or (caller_nid, callee_nid) in seen_calls:

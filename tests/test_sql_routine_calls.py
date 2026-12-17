@@ -108,3 +108,35 @@ def test_calls_edges_in_a_cleanly_parsed_file(tmp_path: Path) -> None:
         ("caller()", "billing.fee()"),
         ("outer_fn()", "caller()"),
     }
+
+
+def _calls_from_body(tmp_path: Path, body: str) -> set[tuple[str, str]]:
+    src = (
+        "CREATE OR REPLACE PROCEDURE total IS\nBEGIN\n  NULL;\nEND;\n/\n"
+        f"CREATE OR REPLACE PROCEDURE p IS\n{body}\nEND;\n/\n"
+    )
+    return _calls(tmp_path, src)
+
+
+@pytest.mark.parametrize("body", [
+    "BEGIN\n  RETURN total;",
+    "BEGIN\n  OPEN total;",
+    "BEGIN\n  GOTO total;",
+    "BEGIN\n  v := total;",
+    "  PROCEDURE" + " " * 30 + "total(x NUMBER);\nBEGIN\n  NULL;",
+    "  PROCEDURE\n" + " " * 24 + "total(x NUMBER);\nBEGIN\n  NULL;",
+])
+def test_routine_name_outside_a_call_is_not_a_call(tmp_path: Path, body: str) -> None:
+    assert _calls_from_body(tmp_path, body) == set()
+
+
+@pytest.mark.parametrize("body", [
+    "BEGIN\n  total;",
+    "BEGIN\n  NULL; total;",
+    "BEGIN\n  IF 1 = 1 THEN total; END IF;",
+    "BEGIN\n  IF 1 = 1 THEN NULL; ELSE total; END IF;",
+    "BEGIN\n  LOOP total; END LOOP;",
+    "BEGIN\n  <<again>> total;",
+])
+def test_bare_name_at_statement_start_is_a_call(tmp_path: Path, body: str) -> None:
+    assert _calls_from_body(tmp_path, body) == {("p()", "total()")}
