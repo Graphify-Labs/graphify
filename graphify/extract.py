@@ -4207,6 +4207,10 @@ def _stamp_cpp_condition_provenance(nodes: list[dict], edges: list[dict]) -> Non
 def extract_cpp(path: Path) -> dict:
     """Extract functions, classes, and includes from a .cpp/.cc/.cxx/.hpp file.
 
+    Also handles Arduino sketches (#6134): a .ino file is parsed as plain C++,
+    since setup()/loop() and the rest of the sketch body are standard C++ once
+    the Arduino build step has prepended the implicit includes and prototypes.
+
     C++/CLI sources are normalized to standard C++ first (#2876); see
     :func:`_normalize_cpp_cli`.
 
@@ -5217,6 +5221,7 @@ _LANG_FAMILY_BY_EXT: dict[str, str] = {
     ".c": "native", ".h": "native", ".cpp": "native", ".cc": "native",
     ".cxx": "native", ".hpp": "native", ".cu": "native", ".cuh": "native",
     ".metal": "native", ".m": "native", ".mm": "native", ".swift": "native",
+    ".ino": "native",
     # Single-language families
     ".py": "python",
     ".go": "go",
@@ -7693,7 +7698,7 @@ def _attach_cpp_out_of_line_methods(
         label = str(node.get("label", ""))
         sf = str(node.get("source_file", ""))
         if (node["id"] in already_owned or not label.endswith("()") or "::" not in label
-                or Path(sf).suffix.lower() not in {".cpp", ".cc", ".cxx", ".h", ".hpp", ".hh", ".hxx", ".cu"}):
+                or Path(sf).suffix.lower() not in {".cpp", ".cc", ".cxx", ".h", ".hpp", ".hh", ".hxx", ".cu", ".ino"}):
             continue
         qualified = node.get("_cpp_qualified")
         if not isinstance(qualified, str) or "::" not in qualified:
@@ -11280,7 +11285,7 @@ register_language_resolver(
 register_language_resolver(
     LanguageResolver(
         "cpp_member_calls",
-        frozenset({".cpp", ".cc", ".cxx", ".hpp", ".cu", ".cuh", ".metal", ".h"}),
+        frozenset({".cpp", ".cc", ".cxx", ".hpp", ".cu", ".cuh", ".metal", ".h", ".ino"}),
         _resolve_cpp_member_calls,
     )
 )
@@ -12549,6 +12554,7 @@ _DISPATCH: dict[str, Any] = {
     ".cu": extract_cpp,
     ".cuh": extract_cpp,
     ".metal": extract_cpp,
+    ".ino": extract_cpp,
     ".rb": extract_ruby, ".rake": extract_ruby,
     ".cs": extract_csharp,
     ".cbl": extract_cobol,
