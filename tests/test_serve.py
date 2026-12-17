@@ -2529,3 +2529,29 @@ def test_import_cycles_rejects_malformed_and_bool_values():
     out = _import_cycles_text(G, {"max_cycle_length": "3", "top_n": "5"})
     assert "Import cycles (1 found):" in out
     assert "a.py -> b.py -> a.py (length 2)" in out
+
+
+def test_read_graph_skips_null_and_non_dict_entries(tmp_path):
+    from graphify.serve import _read_graph
+
+    gp = tmp_path / "graph.json"
+    gp.write_text(
+        json.dumps({
+            "nodes": [
+                None,
+                "bad-node",
+                {"id": "a", "label": "A", "source_file": "a.py"},
+                {"id": "b", "label": "B", "source_file": "b.py"},
+            ],
+            "links": [
+                None,
+                123,
+                {"source": "a", "target": "b", "relation": "calls"},
+            ],
+        }),
+        encoding="utf-8",
+    )
+
+    G = _read_graph(str(gp))
+    assert set(G.nodes) == {"a", "b"}
+    assert G.has_edge("a", "b")

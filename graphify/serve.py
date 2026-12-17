@@ -68,12 +68,14 @@ def _read_graph(graph_path: str) -> nx.Graph:
     # node_link_data derived "multigraph": false from the simple graph. Forced the
     # same way "directed" is forced above, so the load keeps every relationship
     # instead of collapsing parallel edges.
-    if has_parallel_links(data.get("links"), directed=True):
+    nodes = [n for n in (data.get("nodes") or []) if isinstance(n, dict)]
+    links = [e for e in (data.get("links") or []) if isinstance(e, dict)]
+    if has_parallel_links(links, directed=True):
         data = {**data, "multigraph": True}
     try:
         from graphify.build import graph_has_legacy_ids as _legacy
         from graphify.build import legacy_id_source_prefix as _legacy_prefix
-        if _legacy(data.get("nodes", []), source_prefix=_legacy_prefix(safe)):
+        if _legacy(nodes, source_prefix=_legacy_prefix(safe)):
             print(
                 "[graphify] note: this graph uses the pre-#1504 node-ID scheme; "
                 "rebuild with `graphify extract --force` for path-qualified IDs.",
@@ -82,7 +84,7 @@ def _read_graph(graph_path: str) -> nx.Graph:
     except Exception:
         pass
     G = json_graph.node_link_graph(
-        dict(data, nodes=consumed(data["nodes"]), links=consumed(data["links"])), edges="links",
+        dict(data, nodes=consumed(nodes), links=consumed(links)), edges="links",
     )
     G.graph["_logical_directed"] = _logical_directed
     # node_link_graph drops top-level keys other than data["graph"], so the
