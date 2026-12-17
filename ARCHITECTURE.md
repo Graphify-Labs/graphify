@@ -123,6 +123,18 @@ Go resolves a selector against its visible lexical binding before considering
 a same-named import. An unknown local receiver does not resolve as a package.
 AST cache schema 54 retires older call facts.
 
+A Go method value in a slice, array, map or struct literal (such as
+`[]Handler{s.Ready}`) produces an INFERRED `indirect_call` with `collection`
+context at the selector's line. Nested literals and package variable
+initializers use the same receiver lookup as callback arguments. This covers
+typed receivers and a field on the enclosing method's own receiver. Map keys,
+package functions and ambiguous selectors contribute no method-value edge.
+A type-switch alias uses its case's single named type. Multiple types, `nil`,
+`default` and variables declared by a select receive shadow outer names
+without supplying a concrete receiver. A direct call between the same nodes
+keeps priority. AST cache schema 68 invalidates earlier extractions. Run
+`graphify update . --force` to refresh unchanged callers in an existing graph.
+
 Required extraction fields use string IDs, labels, relations and source paths.
 Assembly retains numeric-ID compatibility, skips malformed identities or
 relations and uses existing fallback rules for missing display and source data.

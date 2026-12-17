@@ -199,6 +199,19 @@ def _go_single_type_name(node, source: bytes) -> str | None:
     return name if name and name not in _GO_PREDECLARED_TYPES else None
 
 
+def _go_literal_element_value(element):
+    """Read just the value of a positional or keyed Go composite literal element."""
+    if element.type == "keyed_element":
+        element = element.child_by_field_name("value")
+    if element is None or element.type != "literal_element" or element.has_error:
+        return None
+    # Only parentheses are transparent. The normal walk reaches nested literals
+    # (including elided types) and handles actual calls such as `s.Build()`.
+    while element is not None and element.type in ("literal_element", "parenthesized_expression"):
+        element = next((child for child in element.named_children if not child.is_extra), None)
+    return element
+
+
 def _go_inferred_composite_bindings(names, values, source: bytes):
     """Pair same-position declared names with composite-literal values.
 
@@ -262,7 +275,7 @@ def _go_receiver_type_table(
                 for name_node in names:
                     name = _read_text(name_node, source)
                     table.setdefault(name, inferred.get(name))
-        elif t == "range_clause" and any(c.type == ":=" for c in n.children):
+        elif t in ("range_clause", "receive_statement") and any(c.type == ":=" for c in n.children):
             left = n.child_by_field_name("left")
             for name_node in left.named_children if left is not None else ():
                 if name_node.type == "identifier":
@@ -329,7 +342,7 @@ def _go_receiver_type_tables(
                     all_table.setdefault(name, bound)
                     if package_ok:
                         package_table.setdefault(name, bound)
-        elif t == "range_clause" and any(c.type == ":=" for c in n.children):
+        elif t in ("range_clause", "receive_statement") and any(c.type == ":=" for c in n.children):
             left = n.child_by_field_name("left")
             for name_node in left.named_children if left is not None else ():
                 if name_node.type == "identifier":
@@ -970,6 +983,18 @@ def extract_go(path: Path) -> dict:
             scope_types = scope_types.copy()
             if node.type == "func_literal":
                 scope_types.update(_go_receiver_type_table(node, source))
+            elif (node.type in ("type_case", "default_case") and node.parent is not None
+                  and node.parent.type == "type_switch_statement"):
+                # Each clause declares its own alias. A multi-type, nil or default
+                # clause still hides the outer name but proves no concrete type.
+                alias = node.parent.child_by_field_name("alias")
+                if alias is not None:
+                    types = node.children_by_field_name("type")
+                    narrowed = _go_single_type_name(types[0], source) if len(types) == 1 else None
+                    for name in alias.named_children:
+                        if name.type == "identifier":
+                            binding = _read_text(name, source)
+                            scope_types[binding] = None if narrowed == "nil" else narrowed
         if node.type == "call_expression":
             func_node = node.child_by_field_name("function")
             callee_name: str | None = None
@@ -1072,16 +1097,15 @@ def extract_go(path: Path) -> dict:
                         "source_file": str_path,
                         "source_location": f"L{node.start_point[0] + 1}",
                     })
-            # A method value passed as an argument (`routing.Wrap(s.Handle)`,
-            # `r.Get("/p", s.Handle)`) is how Go registers a handler or callback. It is
-            # not a call here, so it never reached the branch above and the method had
-            # no caller. Record it for the member-call resolver as an indirect call
-            # through the receiver's declared type (#1566). `s.field.Handle` is typed
-            # through the field, as a direct `s.field.M()` is, only when `s` is this
-            # method's own receiver.
-            args = node.child_by_field_name("arguments")
-            for arg in args.children if args is not None else ():
-                if arg.type != "selector_expression":
+        # A method passed as an argument or stored in a handler table is an
+        # indirect call (#1566). Both use the same scoped receiver and field
+        # lookup. Never treat a map key as a stored handler.
+        if node.type in ("call_expression", "literal_value"):
+            literal = node.type == "literal_value"
+            args = node if literal else node.child_by_field_name("arguments")
+            for item in args.named_children if args is not None else ():
+                arg = _go_literal_element_value(item) if literal else item
+                if arg is None or arg.type != "selector_expression":
                     continue
                 operand = arg.child_by_field_name("operand")
                 field = arg.child_by_field_name("field")
@@ -1109,7 +1133,7 @@ def extract_go(path: Path) -> dict:
                     "callee": _read_text(field, source),
                     "is_member_call": True,
                     "indirect": True,
-                    "context": "argument",
+                    "context": "collection" if literal else "argument",
                     "language": "go",
                     "receiver": None,
                     "member_receiver": name,
@@ -1122,7 +1146,9 @@ def extract_go(path: Path) -> dict:
                 })
         for child in node.children:
             walk_calls(child, caller_nid, self_name, self_type, scope_types)
-            if child.type in ("short_var_declaration", "var_spec", "range_clause"):
+            # A select receive declaration takes effect only after its channel
+            # expression. Its element type is unknown to the receiver table.
+            if child.type in ("short_var_declaration", "var_spec", "range_clause", "receive_statement"):
                 scope_types.update(_go_receiver_type_table(child, source))
 
     for caller_nid, body_node, self_name, self_type, scope_types in function_bodies:
