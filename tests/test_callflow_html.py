@@ -394,3 +394,38 @@ def test_call_table_rows_without_whole_graph_params_unchanged(tmp_path):
     # semantics other call sites may rely on).
     export_node = [n for n in nodes if n["id"] == "export"]
     assert "External entry" in generate_call_table_rows(export_node, section_edges, "en")
+
+
+def test_callflow_edge_scans_do_not_grow_with_section_count(tmp_path, monkeypatch):
+    from graphify import callflow_html
+
+    _make_graphify_out(tmp_path)
+    original = callflow_html.load_graph
+
+    class CountedEdges(list):
+        passes = 0
+
+        def __iter__(self):
+            self.passes += 1
+            return super().__iter__()
+
+    passes = []
+    sections = tmp_path / "sections.json"
+    for cap in (1, 2):
+        sections.write_text(
+            json.dumps([{"id": f"section-{i}", "communities": [i]} for i in range(cap)]),
+            encoding="utf-8",
+        )
+        counted = CountedEdges()
+
+        def load_graph(path):
+            nodes, edges, hyperedges, meta = original(path)
+            counted.extend(edges)
+            return nodes, counted, hyperedges, meta
+
+        monkeypatch.setattr(callflow_html, "load_graph", load_graph)
+        report = write_callflow_html(tmp_path, sections=sections).read_text(encoding="utf-8")
+        assert report.count('<table class="call-table">') == cap
+        passes.append(counted.passes)
+
+    assert passes[0] == passes[1]
