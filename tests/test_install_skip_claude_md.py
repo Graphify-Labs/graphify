@@ -5,7 +5,6 @@ instruction file (CLAUDE.md / AGENTS.md) completely alone: no create, no
 append, no write-through of a symlinked CLAUDE.md. Default behavior (no flag,
 no env var) is byte-for-byte unchanged.
 """
-import os
 import sys
 from pathlib import Path
 from unittest.mock import patch
@@ -151,6 +150,57 @@ def test_project_install_skip_claude_md(tmp_path, monkeypatch):
 
     assert (project / CLAUDE_SKILL).exists()
     assert not (project / ".claude" / "CLAUDE.md").exists()
+
+
+def _git_add_hint(capsys) -> str:
+    """The 'git add ...' hint line _project_install prints, or fail the test."""
+    lines = [ln for ln in capsys.readouterr().out.splitlines() if "git add" in ln]
+    assert lines, "no git-add hint was printed"
+    return lines[-1]
+
+
+@pytest.mark.parametrize("via_env", [False, True], ids=["flag", "env"])
+def test_project_git_add_hint_omits_unwritten_target_when_skipping(
+    tmp_path, monkeypatch, capsys, via_env
+):
+    """The skip path never writes the instruction file, so the git-add hint
+    must not name it (via_env exercises GRAPHIFY_NO_CLAUDE_MD=1 instead of
+    the skip_claude_md argument)."""
+    from graphify.install import _project_install
+
+    project = tmp_path / "project"
+    project.mkdir()
+    monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
+    monkeypatch.delenv("GRAPHIFY_NO_CLAUDE_MD", raising=False)
+    if via_env:
+        monkeypatch.setenv("GRAPHIFY_NO_CLAUDE_MD", "1")
+    monkeypatch.chdir(project)
+    with patch("graphify.__main__.Path.home", return_value=tmp_path / "home"):
+        _project_install("claude", project, skip_claude_md=not via_env)
+
+    hint = _git_add_hint(capsys)
+    assert ".claude" in hint
+    assert "CLAUDE.md" not in hint
+    assert not (project / "CLAUDE.md").exists()
+
+
+def test_project_git_add_hint_includes_target_by_default(tmp_path, monkeypatch, capsys):
+    """Without the opt-out, claude_install writes the instruction file, so the
+    git-add hint must keep naming it."""
+    from graphify.install import _project_install
+
+    project = tmp_path / "project"
+    project.mkdir()
+    monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
+    monkeypatch.delenv("GRAPHIFY_NO_CLAUDE_MD", raising=False)
+    monkeypatch.chdir(project)
+    with patch("graphify.__main__.Path.home", return_value=tmp_path / "home"):
+        _project_install("claude", project)
+
+    hint = _git_add_hint(capsys)
+    assert ".claude" in hint
+    assert "CLAUDE.md" in hint
+    assert (project / "CLAUDE.md").exists()
 
 
 # ---------------------------------------------------------------------------

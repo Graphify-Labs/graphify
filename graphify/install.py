@@ -2239,6 +2239,9 @@ def _project_install(
     if platform_name in ("claude", "windows"):
         # Section first: the registration install() writes would otherwise be an
         # existing .claude/CLAUDE.md that claude_install then picks over CLAUDE.md.
+        # When skipping (#6029), claude_install never writes target, so the
+        # git-add hint must not name a file this install did not create or touch.
+        should_skip = skip_claude_md or _skip_claude_md_from_env()
         target = claude_install(
             project_dir, strict=strict, project=True, skip_claude_md=skip_claude_md
         )
@@ -2246,7 +2249,10 @@ def _project_install(
             platform=platform_name, project=True, project_dir=project_dir,
             skip_claude_md=skip_claude_md,
         )
-        _print_project_git_add_hint([project_dir / ".claude", target])
+        hint_paths = [project_dir / ".claude"]
+        if not should_skip:
+            hint_paths.append(target)
+        _print_project_git_add_hint(hint_paths)
     elif platform_name == "gemini":
         gemini_install(project_dir, project=True)
     elif platform_name == "cursor":
