@@ -1025,12 +1025,12 @@ _SKIP_FILES = {
 # tsconfig `paths`/`baseUrl`, and the installed dependency tree. Changing one of
 # these can change a .ts/.tsx/.js result without touching a single source file, so
 # the no-change gate in watch._rebuild_code() has to see them (#4740).
-# tsconfig*.json / jsconfig.json / package.json are ordinary scan input (they land
-# in the "code" bucket and are stamped in the manifest like any other file). The
-# lock files are in _SKIP_FILES, so detect() records them separately instead.
+# tsconfig*.json, jsconfig.json, package.json and pnpm-workspace.yaml are
+# ordinary code inputs stamped in the manifest. detect() records skipped
+# lockfiles separately.
 _RESOLUTION_INPUT_NAMES = frozenset({
     "package.json", "package-lock.json", "pnpm-lock.yaml", "yarn.lock",
-    "jsconfig.json",
+    "jsconfig.json", "pnpm-workspace.yaml",
 })
 _TS_CONFIG_NAME_RE = re.compile(r"^tsconfig(\.[^/\\]+)?\.json$")
 
