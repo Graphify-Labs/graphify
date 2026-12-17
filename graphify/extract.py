@@ -4814,9 +4814,96 @@ def extract_csharp(path: Path) -> dict:
     return _extract_generic(path, _CSHARP_CONFIG, source_override=source_override)
 
 
+# tree-sitter-kotlin 1.1.0 (the bundled grammar) predates explicit backing
+# fields (Kotlin 2.2, KEEP-278): a property written as
+#     val state: StateFlow<S>
+#         field = MutableStateFlow(S())
+# collapses into an ERROR region that can swallow the rest of the file —
+# one real-world case lost lines 74-1324 of a 1482-line file to a single
+# `field =`, and with them every symbol after it. Blanking the `field`
+# keyword (spaces, so line/column positions survive) turns the declaration
+# into a plain initialized property, which the grammar does know; the
+# symbol, its type references and the initializer's calls are preserved.
+# Same contract as the Swift rewrite below (#3376): the rewrite is kept
+# only when the whole file then parses cleanly; a file that already parses,
+# or that still has errors afterwards, is left untouched. Only `field`
+# tokens on lines intersecting an ERROR region are blanked, so the `field`
+# assignments inside custom accessors — which the grammar parses fine —
+# are never touched.
+_KOTLIN_BACKING_FIELD_LINE = re.compile(rb"^([ \t]*)field([ \t]*=)")
+
+
+def _kotlin_error_line_spans(root) -> list[tuple[int, int]]:
+    """(first, last) 0-based line numbers covered by each ERROR node."""
+    spans: list[tuple[int, int]] = []
+
+    def walk(node) -> None:
+        if node.type == "ERROR":
+            spans.append((node.start_point[0], node.end_point[0]))
+            return
+        for child in node.children:
+            walk(child)
+
+    walk(root)
+    return spans
+
+
+def _normalize_kotlin_explicit_backing_fields(source: bytes):
+    """Return ``(source, tree)`` for extraction, or None if Kotlin is unavailable.
+
+    When the original parse has errors and blanking the explicit-backing-field
+    ``field`` keywords inside the ERROR regions makes the file parse cleanly,
+    the rewritten bytes and that clean tree are returned. Otherwise the
+    original source and its already-parsed tree are returned, so a clean file
+    is not parsed again.
+    """
+    parser, parser_error = _get_parser(
+        _KOTLIN_CONFIG.ts_module, _KOTLIN_CONFIG.ts_language_fn
+    )
+    if parser is None or parser_error is not None:
+        return None
+    original = parser.parse(source)
+    if not original.root_node.has_error:
+        return source, original
+    spans = _kotlin_error_line_spans(original.root_node)
+    if not spans:
+        return source, original
+    error_lines: set[int] = set()
+    for first, last in spans:
+        error_lines.update(range(first, last + 1))
+    lines = source.split(b"\n")
+    changed = False
+    for i, line in enumerate(lines):
+        if i not in error_lines:
+            continue
+        m = _KOTLIN_BACKING_FIELD_LINE.match(line)
+        if m:
+            lines[i] = m.group(1) + b"     " + line[len(m.group(1)) + 5:]
+            changed = True
+    if not changed:
+        return source, original
+    fixed = b"\n".join(lines)
+    fixed_tree = parser.parse(fixed)
+    if fixed_tree.root_node.has_error:
+        return source, original
+    return fixed, fixed_tree
+
+
 def extract_kotlin(path: Path) -> dict:
     """Extract classes, objects, functions, and imports from a .kt/.kts file."""
-    return _extract_generic(path, _KOTLIN_CONFIG)
+    try:
+        source = _read_source_bytes(path)
+    except OSError:
+        return _extract_generic(path, _KOTLIN_CONFIG)
+    # Same trailing-newline pad as `extract_swift`, so the reused tree
+    # matches the source we pass as `source_override`.
+    if source and not source.endswith(b"\n"):
+        source = source + b"\n"
+    prepared = _normalize_kotlin_explicit_backing_fields(source)
+    if prepared is None:
+        return _extract_generic(path, _KOTLIN_CONFIG, source_override=source)
+    source, tree = prepared
+    return _extract_generic(path, _KOTLIN_CONFIG, source_override=source, tree=tree)
 
 
 def extract_scala(path: Path) -> dict:
