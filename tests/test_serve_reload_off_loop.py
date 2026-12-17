@@ -122,3 +122,44 @@ def test_project_call_during_default_reload_answers_its_own_graph(tmp_path, monk
     assert "Nodes: 1" in out[0], out
     assert "Nodes: 3" in out[1], out
     assert took[1] < DELAY / 2, took
+
+
+def test_graph_stats_reuses_confidence_counts_until_reload(tmp_path, monkeypatch):
+    path = tmp_path / "graph.json"
+    graph_data = {
+        "directed": True,
+        "nodes": [{"id": "a"}, {"id": "b"}],
+        "edges": [{"source": "a", "target": "b", "confidence": "INFERRED"}],
+    }
+    path.write_text(json.dumps(graph_data), encoding="utf-8")
+    load_graph = serve_mod._load_graph
+    scanned = []
+
+    def traced_load(path):
+        graph = load_graph(path)
+        edges = graph.edges
+
+        def traced_edges(*args, **kwargs):
+            scanned.append(path)
+            return edges(*args, **kwargs)
+
+        monkeypatch.setattr(graph, "edges", traced_edges)
+        return graph
+
+    monkeypatch.setattr(serve_mod, "_load_graph", traced_load)
+    server = serve_mod._build_server(str(path))
+    scanned.clear()
+
+    async def check():
+        first = await _send(server, *_call_params())
+        assert "INFERRED: 100%" in first
+        assert await _send(server, *_call_params()) == first
+        assert len(scanned) == 1
+        graph_data["edges"][0]["confidence"] = "AMBIGUOUS"
+        path.write_text(json.dumps(graph_data), encoding="utf-8")
+        second = await _send(server, *_call_params())
+        assert "AMBIGUOUS: 100%" in second
+        assert await _send(server, *_call_params()) == second
+        assert len(scanned) == 2
+
+    anyio.run(check)
