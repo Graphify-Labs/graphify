@@ -13647,6 +13647,21 @@ def extract(
             _kept = max(len(_res.get("nodes", [])) - 1, 0)
             _line = _pe.get("lossy_error_line") or _pe.get("first_error_line")
             _syntax_error_files.append((_rel, _line, _kept))
+            # Fork addition (kayb28/graphify-fork): persist the same record on
+            # the file node, so it survives into graph.json. The stderr warning
+            # below is transient — once the build scrolls away, every query
+            # surface presents the incomplete map as if it were whole. The
+            # file node is the one whose label is the file's basename and
+            # whose source_file names this file (absolute or root-relative).
+            for _n in _res.get("nodes", []):
+                _sf = str(_n.get("source_file") or "").replace("\\", "/")
+                if _n.get("label") != Path(_rel).name:
+                    continue
+                if _sf == _rel or _sf.endswith("/" + _rel):
+                    _n["partial_extraction"] = {
+                        "error_line": _line,
+                        "symbols_extracted": _kept,
+                    }
     if _syntax_error_files:
         def _describe_syntax_error(rel: str, line: "int | None", kept: int) -> str:
             _where = f"error region at line {line}" if line else "syntax error"
