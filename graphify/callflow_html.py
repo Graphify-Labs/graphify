@@ -255,8 +255,10 @@ def _node_link_payload(data: dict) -> tuple[list, list] | None:
     edges = []
     for index, (source, target, attrs) in enumerate(graph.edges(data=True), 1):
         edge = dict(attrs)
-        edge["source"] = edge.get("_src", edge.get("source", source))
-        edge["target"] = edge.get("_tgt", edge.get("target", target))
+        raw_src = edge.get("_src")
+        raw_tgt = edge.get("_tgt")
+        edge["source"] = edge.get("source", source) if raw_src in (None, "") else raw_src
+        edge["target"] = edge.get("target", target) if raw_tgt in (None, "") else raw_tgt
         edge.setdefault("id", f"edge_{index}")
         edges.append(edge)
     return nodes, edges
