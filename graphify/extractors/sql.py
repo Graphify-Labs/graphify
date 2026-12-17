@@ -649,6 +649,7 @@ def extract_sql(path: Path, content: str | bytes | None = None) -> dict:
     # this to drop that duplicate once it owns the package-qualified member.
     structured_routine_lines: dict[str, int] = {}
     error_routines: set[str] = set()  # walk routines whose node holds an ERROR
+    routine_bodies: list[tuple[int, int, str]] = []  # (start byte, end byte, id) of walk routine bodies
 
     def _read(n) -> str:
         return source[n.start_byte:n.end_byte].decode("utf-8", errors="replace")
@@ -792,6 +793,8 @@ def extract_sql(path: Path, content: str | bytes | None = None) -> dict:
                 structured_routine_lines[nid] = stmt_line
                 _walk_from_refs(node, nid, stmt_line)
                 _walk_writes(node, nid)
+                routine_bodies.extend((c.start_byte, c.end_byte, nid) for c in node.children
+                                      if c.type in ("function_body", "procedure_body"))
                 if node.has_error:
                     error_routines.add(nid)
 
@@ -807,6 +810,8 @@ def extract_sql(path: Path, content: str | bytes | None = None) -> dict:
                 structured_routine_lines[nid] = stmt_line
                 _walk_from_refs(node, nid, stmt_line)
                 _walk_writes(node, nid)
+                routine_bodies.extend((c.start_byte, c.end_byte, nid) for c in node.children
+                                      if c.type in ("function_body", "procedure_body"))
                 if node.has_error:
                     error_routines.add(nid)
 
@@ -1289,6 +1294,10 @@ def extract_sql(path: Path, content: str | bytes | None = None) -> dict:
     # strings in MySQL's default mode, PostgreSQL dollar-quoted bodies). Every
     # observed drop shape leaves an ERROR node in the tree, so has_error loses
     # nothing while protecting clean corpora (#2180 follow-up).
+    # Routines by normalized name, and the bodies to scan for calls once every
+    # name is known: (caller id, owning package or None, offset, text).
+    known_routines: dict[str, str] = {}
+    call_bodies: list[tuple[str, str | None, int, str]] = []
     if root.has_error:
         # The mask blanks comments (nesting-aware) and single-quoted strings
         # (offset-preserving), so commented-out DDL and single-quoted dynamic
@@ -1301,10 +1310,6 @@ def extract_sql(path: Path, content: str | bytes | None = None) -> dict:
         # name a genuine statement captures is allowed to be a delimited
         # identifier; its CREATE never is.
         masked_src, ident_spans = _scan_sql(src_text)
-        # Routines recovered below, by normalized name, and the bodies to scan for
-        # calls once every name is known: (caller id, owning package or None, offset, text).
-        known_routines: dict[str, str] = {}
-        call_bodies: list[tuple[str, str | None, int, str]] = []
         routine_matches = [
             m for m in _ROUTINE_RECOVERY_RX.finditer(masked_src)
             if not any(s <= m.start() < e for s, e in ident_spans)
@@ -1412,24 +1417,6 @@ def extract_sql(path: Path, content: str | bytes | None = None) -> dict:
                     seen_refs.add((relation, tbl_nid))
                     _add_edge(member_nid, tbl_nid, relation, masked_src.count("\n", 0, span[0] + ref_pos) + 1)
 
-        # Calls (#5170), after every routine above is registered so a call can
-        # resolve to a routine defined later in the file. A package member also
-        # sees its siblings by bare name.
-        seen_calls: set[tuple[str, str]] = set()
-        for caller_nid, pkg_norm, base, body in call_bodies:
-            scope = known_routines
-            if pkg_norm:
-                prefix = pkg_norm + "."
-                scope = {**known_routines, **{k[len(prefix):]: v for k, v in known_routines.items()
-                                              if k.startswith(prefix)}}
-            for callee, pos in _routine_call_refs(body, scope):
-                callee_nid = scope.get(_norm_ident(callee)) or _ref_stub(callee, f"{_clean_ident(callee)}()", "routine")
-                if callee_nid == caller_nid or (caller_nid, callee_nid) in seen_calls:
-                    continue
-                seen_calls.add((caller_nid, callee_nid))
-                _add_edge(caller_nid, callee_nid, "calls", masked_src.count("\n", 0, base + pos) + 1,
-                          confidence="INFERRED")
-
         for m in _TRIGGER_RECOVERY_RX.finditer(masked_src):
             if any(s <= m.start() < e for s, e in ident_spans):
                 continue
@@ -1456,5 +1443,34 @@ def extract_sql(path: Path, content: str | bytes | None = None) -> dict:
             # Clean the label (brackets/quotes) for display but key the id off the
             # raw name so it matches the pre-pass registration the FK edges resolved to.
             _add_node(_make_id(stem, tbl_name), _clean_ident(tbl_name), tbl_line)
+
+    elif routine_bodies:
+        # A clean parse: only the bodies of routines the tree produced, nothing is recovered by regex.
+        masked_src, _ = _scan_sql(src_text)
+        known_routines.update(routine_nids)
+        byte_pos = char_pos = 0
+        for start_byte, end_byte, nid in sorted(routine_bodies):
+            char_pos += len(source[byte_pos:start_byte].decode("utf-8", errors="replace"))
+            byte_pos = start_byte
+            body_len = len(source[start_byte:end_byte].decode("utf-8", errors="replace"))
+            call_bodies.append((nid, None, char_pos, masked_src[char_pos:char_pos + body_len]))
+
+    # Calls (#5170), after every routine above is registered so a call can
+    # resolve to a routine defined later in the file. A package member also
+    # sees its siblings by bare name.
+    seen_calls: set[tuple[str, str]] = set()
+    for caller_nid, pkg_norm, base, body in call_bodies:
+        scope = known_routines
+        if pkg_norm:
+            prefix = pkg_norm + "."
+            scope = {**known_routines, **{k[len(prefix):]: v for k, v in known_routines.items()
+                                          if k.startswith(prefix)}}
+        for callee, pos in _routine_call_refs(body, scope):
+            callee_nid = scope.get(_norm_ident(callee)) or _ref_stub(callee, f"{_clean_ident(callee)}()", "routine")
+            if callee_nid == caller_nid or (caller_nid, callee_nid) in seen_calls:
+                continue
+            seen_calls.add((caller_nid, callee_nid))
+            _add_edge(caller_nid, callee_nid, "calls", masked_src.count("\n", 0, base + pos) + 1,
+                      confidence="INFERRED")
 
     return {"nodes": nodes, "edges": edges}

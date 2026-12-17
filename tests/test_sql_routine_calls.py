@@ -87,3 +87,24 @@ def test_insert_target_far_from_into_is_not_a_call(tmp_path: Path, gap: str) -> 
         "END;\n/\n"
     )
     assert _calls(tmp_path, src) == {("p()", "other_pkg.h()")}
+
+
+def test_calls_edges_in_a_cleanly_parsed_file(tmp_path: Path) -> None:
+    import tree_sitter
+    import tree_sitter_sql
+
+    src = (
+        # non-ASCII first: tree offsets are bytes, the masked text is indexed by character
+        "SELECT 'оплата';\n"
+        "CREATE FUNCTION callee() RETURNS int LANGUAGE sql AS $$ SELECT 1 $$;\n"
+        "CREATE FUNCTION caller() RETURNS int LANGUAGE sql AS $$ SELECT callee() + billing.fee() $$;\n"
+        "CREATE FUNCTION outer_fn() RETURNS int LANGUAGE sql AS $$ SELECT caller() $$;\n"
+        "SELECT billing.seed();\n"  # after the last body: belongs to no routine
+    )
+    parser = tree_sitter.Parser(tree_sitter.Language(tree_sitter_sql.language()))
+    assert not parser.parse(src.encode()).root_node.has_error
+    assert _calls(tmp_path, src) == {
+        ("caller()", "callee()"),
+        ("caller()", "billing.fee()"),
+        ("outer_fn()", "caller()"),
+    }
