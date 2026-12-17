@@ -68,6 +68,13 @@ if (-not $GRAPHIFY_PYTHON) {
     if (-not $GRAPHIFY_PYTHON) { throw "Could not find an interpreter with graphify installed." }
 }
 
+# #1619 B4: stops silently leaving $GRAPHIFY_PYTHON null after a failed install.
+if (-not $GRAPHIFY_PYTHON) {
+    Write-Host "ERROR: could not install or locate a Python interpreter with graphify. Try one of:"
+    Write-Host "  uv tool install graphifyy"
+    Write-Host "  pip install graphifyy"
+    exit 1
+}
 # Save interpreter path — all subsequent steps read this.
 # `Out-File -Encoding utf8` always writes a BOM on Windows PowerShell 5.1 (utf8NoBOM
 # only exists from PowerShell 6), and that BOM rides into the saved path, so the hook
@@ -86,6 +93,6 @@ INPUT_PATH
 [System.IO.File]::WriteAllText((Join-Path $PWD 'graphify-out\.graphify_root'), (Resolve-Path $InputPathRaw.Trim()).Path, $Utf8NoBom)
 ```
 
-If the import succeeds, print nothing and move straight to Step 2.
+If the import succeeds, print nothing and move straight to Step 2. If it prints the ERROR above, stop and tell the user what happened - do not proceed to Step 2.
 
 **In every subsequent block, run Python through the saved interpreter — `& (Get-Content graphify-out\.graphify_python)` in place of a bare `python3` — so every step uses the interpreter that actually has graphify.**
