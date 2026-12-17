@@ -10,9 +10,9 @@ Our vision is to create that place: where people and agents all over the world b
 
 We believe values only matter in action: in the decisions we make, in who we hire, and in how we pursue our vision:
 
-- **Craft, with urgency.** We move fast and we do it well; speed, quality and thoroughness don't have to conflict. We keep learning, and we compete by getting better: the product, the code and ourselves.
+- **Craft, at pace.** We move fast and we do it well; speed, quality and thoroughness don't have to conflict. We keep learning, and we compete by getting better: the product, the code and ourselves.
 - **Show, don't claim.** We let the work speak, not our egos. A claim we make, in a benchmark, a demo or a post, comes with the evidence behind it. We are open about our goals, honest about our limits, and generous about other people's work.
-- **Own it.** Whoever ships it owns it, whether a person or an agent wrote it, and owns what it does to the people who use it. We pick up the problem nobody assigned, fix it fast, and learn from it without blame.
+- **Own it.** Whoever ships it owns it, whether you or your agents wrote it, you're responsible for the people who use it. We pick up the problem nobody assigned, fix it, and learn from it without blame.
 - **Guard what we're trusted with.** People hand us their code, their ideas and their documents, some of the most valuable things they have. We treat that as a responsibility: we protect it as if it were our own, use it only for what they asked, and tell them plainly what we do with it.
 - **Take a global view.** Great software can be built anywhere, and AI is opening it up to everyone. We look past our own corner of the industry: take a wider lens, and cherish the community's differing views. We share what we learn and give back where we can.
 - **Delight in the details.** Good work lives in nuance: the edge case, the reason one person's problem isn't quite like the next, the last bit of polish most people won't notice. The care is in the small things: a fast fix, a clear error message, a thank-you to whoever filed the issue.
