@@ -1,0 +1,18 @@
+$PBExportHeader$m_test.srm
+forward
+global type m_test from menu
+end type
+type m_file from menu within m_test
+end type
+end forward
+
+global type m_test from menu
+end type
+global m_test m_test
+
+on m_test.create
+end on
+
+event clicked;
+  Messagebox("menu", "clicked")
+end event

@@ -15,6 +15,7 @@ from graphify.extractors.bash import extract_bash
 from graphify.extractors.blade import extract_blade
 from graphify.extractors.cobol import extract_cobol
 from graphify.extractors.commonlisp import extract_commonlisp
+from graphify.extractors.datawindow import extract_datawindow
 from graphify.extractors.dart import extract_dart
 from graphify.extractors.dm import extract_dm, extract_dmf, extract_dmi, extract_dmm
 from graphify.extractors.elixir import extract_elixir
@@ -29,6 +30,7 @@ from graphify.extractors.markdown import extract_markdown
 from graphify.extractors.objc import extract_objc
 from graphify.extractors.pascal import extract_pascal
 from graphify.extractors.pascal_forms import extract_delphi_form, extract_lazarus_form
+from graphify.extractors.powerscript import extract_powerscript
 from graphify.extractors.powershell import extract_powershell, extract_powershell_manifest
 from graphify.extractors.r import extract_r
 from graphify.extractors.razor import extract_razor
@@ -65,6 +67,8 @@ LANGUAGE_EXTRACTORS: dict[str, Callable[[Path], dict]] = {
     "markdown": extract_markdown,
     "objc": extract_objc,
     "pascal": extract_pascal,
+    "powerscript": extract_powerscript,
+    "datawindow": extract_datawindow,
     "powershell": extract_powershell,
     "powershell_manifest": extract_powershell_manifest,
     "r": extract_r,
