@@ -68,6 +68,42 @@ def test_windows_drive_paths_resolve_from_cpp_literals(qml, argument):
     """) == {("loads", "a", "L3", "EXTRACTED")}
 
 
+@pytest.mark.parametrize("path", ["/opt/build:debug/Panel.qml", "ui/build:debug/Panel.qml",
+                                  "build:debug/Panel.qml", "a:b/Panel.qml"])
+def test_colons_in_posix_directories_are_local(qml, path):
+    for node in qml[0]:
+        if node["id"].startswith("a"):
+            node["source_file"] = path
+    assert _links(qml, f"""
+        void main() {{
+            QQmlApplicationEngine engine;
+            engine.load(QUrl::fromLocalFile("{path}"));
+            engine.load("https:/../{path}");
+        }}
+    """) == {("loads", "a", "L3", "EXTRACTED")}
+
+
+def test_deep_find_child_chain_keeps_every_reference_and_final_property(qml):
+    nodes, edges = qml
+    parent = "a_root"
+    lines = ['auto *root = engine.rootObjects().first();']
+    expected = {("loads", "a", "L3", "EXTRACTED"), ("references", parent, "L4", "INFERRED")}
+    receiver = "root"
+    for i in range(12):
+        child = f"child{i}"
+        nodes.append(dict(id=child, label="Item", source_file="qml/Panel.qml", _qml_object_name=child))
+        edges.append(dict(source=parent, target=child, relation="contains"))
+        lines.append(f'auto *{child} = {receiver}->findChild<QObject *>("{child}");')
+        expected.add(("references", child, f"L{i + 5}", "INFERRED"))
+        parent = receiver = child
+    nodes.append(dict(id="leaf", label="value", source_file="qml/Panel.qml"))
+    edges.append(dict(source=parent, target="leaf", relation="defines"))
+    lines.append(f'{receiver}->property("value");')
+    expected.add(("reads_from", "leaf", "L17", "INFERRED"))
+    cpp = ['void main() {', 'QQmlApplicationEngine engine;', 'engine.load(":/ui/Foo.qml");']
+    assert _links(qml, "\n".join([*cpp, *lines, "}"])) == expected
+
+
 def test_windows_drive_path_does_not_guess_different_drives_or_schemes(qml):
     for node in qml[0]:
         node["source_file"] = "C:/app/" + node["source_file"]

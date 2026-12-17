@@ -34,6 +34,14 @@ def _constructor(node, source):
     return _read_text(name, source) if name else ""
 
 
+def _local_literal(text):
+    if text.startswith(("qrc:", ":/")):
+        return ""
+    if ":" in text.partition("/")[0] and text[1:3] not in (":/", ":\\"):
+        return "./" + text
+    return text
+
+
 def _literal(node, source, *, url=False):
     local = False
     for _ in range(5):
@@ -47,7 +55,7 @@ def _literal(node, source, *, url=False):
         if url and node.type == "raw_string_literal":
             text = next((_read_text(c, source) for c in node.named_children
                          if c.type == "raw_string_content"), "")
-            return "" if local and text.startswith(("qrc:", ":/")) else text
+            return _local_literal(text) if local else text
         if node.type == "string_literal":
             parts = _args(node)
             if len(parts) == 1 and parts[0].type == "string_content":
@@ -58,7 +66,7 @@ def _literal(node, source, *, url=False):
                 text = "".join(_read_text(c, source) for c in parts).replace("\\\\", "\\")
             else:
                 break
-            return "" if local and text.startswith(("qrc:", ":/")) else text
+            return _local_literal(text) if local else text
         if node.type in {"call_expression", "compound_literal_expression"}:
             fn = _constructor(node, source)
             if fn not in {"QStringLiteral", "QLatin1String"} and not (
@@ -198,7 +206,7 @@ def _collect_body(owner, source, calls):
             if not target or not args:
                 continue
             name = _literal(args[0], source)
-            if method == "findChild" and name and len(args) == 1 and len(target.children) < 8:
+            if method == "findChild" and name and len(args) == 1:
                 target = target._replace(children=(*target.children, name))
                 objects[node] = target
             elif (method in {"property", "setProperty"} and name.isidentifier()
@@ -244,14 +252,16 @@ def _unique(ids):
     return next(iter(ids)) if len(ids) == 1 else None
 
 
-def _local_path(path: str) -> str:
+def _local_path(path: str, *, load=False) -> str:
     path = path.replace("\\", "/")
     if path.startswith("//") or "://" in path:
         return ""
-    if ":" in path:
-        if path[1:3] != ":/" or not path[0].isalpha() or ":" in path[2:]:
+    if path[1:3] == ":/" and path[0].isascii() and path[0].isalpha():
+        if ":" in path[2:]:
             return ""
         return path[0].upper() + ":" + posixpath.normpath(path[2:])
+    if load and ":" in path.partition("/")[0]:
+        return ""
     return posixpath.normpath(path)
 
 
@@ -302,7 +312,7 @@ def resolve_qt_access(per_file, all_nodes, all_edges, resources, modules) -> Non
         elif path.startswith(("qrc:/", ":/")):
             ids = resources.get(posixpath.normpath(path.partition(":")[2]), ())
         else:
-            path = _local_path(path)
+            path = _local_path(path, load=True)
             if not path:
                 continue
             ids = files.get(path, set())

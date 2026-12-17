@@ -23,7 +23,7 @@ def _bindings(data):
                   if e["relation"] == "instantiates")
 
 
-@pytest.mark.parametrize("schema", [67, 68, 69, 70, 71, 72])
+@pytest.mark.parametrize("schema", [67, 68, 69, 70, 71, 72, 73])
 def test_prior_ast_entries_without_qt_metadata_are_not_reused(tmp_path, monkeypatch, schema):
     header = tmp_path / "Backend.hpp"
     header.write_text("class Backend { Q_OBJECT\n QML_NAMED_ELEMENT(Panel)\n};\n")

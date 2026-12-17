@@ -24,6 +24,28 @@ def _write(tmp_path: Path, name: str, code: str) -> Path:
     return p
 
 
+@_needs_qml
+def test_anonymous_objects_in_same_named_files_stay_separate(tmp_path):
+    from graphify.build import build_from_json
+
+    files = []
+    for folder in ("a", "b"):
+        (tmp_path / folder).mkdir()
+        files.append(_write(tmp_path / folder, "Item.qml",
+                            "Item { Rectangle {} Behavior on width { NumberAnimation {} } }"))
+    for paths in (files, files[::-1]):
+        result = extract(paths, root=tmp_path, cache_root=tmp_path / "cache")
+        graph = build_from_json(result, root=tmp_path, directed=True)
+        for label in ("Rectangle", "Behavior", "NumberAnimation"):
+            children = [nid for nid, n in graph.nodes(data=True) if n["label"] == label]
+            assert sorted(graph.nodes[n]["source_file"] for n in children) == [
+                "a/Item.qml", "b/Item.qml",
+            ]
+            for child in children:
+                assert [graph.nodes[p]["source_file"] for p in graph.predecessors(child)
+                        if graph[p][child]["relation"] == "contains"] == [graph.nodes[child]["source_file"]]
+
+
 def _node(r, label):
     return next((n for n in r["nodes"] if n["label"] == label), None)
 
