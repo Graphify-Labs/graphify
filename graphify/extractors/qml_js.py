@@ -160,7 +160,34 @@ def _script_writes(root, source: bytes, owners: dict, bindings: dict) -> set[str
     return written
 
 
-def _script_uses(root, source: bytes, aliases: set[str], owners: dict, bindings: dict) -> list:
+_NESTED_OWNERS = frozenset({
+    "function_declaration", "generator_function_declaration", "method_definition",
+    "class_declaration",
+})
+
+
+def _nested_owner(node, source: bytes, owner, children: dict):
+    """The extractor's own node for a nested declaration, found under its parent's node."""
+    ident = node.child_by_field_name("property" if node.type == "field_definition" else "name")
+    if ident is None:
+        return None
+    name = _read_text(ident, source)
+    if node.type == "class_declaration":
+        label = name
+    elif node.type == "method_definition" and (
+        node.parent.type == "object" or node.parent.parent.type == "class"
+    ):
+        label = f"{name}()"
+    elif node.type in ("method_definition", "field_definition"):
+        label = f".{name}()"
+    else:
+        label = f"{name}()"
+    ids = children.get((owner, label, f"L{node.start_point[0] + 1}"), ())
+    return ids[0] if len(ids) == 1 else None
+
+
+def _script_uses(root, source: bytes, aliases: set[str], owners: dict, bindings: dict,
+                 children: dict) -> list:
     if not aliases:
         return []
     refs = []
@@ -171,9 +198,15 @@ def _script_uses(root, source: bytes, aliases: set[str], owners: dict, bindings:
             owner = owners[node]
             if not owner:
                 continue
-        elif node.type in ("function_declaration", "generator_function_declaration",
-                           "method_definition"):
-            continue
+        elif node.type in _NESTED_OWNERS or (
+            node.type == "field_definition"
+            and getattr(node.child_by_field_name("value"), "type", None) in _JS_FUNCTION_VALUE_TYPES
+        ):
+            nested = _nested_owner(node, source, owner, children)
+            if nested:
+                owner = nested
+            elif node.type not in ("class_declaration", "field_definition"):
+                continue
         if node in bindings:
             bound = bound.union(aliases.intersection(bindings[node]))
         if node.type == "member_expression":
@@ -273,7 +306,13 @@ def _script_facts(result: dict) -> tuple[dict, list[dict], list]:
     if path.suffix == ".mjs":
         visible = {alias: visible[names[0]] for alias, names in exports.items()
                    if len(names) == 1 and names[0] in visible}
-    return visible, imports, _script_uses(root, source, aliases - overwritten, owners, bindings)
+    labels = {n["id"]: n for n in result["nodes"]}
+    children = defaultdict(list)
+    for edge in result["edges"]:
+        if edge["relation"] in ("contains", "method") and (child := labels.get(edge["target"])):
+            children[edge["source"], child["label"], child.get("source_location")].append(child["id"])
+    uses = _script_uses(root, source, aliases - overwritten, owners, bindings, children)
+    return visible, imports, uses
 
 
 def _path_key(path: str) -> str:

@@ -245,6 +245,36 @@ def test_public_extract_does_not_trust_a_rebound_script_alias(tmp_path, binding)
     ])
 
 
+def test_script_uses_inside_nested_functions_and_methods_keep_their_own_owner(tmp_path):
+    view = _write(tmp_path, "View.qml", 'import "outer.js" as Lib\nItem { onClicked: Lib.run() }')
+    outer = _write(tmp_path, "outer.js", """
+        .import "tools.js" as Tools
+        function run() {
+            function helper() { Tools.act() }
+            function* steps() { yield Tools.act() }
+        }
+        class Panel { show() { Tools.act() } }
+        class Field {
+            run = () => Tools.act();
+        }
+        var literal = { open() { Tools.act() } };
+        function local() {
+            class Inner { x = Tools.act(); static { Tools.act() } }
+        }
+        function packed() { function m() {} class K { m() { Tools.act() } } }
+    """)
+    tools = _write(tmp_path, "tools.js", "function act() {}")
+    links = _public_links(tmp_path, view, outer, tools)
+    assert [e for e in links if e[0] != "View" and e[1] == "calls"] == sorted([
+        ("helper()", "calls", "tools.js", "act()", "L3"),
+        ("steps()", "calls", "tools.js", "act()", "L4"),
+        (".show()", "calls", "tools.js", "act()", "L6"),
+        (".run()", "calls", "tools.js", "act()", "L8"),
+        ("open()", "calls", "tools.js", "act()", "L10"),
+        ("local()", "calls", "tools.js", "act()", "L12"),
+    ])
+
+
 def test_public_extract_does_not_attribute_calls_to_a_duplicate_owner(tmp_path):
     view = _write(tmp_path, "View.qml", 'import "outer.js" as Lib\nItem { onClicked: Lib.run() }')
     outer = _write(tmp_path, "outer.js", """
