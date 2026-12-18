@@ -973,7 +973,8 @@ def _score_query(
     # Dedupe tokens, order-preserving (as _pick_seeds already does): a repeated
     # query word must not double-count every tier, and with coverage scaling
     # below it would also inflate the matched-term ratio (#1602).
-    norm_terms = list(dict.fromkeys(tok for t in terms for tok in _search_tokens(t)))
+    raw_terms = [tok for t in terms for tok in _search_tokens(t)]
+    norm_terms = list(dict.fromkeys(raw_terms))
     n_terms = len(norm_terms)
     idf = _compute_idf(G, norm_terms)
     # Whole-query string for full-label matching (mirrors _find_node's `term`).
@@ -985,10 +986,16 @@ def _score_query(
     # an identifier joins them — "selection report" is how the label
     # SelectionReport tokenizes. Weighted by the rarer constituent, like the
     # whole-query needle above. Consumed by the compound tier in the loop.
-    term_pairs: list[tuple[str, str, float]] = [
-        (f"{a} {b}", f"{a}{b}", max(idf.get(a, 1.0), idf.get(b, 1.0)))
-        for a, b in zip(norm_terms, norm_terms[1:])
-    ]
+    # Pairs come from the raw token sequence, NOT the deduped norm_terms:
+    # dedup first would invent adjacencies the user never typed ("cache
+    # lookup cache store" would pair "lookup" with "store"). Each distinct
+    # pair still counts once, so a repeated pair cannot double its bonus.
+    term_pairs: list[tuple[str, str, float]] = list(
+        dict.fromkeys(
+            (f"{a} {b}", f"{a}{b}", max(idf.get(a, 1.0), idf.get(b, 1.0)))
+            for a, b in zip(raw_terms, raw_terms[1:])
+        )
+    )
     # Trigram prefilter: score only nodes whose text could match a term, falling
     # back to the whole graph when the index isn't selective. The result is
     # identical either way — the per-node scoring below is unchanged and a

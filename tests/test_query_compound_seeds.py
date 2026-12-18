@@ -55,3 +55,32 @@ def test_compound_identifier_is_the_first_seed():
         term_order=scores.term_order,
     )
     assert seeds[0] == "sr", seeds
+
+
+def _pair_graph():
+    G = nx.Graph()
+    G.add_node("ls", label="LookupStore",
+               source_file="core/LookupStore.kt", source_location="L1")
+    G.add_node("cache", label="Cache",
+               source_file="core/Cache.kt", source_location="L1")
+    return G
+
+
+def test_typed_adjacency_still_fires_the_compound():
+    scores = _score_query(
+        _pair_graph(), _query_terms("lookup store"), collect_per_term_seeds=False,
+    )
+    assert scores.ranked[0][1] == "ls", scores.ranked
+
+
+def test_repeated_word_cannot_invent_a_compound_pair():
+    # "cache lookup cache store" never places "lookup" next to "store";
+    # deduplicating the terms first would invent that pair and hand
+    # LookupStore the exact-compound bonus (it scored ~3498 pre-fix,
+    # dwarfing the exact "Cache" label).
+    scores = _score_query(
+        _pair_graph(), _query_terms("cache lookup cache store"),
+        collect_per_term_seeds=False,
+    )
+    by_id = {nid: score for score, nid in scores.ranked}
+    assert by_id["ls"] < by_id["cache"], scores.ranked
