@@ -35,6 +35,24 @@ def _python_param_names(params_node, source: bytes) -> set[str]:
     return out
 
 
+_STMT_CONTAINERS = frozenset({
+    "block",
+    "if_statement",
+    "elif_clause",
+    "else_clause",
+    "for_statement",
+    "while_statement",
+    "with_statement",
+    "try_statement",
+    "except_clause",
+    "finally_clause",
+    "match_statement",
+    "case_clause",
+    "decorated_definition",
+    "ERROR",
+})
+
+
 def _python_param_shadow_checker(source: bytes):
     """Return ``is_shadowed(call, name)``: does *name* at *call* read a parameter
     of an enclosing function?
@@ -47,6 +65,8 @@ def _python_param_shadow_checker(source: bytes):
     in it, never to its methods.
     """
     scopes: dict[int, tuple[set[str], set[str]]] = {}
+    # body.id -> tuple of (params, rebound, is_function) from that body outward.
+    chains: dict[int, tuple[tuple[set[str], set[str], bool], ...]] = {}
 
     def rebound_names(body) -> set[str]:
         names: set[str] = set()
@@ -65,7 +85,7 @@ def _python_param_shadow_checker(source: bytes):
                     alias = item.child_by_field_name("alias")
                     text = _read_text(item if alias is None else alias, source)
                     names.add(text.split(".")[0] if kind == "import_statement" else text)
-            elif kind != "lambda":
+            elif kind in _STMT_CONTAINERS:
                 pending.extend(node.named_children)
         return names
 
@@ -77,8 +97,12 @@ def _python_param_shadow_checker(source: bytes):
             )
         return scopes[scope.id]
 
-    def is_shadowed(call, name: str) -> bool:
-        node = call
+    def enclosing_chain(body_node) -> tuple[tuple[set[str], set[str], bool], ...]:
+        cached = chains.get(body_node.id)
+        if cached is not None:
+            return cached
+        entries: list[tuple[set[str], set[str], bool]] = []
+        node = body_node
         nearest = True
         while (parent := node.parent) is not None:
             if parent.type in ("function_definition", "class_definition"):
@@ -87,11 +111,25 @@ def _python_param_shadow_checker(source: bytes):
                     is_function = parent.type == "function_definition"
                     if is_function or nearest:
                         params, rebound = facts(parent, body)
+                        entries.append((params, rebound, is_function))
+                    nearest = False
+            node = parent
+        result = tuple(entries)
+        chains[body_node.id] = result
+        return result
+
+    def is_shadowed(call, name: str) -> bool:
+        node = call
+        while (parent := node.parent) is not None:
+            if parent.type in ("function_definition", "class_definition"):
+                body = parent.child_by_field_name("body")
+                if node == body:
+                    for params, rebound, is_function in enclosing_chain(node):
                         if name in rebound:
                             return False
                         if is_function and name in params:
                             return True
-                    nearest = False
+                    return False
             node = parent
         return False
 
