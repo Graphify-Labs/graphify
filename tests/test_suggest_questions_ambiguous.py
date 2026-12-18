@@ -67,3 +67,23 @@ def test_ambiguous_tagged_regardless_of_rank():
     ambiguous_count = sum(1 for q in qs if q["type"] == "ambiguous_edge")
     assert tagged_count == ambiguous_count
     assert ambiguous_count > 0  # fixture produces at least one
+
+
+def test_ambiguous_edges_capped_at_top_n():
+    """#6060 — stop collecting AMBIGUOUS hints once top_n is reached,
+    preserving interleaving, edge order, and low_confidence flags."""
+    import tracemalloc
+
+    G_many = nx.MultiDiGraph()
+    G_many.add_nodes_from((str(i), {"source_file": f"{i}.py"}) for i in range(500))
+    for i in range(5000):
+        G_many.add_edge(str(i % 500), str((i + 1) % 500), confidence="AMBIGUOUS")
+
+    tracemalloc.start()
+    qs_many = suggest_questions(G_many, {}, {}, top_n=7)
+    _, peak = tracemalloc.get_traced_memory()
+    tracemalloc.stop()
+
+    assert len(qs_many) == 7
+    assert all(q["type"] == "ambiguous_edge" and q.get("low_confidence") is True for q in qs_many)
+    assert peak < 500_000
