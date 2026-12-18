@@ -428,6 +428,13 @@ carry `INFERRED` confidence. Bare calls to package-level functions remain `EXTRA
 unknown or ambiguous receivers do not bind by method name alone. AST cache schema 37
 retires Go entries created before these receiver-binding rules.
 
+Query context filters (`graphify query --context` / MCP `context_filter`) match an
+edge's `context` attribute, and also its `relation` when the graph has no matching
+`context` (the usual LLM-extracted shape). A filter inferred from ordinary words
+in the question (`modules`, `template`, `return`, …) is discarded when it would
+leave the seed nodes with no remaining edges, and the header records that
+discard. An explicit `--context` is never discarded.
+
 A C++ type reference written with a project qualifier (`Clock::duration`,
 `net::Conn`) binds only to a definition whose qualified name ends with what was
 written, in the same file or across files. A same-tail declaration under
