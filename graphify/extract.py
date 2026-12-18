@@ -10573,6 +10573,102 @@ def _resolve_kotlin_qualified_calls(
         })
 
 
+def _resolve_kotlin_enum_constant_calls(
+    per_file: list[dict],
+    all_nodes: list[dict],
+    all_edges: list[dict],
+) -> None:
+    """Resolve Kotlin method calls on enum constants (`Status.OK.log()` / `pkg.Status.OK.log()`)."""
+    raw = [
+        rc
+        for result in per_file
+        for rc in result.get("raw_calls", [])
+        if rc.get("lang") == "kotlin" and rc.get("qualified_prefix")
+        and "." in str(rc["qualified_prefix"]) and rc.get("callee") and rc.get("caller_nid")
+    ]
+    if not raw:
+        return
+
+    node_by_id: dict[str, dict] = {n.get("id"): n for n in all_nodes}
+    enum_constants: set[tuple[str, str]] = set()
+    enums_by_name: dict[str, list[str]] = {}
+    methods_by_type: dict[str, list[str]] = {}
+    contains_by_source: dict[str, list[str]] = {}
+    seen_enums: set[str] = set()
+    for e in all_edges:
+        rel = e.get("relation")
+        src, tgt = e.get("source"), e.get("target")
+        if rel == "case_of" and src and tgt:
+            tgt_label = str(node_by_id.get(tgt, {}).get("label", ""))
+            if tgt_label:
+                enum_constants.add((src, tgt_label))
+                if src not in seen_enums:
+                    seen_enums.add(src)
+                    enum_label = str(node_by_id.get(src, {}).get("label", ""))
+                    if enum_label:
+                        enums_by_name.setdefault(enum_label, []).append(src)
+        elif rel == "method" and src and tgt:
+            methods_by_type.setdefault(src, []).append(tgt)
+        elif rel == "contains" and src and tgt:
+            contains_by_source.setdefault(src, []).append(tgt)
+
+    if not enum_constants:
+        return
+
+    pkg_enums: dict[str, dict[str, list[str]]] = {}
+    for pkg, results in _kotlin_package_index(per_file).items():
+        by_name = pkg_enums.setdefault(pkg, {})
+        for result in results:
+            file_nid = next(
+                (n["id"] for n in result.get("nodes", [])
+                 if n.get("source_file")
+                 and n.get("label") == Path(str(n["source_file"])).name),
+                None,
+            )
+            if file_nid is None:
+                continue
+            for tgt in contains_by_source.get(file_nid, []):
+                if tgt in seen_enums:
+                    enum_label = str(node_by_id.get(tgt, {}).get("label", ""))
+                    if enum_label:
+                        by_name.setdefault(enum_label, []).append(tgt)
+
+    existing_pairs = {(e.get("source"), e.get("target")) for e in all_edges}
+    for rc in raw:
+        owner_part, _, const_name = str(rc["qualified_prefix"]).rpartition(".")
+        if "." in owner_part:
+            pkg, _, type_name = owner_part.rpartition(".")
+            enum_candidates = pkg_enums.get(pkg, {}).get(type_name, [])
+        else:
+            enum_candidates = enums_by_name.get(owner_part, [])
+        matching_enums = [eid for eid in enum_candidates if (eid, const_name) in enum_constants]
+        if len(matching_enums) != 1:
+            continue
+        wanted = f".{rc['callee']}"
+        method_candidates = [
+            m for m in methods_by_type.get(matching_enums[0], [])
+            if str(node_by_id.get(m, {}).get("label", "")).strip("()") == wanted
+        ]
+        if len(method_candidates) != 1:
+            continue
+        tgt = method_candidates[0]
+        caller = rc["caller_nid"]
+        if tgt == caller or (caller, tgt) in existing_pairs:
+            continue
+        existing_pairs.add((caller, tgt))
+        all_edges.append({
+            "source": caller,
+            "target": tgt,
+            "relation": "calls",
+            "context": "call",
+            "confidence": "EXTRACTED",
+            "confidence_score": 1.0,
+            "source_file": rc.get("source_file", ""),
+            "source_location": rc.get("source_location"),
+            "weight": 1.0,
+        })
+
+
 def _resolve_rust_self_member_calls(
     per_file: list[dict],
     all_nodes: list[dict],
@@ -11483,6 +11579,13 @@ register_language_resolver(
 register_language_resolver(
     LanguageResolver(
         "kotlin_qualified_calls", frozenset({".kt", ".kts"}), _resolve_kotlin_qualified_calls
+    )
+)
+register_language_resolver(
+    LanguageResolver(
+        "kotlin_enum_constant_calls",
+        frozenset({".kt", ".kts"}),
+        _resolve_kotlin_enum_constant_calls,
     )
 )
 # Kotlin object/class-qualified member calls resolved across files (#1698):
