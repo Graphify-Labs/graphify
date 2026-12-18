@@ -9231,6 +9231,11 @@ def _resolve_java_member_calls(
             continue
         enclosing_type.setdefault(method, owner)
         method_index.setdefault((owner, key(method_node.get("label", ""))), set()).add(method)
+    # A field initializer or an initializer block is credited to its class, so
+    # the class itself is the caller and encloses its own calls.
+    for type_nids in type_def_nids.values():
+        for type_nid in type_nids:
+            enclosing_type.setdefault(type_nid, type_nid)
 
     def _one(hits: set[str] | list[str], argc: object) -> str | None:
         """The single method ``hits`` name, else None. Several overloads of one

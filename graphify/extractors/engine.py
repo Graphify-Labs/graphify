@@ -944,11 +944,38 @@ def _java_dotted_name(node, source: bytes) -> str | None:
     return ".".join([_read_text(node, source), *reversed(parts)])
 
 
+class _JavaNameUnion:
+    """Names bound by either of two sets, read in place instead of copied."""
+
+    __slots__ = ("first", "second")
+
+    def __init__(self, first, second) -> None:
+        self.first = first
+        self.second = second
+
+    def __contains__(self, name: object) -> bool:
+        return name in self.first or name in self.second
+
+
+class _JavaFieldNames:
+    """The field names a Java receiver can be: a class's fields minus the
+    scope's own names, read in place instead of copied for every call."""
+
+    __slots__ = ("fields", "shadowed")
+
+    def __init__(self, fields: dict, shadowed: frozenset[str]) -> None:
+        self.fields = fields
+        self.shadowed = shadowed
+
+    def __contains__(self, name: object) -> bool:
+        return name in self.fields and name not in self.shadowed
+
+
 def _java_type_chain_leaf(
     chain: list,
     receiver_types: dict,
-    bound_names: set[str] | None = None,
-    field_names: set[str] | None = None,
+    bound_names: set[str] | _JavaNameUnion | None = None,
+    field_names: set[str] | _JavaFieldNames | None = None,
 ) -> list | None:
     """Replace the ["name", x] leaf of a receiver chain with x's declared type
     (["type", T]); a capitalized name nothing declares is a type itself
@@ -1008,30 +1035,103 @@ _JAVA_LISTED_BINDINGS = frozenset({
 })
 
 
+_JAVA_CALLABLE_DECLARATIONS = frozenset({
+    "method_declaration", "constructor_declaration", "compact_constructor_declaration",
+})
+
+
+# What walk_calls leaves to a body of its own (the Java config's
+# function_boundary_types). A compact constructor is not one: walk_calls walks
+# it as part of the code around it, so its names belong to that scope.
+_JAVA_WALK_BOUNDARIES = frozenset({"method_declaration", "constructor_declaration"})
+
+
+def _java_scope_parts(scope_node):
+    """``(parameters, body)`` of a Java method scope. A field initializer value
+    or an initializer block is its own body and has no parameters."""
+    if scope_node.type in _JAVA_CALLABLE_DECLARATIONS:
+        return scope_node.child_by_field_name("parameters"), scope_node.child_by_field_name("body")
+    return None, scope_node
+
+
+def _java_in_anonymous_class(member_node) -> bool:
+    """True for a member of an anonymous class body (`new Runnable() { ... }`).
+    The code that creates the object already walks that body for calls, so its
+    field values and `{ }` blocks are not initializers of their own."""
+    body = member_node.parent
+    return (body is not None and body.type == "class_body"
+            and body.parent is not None and body.parent.type == "object_creation_expression")
+
+
 def _java_bound_names(method_node, source: bytes) -> set[str]:
-    """Every name a Java method binds itself, typed or not: parameters, locals
-    (`var` too), lambda, catch, for-each, resource and pattern variables.
+    """Every name a Java method binds for its whole body, typed or not:
+    parameters, locals (`var` too), catch, for-each, resource and pattern
+    variables.
 
     A receiver outside this set and the class's own fields can only be a field
-    the class inherits (or one of an enclosing class), never a local."""
+    the class inherits (or one of an enclosing class), never a local. A method
+    or constructor of an anonymous or local class declared inside is walked as
+    a scope of its own: its parameters and locals are not in scope here. A
+    lambda's parameters and a nested type body's fields are in scope only
+    inside that lambda or body; walk_calls adds them there
+    (`_java_subtree_names`)."""
     names: set[str] = set()
-    stack = [method_node.child_by_field_name("parameters"), method_node.child_by_field_name("body")]
+    stack = list(_java_scope_parts(method_node))
     while stack:
         node = stack.pop()
-        if node is None:
+        if node is None or node.type in _JAVA_WALK_BOUNDARIES:
             continue
-        if node.type in _JAVA_NAMED_BINDINGS:
-            name_node = node.child_by_field_name("name")
-            if name_node is not None and name_node.type == "identifier":
-                names.add(_read_text(name_node, source))
-        elif node.type in _JAVA_LISTED_BINDINGS:
-            names.update(_read_text(c, source) for c in node.children if c.type == "identifier")
-        elif node.type == "lambda_expression":
-            params = node.child_by_field_name("parameters")
-            if params is not None and params.type == "identifier":
-                names.add(_read_text(params, source))
+        if node.type == "lambda_expression":
+            stack.append(node.child_by_field_name("body"))
+            continue
+        if node.type in ("field_declaration", "constant_declaration"):
+            stack.extend(declarator.child_by_field_name("value")
+                         for declarator in node.children_by_field_name("declarator"))
+            continue
+        names.update(_java_binding_names_at(node, source))
         stack.extend(node.children)
     return names
+
+
+def _java_binding_names_at(node, source: bytes) -> list[str]:
+    """The names one Java node itself binds (not its descendants)."""
+    if node.type in _JAVA_NAMED_BINDINGS:
+        name_node = node.child_by_field_name("name")
+        if name_node is not None and name_node.type == "identifier":
+            return [_read_text(name_node, source)]
+    elif node.type in _JAVA_LISTED_BINDINGS:
+        return [_read_text(c, source) for c in node.children if c.type == "identifier"]
+    return []
+
+
+# The bodies whose members a nested type declares: an anonymous or local
+# class, record, enum or interface walked in place keeps its fields here.
+_JAVA_TYPE_BODIES = frozenset({
+    "class_body", "interface_body", "enum_body_declarations", "annotation_type_body",
+})
+
+
+def _java_subtree_names(node, source: bytes) -> frozenset[str]:
+    """Names in scope only inside ``node``: a lambda's parameters, or the
+    fields of a type body (an anonymous or local type walked in place)."""
+    if node.type == "lambda_expression":
+        params = node.child_by_field_name("parameters")
+        if params is None:
+            return frozenset()
+        if params.type == "identifier":
+            return frozenset({_read_text(params, source)})
+        found: set[str] = set()
+        stack = [params]
+        while stack:
+            current = stack.pop()
+            found.update(_java_binding_names_at(current, source))
+            stack.extend(current.children)
+        return frozenset(found)
+    if node.type in _JAVA_TYPE_BODIES:
+        return frozenset(name for member in node.children
+                         if member.type in ("field_declaration", "constant_declaration")
+                         for name in _java_declarator_names(member, source))
+    return frozenset()
 
 
 def _java_lambda_parameters(
@@ -1068,12 +1168,15 @@ def _java_method_receiver_types(
     method_node,
     source: bytes,
     field_types: dict[str, str],
+    fields_only: dict[str, str] | None = None,
 ) -> dict[str, str]:
     """Build the receiver type table visible to one Java method.
 
     Current-class fields are the base scope, and parameters shadow them for the
     full method. Conflicting local declarations are omitted because raw call
-    facts do not retain lexical scope.
+    facts do not retain lexical scope. ``fields_only``, the table built from
+    ``field_types`` alone, is returned as is when the scope binds nothing, so
+    a class's many field initializers share one table instead of a copy each.
     """
     method_types: dict[str, str] = {}
     ambiguous: set[str] = set()
@@ -1088,7 +1191,7 @@ def _java_method_receiver_types(
         else:
             method_types[name] = type_name
 
-    params = method_node.child_by_field_name("parameters")
+    params, body = _java_scope_parts(method_node)
     if params is not None:
         for param in params.children:
             if param.type not in ("formal_parameter", "spread_parameter"):
@@ -1110,8 +1213,12 @@ def _java_method_receiver_types(
                 else:
                     bind(name, type_name)
 
-    body = method_node.child_by_field_name("body")
-    stack = list(body.children) if body is not None else []
+    if body is None:
+        stack = []
+    elif method_node.type in _JAVA_CALLABLE_DECLARATIONS:
+        stack = list(body.children)
+    else:  # an initializer: the value itself may be a lambda
+        stack = [body]
     while stack:
         node = stack.pop()
         if node.type in (
@@ -1144,6 +1251,8 @@ def _java_method_receiver_types(
                     bind(name, type_name)
         stack.extend(node.children)
 
+    if fields_only is not None and not method_types and not ambiguous:
+        return fields_only
     table = dict(field_types)
     table.update(method_types)
     for name in ambiguous:
@@ -11781,7 +11890,31 @@ def _extract_generic(
                     if target_nid != parent_class_nid:
                         add_edge(parent_class_nid, target_nid, "references",
                                  line, context=ctx)
+            # `private final Log log = LogFactory.getLog(A.class);`: the value is
+            # code that runs when the class or instance is set up, so its calls
+            # belong to the class, as a Kotlin property initializer's do (#2565).
+            for declarator in ([] if _java_in_anonymous_class(node)
+                               else node.children_by_field_name("declarator")):
+                value = declarator.child_by_field_name("value")
+                if value is not None:
+                    initializer_nodes.append((parent_class_nid, value))
+                    java_method_scopes[id(value)] = (value, parent_class_nid)
             return
+
+        if (config.ts_module == "tree_sitter_java"
+                and parent_class_nid
+                and (t == "static_initializer"
+                     or (t == "block" and node.parent is not None
+                         and node.parent.type in ("class_body", "enum_body_declarations")))
+                and not _java_in_anonymous_class(node)):
+            # `static { register(); }` and an instance initializer `{ init(); }`
+            # have no node of their own: credit their calls to the class, as a
+            # Kotlin `init` block's are (#4935). Its locals are scoped like a
+            # method's, so it gets a receiver table of its own. The walk goes on
+            # into the block: an anonymous or local class declared in it has
+            # methods of its own, which walk_calls leaves to their own bodies.
+            initializer_nodes.append((parent_class_nid, node))
+            java_method_scopes[id(node)] = (node, parent_class_nid)
 
         if (config.ts_module == "tree_sitter_java"
                 and t == "annotation_type_element_declaration"
@@ -13040,6 +13173,21 @@ def _extract_generic(
                                   ensure_named_node):
                 return
 
+        if config.ts_module == "tree_sitter_java" and parent_class_nid:
+            # An enum constant's arguments (`RED(load())`) and an interface
+            # constant's value (`int X = load();`) run when the type is set up,
+            # like a static field's: credit their calls to the type. Not handled
+            # here otherwise, so the walk below still sees these nodes.
+            type_inits = []
+            if t == "enum_constant":
+                type_inits = [c for c in node.children if c.type == "argument_list"]
+            elif t == "constant_declaration":
+                type_inits = [value for declarator in node.children_by_field_name("declarator")
+                              if (value := declarator.child_by_field_name("value")) is not None]
+            for type_init in type_inits:
+                initializer_nodes.append((parent_class_nid, type_init))
+                java_method_scopes[id(type_init)] = (type_init, parent_class_nid)
+
         # Groovy shares Java's `enum_constant` node shape (name field + optional
         # class_body), so it reuses the Java enum-constant handler to emit a node
         # per member with a `case_of` edge instead of leaving the enum a leaf.
@@ -13497,9 +13645,18 @@ def _extract_generic(
             return None
         return kotlin_methods_by_owner.get((factory_owner, parts[-1]))
 
+    # Every table is complete by now and no caller mutates the result, so each
+    # (table, class) is merged once: a class with thousands of fields has as
+    # many initializer scopes, and re-merging per scope is quadratic.
+    _fields_up_chain_memo: dict = {}
+
     def _fields_up_chain(tables: dict, class_nid) -> dict:
         if not class_nid:
             return {}
+        key = (id(tables), class_nid)
+        cached = _fields_up_chain_memo.get(key)
+        if cached is not None:
+            return cached
         merged: dict = {}
         seen: set = set()
         queue = [class_nid]
@@ -13511,32 +13668,51 @@ def _extract_generic(
             for _name, _tname in tables.get(cls, {}).items():
                 merged.setdefault(_name, _tname)
             queue.extend(_local_bases.get(cls, []))
+        _fields_up_chain_memo[key] = merged
         return merged
+
+    _java_fields_only_tables: dict = {}
+
+    def _java_fields_only_table(class_nid) -> dict[str, str]:
+        if class_nid not in _java_fields_only_tables:
+            fields = _fields_up_chain(java_field_types, class_nid)
+            table = dict(fields)
+            table.update({f"this.{name}": type_name for name, type_name in fields.items()})
+            _java_fields_only_tables[class_nid] = table
+        return _java_fields_only_tables[class_nid]
 
     java_receiver_types = {
         body_id: _java_method_receiver_types(
             method_node,
             source,
             _fields_up_chain(java_field_types, class_nid),
+            _java_fields_only_table(class_nid),
         )
         for body_id, (method_node, class_nid) in java_method_scopes.items()
     }
     # Names a Java receiver can be without being an inherited field. Keyed by
-    # caller node: overloads share one node, so their names are pooled.
+    # caller node: overloads share one node, so their names are pooled. A
+    # class's initializers share the class's node but not their locals: each
+    # one's own names reach walk_calls as its extra_locals instead.
     java_bound_names: dict[str, set[str]] = {}
     java_local_names_by_body = {
         body_id: _java_bound_names(method_node, source)
         for body_id, (method_node, _) in java_method_scopes.items()
     }
     _java_body_caller = {id(body): nid for nid, body in function_bodies}
+    _java_initializer_ids = {id(init) for _, init in initializer_nodes}
+    _java_body_caller.update((id(init), owner) for owner, init in initializer_nodes)
     _java_field_name_tables = {c: dict.fromkeys(names, "") for c, names in java_field_names.items()}
-    for body_id, (method_node, class_nid) in java_method_scopes.items():
+    _java_caller_classes: set = set()
+    for body_id, (_, class_nid) in java_method_scopes.items():
         caller = _java_body_caller.get(body_id)
         if caller:
-            java_bound_names.setdefault(caller, set()).update(
-                java_local_names_by_body[body_id],
-                _fields_up_chain(_java_field_name_tables, class_nid),
-            )
+            bound_names = java_bound_names.setdefault(caller, set())
+            if body_id not in _java_initializer_ids:
+                bound_names.update(java_local_names_by_body[body_id])
+            if (caller, class_nid) not in _java_caller_classes:
+                _java_caller_classes.add((caller, class_nid))
+                bound_names.update(_fields_up_chain(_java_field_name_tables, class_nid))
     csharp_receiver_types = {
         body_id: _csharp_method_receiver_types(
             method_node,
@@ -13853,9 +14029,9 @@ def _extract_generic(
                              extra_locals: frozenset[str]) -> None:
         """Record on a Java raw call what types its receiver, for the resolver."""
         member_receiver = rc_entry["receiver"]
-        field_names = set(_fields_up_chain(
+        field_names = _JavaFieldNames(_fields_up_chain(
             _java_field_name_tables, method_owner.get(caller_nid, caller_nid),
-        )) - extra_locals
+        ), extra_locals)
         if member_receiver and (is_this_field or member_receiver in field_names):
             rc_entry["receiver_field"] = member_receiver.removeprefix("this.")
         receiver_type = (receiver_types or {}).get(member_receiver or "")
@@ -13863,7 +14039,8 @@ def _extract_generic(
             rc_entry["receiver_type"] = receiver_type
         elif (rc_entry["is_member_call"] and member_receiver
                 and member_receiver.isidentifier()
-                and member_receiver not in java_bound_names.get(caller_nid, ())):
+                and member_receiver not in java_bound_names.get(caller_nid, ())
+                and member_receiver not in extra_locals):
             # Not a local, a parameter or a field of the class
             # here: a field it inherits from another file, whose
             # type only the resolver can see.
@@ -13872,7 +14049,7 @@ def _extract_generic(
             chain = _java_type_chain_leaf(
                 receiver_chain,
                 receiver_types if isinstance(receiver_types, dict) else {},
-                java_bound_names.get(caller_nid),
+                _JavaNameUnion(java_bound_names.get(caller_nid, ()), extra_locals),
                 field_names,
             )
             if chain:
@@ -15604,6 +15781,14 @@ def _extract_generic(
                 if loop_locals:
                     extra_locals = extra_locals | frozenset(loop_locals)
 
+        # Java: a lambda's parameters and a nested class body's fields are in
+        # scope only inside it, so they shadow a field for that subtree alone.
+        if config.ts_module == "tree_sitter_java" and (
+                node.type == "lambda_expression" or node.type in _JAVA_TYPE_BODIES):
+            subtree_names = _java_subtree_names(node, source)
+            if subtree_names:
+                extra_locals = extra_locals | subtree_names
+
         for child in node.children:
             walk_calls(child, caller_nid, receiver_types, extra_locals)
 
@@ -15784,7 +15969,12 @@ def _extract_generic(
     # self-guards against re-entering function bodies and dedups via
     # seen_call_pairs, so a closure inside an initializer is not double-walked.
     for owner_nid, init_node in initializer_nodes:
-        walk_calls(init_node, owner_nid)
+        walk_calls(
+            init_node,
+            owner_nid,
+            receiver_types_by_body.get(id(init_node)),
+            frozenset(java_local_names_by_body.get(id(init_node), ())),
+        )
 
     # ── Event listener pass ───────────────────────────────────────────────────
     seen_listen_pairs: set[tuple[str, str]] = set()
