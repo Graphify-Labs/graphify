@@ -187,3 +187,28 @@ def test_function_local_import_is_not_a_package_reexport(tmp_path: Path) -> None
     result = extract([consumer, helper, init], root=tmp_path, cache_root=tmp_path / "out", parallel=False)
 
     assert _calls(result) == set()
+
+
+@pytest.mark.parametrize(
+    ("declaration", "expected"),
+    [
+        ("from fastapi import Request", set()),
+        ("from fastapi import Incoming as Request", set()),
+        ("from models import Request", {"parameter_type", "generic_arg"}),
+        ("", {"parameter_type", "generic_arg"}),
+    ],
+)
+def test_annotation_respects_import(tmp_path: Path, declaration: str, expected: set[str]) -> None:
+    app = _write(
+        tmp_path, "app.py",
+        f"{declaration}\ndef handler(req: Request) -> list[Request]: pass\n",
+    )
+    models = _write(tmp_path, "models.py", "class Request: pass\n")
+    local = _write(tmp_path, "local.py", "from models import Request\ndef make() -> Request: pass\n")
+    for _ in range(2):  # Cold and warm AST cache.
+        result = extract([app, models, local], root=tmp_path, parallel=False, cache_root=tmp_path / "out")
+        refs = {
+            (edge["source"], edge["context"]) for edge in result["edges"]
+            if edge["relation"] == "references" and edge["target"] == "models_request"
+        }
+        assert refs == {("local_make", "return_type")} | {("app_handler", ctx) for ctx in expected}

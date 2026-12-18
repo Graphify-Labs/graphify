@@ -3997,6 +3997,7 @@ def _extend_symbol_resolution_facts(
     facts.namespace_exports.extend(per_file.namespace_exports)
     facts.uses.extend(per_file.uses)
     facts.module_imports.extend(per_file.module_imports)
+    facts.python_external_names.update(per_file.python_external_names)
     facts.js_module_value_aliases.update(per_file.js_module_value_aliases)
     facts.js_module_function_lines.update(per_file.js_module_function_lines)
 
@@ -4223,6 +4224,13 @@ def _collect_python_facts_for_path(
     frozen_scopes: _PythonImportScopes = {
         local: tuple(ranges) for local, ranges in local_import_scopes.items()
     }
+    # Keep the final unconditional binding, including aliases, for annotations.
+    external = {
+        local for local, (_, module, target) in imported_names.items()
+        if module and target is None
+    }
+    if external and _resolve_cached(path).is_relative_to(_resolve_cached(root)):
+        facts.python_external_names[_resolve_cached(path)] = external
     return facts, imported_names, frozen_scopes
 
 
@@ -4495,6 +4503,25 @@ def _augment_symbol_resolution_edges(
         ambiguous_python_modules=ambiguous_python_modules,
         raw_calls=raw_calls,
     )
+    if facts.python_external_names:
+        # Annotation stubs are shared by name. Drop only the importing file's
+        # reference before the unique-stub pass can bind it by label (#6158).
+        stub_labels = {
+            n["id"]: n["label"] for n in nodes
+            if n.get("id") and n.get("label") and not n.get("source_file")
+        }
+        edges[:] = [
+            edge for edge in edges
+            if not (
+                edge.get("relation") == "references"
+                and edge.get("context") in {"parameter_type", "return_type", "generic_arg"}
+                and edge.get("target") in stub_labels
+                and edge.get("source_file")
+                and stub_labels[edge["target"]] in facts.python_external_names.get(
+                    _resolve_cached(edge["source_file"]), ()
+                )
+            )
+        ]
     if resolution_context_nodes:
         _apply_symbol_resolution_facts(
             paths, nodes, edges, root, facts,
