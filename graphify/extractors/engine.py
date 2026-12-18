@@ -14249,6 +14249,8 @@ def _extract_generic(
             # Python `Cls().m()`: the class its constructor receiver names.
             python_ctor_receiver: str | None = None
             python_ctor_module = ""
+            # Python `pkg.sub.fn()`: dotted module chain when root is an unshadowed import.
+            python_dotted_receiver: str | None = None
             ts_property_receiver: tuple[str, bool] | None = None
             ts_property_path: list | None = None
             ts_destructured_method = False
@@ -14882,6 +14884,27 @@ def _extract_generic(
                                         if local_module is not None:
                                             python_ctor_receiver = _python_class_ref(receiver_func, source)
                                             python_ctor_module = local_module
+                            elif (
+                                config.ts_module == "tree_sitter_python"
+                                and obj is not None
+                                and obj.type == "attribute"
+                            ):
+                                parts: list[str] = []
+                                cur = obj
+                                while cur is not None and cur.type == "attribute":
+                                    attr = cur.child_by_field_name("attribute")
+                                    if attr is None or attr.type != "identifier":
+                                        parts = []
+                                        break
+                                    parts.append(_read_text(attr, source))
+                                    cur = cur.child_by_field_name("object")
+                                if parts and cur is not None and cur.type == "identifier":
+                                    root_ident = _read_text(cur, source)
+                                    if root_ident not in ("self", "cls") and (
+                                        python_receiver_shadowed is None
+                                        or not python_receiver_shadowed(node, root_ident)
+                                    ):
+                                        python_dotted_receiver = ".".join([root_ident, *reversed(parts)])
                             elif (obj is not None
                                   and obj.type in config.call_accessor_node_types
                                   and config.call_accessor_object_field):
@@ -15369,6 +15392,8 @@ def _extract_generic(
                             rc_entry["_python_ctor_receiver"] = python_ctor_receiver
                             if python_ctor_module:
                                 rc_entry["_python_ctor_module"] = python_ctor_module
+                        if python_dotted_receiver is not None and is_member_call:
+                            rc_entry["_python_dotted_receiver"] = python_dotted_receiver
                         # `super(Cls, obj).m()` starts the MRO after Cls, not after the
                         # caller's class; only bare `super()` may walk the caller's bases.
                         if member_receiver == "super" and config.ts_module == "tree_sitter_python":
