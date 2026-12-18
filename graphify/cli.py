@@ -2123,6 +2123,23 @@ def _resolve_viz_show_hulls(graph_json_path: Path, *, no_hulls: bool) -> bool | 
     return rc_cfg.get("viz_hulls")
 
 
+def _take_flag_value(args: list[str], idx: int, flag: str, noun: str = "value") -> tuple[str | None, int]:
+    """Read `--flag VAL` or `--flag=VAL`, failing closed when the value is missing or empty."""
+    arg = args[idx]
+    if arg == flag:
+        if idx + 1 >= len(args) or not args[idx + 1]:
+            print(f"error: {flag} requires a {noun}", file=sys.stderr)
+            sys.exit(1)
+        return args[idx + 1], idx + 2
+    if arg.startswith(f"{flag}="):
+        val = arg.split("=", 1)[1]
+        if not val:
+            print(f"error: {flag} requires a {noun}", file=sys.stderr)
+            sys.exit(1)
+        return val, idx + 1
+    return None, idx
+
+
 def dispatch_command(cmd: str) -> None:
     if cmd == "provider":
         from graphify.llm import _custom_providers_path, BACKENDS
@@ -2893,12 +2910,15 @@ def dispatch_command(cmd: str) -> None:
         graph_path = _default_graph_path()
         args = sys.argv[4:]
         direction_flag = None
-        for i, a in enumerate(args):
-            if a == "--graph" and i + 1 < len(args):
-                graph_path = args[i + 1]
-            elif a.startswith("--graph="):
-                graph_path = a.split("=", 1)[1]
-            elif a == "--directed":
+        i = 0
+        while i < len(args):
+            a = args[i]
+            g_val, next_i = _take_flag_value(args, i, "--graph", "path")
+            if g_val is not None:
+                graph_path = g_val
+                i = next_i
+                continue
+            if a == "--directed":
                 if direction_flag == "undirected":
                     print(
                         "error: --directed and --undirected are mutually exclusive",
@@ -2914,6 +2934,7 @@ def dispatch_command(cmd: str) -> None:
                     )
                     sys.exit(1)
                 direction_flag = "undirected"
+            i += 1
         # Directed by default (#2487): direction truth exists in every
         # graph.json (arc order on post-#563 files, _src/_tgt markers on legacy
         # canonicalized files), so respect it unless the caller opts out.
@@ -3097,11 +3118,14 @@ def dispatch_command(cmd: str) -> None:
         graph_path = _default_graph_path()
         args = sys.argv[3:]
         show_all = "--all" in args
-        for i, a in enumerate(args):
-            if a == "--graph" and i + 1 < len(args):
-                graph_path = args[i + 1]
-            elif a.startswith("--graph="):
-                graph_path = a.split("=", 1)[1]
+        i = 0
+        while i < len(args):
+            g_val, next_i = _take_flag_value(args, i, "--graph", "path")
+            if g_val is not None:
+                graph_path = g_val
+                i = next_i
+                continue
+            i += 1
         gp = Path(graph_path).resolve()
         G = _load_cli_graph(gp)
         nid, refusal = _resolve_single_node(G, label)
@@ -3229,18 +3253,24 @@ def dispatch_command(cmd: str) -> None:
         graph_path = _default_graph_path()
         max_chars = DEFAULT_MAX_CHARS
         args = sys.argv[3:]
-        for i, a in enumerate(args):
-            if a == "--graph" and i + 1 < len(args):
-                graph_path = args[i + 1]
-            elif a.startswith("--graph="):
-                graph_path = a.split("=", 1)[1]
-            elif a == "--max-chars" and i + 1 < len(args):
+        i = 0
+        while i < len(args):
+            g_val, next_i = _take_flag_value(args, i, "--graph", "path")
+            if g_val is not None:
+                graph_path = g_val
+                i = next_i
+                continue
+            mc_val, next_i = _take_flag_value(args, i, "--max-chars")
+            if mc_val is not None:
                 try:
-                    max_chars = max(1, int(args[i + 1]))
+                    max_chars = max(1, int(mc_val))
                 except ValueError:
-                    print(f"error: --max-chars needs an integer, got {args[i + 1]!r}",
+                    print(f"error: --max-chars needs an integer, got {mc_val!r}",
                           file=sys.stderr)
                     sys.exit(1)
+                i = next_i
+                continue
+            i += 1
         gp = Path(graph_path).resolve()
         G = _load_cli_graph(gp)
         nid, refusal = resolve_section_query(G, label)
