@@ -13837,6 +13837,25 @@ def _extract_generic(
                 body = node.child_by_field_name("body")
                 if body is not None and body not in _tracked_body_ids:
                     walk_calls(body, caller_nid, receiver_types, extra_locals)
+            # Kotlin: a local function (`suspend fun runPass(...)` inside
+            # another function's body) gets no node of its own, so without
+            # this its calls vanish — the enclosing function's walk is the
+            # only one that ever reaches them, and the boundary return drops
+            # them (a real case lost the only call to the migration pool's
+            # ranking step, flagged by callers' own rg cross-check). Walk
+            # its children with the enclosing caller, like the JS closure
+            # case above. Only a declaration sitting directly in a block or
+            # statement list qualifies: a class member (parent class_body)
+            # or a top-level function (parent source_file) is tracked and
+            # keeps its boundary, and a tracked body is never re-walked.
+            elif (config.ts_module == "tree_sitter_kotlin"
+                    and node.type == "function_declaration"
+                    and node.parent is not None
+                    and node.parent.type in ("block", "statements")):
+                body = _find_body(node, config)
+                if body is None or body not in _tracked_body_ids:
+                    for child in node.children:
+                        walk_calls(child, caller_nid, receiver_types, extra_locals)
             return
 
         # CommonJS imports are valid at any lexical depth.  The module-level
