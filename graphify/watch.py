@@ -1953,6 +1953,9 @@ def _reconcile_existing_graph(
         excluded_alive_nodes = 0
         newly_ignored_files: set[str] = set()
         newly_ignored_nodes = 0
+        # Liveness means a file on disk: a directory that a virtual
+        # source_file names (a .sln solution folder, an import specifier) is
+        # not a source that left the corpus (#5809).
         _alive_cache: dict[str, bool] = {}
         _unscanned_refs: set[str] | None = None
 
@@ -2022,7 +2025,7 @@ def _reconcile_existing_graph(
                 if identity:
                     alive = _alive_cache.get(identity)
                     if alive is None:
-                        alive = Path(identity).exists()
+                        alive = Path(identity).is_file()
                         _alive_cache[identity] = alive
                     if not alive and _referenced_unscanned(identity):
                         continue  # never scanned: a referrer's placeholder, not a deletion
@@ -2042,7 +2045,7 @@ def _reconcile_existing_graph(
                 if identity:
                     alive = _alive_cache.get(identity)
                     if alive is None:
-                        alive = Path(identity).exists()
+                        alive = Path(identity).is_file()
                         _alive_cache[identity] = alive
                     if alive:
                         if _ignored_now(identity):
@@ -2077,7 +2080,7 @@ def _reconcile_existing_graph(
                     or not source_paths.in_watch_root(source_file)):
                 continue
             identity = source_paths.identity(source_file)
-            if identity and identity not in current_sources and Path(identity).exists() and _ignored_now(identity):
+            if identity and identity not in current_sources and Path(identity).is_file() and _ignored_now(identity):
                 edge_evicted_source_identities.add(identity)
                 hyperedge_evicted_source_identities.add(identity)
                 newly_ignored_files.add(identity)
