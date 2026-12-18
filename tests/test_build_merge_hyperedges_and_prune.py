@@ -499,3 +499,41 @@ def test_graphify_root_marker_with_a_utf8_bom_still_resolves(tmp_path):
     resolved = _infer_merge_root(graph_path)
     assert resolved == str(real_root.resolve())
     assert "﻿" not in (resolved or "")
+
+
+@pytest.mark.parametrize("raw", [False, True])
+def test_incremental_prune_reuses_source_matches(tmp_path, monkeypatch, raw):
+    from graphify import build as builder
+
+    graph_path = tmp_path / "graph.json"
+    nodes = [
+        {
+            "id": f"n{i}",
+            "label": f"n{i}()",
+            "source_file": "live.py" if i % 2 else "deleted.py",
+            "file_type": "code",
+            "_origin": "ast",
+        }
+        for i in range(100)
+    ]
+    _write_graph(graph_path, nodes, [], [])
+    real_identity = builder._prune_identity
+    calls = 0
+
+    def count_identity(source, root):
+        nonlocal calls
+        calls += 1
+        return real_identity(source, root)
+
+    monkeypatch.setattr(builder, "_prune_identity", count_identity)
+    prune_sources = [str(tmp_path / "deleted.py")]
+    if raw:
+        merged = merge_raw_extraction(
+            {"nodes": [], "edges": []}, graph_path, prune_sources=prune_sources, root=tmp_path
+        )
+        survivors = {node["id"] for node in merged["nodes"]}
+    else:
+        survivors = set(build_merge([], graph_path, prune_sources=prune_sources, root=tmp_path))
+
+    assert survivors == {f"n{i}" for i in range(1, 100, 2)}
+    assert calls <= 4
