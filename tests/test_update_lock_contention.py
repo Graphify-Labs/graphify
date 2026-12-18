@@ -185,6 +185,30 @@ def test_i3_a_queued_incremental_request_makes_the_next_winner_run_incrementally
     assert ".pending_incremental" not in _artifacts(built), "the marker survived the drain"
 
 
+def test_i3_a_queued_incremental_request_is_honoured_by_an_explicit_path_winner(
+    built: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A hook that names its own paths can win the lock after an incremental
+    request lost it. The queued request's change set is the manifest diff, which
+    the winner's paths do not cover, so the drain still has to derive it."""
+    _edit(built, "b.py", "def fb():\n    return 14\n")
+    _, artifacts = _contend(
+        built, incremental=True, acquire_lock=True, block_on_lock=False
+    )
+    assert ".pending_incremental" in artifacts, "the contended request left no record"
+
+    a = _edit(built, "a.py", "def fa():\n    return 15\n")
+    calls = _spy_extract(monkeypatch)
+    assert _rebuild_code(built, changed_paths=[a], acquire_lock=True, block_on_lock=False) is True
+
+    extracted = sorted(name for call in calls for name in call)
+    assert extracted == ["a.py", "b.py"], (
+        "the queued incremental request was dropped by an explicit-path winner "
+        f"(extracted {calls})"
+    )
+    assert ".pending_incremental" not in _artifacts(built), "the marker survived the drain"
+
+
 # --- I4 -------------------------------------------------------------------
 
 
