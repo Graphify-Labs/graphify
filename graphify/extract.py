@@ -7360,9 +7360,10 @@ def _resolve_typescript_member_calls(
 
     def _names_its_type(call: dict) -> bool:
         # `Type.method()` names the receiver's type in source, so it needs no type
-        # table: a corpus with no annotation (plain JS) still resolves it.
+        # table. In `this.Type.method()`, Type is a field regardless of case.
         receiver = call.get("receiver")
         return (isinstance(receiver, str) and receiver[:1].isupper()
+                and not call.get("ts_this_field")
                 and _lang_family(call.get("source_file")) == "jsts")
 
     if not has_legacy_receiver_evidence and not any(
@@ -7554,7 +7555,7 @@ def _resolve_typescript_member_calls(
             type_qualified = False
         elif not receiver:
             continue
-        elif receiver[:1].isupper():
+        elif _names_its_type(rc):
             if rc.get("_js_type_receiver_shadowed"):
                 continue  # a parameter or local of that name, not the class
             type_name = receiver
@@ -7570,6 +7571,10 @@ def _resolve_typescript_member_calls(
                 # field or a local that merely shares the name.
                 hit = _field_type(owner_nid, str(receiver), bool(rc.get("ts_static_this")))
                 type_name, declaring_nid = hit if hit else (None, None)
+            elif rc.get("ts_this_field") and receiver[:1].isupper():
+                # Only a known class can type a capitalized field. A parameter
+                # or local named Host says nothing about `this.Host`.
+                continue
             else:
                 type_name = type_table_by_file.get(rc.get("source_file", ""), {}).get(receiver)
         if not type_name:

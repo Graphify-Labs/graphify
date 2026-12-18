@@ -233,7 +233,10 @@ persisted call edges.
 A TS/JS static call that names its class in source, such as `Repo.save()`,
 resolves as `EXTRACTED` to the class's own method when the caller's file sees
 the class. It does not need a type annotation or typed field anywhere in the
-corpus, so plain JavaScript resolves it too.
+corpus, so plain JavaScript resolves it too. In `this.Repo.save()`, `Repo` is a
+field even when a class has the same name. The call is `INFERRED` from the
+field's type on the owning class, including a JavaScript assignment such as
+`this.Repo = new Repo()`. The field name alone cannot establish a call edge.
 
 TypeScript also resolves a call through a local `const` initialized from one
 property of an explicitly typed parameter, including calls inside a closure.
