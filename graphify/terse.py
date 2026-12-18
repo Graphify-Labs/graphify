@@ -760,6 +760,19 @@ def cmd_tests(graph: TerseGraph, name: str, out, err) -> int:
     if isinstance(node, int):
         return node
     target_ids = {str(node["id"])}
+    # Tests exercise a type through its members far more often than through
+    # the type node itself: a Kotlin test in the same package calls
+    # `SelectionReport.render(...)`, and that calls edge targets the
+    # `.render()` member node, not `SelectionReport` — so a class with a
+    # thorough test suite reported "no tests found". Expand the target set
+    # with the members hung off this node (`method` edges, plus `contains`
+    # where a language emits membership that way) so member calls count.
+    for e in graph.links:
+        if graph.edge_src(e) == str(node["id"]) and e.get("relation") in (
+            "method",
+            "contains",
+        ):
+            target_ids.add(graph.edge_tgt(e))
     rows: list[tuple[str, int | None, str]] = []
     seen: set[tuple[str, int | None, str]] = set()
     for e in graph.links:
