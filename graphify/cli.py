@@ -123,7 +123,7 @@ _SEARCH_DENY = json.dumps({
 }, ensure_ascii=False, separators=(",", ":")) + "\n"
 _HOOK_SOURCE_EXTS = (
     '.py', '.js', '.cjs', '.ts', '.tsx', '.jsx', '.astro', '.vue', '.svelte', '.ejs', '.go',
-    '.rs', '.java', '.rb', '.c', '.h', '.cpp', '.hpp', '.cc', '.cs', '.kt',
+    '.rs', '.java', '.rb', '.c', '.h', '.cpp', '.hpp', '.cc', '.ino', '.cs', '.kt',
     '.swift', '.php', '.scala', '.lua', '.ps1', '.psm1', '.psd1',  # #4271: PowerShell sources are graphable too
     '.sh', '.md', '.rst', '.txt', '.mdx',
 )
@@ -2055,17 +2055,26 @@ def _clone_repo(
         git_url = url
         url = url[:-4]
 
-    # Extract owner/repo from URL
-    m = _re.search(r"github\.com[:/]([^/]+)/([^/]+?)(?:\.git)?$", url)
-    if not m:
-        print(f"error: not a recognised GitHub URL: {url}", file=sys.stderr)
+    # Require an anchored GitHub HTTP(S)/SSH URL and safe owner/repo segments
+    m = _re.fullmatch(
+        r"(?:https?://(?:[^/@\s]+@)?(?:www\.)?github\.com/|(?:git@)?github\.com:|ssh://(?:git@)?github\.com/)([A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)/([A-Za-z0-9._-]+)",
+        url,
+    )
+    if not m or m.group(2) in (".", ".."):
+        print("error: not a recognised GitHub URL", file=sys.stderr)
         sys.exit(1)
     owner, repo = m.group(1), m.group(2)
 
     if out_dir:
         dest = out_dir
     else:
-        dest = Path.home() / ".graphify" / "repos" / owner / repo
+        repos_root = Path.home() / ".graphify" / "repos"
+        dest = repos_root / owner / repo
+        try:
+            dest.relative_to(repos_root)
+        except ValueError:
+            print(f"error: invalid clone destination: {dest}", file=sys.stderr)
+            sys.exit(1)
 
     if branch and branch.startswith("-"):
         print(f"error: invalid branch name: {branch!r}", file=sys.stderr)
@@ -2519,13 +2528,23 @@ def dispatch_command(cmd: str) -> None:
         args = sys.argv[3:]
         i = 0
         while i < len(args):
-            if args[i] == "--graph" and i + 1 < len(args):
+            if args[i] == "--graph":
+                if i + 1 >= len(args) or not args[i + 1]:
+                    print("error: --graph requires a path", file=sys.stderr)
+                    sys.exit(1)
                 graph_path = args[i + 1]
                 i += 2
             elif args[i].startswith("--graph="):
-                graph_path = args[i].split("=", 1)[1]
+                val = args[i].split("=", 1)[1]
+                if not val:
+                    print("error: --graph requires a path", file=sys.stderr)
+                    sys.exit(1)
+                graph_path = val
                 i += 1
-            elif args[i] == "--depth" and i + 1 < len(args):
+            elif args[i] == "--depth":
+                if i + 1 >= len(args):
+                    print("error: --depth requires a value", file=sys.stderr)
+                    sys.exit(1)
                 try:
                     depth = int(args[i + 1])
                 except ValueError:
@@ -2539,14 +2558,24 @@ def dispatch_command(cmd: str) -> None:
                     print("error: --depth must be an integer", file=sys.stderr)
                     sys.exit(1)
                 i += 1
-            elif args[i] == "--relation" and i + 1 < len(args):
+            elif args[i] == "--relation":
+                if i + 1 >= len(args) or not args[i + 1]:
+                    print("error: --relation requires a value", file=sys.stderr)
+                    sys.exit(1)
                 relations.append(args[i + 1])
                 i += 2
             elif args[i].startswith("--relation="):
-                relations.append(args[i].split("=", 1)[1])
+                val = args[i].split("=", 1)[1]
+                if not val:
+                    print("error: --relation requires a value", file=sys.stderr)
+                    sys.exit(1)
+                relations.append(val)
                 i += 1
             else:
                 i += 1
+        if depth < 1:
+            print("error: --depth must be >= 1", file=sys.stderr)
+            sys.exit(1)
         gp = Path(graph_path).resolve()
         if not gp.exists():
             print(f"error: graph file not found: {gp}", file=sys.stderr)
@@ -2605,13 +2634,23 @@ def dispatch_command(cmd: str) -> None:
         args = sys.argv[2:]
         i = 0
         while i < len(args):
-            if args[i] == "--graph" and i + 1 < len(args):
+            if args[i] == "--graph":
+                if i + 1 >= len(args) or not args[i + 1]:
+                    print("error: --graph requires a path", file=sys.stderr)
+                    sys.exit(1)
                 graph_path = args[i + 1]
                 i += 2
             elif args[i].startswith("--graph="):
-                graph_path = args[i].split("=", 1)[1]
+                val = args[i].split("=", 1)[1]
+                if not val:
+                    print("error: --graph requires a path", file=sys.stderr)
+                    sys.exit(1)
+                graph_path = val
                 i += 1
-            elif args[i] == "--top" and i + 1 < len(args):
+            elif args[i] == "--top":
+                if i + 1 >= len(args):
+                    print("error: --top requires a value", file=sys.stderr)
+                    sys.exit(1)
                 try:
                     top_n = int(args[i + 1])
                 except ValueError:
@@ -2625,7 +2664,10 @@ def dispatch_command(cmd: str) -> None:
                     print("error: --top must be an integer", file=sys.stderr)
                     sys.exit(1)
                 i += 1
-            elif args[i] == "--exclude-hubs" and i + 1 < len(args):
+            elif args[i] == "--exclude-hubs":
+                if i + 1 >= len(args):
+                    print("error: --exclude-hubs requires a value", file=sys.stderr)
+                    sys.exit(1)
                 try:
                     gn_exclude_hubs = float(args[i + 1])
                 except ValueError:
@@ -2674,13 +2716,23 @@ def dispatch_command(cmd: str) -> None:
         args = sys.argv[2:]
         i = 0
         while i < len(args):
-            if args[i] == "--graph" and i + 1 < len(args):
+            if args[i] == "--graph":
+                if i + 1 >= len(args) or not args[i + 1]:
+                    print("error: --graph requires a path", file=sys.stderr)
+                    sys.exit(1)
                 graph_path = args[i + 1]
                 i += 2
             elif args[i].startswith("--graph="):
-                graph_path = args[i].split("=", 1)[1]
+                val = args[i].split("=", 1)[1]
+                if not val:
+                    print("error: --graph requires a path", file=sys.stderr)
+                    sys.exit(1)
+                graph_path = val
                 i += 1
-            elif args[i] == "--max-length" and i + 1 < len(args):
+            elif args[i] == "--max-length":
+                if i + 1 >= len(args):
+                    print("error: --max-length requires a value", file=sys.stderr)
+                    sys.exit(1)
                 try:
                     max_length = int(args[i + 1])
                 except ValueError:
@@ -2694,7 +2746,10 @@ def dispatch_command(cmd: str) -> None:
                     print("error: --max-length must be an integer", file=sys.stderr)
                     sys.exit(1)
                 i += 1
-            elif args[i] == "--top" and i + 1 < len(args):
+            elif args[i] == "--top":
+                if i + 1 >= len(args):
+                    print("error: --top requires a value", file=sys.stderr)
+                    sys.exit(1)
                 try:
                     top_n = int(args[i + 1])
                 except ValueError:

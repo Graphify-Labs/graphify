@@ -102,3 +102,38 @@ def test_enum_constants_still_emit_case_of_edges(tmp_path: Path) -> None:
         if e.get("relation") == "case_of" and e.get("source") in planet_ids
     }
     assert cases == {"EARTH", "MARS"}
+
+
+def test_enum_constant_method_and_chained_calls_resolve_across_files(tmp_path: Path) -> None:
+    builder = tmp_path / "Builder.java"
+    builder.write_text("public class Builder { public void build() {} }\n", encoding="utf-8")
+    status = tmp_path / "Status.java"
+    status.write_text(
+        "public enum Status {\n"
+        "    OK, ERR;\n"
+        "    public void log() {}\n"
+        "    public Builder builder() { return new Builder(); }\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    caller = tmp_path / "Main.java"
+    caller.write_text(
+        "public class Main {\n"
+        "    public void valid() { Status.OK.log(); }\n"
+        "    public void missing() { Status.NOPE.log(); }\n"
+        "    public void chained() { Status.OK.builder().build(); }\n"
+        "}\n",
+        encoding="utf-8",
+    )
+
+    result = extract([builder, status, caller], root=tmp_path, cache_root=tmp_path, parallel=False)
+    labels = {n["id"]: n["label"] for n in result["nodes"]}
+    calls = {
+        (labels.get(e["source"]), labels.get(e["target"]))
+        for e in result["edges"]
+        if e.get("relation") == "calls"
+    }
+    assert (".valid()", ".log()") in calls
+    assert (".missing()", ".log()") not in calls
+    assert (".chained()", ".builder()") in calls
+    assert (".chained()", ".build()") in calls

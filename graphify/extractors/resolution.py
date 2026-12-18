@@ -180,6 +180,9 @@ def _read_tsconfig_aliases(tsconfig: Path, base_dir: Path, seen: set) -> dict[st
         print(f"  warning: failed to parse {tsconfig} ({type(e).__name__}: {e})", file=sys.stderr, flush=True)
         return {}
 
+    if not isinstance(data, dict):
+        return {}
+
     aliases: dict[str, list[str]] = {}
     # `extends` may be a string or, since TypeScript 5.0, an array of paths.
     # For an array, parents are processed in order with later entries
@@ -238,12 +241,15 @@ def _read_tsconfig_aliases(tsconfig: Path, base_dir: Path, seen: set) -> dict[st
     # "@services/*": ["services/*"] must resolve to <dir>/src/services rather
     # than <dir>/services. Defaults to "." so configs without baseUrl (paths
     # relative to the tsconfig dir, the TS 4.1+ behavior) keep working.
-    compiler_options = data.get("compilerOptions", {})
-    base_url = compiler_options.get("baseUrl") or "."
+    raw_co = data.get("compilerOptions")
+    compiler_options = raw_co if isinstance(raw_co, dict) else {}
+    raw_base_url = compiler_options.get("baseUrl")
+    base_url = raw_base_url if isinstance(raw_base_url, str) and raw_base_url else "."
     paths_base = base_dir / base_url
-    paths = compiler_options.get("paths", {})
+    raw_paths = compiler_options.get("paths")
+    paths = raw_paths if isinstance(raw_paths, dict) else {}
     for alias, targets in paths.items():
-        if not targets:
+        if not isinstance(targets, list) or not targets:
             continue
         # Keep ALL targets in declared order — tsc tries each until one resolves
         # on disk. Discarding the fallbacks (#1531) misresolved/dropped imports
@@ -353,7 +359,8 @@ def _load_tsconfig_base_url(start_dir: Path) -> "Path | None":
         base_url = None
         data = _read_json_config(config)
         if data is not None:
-            raw_base = data.get("compilerOptions", {}).get("baseUrl")
+            raw_co = data.get("compilerOptions")
+            raw_base = raw_co.get("baseUrl") if isinstance(raw_co, dict) else None
             if isinstance(raw_base, str) and raw_base:
                 base_url = Path(os.path.normpath(candidate / raw_base))
         _TSCONFIG_BASEURL_CACHE[key] = base_url
@@ -1429,7 +1436,8 @@ def _disambiguate_colliding_node_ids(
                 raw_call["evidence_owner"] = unambiguous_remaps[str(raw_call["evidence_owner"])]
 
 def _is_type_like_definition(node: dict) -> bool:
-    if node.get("type") == "namespace":
+    # An anonymous class owns its methods, but its label names the base type.
+    if node.get("type") == "namespace" or node.get("_java_anonymous"):
         return False
     label = str(node.get("label", "")).strip()
     if not label:
@@ -4814,7 +4822,7 @@ def _resolve_cross_file_imports(
 
 _DECLDEF_HEADER_SUFFIXES = frozenset({".h", ".hpp", ".hh", ".hxx"})
 
-_DECLDEF_IMPL_SUFFIXES = frozenset({".m", ".mm", ".cpp", ".cc", ".cxx", ".c"})
+_DECLDEF_IMPL_SUFFIXES = frozenset({".m", ".mm", ".cpp", ".cc", ".cxx", ".c", ".ino"})
 
 def _cpp_source_key(source_file: str | Path, root: Path) -> str:
     """Portable source/proof identity; the permitted corpus is checked separately."""
