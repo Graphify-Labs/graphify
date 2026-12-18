@@ -33,6 +33,10 @@ EXIT_NOT_FOUND = 4
 # Relations that represent one symbol calling another. `method` is a
 # class->member containment relation, not a call, so it is excluded here.
 CALL_RELATIONS = frozenset({"calls", "indirect_call"})
+# Bound for the member expansion in cmd_tests: outer type -> nested type ->
+# its methods is 2 edges; 8 leaves generous headroom without walking a
+# pathological graph forever.
+_MEMBER_EXPANSION_DEPTH = 8
 IMPORT_RELATIONS = frozenset({"imports", "imports_from"})
 
 TERSE_COMMANDS = frozenset(
@@ -760,6 +764,33 @@ def cmd_tests(graph: TerseGraph, name: str, out, err) -> int:
     if isinstance(node, int):
         return node
     target_ids = {str(node["id"])}
+    # Tests exercise a type through its members far more often than through
+    # the type node itself: a Kotlin test in the same package calls
+    # `SelectionReport.render(...)`, and that calls edge targets the
+    # `.render()` member node, not `SelectionReport` — so a class with a
+    # thorough test suite reported "no tests found". Expand the target set
+    # with the members hung off this node (`method` edges, plus `contains`
+    # where a language emits membership that way) so member calls count.
+    # The expansion walks member edges transitively (bounded): a method of
+    # a nested class hangs two or more edges away, and a one-level walk
+    # silently dropped its tests. It never starts from a file node: a file
+    # `contains` every symbol it declares, so expanding one would report
+    # tests of unrelated symbols as exercising the file.
+    from graphify.build import _is_file_node_label
+
+    if not _is_file_node_label(node.get("label"), node.get("source_file")):
+        frontier = {str(node["id"])}
+        for _ in range(_MEMBER_EXPANSION_DEPTH):
+            nxt = {
+                graph.edge_tgt(e)
+                for e in graph.links
+                if graph.edge_src(e) in frontier
+                and e.get("relation") in ("method", "contains")
+            } - target_ids
+            if not nxt:
+                break
+            target_ids |= nxt
+            frontier = nxt
     rows: list[tuple[str, int | None, str]] = []
     seen: set[tuple[str, int | None, str]] = set()
     for e in graph.links:
