@@ -137,3 +137,37 @@ def test_enum_constant_method_and_chained_calls_resolve_across_files(tmp_path: P
     assert (".missing()", ".log()") not in calls
     assert (".chained()", ".builder()") in calls
     assert (".chained()", ".build()") in calls
+
+
+def test_package_qualified_enum_constant_calls_resolve(tmp_path: Path) -> None:
+    pkg_dir = tmp_path / "pkg"
+    pkg_dir.mkdir()
+    status = pkg_dir / "Status.java"
+    status.write_text(
+        "package pkg;\n"
+        "public enum Status {\n"
+        "    OK, ERR;\n"
+        "    public void log() {}\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    caller = tmp_path / "Main.java"
+    caller.write_text(
+        "public class Main {\n"
+        "    public void valid() { pkg.Status.OK.log(); }\n"
+        "    public void badConst() { pkg.Status.NOPE.log(); }\n"
+        "    public void badPkg() { nope.Status.OK.log(); }\n"
+        "}\n",
+        encoding="utf-8",
+    )
+
+    result = extract([status, caller], root=tmp_path, cache_root=tmp_path, parallel=False)
+    labels = {n["id"]: n["label"] for n in result["nodes"]}
+    calls = {
+        (labels.get(e["source"]), labels.get(e["target"]))
+        for e in result["edges"]
+        if e.get("relation") == "calls"
+    }
+    assert (".valid()", ".log()") in calls
+    assert (".badConst()", ".log()") not in calls
+    assert (".badPkg()", ".log()") not in calls
