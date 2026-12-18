@@ -2401,6 +2401,9 @@ def _same_graph(left: dict, right: dict) -> bool:
     a, b = dict(left), dict(right)
     for graph in (a, b):
         graph.pop("built_at_commit", None)
+        # Legacy graphs omitted empty hyperedges. Keep required collections
+        # and explicit non-list values distinct from an empty list.
+        graph.setdefault("hyperedges", [])
         graph["directed"] = bool(graph.get("directed", False))
     # Reuse each record's sort key for equality. Comparing one collection at
     # a time avoids serializing both entire graphs again after sorting.

@@ -24,3 +24,13 @@ def test_graph_comparison_keeps_metadata_and_nested_order():
     assert not _same_graph({"directed": True}, {})
     assert not _same_graph({"labels": [1, 2]}, {"labels": [2, 1]})
     assert not _same_graph({"edges": [{"path": [1, 2]}]}, {"edges": [{"path": [2, 1]}]})
+
+
+def test_legacy_graph_without_hyperedges_matches_empty_collection():
+    legacy = {"nodes": [], "edges": []}
+    current = dict(legacy, hyperedges=[])
+    assert _same_graph(legacy, current)
+    assert _same_graph(current, legacy)
+    assert not _same_graph(legacy, dict(legacy, hyperedges=[{"nodes": ["a", "b"]}]))
+    assert not _same_graph(legacy, dict(legacy, hyperedges=None))
+    assert "hyperedges" not in legacy
