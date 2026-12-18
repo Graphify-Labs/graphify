@@ -14997,15 +14997,16 @@ def _extract_generic(
                             if ts_destructured_method:
                                 rc_entry["_ts_destructured_method"] = True
                         if python_receiver_shadowed is not None and is_member_call:
-                            rc_entry["_python_receiver_shadowed"] = python_receiver_shadowed(
-                                node, member_receiver or ""
-                            )
                             if python_dotted_receiver and not member_receiver:
                                 # The chain's root name (`pkg`) is the binding
                                 # the import made; it must not be rebound.
                                 rc_entry["_python_dotted_receiver"] = python_dotted_receiver
                                 rc_entry["_python_receiver_shadowed"] = python_receiver_shadowed(
                                     node, python_dotted_receiver.split(".", 1)[0], package_root=True
+                                )
+                            else:
+                                rc_entry["_python_receiver_shadowed"] = python_receiver_shadowed(
+                                    node, member_receiver or ""
                                 )
                         # Python `self.X.m()`: stamp X's class when the
                         # enclosing class bound it to exactly one (#2860).

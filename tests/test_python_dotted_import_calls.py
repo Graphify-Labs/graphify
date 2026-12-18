@@ -19,7 +19,12 @@ PACKAGE = {
     "pkg/other.py": "def f():\n    return 2\n",
     "x/__init__.py": "",
     "x/y.py": "def f():\n    return 3\n",
+    "z.py": "def g():\n    return 4\n",
 }
+
+# Appended to every fail-closed caller: an imported module's member call that
+# must still resolve, so an empty result cannot pass for a correct refusal.
+CONTROL = "\n\nimport z\n\n\ndef ctrl():\n    return z.g()\n"
 
 
 def _calls(tmp_path: Path, caller: str) -> set[tuple[str, str]]:
@@ -91,5 +96,6 @@ def test_two_dotted_imports_of_one_package_both_resolve_6161(tmp_path: Path) -> 
     ],
 )
 def test_dotted_call_fails_closed_without_a_clean_binding_6161(tmp_path: Path, caller: str) -> None:
-    calls = _calls(tmp_path, caller)
+    calls = _calls(tmp_path, caller + CONTROL)
+    assert ("c_ctrl", "z_g") in calls, "positive control: module member calls still resolve"
     assert not any(src == "c_h" and tgt.startswith(("pkg_", "x_")) for src, tgt in calls), calls
