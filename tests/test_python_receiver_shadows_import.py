@@ -42,13 +42,46 @@ CONFIG = "def get(key):\n    return key\n"
     ],
 )
 def test_rebound_receiver_does_not_resolve_into_the_module_6163(tmp_path: Path, body: str) -> None:
-    # `real()` in the same file uses the module itself: its edge proves the
-    # module arm ran on this file, so the missing edge from `load` is the guard
-    # at work rather than a call that was never extracted.
-    control = "\n\ndef real():\n    return config.get('x')\n"
-    calls = _calls(tmp_path, {"config.py": CONFIG, "app.py": "import config\n\n" + body + control})
+    # The twin renames only the binding (`config` -> `other`), leaving the call
+    # on the module. Its callers resolve, which proves this very function is
+    # extracted and would link if unshadowed; the same callers must not link
+    # once the binding shadows the module.
+    twin = body.replace("config", "other").replace("other.get", "config.get")
+    (tmp_path / "twin").mkdir()
+    twin_calls = _calls(tmp_path / "twin", {"config.py": CONFIG, "app.py": "import config\n\n" + twin})
+    callers = {src for src, tgt in twin_calls if tgt == "config_get"}
+    assert callers, "positive control: the unshadowed twin resolves to the module"
+    calls = _calls(tmp_path, {"config.py": CONFIG, "app.py": "import config\n\n" + body})
+    assert not {src for src, tgt in calls if tgt == "config_get"} & callers, calls
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        pytest.param("def load(items):\n    names = [config for config in items]\n"
+                     "    return config.get('x')\n", id="list-comprehension"),
+        pytest.param("def load(items):\n    any(config for config in items)\n"
+                     "    return config.get('x')\n", id="generator-expression"),
+        pytest.param("def load(items):\n    keys = {config: 1 for config in items}\n"
+                     "    return config.get('x')\n", id="dict-comprehension"),
+    ],
+)
+def test_comprehension_target_does_not_hide_a_later_module_call_6163(tmp_path: Path, body: str) -> None:
+    # A comprehension binds its target in its own scope: after it, `config` is
+    # the module again.
+    calls = _calls(tmp_path, {"config.py": CONFIG, "app.py": "import config\n\n" + body})
+    assert ("app_load", "config_get") in calls
+
+
+def test_call_inside_a_comprehension_on_its_target_does_not_resolve_6163(tmp_path: Path) -> None:
+    calls = _calls(tmp_path, {
+        "config.py": CONFIG,
+        "app.py": "import config\n\n\ndef load(items):\n"
+                  "    return [config.get('x') for config in items]\n\n\n"
+                  "def real():\n    return config.get('x')\n",
+    })
     assert ("app_real", "config_get") in calls, "positive control: the module call resolves"
-    assert not any(tgt == "config_get" and src != "app_real" for src, tgt in calls), calls
+    assert ("app_load", "config_get") not in calls
 
 
 def test_module_receiver_still_resolves_6163(tmp_path: Path) -> None:

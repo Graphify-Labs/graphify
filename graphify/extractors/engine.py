@@ -3882,6 +3882,43 @@ def _lexical_call_target(
         cls = method_owner.get(outer, outer) if outer else None
     return label_to_nid.get(callee)
 
+_PYTHON_COMPREHENSIONS = (
+    "list_comprehension", "set_comprehension", "dictionary_comprehension", "generator_expression",
+)
+
+
+def _python_receiver_bound_locally(call, name: str, source: bytes, cache: dict) -> bool:
+    """Is ``name`` at ``call`` bound by the enclosing function, or by a
+    comprehension the call sits inside?
+
+    A comprehension binds its targets in its own scope, so `[c for c in xs]`
+    hides `c` only inside the brackets: a later `c.get()` in the function still
+    names whatever `c` is outside (#6163). The function's own locals are taken
+    without comprehension targets for the same reason, and cached per function.
+    """
+    node = call
+    while (parent := node.parent) is not None:
+        if parent.type in _PYTHON_COMPREHENSIONS:
+            for clause in parent.children:
+                if clause.type == "for_in_clause":
+                    names: set[str] = set()
+                    _python_collect_assignment_targets(
+                        clause.child_by_field_name("left"), source, names
+                    )
+                    if name in names:
+                        return True
+        elif parent.type == "function_definition":
+            if parent.id not in cache:
+                cache[parent.id] = frozenset(
+                    _python_local_bound_names(parent, source, comprehension_targets=False)
+                )
+            return name in cache[parent.id]
+        elif parent.type == "class_definition":
+            return False
+        node = parent
+    return False
+
+
 def _python_local_bound_names(
     func_def_node, source: bytes, *, comprehension_targets: bool = True
 ) -> set[str]:
@@ -9819,6 +9856,8 @@ def _extract_generic(
         _python_param_shadow_checker(source)
         if config.ts_module == "tree_sitter_python" else None
     )
+    # Function node id -> its locals without comprehension targets (#6163).
+    python_receiver_locals: dict[int, frozenset[str]] = {}
     python_module_instances = (
         _python_module_instance_types(root, source)
         if config.ts_module == "tree_sitter_python" else {}
@@ -14963,8 +15002,11 @@ def _extract_generic(
                             rc_entry["_python_receiver_shadowed"] = python_receiver_shadowed(
                                 node, member_receiver or ""
                             )
-                            if member_receiver and member_receiver in (
-                                local_bound_names.get(caller_nid, frozenset()) | extra_locals
+                            if member_receiver and (
+                                member_receiver in extra_locals
+                                or _python_receiver_bound_locally(
+                                    node, member_receiver, source, python_receiver_locals
+                                )
                             ):
                                 # A parameter or local of the calling function (or
                                 # one it closes over): a value, never the module or
