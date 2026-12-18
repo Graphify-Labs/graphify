@@ -1001,6 +1001,13 @@ def extract_go(path: Path) -> dict:
                         member_receiver_type = scope_types.get(receiver_name)
                         if receiver_name not in scope_types and receiver_name in local_type_names:
                             member_receiver_type = receiver_name
+                    elif operand is not None and operand.type == "composite_literal":
+                        lit_type = _go_single_type_name(
+                            operand.child_by_field_name("type"), source
+                        )
+                        if lit_type:
+                            member_receiver = lit_type
+                            member_receiver_type = lit_type
                     elif operand is not None and operand.type == "parenthesized_expression":
                         expression = operand
                         while (expression.type == "parenthesized_expression"
@@ -1013,6 +1020,16 @@ def extract_go(path: Path) -> dict:
                             if name in local_type_names and name not in scope_types:
                                 member_receiver = name
                                 member_receiver_type = name
+                        elif (expression.type == "unary_expression"
+                                and _read_text(expression, source).startswith("&")):
+                            inner = expression.child_by_field_name("operand")
+                            if inner is not None and inner.type == "composite_literal":
+                                lit_type = _go_single_type_name(
+                                    inner.child_by_field_name("type"), source
+                                )
+                                if lit_type:
+                                    member_receiver = lit_type
+                                    member_receiver_type = lit_type
                     elif operand is not None and operand.type == "selector_expression":
                         # `s.logger.Log()` names the receiver by the field only when `s` is
                         # this method's own receiver; any other head could be a package or
