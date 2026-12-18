@@ -247,6 +247,74 @@ def test_check_update_does_not_clear_flag(tmp_path):
     assert flag.exists()
 
 
+def test_check_update_with_no_manifest_reports_no_graph(tmp_path, capsys):
+    """Without a manifest at all, check_update says there is no graph yet
+    instead of staying silent, so that reads differently from a real clean
+    check (#1765)."""
+    from graphify.watch import check_update
+    assert check_update(tmp_path) is True
+    out = capsys.readouterr().out
+    assert "No existing graph" in out
+
+
+def test_check_update_walks_corpus_and_reports_new_file_absent_from_manifest(tmp_path, capsys):
+    """A file created after the last extract has no manifest row, so a
+    manifest only comparison would miss it entirely; check_update must walk
+    the corpus itself and catch it even with no watcher running (#1765)."""
+    from graphify.detect import detect, save_manifest
+    from graphify.watch import check_update
+
+    tracked = tmp_path / "a.py"
+    tracked.write_text("def a():\n    return 1\n", encoding="utf-8")
+    manifest_path = tmp_path / "graphify-out" / "manifest.json"
+    full = detect(tmp_path)
+    save_manifest(full["files"], manifest_path, root=tmp_path, kind="ast")
+
+    # Created after the manifest was written; never had a manifest row.
+    (tmp_path / "b.py").write_text("def b():\n    return 2\n", encoding="utf-8")
+
+    assert check_update(tmp_path) is True
+    out = capsys.readouterr().out
+    assert "1 new or changed" in out
+    assert "graphify update" in out
+
+
+def test_check_update_reports_up_to_date_when_manifest_matches_corpus(tmp_path, capsys):
+    """A clean check prints an explicit up to date status, distinguishing
+    it from a run that could not check at all (#1765)."""
+    from graphify.detect import detect, save_manifest
+    from graphify.watch import check_update
+
+    tracked = tmp_path / "a.py"
+    tracked.write_text("def a():\n    return 1\n", encoding="utf-8")
+    manifest_path = tmp_path / "graphify-out" / "manifest.json"
+    full = detect(tmp_path)
+    save_manifest(full["files"], manifest_path, root=tmp_path, kind="ast")
+
+    assert check_update(tmp_path) is True
+    out = capsys.readouterr().out
+    assert "Up to date" in out
+
+
+def test_check_update_reports_deleted_file(tmp_path, capsys):
+    """A file removed since the last extract is reported as a deletion,
+    not silently ignored (#1765)."""
+    from graphify.detect import detect, save_manifest
+    from graphify.watch import check_update
+
+    tracked = tmp_path / "a.py"
+    tracked.write_text("def a():\n    return 1\n", encoding="utf-8")
+    manifest_path = tmp_path / "graphify-out" / "manifest.json"
+    full = detect(tmp_path)
+    save_manifest(full["files"], manifest_path, root=tmp_path, kind="ast")
+
+    tracked.unlink()
+
+    assert check_update(tmp_path) is True
+    out = capsys.readouterr().out
+    assert "1 deleted" in out
+
+
 @pytest.mark.parametrize(
     ("no_cluster", "change_topology"),
     [(True, False), (False, False), (False, True)],
