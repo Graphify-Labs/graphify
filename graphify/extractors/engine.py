@@ -4155,7 +4155,10 @@ def _python_receiver_shadow_checker(root, source: bytes, *, module_bindings=None
         scopes[key] = (bound, plain_imports, unsafe)
         return scopes[key]
 
-    def is_shadowed(call, receiver: str) -> bool:
+    def is_shadowed(call, receiver: str, *, package_root: bool = False) -> bool:
+        # `package_root`: the receiver is the root of a dotted module path
+        # (`pkg` in `pkg.sub.f()`). `import pkg.a` and `import pkg.b` both bind
+        # `pkg` to the same package, so repeated plain imports are fine (#6161).
         node = call
         found_module = False
         while node is not None:
@@ -4167,6 +4170,9 @@ def _python_receiver_shadow_checker(root, source: bytes, *, module_bindings=None
                     found_module = True
                     if module_bindings is not None:
                         if receiver not in module_bindings or plain_imports.get(receiver):
+                            return True
+                    elif package_root:
+                        if not plain_imports.get(receiver):
                             return True
                     elif plain_imports.get(receiver) != 1:
                         return True
@@ -4337,6 +4343,25 @@ def _python_property_reads(
                     **typed,
                 })
     return out
+
+
+def _python_dotted_name(node, source: bytes) -> str | None:
+    """``a.b.c`` when ``node`` is an attribute chain of plain names, else None.
+
+    A call, subscript or any other expression anywhere in the chain gives None:
+    only a spelled-out module path can name an imported module (#6161).
+    """
+    parts: list[str] = []
+    while node is not None and node.type == "attribute":
+        attr = node.child_by_field_name("attribute")
+        if attr is None or attr.type != "identifier":
+            return None
+        parts.append(_read_text(attr, source))
+        node = node.child_by_field_name("object")
+    if node is None or node.type != "identifier":
+        return None
+    parts.append(_read_text(node, source))
+    return ".".join(reversed(parts))
 
 
 def _python_self_attr(node, source: bytes) -> str | None:
@@ -13903,6 +13928,8 @@ def _extract_generic(
             is_scoped_call: bool = False
             swift_receiver: str | None = None
             member_receiver: str | None = None
+            # Python `pkg.mod.f()`: the dotted module path the receiver spells.
+            python_dotted_receiver: str | None = None
             # Python `Cls().m()`: the class its constructor receiver names.
             python_ctor_receiver: str | None = None
             python_ctor_module = ""
@@ -14507,6 +14534,16 @@ def _extract_generic(
                             elif (
                                 config.ts_module == "tree_sitter_python"
                                 and obj is not None
+                                and obj.type == "attribute"
+                            ):
+                                # `pkg.mod.f()` after `import pkg.mod`: keep the
+                                # dotted path for the module arm (#6161). Only a
+                                # chain of plain names qualifies; `receiver`
+                                # stays unset, as for any other non-name object.
+                                python_dotted_receiver = _python_dotted_name(obj, source)
+                            elif (
+                                config.ts_module == "tree_sitter_python"
+                                and obj is not None
                                 and obj.type == "call"
                             ):
                                 # ``super().method()`` has a call node as its
@@ -14960,9 +14997,17 @@ def _extract_generic(
                             if ts_destructured_method:
                                 rc_entry["_ts_destructured_method"] = True
                         if python_receiver_shadowed is not None and is_member_call:
-                            rc_entry["_python_receiver_shadowed"] = python_receiver_shadowed(
-                                node, member_receiver or ""
-                            )
+                            if python_dotted_receiver and not member_receiver:
+                                # The chain's root name (`pkg`) is the binding
+                                # the import made; it must not be rebound.
+                                rc_entry["_python_dotted_receiver"] = python_dotted_receiver
+                                rc_entry["_python_receiver_shadowed"] = python_receiver_shadowed(
+                                    node, python_dotted_receiver.split(".", 1)[0], package_root=True
+                                )
+                            else:
+                                rc_entry["_python_receiver_shadowed"] = python_receiver_shadowed(
+                                    node, member_receiver or ""
+                                )
                         # Python `self.X.m()`: stamp X's class when the
                         # enclosing class bound it to exactly one (#2860).
                         if config.ts_module == "tree_sitter_python" and is_member_call:
