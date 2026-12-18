@@ -3393,6 +3393,17 @@ def _merge_into(merged: dict, result: dict) -> None:
         )
 
 
+class LLMConfigError(ValueError):
+    """The LLM backend is not configured, so no request was sent (#6170).
+
+    Raised by :func:`_call_llm` for an unknown backend, a missing API key, or a
+    missing required endpoint. Retrying cannot fix any of these, so retry
+    layers re-raise it at once instead of treating it like a bad reply. It
+    subclasses ``ValueError`` so existing ``except ValueError`` callers are
+    unaffected.
+    """
+
+
 def _call_llm(
     prompt: str,
     *,
@@ -3418,7 +3429,7 @@ def _call_llm(
     `ImportError` (F-038). Adding the function here re-enables it.
     """
     if backend not in BACKENDS:
-        raise ValueError(f"Unknown backend {backend!r}")
+        raise LLMConfigError(f"Unknown backend {backend!r}")
     ollama_seed = _resolve_ollama_seed() if backend == "ollama" else None
     cfg = BACKENDS[backend]
     key = _get_backend_api_key(backend)
@@ -3427,7 +3438,7 @@ def _call_llm(
         _validate_ollama_base_url(ollama_url)
         key = "ollama"
     if not key and backend not in ("bedrock", "claude-cli"):
-        raise ValueError(
+        raise LLMConfigError(
             f"No API key for backend '{backend}'. Set {_format_backend_env_keys(backend)}."
         )
     mdl = model or _default_model_for_backend(backend)
@@ -3535,7 +3546,7 @@ def _call_llm(
     if backend == "azure":
         endpoint = os.environ.get("AZURE_OPENAI_ENDPOINT", "").strip()
         if not endpoint:
-            raise ValueError(
+            raise LLMConfigError(
                 "Azure OpenAI backend requires AZURE_OPENAI_ENDPOINT to be set."
             )
         azure_client = _azure_client(key, endpoint)
@@ -3976,6 +3987,10 @@ def _label_batch_with_retry(
     try:
         text = _call_llm(prompt, **call_kwargs)
         parsed = _parse_label_response(text, batch_cids)
+    except LLMConfigError:
+        # Missing key / unknown backend: no request was sent and a smaller
+        # batch cannot fix it, so never split-retry it as a parse failure (#6170).
+        raise
     except (json.JSONDecodeError, ValueError) as exc:
         # Parse failure. If we can still split, retry each half on a smaller
         # prompt (smaller output → less likely to truncate/mangle). At the base
@@ -4013,6 +4028,8 @@ def _label_batch_with_retry(
                 backend=backend, model=model, depth=depth + 1, max_depth=max_depth,
                 usage_out=usage_out,
             )
+        except LLMConfigError:
+            raise
         except (json.JSONDecodeError, ValueError) as exc:
             failure = failure or exc
     # Nothing named at all: re-raise, so the caller still skips the batch.
@@ -4050,7 +4067,8 @@ def label_communities(
     to stderr and skipped — the surviving batches still contribute labels.
 
     Raises on the first batch's backend/parse failure if it leaves *no* labels
-    written. Callers that want graceful degradation should use
+    written. Raises :class:`LLMConfigError` (missing key, unknown backend) as
+    soon as it is seen, without trying the remaining batches. Callers that want graceful degradation should use
     :func:`generate_community_labels`.
     """
     labels = _placeholder_community_labels(communities)
@@ -4086,6 +4104,10 @@ def label_communities(
                 **batch_kwargs,
             )
             return batch_idx, parsed, None, batch_usage
+        except LLMConfigError:
+            # Every other batch would fail the same way: stop here with one
+            # clear error instead of one failure line per batch (#6170).
+            raise
         except Exception as exc:  # noqa: BLE001 - reported per-batch; surfaced below
             return batch_idx, None, exc, batch_usage
 
