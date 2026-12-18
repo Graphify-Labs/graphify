@@ -4491,7 +4491,7 @@ def _augment_symbol_resolution_edges(
     resolution_context_nodes: list[dict] | None = None,
     raw_calls: list[dict] | None = None,
     ts_callable_scopes: dict[Path, _TsCallableScopeFacts] | None = None,
-) -> None:
+) -> dict[Path, set[str]]:
     facts = _SymbolResolutionFacts()
     _collect_js_symbol_resolution_facts(
         paths, facts, ts_callable_scopes=ts_callable_scopes, raw_calls=raw_calls,
@@ -4503,25 +4503,6 @@ def _augment_symbol_resolution_edges(
         ambiguous_python_modules=ambiguous_python_modules,
         raw_calls=raw_calls,
     )
-    if facts.python_external_names:
-        # Annotation stubs are shared by name. Drop only the importing file's
-        # reference before the unique-stub pass can bind it by label (#6158).
-        stub_labels = {
-            n["id"]: n["label"] for n in nodes
-            if n.get("id") and n.get("label") and not n.get("source_file")
-        }
-        edges[:] = [
-            edge for edge in edges
-            if not (
-                edge.get("relation") == "references"
-                and edge.get("context") in {"parameter_type", "return_type", "generic_arg"}
-                and edge.get("target") in stub_labels
-                and edge.get("source_file")
-                and stub_labels[edge["target"]] in facts.python_external_names.get(
-                    _resolve_cached(edge["source_file"]), ()
-                )
-            )
-        ]
     if resolution_context_nodes:
         _apply_symbol_resolution_facts(
             paths, nodes, edges, root, facts,
@@ -4532,6 +4513,8 @@ def _augment_symbol_resolution_edges(
         _apply_symbol_resolution_facts(paths, nodes, edges, root, facts, raw_calls=raw_calls)
     else:
         _apply_symbol_resolution_facts(paths, nodes, edges, root, facts)
+    return facts.python_external_names
+
 
 def _resolve_cross_file_imports(
     per_file: list[dict],

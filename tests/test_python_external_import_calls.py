@@ -190,15 +190,15 @@ def test_function_local_import_is_not_a_package_reexport(tmp_path: Path) -> None
 
 
 @pytest.mark.parametrize(
-    ("declaration", "expected"),
+    ("declaration", "target"),
     [
-        ("from fastapi import Request", set()),
-        ("from fastapi import Incoming as Request", set()),
-        ("from models import Request", {"parameter_type", "generic_arg"}),
-        ("", {"parameter_type", "generic_arg"}),
+        ("from fastapi import Request", ""),
+        ("from fastapi import Incoming as Request", ""),
+        ("from models import Request", "models.py"),
+        ("", "models.py"),
     ],
 )
-def test_annotation_respects_import(tmp_path: Path, declaration: str, expected: set[str]) -> None:
+def test_annotation_respects_import(tmp_path: Path, declaration: str, target: str) -> None:
     app = _write(
         tmp_path, "app.py",
         f"{declaration}\ndef handler(req: Request) -> list[Request]: pass\n",
@@ -207,8 +207,13 @@ def test_annotation_respects_import(tmp_path: Path, declaration: str, expected: 
     local = _write(tmp_path, "local.py", "from models import Request\ndef make() -> Request: pass\n")
     for _ in range(2):  # Cold and warm AST cache.
         result = extract([app, models, local], root=tmp_path, parallel=False, cache_root=tmp_path / "out")
+        files = {node["id"]: Path(node["source_file"]).name for node in result["nodes"]}
         refs = {
-            (edge["source"], edge["context"]) for edge in result["edges"]
-            if edge["relation"] == "references" and edge["target"] == "models_request"
+            (edge["source"], edge["context"], files[edge["target"]]) for edge in result["edges"]
+            if edge["relation"] == "references"
         }
-        assert refs == {("local_make", "return_type")} | {("app_handler", ctx) for ctx in expected}
+        assert refs == {
+            ("app_handler", "parameter_type", target),
+            ("app_handler", "generic_arg", target),
+            ("local_make", "return_type", "models.py"),
+        }
