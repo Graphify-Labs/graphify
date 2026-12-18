@@ -3912,12 +3912,20 @@ def _build_server(graph_path: str):
         return _import_cycles_text(G, arguments)
 
     def _tool_list_prs(arguments: dict) -> str:
-        from graphify.prs import fetch_prs, fetch_worktrees, format_prs_text, _detect_default_branch
-        repo = arguments.get("repo") or None
+        from graphify.prs import (
+            fetch_prs, fetch_worktrees, format_prs_text,
+            _detect_default_branch, validate_base, validate_repo,
+        )
+        repo, err = validate_repo(arguments.get("repo"))
+        if err is not None:
+            return err
+        base_arg, err = validate_base(arguments.get("base"))
+        if err is not None:
+            return err
         # When the MCP server is started outside the graph's repo, gh must be
         # pointed at that repo via cwd (or --repo). See #5535.
         gh_cwd = None if repo else _graph_root()
-        base = arguments.get("base") or _detect_default_branch(repo, cwd=gh_cwd)
+        base = base_arg or _detect_default_branch(repo, cwd=gh_cwd)
         try:
             prs = fetch_prs(repo=repo, base=base, cwd=gh_cwd)
         except RuntimeError as e:
@@ -3928,7 +3936,7 @@ def _build_server(graph_path: str):
         return format_prs_text(prs, base)
 
     def _tool_get_pr_impact(arguments: dict) -> str:
-        from graphify.prs import fetch_pr_files, compute_pr_impact, _gh, _parse_ci
+        from graphify.prs import fetch_pr_files, compute_pr_impact, _gh, _parse_ci, validate_repo
         raw_pr = arguments.get("pr_number")
         if raw_pr is None or isinstance(raw_pr, bool):
             return "error: pr_number must be a positive integer"
@@ -3938,7 +3946,9 @@ def _build_server(graph_path: str):
             return "error: pr_number must be a positive integer"
         if number < 1:
             return "error: pr_number must be a positive integer"
-        repo = arguments.get("repo") or None
+        repo, err = validate_repo(arguments.get("repo"))
+        if err is not None:
+            return err
         gh_cwd = None if repo else _graph_root()
         # Use gh pr view directly — works for any base branch, not just the default
         view_args = ["pr", "view", str(number), "--json",
@@ -3968,10 +3978,18 @@ def _build_server(graph_path: str):
 
     def _tool_triage_prs(arguments: dict) -> str:
         from concurrent.futures import ThreadPoolExecutor, as_completed
-        from graphify.prs import fetch_prs, fetch_worktrees, fetch_pr_files, compute_pr_impact, _STATUS_ORDER, _detect_default_branch
-        repo = arguments.get("repo") or None
+        from graphify.prs import (
+            fetch_prs, fetch_worktrees, fetch_pr_files, compute_pr_impact,
+            _STATUS_ORDER, _detect_default_branch, validate_base, validate_repo,
+        )
+        repo, err = validate_repo(arguments.get("repo"))
+        if err is not None:
+            return err
+        base_arg, err = validate_base(arguments.get("base"))
+        if err is not None:
+            return err
         gh_cwd = None if repo else _graph_root()
-        base = arguments.get("base") or _detect_default_branch(repo, cwd=gh_cwd)
+        base = base_arg or _detect_default_branch(repo, cwd=gh_cwd)
         try:
             prs = fetch_prs(repo=repo, base=base, cwd=gh_cwd)
         except RuntimeError as e:
