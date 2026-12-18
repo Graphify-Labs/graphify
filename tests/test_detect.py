@@ -3453,6 +3453,656 @@ def test_convert_office_file_does_not_rewrite_existing_sidecar(tmp_path, monkeyp
     assert second.stat().st_mtime_ns == mtime_before
 
 
+def _minimal_ipynb(cells, metadata=None):
+    import json
+    nb = {"cells": cells, "nbformat": 4, "nbformat_minor": 5}
+    if metadata is not None:
+        nb["metadata"] = metadata
+    return json.dumps(nb)
+
+
+def test_classify_ipynb():
+    assert classify_file(Path("analysis.ipynb")) == FileType.DOCUMENT
+
+
+def test_ipynb_has_independent_size_limit(tmp_path, monkeypatch):
+    from graphify import detect as detector
+    source = tmp_path / "large.ipynb"
+    source.write_text('{"cells":[{"cell_type":"markdown","source":"Title"}]}')
+    stat = Path.stat
+    size = 51 * 1024 * 1024
+
+    def sized(path, *args, **kwargs):
+        result = stat(path, *args, **kwargs)
+        if path != source:
+            return result
+        import os
+        fields = list(result)
+        fields[6] = size
+        return os.stat_result(fields)
+
+    monkeypatch.setattr(Path, "stat", sized)
+    assert "Title" in detector.ipynb_to_markdown(source)
+    size = detector._NOTEBOOK_MAX_RAW_BYTES + 1
+    assert detector.ipynb_to_markdown(source) is None
+
+
+def test_ipynb_to_markdown_mixed_cells(tmp_path):
+    nb_path = tmp_path / "nb.ipynb"
+    nb_path.write_text(
+        _minimal_ipynb(
+            [
+                {"cell_type": "markdown", "source": "# Title\n\nIntro text."},
+                {"cell_type": "raw", "source": "literal cell"},
+                {
+                    "cell_type": "code",
+                    "source": "import pandas as pd\nprint('hi')",
+                    "outputs": [{"output_type": "stream", "text": "hi\n"}],
+                },
+                {"cell_type": "markdown", "source": "## Section"},
+            ],
+            metadata={"language_info": {"name": "python"}},
+        ),
+        encoding="utf-8",
+    )
+    md = detect_mod.ipynb_to_markdown(nb_path)
+    assert "# Title" in md
+    assert "```python\nimport pandas as pd" in md
+    assert "hi\n" not in md  # outputs stripped
+    assert "## Section" in md
+    assert md.index("# Title") < md.index("```text\nliteral cell") < md.index("```python") < md.index("## Section")
+
+
+def test_ipynb_to_markdown_uses_non_python_kernel_language(tmp_path):
+    """Notebooks are not Python-only: the fence must name the kernel language."""
+    nb_path = tmp_path / "survey.ipynb"
+    nb_path.write_text(
+        _minimal_ipynb(
+            [{"cell_type": "code", "source": "summary(df)"}],
+            metadata={"kernelspec": {"language": "R"}},
+        ),
+        encoding="utf-8",
+    )
+    assert "```R\nsummary(df)" in detect_mod.ipynb_to_markdown(nb_path)
+
+
+def test_ipynb_to_markdown_falls_back_to_generic_fence(tmp_path):
+    """A notebook with no language metadata still fences its code cells."""
+    nb_path = tmp_path / "bare.ipynb"
+    nb_path.write_text(
+        _minimal_ipynb([{"cell_type": "code", "source": "x = 1"}]),
+        encoding="utf-8",
+    )
+    assert "```code\nx = 1" in detect_mod.ipynb_to_markdown(nb_path)
+
+
+def test_ipynb_to_markdown_null_language_metadata_falls_back_to_generic_fence(tmp_path):
+    """JSON null language_info/kernelspec must not abort conversion.
+
+    Jupyter / VS Code / Databricks often write ``"language_info": null`` (and
+    sometimes ``kernelspec`` or ``name``/``language`` too). ``dict.get`` does
+    not treat null as missing, so the old ``.get("name")`` raised and the
+    converter skipped the notebook as a failure.
+    """
+    nb_path = tmp_path / "null_meta.ipynb"
+    nb_path.write_text(
+        _minimal_ipynb(
+            [{"cell_type": "code", "source": "x = 1"}],
+            metadata={"language_info": None, "kernelspec": None},
+        ),
+        encoding="utf-8",
+    )
+    md = detect_mod.ipynb_to_markdown(nb_path)
+    assert md
+    assert "```code\nx = 1" in md
+
+    sidecar = detect_mod.convert_notebook_file(nb_path, tmp_path / "converted")
+    assert sidecar is not None
+    assert "```code\nx = 1" in sidecar.read_text(encoding="utf-8")
+
+    null_name = tmp_path / "null_name.ipynb"
+    null_name.write_text(
+        _minimal_ipynb(
+            [{"cell_type": "code", "source": "y = 2"}],
+            metadata={
+                "language_info": {"name": None},
+                "kernelspec": {"language": None},
+            },
+        ),
+        encoding="utf-8",
+    )
+    assert "```code\ny = 2" in detect_mod.ipynb_to_markdown(null_name)
+
+
+def test_ipynb_to_markdown_empty_or_whitespace_language_fences_as_code(tmp_path):
+    """Empty-string / whitespace-only language_info.name must not become the fence tag."""
+    empty_name = tmp_path / "empty_lang.ipynb"
+    empty_name.write_text(
+        _minimal_ipynb(
+            [{"cell_type": "code", "source": "x = 1"}],
+            metadata={"language_info": {"name": ""}},
+        ),
+        encoding="utf-8",
+    )
+    assert "```code\nx = 1" in detect_mod.ipynb_to_markdown(empty_name)
+
+    whitespace_name = tmp_path / "ws_lang.ipynb"
+    whitespace_name.write_text(
+        _minimal_ipynb(
+            [{"cell_type": "code", "source": "y = 2"}],
+            metadata={"language_info": {"name": "   \t"}},
+        ),
+        encoding="utf-8",
+    )
+    assert "```code\ny = 2" in detect_mod.ipynb_to_markdown(whitespace_name)
+
+
+def test_ipynb_to_markdown_sanitizes_injected_fence_language(tmp_path):
+    """Kernel language is interpolated into ```{lang}; reject fence-breaking values."""
+    injected = "python\n```\n# injected"
+    nb_path = tmp_path / "inject.ipynb"
+    nb_path.write_text(
+        _minimal_ipynb(
+            [{"cell_type": "code", "source": "x = 1"}],
+            metadata={"language_info": {"name": injected}},
+        ),
+        encoding="utf-8",
+    )
+    md = detect_mod.ipynb_to_markdown(nb_path)
+    assert injected not in md
+    assert "# injected" not in md
+    assert "```code\nx = 1" in md
+
+
+def test_ipynb_to_markdown_accepts_string_source(tmp_path):
+    """nbformat allows `source` as a plain string as well as a list of lines."""
+    import json
+
+    nb_path = tmp_path / "str.ipynb"
+    nb_path.write_text(
+        json.dumps({
+            "cells": [{"cell_type": "code", "source": "x = 1"}],
+            "metadata": {"language_info": {"name": "python"}},
+            "nbformat": 4,
+            "nbformat_minor": 5,
+        }),
+        encoding="utf-8",
+    )
+    assert "```python\nx = 1" in detect_mod.ipynb_to_markdown(nb_path)
+
+
+def test_ipynb_to_markdown_empty_notebook(tmp_path):
+    nb_path = tmp_path / "empty.ipynb"
+    nb_path.write_text(_minimal_ipynb([]), encoding="utf-8")
+    assert detect_mod.ipynb_to_markdown(nb_path) == ""
+
+
+def test_ipynb_to_markdown_malformed_json(tmp_path):
+    nb_path = tmp_path / "bad.ipynb"
+    nb_path.write_text("{not valid json", encoding="utf-8")
+    assert detect_mod.ipynb_to_markdown(nb_path) is None
+    assert detect_mod.ipynb_to_markdown(tmp_path / "missing.ipynb") is None
+
+
+def test_ipynb_to_markdown_rejects_non_list_cells(tmp_path):
+    nb_path = tmp_path / "cells.ipynb"
+    nb_path.write_text('{"cells": "not-a-list", "nbformat": 4}', encoding="utf-8")
+    assert detect_mod.ipynb_to_markdown(nb_path) is None
+
+
+def test_ipynb_to_markdown_lengthens_fence_when_cell_contains_backticks(tmp_path):
+    """A ``` line inside a code cell must not close the sidecar fence early."""
+    nb_path = tmp_path / "fence.ipynb"
+    nb_path.write_text(
+        _minimal_ipynb(
+            [
+                {"cell_type": "code", "source": "x = 1"},
+                {"cell_type": "code", "source": 'print("""\n```\n""")'},
+            ],
+            metadata={"language_info": {"name": "python"}},
+        ),
+        encoding="utf-8",
+    )
+    md = detect_mod.ipynb_to_markdown(nb_path)
+    assert "```python\nx = 1\n```" in md
+    assert "````python\nprint(\"\"\"\n```\n\"\"\")\n````" in md
+
+
+def test_crlf_notebook_sidecar_does_not_churn(tmp_path):
+    source = tmp_path / "report.ipynb"
+    source.write_text(_minimal_ipynb([{"cell_type": "markdown", "source": "one\r\ntwo"}]))
+    sidecar, = detect(tmp_path)["files"]["document"]
+    assert b"one\r\ntwo" in Path(sidecar).read_bytes()
+    os.utime(sidecar, (946684800, 946684800))
+    before = Path(sidecar).stat().st_mtime_ns
+    assert detect(tmp_path)["files"]["document"] == [sidecar]
+    assert Path(sidecar).stat().st_mtime_ns == before
+
+
+def test_legacy_notebook_null_input(tmp_path):
+    import json
+    source = tmp_path / "legacy.ipynb"
+    cells = [{"cell_type": "code", "input": None}, {"cell_type": "markdown", "source": "keep"}]
+    notebook = {"nbformat": 3, "worksheets": [{"cells": cells}]}
+    source.write_text(json.dumps(notebook))
+    assert detect_mod.ipynb_to_markdown(source) == "keep"
+    cells.pop()
+    source.write_text(json.dumps(notebook))
+    assert detect_mod.ipynb_to_markdown(source) == ""
+    del cells[0]["input"]
+    source.write_text(json.dumps(notebook))
+    assert detect_mod.ipynb_to_markdown(source) is None
+
+
+@pytest.mark.parametrize("failure", ["mkdir", "temporary", "fdopen", "write", "replace"])
+def test_notebook_output_failure_is_local(tmp_path, monkeypatch, failure):
+    import os
+    import tempfile
+
+    source = tmp_path / "report.ipynb"
+    other = tmp_path / "other.md"
+    other.write_text("# Keep")
+    source.write_text(_minimal_ipynb([{"cell_type": "markdown", "source": "before"}]))
+    prior = detect_mod.convert_notebook_file(source, tmp_path / "graphify-out" / "converted")
+    before = prior.read_bytes()
+    source.write_text(_minimal_ipynb([{"cell_type": "markdown", "source": "after"}]))
+
+    def fail(*args, **kwargs):
+        raise OSError("synthetic output failure")
+
+    mkdir, fdopen, replace, mkstemp = Path.mkdir, os.fdopen, os.replace, tempfile.mkstemp
+    if failure == "mkdir":
+        monkeypatch.setattr(Path, "mkdir", lambda p, *a, **kw:
+                            fail() if p == prior.parent else mkdir(p, *a, **kw))
+    elif failure == "temporary":
+        monkeypatch.setattr(tempfile, "mkstemp", lambda *a, **kw:
+                            fail() if kw.get("prefix") == ".notebook-" else mkstemp(*a, **kw))
+    elif failure in ("fdopen", "write"):
+        def open_output(fd, mode="r", **kwargs):
+            if mode == "w" and failure == "fdopen":
+                fail()
+            result = fdopen(fd, mode, **kwargs)
+            if mode == "w":
+                result.write = fail
+            return result
+        monkeypatch.setattr(os, "fdopen", open_output)
+    else:
+        monkeypatch.setattr(os, "replace", lambda src, dst:
+                            fail() if Path(dst).name == prior.name else replace(src, dst))
+    result = detect(tmp_path)
+    assert str(other) in result["files"]["document"]
+    assert str(source) + " [notebook conversion failed]" in result["skipped_sensitive"]
+    assert not result.get("retired_notebooks")
+    assert prior.read_bytes() == before
+    assert not list(prior.parent.glob(".notebook-*.tmp"))
+
+
+def test_mixed_and_legacy_notebook_cells(tmp_path):
+    import json
+    source = tmp_path / "report.ipynb"
+    extension = {"cell_type": "extension", "source": "not readable"}
+    source.write_text(_minimal_ipynb([extension, {"cell_type": "markdown", "source": "keep"}]))
+    assert detect_mod.ipynb_to_markdown(source) == "keep"
+    source.write_text(_minimal_ipynb([extension]))
+    assert detect_mod.ipynb_to_markdown(source) is None
+    source.write_text(json.dumps({"nbformat": 3, "worksheets": [
+        {"cells": [{"cell_type": "heading", "level": 2, "source": "Heading"}]},
+        {"cells": [{"cell_type": "code", "input": ["a = 1"], "outputs": ["secret"]}]},
+    ]}))
+    assert detect_mod.ipynb_to_markdown(source) == "## Heading\n\n```code\na = 1\n```"
+
+
+def test_raw_notebook_keeps_its_document_and_fences_literal_text(tmp_path):
+    source = tmp_path / "report.ipynb"
+    source.write_text(_minimal_ipynb([{"cell_type": "markdown", "source": "old"}]))
+    before = detect(tmp_path)["files"]["document"]
+    source.write_text(_minimal_ipynb([
+        {"cell_type": "raw", "source": ["# literal\n", "```\nend"]},
+    ]))
+    result = detect(tmp_path)
+    assert result["files"]["document"] == before
+    assert not result.get("retired_notebooks")
+    assert not result.get("empty_notebooks")
+    assert "````text\n# literal\n```\nend\n````" in Path(before[0]).read_text()
+
+
+def test_detect_does_not_index_empty_notebook_as_sidecar(tmp_path):
+    """Empty notebooks are valid. A broken cell must not retire a document."""
+    empty = tmp_path / "empty.ipynb"
+    empty.write_text(_minimal_ipynb([]), encoding="utf-8")
+    blank = tmp_path / "blank.ipynb"
+    blank.write_text(
+        _minimal_ipynb(
+            [
+                {"cell_type": "markdown", "source": "  \n"},
+                {"cell_type": "code", "source": "   "},
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    broken = tmp_path / "broken.ipynb"
+    broken.write_text(_minimal_ipynb([{"cell_type": "raw", "source": [None]}]))
+    result = detect(tmp_path)
+    assert result["files"]["document"] == []
+    assert result["empty_notebooks"] == sorted([str(empty), str(blank)])
+    assert result["skipped_sensitive"] == [str(broken) + " [notebook conversion failed]"]
+    converted = tmp_path / "graphify-out" / "converted"
+    assert not converted.exists() or not list(converted.glob("*.md"))
+
+
+def test_detect_notebook_sidecar_survives_a_gitignored_output_dir(tmp_path):
+    """#3504: notebook sidecars land in converted/ like Office; gitignoring
+    graphify-out/ must not drop them on the same pass."""
+    (tmp_path / ".gitignore").write_text("graphify-out/\n", encoding="utf-8")
+    src = tmp_path / "analysis.ipynb"
+    src.write_text(
+        _minimal_ipynb([{"cell_type": "markdown", "source": "# Analysis"}]),
+        encoding="utf-8",
+    )
+
+    result = detect(tmp_path)
+
+    assert len(result["files"]["document"]) == 1, (
+        "the notebook sidecar was dropped by the gitignore check on the tool's own output dir"
+    )
+    assert Path(result["files"]["document"][0]).match("analysis_*.md")
+    assert result["total_words"] > 0
+
+
+def test_detect_converts_notebook_to_sidecar(tmp_path):
+    nb_path = tmp_path / "analysis.ipynb"
+    nb_path.write_text(
+        _minimal_ipynb([
+            {"cell_type": "markdown", "source": "# Analysis"},
+            {"cell_type": "code", "source": "x = 1"},
+        ]),
+        encoding="utf-8",
+    )
+    result = detect(tmp_path)
+    assert len(result["files"]["document"]) == 1
+    sidecar = Path(result["files"]["document"][0])
+    assert sidecar.suffix == ".md"
+    assert sidecar.exists()
+    text = sidecar.read_text(encoding="utf-8")
+    assert "converted from analysis.ipynb" in text
+    assert "# Analysis" in text
+    assert "x = 1" in text
+    assert result["total_words"] > 0
+
+
+def test_convert_notebook_file_rewrite_semantics(tmp_path):
+    """Single entry-point for convert_notebook_file unit coverage.
+
+    Keeps afferent coupling on the converter low (one test caller + detect)
+    while still checking empty notebooks, output-only re-runs, and source edits.
+    """
+    out_dir = tmp_path / "converted"
+
+    empty = tmp_path / "empty.ipynb"
+    empty.write_text(_minimal_ipynb([]), encoding="utf-8")
+    assert detect_mod.convert_notebook_file(empty, out_dir) is None
+    assert not list(out_dir.glob("*.md"))
+
+    nb_path = tmp_path / "analysis.ipynb"
+    nb_path.write_text(
+        _minimal_ipynb([{"cell_type": "code", "source": "print(1)", "outputs": []}]),
+        encoding="utf-8",
+    )
+    sidecar = detect_mod.convert_notebook_file(nb_path, out_dir)
+    assert sidecar is not None
+    # Backdate the baseline so coarse filesystem clocks cannot mask a rewrite.
+    os.utime(sidecar, (946684800, 946684800))
+    mtime_before = sidecar.stat().st_mtime_ns
+
+    nb_path.write_text(
+        _minimal_ipynb([
+            {
+                "cell_type": "code",
+                "source": "print(1)",
+                "outputs": [{"output_type": "stream", "text": "1\n"}],
+                "execution_count": 1,
+            },
+        ]),
+        encoding="utf-8",
+    )
+    again = detect_mod.convert_notebook_file(nb_path, out_dir)
+    assert again == sidecar
+    assert again.stat().st_mtime_ns == mtime_before
+
+    nb_path.write_text(
+        _minimal_ipynb([{"cell_type": "code", "source": "x = 2", "outputs": []}]),
+        encoding="utf-8",
+    )
+    updated = detect_mod.convert_notebook_file(nb_path, out_dir)
+    assert updated == sidecar
+    assert "x = 2" in updated.read_text(encoding="utf-8")
+    assert updated.stat().st_mtime_ns > mtime_before
+
+
+def test_detect_refreshes_notebook_sidecar_on_source_change(tmp_path):
+    """Cell source edits must update the sidecar so a later extract sees new content."""
+    nb_path = tmp_path / "analysis.ipynb"
+    nb_path.write_text(
+        _minimal_ipynb([{"cell_type": "markdown", "source": "v1"}]),
+        encoding="utf-8",
+    )
+    detect(tmp_path)
+    converted_dir = tmp_path / "graphify-out" / "converted"
+    sidecar = next(converted_dir.glob("analysis_*.md"))
+
+    nb_path.write_text(
+        _minimal_ipynb([{"cell_type": "markdown", "source": "v2 updated"}]),
+        encoding="utf-8",
+    )
+    detect(tmp_path)
+    assert "v2 updated" in sidecar.read_text(encoding="utf-8")
+
+
+def test_empty_notebook_retires_document_without_unlinking_it(tmp_path):
+    import json
+    source = tmp_path / "report.ipynb"
+    source.write_text(_minimal_ipynb([{"cell_type": "markdown", "source": "before"}]))
+    sidecar, = detect(tmp_path)["files"]["document"]
+    manifest = tmp_path / "graphify-out" / "manifest.json"
+    manifest.write_text(json.dumps({sidecar: {"mtime": Path(sidecar).stat().st_mtime}}))
+    source.write_text("{")
+    assert detect_incremental(tmp_path, manifest_path=str(manifest))["excluded_files"] == [sidecar]
+    source.write_text(_minimal_ipynb([]))
+    result = detect_incremental(tmp_path, manifest_path=str(manifest))
+    assert result["deleted_files"] == [sidecar]
+    assert result["excluded_files"] == []
+    assert "before" in Path(sidecar).read_text()
+
+
+def test_notebook_bom_and_null_source(tmp_path):
+    source = tmp_path / "report.ipynb"
+    empty = {"cell_type": "code", "source": None}
+    source.write_text(_minimal_ipynb([empty, {"cell_type": "markdown", "source": "kept"}]),
+                      encoding="utf-8-sig")
+    assert detect_mod.ipynb_to_markdown(source).strip() == "kept"
+    source.write_text(_minimal_ipynb([empty]))
+    assert detect_mod.ipynb_to_markdown(source) == ""
+    source.write_text(_minimal_ipynb([{"cell_type": "code"}]))
+    assert detect_mod.ipynb_to_markdown(source) is None
+
+
+def test_moved_notebook_retirement(tmp_path):
+    root = tmp_path / "before"
+    root.mkdir()
+    source = root / "report.ipynb"
+    source.write_text(_minimal_ipynb([{"cell_type": "markdown", "source": "before"}]))
+    initial = detect(root)
+    sidecar, = initial["files"]["document"]
+    manifest = Path("graphify-out/manifest.json")
+    detect_mod.save_manifest(initial["files"], str(root / manifest), root=root,
+                             notebook_sources=initial["notebook_sources"])
+    moved = root.rename(tmp_path / "after")
+    (moved / source.name).unlink()
+    result = detect_incremental(moved, manifest_path=str(moved / manifest))
+    assert result["deleted_files"] == [str(moved / Path(sidecar).relative_to(root))]
+
+
+@pytest.mark.parametrize("corpus", [None, set()])
+def test_external_notebook_retirement_preserves_other_manifest_rows(tmp_path, corpus):
+    root, cache = tmp_path / "project", tmp_path / "external"
+    root.mkdir()
+    source = root / "report.ipynb"
+    source.write_text(_minimal_ipynb([{"cell_type": "markdown", "source": "before"}]))
+    sidecar, = detect(root, cache_root=cache)["files"]["document"]
+    other = cache / "another-project.md"
+    other.write_text("keep")
+    manifest = str(cache / "graphify-out" / "manifest.json")
+    detect_mod.save_manifest({"document": [sidecar, str(other)]}, manifest, root=root)
+    source.write_text(_minimal_ipynb([]))
+    result = detect_incremental(root, manifest_path=manifest, cache_root=cache)
+    assert result["deleted_files"] == [sidecar]
+    assert not result["excluded_files"]
+    detect_mod.save_manifest(result["files"], manifest, root=root, scan_corpus=corpus,
+                             retired_notebooks=result["retired_notebooks"])
+    assert set(detect_mod.load_manifest(manifest, root=root)) == {str(other)}
+    assert not detect_incremental(root, manifest_path=manifest, cache_root=cache)["deleted_files"]
+
+
+def test_notebook_alias_has_one_document_and_word_count(tmp_path):
+    source = tmp_path / "report.ipynb"
+    source.write_text(_minimal_ipynb([{"cell_type": "markdown", "source": "one two three"}]))
+    baseline = detect(tmp_path, follow_symlinks=True)
+    alias = tmp_path / "nested" / source.name
+    alias.parent.mkdir()
+    try:
+        alias.symlink_to(source)
+    except OSError:
+        pytest.skip("symlink creation unavailable")
+    actual = detect(tmp_path, follow_symlinks=True)
+    assert actual["files"]["document"] == baseline["files"]["document"]
+    assert actual["total_words"] == baseline["total_words"]
+
+
+def test_notebook_peer_cache_lasts_one_scan(tmp_path, monkeypatch):
+    for i in range(12):
+        (tmp_path / f"n{i}.ipynb").write_text(
+            _minimal_ipynb([{"cell_type": "markdown", "source": "content"}]))
+    scans = []
+    original = os.scandir
+
+    def count(directory):
+        if not isinstance(directory, int) and Path(directory).resolve() == tmp_path.resolve():
+            scans.append(directory)
+        return original(directory)
+
+    monkeypatch.setattr(os, "scandir", count)
+    for _ in range(2):
+        scans.clear()
+        assert len(detect(tmp_path)["files"]["document"]) == 12
+        # os.walk and the peer lookup each need one listing, independent of N.
+        assert 1 <= len(scans) <= 2
+
+
+def test_detect_incremental_ignores_notebook_output_only_changes(tmp_path):
+    import json
+
+    nb_path = tmp_path / "analysis.ipynb"
+    nb_path.write_text(
+        _minimal_ipynb([{"cell_type": "code", "source": "print(1)", "outputs": []}]),
+        encoding="utf-8",
+    )
+    first = detect(tmp_path)
+    sidecar = Path(first["files"]["document"][0])
+    mtime_before = sidecar.stat().st_mtime_ns
+    manifest_path = tmp_path / "graphify-out" / "manifest.json"
+    Path(manifest_path).write_text(
+        json.dumps({
+            str(sidecar): {
+                "mtime": sidecar.stat().st_mtime,
+                "ast_hash": "a" * 32,
+                "semantic_hash": "b" * 32,
+            }
+        }),
+        encoding="utf-8",
+    )
+
+    nb_path.write_text(
+        _minimal_ipynb([
+            {
+                "cell_type": "code",
+                "source": "print(1)",
+                "outputs": [{"output_type": "stream", "text": "1\n"}],
+                "execution_count": 1,
+            },
+        ]),
+        encoding="utf-8",
+    )
+    inc = detect_incremental(tmp_path, manifest_path=str(manifest_path))
+    assert sidecar.stat().st_mtime_ns == mtime_before
+    assert not inc["new_files"]["document"]
+    assert str(sidecar) in inc["unchanged_files"]["document"]
+
+
+def test_external_notebook_conversion_never_lists_ancestors(tmp_path, monkeypatch):
+    import os
+
+    root = tmp_path / "project"
+    out = root / "graphify-out" / "converted"
+    out.mkdir(parents=True)
+    source = tmp_path / "shared" / "report.ipynb"
+    source.parent.mkdir()
+    source.write_text(_minimal_ipynb([{"cell_type": "markdown", "source": "outside"}]))
+
+    def denied(path):
+        raise PermissionError("no directory listing")
+
+    cache = {}
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "scandir", denied)
+        result = detect_mod.convert_notebook_file(source, out, root=root, peer_cache=cache)
+    assert result is not None
+    assert result.read_text(encoding="utf-8").strip().endswith("\n\noutside")
+    assert not cache
+    peers = [tmp_path / name / source.name for name in ("caf\u00e9", "cafe\u0301")]
+    assert len({detect_mod._notebook_sidecar_path(p, out, root=root) for p in peers}) == 2
+
+
+def test_notebook_sidecar_path_stable_across_checkouts_and_stems(tmp_path):
+    """#2059: notebook sidecar names come from scan-root-relative paths."""
+    def _name(root, rel):
+        src = root / rel
+        src.parent.mkdir(parents=True, exist_ok=True)
+        src.write_text("placeholder", encoding="utf-8")
+        return detect_mod._notebook_sidecar_path(
+            src, root / "graphify-out" / "converted", root=root
+        ).name
+
+    assert _name(tmp_path / "checkout-a", "notebooks/analysis.ipynb") == _name(
+        tmp_path / "somewhere-else" / "checkout-b", "notebooks/analysis.ipynb"
+    )
+
+    root = tmp_path / "repo"
+    name_a = _name(root, "a/analysis.ipynb")
+    name_b = _name(root, "b/analysis.ipynb")
+    assert name_a != name_b
+
+    # Outside the scan root: absolute fallback is deterministic.
+    out_dir = root / "graphify-out" / "converted"
+    outside = tmp_path / "elsewhere" / "analysis.ipynb"
+    outside.parent.mkdir(parents=True)
+    outside.write_text("x", encoding="utf-8")
+    import hashlib
+    absolute = str(outside.resolve())
+    suffix = hashlib.sha256(absolute.encode()).hexdigest()[:8]
+    assert detect_mod._notebook_sidecar_path(
+        outside, out_dir, root=root
+    ) == out_dir / f"analysis_{suffix}.md"
+
+    # No explicit root -> out_dir.parent.parent fallback matches explicit root.
+    checkout = tmp_path / "checkout-a"
+    src = checkout / "notebooks" / "analysis.ipynb"
+    converted = checkout / "graphify-out" / "converted"
+    explicit = detect_mod._notebook_sidecar_path(src, converted, root=checkout)
+    fallback = detect_mod._notebook_sidecar_path(src, converted)
+    assert explicit.name == fallback.name
+
+
 def test_convert_office_file_sidecar_name_stable_across_checkouts(tmp_path, monkeypatch):
     """#2059: the sidecar name must depend on the scan-root-RELATIVE path, not the
     absolute checkout location, so the same tracked file in two clones/worktrees
@@ -4780,3 +5430,157 @@ def test_unreadable_git_file_is_skipped(tmp_path, monkeypatch):
         return real_open(self, *a, **k)
     monkeypatch.setattr(Path, "open", deny)
     assert detect_mod._is_valid_git_marker(tmp_path / ".git") is False
+
+
+@pytest.mark.parametrize("target_inside", [True, False])
+def test_notebook_refuses_preexisting_sidecar_symlink(tmp_path, target_inside):
+    source = tmp_path / "note.ipynb"
+    source.write_text(_minimal_ipynb([{"cell_type": "code", "source": "print(1)"}]), encoding="utf-8")
+    output = tmp_path / "graphify-out" / "converted"
+    output.mkdir(parents=True)
+    target = (output if target_inside else tmp_path) / "sentinel.md"
+    target.write_text("do not overwrite", encoding="utf-8")
+    link = detect_mod._notebook_sidecar_path(source, output, root=tmp_path)
+    try:
+        link.symlink_to(target)
+    except OSError:
+        pytest.skip("symlink creation unavailable")
+    assert detect_mod.convert_notebook_file(source, output, root=tmp_path) is None
+    assert target.read_text(encoding="utf-8") == "do not overwrite"
+
+
+def test_notebook_link_swapped_before_replace_cannot_overwrite_target(tmp_path, monkeypatch):
+    source = tmp_path / "note.ipynb"
+    source.write_text(_minimal_ipynb([{"cell_type": "code", "source": "print(1)"}]), encoding="utf-8")
+    output = tmp_path / "converted"
+    target = tmp_path / "sentinel.md"
+    target.write_text("do not overwrite", encoding="utf-8")
+    real_replace = os.replace
+    def swap_link(src, dst):
+        try:
+            Path(dst).symlink_to(target)
+        except OSError:
+            pytest.skip("symlink creation unavailable")
+        real_replace(src, dst)
+    monkeypatch.setattr(os, "replace", swap_link)
+    result = detect_mod.convert_notebook_file(source, output, root=tmp_path)
+    assert result is not None, "sidecar replacement did not complete"
+    assert target.read_text(encoding="utf-8") == "do not overwrite"
+    assert not result.is_symlink()
+    assert "print(1)" in result.read_text(encoding="utf-8")
+    assert not list(output.glob(".notebook-*.tmp"))
+
+
+def test_notebook_unicode_name_and_payload_stable_across_checkouts(tmp_path):
+    outputs = []
+    for checkout, form in [("a", "NFC"), ("b", "NFD")]:
+        root = tmp_path / checkout
+        root.mkdir()
+        source = root / (unicodedata.normalize(form, "caf\u00e9") + ".ipynb")
+        source.write_text(_minimal_ipynb([{"cell_type": "code", "source": "print(1)"}]), encoding="utf-8")
+        sidecar = detect_mod.convert_notebook_file(source, root / "converted", root=root)
+        outputs.append((sidecar.name, sidecar.read_bytes()))
+    assert outputs[0] == outputs[1]
+
+
+@pytest.mark.parametrize("names", [("caf\u00e9", "cafe\u0301"), ("K", "\u212a")])
+@pytest.mark.parametrize("in_directory", [False, True])
+def test_detect_notebook_canonical_peers_keep_both_contents(tmp_path, names, in_directory):
+    """Distinct canonical-equivalent paths must not share a converted file."""
+    snapshots = []
+    for checkout, order in [("a", (0, 1)), ("b", (1, 0))]:
+        root = tmp_path / checkout
+        root.mkdir()
+        sources = [
+            root / name / "analysis.ipynb" if in_directory else root / (name + ".ipynb")
+            for name in names
+        ]
+        for index in order:
+            source = sources[index]
+            source.parent.mkdir(parents=True, exist_ok=True)
+            if source.exists():
+                pytest.skip("filesystem aliases canonical-equivalent names")
+            source.write_text(_minimal_ipynb([
+                {"cell_type": "code", "source": f"print('source {index}')"},
+            ]), encoding="utf-8")
+
+        result = detect(root)
+        paths = [Path(p) for p in result["files"]["document"]]
+        assert len(paths) == len(set(paths)) == 2
+        payloads = {p.name: p.read_bytes() for p in paths}
+        for index in range(2):
+            assert sum(f"print('source {index}')".encode() in data for data in payloads.values()) == 1
+        mtimes = {p: p.stat().st_mtime_ns for p in paths}
+        assert detect(root)["files"]["document"] == result["files"]["document"]
+        assert {p: p.stat().st_mtime_ns for p in paths} == mtimes
+        snapshots.append(payloads)
+
+        # Old disambiguated sidecars must not be admitted after a peer disappears.
+        sources[1].unlink()
+        if in_directory:
+            sources[1].parent.rmdir()
+        remaining = detect(root)["files"]["document"]
+        assert len(remaining) == 1
+        assert "print('source 0')" in Path(remaining[0]).read_text(encoding="utf-8")
+    assert snapshots[0] == snapshots[1]
+
+
+def test_notebook_sidecar_refuses_write_when_peers_cannot_be_checked(tmp_path, monkeypatch):
+    source = tmp_path / "note.ipynb"
+    source.write_text(_minimal_ipynb([
+        {"cell_type": "code", "source": "print('original')"},
+    ]), encoding="utf-8")
+    output = tmp_path / "converted"
+    sidecar = detect_mod.convert_notebook_file(source, output, root=tmp_path)
+    original = sidecar.read_bytes()
+    source.write_text(_minimal_ipynb([
+        {"cell_type": "code", "source": "print('updated')"},
+    ]), encoding="utf-8")
+
+    def denied(_path):
+        raise PermissionError("cannot enumerate source siblings")
+
+    monkeypatch.setattr(detect_mod.os, "scandir", denied)
+    assert detect_mod.convert_notebook_file(source, output, root=tmp_path) is None
+    assert sidecar.read_bytes() == original
+
+
+def test_notebook_sidecar_hardlink_does_not_mutate_other_file(tmp_path):
+    source = tmp_path / "note.ipynb"
+    source.write_text(_minimal_ipynb([{"cell_type": "code", "source": "print(1)"}]), encoding="utf-8")
+    output = tmp_path / "converted"
+    output.mkdir()
+    target = tmp_path / "sentinel.md"
+    target.write_text("do not overwrite", encoding="utf-8")
+    sidecar = detect_mod._notebook_sidecar_path(source, output, root=tmp_path)
+    os.link(target, sidecar)
+    assert detect_mod.convert_notebook_file(source, output, root=tmp_path) == sidecar
+    assert target.read_text(encoding="utf-8") == "do not overwrite"
+    assert "print(1)" in sidecar.read_text(encoding="utf-8")
+
+
+@pytest.mark.skipif(os.name != "posix", reason="undecodable byte filenames require POSIX")
+@pytest.mark.parametrize("in_directory", [False, True])
+def test_detect_notebook_undecodable_path_is_reported_without_aborting(tmp_path, in_directory):
+    """A raw byte filename must not abort conversion of healthy notebooks."""
+    bad_name = os.fsdecode(b"bad_\xff")
+    source = tmp_path / bad_name / "note.ipynb" if in_directory else tmp_path / (bad_name + ".ipynb")
+    source.parent.mkdir(parents=True, exist_ok=True)
+    source.write_text(_minimal_ipynb([
+        {"cell_type": "code", "source": "print('unrepresentable source')"},
+    ]), encoding="utf-8")
+    healthy = tmp_path / "healthy.ipynb"
+    healthy.write_text(_minimal_ipynb([
+        {"cell_type": "code", "source": "print('healthy')"},
+    ]), encoding="utf-8")
+    output = tmp_path / "graphify-out" / "converted"
+    sidecar = detect_mod.convert_notebook_file(healthy, output, root=tmp_path)
+    original = (sidecar.read_bytes(), sidecar.stat().st_mtime_ns)
+
+    assert detect_mod.convert_notebook_file(source, output, root=tmp_path) is None
+    for _ in range(2):
+        result = detect(tmp_path)
+        assert result["files"]["document"] == [str(sidecar)]
+        assert str(source) + " [notebook conversion failed]" in result["skipped_sensitive"]
+        assert (sidecar.read_bytes(), sidecar.stat().st_mtime_ns) == original
+        assert list(output.iterdir()) == [sidecar]

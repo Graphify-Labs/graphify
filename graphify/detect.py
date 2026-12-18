@@ -50,6 +50,9 @@ DOC_EXTENSIONS = {'.md', '.mdx', '.qmd', '.skill', '.txt', '.rst', '.html', '.j2
 PAPER_EXTENSIONS = {'.pdf'}
 IMAGE_EXTENSIONS = {'.png', '.jpg', '.jpeg', '.gif', '.webp', '.svg'}
 OFFICE_EXTENSIONS = {'.docx', '.xlsx'}
+# Notebooks are converted to markdown sidecars before indexing — do NOT add .ipynb
+# to CODE_EXTENSIONS or DOC_EXTENSIONS.
+NOTEBOOK_EXTENSIONS = {'.ipynb'}
 VIDEO_EXTENSIONS = {'.mp4', '.mov', '.webm', '.mkv', '.avi', '.m4v', '.mp3', '.wav', '.m4a', '.ogg'}
 _BINARY_MEDIA_EXTENSIONS = (IMAGE_EXTENSIONS - {'.svg'}) | VIDEO_EXTENSIONS
 # Formats whose word count needs a parser rather than a text read (detect._wc).
@@ -71,6 +74,7 @@ UNCLASSIFIED_WARN_FRACTION = 0.2
 # are zip+XML containers: a few-KB zip-bomb can decompress to gigabytes and
 # OOM-kill the process at load_workbook/Document time. Screen the file before any
 # parser touches it.
+_NOTEBOOK_MAX_RAW_BYTES = 128 * 1024 * 1024  # JSON includes outputs before stripping
 _OFFICE_MAX_RAW_BYTES = 50 * 1024 * 1024            # 50 MiB on-disk
 _OFFICE_MAX_DECOMPRESSED_BYTES = 512 * 1024 * 1024  # 512 MiB total uncompressed
 _OFFICE_MAX_COMPRESSION_RATIO = 200                 # uncompressed : compressed
@@ -582,6 +586,8 @@ def classify_file(path: Path) -> FileType | None:
         return FileType.DOCUMENT
     if ext in OFFICE_EXTENSIONS:
         return FileType.DOCUMENT
+    if ext in NOTEBOOK_EXTENSIONS:
+        return FileType.DOCUMENT
     if ext in GOOGLE_WORKSPACE_EXTENSIONS:
         return FileType.DOCUMENT
     if ext in VIDEO_EXTENSIONS:
@@ -941,6 +947,252 @@ def convert_office_file(path: Path, out_dir: Path, root: "Path | None" = None) -
         f"<!-- converted from {path.name} -->\n\n{text}",
         encoding="utf-8",
     )
+    return out_path
+
+
+def _notebook_sidecar_path(path: Path, out_dir: Path, root: "Path | None" = None,
+                           *, peer_cache=None) -> Path:
+    """Stable sidecar path for a converted notebook.
+
+    Uses the same scheme convert_office_file() applies to Office sources: hash
+    the scan-root-RELATIVE, NFC-normalized path. An absolute key would salt the
+    name with the checkout location, so one tracked notebook in two clones emits
+    two byte-identical sidecars when graphify-out/ is committed (#2059); NFC
+    guards macOS NFD path drift (#1226). If distinct canonical-equivalent names
+    coexist, retain their spelling in the key to avoid overwriting a peer's
+    sidecar. Check parent components too: the collision can be in a directory
+    name. External sources use their exact absolute spelling so distinct
+    peers cannot alias and no directories outside the project need listing.
+    """
+    import hashlib
+    import unicodedata
+    if root is None:
+        # Default layout: out_dir is <root>/<graphify-out>/converted.
+        root = out_dir.parent.parent
+    resolved = path.resolve()
+    base = Path(root).resolve()
+    try:
+        relative = resolved.relative_to(base)
+        key = unicodedata.normalize("NFC", relative.as_posix())
+    except ValueError:
+        # Direct callers can read a file without permission to list its
+        # ancestors. Only check for normalization collisions inside root.
+        relative = Path()
+        key = str(resolved)
+    disambiguators = []
+    if peer_cache is None:
+        peer_cache = {}
+    for index, component in enumerate(relative.parts):
+        normalized = unicodedata.normalize("NFC", component)
+        # Count directory entries, not exists()/samefile() probes: normalizing
+        # filesystems can accept both spellings for just one stored entry.
+        # One directory scan per detect() call. Keep only collisions, keyed
+        # by exact spelling because WindowsPath folds distinct Unicode names.
+        directory = str(base)
+        if directory not in peer_cache:
+            from collections import Counter
+            with os.scandir(_os_path(base)) as entries:
+                counts = Counter(unicodedata.normalize("NFC", e.name) for e in entries)
+            peer_cache[directory] = {name for name, count in counts.items() if count > 1}
+        if normalized in peer_cache[directory]:
+            disambiguators.append(f"\0{index}:{component}")
+        base /= component
+    # NUL cannot occur in a source pathname; it separates this extra identity
+    # from the legacy key. Unambiguous components stay normalization-stable.
+    name_hash = hashlib.sha256((key + "".join(disambiguators)).encode()).hexdigest()[:8]
+    return out_dir / f"{unicodedata.normalize('NFC', path.stem)}_{name_hash}.md"
+
+
+# CommonMark interpolates the fence info string right after the opening
+# backticks. Kernel metadata is attacker-controlled in a cloned corpus, so
+# only a single conservative token is allowed (no whitespace, backticks,
+# newlines, or other fence-breaking characters).
+_NOTEBOOK_FENCE_LANG_RE = re.compile(r"^[A-Za-z0-9_+#.-]+$")
+
+
+def _notebook_fence_language(*candidates: object) -> str:
+    """Return a safe fenced-code language tag from notebook metadata.
+
+    Empty / whitespace-only / non-str values, and anything that would not be
+    a single CommonMark info-string token, fall through to the next candidate
+    and finally to ``code``.
+    """
+    for raw in candidates:
+        if not isinstance(raw, str):
+            continue
+        token = raw.strip()
+        if _NOTEBOOK_FENCE_LANG_RE.fullmatch(token):
+            return token
+    return "code"
+
+
+def ipynb_to_markdown(path: Path) -> str | None:
+    """Convert a Jupyter notebook to markdown, stripping outputs.
+
+    Raw cells use literal text fences. Code cells use the kernel language,
+    falling back to ``code`` when the metadata is absent or not a safe fence
+    token (empty, whitespace-only, non-str, or fence-breaking).
+
+    Return an empty string for an empty notebook and None for an unavailable
+    or malformed source. Only a successful read can retire a document.
+    """
+    if not _file_within_size_cap(path, _NOTEBOOK_MAX_RAW_BYTES) or not _is_regular_file(path):
+        return None
+    try:
+        with open(_os_path(path), encoding="utf-8-sig") as f:
+            nb = json.load(f)
+        # Resolve the kernel language from notebook metadata so fenced code
+        # blocks use the correct language identifier (e.g. ```python) rather
+        # than the generic ```code fallback. JSON null is common in Jupyter /
+        # VS Code / Databricks exports and must be treated as missing — dict.get
+        # defaulting does not, and `.get("name")` on None would abort the cell.
+        # Empty string / whitespace / injected fence text must not be trusted
+        # as markdown either: sanitize each candidate independently so a bad
+        # language_info.name still falls through to kernelspec.language.
+        # Non-dict metadata (JSON string/list/number) must not abort conversion.
+        raw_meta = nb.get("metadata")
+        meta = raw_meta if isinstance(raw_meta, dict) else {}
+        info = meta.get("language_info")
+        spec = meta.get("kernelspec")
+        lang = _notebook_fence_language(
+            info.get("name") if isinstance(info, dict) else None,
+            spec.get("language") if isinstance(spec, dict) else None,
+        )
+        cells = nb.get("cells")
+        if cells is None and nb.get("nbformat") == 3:
+            cells = []
+            for sheet in nb["worksheets"]:
+                if not isinstance(sheet.get("cells"), list):
+                    return None
+                cells.extend(sheet["cells"])
+        if not isinstance(cells, list):
+            return None
+        lines = []
+        unsupported = False
+        for cell in cells:
+            if not isinstance(cell, dict):
+                return None
+            ct = cell.get("cell_type")
+            if ct not in ("markdown", "code", "raw", "heading"):
+                unsupported = True
+                continue
+            raw_src = cell.get("source", cell.get("input") if ct == "code" else None)
+            if raw_src is None and ("source" in cell or (
+                ct == "code" and nb.get("nbformat") == 3 and "input" in cell
+            )):
+                continue
+            if isinstance(raw_src, list):
+                if not all(isinstance(part, str) for part in raw_src):
+                    return None
+                src = "".join(raw_src)
+            elif isinstance(raw_src, str):
+                src = raw_src
+            else:
+                return None
+            if not src.strip():
+                continue
+            if ct == "heading":
+                level = cell.get("level", 1)
+                lines.append("#" * (level if type(level) is int and 1 <= level <= 6 else 1) + " " + src)
+            elif ct == "markdown":
+                lines.append(src)
+            else:
+                # CommonMark closes a fence on a line of N+ backticks. Size the
+                # wrapper to one past the longest run in the cell so a ```
+                # (or longer) line inside the source cannot terminate it.
+                longest = max((len(m.group(0)) for m in re.finditer(r"`+", src)), default=0)
+                fence = "`" * max(3, longest + 1)
+                label = lang if ct == "code" else "text"
+                lines.append(f"{fence}{label}\n{src}\n{fence}")
+        # An unknown-only file is not evidence of an empty notebook.
+        if unsupported and not lines:
+            return None
+        return "\n\n".join(lines)
+    except Exception:
+        return None
+
+
+def convert_notebook_file(path: Path, out_dir: Path, root: "Path | None" = None,
+                          *, peer_cache=None, empty_notebooks=None) -> Path | None:
+    """Convert a .ipynb to a markdown sidecar in out_dir.
+
+    Naming matches the Office sidecars (see _notebook_sidecar_path). The
+    rewrite check does not: re-running a notebook rewrites the .ipynb with
+    fresh outputs/execution counts while cell sources stay the same, so the
+    Office mtime gate would churn the sidecar. Comparing extracted markdown
+    keeps its mtime untouched through a re-run, and detect_incremental then
+    leaves an unchanged notebook alone.
+    """
+    if path.suffix.lower() not in NOTEBOOK_EXTENSIONS:
+        return None
+
+    text = ipynb_to_markdown(path)
+    if text is None:
+        return None
+
+    # The configured output directory is trusted (it may intentionally be a
+    # symlink), but a corpus-provided sidecar must never redirect a write.
+    try:
+        out_path = _notebook_sidecar_path(path, out_dir, root=root, peer_cache=peer_cache)
+        if out_path.is_symlink():
+            return None
+    except (OSError, UnicodeEncodeError):
+        # If sibling enumeration is denied or races with removal, do not guess
+        # a name that could overwrite another notebook's converted content.
+        # POSIX can expose undecodable filename bytes as surrogate characters.
+        # The UTF-8 sidecar identity/provenance cannot represent those paths;
+        # refuse this notebook so detect() reports it and continues the scan.
+        # Lossy replacement could alias distinct source names.
+        return None
+    if not text:
+        # Retire the generated document logically. Never unlink a file based
+        # solely on its name, and never retire on a failed source read.
+        if empty_notebooks is not None:
+            empty_notebooks[str(path)] = str(out_path)
+        return None
+    payload = f"<!-- converted from {unicodedata.normalize('NFC', path.name)} -->\n\n{text}"
+    try:
+        return _write_notebook_sidecar(out_path, payload)
+    except OSError:
+        # A full or read-only cache must not abort the rest of the scan.
+        return None
+
+
+def _write_notebook_sidecar(out_path: Path, payload: str) -> Path | None:
+    import tempfile
+
+    out_dir = out_path.parent
+    out_dir.mkdir(parents=True, exist_ok=True)
+    fd = None
+    try:
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+        fd = os.open(_os_path(out_path), flags)
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return None
+        with os.fdopen(fd, encoding="utf-8", newline="") as f:
+            fd = None
+            if f.read() == payload:
+                return out_path
+    except (OSError, UnicodeDecodeError):
+        pass
+    finally:
+        if fd is not None:
+            os.close(fd)
+    # Rename replaces the directory entry, not its symlink/hardlink target,
+    # including if a link appears after the comparison above.
+    fd, temporary = tempfile.mkstemp(prefix=".notebook-", suffix=".tmp", dir=_os_path(out_dir))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="") as f:
+            fd = None
+            f.write(payload)
+        os.replace(temporary, _os_path(out_path))
+    except BaseException:
+        try:
+            if fd is not None:
+                os.close(fd)
+        finally:
+            Path(temporary).unlink(missing_ok=True)
+        raise
     return out_path
 
 
@@ -2371,7 +2623,10 @@ def detect(root: Path, *, follow_symlinks: bool | None = None, google_workspace:
     if memory_dir.exists():
         scan_paths.append(memory_dir)
 
-    seen: set[Path] = set()
+    # Deduplicate repeat walks by the spelling returned by the filesystem.
+    # WindowsPath compares K and the Kelvin sign as equal even when both
+    # entries exist. Sidecar conversion needs to see both notebook paths.
+    seen: set[str] = set()
     all_files: list[Path] = []
 
     # os.walk swallows os.scandir errors by default (no onerror -> the failing
@@ -2479,14 +2734,19 @@ def detect(root: Path, *, follow_symlinks: bool | None = None, google_workspace:
                 p = dp / fname
                 if _is_installed_graphify_file(p):
                     continue
-                if p not in seen:
-                    seen.add(p)
+                entry_path = str(p)
+                if entry_path not in seen:
+                    seen.add(entry_path)
                     all_files.append(p)
 
     all_files.sort(key=lambda p: str(p))
 
     out_base = Path(cache_root).resolve() if cache_root is not None else root
     converted_dir = out_base / GRAPHIFY_OUT / "converted"
+    notebook_peers = {}
+    notebook_documents = set()
+    notebook_sources: dict[str, str] = {}
+    empty_notebooks: dict[str, str] = {}
 
     for p in all_files:
         # For memory dir files, skip hidden/noise filtering
@@ -2581,6 +2841,24 @@ def detect(root: Path, *, follow_symlinks: bool | None = None, google_workspace:
                     # Conversion failed (library not installed) - skip with note
                     skipped_sensitive.append(str(p) + " [office conversion failed - pip install graphifyy[office]]")
                 continue
+            # Notebooks: same sidecar treatment as Office files
+            if p.suffix.lower() in NOTEBOOK_EXTENSIONS:
+                md_path = convert_notebook_file(p, converted_dir, root=root,
+                                                peer_cache=notebook_peers, empty_notebooks=empty_notebooks)
+                if md_path:
+                    if str(md_path) in notebook_documents:
+                        continue
+                    notebook_documents.add(str(md_path))
+                    notebook_sources[str(md_path)] = p.relative_to(root).as_posix()
+                    # #3504: same converted/-under-gitignored-output trap as Office
+                    # and Google Workspace — do not drop sidecars this pass produced.
+                    if _ignored_for_scan(md_path) and not md_path.is_relative_to(converted_dir):
+                        continue
+                    files[ftype].append(str(md_path))
+                    total_words += _wc(md_path)
+                elif str(p) not in empty_notebooks:
+                    skipped_sensitive.append(str(p) + " [notebook conversion failed]")
+                continue
             files[ftype].append(str(p))
             # Bypass legacy cached counts derived from binary media bytes.
             if p.suffix.lower() not in _BINARY_MEDIA_EXTENSIONS:
@@ -2626,6 +2904,7 @@ def detect(root: Path, *, follow_symlinks: bool | None = None, google_workspace:
             f"complete while representing only part of the codebase."
         )
 
+    retired_notebooks = set(empty_notebooks.values()) - notebook_documents
     return {
         "files": {k.value: v for k, v in files.items()},
         "total_files": total_files,
@@ -2639,6 +2918,9 @@ def detect(root: Path, *, follow_symlinks: bool | None = None, google_workspace:
         "ignored": sorted(ignored),
         "pruned_noise_dirs": sorted(pruned_noise),
         "resolution_inputs": sorted(set(resolution_inputs)),
+        **({"retired_notebooks": sorted(retired_notebooks)} if retired_notebooks else {}),
+        **({"empty_notebooks": sorted(empty_notebooks)} if empty_notebooks else {}),
+        **({"notebook_sources": notebook_sources} if notebook_sources else {}),
         "graphifyignore_patterns": len(ignore_patterns),
         "scan_root": str(root.resolve()),
     }
@@ -2976,6 +3258,8 @@ def save_manifest(
     kind: str = "both",
     root: Path | None = None,
     scan_corpus: set[str] | list[str] | None = None,
+    retired_notebooks: Iterable[str] = (),
+    notebook_sources: dict[str, str] | None = None,
     clear_semantic: set[str] | list[str] | None = None,
     clear_ast: set[str] | list[str] | None = None,
     ast_empty: set[str] | list[str] | None = None,
@@ -3151,6 +3435,10 @@ def save_manifest(
         stale_checkout = _previous_checkout_absolute_keys(
             existing.keys(), storage_root, new_rels
         )
+    retired = {_nfc(f) for f in retired_notebooks}
+    if retired:
+        retired.difference_update(_nfc(f) for f in all_files)
+        retired.difference_update(_nfc(f) for f in (notebook_sources or {}))
     manifest: dict[str, dict] = {}
     for f, entry in existing.items():
         normalised = _normalise_entry(entry)
@@ -3163,6 +3451,8 @@ def save_manifest(
             continue
         if f in stale_checkout:
             continue  # previous checkout copied with graphify-out (#3581)
+        if _nfc(f) in retired and (scan_set is None or not _in_scan(f)):
+            continue
         if scan_set is not None and not _in_scan(f) and _in_root(f):
             continue  # excluded-but-alive: drop the stale row (#1908)
         if clear_ast_set is not None and _in_clear_ast(f):
@@ -3235,7 +3525,14 @@ def save_manifest(
             entry["ast_empty"] = True
         elif not lang_changed and prev.get("ast_empty") and ast_h == prev.get("ast_hash", ""):
             entry["ast_empty"] = True
+        if "notebook_origin" in prev:
+            entry["notebook_origin"] = prev["notebook_origin"]
         manifest[key] = entry
+    if notebook_sources and root is not None:
+        scope = _notebook_scope(root)
+        for document, source in notebook_sources.items():
+            if (row := manifest.get(_nfc(document))) is not None:
+                row["notebook_origin"] = {"scope": scope, "source": source}
     if storage_root is not None:
         manifest = _collapse_manifest_duplicates(
             manifest.items(), lambda k: _nfc(_to_relative_for_storage(k, storage_root))
@@ -3393,11 +3690,69 @@ def classify_manifest_files(
     return new_files, unchanged_files
 
 
+def _notebook_scope(root: Path) -> str:
+    """Keep external conversion caches scoped without storing checkout paths."""
+    import hashlib
+    return hashlib.sha256(os.fsencode(root.resolve())).hexdigest()
+
+
+def _retire_missing_notebooks(detected, manifest, root, converted):
+    """Only retire a previous generated document on positive evidence of removal."""
+    if not manifest:
+        return
+    root = root.resolve()
+    scope = _notebook_scope(root)
+    current = {_nfc(key) for key in detected.get("notebook_sources", {})}
+    # Match exact source spellings. Adding or removing a canonical peer
+    # changes the generated filename even for the surviving source.
+    converted_sources = set(detected.get("notebook_sources", {}).values())
+    empty_sources = set(detected.get("empty_notebooks", ()))
+    converted_key = _nfc(str(converted))
+    retired = set(detected.get("retired_notebooks", ()))
+    for document, row in manifest.items():
+        origin = row.get("notebook_origin") if isinstance(row, dict) else None
+        if not isinstance(origin, dict) or _nfc(document) in current:
+            continue
+        if _nfc(str(Path(document).parent)) != converted_key or not document.endswith(".md"):
+            continue
+        source = origin.get("source")
+        if not isinstance(source, str) or not source.lower().endswith(".ipynb"):
+            continue
+        relative = Path(source)
+        if relative.anchor or ".." in relative.parts:
+            continue
+        try:
+            path = root / relative
+            if not path.parent.resolve().is_relative_to(root):
+                continue
+            if origin.get("scope") != scope:
+                # Moved checkouts rebase local manifest keys. External caches
+                # may be shared, so never infer ownership from absence there.
+                if not origin.get("scope") or converted != root / GRAPHIFY_OUT / "converted":
+                    continue
+                if not converted.resolve().is_relative_to(root):
+                    continue
+                if not Path(document).name.startswith(_nfc(relative.stem) + "_"):
+                    continue
+            path.lstat()
+            if source in converted_sources or str(path) in empty_sources:
+                retired.add(str(converted / Path(document).name))
+        except FileNotFoundError:
+            # Manifest keys use NFC. Graph nodes and filesystem operations
+            # need the spelling used by the current checkout and output.
+            retired.add(str(converted / Path(document).name))
+        except (OSError, RuntimeError, ValueError):
+            continue
+    if retired:
+        detected["retired_notebooks"] = sorted(retired)
+
+
 def classify_manifest_deletions(
     manifest: dict,
     scanned: Iterable[str],
     *,
     root: Path | None = None,
+    retired_notebooks: Iterable[str] = (),
 ) -> tuple[list[str], list[str]]:
     """Split manifest rows that left the scan into (deleted, excluded).
 
@@ -3405,6 +3760,9 @@ def classify_manifest_deletions(
     are ghosts); a row whose file still exists but is out of the current scan was
     EXCLUDED by a changed ignore rule and must not be reported as deleted
     (#1908). Mirrors the watch-side excluded-vs-deleted distinction (#1795).
+
+    A successfully parsed notebook without readable cells has no document
+    anymore. Its former sidecar can still exist in the conversion cache.
 
     ``scanned`` must name every row the caller expects to see, including sources
     that carry manifest rows without being part of the scan corpus
@@ -3432,12 +3790,18 @@ def classify_manifest_deletions(
             return False
 
     current_files = {_nfc(f) for f in scanned}
+    retired = {_nfc(f): f for f in retired_notebooks}
     deleted_files: list[str] = []
     excluded_files: list[str] = []
     for f in manifest:
-        if not _in_root(f):
-            continue
         if _nfc(f) in current_files:
+            continue
+        # --out may place a known generated path outside the project. Only
+        # exact retirement evidence from this scan extends the root scope.
+        if _nfc(f) in retired:
+            deleted_files.append(retired[_nfc(f)])
+            continue
+        if not _in_root(f):
             continue
         try:
             alive = Path(f).exists()
@@ -3503,6 +3867,7 @@ def detect_incremental(
     # against. Legacy absolute-keyed manifests pass through unchanged.
     manifest = load_manifest(manifest_path, root=root)
 
+    _retire_missing_notebooks(full, manifest, root, (cache_root or root).resolve() / GRAPHIFY_OUT / "converted")
     if not manifest:
         # No previous run - treat everything as new
         full["incremental"] = True
@@ -3537,6 +3902,7 @@ def detect_incremental(
         ]
         + resolution_inputs,
         root=root,
+        retired_notebooks=full.get("retired_notebooks", ()),
     )
 
     new_total = sum(len(v) for v in new_files.values())

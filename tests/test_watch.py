@@ -116,6 +116,100 @@ def test_batch_mixed_deletion_and_modified_doc(tmp_path):
     assert _batch_triggers_rebuild(batch) is True
     assert _batch_needs_llm_flag(batch) is True
 
+@pytest.mark.parametrize("mode", ["manifest", "explicit", "full"])
+@pytest.mark.parametrize("remove", [True, False])
+@pytest.mark.parametrize("directory", ["project", "cafe\u0301"])
+def test_watch_retires_notebook_with_existing_cache(tmp_path, mode, remove, directory):
+    from graphify.watch import _rebuild_code, _WATCHED_EXTENSIONS
+
+    tmp_path = tmp_path / directory
+    tmp_path.mkdir()
+    (tmp_path / "app.py").write_text("def keep_me(): pass\n")
+    source = tmp_path / "report.ipynb"
+    assert source.suffix in _WATCHED_EXTENSIONS
+    source.write_text(json.dumps({"cells": [{"cell_type": "markdown", "source": "# Old"}]}))
+    assert _rebuild_code(tmp_path, acquire_lock=False)
+    out = tmp_path / "graphify-out"
+    sidecar, = (out / "converted").glob("report_*.md")
+
+    def labels():
+        return {n["label"] for n in json.loads((out / "graph.json").read_text(encoding="utf-8"))["nodes"]}
+
+    assert sidecar.name in labels()
+    if remove:
+        source.unlink()
+        assert _batch_triggers_rebuild([source])
+    else:
+        source.write_text('{"cells":[]}')
+    assert _rebuild_code(tmp_path, acquire_lock=False, incremental=mode == "manifest",
+                         changed_paths=[source] if mode == "explicit" else None)
+    assert sidecar.is_file()
+    assert sidecar.name not in labels()
+    assert "keep_me()" in labels()
+
+
+def test_watch_notebook_prior_read_failure_retries(tmp_path, monkeypatch):
+    from graphify import watch
+
+    (tmp_path / "app.py").write_text("def keep_me(): pass\n")
+    notebook = tmp_path / "report.ipynb"
+    notebook.write_text('{"cells":[{"cell_type":"markdown","source":"Old"}]}')
+    assert watch._rebuild_code(tmp_path, acquire_lock=False)
+    out = tmp_path / "graphify-out"
+    sidecar, = (out / "converted").glob("report_*.md")
+    before = {p: p.read_bytes() for p in (out / "graph.json", out / "manifest.json")}
+    notebook.unlink()
+
+    original = watch._StoredSourcePaths
+    attempts = []
+
+    def unavailable(*args, **kwargs):
+        if not attempts:
+            attempts.append(True)
+            raise OSError("synthetic read failure")
+        return original(*args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(watch, "_StoredSourcePaths", unavailable)
+        assert not watch._rebuild_code(tmp_path, acquire_lock=False)
+    assert all(p.read_bytes() == content for p, content in before.items())
+    assert watch._rebuild_code(tmp_path, acquire_lock=False)
+    assert sidecar.name not in (out / "graph.json").read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize("mode", ["full", "explicit", "manifest"])
+def test_watch_notebook_peer_removal(tmp_path, mode):
+    from graphify.detect import _notebook_sidecar_path
+    from graphify.watch import _rebuild_code
+
+    (tmp_path / "app.py").write_text("def keep_me(): pass\n")
+    survivor = tmp_path / "cafe\u0301.ipynb"
+    peer = tmp_path / "caf\u00e9.ipynb"
+    survivor.write_text('{"cells":[{"cell_type":"markdown","source":"First"}]}')
+    if peer.exists():
+        pytest.skip("filesystem folds canonical equivalents")
+    peer.write_text('{"cells":[{"cell_type":"markdown","source":"Second"}]}')
+    assert _rebuild_code(tmp_path, acquire_lock=False)
+    out = tmp_path / "graphify-out"
+    converted = out / "converted"
+    old = {p.name for p in converted.glob("*.md")}
+    assert len(old) == 2
+    graph = out / "graph.json"
+    assert old <= {n["label"] for n in json.loads(graph.read_text(encoding="utf-8"))["nodes"]}
+    peer.unlink()
+    assert _rebuild_code(tmp_path, acquire_lock=False, incremental=mode == "manifest",
+                         changed_paths=[peer] if mode == "explicit" else None)
+    # Without a canonical peer the survivor returns to its single-file key.
+    # Cache files may remain on disk. The graph must drop both old names.
+    current = _notebook_sidecar_path(survivor, converted, root=tmp_path)
+    assert current.name not in old
+    assert "First" in current.read_text(encoding="utf-8")
+    labels = {n["label"] for n in json.loads(graph.read_text(encoding="utf-8"))["nodes"]}
+    assert not old.intersection(labels)
+    assert current.name in labels
+    assert "keep_me()" in labels
+
+
 def test_doc_only_deletion_full_rebuild_evicts_md_nodes(tmp_path):
     """End-to-end pin for #2580: the full rebuild the watcher now triggers on
     a doc-only deletion actually evicts the deleted .md's nodes."""

@@ -4923,8 +4923,10 @@ def dispatch_command(cmd: str) -> None:
         stages = _StageTimer(cli_timing)
 
         from graphify.detect import (
+            _retire_missing_notebooks,
             detect as _detect,
             detect_incremental as _detect_incremental,
+            load_manifest as _load_manifest,
             save_manifest as _save_manifest,
         )
         manifest_path = graphify_out / "manifest.json"
@@ -5078,6 +5080,11 @@ def dispatch_command(cmd: str) -> None:
             graph_stale_sources = []
             unchanged_total = 0
             if existing_graph_path.exists():
+                _retire_missing_notebooks(
+                    detection, _load_manifest(str(manifest_path), root=target),
+                    target, graphify_out.resolve() / "converted",
+                )
+                deleted_files = list(detection.get("retired_notebooks", ()))
                 _seen_files = {f for _fl in files_by_type.values() for f in _fl}
                 _seen_files.update(detection.get("unclassified", []))
                 graph_stale_sources = _stale_graph_sources(
@@ -6038,6 +6045,8 @@ def dispatch_command(cmd: str) -> None:
                 {**_manifest_files, "resolution_inputs": _resolution_inputs},
                 manifest_path=str(manifest_path), kind="both", root=target,
                 scan_corpus=_scan_corpus, clear_semantic=_cleared_semantic,
+                retired_notebooks=detection.get("retired_notebooks", ()),
+                notebook_sources=detection.get("notebook_sources"),
                 clear_ast=_cleared_ast or None, ast_empty=_ast_empty_sources or None,
             )
 
@@ -6102,6 +6111,8 @@ def dispatch_command(cmd: str) -> None:
                         kind="both",
                         root=target,
                         scan_corpus=_scan_corpus,
+                        retired_notebooks=detection.get("retired_notebooks", ()),
+                        notebook_sources=detection.get("notebook_sources"),
                         clear_semantic=_cleared_semantic,
                         clear_ast=_cleared_ast or None,
                         restamp=False,
