@@ -9692,9 +9692,9 @@ def _resolve_objc_member_calls(
         enclosing_type.setdefault(tgt, src)
         tnode = node_by_id.get(tgt)
         if tnode is not None:
-            # ObjC method labels carry a +/- sigil (`-doThing`); strip it so the
-            # selector `doThing` keys to the method.
-            method_index[(src, _key(tnode.get("label", "")))] = tgt
+            # Strip the method sigil only. Case and underscores are significant
+            # when a header and implementation declare similar selectors.
+            method_index[(src, str(tnode.get("label", "")).lstrip("+-"))] = tgt
 
     all_raw_calls: list[dict] = []
     for result in per_file:
@@ -9755,12 +9755,11 @@ def _resolve_objc_member_calls(
         only when exactly ONE candidate DEFINES it — two unrelated same-named
         classes that both define it stay ambiguous, so the god-node guard holds.
         """
-        ck = _key(callee)
         if len(type_defs) == 1:
-            mnid = method_index.get((type_defs[0], ck))
+            mnid = method_index.get((type_defs[0], callee))
             return (mnid, "calls") if mnid else (type_defs[0], "references")
         defs = {m for t in type_defs
-                if (m := method_index.get((t, ck))) is not None
+                if (m := method_index.get((t, callee))) is not None
                 and _defines_selector(node_by_id.get(m))}
         if len(defs) == 1:
             return (next(iter(defs)), "calls")
@@ -9796,7 +9795,7 @@ def _resolve_objc_member_calls(
                 continue
             type_defs = [enc]
             type_qualified = True
-        elif receiver[:1].isupper():
+        elif receiver[:1].isupper() and not rc.get("objc_local_type"):
             type_defs = type_def_nids.get(_key(receiver), [])
             if not type_defs:
                 _park_absent(caller, callee, receiver, rc)
@@ -9805,7 +9804,7 @@ def _resolve_objc_member_calls(
         else:
             # Locals shadow fields: the file's `Foo *f` local table first, then the
             # enclosing class's @property/ivar table (covers `[_ivarBar doIt]`).
-            type_name = type_table_by_file.get(src_file, {}).get(receiver)
+            type_name = rc.get("objc_local_type") or type_table_by_file.get(src_file, {}).get(receiver)
             if not type_name:
                 cls = enclosing_type.get(caller)
                 type_name = _field_type_up_chain(cls, receiver) if cls else None
