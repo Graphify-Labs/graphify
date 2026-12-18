@@ -1763,8 +1763,9 @@ def _subgraph_to_text(G: nx.Graph, nodes: set[str], edges: list[tuple], token_bu
     node_chars = sum(len(l) + 1 for l in node_lines)
     total_nodes = len(node_lines)
 
-    def _edge_lines() -> list[str]:
-        out: list[str] = []
+    def _edge_parts() -> list[tuple[str, str, str, str, str, str]]:
+        """(source, relation, [confidence context], target, site file, site loc) per edge."""
+        out: list[tuple[str, str, str, str, str, str]] = []
         for u, v in edges:
             if u in nodes and v in nodes:
                 # One EDGE line per relationship: on a multigraph a pair can
@@ -1792,17 +1793,37 @@ def _subgraph_to_text(G: nx.Graph, nodes: set[str], edges: list[tuple], token_bu
                     # file), not a def line — so "who calls X" cites a clickable call
                     # location, not the caller's def (#BUG1).
                     _loc = str(d.get("source_location") or "")
-                    at_suffix = (
-                        f" at={sanitize_label(str(d.get('source_file') or ''))}:{sanitize_label(_loc)}"
-                        if _loc else ""
-                    )
-                    line = (
-                        f"EDGE {sanitize_label(G.nodes[src].get('label', src))} "
-                        f"--{sanitize_label(str(d.get('relation', '')))} "
-                        f"[{sanitize_label(str(d.get('confidence', '')))}{context_suffix}]--> "
-                        f"{sanitize_label(G.nodes[tgt].get('label', tgt))}{at_suffix}"
-                    )
-                    out.append(line)
+                    out.append((
+                        sanitize_label(G.nodes[src].get('label', src)),
+                        sanitize_label(str(d.get('relation', ''))),
+                        f"[{sanitize_label(str(d.get('confidence', '')))}{context_suffix}]",
+                        sanitize_label(G.nodes[tgt].get('label', tgt)),
+                        sanitize_label(str(d.get('source_file') or '')) if _loc else "",
+                        sanitize_label(_loc),
+                    ))
+        return out
+
+    def _edge_line(p: tuple[str, str, str, str, str, str]) -> str:
+        src, rel, bracket, tgt, f, loc = p
+        return f"EDGE {src} --{rel} {bracket}--> {tgt}" + (f" at={f}:{loc}" if loc else "")
+
+    def _grouped_edge_lines(parts: list[tuple[str, str, str, str, str, str]]) -> list[str]:
+        """Same edges, fewer characters: one line per (source, relation, site file),
+        listing every target with its own confidence and site line. Used only when a
+        complete answer is over budget (#2784), so it shrinks without dropping an edge."""
+        groups: dict[tuple[str, str, str], list[tuple[str, str, str, str, str, str]]] = {}
+        for p in parts:
+            groups.setdefault((p[0], p[1], p[4]), []).append(p)
+        out: list[str] = []
+        for (src, rel, f), group in groups.items():
+            if len(group) == 1:
+                out.append(_edge_line(group[0]))
+                continue
+            targets = "; ".join(
+                f"{tgt} {bracket}" + (f" @{loc}" if loc else "")
+                for _, _, bracket, tgt, _, loc in group
+            )
+            out.append(f"EDGE {src} --{rel}--> {targets}" + (f" (at={f})" if f else ""))
         return out
 
     if node_chars - 1 > char_budget and total_nodes:
@@ -1843,7 +1864,8 @@ def _subgraph_to_text(G: nx.Graph, nodes: set[str], edges: list[tuple], token_bu
                 + f"\n... (truncated — {cut_count} more nodes cut by ~{token_budget}-token budget)"
             )
 
-    lines = node_lines + _edge_lines()
+    edge_parts = _edge_parts()
+    lines = node_lines + [_edge_line(p) for p in edge_parts]
     output = "\n".join(lines)
     if len(output) > char_budget:
         cut_at = output[:char_budget].rfind("\n")
@@ -1873,9 +1895,13 @@ def _subgraph_to_text(G: nx.Graph, nodes: set[str], edges: list[tuple], token_bu
         # answer, just an honest one.
         if cut_count == 0:
             # Reached only inside `len(output) > char_budget`, so every node
-            # fits but the full nodes+edges output does not: an honest
-            # over-budget notice, never a truncation.
-            total_edges = sum(1 for l in lines if l.startswith("EDGE "))
+            # fits but the full nodes+edges output does not. Edges are never
+            # dropped here (#2601), so write them grouped by source instead;
+            # that alone often brings the answer back under budget (#2784).
+            total_edges = len(edge_parts)
+            output = "\n".join(node_lines + _grouped_edge_lines(edge_parts))
+            if len(output) <= char_budget:
+                return output
             est_tokens = len(output) // 3
             return (
                 f"[i] Complete answer over budget: all {total_nodes} nodes and "
