@@ -1702,6 +1702,7 @@ def to_svg(
     and any markdown renderer. No JavaScript required.
 
     Node size scales with degree. Community colors match the HTML output.
+    The export's figure is closed on success or failure.
     """
     try:
         import matplotlib
@@ -1714,55 +1715,57 @@ def to_svg(
     node_community = _node_community_map(communities)
 
     fig, ax = plt.subplots(figsize=figsize, facecolor="#1a1a2e")
-    ax.set_facecolor("#1a1a2e")
-    ax.axis("off")
+    try:
+        ax.set_facecolor("#1a1a2e")
+        ax.axis("off")
 
-    layout_g = _layout_graph_for_svg(G)
-    pos = nx.spring_layout(layout_g, seed=42, k=2.0 / (G.number_of_nodes() ** 0.5 + 1))
+        layout_g = _layout_graph_for_svg(G)
+        pos = nx.spring_layout(layout_g, seed=42, k=2.0 / (G.number_of_nodes() ** 0.5 + 1))
 
-    degree = dict(G.degree())
-    max_deg = max(degree.values(), default=1) or 1
+        degree = dict(G.degree())
+        max_deg = max(degree.values(), default=1) or 1
 
-    node_colors = [COMMUNITY_COLORS[node_community.get(n, 0) % len(COMMUNITY_COLORS)] for n in G.nodes()]
-    node_sizes = [300 + 1200 * (degree.get(n, 1) / max_deg) for n in G.nodes()]
+        node_colors = [COMMUNITY_COLORS[node_community.get(n, 0) % len(COMMUNITY_COLORS)] for n in G.nodes()]
+        node_sizes = [300 + 1200 * (degree.get(n, 1) / max_deg) for n in G.nodes()]
 
-    # Draw edges - dashed for non-EXTRACTED
-    for u, v, data in G.edges(data=True):
-        conf = data.get("confidence", "EXTRACTED")
-        style = "solid" if conf == "EXTRACTED" else "dashed"
-        alpha = 0.6 if conf == "EXTRACTED" else 0.3
-        x0, y0 = pos[u]
-        x1, y1 = pos[v]
-        ax.plot([x0, x1], [y0, y1], color="#aaaaaa", linewidth=0.8,
-                linestyle=style, alpha=alpha, zorder=1)
+        # Draw edges - dashed for non-EXTRACTED
+        for u, v, data in G.edges(data=True):
+            conf = data.get("confidence", "EXTRACTED")
+            style = "solid" if conf == "EXTRACTED" else "dashed"
+            alpha = 0.6 if conf == "EXTRACTED" else 0.3
+            x0, y0 = pos[u]
+            x1, y1 = pos[v]
+            ax.plot([x0, x1], [y0, y1], color="#aaaaaa", linewidth=0.8,
+                    linestyle=style, alpha=alpha, zorder=1)
 
-    nx.draw_networkx_nodes(G, pos, ax=ax, node_color=node_colors,
-                           node_size=node_sizes, alpha=0.9)
-    nx.draw_networkx_labels(G, pos, ax=ax,
-                            labels={n: _strip_xml_illegal(str(G.nodes[n].get("label") or n))
-                                    for n in G.nodes()},
-                            font_size=7, font_color="white")
+        nx.draw_networkx_nodes(G, pos, ax=ax, node_color=node_colors,
+                               node_size=node_sizes, alpha=0.9)
+        nx.draw_networkx_labels(G, pos, ax=ax,
+                                labels={n: _strip_xml_illegal(str(G.nodes[n].get("label") or n))
+                                        for n in G.nodes()},
+                                font_size=7, font_color="white")
 
-    # Legend
-    if community_labels:
-        patches = []
-        for cid, label in sorted(community_labels.items(), key=lambda kv: str(kv[0])):
-            color_idx = cid if isinstance(cid, int) else 0
-            label_text = label if isinstance(label, str) and label else str(label if label is not None else cid)
-            members = communities.get(cid, [])
-            count = len(members) if isinstance(members, (list, tuple, set)) else 0
-            patches.append(
-                mpatches.Patch(
-                    color=COMMUNITY_COLORS[color_idx % len(COMMUNITY_COLORS)],
-                    label=_strip_xml_illegal(f"{label_text} ({count})"),
+        # Legend
+        if community_labels:
+            patches = []
+            for cid, label in sorted(community_labels.items(), key=lambda kv: str(kv[0])):
+                color_idx = cid if isinstance(cid, int) else 0
+                label_text = label if isinstance(label, str) and label else str(label if label is not None else cid)
+                members = communities.get(cid, [])
+                count = len(members) if isinstance(members, (list, tuple, set)) else 0
+                patches.append(
+                    mpatches.Patch(
+                        color=COMMUNITY_COLORS[color_idx % len(COMMUNITY_COLORS)],
+                        label=_strip_xml_illegal(f"{label_text} ({count})"),
+                    )
                 )
-            )
-        ax.legend(handles=patches, loc="upper left", framealpha=0.7,
-                  facecolor="#2a2a4e", labelcolor="white", fontsize=8)
+            ax.legend(handles=patches, loc="upper left", framealpha=0.7,
+                      facecolor="#2a2a4e", labelcolor="white", fontsize=8)
 
-    out = Path(output_path)
-    out.parent.mkdir(parents=True, exist_ok=True)
-    plt.tight_layout()
-    plt.savefig(str(out), format="svg", bbox_inches="tight",
-                facecolor=fig.get_facecolor())
-    plt.close(fig)
+        out = Path(output_path)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        plt.tight_layout()
+        plt.savefig(str(out), format="svg", bbox_inches="tight",
+                    facecolor=fig.get_facecolor())
+    finally:
+        plt.close(fig)
