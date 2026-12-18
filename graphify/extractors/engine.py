@@ -2697,6 +2697,13 @@ def _lua_field_leaf(name: str) -> str:
     return name.rsplit(".", 1)[-1]
 
 
+# Grammars whose trees the Lua rules below apply to. tree-sitter-luau extends
+# tree-sitter-lua's grammar and keeps its node names (function_declaration,
+# function_call, method_index_expression, ...), so the require detection,
+# field-twin ids and `self:` method resolution hold for Luau too.
+_LUA_TS_MODULES = frozenset({"tree_sitter_lua", "tree_sitter_luau"})
+
+
 def _lua_pre_scan_field_collisions(root, source: bytes, stem: str) -> dict[str, set[str]]:
     """Group a Lua file's table-field functions by the id they would get.
 
@@ -10193,7 +10200,7 @@ def _extract_generic(
     # Callable ids an `@overload` stub claimed first; the implementation moves them.
     python_overload_stub_nids: set[str] = set()
     lua_field_groups: dict[str, set[str]] = {}
-    if config.ts_module == "tree_sitter_lua":
+    if config.ts_module in _LUA_TS_MODULES:
         lua_field_groups = _lua_pre_scan_field_collisions(root, source, stem)
 
     def add_node(nid: str, label: str, line: int, *, node_type: str | None = None,
@@ -10521,7 +10528,7 @@ def _extract_generic(
         # declared inside. So this only fires for a call that IS require,
         # checked ahead of (and independently from) the import_types dispatch
         # below (#3320).
-        if (config.ts_module == "tree_sitter_lua" and t == "function_call"
+        if (config.ts_module in _LUA_TS_MODULES and t == "function_call"
                 and config.import_handler and _lua_is_require_call(node, source)):
             config.import_handler(node, source, file_nid, stem, edges, str_path, scope_stack)
             return
@@ -13483,7 +13490,7 @@ def _extract_generic(
             continue
         raw = n["label"]
         normalised = raw.strip("()").lstrip(".")
-        if config.ts_module == "tree_sitter_lua":
+        if config.ts_module in _LUA_TS_MODULES:
             sep = ":" if ":" in normalised else ("." if "." in normalised else None)
             if sep:
                 lua_self_table[n["id"]] = normalised.rsplit(sep, 1)[0]
@@ -14909,7 +14916,7 @@ def _extract_generic(
             # `self` receiver is rewritten; an arbitrary receiver (`other:m()`) has
             # an unknown type and is left unqualified so the fail-closed guard below
             # keeps it from binding to an unrelated same-named bare function (#3991).
-            if (config.ts_module == "tree_sitter_lua"
+            if (config.ts_module in _LUA_TS_MODULES
                     and is_member_call
                     and member_receiver == "self"
                     and callee_name):
@@ -15005,7 +15012,7 @@ def _extract_generic(
                 # bare-name map, or `m` would bind to any unrelated top-level
                 # function named `m`. Defer it to stay fail-closed (#3991).
                 _lua_member_defer = (
-                    config.ts_module == "tree_sitter_lua"
+                    config.ts_module in _LUA_TS_MODULES
                     and is_member_call
                     and not lua_self_qualified
                 )
