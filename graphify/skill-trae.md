@@ -496,6 +496,7 @@ INPUT_PATH = Path('graphify-out/.graphify_root').read_text(encoding=\"utf-8-sig\
 # root= mirrors the --update runbook (#1361): relativize source_file to the same
 # base so the full build and incremental --update never drift apart on re-extract.
 G = build_from_json(extraction, root=INPUT_PATH, directed=IS_DIRECTED)
+G.graph.setdefault('_dedup_remap', {}).update(extraction.get('_dedup_remap') or {})  # restore #4940's remap across the JSON hand off so the #479 guard below excuses it (#5913)
 # Guard BEFORE any write: an empty extraction must not clobber a good graph.json /
 # GRAPH_REPORT.md / analysis sidecar. Check immediately after build (#1392).
 if G.number_of_nodes() == 0:
@@ -588,6 +589,7 @@ INPUT_PATH = Path('graphify-out/.graphify_root').read_text(encoding=\"utf-8-sig\
 
 # root= as in Step 4 / the --update runbook (#1361) — same base for node-key parity.
 G = build_from_json(extraction, root=INPUT_PATH, directed=IS_DIRECTED)
+G.graph.setdefault('_dedup_remap', {}).update(extraction.get('_dedup_remap') or {})  # this G is fresh, not Step 4's — restore again (#5913)
 communities = {int(k): v for k, v in analysis['communities'].items()}
 cohesion = {int(k): v for k, v in analysis['cohesion'].items()}
 tokens = {'input': extraction.get('input_tokens', 0), 'output': extraction.get('output_tokens', 0)}

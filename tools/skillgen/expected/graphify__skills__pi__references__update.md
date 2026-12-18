@@ -150,6 +150,9 @@ merged_out = {
     'hyperedges': list(G.graph.get('hyperedges', [])),
     'input_tokens': new_extraction.get('input_tokens', 0),
     'output_tokens': new_extraction.get('output_tokens', 0),
+    # Carried so Step 4's to_json still excuses a saved id dedup folded into a
+    # survivor (#4940) across this JSON hand off, not just within one process (#5913).
+    '_dedup_remap': dict(G.graph.get('_dedup_remap', {})),
 }
 Path('graphify-out/.graphify_extract.json').write_text(json.dumps(merged_out, ensure_ascii=False), encoding=\"utf-8\")
 print(f'[graphify update] Merged extraction written ({len(merged_out[\"nodes\"])} nodes, {len(merged_out[\"edges\"])} edges)')

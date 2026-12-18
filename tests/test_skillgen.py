@@ -1643,3 +1643,75 @@ def test_extraction_specs_require_a_coverage_entry_for_every_file():
     assert seen_variants == {"verbose", "compact", "compact-disk"}, (
         "this test must cover every spec variant, not just one"
     )
+
+
+def test_update_runbook_carries_dedup_remap_through_step4(tmp_path, capsys, monkeypatch):
+    """#5913: a saved node dedup folds into a survivor during the --update merge must
+    not trip Step 4's #479 guard, even though the merge and Step 4 run as two
+    separate processes handed off through .graphify_extract.json on disk."""
+    import json as _json
+    import networkx as _nx
+    from graphify.export import to_json
+
+    monkeypatch.chdir(tmp_path)
+    core, refs = _platform_artifacts("claude")
+    merge_body = _substituted(_step_body(refs["update.md"], "merged_out = {"), tmp_path)
+    step4_body = _substituted(
+        _step_body(core, "wrote = to_json(G, communities, 'graphify-out/graph.json', force=IS_FORCE)"),
+        tmp_path,
+    )
+    step5_body = _substituted(_step_body(core, "labels = LABELS_DICT"), tmp_path)
+    out = tmp_path / "graphify-out"
+    out.mkdir(parents=True, exist_ok=True)
+
+    # Existing graph.json carries two separately-saved semantic nodes whose labels
+    # are near-identical once normalized, from two different files.
+    existing = _nx.Graph()
+    existing.add_node("note_a_nvidia_skillspector", label="NVIDIA/SkillSpector",
+                       file_type="concept", source_file="note_a.md")
+    existing.add_node("note_b_nvidia_skillspector", label="NVIDIA SkillSpector",
+                       file_type="concept", source_file="note_b.md")
+    existing.add_node("note_b_other", label="Other Entity",
+                       file_type="concept", source_file="note_b.md")
+    to_json(existing, {0: list(existing.nodes)}, str(out / "graph.json"))
+
+    # note_a.md changed and re-extracted; its node reappears under the same id.
+    (out / ".graphify_extract.json").write_text(_json.dumps({
+        "nodes": [{"id": "note_a_nvidia_skillspector", "label": "NVIDIA/SkillSpector",
+                   "file_type": "concept", "source_file": "note_a.md"}],
+        "edges": [], "hyperedges": [], "input_tokens": 0, "output_tokens": 0,
+    }), encoding="utf-8")
+    (out / ".graphify_incremental.json").write_text(_json.dumps({
+        "deleted_files": [], "files": {"document": ["note_a.md", "note_b.md"]},
+        "new_files": {"document": ["note_a.md"]},
+    }), encoding="utf-8")
+    (out / ".graphify_partial.txt").write_text("", encoding="utf-8")
+
+    merge_exec = merge_body.replace("IS_DIRECTED", "False")
+    exec(compile(merge_exec, "update-merge", "exec"), {"__name__": "__main__"})
+
+    merged = _json.loads((out / ".graphify_extract.json").read_text(encoding="utf-8"))
+    remap = merged.get("_dedup_remap")
+    assert remap, "the merge step must carry a non-empty _dedup_remap into the hand-off file"
+    merged_ids = {n["id"] for n in merged["nodes"]}
+    assert len(merged_ids) == 2, "entity dedup must have folded the two NVIDIA entries into one"
+
+    (out / ".graphify_detect.json").write_text(_json.dumps({
+        "files": {"document": ["note_a.md", "note_b.md"]}, "total_files": 2, "total_words": 10,
+    }), encoding="utf-8")
+
+    step4_exec = step4_body.replace("IS_DIRECTED", "False").replace("IS_FORCE", "False")
+    exec(compile(step4_exec, "step-4-dedup-remap", "exec"), {"__name__": "__main__"})
+    step4_out = capsys.readouterr().out
+    assert "refused to shrink" not in step4_out, (
+        f"Step 4 must not refuse on a dedup fold the merge already excused, got: {step4_out}"
+    )
+    assert "Graph: 2 node" in step4_out
+
+    step5_exec = step5_body.replace("IS_DIRECTED", "False").replace("LABELS_DICT", "{0: 'Test'}")
+    exec(compile(step5_exec, "step-5-dedup-remap", "exec"), {"__name__": "__main__"})
+    step5_out = capsys.readouterr().out
+    assert "refused to shrink" not in step5_out, (
+        f"Step 5's re-export must not refuse either, got: {step5_out}"
+    )
+    assert "Report updated with community labels" in step5_out
