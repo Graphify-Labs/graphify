@@ -56,7 +56,7 @@
 **เริ่มต้นใช้งาน** (30 seconds) ต้องมี Python 3.11.5–3.14 และ uv (หรือ pipx):
 
 ```bash
-uv tool install graphifyy      # install the CLI (or: pipx install graphifyy)
+uv tool install --python 3.14 graphifyy      # install the CLI (or: pipx install graphifyy)
 graphify install               # sets up Claude Code (the default)
 ```
 
@@ -220,7 +220,7 @@ curl -LsSf https://astral.sh/uv/install.sh | sh
 **วิธีติดตั้ง** (เลือกหนึ่งอย่าง):
 
 ```bash
-uv tool install graphifyy   # recommended, isolated env (if 'graphify' isn't found after, run: uv tool update-shell)
+uv tool install --python 3.14 graphifyy   # recommended, isolated env (if 'graphify' isn't found after, run: uv tool update-shell)
 pipx install graphifyy      # alternative
 pip install graphifyy       # may need PATH setup, see Troubleshooting below
 ```
@@ -272,7 +272,7 @@ graphify install --project --platform codex
 
 `--platform agents` (ชื่อพ้อง `--platform skills`) มุ่งไปที่ตำแหน่ง [Agent-Skills](https://github.com/anthropics/skills) แบบข้ามเฟรมเวิร์กทั่วไป: ใช้ `~/.agents/skills/` ซึ่งเป็นแบบ user-global ตามข้อกำหนด (อ่านโดย `npx skills` และเฟรมเวิร์กที่สอดคล้องกับข้อกำหนด) สำหรับการติดตั้งแบบ global และ `./.agents/skills/` สำหรับการติดตั้งแบบโปรเจกต์ (`--project`) คำสั่ง `graphify install` เปล่า ๆ ยังคงเป็นแพลตฟอร์มเดียว (Claude Code) โดยการออกแบบ: ใช้แพลตฟอร์มชื่อ `agents` เมื่อคุณต้องการให้สกิลถูกค้นพบได้โดยเฟรมเวิร์กใด ๆ ที่อ่าน `.agents/skills`
 
-Pi ไม่มี `PreToolUse` hook ดังนั้น `graphify pi guard install` จึงลงทะเบียนส่วนขยาย Pi แบบเนทีฟ (ผ่าน `pi install <package directory>` ของ Pi เอง) ที่รัน `graphify hook-guard` ที่ติดตั้งไว้ ก่อนการเรียก `read`, `grep`, `find` และ `bash` แบบค้นหาของ Pi การตัดสินกราฟสด/เก่าและการปฏิเสธการอ่านที่จัดทำดัชนีแล้วครั้งเดียวต่อเซสชันด้วย `GRAPHIFY_HOOK_STRICT=1` มาจากนโยบายเดียวกัน ดังนั้น Pi จึงมีพฤติกรรม hook ตรงกับ Claude Code คำแนะนำมาถึงในรูปข้อความนำทาง `<system-reminder source="graphify">` ต้องใช้ Pi 0.58.4 หรือใหม่กว่า: เวอร์ชันก่อนหน้าปล่อยให้ข้อความนำทางข้ามส่วนที่เหลือของชุดการเรียกเครื่องมือแบบขนาน แพ็กเกจนี้มาพร้อมในการติดตั้ง Graphify ดังนั้นให้ติดตั้ง Graphify แบบถาวร (`uv tool install graphifyy` หรือ `pipx install graphifyy` ไม่ใช่ `uvx`) รีสตาร์ต Pi หลังติดตั้งหรืออัปเกรด และนำออกด้วย `graphify pi guard uninstall` มีเพียงเป้าหมายไฟล์ในเครื่องเท่านั้นที่ถูกตรวจสอบ hook นี้ต้องการ `graphify` อยู่บนรายการ `PATH` แบบสัมบูรณ์นอกโปรเจกต์ ถูกจำกัดไว้ที่การเรียกสองวินาที อินพุต 256 KiB/เอาต์พุต 64 KiB และ fail open แพ็กเกจเดียวกันยังโหลดใน [Oh My Pi](https://github.com/can1357/oh-my-pi) ด้วย: `omp plugin install "$(graphify pi guard path)"` เส้นทางที่ลงทะเบียนมีเวอร์ชัน Python และ venv อยู่ด้วย ดังนั้นให้รัน `graphify pi guard install` ใหม่หลังเปลี่ยนอย่างใดอย่างหนึ่ง และนำรายการเก่าออกด้วย `pi remove <old path>`
+Pi ไม่มี `PreToolUse` hook ดังนั้น `graphify pi guard install` จึงลงทะเบียนส่วนขยาย Pi แบบเนทีฟ (ผ่าน `pi install <package directory>` ของ Pi เอง) ที่รัน `graphify hook-guard` ที่ติดตั้งไว้ ก่อนการเรียก `read`, `grep`, `find` และ `bash` แบบค้นหาของ Pi การตัดสินกราฟสด/เก่าและการปฏิเสธการอ่านที่จัดทำดัชนีแล้วครั้งเดียวต่อเซสชันด้วย `GRAPHIFY_HOOK_STRICT=1` มาจากนโยบายเดียวกัน ดังนั้น Pi จึงมีพฤติกรรม hook ตรงกับ Claude Code คำแนะนำมาถึงในรูปข้อความนำทาง `<system-reminder source="graphify">` ต้องใช้ Pi 0.58.4 หรือใหม่กว่า: เวอร์ชันก่อนหน้าปล่อยให้ข้อความนำทางข้ามส่วนที่เหลือของชุดการเรียกเครื่องมือแบบขนาน แพ็กเกจนี้มาพร้อมในการติดตั้ง Graphify ดังนั้นให้ติดตั้ง Graphify แบบถาวร (`uv tool install --python 3.14 graphifyy` หรือ `pipx install graphifyy` ไม่ใช่ `uvx`) รีสตาร์ต Pi หลังติดตั้งหรืออัปเกรด และนำออกด้วย `graphify pi guard uninstall` มีเพียงเป้าหมายไฟล์ในเครื่องเท่านั้นที่ถูกตรวจสอบ hook นี้ต้องการ `graphify` อยู่บนรายการ `PATH` แบบสัมบูรณ์นอกโปรเจกต์ ถูกจำกัดไว้ที่การเรียกสองวินาที อินพุต 256 KiB/เอาต์พุต 64 KiB และ fail open แพ็กเกจเดียวกันยังโหลดใน [Oh My Pi](https://github.com/can1357/oh-my-pi) ด้วย: `omp plugin install "$(graphify pi guard path)"` เส้นทางที่ลงทะเบียนมีเวอร์ชัน Python และ venv อยู่ด้วย ดังนั้นให้รัน `graphify pi guard install` ใหม่หลังเปลี่ยนอย่างใดอย่างหนึ่ง และนำรายการเก่าออกด้วย `pi remove <old path>`
 
 > Codex ใช้ `$graphify` แทน `/graphify`
 
@@ -283,31 +283,31 @@ Pi ไม่มี `PreToolUse` hook ดังนั้น `graphify pi guard in
 
 | Extra | What it adds | Install |
 |---|---|---|
-| `pdf` | PDF extraction | `uv tool install "graphifyy[pdf]"` |
-| `office` | `.docx` and `.xlsx` support | `uv tool install "graphifyy[office]"` |
-| `google` | Google Sheets rendering | `uv tool install "graphifyy[google]"` |
-| `video` | Video/audio transcription (faster-whisper + yt-dlp) | `uv tool install "graphifyy[video]"` |
-| `mcp` | MCP stdio server | `uv tool install "graphifyy[mcp]"` |
-| `neo4j` | Neo4j push support | `uv tool install "graphifyy[neo4j]"` |
-| `falkordb` | FalkorDB push support | `uv tool install "graphifyy[falkordb]"` |
-| `svg` | SVG graph export | `uv tool install "graphifyy[svg]"` |
-| `leiden` | Leiden community detection (graspologic on Python < 3.13; native backend on 3.13+) | `uv tool install "graphifyy[leiden]"` |
-| `ollama` | Ollama local inference | `uv tool install "graphifyy[ollama]"` |
-| `openai` | OpenAI / OpenAI-compatible APIs | `uv tool install "graphifyy[openai]"` |
-| `gemini` | Google Gemini API | `uv tool install "graphifyy[gemini]"` |
-| `anthropic` | Anthropic Claude API (`--backend claude`, uses `ANTHROPIC_API_KEY`) | `uv tool install "graphifyy[anthropic]"` |
-| `bedrock` | AWS Bedrock (uses IAM, no API key) | `uv tool install "graphifyy[bedrock]"` |
-| `azure` | Azure OpenAI Service (`--backend azure`, uses `AZURE_OPENAI_API_KEY` + `AZURE_OPENAI_ENDPOINT`) | `uv tool install "graphifyy[openai]"` |
-| `sql` | SQL schema extraction | `uv tool install "graphifyy[sql]"` |
-| `postgres` | Live PostgreSQL introspection (`--postgres DSN`) | `uv tool install "graphifyy[postgres]"` |
-| `dm` | BYOND DreamMaker `.dm`/`.dme` AST extraction (may need a C compiler + `python3-dev` if no wheel matches your platform) | `uv tool install "graphifyy[dm]"` |
-| `terraform` | Terraform / HCL `.tf`/`.tfvars`/`.hcl` AST extraction | `uv tool install "graphifyy[terraform]"` |
-| `pascal` | Pascal / Delphi `.pas`/`.dpr`/`.dpk`/`.inc` AST extraction (more accurate `calls`/`inherits` edges; falls back to a regex extractor when absent) | `uv tool install "graphifyy[pascal]"` |
-| `ocaml` | OCaml `.ml`/`.mli` AST extraction | `uv tool install "graphifyy[ocaml]"` |
-| `commonlisp` | Common Lisp `.lisp`/`.cl`/`.lsp`/`.asd` AST extraction | `uv tool install "graphifyy[commonlisp]"` |
-| `robot` | Robot Framework `.robot`/`.resource` extraction (suites, test cases, keywords, keyword-call and resource/library import edges) | `uv tool install "graphifyy[robot]"` |
-| `chinese` | Chinese query segmentation (jieba) | `uv tool install "graphifyy[chinese]"` |
-| `all` | Everything above | `uv tool install "graphifyy[all]"` |
+| `pdf` | PDF extraction | `uv tool install --python 3.14 "graphifyy[pdf]"` |
+| `office` | `.docx` and `.xlsx` support | `uv tool install --python 3.14 "graphifyy[office]"` |
+| `google` | Google Sheets rendering | `uv tool install --python 3.14 "graphifyy[google]"` |
+| `video` | Video/audio transcription (faster-whisper + yt-dlp) | `uv tool install --python 3.14 "graphifyy[video]"` |
+| `mcp` | MCP stdio server | `uv tool install --python 3.14 "graphifyy[mcp]"` |
+| `neo4j` | Neo4j push support | `uv tool install --python 3.14 "graphifyy[neo4j]"` |
+| `falkordb` | FalkorDB push support | `uv tool install --python 3.14 "graphifyy[falkordb]"` |
+| `svg` | SVG graph export | `uv tool install --python 3.14 "graphifyy[svg]"` |
+| `leiden` | Leiden community detection (graspologic on Python < 3.13; native backend on 3.13+) | `uv tool install --python 3.14 "graphifyy[leiden]"` |
+| `ollama` | Ollama local inference | `uv tool install --python 3.14 "graphifyy[ollama]"` |
+| `openai` | OpenAI / OpenAI-compatible APIs | `uv tool install --python 3.14 "graphifyy[openai]"` |
+| `gemini` | Google Gemini API | `uv tool install --python 3.14 "graphifyy[gemini]"` |
+| `anthropic` | Anthropic Claude API (`--backend claude`, uses `ANTHROPIC_API_KEY`) | `uv tool install --python 3.14 "graphifyy[anthropic]"` |
+| `bedrock` | AWS Bedrock (uses IAM, no API key) | `uv tool install --python 3.14 "graphifyy[bedrock]"` |
+| `azure` | Azure OpenAI Service (`--backend azure`, uses `AZURE_OPENAI_API_KEY` + `AZURE_OPENAI_ENDPOINT`) | `uv tool install --python 3.14 "graphifyy[openai]"` |
+| `sql` | SQL schema extraction | `uv tool install --python 3.14 "graphifyy[sql]"` |
+| `postgres` | Live PostgreSQL introspection (`--postgres DSN`) | `uv tool install --python 3.14 "graphifyy[postgres]"` |
+| `dm` | BYOND DreamMaker `.dm`/`.dme` AST extraction (may need a C compiler + `python3-dev` if no wheel matches your platform) | `uv tool install --python 3.14 "graphifyy[dm]"` |
+| `terraform` | Terraform / HCL `.tf`/`.tfvars`/`.hcl` AST extraction | `uv tool install --python 3.14 "graphifyy[terraform]"` |
+| `pascal` | Pascal / Delphi `.pas`/`.dpr`/`.dpk`/`.inc` AST extraction (more accurate `calls`/`inherits` edges; falls back to a regex extractor when absent) | `uv tool install --python 3.14 "graphifyy[pascal]"` |
+| `ocaml` | OCaml `.ml`/`.mli` AST extraction | `uv tool install --python 3.14 "graphifyy[ocaml]"` |
+| `commonlisp` | Common Lisp `.lisp`/`.cl`/`.lsp`/`.asd` AST extraction | `uv tool install --python 3.14 "graphifyy[commonlisp]"` |
+| `robot` | Robot Framework `.robot`/`.resource` extraction (suites, test cases, keywords, keyword-call and resource/library import edges) | `uv tool install --python 3.14 "graphifyy[robot]"` |
+| `chinese` | Chinese query segmentation (jieba) | `uv tool install --python 3.14 "graphifyy[chinese]"` |
+| `all` | Everything above | `uv tool install --python 3.14 "graphifyy[all]"` |
 
 </details>
 
@@ -362,7 +362,7 @@ gemini extensions install https://github.com/Graphify-Labs/Graphify-gemini-exten
 
 [![Install in Gemini CLI](https://img.shields.io/badge/Gemini%20CLI-Install%20extension-4285F4?logo=googlegemini&logoColor=white)](https://github.com/Graphify-Labs/Graphify-gemini-extension)
 
-อยากทำงานในเครื่องมากกว่าใช่ไหม? ติดตั้งเซิร์ฟเวอร์ stdio ด้วย `uv tool install "graphifyy[mcp]"` และรัน `graphify-mcp` กับ `graph.json` ของคุณเอง — ไม่ต้องมีบัญชี
+อยากทำงานในเครื่องมากกว่าใช่ไหม? ติดตั้งเซิร์ฟเวอร์ stdio ด้วย `uv tool install --python 3.14 "graphifyy[mcp]"` และรัน `graphify-mcp` กับ `graph.json` ของคุณเอง — ไม่ต้องมีบัญชี
 
 เมื่อเชื่อมต่อแล้ว เอเจนต์ของคุณจะได้เครื่องมือเหล่านี้:
 
