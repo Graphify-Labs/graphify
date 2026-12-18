@@ -1307,9 +1307,9 @@ def to_obsidian(
 
         # Top bridge nodes - highest degree nodes that connect to other communities
         bridge_nodes = [
-            (node_id, G.degree(node_id), _community_reach(node_id))
+            (node_id, G.degree(node_id), reach)
             for node_id in members
-            if _community_reach(node_id) > 0
+            if (reach := _community_reach(node_id)) > 0
         ]
         bridge_nodes.sort(key=lambda x: (-x[2], -x[1]))
         top_bridges = bridge_nodes[:5]

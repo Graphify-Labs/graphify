@@ -68,3 +68,26 @@ def test_canvas_dangling_community_member_does_not_crash(tmp_path):
     # real members get cards; the dangling id does not
     assert "n_n0" in node_ids and "n_n1" in node_ids
     assert "n_agents_doc" not in node_ids
+
+
+def test_obsidian_computes_bridge_reach_once_per_member(tmp_path, monkeypatch):
+    graph = nx.DiGraph()
+    graph.add_node("sender", label="Sender")
+    graph.add_node("receiver", label="Receiver")
+    graph.add_node("alone", label="Alone")
+    graph.add_edge("sender", "receiver", relation="calls")
+    visited = []
+    all_neighbors = nx.all_neighbors
+
+    def traced_neighbors(graph, node):
+        visited.append(node)
+        return all_neighbors(graph, node)
+
+    monkeypatch.setattr(nx, "all_neighbors", traced_neighbors)
+    to_obsidian(graph, {0: ["sender", "alone"], 1: ["receiver"]}, str(tmp_path))
+
+    assert sorted(visited) == ["alone", "receiver", "sender"]
+    notes = {path.read_text(encoding="utf-8").split("## Top bridge nodes", 1)[1]
+             for path in tmp_path.glob("_COMMUNITY_*.md")}
+    assert any("[[Sender]] - degree 1, connects to 1 community" in note for note in notes)
+    assert any("[[Receiver]] - degree 1, connects to 1 community" in note for note in notes)
