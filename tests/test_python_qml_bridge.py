@@ -274,7 +274,7 @@ class Hidden(QObject):
     nodes = {n["label"]: n for n in extract_python(py)["nodes"]}
     assert nodes["changed()"]["metadata"]["qt_names"] == ["pressed"]
     assert nodes[".tap()"]["metadata"]["qt_names"] == ["tapped"]
-    assert all("qt_names" not in nodes[label].get("metadata", {})
+    assert all(nodes[label]["metadata"]["qt_names"] == []
                for label in (".other()", ".spread()", ".run()"))
 
 
@@ -425,6 +425,26 @@ ctx.setContextProperty("right", Right.Backend())
     assert _links(result, "qml_context") == {
         ("rootButton", "calls", ".run()"), ("leftButton", "calls", "changed()"),
         ("rightButton", "calls", ".refresh()"),
+    }
+
+
+@needs_qml
+def test_runtime_qt_names_do_not_link_by_python_name(tmp_path):
+    result = _bridge(tmp_path, """from PySide6.QtCore import QObject, Slot
+from PySide6.QtQml import QQmlEngine
+NAME = "go"
+class Backend(QObject):
+    @Slot(name=choose_name())
+    def run(self): pass
+    @Slot(name=NAME)
+    def start(self): pass
+QQmlEngine().rootContext().setContextProperty("backend", Backend())
+""", """
+    Item { id: byPython; onClicked: backend.run() }
+    Item { id: byConstant; onClicked: backend.go() }
+""")
+    assert _links(result, "qml_context") == {
+        ("byPython", "references", "Backend"), ("byConstant", "calls", ".start()"),
     }
 
 

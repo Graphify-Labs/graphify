@@ -233,7 +233,7 @@ def _property_edges(member, spec, line, members):
 
 def _public_name(spec, default, scope):
     if isinstance(spec, ast.Call) and any(k.arg in {"name", None} for k in spec.keywords):
-        return scope.text(_argument(spec, None, "name")) or default
+        return scope.text(_argument(spec, None, "name"))
     return default
 
 
