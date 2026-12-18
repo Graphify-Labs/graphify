@@ -76,6 +76,16 @@ def test_section_runs_past_a_commented_heading_6162(tmp_path: Path) -> None:
             id="comment-closed-on-its-own-line",
         ),
         pytest.param(
+            "<!-->\n## Real\n",
+            [("L2", "Real")],
+            id="degenerate-empty-comment-closes-itself",
+        ),
+        pytest.param(
+            "<!--->\n## Real\n",
+            [("L2", "Real")],
+            id="degenerate-dash-comment-closes-itself",
+        ),
+        pytest.param(
             "<!-- open\n## Hidden -->\n## Real\n",
             [("L3", "Real")],
             id="closes-on-the-heading-line",

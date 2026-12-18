@@ -120,9 +120,14 @@ def _html_comment_opens(line: str) -> bool:
     spaces in) opens a block that runs to the first line containing ``-->``.
     Nothing inside it is Markdown, so a ``## Heading`` there is not a heading
     (#6162). A comment closed on its own opening line opens nothing.
+
+    The close is searched from the start of ``<!--``, not after it, as the
+    CommonMark reference parsers do: the degenerate ``<!-->`` and ``<!--->``
+    already contain ``-->`` and close at once instead of hiding every heading
+    below them.
     """
     m = _MD_HTML_COMMENT_OPEN_RE.match(line)
-    return m is not None and "-->" not in line[m.end():]
+    return m is not None and "-->" not in line[m.start():]
 
 
 def _fence_closes(line: str, fence: "tuple[str, int]") -> bool:
