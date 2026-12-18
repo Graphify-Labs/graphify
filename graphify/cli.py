@@ -1054,38 +1054,14 @@ def _zero_node_stamped_semantic_sources(
 
 def _record_extract_cost(graphify_out: Path, input_tokens: int, output_tokens: int, files: int) -> None:
     """Append this run's token usage to graphify-out/cost.json, the same ledger the
-    skill writes, so `graphify extract` refreshes are counted too (#1769). An
-    unreadable ledger is left alone rather than replaced with one run."""
-    from datetime import datetime, timezone
-    from graphify.paths import write_json_atomic
+    skill writes, so `graphify extract` refreshes are counted too (#1769).
 
-    cost_path = graphify_out / "cost.json"
-    cost = {"runs": [], "total_input_tokens": 0, "total_output_tokens": 0}
-    if cost_path.exists():
-        try:
-            cost = json.loads(cost_path.read_text(encoding="utf-8"))
-            cost.setdefault("runs", [])
-            cost.setdefault("total_input_tokens", 0)
-            cost.setdefault("total_output_tokens", 0)
-            if not isinstance(cost["runs"], list) or not all(
-                type(cost[k]) is int for k in ("total_input_tokens", "total_output_tokens")
-            ):
-                raise ValueError("unexpected layout")
-        except (OSError, ValueError, AttributeError) as exc:
-            print(f"[graphify extract] warning: could not read {cost_path}, not updating it: {exc}", file=sys.stderr)
-            return
-    cost["runs"].append({
-        "date": datetime.now(timezone.utc).isoformat(),
-        "input_tokens": input_tokens,
-        "output_tokens": output_tokens,
-        "files": files,
-    })
-    cost["total_input_tokens"] += input_tokens
-    cost["total_output_tokens"] += output_tokens
-    try:
-        write_json_atomic(cost_path, cost, indent=2, ensure_ascii=False)
-    except OSError as exc:
-        print(f"[graphify extract] warning: could not write {cost_path}: {exc}", file=sys.stderr)
+    Delegates to :func:`graphify.report.record_run_cost`, the single writer the
+    skill's own tracking step also calls, whose read modify write is serialized
+    by a sidecar lock so two runs finishing close together cannot drop each
+    other's entry (#5915)."""
+    from graphify.report import record_run_cost
+    record_run_cost(graphify_out, input_tokens, output_tokens, files)
 
 
 def _prune_graph_json_sources(graph_path: Path, stale_sources: list[str]) -> int:
