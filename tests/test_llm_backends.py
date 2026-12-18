@@ -1520,7 +1520,7 @@ def test_estimate_cost_azure_no_keyerror():
 
 @pytest.mark.parametrize(
     "model",
-    ["o1", "o1-preview", "o1-mini", "o3", "o3-mini", "o4-mini", "gpt-5", "gpt-5-mini", "openai/o3-mini"],
+    ["o1", "o1-preview", "o1-mini", "o3", "o3-mini", "o4-mini", "gpt-5", "gpt-5-mini", "gpt-6-luna", "openai/o3-mini"],
 )
 def test_model_requires_default_temperature_true_for_reasoning_models(model):
     assert llm._model_requires_default_temperature(model) is True
@@ -1585,14 +1585,34 @@ def test_openai_compat_omits_temperature_for_o3_model(tmp_path, monkeypatch):
 def test_openai_compat_sends_temperature_for_normal_model(tmp_path, monkeypatch):
     _clear_backend_env(monkeypatch)
     monkeypatch.delenv("GRAPHIFY_LLM_TEMPERATURE", raising=False)
-    monkeypatch.delenv("GRAPHIFY_OPENAI_MODEL", raising=False)
+    monkeypatch.setenv("GRAPHIFY_OPENAI_MODEL", "my-local-model")
     monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
     captured = _install_capturing_openai(monkeypatch)
     (tmp_path / "f.py").write_text("x = 1\n")
 
     llm.extract_files_direct([tmp_path / "f.py"], backend="openai", root=tmp_path)
 
+    assert captured["model"] == "my-local-model"
     assert captured.get("temperature") == 0, "normal models keep the deterministic default"
+
+
+def test_openai_compat_default_model_omits_temperature(tmp_path, monkeypatch):
+    # #5903: with no model named, the openai backend must ask for a model OpenAI
+    # has not dated for shutdown (gpt-4.1-mini stops on 2027-01-14). The new
+    # default is a reasoning model, so the request must not carry temperature.
+    # The shipped default is pinned so an ambient OPENAI_MODEL cannot change it.
+    _clear_backend_env(monkeypatch)
+    monkeypatch.delenv("GRAPHIFY_LLM_TEMPERATURE", raising=False)
+    monkeypatch.delenv("GRAPHIFY_OPENAI_MODEL", raising=False)
+    monkeypatch.setitem(llm.BACKENDS["openai"], "default_model", "gpt-6-luna")
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
+    captured = _install_capturing_openai(monkeypatch)
+    (tmp_path / "f.py").write_text("x = 1\n")
+
+    llm.extract_files_direct([tmp_path / "f.py"], backend="openai", root=tmp_path)
+
+    assert captured["model"] == "gpt-6-luna"
+    assert "temperature" not in captured
 
 
 def test_openai_compat_env_var_temperature_applied(tmp_path, monkeypatch):
