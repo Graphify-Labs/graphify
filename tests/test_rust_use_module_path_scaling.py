@@ -135,3 +135,32 @@ def test_node_passes_do_not_grow_with_distinct_module_targets(
         ex._rewire_unique_stub_nodes(counted, edges, root=root)
         passes.append(counted.passes)
     assert passes[0] == passes[1], f"node passes grew with distinct targets: {passes}"
+
+
+@pytest.mark.parametrize("use_line", [
+    "use crate::b;",
+    "use super::b;",
+    "use crate::b::{self};",
+])
+def test_repeated_module_target_is_resolved_once(tmp_path, monkeypatch, use_line):
+    """Every file importing the same module must not walk the filesystem for it again."""
+    counts = []
+    for k in (5, 40):
+        nodes, edges, root = _rewire_inputs(_crate(tmp_path, k, use_line), monkeypatch)
+        calls = 0
+        real = posixpath.realpath
+
+        def counting(path, *args, **kwargs):
+            nonlocal calls
+            calls += 1
+            return real(path, *args, **kwargs)
+
+        monkeypatch.setattr(posixpath, "realpath", counting)
+        monkeypatch.setattr(os.path, "realpath", counting)
+        ex._rewire_unique_stub_nodes(nodes, edges, root=root)
+        monkeypatch.undo()
+        use_edges = sum(1 for e in edges if e.get("_rust_use_module_path"))
+        counts.append((use_edges, calls))
+    (few_edges, few_calls), (many_edges, many_calls) = counts
+    # Each new importing file adds its own path; the shared target adds nothing.
+    assert many_calls - few_calls <= 1.5 * (many_edges - few_edges), counts
