@@ -42,8 +42,13 @@ CONFIG = "def get(key):\n    return key\n"
     ],
 )
 def test_rebound_receiver_does_not_resolve_into_the_module_6163(tmp_path: Path, body: str) -> None:
-    calls = _calls(tmp_path, {"config.py": CONFIG, "app.py": "import config\n\n" + body})
-    assert not any(tgt == "config_get" for _src, tgt in calls), calls
+    # `real()` in the same file uses the module itself: its edge proves the
+    # module arm ran on this file, so the missing edge from `load` is the guard
+    # at work rather than a call that was never extracted.
+    control = "\n\ndef real():\n    return config.get('x')\n"
+    calls = _calls(tmp_path, {"config.py": CONFIG, "app.py": "import config\n\n" + body + control})
+    assert ("app_real", "config_get") in calls, "positive control: the module call resolves"
+    assert not any(tgt == "config_get" and src != "app_real" for src, tgt in calls), calls
 
 
 def test_module_receiver_still_resolves_6163(tmp_path: Path) -> None:
