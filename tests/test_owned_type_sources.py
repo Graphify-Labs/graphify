@@ -16,7 +16,7 @@ def triples(g):
     return {(e["source"], e["target"], e["relation"]) for e in g["edges"]}
 
 
-def test_callback_local_method_preserved_named_function_local_omitted(tmp_path):
+def test_callback_local_method_preserved_named_function_local_owned(tmp_path):
     g = run(
         tmp_path,
         {
@@ -29,7 +29,11 @@ def test_callback_local_method_preserved_named_function_local_omitted(tmp_path):
     assert ("local_visible_method", "base_result", "references") in edges
     assert ("local_visible", "base_base", "inherits") in edges
     assert not any(e["source"] not in ids for e in g["edges"])
-    assert not any("hidden" in e["source"] for e in g["edges"])
+    # A class in a named function is owned by it, with a function-scoped id
+    # (#3349), so no edge may use the file-level `local_hidden` id.
+    assert ("local_make", "local_make_hidden", "contains") in edges
+    assert ("local_make_hidden", "base_base", "inherits") in edges
+    assert "local_hidden" not in {e["source"] for e in g["edges"]}
 
 
 def test_same_basename_sources_do_not_suppress_other_callers(tmp_path):
