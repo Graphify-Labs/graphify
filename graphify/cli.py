@@ -2123,6 +2123,23 @@ def _resolve_viz_show_hulls(graph_json_path: Path, *, no_hulls: bool) -> bool | 
     return rc_cfg.get("viz_hulls")
 
 
+def _take_flag_value(args: list[str], idx: int, flag: str, noun: str = "value") -> tuple[str | None, int]:
+    """Read `--flag VAL` or `--flag=VAL`, failing closed when the value is missing or empty."""
+    arg = args[idx]
+    if arg == flag:
+        if idx + 1 >= len(args) or not args[idx + 1]:
+            print(f"error: {flag} requires a {noun}", file=sys.stderr)
+            sys.exit(1)
+        return args[idx + 1], idx + 2
+    if arg.startswith(f"{flag}="):
+        val = arg.split("=", 1)[1]
+        if not val:
+            print(f"error: {flag} requires a {noun}", file=sys.stderr)
+            sys.exit(1)
+        return val, idx + 1
+    return None, idx
+
+
 def dispatch_command(cmd: str) -> None:
     if cmd == "provider":
         from graphify.llm import _custom_providers_path, BACKENDS
@@ -3370,17 +3387,22 @@ def dispatch_command(cmd: str) -> None:
         args = sys.argv[3:]
         i = 0
         while i < len(args):
-            if args[i] == "--author" and i + 1 < len(args):
-                author = args[i + 1]
-                i += 2
-            elif args[i] == "--contributor" and i + 1 < len(args):
-                contributor = args[i + 1]
-                i += 2
-            elif args[i] == "--dir" and i + 1 < len(args):
-                target_dir = Path(args[i + 1])
-                i += 2
-            else:
-                i += 1
+            a_val, next_i = _take_flag_value(args, i, "--author")
+            if a_val is not None:
+                author = a_val
+                i = next_i
+                continue
+            c_val, next_i = _take_flag_value(args, i, "--contributor")
+            if c_val is not None:
+                contributor = c_val
+                i = next_i
+                continue
+            d_val, next_i = _take_flag_value(args, i, "--dir", "path")
+            if d_val is not None:
+                target_dir = Path(d_val)
+                i = next_i
+                continue
+            i += 1
         try:
             saved = _ingest(url, target_dir, author=author, contributor=contributor)
             print(f"Saved to {saved}")
@@ -4076,15 +4098,18 @@ def dispatch_command(cmd: str) -> None:
         previous_path: "Path | None" = None
         i = 0
         while i < len(args):
-            if args[i] == "--out" and i + 1 < len(args):
-                out_path = Path(args[i + 1])
-                i += 2
-            elif args[i] == "--previous" and i + 1 < len(args):
-                previous_path = Path(args[i + 1])
-                i += 2
-            else:
-                graph_paths.append(Path(args[i]))
-                i += 1
+            out_val, next_i = _take_flag_value(args, i, "--out", "path")
+            if out_val is not None:
+                out_path = Path(out_val)
+                i = next_i
+                continue
+            prev_val, next_i = _take_flag_value(args, i, "--previous", "path")
+            if prev_val is not None:
+                previous_path = Path(prev_val)
+                i = next_i
+                continue
+            graph_paths.append(Path(args[i]))
+            i += 1
         if len(graph_paths) < 2:
             print(
                 "Usage: graphify merge-graphs <graph1.json> <graph2.json> [...] "
@@ -4282,14 +4307,17 @@ def dispatch_command(cmd: str) -> None:
         args = sys.argv[3:]
         i = 0
         while i < len(args):
-            if args[i] == "--branch" and i + 1 < len(args):
-                branch = args[i + 1]
-                i += 2
-            elif args[i] == "--out" and i + 1 < len(args):
-                out_dir = Path(args[i + 1])
-                i += 2
-            else:
-                i += 1
+            br_val, next_i = _take_flag_value(args, i, "--branch")
+            if br_val is not None:
+                branch = br_val
+                i = next_i
+                continue
+            out_val, next_i = _take_flag_value(args, i, "--out", "path")
+            if out_val is not None:
+                out_dir = Path(out_val)
+                i = next_i
+                continue
+            i += 1
         local_path = _clone_repo(url, branch=branch, out_dir=out_dir)
         print(local_path)
 
