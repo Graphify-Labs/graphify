@@ -887,7 +887,7 @@ def _run_cli() -> None:
         print("    --all                   list every connection (default: the 20 most connected)")
         print("    --graph <path>          path to graph.json (default graphify-out/graph.json)")
         print("  section \"X\"             print the text of a Markdown section (heading and subsections)")
-        print("                            \"docs/api.md#X\" picks X in one file when several share it")
+        print("                            \"docs/api.md::X\" picks X in one file when several share it")
         print("    --max-chars N           cap on printed characters (default 8000)")
         print("    --graph <path>          path to graph.json (default graphify-out/graph.json)")
         print("  diagnose multigraph     report same-endpoint edge collapse risk in graph.json")
