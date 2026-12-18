@@ -194,12 +194,14 @@ def _collect_body(owner, source, calls):
                     if uri and name:
                         target = _Target(uri, name)
                 block = node.parent.parent
-                if (engine not in engines and node.parent.type == "expression_statement"
+                known, end = engines.get(engine, (None, 0))
+                same = target is not None and known == target
+                if ((engine not in engines or same) and node.parent.type == "expression_statement"
                         and block.type == "compound_statement"
                         and (owner.type != "lambda_expression"
                              or owner.start_byte <= engine < owner.end_byte)):
-                    engines[engine] = target, block.end_byte
-                elif not target or engines.get(engine, (None,))[0] != target:
+                    engines[engine] = target, max(end, block.end_byte)
+                elif not same:
                     engines[engine] = None, 0
                 if not target:
                     continue

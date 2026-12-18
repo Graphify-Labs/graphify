@@ -264,6 +264,8 @@ class View(QObject):
     def tap(self): pass
     @Slot(name=make())
     def other(self): pass
+    @Slot(**options)
+    def spread(self): pass
 class Hidden(QObject):
     NAME = compute()
     @Slot(name=NAME)
@@ -272,8 +274,8 @@ class Hidden(QObject):
     nodes = {n["label"]: n for n in extract_python(py)["nodes"]}
     assert nodes["changed()"]["metadata"]["qt_names"] == ["pressed"]
     assert nodes[".tap()"]["metadata"]["qt_names"] == ["tapped"]
-    assert nodes[".other()"]["metadata"]["qt_names"] == []
-    assert nodes[".run()"]["metadata"]["qt_names"] == []
+    assert all("qt_names" not in nodes[label].get("metadata", {})
+               for label in (".other()", ".spread()", ".run()"))
 
 
 def test_windows_imported_class_is_matched_by_module_path():
