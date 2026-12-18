@@ -927,13 +927,20 @@ def _repair_extraction_field_types(extraction: dict) -> None:
         if isinstance(edge, dict):
             if "relation" in edge and not isinstance(edge["relation"], str):
                 _fold_edge_aliases(edge)
+            src_bad = (
+                not isinstance(edge["source"], str)
+                if "source" in edge
+                else ("from" in edge and not isinstance(edge["from"], str))
+            )
+            tgt_bad = (
+                not isinstance(edge["target"], str)
+                if "target" in edge
+                else ("to" in edge and not isinstance(edge["to"], str))
+            )
             if (
                 ("relation" in edge and not isinstance(edge["relation"], str))
-                or any(
-                    canonical in edge or alias in edge
-                    for canonical, alias in (("source", "from"), ("target", "to"))
-                    if not isinstance(edge.get(canonical, edge.get(alias)), str)
-                )
+                or src_bad
+                or tgt_bad
             ):
                 dropped_edges += 1
                 continue
