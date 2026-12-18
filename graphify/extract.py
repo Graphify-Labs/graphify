@@ -9571,6 +9571,11 @@ def _resolve_java_member_calls(
                 ):
                     # `demo.Svc::stat`: no such field, so a package or outer type.
                     type_nid = _type_named(qualified_type, caller)
+                    if not type_nid and "." in qualified_type:
+                        owner_name, const_name = qualified_type.rsplit(".", 1)
+                        owner = _type_named(owner_name, caller)
+                        if owner and (owner, const_name) in enum_constants:
+                            type_nid = owner
                 method_nid = _method_on_type_or_bases(type_nid, key(callee), raw_call.get("arity")) if type_nid else None
                 if method_nid and method_nid != caller and (caller, method_nid) not in existing_pairs:
                     _emit(caller, method_nid, raw_call, False)
