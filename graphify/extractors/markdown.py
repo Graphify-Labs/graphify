@@ -110,6 +110,26 @@ def _fence_open(line: str) -> "tuple[str, int] | None":
     return run[0], len(run)
 
 
+_MD_HTML_COMMENT_OPEN_RE = re.compile(r'^ {0,3}<!--')
+
+
+def _html_comment_opens(line: str) -> bool:
+    """True when ``line`` opens an HTML comment block that stays open past it.
+
+    CommonMark (HTML block, type 2): a line starting with ``<!--`` (up to three
+    spaces in) opens a block that runs to the first line containing ``-->``.
+    Nothing inside it is Markdown, so a ``## Heading`` there is not a heading
+    (#6162). A comment closed on its own opening line opens nothing.
+
+    The close is searched from the start of ``<!--``, not after it, as the
+    CommonMark reference parsers do: the degenerate ``<!-->`` and ``<!--->``
+    already contain ``-->`` and close at once instead of hiding every heading
+    below them.
+    """
+    m = _MD_HTML_COMMENT_OPEN_RE.match(line)
+    return m is not None and "-->" not in line[m.start():]
+
+
 def _fence_closes(line: str, fence: "tuple[str, int]") -> bool:
     """True when ``line`` closes the block opened by ``fence``.
 
@@ -713,20 +733,31 @@ def extract_markdown(path: Path) -> dict:
     # Track heading stack for nesting: [(level, nid), ...]
     heading_stack: list[tuple[int, str]] = []
     fence: "tuple[str, int] | None" = None  # (char, length) of the open fence
+    html_comment = False  # inside a multi-line `<!-- ... -->` block
 
     for line_num_0, line_text in enumerate(lines):
         line_num = line_num_0 + 1
 
-        # Skip over fenced code blocks so their contents are not parsed as
-        # headings, but do not emit nodes/edges for them (#1077).
-        if fence is not None:
-            if _fence_closes(line_text, fence):
-                fence = None
-            continue
-        opened = _fence_open(line_text)
-        if opened is not None:
-            fence = opened
-            continue
+        # An HTML comment block is not Markdown: no heading and no fence opens
+        # inside it, so a commented-out section neither becomes a node nor ends
+        # the section around it (#6162). Its lines are still scanned as prose.
+        comment_line = html_comment
+        if html_comment:
+            if "-->" in line_text:
+                html_comment = False
+        else:
+            # Skip over fenced code blocks so their contents are not parsed as
+            # headings, but do not emit nodes/edges for them (#1077).
+            if fence is not None:
+                if _fence_closes(line_text, fence):
+                    fence = None
+                continue
+            opened = _fence_open(line_text)
+            if opened is not None:
+                fence = opened
+                continue
+            if line_num_0 >= body_start and _html_comment_opens(line_text):
+                html_comment = comment_line = True
 
         # Inside the frontmatter block a leading `#` is a YAML comment, not an
         # H1. Links above are still scanned there on purpose: review workflows
@@ -752,7 +783,7 @@ def extract_markdown(path: Path) -> dict:
             continue
 
         # Detect headings: # Heading, ## Heading, etc.
-        heading_match = _MD_ATX_HEADING_RE.match(line_text)
+        heading_match = None if comment_line else _MD_ATX_HEADING_RE.match(line_text)
         title = _MD_ATX_CLOSING_RE.sub("", heading_match.group(2).strip()) if heading_match else ""
         if heading_match and title:
             level = len(heading_match.group(1))
