@@ -93,6 +93,30 @@ def test_distinct_repo_tags_unit(tmp_path):
     ])
     assert len(set(tags3)) == 3, tags3
 
+    # #5706: generated -N suffix must not collide with a literal -2 repo dir tag
+    tags_collision = distinct_repo_tags([
+        Path("one/x/src/graphify-out/graph.json"),
+        Path("two/x/src/graphify-out/graph.json"),
+        Path("three/x/src-2/graphify-out/graph.json"),
+    ])
+    assert len(set(tags_collision)) == 3, tags_collision
+    assert tags_collision == ["x_src", "x_src-3", "x_src-2"]
+
+    tags_reversed = distinct_repo_tags([
+        Path("three/x/src-2/graphify-out/graph.json"),
+        Path("one/x/src/graphify-out/graph.json"),
+        Path("two/x/src/graphify-out/graph.json"),
+    ])
+    assert len(set(tags_reversed)) == 3, tags_reversed
+    assert tags_reversed == ["x_src-2", "x_src", "x_src-3"]
+
+    tags_widened_tie = distinct_repo_tags([
+        Path("foo/bar_baz/graphify-out/graph.json"),
+        Path("qux/baz/graphify-out/graph.json"),
+        Path("foo_bar/baz/graphify-out/graph.json"),
+    ])
+    assert len(set(tags_widened_tie)) == 3, tags_widened_tie
+
 
 def test_merge_graphs_preserves_import_edge_direction(tmp_path):
     # #2261: merge-graphs loaded graph.json into an undirected nx.Graph without
@@ -451,3 +475,35 @@ def test_merge_graphs_reports_nothing_when_no_external_collision(tmp_path):
     assert r.returncode == 0, r.stderr
     assert "unified" not in r.stdout
     assert "Merged 2 graphs -> 4 nodes" in r.stdout
+
+
+def test_merge_graphs_widened_tag_suffix_collision_preserves_all_repo_nodes(tmp_path):
+    # #5706: when widening produces identical prefixes (`x_src`, `x_src`) alongside
+    # a literal `x_src-2` input, suffix allocation must skip `-2` so unrelated
+    # repository code nodes never collapse into one prefixed id.
+    repos = ["one/x/src", "two/x/src", "three/x/src-2"]
+    inputs: list[Path] = []
+    for idx, repo_rel in enumerate(repos, start=1):
+        gp = tmp_path / repo_rel / "graphify-out" / "graph.json"
+        _write_nodes(
+            gp,
+            [
+                {
+                    "id": "service",
+                    "label": f"Service {idx}",
+                    "source_file": "service.py",
+                    "file_type": "code",
+                }
+            ],
+        )
+        inputs.append(gp)
+
+    out = tmp_path / "merged.json"
+    r = _run(["merge-graphs", *(str(p) for p in inputs), "--out", str(out)], tmp_path)
+
+    assert r.returncode == 0, r.stderr
+    assert "unified" not in r.stdout
+    assert "Merged 3 graphs -> 3 nodes" in r.stdout
+    data = json.loads(out.read_text(encoding="utf-8"))
+    assert len(data["nodes"]) == 3
+    assert {n["label"] for n in data["nodes"]} == {"Service 1", "Service 2", "Service 3"}
