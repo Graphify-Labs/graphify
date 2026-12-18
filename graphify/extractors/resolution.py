@@ -5380,26 +5380,36 @@ def _merge_go_package_types(
         by_dir: dict[Path, list[dict]] = {}
         for n in group:
             by_dir.setdefault(Path(str(n.get("source_file", ""))).parent, []).append(n)
-        for members in by_dir.values():
-            if len(members) < 2:
-                continue
-            files = [Path(str(n.get("source_file", ""))) for n in members]
-            if any(f.name.endswith("_test.go") for f in files):
-                clauses = {_go_package_clause(f) for f in files}
-                if len(clauses) != 1 or None in clauses:
+        for dir_members in by_dir.values():
+            # Go identifiers are case sensitive, so an exported `Service` and an
+            # unexported `service` share this id only because ids fold case; split
+            # the directory group back apart by the exact label before folding, or an
+            # interface and its own implementing struct merge into one node and lose
+            # every edge the other side of that pair carried (#6150).
+            by_label: dict[str, list[dict]] = {}
+            for n in dir_members:
+                by_label.setdefault(str(n.get("label", "")), []).append(n)
+            for members in by_label.values():
+                if len(members) < 2:
                     continue
-            # A type whose declaring file is outside the corpus leaves the whole group
-            # method-only; one node is still the answer, so fold on the lowest path.
-            declared = declaring_files.get(nid, set())
-            candidates = [n for n in members
-                          if str(n.get("source_file", "")) in declared] or members
-            keeper = min(candidates, key=lambda n: (str(n.get("source_file", "")),
-                                                    str(n.get("source_location", ""))))
-            folded = keeper.setdefault("_go_folded_files", [])
-            for node in members:
-                if node is not keeper:
-                    drop_objs.add(id(node))
-                    folded.append(str(node.get("source_file", "")))
+                files = [Path(str(n.get("source_file", ""))) for n in members]
+                if any(f.name.endswith("_test.go") for f in files):
+                    clauses = {_go_package_clause(f) for f in files}
+                    if len(clauses) != 1 or None in clauses:
+                        continue
+                # A type whose declaring file is outside the corpus leaves the whole
+                # group method-only; one node is still the answer, so fold on the
+                # lowest path.
+                declared = declaring_files.get(nid, set())
+                candidates = [n for n in members
+                              if str(n.get("source_file", "")) in declared] or members
+                keeper = min(candidates, key=lambda n: (str(n.get("source_file", "")),
+                                                        str(n.get("source_location", ""))))
+                folded = keeper.setdefault("_go_folded_files", [])
+                for node in members:
+                    if node is not keeper:
+                        drop_objs.add(id(node))
+                        folded.append(str(node.get("source_file", "")))
 
     if drop_objs:
         all_nodes[:] = [n for n in all_nodes if id(n) not in drop_objs]
