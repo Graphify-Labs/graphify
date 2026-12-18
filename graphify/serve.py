@@ -981,6 +981,14 @@ def _score_query(
     # Weight the full-query bonus by the rarest constituent term so a specific
     # multi-word label still outweighs common-token noise; floor at 1.0.
     joined_w = max((idf.get(t, 1.0) for t in norm_terms), default=1.0)
+    # Adjacent-term compounds (fork): consecutive query terms joined the way
+    # an identifier joins them — "selection report" is how the label
+    # SelectionReport tokenizes. Weighted by the rarer constituent, like the
+    # whole-query needle above. Consumed by the compound tier in the loop.
+    term_pairs: list[tuple[str, str, float]] = [
+        (f"{a} {b}", f"{a}{b}", max(idf.get(a, 1.0), idf.get(b, 1.0)))
+        for a, b in zip(norm_terms, norm_terms[1:])
+    ]
     # Trigram prefilter: score only nodes whose text could match a term, falling
     # back to the whole graph when the index isn't selective. The result is
     # identical either way — the per-node scoring below is unchanged and a
@@ -1064,6 +1072,21 @@ def _score_query(
                     qualifier_tokens, tail_key = qualified
                     if tail_key and tail_key == joined:
                         score += _QUALIFIED_MATCH_BONUS * joined_w / qualifier_tokens
+        # Adjacent-compound tier (fork): a label fusing two adjacent query
+        # terms into one identifier (SelectionReport for "selection report")
+        # matches neither the full-query tier (the query has more words) nor
+        # any per-term exact tier (no single term equals the compound), so
+        # the per-term prefix/substring sums bury it under single-word exact
+        # labels unrelated to the intent (a Filter class named "Selection").
+        # An exact compound match scores between the two: below the
+        # whole-query tier, above anything the per-term tiers can sum to
+        # for a partial-coverage node. The prefix form sits at the per-term
+        # exact tier's scale.
+        for pair_spaced, pair_flat, pair_w in term_pairs:
+            if pair_spaced == label_tokens or pair_flat in (norm_label, bare_label):
+                score += _EXACT_MATCH_BONUS * 5 * pair_w
+            elif label_tokens.startswith(pair_spaced) or norm_label.startswith(pair_flat):
+                score += _PREFIX_MATCH_BONUS * 10 * pair_w
         # Term coverage (#1602): scale the per-term exact/prefix tiers by the
         # squared fraction of query terms the node's LABEL matches, so a lone
         # generic word that happens to equal a short label (query term "home"
