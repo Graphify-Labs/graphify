@@ -540,6 +540,10 @@ when dependency edges are merged, including raw/incremental graph output.
 `callers` reads those additional locations and still uses `rg` to report
 source matches whose call sites are genuinely absent from the graph.
 
+`tests` also reads the reverse-call evidence retained for mutual calls in
+undirected graphs. Older reverse-call stamps without call-site information
+fall back to the calling test's definition location.
+
 ---
 
 ## Environment variables
