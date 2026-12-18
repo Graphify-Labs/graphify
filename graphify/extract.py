@@ -5348,7 +5348,8 @@ def _is_top_level_function_definition(node: dict) -> bool:
 
 def _rewire_unique_stub_nodes(
     nodes: list[dict], edges: list[dict], root: Path | None = None,
-    python_external_names: dict[Path, set[str]] | None = None,
+    python_unresolved_imports: dict[Path, dict[str, str]] | None = None,
+    python_module_alias_files: dict[str, set[str]] | None = None,
 ) -> None:
     """Map unresolved no-source stubs to a unique real definition with the same label."""
     scan_root = Path(root).resolve() if root is not None else None
@@ -5932,19 +5933,24 @@ def _rewire_unique_stub_nodes(
         else:
             remapped_target = remap.get(str(target))
         if remapped_target is not None:
-            # A stub can be shared by files with different imports. Keep the
-            # external annotation on the stub, even if another file binds the
-            # same name to a unique local definition (#6158).
+            # The importer may not see a package in another source root.
+            # Only accept a fallback backed by the scanned module (#6158).
             if (
-                python_external_names
+                python_unresolved_imports
                 and edge.get("relation") == "references"
                 and edge.get("context") in {"parameter_type", "return_type", "generic_arg"}
                 and edge.get("source_file")
-                and by_id.get(target, {}).get("label") in python_external_names.get(
-                    _resolve_cached(edge["source_file"]), ()
-                )
             ):
-                continue
+                bindings = python_unresolved_imports.get(_resolve_cached(edge["source_file"]), {})
+                module = bindings.get(by_id.get(target, {}).get("label", ""))
+                if module:
+                    candidates = (python_module_alias_files or {}).get(_make_id(module), set())
+                    candidate = by_id.get(remapped_target, {}).get("source_file")
+                    if (
+                        not candidate or len(candidates) != 1
+                        or str(_resolve_cached(candidate)) not in candidates
+                    ):
+                        continue
             if not (
                 is_csharp_scoped_edge
                 and _is_cs_file(str(by_id.get(remapped_target, {}).get("source_file", "")))
@@ -13881,7 +13887,7 @@ def extract(
         all_edges, all_nodes, all_raw_calls, ambiguous_python_modules,
         python_module_alias_files, root,
     )
-    python_external_names = _augment_symbol_resolution_edges(
+    python_unresolved_imports = _augment_symbol_resolution_edges(
         paths, all_nodes, all_edges, root,
         ambiguous_python_modules=ambiguous_python_modules,
         resolution_context_nodes=resolution_context_nodes,
@@ -14603,7 +14609,9 @@ def extract(
     }
     _rewire_view = _with_resolution_context(
         all_nodes + list(_use_stubs.values()), resolution_context_nodes)
-    _rewire_unique_stub_nodes(_rewire_view, all_edges, root, python_external_names)
+    _rewire_unique_stub_nodes(
+        _rewire_view, all_edges, root, python_unresolved_imports, python_module_alias_files,
+    )
     _kept = {id(n) for n in _rewire_view} - {id(n) for n in _use_stubs.values()}
     all_nodes[:] = [n for n in all_nodes if id(n) in _kept]
 
