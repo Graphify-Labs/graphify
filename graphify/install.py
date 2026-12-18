@@ -19,6 +19,7 @@ import json
 import os
 import platform
 import re
+import secrets
 import shutil
 import stat
 import sys
@@ -298,6 +299,31 @@ def _packaged_skill_refs_dir(platform_name: str) -> Path | None:
     if not bundle_dir.is_dir():
         return None
     return bundle_dir / "references"
+_ON_WINDOWS = sys.platform == "win32"
+
+
+def _make_references_staging_dir(parent: Path) -> Path:
+    """Create a fresh, uniquely named staging folder inside ``parent``.
+
+    POSIX keeps ``mkdtemp``. On Windows, CPython 3.13+ turns ``mkdtemp``'s
+    mode 0o700 into a protected owner-only ACL (CVE-2024-4030), and
+    ``os.replace`` carries it onto the installed references/ (#5972). There
+    the folder is made with the default mode, so it inherits ``parent``'s ACL.
+    ``mkdir`` without ``exist_ok`` fails on any existing entry, a link
+    included, so a pre-created name is skipped, never followed.
+    """
+    if not _ON_WINDOWS:
+        return Path(tempfile.mkdtemp(dir=str(parent), prefix=".references.", suffix=".tmp"))
+    for _ in range(100):
+        candidate = parent / f".references.{secrets.token_hex(8)}.tmp"
+        try:
+            candidate.mkdir()
+        except FileExistsError:
+            continue
+        return candidate
+    raise FileExistsError(f"no free staging folder name in {parent}")
+
+
 def _install_skill_references(skill_dst: Path, refs_src: Path) -> None:
     """Atomically install a packaged references/ sidecar next to SKILL.md.
 
@@ -311,9 +337,7 @@ def _install_skill_references(skill_dst: Path, refs_src: Path) -> None:
     legacy_staged = skill_dst.parent / "references.tmp"
     if not legacy_staged.is_symlink() and legacy_staged.is_dir():
         shutil.rmtree(legacy_staged, ignore_errors=True)
-    staging_root = Path(
-        tempfile.mkdtemp(dir=str(skill_dst.parent), prefix=".references.", suffix=".tmp")
-    )
+    staging_root = _make_references_staging_dir(skill_dst.parent)
     refs_staged = staging_root / "references"
     try:
         shutil.copytree(refs_src, refs_staged)
