@@ -302,7 +302,7 @@ Pi has no `PreToolUse` hook, so `graphify pi guard install` registers a native P
 | `pdf` | PDF extraction | `uv tool install "graphifyy[pdf]"` |
 | `office` | `.docx` and `.xlsx` support | `uv tool install "graphifyy[office]"` |
 | `google` | Google Sheets rendering | `uv tool install "graphifyy[google]"` |
-| `video` | Video/audio transcription (faster-whisper + yt-dlp) | `uv tool install "graphifyy[video]"` |
+| `video` | Video/audio transcription (faster-whisper + yt-dlp; set `HUNTAPI_API_KEY` to download URLs through [HuntAPI](https://huntapi.com) where YouTube blocks yt-dlp) | `uv tool install "graphifyy[video]"` |
 | `mcp` | MCP stdio server | `uv tool install "graphifyy[mcp]"` |
 | `watch` | Auto-rebuild on file changes (`graphify watch`) | `uv tool install "graphifyy[watch]"` |
 | `neo4j` | Neo4j push support | `uv tool install "graphifyy[neo4j]"` |
