@@ -14963,6 +14963,13 @@ def _extract_generic(
                             rc_entry["_python_receiver_shadowed"] = python_receiver_shadowed(
                                 node, member_receiver or ""
                             )
+                            if member_receiver and member_receiver in (
+                                local_bound_names.get(caller_nid, frozenset()) | extra_locals
+                            ):
+                                # A parameter or local of the calling function (or
+                                # one it closes over): a value, never the module or
+                                # class of that name imported at file level (#6163).
+                                rc_entry["_python_receiver_local"] = True
                         # Python `self.X.m()`: stamp X's class when the
                         # enclosing class bound it to exactly one (#2860).
                         if config.ts_module == "tree_sitter_python" and is_member_call:

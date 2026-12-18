@@ -7213,6 +7213,11 @@ def _resolve_python_member_calls(
             if cls is not None:
                 _emit_call(caller, _method_of(cls, callee), rc, inferred=True)
             continue
+        if rc.get("_python_receiver_local"):
+            # The receiver is a parameter or local of the caller (`def load(config):
+            # config.get()`), so it names a value, not the imported module or class
+            # it shares a name with. Its type is unknown here: no edge (#6163).
+            continue
         if receiver[:1].isupper():
             # Class arm (#1446): a capitalized receiver is a class reference; an
             # instance (`self`, `obj`) never collides with a same-spelled class.
