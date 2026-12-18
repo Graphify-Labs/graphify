@@ -3658,6 +3658,13 @@ def _build_server(graph_path: str):
         if err is not None:
             return err
         context_filter = arguments.get("context_filter")
+        if isinstance(context_filter, str):
+            context_filter = [context_filter]
+        if context_filter is not None and (
+            not isinstance(context_filter, list)
+            or not all(isinstance(c, str) and c.strip() for c in context_filter)
+        ):
+            return "error: context_filter must be a list of non-empty strings"
         raw_demote = arguments.get("demote_docs")
         demote_docs = True if raw_demote is None else raw_demote
         if isinstance(demote_docs, str):
@@ -3804,7 +3811,10 @@ def _build_server(graph_path: str):
         if not raw:
             return "Provide a node label or id (accepted keys: label, node_id, id)."
         label = raw
-        rel_filter = (arguments.get("relation_filter") or "").lower()
+        raw_rel = arguments.get("relation_filter")
+        if raw_rel is not None and not isinstance(raw_rel, str):
+            return "error: relation_filter must be a string"
+        rel_filter = (raw_rel or "").lower()
         nid, err = _resolve_single_node(G, label)
         if err:
             return err
