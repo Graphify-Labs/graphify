@@ -500,7 +500,7 @@ def _unescape_bash_dq(line: str) -> str:
     if body.lstrip().startswith("'@"):
         raise ValueError(f"python body line would close the here-string: {line!r}")
     for m in re.finditer(r"\\(.)", body):
-        if m.group(1) != "n":
+        if m.group(1) not in ("n", "W", "d"):
             raise ValueError(f"unexpected backslash escape in python body line: {line!r}")
     return body
 
@@ -523,14 +523,21 @@ def _translate_bash_block(lines: list[str]) -> list[str]:
     """Translate the body of one ```` ```bash ```` fence to PowerShell."""
     out: list[str] = []
     in_py = False
+    in_multiline_graphify = False
     for line in lines:
         if in_py:
-            if line == '"':
+            if line.strip() == '"':
                 out.append(_PY_INVOKE_PS_CLOSE)
                 in_py = False
             else:
                 out.append(_unescape_bash_dq(line))
-        elif line == _PY_INVOKE_POSIX:
+        elif in_multiline_graphify:
+            if line.endswith(" \\"):
+                out.append(line[:-2] + " `")
+            else:
+                out.append(line)
+                in_multiline_graphify = False
+        elif line.strip() == _PY_INVOKE_POSIX:
             out.append(_PY_INVOKE_PS_OPEN)
             in_py = True
         elif line == _MKDIR_POSIX:
@@ -539,22 +546,67 @@ def _translate_bash_block(lines: list[str]) -> list[str]:
             out.append(_FIND_CHUNKS_PS)
         elif line.strip().startswith("rm -f "):
             out.append(_rm_to_remove_item(line))
+        elif line.startswith("$(cat graphify-out/.graphify_python) -m "):
+            ps_line = line.replace(
+                "$(cat graphify-out/.graphify_python)",
+                "& (Get-Content graphify-out\\.graphify_python)",
+                1,
+            ).replace(
+                '"$(cat graphify-out/.graphify_root)"',
+                "(Get-Content graphify-out\\.graphify_root)",
+            )
+            out.append(ps_line)
+        elif m := re.match(
+            r'^(\s*)export ([A-Za-z_][A-Za-z0-9_]*)=([^\s#]+|"[^"]*")(.*)$',
+            line,
+        ):
+            indent, name, val, rest = m.groups()
+            ps_val = val if val.startswith('"') else f'"{val}"'
+            out.append(f"{indent}$env:{name} = {ps_val}{rest}")
+        elif m := re.match(
+            r"^(\s*)([A-Za-z_][A-Za-z0-9_]*)=\$\((graphify [^)]+)\)(.*)$",
+            line,
+        ):
+            indent, name, cmd, rest = m.groups()
+            out.append(f"{indent}${name} = {cmd}{rest}")
+        elif m := re.match(r"^(\s*)if \[ ! -f ([\w./-]+) \]; then$", line):
+            indent, path = m.groups()
+            ps_path = path.replace("/", "\\")
+            out.append(f"{indent}if (-not (Test-Path {ps_path})) {{")
+        elif m := re.match(r"^(\s*)echo ('[^']*')$", line):
+            indent, msg = m.groups()
+            out.append(f"{indent}Write-Output {msg}")
+        elif re.match(r"^\s*fi$", line):
+            indent = line[: len(line) - len(line.lstrip())]
+            out.append(f"{indent}}}")
         elif not line.strip() or line.lstrip().startswith("#") or line.startswith("graphify "):
-            out.append(line)  # blank lines, comments, and graphify CLI calls are shell-neutral
+            if line.startswith("graphify ") and line.endswith(" \\"):
+                out.append(line[:-2] + " `")
+                in_multiline_graphify = True
+            else:
+                out.append(line)  # blank lines, comments, and graphify CLI calls are shell-neutral
         else:
             raise ValueError(f"cannot translate bash line to PowerShell: {line!r}")
     if in_py:
         raise ValueError("unterminated python -c body in bash fence")
+    if in_multiline_graphify:
+        raise ValueError("unterminated multiline graphify command in bash fence")
     return out
 
 
 def _translate_prose_line(line: str) -> str:
-    """Translate inline `` `rm -f ...` `` code spans in prose to Remove-Item."""
-    return re.sub(
+    """Translate inline bash code spans in prose to PowerShell equivalents."""
+    line = re.sub(
         r"`rm -f ([^`]+)`",
         lambda m: "`" + _rm_to_remove_item("rm -f " + m.group(1)) + "`",
         line,
     )
+    line = re.sub(
+        r"`export ([A-Za-z_][A-Za-z0-9_]*)=([^`\s]+)`",
+        lambda m: f'`$env:{m.group(1)} = "{m.group(2)}"`',
+        line,
+    )
+    return line
 
 
 def _core_to_powershell(body: str) -> str:
@@ -713,6 +765,8 @@ def render(platform: Platform) -> list[RenderedArtifact]:
             body = _render_agents_md_hooks(platform)
         else:
             body = _read_fragment(references[name])
+        if platform.shell == "powershell":
+            body = _normalise(_core_to_powershell(body))
         rel = f"{platform.refs_dst}/{name}.md"
         artifacts.append(RenderedArtifact(rel, body))
     return artifacts

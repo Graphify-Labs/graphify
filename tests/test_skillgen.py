@@ -426,10 +426,25 @@ def test_powershell_hosts_carry_no_bash_only_shell():
 
     platforms = gen.load_platforms()
     for key in _powershell_platform_keys():
-        core = gen.render(platforms[key])[0].content
-        for token in _BASH_ONLY_TOKENS:
-            assert token not in core, f"[{key}] bash-only token survived: {token!r}"
-        assert re.search(r"\bfind\b[^\n]*-delete", core) is None, f"[{key}] find -delete survived"
+        artifacts = gen.render(platforms[key])
+        for art in artifacts:
+            for token in _BASH_ONLY_TOKENS:
+                assert token not in art.content, (
+                    f"[{key}] {art.path}: bash-only token survived: {token!r}"
+                )
+            assert re.search(r"\bfind\b[^\n]*-delete", art.content) is None, (
+                f"[{key}] {art.path}: find -delete survived"
+            )
+            assert re.search(r"(?m)^export\s+[A-Za-z_][A-Za-z0-9_]*=", art.content) is None, (
+                f"[{key}] {art.path}: bash export survived"
+            )
+            assert re.search(r"`export\s+[A-Za-z_][A-Za-z0-9_]*=", art.content) is None, (
+                f"[{key}] {art.path}: inline bash export survived"
+            )
+            assert "if [ ! -f " not in art.content, (
+                f"[{key}] {art.path}: bash test survived"
+            )
+        core = artifacts[0].content
         # The PowerShell invocation pattern replaces $(cat ...) -c "..." everywhere.
         assert "```powershell" in core
         assert "'@ | & (Get-Content graphify-out\\.graphify_python) -" in core, (
@@ -490,6 +505,34 @@ def test_powershell_translator_rejects_unknown_bash():
         "Remove-Item -Force -ErrorAction SilentlyContinue graphify-out\\.needs_update"
     )
     assert gen._translate_bash_block([gen._FIND_CHUNKS_POSIX]) == [gen._FIND_CHUNKS_PS]
+    # Reference-doc bash idioms (#3600) translate cleanly and fail closed when malformed.
+    assert gen._translate_bash_block(["export GRAPHIFY_WHISPER_MODEL=base"]) == [
+        '$env:GRAPHIFY_WHISPER_MODEL = "base"'
+    ]
+    assert gen._translate_bash_block(["LOCAL_PATH=$(graphify clone <url>)"]) == [
+        "$LOCAL_PATH = graphify clone <url>"
+    ]
+    assert gen._translate_bash_block(
+        ["if [ ! -f graphify-out/.graphify_extract.json ]; then", "    echo 'ok'", "fi"]
+    ) == [
+        "if (-not (Test-Path graphify-out\\.graphify_extract.json)) {",
+        "    Write-Output 'ok'",
+        "}",
+    ]
+    assert gen._translate_bash_block(
+        ['$(cat graphify-out/.graphify_python) -m graphify.watch "$(cat graphify-out/.graphify_root)"']
+    ) == [
+        "& (Get-Content graphify-out\\.graphify_python) -m graphify.watch (Get-Content graphify-out\\.graphify_root)"
+    ]
+    assert gen._translate_bash_block(["graphify merge-graphs \\", "  a.json"]) == [
+        "graphify merge-graphs `",
+        "  a.json",
+    ]
+    with pytest.raises(ValueError, match="unterminated multiline graphify"):
+        gen._translate_bash_block(["graphify merge-graphs \\"])
+    assert gen._translate_prose_line("Run `export GRAPHIFY_WHISPER_MODEL=<name>` first.") == (
+        'Run `$env:GRAPHIFY_WHISPER_MODEL = "<name>"` first.'
+    )
 
 
 def test_posix_hosts_keep_their_bash_invocations():
