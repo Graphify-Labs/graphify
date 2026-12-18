@@ -64,12 +64,15 @@ def _argument(call, index, *names):
     return args[0] if len(args) == 1 else None
 
 
-def _literal(expr, *, dotted=False):
+def _text(expr):
     value = expr.value if isinstance(expr, ast.Constant) else None
     if isinstance(value, bytes) and value.isascii():
         value = value.decode("ascii")
-    if not isinstance(value, str):
-        return ""
+    return value if isinstance(value, str) else ""
+
+
+def _literal(expr, *, dotted=False):
+    value = _text(expr)
     parts = value.split(".") if dotted else [value]
     return value if all(part.isidentifier() for part in parts) else ""
 
@@ -222,7 +225,7 @@ def _property_edges(member, spec, line, members):
 
 def _public_name(spec, default):
     if isinstance(spec, ast.Call) and any(k.arg in {"name", None} for k in spec.keywords):
-        return _literal(_argument(spec, None, "name"))
+        return _text(_argument(spec, None, "name"))
     return default
 
 
@@ -508,9 +511,15 @@ def extract_python_qt(source: bytes, result: dict) -> None:
         result["nodes"][0]["_qt_event_sites"] = True
     if bindings:
         result["python_qml_bindings"] = [
-            (kind, alias, name if "." in name else name.removeprefix(_LOCAL), uri, version)
+            (kind, alias, _binding_path(name), uri, version)
             for kind, alias, name, uri, version in bindings
         ]
+
+
+def _binding_path(name):
+    if "." in name:
+        return name
+    return name.removeprefix(_LOCAL) if name.startswith(_LOCAL) else ""
 
 
 def _targets(name, here, classes, modules):

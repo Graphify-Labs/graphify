@@ -18,6 +18,8 @@ _RELATIONS = {
     "setProperty": ("writes_to", "qml_property_write"),
 }
 
+_RECURSIVE_FIND = {"Qt::FindChildrenRecursively", "Qt::FindChildOption::FindChildrenRecursively"}
+
 
 class _Target(NamedTuple):
     path_or_uri: str
@@ -206,7 +208,9 @@ def _collect_body(owner, source, calls):
             if not target or not args:
                 continue
             name = _literal(args[0], source)
-            if method == "findChild" and name and len(args) == 1:
+            if method == "findChild" and name and (len(args) == 1 or (
+                len(args) == 2 and _read_text(args[1], source) in _RECURSIVE_FIND
+            )):
                 target = target._replace(children=(*target.children, name))
                 objects[node] = target
             elif (method in {"property", "setProperty"} and name.isidentifier()

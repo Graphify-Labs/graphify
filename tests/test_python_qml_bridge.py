@@ -219,6 +219,40 @@ register(Service, "Example", 1, 0, "Outside")
     }
 
 
+def test_function_scoped_module_import_is_not_a_same_named_class(tmp_path):
+    py = tmp_path / "setup.py"
+    py.write_text("""from PySide6.QtCore import QObject
+from PySide6.QtQml import QQmlApplicationEngine, qmlRegisterType
+class Widget(QObject): pass
+def setup():
+    import Widget
+    engine = QQmlApplicationEngine()
+    engine.rootContext().setContextProperty("widget", Widget())
+    qmlRegisterType(Widget, "Demo", 1, 0, "Panel")
+qmlRegisterType(Widget, "Demo", 1, 0, "Real")
+""")
+    facts = extract_python(py).get("python_qml_bindings", [])
+    assert set(facts) == {
+        ("context", "widget", "", "", ""),
+        ("type", "Panel", "", "Demo", "1.0"),
+        ("type", "Real", "Widget", "Demo", "1.0"),
+    }
+
+
+def test_qt_slot_names_keep_their_literal_text(tmp_path):
+    py = tmp_path / "view.py"
+    py.write_text("""from PySide6.QtCore import QObject, Slot
+class View(QObject):
+    @Slot(name="on-click")
+    def click(self): pass
+    @Slot(name=b"on-tap")
+    def tap(self): pass
+""")
+    nodes = {n["label"]: n for n in extract_python(py)["nodes"]}
+    assert nodes[".click()"]["metadata"]["qt_names"] == ["on-click"]
+    assert nodes[".tap()"]["metadata"]["qt_names"] == ["on-tap"]
+
+
 def test_windows_imported_class_is_matched_by_module_path():
     source = {"id": "app", "source_file": r"C:\work\app.py"}
     cls = {"id": "backend", "label": "Backend", "source_file": r"C:\work\ui\model.py",

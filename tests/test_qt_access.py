@@ -202,6 +202,29 @@ def test_literal_url_guarded_child_and_root_have_distinct_members(qml):
     }
 
 
+def test_find_child_options_only_follow_recursive_lookups(qml):
+    nodes, edges = qml
+    nodes.append(dict(id="a_knob", label="Item", source_file="qml/Panel.qml", _qml_object_name="knob"))
+    edges.append(dict(source="a_box", target="a_knob", relation="contains"))
+    assert _links(qml, """
+        void main() {
+            QQmlApplicationEngine engine;
+            engine.load(":/ui/Foo.qml");
+            auto *root = engine.rootObjects().first();
+            auto *knob = root->findChild<QObject *>("knob", Qt::FindChildrenRecursively);
+            root->findChild<QObject *>("dial", Qt::FindChildOption::FindChildrenRecursively)->property("count");
+            root->findChild<QObject *>("knob", Qt::FindDirectChildrenOnly);
+            root->findChild<QObject *>("dial", options);
+        }
+    """) == {
+        ("loads", "a", "L3", "EXTRACTED"),
+        ("references", "a_root", "L4", "INFERRED"),
+        ("references", "a_knob", "L5", "INFERRED"),
+        ("references", "a_box", "L6", "INFERRED"),
+        ("reads_from", "a_box_count", "L6", "INFERRED"),
+    }
+
+
 def test_separate_engines_bind_direct_chains_to_their_own_loads(qml):
     assert _links(qml, """
         void main(QQmlApplicationEngine &one, QQmlApplicationEngine *two) {
