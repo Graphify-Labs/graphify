@@ -13425,7 +13425,7 @@ def _extract_generic(
     kotlin_callable_counts: dict[str, int] = {}
     kotlin_method_owner: dict[str, str] = {}
     kotlin_return_types: dict[str, str] = {}
-    kotlin_factory_targets: dict[Node, str] = {}
+    kotlin_factory_targets: dict[Node, str | None] = {}
     if config.ts_module == "tree_sitter_kotlin":
         kotlin_labels = {n["id"]: n["label"] for n in nodes}
         for e in edges:
@@ -14850,6 +14850,9 @@ def _extract_generic(
                             )
                 if kotlin_factory_targets and node in kotlin_factory_targets:
                     tgt_nid = kotlin_factory_targets.pop(node)
+                    if tgt_nid is None:
+                        # The overloads are local. Cross-file resolution would pick one by name again.
+                        callee_name = None
                 elif ts_local_binding is not None and ts_callable_scopes is not None:
                     tgt_nid = ts_callable_scopes.bindings.get(ts_local_binding, {}).get(callee_name)
                     if (tgt_nid is None and caller_nid in ts_callable_scopes.body_owners
@@ -14949,10 +14952,11 @@ def _extract_generic(
                             owner = kotlin_method_owner.get(caller_nid)
                             method = _kotlin_factory_method(parts, factory, owner) if owner else None
                             if method:
-                                # Use the same owner when the walk visits the inner call next.
+                                # Record ambiguity too, so the inner call cannot fall back to a bare name.
+                                if method in kotlin_overloaded_methods:
+                                    method = None
                                 kotlin_factory_targets[factory] = method
-                            if (not method or method in kotlin_overloaded_methods
-                                    or kotlin_return_types.get(method) != owner):
+                            if not method or kotlin_return_types.get(method) != owner:
                                 tgt_nid = None
                     # A qualified `new A.B.Foo()` whose bare name matches only a
                     # sourceless stub in this file would bind the call to the stub

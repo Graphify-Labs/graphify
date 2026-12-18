@@ -79,6 +79,23 @@ class Outer : Provider() {{
     assert _method_calls(result) == {("Router.value()", "Router.current()")}
 
 
+@pytest.mark.parametrize("receiver", ["value(index())", "this.value(index())", "(value(index()))"])
+def test_delegating_to_an_overloaded_factory_is_not_recursion(tmp_path, receiver):
+    provider = tmp_path / "Provider.kt"
+    provider.write_text("package demo\nclass Provider {\n    fun value(): Int = 1\n}\n")
+    router = tmp_path / "Router.kt"
+    router.write_text(f"""package demo
+class Router {{
+    fun value(): Int = {receiver}.value()
+    fun value(n: Int): Provider = Provider()
+    fun index(): Int = 0
+}}
+""")
+    result = extract([provider, router], cache_root=tmp_path, parallel=False)
+    # value(Int) shares the caller's ID (#6117). Keep calls in the argument, but no self-call.
+    assert _method_calls(result) == {("Router.value()", "Router.index()")}
+
+
 def test_overloaded_factory_does_not_prove_recursion(tmp_path):
     provider = tmp_path / "Provider.kt"
     provider.write_text("package demo\nclass Provider {\n    fun value(): Int = 1\n}\n")
@@ -91,8 +108,7 @@ class Router {
 }
 """)
     result = extract([provider, router], cache_root=tmp_path, parallel=False)
-    # The two overloads can share an ID (#6117). This test only checks the recursion guard.
-    assert _method_calls(result) == {("Router.value()", "Router.current()")}
+    assert not _method_calls(result)
 
 
 @pytest.mark.parametrize(("owner", "factory", "receiver"), [
@@ -120,12 +136,12 @@ def test_qualified_factory_preserves_same_method_calls(tmp_path, owner, factory,
     }
 
 
-@pytest.mark.parametrize(("declarations", "parameter"), [
-    ("fun active(): Provider = Provider()", ""),
-    ("fun active(): Provider = Provider()\n    fun active(n: Int): Router = Router()", ""),
-    ("fun active(): Router = Router()", "Registry: Other"),
+@pytest.mark.parametrize(("declarations", "parameter", "owner"), [
+    ("fun active(): Provider = Provider()", "", "Registry"),
+    ("fun active(): Provider = Provider()\n    fun active(n: Int): Router = Router()", "", None),
+    ("fun active(): Router = Router()", "Registry: Other", "Other"),
 ])
-def test_qualified_factory_needs_an_unambiguous_return_type(tmp_path, declarations, parameter):
+def test_qualified_factory_needs_an_unambiguous_return_type(tmp_path, declarations, parameter, owner):
     provider = tmp_path / "Provider.kt"
     provider.write_text("package demo\nclass Provider {\n    fun value(): Int = 1\n}\n")
     router = tmp_path / "Router.kt"
@@ -142,8 +158,8 @@ class Other {{
 }}
 """)
     result = extract([provider, router], cache_root=tmp_path, parallel=False)
-    owner = "Other" if parameter else "Registry"
-    assert _method_calls(result) == {("Router.value()", f"{owner}.active()")}
+    expected = {("Router.value()", f"{owner}.active()")} if owner else set()
+    assert _method_calls(result) == expected
 
 
 @pytest.mark.parametrize(("target", "owner"), [
