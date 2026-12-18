@@ -7367,6 +7367,7 @@ def _resolve_typescript_member_calls(
 
     if not has_legacy_receiver_evidence and not any(
         call.get("_ts_property_receiver") or call.get("_ts_property_path")
+        or call.get("_ts_this")
         or (call.get("is_member_call") and _names_its_type(call))
         for result in per_file for call in result.get("raw_calls", ())
     ):
@@ -7525,6 +7526,34 @@ def _resolve_typescript_member_calls(
                 return hit
         return None
 
+    def _resolve_inherited_method(owner_nid: str, callee_name: str, *, is_static: bool = False) -> str | None:
+        seen: set[str] = set()
+        level = [owner_nid]
+        while level:
+            seen.update(level)
+            hits: set[str] = set()
+            for cls_nid in level:
+                method_nid = method_exact.get((cls_nid, callee_name))
+                exact = method_nid is not None
+                if not exact and (cls_nid, _key(callee_name)) not in method_key_ambiguous:
+                    method_nid = method_index.get((cls_nid, _key(callee_name)))
+                if not method_nid:
+                    continue
+                method_node = node_by_id.get(method_nid, {})
+                if bool(method_node.get("_ts_static_method")) != is_static:
+                    continue
+                if (not exact and str(method_node.get("label", "")).lstrip(".").startswith("#")
+                        and not callee_name.startswith("#")
+                        and not method_node.get("_ts_public_twin")):
+                    continue
+                hits.add(method_nid)
+            if hits:
+                return hits.pop() if len(hits) == 1 else None
+            level = list(dict.fromkeys(
+                nb for c in level for nb in bases.get(c, ()) if nb not in seen
+            ))
+        return None
+
     all_raw_calls: list[dict] = []
     for result in per_file:
         all_raw_calls.extend(result.get("raw_calls", []))
@@ -7539,6 +7568,30 @@ def _resolve_typescript_member_calls(
         property_path = rc.get("_ts_property_path")
         property_receiver = rc.get("_ts_property_receiver")
         if not (receiver or property_path or property_receiver) or not callee or not caller:
+            continue
+        if rc.get("_ts_this"):
+            if _lang_family(rc.get("source_file")) != "jsts":
+                continue
+            owner_nid = class_of_method.get(caller)
+            if owner_nid is None:
+                continue
+            method_nid = _resolve_inherited_method(
+                owner_nid, str(callee), is_static=bool(rc.get("ts_static_this")),
+            )
+            if not method_nid or method_nid == caller or (caller, method_nid) in existing_pairs:
+                continue
+            existing_pairs.add((caller, method_nid))
+            all_edges.append({
+                "source": caller,
+                "target": method_nid,
+                "relation": "calls",
+                "context": "call",
+                "confidence": "EXTRACTED",
+                "confidence_score": 1.0,
+                "source_file": rc.get("source_file", ""),
+                "source_location": rc.get("source_location"),
+                "weight": 1.0,
+            })
             continue
         property_file = None
         if property_path is not None:

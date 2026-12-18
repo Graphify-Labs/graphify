@@ -7063,6 +7063,17 @@ def _ts_in_static_method(node) -> bool:
     return False
 
 
+def _ts_this_owner_is_class_method(node) -> bool:
+    """Whether ``node``'s lexical `this` belongs to a class method (not an object-literal arrow)."""
+    while node is not None:
+        if node.type == "method_definition":
+            return node.parent is not None and node.parent.type == "class_body"
+        if node.type in _TS_FUNCTION_NODES and node.type != "arrow_function":
+            return False
+        node = node.parent
+    return False
+
+
 _TS_FUNCTION_NODES = frozenset({
     "arrow_function", "method_definition", "function_declaration", "function_expression",
     "generator_function_declaration", "generator_function",
@@ -12510,6 +12521,11 @@ def _extract_generic(
                     metadata=method_metadata,
                     overload_stub=overload_stub,
                 )
+                if (config.ts_module in ("tree_sitter_javascript", "tree_sitter_typescript")
+                        and t in _JS_MEMBER_METHOD_TYPES
+                        and any(c.type == "static" for c in node.children)
+                        and nodes and nodes[-1]["id"] == func_nid):
+                    nodes[-1]["_ts_static_method"] = True
                 # An explicit implementation is never a peer of the ordinary
                 # overloads, and kept out of the group it cannot push a later
                 # ordinary method of the same signature onto a salted id.
@@ -15307,6 +15323,11 @@ def _extract_generic(
                         if config.ts_module in (
                             "tree_sitter_javascript", "tree_sitter_typescript",
                         ) and is_member_call:
+                            if self_receiver == "this" and _ts_this_owner_is_class_method(node):
+                                rc_entry["receiver"] = "this"
+                                rc_entry["_ts_this"] = True
+                                if _ts_in_static_method(node):
+                                    rc_entry["ts_static_this"] = True
                             rc_entry["_js_receiver_shadowed"] = bool(
                                 member_receiver and _js_receiver_binding_scope(
                                     node, member_receiver, source, js_receiver_bindings,
