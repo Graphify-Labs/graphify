@@ -1504,6 +1504,22 @@ def _apply_symbol_resolution_facts(
     coindexed_targets = alias_targets & real_inputs
     source_file_id = {resolved: _make_id(str(path)) for resolved, path in path_by_resolved.items()}
 
+    resolved_root = _resolve_cached(root)
+
+    def _rel_to_root(path: Path) -> Path | None:
+        try:
+            return path.relative_to(root)
+        except ValueError:
+            pass
+        try:
+            return (_resolve_cached(path.parent) / path.name).relative_to(resolved_root)
+        except ValueError:
+            pass
+        try:
+            return _resolve_cached(path).relative_to(resolved_root)
+        except ValueError:
+            return None
+
     def reexport_file_target(path: Path) -> tuple[str, str]:
         resolved = _resolve_cached(path)
         stored = path_by_resolved.get(resolved, resolved)
@@ -1513,7 +1529,7 @@ def _apply_symbol_resolution_facts(
             target_is_file = False
         if not target_is_file:
             try:
-                relative = resolved.relative_to(root)
+                relative = resolved.relative_to(resolved_root)
             except ValueError:
                 pass
             else:
@@ -2143,10 +2159,9 @@ def _apply_symbol_resolution_facts(
 
     retracted_edge_ids: set[int] = set()
     for from_path, to_path, line, local_name in facts.module_imports:
-        try:
-            from_rel = from_path.relative_to(root)
-            to_rel = to_path.relative_to(root)
-        except ValueError:
+        from_rel = _rel_to_root(from_path)
+        to_rel = _rel_to_root(to_path)
+        if from_rel is None or to_rel is None:
             continue
         source_id = _make_id(_file_stem(from_rel))
         target_id = _make_id(_file_stem(to_rel))
@@ -2154,20 +2169,17 @@ def _apply_symbol_resolution_facts(
         from_canon = _resolve_cached(from_path)
         pkg_dir = to_path.parent
         candidate_targets: set[str] = set()
-        try:
-            pkg_rel = pkg_dir.relative_to(root)
+        pkg_rel = _rel_to_root(pkg_dir)
+        if pkg_rel is not None and pkg_rel.parts:
             candidate_targets.add(_make_id(".".join(pkg_rel.parts)))
             candidate_targets.add(_make_id(_file_stem(pkg_rel)))
             candidate_targets.add(_make_id(str(pkg_rel)))
-        except ValueError:
-            pass
         candidate_targets.add(_make_id(str(pkg_dir)))
-        candidate_targets.add(_make_id(str(pkg_dir.with_suffix(".py"))))
-        try:
-            from_rel_parent = from_path.parent.relative_to(root)
+        if pkg_dir.name:
+            candidate_targets.add(_make_id(str(pkg_dir.with_suffix(".py"))))
+        from_rel_parent = _rel_to_root(from_path.parent)
+        if from_rel_parent is not None and from_rel_parent.name:
             candidate_targets.add(_make_id(str(from_rel_parent.with_suffix(".py"))))
-        except ValueError:
-            pass
         # Deliberately NOT adding the package `__init__.py` id form: since #3729,
         # a legitimate `from pkg import sub` resolves its provisional edge to the
         # real `pkg/__init__.py` node, which is a correct package-dependency edge
