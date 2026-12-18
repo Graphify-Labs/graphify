@@ -4037,14 +4037,23 @@ def _build_server(graph_path: str):
         ]
 
     async def read_resource(uri: AnyUrl) -> str:
-        await _warm_graph(None)
-        _select_graph(None)  # resources read the server's default graph
         uri_str = str(uri)
+        # graphify://report reads a markdown file from disk — works without a graph.
+        # Use _default_graph_path (not active_graph_path, which may have been mutated
+        # by a prior project-specific tool call).
         if uri_str == "graphify://report":
-            report_path = Path(active_graph_path).parent / "GRAPH_REPORT.md"
+            report_path = Path(_default_graph_path).parent / "GRAPH_REPORT.md"
             if report_path.exists():
                 return report_path.read_text(encoding="utf-8")
             return "GRAPH_REPORT.md not found. Run graphify extract first."
+        # All other resources need a loaded graph.
+        try:
+            await _warm_graph(None)
+            _select_graph(None)  # resources read the server's default graph
+        except (OSError, RuntimeError):
+            return "No graph loaded. Run graphify extract to generate graphify-out/graph.json first."
+        if G is None:
+            return "No graph loaded. Run graphify extract to generate graphify-out/graph.json first."
         if uri_str == "graphify://stats":
             return _tool_graph_stats({})
         if uri_str == "graphify://god-nodes":
