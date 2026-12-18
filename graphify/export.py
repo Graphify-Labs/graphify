@@ -72,7 +72,8 @@ def _prune_dated_backups(out: Path, current: Path, keep: int) -> None:
 
     Only direct children named exactly YYYY-MM-DD (a real calendar date) are
     candidates; every other file and folder in graphify-out is left alone.
-    `current` (the backup just taken or confirmed) is never deleted. Folders
+    `current` (the backup just taken or confirmed) is never deleted and counts
+    toward `keep`, even when a folder dated after it exists. The other folders
     are ordered by name, which for ISO dates is chronological. Failures warn
     and never raise.
     """
@@ -86,7 +87,12 @@ def _prune_dated_backups(out: Path, current: Path, keep: int) -> None:
             continue
         dated.append(child)
     dated.sort(key=lambda d: d.name)
-    excess = [d for d in dated[:-keep] if d.name != current.name] if len(dated) > keep else []
+    # `current` always stays and takes one of the `keep` slots; the rest go to
+    # the newest other folders. Slicing `dated` directly would let a folder
+    # dated after today survive beside `current` and exceed the limit.
+    others = [d for d in dated if d.name != current.name]
+    slots = keep - 1 if len(others) < len(dated) else keep
+    excess = others[: max(0, len(others) - slots)]
     removed: list[str] = []
     for old in excess:
         try:

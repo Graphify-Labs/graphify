@@ -1173,13 +1173,24 @@ def test_backup_keep_one_keeps_today(tmp_path, monkeypatch):
 
 
 def test_backup_keep_never_removes_today_even_if_future_dated(tmp_path, monkeypatch):
-    """A folder dated after today sorts last; today's backup is still kept."""
+    """A folder dated after today sorts last; today's backup is still kept,
+    and the limit still holds."""
     from datetime import date
     from graphify.export import backup_if_protected
     monkeypatch.setenv("GRAPHIFY_BACKUP_KEEP", "1")
-    _protected_graph_with_backups(tmp_path, ["2999-12-31"])
+    _protected_graph_with_backups(tmp_path, ["2026-01-01", "2999-12-31"])
     backup_if_protected(tmp_path)
-    assert date.today().isoformat() in _dated_dirs(tmp_path)
+    assert _dated_dirs(tmp_path) == [date.today().isoformat()]
+
+
+def test_backup_keep_counts_today_with_future_dated_folder(tmp_path, monkeypatch):
+    """KEEP=2 with a future-dated folder: today plus the newest other folder."""
+    from datetime import date
+    from graphify.export import backup_if_protected
+    monkeypatch.setenv("GRAPHIFY_BACKUP_KEEP", "2")
+    _protected_graph_with_backups(tmp_path, ["2026-01-01", "2026-01-02", "2999-12-31"])
+    backup_if_protected(tmp_path)
+    assert _dated_dirs(tmp_path) == sorted([date.today().isoformat(), "2999-12-31"])
 
 
 def test_backup_keep_prunes_on_identical_same_day_backup(tmp_path, monkeypatch):
