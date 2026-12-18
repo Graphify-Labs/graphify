@@ -1436,7 +1436,8 @@ def _disambiguate_colliding_node_ids(
                 raw_call["evidence_owner"] = unambiguous_remaps[str(raw_call["evidence_owner"])]
 
 def _is_type_like_definition(node: dict) -> bool:
-    if node.get("type") == "namespace":
+    # An anonymous class owns its methods, but its label names the base type.
+    if node.get("type") == "namespace" or node.get("_java_anonymous"):
         return False
     label = str(node.get("label", "")).strip()
     if not label:

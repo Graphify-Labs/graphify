@@ -9897,6 +9897,7 @@ def _extract_generic(
     # invocation (`select(Model)`, exception tuples), so the cross-file indirect_call
     # guard excludes them to avoid false edges (#2137).
     callable_class_nids: set[str] = set()
+    java_anonymous_nids: set[str] = set()
     cpp_qualified_names: dict[str, str] = {}
     cpp_classes: dict[str, list] = {}
     if config.ts_module == "tree_sitter_cpp":
@@ -12992,6 +12993,7 @@ def _extract_generic(
                         add_edge(func_nid, obj_nid, "contains", anon_line)
                         callable_def_nids.add(obj_nid)
                         callable_class_nids.add(obj_nid)
+                        java_anonymous_nids.add(obj_nid)
                         anon_body = next(
                             (c for c in anon.children if c.type == "class_body"),
                             None,
@@ -15961,6 +15963,8 @@ def _extract_generic(
                     # Class def: callable only via constructor. The indirect_call
                     # guard excludes these to avoid false edges (#2137).
                     n["_callable_class"] = True
+                    if n["id"] in java_anonymous_nids:
+                        n["_java_anonymous"] = True
     if swift_extensions:
         result["swift_extensions"] = swift_extensions
     # TS/JS: augment the constructor-injection type table with local `new`

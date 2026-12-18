@@ -3796,7 +3796,7 @@ def _rebuild_code_inner(
                         "_cpp_member_records", "_cpp_lookup", "_cpp_field_positions",
                         "_cpp_type_bindings", "_cpp_include_positions", "_cpp_include_paths",
                         "_rust_impl_key", "_rust_declaration_count",
-                        "_ts_public_twin", "_py_property", "_java_ret", "_java_type",
+                        "_ts_public_twin", "_py_property", "_java_ret", "_java_type", "_java_anonymous",
                         "_ts_fields", "_ts_static_fields", "_ts_property_shape",
                         "_ts_required_direct_methods",
                         "_py_fixture", "_py_return_type", "_go_fields", "_go_field_names",
