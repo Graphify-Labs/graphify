@@ -4821,7 +4821,7 @@ def _resolve_cross_file_imports(
 
 _DECLDEF_HEADER_SUFFIXES = frozenset({".h", ".hpp", ".hh", ".hxx"})
 
-_DECLDEF_IMPL_SUFFIXES = frozenset({".m", ".mm", ".cpp", ".cc", ".cxx", ".c"})
+_DECLDEF_IMPL_SUFFIXES = frozenset({".m", ".mm", ".cpp", ".cc", ".cxx", ".c", ".ino"})
 
 def _cpp_source_key(source_file: str | Path, root: Path) -> str:
     """Portable source/proof identity; the permitted corpus is checked separately."""

@@ -53,7 +53,7 @@ _NON_SYMBOL_FILE_TYPES = frozenset(
 # ``.c``/``.cpp`` files. Scanning only the target's own extension would hide those
 # call sites and print "rg agrees" over a real graph miss.
 _JS_TS_GLOBS = ("*.ts", "*.tsx", "*.mts", "*.cts", "*.js", "*.jsx", "*.mjs", "*.cjs")
-_C_CPP_GLOBS = ("*.c", "*.h", "*.cc", "*.cpp", "*.cxx", "*.hpp", "*.hh", "*.hxx")
+_C_CPP_GLOBS = ("*.c", "*.h", "*.cc", "*.cpp", "*.cxx", "*.hpp", "*.hh", "*.hxx", "*.ino")
 _PY_GLOBS = ("*.py", "*.pyi")
 _KT_GLOBS = ("*.kt", "*.kts")
 _EX_GLOBS = ("*.ex", "*.exs")
