@@ -87,8 +87,9 @@ def qml_js_header(source: bytes) -> tuple[bytes, list[dict]]:
     line = 1
     end = 0
     while match := _HEADER.match(source, pos):
-        line += source.count(b"\n", pos, match.end())
-        pos = match.end()
+        start, pos = match.span()
+        line += source.count(b"\n", start, pos)
+        line += source.count(b"\r", start, pos) - source.count(b"\r\n", start, pos)
         if not match["directive"]:
             continue
         end = pos

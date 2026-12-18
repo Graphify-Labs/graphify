@@ -84,6 +84,24 @@ def test_qml_import_facts_preserve_path_module_version_and_alias(tmp_path):
     assert result["qml_context_refs"] == [[owner, "controller", "active", 5, "value"]]
 
 
+@pytest.mark.parametrize("breaks", [
+    (b"\r",) * 4, (b"\n",) * 4, (b"\r\n",) * 4, (b"\r\n", b"\r", b"\n", b"\r"),
+], ids=["cr", "lf", "crlf", "mixed"])
+def test_script_import_locations_follow_physical_lines(tmp_path, breaks):
+    view = _write(tmp_path, "View.qml", 'import "outer.js" as Outer\nItem {}')
+    outer = tmp_path / "outer.js"
+    lines = [b'// header', b'.import "a.js" as A', b'/* two', b'lines */']
+    outer.write_bytes(b"".join(line + sep for line, sep in zip(lines, breaks))
+                      + b'.import "b.js" as B')
+    a = _write(tmp_path, "a.js", "function first() {}")
+    b = _write(tmp_path, "b.js", "function second() {}")
+    links = _public_links(tmp_path, view, outer, a, b)
+    assert [link for link in links if link[0] == "outer.js"] == [
+        ("outer.js", "imports_from", "a.js", "a.js", "L2"),
+        ("outer.js", "imports_from", "b.js", "b.js", "L5"),
+    ]
+
+
 def test_public_extract_resolves_nested_script_imports_after_id_remap(tmp_path):
     view = _write(tmp_path, "ui/Screen.qml", """
         import "../scripts/common.js" as Util
