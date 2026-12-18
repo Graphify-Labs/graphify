@@ -2026,6 +2026,8 @@ def _query_graph_text(
     seed_root: Path | None = None,
     demote_docs: bool = True,
 ) -> str:
+    if not isinstance(question, str):
+        return "error: question must be a string"
     # Explicit start nodes: an external ranker -- embeddings, a learned
     # retriever, grep -- can choose where the traversal begins instead of the
     # question's keyword matches. Each value resolves exactly as `affected`
@@ -2439,7 +2441,8 @@ def _find_node_tiers(
         if path_part and symbol_part:
             scoped = _resolve_path_scoped_symbol(G, path_part, symbol_part)
             if scoped:
-                return scoped, [], [], []
+                scoped, ctors = _split_own_constructors(G, symbol_part, scoped)
+                return scoped, [], ctors, []
 
     # A dotted Python symbol (`pkg.mod.func`, or the `pkg.mod:func` entry-point
     # form) names a module path plus a symbol. Tokenized as-is it matches no
@@ -2520,6 +2523,10 @@ def _find_node_tiers(
             prefix = [nid for nid in exact if nid != same_case[0]] + prefix
             exact = same_case
 
+    # `Impl` names the class, not also the constructor that shares its name.
+    exact, ctors = _split_own_constructors(G, label, exact)
+    prefix = ctors + prefix
+
     if source_exact:
         query_basename = _strip_diacritics(Path(label).name).lower()
         preferred = []
@@ -2535,6 +2542,30 @@ def _find_node_tiers(
             source_exact = preferred + [nid for nid in source_exact if nid != preferred[0]]
 
     return source_exact, exact, prefix, substring
+
+
+def _split_own_constructors(
+    G: nx.Graph, symbol: str, tier: list[str]
+) -> tuple[list[str], list[str]]:
+    """``(tier without them, constructors)``: the constructors in *tier* whose own type is in it too.
+
+    A Java or C# constructor carries its type's name, so the bare name `Impl`
+    (or `Impl.java::Impl`) tied the class with its constructor and every lookup
+    was refused (#5920). The name means the type; its constructors move one
+    tier down and stay reachable by `Impl.Impl` or their node id. A query
+    written as a call or member (`.Impl()`) is left as it was.
+    """
+    if len(tier) < 2 or symbol.strip().startswith(".") or "(" in symbol:
+        return tier, []
+    in_tier = set(tier)
+    ctors = [
+        nid for nid in tier
+        if (G.nodes[nid].get("metadata") or {}).get("kind") == "constructor"
+        and any(owner in in_tier for owner in _membership_neighbors(G, nid, members=False))
+    ]
+    if not ctors:
+        return tier, []
+    return [nid for nid in tier if nid not in ctors], ctors
 
 
 def _find_node(G: nx.Graph, label: str) -> list[str]:
@@ -3616,7 +3647,9 @@ def _build_server(graph_path: str):
     def _tool_query_graph(arguments: dict) -> str:
         import time as _time
         from graphify import querylog
-        question = arguments["question"]
+        question = arguments.get("question")
+        if not isinstance(question, str):
+            return "error: question must be a string"
         mode = arguments.get("mode") or "bfs"
         depth, err = _safe_int_arg(arguments, "depth", 3, min_val=1, max_val=6)
         if err is not None:
@@ -3680,10 +3713,9 @@ def _build_server(graph_path: str):
         target = arguments.get("target")
         if not isinstance(target, str) or not target.strip():
             return "Provide a target (node id, label or file path)."
-        try:
-            depth = _int_arg(arguments, "depth", 2, min_val=1, max_val=6)
-        except (TypeError, ValueError):
-            return "error: depth must be an integer"
+        depth, err = _safe_int_arg(arguments, "depth", 2, min_val=1, max_val=6)
+        if err is not None:
+            return err
         relations = arguments.get("relations")
         if isinstance(relations, str):
             relations = [relations]
@@ -3825,6 +3857,8 @@ def _build_server(graph_path: str):
                 return "error: exclude_hubs_percentile must be a number"
             if not math.isfinite(pct_val):
                 return "error: exclude_hubs_percentile must be a finite number"
+            if pct_val < 0 or pct_val > 100:
+                return "error: exclude_hubs_percentile must be between 0 and 100"
         top_n, err = _safe_int_arg(arguments, "top_n", 10, min_val=0)
         if err is not None:
             return err
@@ -3895,7 +3929,15 @@ def _build_server(graph_path: str):
 
     def _tool_get_pr_impact(arguments: dict) -> str:
         from graphify.prs import fetch_pr_files, compute_pr_impact, _gh, _parse_ci
-        number = int(arguments["pr_number"])
+        raw_pr = arguments.get("pr_number")
+        if raw_pr is None or isinstance(raw_pr, bool):
+            return "error: pr_number must be a positive integer"
+        try:
+            number = int(raw_pr)
+        except (TypeError, ValueError, OverflowError):
+            return "error: pr_number must be a positive integer"
+        if number < 1:
+            return "error: pr_number must be a positive integer"
         repo = arguments.get("repo") or None
         gh_cwd = None if repo else _graph_root()
         # Use gh pr view directly — works for any base branch, not just the default
@@ -4008,14 +4050,23 @@ def _build_server(graph_path: str):
         ]
 
     async def read_resource(uri: AnyUrl) -> str:
-        await _warm_graph(None)
-        _select_graph(None)  # resources read the server's default graph
         uri_str = str(uri)
+        # graphify://report reads a markdown file from disk — works without a graph.
+        # Use _default_graph_path (not active_graph_path, which may have been mutated
+        # by a prior project-specific tool call).
         if uri_str == "graphify://report":
-            report_path = Path(active_graph_path).parent / "GRAPH_REPORT.md"
+            report_path = Path(_default_graph_path).parent / "GRAPH_REPORT.md"
             if report_path.exists():
                 return report_path.read_text(encoding="utf-8")
             return "GRAPH_REPORT.md not found. Run graphify extract first."
+        # All other resources need a loaded graph.
+        try:
+            await _warm_graph(None)
+            _select_graph(None)  # resources read the server's default graph
+        except (OSError, RuntimeError):
+            return "No graph loaded. Run graphify extract to generate graphify-out/graph.json first."
+        if G is None:
+            return "No graph loaded. Run graphify extract to generate graphify-out/graph.json first."
         if uri_str == "graphify://stats":
             return _tool_graph_stats({})
         if uri_str == "graphify://god-nodes":

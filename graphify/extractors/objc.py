@@ -17,6 +17,16 @@ import re
 # `C++Bridge.h` and `Foo+.h` are left intact.
 _OBJC_STEM_PART = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 
+# Header routing and member extraction must agree on annotations between the closing brace and semicolon.
+# API_AVAILABLE can contain a comma-separated list of platform versions, e.g. ios(13.0), macos(10.15).
+_ENUM_PLATFORM_VERSION = rb"[a-zA-Z_]\w*\s*\(\s*\d+(?:\.\d+)*\s*\)"
+_OBJC_ENUM_TRAILER_RE = re.compile(
+    rb"\}(?:\s*(?:"
+    rb"API_AVAILABLE\s*\(\s*" + _ENUM_PLATFORM_VERSION + rb"(?:\s*,\s*" + _ENUM_PLATFORM_VERSION + rb")*\s*\)"
+    rb"|NS_SWIFT_NAME\s*\(\s*[a-zA-Z_]\w*(?:\.[a-zA-Z_]\w*)*\s*\)"
+    rb"))*\s*;"
+)
+
 # Declaration markers, matching what the generic engine puts on every other
 # language's definitions (#2438): `_callable` says "a real callable, not a
 # same-named data symbol", and `_callable_class` narrows that to a type, which is
@@ -24,6 +34,15 @@ _OBJC_STEM_PART = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 # these, so a node without them is invisible to them.
 _CALLABLE = ("_callable",)
 _CALLABLE_CLASS = ("_callable", "_callable_class")
+
+
+def _objc_enum_text(data: bytes) -> bytes:
+    """Splice lines and strip comments for matching only. Keep the parser's source bytes intact."""
+    text = data.replace(b"\r\n", b"\n").replace(b"\r", b"\n")
+    text = text.replace(b"\\\n", b"")
+    # A bounded sample may end inside a comment. Consume that suffix once
+    # instead of searching for a missing terminator from each later opener.
+    return re.sub(rb"/\*.*?(?:\*/|\Z)|//[^\n]*", b" ", text, flags=re.DOTALL)
 
 
 def _objc_category_base_stem(stem: str) -> str:
@@ -55,13 +74,15 @@ def _objc_is_category(node) -> bool:
     return any(c.type == "(" for c in node.children)
 
 
-def _objc_local_var_types(body_node, source: bytes, table: dict[str, str]) -> None:
+def _objc_local_var_types(body_node, source: bytes, table: dict[str, str]) -> dict[Any, tuple[str, str]]:
     """Collect ``var -> ClassName`` from ObjC local declarations (``Foo *f = ...;``)
     in a method body, for receiver typing in the cross-file message-send pass
     (#1556). Only a capitalized ``type_identifier`` with a single named declarator
     is recorded; a built-in/lower-cased type or an un-nameable declarator is skipped
-    (precision over recall). Reuses the C++ declarator unwrapper (identical grammar).
+    (precision over recall). Keep the declaration sites of capitalized locals
+    so a variable can shadow a class only inside its own scope.
     """
+    declarations = {}
     stack = [body_node]
     while stack:
         n = stack.pop()
@@ -82,10 +103,13 @@ def _objc_local_var_types(body_node, source: bytes, table: dict[str, str]) -> No
                 ]
                 if type_name and type_name[:1].isupper() and len(declarators) == 1:
                     var = _cpp_declarator_name(declarators[0], source)
-                    if var and var not in table:
-                        table[var] = type_name
+                    if var:
+                        table.setdefault(var, type_name)
+                        if var[:1].isupper():
+                            declarations[n] = (var, type_name)
         for c in n.children:
             stack.append(c)
+    return declarations
 
 def extract_objc(path: Path) -> dict:
     """Extract interfaces, implementations, protocols, methods, and imports from .m/.mm/.h files."""
@@ -99,6 +123,9 @@ def extract_objc(path: Path) -> dict:
         language = Language(tsobjc.language())
         parser = Parser(language)
         source = _read_source_bytes(path)
+        # A directive in a CR-only source file otherwise consumes the entire file.
+        if b"\r" in source and b"\n" not in source:
+            source = source.replace(b"\r", b"\n")
         # tree-sitter-objc cannot expand these argument-less annotation macros (no
         # trailing ';'), and their presence before @interface makes the parser fail to
         # emit a class_interface node (#1475). Blank them to equal-length spaces so byte
@@ -117,6 +144,7 @@ def extract_objc(path: Path) -> dict:
     edges: list[dict] = []
     seen_ids: set[str] = set()
     method_bodies: list[tuple[str, Any, str]] = []
+    selectors: dict[tuple[str, str, tuple[str, ...], int], str] = {}
     # #1556: unresolved message sends saved for the cross-file ObjC resolver, plus a
     # per-file `var -> ClassName` table from `Foo *f = ...;` local declarations.
     raw_calls: list[dict] = []
@@ -277,7 +305,7 @@ def extract_objc(path: Path) -> dict:
 
         The Objective-C grammar does not expose these bodies as enum_specifiers.
         Its macro header still has structural fields and tokens; use those to
-        select a declaration, then parse only its unchanged brace-delimited body
+        select a declaration, then parse only its brace-delimited body
         as a standalone enum. Every member must map back to the same source bytes.
         """
         def descendants(node, kind: str):
@@ -372,9 +400,13 @@ def extract_objc(path: Path) -> dict:
                     break
             if close_brace is None:
                 continue
-            after_body = [token for token in source_leaves
-                          if token.start_byte >= close_brace.end_byte]
-            if not after_body or after_body[0].type != ";":
+            # Between two annotations the grammar can insert a missing semicolon.
+            end = next((t.end_byte for t in following
+                        if t.start_byte >= close_brace.end_byte and t.type == ";" and not t.is_missing), None)
+            if end is None:
+                continue
+            trailer = _objc_enum_text(source[close_brace.start_byte:end])
+            if not _OBJC_ENUM_TRAILER_RE.fullmatch(trailer):
                 continue
 
             name_bytes = source[names[0].start_byte:names[0].end_byte]
@@ -382,6 +414,23 @@ def extract_objc(path: Path) -> dict:
             prefix = b"enum " + name_bytes + b" "
             fragment = prefix + body_bytes + b";"
             fragment_root = parser.parse(fragment).root_node
+            if fragment_root.has_error and b"__attribute__" in fragment:
+                # The grammar splits "Name __attribute__((...)) = value" into
+                # an enumerator, a valid attribute and an error at the assignment.
+                # Mask just that attribute, preserving byte offsets and lines, then
+                # require the entire enum to pass the same checks as a plain body.
+                masked = bytearray(fragment)
+                for attr in descendants(fragment_root, "attribute_specifier"):
+                    prev = attr.prev_named_sibling
+                    if (attr.has_error or attr.parent is None or attr.parent.type != "enumerator_list"
+                            or prev is None or prev.type != "enumerator"
+                            or prev.child_by_field_name("value") is not None
+                            or not fragment[attr.end_byte:].lstrip().startswith(b"=")):
+                        continue
+                    span = slice(attr.start_byte, attr.end_byte)
+                    masked[span] = re.sub(rb"[^\r\n]", b" ", fragment[span])
+                if masked != fragment:
+                    fragment_root = parser.parse(bytes(masked)).root_node
             enum_specs = list(descendants(fragment_root, "enum_specifier"))
             if fragment_root.has_error or len(enum_specs) != 1:
                 continue
@@ -673,6 +722,8 @@ def extract_objc(path: Path) -> dict:
                     _make_id(container, method_name), method_name, method_name_groups,
                 )
                 add_node(method_nid, f"{prefix}{method_name}", line, _CALLABLE)
+                arity = sum(c.type == "method_parameter" for c in node.children)
+                selectors[container, prefix, tuple(parts), arity] = method_nid
                 add_edge(container, method_nid, "method", line)
                 if t == "method_definition":
                     method_bodies.append((method_nid, node, container))
@@ -721,20 +772,29 @@ def extract_objc(path: Path) -> dict:
         _emit_enum(None, name, line, members)
 
     # Second pass: resolve calls inside method bodies
-    all_method_nids = {n["id"] for n in nodes if n["id"] != file_nid}
+    local_classes = {n["label"]: n["id"] for n in nodes if n.get("_callable_class")}
+    bases = {e["source"]: e["target"] for e in edges if e["relation"] == "inherits"}
+
+    # The cross-file index lacks arity and method kind. Do not let it
+    # retry a local declaration rejected on those grounds.
+    local_names = {(owner, "".join(parts)) for owner, _, parts, _ in selectors}
     class_method_nids: dict[str, set[str]] = {}
     for m_nid, _, container_nid in method_bodies:
         class_method_nids.setdefault(container_nid, set()).add(m_nid)
     seen_calls: set[tuple[str, str]] = set()
-    # #1556: per-file `var -> ClassName` table from local declarations in every
-    # method body, so the cross-file resolver can type a `[f doThing]` receiver.
-    for _m_nid, body_node, _container in method_bodies:
-        _objc_local_var_types(body_node, source, objc_type_table)
 
     for caller_nid, body_node, container_nid in method_bodies:
+        declarations = _objc_local_var_types(body_node, source, objc_type_table)
         sibling_nids = class_method_nids.get(container_nid, set())
+        caller_kind = next((c.type for c in body_node.children if c.type in ("+", "-")), "-")
 
-        def walk_calls(n) -> None:
+        def walk_calls(n, local_types: dict[str, str]) -> None:
+            if declarations:
+                if n.type in ("compound_statement", "for_statement"):
+                    local_types = local_types.copy()
+                if n in declarations:
+                    var, type_name = declarations[n]
+                    local_types[var] = type_name
             if n.type == "message_expression":
                 # `[[Foo alloc] init]` is a message_expression whose method is the
                 # identifier `alloc` and whose receiver is the bare class identifier
@@ -745,11 +805,12 @@ def extract_objc(path: Path) -> dict:
                 # unknown/ambiguous class produces no false resolved edge (#1475).
                 meth = n.child_by_field_name("method")
                 recv = n.child_by_field_name("receiver")
-                if (meth is not None and meth.type == "identifier" and _read(meth) == "alloc"
-                        and recv is not None and recv.type == "identifier"):
-                    tname = _read(recv)
+                name = _read(recv) if recv is not None and recv.type == "identifier" else ""
+                local_type = local_types.get(name)
+                if (name and not local_type and meth is not None and meth.type == "identifier"
+                        and _read(meth) == "alloc"):
                     ref_line = n.start_point[0] + 1
-                    type_nid = ensure_named_node(tname, ref_line)
+                    type_nid = ensure_named_node(name, ref_line)
                     if type_nid != caller_nid:
                         edges.append(_semantic_reference_edge(
                             caller_nid, type_nid, "type", str_path, ref_line))
@@ -769,29 +830,54 @@ def extract_objc(path: Path) -> dict:
                 ]
                 method_name = "".join(sel_parts)
                 if method_name:
-                    needle = _make_id("", method_name).lstrip("_")
-                    for candidate in all_method_nids:
-                        if candidate.endswith(needle):
-                            pair = (caller_nid, candidate)
-                            if pair not in seen_calls and caller_nid != candidate:
-                                seen_calls.add(pair)
-                                add_edge(caller_nid, candidate, "calls", n.start_point[0] + 1,
-                                         confidence="EXTRACTED", weight=1.0, context="call")
+                    # Match the written selector on a known receiver. An id suffix
+                    # such as "init" also matches unrelated methods like "tabInit".
+                    owner, kind = None, "-"
+                    if name:
+                        if name == "self":
+                            owner, kind = container_nid, caller_kind
+                        elif name == "super":
+                            owner, kind = bases.get(container_nid), caller_kind
+                        elif local_type:
+                            owner = local_classes.get(local_type)
+                        elif name in local_classes:
+                            owner, kind = local_classes[name], "+"
+                    elif recv is not None and recv.type == "message_expression":
+                        inner = recv.child_by_field_name("receiver")
+                        selector = recv.child_by_field_name("method")
+                        if (inner is not None and inner.type == "identifier" and _read(inner) not in local_types
+                                and selector is not None and _read(selector) == "alloc"):
+                            owner = local_classes.get(_read(inner))
+                    arity = sum(c.type == ":" for c in n.children)
+                    local_name = (owner, method_name) in local_names
+                    candidate = None
+                    visited: set[str] = set()
+                    while owner and owner not in visited:
+                        visited.add(owner)
+                        candidate = selectors.get((owner, kind, tuple(sel_parts), arity))
+                        if candidate:
+                            break
+                        owner = bases.get(owner)
+                    if candidate and candidate != caller_nid and (caller_nid, candidate) not in seen_calls:
+                        seen_calls.add((caller_nid, candidate))
+                        add_edge(caller_nid, candidate, "calls", n.start_point[0] + 1, context="call")
                     # #1556: also emit a raw_call so the cross-file resolver can type
                     # the receiver and link to a method in ANOTHER file. A bare
                     # identifier receiver (`f`, `self`, `Foo`) is captured; a nested
                     # message send (`[[Foo alloc] init]`) has no simple receiver name
                     # to type, so it is left to the alloc/init `references` edge above.
-                    if recv is not None and recv.type == "identifier":
+                    if name and not local_name and not candidate:
                         raw_calls.append({
                             "caller_nid": caller_nid,
                             "callee": method_name,
                             "is_member_call": True,
                             "source_file": str_path,
                             "source_location": f"L{n.start_point[0] + 1}",
-                            "receiver": _read(recv),
+                            "receiver": name,
                             "lang": "objc",
                         })
+                        if local_type:
+                            raw_calls[-1]["objc_local_type"] = local_type
                     elif recv is not None and recv.type == "field_expression":
                         # `[self.bar doIt]`: capture ONLY the exact `self.<field>`
                         # shape and stamp the BARE field name, typed via the class's
@@ -855,8 +941,8 @@ def extract_objc(path: Path) -> dict:
                                      confidence="EXTRACTED", weight=1.0,
                                      context="call")
             for child in n.children:
-                walk_calls(child)
-        walk_calls(body_node)
+                walk_calls(child, local_types)
+        walk_calls(body_node, {})
 
     result = {"nodes": nodes, "edges": edges, "raw_calls": raw_calls,
               "input_tokens": 0, "output_tokens": 0}
