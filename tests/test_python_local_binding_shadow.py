@@ -20,15 +20,31 @@ import pytest
 from graphify.extract import extract
 
 
-def _indirect(tmp_path: Path, body: str) -> set[tuple[str, str]]:
+CONTROL = "\n\ndef control():\n    return target\n"
+
+
+def _extract(tmp_path: Path, body: str) -> tuple[set[tuple[str, str]], set[str]]:
     path = tmp_path / "m.py"
     path.write_text("def target():\n    return 1\n\n\n" + body, encoding="utf-8")
     result = extract([path], root=tmp_path)
-    return {
+    edges = {
         (e["source"], e["target"])
         for e in result["edges"]
         if e["relation"] == "indirect_call"
     }
+    return edges, {n["id"] for n in result["nodes"]}
+
+
+def _indirect(tmp_path: Path, body: str) -> set[tuple[str, str]]:
+    return _extract(tmp_path, body)[0]
+
+
+def _parses_cleanly(source: str) -> bool:
+    import tree_sitter_python
+    from tree_sitter import Language, Parser
+
+    tree = Parser(Language(tree_sitter_python.language())).parse(source.encode("utf-8"))
+    return not tree.root_node.has_error
 
 
 @pytest.mark.parametrize(
@@ -126,7 +142,13 @@ def _indirect(tmp_path: Path, body: str) -> set[tuple[str, str]]:
     ],
 )
 def test_locally_bound_name_is_not_an_indirect_call_6159(tmp_path: Path, body: str):
-    assert ("m_user", "m_target") not in _indirect(tmp_path, body)
+    # The absence below only means something if the snippet parsed, `user` was
+    # extracted, and an unshadowed reference in the same file still links.
+    assert _parses_cleanly(body), "the pinned grammar must accept the snippet"
+    edges, node_ids = _extract(tmp_path, body + CONTROL)
+    assert "m_user" in node_ids
+    assert ("m_control", "m_target") in edges, "positive control: unshadowed `target` links"
+    assert ("m_user", "m_target") not in edges
 
 
 def test_nested_def_resolves_to_the_nested_function_6159(tmp_path: Path):
