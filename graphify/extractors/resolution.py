@@ -3997,6 +3997,7 @@ def _extend_symbol_resolution_facts(
     facts.namespace_exports.extend(per_file.namespace_exports)
     facts.uses.extend(per_file.uses)
     facts.module_imports.extend(per_file.module_imports)
+    facts.python_unresolved_imports.update(per_file.python_unresolved_imports)
     facts.js_module_value_aliases.update(per_file.js_module_value_aliases)
     facts.js_module_function_lines.update(per_file.js_module_function_lines)
 
@@ -4090,6 +4091,7 @@ def _collect_python_facts_for_path(
         return facts, {}, {}
     source, root_node = parsed
     imported_names: dict[str, _PythonImportBinding] = {}
+    unresolved: dict[str, str] = {}
     local_import_scopes: dict[str, list[tuple[int, int]]] = {}
     top_level_bodies = _python_top_level_function_bodies(path, root_node, source)
 
@@ -4110,6 +4112,15 @@ def _collect_python_facts_for_path(
 
     module_bindings = _python_module_bindings(root_node, source) if path.stem == "__init__" else {}
     for node in _walk_python_tree(root_node):
+        # Walk in source order. A later module class replaces the imported
+        # annotation binding without changing the separate call resolver.
+        if node.type == "class_definition" and unresolved:
+            parent = node.parent
+            if parent is not None and parent.type == "decorated_definition":
+                parent = parent.parent
+            name = node.child_by_field_name("name")
+            if parent is not None and parent.type == "module" and name is not None:
+                unresolved.pop(_read_text(name, source), None)
         imported_pairs: list[tuple[str, str]] = []
         if node.type in ("import_statement", "import_from_statement"):
             imported_pairs = _python_imported_names(node, source)
@@ -4134,6 +4145,10 @@ def _collect_python_facts_for_path(
         target_path = _resolve_python_module_path(module_name, path, root, level)
         if node.parent is not None and node.parent.type == "module":
             for imported, local in imported_pairs:
+                if level == 0 and module_name and target_path is None:
+                    unresolved[local] = module_name
+                else:
+                    unresolved.pop(local, None)
                 imported_names[local] = (
                     imported,
                     module_name if level == 0 else "",
@@ -4223,6 +4238,8 @@ def _collect_python_facts_for_path(
     frozen_scopes: _PythonImportScopes = {
         local: tuple(ranges) for local, ranges in local_import_scopes.items()
     }
+    if unresolved and _resolve_cached(path).is_relative_to(_resolve_cached(root)):
+        facts.python_unresolved_imports[_resolve_cached(path)] = unresolved
     return facts, imported_names, frozen_scopes
 
 
@@ -4483,7 +4500,7 @@ def _augment_symbol_resolution_edges(
     resolution_context_nodes: list[dict] | None = None,
     raw_calls: list[dict] | None = None,
     ts_callable_scopes: dict[Path, _TsCallableScopeFacts] | None = None,
-) -> None:
+) -> dict[Path, dict[str, str]]:
     facts = _SymbolResolutionFacts()
     _collect_js_symbol_resolution_facts(
         paths, facts, ts_callable_scopes=ts_callable_scopes, raw_calls=raw_calls,
@@ -4505,6 +4522,8 @@ def _augment_symbol_resolution_edges(
         _apply_symbol_resolution_facts(paths, nodes, edges, root, facts, raw_calls=raw_calls)
     else:
         _apply_symbol_resolution_facts(paths, nodes, edges, root, facts)
+    return facts.python_unresolved_imports
+
 
 def _resolve_cross_file_imports(
     per_file: list[dict],

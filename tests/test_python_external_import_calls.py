@@ -187,3 +187,55 @@ def test_function_local_import_is_not_a_package_reexport(tmp_path: Path) -> None
     result = extract([consumer, helper, init], root=tmp_path, cache_root=tmp_path / "out", parallel=False)
 
     assert _calls(result) == set()
+
+
+@pytest.mark.parametrize(
+    ("declaration", "target"),
+    [
+        ("from fastapi import Request", ""),
+        ("from fastapi import Incoming as Request", ""),
+        ("from models import Request", "models.py"),
+        ("", "models.py"),
+    ],
+)
+def test_annotation_respects_import(tmp_path: Path, declaration: str, target: str) -> None:
+    app = _write(
+        tmp_path, "app.py",
+        f"{declaration}\ndef handler(req: Request) -> list[Request]: pass\n",
+    )
+    models = _write(tmp_path, "models.py", "class Request: pass\n")
+    local = _write(tmp_path, "local.py", "from models import Request\ndef make() -> Request: pass\n")
+    for _ in range(2):  # Cold and warm AST cache.
+        result = extract([app, models, local], root=tmp_path, parallel=False, cache_root=tmp_path / "out")
+        files = {node["id"]: Path(node["source_file"]).name for node in result["nodes"]}
+        refs = {
+            (edge["source"], edge["context"], files[edge["target"]]) for edge in result["edges"]
+            if edge["relation"] == "references"
+        }
+        assert refs == {
+            ("app_handler", "parameter_type", target),
+            ("app_handler", "generic_arg", target),
+            ("local_make", "return_type", "models.py"),
+        }
+
+
+def test_annotation_finds_package_under_another_source_root(tmp_path: Path) -> None:
+    app = _write(tmp_path, "app.py", "from pkg import Request\ndef handle(req: Request): pass\n")
+    package = _write(tmp_path, "lib/pkg/__init__.py", "class Request: pass\n")
+    result = extract([app, package], root=tmp_path, parallel=False, cache_root=tmp_path / "out")
+    files = {n["id"]: n["source_file"] for n in result["nodes"]}
+    targets = [Path(files[e["target"]]) for e in result["edges"] if e["relation"] == "references"]
+    assert targets == [package.relative_to(tmp_path)]
+
+
+@pytest.mark.parametrize("forward", [True, False])
+def test_annotation_respects_local_class_after_import(tmp_path: Path, forward: bool) -> None:
+    definition = "class Request: pass\n"
+    handler = "def handle(req: Request): pass\n"
+    app = _write(
+        tmp_path, "app.py",
+        "from __future__ import annotations\nfrom fastapi import Request\n"
+        + (handler + definition if forward else definition + handler),
+    )
+    result = extract([app], root=tmp_path, parallel=False, cache_root=tmp_path / "out")
+    assert [e["target"] for e in result["edges"] if e["relation"] == "references"] == ["app_request"]
