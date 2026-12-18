@@ -2325,13 +2325,20 @@ def _apply_symbol_resolution_facts(
             origin_path, origin_symbol = resolve_exported_origin(*unresolved_origin)
             target_id = symbol_nodes.get((origin_path, origin_symbol))
         if target_id is None and use_fact.relation in ("inherits", "implements"):
-            # Same-file fallback for HERITAGE only: a base declared in the same
-            # file (`class X extends Y`, `interface A extends B`) has no import
-            # alias, so resolve it directly against the file's own symbol nodes.
-            # Scoped to heritage because same-file calls/uses already resolve via
-            # the dedicated call-graph pass; widening this would duplicate those
-            # edges. Import resolution still takes precedence (#1095).
-            target_id = symbol_nodes.get((file_path, use_fact.local_name))
+            if "." in use_fact.local_name:
+                ns_name, _, member_name = use_fact.local_name.partition(".")
+                ns_alias = _local_alias(file_path, ns_name, use_fact.source_id)
+                if ns_alias is not None and ns_alias[1] == "*":
+                    origin_path, origin_symbol = resolve_exported_origin(ns_alias[0], member_name)
+                    target_id = symbol_nodes.get((origin_path, origin_symbol))
+            else:
+                # Same-file fallback for HERITAGE only: a base declared in the same
+                # file (`class X extends Y`, `interface A extends B`) has no import
+                # alias, so resolve it directly against the file's own symbol nodes.
+                # Scoped to heritage because same-file calls/uses already resolve via
+                # the dedicated call-graph pass; widening this would duplicate those
+                # edges. Import resolution still takes precedence (#1095).
+                target_id = symbol_nodes.get((file_path, use_fact.local_name))
         if target_id is None:
             continue
         source_id = _collision_aware(use_fact.source_id, file_path, use_fact.line)
@@ -2685,31 +2692,33 @@ _JS_PRIMITIVE_TYPES = frozenset({
     "object", "null", "undefined", "bigint", "symbol", "this",
 })
 
+def _is_js_dotted_identifier(text: str) -> bool:
+    return bool(text) and all(
+        part.replace("$", "_").isidentifier() for part in text.split(".")
+    )
+
+
 def _ts_heritage_clause_entries(clause_node, source: bytes) -> list[str]:
     """Return base/interface type names from an extends_clause or implements_clause."""
     out: list[str] = []
     for child in clause_node.children:
         if not child.is_named:
             continue
-        if child.type in ("identifier", "type_identifier"):
+        if child.type in ("identifier", "type_identifier", "nested_type_identifier", "member_expression"):
             name = _read_text(child, source)
-            if name:
+            if _is_js_dotted_identifier(name):
                 out.append(name)
         elif child.type == "generic_type":
             name_node = child.child_by_field_name("name")
             if name_node is None:
                 for sub in child.children:
-                    if sub.type in ("type_identifier", "nested_type_identifier", "identifier"):
+                    if sub.type in ("type_identifier", "nested_type_identifier", "identifier", "member_expression"):
                         name_node = sub
                         break
             if name_node is not None:
-                text = _read_text(name_node, source).rsplit(".", 1)[-1]
-                if text:
+                text = _read_text(name_node, source)
+                if _is_js_dotted_identifier(text):
                     out.append(text)
-        elif child.type == "nested_type_identifier":
-            text = _read_text(child, source).rsplit(".", 1)[-1]
-            if text:
-                out.append(text)
     return out
 
 _TS_GENERIC_DECL_TYPES = frozenset({
