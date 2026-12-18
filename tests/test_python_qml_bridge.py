@@ -253,6 +253,29 @@ class View(QObject):
     assert nodes[".tap()"]["metadata"]["qt_names"] == ["on-tap"]
 
 
+def test_qt_names_bound_to_string_constants_resolve(tmp_path):
+    py = tmp_path / "view.py"
+    py.write_text("""from PySide6.QtCore import QObject, Signal, Slot
+NAME = "pressed"
+class View(QObject):
+    LOCAL = "tapped"
+    changed = Signal(name=NAME)
+    @Slot(name=LOCAL)
+    def tap(self): pass
+    @Slot(name=make())
+    def other(self): pass
+class Hidden(QObject):
+    NAME = compute()
+    @Slot(name=NAME)
+    def run(self): pass
+""")
+    nodes = {n["label"]: n for n in extract_python(py)["nodes"]}
+    assert nodes["changed()"]["metadata"]["qt_names"] == ["pressed"]
+    assert nodes[".tap()"]["metadata"]["qt_names"] == ["tapped"]
+    assert nodes[".other()"]["metadata"]["qt_names"] == []
+    assert nodes[".run()"]["metadata"]["qt_names"] == []
+
+
 def test_windows_imported_class_is_matched_by_module_path():
     source = {"id": "app", "source_file": r"C:\work\app.py"}
     cls = {"id": "backend", "label": "Backend", "source_file": r"C:\work\ui\model.py",

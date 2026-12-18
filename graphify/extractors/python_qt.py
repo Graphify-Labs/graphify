@@ -138,8 +138,10 @@ class _Scope:
         self.names = {}
         self.instances = {}
         self.callbacks = {}
+        self.texts = {}
         if outer is not None and "*" not in self.writes:
             self.names = {k: v for k, v in outer.names.items() if k not in self.writes}
+            self.texts = {k: v for k, v in outer.texts.items() if k not in self.writes}
             self.instances = {k: v for k, v in outer.instances.items()
                               if k.partition(".")[0] not in self.writes and k not in self.writes}
             self.callbacks = {k: v for k, v in outer.callbacks.items() if k not in self.writes}
@@ -158,7 +160,11 @@ class _Scope:
         child.names = self.names.copy()
         child.instances = self.instances.copy()
         child.callbacks = self.callbacks.copy()
+        child.texts = self.texts.copy()
         return child
+
+    def text(self, expr):
+        return self.texts.get(expr.id, "") if isinstance(expr, ast.Name) else _text(expr)
 
     def name(self, expr):
         path = _path(expr)
@@ -195,7 +201,9 @@ class _Scope:
             key = _path(target)
             if not key or self.writes[key] != 1:
                 continue
-            if isinstance(target, ast.Name) and (name := self.name(stmt.value)):
+            if isinstance(target, ast.Name) and (text := _text(stmt.value)):
+                self.texts[key] = text
+            elif isinstance(target, ast.Name) and (name := self.name(stmt.value)):
                 self.names[key] = name
             elif isinstance(target, ast.Name) or (
                 key.rpartition(".")[0] == "self" and "self" in self.instances
@@ -223,9 +231,9 @@ def _property_edges(member, spec, line, members):
             yield _edge(member, target["id"], f"property_{role}", line)
 
 
-def _public_name(spec, default):
+def _public_name(spec, default, scope):
     if isinstance(spec, ast.Call) and any(k.arg in {"name", None} for k in spec.keywords):
-        return _text(_argument(spec, None, "name"))
+        return scope.text(_argument(spec, None, "name"))
     return default
 
 
@@ -278,7 +286,7 @@ def _members(result, cls, owner, scope, nodes, methods):
         if kind == "property":
             result["edges"].extend(_property_edges(member, specs[0], stmt.lineno, members))
         else:
-            public = {_public_name(d, name) for d in specs} - {""}
+            public = {_public_name(d, name, scope) for d in specs} - {""}
             if public != {name}:
                 member.setdefault("metadata", {})["qt_names"] = sorted(public)
         members[name] = member

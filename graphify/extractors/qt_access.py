@@ -199,7 +199,7 @@ def _collect_body(owner, source, calls):
                         and (owner.type != "lambda_expression"
                              or owner.start_byte <= engine < owner.end_byte)):
                     engines[engine] = target, block.end_byte
-                else:
+                elif not target or engines.get(engine, (None,))[0] != target:
                     engines[engine] = None, 0
                 if not target:
                     continue

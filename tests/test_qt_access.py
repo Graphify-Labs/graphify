@@ -345,6 +345,22 @@ def test_a_second_load_makes_the_first_root_unknown(qml, second):
     assert not any(link[2] == "L5" for link in links)
 
 
+def test_reloading_the_same_component_keeps_the_first_root(qml):
+    assert _links(qml, """
+        void main() {
+            QQmlApplicationEngine engine;
+            engine.load(":/ui/Foo.qml");
+            engine.load(QUrl(":/ui/Foo.qml"));
+            engine.rootObjects().first()->property("count");
+        }
+    """) == {
+        ("loads", "a", "L3", "EXTRACTED"),
+        ("loads", "a", "L4", "EXTRACTED"),
+        ("references", "a_root", "L5", "INFERRED"),
+        ("reads_from", "a_count", "L5", "INFERRED"),
+    }
+
+
 def test_lambdas_resolve_only_engines_they_own(qml):
     assert _links(qml, """
         void main() {
