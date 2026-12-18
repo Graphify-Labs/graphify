@@ -1401,44 +1401,289 @@ def _php_first_declared_type(node, source: bytes) -> str | None:
                  if name), None)
 
 
-def _php_receiver_type_table(root, source: bytes, table: dict[str, str]) -> None:
-    """Collect ``name -> TypeName`` for every PHP receiver whose type is written down.
+_PHP_CALLABLE_TYPES = frozenset({
+    "function_definition", "method_declaration", "anonymous_function", "arrow_function",
+})
+_PHP_CLASS_SCOPE_TYPES = frozenset({
+    "class_declaration", "trait_declaration", "enum_declaration",
+    "interface_declaration", "anonymous_class",
+})
+_PHP_MEMBER_CALL_TYPES = ("member_call_expression", "nullsafe_member_call_expression")
 
-    Four sources, all needed: a typed property (`private Greeter $g;`), a constructor
-    promotion (`__construct(private Greeter $g)`), a typed parameter, and
-    `$g = new Greeter()`. File-scoped and flat, first binding wins — a parameter
-    shadowing a property in another method must not retype the property's own calls.
-    Children are pushed reversed so the walk yields document order and "first" means
-    first in the file.
+
+# An untyped property is typed from its class's own assignments only where no
+# code outside that class body can write it: `public` can be written anywhere, and
+# `protected` by any parent or subclass, in files this one never sees.
+_PHP_ASSIGN_TYPED_VISIBILITY = frozenset({"private"})
+
+
+class _PhpScope:
+    """One PHP variable scope: a function, method, closure, arrow fn or the file."""
+    __slots__ = ("kind", "parent", "vars", "params", "uses", "ref_uses")
+
+    def __init__(self, kind: str, parent: "_PhpScope | None") -> None:
+        self.kind, self.parent = kind, parent
+        self.vars: dict[str, str | None] = {}
+        self.params: set[str] = set()
+        self.uses: set[str] = set()
+        self.ref_uses: set[str] = set()
+
+
+class _PhpClassProps:
+    """A class's property types: declared ones, else what its own methods assign."""
+    __slots__ = ("declared", "untyped", "assigned", "closed")
+
+    def __init__(self, closed: bool) -> None:
+        self.declared: dict[str, str | None] = {}
+        # Untyped, non-static properties declared here that only this class body can write.
+        self.untyped: set[str] = set()
+        # (property, `new` class or None, variable name or None, scope of the write)
+        self.assigned: list[tuple[str, str | None, str | None, "_PhpScope"]] = []
+        # A trait, or a class using one: trait code writes properties unseen here.
+        self.closed = closed
+
+
+def _php_bind(table: dict[str, str | None], name: str | None, type_name: str | None) -> None:
+    # Two different bindings of one name make it untyped: fail closed.
+    if not name or name == "this":
+        return
+    if name in table and table[name] != type_name:
+        table[name] = None
+    else:
+        table.setdefault(name, type_name)
+
+
+def _php_new_class_name(node, source: bytes) -> str | None:
+    """`Foo` for `new Foo(...)`; None for `new self`, `new $cls`, `new class {}`."""
+    if node is None or node.type != "object_creation_expression":
+        return None
+    for c in node.children:
+        if c.type in ("name", "qualified_name"):
+            text = _php_name_text(c, source)
+            return None if not text or text.lower() in ("self", "static", "parent") else text
+        if c.type == "anonymous_class":
+            return None
+    return None
+
+
+def _php_property_name(node, source: bytes) -> tuple[str, bool] | None:
+    """``(p, is $this)`` for `$x->p` / `$x?->p`; None for anything else (`$x->{$p}`)."""
+    if node is None or node.type not in ("member_access_expression", "nullsafe_member_access_expression"):
+        return None
+    inner, field = node.child_by_field_name("object"), node.child_by_field_name("name")
+    if field is None or field.type != "name":
+        return None
+    return _read_text(field, source), (
+        inner is not None and inner.type == "variable_name"
+        and _php_variable_text(inner, source) == "this")
+
+
+def _php_receiver_types_at_calls(root, source: bytes) -> dict[int, tuple[str, str | None]]:
+    """``call start byte -> (receiver name, declared type or None)``, scoped like PHP.
+
+    A per-file table keyed by bare name typed a name by its first binding
+    anywhere in the file, so `a(Foo $g)` typed the `$g` of `b(Other $g)`, and a
+    parameter named like a property typed `$this->prop`. Here a `$var` receiver
+    is typed only by the bindings of its own function (parameters, `$v = new
+    T()`). An arrow fn also sees its parent's variables and a closure the ones
+    its `use` clause lists; a write inside either still counts against the
+    imported type, and a `use (&$v)` write counts in the parent too.
+
+    A `$this->prop` receiver is typed by the enclosing class's property
+    declaration or promoted constructor parameter. An untyped `private`
+    property declared in that class is typed by what the class body
+    assigns to it (`$this->p = new T()`, or `$this->p = $v` with `$v` typed in
+    that function), unless the class is a trait or uses one, or the file writes
+    it any other way (`$other->p = ...`, a destructuring or foreach target,
+    `&$this->p`, a call argument the callee may take by reference) or writes any
+    property by a computed name (`$this->$k = $v`).
+
+    A name bound to two types, or to anything but `new T()` (a call result, a
+    foreach value, a catch, a destructuring, `global`, `static`, `.=`, `=&`), is
+    untyped. Flow-insensitive by design: one answer for every call in the scope.
     """
-    stack = [root]
+    out: dict[int, tuple[str, str | None]] = {}
+    pending: list[tuple[int, str, str, _PhpScope, _PhpClassProps | None]] = []
+    closures: list[_PhpScope] = []
+    # Property names the file writes other than by `$this->p = ...` in a class body,
+    # and whether it writes a property by a computed name (`$this->$k = $v`).
+    foreign_writes: set[str] = set()
+    dynamic_write = False
+
+    def untype_targets(node, scope: _PhpScope) -> None:
+        # Everything a destructuring or foreach target writes is untyped.
+        walk = [node]
+        while walk:
+            w = walk.pop()
+            if w.type == "variable_name":
+                _php_bind(scope.vars, _php_variable_text(w, source), None)
+                continue
+            prop = _php_property_name(w, source)
+            if prop:
+                foreign_writes.add(prop[0])
+            walk.extend(w.named_children)
+
+    def write(left, right, props: _PhpClassProps | None, scope: _PhpScope, plain: bool) -> None:
+        nonlocal dynamic_write
+        if left is None:
+            return
+        if left.type == "variable_name":
+            _php_bind(scope.vars, _php_variable_text(left, source),
+                      _php_new_class_name(right, source) if plain else None)
+        elif left.type in ("list_literal", "array_creation_expression"):
+            untype_targets(left, scope)
+        else:
+            prop = _php_property_name(left, source)
+            if prop is None:
+                if left.type in ("member_access_expression", "nullsafe_member_access_expression"):
+                    dynamic_write = True
+                return
+            if not prop[1] or props is None or not plain:
+                foreign_writes.add(prop[0])
+            else:
+                props.assigned.append((
+                    prop[0], _php_new_class_name(right, source),
+                    _php_variable_text(right, source) if right is not None
+                    and right.type == "variable_name" else None, scope))
+
+    file_scope = _PhpScope("file", None)
+    stack: list[tuple[object, _PhpScope, _PhpClassProps | None]] = [(root, file_scope, None)]
     while stack:
-        n = stack.pop()
-        t = n.type
-        if t == "property_declaration":
+        n, scope, props = stack.pop()
+        t = n.type  # type: ignore[attr-defined]
+        if t in _PHP_CLASS_SCOPE_TYPES:
+            body = next((c for c in n.named_children if c.type == "declaration_list"), None)  # type: ignore[attr-defined]
+            uses_trait = body is not None and any(c.type == "use_declaration" for c in body.named_children)
+            outer_props = props
+            props = _PhpClassProps(closed=t == "trait_declaration" or uses_trait)
+            # `new class($this->p)`: the arguments run in the enclosing method.
+            stack.extend((c, scope, outer_props if c.type == "arguments" else props)
+                         for c in reversed(n.named_children))  # type: ignore[attr-defined]
+            continue
+        if t in _PHP_CALLABLE_TYPES:
+            kind = {"arrow_function": "arrow", "anonymous_function": "closure"}.get(t, "function")
+            # A named function or method sees nothing of the code around it.
+            scope = _PhpScope(kind, scope if kind != "function" else None)
+            if kind == "closure":
+                closures.append(scope)
+            for c in n.children:  # type: ignore[attr-defined]
+                if c.type == "formal_parameters":
+                    for param in c.children:
+                        name = next((_php_variable_text(v, source) for v in param.children
+                                     if v.type == "variable_name"), None)
+                        if not name:
+                            continue
+                        # A variadic `Foo ...$xs` is an array: a parameter, never typed.
+                        scope.params.add(name)
+                        if param.type in ("simple_parameter", "property_promotion_parameter"):
+                            type_name = _php_first_declared_type(param, source)
+                            _php_bind(scope.vars, name, type_name)
+                            if param.type == "property_promotion_parameter" and props is not None:
+                                _php_bind(props.declared, name, type_name)
+                elif c.type == "anonymous_function_use_clause":
+                    for v in c.children:
+                        target = v if v.type == "variable_name" else next(
+                            (x for x in v.children if x.type == "variable_name"), None)
+                        name = _php_variable_text(target, source)
+                        if name:
+                            scope.uses.add(name)
+                            if v.type == "by_ref":
+                                scope.ref_uses.add(name)
+        elif t == "property_declaration" and props is not None:
             type_name = _php_first_declared_type(n, source)
-            for element in n.children if type_name else ():
+            modifiers = {c.type: _read_text(c, source) for c in n.children}  # type: ignore[attr-defined]
+            visibility = modifiers.get("visibility_modifier", "public")
+            for element in n.children:  # type: ignore[attr-defined]
                 if element.type != "property_element":
                     continue
                 name = next((_php_variable_text(c, source) for c in element.children
                              if c.type == "variable_name"), None)
-                if name and name not in table:
-                    table[name] = type_name
-        elif t in ("property_promotion_parameter", "simple_parameter"):
-            type_name = _php_first_declared_type(n, source)
-            name = next((_php_variable_text(c, source) for c in n.children
-                         if c.type == "variable_name"), None)
-            if name and type_name and name not in table:
-                table[name] = type_name
+                if type_name:
+                    _php_bind(props.declared, name, type_name)
+                elif name and visibility in _PHP_ASSIGN_TYPED_VISIBILITY and "static_modifier" not in modifiers:
+                    props.untyped.add(name)
         elif t == "assignment_expression":
-            right = n.child_by_field_name("right")
-            if right is not None and right.type == "object_creation_expression":
-                name = _php_variable_text(n.child_by_field_name("left"), source)
-                type_name = next((_php_name_text(c, source) for c in right.children
-                                  if c.type in ("name", "qualified_name")), None)
-                if name and type_name and name not in table:
-                    table[name] = type_name
-        stack.extend(reversed(n.children))
+            write(n.child_by_field_name("left"), n.child_by_field_name("right"), props, scope, True)  # type: ignore[attr-defined]
+        elif t in ("augmented_assignment_expression", "reference_assignment_expression"):
+            write(n.child_by_field_name("left"), None, props, scope, False)  # type: ignore[attr-defined]
+            if t == "reference_assignment_expression":
+                # `$r = &$this->p`: every later write to `$r` writes `p`.
+                untype_targets(n.child_by_field_name("right"), scope)  # type: ignore[attr-defined]
+        elif t in ("by_ref", "argument"):
+            # `&$this->p` (`[&$this->p] = ...`, `foreach (... as &$this->p)`), and
+            # `fill($this->p)`: the callee may take it by reference (`fill(&$x)`)
+            # and the signature is usually in another file.
+            for c in n.named_children:  # type: ignore[attr-defined]
+                while c.type == "parenthesized_expression" and c.named_children:
+                    c = c.named_children[0]  # `fill(($this->p))` still passes it by reference
+                prop = _php_property_name(c, source)
+                if prop:
+                    foreign_writes.add(prop[0])
+        elif t == "foreach_statement":
+            after_as = False
+            for c in n.children:  # type: ignore[attr-defined]
+                if c.type == "as":
+                    after_as = True
+                elif c.type == ")":
+                    break
+                elif after_as and c.is_named:
+                    untype_targets(c, scope)
+        elif t in ("catch_clause", "global_declaration", "static_variable_declaration"):
+            for c in n.children:  # type: ignore[attr-defined]
+                if c.type == "variable_name":
+                    _php_bind(scope.vars, _php_variable_text(c, source), None)
+        elif t in _PHP_MEMBER_CALL_TYPES:
+            obj = n.child_by_field_name("object")  # type: ignore[attr-defined]
+            start = n.start_byte  # type: ignore[attr-defined]
+            if obj is not None and obj.type == "variable_name":
+                name = _php_variable_text(obj, source)
+                if name and name != "this":
+                    pending.append((start, "var", name, scope, props))
+            else:
+                prop = _php_property_name(obj, source)
+                if prop and prop[1]:
+                    pending.append((start, "prop", prop[0], scope, props))
+        stack.extend((c, scope, props) for c in reversed(n.named_children))  # type: ignore[attr-defined]
+
+    # A `use (&$v)` closure writes the parent's `$v`: innermost first, so a
+    # write two closures deep reaches every scope that shares the variable.
+    for closure in reversed(closures):
+        for name in closure.ref_uses:
+            if name in closure.vars and closure.parent is not None:
+                _php_bind(closure.parent.vars, name, closure.vars[name])
+
+    def var_type(scope: _PhpScope | None, name: str) -> str | None:
+        if scope is None:
+            return None
+        inherits = name not in scope.params and (
+            scope.kind == "arrow" or (scope.kind == "closure" and name in scope.uses))
+        if not inherits:
+            return scope.vars.get(name)
+        outer = var_type(scope.parent, name)
+        if name not in scope.vars:
+            return outer
+        return outer if scope.vars[name] == outer else None
+
+    prop_types: dict[int, dict[str, str | None]] = {}
+
+    def prop_type(props: _PhpClassProps | None, name: str) -> str | None:
+        if props is None:
+            return None
+        if name in props.declared:
+            return props.declared[name]
+        if props.closed or name not in props.untyped or name in foreign_writes or dynamic_write:
+            return None
+        table = prop_types.get(id(props))
+        if table is None:
+            table = {}
+            for prop, new_class, var, scope in props.assigned:
+                _php_bind(table, prop, new_class or (var_type(scope, var) if var else None))
+            prop_types[id(props)] = table
+        return table.get(name)
+
+    for start, kind, name, scope, props in pending:
+        out[start] = (name, prop_type(props, name) if kind == "prop" else var_type(scope, name))
+    return out
 
 
 def _php_method_return_type_node(method_node):
@@ -14246,6 +14491,9 @@ def _extract_generic(
             is_scoped_call: bool = False
             swift_receiver: str | None = None
             member_receiver: str | None = None
+            # PHP: the receiver is the `$this` variable itself (`$this->m()`),
+            # not a property that happens to be called `this`.
+            php_this_receiver = False
             # Python `Cls().m()`: the class its constructor receiver names.
             python_ctor_receiver: str | None = None
             python_ctor_module = ""
@@ -14667,7 +14915,8 @@ def _extract_generic(
                     if scope_node:
                         member_receiver = _read_text(scope_node, source)
                 else:
-                    # member_call_expression: $obj->method()
+                    # member_call_expression: $obj->method(), and its nullsafe
+                    # twin $obj?->method(), which has the same fields
                     is_member_call = True
                     name_node = node.child_by_field_name("name")
                     if name_node:
@@ -14683,7 +14932,9 @@ def _extract_generic(
                     obj = node.child_by_field_name("object")
                     if obj is not None and obj.type == "variable_name":
                         member_receiver = _php_variable_text(obj, source)
-                    elif obj is not None and obj.type == "member_access_expression":
+                        php_this_receiver = member_receiver == "this"
+                    elif obj is not None and obj.type in (
+                            "member_access_expression", "nullsafe_member_access_expression"):
                         inner = obj.child_by_field_name("object")
                         if inner is not None and inner.type == "variable_name" and (
                                 _php_variable_text(inner, source) == "this"):
@@ -15063,6 +15314,18 @@ def _extract_generic(
                          or (cpp_binding is None and member_receiver in cpp_unknown_fields.get(
                              method_owner.get(caller_nid, ""), ())))
                 )
+                # PHP: `$x->m()` / `$this->inner->m()` names a method of the
+                # receiver's class, never "whatever `m` this file declares". The
+                # bare-name map bound a delegating `save() { $this->inner->save(); }`
+                # to itself, a false EXTRACTED self-loop, and `$x->helper()` to a
+                # free function `helper()`. Defer it to _resolve_php_member_calls,
+                # which types the receiver; an untyped one gets no edge. Only
+                # `$this->m()` may bind in the file: it names the caller's class.
+                _php_member_defer = (
+                    config.ts_module == "tree_sitter_php"
+                    and node.type in _PHP_MEMBER_CALL_TYPES
+                    and not php_this_receiver
+                )
                 ts_local_binding = None
                 if (not is_member_call and ts_destructured_scope is not None
                         and ts_destructured_scope.type != "program"):
@@ -15112,7 +15375,7 @@ def _extract_generic(
                             ts_callable_scopes.local_alias_calls.append(
                                 (caller_nid, local_target, node.start_point[0] + 1)
                             )
-                elif _python_defer or _java_defer or _csharp_defer or _kotlin_member_defer or _swift_defer or _js_member_defer or _cpp_member_defer or (_builtin_member_call and not php_builtin_self_call) or _lua_member_defer or is_scoped_call or (
+                elif _python_defer or _java_defer or _csharp_defer or _kotlin_member_defer or _swift_defer or _js_member_defer or _cpp_member_defer or (_builtin_member_call and not php_builtin_self_call) or _lua_member_defer or _php_member_defer or is_scoped_call or (
                     is_member_call
                     and member_receiver
                     and (
@@ -15406,6 +15669,10 @@ def _extract_generic(
                         # per-file table instead of reading it as a class name.
                         if config.ts_module == "tree_sitter_php":
                             rc_entry["php_scoped"] = is_scoped_call
+                            if node.type in _PHP_MEMBER_CALL_TYPES:
+                                # Typed after the walk, by the call's own scope.
+                                rc_entry["php_this"] = php_this_receiver
+                                rc_entry["php_call_byte"] = node.start_byte
                         # C#: tag the raw_call so _resolve_csharp_member_calls claims
                         # it, and stamp the receiver's type from the method's SCOPED
                         # bindings by the call's byte offset (#1609, per-method since
@@ -15604,7 +15871,7 @@ def _extract_generic(
                             })
 
             # Service container bindings: $this->app->bind(Foo::class, Bar::class)
-            if (node.type == "member_call_expression"
+            if (node.type in _PHP_MEMBER_CALL_TYPES
                     and callee_name
                     and callee_name in config.container_bind_methods):
                 args_node = node.child_by_field_name("arguments")
@@ -16239,7 +16506,16 @@ def _extract_generic(
         (file_node["_cpp_type_bindings"], file_node["_cpp_include_positions"],
          file_node["_cpp_include_paths"]) = _cpp_resolution_facts(root, source)
     if config.ts_module == "tree_sitter_php":
-        _php_receiver_type_table(root, source, type_table)
+        php_types_at = None
+        for rc in raw_calls:
+            call_byte = rc.pop("php_call_byte", None)
+            if call_byte is None:
+                continue
+            if php_types_at is None:
+                php_types_at = _php_receiver_types_at_calls(root, source)
+            hit = php_types_at.get(call_byte)
+            # "" = untyped in the call's own scope: no edge.
+            rc["php_receiver_type"] = (hit[1] or "") if hit and hit[0] == rc.get("receiver") else ""
     if config.ts_module == "tree_sitter_swift":
         if type_table or swift_factory_bindings:
             result["swift_type_table"] = {"path": str_path, "table": type_table}
@@ -16264,8 +16540,6 @@ def _extract_generic(
                 }
         elif config.ts_module == "tree_sitter_cpp":
             result["cpp_type_table"] = {"path": str_path, "table": type_table}
-        elif config.ts_module == "tree_sitter_php":
-            result["php_type_table"] = {"path": str_path, "table": type_table}
     return result
 
 def _ts_mark_public_twins(root, source: bytes, result: dict) -> None:
