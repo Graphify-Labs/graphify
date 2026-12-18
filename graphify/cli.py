@@ -2686,6 +2686,11 @@ def dispatch_command(cmd: str) -> None:
         if top_n < 0:
             print("error: --top must be >= 0", file=sys.stderr)
             sys.exit(1)
+        if gn_exclude_hubs is not None and (
+            not math.isfinite(gn_exclude_hubs) or gn_exclude_hubs < 0 or gn_exclude_hubs > 100
+        ):
+            print("error: --exclude-hubs must be between 0 and 100", file=sys.stderr)
+            sys.exit(1)
         gp = Path(graph_path).resolve()
         if not gp.exists():
             print(f"error: graph file not found: {gp}", file=sys.stderr)

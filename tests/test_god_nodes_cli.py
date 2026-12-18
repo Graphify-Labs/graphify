@@ -104,3 +104,25 @@ def test_god_nodes_cli_rejects_missing_flag_values(monkeypatch, tmp_path, capsys
         _run(monkeypatch, [*base, *extra_args])
     assert exc.value.code == 1
     assert expected_err in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("bad_pct", ["NaN", "inf", "-inf", "-1", "100.1"])
+def test_god_nodes_cli_rejects_out_of_range_or_non_finite_exclude_hubs(
+    monkeypatch, tmp_path, capsys, bad_pct
+):
+    gp = _write_graph(tmp_path)
+    for argv in (
+        ["graphify", "god-nodes", "--graph", str(gp), "--exclude-hubs", bad_pct],
+        ["graphify", "god-nodes", "--graph", str(gp), f"--exclude-hubs={bad_pct}"],
+    ):
+        with pytest.raises(SystemExit) as exc:
+            _run(monkeypatch, argv)
+        assert exc.value.code == 1
+        assert "--exclude-hubs must be between 0 and 100" in capsys.readouterr().err
+
+
+def test_god_nodes_cli_accepts_valid_exclude_hubs(monkeypatch, tmp_path, capsys):
+    gp = _write_graph(tmp_path)
+    _run(monkeypatch, ["graphify", "god-nodes", "--graph", str(gp), "--exclude-hubs", "50", "--json"])
+    data = json.loads(capsys.readouterr().out)
+    assert isinstance(data, list)
