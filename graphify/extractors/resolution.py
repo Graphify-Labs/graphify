@@ -4005,76 +4005,200 @@ def _python_under_type_checking(node, source: bytes) -> bool:
     """True when ``node`` sits in the body of an ``if TYPE_CHECKING:`` block.
 
     Matches ``TYPE_CHECKING`` and ``<module>.TYPE_CHECKING`` (``typing.``,
-    ``t.``, ``typing_extensions.``). Only the guarded body counts: the
-    ``else:`` branch of the same ``if`` runs at import time, and so does the
-    body of ``if not TYPE_CHECKING:``.
+    ``t.``, ``typing_extensions.``), also as one operand of ``and``
+    (``if TYPE_CHECKING and DEBUG:``). Only the guarded body counts: the
+    ``else:`` branch of the same ``if`` runs at import time, and so do the
+    bodies of ``if not TYPE_CHECKING:`` and ``if TYPE_CHECKING or DEBUG:``.
     """
     child, parent = node, node.parent
     while parent is not None:
         if (
             parent.type in ("if_statement", "elif_clause")
             and parent.child_by_field_name("consequence") == child
+            and _python_condition_needs_type_checking(parent.child_by_field_name("condition"), source)
         ):
-            cond = parent.child_by_field_name("condition")
-            if cond is not None and cond.type == "attribute":
-                cond = cond.child_by_field_name("attribute")
-            if (
-                cond is not None
-                and cond.type == "identifier"
-                and _read_text(cond, source) == "TYPE_CHECKING"
-            ):
-                return True
+            return True
         child, parent = parent, parent.parent
     return False
 
 
+def _python_condition_needs_type_checking(cond, source: bytes) -> bool:
+    """True when condition ``cond`` can hold only while ``TYPE_CHECKING`` is true."""
+    while cond is not None and cond.type == "parenthesized_expression" and cond.named_child_count == 1:
+        cond = cond.named_children[0]
+    if cond is None:
+        return False
+    if cond.type == "attribute":
+        cond = cond.child_by_field_name("attribute")
+        return cond is not None and _read_text(cond, source) == "TYPE_CHECKING"
+    if cond.type == "identifier":
+        return _read_text(cond, source) == "TYPE_CHECKING"
+    if cond.type == "boolean_operator":
+        operator = cond.child_by_field_name("operator")
+        return operator is not None and operator.type == "and" and any(
+            _python_condition_needs_type_checking(cond.child_by_field_name(side), source)
+            for side in ("left", "right")
+        )
+    return False
+
+
+_PYTHON_TARGET_GROUPS = frozenset({
+    "pattern_list", "tuple_pattern", "list_pattern", "list_splat_pattern",
+    "tuple", "list", "expression_list", "parenthesized_expression", "list_splat",
+    "as_pattern_target",
+})
+
+
+def _python_target_names(target, source: bytes) -> list[str]:
+    """The plain names an assignment-like target binds: ``a`` and ``b`` in
+    ``a, (b, x.y) = ...``. An attribute or subscript target binds none."""
+    names: list[str] = []
+    pending = [target]
+    while pending:
+        node = pending.pop()
+        if node is None:
+            continue
+        if node.type == "identifier":
+            names.append(_read_text(node, source))
+        elif node.type in _PYTHON_TARGET_GROUPS:
+            pending.extend(node.named_children)
+    return names
+
+
 def _python_module_bindings(root_node, source: bytes) -> dict[str, list]:
-    """Module-level ``def``/``class``/assignment nodes by the name they bind, those in
-    ``if``/``try`` blocks included. A bare annotation (``x: int``) binds nothing."""
+    """Module-level statements by each name they bind, those in ``if``/``try``/``for``/
+    ``with`` blocks included: ``def``, ``class``, imports, assignments (``=``, ``+=``,
+    ``:=``), ``for`` and ``with``/``except`` targets, ``match`` captures, ``del`` and
+    ``type`` aliases. A bare annotation (``x: int``) binds nothing."""
     found: dict[str, list] = {}
+
+    def bind(names, node) -> None:
+        for name in names:
+            found.setdefault(name, []).append(node)
+
     stack = [root_node]
     while stack:
         node = stack.pop()
-        if node.type in ("function_definition", "class_definition"):
+        kind = node.type
+        if kind in ("function_definition", "class_definition"):
             name_node = node.child_by_field_name("name")
             if name_node is not None:
-                found.setdefault(_read_text(name_node, source), []).append(node)
+                bind([_read_text(name_node, source)], node)
             continue
-        if node.type == "assignment" and node.child_by_field_name("right") is not None:
+        if kind == "lambda":
+            continue  # its own scope, even for `:=`
+        if kind == "assignment":
+            if node.child_by_field_name("right") is not None:
+                bind(_python_target_names(node.child_by_field_name("left"), source), node)
+        elif kind in ("augmented_assignment", "for_statement", "type_alias_statement"):
             left = node.child_by_field_name("left")
-            targets = [left] if left is not None else []
-            while targets:
-                target = targets.pop()
-                if target.type == "identifier":
-                    found.setdefault(_read_text(target, source), []).append(node)
-                elif target.type in ("pattern_list", "tuple_pattern", "list_pattern"):
-                    targets.extend(target.children)
+            if left is not None and left.type == "type":  # `type helper = ...`
+                left = left.named_children[0] if left.named_child_count else None
+            if left is not None and left.type == "generic_type":  # `type Pair[T] = ...`
+                left = left.named_children[0] if left.named_child_count else None
+            bind(_python_target_names(left, source), node)
+        elif kind == "named_expression":
+            bind(_python_target_names(node.child_by_field_name("name"), source), node)
+        elif kind == "as_pattern_target":
+            bind(_python_target_names(node, source), node)
+        elif kind == "delete_statement":
+            bind([n for c in node.named_children for n in _python_target_names(c, source)], node)
+        elif kind == "import_statement":
+            for imported in node.children_by_field_name("name"):
+                alias = imported.child_by_field_name("alias")
+                if alias is not None:
+                    bind([_read_text(alias, source)], node)
+                elif imported.named_child_count:  # `import a.b` binds `a`
+                    bind([_read_text(imported.named_children[0], source)], node)
+        elif kind == "import_from_statement":
+            bind([local for _, local in _python_imported_names(node, source)], node)
+        elif kind == "case_clause":
+            bind(_python_match_captures(node, source), node)
         stack.extend(node.children)
     return found
+
+
+def _python_match_captures(case_clause, source: bytes) -> list[str]:
+    """The names a ``case`` pattern binds: ``helper`` in ``case helper:``,
+    ``case [helper, *rest]:``, ``case {"k": helper}:``, ``case Point(x=helper):``
+    and ``case ... as helper:``. A dotted value pattern (``Color.RED``), a class
+    name and the wildcard ``_`` bind nothing."""
+    names: list[str] = []
+    pending = [c for c in case_clause.named_children if c.type == "case_pattern"]
+    while pending:
+        node = pending.pop()
+        if node.type == "dotted_name":
+            if node.named_child_count == 1:
+                names.append(_read_text(node, source))
+            continue
+        if node.type in ("splat_pattern", "as_pattern"):
+            names.extend(_read_text(c, source) for c in node.named_children if c.type == "identifier")
+        children = node.named_children
+        if node.type == "class_pattern" and children and children[0].type == "dotted_name":
+            children = children[1:]  # the class being matched, not a capture
+        pending.extend(children)
+    return [name for name in names if name != "_"]
+
+
+def _python_branches(node) -> dict[int, int]:
+    """The branch ``node`` sits in, for each ``if`` or ``match`` around it: the
+    statement's id -> the id of its ``if``/``elif``/``else`` or ``case`` block."""
+    branches: dict[int, int] = {}
+    while node is not None:
+        parent = node.parent
+        if node.type == "block" and parent is not None:
+            if parent.type == "if_statement":
+                branches[parent.id] = node.id
+            elif parent.type in ("elif_clause", "else_clause") and (
+                    parent.parent is not None and parent.parent.type == "if_statement"):
+                branches[parent.parent.id] = node.id
+            elif parent.type == "case_clause" and parent.parent is not None:
+                branches[parent.parent.id] = node.id  # keyed by the `match` body
+        node = parent
+    return branches
 
 
 def _python_import_stays_bound(node, name: str, source: bytes, bindings: dict[str, list]) -> bool:
     """True when import ``node`` is what leaves ``name`` bound once the module has run.
 
     Not for an import local to a function or class, nor one under ``TYPE_CHECKING``,
-    which never runs. A later definition or assignment rebinds the name, except in an
-    ``except`` clause of the import's own ``try``: that is the fallback for when the
-    import fails.
+    which never runs. Any later binding of the name at module level (see
+    ``_python_module_bindings``) rebinds it, except one under ``TYPE_CHECKING``, one
+    in an ``except`` clause of the import's own ``try`` (that is the fallback for when
+    the import fails, and so is an import in that ``except`` clause), and an import in
+    another branch of the same ``if`` or ``match``: only one of the two runs, so both
+    stay candidates.
     """
     if _python_under_type_checking(node, source):
         return False
     fallbacks: list[tuple[int, int]] = []
-    scope = node.parent
+    scope, child = node.parent, node
     while scope is not None:
         if scope.type in ("function_definition", "class_definition"):
             return False
         if scope.type == "try_statement":
             fallbacks.extend((c.start_byte, c.end_byte) for c in scope.children
                              if c.type in ("except_clause", "except_group_clause"))
-        scope = scope.parent
+            body = scope.child_by_field_name("body")
+            if child.type in ("except_clause", "except_group_clause") and body is not None and any(
+                body.start_byte <= binding.start_byte < body.end_byte
+                for binding in bindings.get(name, ())
+            ):
+                return False  # the fallback for an import in the `try` body, which runs first
+        scope, child = scope.parent, scope
+    branches = _python_branches(node)
+
+    def other_branch(binding) -> bool:
+        if binding.type not in ("import_statement", "import_from_statement"):
+            return False
+        return any(branches.get(statement, block) != block
+                   for statement, block in _python_branches(binding).items())
+
     return not any(
         binding.start_byte > node.start_byte
         and not any(start <= binding.start_byte < end for start, end in fallbacks)
+        and not _python_under_type_checking(binding, source)
+        and not other_branch(binding)
         for binding in bindings.get(name, ())
     )
 
