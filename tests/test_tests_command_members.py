@@ -50,6 +50,56 @@ def test_member_calls_from_test_files_are_found(tmp_path):
     assert APP not in text, text
 
 
+def test_nested_class_member_calls_are_found(tmp_path):
+    # A method of a nested class hangs two member edges away from the
+    # outer type; a one-level expansion silently dropped its tests.
+    raw = {
+        "nodes": [
+            {"id": "sr", "label": "SelectionReport", "file_type": "code",
+             "source_file": MAIN, "source_location": "L51"},
+            {"id": "sr_inner", "label": "SelectionReport.Winner", "file_type": "code",
+             "source_file": MAIN, "source_location": "L55"},
+            {"id": "sr_mark", "label": ".mark()", "file_type": "code",
+             "source_file": MAIN, "source_location": "L58"},
+            {"id": "test_winner", "label": ".`the winner is marked`()",
+             "file_type": "code", "source_file": TEST, "source_location": "L40"},
+        ],
+        "links": [
+            {"source": "sr", "target": "sr_inner", "relation": "contains"},
+            {"source": "sr_inner", "target": "sr_mark", "relation": "method"},
+            {"source": "test_winner", "target": "sr_mark", "relation": "calls",
+             "source_file": TEST, "source_location": "L44"},
+        ],
+    }
+    out, err = io.StringIO(), io.StringIO()
+    assert cmd_tests(TerseGraph(raw, tmp_path), "SelectionReport", out, err) == EXIT_OK
+    text = out.getvalue()
+    assert TEST in text, text
+
+
+def test_file_node_is_not_expanded_to_its_symbols(tmp_path):
+    # A file node `contains` every symbol it declares; expanding it would
+    # report tests of unrelated symbols as exercising the file.
+    raw = {
+        "nodes": [
+            {"id": "file_sr", "label": "SelectionReport.kt", "file_type": "code",
+             "source_file": MAIN, "source_location": "L1"},
+            {"id": "sr_render", "label": ".render()", "file_type": "code",
+             "source_file": MAIN, "source_location": "L63"},
+            {"id": "test_winner", "label": ".`the winner is marked`()",
+             "file_type": "code", "source_file": TEST, "source_location": "L40"},
+        ],
+        "links": [
+            {"source": "file_sr", "target": "sr_render", "relation": "contains"},
+            {"source": "test_winner", "target": "sr_render", "relation": "calls",
+             "source_file": TEST, "source_location": "L44"},
+        ],
+    }
+    out, err = io.StringIO(), io.StringIO()
+    assert cmd_tests(TerseGraph(raw, tmp_path), "SelectionReport.kt", out, err) == EXIT_OK
+    assert "no tests found" in out.getvalue()
+
+
 def test_member_lookup_still_reports_when_no_tests_exist(tmp_path):
     raw = {
         "nodes": [
