@@ -1643,3 +1643,68 @@ def test_extraction_specs_require_a_coverage_entry_for_every_file():
     assert seen_variants == {"verbose", "compact", "compact-disk"}, (
         "this test must cover every spec variant, not just one"
     )
+
+
+def test_update_manifest_stamps_an_alias_only_node_before_build_merge_runs(tmp_path, monkeypatch):
+    """#2865: manifest stamping must not depend on build_merge's incidental mutation.
+
+    new_extraction used to be read by _stamped_manifest_files only after
+    build_merge() had already folded its node aliases (file -> source_file) as
+    a side effect of its own dedup pass. That worked by accident: stamping now
+    runs before build_merge, backed by an explicit alias fold, so a semantic
+    node that only carries a legacy `file` key (never `source_file`) is still
+    correctly recognized as having produced output.
+    """
+    monkeypatch.chdir(tmp_path)
+    core, refs = _platform_artifacts("claude")
+    body = _substituted(_step_body(refs["update.md"], "_fold_node_aliases"), tmp_path)
+    body = body.replace("IS_DIRECTED", "False")
+
+    out = tmp_path / "graphify-out"
+    out.mkdir(parents=True, exist_ok=True)
+    doc = tmp_path / "notes.md"
+    doc.write_text("# Notes\n", encoding="utf-8")
+
+    (out / ".graphify_extract.json").write_text(
+        __import__("json").dumps({
+            "nodes": [
+                {"id": "alias1", "name": "AliasNode", "file": str(doc), "file_type": "document"},
+            ],
+            "edges": [], "hyperedges": [],
+            "input_tokens": 0, "output_tokens": 0,
+        }),
+        encoding="utf-8",
+    )
+    (out / ".graphify_incremental.json").write_text(
+        __import__("json").dumps({
+            "files": {"document": [str(doc)]},
+            "new_files": {"document": [str(doc)]},
+            "deleted_files": [],
+        }),
+        encoding="utf-8",
+    )
+
+    exec(compile(body, "update-merge", "exec"), {"__name__": "__main__"})
+
+    from graphify.detect import load_manifest
+
+    manifest = load_manifest(str(out / "manifest.json"), root=tmp_path)
+    entry = manifest.get(str(doc)) or manifest.get(doc.as_posix())
+    assert entry is not None, f"the alias-only document must be in the manifest, got {manifest}"
+    assert entry.get("semantic_hash"), (
+        f"the alias-only document must be stamped as having produced output, got {entry}"
+    )
+
+
+def test_update_stamps_manifest_before_calling_build_merge():
+    """#2865: the manifest save must precede build_merge in the rendered update.md,
+    not merely happen to produce the same result by reading build_merge's own
+    in-place mutation of new_extraction afterward."""
+    _, refs = _platform_artifacts("claude")
+    body = refs["update.md"]
+    lines = body.splitlines()
+    save_i = next(i for i, l in enumerate(lines) if "save_manifest(_manifest_files" in l)
+    merge_i = next(i for i, l in enumerate(lines) if l.strip().startswith("G = build_merge("))
+    assert save_i < merge_i, (
+        "save_manifest must run before build_merge, not after it has mutated new_extraction"
+    )
