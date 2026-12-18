@@ -1666,6 +1666,10 @@ def _read_ignore_text(path: Path) -> str:
     return raw.decode("utf-8", errors="ignore")
 
 
+# Detection reads the same rules both with and without gitignore patterns.
+_quoted_ignore_warned: set[tuple[Path, int]] = set()
+
+
 def _load_dir_own_ignore(d: Path, *, gitignore: bool = True) -> list[tuple[Path, str]]:
     """Read .gitignore/.graphifyignore directly inside *d* (not its ancestors).
 
@@ -1686,9 +1690,18 @@ def _load_dir_own_ignore(d: Path, *, gitignore: bool = True) -> list[tuple[Path,
     for fname in ((".gitignore", ".graphifyignore") if gitignore else (".graphifyignore",)):
         ignore_file = d / fname
         if ignore_file.exists():
-            for raw in _read_ignore_text(ignore_file).splitlines():
+            for number, raw in enumerate(_read_ignore_text(ignore_file).splitlines(), 1):
                 line = _parse_gitignore_line(raw)
                 if line:
+                    if (fname == ".graphifyignore" and " " in line
+                            and line[0] in ("'", '"') and line.endswith(line[0])
+                            and (ignore_file, number) not in _quoted_ignore_warned):
+                        _quoted_ignore_warned.add((ignore_file, number))
+                        print(
+                            f"[graphify] warning: {ignore_file}:{number}: surrounding quotes "
+                            "are literal. Write paths containing spaces without quotes.",
+                            file=sys.stderr,
+                        )
                     patterns.append((d, line))
     return patterns
 
