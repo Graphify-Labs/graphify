@@ -323,8 +323,9 @@ Pi has no `PreToolUse` hook, so `graphify pi guard install` registers a native P
 | `ocaml` | OCaml `.ml`/`.mli` AST extraction | `uv tool install "graphifyy[ocaml]"` |
 | `commonlisp` | Common Lisp `.lisp`/`.cl`/`.lsp`/`.asd` AST extraction | `uv tool install "graphifyy[commonlisp]"` |
 | `robot` | Robot Framework `.robot`/`.resource` extraction (suites, test cases, keywords, keyword-call and resource/library import edges) | `uv tool install "graphifyy[robot]"` |
+| `qml` | Qt Quick `.qml` files and their JavaScript, C++ and Python bindings. Building `tree-sitter-qmljs` from source requires a C compiler. | `uv tool install "graphifyy[qml]"` |
 | `chinese` | Chinese query segmentation (jieba) | `uv tool install "graphifyy[chinese]"` |
-| `all` | Everything above | `uv tool install "graphifyy[all]"` |
+| `all` | Everything above except `qml`, which needs a C compiler | `uv tool install "graphifyy[all]"` |
 
 </details>
 
@@ -406,6 +407,20 @@ The server also exposes PR tooling (`list_prs`, `get_pr_impact`, `triage_prs`) s
 ## What files it handles: ~40 languages
 
 graphify parses ~40 programming languages locally with tree-sitter AST, and maps docs, PDFs, images, and audio/video through an optional semantic pass. Full list: **[Supported inputs](https://docs.graphify.com/concepts/supported-inputs)**.
+
+### Qt and QML
+
+From a checkout, run `uv sync --extra qml` and then `uv run --extra qml graphify extract /path/to/app --code-only`. A plain `uv sync` does not install the QML grammar. Qt C++ and Python source analysis does not require a Qt runtime.
+
+Scan both sides of a binding together. For example, given `engine = QQmlApplicationEngine()` and `backend = Backend()`, `engine.rootContext().setContextProperty("backend", backend)` can link `Keys.onPressed: backend.refresh()` to the Python `@Slot()` method. This requires a known Qt context, such as a `QQmlContext` parameter or a Qt engine's `rootContext()`. PySide2, PySide6, PyQt5 and PyQt6 use the same static analysis.
+
+`connects`, `disconnects` and `emits` are separate relationships. For Python, Graphify follows simple instances of uniquely imported classes across files. C++ overloads with different Qt roles share a `qt_method` node, with each declaration's role and signature retained. A legacy `SIGNAL`/`SLOT` signature can select an overload, including nested template types. An ambiguous member pointer or bare emission cannot. `Q_PROPERTY` accessors link to exactly named methods declared in the class.
+
+Graphify reads literal `qmldir`, CMake, qmake and QRC declarations, including `qt_add_qml_module`, `ecm_add_qml_module` and `ecm_target_qml_sources`. Registrations such as `qmlRegisterType` require a matching module import or module membership. `import App.Model 1.2 as Data` exposes `Data.Panel`, not bare `Panel`. Declarations without module metadata are local to their directory. Calls and properties on visible singletons can link to QML, Python or C++ members.
+
+Explicit `.js` and `.mjs` imports, including `qrc:/` aliases, resolve only within the scan. A `qmldir` entry such as `Theme 1.0 colors.js` exposes `Theme.colorFor(x)` with an unqualified module import, or `UI.Theme.colorFor(x)` with an `as UI` import. A malformed script statement or qmake token does not discard unrelated intact declarations.
+
+Literal C++ loads, including Windows drive paths, can lead through `rootObjects()` and `findChild` to QML members. `findChild` matches `objectName`, not a QML `id` or an uninstantiated inline component. Graphify does not run build scripts, expand variables or guess dynamic names and ambiguous targets.
 
 ---
 

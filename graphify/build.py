@@ -27,13 +27,14 @@ import os
 import re
 import sys
 import unicodedata
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from pathlib import Path
 import networkx as nx
 from .ids import STYLESHEET_REFERENCE_PREFIX
 from .ids import make_id, normalize_id as _normalize_id
 from .paths import default_graph_json as _default_graph_json
 from .paths import is_absolute_any_platform as _is_abs
+from .rcfile import QT_METADATA_SUFFIXES
 from .validate import VALID_CONFIDENCES, validate_extraction
 
 
@@ -266,6 +267,7 @@ _CONFIDENCE_RANK: dict[str, int] = {"EXTRACTED": 3, "INFERRED": 2, "AMBIGUOUS": 
 # A same-relation collision keeps one edge; the loser's copy of these fields is
 # folded into the winner's `also_seen` list instead of being discarded (#4881).
 _EVIDENCE_KEYS: tuple[str, ...] = ("confidence", "confidence_score", "source_file", "source_location")
+_QT_EVENT_CONTEXTS = ("qt_connect", "qt_disconnect", "qt_emit", "qml_property_read", "qml_property_write")
 
 
 def _evidence(attrs: dict) -> dict:
@@ -335,6 +337,32 @@ def _fold_also_seen(winner: dict, loser: dict) -> None:
         winner["also_seen"] = sorted(kept, key=_evidence_sort_key)
     else:
         winner.pop("also_seen", None)
+
+
+def _surviving_edge(edge: dict, evicted: Callable[[dict], bool]) -> dict | None:
+    """Qt wiring sites can belong to different files even when both endpoints are unchanged."""
+    if not isinstance(edge, dict):
+        return None
+    if not edge.get("also_seen") or edge.get("context") not in _QT_EVENT_CONTEXTS:
+        return None if evicted(edge) else edge
+
+    sites = edge_evidence(edge)
+    kept = []
+    for site in sites:
+        source = site.get("source_file")
+        owner = {**edge, "source_file": source} if isinstance(source, str) and source else edge
+        if not evicted(owner):
+            kept.append(site)
+    if not kept:
+        return None
+    if len(kept) == len(sites):
+        return edge
+    result = {k: v for k, v in edge.items() if k not in _EVIDENCE_KEYS and k != "also_seen"}
+    result.update(_evidence(kept[0]))
+    if len(kept) > 1:
+        result["also_seen"] = kept[1:]
+    return result
+
 
 # Import-family relations whose target may legitimately be a module OUTSIDE the
 # graph (stdlib, a third-party dependency, another repo). Historically the edge
@@ -621,7 +649,20 @@ _EDGE_LANG_FAMILY: dict[str, str] = {
     ".dart": "dart", ".sql": "sql",
     ".sh": "shell", ".bash": "shell",
     ".ps1": "powershell", ".psm1": "powershell", ".psd1": "powershell",
+    ".qml": "qml",
+    **dict.fromkeys(QT_METADATA_SUFFIXES, "qml"),
 }
+
+
+def _qt_bridge(src: str, tgt: str, context: object) -> bool:
+    if src == ".qml":
+        if tgt in {".js", ".mjs"}:
+            return context in ("import", "value", "event", "call")
+        if _EDGE_LANG_FAMILY.get(tgt) in ("py", "c"):
+            return context in ("type", "qml_context")
+    if tgt == ".qml" and _EDGE_LANG_FAMILY.get(src) == "c":
+        return context in ("qml_invoke", "qml_root", "qml_find_child")
+    return src in QT_METADATA_SUFFIXES and context in ("qt_qmldir", "qt_qml_module", "qt_qmake", "qt_qrc", "qt_resources")
 
 
 # Synonym mapper for known invalid file_type values that LLM subagents commonly
@@ -1265,6 +1306,21 @@ def _build_prune_sets(
         if a:
             prune_abs.pop(a, None)
     return prune_set, prune_abs
+
+
+def _stored_prune_sources(*groups: list[dict]) -> set[str]:
+    """Include files represented only by a folded Qt site when inferring the scan root."""
+    sources = set()
+    for group in groups:
+        for item in group:
+            if not isinstance(item, dict):
+                continue
+            if isinstance(source := item.get("source_file"), str):
+                sources.add(source)
+            if item.get("also_seen") and item.get("context") in _QT_EVENT_CONTEXTS:
+                sources.update(site["source_file"] for site in edge_evidence(item)[1:]
+                               if isinstance(site.get("source_file"), str))
+    return sources
 
 
 def _derive_prune_root(prune_sources: "list[str]", stored_sfs: "set[str]") -> "str | None":
@@ -2275,6 +2331,7 @@ def build_from_json(extraction: dict, *, directed: bool = False, root: str | Pat
             _ext_cache[s] = ext
         return ext
 
+    qt_events: list[dict] = []
     for edge in sorted(
         extraction.get("edges", []),
         key=lambda e: (
@@ -2414,6 +2471,7 @@ def build_from_json(extraction: dict, *, directed: bool = False, root: str | Pat
                     attrs.get("confidence") == "INFERRED"
                     and src_ext and tgt_ext and src_call_fam != tgt_call_fam
                     and not attrs.get("_vbnet_resolved")
+                    and not _qt_bridge(src_ext, tgt_ext, attrs.get("context"))
                 ):
                     continue
             else:
@@ -2425,6 +2483,7 @@ def build_from_json(extraction: dict, *, directed: bool = False, root: str | Pat
                 if (
                     src_fam is not None and tgt_fam is not None and src_fam != tgt_fam
                     and src_fam != "liquid"
+                    and not _qt_bridge(src_ext, tgt_ext, attrs.get("context"))
                 ):
                     continue
         # A file-level import or re-export cannot carry useful connectivity when
@@ -2441,6 +2500,9 @@ def build_from_json(extraction: dict, *, directed: bool = False, root: str | Pat
         # causing display functions to show edges backwards.
         attrs["_src"] = src
         attrs["_tgt"] = tgt
+        if attrs.get("context") in _QT_EVENT_CONTEXTS:
+            qt_events.append(dict(source=src, target=tgt, **attrs))
+            continue
         # Before the drops below, so a runtime import that folds into a
         # type-only edge still clears its marker (#3159). The reverse-direction
         # duplicate that the undirected graph drops (#1061) is another file's
@@ -2584,6 +2646,13 @@ def build_from_json(extraction: dict, *, directed: bool = False, root: str | Pat
                 if _key not in attrs:
                     existing_attrs.pop(_key, None)
         G.add_edge(src, tgt, **attrs)
+    # Wiring and unwiring the same pair are different facts, not duplicate sites.
+    for event in dedupe_edges(qt_events):
+        src, tgt = event.pop("source"), event.pop("target")
+        event.pop("key", None)
+        if not G.is_multigraph() and G.has_edge(src, tgt):
+            G = nx.MultiDiGraph(G) if directed else nx.MultiGraph(G)
+        G.add_edge(src, tgt, **event)
     if dropped_schema_edges:
         print(
             f"[graphify] WARNING: dropped {dropped_schema_edges} schema-invalid edge(s) "
@@ -3078,12 +3147,7 @@ def merge_raw_extraction(
     # prune paths against the stored relative source_files and retry — same
     # fallback as build_merge.
     if prune_set or prune_abs:
-        _stored_sfs = {
-            item.get("source_file")
-            for seq in (existing_nodes, existing_edges, existing_hyperedges)
-            for item in seq if isinstance(item, dict)
-        }
-        _stored_sfs.discard(None)
+        _stored_sfs = _stored_prune_sources(existing_nodes, existing_edges, existing_hyperedges)
         if not any(_prune_hit(sf) for sf in _stored_sfs):
             _derived = _derive_prune_root(prune_sources or [], _stored_sfs)
             if _derived is not None and _derived != _prune_root:
@@ -3132,7 +3196,9 @@ def merge_raw_extraction(
                 unverified_semantic_shrink[canon_sf] = (prior_count, fresh_count)
 
     new["nodes"] = [n for n in existing_nodes if not _dropped(n)] + list(new.get("nodes", []))
-    new["edges"] = [e for e in existing_edges if not _dropped(e)] + list(new.get("edges", []))
+    new["edges"] = [
+        kept for e in existing_edges if (kept := _surviving_edge(e, _dropped)) is not None
+    ] + list(new.get("edges", []))
     carried_hyper = [he for he in existing_hyperedges if not _dropped(he)]
     if carried_hyper or new.get("hyperedges"):
         new["hyperedges"] = carried_hyper + list(new.get("hyperedges", []))
@@ -3284,12 +3350,14 @@ def build_merge(
                 unverified_semantic_shrink[canon_sf] = (prior_count, fresh_count)
 
     if new_sources:
-        def _kept(item: dict) -> bool:
+        def _replaced(item: dict) -> bool:
             sf = item.get("source_file")
             own = new_ast_sources if _is_ast_tier(item) else new_sem_sources
-            return sf not in own and _norm_source_file(sf, _replace_root) not in own
-        existing_nodes = [n for n in existing_nodes if _kept(n)]
-        existing_edges = [e for e in existing_edges if _kept(e)]
+            return sf in own or _norm_source_file(sf, _replace_root) in own
+        existing_nodes = [n for n in existing_nodes if not _replaced(n)]
+        existing_edges = [
+            kept for e in existing_edges if (kept := _surviving_edge(e, _replaced)) is not None
+        ]
         replaced_n = _disk_n - len(existing_nodes)
         if replaced_n:
             print(
@@ -3342,12 +3410,7 @@ def build_merge(
     # warning below. Runs before the hyperedge carry so hyperedge pruning
     # benefits too.
     if prune_set or prune_abs:
-        _stored_sfs = {
-            item.get("source_file")
-            for seq in (_disk_nodes, existing_edges, existing_hyperedges)
-            for item in seq if isinstance(item, dict)
-        }
-        _stored_sfs.discard(None)
+        _stored_sfs = _stored_prune_sources(_disk_nodes, existing_edges, existing_hyperedges)
         if not any(_prune_match(sf) for sf in _stored_sfs):
             _derived = _derive_prune_root(prune_sources or [], _stored_sfs)
             if _derived is not None and _derived != _prune_root:
@@ -3496,10 +3559,19 @@ def build_merge(
         G.remove_nodes_from(to_remove)
         n_nodes = len(to_remove)
 
-        edges_to_remove = [
-            (u, v) for u, v, d in G.edges(data=True)
-            if _prune_match(d.get("source_file"))
-        ]
+        def _pruned(edge: dict) -> bool:
+            return _prune_match(edge.get("source_file"))
+
+        edges_to_remove = []
+        edges = G.edges(data=True, keys=True) if isinstance(G, nx.MultiGraph) else G.edges(data=True)
+        for entry in edges:
+            attrs = entry[-1]
+            kept = _surviving_edge(attrs, _pruned)
+            if kept is None:
+                edges_to_remove.append(entry[:-1])
+            elif kept is not attrs:
+                attrs.clear()
+                attrs.update(kept)
         if edges_to_remove:
             G.remove_edges_from(edges_to_remove)
 
