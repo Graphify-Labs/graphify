@@ -3882,11 +3882,80 @@ def _lexical_call_target(
         cls = method_owner.get(outer, outer) if outer else None
     return label_to_nid.get(callee)
 
+def _python_collect_as_target(node, source: bytes, out: set[str]) -> None:
+    """Names bound by the `as` target of a `with_item` or `except_clause`.
+
+    tree-sitter-python puts the target on a nested `as_pattern` (`with_item ->
+    as_pattern[alias] -> as_pattern_target`), not on the item itself, so reading
+    an `alias` field off the item finds nothing (#6159).
+    """
+    alias = node.child_by_field_name("alias")
+    if alias is None:
+        for child in node.named_children:
+            if child.type == "as_pattern":
+                alias = child.child_by_field_name("alias")
+                break
+    if alias is None:
+        return
+    pending = [alias]
+    while pending:
+        node = pending.pop()
+        if node.type == "identifier":
+            out.add(_read_text(node, source))
+        elif node.type in ("as_pattern_target", "tuple", "list", "list_splat",
+                           "parenthesized_expression", "pattern_list",
+                           "tuple_pattern", "list_pattern"):
+            # `as (a, b)` / `as [a, *b]` parse as expression nodes here.
+            pending.extend(node.named_children)
+
+
+def _python_collect_case_captures(node, source: bytes, out: set[str]) -> None:
+    """Names a `match` case pattern captures.
+
+    A bare name (`case x`, `[x, *rest]`, `{"k": x}`, `P(a=x)`, `... as x`)
+    binds a local. A dotted name (`case Color.RED`) is a value pattern, a class
+    pattern's class name is a reference, and a keyword pattern's keyword names
+    an attribute; none of those bind anything.
+    """
+    t = node.type
+    if t == "dotted_name":
+        parts = [c for c in node.named_children if c.type == "identifier"]
+        if len(parts) == 1:
+            out.add(_read_text(parts[0], source))
+        return
+    if t in ("splat_pattern", "as_pattern"):
+        for child in node.named_children:
+            if child.type == "identifier":
+                out.add(_read_text(child, source))
+            else:
+                _python_collect_case_captures(child, source, out)
+        return
+    if t == "class_pattern":
+        for child in node.named_children:
+            if child.type != "dotted_name":
+                _python_collect_case_captures(child, source, out)
+        return
+    if t == "keyword_pattern":
+        for child in node.named_children[1:]:
+            _python_collect_case_captures(child, source, out)
+        return
+    if t == "dict_pattern":
+        for child in node.children_by_field_name("value"):
+            _python_collect_case_captures(child, source, out)
+        for child in node.named_children:
+            if child.type == "splat_pattern":
+                _python_collect_case_captures(child, source, out)
+        return
+    for child in node.named_children:
+        _python_collect_case_captures(child, source, out)
+
+
 def _python_local_bound_names(
     func_def_node, source: bytes, *, comprehension_targets: bool = True
 ) -> set[str]:
     """Names bound LOCALLY inside a Python function: parameters plus assignment,
-    `for`, `with ... as`, and comprehension targets.
+    `for`, `with ... as`, `except ... as`, `match` capture, walrus and
+    comprehension targets.
 
     Used by the indirect-dispatch guard to reject a call-argument identifier that
     is a parameter or a local binding — it names a local value, not the module-
@@ -3920,8 +3989,13 @@ def _python_local_bound_names(
                     if item.type == "with_clause":
                         for wi in item.children:
                             if wi.type == "with_item":
-                                alias = wi.child_by_field_name("alias")
-                                _python_collect_assignment_targets(alias, source, bound)
+                                _python_collect_as_target(wi, source, bound)
+            elif t == "except_clause":  # `except E as e` and `except* E as e`
+                _python_collect_as_target(child, source, bound)
+            elif t == "case_clause":  # `match` capture patterns (#6159)
+                for pattern in child.children:
+                    if pattern.type == "case_pattern":
+                        _python_collect_case_captures(pattern, source, bound)
             elif t == "named_expression":  # walrus :=
                 _python_collect_assignment_targets(
                     child.child_by_field_name("name"), source, bound
@@ -13444,9 +13518,11 @@ def _extract_generic(
         the name straight through. ``loc_node`` supplies the source line. A caller
         that already knows which same-file definition is meant passes ``ref_nid``.
         """
-        if config.ts_module in ("tree_sitter_javascript", "tree_sitter_typescript"):
+        if config.ts_module in (
+            "tree_sitter_javascript", "tree_sitter_typescript", "tree_sitter_python",
+        ):
             # A nested function in scope wins over the file-wide name map, the
-            # same lookup the direct-call path does.
+            # same lookup the direct-call path does (#6159 for Python).
             curr_scope = scope_nid
             while curr_scope and ref_nid is None:
                 ref_nid = lexical_nids_by_scope.get(curr_scope, {}).get(ident_name)
@@ -13611,6 +13687,17 @@ def _extract_generic(
         if ident_name in js_external_imports:
             return
         if config.ts_module == "tree_sitter_python" and _python_lambda_param_shadows(ident, ident_name):
+            return
+        # A function-local import binds the name for this scope, so a same-named
+        # definition in this file is not what it names. Nothing here knows the
+        # import's own target, so fail closed exactly as the direct-call path
+        # does rather than let the cross-file pass fall back to that same-file
+        # twin (#5421, #6159). Without a twin the name resolves normally.
+        if (
+            config.ts_module == "tree_sitter_python"
+            and ident_name in label_to_nid
+            and _python_call_shadowed_by_local_import(ident, ident_name, source)
+        ):
             return
         _emit_indirect_by_name(ident_name, ident, scope_nid, context)
 
