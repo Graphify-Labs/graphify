@@ -3135,6 +3135,22 @@ def test_powershell_command_call_still_resolves(tmp_path):
     assert ("Run", "Helper") in _edge_labels(r, "calls")
 
 
+@pytest.mark.parametrize("scope", ["script", "global", "local", "private"])
+def test_powershell_scope_modifier_function_resolves_both_ways(tmp_path, scope):
+    f = tmp_path / "mod.ps1"
+    f.write_text(
+        f"function {scope}:Write-Log {{ param($m) $m }}\n"
+        "function Start-Work { Write-Log 'hi' }\n"
+        "function Plain { }\n"
+        "function Other { script:Plain }\n"
+    )
+    r = extract_powershell(f)
+    labels = {n["label"] for n in r["nodes"]}
+    assert "Write-Log()" in labels
+    assert ("Start-Work", "Write-Log") in _edge_labels(r, "calls")
+    assert ("Other", "Plain") in _edge_labels(r, "calls")
+
+
 @pytest.mark.parametrize("reverse", [False, True])
 def test_powershell_member_calls_keep_receiver_class(tmp_path, reverse):
     classes = [
