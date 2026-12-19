@@ -225,7 +225,13 @@ from graphify.extractors.engine import PYTEST_FIXTURE_UNTYPED, REFERENCE_CONTEXT
 
 from graphify.extractors.pascal import _PAS_BEGIN_END_TOKEN_RE, _PAS_CALL_RE, _PAS_END_SEMI_RE, _PAS_IMPL_HEADER_RE, _PAS_KEYWORDS, _PAS_METHOD_DECL_RE, _PAS_MODULE_RE, _PAS_TOKEN_RE, _PAS_TYPE_HEADER_RE, _PAS_USES_RE, _extract_pascal_regex, _pascal_find_body, _pascal_split_bases, _pascal_split_sections, _pascal_split_uses, _pascal_strip_comments, extract_pascal  # noqa: E402,F401
 
-from graphify.extractors.objc import _objc_category_base_stem, _objc_local_var_types, extract_objc  # noqa: E402,F401
+from graphify.extractors.objc import (  # noqa: E402,F401
+    _OBJC_ENUM_TRAILER_RE,
+    _objc_category_base_stem,
+    _objc_enum_text,
+    _objc_local_var_types,
+    extract_objc,
+)
 
 from graphify.extractors.julia import extract_julia  # noqa: E402,F401
 
@@ -4207,6 +4213,10 @@ def _stamp_cpp_condition_provenance(nodes: list[dict], edges: list[dict]) -> Non
 def extract_cpp(path: Path) -> dict:
     """Extract functions, classes, and includes from a .cpp/.cc/.cxx/.hpp file.
 
+    Also handles Arduino sketches (#6134): a .ino file is parsed as plain C++,
+    since setup()/loop() and the rest of the sketch body are standard C++ once
+    the Arduino build step has prepended the implicit includes and prototypes.
+
     C++/CLI sources are normalized to standard C++ first (#2876); see
     :func:`_normalize_cpp_cli`.
 
@@ -5217,6 +5227,7 @@ _LANG_FAMILY_BY_EXT: dict[str, str] = {
     ".c": "native", ".h": "native", ".cpp": "native", ".cc": "native",
     ".cxx": "native", ".hpp": "native", ".cu": "native", ".cuh": "native",
     ".metal": "native", ".m": "native", ".mm": "native", ".swift": "native",
+    ".ino": "native",
     # Single-language families
     ".py": "python",
     ".go": "go",
@@ -7693,7 +7704,7 @@ def _attach_cpp_out_of_line_methods(
         label = str(node.get("label", ""))
         sf = str(node.get("source_file", ""))
         if (node["id"] in already_owned or not label.endswith("()") or "::" not in label
-                or Path(sf).suffix.lower() not in {".cpp", ".cc", ".cxx", ".h", ".hpp", ".hh", ".hxx", ".cu"}):
+                or Path(sf).suffix.lower() not in {".cpp", ".cc", ".cxx", ".h", ".hpp", ".hh", ".hxx", ".cu", ".ino"}):
             continue
         qualified = node.get("_cpp_qualified")
         if not isinstance(qualified, str) or "::" not in qualified:
@@ -7766,12 +7777,28 @@ def _resolve_cpp_member_calls(
     # excluding non-contained nodes keeps them from making a real type ambiguous.
     contained = {e.get("target") for e in all_edges if e.get("relation") == "contains"}
 
+    qualified_callable_nids: dict[str, list[str]] = {}
     type_def_nids: dict[str, list[str]] = {}
     node_by_id: dict[str, dict] = {}
     for n in all_nodes:
         node_by_id[n.get("id")] = n
         if n.get("source_file") and n.get("id") in contained and _is_type_like_definition(n):
             type_def_nids.setdefault(_key(n.get("label", "")), []).append(n["id"])
+        qname = n.get("_cpp_qualified")
+        if isinstance(qname, str) and "::" in qname and n.get("_callable") and n.get("id") in contained:
+            qualified_callable_nids.setdefault(qname, []).append(n["id"])
+
+    def _resolve_cpp_namespace_callee(receiver: str, callee: str, call_scope: str) -> str | None:
+        if receiver.startswith("::"):
+            cands = qualified_callable_nids.get(f"{receiver.lstrip(':')}::{callee}", [])
+            return cands[0] if len(cands) == 1 else None
+        scope_parts = [p for p in call_scope.split("::") if p]
+        for depth in range(len(scope_parts), -1, -1):
+            prefix = "::".join([*scope_parts[:depth], receiver])
+            cands = qualified_callable_nids.get(f"{prefix}::{callee}", [])
+            if cands:
+                return cands[0] if len(cands) == 1 else None
+        return None
 
     # (type_node_id, method_key) -> method_node_id, and caller -> enclosing type
     # (the owning class) for `this->` calls. A C++ class owns its members via
@@ -7906,6 +7933,7 @@ def _resolve_cpp_member_calls(
             continue
         # Determine the receiver's type and the resulting confidence.
         qualified_fallback_label: str | None = None
+        ns_target: str | None = None
         if "cpp_receiver_chain" in rc:
             type_nid = resolve_chain(rc)
             if type_nid is None:
@@ -7937,11 +7965,19 @@ def _resolve_cpp_member_calls(
                     receiver, rc.get("cpp_call_scope", ""), src_file,
                     rc.get("cpp_call_byte", 0),
                 )
-                if receiver[:1].isupper() and not alias and not type_def_nids.get(_key(receiver)):
-                    _park_unresolved_member_call(node_by_id.get(caller), callee, receiver, "cpp", rc)
-                continue
-            qualified_fallback_label = f"{receiver}::{callee}()"
-            type_qualified = True
+                if not alias:
+                    ns_target = _resolve_cpp_namespace_callee(
+                        receiver, callee, rc.get("cpp_call_scope", ""),
+                    )
+                if ns_target is not None:
+                    type_qualified = True
+                else:
+                    if receiver[:1].isupper() and not alias and not type_def_nids.get(_key(receiver)):
+                        _park_unresolved_member_call(node_by_id.get(caller), callee, receiver, "cpp", rc)
+                    continue
+            else:
+                qualified_fallback_label = f"{receiver}::{callee}()"
+                type_qualified = True
         elif receiver == "this":
             # this->bar(): receiver is the caller's own enclosing class.
             type_nid = enclosing_type.get(caller)
@@ -7995,27 +8031,31 @@ def _resolve_cpp_member_calls(
                 continue
             type_nid = type_defs[0]
             type_qualified = False
-        if "cpp_receiver_chain" in rc or rc.get("cpp_scoped_call"):
-            methods = exact_methods.get((type_nid, callee), set())
-            method_nid = next(iter(methods)) if len(methods) == 1 else None
+        if ns_target is not None:
+            target = ns_target
+            relation = "calls"
         else:
-            # The folded key joins `bar` / `_bar` / `bar_` / `Bar`, which are
-            # separate member nodes of one class: the exact spelling wins when
-            # the type has exactly one member so named.
-            methods = exact_methods.get((type_nid, callee), set())
-            method_nid = (next(iter(methods)) if len(methods) == 1
-                          else method_index.get((type_nid, _key(callee))))
-        if method_nid is None:
-            inherited_owner = type_lookup.member_owner(type_nid, callee, "method")
-            if isinstance(inherited_owner, str) and inherited_owner != type_nid:
-                methods = exact_methods.get((inherited_owner, callee), set())
+            if "cpp_receiver_chain" in rc or rc.get("cpp_scoped_call"):
+                methods = exact_methods.get((type_nid, callee), set())
                 method_nid = next(iter(methods)) if len(methods) == 1 else None
-        if method_nid is None and qualified_fallback_label is not None:
-            candidates = qualified_method_nids.get(qualified_fallback_label, [])
-            if len(candidates) == 1:
-                method_nid = candidates[0]
-        target = method_nid or type_nid
-        relation = "calls" if method_nid else "references"
+            else:
+                # The folded key joins `bar` / `_bar` / `bar_` / `Bar`, which are
+                # separate member nodes of one class: the exact spelling wins when
+                # the type has exactly one member so named.
+                methods = exact_methods.get((type_nid, callee), set())
+                method_nid = (next(iter(methods)) if len(methods) == 1
+                              else method_index.get((type_nid, _key(callee))))
+            if method_nid is None:
+                inherited_owner = type_lookup.member_owner(type_nid, callee, "method")
+                if isinstance(inherited_owner, str) and inherited_owner != type_nid:
+                    methods = exact_methods.get((inherited_owner, callee), set())
+                    method_nid = next(iter(methods)) if len(methods) == 1 else None
+            if method_nid is None and qualified_fallback_label is not None:
+                candidates = qualified_method_nids.get(qualified_fallback_label, [])
+                if len(candidates) == 1:
+                    method_nid = candidates[0]
+            target = method_nid or type_nid
+            relation = "calls" if method_nid else "references"
         if target == caller or (caller, target) in existing_pairs:
             continue
         existing_pairs.add((caller, target))
@@ -9220,6 +9260,11 @@ def _resolve_java_member_calls(
             continue
         enclosing_type.setdefault(method, owner)
         method_index.setdefault((owner, key(method_node.get("label", ""))), set()).add(method)
+    # A field initializer or an initializer block is credited to its class, so
+    # the class itself is the caller and encloses its own calls.
+    for type_nids in type_def_nids.values():
+        for type_nid in type_nids:
+            enclosing_type.setdefault(type_nid, type_nid)
 
     def _one(hits: set[str] | list[str], argc: object) -> str | None:
         """The single method ``hits`` name, else None. Several overloads of one
@@ -9260,11 +9305,17 @@ def _resolve_java_member_calls(
     # (never node id, see #3150); bind each to its class node, ambiguity skips.
     inherits_bases: dict[str, list[str]] = {}
     supertypes: dict[str, list[str]] = {}
+    enum_constants: dict[tuple[str, str], str] = {}
     for edge in all_edges:
         if edge.get("relation") == "inherits":
             inherits_bases.setdefault(edge["source"], []).append(edge["target"])
         if edge.get("relation") in ("inherits", "implements"):
             supertypes.setdefault(edge["source"], []).append(edge["target"])
+        if edge.get("relation") == "case_of":
+            src, tgt = edge.get("source"), edge.get("target")
+            tgt_node = node_by_id.get(tgt)
+            if src and tgt and tgt_node is not None and tgt_node.get("label"):
+                enum_constants[(src, str(tgt_node["label"]))] = tgt
     class_fields = _bind_member_field_tables(per_file, all_nodes, lang="java")
     static_fields = _bind_member_field_tables(per_file, all_nodes, lang="java_static")
     qualified_types: dict[str, list[str]] = {}
@@ -9487,7 +9538,11 @@ def _resolve_java_member_calls(
             declared = (
                 _inherited_field_type(owner, chain[1], tables=static_fields) if owner else None
             )
-            return _type_named(*declared) if declared else None
+            if declared:
+                return _type_named(*declared)
+            if owner and (owner, chain[1]) in enum_constants:
+                return owner
+            return None
         return None
 
     for result in per_file:
@@ -9677,9 +9732,9 @@ def _resolve_objc_member_calls(
         enclosing_type.setdefault(tgt, src)
         tnode = node_by_id.get(tgt)
         if tnode is not None:
-            # ObjC method labels carry a +/- sigil (`-doThing`); strip it so the
-            # selector `doThing` keys to the method.
-            method_index[(src, _key(tnode.get("label", "")))] = tgt
+            # Strip the method sigil only. Case and underscores are significant
+            # when a header and implementation declare similar selectors.
+            method_index[(src, str(tnode.get("label", "")).lstrip("+-"))] = tgt
 
     all_raw_calls: list[dict] = []
     for result in per_file:
@@ -9740,12 +9795,11 @@ def _resolve_objc_member_calls(
         only when exactly ONE candidate DEFINES it — two unrelated same-named
         classes that both define it stay ambiguous, so the god-node guard holds.
         """
-        ck = _key(callee)
         if len(type_defs) == 1:
-            mnid = method_index.get((type_defs[0], ck))
+            mnid = method_index.get((type_defs[0], callee))
             return (mnid, "calls") if mnid else (type_defs[0], "references")
         defs = {m for t in type_defs
-                if (m := method_index.get((t, ck))) is not None
+                if (m := method_index.get((t, callee))) is not None
                 and _defines_selector(node_by_id.get(m))}
         if len(defs) == 1:
             return (next(iter(defs)), "calls")
@@ -9781,7 +9835,7 @@ def _resolve_objc_member_calls(
                 continue
             type_defs = [enc]
             type_qualified = True
-        elif receiver[:1].isupper():
+        elif receiver[:1].isupper() and not rc.get("objc_local_type"):
             type_defs = type_def_nids.get(_key(receiver), [])
             if not type_defs:
                 _park_absent(caller, callee, receiver, rc)
@@ -9790,7 +9844,7 @@ def _resolve_objc_member_calls(
         else:
             # Locals shadow fields: the file's `Foo *f` local table first, then the
             # enclosing class's @property/ivar table (covers `[_ivarBar doIt]`).
-            type_name = type_table_by_file.get(src_file, {}).get(receiver)
+            type_name = rc.get("objc_local_type") or type_table_by_file.get(src_file, {}).get(receiver)
             if not type_name:
                 cls = enclosing_type.get(caller)
                 type_name = _field_type_up_chain(cls, receiver) if cls else None
@@ -9880,7 +9934,7 @@ def _jvm_imports_by_file(path: Path, result: dict) -> dict[str, str]:
             md = edge.get("metadata") or {}
             fqn = md.get("target_fqn")
             if fqn:
-                imports[str(fqn).split(".")[-1]] = str(fqn)
+                imports[str(md.get("alias") or str(fqn).split(".")[-1])] = str(fqn)
         return imports
     if suffix != ".java":
         return imports
@@ -9956,6 +10010,14 @@ def _resolve_jvm_references(
         target_node = node_by_id.get(target) or {}
         fqn = str((edge.get("metadata") or {}).get("target_fqn") or "")
         simple = ""
+        supertype = edge.pop("_kotlin_supertype", None)
+        if supertype:
+            if "." in supertype:
+                fqn = supertype
+            else:
+                package = pkg_by_file.get(source_file, "")
+                local = f"{package}.{supertype}" if package else supertype
+                fqn = imports_by_file.get(source_file, {}).get(supertype, local)
         if not fqn:
             label = str(target_node.get("label") or "")
             if target_node and not target_node.get("source_file") and "." in label:
@@ -9978,6 +10040,8 @@ def _resolve_jvm_references(
         if len(candidates) != 1:
             continue
         candidate = candidates[0]
+        if supertype and node_by_id.get(candidate, {}).get("_kotlin_class"):
+            edge["relation"] = "inherits"
         if candidate == target:
             continue
         # Keep the file-level import edge so `affected <File>` still reaches
@@ -11280,7 +11344,7 @@ register_language_resolver(
 register_language_resolver(
     LanguageResolver(
         "cpp_member_calls",
-        frozenset({".cpp", ".cc", ".cxx", ".hpp", ".cu", ".cuh", ".metal", ".h"}),
+        frozenset({".cpp", ".cc", ".cxx", ".hpp", ".cu", ".cuh", ".metal", ".h", ".ino"}),
         _resolve_cpp_member_calls,
     )
 )
@@ -12549,6 +12613,7 @@ _DISPATCH: dict[str, Any] = {
     ".cu": extract_cpp,
     ".cuh": extract_cpp,
     ".metal": extract_cpp,
+    ".ino": extract_cpp,
     ".rb": extract_ruby, ".rake": extract_ruby,
     ".cs": extract_csharp,
     ".cbl": extract_cobol,
@@ -12763,6 +12828,23 @@ _CPP_HEADER_MARKERS = (
 )
 
 
+def _is_foundation_enum_header(head: bytes) -> bool:
+    """Recognize headers containing only Foundation enum typedefs and directives."""
+    # Splice continuations first so a macro definition or line comment cannot
+    # expose a fake typedef. Leave mixed C headers with their existing parser.
+    text = _objc_enum_text(head)
+    text = re.sub(rb"^[ \t]*#[^\n]*", b"", text, flags=re.MULTILINE)
+    wrapped = re.fullmatch(rb"\s*NS_ASSUME_NONNULL_BEGIN\b(.*)\bNS_ASSUME_NONNULL_END\s*", text, re.DOTALL)
+    if wrapped:
+        text = wrapped[1]
+    text = _OBJC_ENUM_TRAILER_RE.sub(b"};", text)
+    return re.fullmatch(
+        rb"\s*(?:typedef\s+NS_(?:ENUM|OPTIONS|CLOSED_ENUM)\s*"
+        rb"\(\s*\w+(?:\s+\w+)*\s*,\s*\w+\s*\)\s*\{[^{}]*\}\s*;\s*)+",
+        text,
+    ) is not None
+
+
 def _is_objc_source(path: Path) -> bool:
     """Whether a `.m` file is Objective-C rather than MATLAB/Octave (#1702).
 
@@ -12835,6 +12917,10 @@ def _get_extractor(path: Path, *, sniff_headers: bool = True) -> Any | None:
             return _DISPATCH.get(".h")
         head = _sniff_head(path)
         if _is_objc_header(path, head):
+            return extract_objc
+        # Check the complete enum-only shape before the raw C++ markers,
+        # which can also occur in prose inside a header comment.
+        if b"NS_" in head and _is_foundation_enum_header(head):
             return extract_objc
         # A C++ class header routed to extract_c loses the class entirely (the C
         # grammar has no class_specifier). Reroute to extract_cpp (#1547).

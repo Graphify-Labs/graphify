@@ -3,6 +3,7 @@ import math
 import re
 import tempfile
 from pathlib import Path
+import pytest
 from graphify.build import build_from_json
 from graphify.cluster import cluster
 from graphify.export import to_json, to_cypher, to_graphml, to_html, to_canvas, to_obsidian, to_svg
@@ -1291,6 +1292,7 @@ def test_obsidian_safe_stem_handles_none_and_non_string():
 
 
 def test_to_cypher_and_svg_handle_null_label(tmp_path):
+    pytest.importorskip("matplotlib")
     import networkx as nx
     from graphify.export import to_svg
     G = nx.Graph()
@@ -1876,6 +1878,7 @@ console.log(JSON.stringify({
 
 def test_exporters_create_missing_parent_directories(tmp_path):
     """to_cypher, to_graphml, and to_svg automatically create missing parent directories."""
+    pytest.importorskip("matplotlib")
     G = make_graph()
     communities = cluster(G)
 

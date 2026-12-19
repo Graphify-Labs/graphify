@@ -389,10 +389,14 @@ def test_get_node_prints_the_definition_range(tmp_path):
 
 
 @pytest.mark.parametrize("macro", ["NS_ENUM", "NS_OPTIONS", "NS_CLOSED_ENUM"])
-def test_objc_macro_enums_carry_ranges(tmp_path, macro):
+@pytest.mark.parametrize(("trailer", "end"), [
+    (";", "L5"),
+    (" API_AVAILABLE(ios(13.0))\nNS_SWIFT_NAME(Swift.Color);", "L6"),
+])
+def test_objc_macro_enums_carry_ranges(tmp_path, macro, trailer, end):
     path = tmp_path / "Colors.h"
     path.write_text(
-        f"typedef {macro}(NSInteger, Color) {{\n    ColorRed = 1,\n    ColorBlue =\n        2,\n}};\n",
+        f"typedef {macro}(NSInteger, Color) {{\n    ColorRed = 1,\n    ColorBlue =\n        2,\n}}{trailer}\n",
         encoding="utf-8",
     )
     from graphify.extractors.objc import extract_objc
@@ -400,4 +404,4 @@ def test_objc_macro_enums_carry_ranges(tmp_path, macro):
     result = extract_objc(path)
     ranges = {label: (_node(result, label)["source_location"], _node(result, label).get("source_end_location"))
               for label in ("Color", "ColorRed", "ColorBlue")}
-    assert ranges == {"Color": ("L1", "L5"), "ColorRed": ("L2", "L2"), "ColorBlue": ("L3", "L4")}
+    assert ranges == {"Color": ("L1", end), "ColorRed": ("L2", "L2"), "ColorBlue": ("L3", "L4")}
