@@ -3424,13 +3424,8 @@ def main() -> None:
         # to the same conceptual community after re-clustering. Without this,
         # labels follow raw cid index and become misaligned whenever the
         # graph has changed between labeling and cluster-only (#1027).
-        previous_node_community = {
-            n["id"]: n["community"]
-            for n in _raw.get("nodes", [])
-            if n.get("community") is not None and n.get("id") is not None
-        }
-        if previous_node_community:
-            communities = remap_communities_to_previous(communities, previous_node_community)
+        from graphify.cluster import stabilize_communities
+        communities = stabilize_communities(communities, _raw)
         cohesion = score_all(G, communities)
         gods = god_nodes(G)
         surprises = surprising_connections(G, communities)
@@ -4725,6 +4720,10 @@ def main() -> None:
             sys.exit(1)
 
         communities = _cluster(G, resolution=cli_resolution, exclude_hubs_percentile=cli_exclude_hubs)
+        # Keep community ids aligned with the graph.json being replaced, so
+        # labels and notes that cite "community N" stay valid (#822/#1027).
+        from graphify.cluster import stabilize_communities as _stabilize
+        communities = _stabilize(communities, existing_graph_path)
         cohesion = _score_all(G, communities)
         try:
             gods = _god_nodes(G)

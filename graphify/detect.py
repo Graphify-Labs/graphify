@@ -1035,17 +1035,36 @@ def detect(root: Path, *, follow_symlinks: bool | None = None, google_workspace:
                 ignore_patterns.append((root, line))
     include_patterns = _load_graphifyinclude(root)
 
-    # Always include graphify-out/memory/ - query results filed back into the graph
-    memory_dir = root / GRAPHIFY_OUT / "memory"
-    scan_paths = [root]
-    if memory_dir.exists():
-        scan_paths.append(memory_dir)
+    # Always include graphify-out/memory/ - query results filed back into the graph.
+    # `graphify save-result` writes to <cwd>/graphify-out/memory, which is not
+    # under root when the scan root is a sub-folder (e.g. ./raw); check both.
+    # The cwd one only applies when root lies inside cwd, so scanning an
+    # unrelated project never pulls in this project's memory.
+    memory_candidates = [root / GRAPHIFY_OUT / "memory"]
+    try:
+        root.relative_to(Path.cwd().resolve())
+        memory_candidates.append(Path(GRAPHIFY_OUT).resolve() / "memory")
+    except (ValueError, OSError):
+        pass
+    memory_dirs: list[Path] = []
+    for cand in memory_candidates:
+        try:
+            cand = cand.resolve()
+        except OSError:
+            continue
+        if cand.is_dir() and cand not in memory_dirs:
+            memory_dirs.append(cand)
+    scan_paths = [root, *memory_dirs]  # `seen` dedupes files reached twice
+
+    def _in_memory(p: Path) -> bool:
+        sp = str(p)
+        return any(sp == str(md) or sp.startswith(str(md) + os.sep) for md in memory_dirs)
 
     seen: set[Path] = set()
     all_files: list[Path] = []
 
     for scan_root in scan_paths:
-        in_memory_tree = memory_dir.exists() and str(scan_root).startswith(str(memory_dir))
+        in_memory_tree = _in_memory(scan_root)
         for dirpath, dirnames, filenames in os.walk(scan_root, followlinks=follow_symlinks):
             dp = Path(dirpath)
             if follow_symlinks and os.path.islink(dirpath):
@@ -1086,7 +1105,7 @@ def detect(root: Path, *, follow_symlinks: bool | None = None, google_workspace:
 
     for p in all_files:
         # For memory dir files, skip hidden/noise filtering
-        in_memory = memory_dir.exists() and str(p).startswith(str(memory_dir))
+        in_memory = _in_memory(p)
         if not in_memory:
             # Skip files inside our own converted/ dir (avoid re-processing sidecars)
             if str(p).startswith(str(converted_dir)):

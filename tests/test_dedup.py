@@ -364,3 +364,61 @@ def test_dedup_still_merges_crossfile_true_duplicates():
     ]
     result_nodes, _ = deduplicate_entities(nodes, [], communities={})
     assert len(result_nodes) == 1
+
+
+# ── same concept from several files (papers) ─────────────────────────────────
+
+def test_dedup_merges_identical_concept_across_files():
+    """Node ids embed the source file, so one concept from N papers was N
+    disjoint nodes; identical concept labels from non-code files now unify."""
+    nodes = [
+        {"id": "p1_attention", "label": "Attention Mechanism", "file_type": "concept", "source_file": "papers/a.md"},
+        {"id": "p2_attention", "label": "attention  mechanism", "file_type": "concept", "source_file": "papers/b.pdf"},
+        {"id": "p3_attention", "label": "Attention Mechanism", "file_type": "rationale", "source_file": "notes/c.md"},
+    ]
+    edges = [{"source": "p2_attention", "target": "p3_attention", "relation": "references"}]
+    hyperedges = [{"id": "h", "nodes": ["p1_attention", "p2_attention", "x"]}]
+    out_nodes, out_edges = deduplicate_entities(nodes, edges, communities={}, hyperedges=hyperedges)
+    assert len(out_nodes) == 1
+    survivor = out_nodes[0]
+    assert set(survivor["source_files"]) == {"papers/a.md", "papers/b.pdf", "notes/c.md"}
+    assert out_edges == []  # became a self-loop
+    assert hyperedges[0]["nodes"] == [survivor["id"], "x"]
+
+
+@pytest.mark.parametrize("file_type,ext", [("document", "md"), ("paper", "pdf"), ("code", "py")])
+def test_dedup_keeps_identical_non_concept_labels_per_file(file_type, ext):
+    nodes = [
+        {"id": "a", "label": "Introduction Section", "file_type": file_type, "source_file": f"a.{ext}"},
+        {"id": "b", "label": "Introduction Section", "file_type": file_type, "source_file": f"b.{ext}"},
+    ]
+    out_nodes, _ = deduplicate_entities(nodes, [], communities={})
+    assert len(out_nodes) == 2
+
+
+def test_dedup_keeps_concepts_from_code_files_per_file():
+    """`concept` is also the fallback type for stub nodes from code (#660)."""
+    nodes = [
+        {"id": "a", "label": "Session Manager", "file_type": "concept", "source_file": "a.py"},
+        {"id": "b", "label": "Session Manager", "file_type": "concept", "source_file": "b.py"},
+    ]
+    out_nodes, _ = deduplicate_entities(nodes, [], communities={})
+    assert len(out_nodes) == 2
+
+
+def test_dedup_does_not_merge_low_entropy_concepts_across_files():
+    nodes = [
+        {"id": "a", "label": "Model", "file_type": "concept", "source_file": "a.md"},
+        {"id": "b", "label": "Model", "file_type": "concept", "source_file": "b.md"},
+    ]
+    out_nodes, _ = deduplicate_entities(nodes, [], communities={})
+    assert len(out_nodes) == 2
+
+
+def test_dedup_mixed_type_group_not_merged_across_files():
+    nodes = [
+        {"id": "a", "label": "Attention Mechanism", "file_type": "concept", "source_file": "a.md"},
+        {"id": "b", "label": "Attention Mechanism", "file_type": "document", "source_file": "b.md"},
+    ]
+    out_nodes, _ = deduplicate_entities(nodes, [], communities={})
+    assert len(out_nodes) == 2

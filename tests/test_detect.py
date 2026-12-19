@@ -1515,3 +1515,33 @@ def test_convert_office_file_does_not_rewrite_existing_sidecar(tmp_path, monkeyp
     second = detect_mod.convert_office_file(src, out_dir)
     assert second == first
     assert second.stat().st_mtime_ns == mtime_before
+
+
+def test_detect_scans_cwd_memory_when_root_is_subfolder(tmp_path, monkeypatch):
+    """save-result writes to <cwd>/graphify-out/memory; with the scan root at
+    ./raw that folder used to be invisible to detect."""
+    raw = tmp_path / "raw"
+    raw.mkdir()
+    (raw / "paper.md").write_text("# Paper\n\nSome text here.", encoding="utf-8")
+    mem = tmp_path / "graphify-out" / "memory"
+    mem.mkdir(parents=True)
+    (mem / "query_1.md").write_text("# Q\n\nAnswer text.", encoding="utf-8")
+    monkeypatch.chdir(tmp_path)
+    result = detect(raw)
+    found = [Path(f).name for files in result["files"].values() for f in files]
+    assert "query_1.md" in found
+    assert "paper.md" in found
+
+
+def test_detect_ignores_cwd_memory_for_unrelated_root(tmp_path, monkeypatch):
+    project = tmp_path / "project"
+    other = tmp_path / "other"
+    other.mkdir()
+    (other / "doc.md").write_text("# Doc\n\ntext", encoding="utf-8")
+    mem = project / "graphify-out" / "memory"
+    mem.mkdir(parents=True)
+    (mem / "query_1.md").write_text("# Q\n\nAnswer", encoding="utf-8")
+    monkeypatch.chdir(project)
+    result = detect(other)
+    found = [Path(f).name for files in result["files"].values() for f in files]
+    assert "query_1.md" not in found

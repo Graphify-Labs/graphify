@@ -172,6 +172,35 @@ _NUM_PERM = 128
 _CHUNK_SUFFIX = re.compile(r"_c\d+$")
 
 
+_CODE_SUFFIXES = frozenset({
+    ".py", ".pyi", ".js", ".mjs", ".cjs", ".jsx", ".ts", ".tsx", ".go", ".rs",
+    ".java", ".kt", ".kts", ".scala", ".groovy", ".c", ".h", ".cc", ".cpp",
+    ".hpp", ".cxx", ".hh", ".rb", ".php", ".cs", ".swift", ".lua", ".m", ".mm",
+    ".dart", ".ex", ".exs", ".erl", ".hs", ".ml", ".clj", ".r", ".jl", ".zig",
+    ".vue", ".svelte", ".astro", ".sql", ".sh", ".ps1", ".pas", ".tf", ".xaml",
+})
+
+
+def _crossfile_concept(node: dict) -> bool:
+    """True for nodes that may merge with an identically-labelled node from another file.
+
+    `concept` and `rationale` nodes (ideas, mechanisms, principles) are the
+    types meant to unify across files, but only when they come from a
+    non-code file such as a paper or note. Nodes anchored in code files stay
+    per-file: rationale there is docstring-derived (#1284), and `concept` is
+    also the fallback type for legacy/stub nodes from code (#660), whose
+    labels collide by coincidence (#1205).
+    """
+    if node.get("file_type") not in ("concept", "rationale"):
+        return False
+    sf = str(node.get("source_file") or "")
+    if not sf:
+        return False
+    name = sf.rsplit("/", 1)[-1].rsplit("\\", 1)[-1]
+    dot = name.rfind(".")
+    return dot < 0 or name[dot:].lower() not in _CODE_SUFFIXES
+
+
 def _is_code(node: dict) -> bool:
     """True for AST-extracted code symbols.
 
@@ -194,6 +223,7 @@ def deduplicate_entities(
     *,
     communities: dict[str, int],
     dedup_llm_backend: str | None = None,
+    hyperedges: list[dict] | None = None,
 ) -> tuple[list[dict], list[dict]]:
     """Deduplicate near-identical entities in a knowledge graph.
 
@@ -202,6 +232,8 @@ def deduplicate_entities(
         edges: list of edge dicts with {"source": str, "target": str, ...}
         communities: mapping of node_id -> community_id (from cluster())
         dedup_llm_backend: if set, use LLM to resolve ambiguous pairs
+        hyperedges: optional hyperedge dicts; their ``nodes`` member lists are
+            rewritten in place to the surviving ids
 
     Returns:
         (deduped_nodes, deduped_edges) with edges rewired to survivors
@@ -262,6 +294,21 @@ def deduplicate_entities(
                 for node in file_group:
                     uf.union(winner["id"], node["id"])
                 exact_merges += len(file_group) - 1
+        # Named concepts are meant to unify across files: node ids embed the
+        # source file, so the same concept extracted from N papers otherwise
+        # stays N disjoint nodes. Only when EVERY member is a cross-file
+        # mergeable concept and the label is specific (entropy gate) — code,
+        # document/paper and docstring-rationale nodes keep the per-file rule.
+        if (len(by_file) > 1
+                and all(_crossfile_concept(n) for n in group)
+                and _entropy(group[0].get("label", "")) >= _ENTROPY_THRESHOLD):
+            anchors = [n for n in group if n.get("source_file")]
+            if len(anchors) > 1:
+                winner = _pick_winner(anchors)
+                for node in anchors:
+                    if uf.find(node["id"]) != uf.find(winner["id"]):
+                        uf.union(winner["id"], node["id"])
+                        exact_merges += 1
 
     # ── pass 2: MinHash/LSH + Jaro-Winkler (high-entropy nodes only) ─────────
     candidates: list[dict] = []
@@ -396,6 +443,37 @@ def deduplicate_entities(
     # ── apply remap ───────────────────────────────────────────────────────────
     if not remap:
         return unique_nodes, edges
+
+    # Record every merged member's file on the survivor, so a concept unified
+    # from several papers still knows all of them (build_merge relies on this
+    # to keep the node when only one of those files is re-extracted).
+    by_id = {n["id"]: n for n in unique_nodes}
+    absorbed: dict[str, list[dict]] = defaultdict(list)
+    for member, winner_id in remap.items():
+        if member in by_id:
+            absorbed[winner_id].append(by_id[member])
+    for winner_id, members in absorbed.items():
+        winner = by_id.get(winner_id)
+        if winner is None:
+            continue
+        files: list[str] = []
+        for n in [winner, *members]:
+            for sf in (n.get("source_files") or [n.get("source_file")]):
+                if isinstance(sf, str) and sf and sf not in files:
+                    files.append(sf)
+        if len(files) > 1:
+            winner["source_files"] = files
+        for n in members:  # fill attributes the survivor lacks
+            for k, v in n.items():
+                if k not in ("id", "source_file", "source_files") and winner.get(k) in (None, "") and v not in (None, ""):
+                    winner[k] = v
+
+    if hyperedges:
+        for he in hyperedges:
+            if isinstance(he, dict) and isinstance(he.get("nodes"), list):
+                he["nodes"] = list(dict.fromkeys(
+                    remap.get(m, m) if isinstance(m, str) else m for m in he["nodes"]
+                ))
 
     total = len(remap)
     msg = f"[graphify] Deduplicated {total} node(s)"

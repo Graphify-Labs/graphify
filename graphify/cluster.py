@@ -221,6 +221,51 @@ def score_all(G: nx.Graph, communities: dict[int, list[str]]) -> dict[int, float
     return {cid: cohesion_score(G, nodes) for cid, nodes in communities.items()}
 
 
+def previous_communities_from_graph_json(source) -> dict[str, int]:
+    """Read the node -> community assignment stored in a graph.json.
+
+    ``source`` is a path to graph.json or its already-parsed dict. Returns {}
+    when the file is missing, unreadable, or carries no community fields, so
+    callers can pass the result straight to remap_communities_to_previous.
+    """
+    data = source
+    if not isinstance(source, dict):
+        try:
+            from pathlib import Path
+            p = Path(source)
+            if not p.exists():
+                return {}
+            data = json.loads(p.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return {}
+    out: dict[str, int] = {}
+    for n in data.get("nodes", []) if isinstance(data, dict) else []:
+        if not isinstance(n, dict):
+            continue
+        nid, cid = n.get("id"), n.get("community")
+        if nid is None or cid is None:
+            continue
+        try:
+            out[nid] = int(cid)
+        except (TypeError, ValueError):
+            continue
+    return out
+
+
+def stabilize_communities(communities: dict[int, list[str]], previous_graph) -> dict[int, list[str]]:
+    """Keep community ids stable across rebuilds.
+
+    Re-clustering numbers communities afresh, so "community N" in a note or
+    label file silently points at a different cluster after every update.
+    Maps the new ids onto the ids stored in ``previous_graph`` (graph.json path
+    or parsed dict) by node overlap. No-op when there is no previous graph.
+    """
+    previous = previous_communities_from_graph_json(previous_graph)
+    if not previous:
+        return communities
+    return remap_communities_to_previous(communities, previous)
+
+
 def remap_communities_to_previous(
     communities: dict[int, list[str]],
     previous_node_community: dict[str, int],

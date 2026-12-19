@@ -53,8 +53,9 @@ def test_index_links_all_communities(tmp_path):
     G = _make_graph()
     to_wiki(G, COMMUNITIES, tmp_path, community_labels=LABELS)
     index = (tmp_path / "index.md").read_text()
-    assert "[[Parsing Layer]]" in index
-    assert "[[Rendering Layer]]" in index
+    # Links target the article file (spaces become underscores), showing the label.
+    assert "[[Parsing_Layer|Parsing Layer]]" in index
+    assert "[[Rendering_Layer|Rendering Layer]]" in index
 
 
 def test_index_lists_god_nodes(tmp_path):
@@ -70,7 +71,7 @@ def test_community_article_has_cross_links(tmp_path):
     to_wiki(G, COMMUNITIES, tmp_path, community_labels=LABELS)
     parsing = (tmp_path / "Parsing_Layer.md").read_text()
     # n1 (parsing) references n3 (rendering) → cross-community link
-    assert "[[Rendering Layer]]" in parsing
+    assert "[[Rendering_Layer|Rendering Layer]]" in parsing
 
 
 def test_community_article_shows_cohesion(tmp_path):
@@ -99,7 +100,7 @@ def test_god_node_article_links_community(tmp_path):
     G = _make_graph()
     to_wiki(G, COMMUNITIES, tmp_path, community_labels=LABELS, god_nodes_data=GOD_NODES)
     article = (tmp_path / "parse.md").read_text()
-    assert "[[Parsing Layer]]" in article
+    assert "[[Parsing_Layer|Parsing Layer]]" in article
 
 
 def test_to_wiki_skips_missing_god_node_ids(tmp_path):
@@ -164,7 +165,7 @@ def test_god_node_article_community_without_node_attr(tmp_path):
     god_nodes = [{"id": "n1", "label": "parse", "degree": 1}]
     to_wiki(G, communities, tmp_path, community_labels=labels, god_nodes_data=god_nodes)
     article = (tmp_path / "parse.md").read_text()
-    assert "[[Core Logic]]" in article
+    assert "[[Core_Logic|Core Logic]]" in article
 
 
 # Regression tests for #936 - stale community node IDs crash to_wiki after dedup/re-extract
@@ -248,3 +249,37 @@ def test_to_wiki_god_node_label_case_collides_with_community(tmp_path):
     assert len(articles) == n == 2, [p.name for p in articles]
     lowered = [p.stem.lower() for p in articles]
     assert len(set(lowered)) == len(lowered), [p.name for p in articles]
+
+
+# Same-label communities and user notes in wiki/
+
+def test_same_label_communities_get_distinct_files_and_links(tmp_path):
+    G = _make_graph()
+    labels = {0: "Shared Topic", 1: "Shared Topic"}
+    to_wiki(G, COMMUNITIES, tmp_path, community_labels=labels)
+    assert (tmp_path / "Shared_Topic.md").exists()
+    assert (tmp_path / "Shared_Topic_2.md").exists()
+    index = (tmp_path / "index.md").read_text()
+    assert "[[Shared_Topic|Shared Topic]]" in index
+    assert "[[Shared_Topic_2|Shared Topic]]" in index
+    # Cross-community link from community 0 targets community 1's own file.
+    first = (tmp_path / "Shared_Topic.md").read_text()
+    assert "[[Shared_Topic_2|Shared Topic]]" in first
+
+
+def test_to_wiki_keeps_user_notes_and_removes_stale_articles(tmp_path):
+    G = _make_graph()
+    to_wiki(G, COMMUNITIES, tmp_path, community_labels={0: "Old Name", 1: "Rendering Layer"})
+    assert (tmp_path / "Old_Name.md").exists()
+    (tmp_path / "my-notes.md").write_text("# My notes\n\nhand-written", encoding="utf-8")
+    to_wiki(G, COMMUNITIES, tmp_path, community_labels=LABELS)
+    assert not (tmp_path / "Old_Name.md").exists()  # stale generated article removed
+    assert (tmp_path / "my-notes.md").read_text(encoding="utf-8").endswith("hand-written")
+    assert (tmp_path / "Parsing_Layer.md").exists()
+
+
+def test_community_labelled_index_does_not_overwrite_index(tmp_path):
+    G = _make_graph()
+    to_wiki(G, COMMUNITIES, tmp_path, community_labels={0: "index", 1: "Rendering Layer"})
+    assert "Knowledge Graph Index" in (tmp_path / "index.md").read_text()
+    assert (tmp_path / "index_2.md").exists()

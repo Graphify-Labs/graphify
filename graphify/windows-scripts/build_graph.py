@@ -1,6 +1,6 @@
 import sys, json
 from graphify.build import build_from_json
-from graphify.cluster import cluster, score_all
+from graphify.cluster import cluster, score_all, stabilize_communities
 from graphify.analyze import god_nodes, surprising_connections, suggest_questions
 from graphify.report import generate
 from graphify.export import to_json
@@ -21,6 +21,9 @@ if G.number_of_nodes() == 0:
     raise SystemExit(1)
 
 communities = cluster(G)
+# Keep community ids aligned with the graph.json about to be replaced, so
+# "community N" in labels and notes keeps pointing at the same cluster.
+communities = stabilize_communities(communities, 'graphify-out/graph.json')
 cohesion = score_all(G, communities)
 tokens = {'input': extraction.get('input_tokens', 0), 'output': extraction.get('output_tokens', 0)}
 gods = god_nodes(G)

@@ -391,7 +391,7 @@ mkdir -p graphify-out
 $(cat graphify-out/.graphify_python) -c "
 import sys, json
 from graphify.build import build_from_json
-from graphify.cluster import cluster, score_all
+from graphify.cluster import cluster, score_all, stabilize_communities
 from graphify.analyze import god_nodes, surprising_connections, suggest_questions
 from graphify.report import generate
 from graphify.export import to_json
@@ -410,6 +410,8 @@ if G.number_of_nodes() == 0:
     print('Possible causes: all files were skipped, binary-only corpus, or extraction failed.')
     raise SystemExit(1)
 communities = cluster(G)
+# Keep community ids aligned with the graph.json being replaced (stable 'community N').
+communities = stabilize_communities(communities, 'graphify-out/graph.json')
 cohesion = score_all(G, communities)
 tokens = {'input': extraction.get('input_tokens', 0), 'output': extraction.get('output_tokens', 0)}
 gods = god_nodes(G)

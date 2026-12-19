@@ -21,6 +21,7 @@
 #    before any graph construction happens.
 #
 from __future__ import annotations
+import functools
 import json
 import os
 import re
@@ -62,13 +63,49 @@ def _norm_source_file(p: str | None, root: str | None = None) -> str | None:
     """
     if not p:
         return p
+    if not isinstance(p, str):
+        return p
     p = p.replace("\\", "/")
-    if root and os.path.isabs(p):
+    if not root:
+        return p
+    if os.path.isabs(p):
         try:
-            p = Path(p).relative_to(root).as_posix()
+            return Path(p).relative_to(root).as_posix()
         except ValueError:
-            pass
-    return p
+            # Files under the output dir (graphify-out/memory/ written by
+            # save-result) can sit outside a sub-folder scan root such as ./raw.
+            # Express them relative to root ("../graphify-out/memory/q.md")
+            # instead of leaking an absolute path into graph.json (#1418).
+            return _relpath_if_under_out_dir(p, root) or p
+    # Relative path: subagents copy FILE_LIST paths verbatim, which may be
+    # relative to the process cwd (e.g. "raw/papers/x.md") rather than to the
+    # scan root ("papers/x.md"). Rebase such paths onto root so every
+    # source_file in the graph shares one base folder.
+    return _rebase_cwd_relative(p, str(root), os.getcwd())
+
+
+def _relpath_if_under_out_dir(p: str, root: str) -> str | None:
+    from .paths import GRAPHIFY_OUT
+    try:
+        out_dir = Path(GRAPHIFY_OUT).resolve()
+        Path(p).resolve().relative_to(out_dir)
+        return Path(os.path.relpath(p, root)).as_posix()
+    except (ValueError, OSError):
+        return None
+
+
+@functools.lru_cache(maxsize=65536)
+def _rebase_cwd_relative(p: str, root: str, cwd: str) -> str:
+    try:
+        root_path = Path(root).resolve()
+        if (root_path / p).exists():
+            return p
+        cwd_candidate = (Path(cwd) / p).resolve()
+        if not cwd_candidate.exists():
+            return p
+        return cwd_candidate.relative_to(root_path).as_posix()
+    except (ValueError, OSError):
+        return p
 
 
 def edge_data(G: nx.Graph, u: str, v: str) -> dict:
@@ -402,12 +439,36 @@ def build(
         combined["hyperedges"].extend(ext.get("hyperedges", []))
         combined["input_tokens"] += ext.get("input_tokens", 0)
         combined["output_tokens"] += ext.get("output_tokens", 0)
+    combined["hyperedges"] = _dedupe_hyperedges_by_id(combined["hyperedges"])
     if dedup and combined["nodes"]:
         combined["nodes"], combined["edges"] = deduplicate_entities(
             combined["nodes"], combined["edges"], communities={},
             dedup_llm_backend=dedup_llm_backend,
+            hyperedges=combined["hyperedges"],
         )
     return build_from_json(combined, directed=directed, root=root)
+
+
+def _dedupe_hyperedges_by_id(hyperedges: list) -> list:
+    """Collapse hyperedges sharing an ``id``; the last occurrence wins.
+
+    Extractions are merged in order (stored graph first, new chunks after), so
+    a re-emitted hyperedge replaces its older copy while keeping the position
+    of the first one for stable output. Entries without an id are kept as-is.
+    """
+    by_id: dict[str, dict] = {}
+    order: list[tuple[str | None, object]] = []
+    for he in hyperedges:
+        if isinstance(he, dict):
+            he = dict(he)  # dedup rewrites members; don't mutate the caller's input
+        hid = he.get("id") if isinstance(he, dict) else None
+        if not isinstance(hid, str) or not hid:
+            order.append((None, he))
+            continue
+        if hid not in by_id:
+            order.append((hid, None))
+        by_id[hid] = he
+    return [by_id[hid] if hid is not None else he for hid, he in order]
 
 
 def _norm_label(label: str | None) -> str:
@@ -498,10 +559,23 @@ def build_merge(
         links_key = "links" if "links" in data else "edges"
         existing_nodes = list(data.get("nodes", []))
         existing_edges = list(data.get(links_key, []))
+        # to_json writes hyperedges both at the top level and inside the
+        # node_link "graph" block. Loading neither meant every --update kept
+        # only the newest batch's hyperedges and silently discarded the rest.
+        existing_hyperedges = data.get("hyperedges")
+        if not isinstance(existing_hyperedges, list):
+            graph_block = data.get("graph")
+            existing_hyperedges = (
+                graph_block.get("hyperedges") if isinstance(graph_block, dict) else None
+            )
+        existing_hyperedges = [
+            dict(he) for he in (existing_hyperedges or []) if isinstance(he, dict)
+        ]
         had_graph = True
     else:
         existing_nodes = []
         existing_edges = []
+        existing_hyperedges = []
         had_graph = False
 
     # Re-extracted files REPLACE their prior contribution. Every source_file
@@ -524,14 +598,44 @@ def build_merge(
             norm = _norm_source_file(sf, _replace_root)
             if norm:
                 new_sources.add(norm)
+    def _is_new_source(sf) -> bool:
+        if not sf or not isinstance(sf, str):
+            return False
+        return sf in new_sources or _norm_source_file(sf, _replace_root) in new_sources
+
     if new_sources:
         def _kept(item: dict) -> bool:
-            sf = item.get("source_file")
-            return sf not in new_sources and _norm_source_file(sf, _replace_root) not in new_sources
-        existing_nodes = [n for n in existing_nodes if _kept(n)]
-        existing_edges = [e for e in existing_edges if _kept(e)]
+            return not _is_new_source(item.get("source_file"))
 
-    base = [{"nodes": existing_nodes, "edges": existing_edges}] if had_graph else []
+        kept_nodes: list[dict] = []
+        for n in existing_nodes:
+            if _kept(n):
+                kept_nodes.append(n)
+                continue
+            # A node merged from several files (dedup's `source_files`) still
+            # belongs to the files that were NOT re-extracted. Keep it, minus
+            # the re-extracted file; the fresh copy from that file merges back
+            # into it by label. Dropping it would orphan the other files'
+            # edges and hyperedge memberships.
+            others = [
+                s for s in (n.get("source_files") or [])
+                if isinstance(s, str) and s and not _is_new_source(s)
+            ]
+            if others:
+                n = dict(n)
+                n["source_file"] = others[0]
+                n["source_files"] = others
+                kept_nodes.append(n)
+        existing_nodes = kept_nodes
+        existing_edges = [e for e in existing_edges if _kept(e)]
+        existing_hyperedges = [h for h in existing_hyperedges if _kept(h)]
+
+    # A hyperedge re-emitted by the new extraction (same id) replaces the
+    # stored copy: build() resolves duplicates by id, newest last.
+    base = (
+        [{"nodes": existing_nodes, "edges": existing_edges, "hyperedges": existing_hyperedges}]
+        if had_graph else []
+    )
 
     all_chunks = base + list(new_chunks)
     G = build(all_chunks, directed=directed, dedup=dedup, dedup_llm_backend=dedup_llm_backend, root=root)
@@ -584,6 +688,8 @@ def build_merge(
                 file=sys.stderr,
             )
 
+    _prune_hyperedge_members(G)
+
     # Safety check: refuse to shrink the graph silently (#479)
     # Skip when dedup or prune_sources is active — shrinkage is intentional there.
     if graph_path.exists() and not dedup and not prune_sources:
@@ -596,6 +702,48 @@ def build_merge(
             )
 
     return G
+
+
+_MIN_HYPEREDGE_MEMBERS = 3
+
+
+def _prune_hyperedge_members(G: nx.Graph) -> None:
+    """Drop hyperedge members that are no longer nodes of G, in place.
+
+    Members vanish when their file is re-extracted under new ids, deleted, or
+    merged by dedup. A hyperedge is kept while it still has
+    min(_MIN_HYPEREDGE_MEMBERS, its own member count) members and at least 2,
+    so pruning never discards a hyperedge that was already valid and small.
+    Reports what it changed on stderr: the loss used to be silent.
+    """
+    hyperedges = G.graph.get("hyperedges")
+    if not hyperedges:
+        return
+    node_set = set(G.nodes())
+    kept: list = []
+    trimmed = dropped = 0
+    for he in hyperedges:
+        if not isinstance(he, dict) or not isinstance(he.get("nodes"), list):
+            kept.append(he)
+            continue
+        members = list(dict.fromkeys(m for m in he["nodes"] if isinstance(m, str)))
+        survivors = [m for m in members if m in node_set]
+        if len(survivors) == len(he["nodes"]):
+            kept.append(he)
+            continue
+        if len(survivors) >= max(2, min(_MIN_HYPEREDGE_MEMBERS, len(members))):
+            kept.append({**he, "nodes": survivors})
+            trimmed += 1
+        else:
+            dropped += 1
+    G.graph["hyperedges"] = kept
+    if trimmed or dropped:
+        print(
+            f"[graphify] hyperedges: kept {len(kept)} "
+            f"({trimmed} trimmed to surviving members), dropped {dropped} "
+            f"with too few surviving members.",
+            file=sys.stderr,
+        )
 
 
 def prefix_graph_for_global(G: nx.Graph, repo_tag: str) -> nx.Graph:

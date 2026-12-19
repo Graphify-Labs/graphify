@@ -714,3 +714,164 @@ def test_build_from_json_skips_edge_with_non_hashable_endpoint():
     assert G.number_of_nodes() == 2
     assert G.number_of_edges() == 1
     assert G.has_edge("a", "b")
+
+# ── hyperedges across incremental updates ─────────────────────────────────────
+
+def _he_graph(tmp_path, nodes, hyperedges, edges=()):
+    """Write a graph.json the way the pipeline does (to_json) and return its path."""
+    from graphify.export import to_json
+    G = build([{"nodes": nodes, "edges": list(edges), "hyperedges": hyperedges}], dedup=False)
+    graph_path = tmp_path / "graph.json"
+    assert to_json(G, {}, str(graph_path), force=True, built_at_commit="x")
+    return graph_path
+
+
+def _doc(nid, sf, ft="document"):
+    return {"id": nid, "label": nid, "file_type": ft, "source_file": sf}
+
+
+def test_build_merge_keeps_stored_hyperedges_when_new_chunk_has_none(tmp_path):
+    """--update used to keep only the newest batch's hyperedges; every stored
+    one was silently discarded."""
+    graph_path = _he_graph(
+        tmp_path,
+        [_doc("a", "p1.md"), _doc("b", "p1.md"), _doc("c", "p1.md")],
+        [{"id": "flow", "label": "Flow", "nodes": ["a", "b", "c"], "source_file": "p1.md"}],
+    )
+    new_chunk = {"nodes": [_doc("z", "p2.md")], "edges": []}
+    G = build_merge([new_chunk], graph_path, dedup=False)
+    assert [h["id"] for h in G.graph.get("hyperedges", [])] == ["flow"]
+
+
+def test_build_merge_reads_hyperedges_from_graph_block(tmp_path):
+    """Older graph.json files may carry hyperedges only under "graph"."""
+    import json as _json
+    graph_path = _he_graph(
+        tmp_path,
+        [_doc("a", "p1.md"), _doc("b", "p1.md"), _doc("c", "p1.md")],
+        [{"id": "flow", "label": "Flow", "nodes": ["a", "b", "c"], "source_file": "p1.md"}],
+    )
+    data = _json.loads(graph_path.read_text(encoding="utf-8"))
+    data.pop("hyperedges")
+    assert data["graph"]["hyperedges"]
+    graph_path.write_text(_json.dumps(data), encoding="utf-8")
+    G = build_merge([{"nodes": [_doc("z", "p2.md")], "edges": []}], graph_path, dedup=False)
+    assert [h["id"] for h in G.graph["hyperedges"]] == ["flow"]
+
+
+def test_build_merge_reextracted_file_replaces_its_hyperedges(tmp_path):
+    graph_path = _he_graph(
+        tmp_path,
+        [_doc("a", "p1.md"), _doc("b", "p1.md"), _doc("c", "p1.md"),
+         _doc("x", "p2.md"), _doc("y", "p2.md"), _doc("w", "p2.md")],
+        [{"id": "old_p1", "label": "Old", "nodes": ["a", "b", "c"], "source_file": "p1.md"},
+         {"id": "keep_p2", "label": "Keep", "nodes": ["x", "y", "w"], "source_file": "p2.md"}],
+    )
+    new_chunk = {
+        "nodes": [_doc("a", "p1.md"), _doc("b", "p1.md"), _doc("d", "p1.md")],
+        "edges": [],
+        "hyperedges": [{"id": "new_p1", "label": "New", "nodes": ["a", "b", "d"], "source_file": "p1.md"}],
+    }
+    G = build_merge([new_chunk], graph_path, dedup=False)
+    assert sorted(h["id"] for h in G.graph["hyperedges"]) == ["keep_p2", "new_p1"]
+
+
+def test_build_merge_new_hyperedge_wins_by_id(tmp_path):
+    graph_path = _he_graph(
+        tmp_path,
+        [_doc("a", "p1.md"), _doc("b", "p1.md"), _doc("c", "p1.md"), _doc("d", "p2.md")],
+        [{"id": "flow", "label": "Old label", "nodes": ["a", "b", "c"], "source_file": "p1.md"}],
+    )
+    new_chunk = {
+        "nodes": [_doc("d", "p2.md")], "edges": [],
+        "hyperedges": [{"id": "flow", "label": "New label", "nodes": ["a", "b", "d"], "source_file": "p2.md"}],
+    }
+    G = build_merge([new_chunk], graph_path, dedup=False)
+    hes = G.graph["hyperedges"]
+    assert len(hes) == 1 and hes[0]["label"] == "New label"
+
+
+def test_build_merge_prunes_missing_members_and_reports(tmp_path, capsys):
+    graph_path = _he_graph(
+        tmp_path,
+        [_doc("a", "p1.md"), _doc("b", "p1.md"), _doc("c", "p1.md"), _doc("d", "p1.md"),
+         _doc("g", "gone.md"), _doc("x", "p2.md"), _doc("y", "p2.md")],
+        [{"id": "big", "label": "Big", "nodes": ["a", "b", "c", "g"], "source_file": "p1.md"},
+         {"id": "small", "label": "Small", "nodes": ["x", "y", "g"], "source_file": "p2.md"},
+         {"id": "pair", "label": "Pair", "nodes": ["a", "d"], "source_file": "p1.md"}],
+    )
+    G = build_merge([], graph_path, prune_sources=["gone.md"], dedup=False)
+    by_id = {h["id"]: h for h in G.graph["hyperedges"]}
+    assert by_id["big"]["nodes"] == ["a", "b", "c"]  # trimmed, still >= 3 members
+    assert "small" not in by_id                       # only 2 of 3 members left
+    assert by_id["pair"]["nodes"] == ["a", "d"]       # already small and intact: kept
+    err = capsys.readouterr().err
+    assert "hyperedges:" in err and "dropped 1" in err
+
+
+def test_build_merge_keeps_multi_source_node_when_one_source_reextracted(tmp_path):
+    """A concept merged from two papers must survive re-extraction of one of
+    them: the other paper's edges and hyperedge membership still need it."""
+    graph_path = _he_graph(
+        tmp_path,
+        [{"id": "p1_attention", "label": "Attention Mechanism", "file_type": "concept",
+          "source_file": "p1.md", "source_files": ["p1.md", "p2.md"]},
+         _doc("u", "p2.md", "concept"), _doc("v", "p2.md", "concept")],
+        [{"id": "trio", "label": "Trio", "nodes": ["p1_attention", "u", "v"], "source_file": "p2.md"}],
+        edges=[{"source": "u", "target": "p1_attention", "relation": "references",
+                "confidence": "EXTRACTED", "source_file": "p2.md", "weight": 1.0}],
+    )
+    new_chunk = {"nodes": [{"id": "p1_attention_v2", "label": "Attention Mechanism",
+                            "file_type": "concept", "source_file": "p1.md"}], "edges": []}
+    G = build_merge([new_chunk], graph_path, dedup=True)
+    attention = [n for n, d in G.nodes(data=True) if d.get("label") == "Attention Mechanism"]
+    assert len(attention) == 1
+    nid = attention[0]
+    assert set(G.nodes[nid]["source_files"]) == {"p1.md", "p2.md"}
+    assert G.has_edge("u", nid)
+    trio = next(h for h in G.graph["hyperedges"] if h["id"] == "trio")
+    assert nid in trio["nodes"] and len(trio["nodes"]) == 3
+
+
+def test_build_does_not_mutate_input_hyperedges():
+    he = {"id": "h", "label": "H", "nodes": ["a", "b", "c"]}
+    build([{"nodes": [_doc("a", "x.md"), _doc("b", "x.md"), _doc("c", "x.md")],
+            "edges": [], "hyperedges": [he]}])
+    assert he == {"id": "h", "label": "H", "nodes": ["a", "b", "c"]}
+
+
+# ── source_file base folder ───────────────────────────────────────────────────
+
+def test_norm_source_file_rebases_cwd_relative_paths(tmp_path, monkeypatch):
+    """Subagents copy paths verbatim; a cwd-relative "raw/papers/x.md" must
+    become root-relative "papers/x.md" when the scan root is ./raw."""
+    from graphify.build import _norm_source_file
+    (tmp_path / "raw" / "papers").mkdir(parents=True)
+    (tmp_path / "raw" / "papers" / "x.md").write_text("x", encoding="utf-8")
+    monkeypatch.chdir(tmp_path)
+    root = str((tmp_path / "raw").resolve())
+    assert _norm_source_file("raw/papers/x.md", root) == "papers/x.md"
+    assert _norm_source_file("raw\\papers\\x.md", root) == "papers/x.md"
+    assert _norm_source_file("papers/x.md", root) == "papers/x.md"      # already root-relative
+    assert _norm_source_file("raw/missing.md", root) == "raw/missing.md"  # unknown: untouched
+    assert _norm_source_file("raw/papers/x.md", None) == "raw/papers/x.md"
+
+
+def test_norm_source_file_out_dir_paths_stay_relative(tmp_path, monkeypatch):
+    from graphify.build import _norm_source_file
+    (tmp_path / "raw").mkdir()
+    mem = tmp_path / "graphify-out" / "memory"
+    mem.mkdir(parents=True)
+    (mem / "q.md").write_text("q", encoding="utf-8")
+    monkeypatch.chdir(tmp_path)
+    root = str((tmp_path / "raw").resolve())
+    assert _norm_source_file(str(mem / "q.md"), root) == "../graphify-out/memory/q.md"
+
+
+def test_build_merge_heals_mixed_base_folders(tmp_path, monkeypatch):
+    (tmp_path / "raw" / "papers").mkdir(parents=True)
+    (tmp_path / "raw" / "papers" / "x.md").write_text("x", encoding="utf-8")
+    monkeypatch.chdir(tmp_path)
+    graph_path = _he_graph(tmp_path, [_doc("a", "raw/papers/x.md"), _doc("b", "papers/x.md")], [])
+    G = build_merge([], graph_path, dedup=False, root=tmp_path / "raw")
+    assert {d["source_file"] for _, d in G.nodes(data=True)} == {"papers/x.md"}
