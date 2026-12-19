@@ -1532,6 +1532,174 @@ def _graphify_root_marker_value(watch_path: Path) -> str:
     return str(watch_path)
 
 
+_JS_LOCKFILE_NAMES = frozenset({"package-lock.json", "pnpm-lock.yaml", "yarn.lock"})
+
+
+def _is_js_config_file(path: Path) -> bool:
+    from graphify.detect import _TS_CONFIG_NAME_RE
+
+    name = path.name.lower()
+    return name == "jsconfig.json" or bool(_TS_CONFIG_NAME_RE.match(name))
+
+
+def _has_js_workspace_marker(directory: Path) -> bool | None:
+    """True if directory holds a JS/TS workspace or lockfile marker.
+
+    Returns None when package.json cannot be parsed, so callers fail closed.
+    """
+    if (directory / "pnpm-workspace.yaml").is_file():
+        return True
+    if any((directory / name).is_file() for name in _JS_LOCKFILE_NAMES):
+        return True
+    pkg_json = directory / "package.json"
+    if pkg_json.is_file():
+        try:
+            data = json.loads(pkg_json.read_text(encoding="utf-8"))
+        except Exception:
+            return None
+        if not isinstance(data, dict):
+            return None
+        return "workspaces" in data
+    return False
+
+
+def _has_cross_root_tsconfig_dep(
+    code_files: list[str],
+    affected_roots: list[Path],
+) -> bool:
+    """True if a tsconfig/jsconfig outside affected_roots points into one via
+    ``extends`` or ``references`` (or fails closed True on read/parse error).
+    """
+    from graphify.extractors.resolution import _strip_jsonc
+
+    for raw_path in code_files:
+        cfg = Path(raw_path)
+        if not _is_js_config_file(cfg):
+            continue
+        try:
+            cfg_res = resolve_cached(cfg)
+        except (OSError, RuntimeError):
+            return True
+        if any(_is_relative_to(cfg_res, root) for root in affected_roots):
+            continue
+        try:
+            raw = cfg_res.read_text(encoding="utf-8")
+        except OSError:
+            return True
+        try:
+            data = json.loads(raw)
+        except json.JSONDecodeError:
+            try:
+                data = json.loads(_strip_jsonc(raw))
+            except Exception:
+                return True
+        if not isinstance(data, dict):
+            return True
+
+        refs: list[str] = []
+        extends = data.get("extends")
+        if isinstance(extends, str):
+            refs.append(extends)
+        elif isinstance(extends, list):
+            refs.extend(e for e in extends if isinstance(e, str))
+        references = data.get("references")
+        if isinstance(references, list):
+            for ref in references:
+                if isinstance(ref, dict):
+                    ref_path = ref.get("path")
+                    if isinstance(ref_path, str):
+                        refs.append(ref_path)
+
+        for ref in refs:
+            if not ref or ref.startswith("@"):
+                continue
+            try:
+                target = resolve_cached(cfg_res.parent / ref)
+            except (OSError, RuntimeError):
+                return True
+            if any(_is_relative_to(target, root) for root in affected_roots):
+                return True
+    return False
+
+
+def _scoped_js_resolution_roots(
+    changed_inputs: list[str],
+    *,
+    watch_root: Path,
+    code_files: list[str],
+) -> list[Path] | None:
+    """Return enclosing workspace/repo roots for changed JS/TS resolution inputs,
+    or None when a full code rebuild is required (#6154).
+    """
+    from graphify.detect import _find_vcs_root
+
+    root_marker = _has_js_workspace_marker(watch_root)
+    if root_marker is None or root_marker:
+        return None
+
+    affected: list[Path] = []
+    seen: set[Path] = set()
+    has_config_change = False
+
+    for raw_input in changed_inputs:
+        try:
+            inp = resolve_cached(raw_input)
+        except (OSError, RuntimeError):
+            return None
+        if _is_js_config_file(inp):
+            has_config_change = True
+        if not _is_relative_to(inp, watch_root) or inp.parent == watch_root:
+            return None
+
+        # Walk upward stopping strictly below watch_root; keep the outermost
+        # marker so a nested package inside a monorepo invalidates the whole
+        # monorepo without touching sibling repos.
+        best: Path | None = None
+        cur = inp.parent
+        while cur != watch_root and _is_relative_to(cur, watch_root):
+            marker = _has_js_workspace_marker(cur)
+            if marker is None:
+                return None
+            if marker or ((cur / ".git").exists() and _find_vcs_root(cur) == cur):
+                best = cur
+            cur = cur.parent
+
+        if best is None:
+            return None
+        if best not in seen:
+            seen.add(best)
+            affected.append(best)
+
+    if not affected:
+        return None
+    if has_config_change and _has_cross_root_tsconfig_dep(code_files, affected):
+        return None
+    return affected
+
+
+def _scoped_js_targets(
+    code_files: list[str],
+    scoped_roots: list[Path],
+) -> list[str] | None:
+    """Return JS/TS code files inside scoped_roots, or None if any path cannot
+    be resolved (fail closed to a full rebuild).
+    """
+    from graphify.extractors.models import _JS_CACHE_BYPASS_SUFFIXES
+    from graphify.rcfile import effective_suffix
+
+    targets: list[str] = []
+    for raw_path in code_files:
+        if effective_suffix(raw_path) not in _JS_CACHE_BYPASS_SUFFIXES:
+            continue
+        try:
+            resolved = resolve_cached(raw_path)
+        except (OSError, RuntimeError):
+            return None
+        if any(_is_relative_to(resolved, root) for root in scoped_roots):
+            targets.append(raw_path)
+    return targets
+
+
 def _is_relative_to(path: Path, root: Path) -> bool:
     try:
         path.relative_to(root)
@@ -3768,12 +3936,41 @@ def _rebuild_code_inner(
                     ],
                     root=watch_root,
                 )
-                if any(is_resolution_input(f) for f in (*modified, *deleted_rows, *excluded_rows)):
-                    # An unchanged importer may resolve differently when its
-                    # config or workspace layout changes. Re-resolve the corpus.
-                    print(
-                        "[graphify watch] JS/TS resolution inputs changed; rebuilding the full code graph."
+                res_changes = [
+                    f
+                    for f in (*modified, *deleted_rows, *excluded_rows)
+                    if is_resolution_input(f)
+                ]
+                if res_changes:
+                    code_list = detected["files"].get("code", [])
+                    scoped_roots = _scoped_js_resolution_roots(
+                        res_changes,
+                        watch_root=watch_root,
+                        code_files=code_list,
                     )
+                    scoped_js = (
+                        _scoped_js_targets(code_list, scoped_roots)
+                        if scoped_roots is not None
+                        else None
+                    )
+                    if scoped_roots is None or scoped_js is None:
+                        # An unchanged importer may resolve differently when its
+                        # config or workspace layout changes. Re-resolve the corpus.
+                        print(
+                            "[graphify watch] JS/TS resolution inputs changed; rebuilding the full code graph."
+                        )
+                    else:
+                        changed_paths = list(
+                            dict.fromkeys(
+                                Path(f) for f in (*modified, *deleted_rows, *scoped_js)
+                            )
+                        )
+                        scanned = sum(len(v) for v in detected["files"].values())
+                        print(
+                            "[graphify watch] Incremental: JS/TS resolution inputs changed in "
+                            f"{len(scoped_roots)} root(s); re-extracting {len(changed_paths)} "
+                            f"of {scanned} scanned files."
+                        )
                 else:
                     changed_paths = [Path(f) for f in (*modified, *deleted_rows)]
                     scanned = sum(len(v) for v in detected["files"].values())
