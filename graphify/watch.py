@@ -1138,24 +1138,133 @@ def _rebuild_lock(out_dir: Path, *, blocking: bool = False):
                 lock_path.unlink()
 
 
+# Windows Job Object equivalents of RLIMIT_AS + os.nice(10) (#6155): the
+# `resource` module and `os.nice` do not exist on Windows, so the rebuild
+# memory cap (GRAPHIFY_REBUILD_MEMORY_LIMIT_MB) and the lowered priority
+# silently did nothing there. JOB_OBJECT_LIMIT_PROCESS_MEMORY matches the
+# per-process RLIMIT_AS semantics (allocations past the cap raise
+# MemoryError instead of paging the machine); KILL_ON_JOB_CLOSE takes pool
+# workers down with the rebuild process.
+_JOB_OBJECT_LIMIT_PROCESS_MEMORY = 0x0100
+_JOB_OBJECT_LIMIT_PRIORITY_CLASS = 0x0020
+_JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x2000
+_JOB_OBJECT_EXTENDED_LIMIT_INFORMATION = 9
+_BELOW_NORMAL_PRIORITY_CLASS = 0x00004000
+
+# Kept open for the life of the process: closing the handle early would
+# terminate every process assigned to the job, pool workers included.
+_WINDOWS_JOB_HANDLE = None
+
+
+def _windows_extended_limit_info(memory_mb: int | None):
+    """JOBOBJECT_EXTENDED_LIMIT_INFORMATION for the rebuild process (ctypes only, no new dependency)."""
+    import ctypes
+
+    class _IoCounters(ctypes.Structure):
+        _fields_ = [(name, ctypes.c_uint64) for name in (
+            "ReadOperationCount", "WriteOperationCount", "OtherOperationCount",
+            "ReadTransferCount", "WriteTransferCount", "OtherTransferCount")]
+
+    class _BasicLimitInformation(ctypes.Structure):
+        _fields_ = [
+            ("PerProcessUserTimeLimit", ctypes.c_int64),
+            ("PerJobUserTimeLimit", ctypes.c_int64),
+            ("LimitFlags", ctypes.c_uint32),
+            ("MinimumWorkingSetSize", ctypes.c_size_t),
+            ("MaximumWorkingSetSize", ctypes.c_size_t),
+            ("ActiveProcessLimit", ctypes.c_uint32),
+            ("Affinity", ctypes.c_size_t),
+            ("PriorityClass", ctypes.c_uint32),
+            ("SchedulingClass", ctypes.c_uint32),
+        ]
+
+    class _ExtendedLimitInformation(ctypes.Structure):
+        _fields_ = [
+            ("BasicLimitInformation", _BasicLimitInformation),
+            ("IoInfo", _IoCounters),
+            ("ProcessMemoryLimit", ctypes.c_size_t),
+            ("JobMemoryLimit", ctypes.c_size_t),
+            ("PeakProcessMemoryUsed", ctypes.c_size_t),
+            ("PeakJobMemoryUsed", ctypes.c_size_t),
+        ]
+
+    info = _ExtendedLimitInformation()
+    flags = _JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | _JOB_OBJECT_LIMIT_PRIORITY_CLASS
+    if memory_mb is not None and memory_mb > 0:
+        flags |= _JOB_OBJECT_LIMIT_PROCESS_MEMORY
+        info.ProcessMemoryLimit = memory_mb * 1024 * 1024
+    info.BasicLimitInformation.LimitFlags = flags
+    info.BasicLimitInformation.PriorityClass = _BELOW_NORMAL_PRIORITY_CLASS
+    return info
+
+
+def _apply_windows_resource_limits(memory_mb: int | None) -> bool:
+    """Put this process in its own Job Object carrying the memory cap + below-normal priority.
+
+    Best-effort like the POSIX path: returns False (and applies nothing) when
+    any Win32 call fails. Pool workers started later inherit the job, and
+    nested jobs (Windows 8+) mean this also works when the hook launcher's
+    CREATE_BREAKAWAY_FROM_JOB was denied.
+    """
+    global _WINDOWS_JOB_HANDLE
+    try:
+        import ctypes
+
+        kernel32 = ctypes.windll.kernel32
+        kernel32.CreateJobObjectW.restype = ctypes.c_void_p
+        kernel32.CreateJobObjectW.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p]
+        # GetCurrentProcess() default-restype int would truncate the (HANDLE)-1 pseudo-handle.
+        kernel32.GetCurrentProcess.restype = ctypes.c_void_p
+        kernel32.SetInformationJobObject.argtypes = [ctypes.c_void_p, ctypes.c_uint32, ctypes.c_void_p, ctypes.c_size_t]
+        kernel32.AssignProcessToJobObject.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+        kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+        handle = kernel32.CreateJobObjectW(None, None)
+        if not handle:
+            return False
+        handle = ctypes.c_void_p(handle)
+        info = _windows_extended_limit_info(memory_mb)
+        if not kernel32.SetInformationJobObject(
+                handle, _JOB_OBJECT_EXTENDED_LIMIT_INFORMATION, ctypes.byref(info), ctypes.sizeof(info)):
+            kernel32.CloseHandle(handle)
+            return False
+        if not kernel32.AssignProcessToJobObject(handle, kernel32.GetCurrentProcess()):
+            kernel32.CloseHandle(handle)
+            return False
+        _WINDOWS_JOB_HANDLE = handle
+        return True
+    except Exception:
+        return False
+
+
 def _apply_resource_limits() -> None:
     """Best-effort nice + memory cap. Called from inline hook scripts.
 
     GRAPHIFY_REBUILD_MEMORY_LIMIT_MB caps RSS-ish memory. Uses RLIMIT_DATA on
     macOS (RLIMIT_AS is unreliable under Apple's libmalloc) and RLIMIT_AS on
-    Linux. Silently skips if the platform doesn't support it.
+    Linux. On Windows — where neither `resource` nor `os.nice` exists — the
+    same cap and a below-normal priority class are applied through a Job
+    Object (#6155). Silently skips if the platform doesn't support it.
     """
+    mb_text = os.environ.get("GRAPHIFY_REBUILD_MEMORY_LIMIT_MB", "").strip()
+    try:
+        memory_mb = int(mb_text) if mb_text else None
+    except ValueError:
+        # A malformed value must not silently drop the cap the user asked for.
+        logger.warning(
+            "GRAPHIFY_REBUILD_MEMORY_LIMIT_MB=%r is not an integer number of MB; applying no memory cap",
+            mb_text,
+        )
+        memory_mb = None
+    if sys.platform == "win32":
+        _apply_windows_resource_limits(memory_mb)
+        return
     try:
         os.nice(10)
     except (OSError, AttributeError):
         pass
-    mb = os.environ.get("GRAPHIFY_REBUILD_MEMORY_LIMIT_MB", "").strip()
-    if not mb:
+    if memory_mb is None:
         return
-    try:
-        limit = int(mb) * 1024 * 1024
-    except ValueError:
-        return
+    limit = memory_mb * 1024 * 1024
     try:
         import resource
         which = resource.RLIMIT_DATA if sys.platform == "darwin" else resource.RLIMIT_AS
