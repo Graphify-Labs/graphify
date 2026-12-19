@@ -3791,7 +3791,7 @@ def _rebuild_code_inner(
                     # label: callability protects indirect calls (#2438), and
                     # Rust impl identity connects alpha-renamed generic blocks.
                     for marker in (
-                        "_callable", "_callable_class", "_elixir_module", "_cpp_qualified",
+                        "_callable", "_callable_class", "_elixir_module", "_kotlin_class", "_cpp_qualified",
                         "_cpp_class_kind", "_cpp_fields", "_cpp_reconcile_files",
                         "_cpp_member_records", "_cpp_lookup", "_cpp_field_positions",
                         "_cpp_type_bindings", "_cpp_include_positions", "_cpp_include_paths",
