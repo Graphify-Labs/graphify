@@ -798,9 +798,11 @@ def to_html(
     # canonicalizes endpoint order, which would otherwise flip the arrow
     # for `calls` and `rationale_for` in the rendered graph (#563).
     vis_edges = []
+    file_view = G.graph.get("granularity") == "file"
     for u, v, data in G.edges(data=True):
         confidence = data.get("confidence") or "EXTRACTED"
         relation = data.get("relation") or ""
+        label = f"{relation} ({data['weight']})" if file_view and data.get("weight", 1) > 1 else relation
         raw_src = data.get("_src")
         raw_tgt = data.get("_tgt")
         true_src = u if raw_src is None or raw_src == "" else raw_src
@@ -808,8 +810,8 @@ def to_html(
         vis_edges.append({
             "from": true_src,
             "to": true_tgt,
-            "label": relation,
-            "title": sanitize_label(f"{relation} [{confidence}]"),
+            "label": label,
+            "title": sanitize_label(f"{label} [{confidence}]"),
             "dashes": confidence != "EXTRACTED",
             "width": 2 if confidence == "EXTRACTED" else 1,
             "color": {"opacity": 0.7 if confidence == "EXTRACTED" else 0.35},
