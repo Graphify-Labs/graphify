@@ -1001,18 +1001,34 @@ def extract_go(path: Path) -> dict:
                         member_receiver_type = scope_types.get(receiver_name)
                         if receiver_name not in scope_types and receiver_name in local_type_names:
                             member_receiver_type = receiver_name
+                    elif operand is not None and operand.type == "composite_literal":
+                        type_name = _go_single_type_name(
+                            operand.child_by_field_name("type"), source
+                        )
+                        if type_name:
+                            member_receiver = type_name
+                            member_receiver_type = type_name
                     elif operand is not None and operand.type == "parenthesized_expression":
                         expression = operand
                         while (expression.type == "parenthesized_expression"
                                and expression.named_children):
                             expression = expression.named_children[0]
-                        if (expression.type == "unary_expression"
-                                and _read_text(expression, source).startswith("*")):
-                            expression = expression.child_by_field_name("operand")
-                            name = _read_text(expression, source) if expression is not None else ""
-                            if name in local_type_names and name not in scope_types:
-                                member_receiver = name
-                                member_receiver_type = name
+                        if expression.type == "unary_expression":
+                            op_text = _read_text(expression, source)
+                            inner_op = expression.child_by_field_name("operand")
+                            if op_text.startswith("*"):
+                                name = _read_text(inner_op, source) if inner_op is not None else ""
+                                if name in local_type_names and name not in scope_types:
+                                    member_receiver = name
+                                    member_receiver_type = name
+                            elif (op_text.startswith("&") and inner_op is not None
+                                  and inner_op.type == "composite_literal"):
+                                type_name = _go_single_type_name(
+                                    inner_op.child_by_field_name("type"), source
+                                )
+                                if type_name:
+                                    member_receiver = type_name
+                                    member_receiver_type = type_name
                     elif operand is not None and operand.type == "selector_expression":
                         # `s.logger.Log()` names the receiver by the field only when `s` is
                         # this method's own receiver; any other head could be a package or
