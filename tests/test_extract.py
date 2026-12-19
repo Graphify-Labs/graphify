@@ -4080,6 +4080,51 @@ def test_extract_sas_duplicate_macro_defs_dedup_edges(tmp_path):
     assert len(defines) == 1
 
 
+def test_extract_sas_macro_call_inside_macro_uses_calling_macro_as_source(tmp_path):
+    # A call to %inner from inside %outer's body must link outer -> inner, not file -> inner.
+    f = tmp_path / "nested_calls.sas"
+    f.write_text(
+        "%macro inner();\n"
+        "  %put inside;\n"
+        "%mend inner;\n"
+        "%macro outer();\n"
+        "  %inner();\n"
+        "%mend outer;\n"
+    )
+    result = extract_sas(f)
+    nodes_by_label = {n["label"]: n["id"] for n in result["nodes"]}
+    calls = [(e["source"], e["target"]) for e in result["edges"] if e["relation"] == "calls"]
+    assert calls == [(nodes_by_label["%outer"], nodes_by_label["%inner"])]
+
+
+def test_extract_sas_case_variant_macro_defs_record_all_spellings_and_lines(tmp_path):
+    # Case-insensitive redefinitions share one node while preserving every spelling and line.
+    f = tmp_path / "case_redef.sas"
+    f.write_text(
+        "%macro Clean();\n"
+        "  %put first;\n"
+        "%mend Clean;\n"
+        "%macro clean();\n"
+        "  %put second;\n"
+        "%mend clean;\n"
+        "%CLEAN();\n"
+    )
+    result = extract_sas(f)
+    macro_nodes = [n for n in result["nodes"] if n["label"] == "%Clean"]
+    assert len(macro_nodes) == 1
+    node = macro_nodes[0]
+    assert node["source_location"] == "L1"
+    assert node["aliases"] == ["%clean"]
+    assert node["source_locations"] == ["L1", "L4"]
+    assert node["definitions"] == [
+        {"label": "%Clean", "source_location": "L1"},
+        {"label": "%clean", "source_location": "L4"},
+    ]
+    calls = [e for e in result["edges"] if e["relation"] == "calls"]
+    assert len(calls) == 1
+    assert calls[0]["target"] == node["id"]
+
+
 def test_extract_sas_same_line_steps_stay_distinct(tmp_path):
     # Two data steps packed on one line must not collapse into one node.
     f = tmp_path / "oneline.sas"

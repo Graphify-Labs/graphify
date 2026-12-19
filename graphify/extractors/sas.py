@@ -20,20 +20,24 @@ class _SasGraphBuilder:
         self.file_nid = _make_id(self.str_path)
         self.nodes: list[dict] = []
         self.edges: list[dict] = []
-        self._seen_ids: set[str] = set()
+        self._nodes_by_id: dict[str, dict] = {}
         self._seen_edges: set[tuple[str, str, str]] = set()
         self.add_node(self.file_nid, path.name, 1)
 
-    def add_node(self, nid: str, label: str, line: int) -> None:
-        if nid not in self._seen_ids:
-            self._seen_ids.add(nid)
-            self.nodes.append({
+    def add_node(self, nid: str, label: str, line: int) -> dict:
+        existing = self._nodes_by_id.get(nid)
+        if existing is None:
+            node = {
                 "id": nid,
                 "label": label,
                 "file_type": "code",
                 "source_file": self.str_path,
                 "source_location": f"L{line}",
-            })
+            }
+            self._nodes_by_id[nid] = node
+            self.nodes.append(node)
+            return node
+        return existing
 
     def add_edge(
         self,
@@ -61,10 +65,29 @@ class _SasGraphBuilder:
         self.edges.append(edge)
 
     def add_macro(self, nid: str, name: str, line: int) -> None:
-        self.add_node(nid, f"%{name}", line)
+        label = f"%{name}"
+        location = f"L{line}"
+        existing = self._nodes_by_id.get(nid)
+        if existing is None:
+            self.add_node(nid, label, line)
+        else:
+            definitions = existing.setdefault(
+                "definitions",
+                [{"label": existing["label"], "source_location": existing["source_location"]}],
+            )
+            entry = {"label": label, "source_location": location}
+            if entry not in definitions:
+                definitions.append(entry)
+            locations = existing.setdefault("source_locations", [existing["source_location"]])
+            if location not in locations:
+                locations.append(location)
+            if label != existing["label"]:
+                aliases = existing.setdefault("aliases", [])
+                if label not in aliases:
+                    aliases.append(label)
         self.add_edge(self.file_nid, nid, "defines", line, context="macro")
 
-    def add_step(self, kind: str, label: str, node: Any) -> None:
+    def add_step(self, kind: str, label: str, node: Any) -> str:
         # Row/column stays stable across LF and CRLF checkouts while keeping
         # same-line steps distinct, like the C# scope IDs in the engine.
         row, column = node.start_point
@@ -72,6 +95,7 @@ class _SasGraphBuilder:
         nid = _make_id(self.stem, kind, f"{row}:{column}")
         self.add_node(nid, label, line)
         self.add_edge(self.file_nid, nid, "defines", line, context=f"{kind}_step")
+        return nid
 
 
 def _child_text(node: Any, source: bytes, child_types: tuple[str, ...]) -> str | None:
@@ -121,7 +145,8 @@ def _collect_macro_defs(root: Any, source: bytes, stem: str) -> dict[str, str]:
         if node.type == "macro_definition":
             name = _child_text(node, source, ("macro_name",))
             if name:
-                macro_defs[name.casefold()] = _make_id(stem, name)
+                folded = name.casefold()
+                macro_defs.setdefault(folded, _make_id(stem, folded))
     return macro_defs
 
 
@@ -130,8 +155,10 @@ def _emit_macro_calls(
     source: bytes,
     macro_defs: dict[str, str],
     builder: _SasGraphBuilder,
+    caller_nid: str | None = None,
 ) -> None:
     """Emit calls edges for macro call statements anywhere in the subtree."""
+    source_nid = caller_nid or builder.file_nid
     stack = [node]
     while stack:
         current = stack.pop()
@@ -140,7 +167,7 @@ def _emit_macro_calls(
             nid = macro_defs.get(name.casefold()) if name else None
             if nid:
                 builder.add_edge(
-                    builder.file_nid,
+                    source_nid,
                     nid,
                     "calls",
                     current.start_point.row + 1,
@@ -155,15 +182,17 @@ def _visit_top_level_node(
     macro_defs: dict[str, str],
     builder: _SasGraphBuilder,
 ) -> None:
+    caller_nid: str | None = None
     if node.type == "macro_definition":
         name = _child_text(node, source, ("macro_name",))
         if not name:
             return
-        builder.add_macro(macro_defs[name.casefold()], name, node.start_point.row + 1)
+        caller_nid = macro_defs[name.casefold()]
+        builder.add_macro(caller_nid, name, node.start_point.row + 1)
     elif node.type in ("data_step", "proc_step"):
         kind = "data" if node.type == "data_step" else "proc"
-        builder.add_step(kind, _step_label(node, source, kind), node)
-    _emit_macro_calls(node, source, macro_defs, builder)
+        caller_nid = builder.add_step(kind, _step_label(node, source, kind), node)
+    _emit_macro_calls(node, source, macro_defs, builder, caller_nid=caller_nid)
 
 
 def _collect_sas_graph(root: Any, source: bytes, path: Path) -> dict:

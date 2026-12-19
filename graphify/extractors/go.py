@@ -341,24 +341,32 @@ def _go_receiver_type_tables(
     return all_table, package_table
 
 
-def _go_struct_field_types(root, source: bytes) -> dict[str, dict[str, str]]:
-    """``struct name -> {field name -> TypeName}`` for every struct this file declares.
+def _go_struct_field_types(
+    root, source: bytes,
+) -> tuple[dict[str, dict[str, str]], dict[str, list[str]]]:
+    """``struct name -> {field name -> TypeName}`` for every struct this file declares,
+    and ``struct name -> [field name]`` for every field whatever its type.
 
-    Only a named field whose type `_go_single_type_name` accepts is kept, the same rule
+    Only a named field whose type `_go_single_type_name` accepts is typed, the same rule
     the flat receiver table applies. Unlike that table it stays keyed by the struct, so a
-    method in another file of the package can read the fields of its own receiver.
+    method in another file of the package can read the fields of its own receiver. The
+    untyped name list exists because any field (`Log func(string)`) hides a method of
+    the same name promoted from an embedded type. An embedded type is a field too, under
+    its bare type name: `*pkg.Log` declares the field `Log`.
     """
     fields_by_struct: dict[str, dict[str, str]] = {}
+    names_by_struct: dict[str, list[str]] = {}
     stack = [root]
     while stack:
         n = stack.pop()
-        if n.type in ("function_declaration", "method_declaration"):
+        if n.type in ("function_declaration", "method_declaration", "func_literal"):
             continue
         if n.type == "type_spec":
             name_node = n.child_by_field_name("name")
             body = n.child_by_field_name("type")
             if name_node is not None and body is not None and body.type == "struct_type":
                 fields: dict[str, str] = {}
+                names: set[str] = set()
                 for fdl in body.children:
                     if fdl.type != "field_declaration_list":
                         continue
@@ -366,14 +374,23 @@ def _go_struct_field_types(root, source: bytes) -> dict[str, dict[str, str]]:
                         if field.type != "field_declaration":
                             continue
                         type_name = _go_single_type_name(field.child_by_field_name("type"), source)
-                        for c in field.children if type_name else ():
-                            if c.type == "field_identifier":
-                                fields.setdefault(_read_text(c, source), type_name)
+                        named = [_read_text(c, source) for c in field.children
+                                 if c.type == "field_identifier"]
+                        names.update(named)
+                        if type_name:
+                            for name in named:
+                                fields.setdefault(name, type_name)
+                        embedded = None if named else field.child_by_field_name("type")
+                        if embedded is not None:
+                            bare = _read_text(embedded, source).partition("[")[0]
+                            names.add(bare.rpartition(".")[2].strip("* \t"))
                 if fields:
                     fields_by_struct[_read_text(name_node, source)] = fields
+                if names:
+                    names_by_struct[_read_text(name_node, source)] = sorted(names)
             continue
         stack.extend(n.children)
-    return fields_by_struct
+    return fields_by_struct, names_by_struct
 
 
 def extract_go(path: Path) -> dict:
@@ -904,7 +921,8 @@ def extract_go(path: Path) -> dict:
     # A `pkg.T` field is stored as `<import path>.T`: the method file reading it may not
     # import `pkg` at all, so the qualifier is settled by this file's imports.
     struct_fields: dict[str, dict[str, str]] = {}
-    for name, fields in _go_struct_field_types(root, source).items():
+    field_types, field_names = _go_struct_field_types(root, source)
+    for name, fields in field_types.items():
         typed: dict[str, str] = {}
         for field, type_name in fields.items():
             alias, dot, bare = type_name.partition(".")
@@ -917,6 +935,13 @@ def extract_go(path: Path) -> dict:
     if struct_fields:
         file_node = next(n for n in nodes if n["id"] == file_nid)
         file_node["_go_fields"] = dict(sorted(struct_fields.items()))
+    # Every field, typed or not, on the struct's own node (which graph.json
+    # keeps, so an incremental rebuild gets it back): a field hides a method of the
+    # same name that an embedded type would otherwise promote.
+    names_by_nid = {type_symbol_nid(name): names for name, names in field_names.items()}
+    for n in nodes:
+        if n["id"] in names_by_nid:
+            n["_go_field_names"] = names_by_nid[n["id"]]
 
     type_table, package_types = _go_receiver_type_tables(root, source)
     local_type_names = {n["label"] for n in nodes if n["id"] in callable_class_nids}
