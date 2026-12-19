@@ -105,6 +105,47 @@ def test_removed_heading_is_refused(doc: Path) -> None:
     assert section is None and "graphify update" in reason
 
 
+COMMENTED_OUT = """\
+# Guide
+
+## Install
+
+Run the installer.
+
+<!--
+## Old manual steps
+These are obsolete.
+-->
+
+More install notes that belong to Install.
+
+## Usage
+
+Use it.
+"""
+
+
+def test_heading_inside_html_comment_is_neither_a_node_nor_a_section_boundary(tmp_path: Path) -> None:
+    p = tmp_path / "guide.md"
+    p.write_text(COMMENTED_OUT, encoding="utf-8")
+    headings = [n for n in extract_markdown(p)["nodes"] if n.get("node_kind") == "heading"]
+    assert [n["label"] for n in headings] == ["Guide", "Install", "Usage"]
+
+    install = {**next(n for n in headings if n["label"] == "Install"), "source_file": p.name}
+    section, reason = read_section(install, tmp_path)
+    assert section is not None, reason
+    # The comment is body text of Install, not the end of it.
+    assert "Old manual steps" in section.text
+    assert "More install notes that belong to Install." in section.text
+
+
+def test_html_comment_marker_in_fenced_code_does_not_hide_later_headings(tmp_path: Path) -> None:
+    p = tmp_path / "d.md"
+    p.write_text("# A\n```\n<!--\n```\n# B\n", encoding="utf-8")
+    headings = [n["label"] for n in extract_markdown(p)["nodes"] if n.get("node_kind") == "heading"]
+    assert headings == ["A", "B"]
+
+
 def test_truncates_at_max_chars(doc: Path) -> None:
     s = _read(doc, "Payments", max_chars=10)
     assert s.truncated and len(s.text) == 10
