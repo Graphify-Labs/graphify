@@ -2,6 +2,7 @@
 from __future__ import annotations
 import contextlib
 import errno
+import inspect
 import json
 import logging
 import os
@@ -21,11 +22,13 @@ from graphify.paths import (
     is_absolute_any_platform,
     os_replace_with_fallback,
     write_text_atomic,
+    resolve_cached,
 )
 
 logger = logging.getLogger(__name__)
 _PENDING_FILENAME = ".pending_changes"
 _PENDING_FULL_FILENAME = ".pending_full"
+_PENDING_INCREMENTAL_FILENAME = ".pending_incremental"
 _PENDING_DRAIN_MAX_PASSES = 20
 
 
@@ -89,6 +92,10 @@ def _queue_pending_full(out_dir: Path) -> None:
     Full requests (watcher, post-checkout hook) have no path list to append to
     ``.pending_changes``, so they leave a marker file instead. The lock-holder
     consumes it and runs one more full pass before releasing (#4274).
+
+    A derived incremental request has no path list either, but it needs a pass of
+    its own kind rather than a full one; that is
+    :func:`_queue_pending_incremental`.
     """
     out_dir.mkdir(parents=True, exist_ok=True)
     (out_dir / _PENDING_FULL_FILENAME).touch()
@@ -98,6 +105,29 @@ def _drain_pending_full(out_dir: Path) -> bool:
     """Consume the full-rebuild marker. Returns True if one was queued."""
     try:
         (out_dir / _PENDING_FULL_FILENAME).unlink()
+    except FileNotFoundError:
+        return False
+    return True
+
+
+def _queue_pending_incremental(out_dir: Path) -> None:
+    """Record that an incremental rebuild was requested but could not run.
+
+    An incremental request names no paths: it derives its change set from the
+    manifest *inside* the lock (#4740). So it cannot append to
+    ``.pending_changes``, and ``.pending_full`` would be a lie — the drain runs
+    after the lock the caller then wins, so a full marker would upgrade that
+    caller's own pass to a full rebuild. This third marker says the one thing the
+    other two cannot: run an incremental pass.
+    """
+    out_dir.mkdir(parents=True, exist_ok=True)
+    (out_dir / _PENDING_INCREMENTAL_FILENAME).touch()
+
+
+def _drain_pending_incremental(out_dir: Path) -> bool:
+    """Consume the incremental-rebuild marker. Returns True if one was queued."""
+    try:
+        (out_dir / _PENDING_INCREMENTAL_FILENAME).unlink()
     except FileNotFoundError:
         return False
     return True
@@ -209,6 +239,712 @@ def _merge_changed_paths(*sources: "list[Path] | None") -> list[Path]:
             out.append(p)
     return out
 
+
+def _salted_stub_holders(
+    stored_nodes: list[dict],
+    stored_edges: list[dict],
+    identity: "Callable[[str], str | None]",
+    root: Path,
+) -> "dict[str, set[str]]":
+    """Bare id -> the files that hold a path-salted sourceless stub of it.
+
+    A type no file defines (Swift ``Int``, Scala ``String``) is a sourceless
+    stub. When two files of one batch reference it, extract() salts a copy per
+    file: ``a_swift_int``, ``b_swift_int``. The stored stub has no
+    ``source_file`` (and its ``origin_file`` hint is not persisted), so its
+    owner is read from its edges: a salted copy is referenced from one file
+    only, its id starts with that file's ``make_id(<path>)`` prefix, and the
+    rest of the id is the id of its label. The label check keeps out a bare
+    stub whose own name merely starts like the path (a type ``A_Swift_Int``
+    in ``A.swift``). Anything else is not a salted stub and is left out.
+    """
+    from graphify.ids import make_id
+
+    stubs = {
+        node["id"]: node.get("label") for node in stored_nodes
+        if isinstance(node.get("id"), str) and node["id"] and not node.get("source_file")
+    }
+    if not stubs:
+        return {}
+    referrers: dict[str, set[str]] = {}
+    for edge in stored_edges:
+        source_file = edge.get("source_file")
+        if not isinstance(source_file, str) or not source_file:
+            continue
+        for end in (edge.get("target"), edge.get("source")):
+            if isinstance(end, str) and end in stubs:
+                referrers.setdefault(end, set()).add(source_file)
+
+    owners: dict[str, "tuple[str, str] | None"] = {}
+    holders: dict[str, set[str]] = {}
+    for nid, files in referrers.items():
+        if len(files) != 1:
+            continue
+        raw = next(iter(files))
+        if raw not in owners:
+            owner = None
+            source = identity(raw)
+            if source:
+                try:
+                    rel = Path(os.path.abspath(source)).relative_to(root)
+                except ValueError:
+                    rel = None
+                if rel is not None:
+                    owner = (source, make_id(rel.as_posix()) + "_")
+            owners[raw] = owner
+        owner = owners[raw]
+        if owner is None:
+            continue
+        source, prefix = owner
+        if not nid.startswith(prefix) or len(nid) == len(prefix):
+            continue
+        bare = nid[len(prefix):]
+        label = stubs[nid]
+        if isinstance(label, str) and make_id(label) == bare:
+            holders.setdefault(bare, set()).add(source)
+    return holders
+
+
+def _context_salted_stub_ids(
+    stored_nodes: list[dict],
+    stored_edges: list[dict],
+    identity: "Callable[[str], str | None]",
+    root: Path,
+    live: "set[str | None]",
+) -> "set[str]":
+    """Bare stub ids a live file outside this run's batch already holds salted.
+
+    A re-extracted file that references the same type must salt its copy too,
+    as a full build would: the collision is with a file the batch does not
+    contain. ``live`` holds the identities of the unchanged, still-scanned files.
+    """
+    holders = _salted_stub_holders(stored_nodes, stored_edges, identity, root)
+    return {bare for bare, files in holders.items() if files & live}
+
+
+def _id_collision_partners(
+    targets: list[Path],
+    deleted: "set[str]",
+    code_files: list[Path],
+    stored_nodes: list[dict],
+    identity: "Callable[[str], str | None]",
+    root: Path,
+    exclude: "set[Path]",
+    stored_edges: "list[dict] | None" = None,
+) -> list[Path]:
+    """Corpus files that must be re-extracted together with ``targets``.
+
+    extract() salts a node id two files both produce (``sample.go`` and
+    ``sample.java`` both yield ``sample_dataprocessor``; two XAML files both
+    yield ``binding_username``) into ``make_id(<path>, <id>)``, but only when
+    the colliding files are extracted in the same batch. An incremental run
+    that re-extracted one of them alone gave it the bare id a full build never
+    uses, and deleting one left the others on salted ids, so the graph drifted
+    from a full build of the same tree.
+
+    Partners are found two ways: files with the same file-node id as a target
+    (catches a newly added sibling), and files holding a salted node whose bare
+    id a target's or deleted file's salted node also carries. The second is
+    repeated until no new file joins, because a partner can collide with yet
+    another file on a different id.
+
+    A salted sourceless stub (``stored_edges`` given) needs no such partner
+    while another unchanged file holds it: extract() is told the id is taken
+    (``_context_salted_stub_ids``). Only the last other holder is joined, when a
+    target or deleted file shared the stub with exactly one unchanged file:
+    that file returns to the bare id if it ends up the only one referencing it.
+    """
+    from graphify.extract import _file_node_id
+    from graphify.ids import make_id
+
+    # The corpus scan and the stored sources ask for the same paths, and
+    # pathlib's relative_to walks every parent of root, so each is resolved once.
+    rels: dict[str, Path | None] = {}
+
+    def _rel(path: str | Path) -> "Path | None":
+        key = os.fspath(path)
+        if key not in rels:
+            try:
+                rels[key] = Path(os.path.abspath(key)).relative_to(root)
+            except ValueError:
+                rels[key] = None
+        return rels[key]
+
+    corpus: dict[str, Path] = {}
+    for path in code_files:
+        absolute = Path(os.path.abspath(path))
+        if absolute not in exclude and absolute.is_file():
+            corpus[absolute.as_posix()] = absolute
+
+    # Salted nodes per stored source: (source identity, bare id). A source
+    # holds many nodes, so its salt prefix is derived once, not per node.
+    salted: list[tuple[str, str]] = []
+    prefixes: dict[str, str | None] = {}
+    for node in stored_nodes:
+        nid = node.get("id")
+        source = identity(node.get("source_file") or "")
+        if not isinstance(nid, str) or not source:
+            continue
+        if source not in prefixes:
+            rel = _rel(source)
+            prefixes[source] = None if rel is None else make_id(rel.as_posix()) + "_"
+        prefix = prefixes[source]
+        if prefix is not None and nid.startswith(prefix) and len(nid) > len(prefix):
+            salted.append((source, nid[len(prefix):]))
+
+    group = {Path(os.path.abspath(p)).as_posix() for p in targets} | set(deleted)
+    stems = {_file_node_id(r) for r in map(_rel, group) if r is not None}
+    for key in corpus:
+        rel = _rel(key)
+        if rel is not None and _file_node_id(rel) in stems:
+            group.add(key)
+
+    if stored_edges:
+        changed = set(group)
+        for bare, files in sorted(
+            _salted_stub_holders(stored_nodes, stored_edges, identity, root).items()
+        ):
+            if not files & changed:
+                continue
+            others = sorted(f for f in files - changed if f in corpus)
+            if len(others) == 1:
+                group.add(others[0])
+
+    while True:
+        bare = {raw for source, raw in salted if source in group}
+        joined = {source for source, raw in salted if raw in bare and source not in group}
+        if not joined:
+            break
+        group |= joined
+
+    have = {Path(os.path.abspath(p)).as_posix() for p in targets}
+    return [corpus[key] for key in sorted(group - have) if key in corpus]
+
+
+# ``includes`` covers template composition (EJS ``include()``, Blade ``@include``):
+# a full build gives an include of a deleted partial a stub node, like an import.
+_IMPORT_EDGE_RELATIONS = frozenset({"imports", "imports_from", "re_exports", "includes"})
+
+
+def _deleted_import_partners(
+    targets: list[Path],
+    deleted: "set[str]",
+    code_files: list[Path],
+    stored_nodes: list[dict],
+    stored_edges: list[dict],
+    identity: "Callable[[str], str | None]",
+    exclude: "set[Path]",
+) -> list[Path]:
+    """Unchanged live files that import or re-export a deleted file.
+
+    When a target module is deleted, an unchanged importer still holds edges to
+    that file's pruned nodes, so incremental merge drops the dangling edge while
+    a full build re-extracts the importer and emits an unresolved placeholder
+    node and edge. Re-extracting affected importers (including transitively
+    through barrel re-exports) keeps incremental output aligned with a full
+    build.
+    """
+    if not deleted:
+        return []
+
+    corpus: dict[str, Path] = {}
+    for path in code_files:
+        absolute = Path(os.path.abspath(path))
+        if absolute in exclude or not absolute.is_file():
+            continue
+        key = identity(str(absolute))
+        if key:
+            corpus[key] = absolute
+
+    node_source: dict[str, str] = {}
+    for node in stored_nodes:
+        nid = node.get("id")
+        sf = node.get("source_file")
+        if isinstance(nid, str) and sf:
+            key = identity(str(sf))
+            if key:
+                node_source[nid] = key
+
+    affected = set(deleted)
+    while True:
+        added: set[str] = set()
+        for edge in stored_edges:
+            if edge.get("relation") not in _IMPORT_EDGE_RELATIONS:
+                continue
+            edge_file = identity(str(edge.get("source_file") or ""))
+            if not edge_file or edge_file not in corpus or edge_file in affected:
+                continue
+            src_file = node_source.get(str(edge.get("source") or ""))
+            tgt_file = node_source.get(str(edge.get("target") or ""))
+            if src_file in affected or tgt_file in affected:
+                added.add(edge_file)
+        if not added:
+            break
+        affected |= added
+
+    have = {key for p in targets if (key := identity(str(p)))}
+    return [corpus[key] for key in sorted(affected - deleted - have) if key in corpus]
+
+
+# A file with one of these stems is imported by its directory (`./lib` for
+# `lib/index.ts`, `pkg.mod` for `pkg/mod/__init__.py`, `mod m` for `m/mod.rs`).
+_DIRECTORY_MODULE_STEMS = frozenset({"index", "__init__", "mod"})
+_TS_DECLARATION_SUFFIXES = frozenset({".ts", ".mts", ".cts"})
+
+
+def _added_import_partners(
+    targets: list[Path],
+    code_files: list[Path],
+    stored_nodes: list[dict],
+    stored_edges: list[dict],
+    identity: "Callable[[str], str | None]",
+    exclude: "set[Path]",
+) -> list[Path]:
+    """Unchanged files waiting on an unresolved import that an added file may satisfy.
+
+    An importer extracted before the file it imports existed holds an
+    unresolved-import placeholder (``a``, ``ref_m``, ``pkg_sub_a``,
+    ``go_pkg_ex_p``) and none of the import/call edges a full build draws into
+    the file once it exists. Only re-extracting the importer re-resolves it.
+
+    A placeholder names the import, so its id ends with the module the import
+    resolves to: the added file's stem, or its directory for a directory module
+    (an ``index`` / ``__init__`` / ``mod`` file, or any Go file, since Go
+    imports a package directory). Only placeholders whose id ends with one of
+    those names, as whole ``_``-separated tokens, are followed; a directory
+    name elsewhere in an id (``src``, ``lib``) matches nothing. Placeholders do
+    not say whether they stand for an external package or a missing project
+    file, so a same-named package can still widen the run: that only costs a
+    re-extraction, never a wrong edge.
+
+    A Rust `use crate::m::f;` placeholders on the ITEM it binds (`f`, the name
+    later calls in the file reference), not the module (`m`), so an added
+    `m.rs` never satisfies the id check above (#5725). Such an edge carries
+    its own path segments in `_rust_use_module_path` regardless of what its
+    target id is; an edge whose segments name an added file's module, between
+    the path's root and its final (item) segment, widens the run the same way.
+    """
+    from graphify.build import _is_ast_tier
+    from graphify.ids import make_id
+
+    corpus: dict[str, Path] = {}
+    for path in code_files:
+        absolute = Path(os.path.abspath(path))
+        if absolute in exclude or not absolute.is_file():
+            continue
+        key = identity(str(absolute))
+        if key:
+            corpus[key] = absolute
+
+    stored_sources: set[str] = set()
+    placeholders: set[str] = set()
+    for node in stored_nodes:
+        nid = node.get("id")
+        if not isinstance(nid, str) or not nid:
+            continue
+        source = identity(str(node.get("source_file"))) if node.get("source_file") else None
+        if source:
+            stored_sources.add(source)
+        else:
+            placeholders.add(nid)
+
+    have = {key for p in targets if (key := identity(str(p)))}
+    names: set[str] = set()
+    for key in have - stored_sources:
+        path = Path(key)
+        stem = path.stem
+        # `./api` resolves to `api.d.ts` too: its module name is `api`, not `api.d`.
+        if path.suffix.lower() in _TS_DECLARATION_SUFFIXES and stem.lower().endswith(".d"):
+            stem = stem[:-2]
+        directory = path.suffix.lower() == ".go" or stem in _DIRECTORY_MODULE_STEMS
+        for part in ((stem, path.parent.name) if directory else (stem,)):
+            name = make_id(part)
+            if name:
+                names.add(name)
+    if not names:
+        return []
+    waiting = {
+        nid for nid in placeholders
+        if any(nid == name or nid.endswith(f"_{name}") for name in names)
+    }
+
+    partners: set[str] = set()
+    for edge in stored_edges:
+        if not _is_ast_tier(edge):
+            continue
+        target = edge.get("target")
+        hit = target in waiting
+        if not hit and target in placeholders:
+            path_info = edge.get("_rust_use_module_path")
+            segments = path_info.get("segments") if isinstance(path_info, dict) else None
+            if isinstance(segments, list) and len(segments) > 2:
+                hit = any(
+                    make_id(str(segment)) in names for segment in segments[1:-1]
+                )
+        if not hit:
+            continue
+        owner = identity(str(edge.get("source_file"))) if edge.get("source_file") else None
+        if owner and owner not in have and owner in corpus:
+            partners.add(owner)
+    return [corpus[key] for key in sorted(partners)]
+
+
+_BARREL_IMPORT_RELATIONS = frozenset({"imports", "imports_from", "re_exports"})
+
+# `export * from`, `export * as ns from`, `export { a, b as c } from`,
+# `export type { T } from`, with whitespace or comments between the tokens.
+# Over-matching (e.g. inside a comment) only widens the re-extraction; it
+# never adds an edge.
+_JS_GAP = r"(?:\s|/\*[\s\S]*?\*/|//[^\n]*)*"
+_JS_REEXPORT_RE = re.compile(
+    rf"\bexport{_JS_GAP}(?:type\b{_JS_GAP})?"
+    rf"(?:\*{_JS_GAP}(?:as\b{_JS_GAP}[\w$]+{_JS_GAP})?|\{{[^}}]*\}}{_JS_GAP})"
+    rf"from{_JS_GAP}['\"]"
+)
+
+
+def _has_js_reexport(source: str) -> bool:
+    try:
+        text = Path(source).read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return False
+    return _JS_REEXPORT_RE.search(text) is not None
+
+
+def _js_barrel_importers(
+    targets: list[Path],
+    deleted: "set[str]",
+    code_files: list[Path],
+    stored_nodes: list[dict],
+    stored_edges: list[dict],
+    identity: "Callable[[str], str | None]",
+    exclude: "set[Path]",
+) -> list[Path]:
+    """Unchanged JS/TS files that resolved an import through a changed barrel.
+
+    ``app.ts`` importing ``x`` from ``./lib`` owns the ``imports``/``calls``
+    edges that land on the module ``lib/index.ts`` re-exports ``x`` from. When
+    the barrel is edited (``export * from './x'`` becomes ``'./z'``) or deleted,
+    those edges are still ``app.ts``'s, and only re-extracting ``app.ts``
+    re-resolves them; an update that re-extracted the barrel alone kept
+    EXTRACTED edges to ``lib/x.ts`` that a full build of the same tree never
+    has. A barrel is a target that had a ``re_exports`` edge in the stored
+    graph, or a changed target whose new source re-exports (a module that
+    becomes a barrel in this edit), and the walk continues through importers
+    that are barrels themselves (``api.ts`` re-exporting ``./lib``), since
+    their importers resolved through the whole chain.
+    """
+    from graphify.extractors.models import _JS_CACHE_BYPASS_SUFFIXES
+
+    # Asked once per stored edge, so answered once per source file.
+    js_sources: dict[str, bool] = {}
+
+    def _is_js(source: str) -> bool:
+        js = js_sources.get(source)
+        if js is None:
+            js = js_sources[source] = Path(source).suffix.lower() in _JS_CACHE_BYPASS_SUFFIXES
+        return js
+
+    corpus: dict[str, Path] = {}
+    for path in code_files:
+        absolute = Path(os.path.abspath(path))
+        if absolute not in exclude and absolute.is_file():
+            corpus[absolute.as_posix()] = absolute
+
+    node_source: dict[str, str] = {}
+    for node in stored_nodes:
+        nid = node.get("id")
+        source = identity(node.get("source_file") or "")
+        if isinstance(nid, str) and source:
+            node_source[nid] = source
+
+    barrels: set[str] = set()
+    importers: dict[str, set[str]] = {}
+    for edge in stored_edges:
+        owner = identity(edge.get("source_file") or "")
+        relation = edge.get("relation")
+        if not owner or not _is_js(owner) or relation not in _BARREL_IMPORT_RELATIONS:
+            continue
+        if relation == "re_exports":
+            barrels.add(owner)
+        target_id = edge.get("target")
+        target = node_source.get(target_id) if isinstance(target_id, str) else None
+        if target and target != owner and _is_js(target):
+            importers.setdefault(target, set()).add(owner)
+
+    have = {Path(os.path.abspath(p)).as_posix() for p in targets}
+    # A changed module that re-exports for the first time has no stored
+    # `re_exports` edge, but its importers resolved through what it used to
+    # define and must re-resolve too. Its new source is the only evidence.
+    for source in have - barrels:
+        if _is_js(source) and _has_js_reexport(source):
+            barrels.add(source)
+    pending = [source for source in (have | set(deleted)) if source in barrels]
+    seen = set(pending)
+    found: set[str] = set()
+    while pending:
+        barrel = pending.pop()
+        for importer in importers.get(barrel, ()):
+            if importer in seen:
+                continue
+            seen.add(importer)
+            found.add(importer)
+            if importer in barrels:
+                pending.append(importer)
+    return [corpus[key] for key in sorted(found - have) if key in corpus]
+
+
+def _js_module_keys(source: str) -> set[str]:
+    """Import paths a JS/TS file answers to, without the extension.
+
+    ``lib/m.ts`` answers ``./lib/m``; ``lib/index.ts`` also answers ``./lib``;
+    ``api.d.ts`` answers ``./api``.
+    """
+    path = Path(source)
+    stem = path.stem
+    if stem.lower().endswith(".d"):
+        stem = stem[:-2]
+    keys = {(path.parent / stem).as_posix()}
+    if stem == "index":
+        keys.add(path.parent.as_posix())
+    return keys
+
+
+def _js_shadowed_importers(
+    targets: list[Path],
+    code_files: list[Path],
+    stored_nodes: list[dict],
+    stored_edges: list[dict],
+    identity: "Callable[[str], str | None]",
+    exclude: "set[Path]",
+) -> list[Path]:
+    """Unchanged JS/TS files whose import an added file now resolves instead.
+
+    ``./index`` resolves to ``index.js`` until ``index.ts`` is added next to it,
+    and ``./lib`` to ``lib/index.ts`` until ``lib.ts`` is added, since a file
+    with a higher-precedence extension (and a file over a directory index)
+    wins. The importer is unchanged and kept its edges to the old target, so it
+    is re-extracted when an added JS/TS file answers to the same import path as
+    a file it imports. Matching on the path can over-select (an import spelled
+    with an explicit extension); that only costs a re-extraction.
+    """
+    from graphify.extractors.models import _JS_CACHE_BYPASS_SUFFIXES
+
+    def _is_js(source: str) -> bool:
+        return Path(source).suffix.lower() in _JS_CACHE_BYPASS_SUFFIXES
+
+    corpus: dict[str, Path] = {}
+    for path in code_files:
+        absolute = Path(os.path.abspath(path))
+        if absolute in exclude or not absolute.is_file():
+            continue
+        key = identity(str(absolute))
+        if key:
+            corpus[key] = absolute
+
+    node_source: dict[str, str] = {}
+    for node in stored_nodes:
+        nid = node.get("id")
+        source = identity(str(node.get("source_file"))) if node.get("source_file") else None
+        if isinstance(nid, str) and source:
+            node_source[nid] = source
+    stored_sources = set(node_source.values())
+
+    have = {key for p in targets if (key := identity(str(p)))}
+    added_keys: set[str] = set()
+    for source in have - stored_sources:
+        if _is_js(source):
+            added_keys |= _js_module_keys(source)
+    if not added_keys:
+        return []
+
+    partners: set[str] = set()
+    for edge in stored_edges:
+        if edge.get("relation") not in _BARREL_IMPORT_RELATIONS:
+            continue
+        owner = identity(str(edge.get("source_file"))) if edge.get("source_file") else None
+        if not owner or owner in have or owner not in corpus or not _is_js(owner):
+            continue
+        target_id = edge.get("target")
+        target = node_source.get(target_id) if isinstance(target_id, str) else None
+        if target and target != owner and _is_js(target) and _js_module_keys(target) & added_keys:
+            partners.add(owner)
+    return [corpus[key] for key in sorted(partners)]
+
+
+_PY_SHADOW_SUFFIXES = frozenset({".py", ".pyi"})
+_PY_IMPORT_STMT_RE = re.compile(r"(?:^|\n)\s*(?:from\b|import\b)")
+
+
+def _has_py_import(source: str) -> bool:
+    try:
+        text = Path(source).read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return False
+    return _PY_IMPORT_STMT_RE.search(text) is not None
+
+
+def _py_shadowed_targets(source: str) -> tuple[set[str], set[str]]:
+    """Existing Python files whose importers may re-resolve when ``source`` is added.
+
+    Returns ``(shadowed_targets, enclosing_inits)`` as POSIX paths in the same
+    coordinate space as ``source``:
+    - ``pkg/mod.py`` (or ``.pyi``): importers of ``pkg/__init__.py``/``.pyi``
+      (``from pkg import mod``, ``from . import mod``) and any sibling ``.py``/``.pyi``.
+    - ``pkg/sub/__init__.py`` (or ``.pyi``): importers of parent
+      ``pkg/__init__.py``/``.pyi`` (``from pkg import sub``), sibling module
+      ``pkg/sub.py``/``.pyi`` shadowed by the new package, and sibling ``__init__.py``/``.pyi``.
+    ``enclosing_inits`` are also checked directly because a package ``__init__.py``
+    containing ``from . import mod`` holds no self-import edge in the stored graph.
+    """
+    path = Path(source)
+    stem = path.stem
+    targets: set[str] = set()
+    enclosing_inits: set[str] = set()
+
+    if stem == "__init__":
+        pkg_dir = path.parent
+        for suffix in _PY_SHADOW_SUFFIXES:
+            sibling_init = (pkg_dir / f"__init__{suffix}").as_posix()
+            if sibling_init != source:
+                targets.add(sibling_init)
+        if pkg_dir.name and pkg_dir.parent != pkg_dir:
+            parent_dir = pkg_dir.parent
+            for suffix in _PY_SHADOW_SUFFIXES:
+                targets.add((parent_dir / f"{pkg_dir.name}{suffix}").as_posix())
+                parent_init = (parent_dir / f"__init__{suffix}").as_posix()
+                targets.add(parent_init)
+                enclosing_inits.add(parent_init)
+    else:
+        for suffix in _PY_SHADOW_SUFFIXES:
+            sibling = path.with_suffix(suffix).as_posix()
+            if sibling != source:
+                targets.add(sibling)
+            parent_init = (path.parent / f"__init__{suffix}").as_posix()
+            targets.add(parent_init)
+            enclosing_inits.add(parent_init)
+
+    return targets, enclosing_inits
+
+
+def _py_shadowed_importers(
+    targets: list[Path],
+    code_files: list[Path],
+    stored_nodes: list[dict],
+    stored_edges: list[dict],
+    identity: "Callable[[str], str | None]",
+    exclude: "set[Path]",
+) -> list[Path]:
+    """Unchanged Python files whose import can now bind to an added module or package."""
+    def _is_py(source: str) -> bool:
+        return Path(source).suffix.lower() in _PY_SHADOW_SUFFIXES
+
+    corpus: dict[str, Path] = {}
+    for path in code_files:
+        absolute = Path(os.path.abspath(path))
+        if absolute in exclude or not absolute.is_file():
+            continue
+        key = identity(str(absolute))
+        if key:
+            corpus[key] = absolute
+
+    node_source: dict[str, str] = {}
+    for node in stored_nodes:
+        nid = node.get("id")
+        source = identity(str(node.get("source_file"))) if node.get("source_file") else None
+        if isinstance(nid, str) and source:
+            node_source[nid] = source
+    stored_sources = set(node_source.values())
+
+    have = {key for p in targets if (key := identity(str(p)))}
+    shadowed_targets: set[str] = set()
+    enclosing_inits: set[str] = set()
+    for source in have - stored_sources:
+        if _is_py(source):
+            t_set, init_set = _py_shadowed_targets(source)
+            shadowed_targets |= t_set
+            enclosing_inits |= init_set
+    if not shadowed_targets:
+        return []
+
+    partners: set[str] = set()
+    for edge in stored_edges:
+        if edge.get("relation") not in _BARREL_IMPORT_RELATIONS:
+            continue
+        owner = identity(str(edge.get("source_file"))) if edge.get("source_file") else None
+        if not owner or owner in have or owner not in corpus or not _is_py(owner):
+            continue
+        target_id = edge.get("target")
+        target = node_source.get(target_id) if isinstance(target_id, str) else None
+        if target and target != owner and target in shadowed_targets:
+            partners.add(owner)
+
+    for init_key in enclosing_inits:
+        if init_key not in have and init_key in corpus and _has_py_import(str(corpus[init_key])):
+            partners.add(init_key)
+
+    return [corpus[key] for key in sorted(partners)]
+
+
+def _incremental_partners(
+    targets: list[Path],
+    deleted: "set[str]",
+    code_files: list[Path],
+    stored_graph: dict,
+    identity: "Callable[[str], str | None]",
+    root: Path,
+    exclude: "set[Path]",
+) -> list[Path]:
+    """Unchanged files an incremental run must re-extract along with ``targets``.
+
+    Chained widening: id-collision partners first, then the importers of any
+    deleted or graph-only file (``includes`` partials too), then the importers
+    waiting on a placeholder an added file may satisfy, then the JS/TS and
+    Python importers whose import an added file now resolves or shadows
+    (including package ``__init__.py`` submodules), then the JS/TS importers of
+    any barrel among the widened set, so a barrel's colliding sibling and a
+    deleted partial's importers are both followed.
+    """
+    nodes = stored_graph.get("nodes", [])
+    edges = stored_graph.get("links", stored_graph.get("edges", []))
+    collision = _id_collision_partners(
+        targets, deleted, code_files, nodes, identity, root, exclude, edges,
+    )
+    widened = targets + collision
+    deleted_importers = _deleted_import_partners(
+        widened, deleted, code_files, nodes, edges, identity, exclude,
+    )
+    widened = widened + deleted_importers
+    added_importers = _added_import_partners(
+        widened, code_files, nodes, edges, identity, exclude,
+    )
+    widened = widened + added_importers
+    shadowed = _js_shadowed_importers(
+        widened, code_files, nodes, edges, identity, exclude,
+    )
+    widened = widened + shadowed
+    py_shadowed = _py_shadowed_importers(
+        widened, code_files, nodes, edges, identity, exclude,
+    )
+    widened = widened + py_shadowed
+    barrel = _js_barrel_importers(
+        widened, deleted, code_files, nodes, edges, identity, exclude,
+    )
+    # A file the chain adds after the collision pass needs its own collision
+    # partners, or it is re-extracted alone and loses the salt a full build gives.
+    later = [*deleted_importers, *added_importers, *shadowed, *py_shadowed, *barrel]
+    if later:
+        collision += _id_collision_partners(
+            widened + barrel, deleted, code_files, nodes, identity, root, exclude, edges,
+        )
+    seen = {Path(os.path.abspath(p)).as_posix() for p in targets}
+    out: list[Path] = []
+    for p in (*collision, *deleted_importers, *added_importers, *shadowed, *py_shadowed, *barrel):
+        key = Path(os.path.abspath(p)).as_posix()
+        if key not in seen:
+            seen.add(key)
+            out.append(p)
+    return out
 
 # msvcrt.locking reports a byte range held by another handle as EACCES
 # (EDEADLOCK is the LK_LOCK flavour). Any other errno means the lock call
@@ -458,6 +1194,7 @@ from graphify.detect import (
     IMAGE_EXTENSIONS,
     _load_graphifyignore,
     _is_ignored,
+    ignored_predicate,
 )
 from graphify.rcfile import (
     RC_FILENAME,
@@ -565,14 +1302,19 @@ def _rebase_relative_source_files(payload: dict, source_root: Path, target_root:
         return
     for bucket in ("nodes", "edges", "hyperedges"):
         for item in payload.get(bucket, []):
-            for key in _PORTABLE_PATH_KEYS:
-                source = item.get(key)
-                if not source or Path(source).is_absolute():
-                    continue
-                try:
-                    item[key] = (source_root / source).relative_to(target_root).as_posix()
-                except ValueError:
-                    continue
+            declarations = (item.get("metadata") or {}).get("cpp_declaration_sites", [])
+            proofs = [{"source_file": sf} for sf in item.get("_cpp_reconcile_files", [])]
+            for record in [item, *declarations, *proofs]:
+                for key in _PORTABLE_PATH_KEYS:
+                    source = record.get(key)
+                    if not source or Path(source).is_absolute():
+                        continue
+                    try:
+                        record[key] = (source_root / source).relative_to(target_root).as_posix()
+                    except ValueError:
+                        continue
+            if proofs:
+                item["_cpp_reconcile_files"] = [proof["source_file"] for proof in proofs]
 
 
 class _StoredSourcePaths:
@@ -593,6 +1335,8 @@ class _StoredSourcePaths:
         self.existing_source_root = project_root
         self._identity_cache: dict[str, str | None] = {}
         self._in_watch_root_cache: dict[str, bool] = {}
+        self._absolute_identity_cache: dict[tuple[str, Path], str | None] = {}
+        self._rebased_cache: dict[str, str | None] = {}
         relative_marker_prefix: str | None = None
 
         root_marker = out / ".graphify_root"
@@ -683,6 +1427,19 @@ class _StoredSourcePaths:
         return posixpath.normpath(normalized) if normalized else normalized
 
     def absolute_identity(self, source_file: str | None, root: Path) -> str | None:
+        # An incremental update asks this for every stored node and edge while
+        # building the resolve context, so cache it per file and root like
+        # identity() below.
+        if not isinstance(source_file, str):
+            return self._absolute_identity_uncached(source_file, root)
+        key = (source_file, root)
+        try:
+            return self._absolute_identity_cache[key]
+        except KeyError:
+            identity = self._absolute_identity_cache[key] = self._absolute_identity_uncached(source_file, root)
+            return identity
+
+    def _absolute_identity_uncached(self, source_file: str | None, root: Path) -> str | None:
         normalized = self._normalize_source(source_file)
         if not normalized:
             return normalized
@@ -724,19 +1481,40 @@ class _StoredSourcePaths:
         return self.identity(item.get("source_file")) in identities
 
     def rebase_preserved(self, item: dict) -> None:
-        identity = self.identity(item.get("source_file"))
+        # Called once for every preserved node, edge and hyperedge. The new
+        # source_file depends only on the old one, so work it out once per file.
+        source_file = item.get("source_file")
+        if not isinstance(source_file, str):
+            rebased = self._rebased_uncached(source_file)
+        else:
+            try:
+                rebased = self._rebased_cache[source_file]
+            except KeyError:
+                rebased = self._rebased_cache[source_file] = self._rebased_uncached(source_file)
+        if rebased is not None:
+            item["source_file"] = rebased
+        # A reverse_call stamp carries its own nested call-site paths
+        # (#5944); rebase them with the edge, or terse output keeps the
+        # stale path after a source-root move.
+        stamp = item.get("reverse_call")
+        if isinstance(stamp, dict):
+            self.rebase_preserved(stamp)
+            for site in stamp.get("also_seen", []):
+                if isinstance(site, dict):
+                    self.rebase_preserved(site)
+
+    def _rebased_uncached(self, source_file: str | None) -> str | None:
+        """The source_file a preserved item is stored with, or None to leave it as is."""
+        identity = self.identity(source_file)
         if not identity:
-            return
+            return None
         identity_path = Path(identity)
         if not _is_relative_to(identity_path, self.watch_root):
-            normalized = self.normalize(item.get("source_file"))
-            if normalized:
-                item["source_file"] = normalized
-            return
+            return self.normalize(source_file) or None
         try:
-            item["source_file"] = identity_path.relative_to(self.project_root).as_posix()
+            return identity_path.relative_to(self.project_root).as_posix()
         except ValueError:
-            item["source_file"] = identity
+            return identity
 
 
 # A source_file that is a URL/virtual scheme (gdoc://, s3://, http://, ...) rather
@@ -784,6 +1562,18 @@ def _reconcile_markdown_links(
     from graphify.extractors.markdown import extract_markdown
     from graphify.markdown_resolution import MARKDOWN_MENTION_SUFFIXES, _is_file_node
 
+    markdown_files = code_files if full_rebuild else extract_targets
+    markdown_files = [
+        path
+        for path in markdown_files
+        if path.suffix.lower() in MARKDOWN_MENTION_SUFFIXES
+    ]
+    if not markdown_files:
+        # Nothing was parsed, so every edge passes _keep_edge on its
+        # "owner not in parsed_sources" check and no edge is added. Skip the
+        # whole-graph indexes below.
+        return preserved_edges
+
     all_nodes = result.get("nodes", []) + preserved_nodes
     nodes_by_id = {node["id"]: node for node in all_nodes if node.get("id")}
     nodes_by_source: dict[str, list[dict]] = {}
@@ -811,12 +1601,6 @@ def _reconcile_markdown_links(
         else:
             representatives[source_file] = None
 
-    markdown_files = code_files if full_rebuild else extract_targets
-    markdown_files = [
-        path
-        for path in markdown_files
-        if path.suffix.lower() in MARKDOWN_MENTION_SUFFIXES
-    ]
     parsed_sources: set[str] = set()
     authored_links: set[tuple[str, str]] = set()
     authored_raw_pairs: set[frozenset[str]] = set()
@@ -902,10 +1686,24 @@ def _reconcile_markdown_links(
             and not _is_file_node(target)
         )
 
+    def _is_code_file_citation(edge: dict) -> bool:
+        """A page -> source-file link citation minted by markdown resolution (#4804)."""
+        if edge.get("relation") != "references" or edge.get("target_file"):
+            return False
+        target = nodes_by_id.get(edge.get("target"))
+        source = nodes_by_id.get(edge.get("source"))
+        return (
+            target is not None
+            and target.get("file_type") == "code"
+            and _is_file_node(target)
+            and source is not None
+            and source.get("file_type") == "document"
+        )
+
     def _keep_edge(edge: dict) -> bool:
         if not (_is_ast_tier(edge) and edge.get("relation") == "references"):
             return True
-        if _is_code_span_mention(edge):
+        if _is_code_span_mention(edge) or _is_code_file_citation(edge):
             return True
         owner = source_paths.normalize(edge.get("source_file"))
         if owner not in parsed_sources:
@@ -1086,22 +1884,19 @@ def _reconcile_existing_graph(
     if not existing_graph.exists():
         return result, existing_graph_data
 
-    # Fail-closed load (#2251): reuse build._load_existing_graph, which raises
+    # Fail-closed load (#2251): build._read_existing_graph_json raises
     # ValueError when the file exceeds the size cap and RuntimeError when it
     # exists but cannot be parsed. Those failures must PROPAGATE to the caller
     # — swallowing them here left existing_graph_data == {}, which _check_shrink
     # reads as "no baseline, write allowed", so the hook overwrote a graph it
     # merely failed to READ. A missing file (None) keeps first-build behavior:
     # reconcile proceeds with an empty baseline and the write is allowed.
-    from graphify.build import _load_existing_graph
-    if _load_existing_graph(existing_graph) is None:
+    # Reconcile needs the full dict (hyperedges, per-node community for
+    # _node_community_map, topology compare), so parse it once here.
+    from graphify.build import _read_existing_graph_json
+    existing = _read_existing_graph_json(existing_graph)
+    if existing is None:
         return result, existing_graph_data
-    # Cap + parse validated above. Reload as the full dict — reconcile needs
-    # top-level keys (hyperedges, per-node community for _node_community_map,
-    # topology compare) the (nodes, edges, hyperedges) tuple does not carry.
-    # A failure here (e.g. a race rewriting the file) still propagates,
-    # staying fail-closed.
-    existing = json.loads(existing_graph.read_text(encoding="utf-8"))
     existing_graph_data = existing
 
     # Backfill tier provenance on legacy items (#2334), mirroring
@@ -1194,6 +1989,19 @@ def _reconcile_existing_graph(
                 )
                 _ignored_cache[identity] = ignored
             return ignored
+
+        # #4978: is this source AST-owned? A per-file question, so answer it once
+        # per file. It is keyed by identity, not source_file, because one file can
+        # appear as both "big.h" and an absolute path in the same graph.
+        _ast_owned_cache: dict[str, bool] = {}
+
+        def _ast_owned(source: str) -> bool:
+            owned = _ast_owned_cache.get(source)
+            if owned is None:
+                owned = _get_extractor(Path(source), sniff_headers=False) is not None
+                _ast_owned_cache[source] = owned
+            return owned
+
         for node in existing.get("nodes", []):
             source_file = node.get("source_file")
             if not source_file or _is_remote_source(source_file):
@@ -1201,7 +2009,7 @@ def _reconcile_existing_graph(
             identity = source_paths.identity(source_file)
             if not source_paths.in_watch_root(source_file):
                 continue
-            if _get_extractor(Path(source_file)) is None:
+            if not _ast_owned(identity or source_file):
                 # Non-AST source (semantic doc/paper/image — .txt/.pdf/.png/...):
                 # never present in current_sources (built from AST-extractable
                 # code_files), so corpus absence is meaningless. Deletion
@@ -1410,7 +2218,8 @@ def _reconcile_existing_graph(
             and not _edge_evicted(edge)
         ]
         # `reverse_import` stands for the target file's import back, which the
-        # undirected build dropped in favour of this edge (#4839). That import
+        # undirected build dropped in favour of this edge (#4839); `reverse_call`
+        # is the same for a dropped mutual-call leg (#5944). That import or call
         # is the target file's, so it goes when an edge from that file would:
         # clear the stamp then (re-extracting the file stamps it again), and
         # move it onto the fresh edge when only this edge's own file was
@@ -1424,20 +2233,42 @@ def _reconcile_existing_graph(
             return _edge_evicted({**edge, "source_file": node_files.get(edge.get("target"))})
 
         preserved_edges = [
-            {k: v for k, v in edge.items() if k != "reverse_import"}
-            if edge.get("reverse_import") and _reverse_leg_evicted(edge) else edge
+            {k: v for k, v in edge.items() if k not in ("reverse_import", "reverse_call")}
+            if (edge.get("reverse_import") or edge.get("reverse_call"))
+            and _reverse_leg_evicted(edge) else edge
             for edge in preserved_edges
         ]
         carried_reverse = {
-            (edge.get("source"), edge.get("target"), edge.get("relation"))
+            (edge.get("source"), edge.get("target"), edge.get("relation"), "reverse_import")
             for edge in existing_edges
             if edge.get("reverse_import")
             and _edge_evicted(edge)
             and not _reverse_leg_evicted(edge)
         }
+        # reverse_call carries the dropped leg's call site (#5944); keep the
+        # whole stamp, not just its presence, so terse queries don't fall
+        # back to a definition location after an incremental rebuild.
+        carried_reverse_call = {
+            (edge.get("source"), edge.get("target"), edge.get("relation")): edge.get(
+                "reverse_call"
+            )
+            for edge in existing_edges
+            if edge.get("reverse_call")
+            and _edge_evicted(edge)
+            and not _reverse_leg_evicted(edge)
+        }
         for edge in result["edges"]:
-            if (edge.get("source"), edge.get("target"), edge.get("relation")) in carried_reverse:
+            key = (edge.get("source"), edge.get("target"), edge.get("relation"))
+            if (*key, "reverse_import") in carried_reverse:
                 edge["reverse_import"] = True
+            if key in carried_reverse_call:
+                stamp = carried_reverse_call[key]
+                # The stamp lands on a fresh edge, which the rebase pass
+                # below never visits; rebase its nested call-site paths here
+                # (#5944), or a source-root move leaves stale paths.
+                if isinstance(stamp, dict):
+                    source_paths.rebase_preserved(stamp)
+                edge["reverse_call"] = stamp
 
         preserved_edges = _reconcile_markdown_links(
             result,
@@ -1480,10 +2311,29 @@ def _reconcile_existing_graph(
             members = edge.get("nodes", edge.get("members", edge.get("node_ids", [])))
             if isinstance(members, list):
                 referenced_ids.update(members)
+        # The same holds for a sourceless AST reference node (a base type such
+        # as Kotlin's ``MutableList`` that no scanned file defines): it has no
+        # source_file, so eviction never claims it, and once the only file that
+        # referenced it is deleted or rewritten it was left behind with no
+        # edges. Drop it only when it lost its edges in this run; a node that
+        # was already edgeless is what a full build emits too, so it stays.
+        previously_referenced = {
+            endpoint
+            for edge in existing.get("links", existing.get("edges", []))
+            for endpoint in (edge.get("source"), edge.get("target"))
+        }
         preserved_nodes = [
             node
             for node in preserved_nodes
-            if not _is_external_stub(node) or node["id"] in referenced_ids
+            if node["id"] in referenced_ids
+            or not (
+                _is_external_stub(node)
+                or (
+                    not node.get("source_file")
+                    and _is_ast_tier(node)
+                    and node["id"] in previously_referenced
+                )
+            )
         ]
 
         for item in preserved_nodes + preserved_edges + preserved_hyperedges:
@@ -1627,6 +2477,99 @@ def _canonical_topology_for_compare(graph_data: dict) -> dict:
             hyperedges,
             key=lambda item: json.dumps(item, sort_keys=True, ensure_ascii=False, default=str),
         )
+
+    return canonical
+
+
+# Sentinel: a normalizer returns this to skip an element (matches the old
+# _canonical_topology_for_compare's ``continue`` for non-dict nodes/edges).
+_SKIP = object()
+
+
+def _topology_signature_for_compare(graph_data: dict) -> dict:
+    """Order-independent topology fingerprint, equivalent to comparing the
+    sorted canonical form of ``_canonical_topology_for_compare`` but computed in
+    a single O(N+E) pass with no global sort and no full-graph re-serialize.
+
+    For each node/edge/hyperedge we hash *exactly* the same canonical per-element
+    JSON that ``_canonical_topology_for_compare`` used as its sort key (same field
+    stripping: nodes drop community/community_name/norm_label; links & edges
+    normalise _src/_tgt -> source/target and drop confidence_score), then combine
+    the per-element digests order-independently (modular SUM, which — unlike XOR —
+    preserves multiset multiplicity so duplicate/parallel elements can't cancel).
+    Each list is replaced by a tiny {count, digest} summary; the surrounding
+    metadata (built_at_commit dropped, graph schema_version/graphify_version
+    dropped) is carried through unchanged so the overall equality verdict is
+    identical to the old sort-and-serialize compare.
+    """
+    import hashlib
+
+    _MASK = (1 << 128) - 1
+
+    def _elem_digest(item) -> int:
+        payload = json.dumps(item, sort_keys=True, ensure_ascii=False, default=str)
+        return int.from_bytes(
+            hashlib.blake2b(payload.encode("utf-8"), digest_size=16).digest(),
+            "big",
+        )
+
+    def _combine(items, normalize) -> dict:
+        total = 0
+        count = 0
+        for item in items:
+            norm = normalize(item)
+            if norm is _SKIP:
+                continue
+            total = (total + _elem_digest(norm)) & _MASK
+            count += 1
+        return {"__topo_count__": count, "__topo_digest__": f"{total:032x}"}
+
+    canonical = dict(graph_data)
+    canonical.pop("built_at_commit", None)
+
+    graph_meta = canonical.get("graph")
+    if isinstance(graph_meta, dict):
+        graph_meta = dict(graph_meta)
+        graph_meta.pop("schema_version", None)
+        graph_meta.pop("graphify_version", None)
+        canonical["graph"] = graph_meta
+
+    def _norm_node(node):
+        if not isinstance(node, dict):
+            return _SKIP
+        n = dict(node)
+        n.pop("community", None)
+        n.pop("community_name", None)
+        n.pop("norm_label", None)
+        return n
+
+    nodes = canonical.get("nodes")
+    if isinstance(nodes, list):
+        canonical["nodes"] = _combine(nodes, _norm_node)
+
+    def _norm_edge(edge):
+        if not isinstance(edge, dict):
+            return _SKIP
+        e = dict(edge)
+        true_src = e.pop("_src", None)
+        true_tgt = e.pop("_tgt", None)
+        if true_src is not None and true_tgt is not None:
+            e["source"] = true_src
+            e["target"] = true_tgt
+        e.pop("confidence_score", None)
+        return e
+
+    for key in ("links", "edges"):
+        items = canonical.get(key)
+        if not isinstance(items, list):
+            continue
+        canonical[key] = _combine(items, _norm_edge)
+
+    hyperedges = canonical.get("hyperedges")
+    if isinstance(hyperedges, list):
+        # _canonical_topology_for_compare sorts hyperedges verbatim (no field
+        # stripping, no dict filtering), so hash each element as-is.
+        canonical["hyperedges"] = _combine(hyperedges, lambda h: h)
 
     return canonical
 
@@ -2153,10 +3096,38 @@ def _reconcile_graph_html(out: Path, graph_data: dict) -> str | None:
     return "rendered"
 
 
+def _keep_unchanged_clustered_graph(
+    graph_tmp: Path,
+    existing_graph_data: dict,
+    report_path: Path,
+    report: str,
+    *,
+    same_graph: bool,
+) -> bool:
+    """Keep a matching graph if the report already matches or can be restored."""
+    report_missing = not report_path.exists()
+    if not report_missing:
+        old_report = report_path.read_text(encoding="utf-8")
+        if _report_for_compare(old_report) != _report_for_compare(report):
+            return False
+    if not same_graph:
+        return False
+
+    graph_tmp.unlink(missing_ok=True)
+    if report_missing:
+        write_text_atomic(report_path, report)
+        print(f"[graphify watch] GRAPH_REPORT.md restored in {report_path.parent}")
+        _reconcile_graph_html(report_path.parent, existing_graph_data)
+    else:
+        print("[graphify watch] No code-graph changes detected; graph.json/GRAPH_REPORT.md left untouched.")
+    return True
+
+
 def _rebuild_code(
     watch_path: Path,
     *,
     changed_paths: list[Path] | None = None,
+    incremental: bool = False,
     follow_symlinks: bool = False,
     force: bool = False,
     no_cluster: bool = False,
@@ -2164,6 +3135,11 @@ def _rebuild_code(
     block_on_lock: bool = False,
 ) -> bool:
     """Re-run AST extraction + build + optional cluster + report for code files. No LLM needed.
+
+    Thin wrapper: the rebuild freezes the heap once extraction is done (see
+    :func:`_freeze_heap_for_graph_phases`) and this unfreezes it on every exit
+    path, so a long-lived ``watch``/MCP process goes back to collecting normally
+    between rebuilds.
 
     When ``force`` is True the node-count safety check in ``to_json`` is bypassed
     so the rebuilt graph overwrites graph.json even if it has fewer nodes.
@@ -2174,6 +3150,13 @@ def _rebuild_code(
     in ``changed_paths`` (paths that no longer exist on disk) are dropped from
     the preserved set. When ``changed_paths`` is None the full code corpus is
     re-extracted (used by the watcher and post-checkout hook).
+
+    ``incremental`` asks for the change set to be derived from the manifest
+    instead of from ``changed_paths`` (#4740). It applies only when
+    ``changed_paths`` is None and ``force`` is False, so an explicit list always
+    wins and ``--force`` always means a full rebuild. A manifest that is
+    missing, unreadable or empty leaves the full path in place: "no rows" means
+    "unknown", never "nothing changed".
 
     ``acquire_lock`` (default True) takes a non-blocking per-repo flock around
     the rebuild so concurrent post-commit hooks across multiple repos do not
@@ -2186,6 +3169,80 @@ def _rebuild_code(
 
     Returns True on success, False on error or skipped-due-to-lock.
     """
+    frozen = _gc_frozen_here()
+    try:
+        return _rebuild_code_inner(
+            watch_path,
+            changed_paths=changed_paths,
+            incremental=incremental,
+            follow_symlinks=follow_symlinks,
+            force=force,
+            no_cluster=no_cluster,
+            acquire_lock=acquire_lock,
+            block_on_lock=block_on_lock,
+        )
+    finally:
+        _gc_unfreeze(frozen)
+
+
+_GC_BUILD_MODE = os.environ.get("GRAPHIFY_BUILD_GC", "freeze").strip().lower()
+
+
+def _gc_frozen_here() -> bool:
+    """True when the heap was already frozen when this rebuild started."""
+    try:
+        import gc
+        return bool(gc.get_freeze_count())  # type: ignore[attr-defined]
+    except Exception:
+        return False
+
+
+def _freeze_heap_for_graph_phases() -> None:
+    """Freeze everything reachable now that extraction is finished.
+
+    A rebuild allocates millions of short-lived dicts while holding the whole
+    extracted graph, so every cyclic collection walks a live set that only grows
+    — 45k collections, 3.6-4.8% of a full build's wall time. Nothing already
+    alive is garbage, so moving it to gc's permanent generation takes it out of
+    the scan; only the objects the graph phases themselves allocate are walked.
+    The wrapper above unfreezes on exit. ``GRAPHIFY_BUILD_GC=off`` disables it.
+    """
+    if _GC_BUILD_MODE in ("off", "0", "none"):
+        return
+    try:
+        import gc
+        gc.collect()
+        if _GC_BUILD_MODE == "disable":
+            gc.disable()
+        else:
+            gc.freeze()
+    except Exception:
+        pass
+
+
+def _gc_unfreeze(was_frozen: bool) -> None:
+    if _GC_BUILD_MODE in ("off", "0", "none") or was_frozen:
+        return
+    try:
+        import gc
+        gc.unfreeze()
+        if not gc.isenabled():
+            gc.enable()
+    except Exception:
+        pass
+
+
+def _rebuild_code_inner(
+    watch_path: Path,
+    *,
+    changed_paths: list[Path] | None = None,
+    incremental: bool = False,
+    follow_symlinks: bool = False,
+    force: bool = False,
+    no_cluster: bool = False,
+    acquire_lock: bool = True,
+    block_on_lock: bool = False,
+) -> bool:
     if not _stabilize_rebuild_cwd(watch_path):
         return False
 
@@ -2194,11 +3251,24 @@ def _rebuild_code(
         # #1059: a hook must not drop its request when another rebuild is
         # already running. Queue before attempting the lock so a non-blocking
         # failure still records the work; the lock-holder drains the queue.
-        # Incremental requests append their paths to .pending_changes; full-
-        # corpus requests leave a .pending_full marker (#4274).
+        #
+        # Three request kinds, three records:
+        #   explicit paths -> .pending_changes, one path per line
+        #   full corpus    -> .pending_full, a marker meaning "re-extract all"
+        #   derived        -> .pending_incremental, a marker meaning "run an
+        #                     incremental pass"; it has no paths of its own, and
+        #                     a full marker would upgrade the holder that then
+        #                     drains it (#4274, #4769)
         queued = False
         if not block_on_lock:
-            if changed_paths is None:
+            if incremental and changed_paths is None:
+                # #4740: this request derives its change set from the manifest
+                # inside the lock, so it names no paths. Without a record of its
+                # own, losing the lock below drops it. The marker says "run an
+                # incremental pass", which a later full pass also satisfies.
+                _queue_pending_incremental(out)
+                queued = True
+            elif changed_paths is None:
                 _queue_pending_full(out)
                 queued = True
             elif changed_paths:
@@ -2214,12 +3284,39 @@ def _rebuild_code(
             # (including, importantly, what we just queued ourselves). A
             # queued full request upgrades this run to a full rebuild, which
             # supersedes any incremental work queued before it starts.
-            full = _drain_pending_full(out) or changed_paths is None
+            #
+            # #4740: an incremental request is NOT a full one even though it
+            # also arrives with changed_paths unset. It derives its own change
+            # set in the call below, and a drained path hint adds nothing to
+            # that: the derivation compares the whole scan against the manifest,
+            # so every add, edit and on-disk deletion a hint could name is
+            # already in it. That is why merged stays None here — passing the
+            # hints would suppress the derivation and re-extract only them.
+            queued_full = _drain_pending_full(out)
+            queued_incremental = _drain_pending_incremental(out)
             pending = _drain_pending(out)
-            merged = None if full else _merge_changed_paths(changed_paths, pending)
+            # A queued incremental request has to be honoured even when this
+            # caller's own flag is off. The marker exists because that request
+            # lost the lock; its change set is the manifest diff, which this
+            # holder can compute just as well.
+            incremental_effective = incremental or queued_incremental
+            if queued_full:
+                full = True
+            elif changed_paths is None:
+                full = not incremental_effective
+            else:
+                full = False
+            merged = (
+                _merge_changed_paths(changed_paths, pending)
+                if changed_paths is not None and not full
+                else None
+            )
             ok = _rebuild_code(
                 watch_path,
                 changed_paths=merged,
+                # A queued full request overrides the hint: a hook saw a tree
+                # change it could not describe, so re-extract everything.
+                incremental=incremental_effective and not queued_full,
                 follow_symlinks=follow_symlinks,
                 force=force,
                 no_cluster=no_cluster,
@@ -2232,12 +3329,14 @@ def _rebuild_code(
             # quiesces without livelocking.
             for _ in range(_PENDING_DRAIN_MAX_PASSES):
                 late_full = _drain_pending_full(out)
+                late_incremental = _drain_pending_incremental(out)
                 late = _drain_pending(out)
-                if not late_full and not late:
+                if not late_full and not late and not late_incremental:
                     break
                 ok = _rebuild_code(
                     watch_path,
-                    changed_paths=None if late_full else late,
+                    changed_paths=None if (late_full or late_incremental) else late,
+                    incremental=(incremental or late_incremental) and not late_full,
                     follow_symlinks=follow_symlinks,
                     force=force,
                     no_cluster=no_cluster,
@@ -2254,7 +3353,13 @@ def _rebuild_code(
     report_root = _report_root_label(watch_path)
     try:
         from graphify.extract import extract, _get_extractor
-        from graphify.detect import detect
+        from graphify.detect import (
+            classify_manifest_deletions,
+            classify_manifest_files,
+            detect,
+            is_resolution_input,
+            load_manifest,
+        )
         from graphify.build import build_from_json, _is_ast_tier, _norm_source_file as _nsf
         from graphify.cluster import cluster, remap_communities_to_previous, score_all
         from graphify.analyze import god_nodes, surprising_connections, suggest_questions
@@ -2290,6 +3395,12 @@ def _rebuild_code(
                 f"[graphify watch] {len(_unclassified)} file(s) not classified "
                 f"(no supported extension or shebang), skipped: {_names}{_more}"
             )
+        # #2942: when that count is a large SHARE of the corpus, the count
+        # alone reads as routine noise; say plainly that the graph is missing
+        # a structurally significant part of the codebase.
+        _unclassified_warning = detected.get("unclassified_warning") if isinstance(detected, dict) else None
+        if _unclassified_warning:
+            print(f"[graphify watch] warning: {_unclassified_warning}")
 
         # #4740: stop before extraction when nothing that reaches the code graph
         # has changed. The only no-change exit today sits at the very end of the
@@ -2312,9 +3423,12 @@ def _rebuild_code(
             code_only=_code_only,
         )
 
+        report_path = out / "GRAPH_REPORT.md"
+        report_missing = not no_cluster and not report_path.exists()
         if changed_paths is None and not force:
             if (
-                _inputs_unchanged(detected, out / "manifest.json", watch_root)
+                not report_missing
+                and _inputs_unchanged(detected, out / "manifest.json", watch_root)
                 and _build_state_matches(out, _build_state_now)
             ):
                 print(
@@ -2322,6 +3436,64 @@ def _rebuild_code(
                     "graphify-out left untouched."
                 )
                 return True
+
+        # #4740: the caller asked for an incremental update. The manifest already
+        # records the ast_hash of every file the last build extracted, so the
+        # change set can be read off it instead of re-extracting the whole
+        # corpus. `detected` was computed above for the full path anyway, so this
+        # costs one manifest read, not a second scan. A manifest cannot
+        # restore unchanged nodes when the graph it describes is missing.
+        #
+        # A manifest that is missing, unreadable or empty leaves changed_paths
+        # None — the full path. "No rows" means the baseline is unknown, and the
+        # only safe reading of unknown is "do the work"; `detect_incremental`
+        # makes the same call for `graphify extract` (#1925).
+        if incremental and changed_paths is None and not force and (out / "graph.json").is_file():
+            manifest = load_manifest(str(out / "manifest.json"), root=watch_root)
+            if manifest:
+                resolution_inputs = detected.get("resolution_inputs") or []
+                _changed_buckets, _unchanged_buckets = classify_manifest_files(
+                    {**detected["files"], "resolution_inputs": resolution_inputs},
+                    manifest,
+                    kind="ast",
+                )
+                modified = [f for bucket in _changed_buckets.values() for f in bucket]
+                # Rows that left the corpus belong in the change set too. A row
+                # whose file is gone from disk must reach the deleted branch
+                # below, or its nodes survive and the shrink guard refuses the
+                # write (_accounted only excuses a source in rebuilt_sources).
+                # A row that is still alive but out of scan is an ignore-rule
+                # change, which the corpus sweep handles on positive evidence
+                # alone (#2495), so it stays out of the change set.
+                deleted_rows, excluded_rows = classify_manifest_deletions(
+                    manifest,
+                    [
+                        *resolution_inputs,
+                        *(f for bucket in detected["files"].values() for f in bucket),
+                    ],
+                    root=watch_root,
+                )
+                if any(is_resolution_input(f) for f in (*modified, *deleted_rows, *excluded_rows)):
+                    # An unchanged importer may resolve differently when its
+                    # config or workspace layout changes. Re-resolve the corpus.
+                    print(
+                        "[graphify watch] JS/TS resolution inputs changed; rebuilding the full code graph."
+                    )
+                else:
+                    changed_paths = [Path(f) for f in (*modified, *deleted_rows)]
+                    scanned = sum(len(v) for v in detected["files"].values())
+                    if changed_paths:
+                        print(
+                            f"[graphify watch] Incremental: re-extracting {len(changed_paths)} "
+                            f"of {scanned} scanned files that changed since the last build."
+                        )
+                    else:
+                        print(
+                            f"[graphify watch] Incremental: none of the {scanned} scanned "
+                            "files differ from the last build."
+                        )
+                        if not excluded_rows and not report_missing:
+                            return True
 
         # #2495: hand reconcile the same ignore decisions the detect() call
         # above made, so a newly-ignored file that still exists on disk is
@@ -2445,6 +3617,7 @@ def _rebuild_code(
             # an incremental rebuild, or their semantic nodes would be wiped.
             semantic_doc_set = {Path(os.path.abspath(p)) for p in semantic_doc_files}
             wanted: list[Path] = []
+            ignore_rules_changed = False
             change_root = Path.cwd().resolve()
             for raw in changed_paths:
                 candidates = _changed_path_candidates(
@@ -2452,6 +3625,12 @@ def _rebuild_code(
                     change_root=change_root,
                     watch_root=watch_root,
                 )
+                if any(
+                    cand.name in {".graphifyignore", ".gitignore"}
+                    and _is_relative_to(cand, watch_root)
+                    for cand in candidates
+                ):
+                    ignore_rules_changed = True
                 tracked = next((cand for cand in candidates if cand.exists() and cand in code_set), None)
                 if tracked is not None:
                     if tracked not in wanted and tracked not in semantic_doc_set:
@@ -2489,8 +3668,13 @@ def _rebuild_code(
                     _add_deleted_source(deleted_in_root)
             from graphify.extractors.terraform import refresh_terraform_paths
             wanted = refresh_terraform_paths(wanted, code_files, changed_paths)
-            if not wanted and not deleted_paths:
-                print("[graphify watch] No tracked code files in change set - skipping rebuild.")
+            # Ignore changes can introduce sources absent from the prior graph.
+            # Cached extraction still avoids reparsing unchanged ASTs.
+            if ignore_rules_changed:
+                wanted = [p for p in code_files if p not in semantic_doc_files]
+            # With an existing graph, an empty batch can still have stale sources
+            # (for example a destination-only rename to an unsupported suffix).
+            if not wanted and not deleted_paths and not existing_graph.exists():
                 return True
             extract_targets = wanted
         else:
@@ -2517,10 +3701,18 @@ def _rebuild_code(
         #     nor a deleted one (its persisted symbols are gone).
         #   * only sources still in the scanned corpus, so a renamed/removed file
         #     cannot stay a resolver target.
-        # extract() uses these purely to widen the resolvers' indexes; nothing
-        # is parsed, mutated, or emitted from them (see extract()'s docstring).
+        # extract() uses these to widen the resolvers' indexes. JS/TS can read
+        # export facts from live unchanged modules. Their records retain
+        # their original ownership in the existing graph.
         resolution_context_nodes: list[dict] = []
         resolution_context_edges: list[dict] = []
+        # Sourceless stub ids an unchanged file holds salted with its path: a
+        # re-extracted file referencing the same type salts its copy as well.
+        resolution_context_stub_ids: set[str] = set()
+        # Unchanged files re-extracted only because a neighbour changed. Their
+        # AST cache entry replays how their imports resolved before the change,
+        # so they are parsed again rather than served from it.
+        neighbour_partners: list[Path] = []
         if changed_paths is not None and existing_graph.exists():
             try:
                 check_graph_file_size_cap(existing_graph)
@@ -2532,6 +3724,33 @@ def _rebuild_code(
                     watch_root=watch_root,
                     normalize_source=_nsf,
                 )
+                from graphify.extractors.resolution import _cpp_reconciliation_paths
+                extract_targets = _cpp_reconciliation_paths(
+                    extract_targets, ctx_graph.get("nodes", []), project_root,
+                    available_paths=code_files,
+                    changed_paths=[Path(p) for p in deleted_source_identities],
+                )
+                neighbour_partners = _incremental_partners(
+                    extract_targets,
+                    deleted_source_identities,
+                    code_files,
+                    ctx_graph,
+                    lambda sf: ctx_paths.absolute_identity(sf, project_root) if sf else None,
+                    Path(watch_root).resolve(),
+                    {Path(os.path.abspath(p)) for p in semantic_doc_files},
+                )
+                extract_targets = extract_targets + neighbour_partners
+                deleted_partners = _deleted_import_partners(
+                    extract_targets,
+                    deleted_source_identities,
+                    code_files,
+                    ctx_graph.get("nodes", []),
+                    ctx_graph.get("links", ctx_graph.get("edges", [])),
+                    lambda sf: ctx_paths.absolute_identity(sf, project_root) if sf else None,
+                    {Path(os.path.abspath(p)) for p in semantic_doc_files},
+                )
+                extract_targets = extract_targets + deleted_partners
+                neighbour_partners = neighbour_partners + deleted_partners
                 ctx_live = {
                     ctx_paths.absolute_identity(str(p), project_root) for p in code_files
                 }
@@ -2540,11 +3759,26 @@ def _rebuild_code(
                 }
                 ctx_live -= deleted_source_identities
                 ctx_live.discard(None)
+                resolution_context_stub_ids = _context_salted_stub_ids(
+                    ctx_graph.get("nodes", []),
+                    ctx_graph.get("links", ctx_graph.get("edges", [])),
+                    lambda sf: ctx_paths.absolute_identity(sf, project_root) if sf else None,
+                    Path(watch_root).resolve(),
+                    ctx_live,
+                )
                 for node in ctx_graph.get("nodes", []):
                     if not node.get("id") or not _is_ast_tier(node):
                         continue
                     source_file = node.get("source_file")
-                    if not source_file or ctx_paths.identity(source_file) not in ctx_live:
+                    # ctx_live is built from project_root-anchored paths, so the
+                    # membership test has to use the same anchoring. identity()
+                    # resolves a stored relative path against the root recorded
+                    # in graphify-out/.graphify_root, and a copied checkout left
+                    # that pointing at its original location — every stored node
+                    # then read as corpus-absent, the context came back empty,
+                    # and the changed batch lost its cross-file edges (#2406).
+                    ctx_identity = ctx_paths.absolute_identity(source_file, project_root)
+                    if not source_file or ctx_identity not in ctx_live:
                         continue
                     ctx_node = {
                         "id": node["id"],
@@ -2558,12 +3792,17 @@ def _rebuild_code(
                     # Rust impl identity connects alpha-renamed generic blocks.
                     for marker in (
                         "_callable", "_callable_class", "_elixir_module", "_cpp_qualified",
+                        "_cpp_class_kind", "_cpp_fields", "_cpp_reconcile_files",
+                        "_cpp_member_records", "_cpp_lookup", "_cpp_field_positions",
+                        "_cpp_type_bindings", "_cpp_include_positions", "_cpp_include_paths",
                         "_rust_impl_key", "_rust_declaration_count",
-                        "_ts_public_twin", "_py_property", "_java_ret",
-                        "_ts_fields", "_ts_static_fields",
-                        "_py_fixture", "_py_return_type", "_go_fields",
+                        "_ts_public_twin", "_py_property", "_java_ret", "_java_type", "_java_anonymous",
+                        "_ts_fields", "_ts_static_fields", "_ts_property_shape",
+                        "_ts_required_direct_methods",
+                        "_py_fixture", "_py_return_type", "_go_fields", "_go_field_names",
+                        "_go_package_path",
                     ):
-                        if node.get(marker):
+                        if node.get(marker) or (marker.startswith("_cpp_") and isinstance(node.get(marker), (dict, list))):
                             ctx_node[marker] = node[marker]
                     metadata = node.get("metadata")
                     if isinstance(metadata, dict):
@@ -2574,8 +3813,14 @@ def _rebuild_code(
                                 "ruby_method_kind",
                                 "ruby_lookup_unsafe",
                                 "python_opaque_bases",
+                                "cpp_conditions",
                                 "ruby_reopened",
                                 "ruby_external_method_owners",
+                                "type_path",
+                                "namespace",
+                                "scope_chain",
+                                "is_nested_type",
+                                "is_partial",
                                 # Erlang remote-call resolution keys (#3714): an
                                 # unchanged callee module must keep its
                                 # module/name/arity so `foo:bar()` still resolves
@@ -2590,6 +3835,13 @@ def _rebuild_code(
                                 "min_arity",
                                 "variadic",
                                 "signature",
+                                # VB cross-file call resolution (#4570): a unchanged
+                                # type keeps its owner, namespace and overload
+                                # arities, and a C# type its namespace.
+                                "owner",
+                                "full_name",
+                                "accepted_arities",
+                                "namespace",
                             )
                             if key in metadata
                         }
@@ -2602,16 +3854,24 @@ def _rebuild_code(
                 # deleted/re-extracted file's edges can never resurrect. Import
                 # edges come too: a TS field inherited from an unchanged file is
                 # typed by that file's imports, as in a full build.
+                # Go `embeds` edges and type-set constraints complete an unchanged
+                # interface's method set, which interface dispatch matches against.
                 for edge in ctx_graph.get("links", ctx_graph.get("edges", [])):
                     if edge.get("relation") not in (
-                        "contains", "method", "inherits", "imports", "imports_from"
+                        "contains", "method", "inherits", "imports", "imports_from",
+                        "embeds",
                     ):
-                        if not (edge.get("relation") == "references" and edge.get("context") == "return_type"):
+                        if not (edge.get("relation") == "references"
+                                and edge.get("context") in ("return_type", "type_constraint")):
                             continue
                     if not _is_ast_tier(edge):
                         continue
                     source_file = edge.get("source_file")
-                    if not source_file or ctx_paths.identity(source_file) not in ctx_live:
+                    # Same anchoring as the nodes above, or an unchanged file's
+                    # import edge drops out of the resolve context and a changed
+                    # file's call into it cannot be resolved (#2437).
+                    ctx_identity = ctx_paths.absolute_identity(source_file, project_root)
+                    if not source_file or ctx_identity not in ctx_live:
                         continue
                     context_edge = {
                         "source": edge.get("source"),
@@ -2619,8 +3879,16 @@ def _rebuild_code(
                         "relation": edge.get("relation"),
                         "source_file": source_file,
                     }
-                    if edge.get("context") == "return_type":
-                        context_edge["context"] = "return_type"
+                    if (edge.get("_cpp_include_proof")
+                            and not (edge.get("metadata") or {}).get("cpp_conditions")):
+                        context_edge["_cpp_include_proof"] = True
+                    if edge.get("relation") == "imports" and isinstance(edge.get("source_location"), str):
+                        context_edge["source_location"] = edge["source_location"]
+                    if edge.get("relation") == "imports" and isinstance(edge.get("_python_reexport_names"), list):
+                        # A package __init__.py's re-exports, for `pkg.Name()` calls.
+                        context_edge["_python_reexport_names"] = edge["_python_reexport_names"]
+                    if edge.get("context") in ("return_type", "type_constraint"):
+                        context_edge["context"] = edge["context"]
                     edge_metadata = edge.get("metadata")
                     if (
                         isinstance(edge_metadata, dict)
@@ -2648,6 +3916,7 @@ def _rebuild_code(
                 # (pre-#2406 behavior). Reconcile below still fails closed on it.
                 resolution_context_nodes = []
                 resolution_context_edges = []
+                resolution_context_stub_ids = set()
 
         commit = _git_head(cwd=watch_root)
         result = extract(
@@ -2655,11 +3924,19 @@ def _rebuild_code(
             cache_root=watch_root,
             resolution_context_nodes=resolution_context_nodes or None,
             resolution_context_edges=resolution_context_edges or None,
+            resolution_context_stub_ids=resolution_context_stub_ids or None,
+            refresh_paths=neighbour_partners or None,
         ) if extract_targets else {
             "nodes": [], "edges": [], "hyperedges": [],
             "input_tokens": 0, "output_tokens": 0,
         }
         _rebase_relative_source_files(result, watch_root, project_root)
+
+        # Extraction is over: everything reachable is live for the rest of the
+        # rebuild, so take it out of the cyclic collector's scan before the graph
+        # phases (build/cluster/betweenness/export) allocate on top of it. The
+        # wrapper above unfreezes on exit.
+        _freeze_heap_for_graph_phases()
 
         # #2543: AST sources that failed this run (error result, or extractor
         # present but zero nodes) must not be stamped kind="ast" below, and any
@@ -2685,7 +3962,7 @@ def _rebuild_code(
                 failed_res = set(_failed_ast_sources)
                 for p in _failed_ast_sources:
                     try:
-                        failed_res.add(str(Path(p).resolve()))
+                        failed_res.add(str(resolve_cached(p)))
                     except (OSError, RuntimeError):
                         pass
 
@@ -2693,7 +3970,7 @@ def _rebuild_code(
                     if f in failed_res:
                         return True
                     try:
-                        return str(Path(f).resolve()) in failed_res
+                        return str(resolve_cached(f)) in failed_res
                     except (OSError, RuntimeError):
                         return False
 
@@ -2907,6 +4184,7 @@ def _rebuild_code(
             "total_files": len(code_files),
             "total_words": detected.get("total_words", 0),
             "unclassified": detected.get("unclassified", []),
+            "unclassified_warning": detected.get("unclassified_warning"),
         }
 
         # Inherit the existing graph's directed flag (#2342) so `graphify
@@ -2917,12 +4195,13 @@ def _rebuild_code(
         if existing_graph_data and not legacy_layout:
             try:
                 same_topology = (
-                    json.dumps(_canonical_topology_for_compare(existing_graph_data), sort_keys=True, ensure_ascii=False)
-                    == json.dumps(_canonical_topology_for_compare(candidate_topology), sort_keys=True, ensure_ascii=False)
+                    json.dumps(_topology_signature_for_compare(existing_graph_data), sort_keys=True, ensure_ascii=False, default=str)
+                    == json.dumps(_topology_signature_for_compare(candidate_topology), sort_keys=True, ensure_ascii=False, default=str)
                 )
             except Exception:
                 same_topology = False
-            if same_topology:
+            # A missing report still needs the clustered report generator.
+            if same_topology and not report_missing:
                 try:
                     from graphify.detect import save_manifest
                     # Full-scan save: prune excluded-but-alive rows (#1908);
@@ -2953,7 +4232,7 @@ def _rebuild_code(
                 _stamp_build_state()
                 return True
 
-        communities = cluster(G)
+        communities = cluster(G, cache_dir=out)
         previous_node_community = _node_community_map(existing_graph_data)
         if previous_node_community:
             communities = remap_communities_to_previous(communities, previous_node_community)
@@ -3008,8 +4287,9 @@ def _rebuild_code(
         # hub-fill below renames it, deterministically and correct-by-construction.
         # Without this, an incremental `graphify update` launders stale names into
         # labels.json as though they were current (#label-stale).
-        from graphify.cluster import community_member_sigs, label_still_applies
+        from graphify.cluster import community_member_sigs, label_still_applies, members_by_community
         cur_sigs = community_member_sigs(communities)
+        previous_members = members_by_community(previous_node_community)
         saved_sigs: dict[int, str] = {}
         if sig_file.exists():
             try:
@@ -3031,6 +4311,7 @@ def _rebuild_code(
                     previous_node_community,
                     saved_sigs.get(cid),
                     cur_sigs.get(cid),
+                    previous_members,
                 )
             }
         elif len(raw) != len(communities):
@@ -3047,6 +4328,7 @@ def _rebuild_code(
                     previous_node_community,
                     None,
                     None,
+                    previous_members,
                 )
             }
         else:
@@ -3071,10 +4353,10 @@ def _rebuild_code(
             )
         questions = suggest_questions(G, communities, labels)
         from graphify.report import load_learning_for_report as _llfr
+        from graphify.report import load_report_token_cost as _lrtc
         report = generate(G, communities, cohesion, labels, gods, surprises, detection,
-                          {"input": 0, "output": 0}, report_root, suggested_questions=questions,
+                          _lrtc(out), report_root, suggested_questions=questions,
                           built_at_commit=commit, learning=_llfr(out / "graph.json"))
-        report_path = out / "GRAPH_REPORT.md"
         # Split back into the tracked (curated) file and the pending
         # (hub-fallback) sidecar (#3334) -- report/graph.json generation above
         # already used the full, merged `labels` so a fallback-named community
@@ -3089,7 +4371,6 @@ def _rebuild_code(
             return False
         candidate_graph_data = json.loads(graph_tmp.read_text(encoding="utf-8"))
         same_graph = False
-        same_report = False
         if existing_graph.exists():
             try:
                 check_graph_file_size_cap(existing_graph)
@@ -3115,14 +4396,10 @@ def _rebuild_code(
             except Exception:
                 same_graph = False
         same_graph = same_graph and not legacy_layout
-        if report_path.exists():
-            old_report = report_path.read_text(encoding="utf-8")
-            same_report = _report_for_compare(old_report) == _report_for_compare(report)
-        no_change = same_graph and same_report
-        if no_change:
-            graph_tmp.unlink(missing_ok=True)
-            print("[graphify watch] No code-graph changes detected; graph.json/GRAPH_REPORT.md left untouched.")
-        else:
+        keep_graph = _keep_unchanged_clustered_graph(
+            graph_tmp, existing_graph_data, report_path, report, same_graph=same_graph,
+        )
+        if not keep_graph:
             if not _check_shrink(
                 force, existing_graph_data, candidate_graph_data,
                 tmp=graph_tmp,
@@ -3199,14 +4476,14 @@ def _rebuild_code(
         # before graph.json advanced, so a failed or interrupted atomic render
         # remains retryable from the unchanged-topology fast path.
         html_written = False
-        if not no_change:
+        if not keep_graph:
             html_action = _reconcile_graph_html(out, candidate_graph_data)
             html_written = html_action == "rendered"
 
         # Regenerate callflow HTML if the user previously generated one —
         # opt-in by existence so users who never ran callflow-html aren't affected.
         callflow_files = list(out.glob("*-callflow.html"))
-        if callflow_files and not no_change:
+        if callflow_files and not keep_graph:
             try:
                 from graphify.callflow_html import write_callflow_html
                 for cf in callflow_files:
@@ -3220,7 +4497,7 @@ def _rebuild_code(
             except Exception as cf_err:
                 print(f"[graphify watch] callflow HTML update skipped: {cf_err}")
 
-        if not no_change:
+        if not keep_graph:
             print(f"[graphify watch] Rebuilt: {G.number_of_nodes()} nodes, "
                   f"{G.number_of_edges()} edges, {len(communities)} communities")
             products = "graph.json" + (", graph.html" if html_written else "") + " and GRAPH_REPORT.md"
@@ -3279,6 +4556,42 @@ def _batch_triggers_rebuild(batch: list[Path]) -> bool:
     has_code = any(effective_suffix(p).lower() in _CODE_EXTENSIONS for p in batch)
     has_deletion = any(not p.exists() for p in batch)
     return has_code or has_deletion
+
+
+def _watch_event_filter():
+    """Watchdog events that mean a file actually changed, not just was read.
+
+    Passing this as ``event_filter`` keeps ``IN_OPEN`` and
+    ``IN_CLOSE_NOWRITE`` out of the inotify mask. The recursive watch-setup
+    walk then produces no events of its own, so it cannot overflow the kernel
+    queue and trigger watchdog's rebuild loop (#5033).
+    """
+    from watchdog import events as we
+
+    return [
+        we.FileCreatedEvent,
+        we.FileModifiedEvent,
+        we.FileDeletedEvent,
+        we.FileMovedEvent,
+        we.FileClosedEvent,
+        we.DirCreatedEvent,
+        we.DirDeletedEvent,
+        we.DirMovedEvent,
+    ]
+
+
+def _observer_accepts_event_filter(observer) -> bool:
+    """True when this watchdog's ``schedule()`` declares ``event_filter``.
+
+    ``event_filter`` was added in watchdog 4.0. Graphify does not pin a minimum
+    watchdog version, so detect support instead of raising TypeError on older
+    installs. Introspection failures are treated as unsupported; the caller
+    warns on that path so a future signature change is visible.
+    """
+    try:
+        return "event_filter" in inspect.signature(observer.schedule).parameters
+    except (TypeError, ValueError):
+        return False
 
 
 _READ_ONLY_EVENT_TYPES = frozenset({"opened", "closed_no_write"})
@@ -3371,7 +4684,7 @@ def watch(watch_path: Path, debounce: float = 3.0) -> None:
     try:
         from watchdog.observers import Observer
         from watchdog.observers.polling import PollingObserver
-        from watchdog.events import FileSystemEventHandler
+        from watchdog.events import FileCreatedEvent, FileSystemEventHandler
     except ImportError as e:
         raise ImportError("watchdog not installed. Run: pip install watchdog") from e
 
@@ -3386,25 +4699,69 @@ def watch(watch_path: Path, debounce: float = 3.0) -> None:
     # without this short-circuit a busy volume can saturate a CPU core
     # discarding events one extension at a time. (gh-928)
     watch_root_for_ignore = watch_path.resolve()
+    ignore_gitignore = _read_build_gitignore(watch_path / _GRAPHIFY_OUT)
     ignore_patterns = _load_graphifyignore(
         watch_root_for_ignore,
-        gitignore=_read_build_gitignore(watch_path / _GRAPHIFY_OUT),
+        gitignore=ignore_gitignore,
     )
+    ignored = ignored_predicate(watch_root_for_ignore, gitignore=ignore_gitignore)
 
     # Observer and dispatch threads need the same root-specific snapshot.
     root_config_path = watch_root_for_ignore / RC_FILENAME
     override_snapshot: dict[str, str] = activate_language_overrides(watch_root_for_ignore)
     config_changed = False
+    directory_removed = False
+    # Only Linux prunes the recursive watch tree. macOS and Windows keep the
+    # recursive schedule, so their handler must not require a `watched` entry.
+    manual = sys.platform.startswith("linux")
 
     class Handler(FileSystemEventHandler):
         def on_any_event(self, event):
             nonlocal last_trigger, pending, override_snapshot, config_changed
-            if event.is_directory or _is_read_only_event(event):
+            nonlocal ignore_patterns, ignored, directory_removed
+            if event.is_directory:
+                if not manual or _is_read_only_event(event):
+                    return
+                path = Path(os.fsdecode(event.src_path)).resolve()
+                if path.parent not in watched:
+                    return
+                # Files below a moved/deleted directory may have no individual
+                # events. Reconcile only subtrees that were actually watched.
+                if path in watched and event.event_type in {"deleted", "moved"}:
+                    directory_removed = True
+                    last_trigger = time.monotonic()
+                    pending = True
+                if event.event_type == "created":
+                    add_tree(path, emit_existing=True)
+                elif event.event_type == "deleted":
+                    remove_tree(path)
+                elif event.event_type == "moved":
+                    remove_tree(path)
+                    dest = Path(os.fsdecode(event.dest_path)).resolve()
+                    if under_root(dest):
+                        add_tree(dest, emit_existing=True)
                 return
-            path = Path(os.fsdecode(event.src_path))
+            if _is_read_only_event(event):
+                return
+            path = Path(os.fsdecode(event.src_path)).resolve()
+            if manual and (
+                path.parent not in watched or not path.parent.exists()
+            ):
+                return
+            if path.name in {".graphifyignore", ".gitignore"}:
+                ignore_patterns = _load_graphifyignore(
+                    watch_root_for_ignore, gitignore=ignore_gitignore
+                )
+                ignored = ignored_predicate(
+                    watch_root_for_ignore, gitignore=ignore_gitignore
+                )
+                if manual:
+                    remove_tree(watch_root_for_ignore)
+                    add_tree(watch_root_for_ignore, emit_existing=False)
+                return
             # Atomic replacement reports the new root config in dest_path.
             dest_raw = getattr(event, "dest_path", None)
-            dest_path = Path(os.fsdecode(dest_raw)) if dest_raw else None
+            dest_path = Path(os.fsdecode(dest_raw)).resolve() if dest_raw else None
             if path == root_config_path or dest_path == root_config_path:
                 override_snapshot = activate_language_overrides(watch_root_for_ignore)
                 config_changed = True
@@ -3434,9 +4791,97 @@ def watch(watch_path: Path, debounce: float = 3.0) -> None:
             changed.add(path)
 
     handler = Handler()
-    # Use polling observer on macOS — FSEvents can miss rapid saves in some editors
-    observer = PollingObserver() if sys.platform == "darwin" else Observer()
-    observer.schedule(handler, str(watch_root_for_ignore), recursive=True)
+    observer = (
+        Observer()
+        if manual
+        else (PollingObserver() if sys.platform == "darwin" else Observer())
+    )
+    watched: dict[Path, object] = {}
+    warned_no_filter = False
+
+    def under_root(path: Path) -> bool:
+        try:
+            path.resolve().relative_to(watch_root_for_ignore)
+            return True
+        except (OSError, ValueError):
+            return False
+
+    def schedule_one(path: Path) -> None:
+        nonlocal warned_no_filter
+        path = path.resolve()
+        if path in watched or not under_root(path):
+            return
+        if path != watch_root_for_ignore and ignored(path):
+            return
+        if path == watch_root_for_ignore / _GRAPHIFY_OUT:
+            return
+        kwargs = {"recursive": False}
+        if _observer_accepts_event_filter(observer):
+            kwargs["event_filter"] = _watch_event_filter()
+        elif not warned_no_filter:
+            warned_no_filter = True
+            logger.warning(
+                "watchdog does not declare event_filter; read-only inotify "
+                "events may overflow the queue and lose changes (#5033)"
+            )
+        try:
+            watched[path] = observer.schedule(handler, str(path), **kwargs)
+        except OSError as exc:
+            if exc.errno == errno.ENOSPC:
+                logger.warning(
+                    "inotify watch limit reached while watching %s; "
+                    "changes below it will be missed", path
+                )
+                return
+            raise
+
+    def remove_tree(path: Path) -> None:
+        path = path.resolve()
+        prefix = str(path) + os.sep
+        for key in [p for p in watched if str(p) == str(path) or str(p).startswith(prefix)]:
+            watch = watched.pop(key)
+            try:
+                observer.unschedule(watch)
+            except Exception:
+                pass
+
+    def add_tree(path: Path, *, emit_existing: bool) -> None:
+        path = path.resolve()
+        stack = [path]
+        while stack:
+            current = stack.pop()
+            if not under_root(current):
+                continue
+            if current != watch_root_for_ignore and ignored(current):
+                continue
+            if current == watch_root_for_ignore / _GRAPHIFY_OUT:
+                continue
+            schedule_one(current)
+            try:
+                entries = list(os.scandir(current))
+            except OSError:
+                continue
+            for entry in entries:
+                if entry.is_dir(follow_symlinks=False):
+                    stack.append(Path(entry.path))
+                elif emit_existing and entry.is_file(follow_symlinks=False):
+                    handler.on_any_event(FileCreatedEvent(entry.path))
+
+    if manual:
+        add_tree(watch_root_for_ignore, emit_existing=False)
+    elif _observer_accepts_event_filter(observer):
+        observer.schedule(
+            handler,
+            str(watch_root_for_ignore),
+            recursive=True,
+            event_filter=_watch_event_filter(),
+        )
+    else:
+        logger.warning(
+            "watchdog does not declare event_filter; read-only inotify events "
+            "may overflow the queue and lose changes (#5033)"
+        )
+        observer.schedule(handler, str(watch_root_for_ignore), recursive=True)
     observer.start()
 
     print(f"[graphify watch] Watching {watch_path.resolve()} - press Ctrl+C to stop")
@@ -3452,10 +4897,14 @@ def watch(watch_path: Path, debounce: float = 3.0) -> None:
                 batch = list(changed)
                 changed.clear()
                 config_event, config_changed = config_changed, False
-                print(f"\n[graphify watch] {len(batch)} file(s) changed")
+                directory_event, directory_removed = directory_removed, False
+                if directory_event:
+                    print("\n[graphify watch] A watched directory moved or was removed")
+                else:
+                    print(f"\n[graphify watch] {len(batch)} file(s) changed")
                 # Reapply the observer's snapshot on the dispatch thread.
                 set_language_overrides(override_snapshot)
-                if config_event or _batch_triggers_rebuild(batch):
+                if config_event or directory_event or _batch_triggers_rebuild(batch):
                     try:
                         with _rebuild_timeout():
                             _rebuild_code(watch_path)

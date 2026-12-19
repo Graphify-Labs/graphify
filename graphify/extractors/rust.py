@@ -52,6 +52,7 @@ def _rust_collect_type_refs(
     generic: bool,
     out: list[tuple[str, str]],
     local_types: frozenset[str] = frozenset(),
+    type_params: frozenset[str] = frozenset(),
 ) -> None:
     """Walk a Rust type expression; append (name, role) tuples.
 
@@ -59,10 +60,18 @@ def _rust_collect_type_refs(
     a file that defines its own ``struct Result<T>`` shadows the prelude, and its
     references must survive. Filtering the bare name alone would erase a
     legitimate user type that happens to share a std name.
+
+    A bare name in ``type_params`` (the generic parameters in scope, see
+    _rust_type_params_in_scope) is skipped: ``R`` in ``fn f<R>(r: R)`` is a
+    placeholder, not a type the graph can point at. A qualified path such as
+    ``tree::Node`` never names a type parameter, so its tail is not checked
+    against ``type_params``.
     """
 
-    def _keep(text: str) -> bool:
-        return bool(text) and (text not in _RUST_BUILTIN_TYPES or text in local_types)
+    def _keep(text: str, bare: bool) -> bool:
+        if not text or (bare and text in type_params):
+            return False
+        return text not in _RUST_BUILTIN_TYPES or text in local_types
 
     if node is None:
         return
@@ -71,12 +80,12 @@ def _rust_collect_type_refs(
         return
     if t == "type_identifier":
         text = _read_text(node, source)
-        if _keep(text):
+        if _keep(text, True):
             out.append((text, "generic_arg" if generic else "type"))
         return
     if t == "scoped_type_identifier":
         text = _read_text(node, source).rsplit("::", 1)[-1]
-        if _keep(text):
+        if _keep(text, False):
             out.append((text, "generic_arg" if generic else "type"))
         return
     if t == "generic_type":
@@ -88,23 +97,75 @@ def _rust_collect_type_refs(
                     break
         if name_node is not None:
             text = _read_text(name_node, source).rsplit("::", 1)[-1]
-            if _keep(text):
+            if _keep(text, name_node.type == "type_identifier"):
                 out.append((text, "generic_arg" if generic else "type"))
         for c in node.children:
             if c.type == "type_arguments":
                 for arg in c.children:
                     if arg.is_named:
-                        _rust_collect_type_refs(arg, source, True, out, local_types)
+                        _rust_collect_type_refs(arg, source, True, out, local_types, type_params)
         return
     if t in ("reference_type", "pointer_type", "array_type", "tuple_type", "slice_type"):
         for c in node.children:
             if c.is_named:
-                _rust_collect_type_refs(c, source, generic, out, local_types)
+                _rust_collect_type_refs(c, source, generic, out, local_types, type_params)
         return
     if node.is_named:
         for c in node.children:
             if c.is_named:
-                _rust_collect_type_refs(c, source, generic, out, local_types)
+                _rust_collect_type_refs(c, source, generic, out, local_types, type_params)
+
+
+def _rust_type_param_name(param, source: bytes) -> str | None:
+    """Name of one entry of a ``type_parameters`` list, or None for a lifetime.
+
+    tree-sitter-rust 0.24 wraps every type parameter in ``type_parameter``.
+    0.23 leaves a plain ``T`` as a bare ``type_identifier`` and uses
+    ``constrained_type_parameter`` (``T: Clone``, field ``left``) and
+    ``optional_type_parameter`` (``T = u8``, field ``name``).
+    """
+    t = param.type
+    if t == "type_identifier":
+        return _read_text(param, source)
+    if t in ("type_parameter", "const_parameter", "optional_type_parameter"):
+        name_node = param.child_by_field_name("name")
+    elif t == "constrained_type_parameter":
+        name_node = param.child_by_field_name("left")
+    else:
+        return None
+    if name_node is None:
+        return None
+    if name_node.type in ("type_identifier", "identifier"):
+        return _read_text(name_node, source)
+    return _rust_type_param_name(name_node, source)
+
+
+def _rust_item_type_params(item, source: bytes) -> set[str]:
+    params = item.child_by_field_name("type_parameters")
+    names: set[str] = set()
+    if params is None:
+        return names
+    for param in params.named_children:
+        name = _rust_type_param_name(param, source)
+        if name:
+            names.add(name)
+    return names
+
+
+def _rust_type_params_in_scope(item, source: bytes) -> frozenset[str]:
+    """Generic type and const parameter names visible inside ``item``.
+
+    That is the item's own ``<...>`` list plus, for an associated item, the
+    list on its enclosing ``impl`` or ``trait``. Other nested items do not
+    inherit an outer item's generics in Rust, so the search stops there.
+    """
+    names = _rust_item_type_params(item, source)
+    body = item.parent
+    if body is not None and body.type == "declaration_list":
+        owner = body.parent
+        if owner is not None and owner.type in ("impl_item", "trait_item"):
+            names |= _rust_item_type_params(owner, source)
+    return frozenset(names)
 
 
 def _rust_simple_generic_impl_key(node, source: bytes) -> str | None:
@@ -162,14 +223,36 @@ def _rust_use_module(argument: str) -> str:
     return clean.split("::")[-1].strip()
 
 
-def _rust_use_bindings(node, source: bytes, prefix: str = "", self_path: str = "") -> list[tuple[str, int]]:
+def _rust_use_path_info(written: str) -> dict | None:
+    """Return path segments for a plain item or module binding, excluding comments/alias."""
+    clean = re.sub(r"/\*.*?\*/|//[^\n]*", " ", written, flags=re.S)
+    clean = clean.strip()
+    path = clean.split(" as ", 1)[0].strip()
+    if not path:
+        return None
+    absolute = path.startswith("::")
+    segments = [part.strip() for part in path.lstrip(":").split("::") if part.strip()]
+    if segments and segments[-1] == "*":
+        segments.pop()
+    if not segments:
+        return None
+    return {
+        "root": segments[0], "segments": segments,
+        "absolute": absolute, "written": clean,
+    }
+
+
+def _rust_use_bindings(
+    node, source: bytes, prefix: str = "", self_path: str = "",
+) -> list[tuple[str, int]]:
     """Each binding of a `use` tree, as the argument of a plain `use` that binds the same
     name, with its line: `a::{b, c as d, e::{self}, f::*}` gives `b`, `c as d`, `a::e`
     and `f::*` (as `use a::b;` and so on would: only the last segment counts). Paths
     keep their text as written."""
     t, line = node.type, node.start_point[0] + 1
     if t == "use_list":
-        return [binding for child in node.named_children for binding in _rust_use_bindings(child, source, prefix, self_path)]
+        return [binding for child in node.named_children
+                for binding in _rust_use_bindings(child, source, prefix, self_path)]
     if t == "scoped_use_list":
         path, group = node.child_by_field_name("path"), node.child_by_field_name("list")
         lead = prefix + source[node.start_byte:group.start_byte].decode("utf-8", errors="replace") if group is not None else ""
@@ -180,7 +263,8 @@ def _rust_use_bindings(node, source: bytes, prefix: str = "", self_path: str = "
         clause, node = node, node.child_by_field_name("path")
         alias = source[node.end_byte:clause.end_byte].decode("utf-8", errors="replace") if node is not None else ""
     if node is not None and node.type == "self" and self_path:  # `a::{self}` binds `a`
-        return [(self_path + alias, line)]
+        binding = self_path + alias
+        return [(binding, line)]
     if node is not None and node.type in ("use_wildcard", "identifier", "scoped_identifier", "crate", "self", "super"):
         return [(prefix + _read_text(node, source) + alias, line)]
     return []
@@ -256,6 +340,18 @@ def _rust_qualifier_type(path_node, source: bytes) -> str | None:
         return None
     last = _rust_type_last_segment(_read_text(path_node, source))
     return last if last[:1].isupper() or last in _RUST_PRIMITIVE_TYPES else None
+
+
+def _rust_is_trait_ref(node, idx: int, role: str) -> bool:
+    """Whether ref `idx` collected from a trait position is the trait itself.
+
+    A prelude trait is filtered out (`From<A>` leaves only `A`, as a generic
+    argument), and `Fn(A) -> R` sugar, bare or under `for<'a>`, lists its
+    parameter and return types as plain types: neither names the trait.
+    """
+    if node.type == "higher_ranked_trait_bound":
+        node = node.child_by_field_name("type") or node
+    return idx == 0 and role == "type" and node.type != "function_type"
 
 
 def _rust_type_last_segment(text: str) -> str:
@@ -400,6 +496,15 @@ def extract_rust(path: Path) -> dict:
     items_by_id: dict[str, set[tuple[bool, str]]] = {}
     declared_type_names: dict[str, set[str]] = {}
 
+    # (pre-registry id a member's name would fold to, inside one impl-type's
+    # members) -> every raw spelling that folds there. Keyed the same way
+    # items_by_id keys file-level items, just one level down: a name is only a
+    # collision with another member of the SAME type whose id it folds onto,
+    # not with every other member the type happens to declare (#3302's rule,
+    # impl-block shape). Populated below, inside _scan_type_items's own
+    # impl_item branch.
+    impl_method_names: dict[str, set[str]] = {}
+
     def _scan_type_items(node) -> None:
         t = node.type
         if t in ("struct_item", "enum_item", "trait_item", "union_item", "type_item",
@@ -422,8 +527,25 @@ def extract_rust(path: Path) -> dict:
                 refs: list[tuple[str, str]] = []
                 _rust_collect_type_refs(type_node, source, False, refs)
                 bare = next((ref for ref, role in refs if role == "type"), type_name)
-                items_by_id.setdefault(_make_id(stem, type_name), set()).add((True, bare))
+                impl_pre_nid = _make_id(stem, type_name)
+                items_by_id.setdefault(impl_pre_nid, set()).add((True, bare))
                 impl_bare_names[node.start_byte] = bare
+                body = node.child_by_field_name("body")
+                if body is not None:
+                    for child in body.children:
+                        if child.type not in (
+                            "function_item", "function_signature_item",
+                            "static_item", "const_item",
+                        ):
+                            continue
+                        member_name_node = child.child_by_field_name("name")
+                        if member_name_node is None:
+                            continue
+                        member_name = _read_text(member_name_node, source)
+                        if not member_name or member_name == "_":
+                            continue
+                        member_key = _make_id(impl_pre_nid, member_name)
+                        impl_method_names.setdefault(member_key, set()).add(member_name)
             return
         if t == "use_declaration":
             return
@@ -457,6 +579,23 @@ def extract_rust(path: Path) -> dict:
             nid = _make_id(plain_nid, salt)
         return decl_registry.resolve(nid, name, "type", seen_ids)
 
+    # A method/const/static of one impl-block type whose name folds to a
+    # sibling's id (`fn foo` / `fn _foo`, `fn e` / `fn E`) used to mint one
+    # node: the second declaration overwrote the first's, and its own calls
+    # were credited to the survivor. Mirrors file_item_nid just above, minus
+    # the declared-type carve out (a member has no type of its own to prefer
+    # keeping stable) and the decl_registry hop (impl members are never
+    # re-declared the way a trait signature plus its impl are).
+    def impl_member_nid(parent_impl_nid: str, pre_impl_nid: str | None, name: str) -> str:
+        nid = _make_id(parent_impl_nid, name)
+        if pre_impl_nid is None:
+            return nid
+        names = impl_method_names.get(_make_id(pre_impl_nid, name), ())
+        if len(names) >= 2 and name in names:
+            salt = hashlib.sha1(name.encode("utf-8"), usedforsecurity=False).hexdigest()[:6]
+            nid = _make_id(nid, salt)
+        return nid
+
     def ensure_named_node(name: str, line: int) -> str:
         nid = file_item_nid(_make_id(stem, name), name)
         if nid in seen_ids or name in local_type_names:
@@ -483,6 +622,7 @@ def extract_rust(path: Path) -> dict:
         return nid
 
     def emit_param_return_refs(func_node, func_nid: str, line: int) -> None:
+        type_params = _rust_type_params_in_scope(func_node, source)
         params = func_node.child_by_field_name("parameters")
         if params is not None:
             for p in params.children:
@@ -490,7 +630,8 @@ def extract_rust(path: Path) -> dict:
                     continue
                 type_node = p.child_by_field_name("type")
                 refs: list[tuple[str, str]] = []
-                _rust_collect_type_refs(type_node, source, False, refs, local_type_names)
+                _rust_collect_type_refs(type_node, source, False, refs, local_type_names,
+                                        type_params)
                 for ref_name, role in refs:
                     ctx = "generic_arg" if role == "generic_arg" else "parameter_type"
                     tgt = ensure_named_node(ref_name, line)
@@ -499,7 +640,8 @@ def extract_rust(path: Path) -> dict:
         return_type = func_node.child_by_field_name("return_type")
         if return_type is not None:
             refs = []
-            _rust_collect_type_refs(return_type, source, False, refs, local_type_names)
+            _rust_collect_type_refs(return_type, source, False, refs, local_type_names,
+                                    type_params)
             for ref_name, role in refs:
                 ctx = "generic_arg" if role == "generic_arg" else "return_type"
                 tgt = ensure_named_node(ref_name, line)
@@ -511,6 +653,7 @@ def extract_rust(path: Path) -> dict:
         parent_impl_nid: str | None = None,
         parent_impl_type: str | None = None,
         parent_impl_key: str | None = None,
+        parent_impl_pre_nid: str | None = None,
     ) -> None:
         t = node.type
 
@@ -520,7 +663,7 @@ def extract_rust(path: Path) -> dict:
                 func_name = _read_text(name_node, source)
                 line = node.start_point[0] + 1
                 if parent_impl_nid:
-                    func_nid = _make_id(parent_impl_nid, func_name)
+                    func_nid = impl_member_nid(parent_impl_nid, parent_impl_pre_nid, func_name)
                     add_node(func_nid, f".{func_name}()", line)
                     add_edge(parent_impl_nid, func_nid, "method", line)
                     if parent_impl_type:
@@ -552,7 +695,7 @@ def extract_rust(path: Path) -> dict:
                 func_name = _read_text(name_node, source)
                 line = node.start_point[0] + 1
                 if parent_impl_nid:
-                    func_nid = _make_id(parent_impl_nid, func_name)
+                    func_nid = impl_member_nid(parent_impl_nid, parent_impl_pre_nid, func_name)
                     add_node(func_nid, f".{func_name}()", line)
                     add_edge(parent_impl_nid, func_nid, "method", line)
                 else:
@@ -597,6 +740,7 @@ def extract_rust(path: Path) -> dict:
                     declaration_node.get("_rust_declaration_count", 0) + 1
                 )
                 add_edge(file_nid, item_nid, "contains", line)
+                type_params = _rust_type_params_in_scope(node, source)
                 if t == "trait_item":
                     for c in node.children:
                         if c.type != "trait_bounds":
@@ -605,12 +749,13 @@ def extract_rust(path: Path) -> dict:
                             if not sub.is_named:
                                 continue
                             refs: list[tuple[str, str]] = []
-                            _rust_collect_type_refs(sub, source, False, refs, local_type_names)
-                            for idx, (ref_name, _role) in enumerate(refs):
+                            _rust_collect_type_refs(sub, source, False, refs, local_type_names,
+                                                    type_params)
+                            for idx, (ref_name, role) in enumerate(refs):
                                 tgt = ensure_named_node(ref_name, line)
                                 if tgt == item_nid:
                                     continue
-                                rel = "inherits" if idx == 0 else "references"
+                                rel = "inherits" if _rust_is_trait_ref(sub, idx, role) else "references"
                                 if rel == "inherits":
                                     add_edge(item_nid, tgt, "inherits", line)
                                 else:
@@ -632,7 +777,8 @@ def extract_rust(path: Path) -> dict:
                                         type_node = fc
                                         break
                             refs = []
-                            _rust_collect_type_refs(type_node, source, False, refs, local_type_names)
+                            _rust_collect_type_refs(type_node, source, False, refs, local_type_names,
+                                                    type_params)
                             for ref_name, role in refs:
                                 ctx = "generic_arg" if role == "generic_arg" else "field"
                                 tgt = ensure_named_node(ref_name, field.start_point[0] + 1)
@@ -654,7 +800,8 @@ def extract_rust(path: Path) -> dict:
                                                "primitive_type", "tuple_type", "array_type"):
                                 continue
                             refs = []
-                            _rust_collect_type_refs(tc, source, False, refs, local_type_names)
+                            _rust_collect_type_refs(tc, source, False, refs, local_type_names,
+                                                    type_params)
                             for ref_name, role in refs:
                                 ctx = "generic_arg" if role == "generic_arg" else "field"
                                 tgt = ensure_named_node(ref_name, fline)
@@ -674,7 +821,8 @@ def extract_rust(path: Path) -> dict:
                         if type_node is None:
                             return
                         refs2: list[tuple[str, str]] = []
-                        _rust_collect_type_refs(type_node, source, False, refs2, local_type_names)
+                        _rust_collect_type_refs(type_node, source, False, refs2, local_type_names,
+                                                type_params)
                         for ref_name, role in refs2:
                             ctx = "generic_arg" if role == "generic_arg" else "field"
                             tgt = ensure_named_node(ref_name, at_line)
@@ -741,7 +889,7 @@ def extract_rust(path: Path) -> dict:
                     return
                 line = node.start_point[0] + 1
                 if parent_impl_nid:
-                    item_nid = _make_id(parent_impl_nid, item_name)
+                    item_nid = impl_member_nid(parent_impl_nid, parent_impl_pre_nid, item_name)
                     add_node(item_nid, f".{item_name}", line)
                     add_edge(parent_impl_nid, item_nid, "contains", line)
                 else:
@@ -751,7 +899,8 @@ def extract_rust(path: Path) -> dict:
                 type_node = node.child_by_field_name("type")
                 if type_node is not None:
                     refs: list[tuple[str, str]] = []
-                    _rust_collect_type_refs(type_node, source, False, refs, local_type_names)
+                    _rust_collect_type_refs(type_node, source, False, refs, local_type_names,
+                                            _rust_type_params_in_scope(node, source))
                     for ref_name, role in refs:
                         tgt = ensure_named_node(ref_name, line)
                         if tgt == item_nid:
@@ -766,10 +915,12 @@ def extract_rust(path: Path) -> dict:
             impl_nid: str | None = None
             impl_type_bare: str | None = None
             impl_key: str | None = None
+            impl_pre_nid: str | None = None
             if type_node:
                 type_name = _read_text(type_node, source).strip()
+                impl_pre_nid = _make_id(stem, type_name)
                 impl_nid = file_item_nid(
-                    _make_id(stem, type_name), impl_bare_names.get(node.start_byte, type_name)
+                    impl_pre_nid, impl_bare_names.get(node.start_byte, type_name)
                 )
                 add_node(impl_nid, type_name, node.start_point[0] + 1)
                 impl_key = _rust_simple_generic_impl_key(node, source)
@@ -779,12 +930,13 @@ def extract_rust(path: Path) -> dict:
                 impl_type_bare = type_name.split("<")[0].strip()
             if trait_node is not None and impl_nid is not None:
                 refs: list[tuple[str, str]] = []
-                _rust_collect_type_refs(trait_node, source, False, refs, local_type_names)
-                for idx, (ref_name, _role) in enumerate(refs):
+                _rust_collect_type_refs(trait_node, source, False, refs, local_type_names,
+                                        _rust_type_params_in_scope(node, source))
+                for idx, (ref_name, role) in enumerate(refs):
                     tgt = ensure_named_node(ref_name, node.start_point[0] + 1)
                     if tgt == impl_nid:
                         continue
-                    if idx == 0:
+                    if _rust_is_trait_ref(trait_node, idx, role):
                         add_edge(impl_nid, tgt, "implements", node.start_point[0] + 1)
                     else:
                         add_edge(impl_nid, tgt, "references", node.start_point[0] + 1,
@@ -811,6 +963,7 @@ def extract_rust(path: Path) -> dict:
                         parent_impl_nid=impl_nid,
                         parent_impl_type=impl_type_bare,
                         parent_impl_key=impl_key,
+                        parent_impl_pre_nid=impl_pre_nid,
                     )
             return
 
@@ -859,19 +1012,30 @@ def extract_rust(path: Path) -> dict:
                         use_roots.setdefault(bound, set()).add(first)
                         if reexport and bound.isidentifier():
                             edges[-1]["_rust_pub_use"] = {"label": bound, "root": first}
-                module_name = _rust_use_module(_read_text(arg, source))
+                raw_use = _read_text(arg, source)
                 grouped = arg.type in ("use_list", "scoped_use_list")
+                plain_path_info = None if grouped else _rust_use_path_info(raw_use)
+                module_name = _rust_use_module(
+                    raw_use if grouped or plain_path_info is None
+                    else plain_path_info["written"]
+                )
                 if module_name:
                     tgt_nid = _make_id(module_name)
                     add_edge(file_nid, tgt_nid, "imports_from", node.start_point[0] + 1, context="import")
-                    name_use(module_name, _read_text(arg, source))
+                    name_use(module_name, raw_use if plain_path_info is None else plain_path_info["written"])
                     if grouped:  # call evidence as in v8, then dropped (extract.py)
                         edges[-1]["_rust_use_group"] = True
+                    elif plain_path_info is not None:
+                        edges[-1]["_rust_use_module_path"] = plain_path_info
                 # A group imports what the plain `use` of each of its bindings would.
                 for binding, line in _rust_use_bindings(arg, source) if grouped else []:
-                    if binding_name := _rust_use_module(binding):
+                    path_info = _rust_use_path_info(binding)
+                    written_binding = path_info["written"] if path_info is not None else binding
+                    if binding_name := _rust_use_module(written_binding):
                         add_edge(file_nid, _make_id(binding_name), "imports_from", line, context="import")
-                        name_use(binding_name, binding)
+                        name_use(binding_name, written_binding)
+                        if path_info is not None:
+                            edges[-1]["_rust_use_module_path"] = path_info
                         edges[-1]["_rust_use_binding"] = True  # not call evidence: v8 had no such edge
             return
 
