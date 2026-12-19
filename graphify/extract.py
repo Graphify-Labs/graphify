@@ -7378,12 +7378,17 @@ def _resolve_typescript_member_calls(
     # blocks included). A same-named class in another language must neither answer nor
     # hide from the parking branch that nothing local declares the name.
     type_def_nids: dict[str, list[str]] = {}
+    ns_nodes: set[str] = set()
+    file_callables: dict[tuple[str, str], list[str]] = {}
     node_by_id: dict[str, dict] = {}
     for n in all_nodes:
         node_by_id[n.get("id")] = n
         if (_lang_family(n.get("source_file")) == "jsts"
                 and n.get("id") in contained and _is_type_like_definition(n)):
             type_def_nids.setdefault(_key(n.get("label", "")), []).append(n["id"])
+            if (str(n.get("source_file") or "").endswith((".ts", ".tsx", ".mts", ".cts"))
+                    and not n.get("_callable_class")):
+                ns_nodes.add(n["id"])
 
     method_index: dict[tuple[str, str], str] = {}
     # Exact member name -> node. `_key` drops `_`/`$`/`#`, and since #4475
@@ -7441,6 +7446,11 @@ def _resolve_typescript_member_calls(
     for e in all_edges:
         if e.get("relation") == "contains":
             file_of_node[e.get("target")] = e.get("source")
+            tnode = node_by_id.get(e.get("target"))
+            if tnode is not None:
+                tlbl = str(tnode.get("label", ""))
+                if tlbl.endswith("()") and not tlbl.startswith("."):
+                    file_callables.setdefault((e.get("source"), tlbl[:-2]), []).append(e.get("target"))
     for e in all_edges:
         if e.get("relation") == "method":
             owner_file = file_of_node.get(e.get("source"))
@@ -7592,16 +7602,6 @@ def _resolve_typescript_member_calls(
                     node_by_id.get(caller), callee, type_name, "typescript", rc,
                 )
             continue
-        # Origin gate (#2553): the caller's file must actually see the matched
-        # type — same file, a named import of the type, or a module import of
-        # the type's file. Otherwise a third-party type name that happens to
-        # collide with a local class fabricates an edge; emit nothing.
-        # The same gate also picks among same-named definitions: `Context` can be
-        # a class in one file and an interface in two others, and the caller's
-        # import says which one its `c: Context` means. Exactly one visible
-        # definition is required; none or several still emit nothing.
-        # An inherited field's type is judged from the file declaring the field:
-        # `class Child extends Base` need not import what `Base` holds.
         caller_file = file_of_node.get(declaring_nid or caller)
         imported = imported_by_filenode.get(caller_file, set())
 
@@ -7632,6 +7632,22 @@ def _resolve_typescript_member_calls(
                 and (type_nid, _key(callee)) not in method_key_ambiguous):
             method_nid = method_index.get((type_nid, _key(callee)))
         if not method_nid:
+            if type_qualified and type_nid in ns_nodes:
+                ns_file = file_of_node.get(type_nid)
+                fn_hits = file_callables.get((ns_file, str(callee)), []) if ns_file else []
+                if len(fn_hits) == 1 and fn_hits[0] != caller and (caller, fn_hits[0]) not in existing_pairs:
+                    existing_pairs.add((caller, fn_hits[0]))
+                    all_edges.append({
+                        "source": caller,
+                        "target": fn_hits[0],
+                        "relation": "calls",
+                        "context": "call",
+                        "confidence": "EXTRACTED",
+                        "confidence_score": 1.0,
+                        "source_file": rc.get("source_file", ""),
+                        "source_location": rc.get("source_location"),
+                        "weight": 1.0,
+                    })
             # Receiver typed, but the type has no such method. The old fallback
             # (a `references` edge to the type node) was another fabrication
             # vector; skip instead, matching the C# resolver.
