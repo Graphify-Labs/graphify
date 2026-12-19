@@ -1124,6 +1124,46 @@ def _import_python(
             if type_only:
                 edge["type_only"] = True
             edges.append(edge)
+            # `from pkg import mod` / `from . import mod` can bind a submodule file
+            # (`pkg/mod.py` or `pkg/mod/__init__.py`) even when `pkg/__init__.py`
+            # is empty; emit an edge to the submodule so `mod.fn()` resolves.
+            sub_dots = (len(raw) - len(raw.lstrip("."))) if raw.startswith(".") else 0
+            sub_base = raw.lstrip(".") if sub_dots else raw
+            for imported, local in _python_import_bindings(node, source):
+                if imported == "*":
+                    continue
+                sub_name = f"{sub_base}.{imported}" if sub_base else imported
+                sub_path = _resolve_python_module_path(
+                    sub_name, current_path, root, level=sub_dots
+                )
+                if sub_path is None:
+                    continue
+                try:
+                    if not sub_path.is_file() or sub_path.resolve() == current_path:
+                        continue
+                except OSError:
+                    continue
+                if target_path is not None and sub_path == target_path:
+                    continue
+                sub_edge = {
+                    "source": file_nid,
+                    "target": _make_id(str(sub_path)),
+                    "relation": "imports_from",
+                    "context": "import",
+                    "confidence": "EXTRACTED",
+                    "source_file": str_path,
+                    "source_location": f"L{node.start_point[0] + 1}",
+                    "weight": 1.0,
+                    "target_file": str(sub_path),
+                }
+                if local != imported:
+                    sub_edge["local_alias"] = local
+                if not raw.startswith("."):
+                    sub_edge["_python_import_module"] = sub_name
+                    sub_edge["_python_import_bindings"] = [(imported, local)]
+                if type_only:
+                    sub_edge["type_only"] = True
+                edges.append(sub_edge)
 
 
 def _import_js(node, source: bytes, file_nid: str, stem: str, edges: list, str_path: str, scope_stack: list[str] | None = None) -> None:
