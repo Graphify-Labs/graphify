@@ -3871,15 +3871,21 @@ def _build_server(graph_path: str):
         return "\n".join(lines)
 
     def _tool_graph_stats(_: dict) -> str:
-        confs = [d.get("confidence", "EXTRACTED") for _, _, d in G.edges(data=True)]
-        total = len(confs) or 1
+        counts = G.graph.get("_confidence_counts")
+        if counts is None:
+            counts = {}
+            for _, _, d in G.edges(data=True):
+                conf = d.get("confidence", "EXTRACTED")
+                counts[conf] = counts.get(conf, 0) + 1
+            G.graph["_confidence_counts"] = counts
+        total = sum(counts.values()) or 1
         return (
             f"Nodes: {G.number_of_nodes()}\n"
             f"Edges: {G.number_of_edges()}\n"
             f"Communities: {len(communities)}\n"
-            f"EXTRACTED: {round(confs.count('EXTRACTED')/total*100)}%\n"
-            f"INFERRED: {round(confs.count('INFERRED')/total*100)}%\n"
-            f"AMBIGUOUS: {round(confs.count('AMBIGUOUS')/total*100)}%\n"
+            f"EXTRACTED: {round(counts.get('EXTRACTED', 0)/total*100)}%\n"
+            f"INFERRED: {round(counts.get('INFERRED', 0)/total*100)}%\n"
+            f"AMBIGUOUS: {round(counts.get('AMBIGUOUS', 0)/total*100)}%\n"
             f"{_build_commit_line()}"
         )
 
