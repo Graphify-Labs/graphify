@@ -1,7 +1,13 @@
 """objc — moved verbatim from graphify/extract.py."""
 from __future__ import annotations
 
-from graphify.extractors.base import _file_stem, _make_id, _read_source_bytes, _read_text
+from graphify.extractors.base import (
+    _file_stem,
+    _inclusive_end_line,
+    _make_id,
+    _read_source_bytes,
+    _read_text,
+)
 from graphify.extractors.engine import (
     _cpp_declarator_name,
     _semantic_reference_edge,
@@ -156,14 +162,27 @@ def extract_objc(path: Path) -> dict:
     # same (class, field) tombstones the entry (None) — drop, don't guess.
     objc_field_types: dict[str, dict[str, str | None]] = {}
 
-    def add_node(nid: str, label: str, line: int, markers: tuple[str, ...] = ()) -> None:
+    def add_node(nid: str, label: str, line: int, markers: tuple[str, ...] = (),
+                 *, ast_node=None, end_line: int | None = None) -> None:
         if nid not in seen_ids:
             seen_ids.add(nid)
-            node = {"id": nid, "label": label, "file_type": "code",
+            node: dict = {"id": nid, "label": label, "file_type": "code",
                     "source_file": str_path, "source_location": f"L{line}"}
+            if ast_node is not None:
+                end_line = _inclusive_end_line(ast_node)
+            if end_line is not None:
+                node["source_end_location"] = f"L{end_line}"
             for marker in markers:
                 node[marker] = True
             nodes.append(node)
+        elif ast_node is not None and ast_node.type in (
+            "class_implementation", "method_definition",
+        ):
+            record = next(n for n in nodes if n["id"] == nid)
+            if not record.get("definition_file"):
+                record["definition_file"] = str_path
+                record["definition_location"] = f"L{line}"
+                record["definition_end_location"] = f"L{_inclusive_end_line(ast_node)}"
 
     def add_edge(src: str, tgt: str, relation: str, line: int,
                  confidence: str = "EXTRACTED", weight: float = 1.0,
@@ -274,7 +293,8 @@ def extract_objc(path: Path) -> dict:
                         _record_field_type(cls_nid, *entry)
 
     def _emit_enum(enum_spec, name: str, line: int,
-                   mapped_members: list[tuple[str, int]] | None = None) -> None:
+                   mapped_members: list[tuple[str, int, int]] | None = None,
+                   *, declaration=None, end_line: int | None = None) -> None:
         """Emit a C-style enum type node plus a node + `case_of` edge per
         enumerator, mirroring how every other language with enums models them
         (Java #1719, C++ #3939, Swift). Objective-C is an object-oriented
@@ -282,8 +302,9 @@ def extract_objc(path: Path) -> dict:
         `enum`/`typedef enum` definitions were dropped entirely.
         """
         enum_nid = _make_id(stem, name)
-        add_node(enum_nid, name, line)
+        add_node(enum_nid, name, line, ast_node=declaration or enum_spec, end_line=end_line)
         add_edge(file_nid, enum_nid, "contains", line)
+        member_asts = {}
         if mapped_members is None:
             body = next((c for c in enum_spec.children if c.type == "enumerator_list"), None)
             if body is None:
@@ -294,13 +315,14 @@ def extract_objc(path: Path) -> dict:
                     continue
                 mname = next((_read(c) for c in member.children if c.type == "identifier"), None)
                 if mname:
-                    mapped_members.append((mname, member.start_point[0] + 1))
-        for mname, m_line in mapped_members:
+                    mapped_members.append((mname, member.start_point[0] + 1, None))
+                    member_asts.setdefault(mname, member)
+        for mname, m_line, m_end in mapped_members:
             member_nid = _make_id(enum_nid, mname)
-            add_node(member_nid, mname, m_line)
+            add_node(member_nid, mname, m_line, ast_node=member_asts.get(mname), end_line=m_end)
             add_edge(enum_nid, member_nid, "case_of", m_line)
 
-    def _macro_enum_members() -> list[tuple[str, int, list[tuple[str, int]]]]:
+    def _macro_enum_members() -> list[tuple[str, int, int, list[tuple[str, int, int]]]]:
         """Validate selected typedef macros without changing the original parse tree.
 
         The Objective-C grammar does not expose these bodies as enum_specifiers.
@@ -401,11 +423,11 @@ def extract_objc(path: Path) -> dict:
             if close_brace is None:
                 continue
             # Between two annotations the grammar can insert a missing semicolon.
-            end = next((t.end_byte for t in following
-                        if t.start_byte >= close_brace.end_byte and t.type == ";" and not t.is_missing), None)
-            if end is None:
+            semicolon = next((t for t in following
+                              if t.start_byte >= close_brace.end_byte and t.type == ";" and not t.is_missing), None)
+            if semicolon is None:
                 continue
-            trailer = _objc_enum_text(source[close_brace.start_byte:end])
+            trailer = _objc_enum_text(source[close_brace.start_byte:semicolon.end_byte])
             if not _OBJC_ENUM_TRAILER_RE.fullmatch(trailer):
                 continue
 
@@ -448,7 +470,7 @@ def extract_objc(path: Path) -> dict:
                    for child in body.children):
                 continue
 
-            members: list[tuple[str, int]] = []
+            members: list[tuple[str, int, int]] = []
             previous_member_end = None
             for member in body.children:
                 if member.type != "enumerator":
@@ -471,10 +493,14 @@ def extract_objc(path: Path) -> dict:
                 if original_end > close_brace.end_byte or source[original_start:original_end] != name:
                     break
                 line = open_brace.start_point[0] + identifier.start_point[0] - body.start_point[0] + 1
-                members.append((name.decode("utf-8", errors="replace"), line))
+                # Fragment rows match source rows from the brace on; only the first row's columns shift.
+                end_row, end_column = member.end_point
+                end = open_brace.start_point[0] + end_row - body.start_point[0] + (end_column > 0)
+                members.append((name.decode("utf-8", errors="replace"), line, max(line, end)))
                 previous_member_end = member.end_byte
             else:
-                accepted.append((_read(names[0]), macro.start_point[0] + 1, members))
+                accepted.append((_read(names[0]), macro.start_point[0] + 1,
+                                 _inclusive_end_line(semicolon), members))
         return accepted
 
     macro_enums = _macro_enum_members()
@@ -599,7 +625,7 @@ def extract_objc(path: Path) -> dict:
             # produced fine when the members lived in `Foo.h` (#1556).
             cls_stem = _objc_category_base_stem(stem) if _objc_is_category(node) else stem
             cls_nid = _make_id(cls_stem, name)
-            add_node(cls_nid, name, line, _CALLABLE_CLASS)
+            add_node(cls_nid, name, line, _CALLABLE_CLASS, ast_node=node)
             add_edge(file_nid, cls_nid, "contains", line)
             # superclass is second identifier after ':'
             colon_seen = False
@@ -663,8 +689,11 @@ def extract_objc(path: Path) -> dict:
                 return
             impl_stem = _objc_category_base_stem(stem) if _objc_is_category(node) else stem
             impl_nid = _make_id(impl_stem, name)
-            if impl_nid not in seen_ids:
-                add_node(impl_nid, name, line, _CALLABLE_CLASS)
+            # An @interface earlier in this file already added the node and its edge;
+            # add_node still records this @implementation as the definition site.
+            declared_here = impl_nid in seen_ids
+            add_node(impl_nid, name, line, _CALLABLE_CLASS, ast_node=node)
+            if not declared_here:
                 add_edge(file_nid, impl_nid, "contains", line)
             for child in node.children:
                 if child.type == "instance_variables":
@@ -684,7 +713,7 @@ def extract_objc(path: Path) -> dict:
                 proto_nid = _make_id(stem, name)
                 # A protocol is a type declaration like any other interface, and
                 # the engine marks a Java/C# interface the same way.
-                add_node(proto_nid, f"<{name}>", line, _CALLABLE_CLASS)
+                add_node(proto_nid, f"<{name}>", line, _CALLABLE_CLASS, ast_node=node)
                 add_edge(file_nid, proto_nid, "contains", line)
                 # Adopted protocols: `@protocol Derived <Base, Other>`. These
                 # nest under a protocol_reference_list node (distinct from the
@@ -721,7 +750,7 @@ def extract_objc(path: Path) -> dict:
                 method_nid = _underscore_salted_nid(
                     _make_id(container, method_name), method_name, method_name_groups,
                 )
-                add_node(method_nid, f"{prefix}{method_name}", line, _CALLABLE)
+                add_node(method_nid, f"{prefix}{method_name}", line, _CALLABLE, ast_node=node)
                 arity = sum(c.type == "method_parameter" for c in node.children)
                 selectors[container, prefix, tuple(parts), arity] = method_nid
                 add_edge(container, method_nid, "method", line)
@@ -749,7 +778,7 @@ def extract_objc(path: Path) -> dict:
                         None,
                     )
                 if alias:
-                    _emit_enum(enum_spec, alias, line)
+                    _emit_enum(enum_spec, alias, line, declaration=node)
                     return
             # Not an enum typedef: fall through to the generic recursion.
 
@@ -768,8 +797,8 @@ def extract_objc(path: Path) -> dict:
             walk(child, parent_nid)
 
     walk(root)
-    for name, line, members in macro_enums:
-        _emit_enum(None, name, line, members)
+    for name, line, end_line, members in macro_enums:
+        _emit_enum(None, name, line, members, end_line=end_line)
 
     # Second pass: resolve calls inside method bodies
     local_classes = {n["label"]: n["id"] for n in nodes if n.get("_callable_class")}
