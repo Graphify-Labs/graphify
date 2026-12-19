@@ -124,6 +124,30 @@ def _fence_closes(line: str, fence: "tuple[str, int]") -> bool:
     run, rest = m.group(1), m.group(2)
     return run[0] == fence[0] and len(run) >= fence[1] and not rest.strip()
 
+
+def _html_comment_state(line: str, in_comment: bool) -> bool:
+    """Whether an HTML comment block is still open after ``line``.
+
+    CommonMark parses ``<!-- ... -->`` as a raw HTML block, so Markdown inside
+    it -- notably ATX headings -- is not recognized. Scan left to right instead
+    of testing for the two delimiters independently: one line can close a
+    comment and open another.
+    """
+    pos = 0
+    while True:
+        if in_comment:
+            end = line.find("-->", pos)
+            if end < 0:
+                return True
+            pos = end + 3
+            in_comment = False
+        else:
+            start = line.find("<!--", pos)
+            if start < 0:
+                return False
+            pos = start + 4
+            in_comment = True
+
 # A YAML frontmatter block is only frontmatter when the opening `---` is the
 # very first line of the file. A `---` further down is a horizontal rule and
 # must not be mistaken for one. Bounded so a file that opens a fence and never
@@ -713,9 +737,15 @@ def extract_markdown(path: Path) -> dict:
     # Track heading stack for nesting: [(level, nid), ...]
     heading_stack: list[tuple[int, str]] = []
     fence: "tuple[str, int] | None" = None  # (char, length) of the open fence
+    in_comment = False  # inside a <!-- ... --> raw HTML block
 
     for line_num_0, line_text in enumerate(lines):
         line_num = line_num_0 + 1
+
+        # A commented-out block is raw HTML: no headings (or fences) inside it.
+        if in_comment:
+            in_comment = _html_comment_state(line_text, True)
+            continue
 
         # Skip over fenced code blocks so their contents are not parsed as
         # headings, but do not emit nodes/edges for them (#1077).
@@ -750,6 +780,10 @@ def extract_markdown(path: Path) -> dict:
                 if _url and not _is_code_file_link(_url, source_dir):
                     add_link(_url, line_num, owner=file_nid)
             continue
+
+        # Open a raw HTML comment block before heading detection; the rest of a
+        # commented-out block is skipped at the top of the loop.
+        in_comment = _html_comment_state(line_text, False)
 
         # Detect headings: # Heading, ## Heading, etc.
         heading_match = _MD_ATX_HEADING_RE.match(line_text)
