@@ -10273,6 +10273,8 @@ def _resolve_jvm_references(
     paths: list[Path],
     all_nodes: list[dict],
     all_edges: list[dict],
+    context_nodes: list[dict] | None = None,
+    root: Path | None = None,
 ) -> None:
     """Resolve Java/Kotlin type references through one JVM-wide symbol index.
 
@@ -10309,10 +10311,36 @@ def _resolve_jvm_references(
             fqn = f"{package}.{label}" if package else label
             by_fqn.setdefault(fqn, []).append(str(node["id"]))
 
+    # An incremental run re-extracts only changed files; the unchanged corpus
+    # arrives as read-only context. Index its types too, or a supertype in an
+    # unchanged file never resolves and the edge keeps the extractor's
+    # provisional relation (a bare Kotlin supertype stays `implements`).
+    context_by_id: dict[str, dict] = {}
+    context_pkg: dict[str, str] = {}
+    for node in context_nodes or []:
+        source_file = str(node.get("source_file") or "")
+        if (effective_suffix(source_file).lower() not in _JVM_NAME_SUFFIXES
+                or not node.get("id") or not _is_type_like_definition(node)):
+            continue
+        if source_file not in context_pkg:
+            path = Path(source_file)
+            if not path.is_absolute() and root is not None:
+                path = root / path
+            try:
+                text = _read_source_text(path, warn=False)
+            except OSError:
+                text = ""
+            match = re.search(r"(?m)^\s*package\s+([\w.]+)", text)
+            context_pkg[source_file] = match.group(1) if match else ""
+        package = context_pkg[source_file]
+        label = str(node.get("label", "")).strip()
+        by_fqn.setdefault(f"{package}.{label}" if package else label, []).append(str(node["id"]))
+        context_by_id[str(node["id"])] = node
+
     if not by_fqn:
         return
 
-    node_by_id = {str(n.get("id")): n for n in all_nodes if n.get("id")}
+    node_by_id = {**context_by_id, **{str(n.get("id")): n for n in all_nodes if n.get("id")}}
     repoint = {"imports", "inherits", "extends", "implements", "references"}
     for edge in all_edges:
         if edge.get("relation") not in repoint:
@@ -15376,7 +15404,8 @@ def extract(
 
     # JVM name resolution: Java and Kotlin share one package/type namespace.
     # Run before the Kotlin-only resolver and before call evidence is built.
-    _resolve_jvm_references(per_file, paths, all_nodes, all_edges)
+    _resolve_jvm_references(per_file, paths, all_nodes, all_edges,
+                            context_nodes=resolution_context_nodes, root=root)
 
     # Kotlin import targets (#2526): rewrite each `imports` edge from the bare
     # last-segment id to the node its written FQN names, via the per-file
