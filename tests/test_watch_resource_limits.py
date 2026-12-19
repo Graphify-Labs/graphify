@@ -82,6 +82,20 @@ def test_windows_priority_class_is_below_normal_without_a_cap():
     assert "0x4000" in child.stdout  # BELOW_NORMAL_PRIORITY_CLASS
 
 
+def test_apply_resource_limits_warns_on_malformed_memory_value():
+    child = _run_child(
+        "import os\n"
+        "os.environ['GRAPHIFY_REBUILD_MEMORY_LIMIT_MB'] = '512MB'\n"
+        "from graphify.watch import _apply_resource_limits\n"
+        "_apply_resource_limits()\n"
+        "print('DONE')\n"
+    )
+    assert child.returncode == 0, child.stderr
+    assert "DONE" in child.stdout
+    assert "512MB" in child.stderr
+    assert "no memory cap" in child.stderr
+
+
 def test_apply_resource_limits_reads_the_env_var_on_windows():
     child_code = (
         "import os\n"

@@ -1249,6 +1249,11 @@ def _apply_resource_limits() -> None:
     try:
         memory_mb = int(mb_text) if mb_text else None
     except ValueError:
+        # A malformed value must not silently drop the cap the user asked for.
+        logger.warning(
+            "GRAPHIFY_REBUILD_MEMORY_LIMIT_MB=%r is not an integer number of MB; applying no memory cap",
+            mb_text,
+        )
         memory_mb = None
     if sys.platform == "win32":
         _apply_windows_resource_limits(memory_mb)
@@ -1257,12 +1262,9 @@ def _apply_resource_limits() -> None:
         os.nice(10)
     except (OSError, AttributeError):
         pass
-    if not mb_text:
+    if memory_mb is None:
         return
-    try:
-        limit = int(mb_text) * 1024 * 1024
-    except ValueError:
-        return
+    limit = memory_mb * 1024 * 1024
     try:
         import resource
         which = resource.RLIMIT_DATA if sys.platform == "darwin" else resource.RLIMIT_AS
