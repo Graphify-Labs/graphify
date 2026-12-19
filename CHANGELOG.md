@@ -2,6 +2,26 @@
 
 Full release notes with details on each version: [GitHub Releases](https://github.com/Graphify-Labs/graphify/releases)
 
+## 0.9.131 (2026-12-18)
+
+A security-and-robustness pass plus compiled-language resolver accuracy. The Objective-C, Kotlin, Java and C++ extractor changes alter extraction output, so the AST cache schema bumps (67 to 68) and those inputs re-extract on the first build after upgrading; everything else (the security, validation, cluster, serve, wiki and build fixes, and the Java enum / C# / Arduino changes) needs no rebuild.
+
+### Security
+- **security** document text is redacted of secrets before it reaches an extraction backend (#6087, thanks @ayushcodes10); `validate_url` redacts embedded credentials from its error messages (including the scheme-rejection branch) and closes SSRF gaps — trailing-dot metadata hosts, unparseable resolved IPs, and the CONNECT tunnel host (#6100, thanks @SUBHA22-CODER); and `_clone_repo` validates GitHub URLs with an anchored allowlist and blocks path traversal, closing an arbitrary-host clone and a git `ext::` remote-helper RCE (#6047, thanks @RealThanhNguyxn).
+
+### Robustness and validation
+- **cache** `save_cached` closes its file descriptor exactly once (no double-close of a fd another thread may have reused) and guards against short writes (#6097, thanks @SUBHA22-CODER).
+- **cluster** the topology hash uses modular addition instead of a self-cancelling XOR (label bumped to v2), and the Leiden/cache guards reject non-list cached nodes, validate `GRAPHIFY_AMBIGUOUS_SCALE`, and clamp `exclude_hubs_percentile` (#6102, thanks @SUBHA22-CODER).
+- **serve/cli/analyze** input validation across the MCP tools and CLI: `read_resource` guards an unloaded graph (#6101, thanks @SUBHA22-CODER); `exclude_hubs_percentile` (#6037), `pr_number` (#6038), `question` (#6041), and `affected` depth (#6042) are validated in the MCP tools; and `affected`/`god-nodes`/`cycles` reject missing flag values (#6048, #6049, #6050) — thanks @Gaurav-meena95. `--graph` form handling tolerant parsing and bridge-node suggestion ordering are fixed (#6010, thanks @Shreyashgol).
+- **guards** a null `defaultBranchRef` (#6013, thanks @Shreyashgol), a None docx paragraph style (#6092), a null/non-string wiki label (#6149, thanks @CJstate), and a null/non-dict tsconfig field (#6054, thanks @luxiaoyu070) all fail closed instead of aborting; a repo removal prunes dangling hyperedge members (#6093) and the call-flow Mermaid size cap is raised (#6096) — thanks @DevChiniwala. Tests whose optional grammar or library is missing now skip instead of erroring (#6135, thanks @Alexdel909).
+
+### Extractor fixes
+- **objective-c** a message resolves by receiver owner and selector (arity/case-exact), so a selector shared with a sibling class no longer emits a duplicate or wrong-class edge (#6104); an enum-only header (NS_ENUM, no `@interface`) is extracted instead of failing as C (#6114); and an enumerator carrying an `__attribute__` keeps the whole enum body (#6116). Thanks @xiongjianxu.
+- **kotlin** a call receiver under a `!` prefix keeps its edge (#6112), a bare `class X : Base` supertype is emitted as inheritance (#6110), and a call through a foreign-typed factory result no longer fabricates a self-recursion edge (#6106). Thanks @xiongjianxu.
+- **java** a package-qualified static call (`app.Util.add()`) resolves (#6099), an interface/class supertype binds to its real definition rather than an anonymous same-named class (#6108, thanks @xiongjianxu), calls in field initializers and `{}`/`static {}` blocks are credited to the class (#6132, thanks @FazeelUsmani), and a method call on an enum constant resolves (#6146). Thanks @Gaurav-meena95.
+- **c++** a cross-file `ns::func()` call binds to the unique namespace-qualified free function (#6098, thanks @Gaurav-meena95), calls in a constructor's initializer list are credited to the constructor (#6131, thanks @FazeelUsmani), and Arduino `.ino` sketches are extracted as plain C++ (#6148, thanks @ayushcodes10).
+- **c#** a duplicate type definition resolves to the referrer's own checkout (#6152, thanks @bobthearsonist).
+
 ## 0.9.130 (2026-12-13)
 
 A batch of extractor-accuracy and graph-integrity fixes across Java, Go, Python, C/C++, SQL, JavaScript and Markdown, plus build/export correctness. The Java overload-arity, Python repeated-call-site, Go embedded-method, C/C++ macro-body, SQL DO-block and Markdown image-reference changes alter extraction output, so the AST cache schema bumps (66 to 67) and those inputs re-extract on the first build after upgrading; everything else needs no rebuild.
