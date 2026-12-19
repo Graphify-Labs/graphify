@@ -4457,6 +4457,22 @@ def _python_self_attr(node, source: bytes) -> str | None:
         return None
     return _read_text(attr, source)
 
+
+def _python_dotted_attr(node, source: bytes) -> str | None:
+    """``pkg.mod`` when ``node`` is a plain identifier attribute chain, else None."""
+    parts: list[str] = []
+    cur = node
+    while cur is not None and cur.type == "attribute":
+        attr = cur.child_by_field_name("attribute")
+        if attr is None or attr.type != "identifier":
+            return None
+        parts.append(_read_text(attr, source))
+        cur = cur.child_by_field_name("object")
+    if cur is None or cur.type != "identifier" or not parts:
+        return None
+    parts.append(_read_text(cur, source))
+    return ".".join(reversed(parts))
+
 def _python_self_attr_bindings(body, source: bytes, local_types: dict[str, str | None] | None = None):
     """Yield ``(attr, type_name)`` for every ``self.attr = ...`` in a method body
     (#2860). ``type_name`` is the annotation (``self.attr: T = ...``) or the bare
@@ -15336,6 +15352,11 @@ def _extract_generic(
                             _attr_type = _fields.get(_python_self_attr(_recv, source) or "")
                             if _attr_type:
                                 rc_entry["_python_self_attr_type"] = _attr_type
+                            elif not member_receiver and _recv is not None and _recv.type == "attribute":
+                                _dotted = _python_dotted_attr(_recv, source)
+                                if (_dotted
+                                        and not _python_ctor_name_shadowed(node, _dotted.split(".", 1)[0])):
+                                    rc_entry["_python_dotted_receiver"] = _dotted
                         # This file already named the callee as a type it does
                         # not define, so extract() binds it cross-file only with
                         # import or namespace evidence (#3888).
