@@ -7174,6 +7174,34 @@ def _resolve_python_member_calls(
             if cls is not None and (not ctor_module or _module_holds(ctor_module, cls)):
                 _emit_call(caller, _method_of(cls, callee), rc, inferred=True)
             continue
+        dotted_recv = rc.get("_python_dotted_receiver")
+        if dotted_recv and callee and caller:
+            caller_file = _file_node(caller)
+            if caller_file is None and rc.get("indirect") and caller in imported_by_filenode and caller not in file_of_node:
+                caller_file = str(caller)
+            rel_py = dotted_recv.replace(".", "/") + ".py"
+            rel_init = dotted_recv.replace(".", "/") + "/__init__.py"
+            mods = [
+                t for t in imported_by_filenode.get(caller_file, ())
+                if (t in contains_children or t in reexports_by_filenode)
+                and t not in file_of_node
+                and (
+                    str(node_by_id.get(t, {}).get("source_file", "")).replace("\\", "/").endswith(
+                        ("/" + rel_py, "/" + rel_init)
+                    )
+                    or str(node_by_id.get(t, {}).get("source_file", "")).replace("\\", "/") in (rel_py, rel_init)
+                )
+            ]
+            if len(mods) == 1:
+                children = contains_children.get(mods[0], {}).get(_key(callee), [])
+                if len(children) > 1:
+                    children = contains_exact.get((mods[0], callee), [])
+                reexported = reexports_by_filenode.get(mods[0], {}).get(callee)
+                if reexported:
+                    children = sorted(t for t in reexported if t in node_by_id)
+                if len(children) == 1:
+                    _emit_call(caller, children[0], rc)
+            continue
         if not receiver or not callee or not caller:
             continue
         if rc.get("_python_receiver_factory"):
