@@ -13,6 +13,8 @@ These tests pin the additions that put the user back in control:
 """
 from __future__ import annotations
 
+from unittest.mock import Mock
+
 import pytest
 
 from graphify import llm
@@ -56,21 +58,20 @@ def test_extract_files_direct_refuses_cleanly_when_disabled(monkeypatch):
         llm.extract_files_direct([], backend=None)
 
 
-def test_generate_community_labels_skips_ambient_keys_when_disabled(monkeypatch):
+@pytest.mark.parametrize("backend", [None, "claude-cli"])
+def test_generate_community_labels_skips_keys_and_claude_cli_when_disabled(monkeypatch, backend):
     monkeypatch.setenv("GRAPHIFY_BACKEND", "none")
     monkeypatch.setenv("OPENAI_API_KEY", "unused")
-
-    calls = {"n": 0}
-
-    def _spy(*args, **kwargs):  # pragma: no cover - must not run
-        calls["n"] += 1
-        return {}
-
-    monkeypatch.setattr(llm, "label_communities", _spy)
+    monkeypatch.setattr("shutil.which", lambda name: "/usr/local/bin/claude")
+    run = Mock()
+    label = Mock()
+    monkeypatch.setattr("subprocess.run", run)
+    monkeypatch.setattr(llm, "label_communities", label)
 
     labels, source = llm.generate_community_labels(
-        None, {0: ["a"], 1: ["b"]}, quiet=True
+        None, {0: ["a"], 1: ["b"]}, backend=backend, quiet=True
     )
+    label.assert_not_called()
+    run.assert_not_called()
     assert source == "placeholder"
     assert labels == {0: "Community 0", 1: "Community 1"}
-    assert calls["n"] == 0, "no backend may be contacted when GRAPHIFY_BACKEND=none"

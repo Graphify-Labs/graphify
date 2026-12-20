@@ -4136,9 +4136,10 @@ def generate_community_labels(
     reply). Returns ``(labels, source)`` where source is ``"llm"`` or
     ``"placeholder"``. Never raises.
 
-    The Claude CLI requires explicit selection via backend or GRAPHIFY_BACKEND.
+    The Claude CLI requires explicit selection. GRAPHIFY_BACKEND=none takes
+    precedence over any requested labeling backend.
     """
-    if backend is None and backend_disabled_by_env():
+    if backend_disabled_by_env():
         if not quiet:
             print(
                 "[graphify label] LLM backends disabled by GRAPHIFY_BACKEND=none; "
