@@ -1004,12 +1004,11 @@ def _py_shadowed_importers(
     identity: "Callable[[str], str | None]",
     exclude: "set[Path]",
 ) -> list[Path]:
-    """Unchanged Python files whose import can now bind to an added module or package."""
-    def _is_py(source: str) -> bool:
-        return Path(source).suffix.lower() in _PY_SHADOW_SUFFIXES
-
+    """Importers affected by a new module or a change to a package's exports."""
     corpus: dict[str, Path] = {}
     for path in code_files:
+        if path.suffix.lower() not in _PY_SHADOW_SUFFIXES:
+            continue
         absolute = Path(os.path.abspath(path))
         if absolute in exclude or not absolute.is_file():
             continue
@@ -1029,24 +1028,62 @@ def _py_shadowed_importers(
     shadowed_targets: set[str] = set()
     enclosing_inits: set[str] = set()
     for source in have - stored_sources:
-        if _is_py(source):
+        if source in corpus:
             t_set, init_set = _py_shadowed_targets(source)
             shadowed_targets |= t_set
             enclosing_inits |= init_set
-    if not shadowed_targets:
+    # A client owns the call to the concrete definition. Changing only the
+    # package's re-export leaves that call pointing at the old definition.
+    # Even an initializer with no previous exports can gain its first one.
+    changed_inits = {
+        key for key in have & stored_sources if key in corpus and corpus[key].name == "__init__.py"
+    }
+    if not shadowed_targets and not changed_inits:
         return []
 
+    watched = shadowed_targets.copy()
+    exported: set[str] = set()
+    if changed_inits:
+        watched.update(key for key, path in corpus.items() if path.name == "__init__.py")
+        # A function-local import may only have the resolved symbol edge,
+        # and a reciprocal package import can lose its file edge on merge.
+        # Revisit importers of those exact symbols too. Re-extraction decides
+        # whether they came through the edited package or imported directly.
+        exported = {
+            edge["target"] for edge in stored_edges
+            if edge.get("_python_reexport_names") and isinstance(edge.get("target"), str)
+            and node_source.get(str(edge.get("source"))) in changed_inits
+        }
     partners: set[str] = set()
+    importers: dict[str, set[str]] = {}
     for edge in stored_edges:
         if edge.get("relation") not in _BARREL_IMPORT_RELATIONS:
             continue
-        owner = identity(str(edge.get("source_file"))) if edge.get("source_file") else None
-        if not owner or owner in have or owner not in corpus or not _is_py(owner):
-            continue
         target_id = edge.get("target")
-        target = node_source.get(target_id) if isinstance(target_id, str) else None
-        if target and target != owner and target in shadowed_targets:
+        if not isinstance(target_id, str):
+            continue
+        target = node_source.get(target_id)
+        via_symbol = edge["relation"] == "imports" and target_id in exported
+        if not target or (target not in watched and not via_symbol):
+            continue
+        owner = identity(str(edge.get("source_file"))) if edge.get("source_file") else None
+        if not owner or owner == target or owner in have or owner not in corpus:
+            continue
+        if via_symbol or target in shadowed_targets:
             partners.add(owner)
+        if changed_inits and target in watched:
+            importers.setdefault(target, set()).add(owner)
+
+    # A parent package can re-export the name again. Stop at ordinary
+    # clients and visit each initializer once, including in import cycles.
+    changed_inits.update(p for p in partners if corpus[p].name == "__init__.py")
+    pending = list(changed_inits)
+    while pending:
+        for importer in importers.get(pending.pop(), ()):
+            partners.add(importer)
+            if corpus[importer].name == "__init__.py" and importer not in changed_inits:
+                changed_inits.add(importer)
+                pending.append(importer)
 
     for init_key in enclosing_inits:
         if init_key not in have and init_key in corpus and _has_py_import(str(corpus[init_key])):
@@ -1070,7 +1107,8 @@ def _incremental_partners(
     deleted or graph-only file (``includes`` partials too), then the importers
     waiting on a placeholder an added file may satisfy, then the JS/TS and
     Python importers whose import an added file now resolves or shadows
-    (including package ``__init__.py`` submodules), then the JS/TS importers of
+    (including package ``__init__.py`` submodules), importers of edited Python
+    package initializers and their parent packages, then the JS/TS importers of
     any barrel among the widened set, so a barrel's colliding sibling and a
     deleted partial's importers are both followed.
     """
