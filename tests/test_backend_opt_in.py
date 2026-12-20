@@ -1,16 +1,14 @@
 """Explicit backend selection + disable switch for ambient-key auto-detection (#4361).
 
 `detect_backend()` picks a cloud provider purely from whichever API key is set
-in the environment, and community labeling additionally falls back to `claude -p`
-when the CLI is on PATH. Keys in a developer environment are often there for
+in the environment. Keys in a developer environment are often there for
 other tools, so a bare `graphify extract .` could send uncached documents to a
 provider the user did not intend.
 
 These tests pin the additions that put the user back in control:
 
 - `GRAPHIFY_BACKEND=<name>` selects a backend explicitly, overriding ambient keys;
-- `GRAPHIFY_BACKEND=none` disables every LLM backend, including the `claude -p`
-  fallback, so the AST pass keeps working;
+- `GRAPHIFY_BACKEND=none` disables every LLM backend, so the AST pass keeps working;
 - auto-detection reports the exact environment variable that selected it.
 """
 from __future__ import annotations
@@ -58,9 +56,9 @@ def test_extract_files_direct_refuses_cleanly_when_disabled(monkeypatch):
         llm.extract_files_direct([], backend=None)
 
 
-def test_generate_community_labels_skips_claude_cli_when_disabled(monkeypatch):
+def test_generate_community_labels_skips_ambient_keys_when_disabled(monkeypatch):
     monkeypatch.setenv("GRAPHIFY_BACKEND", "none")
-    monkeypatch.setattr(llm, "_claude_cli_available", lambda: True)
+    monkeypatch.setenv("OPENAI_API_KEY", "unused")
 
     calls = {"n": 0}
 
