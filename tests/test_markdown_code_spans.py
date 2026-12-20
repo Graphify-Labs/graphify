@@ -17,7 +17,7 @@ from pathlib import Path
 
 from graphify.extract import extract
 from graphify.extractors.markdown import _code_span_mention, extract_markdown
-from graphify.markdown_resolution import _match_cited_file
+from graphify.markdown_resolution import _match_cited_file, resolve_markdown_mentions
 
 
 def _run_isolated(script: str, *args: str) -> subprocess.CompletedProcess:
@@ -717,6 +717,71 @@ def test_wikilink_to_scanned_source_file_yields_only_a_file_edge(tmp_path):
     assert set(_references(r)) == {(page["id"], setup_file["id"])}
 
 
+def test_extract_markdown_records_an_image_embed_as_a_citation(tmp_path):
+    """An embedded picture rides the same file-link citation channel as a
+    linked source file: only `path` is known at single-file extraction time,
+    the corpus-aware resolver matches it to the image's own nodes once the
+    full corpus (including whatever the semantic/vision pass extracted from
+    the image) is known (#1057)."""
+    doc = tmp_path / "docs" / "guide.md"
+    doc.parent.mkdir()
+    doc.write_text("# Guide\n\n![a diagram](../assets/diagram.png)\n")
+
+    r = extract_markdown(doc)
+
+    page = next(n for n in r["nodes"] if n.get("node_kind") == "page")
+    citations = [rc for rc in r["raw_calls"] if rc["callee"] == "" and rc.get("path")]
+    assert [(rc["caller_nid"], rc["path"]) for rc in citations] == [
+        (page["id"], "../assets/diagram.png")]
+    assert all(rc.get("file_link") and not rc.get("wikilink") for rc in citations)
+
+
+def test_image_embed_mints_references_to_every_node_the_image_yielded(tmp_path):
+    """Once the image is independently extracted (by the semantic/vision pass,
+    not exercised here), the resolver wires a page->image reference to EACH of
+    its nodes, matched by source_file rather than a guessed node id — an
+    image's node id comes from the LLM describing its content, not a
+    deterministic path recipe, and one image commonly yields several content
+    nodes rather than a single file node (#1057)."""
+    doc = tmp_path / "docs" / "guide.md"
+    doc.parent.mkdir()
+    doc.write_text("# Guide\n\n![a diagram](../assets/diagram.png)\n")
+
+    result = extract_markdown(doc)
+    all_nodes = list(result["nodes"])
+    all_nodes += [
+        {"id": "diagram_components", "label": "Diagram Components",
+         "file_type": "image", "source_file": "assets/diagram.png"},
+        {"id": "diagram_dataflow", "label": "Request Dataflow",
+         "file_type": "image", "source_file": "assets/diagram.png"},
+    ]
+    all_edges = list(result["edges"])
+    resolve_markdown_mentions([result], all_nodes, all_edges, scan_root=tmp_path)
+
+    page = next(n for n in all_nodes if n.get("node_kind") == "page")
+    refs = {(e["source"], e["target"]) for e in all_edges if e["relation"] == "references"}
+    assert refs == {
+        (page["id"], "diagram_components"),
+        (page["id"], "diagram_dataflow"),
+    }
+
+
+def test_image_embed_to_an_unextracted_image_yields_no_edge_or_phantom(tmp_path):
+    """An embedded picture the semantic pass never ran on (no image-type node
+    shares its source_file) stays evidence-only, never a dangling edge — the
+    same discipline an unscanned linked source file already gets (#1057)."""
+    doc = tmp_path / "docs" / "guide.md"
+    doc.parent.mkdir()
+    doc.write_text("# Guide\n\n![a diagram](../assets/diagram.png)\n")
+
+    result = extract_markdown(doc)
+    all_nodes = list(result["nodes"])
+    all_edges = list(result["edges"])
+    resolve_markdown_mentions([result], all_nodes, all_edges, scan_root=tmp_path)
+
+    assert all(e["relation"] == "contains" for e in all_edges)
+
+
 def test_single_word_pascal_case_function_resolves_standalone(tmp_path):
     """An exported Go/C#/Swift entry point (`Serve`) is a distinct identifier, not prose (#4804)."""
     r = _extract(tmp_path, {
@@ -1014,3 +1079,47 @@ def test_reference_style_use_shared_by_multiple_sections(tmp_path):
     refs = _references(r)
     assert (charts["id"], token["id"]) in refs
     assert (token_notes["id"], token["id"]) in refs
+
+
+def test_path_qualified_csharp_class_with_constructor_resolves_to_class(tmp_path):
+    """#5882: `File.cs::Class` resolves to the class even when a constructor shares its label."""
+    r = _extract(tmp_path, {
+        "Widget.cs": (
+            "namespace Demo;\n"
+            "public class Widget\n"
+            "{\n"
+            "    private readonly int _size;\n"
+            "    public Widget(int size) { _size = size; }\n"
+            "    public int Render() => _size;\n"
+            "}\n"
+        ),
+        "SPEC.md": (
+            "## Classes\n\n"
+            "- `Widget.cs::Widget` draws things.\n"
+            "- `Widget.cs::Widget::Render` renders.\n"
+            "- `Widget.cs::Widget::Widget` constructs.\n"
+        ),
+    })
+
+    classes = _node(r, "Classes")
+    widget_cls = _node(r, "Widget", "Widget.cs")
+    widget_ctor = _node(r, ".Widget()", "Widget.cs")
+    widget_render = _node(r, ".Render()", "Widget.cs")
+    refs = _references(r)
+    assert (classes["id"], widget_cls["id"]) in refs
+    assert (classes["id"], widget_render["id"]) in refs
+    assert (classes["id"], widget_ctor["id"]) in refs
+
+
+def test_path_qualified_csharp_duplicate_classes_remain_ambiguous(tmp_path):
+    """#5882: dropping constructor candidates must still fail closed when two classes collide."""
+    r = _extract(tmp_path, {
+        "Dup.cs": (
+            "namespace A { public class Widget { public Widget() {} } }\n"
+            "namespace B { public class Widget { public Widget() {} } }\n"
+        ),
+        "SPEC.md": "## Classes\n\n- `Dup.cs::Widget` is ambiguous.\n",
+    })
+
+    classes = _node(r, "Classes")
+    assert {t for (s, t) in _references(r) if s == classes["id"]} == set()
