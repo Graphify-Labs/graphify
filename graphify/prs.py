@@ -665,29 +665,25 @@ _TRIAGE_MODEL_DEFAULTS: dict[str, str] = {
 }
 
 
-def _resolve_triage_backend() -> tuple[str, str]:
-    """Return (backend, model) using GRAPHIFY_TRIAGE_BACKEND or first available key."""
-    from graphify.llm import BACKENDS, _get_backend_api_key, _default_model_for_backend
+def _resolve_triage_backend() -> tuple[str, str] | None:
+    """Resolve the triage override or shared backend, respecting global opt-out."""
+    from graphify.llm import BACKENDS, _default_model_for_backend, backend_disabled_by_env, detect_backend
 
-    explicit = os.environ.get("GRAPHIFY_TRIAGE_BACKEND", "").strip()
-    if explicit in BACKENDS:
-        model = (os.environ.get("GRAPHIFY_TRIAGE_MODEL")
-                 or _TRIAGE_MODEL_DEFAULTS.get(explicit)
-                 or _default_model_for_backend(explicit))
-        return explicit, model
+    if backend_disabled_by_env():
+        print(dim("  Skipping triage: disabled by GRAPHIFY_BACKEND."), file=sys.stderr)
+        return None
 
-    for b in ("claude", "kimi", "openai", "gemini"):
-        if _get_backend_api_key(b):
-            model = (os.environ.get("GRAPHIFY_TRIAGE_MODEL")
-                     or _TRIAGE_MODEL_DEFAULTS.get(b)
-                     or _default_model_for_backend(b))
-            return b, model
+    backend = os.environ.get("GRAPHIFY_TRIAGE_BACKEND", "").strip() or detect_backend()
+    if not backend:
+        print(dim("  Skipping triage: no backend configured."), file=sys.stderr)
+        return None
+    if backend not in BACKENDS:
+        raise ValueError(f"Unsupported triage backend: {backend}")
 
-    import shutil
-    if shutil.which("claude"):
-        return "claude-cli", "claude-code-plan"
-
-    return "ollama", _default_model_for_backend("ollama")
+    model = (os.environ.get("GRAPHIFY_TRIAGE_MODEL")
+             or _TRIAGE_MODEL_DEFAULTS.get(backend)
+             or _default_model_for_backend(backend))
+    return backend, model
 
 
 def triage_with_opus(prs: list[PRInfo], base: str) -> None:
@@ -701,6 +697,16 @@ def triage_with_opus(prs: list[PRInfo], base: str) -> None:
     if not candidates:
         print(dim("  No actionable PRs to triage."))
         return
+
+    try:
+        resolved = _resolve_triage_backend()
+    except Exception as e:
+        print(red(f"  Could not resolve triage backend: {e}"), file=sys.stderr)
+        sys.exit(1)
+
+    if resolved is None:
+        return
+    backend, model = resolved
 
     lines = []
     for pr in candidates:
@@ -717,12 +723,6 @@ def triage_with_opus(prs: list[PRInfo], base: str) -> None:
         "Be direct and specific. Format each as: #<number> — <action>.\n\n"
         + "\n\n".join(lines)
     )
-
-    try:
-        backend, model = _resolve_triage_backend()
-    except Exception as e:
-        print(red(f"  Could not resolve triage backend: {e}"), file=sys.stderr)
-        sys.exit(1)
 
     print()
     print(bold("  Triage") + dim(f" ({backend} / {model})"))
@@ -744,8 +744,15 @@ def triage_with_opus(prs: list[PRInfo], base: str) -> None:
         elif backend in ("kimi", "openai", "gemini", "ollama"):
             from openai import OpenAI
             cfg = BACKENDS[backend]
-            api_key = _get_backend_api_key(backend) or "ollama"
-            client = OpenAI(api_key=api_key, base_url=cfg.get("base_url", ""))
+            api_key = _get_backend_api_key(backend)
+            if not api_key and backend != "ollama":
+                raise ValueError(f"Missing API key for {backend}")
+            base_url = cfg.get("base_url", "")
+            if backend == "ollama":
+                from graphify.llm import _resolve_ollama_base_url, _validate_ollama_base_url
+                base_url = _resolve_ollama_base_url(base_url)
+                _validate_ollama_base_url(base_url)
+            client = OpenAI(api_key=api_key or "ollama", base_url=base_url)
             with client.chat.completions.create(
                 model=model, max_tokens=1024, stream=True,
                 messages=[{"role": "user", "content": prompt}],
@@ -777,6 +784,10 @@ def triage_with_opus(prs: list[PRInfo], base: str) -> None:
                 for line in result.splitlines():
                     print(f"  {line}")
                 print()
+
+        else:
+            from graphify.llm import _call_llm
+            print(_call_llm(prompt, backend=backend, model=model, max_tokens=1024))
 
     except Exception as e:
         print(f"\n\n  {red(f'Triage failed: {e}')}", file=sys.stderr)
