@@ -1359,3 +1359,26 @@ def test_cluster_only_accepts_file_mention_folded_into_ast_twin(tmp_path):
     assert (out / "GRAPH_REPORT.md").exists()
     ids = {n["id"] for n in json.loads((out / "graph.json").read_text(encoding="utf-8"))["nodes"]}
     assert ids == {"readme", "src_config"}
+
+
+@pytest.mark.parametrize(
+    ("subcmd", "flag_args", "expected_err"),
+    [
+        ("cluster-only", ["--graph"], "--graph requires a path"),
+        ("cluster-only", ["--graph="], "--graph requires a path"),
+        ("cluster-only", ["--resolution"], "--resolution requires a number"),
+        ("cluster-only", ["--resolution", "abc"], "--resolution must be a number"),
+        ("cluster-only", ["--exclude-hubs", "abc"], "--exclude-hubs must be a number"),
+        ("cluster-only", ["--min-community-size="], "--min-community-size requires an integer"),
+        ("cluster-only", ["--min-community-size=abc"], "--min-community-size must be an integer"),
+        ("label", ["--max-concurrency"], "--max-concurrency requires an integer"),
+        ("label", ["--max-concurrency", "abc"], "--max-concurrency must be an integer"),
+        ("label", ["--batch-size=abc"], "--batch-size must be an integer"),
+        ("label", ["--backend"], "--backend requires a backend"),
+    ],
+)
+def test_cluster_only_and_label_reject_missing_or_invalid_flag_values(tmp_path, subcmd, flag_args, expected_err):
+    r = _run([subcmd, ".", *flag_args], tmp_path)
+    assert r.returncode == 1
+    assert expected_err in r.stderr
+    assert "Traceback" not in r.stderr

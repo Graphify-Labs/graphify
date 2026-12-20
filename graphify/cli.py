@@ -3412,12 +3412,9 @@ def dispatch_command(cmd: str) -> None:
         no_label = "--no-label" in sys.argv
         missing_only = "--missing-only" in sys.argv
         co_timing = "--timing" in sys.argv
-        _backend_arg = next((a for a in sys.argv if a.startswith("--backend=")), None)
-        label_backend = _backend_arg.split("=", 1)[1] if _backend_arg else None
-        _model_arg = next((a for a in sys.argv if a.startswith("--model=")), None)
-        label_model = _model_arg.split("=", 1)[1] if _model_arg else None
-        _min_cs_arg = next((a for a in sys.argv if a.startswith("--min-community-size=")), None)
-        min_community_size = int(_min_cs_arg.split("=")[1]) if _min_cs_arg else 3
+        label_backend: str | None = None
+        label_model: str | None = None
+        min_community_size = 3
         args = sys.argv[2:]
         watch_path: Path | None = None
         graph_override: Path | None = None
@@ -3431,38 +3428,62 @@ def dispatch_command(cmd: str) -> None:
         # so `is not None` already means "explicitly passed" for those.)
         label_max_concurrency_explicit = False
         label_batch_size_explicit = False
+
+        def _take_co_flag(flag: str, noun: str = "value") -> tuple[str | None, int]:
+            article = "an" if noun[:1].lower() in "aeiou" else "a"
+            arg = args[i_arg]
+            if arg == flag:
+                if i_arg + 1 >= len(args) or not args[i_arg + 1]:
+                    print(f"error: {flag} requires {article} {noun}", file=sys.stderr)
+                    sys.exit(1)
+                return args[i_arg + 1], i_arg + 2
+            if arg.startswith(f"{flag}="):
+                val = arg.split("=", 1)[1]
+                if not val:
+                    print(f"error: {flag} requires {article} {noun}", file=sys.stderr)
+                    sys.exit(1)
+                return val, i_arg + 1
+            return None, i_arg
+
+        def _parse_co_int(flag: str, raw: str) -> int:
+            try:
+                return int(raw)
+            except ValueError:
+                print(f"error: {flag} must be an integer, got '{raw}'", file=sys.stderr)
+                sys.exit(1)
+
+        def _parse_co_float(flag: str, raw: str) -> float:
+            try:
+                return float(raw)
+            except ValueError:
+                print(f"error: {flag} must be a number, got '{raw}'", file=sys.stderr)
+                sys.exit(1)
+
         i_arg = 0
         while i_arg < len(args):
             a = args[i_arg]
-            if a == "--graph" and i_arg + 1 < len(args):
-                graph_override = Path(args[i_arg + 1]); i_arg += 2
-            elif a.startswith("--graph="):
-                graph_override = Path(a.split("=", 1)[1]); i_arg += 1
-            elif a == "--backend" and i_arg + 1 < len(args):
-                label_backend = args[i_arg + 1]; i_arg += 2
-            elif a.startswith("--backend="):
-                label_backend = a.split("=", 1)[1]; i_arg += 1
-            elif a == "--model" and i_arg + 1 < len(args):
-                label_model = args[i_arg + 1]; i_arg += 2
-            elif a.startswith("--model="):
-                label_model = a.split("=", 1)[1]; i_arg += 1
-            elif a == "--resolution" and i_arg + 1 < len(args):
-                co_resolution = float(args[i_arg + 1]); i_arg += 2
-            elif a.startswith("--resolution="):
-                co_resolution = float(a.split("=", 1)[1]); i_arg += 1
-            elif a == "--exclude-hubs" and i_arg + 1 < len(args):
-                co_exclude_hubs = float(args[i_arg + 1]); i_arg += 2
-            elif a.startswith("--exclude-hubs="):
-                co_exclude_hubs = float(a.split("=", 1)[1]); i_arg += 1
-            elif a == "--max-concurrency" and i_arg + 1 < len(args):
-                label_max_concurrency = int(args[i_arg + 1]); label_max_concurrency_explicit = True; i_arg += 2
-            elif a.startswith("--max-concurrency="):
-                label_max_concurrency = int(a.split("=", 1)[1]); label_max_concurrency_explicit = True; i_arg += 1
-            elif a == "--batch-size" and i_arg + 1 < len(args):
-                label_batch_size = int(args[i_arg + 1]); label_batch_size_explicit = True; i_arg += 2
-            elif a.startswith("--batch-size="):
-                label_batch_size = int(a.split("=", 1)[1]); label_batch_size_explicit = True; i_arg += 1
-            elif a in ("--no-viz", "--no-hulls", "--missing-only") or a.startswith("--min-community-size="):
+            if (val_and_next := _take_co_flag("--graph", "path"))[0] is not None:
+                graph_override = Path(val_and_next[0]); i_arg = val_and_next[1]
+            elif (val_and_next := _take_co_flag("--backend", "backend"))[0] is not None:
+                label_backend = val_and_next[0]; i_arg = val_and_next[1]
+            elif (val_and_next := _take_co_flag("--model", "model"))[0] is not None:
+                label_model = val_and_next[0]; i_arg = val_and_next[1]
+            elif (val_and_next := _take_co_flag("--resolution", "number"))[0] is not None:
+                co_resolution = _parse_co_float("--resolution", val_and_next[0]); i_arg = val_and_next[1]
+            elif (val_and_next := _take_co_flag("--exclude-hubs", "number"))[0] is not None:
+                co_exclude_hubs = _parse_co_float("--exclude-hubs", val_and_next[0]); i_arg = val_and_next[1]
+            elif (val_and_next := _take_co_flag("--max-concurrency", "integer"))[0] is not None:
+                label_max_concurrency = _parse_co_int("--max-concurrency", val_and_next[0])
+                label_max_concurrency_explicit = True
+                i_arg = val_and_next[1]
+            elif (val_and_next := _take_co_flag("--batch-size", "integer"))[0] is not None:
+                label_batch_size = _parse_co_int("--batch-size", val_and_next[0])
+                label_batch_size_explicit = True
+                i_arg = val_and_next[1]
+            elif (val_and_next := _take_co_flag("--min-community-size", "integer"))[0] is not None:
+                min_community_size = _parse_co_int("--min-community-size", val_and_next[0])
+                i_arg = val_and_next[1]
+            elif a in ("--no-viz", "--no-hulls", "--missing-only", "--no-label", "--timing"):
                 i_arg += 1
             elif a.startswith("--"):
                 i_arg += 1
