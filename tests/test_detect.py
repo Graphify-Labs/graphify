@@ -3704,6 +3704,11 @@ def test_missing_non_code_source_is_local(tmp_path, kind):
         {"cell_type": "markdown", "source": "last"},
     ]))
     assert detect_mod.ipynb_to_markdown(source) == "first\n\nlast"
+    result = detect(tmp_path)
+    assert not result["files"]["document"]
+    assert str(source) + " [notebook conversion failed]" in result["skipped_sensitive"]
+    assert not list((tmp_path / "graphify-out").rglob("*.md"))
+    source.write_text(_minimal_ipynb([{"cell_type": "markdown", "source": "before"}]))
     document, = detect(tmp_path)["files"]["document"]
     before = Path(document).read_bytes()
     for broken in ([gap], [gap, {"cell_type": "markdown", "source": "  "}]):
@@ -3713,6 +3718,36 @@ def test_missing_non_code_source_is_local(tmp_path, kind):
         assert not result.get("empty_notebooks")
         assert not result.get("retired_notebooks")
         assert Path(document).read_bytes() == before
+
+
+@pytest.mark.parametrize("kind", ["markdown", "raw", "heading"])
+def test_incomplete_notebook_cannot_replace_previous_document(tmp_path, kind):
+    source = tmp_path / "report.ipynb"
+    middle = {"cell_type": kind, "source": "middle"}
+    cells = [{"cell_type": "markdown", "source": "first"}, middle,
+             {"cell_type": "markdown", "source": "last"}]
+    source.write_text(_minimal_ipynb(cells))
+    initial = detect(tmp_path)
+    document, = initial["files"]["document"]
+    sidecar = Path(document)
+    before = sidecar.read_bytes()
+    assert b"middle" in before
+    manifest = tmp_path / "graphify-out" / "manifest.json"
+    detect_mod.save_manifest(initial["files"], str(manifest), root=tmp_path,
+                             notebook_sources=initial["notebook_sources"])
+
+    del middle["source"]
+    source.write_text(_minimal_ipynb(cells))
+    assert detect_mod.ipynb_to_markdown(source) == "first\n\nlast"
+    result = detect_incremental(tmp_path, manifest_path=str(manifest))
+    assert sidecar.read_bytes() == before
+    assert result["excluded_files"] == [document]
+    assert result["deleted_files"] == []
+
+    middle["source"] = "restored middle"
+    source.write_text(_minimal_ipynb(cells))
+    assert detect(tmp_path)["files"]["document"] == [document]
+    assert b"restored middle" in sidecar.read_bytes()
 
 
 @pytest.mark.parametrize("broken", [

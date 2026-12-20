@@ -1026,7 +1026,7 @@ def _notebook_fence_language(*candidates: object) -> str:
     return "code"
 
 
-def ipynb_to_markdown(path: Path) -> str | None:
+def ipynb_to_markdown(path: Path, *, require_complete: bool = False) -> str | None:
     """Convert a Jupyter notebook to markdown, stripping outputs.
 
     Raw cells use literal text fences. Code cells use the kernel language,
@@ -1034,8 +1034,9 @@ def ipynb_to_markdown(path: Path) -> str | None:
     token (empty, whitespace-only, non-str, or fence-breaking).
 
     Keep readable siblings of a non-code cell missing its source. An
-    incomplete notebook with no readable text returns None. Only a
-    successfully read empty notebook can retire a document.
+    incomplete notebook with no readable text returns None. For persistent
+    sidecars, require_complete also rejects partial text, so a damaged
+    export cannot replace or retire a previously indexed document.
     """
     if not _file_within_size_cap(path, _NOTEBOOK_MAX_RAW_BYTES) or not _is_regular_file(path):
         return None
@@ -1074,9 +1075,12 @@ def ipynb_to_markdown(path: Path) -> str | None:
             if not isinstance(cell, dict):
                 return None
             ct = cell.get("cell_type")
-            if ct not in ("markdown", "code", "raw", "heading") or (
-                ct != "code" and "source" not in cell
-            ):
+            if ct not in ("markdown", "code", "raw", "heading"):
+                incomplete = True
+                continue
+            if ct != "code" and "source" not in cell:
+                if require_complete:
+                    return None
                 incomplete = True
                 continue
             raw_src = cell.get("source", cell.get("input") if ct == "code" else None)
@@ -1129,7 +1133,7 @@ def convert_notebook_file(path: Path, out_dir: Path, root: "Path | None" = None,
     if path.suffix.lower() not in NOTEBOOK_EXTENSIONS:
         return None
 
-    text = ipynb_to_markdown(path)
+    text = ipynb_to_markdown(path, require_complete=True)
     if text is None:
         return None
 

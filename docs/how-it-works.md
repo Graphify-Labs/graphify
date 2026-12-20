@@ -23,7 +23,10 @@ stripped). The 128 MiB JSON input limit includes stored outputs. No extra
 installation is needed. Detection lists valid notebooks
 with no cell text in `empty_notebooks`. An empty notebook retires its previous
 document on incremental updates. An unreadable notebook reports a conversion
-failure instead. Unknown cell types are skipped alongside supported cells.
+failure instead. If a Markdown, raw or heading cell lacks a source field,
+the reader can still return other cells for inspection. Detection waits for
+a complete export before creating or replacing a sidecar. It keeps a prior
+document intact in the meantime. Unknown cell types are skipped alongside supported cells.
 If all cells are unsupported, conversion fails so the notebook is not
 mistaken for an empty document. Legacy worksheets support heading cells
 and code stored in `input`.
