@@ -219,7 +219,7 @@ from graphify.extractors.resolution import (  # noqa: E402,F401
     _workspace_globs,
 )
 
-from graphify.symbol_resolution import resolve_bash_source_edges, rust_scoped_call_survivors  # noqa: E402
+from graphify.symbol_resolution import _rust_crate_root, resolve_bash_source_edges, rust_scoped_call_survivors  # noqa: E402
 
 from graphify.extractors.engine import PYTEST_FIXTURE_UNTYPED, REFERENCE_CONTEXTS, _CSHARP_TYPE_PARAMETER_SCOPE_DECLARATIONS, _C_PRIMITIVE_TYPE_NODES, _JAVA_ANNOTATION_NOISE, _JAVA_BUILTIN_TYPES, _JAVA_TYPE_PARAMETER_SCOPE_DECLARATIONS, _JS_FUNCTION_VALUE_TYPES, _JS_SCOPE_BOUNDARY, _PYTHON_ANNOTATION_NOISE, _PYTHON_TYPE_CONTAINERS, _RUBY_CLASS_FACTORIES, _c_collect_type_refs, _cpp_collect_type_refs, _cpp_declarator_name, _cpp_local_var_types, _csharp_attribute_names, _csharp_classify_base, _csharp_collect_type_refs, _csharp_extra_walk, _csharp_namespace_id, _csharp_namespace_name, _csharp_pick_overload, _csharp_pre_scan_interfaces, _csharp_type_parameters_in_scope, _dynamic_import_js, _extract_generic, _get_parser, _find_body, _find_require_call, _first_fitting_overload, _get_cpp_func_name, _java_annotation_names, _java_collect_type_refs, _java_extra_walk, _java_type_parameters_in_scope, _js_collect_pattern_idents, _js_dispatch_value_idents, _js_extra_walk, _js_local_bound_names, _js_member_assignment_target, _js_module_bound_names, _kotlin_collect_type_refs, _kotlin_function_return_type_node, _kotlin_property_type_node, _kotlin_user_type_name, _php_collect_type_refs, _php_method_return_type_node, _php_name_text, _python_collect_assignment_targets, _python_collect_param_refs, _python_collect_type_refs, _python_local_bound_names, _python_module_bound_names, _python_param_names, _read_csharp_type_name, _require_imports_js, _ruby_const_last_name, _ruby_extra_walk, _ruby_local_class_bindings, _ruby_new_class_name, _scala_collect_type_refs, _semantic_reference_edge, _source_location, _swift_classify_base, _swift_collect_type_refs, _swift_constructor_type, _swift_declaration_keyword, _swift_extra_walk, _swift_local_var_types, _swift_pre_scan, _swift_property_name, _swift_property_type_node, _swift_receiver_name, _swift_user_type_name, _ts_decorator_name, _ts_descendant_decorators, _ts_emit_decorator_edges, _ts_extra_walk, _ts_method_name, _ts_receiver_type_table, take_python_parse  # noqa: E402,F401
 
@@ -10909,6 +10909,155 @@ def _resolve_rust_self_member_calls(
         })
 
 
+def _rust_mod_path_matches(mod_segments: list[str], cand_file: str) -> bool:
+    """Match Rust module path segments right-to-left against a `.rs` file path."""
+    last = mod_segments[-1]
+    path = Path(cand_file)
+    if last == "crate":
+        return path.stem in ("lib", "main")
+    if last in ("super", "self"):
+        return False
+    if path.stem == last:
+        cursor = path.parent
+    elif path.stem == "mod" and path.parent.name == last:
+        cursor = path.parent.parent
+    else:
+        return False
+    for seg in reversed(mod_segments[:-1]):
+        if seg in ("crate", "super", "self"):
+            break
+        if cursor.name != seg:
+            return False
+        cursor = cursor.parent
+    return True
+
+
+def _resolve_rust_associated_fn_calls(
+    per_file: list[dict],
+    all_nodes: list[dict],
+    all_edges: list[dict],
+) -> None:
+    """Resolve Rust associated function calls (`Type::make()`, `crate::util::Type::make()`)."""
+    raw = [
+        rc
+        for result in per_file
+        for rc in result.get("raw_calls", [])
+        if rc.get("is_scoped_call")
+        and rc.get("scope_qualifier")
+        and rc.get("callee")
+        and rc.get("caller_nid")
+        and str(rc.get("source_file", "")).endswith(".rs")
+    ]
+    if not raw:
+        return
+
+    node_by_id: dict[str, dict] = {n.get("id"): n for n in all_nodes}
+    contains_targets = {e.get("target") for e in all_edges if e.get("relation") == "contains"}
+    crate_nodes: dict[tuple[str, str], list[str]] = {}
+    crate_decls: dict[tuple[str, str], list[str]] = {}
+    nid_to_file: dict[str, str] = {}
+    for n in all_nodes:
+        sfile = str(n.get("source_file") or "")
+        if not sfile.endswith(".rs"):
+            continue
+        nid = n.get("id")
+        if not nid:
+            continue
+        nid_to_file[nid] = sfile
+        crate = _rust_crate_root(sfile)
+        label = str(n.get("label", ""))
+        crate_nodes.setdefault((crate, label), []).append(nid)
+        if nid in contains_targets:
+            crate_decls.setdefault((crate, label), []).append(nid)
+
+    method_index: dict[tuple[str, str], set[str]] = {}
+    imported_targets_by_file: dict[str, set[str]] = {}
+    file_nid_by_path: dict[str, str] = {}
+    for n in all_nodes:
+        sfile = str(n.get("source_file") or "")
+        if sfile.endswith(".rs") and n.get("label") == Path(sfile).name:
+            file_nid_by_path[sfile] = str(n.get("id", ""))
+    file_path_by_nid = {v: k for k, v in file_nid_by_path.items()}
+    for e in all_edges:
+        rel = e.get("relation")
+        src, tgt = e.get("source"), e.get("target")
+        if rel == "method":
+            tnode = node_by_id.get(tgt)
+            if tnode is not None:
+                name = str(tnode.get("label", "")).strip("()").lstrip(".")
+                method_index.setdefault((src, name), set()).add(tgt)
+        elif rel == "imports_from" and src in file_path_by_nid and tgt:
+            imported_targets_by_file.setdefault(file_path_by_nid[src], set()).add(tgt)
+
+    existing_pairs = {
+        (e.get("source"), e.get("target"))
+        for e in all_edges
+        if e.get("relation") == "calls"
+    }
+    for rc in raw:
+        segments = [
+            s.split("<", 1)[0].strip()
+            for s in str(rc["scope_qualifier"]).split("::")
+        ]
+        segments = [s for s in segments if s]
+        if not segments:
+            continue
+        type_name = segments[-1]
+        if not type_name[:1].isupper() or type_name == "Self":
+            continue
+        caller_file = str(rc.get("source_file", ""))
+        crate = _rust_crate_root(caller_file)
+        mod_segments = segments[:-1]
+        decls = crate_decls.get((crate, type_name), [])
+        all_type_nodes = crate_nodes.get((crate, type_name), [])
+        if mod_segments:
+            matching_decls = [
+                nid for nid in decls
+                if _rust_mod_path_matches(mod_segments, nid_to_file.get(nid, ""))
+            ]
+            if len(matching_decls) != 1:
+                continue
+            if len(decls) <= 1:
+                owner_nids = all_type_nodes
+            else:
+                decl_file = nid_to_file.get(matching_decls[0], "")
+                owner_nids = [
+                    nid for nid in all_type_nodes
+                    if nid_to_file.get(nid, "") == decl_file
+                ]
+        else:
+            if len(decls) != 1:
+                continue
+            decl_nid = decls[0]
+            decl_file = nid_to_file.get(decl_nid, "")
+            imported = imported_targets_by_file.get(caller_file, set())
+            if decl_file != caller_file and decl_nid not in imported and file_nid_by_path.get(decl_file) not in imported:
+                continue
+            owner_nids = all_type_nodes
+        callee = rc["callee"]
+        candidates: set[str] = set()
+        for nid in owner_nids:
+            candidates |= method_index.get((nid, callee), set())
+        if len(candidates) != 1:
+            continue
+        target = next(iter(candidates))
+        caller = rc["caller_nid"]
+        if target == caller or (caller, target) in existing_pairs:
+            continue
+        existing_pairs.add((caller, target))
+        all_edges.append({
+            "source": caller,
+            "target": target,
+            "relation": "calls",
+            "context": "call",
+            "confidence": "EXTRACTED",
+            "confidence_score": 1.0,
+            "source_file": caller_file,
+            "source_location": rc.get("source_location"),
+            "weight": 1.0,
+        })
+
+
 def _resolve_go_member_calls(
     per_file: list[dict],
     all_nodes: list[dict],
@@ -11557,6 +11706,11 @@ register_language_resolver(
 )
 register_language_resolver(
     LanguageResolver("rust_self_member_calls", frozenset({".rs"}), _resolve_rust_self_member_calls)
+)
+register_language_resolver(
+    LanguageResolver(
+        "rust_associated_fn_calls", frozenset({".rs"}), _resolve_rust_associated_fn_calls
+    )
 )
 register_language_resolver(
     LanguageResolver("vbnet_partial_calls", frozenset({".vb"}), resolve_vbnet_calls)
