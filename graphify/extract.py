@@ -7456,6 +7456,7 @@ def _resolve_typescript_member_calls(
         call.get("_ts_property_receiver") or call.get("_ts_property_path")
         or call.get("_ts_super")
         or call.get("_ts_this")
+        or call.get("_ts_new_receiver")
         or (call.get("is_member_call") and _names_its_type(call))
         for result in per_file for call in result.get("raw_calls", ())
     ):
@@ -7538,10 +7539,15 @@ def _resolve_typescript_member_calls(
     # A property alias requires an exact type binding. Keep named symbol
     # imports distinct from the weaker module-import evidence used elsewhere.
     imported_by_filenode: dict[str, set[str]] = {}
+    module_imports_by_filenode: dict[str, set[str]] = {}
     symbol_imports_by_filenode: dict[str, set[str]] = {}
     for e in all_edges:
         if e.get("relation") in ("imports", "imports_from"):
             imported_by_filenode.setdefault(e.get("source"), set()).add(e.get("target"))
+        if e.get("relation") == "imports_from":
+            source, target = e.get("source"), e.get("target")
+            if isinstance(source, str) and isinstance(target, str):
+                module_imports_by_filenode.setdefault(source, set()).add(target)
         if e.get("relation") == "imports":
             source, target = e.get("source"), e.get("target")
             if isinstance(source, str) and isinstance(target, str):
@@ -7729,6 +7735,11 @@ def _resolve_typescript_member_calls(
             type_qualified = False
         elif not receiver:
             continue
+        elif rc.get("_ts_new_receiver"):
+            if rc.get("_js_type_receiver_shadowed") or rc.get("_ts_new_namespace_shadowed"):
+                continue  # a parameter, local, or external import shadows the ctor/namespace
+            type_name = receiver
+            type_qualified = False
         elif receiver[:1].isupper():
             if rc.get("_js_type_receiver_shadowed"):
                 continue  # a parameter or local of that name, not the class
@@ -7762,6 +7773,7 @@ def _resolve_typescript_member_calls(
             # default imports, and node_modules is unscanned, so those are npm names.
             # The caller's family stands in for the `lang` tag TS raw_calls do not carry.
             if (property_receiver is None and not type_qualified
+                    and not (rc.get("_ts_new_receiver") and type_name[:1].isupper())
                     and _lang_family(rc.get("source_file")) == "jsts"):
                 _park_unresolved_member_call(
                     node_by_id.get(caller), callee, type_name, "typescript", rc,
@@ -7779,9 +7791,15 @@ def _resolve_typescript_member_calls(
         # `class Child extends Base` need not import what `Base` holds.
         caller_file = file_of_node.get(declaring_nid or caller)
         imported = imported_by_filenode.get(caller_file, set())
+        mod_imported = module_imports_by_filenode.get(caller_file, set())
 
         def _visible(nid: str) -> bool:
             type_file = file_of_node.get(nid)
+            if rc.get("_ts_new_namespace"):
+                return (
+                    (caller_file is not None and caller_file == type_file)
+                    or (type_file is not None and type_file in mod_imported)
+                )
             return (
                 (caller_file is not None and caller_file == type_file)
                 or nid in imported
@@ -11185,8 +11203,9 @@ def _resolve_go_member_calls(
         if tt and tt.get("path"):
             package_vars_by_file[tt["path"]] = tt.get("package_vars", {})
             imports_by_file[tt["path"]] = result.get("go_imports") or {}
-            if tt.get("package_path"):
-                package_path_by_file[tt["path"]] = tt["package_path"]
+            pkg_path = tt.get("package_path")
+            if pkg_path:
+                package_path_by_file[tt["path"]] = pkg_path
 
     def _key(label: object) -> str:
         return str(label or "").strip().removeprefix(".").removesuffix("()")
@@ -11298,7 +11317,7 @@ def _resolve_go_member_calls(
             type_name = package_vars_by_file.get(rc.get("source_file", ""), {}).get(receiver)
         if not type_name or type_name in _LANGUAGE_BUILTIN_GLOBALS:
             continue
-        if "." in type_name:
+        elif "." in type_name:
             # `pkg.T`: bind only to the `T` declared at the path this file imports `pkg`
             # from. That is exact import evidence, so it also settles two packages that
             # both declare `T`. No match means stdlib or a module outside this corpus,
