@@ -5584,3 +5584,26 @@ def test_detect_notebook_undecodable_path_is_reported_without_aborting(tmp_path,
         assert str(source) + " [notebook conversion failed]" in result["skipped_sensitive"]
         assert (sidecar.read_bytes(), sidecar.stat().st_mtime_ns) == original
         assert list(output.iterdir()) == [sidecar]
+
+
+def test_docx_to_markdown_none_style_name(tmp_path, monkeypatch):
+    """A paragraph whose style.name is None must not lose its text (#6001)."""
+    docx = pytest.importorskip("docx")
+    from docx.text.paragraph import Paragraph
+
+    d = docx.Document()
+    d.add_paragraph("visible text")
+    path = tmp_path / "test.docx"
+    d.save(str(path))
+
+    _real_style = Paragraph.style.fget
+
+    class _NullNameStyle:
+        name = None
+
+    def _patched(self):
+        return _NullNameStyle()
+
+    monkeypatch.setattr(Paragraph, "style", property(_patched))
+    result = detect_mod.docx_to_markdown(path)
+    assert "visible text" in result

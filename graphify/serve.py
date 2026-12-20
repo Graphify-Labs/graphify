@@ -2026,6 +2026,8 @@ def _query_graph_text(
     seed_root: Path | None = None,
     demote_docs: bool = True,
 ) -> str:
+    if not isinstance(question, str):
+        return "error: question must be a string"
     # Explicit start nodes: an external ranker -- embeddings, a learned
     # retriever, grep -- can choose where the traversal begins instead of the
     # question's keyword matches. Each value resolves exactly as `affected`
@@ -3645,7 +3647,9 @@ def _build_server(graph_path: str):
     def _tool_query_graph(arguments: dict) -> str:
         import time as _time
         from graphify import querylog
-        question = arguments["question"]
+        question = arguments.get("question")
+        if not isinstance(question, str):
+            return "error: question must be a string"
         mode = arguments.get("mode") or "bfs"
         depth, err = _safe_int_arg(arguments, "depth", 3, min_val=1, max_val=6)
         if err is not None:
@@ -3709,10 +3713,9 @@ def _build_server(graph_path: str):
         target = arguments.get("target")
         if not isinstance(target, str) or not target.strip():
             return "Provide a target (node id, label or file path)."
-        try:
-            depth = _int_arg(arguments, "depth", 2, min_val=1, max_val=6)
-        except (TypeError, ValueError):
-            return "error: depth must be an integer"
+        depth, err = _safe_int_arg(arguments, "depth", 2, min_val=1, max_val=6)
+        if err is not None:
+            return err
         relations = arguments.get("relations")
         if isinstance(relations, str):
             relations = [relations]
@@ -3854,6 +3857,8 @@ def _build_server(graph_path: str):
                 return "error: exclude_hubs_percentile must be a number"
             if not math.isfinite(pct_val):
                 return "error: exclude_hubs_percentile must be a finite number"
+            if pct_val < 0 or pct_val > 100:
+                return "error: exclude_hubs_percentile must be between 0 and 100"
         top_n, err = _safe_int_arg(arguments, "top_n", 10, min_val=0)
         if err is not None:
             return err
@@ -3924,7 +3929,15 @@ def _build_server(graph_path: str):
 
     def _tool_get_pr_impact(arguments: dict) -> str:
         from graphify.prs import fetch_pr_files, compute_pr_impact, _gh, _parse_ci
-        number = int(arguments["pr_number"])
+        raw_pr = arguments.get("pr_number")
+        if raw_pr is None or isinstance(raw_pr, bool):
+            return "error: pr_number must be a positive integer"
+        try:
+            number = int(raw_pr)
+        except (TypeError, ValueError, OverflowError):
+            return "error: pr_number must be a positive integer"
+        if number < 1:
+            return "error: pr_number must be a positive integer"
         repo = arguments.get("repo") or None
         gh_cwd = None if repo else _graph_root()
         # Use gh pr view directly — works for any base branch, not just the default
@@ -4037,14 +4050,23 @@ def _build_server(graph_path: str):
         ]
 
     async def read_resource(uri: AnyUrl) -> str:
-        await _warm_graph(None)
-        _select_graph(None)  # resources read the server's default graph
         uri_str = str(uri)
+        # graphify://report reads a markdown file from disk — works without a graph.
+        # Use _default_graph_path (not active_graph_path, which may have been mutated
+        # by a prior project-specific tool call).
         if uri_str == "graphify://report":
-            report_path = Path(active_graph_path).parent / "GRAPH_REPORT.md"
+            report_path = Path(_default_graph_path).parent / "GRAPH_REPORT.md"
             if report_path.exists():
                 return report_path.read_text(encoding="utf-8")
             return "GRAPH_REPORT.md not found. Run graphify extract first."
+        # All other resources need a loaded graph.
+        try:
+            await _warm_graph(None)
+            _select_graph(None)  # resources read the server's default graph
+        except (OSError, RuntimeError):
+            return "No graph loaded. Run graphify extract to generate graphify-out/graph.json first."
+        if G is None:
+            return "No graph loaded. Run graphify extract to generate graphify-out/graph.json first."
         if uri_str == "graphify://stats":
             return _tool_graph_stats({})
         if uri_str == "graphify://god-nodes":

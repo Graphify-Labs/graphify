@@ -39,7 +39,7 @@ _LANG_FAMILY: dict[str, str] = {
     **{e: "go" for e in (".go",)},
     **{e: "rust" for e in (".rs",)},
     **{e: "jvm" for e in (".java", ".kt", ".kts", ".scala")},
-    **{e: "c" for e in (".c", ".h", ".cpp", ".cc", ".cxx", ".hpp")},
+    **{e: "c" for e in (".c", ".h", ".cpp", ".cc", ".cxx", ".hpp", ".ino")},
     **{e: "ruby" for e in (".rb", ".rake")},
     **{e: "swift" for e in (".swift",)},
     **{e: "dotnet" for e in (".cs", ".vb")},
@@ -138,9 +138,18 @@ def god_nodes(G: nx.Graph, top_n: int = 10,
     degree = dict(G.degree())
     hub_threshold: float | None = None
     if exclude_hubs_percentile is not None:
+        if (
+            isinstance(exclude_hubs_percentile, bool)
+            or not math.isfinite(exclude_hubs_percentile)
+            or exclude_hubs_percentile < 0
+            or exclude_hubs_percentile > 100
+        ):
+            raise ValueError(
+                f"exclude_hubs_percentile must be between 0 and 100, got {exclude_hubs_percentile!r}"
+            )
         degrees = sorted(degree.values())
         if degrees:
-            idx = max(0, int(len(degrees) * exclude_hubs_percentile / 100) - 1)
+            idx = min(len(degrees) - 1, max(0, int(len(degrees) * exclude_hubs_percentile / 100) - 1))
             hub_threshold = degrees[idx]
     sorted_nodes = sorted(degree.items(), key=lambda x: x[1], reverse=True)
     result = []
@@ -765,7 +774,13 @@ def suggest_questions(
             cid = node_community.get(node_id)
             comm_label = community_labels.get(cid, f"Community {cid}") if cid is not None else "unknown"
             neighbors = list(G.neighbors(node_id))
-            neighbor_comms = {node_community.get(n) for n in neighbors if node_community.get(n) != cid}
+            neighbor_comms = sorted(
+                {
+                    c
+                    for n in neighbors
+                    if (c := node_community.get(n)) is not None and c != cid
+                }
+            )
             if neighbor_comms:
                 other_labels = [community_labels.get(c, f"Community {c}") for c in neighbor_comms]
                 questions.append({
