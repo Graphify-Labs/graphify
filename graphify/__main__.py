@@ -1072,6 +1072,8 @@ def _run_cli() -> None:
         print("  aider uninstall         remove graphify section from AGENTS.md")
         print("  amp install             copy graphify skill + write AGENTS.md section (Amp)")
         print("  amp uninstall           remove graphify skill + AGENTS.md section (Amp)")
+        print("  agents install          copy graphify skill to ~/.agents/skills + write AGENTS.md section (alias: skills)")
+        print("  agents uninstall        remove graphify skill from ~/.agents/skills + AGENTS.md section")
         print(
             "  copilot install         copy graphify skill to ~/.copilot/skills (GitHub Copilot CLI)"
         )
