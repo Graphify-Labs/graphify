@@ -10905,6 +10905,18 @@ def _extract_generic(
                         alias_type = _kotlin_type_name(target, source)
                         if alias_type and alias_type not in _kotlin_type_parameters_in_scope(node, source):
                             kotlin_aliases[class_name] = alias_type
+                        refs: list[tuple[str, str]] = []
+                        _kotlin_collect_type_refs(target, source, False, refs)
+                        for ref_name, role in refs:
+                            target_nid = ensure_named_node(ref_name, line)
+                            if target_nid != class_nid:
+                                add_edge(
+                                    class_nid,
+                                    target_nid,
+                                    "references",
+                                    line,
+                                    context="generic_arg" if role == "generic_arg" else None,
+                                )
                 for child in node.children:
                     if child.type != "delegation_specifiers":
                         continue
