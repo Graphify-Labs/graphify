@@ -881,8 +881,13 @@ def test_triage_disable_overrides_keys_and_triage_setting(monkeypatch, capsys, s
 
 
 def test_triage_uses_shared_backend_selection(monkeypatch):
+    monkeypatch.delenv("GRAPHIFY_BACKEND", raising=False)
     monkeypatch.delenv("GRAPHIFY_TRIAGE_BACKEND", raising=False)
     monkeypatch.delenv("GRAPHIFY_TRIAGE_MODEL", raising=False)
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    monkeypatch.delenv("DEEPSEEK_API_KEY", raising=False)
     with patch("shutil.which", return_value="/bin/claude"):
         assert _resolve_triage_backend() is None
     monkeypatch.setenv("ANTHROPIC_API_KEY", "ambient")
