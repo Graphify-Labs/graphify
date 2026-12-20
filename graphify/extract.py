@@ -442,6 +442,10 @@ def _suppress_ambiguous_python_imports(
                 # `import pkg` binds `pkg`; `import pkg.sub` binds `pkg` too, not
                 # `sub`, so only an undotted import binds its target's own name.
                 edge["_python_plain_import_undotted"] = True
+            elif isinstance(module_name, str) and "." in module_name and not edge.get("local_alias"):
+                # `import pkg.sub` binds `pkg`, so code reaches the module by its
+                # whole dotted path, `pkg.sub.f()` (#6161).
+                edge["_python_plain_import_dotted"] = module_name
         marker_only = edge.pop("_python_import_marker_only", False)
         if not module_name:
             if not marker_only:
@@ -6935,6 +6939,9 @@ def _resolve_python_member_calls(
     # form binds a package's own name: `import pkg.sub` binds `pkg`, not `sub`,
     # and `from pkg import x` / `from . import x` never bind the package.
     plain_imported_by_filenode: dict[str, set[str]] = {}
+    # Targets of an unaliased dotted `import pkg.sub`, by the path it spells: the
+    # file then calls `pkg.sub.f()` with that whole path as the receiver (#6161).
+    dotted_imported_by_filenode: dict[str, dict[str, set[str]]] = {}
     # Names a package __init__.py binds by re-export (`from .core import Engine`,
     # `from .core import helper as assist`), to the defining symbols, so
     # `pkg.Engine()` resolves although __init__.py does not contain Engine.
@@ -6958,6 +6965,9 @@ def _resolve_python_member_calls(
                 continue
             if not e.get("local_alias") and e.get("_python_plain_import_undotted") is True:
                 plain_imported_by_filenode.setdefault(src, set()).add(target)
+            dotted = e.get("_python_plain_import_dotted")
+            if isinstance(dotted, str) and dotted:
+                dotted_imported_by_filenode.setdefault(src, {}).setdefault(dotted, set()).add(target)
             if target in node_by_id or target in contains_children or target in file_of_node:
                 continue
             binding = e.get("local_alias") or target
@@ -7078,6 +7088,24 @@ def _resolve_python_member_calls(
         return any(path[i:i + len(wanted)] == wanted for i in range(len(path) - len(wanted) + 1))
 
     resolved_call_sites: dict[tuple[str, tuple[int, ...]], set[str]] = {}
+
+    def _module_member(module: str, callee: str) -> "str | None":
+        # The single definition `callee` names in an imported module, else None.
+        children = contains_children.get(module, {}).get(_key(callee), [])
+        if len(children) > 1:
+            # The key folds case and drops `_`, so `dataclass_schema()` and
+            # `class DataclassSchema` share it; Python names are exact. Among
+            # them, the one named exactly `callee` is the call's target.
+            children = contains_exact.get((module, callee), [])
+        reexported = reexports_by_filenode.get(module, {}).get(callee)
+        if reexported:
+            # Recorded only when __init__.py leaves exactly this name bound to the
+            # import (see _python_import_stays_bound). That beats its own
+            # definitions: one of the same name was rebound by the import, and any
+            # other matched only by the folded key (`pkg.engine()` is not the
+            # package's own `class Engine`).
+            children = sorted(t for t in reexported if t in node_by_id)
+        return children[0] if len(children) == 1 else None  # absent or ambiguous -> None
 
     def _emit_call(
         caller: str, target_nid: "str | None", rc: dict, inferred: bool = False
@@ -7261,6 +7289,22 @@ def _resolve_python_member_calls(
             if cls is not None and (not ctor_module or _module_holds(ctor_module, cls)):
                 _emit_call(caller, _method_of(cls, callee), rc, inferred=True)
             continue
+        dotted = rc.get("_python_dotted_receiver")
+        if dotted and not receiver and callee and caller and not rc.get("indirect"):
+            # Dotted module arm (#6161): `pkg.sub.f()` after an unaliased
+            # `import pkg.sub` in the caller's file. The receiver spells the
+            # imported module's whole path, and the extractor found `pkg` bound
+            # by nothing but a module-level import; anything else fails closed.
+            caller_file = _file_node(caller)
+            mods = sorted(dotted_imported_by_filenode.get(caller_file or "", {}).get(dotted, ()))
+            mods = [t for t in mods
+                    if (t in contains_children or t in reexports_by_filenode) and t not in file_of_node]
+            # `import x.y as pkg` also binds `pkg`, to some other module.
+            root_aliased = _key(dotted.split(".", 1)[0]) in import_alias_by_filenode.get(
+                caller_file or "", {}).values()
+            if rc.get("_python_receiver_shadowed") is False and len(mods) == 1 and not root_aliased:
+                _emit_call(caller, _module_member(mods[0], callee), rc)
+            continue
         if not receiver or not callee or not caller:
             continue
         if rc.get("_python_receiver_factory"):
@@ -7338,23 +7382,7 @@ def _resolve_python_member_calls(
                          or (t in plain_imports and _package_key(t) == rkey))]
             if len(mods) != 1:  # not an imported module, or ambiguous -> bail
                 continue
-            children = contains_children.get(mods[0], {}).get(_key(callee), [])
-            if len(children) > 1:
-                # The key folds case and drops `_`, so `dataclass_schema()` and
-                # `class DataclassSchema` share it; Python names are exact. Among
-                # them, the one named exactly `callee` is the call's target.
-                children = contains_exact.get((mods[0], callee), [])
-            reexported = reexports_by_filenode.get(mods[0], {}).get(callee)
-            if reexported:
-                # Recorded only when __init__.py leaves exactly this name bound to the
-                # import (see _python_import_stays_bound). That beats its own
-                # definitions: one of the same name was rebound by the import, and any
-                # other matched only by the folded key (`pkg.engine()` is not the
-                # package's own `class Engine`).
-                children = sorted(t for t in reexported if t in node_by_id)
-            if len(children) != 1:  # absent or ambiguous callable -> bail
-                continue
-            _emit_call(caller, children[0], rc)
+            _emit_call(caller, _module_member(mods[0], callee), rc)
 
     # A local bound to a uniquely resolved method call may take the method's
     # scalar return annotation. Container/union/unknown return types do not name
@@ -16123,6 +16151,7 @@ def extract(
         e.pop("local_alias", None)
         e.pop("_python_plain_import", None)
         e.pop("_python_plain_import_undotted", None)
+        e.pop("_python_plain_import_dotted", None)
         # `_python_reexport_names` is deliberately NOT popped, like `_callable`
         # and `_cpp_include_proof`: an incremental rebuild hands it back on an
         # unchanged package __init__.py's import edges as resolution context,
