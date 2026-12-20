@@ -1845,7 +1845,9 @@ _PHP_CONFIG = LanguageConfig(
     # the constructing method to Foo (engine has a dedicated PHP branch: the
     # class sits in a bare name/qualified_name child, not a field) - the PHP
     # twin of Java #1373 / C# #2997 (#3115).
-    call_types=frozenset({"function_call_expression", "member_call_expression", "scoped_call_expression", "class_constant_access_expression", "object_creation_expression"}),
+    # nullsafe_member_call_expression is `$obj?->method()` (PHP 8.0): the same
+    # object/name/arguments fields as `$obj->method()`, so the same branch.
+    call_types=frozenset({"function_call_expression", "member_call_expression", "nullsafe_member_call_expression", "scoped_call_expression", "class_constant_access_expression", "object_creation_expression"}),
     static_prop_types=frozenset({"scoped_property_access_expression"}),
     helper_fn_names=frozenset({"config"}),
     container_bind_methods=frozenset({"bind", "singleton", "scoped", "instance"}),
@@ -9302,11 +9304,14 @@ def _resolve_php_member_calls(
         elif edge.get("relation") == "mixes_in":
             used_traits.setdefault(edge["source"], []).append(edge["target"])
 
-    type_table_by_file: dict[str, dict[str, str]] = {}
+    # A raw call cached before receivers were typed per call has no
+    # `php_receiver_type`; its file's cached result still carries the flat
+    # per-file table that typed it then, so it resolves as it did before.
+    legacy_type_tables: dict[str, dict[str, str]] = {}
     for result in per_file:
         tt = result.get("php_type_table")
         if tt and tt.get("path"):
-            type_table_by_file[str(tt["path"])] = tt.get("table", {})
+            legacy_type_tables[str(tt["path"])] = tt.get("table", {})
 
     def provided_by(type_nid: str, name: str) -> set[str]:
         # PHP precedence: the class's own method, then its traits' (nearest
@@ -9357,27 +9362,36 @@ def _resolve_php_member_calls(
 
             inferred = False
             receiver_lower = receiver.lower()
-            if receiver_lower in ("self", "static"):
+            scoped = raw_call.get("php_scoped")
+            # `self::`/`static::`/`parent::` are keywords only as a `::` scope: a
+            # `$parent->m()` or `$this->parent->m()` receiver is a variable or
+            # property like any other, typed below.
+            if scoped and receiver_lower in ("self", "static"):
                 type_nid = enclosing_type.get(caller)
                 if not type_nid:
                     continue
-            elif receiver_lower == "parent":
+            elif scoped and receiver_lower == "parent":
                 bases = inherits_bases.get(enclosing_type.get(caller), [])
                 if len(bases) != 1:
                     continue
                 type_nid = bases[0]
-            elif receiver_lower == "this" and not raw_call.get("php_scoped"):
+            elif (receiver_lower == "this" and not scoped
+                  and raw_call.get("php_this", receiver == "this")):
                 # `$this->m()`: the enclosing class, exact like `self::`.
                 type_nid = enclosing_type.get(caller)
                 if not type_nid:
                     continue
             elif not raw_call.get("php_scoped") and not receiver.startswith("$"):
-                # Instance receiver (`$g->m()`, `$this->prop->m()`): the type comes
-                # from the annotation table, never the call site, so this rung is
-                # INFERRED. An untyped, union or longer-chain receiver is absent from
-                # the table and stays unresolved rather than guessing a class name.
-                typed = type_table_by_file.get(
-                    str(raw_call.get("source_file", "")), {}).get(receiver)
+                # Instance receiver (`$g->m()`, `$this->prop->m()`): the engine
+                # typed it from declarations in the call's own scope
+                # (_php_receiver_types_at_calls), never the call site, so this rung
+                # is INFERRED. An untyped, union or longer-chain receiver has no
+                # type ("") and stays unresolved rather than guessing a class name.
+                if "php_receiver_type" in raw_call:
+                    typed = raw_call["php_receiver_type"] or None
+                else:
+                    typed = legacy_type_tables.get(
+                        str(raw_call.get("source_file", "")), {}).get(receiver)
                 if typed is None:
                     continue
                 inferred = True
