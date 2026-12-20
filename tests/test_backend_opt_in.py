@@ -8,7 +8,7 @@ provider the user did not intend.
 These tests pin the additions that put the user back in control:
 
 - `GRAPHIFY_BACKEND=<name>` selects a backend explicitly, overriding ambient keys;
-- `GRAPHIFY_BACKEND=none` disables every LLM backend, so the AST pass keeps working;
+- `GRAPHIFY_BACKEND=none` disables auto-detection, while an explicit labeling backend wins;
 - auto-detection reports the exact environment variable that selected it.
 """
 from __future__ import annotations
@@ -58,8 +58,7 @@ def test_extract_files_direct_refuses_cleanly_when_disabled(monkeypatch):
         llm.extract_files_direct([], backend=None)
 
 
-@pytest.mark.parametrize("backend", [None, "claude-cli"])
-def test_generate_community_labels_skips_keys_and_claude_cli_when_disabled(monkeypatch, backend):
+def test_generate_community_labels_skips_keys_and_claude_cli_when_disabled(monkeypatch):
     monkeypatch.setenv("GRAPHIFY_BACKEND", "none")
     monkeypatch.setenv("OPENAI_API_KEY", "unused")
     monkeypatch.setattr("shutil.which", lambda name: "/usr/local/bin/claude")
@@ -69,9 +68,22 @@ def test_generate_community_labels_skips_keys_and_claude_cli_when_disabled(monke
     monkeypatch.setattr(llm, "label_communities", label)
 
     labels, source = llm.generate_community_labels(
-        None, {0: ["a"], 1: ["b"]}, backend=backend, quiet=True
+        None, {0: ["a"], 1: ["b"]}, quiet=True
     )
     label.assert_not_called()
     run.assert_not_called()
     assert source == "placeholder"
     assert labels == {0: "Community 0", 1: "Community 1"}
+
+
+@pytest.mark.parametrize("backend", ["gemini", "claude-cli"])
+def test_explicit_label_backend_overrides_disabled_detection(monkeypatch, backend):
+    monkeypatch.setenv("GRAPHIFY_BACKEND", "none")
+    label = Mock(return_value={0: "Orders"})
+    monkeypatch.setattr(llm, "label_communities", label)
+
+    labels, source = llm.generate_community_labels(None, {0: ["a"]}, backend=backend)
+
+    assert source == "llm"
+    assert labels == {0: "Orders"}
+    assert label.call_args.kwargs["backend"] == backend
