@@ -3694,10 +3694,42 @@ def test_legacy_notebook_null_input(tmp_path):
     assert detect_mod.ipynb_to_markdown(source) is None
 
 
+@pytest.mark.parametrize("kind", ["markdown", "raw", "heading"])
+def test_missing_non_code_source_is_local(tmp_path, kind):
+    source = tmp_path / "partly-exported.ipynb"
+    gap = {"cell_type": kind}
+    source.write_text(_minimal_ipynb([
+        {"cell_type": "markdown", "source": "first"},
+        gap,
+        {"cell_type": "markdown", "source": "last"},
+    ]))
+    assert detect_mod.ipynb_to_markdown(source) == "first\n\nlast"
+    document, = detect(tmp_path)["files"]["document"]
+    before = Path(document).read_bytes()
+    for broken in ([gap], [gap, {"cell_type": "markdown", "source": "  "}]):
+        source.write_text(_minimal_ipynb(broken))
+        result = detect(tmp_path)
+        assert str(source) + " [notebook conversion failed]" in result["skipped_sensitive"]
+        assert not result.get("empty_notebooks")
+        assert not result.get("retired_notebooks")
+        assert Path(document).read_bytes() == before
+
+
+@pytest.mark.parametrize("broken", [
+    {"cell_type": "code"}, {"cell_type": "markdown", "source": [1]}, {"cell_type": "raw", "source": 42},
+])
+def test_malformed_cell_data_remains_a_conversion_error(tmp_path, broken):
+    source = tmp_path / "bad.ipynb"
+    source.write_text(_minimal_ipynb([broken, {"cell_type": "markdown", "source": "other"}]))
+    assert detect_mod.ipynb_to_markdown(source) is None
+
+
 @pytest.mark.parametrize("failure", ["mkdir", "temporary", "fdopen", "write", "replace"])
 def test_notebook_output_failure_is_local(tmp_path, monkeypatch, failure):
     import os
     import tempfile
+    from contextlib import contextmanager
+    from unittest.mock import Mock
 
     source = tmp_path / "report.ipynb"
     other = tmp_path / "other.md"
@@ -3718,18 +3750,28 @@ def test_notebook_output_failure_is_local(tmp_path, monkeypatch, failure):
         monkeypatch.setattr(tempfile, "mkstemp", lambda *a, **kw:
                             fail() if kw.get("prefix") == ".notebook-" else mkstemp(*a, **kw))
     elif failure in ("fdopen", "write"):
+        writer = Mock()
+        writer.write.side_effect = fail
+
+        @contextmanager
+        def broken_output(stream):
+            with stream:
+                yield writer
+
         def open_output(fd, mode="r", **kwargs):
             if mode == "w" and failure == "fdopen":
                 fail()
             result = fdopen(fd, mode, **kwargs)
-            if mode == "w":
-                result.write = fail
-            return result
+            return broken_output(result) if mode == "w" else result
+
         monkeypatch.setattr(os, "fdopen", open_output)
     else:
         monkeypatch.setattr(os, "replace", lambda src, dst:
                             fail() if Path(dst).name == prior.name else replace(src, dst))
     result = detect(tmp_path)
+    if failure == "write":
+        writer.write.assert_called_once()
+        assert "after" in writer.write.call_args.args[0]
     assert str(other) in result["files"]["document"]
     assert str(source) + " [notebook conversion failed]" in result["skipped_sensitive"]
     assert not result.get("retired_notebooks")

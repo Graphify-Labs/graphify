@@ -1033,8 +1033,9 @@ def ipynb_to_markdown(path: Path) -> str | None:
     falling back to ``code`` when the metadata is absent or not a safe fence
     token (empty, whitespace-only, non-str, or fence-breaking).
 
-    Return an empty string for an empty notebook and None for an unavailable
-    or malformed source. Only a successful read can retire a document.
+    Keep readable siblings of a non-code cell missing its source. An
+    incomplete notebook with no readable text returns None. Only a
+    successfully read empty notebook can retire a document.
     """
     if not _file_within_size_cap(path, _NOTEBOOK_MAX_RAW_BYTES) or not _is_regular_file(path):
         return None
@@ -1068,13 +1069,15 @@ def ipynb_to_markdown(path: Path) -> str | None:
         if not isinstance(cells, list):
             return None
         lines = []
-        unsupported = False
+        incomplete = False
         for cell in cells:
             if not isinstance(cell, dict):
                 return None
             ct = cell.get("cell_type")
-            if ct not in ("markdown", "code", "raw", "heading"):
-                unsupported = True
+            if ct not in ("markdown", "code", "raw", "heading") or (
+                ct != "code" and "source" not in cell
+            ):
+                incomplete = True
                 continue
             raw_src = cell.get("source", cell.get("input") if ct == "code" else None)
             if raw_src is None and ("source" in cell or (
@@ -1104,8 +1107,8 @@ def ipynb_to_markdown(path: Path) -> str | None:
                 fence = "`" * max(3, longest + 1)
                 label = lang if ct == "code" else "text"
                 lines.append(f"{fence}{label}\n{src}\n{fence}")
-        # An unknown-only file is not evidence of an empty notebook.
-        if unsupported and not lines:
+        # Missing or unrecognized cells cannot establish intentional emptiness.
+        if incomplete and not lines:
             return None
         return "\n\n".join(lines)
     except Exception:
