@@ -9313,6 +9313,79 @@ def _resolve_php_member_calls(
         if tt and tt.get("path"):
             legacy_type_tables[str(tt["path"])] = tt.get("table", {})
 
+    # A closure's node hangs off the file, not the class, so `enclosing_type`
+    # does not know it. Its `self::`/`static::`/`parent::` and `$this` are the
+    # class of the method it is declared in (#6080), found here through the
+    # labels and lines the extractor recorded for both nodes.
+    node_by_ref: dict[tuple[str, str, str], str | None] = {}
+    for node in all_nodes:
+        ref = (str(node.get("source_file", "")), str(node.get("label", "")),
+               str(node.get("source_location", "")))
+        node_by_ref[ref] = None if ref in node_by_ref else node.get("id")
+    closure_scopes: dict[str, list[dict]] = {}
+    for result in per_file:
+        scopes = result.get("php_closure_scopes") or {}
+        path = str(scopes.get("path", ""))
+        file_nodes = result.get("nodes") or []
+
+        def node_id(ref: list) -> str | None:
+            # The node at the recorded position in this file's node list (ids
+            # may since have been salted in place), if it still has that label
+            # and line; otherwise the only node with them, if there is one.
+            label, location = str(ref[0]), str(ref[1])
+            index = ref[2] if len(ref) > 2 else None
+            if isinstance(index, int) and 0 <= index < len(file_nodes):
+                node = file_nodes[index]
+                if (str(node.get("label", "")) == label
+                        and str(node.get("source_location", "")) == location):
+                    return node.get("id")
+            return node_by_ref.get((path, label, location))
+
+        for scope in scopes.get("closures", []):
+            own, parent = node_id(scope["closure"]), node_id(scope["parent"])
+            if own and parent:
+                closure_scopes.setdefault(own, []).append({**scope, "parent": parent})
+
+    def scope_at(caller: str, line: int | None) -> dict | None:
+        # Route closures with one label share a node, also with one at file
+        # level that has no record: the closure whose lines hold the call is the
+        # context. None (the call is in the file-level one), or several that
+        # disagree (one line holds both, or no line is known), and nothing is.
+        records = closure_scopes[caller]
+        if line is not None:
+            records = [r for r in records
+                       if not r.get("lines") or r["lines"][0] <= line <= r["lines"][1]]
+        if not records:
+            return None
+        keys = ("parent", "no_this", "in_trait", "rebound")
+        first = records[0]
+        if any(tuple(r.get(k) for k in keys) != tuple(first.get(k) for k in keys) for r in records[1:]):
+            return None
+        return first
+
+    def class_of(caller: str, receiver: str, line: int | None = None) -> str | None:
+        # Up through nested closures to the method. `self::`/`parent::` keep the
+        # class unless a closure's scope is rebound; `static::` and `$this` follow
+        # the bound object, so any rebinding loses them. A closure that is, or
+        # sits in, something `static` has no `$this`. In a trait every one of
+        # them names the class that uses the trait, which may override the
+        # trait's method, so a closure there resolves nothing.
+        seen: set[str] = set()
+        while caller in closure_scopes and caller not in seen:
+            seen.add(caller)
+            scope = scope_at(caller, line)
+            if scope is None:
+                return None
+            if scope.get("in_trait"):
+                return None
+            rebound = scope.get("rebound")
+            if rebound == "scope" or (rebound and receiver in ("static", "this")):
+                return None
+            if receiver == "this" and scope.get("no_this"):
+                return None
+            caller = scope["parent"]
+        return enclosing_type.get(caller)
+
     def provided_by(type_nid: str, name: str) -> set[str]:
         # PHP precedence: the class's own method, then its traits' (nearest
         # `use` first, through traits that use traits), then the parent's.
@@ -9363,22 +9436,25 @@ def _resolve_php_member_calls(
             inferred = False
             receiver_lower = receiver.lower()
             scoped = raw_call.get("php_scoped")
+            location = str(raw_call.get("source_location") or "")
+            line = int(location[1:]) if location[:1] == "L" and location[1:].isdigit() else None
             # `self::`/`static::`/`parent::` are keywords only as a `::` scope: a
             # `$parent->m()` or `$this->parent->m()` receiver is a variable or
-            # property like any other, typed below.
+            # property like any other, typed below. class_of() is closure-aware,
+            # so these resolve even inside a closure.
             if scoped and receiver_lower in ("self", "static"):
-                type_nid = enclosing_type.get(caller)
+                type_nid = class_of(caller, receiver_lower, line)
                 if not type_nid:
                     continue
             elif scoped and receiver_lower == "parent":
-                bases = inherits_bases.get(enclosing_type.get(caller), [])
+                bases = inherits_bases.get(class_of(caller, "parent", line) or "", [])
                 if len(bases) != 1:
                     continue
                 type_nid = bases[0]
             elif (receiver_lower == "this" and not scoped
                   and raw_call.get("php_this", receiver == "this")):
                 # `$this->m()`: the enclosing class, exact like `self::`.
-                type_nid = enclosing_type.get(caller)
+                type_nid = class_of(caller, "this", line)
                 if not type_nid:
                     continue
             elif not raw_call.get("php_scoped") and not receiver.startswith("$"):

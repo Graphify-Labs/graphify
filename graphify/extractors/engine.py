@@ -10499,6 +10499,314 @@ _PHP_LANGUAGE_CONSTRUCTS = frozenset({
     "array", "die", "empty", "eval", "exit", "isset", "list", "unset",
 })
 
+# Calls that are handed a closure but only look at it, never run it (#6080).
+_PHP_CLOSURE_INSPECTORS = _PHP_LANGUAGE_CONSTRUCTS | frozenset({
+    "get_class", "gettype", "get_debug_type", "is_callable", "is_null", "is_object",
+    "print_r", "spl_object_hash", "spl_object_id", "var_dump", "var_export",
+})
+
+
+_PHP_CLASS_LIKE_TYPES = ("class_declaration", "anonymous_class", "trait_declaration",
+                         "interface_declaration", "enum_declaration")
+
+
+def _php_unwrap(node):
+    """``(node, parent)`` with the parentheses around ``node`` climbed out of."""
+    child, parent = node, node.parent
+    while parent is not None and parent.type == "parenthesized_expression":
+        child, parent = parent, parent.parent
+    return child, parent
+
+
+def _php_closure_class_names(node, src: bytes) -> frozenset[str]:
+    """Lowercased names, as written, that mean PHP's ``\\Closure`` where
+    ``node`` sits (#6080): ``\\closure`` always; bare ``closure`` in the global
+    namespace (inside a named one it names ``<namespace>\\Closure``) or once
+    ``use Closure;`` imports it there; and every alias from ``use Closure as C;``.
+    Only the namespace ``node`` is in counts: a braced block, or the statements
+    after a ``namespace X;`` up to the next one."""
+    block = node.parent
+    while block is not None and not (
+            block.type == "namespace_definition" and block.child_by_field_name("body") is not None):
+        block = block.parent
+    if block is not None:
+        namespaced = block.child_by_field_name("name") is not None
+        body = block.child_by_field_name("body")
+        statements = list(body.named_children) if body is not None else []
+    else:
+        root = node
+        while root.parent is not None:
+            root = root.parent
+        current, statements, found = None, [], False
+        for statement in root.named_children:
+            if statement.type == "namespace_definition" and statement.child_by_field_name("body") is None:
+                if found:
+                    break
+                current, statements = statement, []
+                continue
+            statements.append(statement)
+            found = found or statement.start_byte <= node.start_byte < statement.end_byte
+        namespaced = current is not None and current.child_by_field_name("name") is not None
+    names = {"\\closure"} if namespaced else {"\\closure", "closure"}
+    for statement in statements:
+        if statement.type != "namespace_use_declaration":
+            continue
+        # `use function`/`use const` import no class, and a group's clauses
+        # (`use Foo\{Closure}`) are relative to its prefix.
+        for clause in statement.named_children:
+            if clause.type != "namespace_use_clause" or any(
+                    c.type in ("function", "const") for c in clause.children):
+                continue
+            parts = [c for c in clause.named_children if c.type in ("name", "qualified_name")]
+            if parts and _read_text(parts[0], src).lstrip("\\").lower() == "closure":
+                names.add(_read_text(parts[-1], src).lower() if len(parts) == 2 else "closure")
+    return frozenset(names)
+
+
+def _php_closure_use(value_node, src: bytes) -> str:
+    """What one use of a closure value (the closure itself, or a variable that
+    holds it) does with it (#6080). See ``_php_closure_rebinding``.
+
+    ``"this"``/``"scope"``: rebinds it (a kept ``bindTo``/``Closure::bind`` copy,
+    ``->call()``, ``macro()``); ``"copy"``: a rebound copy nobody keeps;
+    ``"runs"``: runs or hands on the closure itself (called, ``->__invoke()``,
+    passed to another call, returned, stored in a property); ``"inspect"``: only
+    looks at it; ``"assign"``: is the right side of a plain ``$v = ...``;
+    ``"reassign"``: is the variable a plain ``$v = ...`` replaces; ``"unknown"``:
+    anything else, which may hand it on unseen.
+    """
+    child, parent = _php_unwrap(value_node)
+    if parent is None:
+        return "unknown"
+
+    def arguments_of(call) -> list:
+        args = call.child_by_field_name("arguments")
+        return [c for c in args.named_children if c.type in ("argument", "variadic_placeholder")] \
+            if args is not None else []
+
+    def plain(args: list) -> bool:
+        # Only positional arguments can be matched up: not named, not spread.
+        return all(a.type == "argument" and a.child_by_field_name("name") is None
+                   and not any(c.type == "variadic_unpacking" for c in a.named_children) for a in args)
+
+    def keeps_class(call, args: list, position: int) -> bool:
+        # The scope argument at POSITION keeps the closure's class: left out,
+        # 'static', `self::class`, `__CLASS__` or the enclosing class's own
+        # `Name::class`. Anything else (another class, an object, or null,
+        # which clears it) may change it.
+        if len(args) <= position:
+            return True
+        value = args[position].named_children
+        if len(value) != 1:
+            return False
+        node = value[0]
+        text = _read_text(node, src)
+        if node.type in ("string", "encapsed_string"):
+            return text[1:-1] == "static"
+        if node.type == "name":
+            return text.lower() == "__class__"
+        if node.type != "class_constant_access_expression" or not text.lower().endswith("::class"):
+            return False
+        named = text[: -len("::class")].strip().lower()
+        if named == "self":
+            return True
+        owner = call.parent
+        while owner is not None and owner.type not in _PHP_CLASS_LIKE_TYPES:
+            owner = owner.parent
+        owner_name = owner.child_by_field_name("name") if owner is not None else None
+        return owner_name is not None and named == _read_text(owner_name, src).lower()
+
+    def discarded(call) -> bool:
+        # `bindTo()` and `bind()` return a rebound copy and leave the closure
+        # itself as it was: a copy nobody keeps never runs.
+        statement = _php_unwrap(call)[1]
+        return statement is not None and statement.type == "expression_statement"
+
+    kind = parent.type
+    if kind in ("member_call_expression", "nullsafe_member_call_expression"):
+        receiver, name_node = parent.child_by_field_name("object"), parent.child_by_field_name("name")
+        if receiver is not None and receiver.id == child.id and name_node is not None:
+            name = _read_text(name_node, src).lower()
+            args = arguments_of(parent)
+            if name == "call":
+                return "scope"
+            if name == "__invoke":
+                return "runs"
+            if name == "bindto":
+                if not plain(args):
+                    return "scope"
+                if discarded(parent):
+                    return "copy"
+                return "this" if keeps_class(parent, args, 1) else "scope"
+        return "unknown"
+    if kind == "function_call_expression":
+        function = parent.child_by_field_name("function")
+        if function is not None and function.id == child.id:
+            # `$fn(...)` makes a new closure from it rather than running it.
+            return "unknown" if any(a.type == "variadic_placeholder" for a in arguments_of(parent)) else "runs"
+        return "unknown"
+    if kind == "argument" and parent.parent is not None and parent.parent.type == "arguments":
+        call = parent.parent.parent
+        if call is None or call.type not in ("function_call_expression", "member_call_expression",
+                                             "nullsafe_member_call_expression", "scoped_call_expression"):
+            return "unknown"
+        name_node = call.child_by_field_name("function" if call.type == "function_call_expression" else "name")
+        name = _read_text(name_node, src).lstrip("\\").lower() if name_node is not None else ""
+        if name == "macro":
+            # Laravel's `Macroable::macro` binds the closure to the macro's
+            # class; the receiver is usually outside the corpus, so every call
+            # named `macro` counts.
+            return "scope"
+        scope = call.child_by_field_name("scope") if call.type == "scoped_call_expression" else None
+        if scope is not None and _read_text(scope, src).lower() in _php_closure_class_names(call, src):
+            args = arguments_of(call)
+            if name != "bind" or not plain(args) or args[0].id != parent.id:
+                return "unknown"  # `Closure::fromCallable(fn)`, named or spread arguments
+            if discarded(call):
+                return "copy"
+            return "this" if keeps_class(call, args, 2) else "scope"
+        return "inspect" if name in _PHP_CLOSURE_INSPECTORS else "runs"
+    if kind in ("return_statement", "yield_expression"):
+        return "runs"
+    if kind == "arrow_function" and parent.child_by_field_name("body") is not None \
+            and parent.child_by_field_name("body").id == child.id:
+        return "runs"
+    if kind in ("expression_statement", "anonymous_function_use_clause", "simple_parameter"):
+        return "inspect"
+    if kind == "unary_op_expression":
+        return "inspect"
+    if kind == "binary_expression":
+        operator = parent.child_by_field_name("operator")
+        op = _read_text(operator, src).lower() if operator is not None else ""
+        return "inspect" if op in ("===", "!==", "==", "!=", "<>", "instanceof") else "unknown"
+    if kind == "assignment_expression":
+        left, right = parent.child_by_field_name("left"), parent.child_by_field_name("right")
+        if left is not None and left.id == child.id:
+            return "reassign" if child.type == "variable_name" else "unknown"
+        if right is not None and right.id == child.id and left is not None:
+            if left.type == "variable_name":
+                statement = _php_unwrap(parent)[1]
+                return "assign" if statement is not None and statement.type == "expression_statement" else "unknown"
+            if left.type in ("member_access_expression", "nullsafe_member_access_expression",
+                             "scoped_property_access_expression"):
+                return "runs"  # stored in a property: followed no further
+        return "unknown"
+    return "unknown"
+
+
+def _php_variable_index(body, src: bytes, cache: dict) -> dict:
+    """Every ``$name`` in ``body`` (a callable or the file), by name, with the
+    nested closures it sits in. Nested functions and classes have their own
+    variables and are left out. Built once per body (#6080)."""
+    index = cache.get(("vars", body.id))
+    if index is None:
+        index = {}
+        pending: list[tuple] = [(body, ())]
+        while pending:
+            node, chain = pending.pop()
+            if node.id != body.id:
+                if node.type in ("anonymous_function", "arrow_function"):
+                    chain = (*chain, node)
+                elif node.type in ("method_declaration", "function_definition") or node.type in _PHP_CLASS_LIKE_TYPES:
+                    continue
+            if node.type == "variable_name":
+                index.setdefault(_read_text(node, src), []).append((node, chain))
+            pending.extend((c, chain) for c in node.children)
+        cache[("vars", body.id)] = index
+    return index
+
+
+def _php_shares_variable(callable_node, variable: str, src: bytes, cache: dict) -> bool:
+    """Does a nested closure see the outer ``variable``? Not through a parameter
+    of that name; an anonymous function only through ``use ($fn)``; an arrow
+    function captures it."""
+    key = ("shares", callable_node.id, variable)
+    if key not in cache:
+        params = callable_node.child_by_field_name("parameters")
+        shadowed = any(
+            p.child_by_field_name("name") is not None
+            and _read_text(p.child_by_field_name("name"), src) == variable
+            for p in (params.named_children if params is not None else ()))
+        if shadowed:
+            cache[key] = False
+        elif callable_node.type == "arrow_function":
+            cache[key] = True
+        else:
+            clause = next((c for c in callable_node.children if c.type == "anonymous_function_use_clause"), None)
+            cache[key] = clause is not None and any(
+                c.type in ("variable_name", "by_ref") and _read_text(c, src).lstrip("&").strip() == variable
+                for c in clause.named_children)
+    return cache[key]
+
+
+def _php_closure_rebinding(closure_node, src: bytes, cache: dict | None = None) -> str | None:
+    """How a closure is rebound before it runs (#6080), or None.
+
+    ``"this"``: only its object changes, so ``$this`` and ``static::`` are no
+    longer the enclosing class's while ``self::`` and ``parent::`` still are:
+    ``(fn)->bindTo($obj)`` and ``Closure::bind(fn, $obj)``, whose scope argument
+    defaults to 'static', keeping the current class.
+
+    ``"scope"``: its class scope may change too, so none of them is known:
+    ``bindTo``/``Closure::bind`` given another scope, ``(fn)->call($obj)``
+    (which runs it in ``$obj``'s class), any ``macro(...)`` call, and any use
+    this cannot follow (the closure in an array, a ternary, a destructuring,
+    or a variable copied, captured by reference or handed on in an unknown
+    way). That fails closed: no edge rather than a possibly wrong one.
+
+    A closure stored in a plain local variable (``$fn = function () {...};``)
+    is followed through every use of that variable in the same callable,
+    nested closures that share it included, and the strongest rebinding wins.
+    ``bindTo()`` and ``bind()`` make a copy, so if the variable is never
+    assigned again and the original visibly still runs as well (``$fn()``,
+    ``$fn->__invoke()``, handed to another call, or returned), its own calls
+    are real and it counts as not rebound.
+    """
+    cache = {} if cache is None else cache
+    use = _php_closure_use(closure_node, src)
+    if use in ("this", "scope"):
+        return use
+    if use == "unknown":
+        return "scope"
+    if use != "assign":
+        return None
+    assignment = _php_unwrap(closure_node)[1]
+    left = assignment.child_by_field_name("left") if assignment is not None else None
+    if assignment is None or left is None:
+        return "scope"
+    variable = _read_text(left, src)
+    body = assignment.parent
+    while body is not None and body.type not in _PHP_CALLABLE_TYPES and body.type != "program":
+        body = body.parent
+    if body is None:
+        return "scope"
+    if body.type == "anonymous_function":
+        # Captured by reference from outside (`use (&$fn)`): set here, used there.
+        clause = next((c for c in body.children if c.type == "anonymous_function_use_clause"), None)
+        if clause is not None and any(c.type == "by_ref" and _read_text(c, src).lstrip("&").strip() == variable
+                                      for c in clause.named_children):
+            return "scope"
+    kind: str | None = None
+    runs = reassigned = False
+    for occurrence, chain in _php_variable_index(body, src, cache).get(variable, ()):
+        if occurrence.id == left.id:
+            continue
+        if not all(_php_shares_variable(nested, variable, src, cache) for nested in chain):
+            continue
+        found = _php_closure_use(occurrence, src)
+        if found in ("unknown", "assign"):
+            return "scope"  # handed on, or copied to another variable, unseen
+        if found == "scope" or (found == "this" and kind is None):
+            kind = found
+        elif found == "runs":
+            runs = True
+        elif found == "reassign":
+            reassigned = True
+    if kind is not None and runs and not reassigned:
+        return None
+    return kind
+
+
 def _php_get_route_name(closure_node, src: bytes) -> str | None:
     """Walk up the AST to extract grouped routing prefixes (#3409)."""
     prefixes = []
@@ -10845,6 +11153,11 @@ def _extract_generic(
     # PHP only: ordinal counter for anonymous closures, keyed by scope id
     # (parent_class_nid or stem). Stable across line-only edits (#3409).
     php_closure_counts: dict[str, int] = {}
+    # PHP only: the callable each closure is declared in (#6080), and the stack
+    # of callables whose bodies are being walked for nested closures.
+    php_closure_scopes: dict[str, list[dict]] = {}
+    php_rebinding_cache: dict = {}  # per-file variable indexes for _php_closure_rebinding
+    php_callable_stack: list[tuple[str, bool, bool]] = []  # (id, has no `$this`, in a trait)
     pending_listen_edges: list[tuple[str, str, int]] = []
 
     # tree-sitter-swift parses both `class Foo` and `extension Foo` as
@@ -13352,6 +13665,26 @@ def _extract_generic(
                                          f"{func_name}()", line, overload_stub=overload_stub)
                 add_edge(file_nid, func_nid, "contains", line)
             callable_def_nids.add(func_nid)  # function / method def is callable
+            php_own_scope: dict | None = None  # this closure's record, if it has one
+            if (config.ts_module == "tree_sitter_php" and php_callable_stack
+                    and t in ("anonymous_function", "arrow_function")):
+                # A closure's node hangs off the file, but its `self::`/`$this`
+                # are the enclosing method's class (#6080): record which callable
+                # it sits in, whether it has a `$this` at all (not when it or the
+                # callable around it is `static`), and how it is rebound.
+                parent_nid, parent_no_this, parent_in_trait = php_callable_stack[-1]
+                # Route closures with the same label share one node, so a node
+                # may hold several closures: each keeps its own record and
+                # lines, and the resolver picks one by the line of each call.
+                php_own_scope = {
+                    "parent": parent_nid,
+                    "no_this": parent_no_this or any(
+                        c.type == "static_modifier" for c in node.children),
+                    "in_trait": parent_in_trait,
+                    "rebound": _php_closure_rebinding(node, source, php_rebinding_cache),
+                    "lines": [node.start_point[0] + 1, node.end_point[0] + 1],
+                }
+                php_closure_scopes.setdefault(func_nid, []).append(php_own_scope)
             if config.ts_module == "tree_sitter_cpp":
                 if parent_class_nid or "::" in func_name:
                     qualified = _cpp_qualified_name(node, func_name, source)
@@ -13822,7 +14155,23 @@ def _extract_generic(
                 if config.ts_module == "tree_sitter_php":
                     # Manually walk the body to find nested closures, passing the 
                     # body node itself so `walk()` visits its children.
-                    walk(body, parent_class_nid=parent_class_nid)
+                    if php_own_scope is not None:  # a closure inside a callable
+                        no_this = php_own_scope["no_this"]
+                        in_trait = php_own_scope["in_trait"]
+                    else:  # a plain function, or a static method, has no `$this`
+                        no_this = t != "method_declaration" or any(
+                            c.type == "static_modifier" for c in node.children)
+                        owner = node.parent
+                        while owner is not None and owner.type not in (
+                                "class_declaration", "trait_declaration", "interface_declaration",
+                                "enum_declaration", "anonymous_class", "program"):
+                            owner = owner.parent
+                        in_trait = owner is not None and owner.type == "trait_declaration"
+                    php_callable_stack.append((func_nid, no_this, in_trait))
+                    try:
+                        walk(body, parent_class_nid=parent_class_nid)
+                    finally:
+                        php_callable_stack.pop()
                 if config.ts_module == "tree_sitter_kotlin":
                     # #2347: Kotlin anonymous objects (`object : Foo { … }`,
                     # node type `object_literal`). The function branch never
@@ -17228,6 +17577,32 @@ def _extract_generic(
             hit = php_types_at.get(call_byte)
             # "" = untyped in the call's own scope: no edge.
             rc["php_receiver_type"] = (hit[1] or "") if hit and hit[0] == rc.get("receiver") else ""
+        if php_closure_scopes:
+            # By position in this file's node list, checked against label and
+            # line, not by id. Ids are unique within this file (add_node keeps
+            # the first node per id), but one that collides with another file's
+            # is salted after this pass (_disambiguate_colliding_node_ids), which
+            # rewrites the node in place. Label and line alone can repeat: two
+            # one-line methods `f` on the same line.
+            php_node_index = {n["id"]: i for i, n in enumerate(nodes)}
+
+            def php_node_ref(nid: str) -> list | None:
+                index = php_node_index.get(nid)
+                if index is None:
+                    return None
+                found = nodes[index]
+                return [found.get("label"), found.get("source_location"), index]
+
+            php_closures = []
+            for closure_nid, records in php_closure_scopes.items():
+                for scope in records:
+                    own, parent = php_node_ref(closure_nid), php_node_ref(scope["parent"])
+                    if own and parent:
+                        php_closures.append({"closure": own, "parent": parent,
+                                             "no_this": scope["no_this"], "in_trait": scope["in_trait"],
+                                             "rebound": scope["rebound"], "lines": scope["lines"]})
+            if php_closures:
+                result["php_closure_scopes"] = {"path": str_path, "closures": php_closures}
     if config.ts_module == "tree_sitter_swift":
         if type_table or swift_factory_bindings:
             result["swift_type_table"] = {"path": str_path, "table": type_table}
