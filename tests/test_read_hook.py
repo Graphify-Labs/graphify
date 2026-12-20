@@ -152,3 +152,39 @@ def test_never_blocks(tmp_path):
     assert r.returncode == 0
     assert '"permissionDecision"' not in r.stdout
     assert '"deny"' not in r.stdout
+
+
+def test_hook_source_exts_follow_detect_code_extensions():
+    """#6034: the nudge set is built from detect.CODE_EXTENSIONS, not a hand-kept
+    copy, so every supported language (Dart, Zig, Elixir, ...) is covered."""
+    from graphify.cli import _HOOK_SKIP_CODE_EXTS, _hook_source_exts
+    from graphify.detect import CODE_EXTENSIONS
+
+    exts = _hook_source_exts()
+    expected = {e.lower() for e in CODE_EXTENSIONS} - _HOOK_SKIP_CODE_EXTS
+    assert expected <= exts, sorted(expected - exts)
+    assert all(e == e.lower() for e in exts)
+    assert ".dart" in exts
+    assert not exts & {".json", ".yaml", ".yml"}
+
+
+def test_nudges_on_dart_and_other_detected_languages(tmp_path):
+    """#6034: .dart (Flutter) and other detect.py languages used to get no nudge."""
+    for path in ("lib/main.dart", "src/app.zig", "lib/app.ex", "src/Main.F90"):
+        out = _run({"file_path": path}, tmp_path, graph=True).stdout
+        assert "graphify query" in out, f"{path} should nudge"
+
+
+def test_bash_cat_of_dart_file_nudges(tmp_path):
+    """The Bash-read route shares the same set: `cat lib/main.dart` nudges."""
+    (tmp_path / "lib").mkdir()
+    (tmp_path / "lib" / "main.dart").write_text("void main() {}\n", encoding="utf-8")
+    (tmp_path / "graphify-out").mkdir()
+    (tmp_path / "graphify-out" / "graph.json").write_text("{}", encoding="utf-8")
+    stdin = json.dumps({"tool_name": "Bash", "cwd": str(tmp_path),
+                        "tool_input": {"command": "cat lib/main.dart"}})
+    out = subprocess.run(
+        [sys.executable, "-m", "graphify", "hook-guard", "search"],
+        input=stdin, capture_output=True, text=True, cwd=tmp_path, env=_env(),
+    ).stdout
+    assert "graphify query" in out
