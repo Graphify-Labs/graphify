@@ -3859,10 +3859,11 @@ def _community_label_lines(G, communities, gods, max_communities, top_k):
         seen: set[str] = set()
         for nid in ranked:
             label = str(G.nodes[nid].get("label", nid)) if nid in G.nodes else str(nid)
-            # Redact before truncating so a secret crossing _LABEL_MAXLEN does
-            # not leak an unredactable prefix (#6203), and flatten embedded
-            # newlines so one label cannot forge another community line.
-            label = redact_secrets(label)
+            # Redact secrets and defang injection sentinels before flattening
+            # or truncating: truncation can leave an unredactable secret prefix,
+            # and flattening first hides line-anchored headers like `### system`
+            # from _neutralise_injection_sentinels() (#6203).
+            label = _neutralise_injection_sentinels(redact_secrets(label))
             label = " ".join(label.splitlines()).strip().strip("()")[:_LABEL_MAXLEN]
             if label and label.lower() not in seen:
                 seen.add(label.lower())
