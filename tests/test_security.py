@@ -573,6 +573,19 @@ def test_sanitize_metadata_string_caps_length():
     assert len(result) <= _METADATA_MAX_VALUE_LEN
 
 
+def test_sanitize_metadata_string_does_not_split_html_entity():
+    # '"' escapes to '&quot;' starting at index 510; naive slicing at 512 would leave '&q'.
+    raw_quote = "a" * (_METADATA_MAX_VALUE_LEN - 2) + '"rest'
+    out_quote = _sanitize_metadata_string(raw_quote)
+    assert out_quote == "a" * (_METADATA_MAX_VALUE_LEN - 2)
+    assert len(out_quote) <= _METADATA_MAX_VALUE_LEN
+
+    raw_amp = "a" * (_METADATA_MAX_VALUE_LEN - 3) + "&rest"
+    out_amp = _sanitize_metadata_string(raw_amp)
+    assert out_amp == "a" * (_METADATA_MAX_VALUE_LEN - 3)
+    assert len(out_amp) <= _METADATA_MAX_VALUE_LEN
+
+
 def test_sanitize_metadata_string_coerces_non_string():
     # Non-str/dict/list/scalar inputs route through string sanitisation.
     class _Custom:

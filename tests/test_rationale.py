@@ -733,3 +733,23 @@ def test_redact_rationale_labels_redacts_non_rationale_nodes_and_attributes():
     assert out["nodes"][1]["attributes"] == {"count": 3, "flag": True}
     assert out["edges"][0]["context"] == "token [redacted]"
     assert out["edges"][0]["metadata"]["url"] == "postgres://[redacted]@db.internal/app"
+
+
+def test_redact_rationale_labels_does_not_leak_secrets_past_max_depth():
+    import json
+    from graphify.extract import _redact_rationale_labels
+
+    deep: dict = {"token": _GH_TOKEN}
+    for _ in range(15):
+        deep = {"nested": deep}
+    deep_list: object = [_GH_TOKEN]
+    for _ in range(15):
+        deep_list = [deep_list]
+
+    result = {
+        "nodes": [
+            {"id": "c1", "label": "ok", "file_type": "code", "metadata": deep, "attributes": {"items": deep_list}}
+        ]
+    }
+    out = _redact_rationale_labels(result)
+    assert _GH_TOKEN not in json.dumps(out)

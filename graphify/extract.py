@@ -253,16 +253,20 @@ def _redact_nested(value: object, *, _depth: int = 0) -> object:
     """Recursively redact credential shapes inside extracted attributes/metadata."""
     if isinstance(value, str):
         return redact_secrets(value)
-    if _depth >= _METADATA_MAX_DEPTH:
-        return value
     if isinstance(value, dict):
+        if _depth >= _METADATA_MAX_DEPTH:
+            return {}
         return {
             (redact_secrets(k) if isinstance(k, str) else k): _redact_nested(v, _depth=_depth + 1)
             for k, v in value.items()
         }
     if isinstance(value, list):
+        if _depth >= _METADATA_MAX_DEPTH:
+            return []
         return [_redact_nested(item, _depth=_depth + 1) for item in value]
     if isinstance(value, tuple):
+        if _depth >= _METADATA_MAX_DEPTH:
+            return ()
         return tuple(_redact_nested(item, _depth=_depth + 1) for item in value)
     return value
 

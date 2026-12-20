@@ -604,7 +604,7 @@ variable "webhook" {{
     assert attrs["urls"] == ["https://[redacted]@db.internal/app", "https://example.com/ok"]
     assert by_label["var.webhook"]["attributes"]["default"] == "https://[redacted]@hooks.example.com/notify"
 
-    dumped = _json.dumps(r["nodes"])
+    dumped = _json.dumps(r)
     for secret in ("SuperSecret123", jwt, gh_tok, "ListSecret99", "HookPass77"):
         assert secret not in dumped
 
