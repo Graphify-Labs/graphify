@@ -691,3 +691,45 @@ def test_redact_rationale_labels_covers_any_extractor():
     out = _redact_rationale_labels(result)
     assert out["nodes"][0]["label"] == "WHY: [redacted]"
     assert out["nodes"][1]["label"] == "deploy"
+
+
+def test_redact_rationale_labels_redacts_non_rationale_nodes_and_attributes():
+    from graphify.extract import _redact_rationale_labels
+    result = {
+        "nodes": [
+            {
+                "id": "c1",
+                "label": f"Deploy with {_GH_TOKEN}",
+                "file_type": "code",
+                "attributes": {
+                    "endpoint": "https://admin:SuperSecret123@internal.example.com/api",
+                    "nested": [{"url": f"Bearer {_AWS_KEY}1234567890"}],
+                },
+                "metadata": {"note": f"key={_AWS_KEY}"},
+            },
+            {
+                "id": "d1",
+                "label": "plain heading",
+                "file_type": "document",
+                "attributes": {"count": 3, "flag": True},
+            },
+        ],
+        "edges": [
+            {
+                "source": "c1",
+                "target": "d1",
+                "context": f"token {_GH_TOKEN}",
+                "metadata": {"url": "postgres://svc:hunter2@db.internal/app"},
+            }
+        ],
+    }
+    out = _redact_rationale_labels(result)
+    n0 = out["nodes"][0]
+    assert n0["label"] == "Deploy with [redacted]"
+    assert n0["attributes"]["endpoint"] == "https://[redacted]@internal.example.com/api"
+    assert _AWS_KEY not in n0["attributes"]["nested"][0]["url"]
+    assert n0["metadata"]["note"] == "key=[redacted]"
+    assert out["nodes"][1]["label"] == "plain heading"
+    assert out["nodes"][1]["attributes"] == {"count": 3, "flag": True}
+    assert out["edges"][0]["context"] == "token [redacted]"
+    assert out["edges"][0]["metadata"]["url"] == "postgres://[redacted]@db.internal/app"

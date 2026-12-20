@@ -494,18 +494,20 @@ def sanitize_label(text: str | None) -> str:
 _METADATA_MAX_VALUE_LEN = 512
 _METADATA_MAX_LIST_ITEMS = 50
 _METADATA_MAX_ATTRIBUTES = 100
+_METADATA_MAX_DEPTH = 10
 
 
 def _sanitize_metadata_string(value: object) -> str:
-    """Return a control-character-free, HTML-escaped, bounded string."""
+    """Return a control-character-free, secret-redacted, HTML-escaped, bounded string."""
     text = _CONTROL_CHAR_RE.sub("", str(value))
+    text = redact_secrets(text)
     text = html.escape(text, quote=True)
     if len(text) > _METADATA_MAX_VALUE_LEN:
         text = text[:_METADATA_MAX_VALUE_LEN]
     return text  # html is imported at module level (line 5)
 
 
-def _sanitize_metadata_value(value: object) -> object:
+def _sanitize_metadata_value(value: object, *, _depth: int = 0) -> object:
     """Sanitize a metadata value while preserving simple JSON-compatible types."""
     if isinstance(value, bool):
         # bool is a subclass of int — must be checked first to avoid coercion.
@@ -513,31 +515,45 @@ def _sanitize_metadata_value(value: object) -> object:
     if isinstance(value, str):
         return _sanitize_metadata_string(value)
     if isinstance(value, dict):
-        return sanitize_metadata(value)
+        if _depth >= _METADATA_MAX_DEPTH:
+            return {}
+        return sanitize_metadata(value, _depth=_depth)
     if isinstance(value, (list, tuple)):
-        return [_sanitize_metadata_value(item) for item in value[:_METADATA_MAX_LIST_ITEMS]]
+        if _depth >= _METADATA_MAX_DEPTH:
+            return []
+        return [
+            _sanitize_metadata_value(item, _depth=_depth + 1)
+            for item in value[:_METADATA_MAX_LIST_ITEMS]
+        ]
     if isinstance(value, (int, float)) or value is None:
         return value
     return _sanitize_metadata_string(value)
 
 
-def sanitize_metadata(metadata: Mapping[str, Any] | None) -> dict[str, object]:
+def sanitize_metadata(
+    metadata: Mapping[str, Any] | None,
+    *,
+    _depth: int = 0,
+) -> dict[str, object]:
     """Sanitize metadata keys and values before graph export.
 
     Metadata is less constrained than node labels: it can contain nested
     dicts, lists, source snippets, external index symbols, and docstring
     text. This helper keeps the data JSON-compatible, strips control
-    characters, escapes HTML-sensitive characters in strings, caps long
+    characters, redacts credential-shaped substrings, escapes HTML-sensitive
+    characters in strings, caps attribute counts, nesting depth, and long
     strings/lists, and drops entries whose key becomes empty after
     sanitization.
     """
-    if metadata is None:
+    if metadata is None or _depth >= _METADATA_MAX_DEPTH:
         return {}
 
     result: dict[str, object] = {}
     for key, value in metadata.items():
+        if len(result) >= _METADATA_MAX_ATTRIBUTES:
+            break
         clean_key = _sanitize_metadata_string(key)
         if not clean_key:
             continue
-        result[clean_key] = _sanitize_metadata_value(value)
+        result[clean_key] = _sanitize_metadata_value(value, _depth=_depth + 1)
     return result
