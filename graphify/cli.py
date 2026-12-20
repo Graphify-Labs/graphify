@@ -4887,9 +4887,9 @@ def dispatch_command(cmd: str) -> None:
             elif a.startswith("--resolution="):
                 cli_resolution = _parse_float("--resolution", a.split("=", 1)[1]); i += 1
             elif a == "--exclude-hubs" and i + 1 < len(args):
-                cli_exclude_hubs = float(args[i + 1]); i += 2
+                cli_exclude_hubs = _parse_float("--exclude-hubs", args[i + 1]); i += 2
             elif a.startswith("--exclude-hubs="):
-                cli_exclude_hubs = float(a.split("=", 1)[1]); i += 1
+                cli_exclude_hubs = _parse_float("--exclude-hubs", a.split("=", 1)[1]); i += 1
             elif a == "--exclude" and i + 1 < len(args):
                 cli_excludes.append(args[i + 1]); i += 2
             elif a.startswith("--exclude="):
