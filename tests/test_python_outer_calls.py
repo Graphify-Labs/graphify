@@ -162,3 +162,38 @@ def test_repeated_annotation_stays_one_reference(tmp_path):
     assert nodes[refs[0]["target"]]["label"] == "Path"
     assert refs[0]["source_location"] == "L4"
     assert _calls(nodes, edges) == []
+
+
+def test_a_lambda_body_is_not_an_eager_call(tmp_path):
+    """A lambda runs later. Its body is not a call of the file, class, or default."""
+    nodes, edges = _extract(tmp_path, (
+        "def run():\n    return 1\n\n"
+        "def leaf(v):\n    return v\n\n"
+        "handler = lambda: run()\n\n"
+        "class Box:\n"
+        "    method = lambda: leaf(1)\n\n"
+        "def take(cb=lambda v: leaf(v)):\n    return cb\n\n"
+        "called = leaf(lambda: run())\n"
+    ))
+    assert _calls(nodes, edges) == [("sample.py", "leaf()", "L15")]
+
+
+def test_a_lambda_inside_a_function_stays_on_that_function(tmp_path):
+    nodes, edges = _extract(tmp_path, (
+        "def leaf(v):\n    return v\n\n"
+        "def run():\n    return (lambda v: leaf(v))\n"
+    ))
+    assert _calls(nodes, edges) == [("run()", "leaf()", "L5")]
+
+
+def test_a_class_inside_a_function_keeps_one_call_on_the_function(tmp_path):
+    """The class is not extracted, so the body call is not also credited to it."""
+    nodes, edges = _extract(tmp_path, (
+        "def leaf():\n    return 1\n\n"
+        "def outer():\n"
+        "    class Box:\n"
+        "        value = leaf()\n"
+        "    return Box\n"
+    ))
+    assert _calls(nodes, edges) == [("outer()", "leaf()", "L6")]
+    assert [n["label"] for n in nodes.values() if n["label"] == "Box"] == []

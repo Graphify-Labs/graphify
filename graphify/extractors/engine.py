@@ -9913,10 +9913,12 @@ def _python_queue_outer_calls(node, owner: str, sink: list) -> None:
     ``walk_calls`` starts at function bodies, so a call in a default, a
     decorator, a class body, or the module itself never became an edge.
     Nested functions and classes are not entered: each schedules its own
-    defaults, decorators, and body with its own node id. A ``call`` node is
-    queued whole; ``walk_calls`` walks its arguments.
+    defaults, decorators, and body with its own node id. A ``lambda`` is not
+    entered either: its body runs when the lambda is called, not when the
+    surrounding statement is defined. A ``call`` node is queued whole;
+    ``walk_calls`` walks its arguments and skips a nested lambda on this path.
     """
-    if node.type in ("function_definition", "class_definition", "decorated_definition"):
+    if node.type in ("function_definition", "class_definition", "decorated_definition", "lambda"):
         return
     if node.type == "call":
         sink.append((owner, node))
@@ -14208,6 +14210,13 @@ def _extract_generic(
                 "source_location": f"L{loc_node.start_point[0] + 1}",
             })
 
+    # Outer-call nodes (defaults, decorators, class bodies, module statements)
+    # are walked with this set. A lambda there is deferred, so its body must
+    # not become an eager edge of the file, class, or function. Function-body
+    # walks leave it false: a lambda inside a function still belongs to that
+    # function.
+    python_defer_lambda = False
+
     def walk_calls(
         node,
         caller_nid: str,
@@ -14216,6 +14225,8 @@ def _extract_generic(
         receiver_types: dict[str, str] | tuple | None = None,
         extra_locals: frozenset[str] = frozenset(),
     ) -> None:
+        if python_defer_lambda and node.type == "lambda":
+            return
         if node.type in config.function_boundary_types:
             # JS/TS: an inline/returned closure not separately tracked in
             # function_bodies would otherwise drop its calls at this boundary.
@@ -16075,6 +16086,7 @@ def _extract_generic(
     # #1356: walk property/field initializers (collected above). walk_calls
     # self-guards against re-entering function bodies and dedups via
     # seen_call_pairs, so a closure inside an initializer is not double-walked.
+    python_defer_lambda = config.ts_module == "tree_sitter_python"
     for owner_nid, init_node in initializer_nodes:
         walk_calls(
             init_node,
@@ -16082,6 +16094,7 @@ def _extract_generic(
             receiver_types_by_body.get(id(init_node)),
             frozenset(java_local_names_by_body.get(id(init_node), ())),
         )
+    python_defer_lambda = False
 
     # ── Event listener pass ───────────────────────────────────────────────────
     seen_listen_pairs: set[tuple[str, str]] = set()
