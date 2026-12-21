@@ -60,3 +60,19 @@ def test_zero_argument_callback_and_local_function_parameter(tmp_path):
 }
 """)
     assert calls == {(".run()", ".render()", "L6")}
+
+
+def test_callback_with_a_local_class_input_must_accept_the_argument(tmp_path):
+    calls = _calls(tmp_path, """class Widget
+typealias Title = String
+class Dispatch {
+    fun render(text: String): Int = text.length
+    fun literal(render: (Widget) -> Int) = render("hello")
+    fun variable(text: String, render: (Widget) -> Int) = render(text)
+    fun same(item: Widget, render: (Widget) -> Int) = render(item)
+    fun compatible(render: (CharSequence) -> Int) = render("hello")
+    fun alias(render: (Title) -> Int) = render("hello")
+    fun broad(render: (Any) -> Int) = render("hello")
+}
+""")
+    assert calls == {(".literal()", ".render()", "L5"), (".variable()", ".render()", "L6")}

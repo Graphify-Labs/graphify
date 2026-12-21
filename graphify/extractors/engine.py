@@ -9734,7 +9734,7 @@ def _kotlin_callback_type(call, name: str, source: bytes):
     return None
 
 
-def _kotlin_callback_call(call, name: str, source: bytes) -> bool:
+def _kotlin_callback_call(call, name: str, source: bytes, local_types: set[str]) -> bool:
     """A matching function parameter can shadow a method. Leave receiver function types alone."""
     fn = _kotlin_callback_type(call, name, source)
     if fn is None or any(c.type == "." for c in fn.children):
@@ -9754,7 +9754,11 @@ def _kotlin_callback_call(call, name: str, source: bytes) -> bool:
             return False
         expected = (_kotlin_declared_type(slot, None, source) if slot.type == "parameter"
                     else _kotlin_type_name(slot, source))
-        if expected not in _KOTLIN_LITERAL_TYPES:
+        # A built-in literal cannot implement a class or interface defined in this file.
+        # An alias, type parameter or external type could still accept it.
+        if expected not in _KOTLIN_LITERAL_TYPES and (
+            expected not in local_types or expected in _kotlin_type_parameters_in_scope(fn, source)
+        ):
             continue
         literal = _kotlin_literal_type(expr, source)
         if literal and expected not in _KOTLIN_LITERAL_FITS[literal]:
@@ -11297,6 +11301,7 @@ def _extract_generic(
     kotlin_overloads: dict[str, dict[str, dict]] = {}
     # Kotlin method nid -> parameter names, types and which ones lack a default.
     kotlin_params: dict[str, tuple[list[str], list[str], list[bool]]] = {}
+    kotlin_local_types: set[str] = set()
     # Swift type (class body and same-file extensions) -> method collision groups.
     swift_member_groups: dict = {}
     # C++ class body -> member-function collision groups, filled lazily.
@@ -12013,6 +12018,8 @@ def _extract_generic(
 
             # Kotlin-specific: delegation_specifiers → inherits (constructor_invocation) / implements (user_type)
             if config.ts_module == "tree_sitter_kotlin":
+                if node.parent == root and t in ("class_declaration", "object_declaration"):
+                    kotlin_local_types.add(class_name)
                 if any(c.type == "class" for c in node.children):
                     class_node["_kotlin_class"] = True
                 if t == "type_alias" and node.parent == root:
@@ -15556,7 +15563,7 @@ def _extract_generic(
                 if first:
                     if first.type in ("simple_identifier", "identifier"):
                         callee_name = _read_text(first, source)
-                        if _kotlin_callback_call(node, callee_name, source):
+                        if _kotlin_callback_call(node, callee_name, source, kotlin_local_types):
                             callee_name = None
                     elif first.type == "navigation_expression":
                         is_member_call = True
