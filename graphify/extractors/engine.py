@@ -11194,6 +11194,7 @@ def _extract_generic(
     java_static_field_types: dict[str, dict[str, str]] = {}
     java_field_names: dict[str, set[str]] = {}
     java_return_types: dict[str, str] = {}
+    kotlin_return_type_names: dict[str, str] = {}
     java_method_scopes: dict[int, tuple[object, str]] = {}
     type_paths: dict[str, str] = {}
     java_package = ""
@@ -13909,6 +13910,9 @@ def _extract_generic(
                                 add_edge(func_nid, target_nid, "references", line, context=ctx)
                 return_type_node = _kotlin_function_return_type_node(node)
                 if return_type_node is not None:
+                    ret_name = _kotlin_type_name(return_type_node, source)
+                    if ret_name:
+                        kotlin_return_type_names[func_nid] = ret_name
                     refs = []
                     _kotlin_collect_type_refs(return_type_node, source, False, refs)
                     for ref_name, role in refs:
@@ -16843,6 +16847,11 @@ def _extract_generic(
                         if kotlin_receiver_type:
                             rc_entry["lang"] = "kotlin"
                             rc_entry["kotlin_receiver_type"] = kotlin_receiver_type
+                        if config.ts_module == "tree_sitter_kotlin" and kotlin_call_receiver is not None:
+                            _, _kparts = kotlin_call_receiver
+                            if len(_kparts) >= 2:
+                                rc_entry["lang"] = "kotlin"
+                                rc_entry["kotlin_call_chain"] = list(_kparts)
                         raw_calls.append(rc_entry)
 
             # Indirect dispatch: a function passed BY NAME as a call argument
@@ -17494,6 +17503,8 @@ def _extract_generic(
     for _n in nodes:
         if java_return_types.get(_n["id"]):
             _n["_java_ret"] = java_return_types[_n["id"]]
+        if kotlin_return_type_names.get(_n["id"]):
+            _n["_kotlin_ret"] = kotlin_return_type_names[_n["id"]]
     # #2551: the parser recovered from syntax errors, so extraction may be
     # partial (in the worst case, nothing but the file node). Record the first
     # error's line so extract() can warn instead of reporting silent success.
