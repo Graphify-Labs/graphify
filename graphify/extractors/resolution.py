@@ -53,7 +53,7 @@ _WORKSPACE_ROOT_DIR_CACHE: "dict[str, Path | None]" = {}
 # only on the directory and the tree, so one probe per directory per run.
 _GO_MODULE_DIR_CACHE: "dict[Path, tuple[Path | None, str | None]]" = {}
 
-_JS_RESOLVE_EXTS = (".ts", ".tsx", ".mts", ".cts", ".svelte", ".ejs", ".js", ".jsx", ".mjs", ".cjs")
+_JS_RESOLVE_EXTS = (".ts", ".tsx", ".mts", ".cts", ".svelte", ".ejs", ".js", ".jsx", ".mjs", ".cjs", ".vue")
 
 _JS_INDEX_FILES = ("index.ts", "index.tsx", "index.svelte", "index.ejs", "index.js", "index.jsx", "index.mjs")
 
@@ -1469,6 +1469,7 @@ def _apply_symbol_resolution_facts(
     facts: _SymbolResolutionFacts,
     resolution_context_nodes: list[dict] | None = None,
     raw_calls: list[dict] | None = None,
+    vue_import_origins: dict[tuple[Path, str], tuple[Path, str]] | None = None,
 ) -> None:
     """Apply language-provided import/export/use facts to graph edges."""
     if not (
@@ -1997,13 +1998,19 @@ def _apply_symbol_resolution_facts(
 
     unresolved_package_imports: list[tuple[str, Path, Path, int]] = []
     for import_fact in facts.imports:
-        source_id = source_file_id.get(_resolve_cached(import_fact.file_path))
+        resolved_import_file = _resolve_cached(import_fact.file_path)
+        source_id = source_file_id.get(resolved_import_file)
         if source_id is None:
             continue
         origin_path, origin_symbol = resolve_exported_origin(
             import_fact.target_path,
             import_fact.imported_name,
         )
+        if vue_import_origins is not None and effective_suffix(import_fact.file_path) == ".vue":
+            vue_import_origins[(resolved_import_file, import_fact.local_name)] = (
+                origin_path,
+                origin_symbol,
+            )
         target_id = symbol_nodes.get((origin_path, origin_symbol))
         if target_id is None:
             # A local `from pkg import f` has no module-level import edge. If
@@ -4677,6 +4684,7 @@ def _augment_symbol_resolution_edges(
     resolution_context_nodes: list[dict] | None = None,
     raw_calls: list[dict] | None = None,
     ts_callable_scopes: dict[Path, _TsCallableScopeFacts] | None = None,
+    vue_import_origins: dict[tuple[Path, str], tuple[Path, str]] | None = None,
 ) -> None:
     facts = _SymbolResolutionFacts()
     _collect_js_symbol_resolution_facts(
@@ -4695,11 +4703,18 @@ def _augment_symbol_resolution_edges(
             paths, nodes, edges, root, facts,
             resolution_context_nodes=resolution_context_nodes,
             raw_calls=raw_calls,
+            vue_import_origins=vue_import_origins,
         )
     elif raw_calls:
-        _apply_symbol_resolution_facts(paths, nodes, edges, root, facts, raw_calls=raw_calls)
+        _apply_symbol_resolution_facts(
+            paths, nodes, edges, root, facts, raw_calls=raw_calls,
+            vue_import_origins=vue_import_origins,
+        )
     else:
-        _apply_symbol_resolution_facts(paths, nodes, edges, root, facts)
+        _apply_symbol_resolution_facts(
+            paths, nodes, edges, root, facts,
+            vue_import_origins=vue_import_origins,
+        )
 
 def _resolve_cross_file_imports(
     per_file: list[dict],
