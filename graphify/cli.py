@@ -3510,7 +3510,8 @@ def dispatch_command(cmd: str) -> None:
             )
         _raw = json.loads(graph_json.read_text(encoding="utf-8"))
         _directed = bool(_raw.get("directed", False))
-        G = build_from_json(_raw, directed=_directed)
+        # A saved stub can already be isolated. Dropping it here trips the write guard.
+        G = build_from_json(_raw, directed=_directed, prune_external_stubs=False)
         print(f"Graph: {G.number_of_nodes()} nodes, {G.number_of_edges()} edges")
         stages.mark("load")
         print("Re-clustering...")

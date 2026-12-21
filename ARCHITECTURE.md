@@ -438,6 +438,13 @@ upgrade. If AST disambiguation path-qualifies a file-node label, the shrink
 guard accounts for a plain same-source fold using the exact source identity
 instead of accepting a mere basename collision.
 
+## External import stubs on re-cluster
+
+`cluster-only` and `label` keep external import stubs already present in
+`graph.json`, even when a filtered graph has no remaining links to them.
+Pruning those stubs belongs to extraction. The normal shrink guard still
+checks the graph before the report or labels are written.
+
 ## Edge direction in graph.json
 
 `graph.json` is written `"directed": false`, but every link is directed: **arc order is the direction** (`source` → `target`, #563). Older canonicalized files carry it in `_src`/`_tgt` markers instead, and those win where present (#2309).

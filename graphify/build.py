@@ -1808,7 +1808,7 @@ def _doc_twin_remap(nodes: list) -> dict[str, str]:
 
 
 def build_from_json(extraction: dict, *, directed: bool = False, root: str | Path | None = None,
-                    dedup: bool = True) -> nx.Graph:
+                    dedup: bool = True, prune_external_stubs: bool = True) -> nx.Graph:
     """Build a NetworkX graph from an extraction dict.
 
     directed=True produces a DiGraph that preserves edge direction (source→target).
@@ -1818,6 +1818,8 @@ def build_from_json(extraction: dict, *, directed: bool = False, root: str | Pat
     dedup=False preserves distinct non-AST IDs rather than coalescing nodes by
         file and label. AST/semantic and document-file twin reconciliation
         remain enabled.
+    prune_external_stubs=False keeps isolated external import nodes when
+    re-clustering a saved graph without re-extracting its imports.
     """
     _root = str(Path(root).resolve()) if root else None
     # NetworkX <= 3.1 serialised edges as "links"; remap to "edges" for compatibility.
@@ -2592,7 +2594,7 @@ def build_from_json(extraction: dict, *, directed: bool = False, root: str | Pat
         )
     # A carried-over stub whose edges now resolve elsewhere is referenced by
     # nothing; a cold build never mints it, and the raw write path drops it too.
-    if stub_ids:
+    if prune_external_stubs and stub_ids:
         _he_members: set = set()
         for _he in extraction.get("hyperedges", []) or []:
             if isinstance(_he, dict):
