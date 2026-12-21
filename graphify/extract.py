@@ -11161,13 +11161,16 @@ def _resolve_rust_associated_fn_calls(
     all_nodes: list[dict],
     all_edges: list[dict],
 ) -> None:
-    """Resolve Rust associated function calls (`Type::make()`, `crate::util::Type::make()`)."""
+    """Resolve Rust associated function calls (`Type::make()`, `crate::util::Type::make()`)
+    and struct-literal receiver calls (`Type {}.method()`, `(&Type {}).method()`)."""
     raw = [
         rc
         for result in per_file
         for rc in result.get("raw_calls", [])
-        if rc.get("is_scoped_call")
-        and rc.get("scope_qualifier")
+        if (
+            (rc.get("is_scoped_call") and rc.get("scope_qualifier"))
+            or rc.get("rust_receiver_qualifier")
+        )
         and rc.get("callee")
         and rc.get("caller_nid")
         and str(rc.get("source_file", "")).endswith(".rs")
@@ -11219,9 +11222,10 @@ def _resolve_rust_associated_fn_calls(
         if e.get("relation") == "calls"
     }
     for rc in raw:
+        qualifier = rc.get("scope_qualifier") or rc.get("rust_receiver_qualifier") or ""
         segments = [
             s.split("<", 1)[0].strip()
-            for s in str(rc["scope_qualifier"]).split("::")
+            for s in str(qualifier).split("::")
         ]
         segments = [s for s in segments if s]
         if not segments:
