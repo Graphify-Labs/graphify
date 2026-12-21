@@ -782,6 +782,8 @@ def extract_objc(path: Path) -> dict:
     for m_nid, _, container_nid in method_bodies:
         class_method_nids.setdefault(container_nid, set()).add(m_nid)
     seen_calls: set[tuple[str, str]] = set()
+    # A dot read and an explicit message to its getter each have their own first location.
+    seen_accesses: set[tuple[str, str]] = set()
 
     for caller_nid, body_node, container_nid in method_bodies:
         declarations = _objc_local_var_types(body_node, source, objc_type_table)
@@ -913,8 +915,8 @@ def extract_objc(path: Path) -> dict:
                         target = _make_id(container_nid, field_name)
                         if target in sibling_nids and target != caller_nid:
                             pair = (caller_nid, target)
-                            if pair not in seen_calls:
-                                seen_calls.add(pair)
+                            if pair not in seen_accesses:
+                                seen_accesses.add(pair)
                                 add_edge(caller_nid, target, "accesses",
                                          n.start_point[0] + 1,
                                          confidence="EXTRACTED", weight=1.0)
