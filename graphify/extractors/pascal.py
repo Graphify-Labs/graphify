@@ -34,23 +34,44 @@ _PAS_TYPE_HEADER_RE = re.compile(
     re.IGNORECASE,
 )
 
-_PAS_CLASS_OF_RE = re.compile(
-    r"\s+of\s+[A-Za-z_][\w.]*(?:\s*<[^>]+>)?\s*;",
-    re.IGNORECASE,
+_PAS_NO_TYPE_BODY_RE = re.compile(
+    r"\s*(?P<class_of>of\s+[A-Za-z_][\w.]*(?:\s*<[^>]+>)?\s*)?;", re.IGNORECASE,
 )
-
-_PAS_BODYLESS_SEMI_RE = re.compile(r"\s*;")
 
 _PAS_END_SEMI_RE = re.compile(r"\bend\s*;", re.IGNORECASE)
 
 _PAS_METHOD_DECL_RE = re.compile(
     r"\b(?:procedure|function|constructor|destructor|operator)\s+"
-    r"(?P<name>[A-Za-z_]\w*)"
+    r"(?P<method>[A-Za-z_]\w*)"
     r"(?:\s*\([^)]*\))?"
     r"(?:\s*:\s*[\w<>,\s.]+)?"
     r"\s*;",
     re.IGNORECASE,
 )
+
+_PAS_TYPE_BODY_RE = re.compile(
+    r"'(?:''|[^'])*'|" + _PAS_TYPE_HEADER_RE.pattern
+    + r"|(?<!&)\brecord\b|[:=]\s*(?:packed\s+)?object\b|(?P<end>(?<!&)\bend\b)|"
+    + _PAS_METHOD_DECL_RE.pattern, re.IGNORECASE,
+)
+
+def _pascal_type_body(text: str, start: int) -> tuple[int, list[re.Match[str]]]:
+    """Balance nested types, collecting method declarations at the outer depth."""
+    depth = 1
+    methods = []
+    for token in _PAS_TYPE_BODY_RE.finditer(text, start):
+        if token["end"]:
+            depth -= 1
+            if depth == 0:
+                end = _PAS_END_SEMI_RE.match(text, token.start())
+                return (end.end(), methods) if end else (len(text), [])
+        elif token["method"]:
+            if depth == 1:
+                methods.append(token)
+        elif not token[0].startswith("'") and not _PAS_NO_TYPE_BODY_RE.match(text, token.end()):
+            depth += 1
+    return len(text), []
+
 
 _PAS_IMPL_HEADER_RE = re.compile(
     r"\b(?:procedure|function|constructor|destructor|operator)\s+"
@@ -467,11 +488,10 @@ def _extract_pascal_regex(path: Path) -> dict:
             break
         type_name = hm.group("name")
         bases_raw = hm.group("bases") or ""
-        if hm.group("kind").lower() == "class" and not bases_raw:
-            class_of_m = _PAS_CLASS_OF_RE.match(search_text, hm.end())
-            if class_of_m:
-                pos = class_of_m.end()
-                continue
+        suffix = _PAS_NO_TYPE_BODY_RE.match(search_text, hm.end())
+        if suffix and suffix["class_of"]:
+            pos = suffix.end()
+            continue
         line = _lineno(stripped, search_off + hm.start())
         cls_nid = _make_id(stem, type_name)
         _add_node(cls_nid, type_name, line)
@@ -503,25 +523,18 @@ def _extract_pascal_regex(path: Path) -> dict:
                         _add_node(base_nid, base_name, line)
             _add_edge(cls_nid, base_nid, "inherits", line)
 
-        # One-line / forward declarations (`EFoo = class(Exception);`,
-        # `TForward = class;`, `IFoo = interface;`) end at `;` with no body.
-        semi_m = _PAS_BODYLESS_SEMI_RE.match(search_text, hm.end())
-        if semi_m:
-            pos = semi_m.end()
+        if suffix:  # One-line or forward declaration.
+            pos = suffix.end()
             continue
 
-        # Find class body (up to next end;)
-        end_m = _PAS_END_SEMI_RE.search(search_text, hm.end())
-        body_text = search_text[hm.end():end_m.start()] if end_m else ""
-        body_off = search_off + hm.end()
-        span_end = end_m.end() if end_m else len(search_text)
+        span_end, methods = _pascal_type_body(search_text, hm.end())
         if hm.start() >= impl_off:
             impl_type_spans.append((hm.start() - impl_off, span_end - impl_off))
 
         # Forward method declarations inside the class body
-        for mm in _PAS_METHOD_DECL_RE.finditer(body_text):
-            mname = mm.group("name")
-            mline = _lineno(stripped, body_off + mm.start())
+        for mm in methods:
+            mname = mm["method"]
+            mline = _lineno(stripped, mm.start())
             method_nid = _make_id(cls_nid, mname)
             _add_node(method_nid, f"{mname}()", mline)
             _add_edge(cls_nid, method_nid, "method", mline)

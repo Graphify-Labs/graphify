@@ -556,3 +556,25 @@ def test_pascal_class_of_and_implementation_section_classes(tmp_path, use_regex)
     thelper_id, work_id = _node_id_by_label(r2, "THelper"), _node_id_by_label(r2, "Work()")
     assert any(e["source"] == thelper_id and e["target"] == work_id and e["relation"] == "method" for e in r2["edges"])
     assert not any(e["target"] == work_id and e["relation"] == "contains" for e in r2["edges"])
+
+
+@pytest.mark.parametrize("section", ["interface", "implementation"])
+def test_pascal_regex_methods_after_nested_types(tmp_path, section):
+    from graphify.extractors.pascal import _extract_pascal_regex
+
+    p = tmp_path / "nested.pas"
+    implementation = "implementation\n"
+    p.write_text(
+        "unit Nested;\ninterface\n"
+        + (implementation if section == "implementation" else "")
+        + "type TOuter = class\n  type\n"
+        "    TInner = record\n      Data: record X: Integer; end;\n    end;\n"
+        "    TForward = class;\n    TRef = class of TForward;\n"
+        "    THelper = class\n      procedure Hidden;\n    end;\n"
+        "  const EndText = 'end;';\n  public\n    procedure Foo;\n  end;\n"
+        + (implementation if section == "interface" else "") + "end.\n", encoding="utf-8",
+    )
+    r = _extract_pascal_regex(p)
+    labels = {n["id"]: n["label"] for n in r["nodes"]}
+    assert [(labels[e["source"]], labels[e["target"]], e["relation"]) for e in r["edges"]
+            if labels[e["target"]] in {"Foo()", "Hidden()"}] == [("TOuter", "Foo()", "method")]
