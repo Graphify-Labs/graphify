@@ -370,6 +370,16 @@ def _rust_type_last_segment(text: str) -> str:
     return segments[-1] if segments else ""
 
 
+def _rust_unwrap_receiver(node):
+    """Unwrap parenthesized/reference wrappers (`(&Foo {})`, `(Foo {})`) around a receiver."""
+    while node is not None and node.type in ("parenthesized_expression", "reference_expression"):
+        if node.type == "parenthesized_expression":
+            node = next(iter(node.named_children), None)
+        else:
+            node = node.child_by_field_name("value")
+    return node
+
+
 def extract_rust(path: Path) -> dict:
     """Extract functions, structs, enums, traits, impl methods, statics/consts, and use declarations from a .rs file."""
     try:
@@ -1151,6 +1161,7 @@ def extract_rust(path: Path) -> dict:
             is_scoped_call: bool = False
             is_self_call: bool = False
             qualifier_type: str | None = None
+            struct_lit_qualifier: str | None = None
             if func_node:
                 if func_node.type == "identifier":
                     callee_name = _read_text(func_node, source)
@@ -1162,6 +1173,23 @@ def extract_rust(path: Path) -> dict:
                     receiver = func_node.child_by_field_name("value")
                     if receiver is not None and receiver.type == "self":
                         is_self_call = True
+                    else:
+                        unwrapped = _rust_unwrap_receiver(receiver)
+                        if unwrapped is not None and unwrapped.type == "struct_expression":
+                            name_node = unwrapped.child_by_field_name("name")
+                            raw_qual = _read_text(name_node, source).strip() if name_node is not None else ""
+                            lit_type = _rust_qualifier_type(name_node, source)
+                            if lit_type == "Self":
+                                mapped = self_type or ""
+                                qualifier_type = mapped
+                                struct_lit_qualifier = mapped
+                            elif lit_type is not None:
+                                first_seg = raw_qual.split("::", 1)[0].split("<", 1)[0].strip()
+                                roots = use_roots.get(first_seg, {"crate"})
+                                if roots <= {"crate", "super", "self"}:
+                                    if "::" not in raw_qual or first_seg == "self":
+                                        qualifier_type = lit_type
+                                    struct_lit_qualifier = raw_qual
                 elif func_node.type == "scoped_identifier":
                     # Type::method() — still allow in-file EXTRACTED match, but
                     # skip cross-file resolution: bare last-segment lookup ignores
@@ -1188,7 +1216,7 @@ def extract_rust(path: Path) -> dict:
                     owner = _rust_type_last_segment(qualifier_type or self_type or "")
                     owned = impl_methods.get((owner, callee_name), set())
                     tgt_nid = next(iter(owned)) if len(owned) == 1 else None
-                    if tgt_nid is None and qualifier_type is not None:
+                    if tgt_nid is None and qualifier_type is not None and struct_lit_qualifier is None:
                         # `Enum::Variant(x)` constructs a value: the variant node.
                         named = label_to_nid.get(callee_name)
                         tgt_nid = named if named in type_nids else None
@@ -1256,6 +1284,8 @@ def extract_rust(path: Path) -> dict:
                         rc_entry["rust_self_type"] = self_type
                         if self_impl_key:
                             rc_entry["rust_self_impl_key"] = self_impl_key
+                    elif struct_lit_qualifier:
+                        rc_entry["rust_receiver_qualifier"] = struct_lit_qualifier
                     raw_calls.append(rc_entry)
         for child in node.children:
             walk_calls(child, caller_nid, self_type, self_impl_key)
