@@ -307,7 +307,8 @@ def resolve_python_import_guided_calls(
                 continue
             call_location = raw_call.get("source_location") or imported.source_location
             site = (caller, target, "calls", str(call_location or ""))
-            if site in known_call_sites:
+            # A locationless calls edge already covers this (caller, target) pair.
+            if site in known_call_sites or (caller, target, "calls", "") in known_call_sites:
                 continue
             known_call_sites.add(site)
             resolved_edges.append(
