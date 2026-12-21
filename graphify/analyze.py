@@ -7,7 +7,8 @@ import re
 from pathlib import Path
 import networkx as nx
 
-from graphify.build import edge_datas
+from graphify.build import _is_ast_tier, _is_file_node_label, edge_datas
+from graphify.extractors.csharp import bare_csharp_method_label
 
 # Builtin/mock names that can appear as annotation-derived nodes in pre-existing
 # graphs. Excluded from god-node ranking so they don't displace real abstractions
@@ -84,14 +85,12 @@ def _is_file_node(G: nx.Graph, node_id: str) -> bool:
     # the directory-qualified form the #2032 disambiguation pass may assign.
     source_file = attrs.get("source_file", "")
     if isinstance(source_file, str) and source_file:
-        from graphify.build import _is_file_node_label
         if _is_file_node_label(label, source_file):
             return True
     # Method stub: AST extractor labels methods as '.method_name()'; C# methods
     # carry their owner for display ('Owner.method_name()', #4883).
     if label.startswith(".") and label.endswith("()"):
         return True
-    from graphify.extractors.csharp import bare_csharp_method_label
     if bare_csharp_method_label(label, source_file) is not None:
         return True
     # Module-level function stub: labeled 'function_name()' - only has a contains edge
@@ -233,7 +232,6 @@ def _is_contains_only_ast_node(G: nx.Graph, node_id: str) -> bool:
     """AST declarations (type aliases, enum members, local consts, JSON keys)
     whose only edge is the structural `contains` from their declaring file are
     working as designed, not documentation gaps (#4205)."""
-    from graphify.build import _is_ast_tier
     attrs = G.nodes[node_id]
     if not _is_ast_tier(attrs):
         return False
@@ -367,21 +365,44 @@ def _cross_file_surprises(G: nx.Graph, communities: dict[int, list[str]], top_n:
     """
     node_community = _node_community_map(communities)
     degrees = dict(G.degree())
+    concept_cache: dict[str, bool] = {}
+    file_cache: dict[str, bool] = {}
     candidates = []
 
     for u, v, data in G.edges(data=True):
         relation = data.get("relation", "")
         if relation in ("imports", "imports_from", "contains", "method"):
             continue
-        if _is_concept_node(G, u) or _is_concept_node(G, v):
-            continue
-        if _is_file_node(G, u) or _is_file_node(G, v):
-            continue
 
         u_source = G.nodes[u].get("source_file", "")
         v_source = G.nodes[v].get("source_file", "")
-
         if not u_source or not v_source or u_source == v_source:
+            continue
+
+        u_concept = concept_cache.get(u)
+        if u_concept is None:
+            u_concept = _is_concept_node(G, u)
+            concept_cache[u] = u_concept
+        if u_concept:
+            continue
+        v_concept = concept_cache.get(v)
+        if v_concept is None:
+            v_concept = _is_concept_node(G, v)
+            concept_cache[v] = v_concept
+        if v_concept:
+            continue
+
+        u_file = file_cache.get(u)
+        if u_file is None:
+            u_file = _is_file_node(G, u)
+            file_cache[u] = u_file
+        if u_file:
+            continue
+        v_file = file_cache.get(v)
+        if v_file is None:
+            v_file = _is_file_node(G, v)
+            file_cache[v] = v_file
+        if v_file:
             continue
 
         score, reasons = _surprise_score(G, u, v, data, node_community, u_source, v_source, degrees)
@@ -771,7 +792,7 @@ def suggest_questions(
         # Top bridge nodes that are NOT file-level hubs
         bridges = sorted(
             [(n, s) for n, s in betweenness.items()
-             if not _is_file_node(G, n) and not _is_concept_node(G, n) and s > 0],
+             if s > 0 and not _is_file_node(G, n) and not _is_concept_node(G, n)],
             key=lambda x: x[1],
             reverse=True,
         )[:3]
@@ -797,11 +818,12 @@ def suggest_questions(
 
     # 3. God nodes with many INFERRED edges → verification questions
     degree = dict(G.degree())
-    top_nodes = sorted(
-        [(n, d) for n, d in degree.items() if not _is_file_node(G, n)],
-        key=lambda x: x[1],
-        reverse=True,
-    )[:5]
+    top_nodes = []
+    for n, d in sorted(degree.items(), key=lambda x: x[1], reverse=True):
+        if not _is_file_node(G, n):
+            top_nodes.append((n, d))
+            if len(top_nodes) == 5:
+                break
     for node_id, _ in top_nodes:
         inferred = [
             (u, v, d) for u, v, d in G.edges(node_id, data=True)
@@ -829,11 +851,11 @@ def suggest_questions(
     # 4. Isolated or weakly-connected nodes → exploration questions
     isolated = [
         n for n in G.nodes()
-        if G.degree(n) <= 1
+        if degree[n] <= 1
+        and G.nodes[n].get("file_type") != "rationale"
         and not _is_file_node(G, n)
         and not _is_concept_node(G, n)
         and not _is_contains_only_ast_node(G, n)
-        and G.nodes[n].get("file_type") != "rationale"
     ]
     if isolated:
         has_semantic_layer = any(
