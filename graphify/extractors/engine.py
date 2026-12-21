@@ -4643,34 +4643,37 @@ _PYTHON_COMPREHENSIONS = (
 )
 
 
-def _python_receiver_bound_locally(call, name: str, source: bytes, cache: dict) -> bool:
-    """Is ``name`` at ``call`` bound by the enclosing function, or by a
-    comprehension the call sits inside?
-
-    A comprehension binds its targets in its own scope, so `[c for c in xs]`
-    hides `c` only inside the brackets: a later `c.get()` in the function still
-    names whatever `c` is outside (#6163). The function's own locals are taken
-    without comprehension targets for the same reason, and cached per function.
-    """
+def _python_receiver_bound_locally(
+    call, name: str, source: bytes, cache: dict[int, tuple[set[str], set[str]]],
+) -> bool:
+    """Check comprehension targets and function locals in scope at ``call``."""
     node = call
     while (parent := node.parent) is not None:
         if parent.type in _PYTHON_COMPREHENSIONS:
-            for clause in parent.children:
-                if clause.type == "for_in_clause":
-                    names: set[str] = set()
-                    _python_collect_assignment_targets(
-                        clause.child_by_field_name("left"), source, names
-                    )
-                    if name in names:
-                        return True
-        elif parent.type == "function_definition":
+            clauses = [child for child in parent.named_children if child.type == "for_in_clause"]
+            if clauses and node == clauses[0]:
+                iterable = node.child_by_field_name("right")
+                # Python evaluates the first iterable in the enclosing scope.
+                if iterable is not None and iterable.start_byte <= call.start_byte < iterable.end_byte:
+                    node = parent
+                    continue
+            names: set[str] = set()
+            for clause in clauses:
+                _python_collect_assignment_targets(clause.child_by_field_name("left"), source, names)
+            if name in names:
+                return True
+        elif parent.type == "function_definition" and node == parent.child_by_field_name("body"):
             if parent.id not in cache:
-                cache[parent.id] = frozenset(
-                    _python_local_bound_names(parent, source, comprehension_targets=False)
+                cache[parent.id] = (
+                    _python_local_bound_names(parent, source, comprehension_targets=False),
+                    _python_global_names(parent, source),
                 )
-            return name in cache[parent.id]
-        elif parent.type == "class_definition":
-            return False
+            locals_, globals_ = cache[parent.id]
+            if name in globals_:
+                return False
+            if name in locals_:
+                return True
+        # A class body can still close over a surrounding function's locals.
         node = parent
     return False
 
@@ -11085,7 +11088,7 @@ def _extract_generic(
         if config.ts_module == "tree_sitter_python" else None
     )
     # Function node id -> its locals without comprehension targets (#6163).
-    python_receiver_locals: dict[int, frozenset[str]] = {}
+    python_receiver_locals: dict[int, tuple[set[str], set[str]]] = {}
     python_module_instances = (
         _python_module_instance_types(root, source)
         if config.ts_module == "tree_sitter_python" else {}
@@ -16691,7 +16694,7 @@ def _extract_generic(
                                     node, member_receiver or ""
                                 )
                             if member_receiver and (
-                                member_receiver in extra_locals
+                                _python_lambda_param_shadows(node, member_receiver)
                                 or _python_receiver_bound_locally(
                                     node, member_receiver, source, python_receiver_locals
                                 )

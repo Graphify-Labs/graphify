@@ -12,6 +12,7 @@ from pathlib import Path
 
 import pytest
 
+from graphify import cache
 from graphify.extract import extract
 
 
@@ -39,6 +40,12 @@ CONFIG = "def get(key):\n    return key\n"
                      id="loop-target"),
         pytest.param("def load(settings):\n    def inner():\n        return config.get('x')\n"
                      "    config = settings\n    return inner\n", id="closure-over-enclosing-local"),
+        pytest.param("def load(config):\n    class Record:\n        value = config.get('x')\n"
+                     "    return Record\n", id="class-body-closes-over-parameter"),
+        pytest.param("def load(config):\n    class Record:\n        def render(self):\n"
+                     "            return config.get('x')\n    return Record\n",
+                     id="method-closes-over-parameter"),
+        pytest.param("def load():\n    return lambda config: config.get('x')\n", id="lambda-parameter"),
     ],
 )
 def test_rebound_receiver_does_not_resolve_into_the_module_6163(tmp_path: Path, body: str) -> None:
@@ -82,6 +89,71 @@ def test_call_inside_a_comprehension_on_its_target_does_not_resolve_6163(tmp_pat
     })
     assert ("app_real", "config_get") in calls, "positive control: the module call resolves"
     assert ("app_load", "config_get") not in calls
+
+
+@pytest.mark.parametrize(
+    "expression",
+    [
+        "[config for config in config.get('x')]",
+        "{config for config in config.get('x')}",
+        "{config: 1 for config in config.get('x')}",
+        "(config for config in config.get('x'))",
+    ],
+)
+def test_first_comprehension_iterable_uses_the_enclosing_binding_6163(tmp_path: Path, expression: str) -> None:
+    calls = _calls(tmp_path, {
+        "config.py": CONFIG,
+        "app.py": f"import config\n\ndef load():\n    return {expression}\n",
+    })
+    assert ("app_load", "config_get") in calls
+
+
+def test_later_comprehension_iterable_sees_the_bound_target_6163(tmp_path: Path) -> None:
+    calls = _calls(tmp_path, {
+        "config.py": CONFIG,
+        "app.py": "import config\n\ndef load(items):\n"
+                  "    return [row for config in items for row in config.get('x')]\n\n"
+                  "def real():\n    return config.get('x')\n",
+    })
+    assert ("app_real", "config_get") in calls
+    assert ("app_load", "config_get") not in calls
+
+
+def test_lambda_default_uses_the_enclosing_binding_6163(tmp_path: Path) -> None:
+    calls = _calls(tmp_path, {
+        "config.py": CONFIG,
+        "app.py": "import config\n\ndef load():\n    return lambda config=config.get('x'): config\n",
+    })
+    assert ("app_load", "config_get") in calls
+
+
+def test_nested_function_global_receiver_uses_the_module_binding_6163(tmp_path: Path) -> None:
+    calls = _calls(tmp_path, {
+        "config.py": CONFIG,
+        "app.py": "import config\n\ndef load(config):\n    def inner():\n"
+                  "        global config\n        return config.get('x')\n    return inner\n",
+    })
+    assert any(target == "config_get" for _, target in calls)
+
+
+def test_schema_70_call_facts_are_reextracted_6163(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    app = tmp_path / "app.py"
+    config = tmp_path / "config.py"
+    app.write_text("import config\n\ndef load(config):\n    return config.get('x')\n", encoding="utf-8")
+    config.write_text(CONFIG, encoding="utf-8")
+    with monkeypatch.context() as previous:
+        previous.setattr(cache, "_AST_CACHE_SCHEMA", 70)
+        cache.save_cached(app, {
+            "nodes": [], "edges": [], "raw_calls": [
+                {"caller_nid": "app_load", "receiver": "config", "callee": "get"},
+            ],
+        }, root=tmp_path, kind="ast")
+
+    assert cache.load_cached(app, root=tmp_path, kind="ast") is None
+    extract([app, config], root=tmp_path, cache_root=tmp_path)
+    fresh = cache.load_cached(app, root=tmp_path, kind="ast")
+    assert fresh is not None
+    assert any(call.get("_python_receiver_local") is True for call in fresh["raw_calls"])
 
 
 def test_module_receiver_still_resolves_6163(tmp_path: Path) -> None:
