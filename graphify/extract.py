@@ -42,6 +42,7 @@ from .markdown_resolution import MARKDOWN_MENTION_SUFFIXES, resolve_markdown_men
 
 # --- migrated to graphify/extractors/ (see graphify/extractors/MIGRATION.md) ---
 from graphify.rcfile import (
+    QT_METADATA_SUFFIXES,
     activate_language_overrides,
     cache_salt,
     effective_suffix,
@@ -94,6 +95,11 @@ from graphify.extractors.markdown import extract_markdown, _MD_LINK_INDEX_CACHE 
 from graphify.extractors.ocaml import extract_ocaml  # noqa: F401
 from graphify.extractors.pascal_forms import extract_delphi_form, extract_lazarus_form  # noqa: F401
 from graphify.extractors.powershell import extract_powershell, extract_powershell_manifest  # noqa: F401
+from graphify.extractors.python_qt import resolve_python_qt_events
+from graphify.extractors.qml import extract_qml  # noqa: F401
+from graphify.extractors.qt_events import resolve_cpp_qt_event
+from graphify.extractors.qt_metadata import extract_qt_metadata
+from graphify.extractors.qt_modules import resolve_qt_modules
 from graphify.extractors.r import extract_r, resolve_r_sourced_calls  # noqa: F401
 from graphify.extractors.razor import extract_razor  # noqa: F401
 from graphify.extractors.robot import extract_robot  # noqa: F401
@@ -5342,6 +5348,8 @@ _LANG_FAMILY_BY_EXT: dict[str, str] = {
     ".sql": "sql",
     ".sh": "shell", ".bash": "shell",
     ".ps1": "powershell", ".psm1": "powershell", ".psd1": "powershell",
+    ".qml": "qml",
+    **dict.fromkeys(QT_METADATA_SUFFIXES, "qml"),
 }
 
 
@@ -5819,6 +5827,8 @@ def _rewire_unique_stub_nodes(
             continue
         if node.get("_cpp_std"):
             continue  # the standard library's own type: never a project symbol (#5219)
+        if node.get("_qml_stub"):
+            continue
         stubs.append(node)
     # A stub whose id a definition already holds is that definition: an incremental
     # run sees both when the definition sits in an unchanged file. Rewiring it by
@@ -8141,6 +8151,10 @@ def _resolve_cpp_member_calls(
 
     existing_pairs = {(e.get("source"), e.get("target")) for e in all_edges}
     for rc in all_raw_calls:
+        if rc.get("qt_event"):
+            if edge := resolve_cpp_qt_event(rc, type_lookup, exact_methods):
+                all_edges.append(edge)
+            continue
         if not rc.get("is_member_call"):
             continue
         receiver = rc.get("receiver")
@@ -11944,6 +11958,12 @@ register_language_resolver(
         _resolve_objc_member_calls,
     )
 )
+register_language_resolver(
+    LanguageResolver("qt_modules", QT_METADATA_SUFFIXES | {".qml"}, resolve_qt_modules)
+)
+register_language_resolver(
+    LanguageResolver("python_qt_events", frozenset({".py"}), resolve_python_qt_events)
+)
 # C# receiver-typed member-call resolution (#1609): `field/param/local.Method()`
 # bound to the receiver's declared type instead of a bare same-named match.
 register_language_resolver(
@@ -13308,6 +13328,8 @@ _DISPATCH: dict[str, Any] = {
     ".resource": extract_robot,
     ".cls": extract_apex,
     ".trigger": extract_apex,
+    ".qml": extract_qml,
+    **dict.fromkeys(QT_METADATA_SUFFIXES, extract_qt_metadata),
 }
 
 
@@ -14433,10 +14455,18 @@ def extract(
     all_nodes: list[dict] = []
     all_edges: list[dict] = []
     all_raw_calls: list[dict] = []
+    qml_owners = []
     for result in per_file:
+        if result is None:
+            continue
         all_nodes.extend(result.get("nodes", []))
         all_edges.extend(result.get("edges", []))
         all_raw_calls.extend(result.get("raw_calls", []))
+        if result.get("qml_context_refs") or result.get("qml_js_refs"):
+            local_nodes = {n["id"]: n for n in result["nodes"]}
+            for key in ("qml_context_refs", "qml_js_refs"):
+                qml_owners.extend((ref, local_nodes[ref[0]]) for ref in result.get(key, ())
+                                  if ref[0] in local_nodes)
     # Newly introduced pairs have no persisted proof group yet. Reparse only
     # exact-identity candidates from the caller's permitted unchanged corpus.
     cpp_names = {n.get("_cpp_qualified") for n in all_nodes
@@ -15122,6 +15152,10 @@ def extract(
         all_nodes, all_edges, all_raw_calls, root, context_nodes=resolution_context_nodes,
         context_stub_ids=resolution_context_stub_ids,
     )
+    # Follow each file's own node through both path remapping and collision salting.
+    for ref, owner in qml_owners:
+        ref[0] = owner["id"]
+    del qml_owners
     _merge_csharp_partial_class_nodes(per_file, all_nodes, all_edges, paths, root)
     _canonicalize_csharp_namespace_nodes(all_nodes, all_edges)
     # PHP namespace/use disambiguation must run BEFORE the unique-stub rewire:
@@ -16047,6 +16081,14 @@ def extract(
     _stamp_python_fixture_paths(per_file, root)
     if resolution_context_nodes or resolution_context_edges:
         _rl_nodes = list(resolution_nodes)
+        # Stored exports use scan-relative paths, while fresh Qt imports use their walked paths.
+        python_qt = any(r.get("python_qt_events") or r.get("python_qml_bindings") for r in per_file if r)
+        for index in range(len(all_nodes), len(_rl_nodes)):
+            stored = _rl_nodes[index]
+            qt_path = stored.get("source_file")
+            if qt_path and (stored.get("_qml_exports") or (python_qt and qt_path.endswith(".py"))):
+                if not _is_absolute_path_str(qt_path):
+                    _rl_nodes[index] = {**stored, "source_file": str(root / qt_path)}
         # A changed `_test.go` that declares a method on an unchanged file's Go struct
         # mints its own node for it, which `_fold_go_types_into_context` leaves alone
         # and which shadows the declaration's above. The field names live only on the
@@ -16401,7 +16443,7 @@ def collect_files(target: Path, *, follow_symlinks: bool = False, root: Path | N
             ]
             for fname in filenames:
                 p = dp / fname
-                suffix = p.suffix
+                suffix = effective_suffix(p)
                 if (suffix in _EXTENSIONS or suffix.lower() in _EXTENSIONS) and not _ignored(p) and not _is_installed_graphify_file(p) and _resolves_under_root(p, containment_root):
                     results.append(p)
         return sorted(results)
@@ -16422,7 +16464,7 @@ def collect_files(target: Path, *, follow_symlinks: bool = False, root: Path | N
         ]
         for fname in filenames:
             p = dp / fname
-            suffix = p.suffix
+            suffix = effective_suffix(p)
             if (suffix in _EXTENSIONS or suffix.lower() in _EXTENSIONS) and not _ignored(p) and not _is_installed_graphify_file(p) and _resolves_under_root(p, containment_root):
                 results.append(p)
     return sorted(results)

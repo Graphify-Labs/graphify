@@ -17,7 +17,12 @@ from graphify.extractors.base import (
 )
 from graphify.ids import DeclIdRegistry, decl_salt, normalize_id
 from graphify.extractors.models import LanguageConfig
+from graphify.extractors.python_qt import extract_python_qt
 from graphify.extractors.python_scope import _python_param_names, _python_param_shadow_checker
+from graphify.extractors.qt_access import collect_qt_access
+from graphify.extractors.qt_events import (
+    normalize_qt_macros, qt_call, qt_member_kind, qt_parameter_types, reconcile_qt_members,
+)
 from graphify.extractors.resolution import _resolve_js_import_target, _walk_js_tree
 from graphify.security import sanitize_metadata
 from pathlib import Path
@@ -3459,9 +3464,9 @@ def _cpp_member_nid(class_nid: str, member_node, name: str, source: bytes,
     if body is None or body.type != "field_declaration_list":
         return _make_id(class_nid, name)
     key = (class_nid, body.start_byte, body.end_byte)
-    groups = groups_cache.get(key)
-    if groups is None:
+    if key not in groups_cache:
         names: dict[str, set[str]] = {}
+        reserved = set()
         stack = list(body.children)
         while stack:
             c = stack.pop()
@@ -3473,17 +3478,29 @@ def _cpp_member_nid(class_nid: str, member_node, name: str, source: bytes,
             elif c.type == "field_declaration" or (
                     c.type == "declaration" and c.parent is not None
                     and c.parent.type == "template_declaration"):
-                texts = [t for d in c.children_by_field_name("declarator")
-                         if _cpp_is_method_declarator(d)
-                         for t in [_get_cpp_func_name(d, source)] if t]
+                nested = c.child_by_field_name("type")
+                if (nested and nested.child_by_field_name("body")
+                        and (ident := nested.child_by_field_name("name"))):
+                    reserved.add(_make_id(class_nid, _read_text(ident, source)))
+                for d in c.children_by_field_name("declarator"):
+                    if text := _get_cpp_func_name(d, source):
+                        if _cpp_is_method_declarator(d):
+                            texts.append(text)
+                        else:
+                            reserved.add(_make_id(class_nid, text))
             elif c.type == "template_declaration":
                 stack.extend(c.children)
             for text in texts:
                 if "::" not in text and not text.startswith("operator") and normalize_id(text):
                     names.setdefault(_make_id(class_nid, text), set()).add(text)
         groups = {nid: ns for nid, ns in names.items() if len(ns) >= 2}
-        groups_cache[key] = groups
-    return _underscore_salted_nid(_make_id(class_nid, name), name, groups,
+        groups_cache[key] = groups, reserved
+    groups, reserved = groups_cache[key]
+    plain = _make_id(class_nid, name)
+    # Fields and nested types own their plain IDs, e.g. Status beside status().
+    if plain in reserved:
+        return _make_id(plain, decl_salt(name)[:6])
+    return _underscore_salted_nid(plain, name, groups,
                                   _CPP_PRIVATE_MEMBER_PREFIXES, _CPP_PRIVATE_MEMBER_SUFFIXES)
 
 
@@ -6915,6 +6932,154 @@ def _cpp_local_var_types(body_node, source: bytes, table: dict[str, str]) -> Non
                         table[var] = type_name
         for c in n.children:
             stack.append(c)
+
+# Qt section labels aren't real C++ access_specifiers; tree-sitter recovers them
+# as ERROR nodes (bare `signals:` as one ERROR, `public slots:` as access_specifier
+# + ERROR("slots")). Match by stripped text (#1716).
+_CPP_SIGNAL_LABELS = frozenset({"signals", "Q_SIGNALS"})
+_CPP_SLOT_LABELS = frozenset({"slots", "Q_SLOTS"})
+
+# Macros that land in type/declarator slots and must not become field nodes.
+_CPP_MACRO_NOISE_NAMES = frozenset({
+    "Q_OBJECT", "Q_GADGET", "QML_ELEMENT", "QML_ANONYMOUS", "QML_UNCREATABLE",
+    "QML_NAMED_ELEMENT", "QML_SINGLETON", "Q_SIGNALS", "Q_SLOTS", "Q_PROPERTY",
+    "Q_INVOKABLE", "Q_DISABLE_COPY", "Q_DISABLE_COPY_MOVE", "Q_INTERFACES",
+    "Q_CLASSINFO", "Q_ENUM", "Q_FLAG", "Q_REVISION",
+})
+
+# Q_PROPERTY paren contents aren't C++; tokenize raw text instead of the AST.
+_CPP_QPROPERTY_FLAGS = frozenset({"CONSTANT", "FINAL", "REQUIRED"})
+_CPP_QPROPERTY_VALUED = frozenset({
+    "READ", "WRITE", "NOTIFY", "RESET", "MEMBER", "STORED", "DESIGNABLE",
+    "SCRIPTABLE", "REVISION", "USER", "BINDABLE",
+})
+_CPP_QPROPERTY_KW_RE = re.compile(
+    r"\b(READ|WRITE|NOTIFY|RESET|MEMBER|STORED|DESIGNABLE|SCRIPTABLE|"
+    r"REVISION|USER|CONSTANT|FINAL|REQUIRED|BINDABLE)\b"
+)
+_CPP_QML_NAMED_ELEMENT_RE = re.compile(
+    r'QML_NAMED_ELEMENT\s*\(\s*(?:"([^"]+)"|([A-Za-z_]\w*))\s*\)'
+)
+_CPP_QML_REGISTER_FUNCS = frozenset({
+    "qmlRegisterType", "qmlRegisterSingletonType", "qmlRegisterSingletonInstance",
+    "qmlRegisterUncreatableType", "qmlRegisterExtendedType",
+    "qmlRegisterExtendedUncreatableType",
+})
+
+
+def _cpp_parse_q_property(text: str) -> dict | None:
+    """Parse Q_PROPERTY(...) into {name, prop_type, read?, write?, notify?}."""
+    m = re.search(r"Q_PROPERTY\s*\((.*)\)", text, re.DOTALL)
+    if not m:
+        return None
+    inner = m.group(1).strip()
+    if not inner:
+        return None
+    parts = _CPP_QPROPERTY_KW_RE.split(inner)
+    head_tokens = parts[0].strip().split()
+    if len(head_tokens) < 2:
+        return None
+    name = head_tokens[-1].strip("*&")
+    if not name.isidentifier():
+        return None
+    out: dict = {"name": name, "prop_type": " ".join(head_tokens[:-1])}
+    i = 1
+    while i < len(parts):
+        kw = parts[i]
+        if kw in _CPP_QPROPERTY_FLAGS:
+            out[kw.lower()] = True
+            i += 1
+        elif kw in _CPP_QPROPERTY_VALUED and i + 1 < len(parts):
+            val_tokens = parts[i + 1].strip().split()
+            if val_tokens:
+                val = val_tokens[0].strip("*&")
+                if val.isidentifier():
+                    out[kw.lower()] = val
+            i += 2
+        else:
+            i += 1
+    return out
+
+
+def _cpp_scan_qml_registrations(root, source: bytes) -> list[dict]:
+    """Collect qmlRegisterType<T>(uri, major, minor, name, ...) registrations.
+
+    Named registrations take (uri, major, minor, name, ...). Ignore the
+    optional callback or reason and registrations without a literal name.
+    """
+    out: list[dict] = []
+    stack = [root]
+    while stack:
+        n = stack.pop()
+        if n.type == "call_expression":
+            func = n.child_by_field_name("function")
+            if func is not None and func.type == "template_function":
+                name_node = func.child_by_field_name("name")
+                fn_name = _read_text(name_node, source) if name_node is not None else None
+                if fn_name in _CPP_QML_REGISTER_FUNCS:
+                    targs = func.child_by_field_name("arguments")
+                    type_node = next(
+                        (c for c in (targs.children if targs is not None else [])
+                         if c.type == "type_descriptor"),
+                        None,
+                    )
+                    class_label = None
+                    if type_node is not None:
+                        inner = type_node.child_by_field_name("type") or next(
+                            (c for c in type_node.children if c.type == "type_identifier"),
+                            None,
+                        )
+                        if inner is not None:
+                            class_label = re.sub(r"\s*::\s*", "::", _read_text(inner, source)).removeprefix("::")
+                    args = n.child_by_field_name("arguments")
+                    values = [c for c in args.named_children if not c.is_extra] if args else []
+                    if (class_label and len(values) >= 4
+                            and (fn_name != "qmlRegisterSingletonInstance" or len(values) == 5)):
+                        uri, major, minor, alias = (_read_text(v, source) for v in values[:4])
+                        if (re.fullmatch(r'"[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*"', uri)
+                                and re.fullmatch(r'"[A-Za-z_]\w*"', alias)
+                                and major.isdecimal() and minor.isdecimal()):
+                            out.append({"class_label": class_label, "alias": alias[1:-1],
+                                        "uri": uri[1:-1], "version": f"{major}.{minor}"})
+                            if fn_name.startswith("qmlRegisterSingleton"):
+                                out[-1]["singleton"] = True
+        stack.extend(n.children)
+    return out
+
+
+def _cpp_emit_q_property(
+    text: str, node, parent_class_nid: str, accessors: list,
+    add_node_fn, add_edge_fn,
+) -> None:
+    """Defer READ/WRITE/NOTIFY until the exact member IDs are known."""
+    parsed = _cpp_parse_q_property(text)
+    if parsed is None:
+        return
+    name = parsed["name"]
+    line = node.start_point[0] + 1
+    # Salt with "property" so READ userName doesn't collide with the property id.
+    prop_nid = _make_id(parent_class_nid, "property", name)
+    add_node_fn(
+        prop_nid, name, line, node_type="property",
+        metadata={"prop_type": parsed["prop_type"]} if parsed.get("prop_type") else None,
+    )
+    add_edge_fn(parent_class_nid, prop_nid, "defines", line, context="property")
+
+    for role, ctx in (("read", "property_read"),
+                      ("write", "property_write"),
+                      ("notify", "property_notify")):
+        if accessor := parsed.get(role):
+            accessors.append((parent_class_nid, prop_nid, accessor, ctx, line))
+
+
+def _cpp_attach_member_record(member: dict, node, decl, name: str, source: bytes,
+                              qt_kind: str | None) -> None:
+    record = _cpp_member_record(node, decl, name, source)
+    if qt_kind:
+        record["qt_kind"] = qt_kind
+        record["qt_parameters"] = qt_parameter_types(decl, source)
+    member.setdefault("_cpp_member_records", []).append(record)
+
 
 def _swift_local_var_types(body_node, source: bytes, table: dict[str, str],
                            factory: dict[str, tuple[str, str]] | None = None) -> None:
@@ -10988,8 +11153,8 @@ def _extract_generic(
     pass ``tree`` must pass that same padded source as ``source_override``.
     """
     parser, parser_error = _get_parser(config.ts_module, config.ts_language_fn)
-    if parser_error is not None:
-        return {"nodes": [], "edges": [], "error": parser_error}
+    if parser_error is not None or parser is None:
+        return {"nodes": [], "edges": [], "error": parser_error or f"No parser for {config.ts_module}"}
 
     try:
         source = _read_source_bytes(path) if source_override is None else source_override
@@ -11015,6 +11180,27 @@ def _extract_generic(
         if tree is None:
             tree = parser.parse(source)
         root = tree.root_node
+        if (config.ts_module == "tree_sitter_javascript" and root.has_error
+                and (b".pragma" in source or b".import" in source)):
+            from graphify.extractors.qml_js import qml_js_header
+            normalized, _ = qml_js_header(source)
+            if normalized is not source:
+                source = normalized
+                tree = parser.parse(source)
+                root = tree.root_node
+        qt_annotations: dict[int, str] = {}
+        if config.ts_module == "tree_sitter_cpp":
+            # An opaque class annotation can hide the rest of the class on the first parse.
+            for _ in range(2):
+                normalized, annotations = normalize_qt_macros(root, source)
+                if normalized is source:
+                    break
+                qt_annotations.update(annotations)
+                source = normalized
+                tree = parser.parse(source)
+                root = tree.root_node
+                if not root.has_error:
+                    break
         if (config.ts_module == "tree_sitter_python" and source_override is None
                 and source is source_as_read):
             _stash_python_parse(str(path), source, tree)
@@ -11183,6 +11369,10 @@ def _extract_generic(
     # threaded out as `swift_type_table` so member calls (`vm.update()`) can be
     # resolved to the receiver's real definition in _resolve_swift_member_calls.
     type_table: dict[str, str] = {}
+    # C++/Qt section state + QML registration aliases (#1716).
+    cpp_section_state: dict[str, str] = {}
+    cpp_qml_aliases: list[dict] = []
+    cpp_property_accessors: list[tuple[str, str, str, str, int]] = []
     # #2561: pending factory bindings (`let x = Factory.make()`), name ->
     # (FactoryType, method). Label-only (no nids, so the per-file AST cache
     # stays valid); resolved corpus-side in _resolve_swift_member_calls against
@@ -13258,10 +13448,9 @@ def _extract_generic(
         if (config.ts_module == "tree_sitter_cpp"
                 and (t == "field_declaration" or (
                     t == "declaration" and node.parent is not None
-                    and node.parent.type == "template_declaration"))
+                    and (node.parent.type == "template_declaration"
+                         or qt_annotations.get(node.start_byte) == "invokable")))
                 and parent_class_nid):
-            # Skip method prototypes (field_declaration with a function_declarator
-            # is a member-function declaration, not a data member).
             decls = list(node.children_by_field_name("declarator"))
             is_method = any(
                 d.type == "function_declarator"
@@ -13270,6 +13459,12 @@ def _extract_generic(
                 for d in decls
             )
             type_node = node.child_by_field_name("type")
+            # Macro-only decls put the macro name in the type slot; don't emit
+            # a type-reference stub for Q_OBJECT / QML_NAMED_ELEMENT / etc.
+            type_is_macro_noise = (
+                type_node is not None
+                and _read_text(type_node, source) in _CPP_MACRO_NOISE_NAMES
+            )
             # A nested type (`class Inner { … };` inside a class body) is a
             # field_declaration whose `type` field IS the class_specifier, so
             # returning from this branch used to drop Inner and everything it
@@ -13290,7 +13485,7 @@ def _extract_generic(
             )
             if is_nested_type:
                 walk(type_node, parent_class_nid)
-            if not is_method and not is_nested_type:
+            if not is_method and not is_nested_type and not type_is_macro_noise:
                 if type_node is not None:
                     line = node.start_point[0] + 1
                     refs: list[tuple[str, str]] = []
@@ -13319,7 +13514,7 @@ def _extract_generic(
             # with the Java/TS/Scala abstract-method contract.
             for decl in decls:
                 name = _get_cpp_func_name(decl, source)
-                if not name:
+                if not name or name in _CPP_MACRO_NOISE_NAMES:
                     continue
                 line = decl.start_point[0] + 1
                 member_nid = _make_id(parent_class_nid, name)
@@ -13328,13 +13523,13 @@ def _extract_generic(
                     member_nid = _cpp_member_nid(
                         parent_class_nid, node, name, source, cpp_member_groups
                     )
+                    qt_kind = qt_member_kind(node, qt_annotations, cpp_section_state.get(parent_class_nid))
                     add_node(member_nid, f".{name}()", line)
                     add_edge(parent_class_nid, member_nid, "method", line)
                     callable_def_nids.add(member_nid)
                     cpp_qualified_names[member_nid] = _cpp_qualified_name(node, name, source)
                     member_node = next(n for n in nodes if n["id"] == member_nid)
-                    member_node.setdefault("_cpp_member_records", []).append(
-                        _cpp_member_record(node, decl, name, source))
+                    _cpp_attach_member_record(member_node, node, decl, name, source, qt_kind)
                 else:
                     add_node(member_nid, name, line)
                     add_edge(parent_class_nid, member_nid, "defines", line, context="field")
@@ -13445,6 +13640,7 @@ def _extract_generic(
             line = node.start_point[0] + 1
             overload_stub = (config.ts_module == "tree_sitter_python"
                              and _python_is_overload(node, source))
+            qt_kind = None
             ruby_method_kind = None
             if config.ts_module == "tree_sitter_ruby" and parent_class_nid:
                 if t == "singleton_method":
@@ -13554,6 +13750,7 @@ def _extract_generic(
                         parent_class_nid, node, sanitized_name, source, swift_member_groups
                     )
                 elif config.ts_module == "tree_sitter_cpp" and t == "function_definition":
+                    qt_kind = qt_member_kind(node, qt_annotations, cpp_section_state.get(parent_class_nid))
                     func_nid = _cpp_member_nid(
                         parent_class_nid, node, sanitized_name, source, cpp_member_groups
                     )
@@ -13692,8 +13889,7 @@ def _extract_generic(
                         qualified if cpp_qualified_names.get(func_nid, qualified) == qualified else ""
                     )
                     member_node = next(n for n in nodes if n["id"] == func_nid)
-                    member_node.setdefault("_cpp_member_records", []).append(
-                        _cpp_member_record(node, declarator, func_name, source))
+                    _cpp_attach_member_record(member_node, node, declarator, func_name, source, qt_kind)
                 else:
                     qualified = _cpp_qualified_name(node, func_name, source)
                     if "::" in qualified:
@@ -14409,6 +14605,28 @@ def _extract_generic(
                                 ruby_namespace, ruby_lexical_scopes):
                 return
 
+        if config.ts_module == "tree_sitter_cpp" and parent_class_nid:
+            if t == "access_specifier":
+                cpp_section_state.pop(parent_class_nid, None)
+            elif t == "ERROR":
+                label = _read_text(node, source).strip().rstrip(":").strip()
+                if label in _CPP_SIGNAL_LABELS or label in _CPP_SLOT_LABELS:
+                    cpp_section_state[parent_class_nid] = "signal" if label in _CPP_SIGNAL_LABELS else "slot"
+                    return
+            elif t == ";" and (macro := qt_annotations.get(node.start_byte)):
+                match = _CPP_QML_NAMED_ELEMENT_RE.fullmatch(macro)
+                if match or macro == "QML_ELEMENT":
+                    alias = (match[1] or match[2]) if match else cpp_qualified_names.get(
+                        parent_class_nid, "").rsplit("::", 1)[-1]
+                    cpp_qml_aliases.append({
+                        "class_nid": parent_class_nid, "alias": alias, "source_file": str_path,
+                    })
+                elif macro == "QML_SINGLETON":
+                    owner = next(n for n in nodes if n["id"] == parent_class_nid)
+                    owner["_qml_singleton"] = True
+                elif macro.startswith("Q_PROPERTY"):
+                    _cpp_emit_q_property(macro, node, parent_class_nid, cpp_property_accessors, add_node, add_edge)
+                return
         # An explicit module-level type alias declares a type name: give it a
         # node so annotations using it reference it instead of minting a
         # sourceless stub. The statement is then walked as usual.
@@ -14556,6 +14774,10 @@ def _extract_generic(
 
     walk(root)
 
+    if config.ts_module == "tree_sitter_cpp":
+        reconcile_qt_members(nodes, edges)
+        if b"qmlRegister" in source:
+            cpp_qml_aliases.extend(_cpp_scan_qml_registrations(root, source))
     ts_destructured_names, ts_alias_writes = (
         _ts_destructuring_facts(root, source) if ts_callable_scopes is not None else (set(), {})
     )
@@ -14760,6 +14982,10 @@ def _extract_generic(
                 edges, _LEXICAL_CALL_LANGUAGES[config.ts_module], label_by_nid, nid_to_sf,
                 method_owner, methods_by_owner, class_parent, csharp_interface_names,
             )
+
+    for owner, prop, accessor, context, line in cpp_property_accessors:
+        if target := methods_by_owner.get((owner, accessor)):
+            add_edge(prop, target, "references", line, context=context)
 
     # Kotlin: this file's types by name and their methods, for `x.m()` on a typed receiver,
     # and how many declarations share each callable name.
@@ -15300,6 +15526,11 @@ def _extract_generic(
                 "source_location": f"L{loc_node.start_point[0] + 1}",
             })
 
+    has_qt_events = config.ts_module == "tree_sitter_cpp" and (
+        "emit" in qt_annotations.values()
+        or (b"connect" in source and (b"SIGNAL" in source or (b"&" in source and b"::" in source)))
+    )
+
     def walk_calls(
         node,
         caller_nid: str,
@@ -15365,6 +15596,23 @@ def _extract_generic(
                     for child in node.children:
                         walk_calls(child, caller_nid, receiver_types, extra_locals)
             return
+
+        if has_qt_events and (node.type == "call_expression" or (
+                node.type == "function_declarator" and node.parent.type == "ERROR")):
+            event = qt_call(node, source, qt_annotations, cpp_local_bindings.get(caller_nid, {}),
+                            method_owner.get(caller_nid) or cpp_qualified_names.get(caller_nid),
+                            methods_by_owner)
+            if event:
+                fact, expressions = event
+                raw_calls.append({
+                    **fact, "lang": "cpp", "is_member_call": True, "callee": fact["qt_event"],
+                    "caller_nid": caller_nid, "source_file": str_path,
+                    "source_location": f"L{node.start_point[0] + 1}",
+                    "cpp_call_byte": node.start_byte, "cpp_call_scope": _cpp_lookup_scope(node, source),
+                })
+                for child in expressions:
+                    walk_calls(child, caller_nid, receiver_types, extra_locals)
+                return
 
         # CommonJS imports are valid at any lexical depth.  The module-level
         # pass records top-level require() declarations; this pass owns function
@@ -17546,6 +17794,15 @@ def _extract_generic(
                         n["_java_anonymous"] = True
     if swift_extensions:
         result["swift_extensions"] = swift_extensions
+    if cpp_qml_aliases:
+        result["cpp_qml_aliases"] = cpp_qml_aliases
+        exports: dict[str, list[str]] = {}
+        for entry in cpp_qml_aliases:
+            if entry.get("class_nid") and entry["alias"]:
+                exports.setdefault(entry["class_nid"], []).append(entry["alias"])
+        for n in nodes:
+            if n["id"] in exports:
+                n["_qml_exports"] = exports[n["id"]]
     # TS/JS: augment the constructor-injection type table with local `new`
     # bindings and type-annotated parameters, so `const s = new Svc(); s.m()` and
     # a call on a typed param (incl. inside a closure) resolve (#1630). The
@@ -17562,10 +17819,15 @@ def _extract_generic(
         ts_static_returns = _ts_static_factory_returns(root, source)
         _ts_mark_public_twins(root, source, result)
         _ts_attach_class_fields(result, ts_field_types, str_path)
+    if config.ts_module == "tree_sitter_python":
+        extract_python_qt(source_as_read, result)
     if config.ts_module == "tree_sitter_cpp":
         file_node = next(n for n in nodes if n["id"] == file_nid)
         (file_node["_cpp_type_bindings"], file_node["_cpp_include_positions"],
          file_node["_cpp_include_paths"]) = _cpp_resolution_facts(root, source)
+        if has_qt_events and any(call.get("qt_event") for call in raw_calls):
+            file_node["_qt_event_sites"] = True
+        collect_qt_access(root, source, result)
     if config.ts_module == "tree_sitter_php":
         php_types_at = None
         for rc in raw_calls:

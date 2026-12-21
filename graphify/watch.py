@@ -1160,6 +1160,34 @@ def _incremental_partners(
             out.append(p)
     return out
 
+
+def _incremental_batch(
+    targets: list[Path],
+    deleted: set[str],
+    code_files: list[Path],
+    stored_graph: dict,
+    identity: Callable[[str], str | None],
+    root: Path,
+    exclude: set[Path],
+) -> tuple[list[Path], list[Path]]:
+    """Find importers that must bypass the cache before adding replay-only Qt inputs."""
+    from graphify.extractors.qt_modules import refresh_qt_paths
+
+    refresh = _incremental_partners(targets, deleted, code_files, stored_graph, identity, root, exclude)
+    replay = refresh_qt_paths(targets, code_files, deleted,
+                              stored_nodes=stored_graph.get("nodes", ()), identity=identity)
+    if replay == targets:
+        return targets + refresh, refresh
+
+    batch = list(dict.fromkeys([*replay, *refresh]))
+    # Replay-only files still need their non-Qt siblings to keep their salted IDs.
+    siblings = _id_collision_partners(
+        batch, deleted, code_files, stored_graph.get("nodes", []), identity, root, exclude,
+        stored_graph.get("links", stored_graph.get("edges", [])),
+    )
+    return batch + siblings, refresh
+
+
 # msvcrt.locking reports a byte range held by another handle as EACCES
 # (EDEADLOCK is the LK_LOCK flavour). Any other errno means the lock call
 # itself is unsupported on this filesystem, so waiting for it is pointless.
@@ -2117,7 +2145,7 @@ def _reconcile_existing_graph(
     # build._load_existing_graph (this reconcile path loads the raw dict
     # separately, so the backfill there does not reach it). Stamping preserved
     # items means the graph self-heals on this write.
-    from graphify.build import _backfill_origin, _is_ast_tier, _is_external_stub
+    from graphify.build import _backfill_origin, _is_ast_tier, _is_external_stub, _surviving_edge
     for _bucket in ("nodes", "links", "edges"):
         for _item in existing.get(_bucket, []):
             if isinstance(_item, dict):
@@ -2425,11 +2453,11 @@ def _reconcile_existing_graph(
 
         existing_edges = existing.get("links", existing.get("edges", []))
         preserved_edges = [
-            edge
+            kept
             for edge in existing_edges
             if edge.get("source") in all_ids
             and edge.get("target") in all_ids
-            and not _edge_evicted(edge)
+            and (kept := _surviving_edge(edge, _edge_evicted)) is not None
         ]
         # `reverse_import` stands for the target file's import back, which the
         # undirected build dropped in favour of this edge (#4839); `reverse_call`
@@ -3882,6 +3910,9 @@ def _rebuild_code_inner(
                     _add_deleted_source(deleted_in_root)
             from graphify.extractors.terraform import refresh_terraform_paths
             wanted = refresh_terraform_paths(wanted, code_files, changed_paths)
+            if not existing_graph.exists():
+                from graphify.extractors.qt_modules import refresh_qt_paths
+                wanted = refresh_qt_paths(wanted, code_files, changed_paths)
             # Ignore changes can introduce sources absent from the prior graph.
             # Cached extraction still avoids reparsing unchanged ASTs.
             if ignore_rules_changed:
@@ -3944,7 +3975,7 @@ def _rebuild_code_inner(
                     available_paths=code_files,
                     changed_paths=[Path(p) for p in deleted_source_identities],
                 )
-                neighbour_partners = _incremental_partners(
+                extract_targets, neighbour_partners = _incremental_batch(
                     extract_targets,
                     deleted_source_identities,
                     code_files,
@@ -3953,7 +3984,6 @@ def _rebuild_code_inner(
                     Path(watch_root).resolve(),
                     {Path(os.path.abspath(p)) for p in semantic_doc_files},
                 )
-                extract_targets = extract_targets + neighbour_partners
                 deleted_partners = _deleted_import_partners(
                     extract_targets,
                     deleted_source_identities,
@@ -4007,6 +4037,7 @@ def _rebuild_code_inner(
                     for marker in (
                         "_callable", "_callable_class", "_elixir_module", "_cpp_qualified",
                         "_cpp_class_kind", "_cpp_fields", "_cpp_reconcile_files",
+                        "_qml_exports", "_qml_singleton", "_qt_shadowed",
                         "_cpp_member_records", "_cpp_lookup", "_cpp_field_positions",
                         "_cpp_type_bindings", "_cpp_include_positions", "_cpp_include_paths",
                         "_rust_impl_key", "_rust_declaration_count",
@@ -4075,8 +4106,9 @@ def _rebuild_code_inner(
                         "contains", "method", "inherits", "imports", "imports_from",
                         "embeds",
                     ):
-                        if not (edge.get("relation") == "references"
-                                and edge.get("context") in ("return_type", "type_constraint")):
+                        if not ((edge.get("relation") == "references"
+                                 and edge.get("context") in ("return_type", "type_constraint"))
+                                or (edge.get("relation") == "defines" and edge.get("context") == "signal")):
                             continue
                     if not _is_ast_tier(edge):
                         continue
@@ -4101,7 +4133,7 @@ def _rebuild_code_inner(
                     if edge.get("relation") == "imports" and isinstance(edge.get("_python_reexport_names"), list):
                         # A package __init__.py's re-exports, for `pkg.Name()` calls.
                         context_edge["_python_reexport_names"] = edge["_python_reexport_names"]
-                    if edge.get("context") in ("return_type", "type_constraint"):
+                    if edge.get("context") in ("return_type", "type_constraint", "signal", "slot", "invokable", "property"):
                         context_edge["context"] = edge["context"]
                     edge_metadata = edge.get("metadata")
                     if (
