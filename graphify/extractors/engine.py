@@ -9907,6 +9907,34 @@ def take_python_parse(path_str: str) -> "tuple[bytes, object] | None":
     return stashed[0][1], stashed[0][2]
 
 
+def _python_queue_outer_calls(node, owner: str, sink: list) -> None:
+    """Queue call expressions that run outside a function body.
+
+    ``walk_calls`` starts at function bodies, so a call in a default, a
+    decorator, a class body, or the module itself never became an edge.
+    Nested functions and classes are not entered: each schedules its own
+    defaults, decorators, and body with its own node id. A ``call`` node is
+    queued whole; ``walk_calls`` walks its arguments.
+    """
+    if node.type in ("function_definition", "class_definition", "decorated_definition"):
+        return
+    if node.type == "call":
+        sink.append((owner, node))
+        return
+    for child in node.children:
+        _python_queue_outer_calls(child, owner, sink)
+
+
+def _python_inside_function(node) -> bool:
+    """Whether *node* sits lexically inside a function body."""
+    parent = getattr(node, "parent", None)
+    while parent is not None:
+        if parent.type == "function_definition":
+            return True
+        parent = getattr(parent, "parent", None)
+    return False
+
+
 def _extract_generic(
     path: Path, config: LanguageConfig, *, source_override: bytes | None = None,
     scan_root: Path | None = None,
@@ -10792,6 +10820,18 @@ def _extract_generic(
                             base = _read_text(base_node, source)
                             base_nid = ensure_named_node(base, line)
                             add_edge(class_nid, base_nid, "inherits", line)
+                    # `class Box(factory())` is a call, not a name base. The
+                    # inherits edge stays absent (the return type is unknown);
+                    # the call itself still belongs to the class.
+                    _python_queue_outer_calls(args, class_nid, initializer_nodes)
+                class_body = node.child_by_field_name("body")
+                if class_body is not None:
+                    for class_stmt in class_body.children:
+                        _python_queue_outer_calls(class_stmt, class_nid, initializer_nodes)
+                if node.parent is not None and node.parent.type == "decorated_definition":
+                    for deco in node.parent.children:
+                        if deco.type == "decorator":
+                            _python_queue_outer_calls(deco, class_nid, initializer_nodes)
 
             # Swift-specific: conformance / inheritance
             if config.ts_module == "tree_sitter_swift":
@@ -13409,6 +13449,39 @@ def _extract_generic(
             walk(child, parent_class_nid=None)
 
     walk(root)
+
+    if config.ts_module == "tree_sitter_python":
+        # Defaults and decorator arguments sit outside the body, including on
+        # a nested function (the nested scan records the body only). Credit
+        # them to that function. A call node is queued whole.
+        for func_nid, body in function_bodies:
+            func = getattr(body, "parent", None)
+            if func is None or func.type != "function_definition":
+                continue
+            params = func.child_by_field_name("parameters")
+            if params is not None:
+                _python_queue_outer_calls(params, func_nid, initializer_nodes)
+            # A decorator on a function nested inside another function is
+            # already walked with that enclosing body (a decorated_definition
+            # is not a function boundary). Queueing it again would credit the
+            # same call to both functions. A method or module function has no
+            # enclosing function, so nothing else walks its decorator.
+            deco_owner = func.parent
+            if (
+                deco_owner is not None
+                and deco_owner.type == "decorated_definition"
+                and not _python_inside_function(deco_owner)
+            ):
+                for deco in deco_owner.children:
+                    if deco.type == "decorator":
+                        _python_queue_outer_calls(deco, func_nid, initializer_nodes)
+        # Calls at module scope (`value = leaf()`, `if leaf(): ...`). A
+        # function, class, or decorated definition schedules its own sites
+        # with its own node; entering it here would credit them to the file.
+        for stmt in root.children:
+            if stmt.type in ("function_definition", "class_definition", "decorated_definition"):
+                continue
+            _python_queue_outer_calls(stmt, file_nid, initializer_nodes)
 
     ts_destructured_names, ts_alias_writes = (
         _ts_destructuring_facts(root, source) if ts_callable_scopes is not None else (set(), {})
