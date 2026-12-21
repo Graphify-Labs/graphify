@@ -11248,6 +11248,7 @@ def _extract_generic(
     # Kotlin class body (with its companion object) -> method collision groups.
     kotlin_member_groups: dict = {}
     kotlin_aliases: dict[str, str] = {}
+    kotlin_file_objects: set[str] = set()
     # plain method nid -> {signature: node}, the Kotlin twin of java_overloads.
     kotlin_overloads: dict[str, dict[str, dict]] = {}
     # Kotlin method nid -> parameter names, types and which ones lack a default.
@@ -11755,6 +11756,8 @@ def _extract_generic(
                 if parent_path and not ruby_segments else class_name_for_id
             )
             type_paths[class_nid] = type_path
+            if config.ts_module == "tree_sitter_kotlin" and t == "object_declaration" and node.parent == root:
+                kotlin_file_objects.add(class_name)
             class_node = next(n for n in nodes if n["id"] == class_nid)
             class_node["metadata"] = sanitize_metadata({
                 **class_node.get("metadata", {}), "type_path": type_path,
@@ -15530,26 +15533,13 @@ def _extract_generic(
                         segments = _kotlin_nav_identifier_segments(first, source)
                         if segments is not None and len(segments) >= 3:
                             kotlin_qualified_prefix = ".".join(segments[:-1])
-                        # #1698: the plain `Receiver.method()` shape (exactly
-                        # two segments) is neither a fully qualified name nor
-                        # eligible for member_receiver (same reasoning as
-                        # above). A capitalized receiver here is an object
-                        # singleton or a class/companion member reference —
-                        # statically unambiguous, no type inference needed —
-                        # captured separately so a dedicated cross-file pass
-                        # can resolve it by declared-type name when the in
-                        # file bare name lookup below finds nothing (the
-                        # cross-file case this issue is about; the same-file
-                        # case already resolves through that lookup and never
-                        # reaches raw_calls at all).
-                        elif (
-                            segments is not None and len(segments) == 2
-                            and segments[0][:1].isupper()
-                        ):
-                            kotlin_object_receiver = segments[0]
                         this_field = False
                         if segments is not None and len(segments) == 2:
-                            kotlin_receiver = segments[0] if not segments[0][:1].isupper() else None
+                            # Resolve a local object through its owner, after checking for a shadowing value.
+                            if segments[0][:1].isupper() and segments[0] not in kotlin_file_objects:
+                                kotlin_object_receiver = segments[0]  # Cross-file object or class (#1698).
+                            else:
+                                kotlin_receiver = segments[0]
                         else:
                             head = next((c for c in first.children if c.is_named), None)
                             kotlin_call_receiver = _kotlin_receiver_call_parts(head, source)
@@ -15561,6 +15551,9 @@ def _extract_generic(
                             kotlin_receiver_type = _kotlin_receiver_type(
                                 node, kotlin_receiver, source, this_field=this_field
                             )
+                            if (kotlin_receiver_type is None and not this_field
+                                    and kotlin_receiver in kotlin_file_objects):
+                                kotlin_receiver_type = kotlin_receiver
             elif config.ts_module == "tree_sitter_scala":
                 # Scala: first child
                 first = node.children[0] if node.children else None
@@ -16358,7 +16351,8 @@ def _extract_generic(
                             owners = kotlin_types_by_label.get(kotlin_receiver_type, [])
                             if len(owners) == 1:
                                 tgt_nid = kotlin_methods_by_owner.get((owners[0], callee_name))
-                        elif kotlin_callable_counts.get(callee_name) == 1:
+                        elif (kotlin_receiver not in kotlin_file_objects
+                              and kotlin_callable_counts.get(callee_name) == 1):
                             # Untyped receiver: the bare name, only when nothing else here shares it.
                             tgt_nid = label_to_nid.get(callee_name)
                 else:
