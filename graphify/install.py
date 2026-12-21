@@ -975,6 +975,68 @@ def _has_heading_before_eof(lines: "list[str]", start: int) -> bool:
     return False
 
 
+_SKILL_REGISTRATION_BODY_PREFIXES = (
+    "- **graphify**",
+    "When the user types `/graphify`",
+)
+
+
+def _skill_registration_template_end(lines: "list[str]", start: int) -> "int | None":
+    """End of the H1 skill registration body, bound by its own known template.
+
+    _skill_registration's body has had exactly these two line prefixes in
+    every release that wrote it (checked v0.6.0, v0.7.19, v0.8.13, v0.9.130):
+    a bullet starting with ``- **graphify**`` and a sentence starting with
+    ``When the user types `/graphify` ``, with no blank line or heading
+    between them. Binding to that exact shape, rather than scanning to the
+    next heading, is the correct bound for a legacy (sentinelless) copy of
+    THIS marker's body specifically (#3803 review, DanielCvz1): a run right
+    after the marker that matches the template, however much of it has been
+    edited since, is graphify's own and nothing else, so the section ends
+    exactly at the template's own length even when a stray heading or blank
+    line in the TRAILING content would otherwise have looked like a plausible
+    boundary.
+
+    Returns ``None``, not an index, when the line directly after the marker
+    does not match either known prefix: the body has drifted too far from
+    the template to bound by it at all (a hand edited line, or a pre
+    template release), and the caller falls back to a narrower general
+    heuristic instead of assuming a template shape that is not there.
+    """
+    j = start + 1
+    while j < len(lines) and lines[j].strip().startswith(_SKILL_REGISTRATION_BODY_PREFIXES):
+        j += 1
+    return j if j > start + 1 else None
+
+
+def _legacy_block_end(lines: "list[str]", start: int) -> int:
+    """End of a top level section written before ``_SECTION_END_MARKER`` existed
+    and whose body does not match the known template (#3803 review, DanielCvz1).
+
+    The H1 registration body has always been a contiguous run of lines right
+    under the marker, with no blank line, heading or HTML comment inside it,
+    in every release that wrote it. A stale or hand edited copy is still that
+    run (#3668), so the run is the section. Whatever follows a blank line, a
+    heading or another tool's HTML comment was never graphify's and is kept
+    (#3791). Blank lines right under the marker are skipped before the run
+    starts, and a fenced block inside the run counts as part of it.
+    """
+    first = start + 1
+    while first < len(lines) and not lines[first].strip():
+        first += 1
+    fence_char: str | None = None
+    for j in range(first, len(lines)):
+        stripped = lines[j].strip()
+        if _FENCE_RE.match(stripped):
+            fence_char = _toggle_fence(stripped, fence_char)
+            continue
+        if fence_char is None and (
+            not stripped or stripped.startswith("<!--") or _ATX_HEADING_RE.match(stripped)
+        ):
+            return j
+    return len(lines)
+
+
 def _replace_or_append_section(
     content: str, marker: str, new_section: str, boundary_prefix: str = "## "
 ) -> str:
@@ -1086,6 +1148,18 @@ def _replace_or_append_section(
         ):
             end = j
             break
+    if _marker_is_top_level and not (
+        end is not None and lines[end - 1].strip() == _SECTION_END_MARKER
+    ):
+        # A legacy (sentinelless) copy of the skill registration marker is
+        # bound by its own known template by default, falling back to the
+        # narrower general heuristic only when the body does not match that
+        # template (#3803 review, DanielCvz1), replacing the old
+        # scan to the next heading, which swallowed any non heading content
+        # sitting between the marker and that heading even when it was never
+        # graphify's own (#3803).
+        template_end = _skill_registration_template_end(lines, start)
+        end = template_end if template_end is not None else _legacy_block_end(lines, start)
     if end is None and not _has_heading_before_eof(lines, start):
         # No end marker, no boundary_prefix heading, and nothing that even
         # looks like a heading anywhere in the trailing content -- safe to
@@ -1180,6 +1254,15 @@ def _remove_marker_section(content: str, marker: str, boundary_prefix: str = "##
             ):
                 end = j
                 break
+        if _marker_is_top_level and not (
+            end is not None and lines[end - 1].strip() == _SECTION_END_MARKER
+        ):
+            # See _replace_or_append_section's matching note: a legacy copy
+            # of the skill registration marker is bound by its own known
+            # template by default, falling back to the narrower general
+            # heuristic otherwise (#3803 review, DanielCvz1).
+            template_end = _skill_registration_template_end(lines, start)
+            end = template_end if template_end is not None else _legacy_block_end(lines, start)
         if end is None and not _has_heading_before_eof(lines, start):
             end = len(lines)
         if end is None:

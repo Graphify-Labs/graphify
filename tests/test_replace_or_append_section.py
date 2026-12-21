@@ -12,8 +12,8 @@ commonly: an H1 `# graphify` marker followed by the user's own H2 heading).
 """
 from __future__ import annotations
 
-from graphify.__main__ import _replace_or_append_section
-from graphify.install import _remove_marker_section
+from graphify.__main__ import _replace_or_append_section, _skill_registration
+from graphify.install import _remove_marker_section, _SKILL_REGISTRATION_MARKER
 
 MARKER = "## graphify"
 NEW = "## graphify\n\nThis project has a knowledge graph at graphify-out/.\n"
@@ -359,3 +359,105 @@ def test_an_indented_sibling_heading_is_still_recognized_as_a_boundary():
     assert "important user content" in after
     assert "NEW content" in after
     assert "registration content" not in after
+
+
+def _legacy_skill_registration(skill_path: str = "old/path/SKILL.md") -> str:
+    return _skill_registration(skill_path)
+
+
+def test_legacy_skill_registration_bound_by_template_keeps_a_following_h2_section():
+    """DanielCvz1's PR 3803 review: a legacy (sentinelless) skill
+    registration followed by the user's own ## section lost nothing before
+    this fix either, but a non heading tail right under the marker did, see
+    the next few tests for those shapes."""
+    before = _legacy_skill_registration() + "\n## My rules\n- keep this\n"
+    after = _replace_or_append_section(
+        before, _SKILL_REGISTRATION_MARKER, _skill_registration(), boundary_prefix="# "
+    )
+    assert "## My rules" in after and "- keep this" in after
+    assert "old/path/SKILL.md" not in after
+    assert after.count(_SKILL_REGISTRATION_MARKER) == 1
+
+
+def test_legacy_skill_registration_bound_by_template_keeps_plain_text_with_no_heading():
+    """DanielCvz1's PR 3803 review, row 4: plain text directly under a
+    legacy registration with no heading anywhere used to be swallowed to
+    EOF, since nothing heading shaped ever told the old scan to stop short
+    of the template's own end."""
+    before = _legacy_skill_registration() + "\nAlways run the tests first.\n"
+    after = _replace_or_append_section(
+        before, _SKILL_REGISTRATION_MARKER, _skill_registration(), boundary_prefix="# "
+    )
+    assert "Always run the tests first." in after
+    assert "old/path/SKILL.md" not in after
+
+
+def test_legacy_skill_registration_bound_by_template_keeps_text_before_a_later_heading():
+    """DanielCvz1's PR 3803 review, row 5: plain text between a legacy
+    registration and the user's own heading used to be swallowed up to that
+    heading, since the old scan treated everything before the first heading
+    shaped line as graphify's own."""
+    before = _legacy_skill_registration() + "\nAlways run the tests first.\n\n## My rules\n- keep this\n"
+    after = _replace_or_append_section(
+        before, _SKILL_REGISTRATION_MARKER, _skill_registration(), boundary_prefix="# "
+    )
+    assert "Always run the tests first." in after
+    assert "## My rules" in after and "- keep this" in after
+    assert "old/path/SKILL.md" not in after
+
+
+def test_legacy_skill_registration_bound_by_template_keeps_another_tools_html_comment():
+    """DanielCvz1's PR 3803 review, row 3: another tool's own HTML comment
+    block sitting directly under a legacy registration, before that tool's
+    own heading, used to be swallowed along with the registration, since
+    neither an HTML comment nor blank line stopped the old scan."""
+    before = (
+        _legacy_skill_registration()
+        + "<!-- BEGIN other-tool -->\n<!-- managed by another tool -->\n\n# Other tool section\ntext\n"
+    )
+    after = _replace_or_append_section(
+        before, _SKILL_REGISTRATION_MARKER, _skill_registration(), boundary_prefix="# "
+    )
+    assert "<!-- BEGIN other-tool -->" in after
+    assert "<!-- managed by another tool -->" in after
+    assert "# Other tool section" in after and "text" in after
+    assert "old/path/SKILL.md" not in after
+
+
+def test_legacy_skill_registration_template_bound_install_is_idempotent():
+    """A template bound legacy registration must settle to a byte stable
+    result after one reinstall, the same guarantee every other install path
+    already carries."""
+    before = _legacy_skill_registration() + "\nAlways run the tests first.\n"
+    once = _replace_or_append_section(
+        before, _SKILL_REGISTRATION_MARKER, _skill_registration(), boundary_prefix="# "
+    )
+    twice = _replace_or_append_section(
+        once, _SKILL_REGISTRATION_MARKER, _skill_registration(), boundary_prefix="# "
+    )
+    assert once == twice
+
+
+def test_legacy_skill_registration_removal_keeps_non_heading_tail_content():
+    """The uninstall side counterpart to the template bound install tests
+    above: removing a legacy registration must not eat plain trailing text
+    that was never part of the template."""
+    before = _legacy_skill_registration() + "\nAlways run the tests first.\n"
+    removed = _remove_marker_section(before, _SKILL_REGISTRATION_MARKER, boundary_prefix="# ")
+    assert removed is not None
+    assert "Always run the tests first." in removed
+    assert "old/path/SKILL.md" not in removed
+
+
+def test_skill_registration_body_that_does_not_match_the_template_still_refreshes():
+    """#3668: a hand edited registration body whose wording no longer
+    matches the current template (so the template bound check does not
+    apply at all) must still be replaced wholesale on reinstall, falling
+    back to the narrower general heuristic rather than being preserved as
+    if it were a stranger's own content."""
+    before = f"{_SKILL_REGISTRATION_MARKER}\nan old, hand edited line that does not match the current registration text\n"
+    after = _replace_or_append_section(
+        before, _SKILL_REGISTRATION_MARKER, _skill_registration(), boundary_prefix="# "
+    )
+    assert "an old, hand edited line" not in after
+    assert "/graphify" in after
