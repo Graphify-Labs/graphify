@@ -11172,7 +11172,16 @@ def _resolve_rust_associated_fn_calls(
         and rc.get("caller_nid")
         and str(rc.get("source_file", "")).endswith(".rs")
     ]
-    if not raw:
+    chain_raw = [
+        rc
+        for result in per_file
+        for rc in result.get("raw_calls", [])
+        if rc.get("rust_chain_factory_callee")
+        and rc.get("callee")
+        and rc.get("caller_nid")
+        and str(rc.get("source_file", "")).endswith(".rs")
+    ]
+    if not raw and not chain_raw:
         return
 
     node_by_id: dict[str, dict] = {n.get("id"): n for n in all_nodes}
@@ -11276,6 +11285,106 @@ def _resolve_rust_associated_fn_calls(
             "context": "call",
             "confidence": "EXTRACTED",
             "confidence_score": 1.0,
+            "source_file": caller_file,
+            "source_location": rc.get("source_location"),
+            "weight": 1.0,
+        })
+
+    if not chain_raw:
+        return
+
+    called_by_caller: dict[str, list[str]] = {}
+    for src, tgt in existing_pairs:
+        called_by_caller.setdefault(src, []).append(tgt)
+
+    def _resolve_scoped_owners(qualifier: str, caller_file: str) -> list[str]:
+        segments = [
+            s.split("<", 1)[0].strip()
+            for s in str(qualifier).split("::")
+        ]
+        segments = [s for s in segments if s]
+        if not segments:
+            return []
+        type_name = segments[-1]
+        if not type_name[:1].isupper() or type_name == "Self":
+            return []
+        crate = _rust_crate_root(caller_file)
+        mod_segments = segments[:-1]
+        decls = crate_decls.get((crate, type_name), [])
+        all_type_nodes = crate_nodes.get((crate, type_name), [])
+        if mod_segments:
+            matching_decls = [
+                nid for nid in decls
+                if _rust_mod_path_matches(mod_segments, nid_to_file.get(nid, ""))
+            ]
+            if len(matching_decls) != 1:
+                return []
+            if len(decls) <= 1:
+                return all_type_nodes
+            decl_file = nid_to_file.get(matching_decls[0], "")
+            return [
+                nid for nid in all_type_nodes
+                if nid_to_file.get(nid, "") == decl_file
+            ]
+        if len(decls) != 1:
+            return []
+        decl_nid = decls[0]
+        decl_file = nid_to_file.get(decl_nid, "")
+        imported = imported_targets_by_file.get(caller_file, set())
+        if decl_file != caller_file and decl_nid not in imported and file_nid_by_path.get(decl_file) not in imported:
+            return []
+        return all_type_nodes
+
+    for rc in chain_raw:
+        caller = rc["caller_nid"]
+        caller_file = str(rc.get("source_file", ""))
+        f_callee = rc["rust_chain_factory_callee"]
+        f_qual = rc.get("rust_chain_factory_qualifier", "")
+        factory_targets: set[str] = set()
+        if f_qual:
+            for nid in _resolve_scoped_owners(f_qual, caller_file):
+                factory_targets |= method_index.get((nid, f_callee), set())
+        else:
+            for tgt in called_by_caller.get(caller, ()):
+                tnode = node_by_id.get(tgt)
+                if tnode is not None and str(tnode.get("label", "")).strip("()") == f_callee:
+                    factory_targets.add(tgt)
+        if len(factory_targets) != 1:
+            continue
+        factory_nid = next(iter(factory_targets))
+        ret_type = node_by_id.get(factory_nid, {}).get("_rust_ret")
+        if not isinstance(ret_type, str) or not ret_type:
+            continue
+        crate = _rust_crate_root(caller_file)
+        decls = crate_decls.get((crate, ret_type), [])
+        all_type_nodes = crate_nodes.get((crate, ret_type), [])
+        if len(decls) == 1:
+            owner_nids = all_type_nodes
+        elif len(decls) > 1:
+            factory_file = nid_to_file.get(factory_nid, "")
+            file_decls = [nid for nid in decls if nid_to_file.get(nid, "") == factory_file]
+            if len(file_decls) != 1:
+                continue
+            owner_nids = [nid for nid in all_type_nodes if nid_to_file.get(nid, "") == factory_file]
+        else:
+            continue
+        callee = rc["callee"]
+        candidates: set[str] = set()
+        for nid in owner_nids:
+            candidates |= method_index.get((nid, callee), set())
+        if len(candidates) != 1:
+            continue
+        target = next(iter(candidates))
+        if target == caller or (caller, target) in existing_pairs:
+            continue
+        existing_pairs.add((caller, target))
+        all_edges.append({
+            "source": caller,
+            "target": target,
+            "relation": "calls",
+            "context": "call",
+            "confidence": "INFERRED",
+            "confidence_score": 0.9,
             "source_file": caller_file,
             "source_location": rc.get("source_location"),
             "weight": 1.0,
