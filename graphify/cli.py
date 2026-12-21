@@ -6088,17 +6088,23 @@ def dispatch_command(cmd: str) -> None:
         if _scan_corpus is not None:
             _scan_corpus.update(_resolution_inputs)
 
-        # #6256: a failed source blocks the resolver-snapshot save below only
-        # when it has saved records (the #5245 set) and is not a data file.
-        # One that never succeeded had no edges for the refresh to leave
-        # stale, and the JS/TS resolver never links to YAML, TOML or JSON. A
+        # #6256: a failed YAML, TOML or JSON file never blocks the
+        # resolver-snapshot save below; the JS/TS resolver never links to
+        # those. Any other failed source blocks it when it has saved records
+        # (the #5245 set) or is a JS/TS-family module (Vue, Svelte and Astro
+        # included), which imports can resolve to even on its first run, so
+        # the retry re-resolves its unchanged importers. Any other source that
+        # never succeeded had no edges for the refresh to leave stale. A
         # source that can never parse (a Helm template, an invalid fixture)
         # would otherwise stop every later save. Failed sources are still
         # cleared from the manifest, so the next run retries them.
+        from graphify.extract import _lang_family
         from graphify.rcfile import effective_suffix as _effective_suffix
+        _protected_failure_set = set(_protected_failures)
         _refresh_blocking_failures = [
-            sf for sf in _protected_failures
+            sf for sf in _failed_ast_sources
             if _effective_suffix(sf).lower() not in _JS_REFRESH_INERT_SUFFIXES
+            and (sf in _protected_failure_set or _lang_family(sf) == "jsts")
         ]
 
         def _save_extract_manifest() -> None:

@@ -54,7 +54,7 @@ def _local_caller_edges(graph, caller="caller.ts"):
         for edge in graph.get("links", graph.get("edges", []))
         if edge.get("source_file") == caller
         and edge["relation"] in {"imports_from", "imports", "calls"}
-        and source_files.get(edge["target"]) in {"alpha.ts", "beta.ts"}
+        and source_files.get(edge["target"]) in {"alpha.ts", "beta.ts", "gamma.ts"}
     }
 
 
@@ -281,3 +281,41 @@ def test_extract_still_retries_refresh_when_a_parsed_script_fails(
     recovered = _run(monkeypatch, root, out, raw=raw)
     assert "resolution inputs changed" in capsys.readouterr().out
     assert ("calls", "beta.ts") in _local_caller_edges(recovered)
+
+
+@pytest.mark.parametrize("raw", [False, True])
+def test_extract_still_retries_refresh_when_a_new_script_fails(
+    tmp_path, monkeypatch, capsys, typescript_project, raw
+):
+    # A JS/TS file that fails on its first run has no saved records, but the
+    # refresh resolved its unchanged importers without it. The previous
+    # resolver snapshot must stay, so the retry refreshes them too. The
+    # snapshot and "resolution inputs changed" checks pin that mechanism;
+    # the final edge check only confirms the recovered graph.
+    root = typescript_project
+    out = tmp_path / "output"
+    _point_to(root, "alpha")
+    _run(monkeypatch, root, out, raw=raw)
+    manifest = out / "graphify-out" / "manifest.json"
+    snapshot = manifest.read_bytes()
+
+    (root / "gamma.ts").write_text(
+        'export function read() { return "gamma"; }\n', encoding="utf-8"
+    )
+    _point_to(root, "gamma")
+    original = extract_mod._DISPATCH[".ts"]
+
+    def flaky_extractor(path):
+        if path.name == "gamma.ts":
+            return {"nodes": [], "edges": [], "error": "transient failure"}
+        return original(path)
+
+    monkeypatch.setitem(extract_mod._DISPATCH, ".ts", flaky_extractor)
+    _run(monkeypatch, root, out, raw=raw, extra=("--allow-partial",))
+    assert manifest.read_bytes() == snapshot
+
+    monkeypatch.setitem(extract_mod._DISPATCH, ".ts", original)
+    capsys.readouterr()
+    recovered = _run(monkeypatch, root, out, raw=raw)
+    assert "resolution inputs changed" in capsys.readouterr().out
+    assert ("calls", "gamma.ts") in _local_caller_edges(recovered)
