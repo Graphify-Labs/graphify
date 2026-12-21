@@ -11347,6 +11347,7 @@ def _extract_generic(
     java_overloads: dict[str, dict[str, dict]] = {}
     # Kotlin class body (with its companion object) -> method collision groups.
     kotlin_member_groups: dict = {}
+    kotlin_anonymous_owners: set[str] = set()
     kotlin_aliases: dict[str, str] = {}
     kotlin_file_objects: set[str] = set()
     kotlin_bases: dict[str, set[str]] = {}
@@ -14381,6 +14382,7 @@ def _extract_generic(
                         )
                         add_node(obj_nid, obj_label, lit_line)
                         add_edge(func_nid, obj_nid, "contains", lit_line)
+                        kotlin_anonymous_owners.add(obj_nid)
                         callable_def_nids.add(obj_nid)
                         callable_class_nids.add(obj_nid)
                         for base, relation in lit_bases:
@@ -16585,6 +16587,12 @@ def _extract_generic(
                         # guard fires when tgt is the caller OR any member of the
                         # caller's own class.
                         _caller_owner = kotlin_method_owner.get(caller_nid)
+                        # The file-wide name lookup cannot prove that a call result is a particular
+                        # anonymous object. Keep the existing same-owner factory check below.
+                        if kotlin_call_receiver is not None and tgt_nid is not None:
+                            target_owner = kotlin_method_owner.get(tgt_nid)
+                            if target_owner in kotlin_anonymous_owners and target_owner != _caller_owner:
+                                tgt_nid = None
                         if kotlin_call_receiver is not None and tgt_nid is not None and (
                             tgt_nid == caller_nid
                             or (_caller_owner is not None
