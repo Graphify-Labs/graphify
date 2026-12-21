@@ -1539,27 +1539,18 @@ def _is_terse_routing_line(line: str) -> bool:
     return line.strip() in _TERSE_ROUTING_BLOCK_LINES
 
 
-def _is_subagent_capability_wording_fix_line(line: str) -> bool:
-    """Whether a line is part of the #2525 subagent-capability rewording.
-
-    Step B3's diagnostics named the literal agent type "general-purpose"
-    rather than the capability that matters (Write and Bash access), so a
-    host whose dispatch policy restricts or refuses that exact type had no
-    escape and every diagnostic pointed back at the one type it could not
-    use. Reworded to name the capability, with general-purpose kept as the
-    default.
-
-    Matches only the two changed lines' old and new forms by a phrase
-    unique to each, not a bare "general-purpose"/"Write and Bash access"
-    substring — a loose substring also matches unrelated, unchanged lines
-    (e.g. the dispatch fragments' own `subagent_type="general-purpose"`
-    worked example), which would silently stop the round-trip check from
-    catching real corruption of those lines.
-    """
+def _is_subagent_capability_wording_fix_removed_line(line: str) -> bool:
+    """Whether a removed line is the pre #2525 general-purpose-only wording."""
     return (
         "Re-run with general-purpose agent." in line
         or 'ensure `subagent_type="general-purpose"` is used' in line
-        or "dispatched without Write and Bash access" in line
+    )
+
+
+def _is_subagent_capability_wording_fix_added_line(line: str) -> bool:
+    """Whether an added line is the post #2525 capability-named wording."""
+    return (
+        "dispatched without Write and Bash access" in line
         or "re-run using a subagent type that has Write and Bash access" in line
     )
 
@@ -1581,7 +1572,6 @@ _SANCTIONED_MONOLITH_DIFFS = (
     _is_manifest_root_fix_line,
     _is_manifest_stamp_fix_line,
     _is_sensitive_reporting_fix_line,
-    _is_subagent_capability_wording_fix_line,
     _is_no_api_key_fix_line,
     _is_shebang_allowlist_fix_line,
     _is_obsidian_usage_comment_line,
@@ -1603,10 +1593,30 @@ _SANCTIONED_MONOLITH_DIFFS = (
     _is_get_section_tool_line,
 )
 
+_SANCTIONED_MONOLITH_REMOVED_ONLY_DIFFS = (
+    _is_subagent_capability_wording_fix_removed_line,
+)
+_SANCTIONED_MONOLITH_ADDED_ONLY_DIFFS = (
+    _is_subagent_capability_wording_fix_added_line,
+)
 
-def _is_sanctioned_monolith_diff(line: str) -> bool:
-    """Whether a single added/removed monolith line is an allowed change."""
-    return not line.strip() or any(pred(line) for pred in _SANCTIONED_MONOLITH_DIFFS)
+
+def _is_sanctioned_monolith_diff(line: str, *, added: bool) -> bool:
+    """Whether a single added/removed monolith line is an allowed change.
+
+    Most predicates in ``_SANCTIONED_MONOLITH_DIFFS`` match an unordered pair
+    (the old removed line and the new added line) because the two never
+    collide and tracking direction would add nothing. A predicate whose old
+    and new forms could otherwise swap sides undetected (#2525) is split into
+    a removed only and an added only variant instead, so a future reversion
+    back to the old wording is still caught rather than silently sanctioned.
+    """
+    if not line.strip() or any(pred(line) for pred in _SANCTIONED_MONOLITH_DIFFS):
+        return True
+    direction_preds = (
+        _SANCTIONED_MONOLITH_ADDED_ONLY_DIFFS if added else _SANCTIONED_MONOLITH_REMOVED_ONLY_DIFFS
+    )
+    return any(pred(line) for pred in direction_preds)
 
 
 def monolith_roundtrip(platform: Platform) -> list[str]:
@@ -1643,8 +1653,14 @@ def monolith_roundtrip(platform: Platform) -> list[str]:
     removed = Counter(original_lines) - Counter(rendered_lines)
 
     problems: list[str] = []
-    for line in list(added.elements()) + list(removed.elements()):
-        if _is_sanctioned_monolith_diff(line):
+    for line in added.elements():
+        if _is_sanctioned_monolith_diff(line, added=True):
+            continue
+        problems.append(
+            f"[{platform.key}] unsanctioned monolith change vs pristine v8: {line!r}"
+        )
+    for line in removed.elements():
+        if _is_sanctioned_monolith_diff(line, added=False):
             continue
         problems.append(
             f"[{platform.key}] unsanctioned monolith change vs pristine v8: {line!r}"
