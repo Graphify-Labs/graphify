@@ -261,3 +261,38 @@ def test_external_callback_preserves_the_first_actual_member_call(tmp_path):
         types.write_text(declaration + "\n", encoding="utf-8")
         graph = extract([caller, types], root=tmp_path, cache_root=tmp_path, parallel=False)
         assert [e["source_location"] for e in graph["edges"] if e["relation"] == "calls"] == [location]
+
+
+def test_callback_tracks_every_input_even_if_the_first_rules_it_out(tmp_path):
+    caller = tmp_path / "Dispatch.kt"
+    caller.write_text("""class Dispatch {
+    fun draw(a: String, b: String) {}
+    fun run(draw: (First, Second) -> Unit) { draw("a", "b") }
+}
+""", encoding="utf-8")
+    types = tmp_path / "Types.kt"
+    types.write_text("class First\nclass Second\n", encoding="utf-8")
+    graph = extract([types, caller], root=tmp_path, cache_root=tmp_path, parallel=False)
+    run = next(n for n in graph["nodes"] if n["label"] == ".run()")
+    assert run["_kotlin_callback_inputs"] == ["First", "Second"]
+    assert [e["source_location"] for e in graph["edges"] if e["relation"] == "calls"] == ["L3"]
+
+
+def test_quoted_class_matches_unquoted_callback_input_when_added(tmp_path):
+    import json
+
+    from graphify.watch import _rebuild_code
+
+    caller = tmp_path / "Dispatch.kt"
+    caller.write_text("""import model.Widget
+class Dispatch {
+    fun draw(text: String) {}
+    fun run(draw: (Widget) -> Unit) { draw("hello") }
+}
+""", encoding="utf-8")
+    types = tmp_path / "Types.kt"
+    assert _rebuild_code(tmp_path, no_cluster=True, acquire_lock=False)
+    types.write_text("package model\nclass `Widget`\n", encoding="utf-8")
+    assert _rebuild_code(tmp_path, changed_paths=[types], no_cluster=True, acquire_lock=False)
+    graph = json.loads((tmp_path / "graphify-out" / "graph.json").read_text(encoding="utf-8"))
+    assert [e["source_location"] for e in graph["links"] if e["relation"] == "calls"] == ["L4"]

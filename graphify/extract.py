@@ -11832,7 +11832,8 @@ def _resolve_kotlin_member_calls(
 
     type_ids = {nid for definitions in types_by_name.values() for nid in definitions}
     callback_imports: dict[tuple[str, str], set[str]] = {
-        (rc["source_file"], name): set() for rc in raw for name in rc.get("kotlin_callback_inputs", ())
+        (rc["source_file"], name.replace("`", "")): set()
+        for rc in raw for name in rc.get("kotlin_callback_inputs", ())
     }
     imported_types: dict[str, dict[str, set[str]]] = {}
     for edge in all_edges:
@@ -11844,31 +11845,39 @@ def _resolve_kotlin_member_calls(
         fqn = (edge.get("metadata") or {}).get("target_fqn")
         if isinstance(fqn, str) and fqn and not fqn.endswith(".*"):
             local_name = (edge.get("metadata") or {}).get("alias") or fqn.rsplit(".", 1)[-1]
-            if (source_file, local_name) in callback_imports:
-                callback_imports[source_file, local_name].add(fqn)
+            key = (source_file, local_name.strip("`"))
+            if key in callback_imports:
+                callback_imports[key].add(fqn.replace("`", ""))
             imported_types.setdefault(source_file, {}).setdefault(
                 local_name, set(),
             ).add(edge["target"])
 
-    def incompatible_class(name: str, caller: str, source_file: str) -> bool:
-        package = (node_by_id[caller].get("metadata") or {}).get("namespace", "")
-        imports = callback_imports.get((source_file, name))
-        if imports:
-            if len(imports) != 1:
-                return False
-            name = next(iter(imports))
-        elif package and "." not in name:
-            name = f"{package}.{name}"
-        package, _, label = name.rpartition(".")
-        # Either outcome can change when a class becomes an alias or vice versa.
-        watched = node_by_id[caller].setdefault("_kotlin_callback_inputs", [])
-        if label not in watched:
-            watched.append(label)
+    def callback_classes(rc: dict, caller: dict) -> list[tuple[str, str]]:
+        # Record every potential dependency before testing applicability. Even
+        # the first class that rules out a callback can later become an alias.
+        package = ((caller.get("metadata") or {}).get("namespace") or "").replace("`", "")
+        watched = caller.setdefault("_kotlin_callback_inputs", [])
+        classes = []
+        for raw_name in rc["kotlin_callback_inputs"]:
+            name = raw_name.replace("`", "")
+            imports = callback_imports[rc["source_file"], name]
+            if len(imports) > 1:
+                continue
+            if imports:
+                name = next(iter(imports))
+            namespace, dot, label = name.rpartition(".")
+            if label not in watched:
+                watched.append(label)
+            classes.append((namespace if dot or imports else package, label))
+        return classes
+
+    def unique_class(package: str, label: str) -> bool:
         matches = []
-        for nid in types_by_name.get(label, []):
-            md = node_by_id[nid].get("metadata") or {}
-            if md.get("namespace", "") == package and md.get("type_path") == label:
-                matches.append(nid)
+        for spelling in (label, f"`{label}`"):
+            for nid in types_by_name.get(spelling, []):
+                md = node_by_id[nid].get("metadata") or {}
+                if md.get("type_path") == spelling and (md.get("namespace") or "").replace("`", "") == package:
+                    matches.append(nid)
         return len(matches) == 1 and bool(node_by_id[matches[0]].get("_kotlin_class"))
 
     existing_pairs = {(e.get("source"), e.get("target")) for e in all_edges}
@@ -11877,7 +11886,10 @@ def _resolve_kotlin_member_calls(
         caller = rc["caller_nid"]
         if inputs := rc.get("kotlin_callback_inputs"):
             owner = callback_owners.get(caller)
-            if not owner or not any(incompatible_class(name, caller, rc["source_file"]) for name in inputs):
+            if not owner:
+                continue
+            classes = callback_classes(rc, node_by_id[caller])
+            if not any(unique_class(package, label) for package, label in classes):
                 continue
             type_nids = [owner]
         else:

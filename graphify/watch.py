@@ -1106,14 +1106,15 @@ def _kotlin_callback_partners(
         return []
     watched = {name for n in callers for name in n["_kotlin_callback_inputs"]}
     touched.update(key for p in changed if (key := identity(str(p))))
-    names = {n["label"] for n in nodes if n.get("_callable_class") and n.get("label") in watched
-             and identity(str(n.get("source_file") or "")) in touched}
+    names = {n["label"].strip("`") for n in nodes if n.get("_callable_class") and n.get("label")
+             and n["label"].strip("`") in watched and identity(str(n.get("source_file") or "")) in touched}
     # Kotlin declarations need not match filenames. A token match only widens
     # re-extraction; the resolver still requires a unique class in scope.
     for path in changed:
         try:
             text = path.read_text(encoding="utf-8", errors="replace")
-            names.update(watched.intersection(re.findall(r"`[^`\n]+`|\w+", text)))
+            tokens = re.findall(r"`[^`\n]+`|\w+", text)
+            names.update(watched.intersection(t.strip("`") for t in tokens))
         except OSError:
             continue
     affected = {identity(n["source_file"]) for n in callers if not names.isdisjoint(n["_kotlin_callback_inputs"])}
