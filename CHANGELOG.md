@@ -2,6 +2,34 @@
 
 Full release notes with details on each version: [GitHub Releases](https://github.com/Graphify-Labs/graphify/releases)
 
+## 0.9.132 (2026-12-20)
+
+A large resolver-accuracy release across Go, Kotlin, PHP, Python, TypeScript/JavaScript, Rust and Markdown, plus terse/query/analyze refinements. The Go, Kotlin, PHP, Python and Markdown extractor changes alter extraction output, so the AST cache schema bumps (68 to 70) and those inputs re-extract on the first build after upgrading; the TS/JS fixes, the Rust and incremental fixes, and the query/analyze/HTML changes need no rebuild.
+
+### Go
+- **go** method calls resolve on composite-literal receivers (`Greeter{}.Greet()`, `(&Greeter{}).M()`, cross-package) (#6194, thanks @Gaurav-meena95) and on factory-typed or chained receivers (`x := pkg.NewFoo(); x.M()`, `pkg.NewBase().Ping()`) via the factory's return type (#6058, thanks @Gaurav-meena95); a method value stored in a composite literal, map, struct or select receive is traced as an indirect call (#6121, thanks @githubber-me); `Service` and `service` stay distinct types in the package fold (#6165, thanks @ayushcodes10); cross-file associated function calls resolve in Rust too (#6195, thanks @Gaurav-meena95). A Go file's same-package referrers re-extract when a declaration they use appears or goes (#6123, thanks @0xkaushik-ai).
+
+### Kotlin
+- **kotlin** each overload in a class gets its own node so delegating overloads and self-recursion no longer collapse (#6118, thanks @lumpen-mya); a file using an explicit backing field (`field =`) is recovered (#6181, thanks @kayb28); local-function calls are attributed to the enclosing function (#6186, thanks @kayb28); a typealias emits a reference edge to its target type (#6221, thanks @samonide); and method calls on enum constants resolve (#6188, thanks @Gaurav-meena95).
+
+### PHP
+- **php** `self::`/`static::`/`parent::`/`$this` resolve to the enclosing method's class inside closures (#6084, thanks @FazeelUsmani); and a nullsafe `$obj?->method()` resolves while a typed receiver binds by scope, so it no longer over-binds to an unrelated same-named method or emits a false self-loop (#6125, thanks @FazeelUsmani).
+
+### Python
+- **python** a name bound by `with`/`except`/`match` or a function-local import no longer fabricates a false indirect call to a same-named module function (#6166, thanks @koustavx08); `pkg.mod.f()` resolves after a plain `import pkg.mod` (#6168, thanks @koustavx08); every module-level rebinding of a re-exported name is counted (#6079, thanks @FazeelUsmani); and unchanged importer files refresh when a package's exports change (#6119, thanks @githubber-me).
+
+### TypeScript / JavaScript
+- **ts/js** `super.method()` (#6055), inherited `this.method()` (#6056), and chained `new Class().method()` (#6057) calls resolve across the base chain. Thanks @Gaurav-meena95.
+
+### Markdown & docs
+- **markdown** a `#` heading inside an HTML comment is no longer treated as a heading (#6167, thanks @koustavx08), and an author-declared `name:: [[Target]]` wikilink predicate is retained on the reference edge (#6072, thanks @azizur100389).
+- **html** community labels can be grouped by their first word in the exported dashboard (#6073, thanks @azizur100389).
+
+### Terse / query / analyze
+- **terse** `tests` counts calls to a type's members (#6183), and a partial-extraction record is persisted on the file node and surfaced in `def`/`outline` (#6182). Thanks @kayb28.
+- **query** compound identifiers named in words are seeded for better recall (#6185, thanks @kayb28).
+- **analyze** `god_nodes` excludes document/paper/image nodes (#6184, thanks @kayb28).
+
 ## 0.9.131 (2026-12-18)
 
 A security-and-robustness pass plus compiled-language resolver accuracy. The Objective-C, Kotlin, Java and C++ extractor changes alter extraction output, so the AST cache schema bumps (67 to 68) and those inputs re-extract on the first build after upgrading; everything else (the security, validation, cluster, serve, wiki and build fixes, and the Java enum / C# / Arduino changes) needs no rebuild.

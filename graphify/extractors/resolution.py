@@ -1668,7 +1668,11 @@ def _apply_symbol_resolution_facts(
         for edge in edges
     }
 
-    def add_edge(source: str, target: str, relation: str, context: str, line: int, source_path: Path, target_file: str | None = None, local_alias: str | None = None, type_only: bool = False, python_reexport_name: str | None = None) -> None:
+    def add_edge(
+        source: str, target: str, relation: str, context: str, line: int, source_path: Path,
+        target_file: str | None = None, local_alias: str | None = None, type_only: bool = False,
+        python_reexport_name: str | None = None, deferred: bool = False,
+    ) -> None:
         key = (source, target, relation, context or "", js_source_path(str(source_path)))
         if key in existing_edges:
             # One edge per symbol, but `from .core import helper` and `from .core
@@ -1707,6 +1711,8 @@ def _apply_symbol_resolution_facts(
         # Erased at compile time (#3123): Import Cycles skips these edges.
         if type_only:
             edge["type_only"] = True
+        if deferred:
+            edge["deferred"] = True
         existing_edges[key] = edge
         edges.append(edge)
 
@@ -1989,6 +1995,7 @@ def _apply_symbol_resolution_facts(
                     edge["target_file"] = str(path_by_resolved.get(origin[0], origin[0]))
             break
 
+    unresolved_package_imports: list[tuple[str, Path, Path, int]] = []
     for import_fact in facts.imports:
         source_id = source_file_id.get(_resolve_cached(import_fact.file_path))
         if source_id is None:
@@ -1999,6 +2006,15 @@ def _apply_symbol_resolution_facts(
         )
         target_id = symbol_nodes.get((origin_path, origin_symbol))
         if target_id is None:
+            # A local `from pkg import f` has no module-level import edge. If
+            # f is unresolved (e.g. a wildcard re-export), keep the dependency
+            # on the indexed package so a later explicit export refreshes it.
+            if import_fact.scope_id is not None and import_fact.target_path.name == "__init__.py":
+                package = _resolve_cached(import_fact.target_path)
+                if package != _resolve_cached(import_fact.file_path):
+                    unresolved_package_imports.append(
+                        (import_fact.scope_id, package, import_fact.file_path, import_fact.line)
+                    )
             continue
         add_edge(
             source_id,
@@ -2292,6 +2308,25 @@ def _apply_symbol_resolution_facts(
         if not enclosing:
             return source_id
         return str(max(enclosing, key=_start)["id"])
+
+    if unresolved_package_imports:
+        from graphify.build import _is_file_node_label
+
+        # A stored initializer can have a directory-qualified label (#2032).
+        # Require an indexed file at the exact path, including on a warm run.
+        package_ids: dict[Path, set[str]] = {p: set() for _, p, _, _ in unresolved_package_imports}
+        for (path, label), nid in symbol_nodes.items():
+            if path in package_ids and _is_file_node_label(label, str(path)):
+                package_ids[path].add(nid)
+        for scope_id, package, source_path, line in unresolved_package_imports:
+            caller = _collision_aware(scope_id, _resolve_cached(source_path), line)
+            if caller in owned and len(package_ids[package]) == 1:
+                # Keep the dependency local to this function. Deferred imports
+                # don't establish a module-load cycle or bind a sibling's call.
+                add_edge(
+                    caller, next(iter(package_ids[package])), "imports_from", "import", line, source_path,
+                    target_file=str(path_by_resolved.get(package, package)), deferred=True,
+                )
 
     for use_fact in facts.uses:
         file_path = _resolve_cached(use_fact.file_path)
@@ -4005,76 +4040,200 @@ def _python_under_type_checking(node, source: bytes) -> bool:
     """True when ``node`` sits in the body of an ``if TYPE_CHECKING:`` block.
 
     Matches ``TYPE_CHECKING`` and ``<module>.TYPE_CHECKING`` (``typing.``,
-    ``t.``, ``typing_extensions.``). Only the guarded body counts: the
-    ``else:`` branch of the same ``if`` runs at import time, and so does the
-    body of ``if not TYPE_CHECKING:``.
+    ``t.``, ``typing_extensions.``), also as one operand of ``and``
+    (``if TYPE_CHECKING and DEBUG:``). Only the guarded body counts: the
+    ``else:`` branch of the same ``if`` runs at import time, and so do the
+    bodies of ``if not TYPE_CHECKING:`` and ``if TYPE_CHECKING or DEBUG:``.
     """
     child, parent = node, node.parent
     while parent is not None:
         if (
             parent.type in ("if_statement", "elif_clause")
             and parent.child_by_field_name("consequence") == child
+            and _python_condition_needs_type_checking(parent.child_by_field_name("condition"), source)
         ):
-            cond = parent.child_by_field_name("condition")
-            if cond is not None and cond.type == "attribute":
-                cond = cond.child_by_field_name("attribute")
-            if (
-                cond is not None
-                and cond.type == "identifier"
-                and _read_text(cond, source) == "TYPE_CHECKING"
-            ):
-                return True
+            return True
         child, parent = parent, parent.parent
     return False
 
 
+def _python_condition_needs_type_checking(cond, source: bytes) -> bool:
+    """True when condition ``cond`` can hold only while ``TYPE_CHECKING`` is true."""
+    while cond is not None and cond.type == "parenthesized_expression" and cond.named_child_count == 1:
+        cond = cond.named_children[0]
+    if cond is None:
+        return False
+    if cond.type == "attribute":
+        cond = cond.child_by_field_name("attribute")
+        return cond is not None and _read_text(cond, source) == "TYPE_CHECKING"
+    if cond.type == "identifier":
+        return _read_text(cond, source) == "TYPE_CHECKING"
+    if cond.type == "boolean_operator":
+        operator = cond.child_by_field_name("operator")
+        return operator is not None and operator.type == "and" and any(
+            _python_condition_needs_type_checking(cond.child_by_field_name(side), source)
+            for side in ("left", "right")
+        )
+    return False
+
+
+_PYTHON_TARGET_GROUPS = frozenset({
+    "pattern_list", "tuple_pattern", "list_pattern", "list_splat_pattern",
+    "tuple", "list", "expression_list", "parenthesized_expression", "list_splat",
+    "as_pattern_target",
+})
+
+
+def _python_target_names(target, source: bytes) -> list[str]:
+    """The plain names an assignment-like target binds: ``a`` and ``b`` in
+    ``a, (b, x.y) = ...``. An attribute or subscript target binds none."""
+    names: list[str] = []
+    pending = [target]
+    while pending:
+        node = pending.pop()
+        if node is None:
+            continue
+        if node.type == "identifier":
+            names.append(_read_text(node, source))
+        elif node.type in _PYTHON_TARGET_GROUPS:
+            pending.extend(node.named_children)
+    return names
+
+
 def _python_module_bindings(root_node, source: bytes) -> dict[str, list]:
-    """Module-level ``def``/``class``/assignment nodes by the name they bind, those in
-    ``if``/``try`` blocks included. A bare annotation (``x: int``) binds nothing."""
+    """Module-level statements by each name they bind, those in ``if``/``try``/``for``/
+    ``with`` blocks included: ``def``, ``class``, imports, assignments (``=``, ``+=``,
+    ``:=``), ``for`` and ``with``/``except`` targets, ``match`` captures, ``del`` and
+    ``type`` aliases. A bare annotation (``x: int``) binds nothing."""
     found: dict[str, list] = {}
+
+    def bind(names, node) -> None:
+        for name in names:
+            found.setdefault(name, []).append(node)
+
     stack = [root_node]
     while stack:
         node = stack.pop()
-        if node.type in ("function_definition", "class_definition"):
+        kind = node.type
+        if kind in ("function_definition", "class_definition"):
             name_node = node.child_by_field_name("name")
             if name_node is not None:
-                found.setdefault(_read_text(name_node, source), []).append(node)
+                bind([_read_text(name_node, source)], node)
             continue
-        if node.type == "assignment" and node.child_by_field_name("right") is not None:
+        if kind == "lambda":
+            continue  # its own scope, even for `:=`
+        if kind == "assignment":
+            if node.child_by_field_name("right") is not None:
+                bind(_python_target_names(node.child_by_field_name("left"), source), node)
+        elif kind in ("augmented_assignment", "for_statement", "type_alias_statement"):
             left = node.child_by_field_name("left")
-            targets = [left] if left is not None else []
-            while targets:
-                target = targets.pop()
-                if target.type == "identifier":
-                    found.setdefault(_read_text(target, source), []).append(node)
-                elif target.type in ("pattern_list", "tuple_pattern", "list_pattern"):
-                    targets.extend(target.children)
+            if left is not None and left.type == "type":  # `type helper = ...`
+                left = left.named_children[0] if left.named_child_count else None
+            if left is not None and left.type == "generic_type":  # `type Pair[T] = ...`
+                left = left.named_children[0] if left.named_child_count else None
+            bind(_python_target_names(left, source), node)
+        elif kind == "named_expression":
+            bind(_python_target_names(node.child_by_field_name("name"), source), node)
+        elif kind == "as_pattern_target":
+            bind(_python_target_names(node, source), node)
+        elif kind == "delete_statement":
+            bind([n for c in node.named_children for n in _python_target_names(c, source)], node)
+        elif kind == "import_statement":
+            for imported in node.children_by_field_name("name"):
+                alias = imported.child_by_field_name("alias")
+                if alias is not None:
+                    bind([_read_text(alias, source)], node)
+                elif imported.named_child_count:  # `import a.b` binds `a`
+                    bind([_read_text(imported.named_children[0], source)], node)
+        elif kind == "import_from_statement":
+            bind([local for _, local in _python_imported_names(node, source)], node)
+        elif kind == "case_clause":
+            bind(_python_match_captures(node, source), node)
         stack.extend(node.children)
     return found
+
+
+def _python_match_captures(case_clause, source: bytes) -> list[str]:
+    """The names a ``case`` pattern binds: ``helper`` in ``case helper:``,
+    ``case [helper, *rest]:``, ``case {"k": helper}:``, ``case Point(x=helper):``
+    and ``case ... as helper:``. A dotted value pattern (``Color.RED``), a class
+    name and the wildcard ``_`` bind nothing."""
+    names: list[str] = []
+    pending = [c for c in case_clause.named_children if c.type == "case_pattern"]
+    while pending:
+        node = pending.pop()
+        if node.type == "dotted_name":
+            if node.named_child_count == 1:
+                names.append(_read_text(node, source))
+            continue
+        if node.type in ("splat_pattern", "as_pattern"):
+            names.extend(_read_text(c, source) for c in node.named_children if c.type == "identifier")
+        children = node.named_children
+        if node.type == "class_pattern" and children and children[0].type == "dotted_name":
+            children = children[1:]  # the class being matched, not a capture
+        pending.extend(children)
+    return [name for name in names if name != "_"]
+
+
+def _python_branches(node) -> dict[int, int]:
+    """The branch ``node`` sits in, for each ``if`` or ``match`` around it: the
+    statement's id -> the id of its ``if``/``elif``/``else`` or ``case`` block."""
+    branches: dict[int, int] = {}
+    while node is not None:
+        parent = node.parent
+        if node.type == "block" and parent is not None:
+            if parent.type == "if_statement":
+                branches[parent.id] = node.id
+            elif parent.type in ("elif_clause", "else_clause") and (
+                    parent.parent is not None and parent.parent.type == "if_statement"):
+                branches[parent.parent.id] = node.id
+            elif parent.type == "case_clause" and parent.parent is not None:
+                branches[parent.parent.id] = node.id  # keyed by the `match` body
+        node = parent
+    return branches
 
 
 def _python_import_stays_bound(node, name: str, source: bytes, bindings: dict[str, list]) -> bool:
     """True when import ``node`` is what leaves ``name`` bound once the module has run.
 
     Not for an import local to a function or class, nor one under ``TYPE_CHECKING``,
-    which never runs. A later definition or assignment rebinds the name, except in an
-    ``except`` clause of the import's own ``try``: that is the fallback for when the
-    import fails.
+    which never runs. Any later binding of the name at module level (see
+    ``_python_module_bindings``) rebinds it, except one under ``TYPE_CHECKING``, one
+    in an ``except`` clause of the import's own ``try`` (that is the fallback for when
+    the import fails, and so is an import in that ``except`` clause), and an import in
+    another branch of the same ``if`` or ``match``: only one of the two runs, so both
+    stay candidates.
     """
     if _python_under_type_checking(node, source):
         return False
     fallbacks: list[tuple[int, int]] = []
-    scope = node.parent
+    scope, child = node.parent, node
     while scope is not None:
         if scope.type in ("function_definition", "class_definition"):
             return False
         if scope.type == "try_statement":
             fallbacks.extend((c.start_byte, c.end_byte) for c in scope.children
                              if c.type in ("except_clause", "except_group_clause"))
-        scope = scope.parent
+            body = scope.child_by_field_name("body")
+            if child.type in ("except_clause", "except_group_clause") and body is not None and any(
+                body.start_byte <= binding.start_byte < body.end_byte
+                for binding in bindings.get(name, ())
+            ):
+                return False  # the fallback for an import in the `try` body, which runs first
+        scope, child = scope.parent, scope
+    branches = _python_branches(node)
+
+    def other_branch(binding) -> bool:
+        if binding.type not in ("import_statement", "import_from_statement"):
+            return False
+        return any(branches.get(statement, block) != block
+                   for statement, block in _python_branches(binding).items())
+
     return not any(
         binding.start_byte > node.start_byte
         and not any(start <= binding.start_byte < end for start, end in fallbacks)
+        and not _python_under_type_checking(binding, source)
+        and not other_branch(binding)
         for binding in bindings.get(name, ())
     )
 
@@ -4474,6 +4633,41 @@ def _collect_js_reexport_context(
         facts.js_module_function_lines.update(exports.js_module_function_lines)
 
 
+def _package_export_context(
+    paths: list[Path], root: Path, nodes: list[dict], facts: _SymbolResolutionFacts,
+    ambiguous_python_modules: set[str] | None,
+) -> None:
+    """Preserve package bindings when an initializer or its client is refreshed.
+
+    An edited initializer can switch to an unchanged package, and its clients
+    can import from several packages. Read just their reachable export bindings.
+    The unchanged initializers retain ownership of their nodes and edges.
+    """
+    pending = [f.target_path for f in facts.imports if f.target_path.name == "__init__.py"]
+    if not pending:
+        return
+    root = _resolve_cached(root)
+    live: set[Path] = set()
+    sources = {s for node in nodes if isinstance(s := node.get("source_file"), str)}
+    for source in sources:
+        if Path(source).name != "__init__.py":
+            continue
+        path = _resolve_cached(root / source)
+        if path.is_relative_to(root):
+            live.add(path)
+    live.difference_update(_resolve_cached(p) for p in paths)
+    while pending:
+        path = _resolve_cached(pending.pop())
+        if path not in live:
+            continue
+        live.remove(path)
+        # The Python collector emits named bindings only. A wildcard alone
+        # supplies no known symbol to follow, just as in a clean extraction.
+        context, _, _ = _collect_python_facts_for_path(path, root, ambiguous_python_modules or set())
+        facts.exports.extend(context.exports)
+        pending.extend(e.target_path for e in context.exports if e.target_path is not None)
+
+
 def _augment_symbol_resolution_edges(
     paths: list[Path],
     nodes: list[dict],
@@ -4496,6 +4690,7 @@ def _augment_symbol_resolution_edges(
         raw_calls=raw_calls,
     )
     if resolution_context_nodes:
+        _package_export_context(paths, root, resolution_context_nodes, facts, ambiguous_python_modules)
         _apply_symbol_resolution_facts(
             paths, nodes, edges, root, facts,
             resolution_context_nodes=resolution_context_nodes,
@@ -5388,26 +5583,36 @@ def _merge_go_package_types(
         by_dir: dict[Path, list[dict]] = {}
         for n in group:
             by_dir.setdefault(Path(str(n.get("source_file", ""))).parent, []).append(n)
-        for members in by_dir.values():
-            if len(members) < 2:
-                continue
-            files = [Path(str(n.get("source_file", ""))) for n in members]
-            if any(f.name.endswith("_test.go") for f in files):
-                clauses = {_go_package_clause(f) for f in files}
-                if len(clauses) != 1 or None in clauses:
+        for dir_members in by_dir.values():
+            # Go identifiers are case sensitive, so an exported `Service` and an
+            # unexported `service` share this id only because ids fold case; split
+            # the directory group back apart by the exact label before folding, or an
+            # interface and its own implementing struct merge into one node and lose
+            # every edge the other side of that pair carried (#6150).
+            by_label: dict[str, list[dict]] = {}
+            for n in dir_members:
+                by_label.setdefault(str(n.get("label", "")), []).append(n)
+            for members in by_label.values():
+                if len(members) < 2:
                     continue
-            # A type whose declaring file is outside the corpus leaves the whole group
-            # method-only; one node is still the answer, so fold on the lowest path.
-            declared = declaring_files.get(nid, set())
-            candidates = [n for n in members
-                          if str(n.get("source_file", "")) in declared] or members
-            keeper = min(candidates, key=lambda n: (str(n.get("source_file", "")),
-                                                    str(n.get("source_location", ""))))
-            folded = keeper.setdefault("_go_folded_files", [])
-            for node in members:
-                if node is not keeper:
-                    drop_objs.add(id(node))
-                    folded.append(str(node.get("source_file", "")))
+                files = [Path(str(n.get("source_file", ""))) for n in members]
+                if any(f.name.endswith("_test.go") for f in files):
+                    clauses = {_go_package_clause(f) for f in files}
+                    if len(clauses) != 1 or None in clauses:
+                        continue
+                # A type whose declaring file is outside the corpus leaves the whole
+                # group method-only; one node is still the answer, so fold on the
+                # lowest path.
+                declared = declaring_files.get(nid, set())
+                candidates = [n for n in members
+                              if str(n.get("source_file", "")) in declared] or members
+                keeper = min(candidates, key=lambda n: (str(n.get("source_file", "")),
+                                                        str(n.get("source_location", ""))))
+                folded = keeper.setdefault("_go_folded_files", [])
+                for node in members:
+                    if node is not keeper:
+                        drop_objs.add(id(node))
+                        folded.append(str(node.get("source_file", "")))
 
     if drop_objs:
         all_nodes[:] = [n for n in all_nodes if id(n) not in drop_objs]

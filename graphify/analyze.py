@@ -158,6 +158,12 @@ def god_nodes(G: nx.Graph, top_n: int = 10,
             continue
         if _is_file_node(G, node_id) or _is_concept_node(G, node_id) or _is_json_key_node(G, node_id):
             continue
+        # Prose and media nodes are not code abstractions: a Markdown
+        # heading with many backlinks (a changelog's title node) otherwise
+        # outranks the domain model in an architecture ranking. Same
+        # file_type exclusion the rest of this module applies.
+        if G.nodes[node_id].get("file_type") in ("document", "paper", "image"):
+            continue
         if G.nodes[node_id].get("label", "") in _BUILTIN_NOISE_LABELS:
             continue
         result.append({
