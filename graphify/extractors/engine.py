@@ -9751,7 +9751,9 @@ def _kotlin_alias_target(name: str, aliases: dict[str, str]) -> str | None:
     return name
 
 
-def _kotlin_callback_call(call, name: str, source: bytes, local_types: set[str], aliases: dict[str, str]) -> bool:
+def _kotlin_callback_call(
+    call, name: str, source: bytes, local_types: dict[str, bool], aliases: dict[str, str],
+) -> bool:
     """A matching function parameter can shadow a method. Leave receiver function types alone."""
     fn = _kotlin_callback_type(call, name, source)
     if fn is None or any(c.type == "." for c in fn.children):
@@ -9775,7 +9777,17 @@ def _kotlin_callback_call(call, name: str, source: bytes, local_types: set[str],
         short = name.removeprefix("kotlin.")
         return short if short in _KOTLIN_LITERAL_TYPES else name
 
-    for (keyword, expr), slot in zip(args, inputs):
+    def is_lambda(expr) -> bool:
+        # Unwrap labels and parentheses, but not a call that invokes the lambda.
+        while expr is not None and expr.type in (
+            "parenthesized_expression", "labeled_expression", "annotated_expression",
+        ):
+            expr = next((c for c in reversed(expr.named_children) if not c.is_extra), None)
+        return expr is not None and expr.type == "lambda_literal"
+
+    for index, slot in enumerate(inputs):
+        # A trailing lambda occupies a slot after the parenthesized arguments.
+        keyword, expr = args[index] if index < len(args) else (None, None)
         # Function values take positional arguments. A different signature can
         # still select a real method, even when the names match.
         if keyword or expr == "*":
@@ -9784,7 +9796,12 @@ def _kotlin_callback_call(call, name: str, source: bytes, local_types: set[str],
                     else _kotlin_type_name(slot, source))
         expected = input_type(expected, fn)
         # External types may accept the argument, e.g. CharSequence accepts a string.
-        if expected not in _KOTLIN_LITERAL_TYPES and expected not in local_types:
+        if not expected or (expected not in _KOTLIN_LITERAL_TYPES and expected not in local_types):
+            continue
+        if index >= len(args) or is_lambda(expr):
+            # A Kotlin fun interface can accept a lambda through SAM conversion.
+            if not local_types.get(expected, False):
+                return False
             continue
         literal = _kotlin_literal_type(expr, source)
         if literal and expected not in _KOTLIN_LITERAL_FITS[literal]:
@@ -11327,7 +11344,8 @@ def _extract_generic(
     kotlin_overloads: dict[str, dict[str, dict]] = {}
     # Kotlin method nid -> parameter names, types and which ones lack a default.
     kotlin_params: dict[str, tuple[list[str], list[str], list[bool]]] = {}
-    kotlin_local_types: set[str] = set()
+    # Top-level type name -> whether it is a Kotlin fun interface.
+    kotlin_local_types: dict[str, bool] = {}
     # Swift type (class body and same-file extensions) -> method collision groups.
     swift_member_groups: dict = {}
     # C++ class body -> member-function collision groups, filled lazily.
@@ -12045,7 +12063,7 @@ def _extract_generic(
             # Kotlin-specific: delegation_specifiers → inherits (constructor_invocation) / implements (user_type)
             if config.ts_module == "tree_sitter_kotlin":
                 if node.parent == root and t in ("class_declaration", "object_declaration"):
-                    kotlin_local_types.add(class_name)
+                    kotlin_local_types[class_name] = any(c.type == "fun" for c in node.children)
                 if any(c.type == "class" for c in node.children):
                     class_node["_kotlin_class"] = True
                 if t == "type_alias" and node.parent == root:

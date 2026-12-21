@@ -112,3 +112,51 @@ class Dispatch {
 }
 """)
     assert calls == set()
+
+
+def test_lambda_argument_keeps_a_member_when_the_callback_requires_a_value(tmp_path):
+    calls = _calls(tmp_path, """typealias Count = Int
+class Widget
+class Dispatch {
+    fun render(block: () -> Unit) {}
+    fun trailing(render: (Int) -> Int) { render { } }
+    fun inside(render: (Int) -> Int) { render({ }) }
+    fun alias(render: (Count) -> Int) { render { } }
+    fun custom(render: (Widget) -> Int) { render({ }) }
+    fun wrapped(render: (Int) -> Int) { render((work@{ })) }
+}
+""")
+    assert calls == {
+        (".trailing()", ".render()", "L5"), (".inside()", ".render()", "L6"),
+        (".alias()", ".render()", "L7"), (".custom()", ".render()", "L8"),
+        (".wrapped()", ".render()", "L9"),
+    }
+
+
+def test_trailing_lambda_matches_the_last_input_and_keeps_nested_calls(tmp_path):
+    calls = _calls(tmp_path, """class Dispatch {
+    fun render(n: Int, block: () -> Unit) {}
+    fun trace() {}
+    fun member(render: (Int, String) -> Unit) { render(1) { trace() } }
+    fun callback(render: (Int, () -> Unit) -> Unit) { render(1) { trace() } }
+}
+""")
+    assert calls == {
+        (".member()", ".render()", "L4"), (".member()", ".trace()", "L4"), (".callback()", ".trace()", "L5"),
+    }
+
+
+def test_compatible_lambdas_do_not_call_the_member(tmp_path):
+    calls = _calls(tmp_path, """fun interface Action {
+    fun run()
+}
+class Dispatch {
+    fun render(block: () -> Unit) {}
+    fun trailing(render: (() -> Unit) -> Unit) { render { } }
+    fun inside(render: (() -> Unit) -> Unit) { render({ }) }
+    fun sam(render: (Action) -> Unit) { render { } }
+    fun broad(render: (Any) -> Unit) { render({ }) }
+    fun invoked(render: (Int) -> Unit) { render({ 1 }()) }
+}
+""")
+    assert calls == set()
