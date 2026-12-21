@@ -8572,7 +8572,7 @@ def _resolve_csharp_member_calls(
 
     # Field/property declared types per class, for `x.F.M()` (#4246).
     class_fields = _bind_member_field_tables(per_file, all_nodes, lang="csharp")
-    # Calls in a constructor body are attributed to the type itself (#4246).
+    # Calls in a field or property initializer are attributed to the type itself.
     type_nids = {nid for nids in type_def_nids.values() for nid in nids}
 
     def _field_type_nid(type_nid: str, field: str) -> str | None:
@@ -15823,6 +15823,11 @@ def extract(
                 own_type_matches = [
                     c for c in candidates if _csharp_method_owner.get(c) == caller_owner
                 ]
+            elif any(_csharp_method_owner.get(c) == rc.get("caller_nid") for c in candidates):
+                # The type itself calls (a field or property initializer) and
+                # one of its halves declares the method: that `method` edge
+                # already links the two, and no other type's method is meant.
+                continue
 
         if len(candidates) == 1:
             tgt = candidates[0]

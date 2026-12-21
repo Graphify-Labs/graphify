@@ -1,6 +1,8 @@
 """engine — moved verbatim from graphify/extract.py."""
 from __future__ import annotations
 
+from collections import ChainMap
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 import hashlib
 import importlib
@@ -7190,11 +7192,36 @@ def _csharp_deferred_call(invocation, source: bytes) -> list | None:
     return ["call", recv, _read_text(name_node, source), args]
 
 
+def _csharp_initializer_values(node) -> list:
+    """The `= value` expressions of a C# field, property or event declaration.
+
+    `int a = F(), b = G();` has one per declarator. A property's `=> F()` is
+    an accessor body that runs on every read, not an initializer.
+    """
+    if node.type == "property_declaration":
+        value = node.child_by_field_name("value")
+        return [] if value is None or value.type == "arrow_expression_clause" else [value]
+    values = []
+    for declaration in node.children:
+        if declaration.type != "variable_declaration":
+            continue
+        for declarator in declaration.children:
+            if declarator.type != "variable_declarator":
+                continue
+            seen_eq = False
+            for child in declarator.children:
+                if seen_eq and child.is_named and child.type != "comment":
+                    values.append(child)
+                    break
+                seen_eq = seen_eq or child.type == "="
+    return values
+
+
 def _csharp_method_receiver_types(
     method_node,
     source: bytes,
     field_types: dict[str, str],
-) -> tuple[dict[str, list[tuple[int, int, str | list | None]]], dict[str, str | None]]:
+) -> tuple[dict[str, list[tuple[int, int, str | list | None]]], Mapping[str, str | None]]:
     """Build the SCOPED receiver bindings visible to one C# method (#2299, #2472).
 
     The C# twin of ``_java_method_receiver_types``, but positional: instead of
@@ -7219,6 +7246,9 @@ def _csharp_method_receiver_types(
     field/property's type drops the name entirely. Residual limitation:
     ``out var x`` itself stays untyped — resolving it from the callee's
     ``out`` parameter signature is a separate, pre-existing gap.
+
+    ``method_node`` may also be a field, property or event initializer value,
+    which is a scope of its own with no parameters.
     """
     bindings: dict[str, list[tuple[int, int, str | list | None]]] = {}
     field_poisoned: set[str] = set()
@@ -7228,20 +7258,20 @@ def _csharp_method_receiver_types(
 
     def bind(
         name: str | None, type_name: str | list | None, scope_node,
-        elem_type: str | None = None,
+        elem_type: str | None = None, poison: bool = True,
     ) -> None:
         if not name or scope_node is None:
             return
         # `name[]` carries the element type for `name[i].M()` (#4246); every
         # binding shadows it too, so an untyped local still hides a field's.
         for key, value in ((name, type_name), (name + "[]", elem_type)):
-            if field_types.get(key) not in (None, value):
+            if poison and field_types.get(key) not in (None, value):
                 field_poisoned.add(key)
             bindings.setdefault(key, []).append(
                 (scope_node.start_byte, scope_node.end_byte, value)
             )
 
-    def bind_parameter(param, scope_node) -> None:
+    def bind_parameter(param, scope_node, poison: bool = True) -> None:
         name_node = param.child_by_field_name("name")
         if name_node is not None:
             ptype = param.child_by_field_name("type")
@@ -7250,21 +7280,26 @@ def _csharp_method_receiver_types(
                 _csharp_receiver_type_name(ptype, source),
                 scope_node,
                 _csharp_element_type_name(ptype, source),
+                poison,
             )
 
-    body = method_node.child_by_field_name("body")
+    # An initializer value can itself be a lambda, whose `body` and
+    # `parameters` are not a method's: the walk below binds them.
+    is_initializer = not method_node.type.endswith("_declaration")
+    body = None if is_initializer else method_node.child_by_field_name("body")
     # Parameters scope to the BODY range: a parameter and an (illegal)
     # same-named top-level local share one C# declaration space, and equal
     # ranges tie at the call site — drop, never a guess.
     param_scope = body if body is not None else method_node
-    params = method_node.child_by_field_name("parameters")
+    params = None if is_initializer else method_node.child_by_field_name("parameters")
     if params is not None:
         for param in params.children:
             if param.type == "parameter":
                 bind_parameter(param, param_scope)
 
     stack = (
-        [(child, param_scope) for child in body.children]
+        [(method_node, method_node)] if is_initializer
+        else [(child, param_scope) for child in body.children]
         if body is not None
         else []
     )
@@ -7278,7 +7313,13 @@ def _csharp_method_receiver_types(
             "enum_declaration",
         ):
             continue
-        if node.type == "lambda_expression":
+        if node.type == "anonymous_method_expression":
+            # `delegate (T x) { }`: `x` hides a field inside the delegate only,
+            # so the field keeps its type in the rest of the method.
+            for param in getattr(node.child_by_field_name("parameters"), "children", ()):
+                if param.type == "parameter":
+                    bind_parameter(param, node, poison=False)
+        elif node.type == "lambda_expression":
             # A lambda parameter is visible exactly inside the lambda: a typed
             # one binds its type there, an untyped one (`x => ...`,
             # `(z) => ...`) binds None so calls on it inside the lambda stay
@@ -7377,31 +7418,33 @@ def _csharp_method_receiver_types(
         child_scope = (
             node
             if node.type in (
-                "block", "lambda_expression", "local_function_statement"
+                "block", "lambda_expression", "anonymous_method_expression",
+                "local_function_statement",
             )
             else scope
         )
         stack.extend((child, child_scope) for child in node.children)
 
     for name, field, suffix, loop in pending_loops:
-        shadowed = any(
+        # `this.field` is never the local or parameter of that name.
+        over = _read_text(loop.child_by_field_name("right"), source)
+        shadowed = re.match(r"this\b", over) is None and any(
             start <= loop.start_byte < end for start, end, _ in bindings.get(field, [])
         )
         bind(name, None if shadowed else field_types.get(field + suffix + "{}"), loop)
 
     # A poisoned field stays in the base scope as None: it types nothing, but
     # the name is still declared, so it is never read as a type name.
-    base: dict[str, str | None] = {
-        name: None if name in field_poisoned else type_name
-        for name, type_name in field_types.items()
-    }
+    # Overlaid on the class's table rather than copied from it: a type can have
+    # thousands of initialized fields, each a scope of its own.
+    base: Mapping[str, str | None] = ChainMap(dict.fromkeys(field_poisoned), field_types)
     for name in field_poisoned:
         bindings.pop(name, None)
     return bindings, base
 
 
 def _csharp_scoped_receiver_type(
-    table: tuple[dict[str, list[tuple[int, int, str | list | None]]], dict[str, str | None]] | None,
+    table: tuple[dict[str, list[tuple[int, int, str | list | None]]], Mapping[str, str | None]] | None,
     name: str | None,
     call_byte: int,
 ) -> str | list | None:
@@ -7433,7 +7476,7 @@ def _csharp_scoped_receiver_type(
 
 
 def _csharp_receiver_is_declared(
-    table: tuple[dict[str, list[tuple[int, int, str | list | None]]], dict[str, str | None]] | None,
+    table: tuple[dict[str, list[tuple[int, int, str | list | None]]], Mapping[str, str | None]] | None,
     name: str,
     call_byte: int,
 ) -> bool:
@@ -11507,9 +11550,10 @@ def _extract_generic(
 
         `get { ... }` / `set => ...` and an expression body (`int P => F();`)
         run code just like a method, so their calls belong to the member. An
-        auto-accessor (`get;`) and an initializer (`= F();`, which runs in the
-        constructor) have no body here. The declaration is the scope, so an
-        indexer's parameters type receivers in every accessor.
+        auto-accessor (`get;`) has no body, and an initializer (`= F();`) runs
+        when the type is set up, so its calls are the type's. The declaration
+        is the scope, so an indexer's parameters type receivers in every
+        accessor.
         """
         bodies = []
         accessors = decl.child_by_field_name("accessors")
@@ -12798,6 +12842,18 @@ def _extract_generic(
                 csharp_method_scopes[id(op_body)] = (node, parent_class_nid)
                 function_bodies.append((op_nid, op_body))
             return
+
+        if (config.ts_module == "tree_sitter_c_sharp"
+                and t in ("field_declaration", "property_declaration",
+                          "event_field_declaration")
+                and parent_class_nid):
+            # `private readonly Client _c = Factory.Build();`: the value runs
+            # when the type or an instance is set up, before any constructor
+            # body, so its calls belong to the type, as a Java field
+            # initializer's do (#6132).
+            for value in _csharp_initializer_values(node):
+                initializer_nodes.append((parent_class_nid, value))
+                csharp_method_scopes[id(value)] = (value, parent_class_nid)
 
         if (config.ts_module == "tree_sitter_c_sharp"
                 and t == "field_declaration"
@@ -15455,6 +15511,7 @@ def _extract_generic(
             # `N.T.M()` / `N.T.P.M()`: the receiver as a dotted type path,
             # optionally ending in one static member, resolved cross-file.
             csharp_receiver_path: list[str] | None = None
+            csharp_this_field = False  # the receiver was written `this.x`
             java_receiver_chain: list | None = None
             lua_self_qualified: bool = False  # Lua self:m() rewritten to Table:m
 
@@ -15657,6 +15714,7 @@ def _extract_generic(
                                 and fname.type == "identifier"
                             ):
                                 member_receiver = _read_text(fname, source)
+                                csharp_this_field = True
                             elif (
                                 inner is not None
                                 and inner.type == "identifier"
@@ -16755,8 +16813,11 @@ def _extract_generic(
                                 rc_entry["receiver_chain"] = csharp_receiver_chain
                             if csharp_receiver_path:
                                 rc_entry["receiver_path"] = csharp_receiver_path
+                            # `this.x` is the field whatever local or parameter
+                            # is named `x`; no binding spans offset -1.
+                            receiver_byte = -1 if csharp_this_field else node.start_byte
                             receiver_type = _csharp_scoped_receiver_type(
-                                receiver_types, member_receiver, node.start_byte
+                                receiver_types, member_receiver, receiver_byte
                             )
                             if isinstance(receiver_type, list) and receiver_type[0] == "member":
                                 # `var a = T.P; a.M()` (#5376): `a` has P's declared
@@ -16808,7 +16869,7 @@ def _extract_generic(
                                 rc_entry["receiver_type"] = receiver_type
                             elif member_receiver and not _csharp_receiver_is_declared(
                                 receiver_types if isinstance(receiver_types, tuple)
-                                else None, member_receiver, node.start_byte,
+                                else None, member_receiver, receiver_byte,
                             ):
                                 # Not a value in scope: `_Pair.Make()` and
                                 # `pair.Create()` name a type, whatever its case.
