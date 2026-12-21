@@ -2334,3 +2334,50 @@ def test_to_html_hull_controls_threshold_and_aggregated_view_5787(tmp_path):
     html_dense = agg_dense.read_text(encoding="utf-8")
     assert 'id="hulls-cb" onchange=' in html_dense
     assert "let showHulls = false;" in html_dense
+
+
+def test_to_json_canonicalizes_key_order_and_sanitizes_non_finite_values(tmp_path):
+    """to_json caches key order per signature, sanitizes NaN/Inf in nested attrs,
+    and writes valid RFC 8259 compact JSON."""
+    import json
+    import networkx as nx
+
+    G = nx.Graph()
+    G.add_node(
+        "n1",
+        z_attr=float("nan"),
+        label="N1",
+        nested={"bad": float("inf"), "items": [1.0, float("-inf"), "ok"]},
+    )
+    G.add_node(
+        "n2",
+        nested={"bad": 2.5, "items": [0, True, None]},
+        label="N2",
+        z_attr=1.5,
+    )
+    G.add_edge(
+        "n1",
+        "n2",
+        relation="calls",
+        confidence="EXTRACTED",
+        weight=float("nan"),
+        extra=[float("inf"), 3.0],
+    )
+    communities = {0: ["n1", "n2"]}
+    out = tmp_path / "graph.json"
+    assert to_json(G, communities, str(out), force=True)
+
+    raw = out.read_text(encoding="utf-8")
+    # Strict RFC 8259 parse (rejects NaN/Infinity literals)
+    parsed = json.loads(raw, parse_constant=lambda c: (_ for _ in ()).throw(ValueError(c)))
+    nodes_by_id = {n["id"]: n for n in parsed["nodes"]}
+    assert list(nodes_by_id["n1"].keys())[:2] == ["id", "label"]
+    assert list(nodes_by_id["n2"].keys())[:2] == ["id", "label"]
+    assert nodes_by_id["n1"]["z_attr"] is None
+    assert nodes_by_id["n1"]["nested"] == {"bad": None, "items": [1.0, None, "ok"]}
+    assert nodes_by_id["n2"]["z_attr"] == 1.5
+
+    link = parsed["links"][0]
+    assert list(link.keys())[:3] == ["source", "target", "relation"]
+    assert link["weight"] is None
+    assert link["extra"] == [None, 3.0]

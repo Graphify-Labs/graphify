@@ -349,14 +349,24 @@ def existing_graph_node_counts_by_source(path: "str | Path"):
     return counts
 
 
+_JSON_SAFE_PRIMITIVES = (str, int, bool)
+
+
 def _sanitize_non_finite_json(value: object) -> object:
     """Replace non-finite floats (NaN/Inf/-Inf) with None so JSON output is RFC 8259 valid."""
+    if value is None or type(value) in _JSON_SAFE_PRIMITIVES:
+        return value
     if isinstance(value, float):
         return value if math.isfinite(value) else None
     if isinstance(value, list):
         out = None
         for idx, item in enumerate(value):
-            cleaned = _sanitize_non_finite_json(item)
+            if item is None or type(item) in _JSON_SAFE_PRIMITIVES:
+                cleaned = item
+            elif type(item) is float:
+                cleaned = item if math.isfinite(item) else None
+            else:
+                cleaned = _sanitize_non_finite_json(item)
             if cleaned is not item:
                 if out is None:
                     out = list(value[:idx])
@@ -367,7 +377,12 @@ def _sanitize_non_finite_json(value: object) -> object:
     if isinstance(value, dict):
         out = None
         for k, v in value.items():
-            cleaned = _sanitize_non_finite_json(v)
+            if v is None or type(v) in _JSON_SAFE_PRIMITIVES:
+                cleaned = v
+            elif type(v) is float:
+                cleaned = v if math.isfinite(v) else None
+            else:
+                cleaned = _sanitize_non_finite_json(v)
             if cleaned is not v:
                 if out is None:
                     out = dict(value)
@@ -379,6 +394,10 @@ def _sanitize_non_finite_json(value: object) -> object:
 _JSON_SORT_ENCODER = json.JSONEncoder(
     ensure_ascii=False,
     sort_keys=True,
+    separators=(",", ":"),
+)
+_JSON_COMPACT_ASCII_ENCODER = json.JSONEncoder(
+    ensure_ascii=True,
     separators=(",", ":"),
 )
 
@@ -563,21 +582,36 @@ def to_json(G: nx.Graph, communities: dict[int, list[str]], output_path: str, *,
     # sees a spurious change on every round-trip. Emit a stable order — the
     # identity keys first, then the remaining keys sorted — so the serialized
     # form is invariant regardless of how the attribute was stored in memory.
-    def _canonical(item: dict, lead: tuple[str, ...]) -> dict:
-        leading = [k for k in lead if k in item]
-        rest = sorted(k for k in item if k not in leading)
-        return {k: item[k] for k in (*leading, *rest)}
-
     def _canonicalize_in_place(items: list, lead: tuple[str, ...]) -> None:
         # Replace each dict in place so the old one is freed at once, instead
-        # of holding two full copies of the node/link lists.
+        # of holding two full copies of the node/link lists. Cache key order
+        # per distinct key tuple and sanitize non-finite floats in the same pass.
+        order_cache: dict[tuple[str, ...], tuple[str, ...]] = {}
+        safe_types = _JSON_SAFE_PRIMITIVES
+        isfinite = math.isfinite
+        sanitize = _sanitize_non_finite_json
         for i, item in enumerate(items):
-            items[i] = _canonical(item, lead)
+            key_sig = tuple(item.keys())
+            ordered = order_cache.get(key_sig)
+            if ordered is None:
+                leading = [k for k in lead if k in item]
+                rest = sorted(k for k in item if k not in leading)
+                ordered = (*leading, *rest)
+                order_cache[key_sig] = ordered
+            items[i] = {
+                k: (
+                    v
+                    if v is None or type(v) in safe_types
+                    else (v if isfinite(v) else None)
+                    if type(v) is float
+                    else sanitize(v)
+                )
+                for k in ordered
+                for v in (item[k],)
+            }
 
     _canonicalize_in_place(data["nodes"], ("id", "label"))
     _canonicalize_in_place(data["links"], ("source", "target", "relation"))
-    data["nodes"] = _sanitize_non_finite_json(data["nodes"])
-    data["links"] = _sanitize_non_finite_json(data["links"])
     data["nodes"] = _sorted_by_json_key(data["nodes"], _json_sort_key)
     data["links"] = _sorted_by_json_key(data["links"], _json_sort_key)
     if "hyperedges" not in getattr(G, "graph", {}):
@@ -667,8 +701,7 @@ def _write_graph_json_atomic(output_path: str, data: dict) -> None:
     """
     from graphify.paths import _atomic_replace
 
-    def _dump_item(item: dict) -> str:
-        return json.dumps(item, ensure_ascii=True, separators=(",", ":"))
+    _dump_item = _JSON_COMPACT_ASCII_ENCODER.encode
 
     def _write_items(f, items: list[dict]) -> None:
         f.write("[")
