@@ -308,6 +308,11 @@ locals/parameters/fields, casts, and declared factory returns. Nested member
 types inherited from resolved supertypes participate in lexical lookup; ambiguous
 inherited types stay unlinked. Qualified type paths bind their lexical prefix
 before following member types, without falling back to an unrelated owner.
+A qualified creation such as `new Host.Base()` uses that same type lookup.
+Only an explicit constructor on the resolved type can supply the constructor
+target. An implicit constructor is represented by the type itself. Incremental
+updates revisit callers of a changed Java type or constructor so adding or
+removing the explicit constructor can move the call between these nodes.
 Inherited field types, including static-field chains, resolve in their declaring
 type's package/import and lexical context rather than the calling subclass's.
 A Java method reference (`svc::run`, `this::run`, `Type::run`) types its receiver

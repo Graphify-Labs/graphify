@@ -9857,6 +9857,7 @@ def _resolve_java_member_calls(
         return None
 
     for result in per_file:
+        constructor_pairs: set[tuple[str, str]] | None = None
         # One edge survives per pair, so direct calls go before method references.
         for raw_call in sorted(result.get("raw_calls", []), key=lambda c: bool(c.get("indirect"))):
             if raw_call.get("lang") != "java":
@@ -9864,6 +9865,27 @@ def _resolve_java_member_calls(
             receiver = raw_call.get("receiver")
             callee = raw_call.get("callee")
             caller = raw_call.get("caller_nid")
+            if raw_call.get("java_constructor"):
+                # Constructors belong to the named type and are never inherited.
+                # An implicit constructor is represented by the type itself.
+                owner_id = _type_named(callee, caller)
+                if owner_id:
+                    name = callee.rsplit(".", 1)[-1]
+                    constructors = {
+                        nid for nid in method_index.get((owner_id, name), ())
+                        if (node_by_id[nid].get("metadata") or {}).get("kind") == "constructor"
+                    }
+                    target = _one(constructors, raw_call.get("arity")) if constructors else owner_id
+                    # A return-type reference can share the implicit constructor's endpoints.
+                    if constructor_pairs is None:
+                        constructor_pairs = {
+                            (e["source"], e["target"]) for e in result.get("edges", [])
+                            if e.get("relation") == "calls"
+                        }
+                    if target and target != caller and (caller, target) not in constructor_pairs:
+                        constructor_pairs.add((caller, target))
+                        _emit(caller, target, raw_call, True)
+                continue
             if not raw_call.get("is_member_call"):
                 class_nid = enclosing_type.get(caller)
                 method_nid = _inherited_method(class_nid, key(callee), raw_call.get("arity")) if class_nid and callee else None

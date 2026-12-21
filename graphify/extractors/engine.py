@@ -824,6 +824,17 @@ def _java_collect_type_refs(
                 )
 
 
+def _java_creation_type(node, source: bytes) -> str:
+    """Read the type path in new Outer.Inner<T>(), ignoring comments and type arguments."""
+    if node.type == "type_identifier":
+        return _read_text(node, source)
+    return ".".join(
+        _java_creation_type(child, source)
+        for child in node.named_children
+        if child.type in ("type_identifier", "scoped_type_identifier", "generic_type")
+    )
+
+
 def _java_receiver_type_name(type_node, source: bytes) -> str | None:
     """Return the concrete declared type usable for Java receiver resolution."""
     if type_node is None:
@@ -15926,9 +15937,9 @@ def _extract_generic(
                     # not `name`, so the generic path misses it (#1373).
                     type_node = node.child_by_field_name("type")
                     if type_node is not None:
-                        raw = _read_text(type_node, source).split("<", 1)[0].strip()
-                        if raw:
-                            callee_name = raw.rsplit(".", 1)[-1]
+                        callee_name = _java_creation_type(type_node, source)
+                        # Defer qualified names to Java's lexical type lookup (#6248).
+                        is_member_call = "." in callee_name
                 elif node.type == "method_invocation":
                     name_node = node.child_by_field_name("name")
                     if name_node is not None:
@@ -16815,6 +16826,8 @@ def _extract_generic(
                                 rc_entry["receiver_undeclared"] = True
                         if config.ts_module == "tree_sitter_java":
                             rc_entry["lang"] = "java"
+                            if is_member_call and node.type == "object_creation_expression":
+                                rc_entry["java_constructor"] = True
                             java_argc = _java_argc(node)
                             if java_argc is not None:
                                 rc_entry["arity"] = java_argc
