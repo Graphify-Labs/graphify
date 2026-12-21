@@ -2055,6 +2055,7 @@ def test_recovery_keeps_a_real_routine_sharing_the_misread_line(tmp_path):
     not drop a correctly parsed neighbour on the same line, nor the
     trigger edge that runs it.
     """
+    pytest.importorskip("tree_sitter_sql")
     f = tmp_path / "s.sql"
     f.write_text(
         "CREATE FUNCTION b() RETURNS trigger AS $$ BEGIN RETURN NEW; END; $$"
