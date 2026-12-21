@@ -160,3 +160,104 @@ class Dispatch {
 }
 """)
     assert calls == set()
+
+
+def test_external_callback_class_and_alias_use_the_same_cached_caller(tmp_path):
+    caller = tmp_path / "Dispatch.kt"
+    caller.write_text("""package app
+import model.Widget as Input
+class Dispatch {
+    fun draw(text: String) {}
+    fun literal(draw: (Input) -> Unit) { draw("hello") }
+    fun variable(s: String, draw: (model.Widget) -> Unit) { draw(s) }
+    fun same(w: Input, draw: (Input) -> Unit) { draw(w) }
+}
+""", encoding="utf-8")
+    types = tmp_path / "Types.kt"
+
+    def calls(files, **kwargs):
+        graph = extract(files, root=tmp_path, cache_root=tmp_path, parallel=False, **kwargs)
+        names = {n["id"]: n["label"] for n in graph["nodes"]}
+        return [(names[e["source"]], names[e["target"]], e["source_location"])
+                for e in graph["edges"] if e["relation"] == "calls"]
+
+    assert calls([caller]) == []
+    types.write_text("package model\nclass Widget\n", encoding="utf-8")
+    expected = [(".literal()", ".draw()", "L5"), (".variable()", ".draw()", "L6")]
+    assert calls([caller, types]) == expected
+    context = extract([types], root=tmp_path, cache_root=tmp_path, parallel=False)
+    assert calls([caller], resolution_context_nodes=context["nodes"]) == expected
+    types.write_text("package model\ntypealias Widget = String\n", encoding="utf-8")
+    assert calls([types, caller]) == []
+
+
+def test_external_callback_requires_an_unambiguous_class_in_scope(tmp_path):
+    caller = tmp_path / "Dispatch.kt"
+    caller.write_text("""package app
+class Dispatch {
+    fun render(block: () -> Unit) {}
+    fun member(render: (Widget) -> Unit) { render { } }
+    fun callback(render: (Action) -> Unit) { render { } }
+    fun missing(render: (other.Widget) -> Unit) { render { } }
+    fun <Widget> generic(render: (Widget) -> Unit) { render { } }
+}
+""", encoding="utf-8")
+    types = tmp_path / "Types.kt"
+    types.write_text("package app\nclass Widget\nfun interface Action { fun run() }\n", encoding="utf-8")
+    graph = extract([caller, types], root=tmp_path, cache_root=tmp_path, parallel=False)
+    assert [e["source_location"] for e in graph["edges"] if e["relation"] == "calls"] == ["L4"]
+    duplicate = tmp_path / "Duplicate.kt"
+    duplicate.write_text("package app\nclass Widget\n", encoding="utf-8")
+    graph = extract([caller, types, duplicate], root=tmp_path, cache_root=tmp_path, parallel=False)
+    assert not any(e["relation"] == "calls" for e in graph["edges"])
+
+
+def test_incremental_callback_rechecks_changes_to_the_input_declaration(tmp_path):
+    import json
+
+    from graphify.watch import _rebuild_code
+
+    caller = tmp_path / "Dispatch.kt"
+    caller.write_text("""import model.Widget as Input
+class Dispatch {
+    fun draw(text: String) {}
+    fun run(draw: (Input) -> Unit) { draw("hello") }
+}
+""", encoding="utf-8")
+    types = tmp_path / "Types.kt"
+
+    def has_call(changed=None):
+        assert _rebuild_code(tmp_path, changed_paths=changed, no_cluster=True, acquire_lock=False)
+        graph = json.loads((tmp_path / "graphify-out" / "graph.json").read_text(encoding="utf-8"))
+        return any(e["relation"] == "calls" for e in graph["links"])
+
+    declaration = "package model\nclass Widget\n"
+    types.write_text(declaration, encoding="utf-8")
+    assert has_call()
+    caller.write_text(caller.read_text(encoding="utf-8").replace("hello", "bye"), encoding="utf-8")
+    assert has_call([caller])
+    types.write_text("package model\ntypealias Widget = String\n", encoding="utf-8")
+    assert not has_call([types])
+    types.write_text(declaration, encoding="utf-8")
+    assert has_call([types])
+    types.unlink()
+    assert not has_call([types])
+    types.write_text(declaration, encoding="utf-8")
+    assert has_call([types])
+
+
+def test_external_callback_preserves_the_first_actual_member_call(tmp_path):
+    caller = tmp_path / "Dispatch.kt"
+    caller.write_text("""class Dispatch {
+    fun draw(text: String) {}
+    fun run(draw: (Widget) -> Unit) {
+        draw("first")
+        this.draw("second")
+    }
+}
+""", encoding="utf-8")
+    types = tmp_path / "Types.kt"
+    for declaration, location in [("class Widget", "L4"), ("typealias Widget = String", "L5")]:
+        types.write_text(declaration + "\n", encoding="utf-8")
+        graph = extract([caller, types], root=tmp_path, cache_root=tmp_path, parallel=False)
+        assert [e["source_location"] for e in graph["edges"] if e["relation"] == "calls"] == [location]

@@ -9751,28 +9751,29 @@ def _kotlin_alias_target(name: str, aliases: dict[str, str]) -> str | None:
     return name
 
 
-def _kotlin_callback_call(
+def _kotlin_callback_inputs(
     call, name: str, source: bytes, local_types: dict[str, bool], aliases: dict[str, str],
-) -> bool:
-    """A matching function parameter can shadow a method. Leave receiver function types alone."""
+) -> list[str] | None:
+    """None rules out the callback. Otherwise return inputs to check against classes in other files.
+
+    An empty list means the callback hides the method without needing a cross-file check.
+    """
     fn = _kotlin_callback_type(call, name, source)
     if fn is None or any(c.type == "." for c in fn.children):
-        return False
+        return None
     slots = next((c for c in fn.children if c.type == "function_type_parameters"), None)
     parsed = _kotlin_call_args(call, source)
     if slots is None or parsed is None:
-        return False
+        return None
     args, trailing = parsed
     inputs = [c for c in slots.named_children if not c.is_extra]
     if len(args) + trailing != len(inputs):
-        return False
+        return None
 
     def input_type(name: str | None, scope) -> str | None:
-        if not name:
+        if not name or name in _kotlin_type_parameters_in_scope(scope, source):
             return None
-        if name in aliases or name in local_types:
-            if name in _kotlin_type_parameters_in_scope(scope, source):
-                return None
+        if name in aliases:
             return _kotlin_alias_target(name, aliases)
         short = name.removeprefix("kotlin.")
         return short if short in _KOTLIN_LITERAL_TYPES else name
@@ -9785,32 +9786,40 @@ def _kotlin_callback_call(
             expr = next((c for c in reversed(expr.named_children) if not c.is_extra), None)
         return expr is not None and expr.type == "lambda_literal"
 
+    pending: list[str] = []
     for index, slot in enumerate(inputs):
         # A trailing lambda occupies a slot after the parenthesized arguments.
         keyword, expr = args[index] if index < len(args) else (None, None)
         # Function values take positional arguments. A different signature can
         # still select a real method, even when the names match.
         if keyword or expr == "*":
-            return False
+            return None
         expected = (_kotlin_declared_type(slot, None, source) if slot.type == "parameter"
                     else _kotlin_type_name(slot, source))
         expected = input_type(expected, fn)
-        # External types may accept the argument, e.g. CharSequence accepts a string.
-        if not expected or (expected not in _KOTLIN_LITERAL_TYPES and expected not in local_types):
+        if not expected:
             continue
         if index >= len(args) or is_lambda(expr):
             # A Kotlin fun interface can accept a lambda through SAM conversion.
-            if not local_types.get(expected, False):
-                return False
-            continue
-        literal = _kotlin_literal_type(expr, source)
-        if literal and expected not in _KOTLIN_LITERAL_FITS[literal]:
-            return False
-        if getattr(expr, "type", None) in _KOTLIN_IDENTIFIERS:
-            actual = input_type(_kotlin_binding_type(call, _read_text(expr, source), source), call)
-            if actual in _KOTLIN_LITERAL_TYPES and actual != expected:
-                return False
-    return True
+            if local_types.get(expected, False):
+                continue
+        else:
+            literal = _kotlin_literal_type(expr, source)
+            if literal:
+                if expected in _KOTLIN_LITERAL_FITS[literal]:
+                    continue
+            elif getattr(expr, "type", None) in _KOTLIN_IDENTIFIERS:
+                actual = input_type(_kotlin_binding_type(call, _read_text(expr, source), source), call)
+                if actual not in _KOTLIN_LITERAL_TYPES or actual == expected:
+                    continue
+            else:
+                continue
+        if expected in _KOTLIN_LITERAL_TYPES or expected in local_types:
+            return None
+        # Only a known class rules out this argument. A type alias or a
+        # supertype such as CharSequence might accept it.
+        pending.append(expected)
+    return pending
 
 
 def _first_parse_error_line(root) -> int:
@@ -15603,7 +15612,15 @@ def _extract_generic(
                 if first:
                     if first.type in ("simple_identifier", "identifier"):
                         callee_name = _read_text(first, source)
-                        if _kotlin_callback_call(node, callee_name, source, kotlin_local_types, kotlin_aliases):
+                        inputs = _kotlin_callback_inputs(node, callee_name, source, kotlin_local_types, kotlin_aliases)
+                        if inputs is not None:
+                            owner = kotlin_method_owner.get(caller_nid)
+                            if inputs and owner and (owner, callee_name) in kotlin_methods_by_owner:
+                                raw_calls.append({
+                                    "lang": "kotlin", "caller_nid": caller_nid, "callee": callee_name,
+                                    "is_member_call": True, "kotlin_callback_inputs": inputs,
+                                    "source_file": str_path, "source_location": f"L{node.start_point[0] + 1}",
+                                })
                             callee_name = None
                     elif first.type == "navigation_expression":
                         is_member_call = True

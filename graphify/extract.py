@@ -11781,6 +11781,10 @@ def _resolve_kotlin_member_calls(
     and Kotlin deliberately never stamps ``member_receiver`` for this shape
     either (see ``extractors/engine.py``), so nothing else can ever answer it.
 
+    A bare call shadowed by a callback can also reach this pass. Only a
+    uniquely resolved class incompatible with the argument lets the call
+    fall back to a method of the caller's own class (#6232).
+
     Guarded by exactly-one-candidate at both steps, the same god-node guard
     ``_resolve_kotlin_qualified_calls`` uses just above: a receiver name
     matching 2+ declared types, or a method name matching 2+ methods of the
@@ -11793,17 +11797,24 @@ def _resolve_kotlin_member_calls(
         for result in per_file
         for rc in result.get("raw_calls", [])
         if rc.get("lang") == "kotlin"
-        and (rc.get("kotlin_object_receiver") or rc.get("kotlin_receiver_type"))
+        and (rc.get("kotlin_object_receiver") or rc.get("kotlin_receiver_type") or rc.get("kotlin_callback_inputs"))
         and rc.get("callee") and rc.get("caller_nid")
     ]
     if not raw:
         return
 
     node_by_id: dict[str, dict] = {n.get("id"): n for n in all_nodes}
+    callback_callers = {rc["caller_nid"] for rc in raw if rc.get("kotlin_callback_inputs")}
+    callback_owners: dict[str, str] = {}
+    local_calls: dict[tuple[str, str], dict] = {}
     methods_by_type: dict[str, list[str]] = {}
     for e in all_edges:
         if e.get("relation") == "method":
             methods_by_type.setdefault(e.get("source"), []).append(e.get("target"))
+            if e["target"] in callback_callers:
+                callback_owners[e["target"]] = e["source"]
+        elif callback_callers and e.get("relation") == "calls" and e.get("source") in callback_callers:
+            local_calls[e["source"], e["target"]] = e
 
     # Receiver name -> declaring type node ids, scoped to Kotlin-sourced
     # definitions only (a same-named type in another language must not
@@ -11820,6 +11831,9 @@ def _resolve_kotlin_member_calls(
             types_by_name.setdefault(name, []).append(n["id"])
 
     type_ids = {nid for definitions in types_by_name.values() for nid in definitions}
+    callback_imports: dict[tuple[str, str], set[str]] = {
+        (rc["source_file"], name): set() for rc in raw for name in rc.get("kotlin_callback_inputs", ())
+    }
     imported_types: dict[str, dict[str, set[str]]] = {}
     for edge in all_edges:
         if edge.get("relation") != "imports":
@@ -11830,27 +11844,56 @@ def _resolve_kotlin_member_calls(
         fqn = (edge.get("metadata") or {}).get("target_fqn")
         if isinstance(fqn, str) and fqn and not fqn.endswith(".*"):
             local_name = (edge.get("metadata") or {}).get("alias") or fqn.rsplit(".", 1)[-1]
+            if (source_file, local_name) in callback_imports:
+                callback_imports[source_file, local_name].add(fqn)
             imported_types.setdefault(source_file, {}).setdefault(
                 local_name, set(),
             ).add(edge["target"])
 
+    def incompatible_class(name: str, caller: str, source_file: str) -> bool:
+        package = (node_by_id[caller].get("metadata") or {}).get("namespace", "")
+        imports = callback_imports.get((source_file, name))
+        if imports:
+            if len(imports) != 1:
+                return False
+            name = next(iter(imports))
+        elif package and "." not in name:
+            name = f"{package}.{name}"
+        package, _, label = name.rpartition(".")
+        # Either outcome can change when a class becomes an alias or vice versa.
+        watched = node_by_id[caller].setdefault("_kotlin_callback_inputs", [])
+        if label not in watched:
+            watched.append(label)
+        matches = []
+        for nid in types_by_name.get(label, []):
+            md = node_by_id[nid].get("metadata") or {}
+            if md.get("namespace", "") == package and md.get("type_path") == label:
+                matches.append(nid)
+        return len(matches) == 1 and bool(node_by_id[matches[0]].get("_kotlin_class"))
+
     existing_pairs = {(e.get("source"), e.get("target")) for e in all_edges}
     for rc in raw:
-        receiver = rc.get("kotlin_object_receiver") or rc["kotlin_receiver_type"]
         callee = rc["callee"]
         caller = rc["caller_nid"]
-        type_nids = types_by_name.get(receiver, [])
-        explicit = imported_types.get(rc.get("source_file", ""), {}).get(receiver)
-        if explicit is not None:
-            type_nids = sorted(explicit & type_ids)
-        if not type_nids:
-            # Object/class declared nowhere here — usually in a repo this build does
-            # not contain, so park it for the merge (#3152/#3388). A builtin receiver
-            # (String.format, ...) never crosses a repo boundary.
-            if receiver not in _LANGUAGE_BUILTIN_GLOBALS:
-                _park_unresolved_member_call(
-                    node_by_id.get(caller), callee, receiver, "kotlin", rc)
-            continue
+        if inputs := rc.get("kotlin_callback_inputs"):
+            owner = callback_owners.get(caller)
+            if not owner or not any(incompatible_class(name, caller, rc["source_file"]) for name in inputs):
+                continue
+            type_nids = [owner]
+        else:
+            receiver = rc.get("kotlin_object_receiver") or rc["kotlin_receiver_type"]
+            type_nids = types_by_name.get(receiver, [])
+            explicit = imported_types.get(rc.get("source_file", ""), {}).get(receiver)
+            if explicit is not None:
+                type_nids = sorted(explicit & type_ids)
+            if not type_nids:
+                # Object/class declared nowhere here — usually in a repo this build does
+                # not contain, so park it for the merge (#3152/#3388). A builtin receiver
+                # (String.format, ...) never crosses a repo boundary.
+                if receiver not in _LANGUAGE_BUILTIN_GLOBALS:
+                    _park_unresolved_member_call(
+                        node_by_id.get(caller), callee, receiver, "kotlin", rc)
+                continue
         if len(type_nids) != 1:
             continue
         wanted = f".{callee}"
@@ -11865,7 +11908,7 @@ def _resolve_kotlin_member_calls(
         # call site carries no argument count to choose between them. The first
         # declared stands for the name, as it did when they were one node, but
         # which overload runs is a guess, so the edge is INFERRED.
-        overloaded = len(candidates) > 1 and all(
+        overloaded = not inputs and len(candidates) > 1 and all(
             isinstance((node_by_id.get(c, {}).get("metadata") or {}).get("arity"), int)
             for c in candidates
         )
@@ -11878,6 +11921,12 @@ def _resolve_kotlin_member_calls(
         elif len(candidates) != 1:
             continue
         tgt = candidates[0]
+        # Kotlin stores the first call per pair. A later explicit this.f()
+        # may already have claimed it while the bare f() waited for its type.
+        if inputs and (prior := local_calls.get((caller, tgt))):
+            if int(rc["source_location"][1:]) < int(prior["source_location"][1:]):
+                prior["source_location"] = rc["source_location"]
+            continue
         if tgt == caller or (caller, tgt) in existing_pairs:
             continue
         existing_pairs.add((caller, tgt))
@@ -11886,7 +11935,6 @@ def _resolve_kotlin_member_calls(
             "target": tgt,
             "relation": "calls",
             "context": "call",
-            # the receiver names the type explicitly in source
             "confidence": "INFERRED" if overloaded else "EXTRACTED",
             "confidence_score": 0.85 if overloaded else 1.0,
             "source_file": rc.get("source_file", ""),
