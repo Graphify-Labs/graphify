@@ -495,3 +495,64 @@ def test_pascal_no_duplicate_method_edges_regex():
     from graphify.extract import _extract_pascal_regex
     r = _extract_pascal_regex(FIXTURES / "sample.pas")
     assert _dup_edges(r) == {}, f"duplicate edges: {_dup_edges(r)}"
+
+
+@pytest.mark.parametrize("use_regex", [False, True], ids=["tree-sitter", "regex-fallback"])
+def test_pascal_oneline_and_forward_class_do_not_swallow_next_class(tmp_path, use_regex):
+    from graphify.extractors.pascal import _extract_pascal_regex, extract_pascal
+
+    fn = _extract_pascal_regex if use_regex else extract_pascal
+    p = tmp_path / "oneline.pas"
+    p.write_text(
+        "unit OneLine;\ninterface\nuses SysUtils;\ntype\n"
+        "  TForward = class;\n  EWidgetError = class(Exception);\n"
+        "  TWidget = class\n  public\n    procedure Paint;\n    function Size: Integer;\n  end;\n"
+        "  TForward = class\n  public\n    procedure Go;\n  end;\n"
+        "implementation\nprocedure TWidget.Paint;\nbegin\nend;\n"
+        "function TWidget.Size: Integer;\nbegin\n  Result := 0;\nend;\n"
+        "procedure TForward.Go;\nbegin\nend;\nend.\n",
+        encoding="utf-8",
+    )
+    r = fn(p)
+    id_to_label = {n["id"]: n["label"] for n in r["nodes"]}
+    for name in ("TWidget", "EWidgetError", "TForward", "Paint()", "Size()", "Go()"):
+        assert _labels(r).count(name) == 1
+    assert not [e for e in r["edges"] if e["relation"] == "method" and e["source"] == _node_id_by_label(r, "EWidgetError")]
+    assert {id_to_label[e["target"]] for e in r["edges"] if e["relation"] == "method" and e["source"] == _node_id_by_label(r, "TWidget")} == {"Paint()", "Size()"}
+    assert {id_to_label[e["target"]] for e in r["edges"] if e["relation"] == "method" and e["source"] == _node_id_by_label(r, "TForward")} == {"Go()"}
+
+
+@pytest.mark.parametrize("use_regex", [False, True], ids=["tree-sitter", "regex-fallback"])
+def test_pascal_class_of_and_implementation_section_classes(tmp_path, use_regex):
+    from graphify.extractors.pascal import _extract_pascal_regex, extract_pascal
+
+    fn = _extract_pascal_regex if use_regex else extract_pascal
+    p_ref = tmp_path / "classof.pas"
+    p_ref.write_text(
+        "unit ClassOf;\ninterface\ntype\n"
+        "  TBase = class\n  public\n    function Kind: Integer; virtual; abstract;\n  end;\n"
+        "  TBaseClass = class of TBase;\n"
+        "  TDerived = class(TBase)\n  public\n    function Kind: Integer; override;\n  end;\n"
+        "implementation\nfunction TDerived.Kind: Integer;\nbegin\n  Result := 1;\nend;\nend.\n",
+        encoding="utf-8",
+    )
+    r = fn(p_ref)
+    id_to_label = {n["id"]: n["label"] for n in r["nodes"]}
+    assert _labels(r).count("TDerived") == 1
+    tderived_id, tbase_id = _node_id_by_label(r, "TDerived"), _node_id_by_label(r, "TBase")
+    assert any(e["source"] == tderived_id and e["target"] == tbase_id and e["relation"] == "inherits" for e in r["edges"])
+    assert {id_to_label[e["target"]] for e in r["edges"] if e["relation"] == "method" and e["source"] == tderived_id} == {"Kind()"}
+
+    p_impl = tmp_path / "implclass.pas"
+    p_impl.write_text(
+        "unit ImplClass;\ninterface\nprocedure Run;\nimplementation\ntype\n"
+        "  THelper = class\n  public\n    procedure Work;\n  end;\n"
+        "procedure THelper.Work;\nbegin\nend;\n"
+        "procedure Run;\nvar\n  H: THelper;\nbegin\n  H := THelper.Create;\n  H.Work;\n  H.Free;\nend;\nend.\n",
+        encoding="utf-8",
+    )
+    r2 = fn(p_impl)
+    assert _labels(r2).count("THelper") == 1 and _labels(r2).count("Work()") == 1
+    thelper_id, work_id = _node_id_by_label(r2, "THelper"), _node_id_by_label(r2, "Work()")
+    assert any(e["source"] == thelper_id and e["target"] == work_id and e["relation"] == "method" for e in r2["edges"])
+    assert not any(e["target"] == work_id and e["relation"] == "contains" for e in r2["edges"])
