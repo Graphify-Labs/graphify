@@ -4527,7 +4527,7 @@ def _self_call_target(
         scope = scope_parents.get(scope)
     fallback = label_to_nid.get(callee)
     if not scope:
-        return None if require_method_owner else fallback
+        return None if (require_method_owner or receiver == "super") else fallback
     level = [method_owner[scope]]
     seen: set[str] = set()
     skip_own = receiver == "super"
@@ -4547,7 +4547,7 @@ def _self_call_target(
         level = list(dict.fromkeys(
             base for c in level for base in class_bases.get(c, ()) if base not in seen
         ))
-    return None if fallback in method_owner else fallback
+    return None if (fallback in method_owner or receiver == "super") else fallback
 
 # Languages whose unqualified `m()` call binds through _lexical_call_target, with
 # the relations that bring a supertype's methods into a class: a Java interface's
@@ -15552,11 +15552,14 @@ def _extract_generic(
                             kotlin_receiver = segments[0] if not segments[0][:1].isupper() else None
                         else:
                             head = next((c for c in first.children if c.is_named), None)
-                            kotlin_call_receiver = _kotlin_receiver_call_parts(head, source)
-                            parts = [c for c in head.children if c.is_named] if head is not None else []
-                            if (head is not None and head.type == "navigation_expression" and len(parts) == 2
-                                    and parts[0].type == "this_expression" and parts[1].type in _KOTLIN_IDENTIFIERS):
-                                kotlin_receiver, this_field = _read_text(parts[1], source), True
+                            if head is not None and head.type == "super_expression":
+                                self_receiver = "super"
+                            else:
+                                kotlin_call_receiver = _kotlin_receiver_call_parts(head, source)
+                                parts = [c for c in head.children if c.is_named] if head is not None else []
+                                if (head is not None and head.type == "navigation_expression" and len(parts) == 2
+                                        and parts[0].type == "this_expression" and parts[1].type in _KOTLIN_IDENTIFIERS):
+                                    kotlin_receiver, this_field = _read_text(parts[1], source), True
                         if kotlin_receiver:
                             kotlin_receiver_type = _kotlin_receiver_type(
                                 node, kotlin_receiver, source, this_field=this_field
@@ -16843,6 +16846,9 @@ def _extract_generic(
                         if kotlin_receiver_type:
                             rc_entry["lang"] = "kotlin"
                             rc_entry["kotlin_receiver_type"] = kotlin_receiver_type
+                        if config.ts_module == "tree_sitter_kotlin" and self_receiver == "super":
+                            rc_entry["lang"] = "kotlin"
+                            rc_entry["kotlin_super"] = True
                         raw_calls.append(rc_entry)
 
             # Indirect dispatch: a function passed BY NAME as a call argument
