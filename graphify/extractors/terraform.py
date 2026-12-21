@@ -55,10 +55,17 @@ def _redact_value(key: str, value: object) -> object:
     if _SENSITIVE_KEY_RE.search(key):
         return _REDACTED
     if isinstance(value, dict):
-        redacted = {
-            (redact_secrets(k) if isinstance(k, str) else k): _redact_value(str(k), v)
-            for k, v in value.items()
-        }
+        redacted: dict[object, object] = {}
+        for k, v in value.items():
+            out_key: object = redact_secrets(k) if isinstance(k, str) else k
+            if isinstance(out_key, str) and out_key in redacted:
+                n = 2
+                candidate = f"{out_key} ({n})"
+                while candidate in redacted:
+                    n += 1
+                    candidate = f"{out_key} ({n})"
+                out_key = candidate
+            redacted[out_key] = _redact_value(str(k), v)
         # Name/value-pair idiom (ECS `environment`/`secrets`, `[{name, value}]`):
         # the secret signal is the `name` literal, not a key, so key matching
         # alone let `{ name = "DB_PASSWORD", value = "hunter2" }` leak (#3787).

@@ -249,6 +249,21 @@ def _raise_recursion_limit() -> None:
         sys.setrecursionlimit(_RECURSION_LIMIT)
 
 
+def _unique_redacted_key(existing: dict[object, object], key: object) -> object:
+    """Return a redacted mapping key that does not collide with keys already in *existing*."""
+    if not isinstance(key, str):
+        return key
+    redacted = redact_secrets(key)
+    if redacted not in existing:
+        return redacted
+    n = 2
+    candidate = f"{redacted} ({n})"
+    while candidate in existing:
+        n += 1
+        candidate = f"{redacted} ({n})"
+    return candidate
+
+
 def _redact_nested(value: object, *, _depth: int = 0) -> object:
     """Recursively redact credential shapes inside extracted attributes/metadata."""
     if isinstance(value, str):
@@ -256,10 +271,10 @@ def _redact_nested(value: object, *, _depth: int = 0) -> object:
     if isinstance(value, dict):
         if _depth >= _METADATA_MAX_DEPTH:
             return {}
-        return {
-            (redact_secrets(k) if isinstance(k, str) else k): _redact_nested(v, _depth=_depth + 1)
-            for k, v in value.items()
-        }
+        out: dict[object, object] = {}
+        for k, v in value.items():
+            out[_unique_redacted_key(out, k)] = _redact_nested(v, _depth=_depth + 1)
+        return out
     if isinstance(value, list):
         if _depth >= _METADATA_MAX_DEPTH:
             return []

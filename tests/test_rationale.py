@@ -753,3 +753,28 @@ def test_redact_rationale_labels_does_not_leak_secrets_past_max_depth():
     }
     out = _redact_rationale_labels(result)
     assert _GH_TOKEN not in json.dumps(out)
+
+
+def test_redact_rationale_labels_preserves_values_on_redacted_key_collision():
+    from graphify.extract import _redact_rationale_labels
+
+    second_tok = "ghp_" + "z9Y8x7W6v5U4t3S2r1Q0p9O8n7M6l5K4j3I2"
+    result = {
+        "nodes": [
+            {
+                "id": "c1",
+                "label": "ok",
+                "file_type": "code",
+                "metadata": {
+                    _GH_TOKEN: "first_val",
+                    "[redacted]": "literal_val",
+                    second_tok: "third_val",
+                },
+            }
+        ]
+    }
+    out = _redact_rationale_labels(result)
+    md = out["nodes"][0]["metadata"]
+    assert len(md) == 3
+    assert set(md.values()) == {"first_val", "literal_val", "third_val"}
+    assert _GH_TOKEN not in md and second_tok not in md
