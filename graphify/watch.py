@@ -550,8 +550,11 @@ def _added_import_partners(
 
     have = {key for p in targets if (key := identity(str(p)))}
     names: set[str] = set()
+    added_java: set[str] = set()
     for key in have - stored_sources:
         path = Path(key)
+        if path.suffix == ".java":
+            added_java.add(path.name)
         stem = path.stem
         # `./api` resolves to `api.d.ts` too: its module name is `api`, not `api.d`.
         if path.suffix.lower() in _TS_DECLARATION_SUFFIXES and stem.lower().endswith(".d"):
@@ -563,6 +566,13 @@ def _added_import_partners(
                 names.add(name)
     if not names:
         return []
+    # A missing Java import can alias a file in another package (#6231). Its target
+    # then has source, so the placeholder check alone misses it when the real file arrives.
+    java_aliases = {
+        node["id"] for node in stored_nodes
+        if node.get("id") and str(node.get("label") or "").endswith(".java")
+        and Path(str(node.get("source_file") or "")).name in added_java
+    } if added_java else set()
     waiting = {
         nid for nid in placeholders
         if any(nid == name or nid.endswith(f"_{name}") for name in names)
@@ -573,7 +583,10 @@ def _added_import_partners(
         if not _is_ast_tier(edge):
             continue
         target = edge.get("target")
-        hit = target in waiting
+        hit = target in waiting or (
+            target in java_aliases and edge.get("relation") == "imports"
+            and str(edge.get("source_file") or "").endswith(".java")
+        )
         if not hit and target in placeholders:
             path_info = edge.get("_rust_use_module_path")
             segments = path_info.get("segments") if isinstance(path_info, dict) else None
