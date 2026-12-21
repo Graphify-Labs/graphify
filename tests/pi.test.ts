@@ -446,7 +446,7 @@ test("all 5 tools forward typed arguments literally without shell parsing", asyn
     [
       "graphify_query",
       {
-        question: 'how does "$(rm -rf /)" work?',
+        question: 'how does "$(echo injected)" work?',
         seed: ["Auth Service", "a.py; echo hi"],
         dfs: true,
         budget: 500,
@@ -455,7 +455,7 @@ test("all 5 tools forward typed arguments literally without shell parsing", asyn
       },
       [
         "query",
-        'how does "$(rm -rf /)" work?',
+        'how does "$(echo injected)" work?',
         "--seed", "Auth Service",
         "--seed", "a.py; echo hi",
         "--dfs",
