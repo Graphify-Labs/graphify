@@ -188,6 +188,25 @@ def extract_objc(path: Path) -> dict:
         n = node.child_by_field_name(field)
         return _read(n) if n else None
 
+    def _is_instance_pointer(method_type, class_name: str) -> bool:
+        """Match one pointer to this class, ignoring Objective-C parameter qualifiers."""
+        typ = next((c for c in method_type.named_children if c.type == "type_name"), None)
+        if typ is None or method_type.has_error:
+            return False
+        parts = [
+            c for c in typ.named_children
+            if c.type not in ("type_qualifier", "protocol_qualifier", "comment")
+        ]
+        # The grammar can parse these leading nullability specifiers as type identifiers.
+        if len(parts) == 3 and _read(parts[0]) in ("nonnull", "null_unspecified"):
+            parts = parts[1:]
+        return (
+            len(parts) == 2
+            and parts[0].type == "type_identifier" and _read(parts[0]) == class_name
+            and parts[1].type == "abstract_pointer_declarator"
+            and parts[1].child_by_field_name("declarator") is None
+        )
+
     def _type_identifiers(node):
         """Yield every type_identifier under a property's type node, descending
         through generic_specifier/type_name so NSArray<Product *> yields both
@@ -800,8 +819,7 @@ def extract_objc(path: Path) -> dict:
                 param = next((c for c in n.children if c.type == "identifier"), None)
                 declared = next((c for c in n.children if c.type == "method_type"), None)
                 if param and declared and class_name:
-                    typ = "".join(_read(declared).split())
-                    dot_receivers[_read(param)] = "-" if typ == f"({class_name}*)" else ""
+                    dot_receivers[_read(param)] = "-" if _is_instance_pointer(declared, class_name) else ""
             elif n.type in ("declaration", "parameter_declaration", "for_statement"):
                 # Fast enumeration puts the declarator directly on the for statement.
                 decls = n.children_by_field_name("declarator")

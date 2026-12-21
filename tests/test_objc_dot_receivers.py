@@ -5,16 +5,17 @@ import pytest
 from graphify.extract import extract_objc
 
 
-def _accesses(path, body, *, kind="-", getter="- (int)value"):
+def _accesses(path, body, *, kind="-", getter="- (int)value", peer_type="View *"):
     path.write_text(f"""@implementation View
 {getter} {{ return 1; }}
 - (Other *)child {{ return nil; }}
-{kind} (void)read:(Other *)other peer:(View *)peer {{
+{kind} (void)read:(Other *)other peer:({peer_type})peer {{
 {body}
 }}
 @end
 """)
     result = extract_objc(path)
+    assert "error" not in result
     labels = {n["id"]: n["label"] for n in result["nodes"]}
     return [
         (labels[e["target"]], e["source_location"])
@@ -37,7 +38,35 @@ def _accesses(path, body, *, kind="-", getter="- (int)value"):
     ],
 )
 def test_unrelated_receiver_cannot_borrow_a_getter(tmp_path, body):
-    assert _accesses(tmp_path / "View.m", body) == []
+    # Only the control on the next line should reach the getter.
+    assert _accesses(tmp_path / "View.m", body + "\n(void)self.value;") == [("-value", "L6")]
+
+
+@pytest.mark.parametrize(
+    "peer_type",
+    [
+        "View * _Nullable",
+        "View * _Nonnull",
+        "View * _Null_unspecified",
+        "nullable View *",
+        "nonnull View *",
+        "null_unspecified View *",
+        "const View *",
+        "View * __weak",
+        "View /* owner */ * const",
+    ],
+)
+def test_qualified_same_class_parameter_keeps_the_getter(tmp_path, peer_type):
+    assert _accesses(tmp_path / "View.m", "(void)peer.value;", peer_type=peer_type) == [("-value", "L5")]
+
+
+@pytest.mark.parametrize(
+    "peer_type",
+    ["Other * _Nullable", "View **", "View * _Nullable *", "View * (^)(void)", "View * (*)(void)"],
+)
+def test_qualified_parameter_requires_one_object_pointer(tmp_path, peer_type):
+    body = "(void)peer.value;\n(void)self.value;"
+    assert _accesses(tmp_path / "View.m", body, peer_type=peer_type) == [("-value", "L6")]
 
 
 @pytest.mark.parametrize("receiver", ["self", "(self)", "peer", "local"])
