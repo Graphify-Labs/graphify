@@ -1122,6 +1122,39 @@ def _kotlin_callback_partners(
     if not affected:
         return []
     return [p for p in code_files if p not in exclude and identity(str(p)) in affected and p.is_file()]
+def _java_constructor_callers(
+    targets: list[Path],
+    code_files: list[Path],
+    nodes: list[dict],
+    edges: list[dict],
+    identity: "Callable[[str], str | None]",
+    exclude: "set[Path]",
+) -> list[Path]:
+    """A new or removed constructor moves a call between the type and its constructor (#6248)."""
+    from graphify.build import _is_ast_tier
+
+    changed = {identity(str(p)) for p in targets if p.suffix == ".java"} - {None}
+    if not changed:
+        return []
+    constructed = {
+        n["id"] for n in nodes
+        if n.get("id") and str(n.get("source_file") or "").endswith(".java")
+        and identity(n["source_file"]) in changed and _is_ast_tier(n)
+        and (n.get("_java_type") or (n.get("metadata") or {}).get("kind") == "constructor")
+    }
+    if not constructed:
+        return []
+    callers = {
+        identity(e["source_file"]) for e in edges
+        if e.get("relation") == "calls" and e.get("target") in constructed
+        and str(e.get("source_file") or "").endswith(".java") and _is_ast_tier(e)
+    } - changed - {None}
+    if not callers:
+        return []
+    return [
+        p for p in code_files if p.suffix == ".java" and identity(str(p)) in callers
+        and Path(os.path.abspath(p)) not in exclude and p.is_file()
+    ]
 
 
 def _incremental_partners(
@@ -1135,7 +1168,8 @@ def _incremental_partners(
 ) -> list[Path]:
     """Unchanged files an incremental run must re-extract along with ``targets``.
 
-    Chained widening: id-collision partners first, then the importers of any
+    Chained widening: id-collision partners and Java constructor callers,
+    then the importers of any
     deleted or graph-only file (``includes`` partials too), then the importers
     waiting on a placeholder an added file may satisfy, then the JS/TS and
     Python importers whose import an added file now resolves or shadows
@@ -1149,7 +1183,8 @@ def _incremental_partners(
     collision = _id_collision_partners(
         targets, deleted, code_files, nodes, identity, root, exclude, edges,
     )
-    widened = targets + collision
+    java_callers = _java_constructor_callers(targets, code_files, nodes, edges, identity, exclude)
+    widened = targets + collision + java_callers
     deleted_importers = _deleted_import_partners(
         widened, deleted, code_files, nodes, edges, identity, exclude,
     )
@@ -1179,7 +1214,7 @@ def _incremental_partners(
     )
     # A file the chain adds after the collision pass needs its own collision
     # partners, or it is re-extracted alone and loses the salt a full build gives.
-    later = [*deleted_importers, *added_importers, *go_package, *kotlin, *shadowed, *py_shadowed, *barrel]
+    later = [*java_callers, *deleted_importers, *added_importers, *go_package, *kotlin, *shadowed, *py_shadowed, *barrel]
     if later:
         collision += _id_collision_partners(
             widened + barrel, deleted, code_files, nodes, identity, root, exclude, edges,
