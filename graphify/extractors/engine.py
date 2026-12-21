@@ -9721,6 +9721,51 @@ def _kotlin_receiver_type(call, name: str, source: bytes, *, this_field: bool = 
     return None
 
 
+def _kotlin_callback_type(call, name: str, source: bytes):
+    """Find the nearest parameter named like the bare callee, including captured parameters."""
+    scope = call.parent
+    while scope is not None:
+        if scope.type in ("function_declaration", "anonymous_function", "secondary_constructor"):
+            params = next((c for c in scope.children if c.type == "function_value_parameters"), None)
+            for param in params.children if params is not None else ():
+                if param.type == "parameter" and _kotlin_binding_name(param, source) == name:
+                    return next((c for c in param.children if c.type == "function_type"), None)
+        scope = scope.parent
+    return None
+
+
+def _kotlin_callback_call(call, name: str, source: bytes) -> bool:
+    """A matching function parameter can shadow a method. Leave receiver function types alone."""
+    fn = _kotlin_callback_type(call, name, source)
+    if fn is None or any(c.type == "." for c in fn.children):
+        return False
+    slots = next((c for c in fn.children if c.type == "function_type_parameters"), None)
+    parsed = _kotlin_call_args(call, source)
+    if slots is None or parsed is None:
+        return False
+    args, trailing = parsed
+    inputs = [c for c in slots.named_children if not c.is_extra]
+    if len(args) + trailing != len(inputs):
+        return False
+    for (keyword, expr), slot in zip(args, inputs):
+        # Function values take positional arguments. A different signature can
+        # still select a real method, even when the names match.
+        if keyword or expr == "*":
+            return False
+        expected = (_kotlin_declared_type(slot, None, source) if slot.type == "parameter"
+                    else _kotlin_type_name(slot, source))
+        if expected not in _KOTLIN_LITERAL_TYPES:
+            continue
+        literal = _kotlin_literal_type(expr, source)
+        if literal and expected not in _KOTLIN_LITERAL_FITS[literal]:
+            return False
+        if getattr(expr, "type", None) in _KOTLIN_IDENTIFIERS:
+            actual = _kotlin_receiver_type(call, _read_text(expr, source), source)
+            if actual in _KOTLIN_LITERAL_TYPES and actual != expected:
+                return False
+    return True
+
+
 def _first_parse_error_line(root) -> int:
     """1-based line of the first ERROR/MISSING node under ``root`` (#2551).
 
@@ -15511,6 +15556,8 @@ def _extract_generic(
                 if first:
                     if first.type in ("simple_identifier", "identifier"):
                         callee_name = _read_text(first, source)
+                        if _kotlin_callback_call(node, callee_name, source):
+                            callee_name = None
                     elif first.type == "navigation_expression":
                         is_member_call = True
                         for child in reversed(first.children):
