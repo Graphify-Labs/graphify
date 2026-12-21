@@ -11907,7 +11907,11 @@ def _resolve_kotlin_member_calls(
         for result in per_file
         for rc in result.get("raw_calls", [])
         if rc.get("lang") == "kotlin"
-        and (rc.get("kotlin_object_receiver") or rc.get("kotlin_receiver_type"))
+        and (
+            rc.get("kotlin_object_receiver")
+            or rc.get("kotlin_receiver_type")
+            or rc.get("kotlin_super")
+        )
         and rc.get("callee") and rc.get("caller_nid")
     ]
     if not raw:
@@ -11915,9 +11919,16 @@ def _resolve_kotlin_member_calls(
 
     node_by_id: dict[str, dict] = {n.get("id"): n for n in all_nodes}
     methods_by_type: dict[str, list[str]] = {}
+    owner_of_method: dict[str, str] = {}
+    bases_by_type: dict[str, list[str]] = {}
     for e in all_edges:
-        if e.get("relation") == "method":
+        rel = e.get("relation")
+        if rel == "method":
             methods_by_type.setdefault(e.get("source"), []).append(e.get("target"))
+            if e.get("target") and e.get("source"):
+                owner_of_method.setdefault(e["target"], e["source"])
+        elif rel in ("inherits", "implements") and e.get("source") and e.get("target"):
+            bases_by_type.setdefault(e["source"], []).append(e["target"])
 
     # Receiver name -> declaring type node ids, scoped to Kotlin-sourced
     # definitions only (a same-named type in another language must not
@@ -11950,9 +11961,52 @@ def _resolve_kotlin_member_calls(
 
     existing_pairs = {(e.get("source"), e.get("target")) for e in all_edges}
     for rc in raw:
-        receiver = rc.get("kotlin_object_receiver") or rc["kotlin_receiver_type"]
         callee = rc["callee"]
         caller = rc["caller_nid"]
+        if rc.get("kotlin_super"):
+            owner_nid = owner_of_method.get(caller)
+            if not owner_nid:
+                continue
+            wanted = f".{callee}"
+            seen_bases: set[str] = {owner_nid}
+            frontier = [b for b in bases_by_type.get(owner_nid, []) if b not in seen_bases]
+            seen_bases.update(frontier)
+            candidates: list[str] = []
+            while frontier:
+                level_hits: list[str] = []
+                next_frontier: list[str] = []
+                for base_nid in frontier:
+                    level_hits.extend(
+                        m for m in methods_by_type.get(base_nid, [])
+                        if str(node_by_id.get(m, {}).get("label", "")).strip("()") == wanted
+                    )
+                    for nb in bases_by_type.get(base_nid, []):
+                        if nb not in seen_bases:
+                            seen_bases.add(nb)
+                            next_frontier.append(nb)
+                if level_hits:
+                    candidates = level_hits
+                    break
+                frontier = next_frontier
+            if len(candidates) != 1:
+                continue
+            tgt = candidates[0]
+            if tgt == caller or (caller, tgt) in existing_pairs:
+                continue
+            existing_pairs.add((caller, tgt))
+            all_edges.append({
+                "source": caller,
+                "target": tgt,
+                "relation": "calls",
+                "context": "call",
+                "confidence": "EXTRACTED",
+                "confidence_score": 1.0,
+                "source_file": rc.get("source_file", ""),
+                "source_location": rc.get("source_location"),
+                "weight": 1.0,
+            })
+            continue
+        receiver = rc.get("kotlin_object_receiver") or rc["kotlin_receiver_type"]
         type_nids = types_by_name.get(receiver, [])
         explicit = imported_types.get(rc.get("source_file", ""), {}).get(receiver)
         if explicit is not None:
