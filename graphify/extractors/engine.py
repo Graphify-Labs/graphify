@@ -9940,12 +9940,113 @@ def _python_called_expression(node):
     return node
 
 
+def _python_node_binds_name(node, name: str, source: bytes, before: int) -> bool:
+    """Whether *node* binds *name* at a position before *before*.
+
+    A function or class that contains the call does not count: its name is not
+    bound while its own header runs, and its body is a different scope.
+    """
+    if node.start_byte >= before:
+        return False
+    if node.type == "decorated_definition":
+        if before < node.end_byte:
+            return False
+        definition = node.child_by_field_name("definition")
+        return definition is not None and _python_node_binds_name(definition, name, source, before)
+    if node.type in ("function_definition", "class_definition"):
+        if before < node.end_byte:
+            return False
+        name_node = node.child_by_field_name("name")
+        return name_node is not None and _read_text(name_node, source) == name
+    if node.type == "lambda":
+        return False
+    if node.type in ("import_statement", "import_from_statement"):
+        return name in _python_import_bound_names(node, source)
+    if node.type == "assignment":
+        bound: set[str] = set()
+        _python_collect_assignment_targets(node.child_by_field_name("left"), source, bound)
+        if name in bound:
+            return True
+        right = node.child_by_field_name("right")
+        return right is not None and _python_node_binds_name(right, name, source, before)
+    if node.type == "named_expression":
+        bound_name = node.child_by_field_name("name")
+        if bound_name is not None and _read_text(bound_name, source) == name:
+            return True
+        value = node.child_by_field_name("value")
+        return value is not None and _python_node_binds_name(value, name, source, before)
+    if node.type == "for_statement":
+        # The loop target is bound in the body, not in the iterator.
+        bound = set()
+        _python_collect_assignment_targets(node.child_by_field_name("left"), source, bound)
+        body = node.child_by_field_name("body")
+        if (
+            name in bound
+            and body is not None
+            and body.start_byte <= before < body.end_byte
+        ):
+            return True
+    elif node.type == "with_statement":
+        # `as` aliases are bound in the body, not in the context expression.
+        body = node.child_by_field_name("body")
+        in_body = body is not None and body.start_byte <= before < body.end_byte
+        if in_body:
+            for item in node.children:
+                if item.type != "with_clause":
+                    continue
+                for part in item.children:
+                    if part.type != "with_item":
+                        continue
+                    bound = set()
+                    _python_collect_assignment_targets(
+                        part.child_by_field_name("alias"), source, bound
+                    )
+                    if name in bound:
+                        return True
+    for child in node.children:
+        if _python_node_binds_name(child, name, source, before):
+            return True
+    return False
+
+
+def _python_name_hides_builtin(call, name: str, source: bytes) -> bool:
+    """Whether *name* at *call* is a local or imported binding, not the builtin.
+
+    Only bindings that start before the call count. A function's own parameters
+    hide a call in its body, not a call in its header: defaults run outside.
+    """
+    before = call.start_byte
+    current = call
+    while current is not None:
+        parent = current.parent
+        if parent is None:
+            return False
+        if parent.type == "module":
+            return _python_node_binds_name(parent, name, source, before)
+        if parent.type == "class_definition":
+            body = parent.child_by_field_name("body")
+            if body is not None and _python_node_binds_name(body, name, source, before):
+                return True
+        elif parent.type == "function_definition":
+            body = parent.child_by_field_name("body")
+            in_body = body is not None and body.start_byte <= before < body.end_byte
+            if in_body and (
+                name in _python_param_names(parent.child_by_field_name("parameters"), source)
+                or _python_node_binds_name(body, name, source, before)
+            ):
+                return True
+        current = parent
+    return False
+
+
 def _python_lambda_is_invoked(node, source: bytes) -> bool:
     """Whether evaluating the surrounding call runs this lambda now.
 
     ``(lambda: helper())()`` calls it. ``sorted``, ``min``, and ``max`` call a
-    ``key`` lambda while they run. ``leaf(lambda: run())`` and
-    ``handler = lambda: run()`` only store the lambda.
+    ``key`` lambda while they run, including ``key=(lambda ...)``. A local or
+    imported function of that name is not the builtin, so its key stays
+    deferred. ``leaf(lambda: run())`` and ``handler = lambda: run()`` only
+    store the lambda.
     """
     parent = node.parent
     wrapped = node
@@ -9958,8 +10059,10 @@ def _python_lambda_is_invoked(node, source: bytes) -> bool:
         and _same_node(parent.child_by_field_name("function"), wrapped)
     ):
         return True
-    keyword = node.parent
-    if keyword is None or keyword.type != "keyword_argument":
+    if parent is None or parent.type != "keyword_argument":
+        return False
+    keyword = parent
+    if not _same_node(keyword.child_by_field_name("value"), wrapped):
         return False
     key_name = keyword.child_by_field_name("name")
     if key_name is None or _read_text(key_name, source) != "key":
@@ -9971,10 +10074,12 @@ def _python_lambda_is_invoked(node, source: bytes) -> bool:
     if call is None or call.type != "call":
         return False
     func = _python_called_expression(call.child_by_field_name("function"))
+    if func is None or func.type != "identifier":
+        return False
+    callee = _read_text(func, source)
     return (
-        func is not None
-        and func.type == "identifier"
-        and _read_text(func, source) in _PYTHON_EAGER_KEY_FUNCS
+        callee in _PYTHON_EAGER_KEY_FUNCS
+        and not _python_name_hides_builtin(call, callee, source)
     )
 
 

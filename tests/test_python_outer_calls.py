@@ -204,6 +204,55 @@ def test_an_invoked_lambda_keeps_its_call(tmp_path):
     ]
 
 
+def test_a_parenthesized_key_lambda_keeps_its_call(tmp_path):
+    nodes, edges = _extract(tmp_path, (
+        "def helper(x):\n    return x\n\n"
+        "data = [1]\n"
+        "items = sorted(data, key=(lambda x: helper(x)))\n"
+        "class Box:\n"
+        "    values = max(data, key=(lambda x: helper(x)))\n"
+    ))
+    assert _calls(nodes, edges) == [
+        ("Box", "helper()", "L7"),
+        ("sample.py", "helper()", "L5"),
+    ]
+
+
+def test_a_shadowed_builtin_does_not_run_the_key(tmp_path):
+    nodes, edges = _extract(tmp_path, (
+        "def helper(x):\n    return x\n\n"
+        "def sorted(items, key=None):\n    return items\n\n"
+        "items = sorted([1], key=lambda x: helper(x))\n\n"
+        "def min(items, key=None):\n    return items\n\n"
+        "low = min([1], key=(lambda x: helper(x)))\n\n"
+        "kept = max([1], key=lambda x: helper(x))\n\n"
+        "class Box:\n"
+        "    def sorted(items, key=None):\n        return items\n"
+        "    values = sorted([1], key=lambda x: helper(x))\n"
+    ))
+    assert _calls(nodes, edges) == [("sample.py", "helper()", "L14")]
+
+
+def test_an_earlier_sorted_stays_the_builtin(tmp_path):
+    """A function defined later does not hide a call that already ran."""
+    nodes, edges = _extract(tmp_path, (
+        "def helper(x):\n    return x\n\n"
+        "items = sorted([1], key=(lambda x: helper(x)))\n\n"
+        "def sorted(items, key=None):\n    return items\n\n"
+        "def wrap(values=sorted([1], key=lambda x: helper(x))):\n    return values\n"
+    ))
+    assert _calls(nodes, edges) == [("sample.py", "helper()", "L4")]
+
+
+def test_an_imported_sorted_is_not_the_builtin(tmp_path):
+    nodes, edges = _extract(tmp_path, (
+        "from helpers import sorted\n\n"
+        "def helper(x):\n    return x\n\n"
+        "items = sorted([1], key=lambda x: helper(x))\n"
+    ))
+    assert _calls(nodes, edges) == []
+
+
 def test_a_lambda_inside_a_function_stays_on_that_function(tmp_path):
     nodes, edges = _extract(tmp_path, (
         "def leaf(v):\n    return v\n\n"
