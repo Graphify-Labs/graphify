@@ -9927,6 +9927,57 @@ def _python_queue_outer_calls(node, owner: str, sink: list) -> None:
         _python_queue_outer_calls(child, owner, sink)
 
 
+_PYTHON_EAGER_KEY_FUNCS = frozenset({"sorted", "min", "max"})
+
+
+def _python_called_expression(node):
+    """Unwrap parentheses around the callee of a call."""
+    while node is not None and node.type == "parenthesized_expression":
+        named = [child for child in node.children if child.is_named]
+        if len(named) != 1:
+            return node
+        node = named[0]
+    return node
+
+
+def _python_lambda_is_invoked(node, source: bytes) -> bool:
+    """Whether evaluating the surrounding call runs this lambda now.
+
+    ``(lambda: helper())()`` calls it. ``sorted``, ``min``, and ``max`` call a
+    ``key`` lambda while they run. ``leaf(lambda: run())`` and
+    ``handler = lambda: run()`` only store the lambda.
+    """
+    parent = node.parent
+    wrapped = node
+    while parent is not None and parent.type == "parenthesized_expression":
+        wrapped = parent
+        parent = parent.parent
+    if (
+        parent is not None
+        and parent.type == "call"
+        and _same_node(parent.child_by_field_name("function"), wrapped)
+    ):
+        return True
+    keyword = node.parent
+    if keyword is None or keyword.type != "keyword_argument":
+        return False
+    key_name = keyword.child_by_field_name("name")
+    if key_name is None or _read_text(key_name, source) != "key":
+        return False
+    arguments = keyword.parent
+    if arguments is None or arguments.type != "argument_list":
+        return False
+    call = arguments.parent
+    if call is None or call.type != "call":
+        return False
+    func = _python_called_expression(call.child_by_field_name("function"))
+    return (
+        func is not None
+        and func.type == "identifier"
+        and _read_text(func, source) in _PYTHON_EAGER_KEY_FUNCS
+    )
+
+
 def _python_inside_function(node) -> bool:
     """Whether *node* sits lexically inside a function body."""
     parent = getattr(node, "parent", None)
@@ -14225,7 +14276,14 @@ def _extract_generic(
         receiver_types: dict[str, str] | tuple | None = None,
         extra_locals: frozenset[str] = frozenset(),
     ) -> None:
-        if python_defer_lambda and node.type == "lambda":
+        # A stored lambda does not run while the module or class is defined.
+        # One the surrounding call actually invokes does, so its body is a
+        # call of that same owner, matching a lambda inside a function.
+        if (
+            python_defer_lambda
+            and node.type == "lambda"
+            and not _python_lambda_is_invoked(node, source)
+        ):
             return
         if node.type in config.function_boundary_types:
             # JS/TS: an inline/returned closure not separately tracked in
@@ -16086,6 +16144,8 @@ def _extract_generic(
     # #1356: walk property/field initializers (collected above). walk_calls
     # self-guards against re-entering function bodies and dedups via
     # seen_call_pairs, so a closure inside an initializer is not double-walked.
+    # Stored lambdas stay deferred. An invoked one (`(lambda: helper())()`,
+    # `sorted(..., key=)`) is walked by `_python_lambda_is_invoked`.
     python_defer_lambda = config.ts_module == "tree_sitter_python"
     for owner_nid, init_node in initializer_nodes:
         walk_calls(

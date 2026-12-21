@@ -178,6 +178,32 @@ def test_a_lambda_body_is_not_an_eager_call(tmp_path):
     assert _calls(nodes, edges) == [("sample.py", "leaf()", "L15")]
 
 
+def test_an_invoked_lambda_keeps_its_call(tmp_path):
+    """``sorted`` / ``min`` call ``key``, and ``(lambda: ...)()`` runs immediately.
+
+    The same ``sorted`` call inside a function is already kept. A lambda that
+    is only stored (``leaf(lambda: run())``) stays deferred.
+    """
+    nodes, edges = _extract(tmp_path, (
+        "def helper(x):\n    return x\n\n"
+        "data = [1]\n"
+        "items = sorted(data, key=lambda x: helper(x))\n"
+        "picked = (lambda: helper(1))()\n"
+        "low = min(data, key=lambda x: helper(x))\n\n"
+        "class Box:\n"
+        "    values = sorted(data, key=lambda x: helper(x))\n\n"
+        "def run(values):\n"
+        "    return sorted(values, key=lambda x: helper(x))\n"
+    ))
+    assert _calls(nodes, edges) == [
+        ("Box", "helper()", "L10"),
+        ("run()", "helper()", "L13"),
+        ("sample.py", "helper()", "L5"),
+        ("sample.py", "helper()", "L6"),
+        ("sample.py", "helper()", "L7"),
+    ]
+
+
 def test_a_lambda_inside_a_function_stays_on_that_function(tmp_path):
     nodes, edges = _extract(tmp_path, (
         "def leaf(v):\n    return v\n\n"
