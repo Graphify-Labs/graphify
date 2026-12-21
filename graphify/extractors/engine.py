@@ -9606,15 +9606,15 @@ def _kotlin_returns_this(body, owner_name: str, source: bytes) -> bool:
 
 
 def _kotlin_type_name(type_node, source: bytes) -> str | None:
-    """`Greeter`, `a.b.Greeter`, `Greeter?` and `Box<T>` name `Greeter`/`Box`; other types name nothing."""
+    """Keep the written qualifier so `other.Title` cannot bind to a local alias `Title`."""
     if type_node is not None and type_node.type == "nullable_type":
         type_node = next((c for c in type_node.children if c.type == "user_type"), None)
     if type_node is None or type_node.type != "user_type":
         return None
     # Older grammars nest each dotted segment in a simple_user_type.
     parts = [c for c in type_node.children if c.type == "simple_user_type"] or [type_node]
-    names = [c for c in parts[-1].children if c.type in _KOTLIN_IDENTIFIERS]
-    return _read_text(names[-1 if len(parts) == 1 else 0], source) if names else None
+    names = [_read_text(c, source) for part in parts for c in part.children if c.type in _KOTLIN_IDENTIFIERS]
+    return ".".join(names) or None
 
 
 def _kotlin_declared_type(decl, initializer, source: bytes) -> str:
@@ -9658,6 +9658,12 @@ def _kotlin_property_binding(prop, name: str, source: bytes) -> str | None:
 
 
 def _kotlin_receiver_type(call, name: str, source: bytes, *, this_field: bool = False) -> str | None:
+    """Member lookup uses the short type name, even for a qualified declaration."""
+    binding = _kotlin_binding_type(call, name, source, this_field=this_field)
+    return binding.rsplit(".", 1)[-1] if binding else binding
+
+
+def _kotlin_binding_type(call, name: str, source: bytes, *, this_field: bool = False) -> str | None:
     """Declared type of receiver `name` at `call`, by Kotlin's lexical scoping.
 
     "" means a binding in scope hides the name but gives no type, None that
@@ -9734,7 +9740,18 @@ def _kotlin_callback_type(call, name: str, source: bytes):
     return None
 
 
-def _kotlin_callback_call(call, name: str, source: bytes, local_types: set[str]) -> bool:
+def _kotlin_alias_target(name: str, aliases: dict[str, str]) -> str | None:
+    """Follow same-file type aliases, leaving cycles unresolved."""
+    seen: set[str] = set()
+    while name in aliases:
+        if name in seen:
+            return None
+        seen.add(name)
+        name = aliases[name]
+    return name
+
+
+def _kotlin_callback_call(call, name: str, source: bytes, local_types: set[str], aliases: dict[str, str]) -> bool:
     """A matching function parameter can shadow a method. Leave receiver function types alone."""
     fn = _kotlin_callback_type(call, name, source)
     if fn is None or any(c.type == "." for c in fn.children):
@@ -9747,6 +9764,17 @@ def _kotlin_callback_call(call, name: str, source: bytes, local_types: set[str])
     inputs = [c for c in slots.named_children if not c.is_extra]
     if len(args) + trailing != len(inputs):
         return False
+
+    def input_type(name: str | None, scope) -> str | None:
+        if not name:
+            return None
+        if name in aliases or name in local_types:
+            if name in _kotlin_type_parameters_in_scope(scope, source):
+                return None
+            return _kotlin_alias_target(name, aliases)
+        short = name.removeprefix("kotlin.")
+        return short if short in _KOTLIN_LITERAL_TYPES else name
+
     for (keyword, expr), slot in zip(args, inputs):
         # Function values take positional arguments. A different signature can
         # still select a real method, even when the names match.
@@ -9754,17 +9782,15 @@ def _kotlin_callback_call(call, name: str, source: bytes, local_types: set[str])
             return False
         expected = (_kotlin_declared_type(slot, None, source) if slot.type == "parameter"
                     else _kotlin_type_name(slot, source))
-        # A built-in literal cannot implement a class or interface defined in this file.
-        # An alias, type parameter or external type could still accept it.
-        if expected not in _KOTLIN_LITERAL_TYPES and (
-            expected not in local_types or expected in _kotlin_type_parameters_in_scope(fn, source)
-        ):
+        expected = input_type(expected, fn)
+        # External types may accept the argument, e.g. CharSequence accepts a string.
+        if expected not in _KOTLIN_LITERAL_TYPES and expected not in local_types:
             continue
         literal = _kotlin_literal_type(expr, source)
         if literal and expected not in _KOTLIN_LITERAL_FITS[literal]:
             return False
         if getattr(expr, "type", None) in _KOTLIN_IDENTIFIERS:
-            actual = _kotlin_receiver_type(call, _read_text(expr, source), source)
+            actual = input_type(_kotlin_binding_type(call, _read_text(expr, source), source), call)
             if actual in _KOTLIN_LITERAL_TYPES and actual != expected:
                 return False
     return True
@@ -14839,13 +14865,9 @@ def _extract_generic(
                 # for call resolution only, keeping the original return-type edge intact.
                 target = e["target"]
                 name = type_paths.get(target, kotlin_labels.get(target, ""))
-                if name in kotlin_aliases:
-                    visited: set[str] = set()
-                    while name in kotlin_aliases and name not in visited:
-                        visited.add(name)
-                        name = kotlin_aliases[name]
-                    resolved = decl_registry.lookup(name, kinds=("type",))
-                    if resolved and type_paths.get(resolved) == name and name not in visited:
+                if name in kotlin_aliases and (expanded := _kotlin_alias_target(name, kotlin_aliases)):
+                    resolved = decl_registry.lookup(expanded, kinds=("type",))
+                    if resolved and type_paths.get(resolved) == expanded:
                         target = resolved
                 kotlin_return_types[e["source"]] = target
         for method, body in function_bodies:
@@ -15563,7 +15585,7 @@ def _extract_generic(
                 if first:
                     if first.type in ("simple_identifier", "identifier"):
                         callee_name = _read_text(first, source)
-                        if _kotlin_callback_call(node, callee_name, source, kotlin_local_types):
+                        if _kotlin_callback_call(node, callee_name, source, kotlin_local_types, kotlin_aliases):
                             callee_name = None
                     elif first.type == "navigation_expression":
                         is_member_call = True

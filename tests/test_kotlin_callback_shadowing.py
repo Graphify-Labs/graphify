@@ -62,7 +62,7 @@ def test_zero_argument_callback_and_local_function_parameter(tmp_path):
     assert calls == {(".run()", ".render()", "L6")}
 
 
-def test_callback_with_a_local_class_input_must_accept_the_argument(tmp_path):
+def test_callback_with_a_top_level_class_input_must_accept_the_argument(tmp_path):
     calls = _calls(tmp_path, """class Widget
 typealias Title = String
 class Dispatch {
@@ -76,3 +76,39 @@ class Dispatch {
 }
 """)
     assert calls == {(".literal()", ".render()", "L5"), (".variable()", ".render()", "L6")}
+
+
+def test_callback_checks_the_type_behind_a_same_file_alias(tmp_path):
+    calls = _calls(tmp_path, """class Dispatch {
+    fun render(n: Int) = n
+    fun literal(render: (Title) -> Int) = render(1)
+    fun variable(n: Int, render: (text: Heading) -> Int) = render(n)
+    fun compatible(render: (Heading) -> Int) = render("ok")
+    fun broad(render: (Amount) -> Int) = render(1)
+    fun both(n: Count, render: (Title) -> Int) = render(n)
+    fun value(n: Count, render: (String) -> Int) = render(n)
+    fun match(n: Count, render: (Int) -> Int) = render(n)
+    fun foreign(n: other.Count, render: (String) -> Int) = render(n)
+}
+typealias Heading = Title
+typealias Title = String
+typealias Amount = Number
+typealias Count = Int
+""")
+    assert calls == {
+        (".literal()", ".render()", "L3"), (".variable()", ".render()", "L4"),
+        (".both()", ".render()", "L7"), (".value()", ".render()", "L8"),
+    }
+
+
+def test_callback_does_not_guess_at_qualified_or_cyclic_aliases(tmp_path):
+    calls = _calls(tmp_path, """typealias Title = String
+typealias First = Second
+typealias Second = First
+class Dispatch {
+    fun render(n: Int) = n
+    fun qualified(render: (other.Title) -> Int) = render(1)
+    fun cyclic(render: (First) -> Int) = render(1)
+}
+""")
+    assert calls == set()
