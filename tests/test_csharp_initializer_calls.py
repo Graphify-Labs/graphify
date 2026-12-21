@@ -169,16 +169,61 @@ def test_this_field_declared_in_another_file(tmp_path, member):
     assert calls == {("C.C", "Helper.Run")}
 
 
+@pytest.mark.parametrize("neighbour", ["Invoice", "Unrelated"])
 @pytest.mark.parametrize("overload", ["", "static int Load(int n) => n; "])
-def test_partial_type_never_borrows_a_neighbours_method(tmp_path, overload):
-    # `Load` is Cart's own, in its other file. Cart's `method` edge already
-    # links them; Invoice, in the nearer file, must not be picked instead.
+def test_partial_type_calls_its_own_method_in_the_other_file(tmp_path, overload, neighbour):
+    # `Load` is Cart's own, in its other file, not the nearer Invoice.Load.
+    calls = _calls(tmp_path, "partial class Unused { }", {
+        "Orders/Use.cs": "partial class Cart { int n = Load(); }",
+        "Orders/Invoice.cs": f"class {neighbour} {{ public static int "
+                             f"{'Load' if neighbour == 'Invoice' else 'Other'}() => 1; }}",
+        "Generated/Cart.g.cs": "partial class Cart { static int Load() => 1; " + overload + "}",
+    })
+    assert calls == {("Cart", "Cart.Load")}
+
+
+def test_overloads_with_optional_parameters_stay_in_the_type(tmp_path):
     calls = _calls(tmp_path, "partial class Unused { }", {
         "Orders/Use.cs": "partial class Cart { int n = Load(); }",
         "Orders/Invoice.cs": "class Invoice { public static int Load() => 1; }",
-        "Generated/Cart.g.cs": "partial class Cart { static int Load() => 1; " + overload + "}",
+        "Generated/Cart.g.cs": "partial class Cart { static int Load(int a = 1) => a; "
+                               "static int Load(int a = 1, int b = 2) => b; }",
     })
-    assert calls == set()
+    assert calls == {("Cart", "Cart.Load")}
+
+
+@pytest.mark.parametrize("lam", [
+    "x => x.Run()",
+    "(x) => x.Run()",
+    "(Other x) => x.Run()",
+    "delegate(Other x) { return x.Run(); }",
+    "() => { Other x = null; return x.Run(); }",
+])
+def test_lambda_binding_does_not_hide_the_field_outside_the_lambda(tmp_path, lam):
+    calls = _calls(tmp_path, f"class C {{ static Helper x; object f = T.Of({lam}, x.Run()); }}")
+    assert ("C", "Helper.Run") in calls
+    assert ("C", "Other.Run") in calls or lam in ("x => x.Run()", "(x) => x.Run()")
+
+
+@pytest.mark.parametrize("value", [
+    "Q() switch { Other x => 1, _ => x.Run() }",
+    "L(() => { switch (Q()) { case Other x: return 1; default: return x.Run(); } })",
+    "L(() => { while (Q() is Other x) { } return x.Run(); })",
+])
+def test_pattern_variable_is_not_the_field_outside_its_branch(tmp_path, value):
+    # The last `x` is the field: Helper.Run or no edge, never Other.Run.
+    calls = _calls(tmp_path, f"class C {{ static Helper x; int a = {value}; }}")
+    assert ("C", "Other.Run") not in calls
+
+
+def test_lambda_parameter_does_not_hide_the_field_in_the_rest_of_a_method(tmp_path):
+    calls = _calls(tmp_path, """class C {
+  Helper x;
+  void Typed() { x.Run(); System.Func<Other, int> f = (Other x) => x.Run(); }
+  void Untyped() { x.Run(); System.Func<Other, int> f = (x) => x.Run(); }
+}""")
+    assert calls == {("C.Typed", "Helper.Run"), ("C.Typed", "Other.Run"),
+                     ("C.Untyped", "Helper.Run")}
 
 
 def test_accessor_and_constructor_calls_keep_their_own_caller(tmp_path):

@@ -7242,14 +7242,17 @@ def _csharp_method_receiver_types(
     deliberately conservative — a pattern binding (``is T x``, ``case T x:``)
     spans its whole enclosing block, which is over-wide, but over-wide only
     ever produces ties (drop), never a wrong bind. The class-field conflict
-    rule is unchanged: a local binding disagreeing with a same-named
-    field/property's type drops the name entirely. Residual limitation:
+    rule: a local, or a method's parameter, disagreeing with a same-named
+    field/property's type drops the name entirely; a lambda's parameter, whose
+    scope is exact, hides the field inside the lambda only. Residual limitation:
     ``out var x`` itself stays untyped — resolving it from the callee's
     ``out`` parameter signature is a separate, pre-existing gap.
 
-    ``method_node`` may also be a field, property or event initializer value,
-    which is a scope of its own with no parameters.
+    ``method_node`` may also be a field, property or event initializer value: a
+    scope of its own with no parameters. Only a lambda declares a local there,
+    so only an over-wide pattern or ``out`` binding drops a field's name.
     """
+    is_initializer = not method_node.type.endswith("_declaration")
     bindings: dict[str, list[tuple[int, int, str | list | None]]] = {}
     field_poisoned: set[str] = set()
     # `foreach (var x in field)` loops, typed once every local is bound so a
@@ -7258,7 +7261,7 @@ def _csharp_method_receiver_types(
 
     def bind(
         name: str | None, type_name: str | list | None, scope_node,
-        elem_type: str | None = None, poison: bool = True,
+        elem_type: str | None = None, poison: bool = not is_initializer,
     ) -> None:
         if not name or scope_node is None:
             return
@@ -7271,7 +7274,7 @@ def _csharp_method_receiver_types(
                 (scope_node.start_byte, scope_node.end_byte, value)
             )
 
-    def bind_parameter(param, scope_node, poison: bool = True) -> None:
+    def bind_parameter(param, scope_node, poison: bool = not is_initializer) -> None:
         name_node = param.child_by_field_name("name")
         if name_node is not None:
             ptype = param.child_by_field_name("type")
@@ -7285,7 +7288,6 @@ def _csharp_method_receiver_types(
 
     # An initializer value can itself be a lambda, whose `body` and
     # `parameters` are not a method's: the walk below binds them.
-    is_initializer = not method_node.type.endswith("_declaration")
     body = None if is_initializer else method_node.child_by_field_name("body")
     # Parameters scope to the BODY range: a parameter and an (illegal)
     # same-named top-level local share one C# declaration space, and equal
@@ -7313,27 +7315,23 @@ def _csharp_method_receiver_types(
             "enum_declaration",
         ):
             continue
-        if node.type == "anonymous_method_expression":
-            # `delegate (T x) { }`: `x` hides a field inside the delegate only,
-            # so the field keeps its type in the rest of the method.
-            for param in getattr(node.child_by_field_name("parameters"), "children", ()):
-                if param.type == "parameter":
-                    bind_parameter(param, node, poison=False)
-        elif node.type == "lambda_expression":
-            # A lambda parameter is visible exactly inside the lambda: a typed
+        if node.type in ("lambda_expression", "anonymous_method_expression"):
+            # A lambda parameter (or a `delegate (T x) { }` one) hides a field
+            # inside the lambda only, so the field keeps its type outside it.
+            # It is visible exactly inside the lambda: a typed
             # one binds its type there, an untyped one (`x => ...`,
             # `(z) => ...`) binds None so calls on it inside the lambda stay
             # unstamped — without wiping a same-named outer binding (#2472).
             lam_params = node.child_by_field_name("parameters")
             if lam_params is not None:
                 if lam_params.type == "implicit_parameter":
-                    bind(_read_text(lam_params, source), None, node)
+                    bind(_read_text(lam_params, source), None, node, poison=False)
                 else:
                     for param in lam_params.children:
                         if param.type == "parameter":
-                            bind_parameter(param, node)
+                            bind_parameter(param, node, poison=False)
                         elif param.type == "implicit_parameter":
-                            bind(_read_text(param, source), None, node)
+                            bind(_read_text(param, source), None, node, poison=False)
         elif node.type == "local_function_statement":
             lf_params = node.child_by_field_name("parameters")
             if lf_params is not None:
@@ -7414,6 +7412,7 @@ def _csharp_method_receiver_types(
                         node.child_by_field_name("type"), source
                     ),
                     scope,
+                    poison=True,
                 )
         child_scope = (
             node

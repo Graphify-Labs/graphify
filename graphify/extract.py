@@ -15799,12 +15799,11 @@ def extract(
         # type, and a same-named method elsewhere must not hide the other half's
         # member. Exactly one own-type candidate binds; a tie (overloads) falls
         # through to the generic tie-breakers unchanged.
+        # A type calls for itself in a field or property initializer: its
+        # `method` edge to the callee does not stand for that call.
         own_type_matches: list[str] = []
-        if (
-            len(candidates) > 1
-            and rc.get("lang") == "csharp"
-            and not rc.get("csharp_new")
-        ):
+        type_calls_itself = False
+        if rc.get("lang") == "csharp" and not rc.get("csharp_new"):
             if _csharp_method_owner is None:
                 _csharp_method_owner = {
                     e["target"]: e["source"] for e in all_edges
@@ -15816,18 +15815,11 @@ def extract(
                     e["target"]: e["source"] for e in all_edges
                     if e.get("relation") == "defines" and e.get("context") == "field"
                 }
-            caller_owner = _csharp_method_owner.get(
-                rc.get("caller_nid", ""), _csharp_member_owner.get(rc.get("caller_nid", ""))
-            )
-            if caller_owner is not None:
-                own_type_matches = [
-                    c for c in candidates if _csharp_method_owner.get(c) == caller_owner
-                ]
-            elif any(_csharp_method_owner.get(c) == rc.get("caller_nid") for c in candidates):
-                # The type itself calls (a field or property initializer) and
-                # one of its halves declares the method: that `method` edge
-                # already links the two, and no other type's method is meant.
-                continue
+            caller_owner = _csharp_method_owner.get(caller, _csharp_member_owner.get(caller, caller))
+            own_type_matches = [
+                c for c in candidates if _csharp_method_owner.get(c) == caller_owner
+            ]
+            type_calls_itself = caller_owner == caller and bool(own_type_matches)
 
         if len(candidates) == 1:
             tgt = candidates[0]
@@ -15961,7 +15953,9 @@ def extract(
         # A C# `new X()` from a method that also names X in its signature
         # already has a `references` edge to X; only a call-like edge makes
         # this one redundant.
-        taken = call_like_pairs if rc.get("csharp_new") else existing_pairs
+        taken = (
+            call_like_pairs if rc.get("csharp_new") or type_calls_itself else existing_pairs
+        )
         if tgt != caller and (caller, tgt) not in taken:
             existing_pairs.add((caller, tgt))
             call_like_pairs.add((caller, tgt))
