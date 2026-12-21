@@ -146,9 +146,8 @@ def extract_objc(path: Path) -> dict:
 
     stem = _file_stem(path)
     str_path = str(path)
-    nodes: list[dict] = []
+    nodes_by_id: dict[str, dict] = {}
     edges: list[dict] = []
-    seen_ids: set[str] = set()
     method_bodies: list[tuple[str, Any, str]] = []
     selectors: dict[tuple[str, str, tuple[str, ...], int], str] = {}
     # #1556: unresolved message sends saved for the cross-file ObjC resolver, plus a
@@ -164,8 +163,7 @@ def extract_objc(path: Path) -> dict:
 
     def add_node(nid: str, label: str, line: int, markers: tuple[str, ...] = (),
                  *, ast_node=None, end_line: int | None = None) -> None:
-        if nid not in seen_ids:
-            seen_ids.add(nid)
+        if nid not in nodes_by_id:
             node: dict = {"id": nid, "label": label, "file_type": "code",
                     "source_file": str_path, "source_location": f"L{line}"}
             if ast_node is not None:
@@ -174,11 +172,11 @@ def extract_objc(path: Path) -> dict:
                 node["source_end_location"] = f"L{end_line}"
             for marker in markers:
                 node[marker] = True
-            nodes.append(node)
+            nodes_by_id[nid] = node
         elif ast_node is not None and ast_node.type in (
             "class_implementation", "method_definition",
         ):
-            record = next(n for n in nodes if n["id"] == nid)
+            record = nodes_by_id[nid]
             if not record.get("definition_file"):
                 record["definition_file"] = str_path
                 record["definition_location"] = f"L{line}"
@@ -221,10 +219,10 @@ def extract_objc(path: Path) -> dict:
 
     def ensure_named_node(name: str, line: int) -> str:
         nid = _make_id(stem, name)
-        if nid in seen_ids:
+        if nid in nodes_by_id:
             return nid
         nid = _make_id(name)
-        if nid not in seen_ids:
+        if nid not in nodes_by_id:
             # The name isn't defined in this file, so this is a cross-file reference
             # (e.g. a `Thing` type annotation imported from another module). Emit a
             # SOURCELESS stub — like the inheritance-base path below — so the
@@ -232,15 +230,14 @@ def extract_objc(path: Path) -> dict:
             # stub here makes _disambiguate_colliding_node_ids bake the referencing
             # file's path (with extension) into the id and blocks the rewire, which is
             # the phantom-duplicate-node bug (#1402).
-            seen_ids.add(nid)
-            nodes.append({
+            nodes_by_id[nid] = {
                 "id": nid,
                 "label": name,
                 "file_type": "code",
                 "source_file": "",
                 "source_location": "",
                 "origin_file": str_path,
-            })
+            }
         return nid
 
     def _field_decl_entry(sd) -> tuple[str, str] | None:
@@ -691,7 +688,7 @@ def extract_objc(path: Path) -> dict:
             impl_nid = _make_id(impl_stem, name)
             # An @interface earlier in this file already added the node and its edge;
             # add_node still records this @implementation as the definition site.
-            declared_here = impl_nid in seen_ids
+            declared_here = impl_nid in nodes_by_id
             add_node(impl_nid, name, line, _CALLABLE_CLASS, ast_node=node)
             if not declared_here:
                 add_edge(file_nid, impl_nid, "contains", line)
@@ -801,7 +798,7 @@ def extract_objc(path: Path) -> dict:
         _emit_enum(None, name, line, members, end_line=end_line)
 
     # Second pass: resolve calls inside method bodies
-    local_classes = {n["label"]: n["id"] for n in nodes if n.get("_callable_class")}
+    local_classes = {n["label"]: n["id"] for n in nodes_by_id.values() if n.get("_callable_class")}
     bases = {e["source"]: e["target"] for e in edges if e["relation"] == "inherits"}
 
     # The cross-file index lacks arity and method kind. Do not let it
@@ -973,7 +970,7 @@ def extract_objc(path: Path) -> dict:
                 walk_calls(child, local_types)
         walk_calls(body_node, {})
 
-    result = {"nodes": nodes, "edges": edges, "raw_calls": raw_calls,
+    result = {"nodes": list(nodes_by_id.values()), "edges": edges, "raw_calls": raw_calls,
               "input_tokens": 0, "output_tokens": 0}
     if objc_type_table:
         result["objc_type_table"] = {"path": str_path, "table": objc_type_table}

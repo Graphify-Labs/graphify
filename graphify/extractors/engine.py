@@ -8532,11 +8532,21 @@ def _js_scan_member_assignments(
             function_bodies.append((m_nid, m_body))
 
 
-def _js_find_exported_objects(program_node, source: bytes) -> set[str]:
-    """Find names of identifiers exported from a JS module (CJS or ESM)."""
+def _js_find_exported_objects(program_node, source: bytes) -> dict[str, Node | None]:
+    """Map exported names to unique module-level declarators, when available."""
     if program_node is None or program_node.type != "program":
-        return set()
+        return {}
     exported = set()
+    bindings: dict[str, Node | None] = {}
+
+    def record_binding(decl: Node) -> str | None:
+        name = decl.child_by_field_name("name")
+        if name is None or name.type != "identifier":
+            return None
+        key = _read_text(name, source)
+        bindings[key] = decl if key not in bindings else None
+        return key
+
     for child in program_node.children:
         if child.type == "export_statement":
             for c in child.children:
@@ -8551,17 +8561,16 @@ def _js_find_exported_objects(program_node, source: bytes) -> set[str]:
                 elif c.type in ("variable_declaration", "lexical_declaration"):
                     for decl in c.children:
                         if decl.type == "variable_declarator":
-                            name_node = decl.child_by_field_name("name")
-                            if name_node and name_node.type == "identifier":
-                                exported.add(_read_text(name_node, source))
+                            name = record_binding(decl)
+                            if name:
+                                exported.add(name)
         elif child.type in ("variable_declaration", "lexical_declaration"):
             for decl in child.children:
                 if decl.type != "variable_declarator":
                     continue
-                name_node = decl.child_by_field_name("name")
+                name_str = record_binding(decl)
                 val_node = decl.child_by_field_name("value")
-                if name_node and name_node.type == "identifier" and val_node:
-                    name_str = _read_text(name_node, source)
+                if name_str and val_node:
                     curr = val_node
                     while curr and curr.type == "assignment_expression":
                         left = curr.child_by_field_name("left")
@@ -8599,7 +8608,8 @@ def _js_find_exported_objects(program_node, source: bytes) -> set[str]:
                                     v = prop.child_by_field_name("value")
                                     if v and v.type == "identifier":
                                         exported.add(_read_text(v, source))
-    return exported
+    return {name: bindings.get(name) for name in exported}
+
 
 def _js_extra_walk(node, source: bytes, file_nid: str, stem: str, str_path: str,
                    nodes: list, edges: list, seen_ids: set, function_bodies: list,
@@ -8608,6 +8618,7 @@ def _js_extra_walk(node, source: bytes, file_nid: str, stem: str, str_path: str,
                    local_bound_names: dict | None = None,
                    closure_locals_by_body: dict | None = None,
                    config=None, js_member_groups: dict | None = None,
+                   exported_objects: dict[str, Node | None] | None = None,
                    scope_parents: dict | None = None,
                    lexical_nids_by_scope: dict | None = None,
                    ts_scopes: _TsCallableScopes | None = None,
@@ -8703,19 +8714,17 @@ def _js_extra_walk(node, source: bytes, file_nid: str, stem: str, str_path: str,
                             add_node_fn(nid, f".{member_name}()", line, ast_node=node)
                             add_edge_fn(owner_nid, nid, "method", line)
                             handled = True
-                        elif kind == "object":
-                            is_exported = False
-                            if node.parent is not None and node.parent.type == "program":
-                                exported_names = _js_find_exported_objects(node.parent, source)
-                                is_exported = owner_name in exported_names
-                            if is_exported:
+                        elif kind == "object" and exported_objects is not None:
+                            if owner_name in exported_objects:
                                 owner_nid = (_lookup(owner_name)
                                              or _make_id(stem, owner_name))
                                 _owner_new = owner_nid not in seen_ids
                                 nid = _make_id(owner_nid, member_name)
                                 if _owner_new:
-                                    add_node_fn(owner_nid, owner_name, line)
-                                    add_edge_fn(file_nid, owner_nid, "contains", line)
+                                    binding = exported_objects[owner_name]
+                                    owner_line = binding.start_point[0] + 1 if binding is not None else line
+                                    add_node_fn(owner_nid, owner_name, owner_line, ast_node=binding)
+                                    add_edge_fn(file_nid, owner_nid, "contains", owner_line)
                                 add_node_fn(nid, f".{member_name}()", line, ast_node=node)
                                 add_edge_fn(owner_nid, nid, "method", line)
                                 handled = True
@@ -11261,6 +11270,7 @@ def _extract_generic(
 
     # JS/TS class body -> member collision groups, filled lazily (#4475).
     js_member_groups: dict = {}
+    js_exported_objects: dict[str, Node | None] | None = None
     # PHP class/trait/interface/enum body -> method collision groups (#2810).
     php_member_groups: dict = {}
     # Java class body -> method/constructor collision groups, filled lazily.
@@ -11612,7 +11622,7 @@ def _extract_generic(
         return _ts_indexed_callable_property(member, source, ts_object_literal_type, config)
 
     def walk(node, parent_class_nid: str | None = None) -> None:
-        nonlocal ruby_singleton_context_depth
+        nonlocal ruby_singleton_context_depth, js_exported_objects
         t = node.type
 
         # Lua: `require("mod")` used as a bare statement (no assignment) is
@@ -14349,6 +14359,11 @@ def _extract_generic(
 
         # JS/TS arrow functions and C# namespaces — language-specific extra handling
         if config.ts_module in ("tree_sitter_javascript", "tree_sitter_typescript"):
+            # Index the module once, and never apply its bindings to nested assignments.
+            top_level = t == "expression_statement" and node.parent == root
+            if (top_level and js_exported_objects is None
+                    and any(c.type == "assignment_expression" for c in node.children)):
+                js_exported_objects = _js_find_exported_objects(root, source)
             if _js_extra_walk(node, source, file_nid, stem, str_path,
                               nodes, edges, seen_ids, function_bodies,
                               parent_class_nid, add_node, add_edge,
@@ -14357,6 +14372,7 @@ def _extract_generic(
                               decl_node_fn=decl_node,
                               decl_lookup_fn=decl_registry.lookup,
                               js_member_groups=js_member_groups,
+                              exported_objects=js_exported_objects if top_level else None,
                               scope_parents=scope_parents,
                               lexical_nids_by_scope=lexical_nids_by_scope,
                               ts_scopes=ts_callable_scopes):

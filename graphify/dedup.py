@@ -655,6 +655,9 @@ def _merge_missing_attributes(survivor: dict, duplicate: dict) -> dict:
         # ghost-merge (#2068) and watch deletion logic (#2091 review).
         if key == "_origin":
             continue
+        # Defer end lines until the file and start line have been merged.
+        if key in ("source_end_location", "definition_end_location"):
+            continue
         if value is None:
             continue
         # Treat an explicit None on the survivor as absent — the codebase emits
@@ -666,10 +669,10 @@ def _merge_missing_attributes(survivor: dict, duplicate: dict) -> dict:
         ("source_end_location", ("source_file", "source_location")),
         ("definition_end_location", ("definition_file", "definition_location")),
     ):
-        if survivor.get(key) is not None:
+        if survivor.get(key) is not None or duplicate.get(key) is None:
             continue
-        if not all(duplicate.get(field) and merged.get(field) == duplicate[field] for field in fields):
-            merged.pop(key, None)
+        if all(duplicate.get(field) and merged.get(field) == duplicate[field] for field in fields):
+            merged[key] = duplicate[key]
     return merged
 
 

@@ -194,6 +194,61 @@ def test_duplicate_merge_fills_range_only_for_matching_location(reverse):
     assert "source_end_location" not in _merge_missing_attributes(no_location, other_file)
 
 
+@pytest.mark.parametrize("site", ["source", "definition"])
+def test_duplicate_merge_preserves_explicit_none_when_range_does_not_match(site):
+    from graphify.dedup import _merge_missing_attributes
+
+    end = f"{site}_end_location"
+    start = f"{site}_location"
+    keeper = {f"{site}_file": "Box.m", start: "L2", end: None}
+    duplicate = {f"{site}_file": "Box.m", start: "L6", end: "L8"}
+    assert _merge_missing_attributes(keeper, duplicate)[end] is None
+    assert _merge_missing_attributes(keeper, {})[end] is None
+    duplicate[start] = "L2"
+    assert _merge_missing_attributes(keeper, duplicate)[end] == "L8"
+    assert keeper[end] is None
+
+
+@pytest.mark.parametrize("declaration", [
+    "var api = Object.create(\n    null\n);\nmodule.exports = api;",
+    "var api = module.exports = {\n    version: 1\n};",
+    "export var api = Object.create(\n    null\n);",
+])
+def test_exported_object_uses_binding_range_for_owner(tmp_path, declaration):
+    path = tmp_path / "response.js"
+    path.write_text(declaration + "\napi.show = function() {\n    return 1;\n};\n")
+    result = _extract_file(path)
+    owner = _node(result, "api")
+    method = _node(result, ".show()")
+    line = len(declaration.splitlines()) + 1
+    assert (owner["source_location"], owner["source_end_location"]) == ("L1", "L3")
+    assert (method["source_location"], method["source_end_location"]) == (f"L{line}", f"L{line + 2}")
+    assert any(e["target"] == owner["id"] and e["relation"] == "contains" and e["source_location"] == "L1"
+               for e in result["edges"])
+
+
+@pytest.mark.parametrize("prefix", ["", "var api = {};\nvar api = Object.create(null);\n"])
+def test_exported_object_without_unique_binding_has_no_invented_end(tmp_path, prefix):
+    path = tmp_path / "response.js"
+    path.write_text(prefix + "module.exports = api;\napi.show = function() {\n    return 1;\n};\n")
+    result = _extract_file(path)
+    assert "source_end_location" not in _node(result, "api")
+    assert _node(result, ".show()")["source_end_location"] == f"L{len(prefix.splitlines()) + 4}"
+
+
+def test_objc_definitions_match_declarations_in_reverse_order(tmp_path):
+    path = tmp_path / "Box.m"
+    path.write_text(
+        "@interface Box\n- (void)first;\n- (void)second;\n@end\n"
+        "@implementation Box\n- (void)second {\n}\n- (void)first {\n}\n@end\n"
+    )
+    result = _extract_file(path)
+    for label, line, start, end in [("-first", "L2", "L8", "L9"), ("-second", "L3", "L6", "L7")]:
+        node = _node(result, label)
+        assert node["source_location"] == line
+        assert (node["definition_location"], node["definition_end_location"]) == (start, end)
+
+
 def test_objc_same_file_keeps_both_sites(tmp_path):
     path = tmp_path / "Box.m"
     path.write_text(
