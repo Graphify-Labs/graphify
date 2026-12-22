@@ -15542,6 +15542,8 @@ def extract(
             cross_file_edges = _resolve_cross_file_imports(
                 py_results, py_paths, all_nodes, all_edges,
                 ambiguous_python_modules=ambiguous_python_modules,
+                context_nodes=resolution_context_nodes,
+                root=walked_root,
             )
             all_edges.extend(cross_file_edges)
         except Exception as exc:

@@ -4765,6 +4765,8 @@ def _resolve_cross_file_imports(
     all_nodes: list[dict] | None = None,
     all_edges: list[dict] | None = None,
     ambiguous_python_modules: set[str] | None = None,
+    context_nodes: list[dict] | None = None,
+    root: Path | None = None,
 ) -> list[dict]:
     """
     Two-pass import resolution: turn file-level imports into class-level edges.
@@ -4779,6 +4781,12 @@ def _resolve_cross_file_imports(
     Into:
         DigestAuth --uses--> Response  [INFERRED]    (cross-file, interesting!)
         BasicAuth  --uses--> Request   [INFERRED]
+
+    ``context_nodes`` are an incremental run's unchanged corpus (read-only).
+    They join the Pass 1 map only, so a re-extracted importer still finds a
+    class declared in a file that was not re-extracted; edges are emitted for
+    ``per_file`` alone. A relative context ``source_file`` is anchored at
+    ``root`` so its stem matches the absolute stems of ``per_file``.
     """
     try:
         import tree_sitter_python  # noqa: F401  (availability check only)
@@ -4794,29 +4802,38 @@ def _resolve_cross_file_imports(
     # name is known — first writer wins when names collide (inherently ambiguous).
     stem_to_entities: dict[str, dict[str, str]] = {}
     bare_to_qualified: dict[str, str] = {}
-    for file_result in per_file:
-        for node in file_result.get("nodes", []):
-            src = node.get("source_file", "")
-            if not src:
-                continue
-            src_path = Path(src)
-            fq_stem = _file_stem(src_path)
-            label = node.get("label", "")
-            nid = node.get("id", "")
-            # Index class-level entities only. Function/method labels end in "()"
-            # so are excluded by the `endswith(")")` filter; file nodes end in ".py";
-            # private/internal labels start with "_"; rationale nodes carry
-            # file_type=="rationale" and must never participate in cross-file
-            # import resolution (#563).
-            if (
-                label
-                and not label.endswith((")", ".py"))
-                and "_" not in label[:1]
-                and node.get("file_type") != "rationale"
-            ):
-                stem_to_entities.setdefault(fq_stem, {})[label] = nid
-                if src_path.stem not in bare_to_qualified:
-                    bare_to_qualified[src_path.stem] = fq_stem
+    indexed: list[tuple[dict, Path]] = [
+        (node, Path(node["source_file"]))
+        for file_result in per_file
+        for node in file_result.get("nodes", [])
+        if node.get("source_file")
+    ]
+    for node in context_nodes or ():
+        src = node.get("source_file")
+        if not src or Path(src).suffix.lower() != ".py":
+            continue
+        src_path = Path(src)
+        if root is not None and not src_path.is_absolute():
+            src_path = root / src_path
+        indexed.append((node, src_path))
+    for node, src_path in indexed:
+        fq_stem = _file_stem(src_path)
+        label = node.get("label", "")
+        nid = node.get("id", "")
+        # Index class-level entities only. Function/method labels end in "()"
+        # so are excluded by the `endswith(")")` filter; file nodes end in ".py";
+        # private/internal labels start with "_"; rationale nodes carry
+        # file_type=="rationale" and must never participate in cross-file
+        # import resolution (#563).
+        if (
+            label
+            and not label.endswith((")", ".py"))
+            and "_" not in label[:1]
+            and node.get("file_type") != "rationale"
+        ):
+            stem_to_entities.setdefault(fq_stem, {})[label] = nid
+            if src_path.stem not in bare_to_qualified:
+                bare_to_qualified[src_path.stem] = fq_stem
     # Every stem under each path suffix that follows a separator, so an
     # absolute import's suffix lookup is one dict hit instead of a scan of
     # every stem per import. Lists keep stem_to_entities order.
