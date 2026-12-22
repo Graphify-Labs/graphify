@@ -285,6 +285,21 @@ Computed properties, optional access on the root parameter, unresolved types,
 and ambiguous declarations leave the call unlinked. AST cache schema 62
 refreshes cached callers with these receiver facts.
 
+A TS/JS class field or local binding initialized from a service locator,
+`inject(Svc)` (Angular), `resolve(Svc)` or `x.resolve(Svc)` on a lowercase
+receiver or member chain (tsyringe-style `container.resolve`), is typed as the
+class named by its first argument, the same way `new Svc()` types it. The
+argument must be a class-cased identifier: an all-caps token
+(`inject(DOCUMENT)`), a string, an explicit type argument
+(`resolve<Svc>(TOKEN)`) or any other callee, including `.get(Svc)`, leaves the
+receiver untyped and parks nothing. `.resolve` on a capitalised receiver
+(`Registry.resolve(K)`, `Promise.resolve(V)`) stays a static factory call typed
+by its return value. A bare `resolve` is matched by name, so a Promise
+executor's `resolve(Svc)` would also type its result; that call returns
+nothing, so it is not followed by member calls in practice. The origin gate
+still requires the class to be declared in or imported by the caller's file,
+and the call links as `INFERRED`. AST cache schema 71 refreshes cached callers.
+
 TypeScript calls through local object destructuring such as
 `const { commitQueries, retire: finish } = owner; finish()` can also produce
 `INFERRED` edges. The receiver must be a required parameter annotated with a

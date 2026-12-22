@@ -792,3 +792,122 @@ def test_static_factory_receiver_lowercase_object_is_not_a_factory(tmp_path):
                    "export function usesLowercase(): number { return s.doThing(); }\n"),
     })
     assert not any("usesLowercase" in s and "doThing" in t for s, t in calls)
+
+
+# ── Service locators: `inject(Svc)` / `resolve(Svc)` / `container.resolve(Svc)`
+# return an instance of the class they are given, so a field or local bound
+# that way types its member calls like `new Svc()` does.
+
+
+def test_service_locator_fields_type_this_field_calls(tmp_path):
+    calls, _ = _calls(tmp_path, {
+        "svc.ts": _SVC,
+        "k.ts": ('import { Svc } from "./svc";\n'
+                 'import { inject } from "@angular/core";\n'
+                 'import { container, resolve } from "./di";\n'
+                 "export class K {\n"
+                 "  private injected = inject(Svc);\n"
+                 "  private readonly resolved = resolve(Svc);\n"
+                 "  private viaContainer = container.resolve(Svc);\n"
+                 "  private optional = inject(Svc, { optional: true });\n"
+                 "  a(): number { return this.injected.doThing(); }\n"
+                 "  b(): number { return this.resolved.doThing(); }\n"
+                 "  c(): number { return this.viaContainer.doThing(); }\n"
+                 "  d(): number { return this.optional.doThing(); }\n"
+                 "}\n"),
+    })
+    for caller in ("a", "b", "c", "d"):
+        assert _caller_hits(calls, caller), caller
+
+
+def test_service_locator_local_binding_types_its_calls(tmp_path):
+    calls, _ = _calls(tmp_path, {
+        "svc.ts": _SVC,
+        "boot.ts": ('import { Svc } from "./svc";\nimport { resolve } from "./di";\n'
+                    "export async function bootstrap(): Promise<number> {\n"
+                    "  const svc = resolve(Svc);\n  return svc.doThing();\n}\n"),
+    })
+    assert any("bootstrap" in s and "doThing" in t for s, t in calls)
+
+
+def test_locator_calls_the_table_cannot_type_emit_no_edge(tmp_path):
+    calls, _ = _calls(tmp_path, {
+        "svc.ts": _SVC,
+        "k.ts": ('import { Svc } from "./svc";\nimport { inject, resolve } from "./di";\n'
+                 "const TOKEN = Symbol();\nconst registry = new Map();\nconst svc = Svc;\n"
+                 "export class K {\n"
+                 "  private generic = resolve<Svc>(TOKEN);\n"
+                 "  private named = resolve('Svc');\n"
+                 "  private looked = registry.get(Svc);\n"
+                 "  private other = make(Svc);\n"
+                 "  private lower = inject(svc);\n"
+                 "  b(): number { return this.generic.doThing(); }\n"
+                 "  c(): number { return this.named.doThing(); }\n"
+                 "  d(): number { return this.looked.doThing(); }\n"
+                 "  e(): number { return this.other.doThing(); }\n"
+                 "  f(): number { return this.lower.doThing(); }\n"
+                 "}\n"
+                 "function make(c: unknown) { return c; }\n"),
+    })
+    for caller in ("b", "c", "d", "e", "f"):
+        assert not _caller_hits(calls, caller), caller
+
+
+def test_an_injection_token_neither_types_nor_parks(tmp_path):
+    # `inject(DOCUMENT)` names a constant token, not a class: recording it as a
+    # receiver type would park `querySelector` against a type that does not exist.
+    calls, r = _calls(tmp_path, {
+        "k.ts": ('import { DOCUMENT, inject } from "@angular/core";\n'
+                 "export class K {\n  private doc = inject(DOCUMENT);\n"
+                 "  a(): void { this.doc.querySelector('x'); }\n}\n"),
+    })
+    assert not any("querySelector" in t for _s, t in calls)
+    assert _parked(r) == []
+
+
+def test_static_resolve_on_a_class_keeps_its_factory_return_type(tmp_path):
+    # `Registry.resolve(Kind)` is a static factory: the receiver is what
+    # `resolve` returns (`Handler`), never the argument's class.
+    calls, r = _calls(tmp_path, {
+        "kinds.ts": ("export class Kind {\n  handle(): number { return 0; }\n}\n"
+                     "export class Handler {\n  handle(): number { return 1; }\n}\n"
+                     "export class Registry {\n"
+                     "  static resolve(_k: unknown): Handler { return new Handler(); }\n}\n"),
+        "use.ts": ('import { Kind, Registry } from "./kinds";\n'
+                   "const h = Registry.resolve(Kind);\n"
+                   "export function run(): number { return h.handle(); }\n"),
+    })
+    targets = [e["target"] for e in r["edges"]
+               if e["relation"] == "calls" and e["source"].endswith("_run")
+               and "handle" in e["target"]]
+    assert targets and all("handler" in t.lower() for t in targets)
+
+
+def test_promise_resolve_does_not_type_its_value(tmp_path):
+    calls, _ = _calls(tmp_path, {
+        "svc.ts": _SVC,
+        "p.ts": ('import { Svc } from "./svc";\n'
+                 "const p = Promise.resolve(Svc);\n"
+                 "export function usesPromise(): unknown { return p.doThing(); }\n"),
+    })
+    assert not any("usesPromise" in s and "doThing" in t for s, t in calls)
+
+
+def test_service_locator_field_in_plain_javascript(tmp_path):
+    calls, _ = _calls(tmp_path, {
+        "svc.js": "export class Svc {\n  doThing() { return 1; }\n}\n",
+        "k.js": ('import { Svc } from "./svc.js";\nimport { inject } from "./di.js";\n'
+                 "export class K {\n  injected = inject(Svc);\n"
+                 "  a() { return this.injected.doThing(); }\n}\n"),
+    })
+    assert _caller_hits(calls, "a")
+
+
+def test_locator_of_an_unimported_type_emits_no_edge(tmp_path):
+    # The #2553 origin gate still applies: `Svc` here is not the local class.
+    calls, _ = _calls(tmp_path, {
+        "svc.ts": _SVC,
+        "k.ts": ('import type { Svc } from "external-pkg";\nimport { inject } from "@angular/core";\n'
+                 "export class K {\n  repo = inject(Svc);\n  a(): number { return this.repo.doThing(); }\n}\n"),
+    })
+    assert not _caller_hits(calls, "a")
