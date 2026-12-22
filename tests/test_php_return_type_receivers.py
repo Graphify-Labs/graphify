@@ -20,11 +20,11 @@ pytestmark = pytest.mark.skipif(
     reason="tree_sitter_php not installed",
 )
 
-ACTIONS = "<?php\nclass Actions {\n    public function is_game_over() { return false; }\n}\n"
-OTHER = "<?php\nclass OtherActions {\n    public function is_game_over() { return true; }\n}\n"
+ACTIONS = "<?php\nclass Actions {\n    public function is_done() { return false; }\n}\n"
+OTHER = "<?php\nclass OtherActions {\n    public function is_done() { return true; }\n}\n"
 
 
-def _targets(tmp_path, files: dict[str, str], caller: str = "run", callee: str = ".is_game_over()"):
+def _targets(tmp_path, files: dict[str, str], caller: str = "run", callee: str = ".is_done()"):
     """Source files of every `callee` that `caller` calls, and the edges themselves."""
     files = {"Actions.php": ACTIONS, "OtherActions.php": OTHER, **files}
     for name, body in files.items():
@@ -39,14 +39,14 @@ def _targets(tmp_path, files: dict[str, str], caller: str = "run", callee: str =
 
 
 FACTORY_DOC = ("<?php\nclass Factory {\n    /**\n     * @return Actions\n     */\n"
-               "    public function get_actions_instance() { return new Actions(); }\n}\n")
+               "    public function get_actions() { return new Actions(); }\n}\n")
 
 
 def test_a_docblock_return_types_a_local_assigned_from_a_typed_receiver(tmp_path):
     targets, edges = _targets(tmp_path, {
         "Factory.php": FACTORY_DOC,
         "App.php": "<?php\nclass App {\n    public function run(Factory $f) {\n"
-                   "        $a = $f->get_actions_instance();\n        $a->is_game_over();\n    }\n}\n",
+                   "        $a = $f->get_actions();\n        $a->is_done();\n    }\n}\n",
     })
     assert targets == {"Actions.php"}, targets
     assert all(e["confidence"] == "INFERRED" for e in edges)
@@ -55,20 +55,20 @@ def test_a_docblock_return_types_a_local_assigned_from_a_typed_receiver(tmp_path
 def test_a_native_return_type_types_the_local(tmp_path):
     targets, _ = _targets(tmp_path, {
         "Factory.php": "<?php\nclass Factory {\n"
-                       "    public function get_actions_instance(): Actions { return new Actions(); }\n}\n",
+                       "    public function get_actions(): Actions { return new Actions(); }\n}\n",
         "App.php": "<?php\nclass App {\n    public function run(Factory $f) {\n"
-                   "        $a = $f->get_actions_instance();\n        $a->is_game_over();\n    }\n}\n",
+                   "        $a = $f->get_actions();\n        $a->is_done();\n    }\n}\n",
     })
     assert targets == {"Actions.php"}, targets
 
 
 def test_a_this_call_types_the_local_through_the_enclosing_class(tmp_path):
-    # `$this->get_actions_instance()` names the enclosing class, then its return type.
+    # `$this->get_actions()` names the enclosing class, then its return type.
     targets, _ = _targets(tmp_path, {
         "App.php": "<?php\nclass App {\n    /** @return Actions */\n"
-                   "    public function get_actions_instance() { return new Actions(); }\n"
-                   "    public function run() {\n        $a = $this->get_actions_instance();\n"
-                   "        $a->is_game_over();\n    }\n}\n",
+                   "    public function get_actions() { return new Actions(); }\n"
+                   "    public function run() {\n        $a = $this->get_actions();\n"
+                   "        $a->is_done();\n    }\n}\n",
     })
     assert targets == {"Actions.php"}, targets
 
@@ -78,9 +78,9 @@ def test_an_inherited_factory_method_types_the_local(tmp_path):
     # finds the method, and its docblock gives the type.
     targets, _ = _targets(tmp_path, {
         "Base.php": "<?php\nclass Base {\n    /** @return Actions */\n"
-                    "    public function get_actions_instance() { return new Actions(); }\n}\n",
+                    "    public function get_actions() { return new Actions(); }\n}\n",
         "App.php": "<?php\nclass App extends Base {\n    public function run() {\n"
-                   "        $a = $this->get_actions_instance();\n        $a->is_game_over();\n    }\n}\n",
+                   "        $a = $this->get_actions();\n        $a->is_done();\n    }\n}\n",
     })
     assert targets == {"Actions.php"}, targets
 
@@ -90,7 +90,7 @@ def test_a_static_factory_types_the_local(tmp_path):
         "Factory.php": "<?php\nclass Factory {\n    /** @return Actions */\n"
                        "    public static function make() { return new Actions(); }\n}\n",
         "App.php": "<?php\nclass App {\n    public function run() {\n"
-                   "        $a = Factory::make();\n        $a->is_game_over();\n    }\n}\n",
+                   "        $a = Factory::make();\n        $a->is_done();\n    }\n}\n",
     })
     assert targets == {"Actions.php"}, targets
 
@@ -99,9 +99,9 @@ def test_return_self_names_the_declaring_class(tmp_path):
     targets, _ = _targets(tmp_path, {
         "Actions.php": "<?php\nclass Actions {\n    /** @return self */\n"
                        "    public static function instance() { return new Actions(); }\n"
-                       "    public function is_game_over() { return false; }\n}\n",
+                       "    public function is_done() { return false; }\n}\n",
         "App.php": "<?php\nclass App {\n    public function run() {\n"
-                   "        $a = Actions::instance();\n        $a->is_game_over();\n    }\n}\n",
+                   "        $a = Actions::instance();\n        $a->is_done();\n    }\n}\n",
     })
     assert targets == {"Actions.php"}, targets
 
@@ -110,7 +110,7 @@ def test_a_call_chain_is_typed_step_by_step(tmp_path):
     targets, _ = _targets(tmp_path, {
         "Factory.php": FACTORY_DOC,
         "App.php": "<?php\nclass App {\n    public function run(Factory $f) {\n"
-                   "        $f->get_actions_instance()->is_game_over();\n    }\n}\n",
+                   "        $f->get_actions()->is_done();\n    }\n}\n",
     })
     assert targets == {"Actions.php"}, targets
 
@@ -119,7 +119,7 @@ def test_a_local_assigned_from_another_local_is_followed(tmp_path):
     targets, _ = _targets(tmp_path, {
         "Factory.php": FACTORY_DOC,
         "App.php": "<?php\nclass App {\n    public function run() {\n        $f = new Factory();\n"
-                   "        $a = $f->get_actions_instance();\n        $a->is_game_over();\n    }\n}\n",
+                   "        $a = $f->get_actions();\n        $a->is_done();\n    }\n}\n",
     })
     assert targets == {"Actions.php"}, targets
 
@@ -129,7 +129,7 @@ def test_an_inline_var_docblock_types_an_untyped_local(tmp_path):
     targets, _ = _targets(tmp_path, {
         "App.php": "<?php\nclass App {\n    public function run($vars) {\n"
                    "        /** @var Actions $a */\n        $a = $vars['actions'];\n"
-                   "        $a->is_game_over();\n    }\n}\n",
+                   "        $a->is_done();\n    }\n}\n",
     })
     assert targets == {"Actions.php"}, targets
 
@@ -137,7 +137,7 @@ def test_an_inline_var_docblock_types_an_untyped_local(tmp_path):
 def test_a_param_docblock_types_an_untyped_parameter(tmp_path):
     targets, _ = _targets(tmp_path, {
         "App.php": "<?php\nclass App {\n    /**\n     * @param Actions $a the actions\n     */\n"
-                   "    public function run($a) {\n        $a->is_game_over();\n    }\n}\n",
+                   "    public function run($a) {\n        $a->is_done();\n    }\n}\n",
     })
     assert targets == {"Actions.php"}, targets
 
@@ -146,8 +146,8 @@ def test_a_property_var_docblock_types_this_property(tmp_path):
     targets, _ = _targets(tmp_path, {
         "Factory.php": FACTORY_DOC,
         "App.php": "<?php\nclass App {\n    /** @var Factory */\n    var $_factory;\n"
-                   "    public function run() {\n        $a = $this->_factory->get_actions_instance();\n"
-                   "        $a->is_game_over();\n    }\n}\n",
+                   "    public function run() {\n        $a = $this->_factory->get_actions();\n"
+                   "        $a->is_done();\n    }\n}\n",
     })
     assert targets == {"Actions.php"}, targets
 
@@ -155,9 +155,9 @@ def test_a_property_var_docblock_types_this_property(tmp_path):
 def test_a_nullable_docblock_return_still_names_one_class(tmp_path):
     targets, _ = _targets(tmp_path, {
         "Factory.php": "<?php\nclass Factory {\n    /** @return Actions|null */\n"
-                       "    public function get_actions_instance() { return null; }\n}\n",
+                       "    public function get_actions() { return null; }\n}\n",
         "App.php": "<?php\nclass App {\n    public function run(Factory $f) {\n"
-                   "        $a = $f->get_actions_instance();\n        $a->is_game_over();\n    }\n}\n",
+                   "        $a = $f->get_actions();\n        $a->is_done();\n    }\n}\n",
     })
     assert targets == {"Actions.php"}, targets
 
@@ -165,9 +165,9 @@ def test_a_nullable_docblock_return_still_names_one_class(tmp_path):
 def test_a_union_docblock_return_resolves_to_nothing(tmp_path):
     targets, _ = _targets(tmp_path, {
         "Factory.php": "<?php\nclass Factory {\n    /** @return Actions|OtherActions */\n"
-                       "    public function get_actions_instance() { return new Actions(); }\n}\n",
+                       "    public function get_actions() { return new Actions(); }\n}\n",
         "App.php": "<?php\nclass App {\n    public function run(Factory $f) {\n"
-                   "        $a = $f->get_actions_instance();\n        $a->is_game_over();\n    }\n}\n",
+                   "        $a = $f->get_actions();\n        $a->is_done();\n    }\n}\n",
     })
     assert targets == set(), targets
 
@@ -178,8 +178,8 @@ def test_a_reassigned_local_loses_its_type(tmp_path):
     targets, _ = _targets(tmp_path, {
         "Factory.php": FACTORY_DOC,
         "App.php": "<?php\nclass App {\n    public function run(Factory $f, $vars) {\n"
-                   "        $a = $f->get_actions_instance();\n        $a = $vars['other'];\n"
-                   "        $a->is_game_over();\n    }\n}\n",
+                   "        $a = $f->get_actions();\n        $a = $vars['other'];\n"
+                   "        $a->is_done();\n    }\n}\n",
     })
     assert targets == set(), targets
 
@@ -188,7 +188,7 @@ def test_the_nearest_assignment_before_the_call_wins(tmp_path):
     targets, _ = _targets(tmp_path, {
         "App.php": "<?php\nclass App {\n    public function run() {\n"
                    "        $a = new OtherActions();\n        $a = new Actions();\n"
-                   "        $a->is_game_over();\n    }\n}\n",
+                   "        $a->is_done();\n    }\n}\n",
     })
     assert targets == {"Actions.php"}, targets
 
@@ -197,8 +197,8 @@ def test_a_local_does_not_leak_into_another_method(tmp_path):
     targets, _ = _targets(tmp_path, {
         "Factory.php": FACTORY_DOC,
         "App.php": "<?php\nclass App {\n    public function setup(Factory $f) {\n"
-                   "        $a = $f->get_actions_instance();\n    }\n"
-                   "    public function run($a) {\n        $a->is_game_over();\n    }\n}\n",
+                   "        $a = $f->get_actions();\n    }\n"
+                   "    public function run($a) {\n        $a->is_done();\n    }\n}\n",
     })
     assert targets == set(), targets
 
@@ -206,23 +206,23 @@ def test_a_local_does_not_leak_into_another_method(tmp_path):
 def test_a_primitive_docblock_return_resolves_to_nothing(tmp_path):
     targets, _ = _targets(tmp_path, {
         "Factory.php": "<?php\nclass Factory {\n    /** @return array */\n"
-                       "    public function get_actions_instance() { return []; }\n}\n",
+                       "    public function get_actions() { return []; }\n}\n",
         "App.php": "<?php\nclass App {\n    public function run(Factory $f) {\n"
-                   "        $a = $f->get_actions_instance();\n        $a->is_game_over();\n    }\n}\n",
+                   "        $a = $f->get_actions();\n        $a->is_done();\n    }\n}\n",
     })
     assert targets == set(), targets
 
 
 def test_an_untyped_chain_takes_no_type_from_another_method(tmp_path):
-    # `_factory` has no type, so the chain's type is unknown. Another method's `League $l`
+    # `_factory` has no type, so the chain's type is unknown. Another method's `Ledger $l`
     # is a different variable and must not type this one.
     files = {
-        "League.php": "<?php\nclass League {\n    public function mark_changed() { return 1; }\n}\n",
-        "App.php": "<?php\nclass App {\n    var $_factory;\n    public function keep(League $l) { return $l; }\n"
+        "Ledger.php": "<?php\nclass Ledger {\n    public function mark_dirty() { return 1; }\n}\n",
+        "App.php": "<?php\nclass App {\n    var $_factory;\n    public function keep(Ledger $l) { return $l; }\n"
                    "    public function run() {\n"
-                   "        $l = $this->_factory->get_league();\n        $l->mark_changed();\n    }\n}\n",
+                   "        $l = $this->_factory->get_ledger();\n        $l->mark_dirty();\n    }\n}\n",
     }
-    targets, _ = _targets(tmp_path, files, callee=".mark_changed()")
+    targets, _ = _targets(tmp_path, files, callee=".mark_dirty()")
     assert targets == set(), targets
 
 
@@ -230,22 +230,22 @@ def test_a_closure_does_not_see_the_methods_variables(tmp_path):
     # `$l` is the method's parameter; the closure takes no `use ($l)`, and the arrow fn
     # has a parameter of its own with that name.
     files = {
-        "League.php": "<?php\nclass League {\n    public function mark_changed() { return 1; }\n}\n",
-        "App.php": "<?php\nclass App {\n    public function run(League $l) {\n"
-                   "        $f = function () {\n            $l->mark_changed();\n        };\n"
-                   "        $g = fn($l) =>\n            $l->mark_changed();\n    }\n}\n",
+        "Ledger.php": "<?php\nclass Ledger {\n    public function mark_dirty() { return 1; }\n}\n",
+        "App.php": "<?php\nclass App {\n    public function run(Ledger $l) {\n"
+                   "        $f = function () {\n            $l->mark_dirty();\n        };\n"
+                   "        $g = fn($l) =>\n            $l->mark_dirty();\n    }\n}\n",
     }
     for name, body in files.items():
         (tmp_path / name).write_text(body, encoding="utf-8")
     result = extract([tmp_path / n for n in files], cache_root=tmp_path / "graphify-out", parallel=False)
     label = {n["id"]: n["label"] for n in result["nodes"]}
     assert not [e for e in result["edges"]
-                if e["relation"] == "calls" and label[e["target"]] == ".mark_changed()"]
+                if e["relation"] == "calls" and label[e["target"]] == ".mark_dirty()"]
 
 
 @pytest.mark.parametrize("body", [
-    "$x->get()->is_game_over();",
-    "$y = $x->get(); $y->is_game_over();",
+    "$x->get()->is_done();",
+    "$y = $x->get(); $y->is_done();",
     "$this->use_it($x->get());",
 ], ids=["parameter", "local", "passed-on"])
 def test_methods_on_one_line_keep_their_own_types(tmp_path, body):
@@ -258,8 +258,8 @@ def test_methods_on_one_line_keep_their_own_types(tmp_path, body):
         "Factory.php": "<?php\nclass Factory {\n    public function get(): Actions { return new Actions(); }\n}\n",
         "OtherFactory.php": "<?php\nclass OtherFactory {\n"
                             "    public function get(): OtherActions { return new OtherActions(); }\n}\n",
-        "One.php": "<?php\nclass One {\n    public function use_it($first) { $first->is_game_over(); }\n}\n",
-        "Two.php": "<?php\nclass Two {\n    public function use_it($second) { $second->is_game_over(); }\n}\n",
+        "One.php": "<?php\nclass One {\n    public function use_it($first) { $first->is_done(); }\n}\n",
+        "Two.php": "<?php\nclass Two {\n    public function use_it($second) { $second->is_done(); }\n}\n",
         "App.php": app + "}\n",
     }
     _, edges = _targets(tmp_path, files, caller="")
@@ -272,13 +272,13 @@ def test_methods_on_one_line_keep_their_own_types(tmp_path, body):
 
 
 def test_one_line_classes_keep_their_own_properties(tmp_path):
-    store = "public $p; function __construct() { $this->p = new %s(); } function %s() { $this->p->is_game_over(); }"
+    store = "public $p; function __construct() { $this->p = new %s(); } function %s() { $this->p->is_done(); }"
     app = f"<?php\nclass Alpha {{ {store % ('Actions', 'first')} }} class Beta {{ {store % ('OtherActions', 'second')} }}\n"
     assert _targets(tmp_path, {"App.php": app}, caller="first")[0] == {"Actions.php"}
     assert _targets(tmp_path, {"App.php": app}, caller="second")[0] == {"OtherActions.php"}
 
 
-NS_ACTIONS = "<?php\nnamespace App\\Game;\nclass Rules {\n    public function is_game_over() { return false; }\n}\n"
+NS_ACTIONS = "<?php\nnamespace App\\Game;\nclass Rules {\n    public function is_done() { return false; }\n}\n"
 
 
 @pytest.mark.parametrize(("header", "doc", "bound"), [
@@ -302,14 +302,36 @@ def test_a_full_docblock_name_binds_only_that_class(tmp_path, tag, header, doc, 
     # `\\Vendor\\Rules` lost its namespace and bound to the project's only `Rules`.
     members = {
         "return": f"/** @return {doc} */\n    function make() {{ return build(); }}\n"
-                  "    function run() { $this->make()->is_game_over(); }",
-        "param": f"/** @param {doc} $r */\n    function run($r) {{ $r->is_game_over(); }}",
+                  "    function run() { $this->make()->is_done(); }",
+        "param": f"/** @param {doc} $r */\n    function run($r) {{ $r->is_done(); }}",
         "var-local": f"function run() {{\n        /** @var {doc} $r */\n        $r = build();\n"
-                     "        $r->is_game_over();\n    }",
-        "var-property": f"/** @var {doc} */\n    private $r;\n    function run() {{ $this->r->is_game_over(); }}",
+                     "        $r->is_done();\n    }",
+        "var-property": f"/** @var {doc} */\n    private $r;\n    function run() {{ $this->r->is_done(); }}",
     }[tag]
     targets, _ = _targets(tmp_path, {
         "Rules.php": NS_ACTIONS,
         "App.php": f"<?php\n{header}\nclass App {{\n    {members}\n}}\n",
     })
     assert targets == ({"Rules.php"} if bound else set()), targets
+
+
+@pytest.mark.parametrize("layout", ["namespace %s;\n%s", "namespace %s {\n%s}\n"], ids=["plain", "braced"])
+def test_a_full_docblock_name_picks_one_of_two_classes_with_that_name(tmp_path, layout):
+    rules = "class Rules {\n    public function is_done() { return 1; }\n}\n"
+    app = ("use App\\Two\\Rules as R;\nclass App {\n    /** @param \\App\\One\\Rules $r */\n"
+           "    function first($r) { $r->is_done(); }\n    /** @param R $r */\n"
+           "    function second($r) { $r->is_done(); }\n}\n")
+    files = {"One.php": "<?php\n" + layout % ("App\\One", rules),
+             "Two.php": "<?php\n" + layout % ("App\\Two", rules),
+             "App.php": "<?php\n" + layout % ("App", app)}
+    assert _targets(tmp_path, files, caller="first")[0] == {"One.php"}
+    assert _targets(tmp_path, files, caller="second")[0] == {"Two.php"}
+
+
+def test_a_full_name_no_file_declares_is_not_parked(tmp_path):
+    # A merged graph matches parked calls by short name, which could bind another `Rules`.
+    (tmp_path / "App.php").write_text(
+        "<?php\nclass App {\n    /** @param \\Vendor\\Rules $r */\n"
+        "    function run($r) { $r->is_done(); }\n}\n", encoding="utf-8")
+    result = extract([tmp_path / "App.php"], cache_root=tmp_path / "graphify-out", parallel=False)
+    assert "unresolved_calls" not in str(result["nodes"])

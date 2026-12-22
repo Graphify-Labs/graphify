@@ -313,6 +313,14 @@ type's package/import and lexical context rather than the calling subclass's.
 A Java method reference (`svc::run`, `this::run`, `Type::run`) types its receiver
 the same way and links as an INFERRED `indirect_call`; `Type::new`, an overloaded
 name, and a reference outside a method or constructor body get no edge.
+PHP types a receiver from native and docblock types, `new`, assignments,
+properties, what a method returns, and what production callers pass to an untyped
+parameter. After an `if`, a local may hold a value from any arm that runs on, or
+the one from before it. A qualified docblock name matches only the class declared
+under that full name. The call links to the method its class runs, plus the
+overrides on subclasses some method is known to return; these edges are INFERRED.
+An untyped receiver stays unlinked. Unchanged files supply these facts from their
+cached extractions during an incremental rebuild. AST cache schema 71 stores them.
 C# passes the complete declared receiver name to
 its namespace/alias/nested-type resolver, honoring lexical shadowing before
 absolute namespace matches. Qualified member-type lookup includes resolved

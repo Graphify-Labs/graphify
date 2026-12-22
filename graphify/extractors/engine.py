@@ -1411,24 +1411,46 @@ _PHP_DOC_TAG = re.compile(r"@(return|var|param)\s+(\S+)(?:\s+\$(\w+))?")
 # Where a function's locals stop: a nested function or class has its own.
 _PHP_SCOPE_BREAKS = frozenset({
     "function_definition", "method_declaration", "anonymous_function",
-    "anonymous_function_creation_expression", "arrow_function", "class_declaration",
+    "arrow_function", "class_declaration",
     "interface_declaration", "trait_declaration", "enum_declaration",
 })
 
 
 def _php_if_arms(node) -> list[list[int]]:
     """Every `if` with NODE in one of its arms, outermost first, each `[if start, if end,
-    arm start, arm end, arms]`. ARMS counts them, or is 0 without an `else`, when none of
-    them may run. The condition is no arm: what it assigns is assigned either way."""
+    arm start, arm end, arms, leaves]`. ARMS counts the arms that run on into the code
+    after the `if`, or is 0 without an `else`, when no arm may run. LEAVES is 1 when
+    NODE's own arm ends the function instead. The condition is no arm: what it assigns
+    is assigned either way."""
     found: list[list[int]] = []
     prev, cur = node, node.parent
     while cur is not None and cur.type not in _PHP_SCOPE_BREAKS:
         if cur.type == "if_statement" and prev != cur.child_by_field_name("condition"):
-            others = [c.type for c in cur.children if c.type in ("else_if_clause", "else_clause")]
+            others = [c for c in cur.children if c.type in ("else_if_clause", "else_clause")]
+            arms = [cur.child_by_field_name("body"), *others]
+            has_else = any(c.type == "else_clause" for c in others)
             found.append([cur.start_byte, cur.end_byte, prev.start_byte, prev.end_byte,
-                          len(others) + 1 if "else_clause" in others else 0])
+                          sum(not _php_leaves(arm) for arm in arms) if has_else else 0,
+                          int(_php_leaves(prev))])
         prev, cur = cur, cur.parent
     return found[::-1]
+
+
+def _php_leaves(arm) -> bool:
+    """True when an `if` arm ends in `return`, `exit` or a `throw` no `try` here can catch."""
+    last = arm
+    while last is not None and last.type in ("else_clause", "else_if_clause", "compound_statement",
+                                             "colon_block", "expression_statement"):
+        last = next((c for c in reversed(last.named_children) if c.type != "comment"), None)
+    if last is None:
+        return False
+    if last.type == "throw_expression":
+        while last is not None and last.type not in _PHP_SCOPE_BREAKS:
+            if last.type == "try_statement":
+                return False
+            last = last.parent
+        return True
+    return last.type in ("return_statement", "exit_statement")
 
 
 def _php_doc_type(text: str | None, at, source: bytes) -> str | None:
@@ -1544,10 +1566,10 @@ def _php_return_type(method_node, source: bytes) -> str | None:
     return None
 
 
-def _php_is_private(method_node, source: bytes) -> bool:
-    """True for a PHP method declared `private`, which no subclass method overrides."""
+def _php_is_private(node, source: bytes) -> bool:
+    """True for a PHP method or promoted parameter declared `private`."""
     return any(child.type == "visibility_modifier" and _read_text(child, source).lower() == "private"
-               for child in method_node.children)
+               for child in node.children)
 
 
 def _php_expr_origin(node, source: bytes) -> list | None:
@@ -1699,7 +1721,8 @@ def _php_function_scopes(root, source: bytes) -> dict[int, dict]:
     `params` maps a parameter to its class, from the native type or an `@param`
     docblock. `binds` maps a local to its assignments in source order, each
     `[end_byte, order, origin, enclosing if arms]`: the resolver takes the last one
-    ending before the call (and, after an `if`, what each arm may have left there), so a reassignment from something untyped (origin None) clears the type. An inline
+    ending before the call (and, after an `if`, what each arm may have left there), so a
+    reassignment from something untyped (origin None) clears the type. An inline
     `/** @var Foo $x */` binds at the end of the statement it sits on, after that
     statement's own assignment, so it types `$x = $vars['x'];`.
 
@@ -1708,7 +1731,9 @@ def _php_function_scopes(root, source: bytes) -> dict[int, dict]:
     property (or a constant-key slot of one) to what the function stores in it, each
     `[end_byte, origin]`, and `returns` holds each `return` statement's
     `[start_byte, origin]`: the resolver types a property from its stores and a function
-    with no declared return type (native or `@return`) from its returns. `news` holds each `new X(...)` as
+    with no declared return type (native or `@return`) from its returns, and learns from
+    every return which subclasses a factory hands out. `declares_return` tells the
+    two kinds of function apart. `news` holds each `new X(...)` as
     `[start_byte, "X", argument origins]`, which types X's constructor parameters, and
     `calls` holds each method call with arguments as `[start_byte, call origin, argument
     origins]`, which types the called method's untyped parameters (a singleton's
@@ -1784,7 +1809,7 @@ def _php_function_scopes(root, source: bytes) -> dict[int, dict]:
                 args = _php_argument_origins(m, source)
                 if called is not None and args and any(a is not None for a in args):
                     calls.append([m.start_byte, called, args])
-            elif m.type == "return_statement" and not declares_return:
+            elif m.type == "return_statement":
                 value = next((c for c in m.children if c.is_named and c.type != "comment"), None)
                 returns.append([m.start_byte,
                                 _php_expr_origin(value, source) if value is not None else None])
@@ -1801,7 +1826,8 @@ def _php_function_scopes(root, source: bytes) -> dict[int, dict]:
         if params or binds or props or returns or news or calls or any(order):
             scopes[n.start_byte] = {
                 "params": params, "binds": binds, "order": order,
-                "props": props, "returns": returns, "news": news, "calls": calls,
+                "props": props, "returns": returns, "declares_return": declares_return,
+                "news": news, "calls": calls,
             }
     return scopes
 
@@ -2016,8 +2042,7 @@ def _php_receiver_types_at_calls(
                             _php_bind(scope.vars, name, type_name)
                             if param.type == "property_promotion_parameter" and props is not None:
                                 _php_bind(props.declared, name, type_name)
-                                if any(v.type == "visibility_modifier"
-                                       and _read_text(v, source).lower() == "private" for v in param.children):
+                                if _php_is_private(param, source):
                                     props.private.add(name)
                 elif c.type == "anonymous_function_use_clause":
                     for v in c.children:
@@ -18096,7 +18121,10 @@ def _extract_generic(
             result["php_scopes"] = {"path": str_path, "functions": php_scopes, "classes": php_classes,
                                     "foreign_writes": sorted(php_foreign_writes)}
         if php_this_calls:
-            result["php_this_calls"] = php_this_calls
+            # The caller by ref, like the scopes: ids are made root-relative later.
+            result["php_this_calls"] = [
+                {**this_call, "caller": ref} for this_call in php_this_calls
+                if (ref := php_node_ref(this_call.pop("caller_nid")))]
         if php_closure_scopes:
             php_closures = []
             for closure_nid, records in php_closure_scopes.items():

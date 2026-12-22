@@ -9334,6 +9334,7 @@ def _resolve_php_member_calls(
         ref = (str(node.get("source_file", "")), str(node.get("label", "")),
                str(node.get("source_location", "")))
         node_by_ref[ref] = None if ref in node_by_ref else node.get("id")
+
     def node_id(path: str, file_nodes: list[dict], ref: list) -> str | None:
         # The node at the recorded position in this file's node list (ids
         # may since have been salted in place), if it still has that label
@@ -9459,15 +9460,10 @@ def _resolve_php_member_calls(
             # A private method runs as declared from its class's own code; nothing overrides it.
             overrides_memo[memo_key] = found
             return found
-        level, seen = [type_nid], {type_nid}
-        while level:
-            level = [s for nid in level for s in subclasses.get(nid, []) if s not in seen]
-            level = list(dict.fromkeys(level))
-            seen.update(level)
-            for nid in sorted(n for n in level if n in handed_out):
-                runs = declared_from(nid, name)
-                if runs is not None and runs != own:
-                    found.append(runs)
+        for nid in sorted(n for n in descendants(type_nid) if n in handed_out):
+            runs = declared_from(nid, name)
+            if runs is not None and runs != own:
+                found.append(runs)
         overrides_memo[memo_key] = list(dict.fromkeys(found))
         return overrides_memo[memo_key]
 
@@ -9498,19 +9494,22 @@ def _resolve_php_member_calls(
     unbound = object()  # a local with no binding in its function: fall back to its scope's type
 
     def in_reach(binds: list, at_byte: int) -> list:
-        # The bindings before AT_BYTE, less those in another arm of an `if` it is in.
-        # Each keeps only the `if`s that end before AT_BYTE: the others hold both.
+        # The bindings before AT_BYTE, less those in another arm of an `if` it is in or
+        # in an arm that left the function. Each keeps only the `if`s that end before
+        # AT_BYTE: the others hold both.
         found = []
         for end_byte, _order, value, arms in binds:
             around = [a for a in arms if a[0] <= at_byte < a[1]]
-            if end_byte <= at_byte and all(a[2] <= at_byte < a[3] for a in around):
-                found.append((end_byte, value, arms[len(around):]))
+            ended = arms[len(around):]
+            if (end_byte <= at_byte and all(a[2] <= at_byte < a[3] for a in around)
+                    and not any(a[5] for a in ended)):
+                found.append((end_byte, value, ended))
         return found
 
     def reaching(binds: list, depth: int = 0) -> tuple[list, bool]:
         # The bindings one of which holds the local's value after all of BINDS, and
         # whether one of them always ran. Walking back, a plain one ends the search; an
-        # `if` ends it only when it has an `else` and every arm assigns.
+        # `if` ends it only when it has an `else` and every arm that runs on assigns.
         found: list = []
         rest = list(binds)
         while rest:
@@ -9690,9 +9689,12 @@ def _resolve_php_member_calls(
         if method_nid in return_memo:
             return return_memo[method_nid]
         return_memo[method_nid] = None  # a recursive return types nothing
+        scope = scope_by_nid.get(method_nid, {})
+        if scope.get("declares_return"):
+            return None  # a declared union or scalar names no class to follow
         path = str(node_by_id.get(method_nid, {}).get("source_file", ""))
         types = set()
-        for at_byte, value in scope_by_nid.get(method_nid, {}).get("returns", []):
+        for at_byte, value in scope.get("returns", []):
             typed = origin_type(value, method_nid, path, at_byte, depth) if value else None
             if isinstance(typed, str):
                 types.add(typed)
@@ -9715,6 +9717,11 @@ def _resolve_php_member_calls(
     return_memo: dict[str, str | None] = {}
     php_functions = [(nid, str(node_by_id.get(nid, {}).get("source_file", "")), scope)
                      for nid, scope in scope_by_nid.items()]
+    def hand_over(slots: dict, called_nid: str, args: list, caller: str, path: str, at_byte: int) -> None:
+        for index, arg in enumerate(args):
+            if arg:
+                slots.setdefault((called_nid, index), set()).update(arg_types(arg, caller, path, at_byte))
+
     for _round in range(6):
         return_memo.clear()
         slots: dict[tuple[str, int], set] = {}
@@ -9726,20 +9733,16 @@ def _resolve_php_member_calls(
                 ctor = constructor_of(unique_type(class_name, nid))
                 if ctor is None:
                     continue
-                for index, arg in enumerate(args):
-                    if arg:
-                        slots.setdefault((ctor, index), set()).update(arg_types(arg, nid, path, at_byte))
+                hand_over(slots, ctor, args, nid, path, at_byte)
             # A method call types the called method's untyped parameters the same way:
-            # `YSFRegActions::get_instance($this)` types `$factory`, which the singleton
+            # `LiveActions::get_instance($this)` types `$factory`, which the singleton
             # then hands to `new`.
             for at_byte, called, args in scope.get("calls", []):
                 owner = origin_type(called[1], nid, path, at_byte) if called[0] == "call" else None
                 method_nid = declared_from(owner, key(called[2])) if isinstance(owner, str) else None
                 if method_nid is None:
                     continue
-                for index, arg in enumerate(args):
-                    if arg:
-                        slots.setdefault((method_nid, index), set()).update(arg_types(arg, nid, path, at_byte))
+                hand_over(slots, method_nid, args, nid, path, at_byte)
         slots_changed = slots != param_slots
         param_slots = slots
         stored: dict[tuple[str, str], set] = {}
@@ -9757,15 +9760,19 @@ def _resolve_php_member_calls(
         prop_stores = stored
         property_memo.clear()
     return_memo.clear()
-    for nid, path, _scope in php_functions:
+    for node in all_nodes:
+        declared = node.get("_php_ret")
+        if declared and not _is_test_path(str(node.get("source_file", ""))):
+            made = unique_type(declared, node.get("id"))
+            if made:
+                handed_out.add(made)
+    for nid, path, scope in php_functions:
         if _is_test_path(path):
             continue
-        # Each `return` on its own: a factory's `switch` over sports returns one
-        # subclass per arm, which their common base would hide.
-        declared = node_by_id.get(nid, {}).get("_php_ret")
-        made = {unique_type(declared, nid)} if declared else set()
-        made |= {origin_type(value, nid, path, at_byte) for at_byte, value in _scope.get("returns", []) if value}
-        handed_out.update(m for m in made if isinstance(m, str))
+        # Each `return` on its own: a factory's `switch` returns one subclass per arm,
+        # which their common base would hide.
+        returned = {origin_type(value, nid, path, at_byte) for at_byte, value in scope.get("returns", []) if value}
+        handed_out.update(m for m in returned if isinstance(m, str))
     return_memo.clear()
 
     # One edge per call site, not per pair: the build folds a repeated pair into
@@ -9790,21 +9797,23 @@ def _resolve_php_member_calls(
 
     def emit(raw_call: dict, caller: str, type_nid: str, name: str, confidence: str,
              virtual: bool) -> None:
-        # The method TYPE_NID resolves NAME to, and for a virtual call every
-        # subclass override too (INFERRED: which one runs is the factory's choice).
+        # The method TYPE_NID resolves NAME to, and for a virtual call the overrides on
+        # the subclasses a factory hands out (INFERRED: which one runs is its choice).
         method_nid = declared_from(type_nid, name)
         if method_nid is not None:
             add_edge(raw_call, caller, method_nid, confidence)
         if virtual:
             for override in overrides_below(type_nid, name):
                 add_edge(raw_call, caller, override, "INFERRED")
+
     # `$this->m()` calls the file bound itself keep that edge; their subclasses'
     # overrides are added here.
     for result in per_file:
         for this_call in result.get("php_this_calls", []):
-            caller = this_call.get("caller_nid")
-            type_nid = enclosing_type.get(caller)
-            if type_nid:
+            caller = node_id(str(this_call.get("source_file", "")), result.get("nodes") or [],
+                             this_call["caller"])
+            type_nid = enclosing_type.get(caller or "")
+            if caller and type_nid:
                 for override in overrides_below(type_nid, key(this_call.get("callee", ""))):
                     add_edge(this_call, caller, override, "INFERRED")
     for result in per_file:
@@ -9845,12 +9854,10 @@ def _resolve_php_member_calls(
                                         int(raw_call.get("php_call_byte") or 0))
                 # A chain with an unknown step falls back to the type the call's own
                 # scope gives, as before this rung existed: it never loses that edge.
-                if typed_nid is None or typed_nid is unbound:
-                    typed_nid = unbound
-                    if not receiver:
-                        continue
-                if typed_nid is not unbound:
+                if typed_nid is not None and typed_nid is not unbound:
                     emit(raw_call, caller, typed_nid, key(callee), "INFERRED", virtual=True)
+                    continue
+                if not receiver:
                     continue
 
             inferred = False
@@ -9886,8 +9893,8 @@ def _resolve_php_member_calls(
                 # Instance receiver (`$g->m()`, `$this->prop->m()`): the engine
                 # typed it from declarations in the call's own scope
                 # (_php_receiver_types_at_calls), never the call site, so this rung
-                # is INFERRED. An untyped, union or longer-chain receiver has no
-                # type ("") and stays unresolved rather than guessing a class name.
+                # is INFERRED. A receiver neither it nor the origin above typed stays
+                # unresolved ("") rather than guessing a class name.
                 typed = receiver_type_name(raw_call)
                 if typed is None:
                     continue
@@ -14305,6 +14312,30 @@ def _extract_sequential(
 _PARALLEL_THRESHOLD = 20
 
 
+def _php_context_facts(context_nodes: list[dict] | None, paths: list[Path], root: Path,
+                       cache_location: Path, salt: Callable[[Path], "str | None"]) -> list[dict]:
+    """The `php_scopes` of the unchanged PHP files, from their cached extractions.
+
+    What those files store, return and pass types the receivers of a changed file, and
+    graph.json keeps none of it. Only these facts are returned: an unchanged file's own
+    calls are not resolved again. A file that is gone or not in the cache adds nothing.
+    """
+    if not any(effective_suffix(p) == ".php" for p in paths):
+        return []
+    changed = {os.path.abspath(p) for p in paths}
+    facts = []
+    for source_file in sorted({str(n.get("source_file") or "") for n in context_nodes or []}):
+        path = root / source_file
+        if (not source_file or effective_suffix(path) != ".php"
+                or os.path.abspath(path) in changed or not path.is_file()):
+            continue
+        cached = load_cached(path, root, cache_root=cache_location, salt=salt(path))
+        scopes = (cached or {}).get("php_scopes")
+        if scopes:
+            facts.append({"php_scopes": {**scopes, "path": source_file}})
+    return facts
+
+
 def _with_resolution_context(all_nodes: list[dict], context: list[dict] | None) -> list[dict]:
     """Fresh nodes plus the unchanged corpus's, as a full build would see them.
 
@@ -16471,7 +16502,9 @@ def extract(
             ]
         _rl_edges = all_edges + list(resolution_context_edges or [])
         _n0, _e0 = len(_rl_nodes), len(_rl_edges)
-        run_language_resolvers(paths, per_file, _rl_nodes, _rl_edges)
+        _php_facts = _php_context_facts(
+            resolution_context_nodes, paths, root, cache_location, cache_salt)
+        run_language_resolvers(paths, per_file + _php_facts, _rl_nodes, _rl_edges)
         all_nodes.extend(_rl_nodes[_n0:])
         all_edges.extend(_rl_edges[_e0:])
     else:

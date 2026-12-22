@@ -1,8 +1,8 @@
 """PHP method parameters typed from what their callers pass.
 
 A legacy singleton takes its factory through a static getter and only then hands it to the
-constructor: `static function get_instance($factory) { self::$_instance = new RegActions($factory); }`,
-called as `RegActions::get_instance($this)` from the factory. The constructor's parameter is
+constructor: `static function get_instance($factory) { self::$_instance = new LiveActions($factory); }`,
+called as `LiveActions::get_instance($this)` from the factory. The constructor's parameter is
 typed from its `new` site, but that site passes another untyped parameter, so `_factory`
 stayed unknown. Each call with arguments now types the called method's untyped parameters,
 the way a `new` site types a constructor's; several callers meet at their nearest common base.
@@ -23,20 +23,20 @@ pytestmark = pytest.mark.skipif(
     reason="tree_sitter_php not installed",
 )
 
-ACTIONS = "<?php\nclass Actions {\n    public function is_game_over() { return false; }\n}\n"
-OTHER = "<?php\nclass OtherActions {\n    public function is_game_over() { return true; }\n}\n"
+ACTIONS = "<?php\nclass Actions {\n    public function is_done() { return false; }\n}\n"
+OTHER = "<?php\nclass OtherActions {\n    public function is_done() { return true; }\n}\n"
 FACTORY = ("<?php\nclass Factory {\n    /** @return Actions */\n"
-           "    public function get_actions_instance() { return new Actions(); }\n"
-           "    public function get_reg() { return RegActions::get_instance($this); }\n}\n")
-REG = ("<?php\nclass RegActions {\n    static protected $_instance;\n    private $_factory;\n"
+           "    public function get_actions() { return new Actions(); }\n"
+           "    public function get_live() { return LiveActions::get_instance($this); }\n}\n")
+LIVE = ("<?php\nclass LiveActions {\n    static protected $_instance;\n    private $_factory;\n"
        "    static function get_instance($factory) {\n"
-       "        if (!isset(RegActions::$_instance)) { RegActions::$_instance = new RegActions($factory); }\n"
-       "        return RegActions::$_instance;\n    }\n"
+       "        if (!isset(LiveActions::$_instance)) { LiveActions::$_instance = new LiveActions($factory); }\n"
+       "        return LiveActions::$_instance;\n    }\n"
        "    function __construct($factory) { $this->_factory = $factory; }\n"
-       "    function run() { $this->_factory->get_actions_instance()->is_game_over(); }\n}\n")
+       "    function run() { $this->_factory->get_actions()->is_done(); }\n}\n")
 
 
-def _targets(tmp_path, files: dict[str, str], caller: str = "run", callee: str = ".is_game_over()"):
+def _targets(tmp_path, files: dict[str, str], caller: str = "run", callee: str = ".is_done()"):
     """Source files of every `callee` that `caller` calls."""
     files = {"Actions.php": ACTIONS, "OtherActions.php": OTHER, **files}
     for name, body in files.items():
@@ -51,17 +51,17 @@ def _targets(tmp_path, files: dict[str, str], caller: str = "run", callee: str =
 
 
 def test_a_singleton_getter_types_the_factory_it_hands_to_new(tmp_path):
-    assert _targets(tmp_path, {"Factory.php": FACTORY, "RegActions.php": REG}) == {"Actions.php"}
+    assert _targets(tmp_path, {"Factory.php": FACTORY, "LiveActions.php": LIVE}) == {"Actions.php"}
 
 
 def test_a_member_call_types_the_parameter(tmp_path):
     # `$this->helper->attach($this)`: the typed helper's untyped `$f` is the caller's class.
     assert _targets(tmp_path, {
         "Factory.php": "<?php\nclass Factory {\n    /** @return Actions */\n"
-                       "    public function get_actions_instance() { return new Actions(); }\n"
+                       "    public function get_actions() { return new Actions(); }\n"
                        "    public function wire(Helper $h) { $h->attach($this); }\n}\n",
         "Helper.php": "<?php\nclass Helper {\n    function attach($f) { $this->f = $f; }\n"
-                      "    function run() { $this->f->get_actions_instance()->is_game_over(); }\n}\n",
+                      "    function run() { $this->f->get_actions()->is_done(); }\n}\n",
     }) == {"Actions.php"}
 
 
@@ -69,7 +69,7 @@ def test_callers_passing_unrelated_classes_type_nothing(tmp_path):
     assert _targets(tmp_path, {
         "Holder.php": "<?php\nclass Holder {\n    static function make($a) { return new Holder($a); }\n"
                       "    function __construct($a) { $this->a = $a; }\n"
-                      "    function run() { $this->a->is_game_over(); }\n}\n",
+                      "    function run() { $this->a->is_done(); }\n}\n",
         "Main.php": "<?php\nclass Main {\n    function one() { return Holder::make(new Actions()); }\n"
                     "    function two() { return Holder::make(new OtherActions()); }\n}\n",
     }) == set()
@@ -78,19 +78,19 @@ def test_callers_passing_unrelated_classes_type_nothing(tmp_path):
 def test_a_declared_parameter_type_wins_over_its_callers(tmp_path):
     # `$a` is declared Actions; a caller passing OtherActions does not retype it.
     assert _targets(tmp_path, {
-        "Holder.php": "<?php\nclass Holder {\n    static function make(Actions $a) { $a->is_game_over(); }\n}\n",
+        "Holder.php": "<?php\nclass Holder {\n    static function make(Actions $a) { $a->is_done(); }\n}\n",
         "Main.php": "<?php\nclass Main {\n    function one() { return Holder::make(new OtherActions()); }\n}\n",
     }, caller="make") == {"Actions.php"}
 
 
 def test_an_untyped_caller_argument_types_nothing(tmp_path):
     assert _targets(tmp_path, {
-        "Factory.php": FACTORY.replace("RegActions::get_instance($this)", "RegActions::get_instance($x)"),
-        "RegActions.php": REG,
+        "Factory.php": FACTORY.replace("LiveActions::get_instance($this)", "LiveActions::get_instance($x)"),
+        "LiveActions.php": LIVE,
     }) == set()
 
 
-SERVICE = "<?php\nclass Service {\n    function run($actions) { $actions->is_game_over(); }\n}\n"
+SERVICE = "<?php\nclass Service {\n    function run($actions) { $actions->is_done(); }\n}\n"
 SERVICE_TEST = ("<?php\nclass ServiceTest {\n    function test_it() {\n"
                 "        $s = new Service();\n        $s->run(new OtherActions());\n    }\n}\n")
 

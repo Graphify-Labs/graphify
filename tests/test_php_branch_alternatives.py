@@ -115,3 +115,47 @@ def test_a_call_in_one_arm_ignores_the_other_arms_value(tmp_path):
     body = ("        $req = new Req();\n"
             "        if ($parallel) { $req = new MultiReq(); } else { $c->add($req); }")
     assert _targets(tmp_path, body) == set()
+
+
+@pytest.mark.parametrize("body", [
+    "$req = new Req(); if ($parallel) { $req = new MultiReq(); }",
+    "if ($parallel) { $req = new MultiReq(); }",
+], ids=["earlier-value", "no-earlier-value"])
+def test_the_class_an_arm_assigns_survives_the_if(tmp_path, body):
+    assert _targets(tmp_path, f"        {body}\n        $c->add($req);") == {"MultiReq.php"}
+
+
+def test_a_call_after_the_assignment_in_an_arm_ignores_the_earlier_value(tmp_path):
+    body = "        $req = new MultiReq();\n        if ($parallel) { $req = new Req(); $c->add($req); }"
+    assert _targets(tmp_path, body) == set()
+
+
+def test_an_annotation_in_an_arm_counts_only_there(tmp_path):
+    body = ("        $req = new MultiReq();\n        if ($parallel) {\n            /** @var Req $req */\n"
+            "            $req = build();\n        }\n        $c->add($req);")
+    assert _targets(tmp_path, body) == {"MultiReq.php"}
+
+
+def test_an_untyped_parameter_an_if_may_reassign_keeps_what_callers_pass(tmp_path):
+    body = "$this->run(new MultiReq(), 1, $c); }\n    public function run($req, $parallel, Client $c) {\n" \
+           "        if ($parallel) { $req = new Req(); }\n        $c->add($req);"
+    assert _targets(tmp_path, body) == {"MultiReq.php"}
+
+
+@pytest.mark.parametrize("body", [
+    "$req = new Req(); if ($parallel) { $req = new MultiReq(); $c->log(); return; }",
+    "$req = new Req(); if ($parallel) { $req = new MultiReq(); throw new Oops($req); }",
+    "$req = new Req(); if ($parallel) { $req = new MultiReq(); exit(1); }",
+    "$req = new Req(); if ($parallel): $req = new MultiReq(); return; endif;",
+    "$req = new MultiReq(); if ($parallel) { return; } else { $req = new Req(); }",
+    "$req = new Req(); if ($parallel) { if ($c) { $req = new MultiReq(); return; } }",
+], ids=["return", "throw", "exit", "colon-block", "other-arm-left", "nested"])
+def test_an_arm_that_leaves_the_function_hands_nothing_on(tmp_path, body):
+    assert _targets(tmp_path, f"        {body}\n        $c->add($req);") == set()
+
+
+def test_a_caught_throw_hands_its_value_on(tmp_path):
+    body = ("        $req = new Req();\n"
+            "        try { if ($parallel) { $req = new MultiReq(); throw new Oops(); } } catch (Oops $e) { }\n"
+            "        $c->add($req);")
+    assert _targets(tmp_path, body) == {"MultiReq.php"}
