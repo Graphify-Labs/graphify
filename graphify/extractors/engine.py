@@ -8976,6 +8976,10 @@ def _js_extra_walk(node, source: bytes, file_nid: str, stem: str, str_path: str,
                 nid = _js_member_nid(parent_class_nid, node, field_name, source,
                                      js_member_groups if js_member_groups is not None else {})
                 add_node_fn(nid, f".{field_name}()", line)
+                # `static f = () => ...` hangs off the class, as a static method does.
+                if (any(c.type == "static" for c in node.children)
+                        and nodes and nodes[-1]["id"] == nid):
+                    nodes[-1]["_ts_static_method"] = True
                 add_edge_fn(parent_class_nid, nid, "method", line)
                 if callable_def_nids is not None:
                     callable_def_nids.add(nid)  # arrow class-field is callable
@@ -11499,6 +11503,9 @@ def _extract_generic(
     # is the class's own instance (or the class, in a static one).
     js_initializer_owners: set[str] = set()
     js_initializer_spans: set[tuple[int, int]] = set()
+    # Filled before the initializers are walked: a static field or block
+    # reaches only static methods, an instance field only instance ones.
+    js_static_method_nids: set[str] = set()
     # Ruby include/extend/prepend mixins collected during the node walk (#1668),
     # merged into raw_calls after the call-walk populates it (raw_calls does not
     # exist yet while walk() runs). Resolved cross-file by the Ruby resolver.
@@ -16853,6 +16860,11 @@ def _extract_generic(
                         )
                         if php_builtin_self_call and tgt_nid not in method_owner:
                             tgt_nid = None
+                        if (caller_nid in js_initializer_owners and tgt_nid
+                                and (tgt_nid in js_static_method_nids) != _ts_in_static_method(node)):
+                            # Left to the cross-file pass, which checks
+                            # staticness level by level up the bases.
+                            tgt_nid = None
                     elif lexical_calls and not is_member_call:
                         tgt_nid = _lexical_call_target(
                             caller_nid, callee_name, label_to_nid,
@@ -17052,6 +17064,8 @@ def _extract_generic(
                             if self_receiver == "super":
                                 rc_entry["receiver"] = "super"
                                 rc_entry["_ts_super"] = True
+                                if caller_nid in js_initializer_owners and _ts_in_static_method(node):
+                                    rc_entry["ts_static_this"] = True
                             if self_receiver == "this" and _ts_this_owner_is_class_method(node):
                                 rc_entry["receiver"] = "this"
                                 rc_entry["_ts_this"] = True
@@ -17801,6 +17815,7 @@ def _extract_generic(
     # #1356: walk property/field initializers (collected above). walk_calls
     # self-guards against re-entering function bodies and dedups via
     # seen_call_pairs, so a closure inside an initializer is not double-walked.
+    js_static_method_nids.update(n["id"] for n in nodes if n.get("_ts_static_method"))
     for owner_nid, init_node in initializer_nodes:
         walk_calls(
             init_node,

@@ -7748,7 +7748,7 @@ def _resolve_typescript_member_calls(
             return method_index.get((type_nid, _key(callee_name))), False
         return None, False
 
-    def _resolve_super_method(owner_nid: str, callee_name: str) -> str | None:
+    def _resolve_super_method(owner_nid: str, callee_name: str, *, is_static: bool | None = None) -> str | None:
         seen = {owner_nid}
         level = list(dict.fromkeys(b for b in bases.get(owner_nid, ()) if b not in seen))
         while level:
@@ -7759,6 +7759,8 @@ def _resolve_typescript_member_calls(
                 if not method_nid:
                     continue
                 method_node = node_by_id.get(method_nid, {})
+                if is_static is not None and bool(method_node.get("_ts_static_method")) != is_static:
+                    continue
                 if (not exact and str(method_node.get("label", "")).lstrip(".").startswith("#")
                         and not callee_name.startswith("#")
                         and not method_node.get("_ts_public_twin")):
@@ -7829,7 +7831,13 @@ def _resolve_typescript_member_calls(
             if owner_nid is None:
                 continue
             if rc.get("_ts_super"):
-                method_nid = _resolve_super_method(owner_nid, str(callee))
+                # From an initializer, staticness is known: a static field or
+                # block reaches the base's static methods, an instance one its
+                # instance methods.
+                method_nid = _resolve_super_method(
+                    owner_nid, str(callee),
+                    is_static=bool(rc.get("ts_static_this")) if rc.get("_ts_type_caller") else None,
+                )
             else:
                 method_nid = _resolve_inherited_method(
                     owner_nid, str(callee), is_static=bool(rc.get("ts_static_this")),

@@ -101,6 +101,40 @@ export class T { load() { return 2; } }
     assert calls == {("S", "Base.load"), ("S", "Base.sload")}
 
 
+@pytest.mark.parametrize("ext", ["ts", "js"])
+def test_static_initializer_reaches_only_static_methods(tmp_path, ext):
+    # In a static field or block `this` and `super` are the classes, which
+    # carry the static methods; an instance field reaches instance methods.
+    calls = _calls(tmp_path, _IMPORT + """export class S extends Base {
+  static a = this.run();
+  static { this.run(); super.load(); this.sload(); }
+  b = this.make();
+  c = super.sload();
+  run() { return 1; }
+  static make() { return 1; }
+  sload() { return 2; }
+}
+""", ext)
+    assert calls == {("S", "Base.sload")}
+
+
+@pytest.mark.parametrize("ext", ["ts", "js"])
+def test_function_valued_static_field_is_a_static_method(tmp_path, ext):
+    calls = _calls(tmp_path, """export class S {
+  static f = () => 1;
+  g = () => 2;
+  static { this.f(); this.g(); }
+}
+export class U {
+  static f = () => 1;
+  g = () => 2;
+  a = this.f();
+  b = this.g();
+}
+""", ext)
+    assert calls == {("S", "S.f"), ("U", "U.g")}
+
+
 def test_this_field_receiver_is_typed(tmp_path):
     # U, declared later, holds a same-named field of another type.
     calls = _calls(tmp_path, _IMPORT + """export class S {
