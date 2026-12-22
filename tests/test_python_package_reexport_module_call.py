@@ -117,14 +117,72 @@ _TYPING = "from typing import TYPE_CHECKING\n\n"
     (_TYPING + "if TYPE_CHECKING:\n    helper = None\nelse:\n    " + _IMPORT, ["core.py"]),
     # A class body is its own namespace.
     ("class Box:\n    " + _IMPORT, []),
+    # Every other module-level binding rebinds the name too (#6030 follow-up)...
+    (_IMPORT + "import json as helper\n", []),
+    (_IMPORT + "from . import alt as helper\n", []),
+    (_IMPORT + "for helper in []:\n    pass\n", []),
+    (_IMPORT + "with open(__file__) as helper:\n    pass\n", []),
+    (_IMPORT + "try:\n    pass\nexcept Exception as helper:\n    pass\n", []),
+    (_IMPORT + "del helper\n", []),
+    (_IMPORT + "if (helper := None):\n    pass\n", []),
+    (_IMPORT + "names = [(helper := v) for v in []]\n", []),
+    (_IMPORT + "helper += 1\n", []),
+    (_IMPORT + "first, *helper = [1, 2]\n", []),
+    (_IMPORT + "match 1:\n    case helper:\n        pass\n", []),
+    (_IMPORT + "match 1:\n    case [first, *helper]:\n        pass\n", []),
+    (_IMPORT + "match 1:\n    case {'k': helper}:\n        pass\n", []),
+    (_IMPORT + "match 1:\n    case Box(size=helper):\n        pass\n", []),
+    (_IMPORT + "match 1:\n    case 1 as helper:\n        pass\n", []),
+    # ...and a later import of it is what the package leaves bound.
+    (_IMPORT + "from .alt import helper\n", ["alt.py"]),
+    # Not a module-level binding: a comprehension variable, a lambda's `:=`, a
+    # function's or a class's own name, nor one that only type checkers see.
+    (_IMPORT + "names = [helper for helper in []]\n", ["core.py"]),
+    (_IMPORT + "f = lambda: (helper := 1)\n", ["core.py"]),
+    (_IMPORT + "def setup():\n    helper = 1\n    return helper\n", ["core.py"]),
+    (_IMPORT + "class Box:\n    helper = None\n", ["core.py"]),
+    (_TYPING + _IMPORT + "if TYPE_CHECKING:\n    from .alt import helper\n", ["core.py"]),
+    (_IMPORT + "import os.helper\n", ["core.py"]),  # binds `os`
+    # A class name, a dotted value and `_` in a `case` pattern capture nothing.
+    (_IMPORT + "match 1:\n    case helper():\n        pass\n", ["core.py"]),
+    (_IMPORT + "match 1:\n    case Color.helper | _:\n        pass\n", ["core.py"]),
+    # An import in the `except` clause is the fallback for the one in `try`.
+    ("try:\n    " + _IMPORT + "except ImportError:\n    from .alt import helper\n", ["core.py"]),
+    # Only one branch of an `if` or `match` runs, so imports in two of them are both
+    # what the package may leave bound: the call is ambiguous. A later import outside
+    # the branches, or in a loop's `else`, still rebinds it.
+    ("import sys\nif sys.platform == 'win32':\n    " + _IMPORT + "else:\n    from .alt import helper\n", []),
+    ("import sys\nif sys.platform == 'win32':\n    " + _IMPORT + "elif sys.platform == 'darwin':\n"
+     "    from .alt import helper\n", []),
+    ("import sys\nmatch sys.platform:\n    case 'win32':\n        " + _IMPORT + "    case _:\n"
+     "        from .alt import helper\n", []),
+    # msgpack's layout: the pure-Python module in one branch, a compiled one (no .py
+    # here) with that same fallback in the other.
+    ("import os\nif os.environ.get('PURE'):\n    from .alt import helper\nelse:\n    try:\n"
+     "        from ._speedups import helper\n    except ImportError:\n        from .alt import helper\n",
+     ["alt.py"]),
+    ("import sys\nif sys.platform == 'win32':\n    " + _IMPORT + "from .alt import helper\n", ["alt.py"]),
+    ("for _ in []:\n    " + _IMPORT + "else:\n    from .alt import helper\n", ["alt.py"]),
+    # A guard that `and`s TYPE_CHECKING never runs either; one that `or`s it can.
+    (_TYPING + "DEBUG = True\nif TYPE_CHECKING and DEBUG:\n    " + _IMPORT, []),
+    (_TYPING + "DEBUG = True\nif TYPE_CHECKING or DEBUG:\n    " + _IMPORT, ["core.py"]),
 ])
 def test_a_name_resolves_to_what_the_package_leaves_it_bound_to(
     tmp_path: Path, init: str, expected: list[str],
 ):
     # `pkg.load()` is the control: go()'s other call through the package resolves.
     main = "import pkg\n\n\ndef go():\n    pkg.load()\n    return pkg.helper()\n"
-    calls = _calls(tmp_path, init + "\n\ndef load():\n    return 2\n", main)
+    calls = _calls(tmp_path, init + "\n\ndef load():\n    return 2\n", main,
+                   extra={"pkg/alt.py": "def helper():\n    return 3\n"})
     assert calls == sorted([("helper()", f) for f in expected] + [("load()", "__init__.py")])
+
+
+@pytest.mark.parametrize("alias", ["type helper = list\n", "type helper[T] = list[T]\n"])
+def test_a_type_alias_rebinds_a_reexport(tmp_path: Path, alias: str):
+    # `type` defines the name in the package, as a `def` would: the call links to
+    # the alias (labelled without parentheses), not to core.helper.
+    calls = _calls(tmp_path, _IMPORT + alias, "import pkg\n\n\ndef go():\n    return pkg.helper()\n")
+    assert calls == [("helper", "__init__.py")]
 
 
 def test_a_function_local_import_in_init_is_not_a_reexport(tmp_path: Path):
