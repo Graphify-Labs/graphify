@@ -9,7 +9,8 @@ from typing import Any, Callable
 
 
 _PAS_TOKEN_RE = re.compile(
-    r"'(?:''|[^'])*'"
+    r"'''[^\S\n]*\n.*?\n[^\S\n]*'''"  # Delphi 12 multiline string
+    r"|'(?:''|[^'\n])*'"
     r"|\{[^}]*\}"
     r"|\(\*.*?\*\)"
     r"|//[^\n]*",
@@ -50,7 +51,7 @@ _PAS_METHOD_DECL_RE = re.compile(
 )
 
 _PAS_TYPE_BODY_RE = re.compile(
-    r"'(?:''|[^'])*'|" + _PAS_TYPE_HEADER_RE.pattern
+    _PAS_TYPE_HEADER_RE.pattern
     + r"|(?<!&)\brecord\b|[:=]\s*(?:packed\s+)?object\b|(?P<end>(?<!&)\bend\b)|"
     + _PAS_METHOD_DECL_RE.pattern, re.IGNORECASE,
 )
@@ -68,7 +69,7 @@ def _pascal_type_body(text: str, start: int) -> tuple[int, list[re.Match[str]]]:
         elif token["method"]:
             if depth == 1:
                 methods.append(token)
-        elif not token[0].startswith("'") and not _PAS_NO_TYPE_BODY_RE.match(text, token.end()):
+        elif not _PAS_NO_TYPE_BODY_RE.match(text, token.end()):
             depth += 1
     return len(text), []
 
@@ -104,12 +105,15 @@ _PAS_KEYWORDS = frozenset({
 })
 
 def _pascal_strip_comments(text: str) -> str:
-    """Strip Pascal comments ({}, (* *), //) while preserving newlines."""
+    """Blank Pascal comments ({}, (* *), //) and string contents.
+
+    Offsets and newlines are preserved. String quotes are kept so that
+    ``uses Foo in 'Foo.pas'`` still splits on ``in``.
+    """
     def _sub(m: re.Match) -> str:
         tok = m.group(0)
-        if tok.startswith("'"):
-            return tok
-        return "".join(c if c == "\n" else " " for c in tok)
+        blank = "".join(c if c == "\n" else " " for c in tok)
+        return f"'{blank[1:-1]}'" if tok.startswith("'") else blank
     return _PAS_TOKEN_RE.sub(_sub, text)
 
 def _pascal_split_sections(text: str) -> tuple[str, int, str, int]:
