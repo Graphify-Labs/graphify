@@ -11864,6 +11864,14 @@ def _c_has_own_labels(node, macros: _CFileMacros | None = None) -> bool:
     )
 
 
+def _c_initializer_list(owner):
+    """The member-initializer list (``S() : v(make()) {}``) right under a
+    constructor's definition or the ``try`` of its function-try-block."""
+    if owner is None or owner.type not in ("function_definition", "try_statement"):
+        return None
+    return next((ch for ch in owner.named_children if ch.type == "field_initializer_list"), None)
+
+
 class _CJumpTarget:
     """Where a ``break`` / ``continue`` lands: an enclosing loop or switch."""
 
@@ -11909,6 +11917,9 @@ class _CReachability:
         self._shadow = _CLazyNames(
             owner if owner is not None and owner.type == "function_definition" else body
         )
+        # A constructor runs its member-initializer list, which sits beside the
+        # body, and then the body.
+        self._inits = _c_initializer_list(owner)
         self._activated: set[str] = set()
         self._all_labels: set[str] = set()
         self._address_labels: set[str] = set()
@@ -11923,7 +11934,12 @@ class _CReachability:
         # expansion are read with the macros in force there.
         self._expansion_at: int | None = None
         self._reset_pass()
-        self._scan_labels(body)
+        for root in self._roots():
+            self._scan_labels(root)
+
+    def _roots(self) -> list:
+        """The parts of the function, in the order they run."""
+        return [self._body] if self._inits is None else [self._inits, self._body]
 
     def _reset_pass(self) -> None:
         self._visited: dict[tuple[int, int, str], object] = {}
@@ -11946,7 +11962,8 @@ class _CReachability:
         """Collect this function's labels and ``&&label`` addresses.
 
         A nested lambda or function has a label scope of its own, so the scan
-        stops there; GNU statement expressions and the blocks of this file's
+        stops there (what a lambda captures is still evaluated by this
+        function); GNU statement expressions and the blocks of this file's
         macros (``FOREACH(x) { ... }``) share the enclosing function's scope
         and are scanned.
         """
@@ -11962,15 +11979,19 @@ class _CReachability:
                 name = _c_address_taken_label(node)
                 if name:
                     self._address_labels.add(name)
-            stack.extend(
-                ch for ch in node.children if not _c_has_own_labels(ch, self._macros)
-            )
+            for ch in node.children:
+                if not _c_has_own_labels(ch, self._macros):
+                    stack.append(ch)
+                elif ch.type == "lambda_expression":
+                    stack.extend(self._without(ch, ch.child_by_field_name("body")))
 
     def run(self) -> None:
         while True:
             self._reset_pass()
             self._grew = False
-            self._stmt(self._body, True)
+            entry = True
+            for root in self._roots():
+                entry = self._stmt(root, entry)
             if not self._grew:
                 return
 
@@ -11978,9 +11999,9 @@ class _CReachability:
         """Whether code the parser could not read is reachable, or around code
         that is. Brackets that do not pair up may put any statement into the
         wrong block."""
-        if self._body.has_error and _c_unpaired_brackets(self._body):
+        stack = self._roots()
+        if any(root.has_error and _c_unpaired_brackets(root) for root in stack):
             return True
-        stack = [self._body]
         while stack:
             node = stack.pop()
             if _c_unreadable(node):
@@ -12291,7 +12312,14 @@ class _CReachability:
             body = node.child_by_field_name("body")
             if entry and body is not None and self._recording:
                 self._regions.setdefault(_c_node_key(body), body)
-            return entry
+            # What it captures (`[x = f()]`) is evaluated here; a default
+            # argument (`(int n = f())`) only where the lambda is called.
+            done = entry
+            for part in self._without(node, body):
+                part_done = self._expr(part, entry)
+                if part.type == "lambda_capture_specifier":
+                    done = part_done
+            return done
         if t in _C_UNEVALUATED_TYPES:
             return entry
         if t == "call_expression":
@@ -12494,8 +12522,11 @@ class _CReachability:
         if t in _C_LOOP_TYPES:
             return self._loop(node, entry)
         if t == "try_statement":
+            # A constructor's function-try-block holds its initializer list.
+            inits = _c_initializer_list(node)
+            started = self._stmt(inits, entry) if inits is not None else entry
             body = node.child_by_field_name("body")
-            ft = self._stmt(body, entry) if body is not None else entry
+            ft = self._stmt(body, started) if body is not None else started
             for ch in node.named_children:
                 if ch.type == "catch_clause" and self._stmt(ch, entry):
                     ft = True

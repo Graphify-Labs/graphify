@@ -2601,3 +2601,79 @@ def test_enum_constants_of_this_file(tmp_path: Path, suffix: str, case: str) -> 
     targets = _targets_for(tmp_path, suffix, top + function)
     assert live <= targets, (case, targets)
     assert not dead & targets, (case, targets)
+
+
+# Function-like code outside a function's `{ }`: a constructor's initializer list
+# (which v8 walks since #6131), what a lambda captures, a lambda's default arguments.
+_CTOR = "struct S { S(); int v; };\n"
+_INITIALIZER_CASES = {
+    "lambda": (_CTOR + "S::S() : v([]{ return a(); dead(); }()) { b(); }\n", "S::S()"),
+    "lambda_in_braces": (_CTOR + "S::S() : v{[]{ return a(); dead(); }()} { b(); }\n", "S::S()"),
+    "lambda_in_a_lambda": (
+        _CTOR + "S::S() : v([]{ return []{ return a(); dead(); }(); dead(); }()) { b(); }\n", "S::S()",
+    ),
+    "in_the_class": ("struct S { S() : v([]{ return a(); dead(); }()) { b(); } int v; };\n", ".S()"),
+    "template": (
+        "template <class T> struct S { S(); int v; };\n"
+        "template <class T> S<T>::S() : v([]{ return a(); dead(); }()) { b(); }\n", "S<T>::S()",
+    ),
+    "both_lists_and_body": (
+        _CTOR + "S::S() : v([]{ return a(); dead(); }()) { b(); return; dead(); }\n", "S::S()",
+    ),
+    "statement_expression": (
+        _CTOR + "S::S() : v(({ goto L; dead(); L: a(); 1; })) { b(); }\n", "S::S()",
+    ),
+    "body_after_a_list_that_returns": (
+        _CTOR + "S::S() : v(({ a(); b(); return; 1; })) { dead(); }\n", "S::S()",
+    ),
+    "function_try_block": (
+        _CTOR + "S::S() try : v([]{ return a(); dead(); }()) { return; dead(); } catch (...) { b(); throw; dead(); }\n",
+        "S::S()",
+    ),
+    "handler_after_a_list_that_throws": (
+        _CTOR + "S::S() try : v(({ a(); throw 1; dead(); 1; })) { dead(); } catch (...) { b(); }\n", "S::S()",
+    ),
+    "capture": (
+        "int f() {\n  auto g = [x = []{ return a(); dead(); }()]{ return x; dead(); };\n  b();\n  return g();\n}\n", "f()",
+    ),
+    "capture_statement_expression": (
+        "int f() {\n  auto g = [x = ({ goto L; dead(); L: a(); 1; })]{ return x; };\n  b();\n  return g();\n}\n", "f()",
+    ),
+    "default_argument": (
+        "int f() {\n  auto g = [](int x = []{ return a(); dead(); }()){ return x; };\n  b();\n  return g();\n}\n", "f()",
+    ),
+}
+
+
+@pytest.mark.parametrize("case", list(_INITIALIZER_CASES))
+def test_cpp_code_beside_a_body_follows_the_same_flow(tmp_path: Path, case: str) -> None:
+    code, caller = _INITIALIZER_CASES[case]
+    root = _real(tmp_path)
+    src = root / "s.cpp"
+    src.write_text("".join(f"int {n}() {{ return 0; }}\n" for n in ("a", "b", "dead")) + code, encoding="utf-8")
+    targets = _call_targets(extract([src], root=root, cache_root=root), caller)
+    assert targets - {"S"} == {"a()", "b()"}, (case, targets)
+
+
+def test_cpp_parse_error_in_an_initializer_list_keeps_the_body(tmp_path: Path) -> None:
+    """The list is part of the function, so it falls under the same rule."""
+    root = _real(tmp_path)
+    src = root / "s.cpp"
+    src.write_text(
+        "int a() { return 0; }\nint dead() { return 0; }\n" + _CTOR
+        + "S::S() : v(a() @ 1) { return; dead(); }\n", encoding="utf-8",
+    )
+    result = extract([src], root=root, cache_root=root)
+    assert {"a()", "dead()"} <= _call_targets(result, "S::S()")
+
+
+def test_cpp_label_address_in_a_capture_is_a_goto_target(tmp_path: Path) -> None:
+    root = _real(tmp_path)
+    src = root / "s.cpp"
+    src.write_text(
+        "int a() { return 0; }\nint b() { return 0; }\nint f(int n) {\n"
+        "  void *t = &&A;\n  auto g = [p = &&B]{ return p; };\n  if (n) t = g();\n  goto *t;\n"
+        "A: a(); return 0;\nB: b(); return 0;\n}\n", encoding="utf-8",
+    )
+    result = extract([src], root=root, cache_root=root)
+    assert {"a()", "b()"} <= _call_targets(result, "f()")
