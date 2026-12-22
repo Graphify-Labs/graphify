@@ -435,11 +435,12 @@ def _invalidated_import_partners(
     identity: "Callable[[str], str | None]",
     exclude: "set[Path]",
 ) -> list[Path]:
-    """Unchanged live importers of invalidated provider files.
+    """Unchanged live importers and Java package peers of invalidated files.
 
     Deletions remove call endpoints; Java declaration edits can retarget calls
     while all old nodes remain. Re-extracting recorded importers, including
     transitive import/re-export dependencies, resolves against the current corpus.
+    Recorded Java package peers need no explicit import to use a provider.
     """
     if not invalidated:
         return []
@@ -454,6 +455,7 @@ def _invalidated_import_partners(
             corpus[key] = absolute
 
     node_source: dict[str, str] = {}
+    java_packages: dict[str, set[str]] = {}
     for node in stored_nodes:
         nid = node.get("id")
         sf = node.get("source_file")
@@ -461,8 +463,16 @@ def _invalidated_import_partners(
             key = identity(str(sf))
             if key:
                 node_source[nid] = key
+                java_type = node.get("_java_type")
+                if key.lower().endswith(".java") and isinstance(java_type, dict):
+                    package = java_type.get("package")
+                    if isinstance(package, str):
+                        java_packages.setdefault(package, set()).add(key)
 
     affected = set(invalidated)
+    for files in java_packages.values():
+        if files & invalidated:
+            affected |= files & corpus.keys()
     while True:
         added: set[str] = set()
         for edge in stored_edges:
@@ -3955,17 +3965,6 @@ def _rebuild_code_inner(
                     {Path(os.path.abspath(p)) for p in semantic_doc_files},
                 )
                 extract_targets = extract_targets + neighbour_partners
-                deleted_partners = _invalidated_import_partners(
-                    extract_targets,
-                    deleted_source_identities,
-                    code_files,
-                    ctx_graph.get("nodes", []),
-                    ctx_graph.get("links", ctx_graph.get("edges", [])),
-                    lambda sf: ctx_paths.absolute_identity(sf, project_root) if sf else None,
-                    {Path(os.path.abspath(p)) for p in semantic_doc_files},
-                )
-                extract_targets = extract_targets + deleted_partners
-                neighbour_partners = neighbour_partners + deleted_partners
                 ctx_live = {
                     ctx_paths.absolute_identity(str(p), project_root) for p in code_files
                 }

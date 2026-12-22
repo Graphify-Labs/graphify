@@ -40,23 +40,23 @@ def _run(root: Path, output: Path, mode: str) -> tuple[list[tuple[str, str]], st
 
 
 @pytest.mark.parametrize("mode", ["extract", "update"])
-@pytest.mark.parametrize("transitive", [False, True])
+@pytest.mark.parametrize("dependency", ["direct", "transitive", "same-package"])
 def test_static_method_hiding_matches_fresh_graph(
-    tmp_path: Path, mode: str, transitive: bool,
+    tmp_path: Path, mode: str, dependency: str,
 ) -> None:
     root = tmp_path / "src"
     provider = "package lib;\npublic class Sub extends Base {}\n"
-    owner = "Facade" if transitive else "Sub"
-    imported = "bridge.Facade" if transitive else "lib.Sub"
+    owner = "Facade" if dependency == "transitive" else "Sub"
+    imported = "bridge.Facade" if dependency == "transitive" else "lib.Sub"
+    header = "package lib;\n" if dependency == "same-package" else f"package app;\nimport {imported};\n"
     files = {
         "lib/Base.java": "package lib;\npublic class Base { public static int leaf() { return 1; } }\n",
         "lib/Sub.java": provider,
         "app/Use.java": (
-            f"package app;\nimport {imported};\n"
-            f"public class Use {{ public static int run() {{ return {owner}.leaf(); }} }}\n"
+            header + f"public class Use {{ public static int run() {{ return {owner}.leaf(); }} }}\n"
         ),
     }
-    if transitive:
+    if dependency == "transitive":
         files["bridge/Facade.java"] = (
             "package bridge;\nimport lib.Sub;\npublic class Facade extends Sub {}\n"
         )
@@ -118,3 +118,34 @@ def test_provider_edit_selection_stays_with_eligible_importers(
         identity, tmp_path, {paths["app/Use.java"]} if excluded else set(),
     )
     assert partners == [paths[name] for name in expected]
+
+
+@pytest.mark.parametrize("package", ["lib", ""])
+@pytest.mark.parametrize("excluded", [False, True])
+def test_package_peers_use_recorded_membership(
+    tmp_path: Path, package: str, excluded: bool,
+) -> None:
+    from graphify.watch import _incremental_partners
+
+    names = ["lib/Sub.java", "elsewhere/Use.java", "lib/Unrelated.java"]
+    paths = {name: tmp_path / name for name in names}
+    for path in paths.values():
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("", encoding="utf-8")
+    nodes = [
+        {"id": name, "source_file": name, "label": name,
+         "_java_type": {"package": "other" if name.endswith("Unrelated.java") else package}}
+        for name in names
+    ]
+
+    def identity(source: str) -> str | None:
+        if not source:
+            return None
+        path = Path(source)
+        return (path if path.is_absolute() else tmp_path / path).resolve().as_posix()
+
+    partners = _incremental_partners(
+        [paths["lib/Sub.java"]], set(), list(paths.values()), {"nodes": nodes, "edges": []},
+        identity, tmp_path, {paths["elsewhere/Use.java"]} if excluded else set(),
+    )
+    assert partners == ([] if excluded else [paths["elsewhere/Use.java"]])
