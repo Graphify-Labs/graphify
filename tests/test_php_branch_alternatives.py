@@ -76,3 +76,42 @@ def test_an_unknown_arm_keeps_the_class_the_last_value_gives(tmp_path):
     body = ("        if ($parallel) { $req = make_request(); } else { $req = new MultiReq(); }\n"
             "        $c->add($req);")
     assert _targets(tmp_path, body) == {"MultiReq.php"}
+
+
+@pytest.mark.parametrize("body", [
+    "$req = new MultiReq(); if ($parallel) { $req = new Req(); }",
+    "$req = new MultiReq(); if ($parallel) { $req = new Req(); } elseif ($c) { $req = new Req(); }",
+    "$req = new MultiReq(); if ($parallel) { $req = new Req(); } else { log_it(); }",
+    "$req = new MultiReq(); if ($parallel) { if ($c) { $req = new Req(); } } else { $req = new Req(); }",
+    "$req = new MultiReq(); if ($parallel) { $req = new Req(); } else if ($c) { $req = new Req(); }",
+    "if ($req = new MultiReq()) { if ($parallel) { $req = new Req(); } }",
+    "$req = new MultiReq(); if ($parallel) $req = new Req();",
+], ids=["no-else", "elseif", "silent-else", "nested", "else-if", "condition", "no-braces"])
+def test_a_value_an_if_may_leave_alone_survives_it(tmp_path, body):
+    # Only the assigning arm's class was kept, though that arm may never run.
+    assert _targets(tmp_path, f"        {body}\n        $c->add($req);") == {"MultiReq.php"}
+
+
+@pytest.mark.parametrize("body", [
+    "$req = new MultiReq(); if ($parallel) { $req = new Req(); } else { $req = new Req(); }",
+    "$req = new MultiReq(); if ($parallel) { $req = new Req(); } elseif ($c) { $req = new Req(); } "
+    "else { $req = new Req(); }",
+    "$req = new MultiReq(); if ($parallel) { $req = new Req(); } "
+    "else { if ($c) { $req = new Req(); } else { $req = new Req(); } }",
+    "$req = new MultiReq(); if ($parallel) { $req = new Req(); } $req = new Req();",
+    "$req = new MultiReq(); if ($req = new Req()) { log_it(); }",
+], ids=["both-arms", "elseif-else", "nested-both", "assigned-after", "condition"])
+def test_a_value_every_path_replaces_is_gone(tmp_path, body):
+    assert _targets(tmp_path, f"        {body}\n        $c->add($req);") == set()
+
+
+def test_a_parameter_an_if_may_leave_alone_keeps_its_type(tmp_path):
+    body = "return 1; }\n    public function run(MultiReq $req, $parallel, Client $c) {\n" \
+           "        if ($parallel) { $req = new Req(); }\n        $c->add($req);"
+    assert _targets(tmp_path, body) == {"MultiReq.php"}
+
+
+def test_a_call_in_one_arm_ignores_the_other_arms_value(tmp_path):
+    body = ("        $req = new Req();\n"
+            "        if ($parallel) { $req = new MultiReq(); } else { $c->add($req); }")
+    assert _targets(tmp_path, body) == set()

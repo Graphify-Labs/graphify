@@ -9497,6 +9497,40 @@ def _resolve_php_member_calls(
 
     unbound = object()  # a local with no binding in its function: fall back to its scope's type
 
+    def in_reach(binds: list, at_byte: int) -> list:
+        # The bindings before AT_BYTE, less those in another arm of an `if` it is in.
+        # Each keeps only the `if`s that end before AT_BYTE: the others hold both.
+        found = []
+        for end_byte, _order, value, arms in binds:
+            around = [a for a in arms if a[0] <= at_byte < a[1]]
+            if end_byte <= at_byte and all(a[2] <= at_byte < a[3] for a in around):
+                found.append((end_byte, value, arms[len(around):]))
+        return found
+
+    def reaching(binds: list, depth: int = 0) -> tuple[list, bool]:
+        # The bindings one of which holds the local's value after all of BINDS, and
+        # whether one of them always ran. Walking back, a plain one ends the search; an
+        # `if` ends it only when it has an `else` and every arm assigns.
+        found: list = []
+        rest = list(binds)
+        while rest:
+            arms = rest[-1][2]
+            if len(arms) <= depth:
+                return [*found, rest[-1]], True
+            start, total = arms[depth][0], arms[depth][4]
+            by_arm: dict[int, list] = {}
+            while rest and len(rest[-1][2]) > depth and rest[-1][2][depth][0] == start:
+                bind = rest.pop()
+                by_arm.setdefault(bind[2][depth][2], []).insert(0, bind)
+            always = len(by_arm) == total
+            for arm in by_arm.values():
+                last, certain = reaching(arm, depth + 1)
+                found += last
+                always = always and certain
+            if always:
+                return found, True
+        return found, False
+
     def origin_type(origin, caller: str, source_file: str, at_byte: int, depth: int = 0):
         """The class node an origin evaluates to, None when a step is unknown, or
         `unbound` for a variable its function never binds."""
@@ -9519,9 +9553,9 @@ def _resolve_php_member_calls(
             return property_type(enclosing_type.get(caller), origin[1])
         if kind == "var":
             scope = scope_by_nid.get(caller, {})
-            earlier = [b for b in scope.get("binds", {}).get(origin[1], []) if b[0] <= at_byte]
+            earlier = in_reach(scope.get("binds", {}).get(origin[1], []), at_byte)
             if earlier:
-                end_byte, bound = earlier[-1][0], earlier[-1][2]
+                end_byte, bound, _ = earlier[-1]
                 return origin_type(bound, caller, source_file, end_byte - 1, depth + 1) if bound else None
             if origin[1] in scope.get("params", {}):
                 return unique_type(scope["params"][origin[1]], caller)
@@ -9545,35 +9579,31 @@ def _resolve_php_member_calls(
 
     def origin_types(origin, caller: str, source_file: str, at_byte: int, depth: int = 0) -> set:
         """Every class an origin can evaluate to, where the code shows alternatives: a local
-        assigned in different arms of one `if` before the call, and an untyped parameter
-        (each class its callers pass). Anything else is the one class `origin_type` gives."""
+        assigned in an arm of an `if` before the call (with the value from before the `if`
+        when no arm may run or one leaves it alone), and an untyped parameter (each class
+        its callers pass). Anything else is the one class `origin_type` gives."""
         if not origin or depth > 8:
             return set()
         if origin[0] == "var":
             scope = scope_by_nid.get(caller, {})
-            earlier = [b for b in scope.get("binds", {}).get(origin[1], []) if b[0] <= at_byte]
-            if earlier:
-                last = earlier[-1]
-                arm = last[3] if len(last) > 3 else None
-                picked = [last]
-                if arm and arm[1] <= at_byte:
-                    # The last value per arm of that `if`, the call after it.
-                    by_arm = {}
-                    for b in earlier:
-                        if len(b) > 3 and b[3] and b[3][0] == arm[0]:
-                            by_arm[b[3][2]] = b
-                    picked = list(by_arm.values())
-                found: set = set()
-                for b in picked:
-                    if not b[2]:
-                        return set()
-                    typed = origin_types(b[2], caller, source_file, b[0] - 1, depth + 1)
-                    if not typed:
-                        return set()  # one arm unknown: no alternatives claimed
-                    found |= typed
+            picked, always = reaching(in_reach(scope.get("binds", {}).get(origin[1], []), at_byte))
+            found: set = set()
+            for end_byte, value, _ in picked:
+                typed = origin_types(value, caller, source_file, end_byte - 1, depth + 1)
+                if not typed:
+                    return set()  # one value unknown: no alternatives claimed
+                found |= typed
+            if always:
                 return found
-            if origin[1] not in scope.get("params", {}) and origin[1] in scope.get("order", []):
-                return set(param_slots.get((caller, scope["order"].index(origin[1])), set()))
+            handed: set = set()
+            if origin[1] in scope.get("params", {}):
+                declared = unique_type(scope["params"][origin[1]], caller)
+                handed = {declared} if declared else set()
+            elif origin[1] in scope.get("order", []):
+                handed = param_slots.get((caller, scope["order"].index(origin[1])), set())
+            elif picked:
+                return found  # a local with no value before the `if`
+            return found | handed if handed else set()
         typed = origin_type(origin, caller, source_file, at_byte, depth)
         return {typed} if isinstance(typed, str) else set()
 

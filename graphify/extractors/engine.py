@@ -1416,15 +1416,19 @@ _PHP_SCOPE_BREAKS = frozenset({
 })
 
 
-def _php_if_arm(node):
-    """[if start, if end, arm start] of the nearest `if` whose arm holds NODE, or None.
-    Two assignments in different arms of one `if` are alternatives, not a sequence."""
+def _php_if_arms(node) -> list[list[int]]:
+    """Every `if` with NODE in one of its arms, outermost first, each `[if start, if end,
+    arm start, arm end, arms]`. ARMS counts them, or is 0 without an `else`, when none of
+    them may run. The condition is no arm: what it assigns is assigned either way."""
+    found: list[list[int]] = []
     prev, cur = node, node.parent
     while cur is not None and cur.type not in _PHP_SCOPE_BREAKS:
-        if cur.type == "if_statement":
-            return [cur.start_byte, cur.end_byte, prev.start_byte]
+        if cur.type == "if_statement" and prev != cur.child_by_field_name("condition"):
+            others = [c.type for c in cur.children if c.type in ("else_if_clause", "else_clause")]
+            found.append([cur.start_byte, cur.end_byte, prev.start_byte, prev.end_byte,
+                          len(others) + 1 if "else_clause" in others else 0])
         prev, cur = cur, cur.parent
-    return None
+    return found[::-1]
 
 
 def _php_doc_type(text: str | None, at, source: bytes) -> str | None:
@@ -1694,8 +1698,8 @@ def _php_function_scopes(root, source: bytes) -> dict[int, dict]:
 
     `params` maps a parameter to its class, from the native type or an `@param`
     docblock. `binds` maps a local to its assignments in source order, each
-    `[end_byte, order, origin]`: the resolver takes the last one ending before the call,
-    so a reassignment from something untyped (origin None) clears the type. An inline
+    `[end_byte, order, origin, enclosing if arms]`: the resolver takes the last one
+    ending before the call (and, after an `if`, what each arm may have left there), so a reassignment from something untyped (origin None) clears the type. An inline
     `/** @var Foo $x */` binds at the end of the statement it sits on, after that
     statement's own assignment, so it types `$x = $vars['x'];`.
 
@@ -1752,7 +1756,7 @@ def _php_function_scopes(root, source: bytes) -> dict[int, dict]:
         while inner:
             m = inner.pop()
             for name, end in _php_opaque_writes(m, source):
-                binds.setdefault(name, []).append([end, 0, None, _php_if_arm(m)])
+                binds.setdefault(name, []).append([end, 0, None, _php_if_arms(m)])
             if m.type in _PHP_SCOPE_BREAKS:
                 continue
             if m.type == "assignment_expression":
@@ -1761,7 +1765,7 @@ def _php_function_scopes(root, source: bytes) -> dict[int, dict]:
                 if name and name != "this":
                     binds.setdefault(name, []).append(
                         [m.end_byte, 0, _php_expr_origin(m.child_by_field_name("right"), source),
-                         _php_if_arm(m)])
+                         _php_if_arms(m)])
                 elif left is not None and left.type in ("member_access_expression",
                                                         "scoped_property_access_expression",
                                                         "subscript_expression"):
@@ -1790,7 +1794,7 @@ def _php_function_scopes(root, source: bytes) -> dict[int, dict]:
                     doc_type = _php_doc_type(type_text, m, source) if tag == "var" and var else None
                     if doc_type:
                         at = after.end_byte if after is not None else m.end_byte
-                        binds.setdefault(var, []).append([at, 1, ["type", doc_type]])
+                        binds.setdefault(var, []).append([at, 1, ["type", doc_type], _php_if_arms(m)])
             inner.extend(m.children)
         for entries in binds.values():
             entries.sort(key=lambda b: (b[0], b[1]))
