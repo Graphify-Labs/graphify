@@ -7465,6 +7465,19 @@ def _resolve_typescript_member_calls(
         for key, ret in (tt.get("static_returns") or {}).items():
             cls, _sep, method = str(key).partition("\x00")
             static_returns.setdefault((cls, method), ret)
+    # A class node carries its static returns too (`_ts_static_returns`), so a
+    # changed-files rebuild that did not re-extract the declaring file still
+    # sees them through the unchanged class's resolution-context node.
+    for n in all_nodes:
+        returns = n.get("_ts_static_returns")
+        if not isinstance(returns, dict):
+            continue
+        for cls, methods in returns.items():
+            if not isinstance(methods, dict):
+                continue
+            for method, ret in methods.items():
+                if isinstance(ret, str) and ret:
+                    static_returns.setdefault((str(cls), str(method)), ret)
     # Class fields live on class nodes (`_ts_fields`). One id can carry several
     # nodes (`class UsecaseVisitor` and `const usecaseVisitor` fold together), so
     # gather the fields of every node with that id.

@@ -18,7 +18,7 @@ from graphify.extractors.base import (
 from graphify.ids import DeclIdRegistry, decl_salt, normalize_id
 from graphify.extractors.models import LanguageConfig
 from graphify.extractors.python_scope import _python_param_names, _python_param_shadow_checker
-from graphify.extractors.resolution import _resolve_js_import_target, _walk_js_tree
+from graphify.extractors.resolution import _is_type_like_definition, _resolve_js_import_target, _walk_js_tree
 from graphify.security import sanitize_metadata
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -7795,6 +7795,32 @@ def _ts_attach_class_fields(result: dict, field_table: dict[str, dict[str, str]]
             kept = {k: v for k, v in sorted((fields or {}).items()) if v}
             if kept:
                 node[attr] = kept
+
+
+def _ts_attach_static_returns(result: dict, static_returns: dict[tuple[str, str], str],
+                              str_path: str) -> None:
+    """Put each class's static factory returns on its node as `_ts_static_returns`.
+
+    `ts_type_table.static_returns` lives only in this file's per-file result, so
+    a changed-files rebuild that re-extracts a caller of `Svc.create()` but not
+    the file declaring `Svc` never saw what `create` returns. The class node is
+    carried into that rebuild's resolution context like `_ts_fields`, so the
+    same facts go on it: {class name: {method: return type}}, the class name kept
+    as written because node labels can fold a class with a same-named const."""
+    def _fold(label: str) -> str:
+        return "".join(c for c in str(label) if c.isascii() and c.isalnum()).lower()
+
+    by_class: dict[str, dict[str, dict[str, str]]] = {}
+    for (cls, method), ret in sorted(static_returns.items()):
+        by_class.setdefault(_fold(cls), {}).setdefault(cls, {})[method] = ret
+    if not by_class:
+        return
+    for node in result.get("nodes", []):
+        if node.get("source_file") != str_path or not _is_type_like_definition(node):
+            continue
+        returns = by_class.get(_fold(node.get("label", "")))
+        if returns:
+            node["_ts_static_returns"] = returns
 
 
 def _ts_in_static_method(node) -> bool:
@@ -17562,6 +17588,7 @@ def _extract_generic(
         ts_static_returns = _ts_static_factory_returns(root, source)
         _ts_mark_public_twins(root, source, result)
         _ts_attach_class_fields(result, ts_field_types, str_path)
+        _ts_attach_static_returns(result, ts_static_returns, str_path)
     if config.ts_module == "tree_sitter_cpp":
         file_node = next(n for n in nodes if n["id"] == file_nid)
         (file_node["_cpp_type_bindings"], file_node["_cpp_include_positions"],
