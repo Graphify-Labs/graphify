@@ -482,6 +482,24 @@ def _deleted_import_partners(
             break
         affected |= added
 
+    # SQL names a table, view or routine another file defines only through a
+    # sourceless stub, which the build binds to the definition. Once the defining
+    # file is gone, a full build leaves the referrer on that stub; an unchanged
+    # referrer holding the bound edge must re-extract to get it back. Every SQL
+    # edge but `contains` can cross files this way. The deleted file's own nodes
+    # are all that disappear, so this does not chain.
+    for edge in stored_edges:
+        if edge.get("relation") == "contains":
+            continue
+        raw_file = str(edge.get("source_file") or "")
+        if not raw_file.lower().endswith(".sql"):
+            continue
+        edge_file = identity(raw_file)
+        if not edge_file or edge_file not in corpus or edge_file in affected:
+            continue
+        if node_source.get(str(edge.get("target") or "")) in deleted:
+            affected.add(edge_file)
+
     have = {key for p in targets if (key := identity(str(p)))}
     return [corpus[key] for key in sorted(affected - deleted - have) if key in corpus]
 
