@@ -426,25 +426,22 @@ def _id_collision_partners(
 _IMPORT_EDGE_RELATIONS = frozenset({"imports", "imports_from", "re_exports", "includes"})
 
 
-def _deleted_import_partners(
+def _invalidated_import_partners(
     targets: list[Path],
-    deleted: "set[str]",
+    invalidated: "set[str]",
     code_files: list[Path],
     stored_nodes: list[dict],
     stored_edges: list[dict],
     identity: "Callable[[str], str | None]",
     exclude: "set[Path]",
 ) -> list[Path]:
-    """Unchanged live files that import or re-export a deleted file.
+    """Unchanged live importers of invalidated provider files.
 
-    When a target module is deleted, an unchanged importer still holds edges to
-    that file's pruned nodes, so incremental merge drops the dangling edge while
-    a full build re-extracts the importer and emits an unresolved placeholder
-    node and edge. Re-extracting affected importers (including transitively
-    through barrel re-exports) keeps incremental output aligned with a full
-    build.
+    Deletions remove call endpoints; Java declaration edits can retarget calls
+    while all old nodes remain. Re-extracting recorded importers, including
+    transitive import/re-export dependencies, resolves against the current corpus.
     """
-    if not deleted:
+    if not invalidated:
         return []
 
     corpus: dict[str, Path] = {}
@@ -465,7 +462,7 @@ def _deleted_import_partners(
             if key:
                 node_source[nid] = key
 
-    affected = set(deleted)
+    affected = set(invalidated)
     while True:
         added: set[str] = set()
         for edge in stored_edges:
@@ -483,7 +480,7 @@ def _deleted_import_partners(
         affected |= added
 
     have = {key for p in targets if (key := identity(str(p)))}
-    return [corpus[key] for key in sorted(affected - deleted - have) if key in corpus]
+    return [corpus[key] for key in sorted(affected - invalidated - have) if key in corpus]
 
 
 # A file with one of these stems is imported by its directory (`./lib` for
@@ -1104,7 +1101,7 @@ def _incremental_partners(
     """Unchanged files an incremental run must re-extract along with ``targets``.
 
     Chained widening: id-collision partners first, then the importers of any
-    deleted or graph-only file (``includes`` partials too), then the importers
+    deleted, graph-only or edited Java file (``includes`` partials too), then the importers
     waiting on a placeholder an added file may satisfy, then the JS/TS and
     Python importers whose import an added file now resolves or shadows
     (including package ``__init__.py`` submodules), importers of edited Python
@@ -1118,10 +1115,14 @@ def _incremental_partners(
         targets, deleted, code_files, nodes, identity, root, exclude, edges,
     )
     widened = targets + collision
-    deleted_importers = _deleted_import_partners(
-        widened, deleted, code_files, nodes, edges, identity, exclude,
+    invalidated = deleted | {
+        key for path in targets
+        if path.suffix.lower() == ".java" and (key := identity(str(path)))
+    }
+    invalidated_importers = _invalidated_import_partners(
+        widened, invalidated, code_files, nodes, edges, identity, exclude,
     )
-    widened = widened + deleted_importers
+    widened = widened + invalidated_importers
     added_importers = _added_import_partners(
         widened, code_files, nodes, edges, identity, exclude,
     )
@@ -1146,14 +1147,14 @@ def _incremental_partners(
     )
     # A file the chain adds after the collision pass needs its own collision
     # partners, or it is re-extracted alone and loses the salt a full build gives.
-    later = [*deleted_importers, *added_importers, *go_package, *shadowed, *py_shadowed, *barrel]
+    later = [*invalidated_importers, *added_importers, *go_package, *shadowed, *py_shadowed, *barrel]
     if later:
         collision += _id_collision_partners(
             widened + barrel, deleted, code_files, nodes, identity, root, exclude, edges,
         )
     seen = {Path(os.path.abspath(p)).as_posix() for p in targets}
     out: list[Path] = []
-    for p in (*collision, *deleted_importers, *added_importers, *go_package, *shadowed, *py_shadowed, *barrel):
+    for p in (*collision, *invalidated_importers, *added_importers, *go_package, *shadowed, *py_shadowed, *barrel):
         key = Path(os.path.abspath(p)).as_posix()
         if key not in seen:
             seen.add(key)
@@ -3954,7 +3955,7 @@ def _rebuild_code_inner(
                     {Path(os.path.abspath(p)) for p in semantic_doc_files},
                 )
                 extract_targets = extract_targets + neighbour_partners
-                deleted_partners = _deleted_import_partners(
+                deleted_partners = _invalidated_import_partners(
                     extract_targets,
                     deleted_source_identities,
                     code_files,

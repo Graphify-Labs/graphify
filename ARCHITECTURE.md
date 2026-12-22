@@ -332,6 +332,11 @@ explicit targets stay unlinked rather than falling back to an unrelated name.
 
 AST cache schema 47 retires flat nested IDs and incomplete scope facts.
 Unchanged type metadata is preserved by CLI/watch incremental resolution.
+Editing a Java provider also refreshes its recorded importers and transitive
+import/re-export dependents in both incremental commands. This conservatively
+includes body-only edits, since provider declarations can change which method an
+unchanged caller selects. Unrelated files and no-op updates stay out of the batch.
+Dependencies without a recorded import path still require a forced rebuild.
 Existing persisted graphs and source-evidence artifacts with old IDs require
 a full code rebuild: `graphify extract . --code-only --force`.
 
