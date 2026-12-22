@@ -4577,8 +4577,13 @@ def _self_call_target(
     class_bases: dict[str, list[str]],
     walk_bases: bool = True,
     require_method_owner: bool = False,
+    caller_is_type: bool = False,
 ) -> str | None:
     """In-file target of a known current-instance or base-instance method call.
+
+    ``caller_is_type``: the caller is the class itself (a field initializer or
+    a static block), so the lookup starts at it rather than at an enclosing
+    method's owner.
 
     ``walk_bases=False`` stops after the caller's own class and otherwise keeps
     the plain lookup: JS/TS `extends` edges come from the later symbol pass, so
@@ -4595,12 +4600,14 @@ def _self_call_target(
     before.
     """
     scope: str | None = caller_nid
-    while scope and scope not in method_owner:
+    while scope and scope not in method_owner and not caller_is_type:
         scope = scope_parents.get(scope)
-    fallback = label_to_nid.get(callee)
+    # The class's own methods are known here, its inherited ones only to the
+    # cross-file pass: a file-wide name could be any class's method.
+    fallback = None if caller_is_type else label_to_nid.get(callee)
     if not scope:
         return None if (require_method_owner or receiver == "super") else fallback
-    level = [method_owner[scope]]
+    level = [caller_nid if caller_is_type else method_owner[scope]]
     seen: set[str] = set()
     skip_own = receiver == "super"
     while level:
@@ -7986,22 +7993,49 @@ def _ts_attach_static_returns(result: dict, static_returns: dict[tuple[str, str]
             node["_ts_static_returns"] = returns
 
 
+_TS_CLASS_INITIALIZERS = frozenset({
+    "field_definition", "public_field_definition", "class_static_block",
+})
+
+
 def _ts_in_static_method(node) -> bool:
     """Whether ``node`` runs in a `static` method, where `this` is the class.
-    Arrow functions keep the enclosing `this`; other functions end the search."""
+    Arrow functions keep the enclosing `this`; other functions end the search.
+    A static field initializer and a `static { }` block are static too."""
     while node is not None:
-        if node.type == "method_definition":
-            return any(c.type == "static" for c in node.children)
+        if node.type == "method_definition" or node.type in _TS_CLASS_INITIALIZERS:
+            return node.type == "class_static_block" or any(
+                c.type == "static" for c in node.children
+            )
         if node.type in _TS_FUNCTION_NODES and node.type != "arrow_function":
             return False
         node = node.parent
     return False
 
 
-def _ts_this_owner_is_class_method(node) -> bool:
-    """Whether ``node``'s lexical `this` belongs to a class method (not an object-literal arrow)."""
+def _ts_this_is_class_initializer(node, initializers: set) -> bool:
+    """Whether ``node``'s `this` is that of a walked field initializer or static block.
+
+    The nearest node that binds `this` decides: a `function` or method, or the
+    field of a class written inside the initializer, means another `this`.
+    """
+    node = node.parent
     while node is not None:
-        if node.type == "method_definition":
+        if node.type in _TS_CLASS_INITIALIZERS or node.type == "method_definition" or (
+            node.type in _TS_FUNCTION_NODES and node.type != "arrow_function"
+        ):
+            return (node.start_byte, node.end_byte) in initializers
+        node = node.parent
+    return False
+
+
+def _ts_this_owner_is_class_method(node) -> bool:
+    """Whether ``node``'s lexical `this` belongs to a class method (not an object-literal arrow).
+
+    A field initializer or a `static { }` block binds `this` to its class too.
+    """
+    while node is not None:
+        if node.type == "method_definition" or node.type in _TS_CLASS_INITIALIZERS:
             return node.parent is not None and node.parent.type == "class_body"
         if node.type in _TS_FUNCTION_NODES and node.type != "arrow_function":
             return False
@@ -11461,6 +11495,10 @@ def _extract_generic(
     # `let vm = VM()`) live outside function bodies, so the call-walk never
     # reaches them. Collect (owner_nid, call_node) here and walk them too.
     initializer_nodes: list[tuple[str, object]] = []
+    # JS/TS classes whose field initializers or static blocks call: `this` there
+    # is the class's own instance (or the class, in a static one).
+    js_initializer_owners: set[str] = set()
+    js_initializer_spans: set[tuple[int, int]] = set()
     # Ruby include/extend/prepend mixins collected during the node walk (#1668),
     # merged into raw_calls after the call-walk populates it (raw_calls does not
     # exist yet while walk() runs). Resolved cross-file by the Ruby resolver.
@@ -14658,6 +14696,25 @@ def _extract_generic(
                                 walk(child, parent_class_nid=obj_nid)
             return
 
+        if (config.ts_module in ("tree_sitter_javascript", "tree_sitter_typescript")
+                and parent_class_nid):
+            # `client = Factory.build()` and `static { init(); }` run when the
+            # class or an instance is set up, so their calls are the class's,
+            # as a Java field initializer's are (#6132). A function value
+            # (`h = () => f()`) is a method of its own, handled below.
+            if t in ("field_definition", "public_field_definition"):
+                value = node.child_by_field_name("value")
+                if value is not None and value.type not in _JS_FUNCTION_VALUE_TYPES:
+                    initializer_nodes.append((parent_class_nid, value))
+                    js_initializer_owners.add(parent_class_nid)
+                    js_initializer_spans.add((node.start_byte, node.end_byte))
+            elif t == "class_static_block":
+                block = node.child_by_field_name("body")
+                if block is not None:
+                    initializer_nodes.append((parent_class_nid, block))
+                    js_initializer_owners.add(parent_class_nid)
+                    js_initializer_spans.add((node.start_byte, node.end_byte))
+
         # JS/TS arrow functions and C# namespaces — language-specific extra handling
         if config.ts_module in ("tree_sitter_javascript", "tree_sitter_typescript"):
             if _js_extra_walk(node, source, file_nid, stem, str_path,
@@ -16528,6 +16585,14 @@ def _extract_generic(
             # unguarded bare-name path a real god node would need.
             # A known PHP $this receiver resolves against its owning class's methods.
             _builtin_member_call = is_member_call and callee_name in _LANGUAGE_BUILTIN_GLOBALS
+            # A class caller (a field initializer or static block) owns `this`
+            # only directly or through arrow functions: in a nested `function`
+            # or a class written inside the value, `this` is something else.
+            _js_foreign_this = (
+                caller_nid in js_initializer_owners
+                and (self_receiver in ("this", "super") or is_this_field_call)
+                and not _ts_this_is_class_initializer(node, js_initializer_spans)
+            )
             php_builtin_self_call = config.ts_module == "tree_sitter_php" and self_receiver == "this"
             # A bare Python call through a parameter, own or captured, has an
             # unknown target: neither the same-file nor the cross-file lookup
@@ -16541,6 +16606,7 @@ def _extract_generic(
             if (
                 callee_name
                 and not _python_param_call
+                and not _js_foreign_this
                 and (callee_name not in _LANGUAGE_BUILTIN_GLOBALS or _builtin_member_call)
                 and not (
                     config.ts_module == "tree_sitter_python"
@@ -16765,6 +16831,10 @@ def _extract_generic(
                             and method_owner[tgt_nid] != caller_nid
                         ):
                             tgt_nid = python_free_label_to_nid.get(callee_name)
+                        # A bare `load()` in a JS/TS initializer never names a
+                        # method: the file-wide map could hand it any class's.
+                        if caller_nid in js_initializer_owners and tgt_nid in method_owner:
+                            tgt_nid = None
                     elif self_receiver or (
                         config.ts_module == "tree_sitter_python"
                         and is_member_call
@@ -16779,6 +16849,7 @@ def _extract_generic(
                                 "tree_sitter_javascript", "tree_sitter_typescript",
                             ),
                             require_method_owner=php_builtin_self_call,
+                            caller_is_type=caller_nid in js_initializer_owners,
                         )
                         if php_builtin_self_call and tgt_nid not in method_owner:
                             tgt_nid = None
@@ -16986,6 +17057,8 @@ def _extract_generic(
                                 rc_entry["_ts_this"] = True
                                 if _ts_in_static_method(node):
                                     rc_entry["ts_static_this"] = True
+                            if caller_nid in js_initializer_owners:
+                                rc_entry["_ts_type_caller"] = True
                             rc_entry["_js_receiver_shadowed"] = bool(
                                 member_receiver and _js_receiver_binding_scope(
                                     node, member_receiver, source, js_receiver_bindings,
