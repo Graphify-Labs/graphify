@@ -7299,12 +7299,19 @@ def _csharp_method_receiver_types(
             if param.type == "parameter":
                 bind_parameter(param, param_scope)
 
-    stack = (
-        [(method_node, method_node)] if is_initializer
-        else [(child, param_scope) for child in body.children]
-        if body is not None
-        else []
-    )
+    if is_initializer:
+        stack = [(method_node, method_node)]
+    elif body is not None:
+        stack = [(child, param_scope) for child in body.children]
+    else:
+        # A property or indexer: its accessor bodies and `=> F()` share the
+        # declaration's scope. An `= F()` initializer is a scope of its own.
+        value = method_node.child_by_field_name("value")
+        stack = [
+            (part, param_scope)
+            for part in (method_node.child_by_field_name("accessors"), value)
+            if part is not None and (part is not value or part.type == "arrow_expression_clause")
+        ]
     while stack:
         node, scope = stack.pop()
         if node.type in (
@@ -7461,6 +7468,10 @@ def _csharp_scoped_receiver_type(
     if not table or not name:
         return None
     bindings, base = table
+    if call_byte < 0:
+        # `this.x`: the field itself, whatever local or parameter shares its
+        # name, so a name dropped for a bare `x` is still typed here.
+        return (base.parents if isinstance(base, ChainMap) else base).get(name)
     candidates = [
         b for b in bindings.get(name, ())
         if b[0] <= call_byte < b[1]

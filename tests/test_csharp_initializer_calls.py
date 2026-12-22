@@ -169,6 +169,42 @@ def test_this_field_declared_in_another_file(tmp_path, member):
     assert calls == {("C.C", "Helper.Run")}
 
 
+@pytest.mark.parametrize("member", [
+    "int a = Q() is Other x ? this.x.Run() : 0;",
+    "int M() => Q() is Other x ? this.x.Run() : 0;",
+    "void M(Other x) { this.x.Run(); }",
+    "void M() { var x = new Other(); this.x.Run(); }",
+])
+def test_this_field_is_typed_when_a_same_named_binding_drops_the_name(tmp_path, member):
+    calls = _calls(tmp_path, f"class C {{ Helper x; {member} }}")
+    assert ("Helper.Run" in {target for _, target in calls}) and (
+        "Other.Run" not in {target for _, target in calls})
+
+
+@pytest.mark.parametrize("member", [
+    "int P { get { var svc = new Other(); return svc.Run(); } }",
+    "int this[int i] { get { Other svc = null; return svc.Run(); } }",
+    "int P { set { System.Func<Other, int> f = svc => svc.Run(); } }",
+])
+def test_accessor_local_is_not_the_field_of_that_name(tmp_path, member):
+    calls = _calls(tmp_path, f"class C {{ Helper svc; {member} }}")
+    assert ("Helper.Run" not in {target for _, target in calls})
+
+
+def test_expression_bodied_property_binds_its_own_pattern(tmp_path):
+    # The pattern `v` hides the field: Other.Run, or no edge, never Helper.Run.
+    calls = _calls(tmp_path, "class C { Helper v; int P => Q() is Other v ? v.Run() : 0; }")
+    assert ("P", "Helper.Run") not in calls
+
+
+def test_initializer_lambda_local_does_not_hide_the_field_in_an_accessor(tmp_path):
+    calls = _calls(tmp_path, """class C {
+  Helper v;
+  public int P { get => v.Run(); set { } } = L(() => { Other v = null; return v.Run(); });
+}""")
+    assert calls == {("P", "Helper.Run"), ("C", "Other.Run")}
+
+
 @pytest.mark.parametrize("neighbour", ["Invoice", "Unrelated"])
 @pytest.mark.parametrize("overload", ["", "static int Load(int n) => n; "])
 def test_partial_type_calls_its_own_method_in_the_other_file(tmp_path, overload, neighbour):
@@ -201,8 +237,11 @@ def test_overloads_with_optional_parameters_stay_in_the_type(tmp_path):
 ])
 def test_lambda_binding_does_not_hide_the_field_outside_the_lambda(tmp_path, lam):
     calls = _calls(tmp_path, f"class C {{ static Helper x; object f = T.Of({lam}, x.Run()); }}")
-    assert ("C", "Helper.Run") in calls
-    assert ("C", "Other.Run") in calls or lam in ("x => x.Run()", "(x) => x.Run()")
+    if "Other" in lam:
+        assert calls == {("C", "Helper.Run"), ("C", "Other.Run")}
+    else:
+        # An untyped parameter types nothing, and still hides the field.
+        assert calls == {("C", "Helper.Run")}
 
 
 @pytest.mark.parametrize("value", [
