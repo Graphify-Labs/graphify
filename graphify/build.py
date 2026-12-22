@@ -601,7 +601,7 @@ _EDGE_LANG_FAMILY: dict[str, str] = {
     ".java": "jvm", ".kt": "jvm", ".scala": "jvm", ".groovy": "jvm",
     ".c": "c", ".h": "c", ".cc": "c", ".cpp": "c", ".hpp": "c",
     ".cxx": "c", ".hh": "c", ".hxx": "c",
-    ".cu": "c", ".cuh": "c", ".metal": "c", ".m": "c", ".mm": "c",
+    ".cu": "c", ".cuh": "c", ".metal": "c", ".m": "c", ".mm": "c", ".ino": "c",
     ".rb": "rb", ".rake": "rb", ".php": "php", ".cs": "cs", ".swift": "swift", ".lua": "lua",
     # Everything else extract._LANG_FAMILY_BY_EXT knows (#5247): an extension
     # missing here resolves to no family, so the guard silently never fires
@@ -3789,4 +3789,30 @@ def prune_repo_from_graph(G: nx.Graph, repo_tag: str) -> int:
     """Remove all nodes tagged with repo_tag from G in-place. Returns count removed."""
     to_remove = [n for n, d in G.nodes(data=True) if d.get("repo") == repo_tag]
     G.remove_nodes_from(to_remove)
+    # Revalidate hyperedge members so removed ids don't dangle (#5452).
+    hyperedges = G.graph.get("hyperedges")
+    if hyperedges and to_remove:
+        removed_set = set(to_remove)
+        kept: list = []
+        for he in hyperedges:
+            if not isinstance(he, dict):
+                kept.append(he)
+                continue
+            members = he.get("nodes")
+            if not isinstance(members, list):
+                kept.append(he)
+                continue
+            valid = []
+            for m in members:
+                try:
+                    drop = m in removed_set
+                except TypeError:
+                    drop = False
+                if not drop:
+                    valid.append(m)
+            if valid:
+                if valid != members:
+                    he = dict(he, nodes=valid)
+                kept.append(he)
+        G.graph["hyperedges"] = kept
     return len(to_remove)

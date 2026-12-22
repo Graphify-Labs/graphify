@@ -676,6 +676,25 @@ def test_link_to_scanned_source_file_is_a_reference_and_licenses_bare_mentions(t
     assert refs[(page["id"], charts_file["id"])]["confidence"] == "EXTRACTED"
 
 
+def test_declared_wikilink_predicates_survive_an_earlier_plain_link(tmp_path):
+    doc = tmp_path / "index.md"
+    (tmp_path / "Note.md").write_text("# Note", encoding="utf-8")
+    doc.write_text(
+        "See [[Note]].\n"
+        "- is_a::[[Note|alias]]\n"
+        "- Derived-From:: [[Note]]\n"
+        "Example: ignored::[[Note]]\n"
+        "```\n- fenced::[[Note]]\n```\n",
+        encoding="utf-8",
+    )
+    refs = [e for e in extract_markdown(doc)["edges"] if e["relation"] == "references"]
+    assert len(refs) == 1
+    assert refs[0]["declared_predicates"] == [
+        {"predicate": "is_a", "source_location": "L2"},
+        {"predicate": "Derived-From", "source_location": "L3"},
+    ]
+
+
 def test_extract_markdown_records_a_source_file_link_as_a_citation(tmp_path):
     """The citation rides the markdown raw-call channel with only `path`, so the
     corpus-aware resolver can decide edge vs evidence-only (#4804)."""
