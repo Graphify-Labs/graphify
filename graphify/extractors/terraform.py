@@ -262,12 +262,10 @@ def extract_terraform(path: Path) -> dict:
         # One edge per (block, target) pair, so every place the block reads the
         # target is kept on that edge, in source order (#6265). Names only,
         # never values: the argument the reference sits in and the attribute
-        # of the target it reads.
+        # of the target it reads. The walk visits each reference once, so two
+        # identical entries are two reads on one line, and both are kept.
         if read:
-            entry = {**read, "source_location": f"L{line}"}
-            reads = edge.setdefault("reads", [])
-            if entry not in reads:
-                reads.append(entry)
+            edge.setdefault("reads", []).append({**read, "source_location": f"L{line}"})
 
     def _block_parts(block) -> tuple:
         btype = None

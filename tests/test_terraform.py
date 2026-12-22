@@ -699,3 +699,22 @@ def test_reads_survive_build(tmp_path):
         {"argument": "triggers_replace", "attribute": "id", "source_location": "L20"},
         {"argument": "provisioner.command", "attribute": "id", "source_location": "L23"},
     ]]
+
+
+def test_two_reads_on_one_line_are_two_entries(tmp_path):
+    """Each reference is one entry, even when two identical reads share a line:
+    the walk visits every reference once, so nothing needs deduplicating."""
+    body = """\
+resource "aws_ami" "base" {}
+resource "aws_instance" "web" {
+  ami  = [aws_ami.base.id, aws_ami.base.id]
+  name = "${aws_ami.base.name}-${aws_ami.base.name}"
+}
+"""
+    r = extract_terraform(_write(tmp_path, "main.tf", body))
+    assert _reads(r, "aws_instance.web", "aws_ami.base") == [
+        {"argument": "ami", "attribute": "id", "source_location": "L3"},
+        {"argument": "ami", "attribute": "id", "source_location": "L3"},
+        {"argument": "name", "attribute": "name", "source_location": "L4"},
+        {"argument": "name", "attribute": "name", "source_location": "L4"},
+    ]
