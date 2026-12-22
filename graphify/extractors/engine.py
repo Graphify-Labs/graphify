@@ -1715,7 +1715,9 @@ def _php_opaque_writes(node, source: bytes) -> list[tuple[str, int]]:
     return out
 
 
-def _php_function_scopes(root, source: bytes) -> dict[int, dict]:
+def _php_function_scopes(
+    root, source: bytes, foreign: dict[tuple[int, int], tuple[str, str | None]],
+) -> dict[int, dict]:
     """Per PHP function, keyed by its start byte: typed parameters and local bindings.
 
     `params` maps a parameter to its class, from the native type or an `@param`
@@ -1737,7 +1739,11 @@ def _php_function_scopes(root, source: bytes) -> dict[int, dict]:
     `[start_byte, "X", argument origins]`, which types X's constructor parameters, and
     `calls` holds each method call with arguments as `[start_byte, call origin, argument
     origins]`, which types the called method's untyped parameters (a singleton's
-    `get_instance($factory)` passing `$factory` on to `new`).
+    `get_instance($factory)` passing `$factory` on to `new`). `writes` holds each write to
+    a property of another object, `$o->p = ...`, as `[start_byte, end_byte, origin of $o,
+    "p", value origin, followed]`: a plain assignment is followed, a write by reference,
+    destructuring or computed name ("*") is not. They are taken out of FOREIGN, which
+    keeps the ones in a closure or outside any function.
     """
     scopes: dict[int, dict] = {}
     stack = [root]
@@ -1773,6 +1779,7 @@ def _php_function_scopes(root, source: bytes) -> dict[int, dict]:
         returns: list = []
         news: list = []
         calls: list = []
+        writes: list = []
         # A declared return type, even one naming no single class, is the answer.
         declares_return = _php_method_return_type_node(n) is not None or any(
             tag == "return" for tag, _, _ in _php_doc_tags(_php_docblock(n, source)))
@@ -1784,6 +1791,18 @@ def _php_function_scopes(root, source: bytes) -> dict[int, dict]:
                 binds.setdefault(name, []).append([end, 0, None, _php_if_arms(m)])
             if m.type in _PHP_SCOPE_BREAKS:
                 continue
+            # Checked by type too: in `fill($o->p)` the argument spans the same bytes.
+            written = (foreign.pop((m.start_byte, m.end_byte), None) if m.type in (
+                "member_access_expression", "nullsafe_member_access_expression") else None)
+            if written is not None:
+                assign = m.parent
+                plain = (written[0] != "*" and assign.type == "assignment_expression"
+                         and assign.child_by_field_name("left") == m)
+                writes.append([
+                    m.start_byte, assign.end_byte if plain else m.end_byte,
+                    _php_expr_origin(m.child_by_field_name("object"), source), written[0],
+                    _php_expr_origin(assign.child_by_field_name("right"), source) if plain else None,
+                    plain])
             if m.type == "assignment_expression":
                 left = m.child_by_field_name("left")
                 name = _php_variable_text(left, source) if left is not None else None
@@ -1823,11 +1842,11 @@ def _php_function_scopes(root, source: bytes) -> dict[int, dict]:
             inner.extend(m.children)
         for entries in binds.values():
             entries.sort(key=lambda b: (b[0], b[1]))
-        if params or binds or props or returns or news or calls or any(order):
+        if params or binds or props or returns or news or calls or writes or any(order):
             scopes[n.start_byte] = {
                 "params": params, "binds": binds, "order": order,
                 "props": props, "returns": returns, "declares_return": declares_return,
-                "news": news, "calls": calls,
+                "news": news, "calls": calls, "writes": writes,
             }
     return scopes
 
@@ -1848,8 +1867,9 @@ _PHP_MEMBER_CALL_TYPES = ("member_call_expression", "nullsafe_member_call_expres
 _PHP_ASSIGN_TYPED_VISIBILITY = frozenset({"private"})
 # Builtins that take their argument by value: `is_null($this->p)` writes nothing.
 _PHP_READ_ONLY_FUNCTIONS = frozenset({
-    "count", "empty", "get_class", "is_a", "is_array", "is_null", "is_object",
-    "isset", "method_exists",
+    "array_key_exists", "array_keys", "array_values", "count", "empty", "get_class",
+    "in_array", "is_a", "is_array", "is_callable", "is_null", "is_object", "isset",
+    "method_exists", "property_exists",
 })
 
 
@@ -1867,9 +1887,9 @@ class _PhpScope:
 
 class _PhpClassProps:
     """A class's property types: declared ones, else what its own methods assign."""
-    __slots__ = ("declared", "untyped", "private", "unsafe", "assigned", "closed")
+    __slots__ = ("declared", "untyped", "private", "unsafe", "assigned", "is_trait", "traits", "computed")
 
-    def __init__(self, closed: bool) -> None:
+    def __init__(self, is_trait: bool, traits: list[str]) -> None:
         self.declared: dict[str, str | None] = {}
         # Untyped, non-static properties declared here that only this class body can write.
         self.untyped: set[str] = set()
@@ -1878,8 +1898,10 @@ class _PhpClassProps:
         self.unsafe: set[str] = set()
         # (property, `new` class or None, variable name or None, scope of the write)
         self.assigned: list[tuple[str, str | None, str | None, "_PhpScope"]] = []
-        # A trait, or a class using one: trait code writes properties unseen here.
-        self.closed = closed
+        # Trait code writes the properties of the class that uses it, unseen here.
+        self.is_trait = is_trait
+        self.traits = traits
+        self.computed = False  # `$this->$k = ...` may write any property
 
 
 def _php_bind(table: dict[str, str | None], name: str | None, type_name: str | None) -> None:
@@ -1918,7 +1940,8 @@ def _php_property_name(node, source: bytes) -> tuple[str, bool] | None:
 
 
 def _php_receiver_types_at_calls(
-    root, source: bytes, class_facts: dict[int, dict] | None = None, foreign: set[str] | None = None,
+    root, source: bytes, class_facts: dict[int, dict] | None = None,
+    foreign: dict[tuple[int, int], tuple[str, str | None]] | None = None,
 ) -> dict[int, tuple[str, str | None]]:
     """``call start byte -> (receiver name, declared type or None)``, scoped like PHP.
 
@@ -1946,9 +1969,10 @@ def _php_receiver_types_at_calls(
     ``class_facts`` and ``foreign``, when given, receive what the cross-file resolver
     needs to type a property itself. Per class declaration (by start byte):
     ``declared`` types, ``private`` names, ``unsafe`` names (written through `$this`
-    in some way it cannot follow) and ``closed`` (a trait, a trait user, or a computed
-    name: any property may be written). ``foreign`` gets the names written through
-    any other object, which may be of a class in another file.
+    in some way it cannot follow), ``closed`` (it writes a computed name, `$this->$k`:
+    any property may be written), ``traits`` it uses and whether it is a ``trait``.
+    ``foreign`` gets each property written through any other object, by the bytes of its
+    `$o->p`, as ``(p, class of $o in its scope or None)``; `$o->$k` writes `*`, any of them.
     """
     out: dict[int, tuple[str, str | None]] = {}
     pending: list[tuple[int, str, str, _PhpScope, _PhpClassProps | None]] = []
@@ -1956,7 +1980,7 @@ def _php_receiver_types_at_calls(
     # Property names the file writes other than by `$this->p = ...` in a class body,
     # and whether it writes a property by a computed name (`$this->$k = $v`).
     foreign_writes: set[str] = set()
-    other_object_writes: set[str] = set()  # the ones not through `$this`
+    other_object_writes: list[tuple[object, str, _PhpScope]] = []  # the ones not through `$this`
     # Names handed to `new X($this->p)`, `$o->m($this->p)` or a builtin that only
     # reads. This file cannot tell whether a method takes them by reference, so they
     # stay untyped here; the cross-file resolver types parameters from these arguments.
@@ -1964,12 +1988,12 @@ def _php_receiver_types_at_calls(
     dynamic_write = False
     all_props: list[tuple[int, _PhpClassProps]] = []
 
-    def foreign_write(prop: tuple[str, bool], props: _PhpClassProps | None) -> None:
+    def foreign_write(node, prop: tuple[str, bool], scope: _PhpScope, props: _PhpClassProps | None) -> None:
         foreign_writes.add(prop[0])
         if prop[1] and props is not None:
             props.unsafe.add(prop[0])
         else:
-            other_object_writes.add(prop[0])
+            other_object_writes.append((node, prop[0], scope))
 
     def untype_targets(node, scope: _PhpScope, props: _PhpClassProps | None) -> None:
         # Everything a destructuring or foreach target writes is untyped.
@@ -1981,7 +2005,7 @@ def _php_receiver_types_at_calls(
                 continue
             prop = _php_property_name(w, source)
             if prop:
-                foreign_write(prop, props)
+                foreign_write(w, prop, scope, props)
             walk.extend(w.named_children)
 
     def write(left, right, props: _PhpClassProps | None, scope: _PhpScope, plain: bool) -> None:
@@ -1998,9 +2022,14 @@ def _php_receiver_types_at_calls(
             if prop is None:
                 if left.type in ("member_access_expression", "nullsafe_member_access_expression"):
                     dynamic_write = True
+                    obj = left.child_by_field_name("object")
+                    if props is not None and obj is not None and _read_text(obj, source) == "$this":
+                        props.computed = True
+                    else:
+                        foreign_write(left, ("*", False), scope, props)
                 return
             if not prop[1] or props is None or not plain:
-                foreign_write(prop, props)
+                foreign_write(left, prop, scope, props)
             else:
                 props.assigned.append((
                     prop[0], _php_new_class_name(right, source),
@@ -2014,9 +2043,11 @@ def _php_receiver_types_at_calls(
         t = n.type  # type: ignore[attr-defined]
         if t in _PHP_CLASS_SCOPE_TYPES:
             body = next((c for c in n.named_children if c.type == "declaration_list"), None)  # type: ignore[attr-defined]
-            uses_trait = body is not None and any(c.type == "use_declaration" for c in body.named_children)
+            traits = [_php_name_text(name, source) or "" for c in (body.named_children if body is not None else ())
+                      if c.type == "use_declaration"
+                      for name in c.named_children if name.type in ("name", "qualified_name")]
             outer_props = props
-            props = _PhpClassProps(closed=t == "trait_declaration" or uses_trait)
+            props = _PhpClassProps(is_trait=t == "trait_declaration", traits=traits)
             all_props.append((n.start_byte, props))  # type: ignore[attr-defined]
             # `new class($this->p)`: the arguments run in the enclosing method.
             stack.extend((c, scope, outer_props if c.type == "arguments" else props)
@@ -2096,7 +2127,7 @@ def _php_receiver_types_at_calls(
                     if followed:
                         handed_on.add(prop[0])
                     else:
-                        foreign_write(prop, props)
+                        foreign_write(c, prop, scope, props)
         elif t == "foreach_statement":
             after_as = False
             for c in n.children:  # type: ignore[attr-defined]
@@ -2149,7 +2180,7 @@ def _php_receiver_types_at_calls(
             return None
         if name in props.declared:
             return props.declared[name]
-        if (props.closed or name not in props.untyped or name in foreign_writes
+        if (props.is_trait or props.traits or name not in props.untyped or name in foreign_writes
                 or name in handed_on or dynamic_write):
             return None
         table = prop_types.get(id(props))
@@ -2170,12 +2201,17 @@ def _php_receiver_types_at_calls(
                 "declared": {p: type_name for p, type_name in props.declared.items() if type_name},
                 "private": sorted(props.private),
                 "unsafe": sorted(props.unsafe | in_closure),
-                "closed": props.closed or dynamic_write,
+                "closed": props.computed,
+                "trait": props.is_trait,
+                "traits": props.traits,
             }
             if any(facts.values()):
                 class_facts[start] = facts
     if foreign is not None:
-        foreign |= other_object_writes
+        for node, name, scope in other_object_writes:
+            obj = node.child_by_field_name("object")  # type: ignore[attr-defined]
+            var = _php_variable_text(obj, source) if obj is not None and obj.type == "variable_name" else None
+            foreign[(node.start_byte, node.end_byte)] = (name, var_type(scope, var) if var else None)  # type: ignore[attr-defined]
     return out
 
 
@@ -18086,7 +18122,7 @@ def _extract_generic(
          file_node["_cpp_include_paths"]) = _cpp_resolution_facts(root, source)
     if config.ts_module == "tree_sitter_php":
         php_class_facts: dict[int, dict] = {}
-        php_foreign_writes: set[str] = set()
+        php_foreign_writes: dict[tuple[int, int], tuple[str, str | None]] = {}
         php_types_at = _php_receiver_types_at_calls(root, source, php_class_facts, php_foreign_writes)
         for rc in raw_calls:
             # The resolver needs the byte only to place a typed origin.
@@ -18112,14 +18148,14 @@ def _extract_generic(
             return [found.get("label"), found.get("source_location"), index]
 
         # Tied to the node, not the line: one line can hold several methods.
-        scope_at_byte = _php_function_scopes(root, source)
+        scope_at_byte = _php_function_scopes(root, source, php_foreign_writes)
         php_scopes = [[ref, scope_at_byte[start]] for start, nid in php_function_starts.items()
                       if start in scope_at_byte and (ref := php_node_ref(nid))]
         php_classes = [[ref, php_class_facts[start]] for start, nid in php_class_starts.items()
                        if php_class_facts.get(start) and (ref := php_node_ref(nid))]
         if php_scopes or php_classes or php_foreign_writes:
             result["php_scopes"] = {"path": str_path, "functions": php_scopes, "classes": php_classes,
-                                    "foreign_writes": sorted(php_foreign_writes)}
+                                    "foreign_writes": sorted({(name, on or "") for name, on in php_foreign_writes.values()})}
         if php_this_calls:
             # The caller by ref, like the scopes: ids are made root-relative later.
             result["php_this_calls"] = [

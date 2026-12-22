@@ -38,6 +38,15 @@ CASES = {
         {"Writer.php": "<?php\nclass Writer {\n    function write(App $a) { $a->p = new Other(); }\n}\n"},
         "public $p;\n    function __construct() { $this->p = new Actions(); }\n"
         "    function run() { $this->p->go(); }", set()),
+    "same-name-written-elsewhere": (
+        {"Writer.php": "<?php\nclass Writer {\n    public $p;\n"
+                       "    static function make($v) { $w = new Writer(); $w->p = $v; return $w; }\n}\n"
+                       "function fill($x) { $x->p = new Other(); }\n"},
+        "public $p;\n    function __construct() { $this->p = new Actions(); }\n"
+        "    function run() { $this->p->go(); }", {"Actions.php"}),
+    "trait-writes-it": (
+        {"Fills.php": "<?php\ntrait Fills {\n    function fill() { $this->p = new Actions(); }\n}\n"},
+        "use Fills;\n    public $p;\n    function run() { $this->p->go(); }", {"Actions.php"}),
     "passed-by-a-caller": (
         {"Caller.php": "<?php\nclass Caller {\n    function call() { $a = new App(); $a->run(new Actions()); }\n}\n"},
         "function run($r) { $r->go(); }", {"Actions.php"}),

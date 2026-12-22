@@ -414,7 +414,7 @@ class WithTrait {
 """
 PROP_WRITES_EXPECTED = {
     "t": None, "__construct": None, "a": "Foo", "b": None, "c": None, "d": None,
-    "e": "Foo", "f": None, "g": "Other", "h": None,
+    "e": "Foo", "f": None, "g": "Other", "h": "Foo",
 }
 
 

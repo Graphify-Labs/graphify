@@ -9313,8 +9313,6 @@ def _resolve_php_member_calls(
     # per-file table that typed it then, so it resolves as it did before.
     legacy_type_tables: dict[str, dict[str, str]] = {}
     php_facts: list[tuple[str, list[dict], dict]] = []
-    file_foreign_writes: dict[str, set[str]] = {}
-    foreign_writes: set[str] = set()  # properties some file writes through another object
     for result in per_file:
         tt = result.get("php_type_table")
         if tt and tt.get("path"):
@@ -9322,8 +9320,6 @@ def _resolve_php_member_calls(
         sc = result.get("php_scopes")
         if sc and sc.get("path"):
             php_facts.append((str(sc["path"]), result.get("nodes") or [], sc))
-            file_foreign_writes[str(sc["path"])] = set(sc.get("foreign_writes", []))
-            foreign_writes |= file_foreign_writes[str(sc["path"])]
 
     # A closure's node hangs off the file, not the class, so `enclosing_type`
     # does not know it. Its `self::`/`static::`/`parent::` and `$this` are the
@@ -9358,10 +9354,6 @@ def _resolve_php_member_calls(
                 nid = node_id(path, file_nodes, ref)
                 if nid:
                     table.setdefault(nid, facts)
-
-    def private_foreign_writes(type_nid: str) -> set[str]:
-        # Only the class's own file can write its private property.
-        return file_foreign_writes.get(str(node_by_id.get(type_nid, {}).get("source_file", "")), set())
 
     closure_scopes: dict[str, list[dict]] = {}
     for result in per_file:
@@ -9568,13 +9560,23 @@ def _resolve_php_member_calls(
             if owner is None or owner is unbound:
                 return None
             method_nid = declared_from(owner, key(origin[2]))
-            if method_nid is None:
-                return None
-            declared = node_by_id.get(method_nid, {}).get("_php_ret")
-            if declared:
-                return unique_type(declared, method_nid)
-            return returned_type(method_nid, depth + 1)
+            if method_nid is not None:
+                return result_of(method_nid, depth + 1)
+            # Typed as a base that lacks the method: what the subclasses' own methods
+            # return, when every one of them is known and they share a class.
+            results = [result_of(m, depth + 1) for m in defined_below(owner, key(origin[2]))]
+            return None if None in results else common_ancestor(set(results))
         return None
+
+    def result_of(method_nid: str, depth: int) -> str | None:
+        declared = node_by_id.get(method_nid, {}).get("_php_ret")
+        return unique_type(declared, method_nid) if declared else returned_type(method_nid, depth)
+
+    def defined_below(type_nid: str, name: str) -> list[str]:
+        if (type_nid, name) not in below_memo:
+            below_memo[(type_nid, name)] = sorted(
+                m for nid in descendants(type_nid) for m in method_index.get((nid, name), ()))
+        return below_memo[(type_nid, name)]
 
     def origin_types(origin, caller: str, source_file: str, at_byte: int, depth: int = 0) -> set:
         """Every class an origin can evaluate to, where the code shows alternatives: a local
@@ -9640,12 +9642,13 @@ def _resolve_php_member_calls(
         """The class of `$this->PROP` in TYPE_NID: the nearest declaration up the chain,
         else what the classes that share the property store in it. A parent and a
         subclass write the same property unless it is private, so every one of them
-        counts; a write this cannot follow, in any of them or through another object
-        (`$o->PROP = ...`), leaves it untyped."""
+        counts, and so does `$o->PROP = ...` where `$o` is one of them. A write this cannot
+        follow, in any of them or through an object of unknown class in their own files,
+        leaves it untyped."""
         name = prop.split("[", 1)[0]  # a slot, `p['k']`, is written like its property
 
         def private_in(nid: str) -> bool:
-            return name in class_props.get(nid, {}).get("private", ())
+            return any(name in class_props.get(part, {}).get("private", ()) for part in (nid, *traits_in(nid)[0]))
 
         # A private property of a base is not this class's property.
         bases = [nid for nid in lineage(type_nid) if nid == type_nid or not private_in(nid)]
@@ -9653,25 +9656,45 @@ def _resolve_php_member_calls(
             declared = class_props.get(nid, {}).get("declared", {}).get(prop)
             if declared:
                 return unique_type(declared, nid)
-        if type_nid is None:
-            return None
+        if type_nid is None or class_props.get(type_nid, {}).get("trait"):
+            return None  # a trait's `$this` is each class that uses it
         if (type_nid, prop) in property_memo:
             return property_memo[(type_nid, prop)]
         if private_in(type_nid):
             owners = [type_nid]
-            unsafe = name in private_foreign_writes(type_nid)
         else:
             owners = bases + [nid for nid in descendants(type_nid) if not private_in(nid)]
-            unsafe = name in foreign_writes
-        for nid in owners:
-            facts = class_props.get(nid, {})
-            unsafe = unsafe or facts.get("closed", False) or name in facts.get("unsafe", ())
         types: set = set()
-        if not unsafe:
-            for nid in owners:
+        for owner in owners:
+            traits, all_known = traits_in(owner)
+            if not all_known or any(written_unseen(nid, name) for nid in (owner, *traits)):
+                types.clear()
+                break
+            for nid in (owner, *traits):
                 types |= prop_stores.get((nid, prop), set())
         property_memo[(type_nid, prop)] = common_ancestor(types)
         return property_memo[(type_nid, prop)]
+
+    def traits_in(type_nid: str) -> tuple[list[str], bool]:
+        # The traits TYPE_NID uses, through traits that use traits, and whether each was
+        # found. A trait's code writes the properties of the class that uses it.
+        if type_nid not in traits_memo:
+            found, level, all_known = {type_nid: None}, [type_nid], True
+            while level:
+                named = [unique_type(name, nid) for nid in level
+                         for name in class_props.get(nid, {}).get("traits", ())]
+                all_known = all_known and None not in named
+                level = [t for t in dict.fromkeys(named) if t and t not in found]
+                found.update(dict.fromkeys(level))
+            traits_memo[type_nid] = ([nid for nid in found if nid != type_nid], all_known)
+        return traits_memo[type_nid]
+
+    def written_unseen(nid: str, name: str) -> bool:
+        # Whether NID's property NAME (or `*`, any of them) is written in a way not followed.
+        facts = class_props.get(nid, {})
+        path = str(node_by_id.get(nid, {}).get("source_file", ""))
+        return (facts.get("closed", False) or name in facts.get("unsafe", ())
+                or any((nid, n) in unfollowed or n in unknown_writes.get(path, ()) for n in (name, "*")))
 
     def common_ancestor(types: set) -> str | None:
         # One class is that class; several meet at their nearest shared base, or nothing.
@@ -9711,6 +9734,13 @@ def _resolve_php_member_calls(
     # each `new` site or method call hands them. A property handed on (`new Notes($this->f)`)
     # needs another round, so this runs until nothing changes.
     prop_stores: dict[tuple[str, str], set] = {}
+    unfollowed: set[tuple[str, str]] = set()  # (class, property) written in a way not followed
+    # By file, the properties written through an object of unknown class. Such a write
+    # counts against the file's own classes only: a name is shared by many classes, and
+    # one `$x->config = ...` must not untype `$this->config` in all of them.
+    unknown_writes: dict[str, set[str]] = {}
+    below_memo: dict[tuple[str, str], list[str]] = {}
+    traits_memo: dict[str, tuple[list[str], bool]] = {}
     property_memo: dict[tuple[str, str], str | None] = {}
     descendants_memo: dict[str, list[str]] = {}
     param_slots: dict[tuple[str, int], set] = {}
@@ -9721,6 +9751,11 @@ def _resolve_php_member_calls(
         for index, arg in enumerate(args):
             if arg:
                 slots.setdefault((called_nid, index), set()).update(arg_types(arg, caller, path, at_byte))
+
+    def test_double(target: str, path: str) -> bool:
+        # What a test stores in a production class's property does not type it.
+        return _is_test_path(path) and not _is_test_path(
+            str(node_by_id.get(target, {}).get("source_file", "")))
 
     for _round in range(6):
         return_memo.clear()
@@ -9746,18 +9781,46 @@ def _resolve_php_member_calls(
         slots_changed = slots != param_slots
         param_slots = slots
         stored: dict[tuple[str, str], set] = {}
+        lost: set[tuple[str, str]] = set()
+        unknown: dict[str, set[str]] = {}
+
+        # Outside any function, or in a closure: only the scope's one class is known.
+        for path, _file_nodes, sc in php_facts:
+            for prop, class_name in sc.get("foreign_writes", []):
+                target = unique_type(class_name, None)
+                if target is None:
+                    unknown.setdefault(path, set()).add(prop)
+                elif not test_double(target, path):
+                    lost.add((target, prop))
         for nid, path, scope in php_functions:
+            for at_byte, end_byte, receiver, prop, value, followed in scope.get("writes", []):
+                written = arg_types(receiver, nid, path, at_byte)
+                if not written:
+                    unknown.setdefault(path, set()).add(prop)
+                for target in written:
+                    if test_double(target, path):
+                        continue
+                    if not followed:
+                        lost.add((target, prop))
+                    elif value:
+                        stored.setdefault((target, prop), set()).update(
+                            arg_types(value, nid, path, end_byte - 1))
             owner = enclosing_type.get(nid)
             if owner is None:
                 continue
             for prop, entries in scope.get("props", {}).items():
                 for end_byte, value in entries:
                     typed = origin_type(value, nid, path, end_byte - 1) if value else None
-                    if isinstance(typed, str):
+                    if not isinstance(typed, str):
+                        continue
+                    if class_props.get(typed, {}).get("trait"):
+                        lost.add((owner, prop))  # `$this` in a trait: the class that uses it
+                    else:
                         stored.setdefault((owner, prop), set()).add(typed)
-        if stored == prop_stores and not slots_changed:
+        if (stored == prop_stores and lost == unfollowed and unknown == unknown_writes
+                and not slots_changed):
             break
-        prop_stores = stored
+        prop_stores, unfollowed, unknown_writes = stored, lost, unknown
         property_memo.clear()
     return_memo.clear()
     for node in all_nodes:

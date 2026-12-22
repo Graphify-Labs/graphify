@@ -317,10 +317,14 @@ PHP types a receiver from native and docblock types, `new`, assignments,
 properties, what a method returns, and what production callers pass to an untyped
 parameter. After an `if`, a local may hold a value from any arm that runs on, or
 the one from before it. A qualified docblock name matches only the class declared
-under that full name. The call links to the method its class runs, plus the
-overrides on subclasses some method is known to return; these edges are INFERRED.
+under that full name. A property takes what its class, the bases and subclasses that
+share it, their traits, and writes through objects known to be one of them store in
+it. A write by reference, by destructuring or to a computed name leaves it untyped;
+a write through an object of unknown class does so only for classes in its own file.
+The call links to the method its class runs, plus the overrides on subclasses some
+method is known to return; these edges are INFERRED.
 An untyped receiver stays unlinked. Unchanged files supply these facts from their
-cached extractions during an incremental rebuild. AST cache schema 71 stores them.
+cached extractions during an incremental rebuild. AST cache schema 72 stores them.
 C# passes the complete declared receiver name to
 its namespace/alias/nested-type resolver, honoring lexical shadowing before
 absolute namespace matches. Qualified member-type lookup includes resolved

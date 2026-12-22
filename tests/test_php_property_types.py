@@ -215,3 +215,128 @@ def test_a_null_check_does_not_untype_a_lazy_property(tmp_path):
         "<?php\nclass Lazy {\n    protected $a;\n"
         "    function get() { if (is_null($this->a)) { $this->a = new Actions(); } return $this->a; }\n"
         "    function run() { $this->get()->is_done(); }\n}\n")}) == {"Actions.php"}
+
+
+# `Actions` is taken by the shared fixtures, so the service here is `Service`.
+SHOP = ("<?php\nclass Shop {\n    function get_actions() { return new Actions(); }\n}\n"
+        "class Main {\n    function go() { $s = new Service(new Shop()); return $s->run(); }\n}\n")
+SERVICE = ("<?php\nclass Service {\n    var $_shop;\n"
+           "    function __construct(&$shop) { $this->_shop = $shop; }\n"
+           "    function run() { $this->_shop->get_actions()->is_done(); }\n}\n")
+UNRELATED = ("<?php\nclass Unrelated {\n    var $_shop;\n"
+             "    static function make($shop) {\n        $made = new Unrelated();\n"
+             "        $made->_shop = $shop;\n        return $made;\n    }\n}\n")
+
+
+@pytest.mark.parametrize("body", [
+    UNRELATED,
+    "<?php\nfunction fill($x, $v) { $x->_shop = $v; }\n",
+    "<?php\nfunction fill($x, $xs) { foreach ($xs as $x->_shop) {} }\n",
+    "<?php\nfunction fill($x, $k, $v) { $x->$k = $v; }\n",
+    "<?php\nfunction fill($k) { $o = new Unrelated(); $o->$k = 1; }\nclass Unrelated { public $_shop; }\n",
+    "<?php\n$x->_shop = 1;\n",
+], ids=["other-class", "unknown-object", "unknown-destructured", "unknown-computed", "computed-other-class", "file-level"])
+def test_a_write_to_another_class_leaves_a_property_of_the_same_name_typed(tmp_path, body):
+    # One such write anywhere used to untype the property in every class that has one.
+    assert _targets(tmp_path, {"Shop.php": SHOP, "Service.php": SERVICE, "Unrelated.php": body}) == {"Actions.php"}
+
+
+def test_a_write_through_an_unknown_object_untypes_the_classes_of_its_file(tmp_path):
+    fill = "function fill($x, $v) { $x->_shop = $v; }\n"
+    assert _targets(tmp_path, {"Shop.php": SHOP, "Service.php": SERVICE + fill}) == set()
+
+
+@pytest.mark.parametrize("write", [
+    "$o->$k = new OtherActions();",
+    "[$o->a] = $k;",
+    "foreach ($k as $o->a) {}",
+    "fill($o->a);",
+], ids=["computed-name", "destructured", "foreach", "by-reference"])
+def test_a_write_that_is_not_followed_untypes_the_class_of_its_object(tmp_path, write):
+    setter = f"<?php\nclass Setter {{ function set($k) {{ $o = new Holder(); {write} }} }}\n"
+    assert _targets(tmp_path, {"Holder.php": HOLDER, "Setter.php": setter}) == set()
+
+
+def test_a_write_in_a_closure_untypes_the_class_of_its_object(tmp_path):
+    setter = "<?php\n$set = function (Holder $o) { $o->a = new OtherActions(); };\n"
+    assert _targets(tmp_path, {"Holder.php": HOLDER, "Setter.php": setter}) == set()
+
+
+def test_a_factory_method_that_fills_the_property_types_it(tmp_path):
+    assert _targets(tmp_path, {"Made.php": (
+        "<?php\nclass Made {\n    var $a;\n"
+        "    static function make() { $m = new Made(); $m->a = new Actions(); return $m; }\n"
+        "    function run() { $this->a->is_done(); }\n}\n")}) == {"Actions.php"}
+
+
+def test_a_write_through_a_subclass_object_counts_for_the_shared_property(tmp_path):
+    assert _targets(tmp_path, {"Holder.php": HOLDER, "Sub.php": (
+        "<?php\nclass Sub extends Holder {}\n"
+        "class Setter { function set() { $s = new Sub(); $s->a = new OtherActions(); } }\n")}) == set()
+
+
+@pytest.mark.parametrize("write", ["$h->a = new OtherActions();", "[$h->a] = $xs;"], ids=["plain", "destructured"])
+def test_a_test_file_writing_a_double_changes_nothing(tmp_path, write):
+    (tmp_path / "tests").mkdir()
+    assert _targets(tmp_path, {"Holder.php": HOLDER, "tests/HolderTest.php": (
+        f"<?php\nclass HolderTest {{ function test_it($xs) {{ $h = new Holder(); {write} }} }}\n")}) == {"Actions.php"}
+
+
+TRAIT_USER = ("<?php\nclass Holder {\n    use Extra;\n    protected $a;\n"
+              "    function __construct() { $this->a = new Actions(); }\n"
+              "    function run() { $this->a->is_done(); }\n}\n")
+
+
+@pytest.mark.parametrize(("traits", "expected"), [
+    ("trait Extra { function note() { $this->noted = 1; } }", {"Actions.php"}),
+    ("trait Extra { function set() { $this->a = new Actions(); } }", {"Actions.php"}),
+    ("trait Extra { function set() { $this->a = new OtherActions(); } }", set()),
+    ("trait Extra { function set($xs) { [$this->a] = $xs; } }", set()),
+    ("trait Extra { function set($k) { $this->$k = 1; } }", set()),
+    ("trait Extra { function set() { $this->a = $this; } }", set()),
+    ("trait Extra { use Deeper; }\ntrait Deeper { function set() { $this->a = new OtherActions(); } }", set()),
+    ("trait Unused { }", set()),
+], ids=["writes-another", "same-class", "other-class", "destructured", "computed", "this", "nested", "not-found"])
+def test_a_trait_counts_as_the_code_of_the_class_that_uses_it(tmp_path, traits, expected):
+    assert _targets(tmp_path, {"Holder.php": TRAIT_USER, "Extra.php": f"<?php\n{traits}\n"}) == expected
+
+
+def test_a_trait_types_a_property_it_alone_fills(tmp_path):
+    user = TRAIT_USER.replace("    function __construct() { $this->a = new Actions(); }\n", "")
+    assert _targets(tmp_path, {"Holder.php": user, "Extra.php": (
+        "<?php\ntrait Extra { function fill() { $this->a = new Actions(); } }\n")}) == {"Actions.php"}
+
+
+def test_a_trait_in_one_subclass_leaves_the_shared_property_typed(tmp_path):
+    assert _targets(tmp_path, {"Holder.php": HOLDER, "Sub.php": (
+        "<?php\nclass Sub extends Holder { use Extra; }\n"
+        "trait Extra { function note() { return 1; } }\n")}) == {"Actions.php"}
+
+
+def test_a_computed_name_in_one_class_leaves_the_others_of_its_file_typed(tmp_path):
+    bag = "class Bag { function set($k, $v) { $this->$k = $v; } }\n"
+    assert _targets(tmp_path, {"Holder.php": HOLDER + bag}) == {"Actions.php"}
+
+
+def test_a_builtin_that_only_reads_leaves_a_registry_typed(tmp_path):
+    assert _targets(tmp_path, {"Registry.php": (
+        "<?php\nclass Registry {\n    protected $items = [];\n    function run() {\n"
+        "        if (!array_key_exists('a', $this->items)) { $this->items['a'] = new Actions(); }\n"
+        "        $this->items['a']->is_done();\n    }\n}\n")}) == {"Actions.php"}
+
+
+# The property is shared with a class above, so it holds either shop: only their base is
+# certain, and the base does not declare the getter.
+BASE_SHOPS = ("<?php\nclass BaseShop {{}}\n"
+              "class RedShop extends BaseShop {{ function get_actions() {{ return new Actions(); }} }}\n"
+              "class BlueShop extends BaseShop {{ function get_actions() {{ {blue} }} }}\n"
+              "class Main {{ function go() {{ new Service(new RedShop()); new Service(new BlueShop()); }} }}\n")
+
+
+@pytest.mark.parametrize(("blue", "expected"), [
+    ("return new Actions();", {"Actions.php"}),
+    ("return new OtherActions();", set()),
+    ("return $this->unknown;", set()),
+], ids=["same-class", "unrelated", "unknown"])
+def test_a_chain_through_a_base_without_the_method_follows_its_subclasses(tmp_path, blue, expected):
+    assert _targets(tmp_path, {"Shops.php": BASE_SHOPS.format(blue=blue), "Service.php": SERVICE}) == expected
