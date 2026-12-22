@@ -1868,8 +1868,8 @@ _PHP_ASSIGN_TYPED_VISIBILITY = frozenset({"private"})
 # Builtins that take their argument by value: `is_null($this->p)` writes nothing.
 _PHP_READ_ONLY_FUNCTIONS = frozenset({
     "array_key_exists", "array_keys", "array_values", "count", "empty", "get_class",
-    "in_array", "is_a", "is_array", "is_callable", "is_null", "is_object", "isset",
-    "method_exists", "property_exists",
+    "in_array", "is_a", "is_array", "is_null", "is_object", "isset", "method_exists",
+    "property_exists",
 })
 
 
@@ -1995,6 +1995,16 @@ def _php_receiver_types_at_calls(
         else:
             other_object_writes.append((node, prop[0], scope))
 
+    def computed_write(node, scope: _PhpScope, props: _PhpClassProps | None) -> None:
+        # `$o->$k = ...` may write any property of `$o`.
+        nonlocal dynamic_write
+        dynamic_write = True
+        obj = node.child_by_field_name("object")
+        if props is not None and obj is not None and _read_text(obj, source) == "$this":
+            props.computed = True
+        else:
+            foreign_write(node, ("*", False), scope, props)
+
     def untype_targets(node, scope: _PhpScope, props: _PhpClassProps | None) -> None:
         # Everything a destructuring or foreach target writes is untyped.
         walk = [node]
@@ -2003,13 +2013,16 @@ def _php_receiver_types_at_calls(
             if w.type == "variable_name":
                 _php_bind(scope.vars, _php_variable_text(w, source), None)
                 continue
-            prop = _php_property_name(w, source)
-            if prop:
-                foreign_write(w, prop, scope, props)
+            if w.type in ("member_access_expression", "nullsafe_member_access_expression"):
+                prop = _php_property_name(w, source)
+                if prop:
+                    foreign_write(w, prop, scope, props)
+                else:
+                    computed_write(w, scope, props)
+                continue  # `[$o->p] = ...` writes the property, not `$o`
             walk.extend(w.named_children)
 
     def write(left, right, props: _PhpClassProps | None, scope: _PhpScope, plain: bool) -> None:
-        nonlocal dynamic_write
         if left is None:
             return
         if left.type == "variable_name":
@@ -2021,12 +2034,7 @@ def _php_receiver_types_at_calls(
             prop = _php_property_name(left, source)
             if prop is None:
                 if left.type in ("member_access_expression", "nullsafe_member_access_expression"):
-                    dynamic_write = True
-                    obj = left.child_by_field_name("object")
-                    if props is not None and obj is not None and _read_text(obj, source) == "$this":
-                        props.computed = True
-                    else:
-                        foreign_write(left, ("*", False), scope, props)
+                    computed_write(left, scope, props)
                 return
             if not prop[1] or props is None or not plain:
                 foreign_write(left, prop, scope, props)

@@ -321,10 +321,12 @@ under that full name. A property takes what its class, the bases and subclasses 
 share it, their traits, and writes through objects known to be one of them store in
 it. A write by reference, by destructuring or to a computed name leaves it untyped;
 a write through an object of unknown class does so only for classes in its own file.
-The call links to the method its class runs, plus the overrides on subclasses some
-method is known to return; these edges are INFERRED.
-An untyped receiver stays unlinked. Unchanged files supply these facts from their
-cached extractions during an incremental rebuild. AST cache schema 72 stores them.
+What a test file writes to a production class, or a subclass there does, is ignored.
+A chain through a base that lacks the method follows what the subclasses' own methods
+return, when all are known and share a class. The call links to the method its class
+runs, plus the overrides on subclasses some method is known to return; these edges are
+INFERRED. An untyped receiver stays unlinked. Unchanged files supply these facts from their
+cached extractions during an incremental rebuild. AST cache schema 73 stores them.
 C# passes the complete declared receiver name to
 its namespace/alias/nested-type resolver, honoring lexical shadowing before
 absolute namespace matches. Qualified member-type lookup includes resolved

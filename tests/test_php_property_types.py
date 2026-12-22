@@ -184,12 +184,14 @@ def test_a_protected_property_no_other_class_writes_is_typed(tmp_path):
     ("Sub.php", "class Sub extends Holder { function set($xs) { foreach ($xs as $this->a) {} } }"),
     ("Sub.php", "class Sub extends Holder { function set() { fill($this->a); } }"),
     ("Sub.php", "class Sub extends Holder { function set($k) { $this->$k = new OtherActions(); } }"),
+    ("Sub.php", "class Sub extends Holder { function set($k, $xs) { [$this->$k] = $xs; } }"),
     ("Sub.php", "class Sub extends Holder { function set() { return function () { $this->a = new OtherActions(); }; } }"),
     ("Sub.php", "trait Sets { function set() { $this->a = new OtherActions(); } }\n"
                 "class Sub extends Holder { use Sets; }"),
     ("Setter.php", "class Setter { function set(Holder $h) { $h->a = new OtherActions(); } }"),
     ("setter.php", "$h = new Holder(); $h->a = new OtherActions();"),
-], ids=["destructured", "foreach", "by-reference", "computed-name", "closure", "trait", "other-class", "no-class"])
+], ids=["destructured", "foreach", "by-reference", "computed-name", "computed-destructured", "closure", "trait",
+        "other-class", "no-class"])
 def test_a_shared_property_written_out_of_sight_is_untyped(tmp_path, file, body):
     # The write is in another file, so only the whole corpus shows it.
     assert _targets(tmp_path, {"Holder.php": HOLDER, file: f"<?php\n{body}\n"}) == set()
@@ -241,8 +243,12 @@ def test_a_write_to_another_class_leaves_a_property_of_the_same_name_typed(tmp_p
     assert _targets(tmp_path, {"Shop.php": SHOP, "Service.php": SERVICE, "Unrelated.php": body}) == {"Actions.php"}
 
 
-def test_a_write_through_an_unknown_object_untypes_the_classes_of_its_file(tmp_path):
-    fill = "function fill($x, $v) { $x->_shop = $v; }\n"
+@pytest.mark.parametrize("fill", [
+    "function fill($x, $v) { $x->_shop = $v; }\n",
+    "function fill($x, $k, $v) { $x->$k = $v; }\n",
+    "$x->_shop = 1;\n",
+], ids=["function", "computed-name", "file-level"])
+def test_a_write_through_an_unknown_object_untypes_the_classes_of_its_file(tmp_path, fill):
     assert _targets(tmp_path, {"Shop.php": SHOP, "Service.php": SERVICE + fill}) == set()
 
 
@@ -257,9 +263,18 @@ def test_a_write_that_is_not_followed_untypes_the_class_of_its_object(tmp_path, 
     assert _targets(tmp_path, {"Holder.php": HOLDER, "Setter.php": setter}) == set()
 
 
-def test_a_write_in_a_closure_untypes_the_class_of_its_object(tmp_path):
-    setter = "<?php\n$set = function (Holder $o) { $o->a = new OtherActions(); };\n"
+@pytest.mark.parametrize("write", ["$o->a = new OtherActions();", "[$o->a] = $xs;", "foreach ($xs as $o->a) {}"],
+                         ids=["plain", "destructured", "foreach"])
+def test_a_write_in_a_closure_untypes_the_class_of_its_object(tmp_path, write):
+    setter = f"<?php\n$set = function (Holder $o, $xs) {{ {write} }};\n"
     assert _targets(tmp_path, {"Holder.php": HOLDER, "Setter.php": setter}) == set()
+
+
+def test_a_write_through_an_object_typed_in_a_later_round_counts(tmp_path):
+    # `$this->h` gets its class from the first round, so only the second places the write.
+    assert _targets(tmp_path, {"Holder.php": HOLDER, "Setter.php": (
+        "<?php\nclass Setter {\n    function __construct() { $this->h = new Holder(); }\n"
+        "    function set() { fill($this->h->a); }\n}\n")}) == set()
 
 
 def test_a_factory_method_that_fills_the_property_types_it(tmp_path):
@@ -282,6 +297,19 @@ def test_a_test_file_writing_a_double_changes_nothing(tmp_path, write):
         f"<?php\nclass HolderTest {{ function test_it($xs) {{ $h = new Holder(); {write} }} }}\n")}) == {"Actions.php"}
 
 
+def test_a_test_file_writing_a_double_outside_a_function_changes_nothing(tmp_path):
+    (tmp_path / "tests").mkdir()
+    assert _targets(tmp_path, {"Holder.php": HOLDER, "tests/setup.php": (
+        "<?php\n$h = new Holder(); $h->a = new OtherActions();\n")}) == {"Actions.php"}
+
+
+def test_a_test_file_writing_a_class_of_the_tests_counts(tmp_path):
+    (tmp_path / "tests").mkdir()
+    assert _targets(tmp_path, {"tests/Holder.php": HOLDER, "tests/HolderTest.php": (
+        "<?php\nclass HolderTest { function test_it() { $h = new Holder(); $h->a = new OtherActions(); } }\n")
+    }) == set()
+
+
 TRAIT_USER = ("<?php\nclass Holder {\n    use Extra;\n    protected $a;\n"
               "    function __construct() { $this->a = new Actions(); }\n"
               "    function run() { $this->a->is_done(); }\n}\n")
@@ -299,6 +327,66 @@ TRAIT_USER = ("<?php\nclass Holder {\n    use Extra;\n    protected $a;\n"
 ], ids=["writes-another", "same-class", "other-class", "destructured", "computed", "this", "nested", "not-found"])
 def test_a_trait_counts_as_the_code_of_the_class_that_uses_it(tmp_path, traits, expected):
     assert _targets(tmp_path, {"Holder.php": TRAIT_USER, "Extra.php": f"<?php\n{traits}\n"}) == expected
+
+
+def test_a_private_property_a_trait_also_writes_is_untyped(tmp_path):
+    user = TRAIT_USER.replace("protected $a", "private $a")
+    assert _targets(tmp_path, {"Holder.php": user, "Extra.php": (
+        "<?php\ntrait Extra { function set() { $this->a = new OtherActions(); } }\n")}) == set()
+
+
+def test_a_trait_that_alone_stores_this_does_not_link_to_the_trait(tmp_path):
+    user = TRAIT_USER.replace("    function __construct() { $this->a = new Actions(); }\n", "    function is_done() {}\n")
+    assert _targets(tmp_path, {"Holder.php": user, "Extra.php": (
+        "<?php\ntrait Extra {\n    function set() { $this->a = $this; }\n    function is_done() {}\n}\n")}) == set()
+
+
+def test_a_private_property_of_a_base_trait_is_not_the_subclass_property(tmp_path):
+    assert _targets(tmp_path, {"Base.php": (
+        "<?php\ntrait Extra { private $a; }\n"
+        "class Base { use Extra; function setup() { $this->a = new Actions(); } }\n"
+        "class Sub extends Base { public $a; function run() { $this->a->is_done(); } }\n")}) == set()
+
+
+def test_a_property_read_in_a_trait_stays_untyped(tmp_path):
+    # Each class using the trait has its own.
+    assert _targets(tmp_path, {"Extra.php": (
+        "<?php\ntrait Extra {\n    function set() { $this->a = new Actions(); }\n"
+        "    function run() { $this->a->is_done(); }\n}\n"
+        "class User { use Extra; public $a; function other() { $this->a = new OtherActions(); } }\n")}) == set()
+
+
+@pytest.mark.parametrize("used", ["use \\App\\Extra;", "use Plain, Extra;", "use Plain; use Extra;"],
+                         ids=["qualified", "list", "two-lines"])
+def test_every_way_to_name_a_trait_is_read(tmp_path, used):
+    assert _targets(tmp_path, {
+        "Holder.php": TRAIT_USER.replace("use Extra;", used),
+        "Plain.php": "<?php\ntrait Plain { function note() {} }\n",
+        "Extra.php": "<?php\nnamespace App;\ntrait Extra { function set($x) { [$this->a] = $x; } }\n"
+                     if "App" in used else "<?php\ntrait Extra { function set($x) { [$this->a] = $x; } }\n",
+    }) == set()
+
+
+def test_a_trait_that_declares_the_property_types_it(tmp_path):
+    user = TRAIT_USER.replace("    protected $a;\n", "")
+    assert _targets(tmp_path, {"Holder.php": user, "Extra.php": (
+        "<?php\ntrait Extra { protected OtherActions $a; }\n")}) == {"OtherActions.php"}
+
+
+@pytest.mark.parametrize("write", ["$this->a = new OtherActions();", "[$this->a] = $x;"],
+                         ids=["plain", "destructured"])
+def test_a_subclass_in_a_test_file_changes_nothing(tmp_path, write):
+    (tmp_path / "tests").mkdir()
+    assert _targets(tmp_path, {"Holder.php": HOLDER, "tests/HolderTest.php": (
+        f"<?php\nclass FakeHolder extends Holder {{ function setUp($x) {{ {write} }} }}\n")}) == {"Actions.php"}
+
+
+def test_a_trait_storing_this_in_another_object_untypes_the_property(tmp_path):
+    # `$this` there is the class using the trait, whose own method may be the one that runs.
+    holder = HOLDER.replace("    function __construct() { $this->a = new Actions(); }\n", "")
+    assert _targets(tmp_path, {"Holder.php": holder, "Extra.php": (
+        "<?php\ntrait Extra {\n    function set(Holder $h) { $h->a = $this; }\n"
+        "    function is_done() {}\n}\n")}) == set()
 
 
 def test_a_trait_types_a_property_it_alone_fills(tmp_path):
@@ -340,3 +428,11 @@ BASE_SHOPS = ("<?php\nclass BaseShop {{}}\n"
 ], ids=["same-class", "unrelated", "unknown"])
 def test_a_chain_through_a_base_without_the_method_follows_its_subclasses(tmp_path, blue, expected):
     assert _targets(tmp_path, {"Shops.php": BASE_SHOPS.format(blue=blue), "Service.php": SERVICE}) == expected
+
+
+def test_a_fake_shop_in_a_test_file_does_not_change_a_chain(tmp_path):
+    (tmp_path / "tests").mkdir()
+    assert _targets(tmp_path, {
+        "Shops.php": BASE_SHOPS.format(blue="return new Actions();"), "Service.php": SERVICE,
+        "tests/ShopTest.php": "<?php\nclass FakeShop extends BaseShop { function get_actions() { return new OtherActions(); } }\n",
+    }) == {"Actions.php"}

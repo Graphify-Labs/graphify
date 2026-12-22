@@ -9575,7 +9575,7 @@ def _resolve_php_member_calls(
     def defined_below(type_nid: str, name: str) -> list[str]:
         if (type_nid, name) not in below_memo:
             below_memo[(type_nid, name)] = sorted(
-                m for nid in descendants(type_nid) for m in method_index.get((nid, name), ()))
+                m for nid in real_descendants(type_nid) for m in method_index.get((nid, name), ()))
         return below_memo[(type_nid, name)]
 
     def origin_types(origin, caller: str, source_file: str, at_byte: int, depth: int = 0) -> set:
@@ -9629,6 +9629,11 @@ def _resolve_php_member_calls(
             order.extend(level)
         return order
 
+    def real_descendants(type_nid: str) -> list[str]:
+        # A test's subclass, a fake, says nothing about the production class.
+        return [nid for nid in descendants(type_nid) if not test_double(
+            type_nid, str(node_by_id.get(nid, {}).get("source_file", "")))]
+
     def descendants(type_nid: str) -> list[str]:
         if type_nid not in descendants_memo:
             found, level = {type_nid: None}, [type_nid]
@@ -9653,9 +9658,10 @@ def _resolve_php_member_calls(
         # A private property of a base is not this class's property.
         bases = [nid for nid in lineage(type_nid) if nid == type_nid or not private_in(nid)]
         for nid in bases:
-            declared = class_props.get(nid, {}).get("declared", {}).get(prop)
-            if declared:
-                return unique_type(declared, nid)
+            for part in (nid, *traits_in(nid)[0]):
+                declared = class_props.get(part, {}).get("declared", {}).get(prop)
+                if declared:
+                    return unique_type(declared, part)
         if type_nid is None or class_props.get(type_nid, {}).get("trait"):
             return None  # a trait's `$this` is each class that uses it
         if (type_nid, prop) in property_memo:
@@ -9663,7 +9669,7 @@ def _resolve_php_member_calls(
         if private_in(type_nid):
             owners = [type_nid]
         else:
-            owners = bases + [nid for nid in descendants(type_nid) if not private_in(nid)]
+            owners = bases + [nid for nid in real_descendants(type_nid) if not private_in(nid)]
         types: set = set()
         for owner in owners:
             traits, all_known = traits_in(owner)
@@ -9753,9 +9759,20 @@ def _resolve_php_member_calls(
                 slots.setdefault((called_nid, index), set()).update(arg_types(arg, caller, path, at_byte))
 
     def test_double(target: str, path: str) -> bool:
-        # What a test stores in a production class's property does not type it.
+        # What a test does with a production class does not type it.
         return _is_test_path(path) and not _is_test_path(
             str(node_by_id.get(target, {}).get("source_file", "")))
+
+    # Writes outside any function, or in a closure: only the scope's one class is known.
+    outside_lost: set[tuple[str, str]] = set()
+    outside_unknown: dict[str, set[str]] = {}
+    for path, _file_nodes, sc in php_facts:
+        for prop, class_name in sc.get("foreign_writes", []):
+            target = unique_type(class_name, None)
+            if target is None:
+                outside_unknown.setdefault(path, set()).add(prop)
+            elif not test_double(target, path):
+                outside_lost.add((target, prop))
 
     for _round in range(6):
         return_memo.clear()
@@ -9781,17 +9798,15 @@ def _resolve_php_member_calls(
         slots_changed = slots != param_slots
         param_slots = slots
         stored: dict[tuple[str, str], set] = {}
-        lost: set[tuple[str, str]] = set()
-        unknown: dict[str, set[str]] = {}
+        lost = set(outside_lost)
+        unknown = {path: set(props) for path, props in outside_unknown.items()}
 
-        # Outside any function, or in a closure: only the scope's one class is known.
-        for path, _file_nodes, sc in php_facts:
-            for prop, class_name in sc.get("foreign_writes", []):
-                target = unique_type(class_name, None)
-                if target is None:
-                    unknown.setdefault(path, set()).add(prop)
-                elif not test_double(target, path):
-                    lost.add((target, prop))
+        def store(target: str, prop: str, types: set) -> None:
+            if any(class_props.get(typed, {}).get("trait") for typed in types):
+                lost.add((target, prop))  # `$this` in a trait: the class that uses it
+            else:
+                stored.setdefault((target, prop), set()).update(types)
+
         for nid, path, scope in php_functions:
             for at_byte, end_byte, receiver, prop, value, followed in scope.get("writes", []):
                 written = arg_types(receiver, nid, path, at_byte)
@@ -9803,20 +9818,15 @@ def _resolve_php_member_calls(
                     if not followed:
                         lost.add((target, prop))
                     elif value:
-                        stored.setdefault((target, prop), set()).update(
-                            arg_types(value, nid, path, end_byte - 1))
+                        store(target, prop, arg_types(value, nid, path, end_byte - 1))
             owner = enclosing_type.get(nid)
             if owner is None:
                 continue
             for prop, entries in scope.get("props", {}).items():
                 for end_byte, value in entries:
                     typed = origin_type(value, nid, path, end_byte - 1) if value else None
-                    if not isinstance(typed, str):
-                        continue
-                    if class_props.get(typed, {}).get("trait"):
-                        lost.add((owner, prop))  # `$this` in a trait: the class that uses it
-                    else:
-                        stored.setdefault((owner, prop), set()).add(typed)
+                    if isinstance(typed, str):
+                        store(owner, prop, {typed})
         if (stored == prop_stores and lost == unfollowed and unknown == unknown_writes
                 and not slots_changed):
             break
