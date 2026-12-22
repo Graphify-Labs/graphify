@@ -3778,7 +3778,10 @@ def _unify_has_source(node: dict) -> bool:
 def _unify_eligible(node: dict) -> bool:
     if not isinstance(node, dict):
         return False
-    if node.get("file_type") not in _UNIFY_NONCODE_FILE_TYPES:
+    # Malformed/legacy nodes may carry list/dict file_type values; type-check
+    # before frozenset membership so unhashable values fail closed, not with TypeError.
+    file_type = node.get("file_type")
+    if not isinstance(file_type, str) or file_type not in _UNIFY_NONCODE_FILE_TYPES:
         return False
     if node.get("external") is True or node.get("type") == "external":
         return False
@@ -3800,32 +3803,44 @@ def _unify_edge_rank(attrs: dict) -> tuple:
     )
 
 
-def _unify_remap_hyperedges(hyperedges: list, remap: dict[str, str]) -> None:
-    """Redirect hyperedge member ids onto survivors, in place, preserving order."""
+def _unify_remap_hyperedges(hyperedges: list, remap: dict[str, str]) -> list:
+    """Return a copied hyperedge list with member ids redirected onto survivors.
+
+    Never mutates the caller's hyperedge list, hyperedge dicts, ``nodes`` lists,
+    or member dict objects: a composed graph can still share them with an input
+    graph (#6268 review). Order and non-dict entries are preserved unchanged.
+    """
+    rewritten: list = []
     for he in hyperedges:
         if not isinstance(he, dict):
+            rewritten.append(he)
             continue
+        copied_he = dict(he)
         members = he.get("nodes")
-        if not isinstance(members, list):
-            continue
-        seen: set = set()
-        rewired: list = []
-        for member in members:
-            if isinstance(member, str):
-                new_id = remap.get(member, member)
-                entry = new_id
-            elif isinstance(member, dict):
-                raw = member.get("id")
-                new_id = remap.get(raw, raw) if isinstance(raw, str) else raw
-                entry = dict(member, id=new_id) if new_id != raw else member
-            else:
-                new_id, entry = None, member
-            if isinstance(new_id, str):
-                if new_id in seen:
-                    continue
-                seen.add(new_id)
-            rewired.append(entry)
-        he["nodes"] = rewired
+        if isinstance(members, list):
+            seen: set = set()
+            rewired: list = []
+            for member in members:
+                if isinstance(member, str):
+                    new_id = remap.get(member, member)
+                    entry = new_id
+                elif isinstance(member, dict):
+                    raw = member.get("id")
+                    new_id = remap.get(raw, raw) if isinstance(raw, str) else raw
+                    copied_member = dict(member)
+                    if new_id != raw:
+                        copied_member["id"] = new_id
+                    entry = copied_member
+                else:
+                    new_id, entry = None, member
+                if isinstance(new_id, str):
+                    if new_id in seen:
+                        continue
+                    seen.add(new_id)
+                rewired.append(entry)
+            copied_he["nodes"] = rewired
+        rewritten.append(copied_he)
+    return rewritten
 
 
 def unify_non_code_labels(G: nx.Graph) -> int:
@@ -3942,7 +3957,7 @@ def unify_non_code_labels(G: nx.Graph) -> int:
 
     hyperedges = G.graph.get("hyperedges")
     if isinstance(hyperedges, list):
-        _unify_remap_hyperedges(hyperedges, remap)
+        G.graph["hyperedges"] = _unify_remap_hyperedges(hyperedges, remap)
     return len(remap)
 
 

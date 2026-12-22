@@ -7,6 +7,7 @@ nodes across input graphs only.
 """
 from __future__ import annotations
 
+import copy
 import json
 import subprocess
 import sys
@@ -250,6 +251,53 @@ def test_cli_unify_labels_rewires_hyperedges_in_output(tmp_path):
     assert h_b["nodes"] == ["beta::doc", "alpha::kg"]
 
 
+def test_cli_unify_labels_skips_list_and_dict_file_type_and_writes_output(tmp_path):
+    """#6268 review: non-string file_type must be skipped and output still written."""
+    a = tmp_path / "alpha" / "graphify-out" / "graph.json"
+    b = tmp_path / "beta" / "graphify-out" / "graph.json"
+    _write_graph(a, [
+        _node("shared", "Shared Concept", source_file="a.md"),
+        {"id": "list_ft", "label": "List Shared", "file_type": ["concept"],
+         "source_file": "a.md"},
+        {"id": "dict_ft", "label": "Dict Shared", "file_type": {"kind": "concept"},
+         "source_file": "a.md"},
+    ])
+    _write_graph(b, [
+        _node("shared", "shared-concept", source_file="b.md"),
+        {"id": "list_ft", "label": "list-shared", "file_type": ["concept"],
+         "source_file": "b.md"},
+        {"id": "dict_ft", "label": "dict-shared", "file_type": {"kind": "concept"},
+         "source_file": "b.md"},
+    ])
+    default_out = tmp_path / "default.json"
+    unified_out = tmp_path / "unified.json"
+
+    r_default = _run(["merge-graphs", str(a), str(b), "--out", str(default_out)],
+                     tmp_path)
+    assert r_default.returncode == 0, r_default.stderr
+    default_data = json.loads(default_out.read_text(encoding="utf-8"))
+    assert len(default_data["nodes"]) == 6
+
+    r = _run(["merge-graphs", str(a), str(b), "--out", str(unified_out),
+              "--unify-labels"], tmp_path)
+    assert r.returncode == 0, r.stderr
+    assert "unified 1 non-code node(s) across inputs by normalized label" in r.stdout
+    data = json.loads(unified_out.read_text(encoding="utf-8"))
+    nodes = {n["id"]: n for n in data["nodes"]}
+    assert set(nodes) == {
+        "alpha::shared", "alpha::list_ft", "alpha::dict_ft",
+        "beta::list_ft", "beta::dict_ft",
+    }
+    assert nodes["alpha::shared"]["repos"] == ["alpha", "beta"]
+    assert nodes["alpha::list_ft"]["file_type"] == ["concept"]
+    assert nodes["beta::list_ft"]["file_type"] == ["concept"]
+    assert nodes["alpha::dict_ft"]["file_type"] == {"kind": "concept"}
+    assert nodes["beta::dict_ft"]["file_type"] == {"kind": "concept"}
+    for skipped in ("alpha::list_ft", "beta::list_ft",
+                    "alpha::dict_ft", "beta::dict_ft"):
+        assert "repos" not in nodes[skipped]
+
+
 def test_cross_repo_dedup_guard_still_refuses_by_default():
     from graphify.dedup import deduplicate_entities
 
@@ -284,6 +332,32 @@ def test_unify_rejects_code_unknown_external_and_blank_labels():
     assert set(G.nodes) == {n["id"] for n in nodes}
     for nid in G.nodes:
         assert "repos" not in G.nodes[nid]
+
+
+@pytest.mark.parametrize(
+    "bad_file_type",
+    [[], ["concept"], {}, {"kind": "concept"}, 7, None, True],
+)
+def test_unify_safely_skips_non_string_file_type(bad_file_type):
+    """#6268 review: list/dict (and other non-string) file_type must not crash."""
+    bad_a = {"id": "a::bad", "label": "Shared", "file_type": bad_file_type,
+             "repo": "a", "source_file": "a.md"}
+    bad_b = {"id": "b::bad", "label": "shared", "file_type": bad_file_type,
+             "repo": "b", "source_file": "b.md"}
+    nodes = [
+        bad_a,
+        bad_b,
+        _node("a::good", "Other", repo="a", source_file="a.md"),
+        _node("b::good", "other", repo="b", source_file="b.md"),
+    ]
+    G, count = _unify(nodes)
+    assert count == 1
+    assert set(G.nodes) == {"a::bad", "b::bad", "a::good"}
+    assert G.nodes["a::bad"]["file_type"] == bad_file_type
+    assert G.nodes["b::bad"]["file_type"] == bad_file_type
+    assert "repos" not in G.nodes["a::bad"]
+    assert "repos" not in G.nodes["b::bad"]
+    assert G.nodes["a::good"]["repos"] == ["a", "b"]
 
 
 def test_unify_ignores_same_graph_duplicates_for_the_whole_label():
@@ -410,6 +484,62 @@ def test_unify_rewires_hyperedges_without_dangling_ids():
             assert mid in ids
     assert G.graph["hyperedges"][0]["nodes"] == ["a::doc", "a::shared", "b::doc"]
     assert G.graph["hyperedges"][1]["nodes"] == ["a::shared", "a::doc"]
+
+
+def test_unify_hyperedge_remap_does_not_mutate_shared_input():
+    """#6268 review: remapping hyperedges must not rewrite shared input refs."""
+    nodes = [
+        _node("a::shared", "Shared", repo="a", source_file="a.md"),
+        _node("b::shared", "shared", repo="b", source_file="b.md"),
+        _node("a::doc", "Doc", repo="a", source_file="a.md"),
+        _node("b::doc", "Doc B", repo="b", source_file="b.md"),
+    ]
+    member_obj = {"id": "b::shared", "role": "topic", "extra": {"keep": True}}
+    shared_nodes = ["a::doc", member_obj, "b::doc"]
+    he_with_nodes = {"id": "h_shared", "nodes": shared_nodes, "weight": 2}
+    he_other = {"id": "h_other", "nodes": ["b::shared", "a::doc"]}
+    he_no_list = {"id": "h_no_list", "nodes": "not-a-list"}
+    shared_hyperedges = [he_with_nodes, he_other, he_no_list, "non-dict-entry"]
+
+    input_graph = nx.Graph()
+    input_graph.graph["hyperedges"] = shared_hyperedges
+    G = nx.compose(nx.Graph(), input_graph)
+    assert G.graph["hyperedges"] is shared_hyperedges  # the shared-ref setup
+    for node in nodes:
+        G.add_node(node["id"], **{k: v for k, v in node.items() if k != "id"})
+
+    original_hyperedges = copy.deepcopy(shared_hyperedges)
+    original_member = copy.deepcopy(member_obj)
+    original_nodes = copy.deepcopy(shared_nodes)
+
+    assert unify_non_code_labels(G) == 1
+
+    # The input graph and every shared list/dict/member object are untouched.
+    assert input_graph.graph["hyperedges"] is shared_hyperedges
+    assert shared_hyperedges == original_hyperedges
+    assert he_with_nodes["nodes"] is shared_nodes
+    assert shared_nodes == original_nodes
+    assert member_obj == original_member
+    assert member_obj["id"] == "b::shared"
+
+    # The unified graph gets fresh containers and correct remapped members.
+    out_hyperedges = G.graph["hyperedges"]
+    assert out_hyperedges is not shared_hyperedges
+    assert out_hyperedges[0] is not he_with_nodes
+    assert out_hyperedges[0]["nodes"] is not shared_nodes
+    assert out_hyperedges[0]["nodes"][1] is not member_obj
+    assert out_hyperedges[0] == {
+        "id": "h_shared",
+        "nodes": ["a::doc",
+                  {"id": "a::shared", "role": "topic", "extra": {"keep": True}},
+                  "b::doc"],
+        "weight": 2,
+    }
+    assert out_hyperedges[1] is not he_other
+    assert out_hyperedges[1]["nodes"] == ["a::shared", "a::doc"]
+    assert out_hyperedges[2] == {"id": "h_no_list", "nodes": "not-a-list"}
+    assert out_hyperedges[2] is not he_no_list
+    assert out_hyperedges[3] == "non-dict-entry"
 
 
 @pytest.mark.parametrize("graph_cls", [nx.Graph, nx.DiGraph, nx.MultiGraph, nx.MultiDiGraph])
