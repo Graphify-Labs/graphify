@@ -661,6 +661,26 @@ def test_monoliths_change_only_sanctioned_lines():
         assert UNIFIED_DESCRIPTION in rendered
 
 
+def test_monolith_roundtrip_caps_generic_shell_lines(monkeypatch):
+    """Generic shell lines are sanctioned only up to the sanctioned blocks'
+    copy count (#4812 review): one extra bare fence / ``import json`` /
+    ``new_extraction = json.loads(...)`` anywhere else must flag as drift,
+    not pass by matching a predicate."""
+    platforms = gen.load_platforms()
+    real_render = gen.render
+
+    def render_with_drift(platform):
+        arts = real_render(platform)
+        drift = "\n```\nimport json\nnew_extraction = json.loads(Path('x').read_text())\n"
+        arts[0] = type(arts[0])(path=arts[0].path, content=arts[0].content + drift)
+        return arts
+
+    monkeypatch.setattr(gen, "render", render_with_drift)
+    for key in ("aider", "devin"):
+        problems = gen.monolith_roundtrip(platforms[key])
+        assert len(problems) == 3, f"[{key}]\n" + "\n".join(problems)
+
+
 def test_monoliths_carry_the_1392_runbook_fixes():
     """The four #1392 data-loss/correctness fixes are present in both monoliths.
 
