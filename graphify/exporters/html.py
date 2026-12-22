@@ -80,6 +80,11 @@ def _html_styles() -> str:
   .legend-item { display: flex; align-items: center; gap: 8px; padding: 4px 0; cursor: pointer; border-radius: 4px; font-size: 12px; }
   .legend-item:hover { background: var(--border); padding-left: 4px; }
   .legend-item.dimmed { opacity: 0.35; }
+  #legend.grouped .legend-grip { display: none; }
+  #legend summary { cursor: pointer; padding: 5px 0; font-size: 12px; overflow-wrap: anywhere; }
+  #legend summary input { vertical-align: middle; margin-right: 6px; }
+  #legend details .legend-item { margin-left: 12px; }
+  .legend-grouping { display: block; font-size: 12px; cursor: pointer; margin-bottom: 8px; }
   .legend-grip { cursor: grab; color: inherit; background: transparent; border: 0; }
   .legend-dot { width: 12px; height: 12px; border-radius: 50%; flex-shrink: 0; }
   .legend-label { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -88,9 +93,9 @@ def _html_styles() -> str:
   #legend-controls { display: flex; align-items: center; gap: 8px; margin-bottom: 8px; padding: 4px 0; }
   #legend-controls label { display: flex; align-items: center; gap: 6px; cursor: pointer; font-size: 12px; color: var(--text-2); user-select: none; }
   #legend-controls label:hover { color: var(--text); }
-  .legend-cb, #select-all-cb { appearance: none; -webkit-appearance: none; width: 14px; height: 14px; border: 1.5px solid var(--input-border); border-radius: 3px; background: var(--bg); cursor: pointer; position: relative; flex-shrink: 0; }
-  .legend-cb:checked, #select-all-cb:checked { background: #4E79A7; border-color: #4E79A7; }
-  .legend-cb:checked::after, #select-all-cb:checked::after { content: ''; position: absolute; left: 3.5px; top: 1px; width: 4px; height: 7px; border: solid #fff; border-width: 0 2px 2px 0; transform: rotate(45deg); }
+  .legend-cb, #select-all-cb, #hulls-cb { appearance: none; -webkit-appearance: none; width: 14px; height: 14px; border: 1.5px solid var(--input-border); border-radius: 3px; background: var(--bg); cursor: pointer; position: relative; flex-shrink: 0; }
+  .legend-cb:checked, #select-all-cb:checked, #hulls-cb:checked { background: #4E79A7; border-color: #4E79A7; }
+  .legend-cb:checked::after, #select-all-cb:checked::after, #hulls-cb:checked::after { content: ''; position: absolute; left: 3.5px; top: 1px; width: 4px; height: 7px; border: solid #fff; border-width: 0 2px 2px 0; transform: rotate(45deg); }
   #select-all-cb:indeterminate { background: #4E79A7; border-color: #4E79A7; }
   #select-all-cb:indeterminate::after { content: ''; position: absolute; left: 2px; top: 5px; width: 8px; height: 2px; background: #fff; border: none; transform: none; }
   #theme-wrap { display: flex; gap: 4px; padding: 8px 12px; border-bottom: 1px solid var(--border); }
@@ -99,10 +104,21 @@ def _html_styles() -> str:
   #theme-wrap button[aria-pressed="true"] { background: #4E79A7; border-color: #4E79A7; color: #fff; }
 </style>"""
 
-def _hyperedge_script(hyperedges_json: str) -> str:
+_HULL_AUTO_HIDE_THRESHOLD = 500
+
+
+def _hyperedge_script(hyperedges_json: str, *, show_hulls: bool = True) -> str:
+    show_hulls_js = "true" if show_hulls else "false"
     return f"""<script>
 // Render hyperedges as shaded regions
 const hyperedges = {hyperedges_json};
+let showHulls = {show_hulls_js};
+function toggleHulls(visible) {{
+    showHulls = Boolean(visible);
+    if (typeof network !== 'undefined' && network && typeof network.redraw === 'function') {{
+        network.redraw();
+    }}
+}}
 // afterDrawing passes ctx already transformed to network coordinate space.
 // Draw node positions raw — no manual pan/zoom/DPR math needed.
 
@@ -127,6 +143,8 @@ function convexHull(pts) {{
     return hull.length >= 3 ? hull : p;
 }}
 network.on('afterDrawing', function(ctx) {{
+    if (!showHulls || !hyperedges.length) return;
+    const hullAlpha = Math.max(0.01, Math.min(0.12, 6 / hyperedges.length));
     hyperedges.forEach(h => {{
         // Legend toggles only set `hidden` on nodes; getPositions() still
         // returns them, so skip hidden members or their hull lingers.
@@ -136,7 +154,7 @@ network.on('afterDrawing', function(ctx) {{
             .filter(p => p !== undefined);
         if (positions.length < 2) return;
         ctx.save();
-        ctx.globalAlpha = 0.12;
+        ctx.globalAlpha = hullAlpha;
         ctx.fillStyle = '#6366f1';
         ctx.strokeStyle = '#6366f1';
         ctx.lineWidth = 2;
@@ -170,6 +188,69 @@ network.on('afterDrawing', function(ctx) {{
 </script>"""
 
 _LEGEND_ORDER_JS = """
+function enableLegendGrouping(legend, setVisibility) {
+  function prefix(row) {
+    const label = row.querySelector('.legend-label').textContent.trim();
+    const words = label.split(/\\s+/, 2);
+    return words.length < 2 || /^Community \\d+$/.test(label) ? '' : words[0];
+  }
+  const counts = new Map();
+  for (const row of legend.children) {
+    const key = prefix(row);
+    if (key) counts.set(key, (counts.get(key) || 0) + 1);
+  }
+  if (![...counts.values()].some(count => count > 1)) return;
+
+  const label = document.createElement('label');
+  label.className = 'legend-grouping';
+  const toggle = document.createElement('input');
+  toggle.type = 'checkbox';
+  label.append(toggle, ' Group by first word');
+  legend.before(label);
+  let flatOrder;
+  toggle.addEventListener('change', () => {
+    legend.classList.toggle('grouped', toggle.checked);
+    if (!toggle.checked) {
+      legend.replaceChildren(...flatOrder);
+      return;
+    }
+    // Snapshot the current drag order. Grouping never writes to local storage.
+    flatOrder = Array.from(legend.children);
+    const groups = new Map();
+    for (const row of flatOrder) {
+      const key = prefix(row);
+      if (!key || counts.get(key) < 2) continue;
+      if (!groups.has(key)) {
+        const group = document.createElement('details');
+        group.open = true;
+        const summary = document.createElement('summary');
+        const checkbox = document.createElement('input');
+        checkbox.type = 'checkbox';
+        checkbox.setAttribute('aria-label', 'Show communities starting with ' + key);
+        checkbox.addEventListener('change', () => {
+          setVisibility(!checkbox.checked, group);
+        });
+        summary.append(checkbox, key + ' (' + counts.get(key) + ')');
+        group.append(summary);
+        row.before(group);
+        groups.set(key, group);
+      }
+      groups.get(key).append(row);
+    }
+    syncLegendGroups();
+  });
+}
+
+function syncLegendGroups() {
+  for (const group of document.querySelectorAll('#legend details')) {
+    const checkbox = group.querySelector('summary input');
+    const total = group.querySelectorAll('.legend-cb').length;
+    const visible = group.querySelectorAll('.legend-cb:checked').length;
+    checkbox.checked = visible === total;
+    checkbox.indeterminate = visible > 0 && visible < total;
+  }
+}
+
 function enableLegendReordering(legend) {
   const rows = Array.from(legend.children);
   const key = 'graphify-legend-order:' + location.pathname;
@@ -481,23 +562,29 @@ const hiddenCommunities = new Set();
 const selectAllCb = document.getElementById('select-all-cb');
 
 function updateSelectAllState() {{
+  syncLegendGroups();
   const total = LEGEND.length;
   const hidden = hiddenCommunities.size;
   selectAllCb.checked = hidden === 0;
   selectAllCb.indeterminate = hidden > 0 && hidden < total;
 }}
 
-function toggleAllCommunities(hide) {{
-  document.querySelectorAll('.legend-item').forEach(item => {{
+function toggleAllCommunities(hide, scope = document) {{
+  const selected = new Set();
+  scope.querySelectorAll('.legend-item').forEach(item => {{
+    selected.add(item.dataset.community);
     hide ? item.classList.add('dimmed') : item.classList.remove('dimmed');
   }});
-  document.querySelectorAll('.legend-cb').forEach(cb => {{
+  scope.querySelectorAll('.legend-cb').forEach(cb => {{
     cb.checked = !hide;
   }});
   LEGEND.forEach(c => {{
+    if (!selected.has(String(c.cid))) return;
     if (hide) hiddenCommunities.add(c.cid); else hiddenCommunities.delete(c.cid);
   }});
-  const updates = RAW_NODES.map(n => ({{ id: n.id, hidden: hide }}));
+  const updates = RAW_NODES
+    .filter(n => scope === document || selected.has(String(n.community)))
+    .map(n => ({{ id: n.id, hidden: hide }}));
   nodesDS.update(updates);
   updateSelectAllState();
 }}
@@ -538,6 +625,7 @@ LEGEND.forEach(c => {{
   legendEl.appendChild(item);
 }});
 enableLegendReordering(legendEl);
+enableLegendGrouping(legendEl, toggleAllCommunities);
 </script>"""
 
 
@@ -592,6 +680,7 @@ def to_html(
     member_counts: dict[int, int] | None = None,
     node_limit: int | None = None,
     learning_overlay: dict | None = None,
+    show_hulls: bool | None = None,
 ) -> bool:
     """Generate an interactive vis.js HTML visualization of the graph.
 
@@ -662,7 +751,8 @@ def to_html(
                     })
                 meta.graph["hyperedges"] = remapped
             written = to_html(meta, meta_communities, output_path,
-                              community_labels=community_labels, member_counts=mc)
+                              community_labels=community_labels, member_counts=mc,
+                              show_hulls=show_hulls)
             if not written:
                 return False
             print(f"graph.html written (aggregated: {meta.number_of_nodes()} community nodes, {meta.number_of_edges()} cross-community edges)")
@@ -784,10 +874,12 @@ def to_html(
     # for `calls` and `rationale_for` in the rendered graph (#563).
     vis_edges = []
     for u, v, data in G.edges(data=True):
-        confidence = data.get("confidence", "EXTRACTED")
-        relation = data.get("relation", "")
-        true_src = data.get("_src", u)
-        true_tgt = data.get("_tgt", v)
+        confidence = data.get("confidence") or "EXTRACTED"
+        relation = data.get("relation") or ""
+        raw_src = data.get("_src")
+        raw_tgt = data.get("_tgt")
+        true_src = u if raw_src is None or raw_src == "" else raw_src
+        true_tgt = v if raw_tgt is None or raw_tgt == "" else raw_tgt
         vis_edges.append({
             "from": true_src,
             "to": true_tgt,
@@ -818,7 +910,16 @@ def to_html(
     nodes_json = _js_safe(vis_nodes)
     edges_json = _js_safe(vis_edges)
     legend_json = _js_safe(legend_data)
-    hyperedges_json = _js_safe(getattr(G, "graph", {}).get("hyperedges", []))
+    raw_hyperedges = getattr(G, "graph", {}).get("hyperedges", [])
+    hulls_initial = (
+        show_hulls if show_hulls is not None else len(raw_hyperedges) < _HULL_AUTO_HIDE_THRESHOLD
+    )
+    hulls_control = (
+        f'\n      <label><input type="checkbox" id="hulls-cb"'
+        f'{" checked" if hulls_initial else ""} onchange="toggleHulls(this.checked)">Hulls</label>'
+        if raw_hyperedges else ""
+    )
+    hyperedges_json = _js_safe(raw_hyperedges)
     title = _html.escape(sanitize_label(_html_document_title(output_path)))
     stats = f"{G.number_of_nodes()} nodes &middot; {G.number_of_edges()} edges &middot; {len(communities)} communities"
 
@@ -863,14 +964,14 @@ def to_html(
   <div id="legend-wrap">
     <h3>Communities</h3>
     <div id="legend-controls">
-      <label><input type="checkbox" id="select-all-cb" checked onchange="toggleAllCommunities(!this.checked)">Select All</label>
+      <label><input type="checkbox" id="select-all-cb" checked onchange="toggleAllCommunities(!this.checked)">Select All</label>{hulls_control}
     </div>
     <div id="legend"></div>
   </div>
   <div id="stats">{stats}</div>
 </div>
 {_html_script(nodes_json, edges_json, legend_json)}
-{_hyperedge_script(hyperedges_json)}
+{_hyperedge_script(hyperedges_json, show_hulls=hulls_initial)}
 </body>
 </html>"""
 

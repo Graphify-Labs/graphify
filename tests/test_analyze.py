@@ -710,6 +710,20 @@ def test_suggest_questions_excludes_rationale_nodes_from_isolated_count():
     assert "Explains service" not in isolated["question"]
 
 
+def test_suggest_questions_bridge_ignores_unclustered_neighbors_and_is_deterministic():
+    G = nx.Graph()
+    G.add_edges_from([("a", "b"), ("b", "c"), ("c", "d"), ("b", "e"), ("e", "f"), ("b", "u")])
+    for n in G.nodes:
+        G.nodes[n].update(label=n, source_file="src/example.py", file_type="code")
+
+    communities = {0: ["a", "b"], 2: ["e", "f"], 1: ["c", "d"]}
+    labels = {0: "Core", 1: "Leaf", 2: "Auth"}
+    questions = suggest_questions(G, communities, labels, top_n=10)
+    bridge = next(q for q in questions if q["type"] == "bridge_node" and "`b`" in q["question"])
+    assert "Community None" not in bridge["question"]
+    assert bridge["question"] == "Why does `b` connect `Core` to `Leaf`, `Auth`?"
+
+
 # ── find_import_cycles tests ──────────────────────────────────────────────────
 
 
@@ -1096,3 +1110,30 @@ def test_find_import_cycles_zero_top_n_returns_empty():
     assert find_import_cycles(G, top_n=0) == []
     assert find_import_cycles(G, top_n=-1) == []
     assert find_import_cycles(G, max_cycle_length=0) == []
+
+
+def test_graph_diff_ignores_null_or_empty_src_tgt_and_preserves_zero():
+    from graphify.analyze import graph_diff
+
+    G_old = nx.Graph()
+    G_old.add_node(0, label="zero")
+    G_old.add_node("b", label="beta")
+    G_old.add_edge(0, "b", relation="calls", confidence="EXTRACTED", _src=None, _tgt=None)
+
+    G_new = nx.Graph()
+    G_new.add_node(0, label="zero")
+    G_new.add_node("b", label="beta")
+    G_new.add_edge(0, "b", relation="calls", confidence="EXTRACTED", _src=0, _tgt="b")
+
+    # Null markers in G_old must not falsely trigger a reversed-edge diff against G_new.
+    diff_same = graph_diff(G_old, G_new)
+    assert diff_same["new_edges"] == []
+    assert diff_same["removed_edges"] == []
+
+    # Added edge with null _src/_tgt falls back to (u, v); _src=0 is preserved.
+    G_added = nx.Graph()
+    G_added.add_edge("a", "b", relation="calls", confidence="EXTRACTED", _src=None, _tgt="")
+    G_added.add_edge("b", 0, relation="imports", confidence="EXTRACTED", _src=0, _tgt="b")
+    diff_added = graph_diff(nx.Graph(), G_added)
+    pairs = {(e["source"], e["target"]) for e in diff_added["new_edges"]}
+    assert pairs == {("a", "b"), (0, "b")}

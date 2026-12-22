@@ -466,9 +466,16 @@ def finalize_raw_graph_endpoints(data: dict) -> None:
         if isinstance(edge, dict):
             _fold_edge_aliases(edge)
     declared = {n.get("id") for n in nodes if isinstance(n, dict)}
+    # A carried-over external stub is the last resort, as in build_from_json
+    # (#5723): a cold build has no such node and resolves through the aliases.
+    stub_ids = {
+        n.get("id") for n in nodes
+        if isinstance(n, dict) and isinstance(n.get("id"), str) and _is_external_stub(n)
+    }
+    stub_norm = {_normalize_id(nid): nid for nid in stub_ids}
     norm_to_id = {
         _normalize_id(nid): nid for nid in declared
-        if isinstance(nid, str) and not nid.startswith(STYLESHEET_REFERENCE_PREFIX)
+        if isinstance(nid, str) and not nid.startswith(STYLESHEET_REFERENCE_PREFIX) and nid not in stub_ids
     }
     node_by_id = {
         n.get("id"): n for n in nodes
@@ -498,7 +505,7 @@ def finalize_raw_graph_endpoints(data: dict) -> None:
         for primary, alias in (("source", "from"), ("target", "to")):
             field = primary if primary in e else alias
             endpoint = e.get(field)
-            if isinstance(endpoint, str) and endpoint in declared:
+            if isinstance(endpoint, str) and endpoint in declared and endpoint not in stub_ids:
                 continue
             if not isinstance(endpoint, str):
                 continue
@@ -520,6 +527,8 @@ def finalize_raw_graph_endpoints(data: dict) -> None:
                     )
                     if not (e.get("relation") in ("calls", "indirect_call") and is_file_node):
                         canonical = alias_target
+            if canonical is None:
+                canonical = stub_norm.get(norm)
             if canonical is not None:
                 e[field] = canonical
 
@@ -592,7 +601,7 @@ _EDGE_LANG_FAMILY: dict[str, str] = {
     ".java": "jvm", ".kt": "jvm", ".scala": "jvm", ".groovy": "jvm",
     ".c": "c", ".h": "c", ".cc": "c", ".cpp": "c", ".hpp": "c",
     ".cxx": "c", ".hh": "c", ".hxx": "c",
-    ".cu": "c", ".cuh": "c", ".metal": "c", ".m": "c", ".mm": "c",
+    ".cu": "c", ".cuh": "c", ".metal": "c", ".m": "c", ".mm": "c", ".ino": "c",
     ".rb": "rb", ".rake": "rb", ".php": "php", ".cs": "cs", ".swift": "swift", ".lua": "lua",
     # Everything else extract._LANG_FAMILY_BY_EXT knows (#5247): an extension
     # missing here resolves to no family, so the guard silently never fires
@@ -1379,11 +1388,11 @@ def dedupe_edges(edges: list[dict]) -> list[dict]:
     collapses parallel edges automatically. The ``--no-cluster`` and incremental
     ``update`` write paths bypass NetworkX and concatenate edge lists raw, so
     duplicates accumulate and edge counts become non-deterministic across build
-    modes / repeated updates (#1317). Deduping on the connectivity identity is
-    zero-signal-loss and restores idempotency. Callers that intentionally keep
-    parallel edges (multigraph output) must not use this. The one attribute that
-    is not taken from the first occurrence alone is ``type_only`` (see
-    :func:`_execution_wins`).
+    modes / repeated updates (#1317). Deduping on the connectivity identity
+    restores idempotency without losing provenance: additional locations and
+    confidence evidence are folded into ``also_seen``. Callers that intentionally
+    keep parallel edges (multigraph output) must not use this. ``type_only`` is
+    also merged rather than first-writer-wins (see :func:`_execution_wins`).
     """
     seen: dict[tuple, dict] = {}
     out: list[dict] = []
@@ -1391,6 +1400,7 @@ def dedupe_edges(edges: list[dict]) -> list[dict]:
         key = (e.get("source"), e.get("target"), e.get("relation"))
         if key in seen:
             _execution_wins(seen[key], e)
+            _fold_also_seen(seen[key], e)
             continue
         seen[key] = e
         out.append(e)
@@ -2171,9 +2181,16 @@ def build_from_json(extraction: dict, *, directed: bool = False, root: str | Pat
     # Normalized ID map: lets edges survive when the LLM generates IDs with
     # slightly different casing or punctuation than the AST extractor.
     # e.g. "Session_ValidateToken" maps to "session_validatetoken".
+    # An external stub carried over from an earlier graph is derived data: a
+    # cold build of the same tree has no such node and resolves the endpoint
+    # through the alias index below. Letting the stub match first kept an
+    # incremental import on it after the file it names was added (#5723), so
+    # stubs are only the last resort.
+    stub_ids = {nid for nid in node_set if _is_external_stub(G.nodes[nid])}
+    stub_norm = {_normalize_id(nid): nid for nid in stub_ids}
     norm_to_id: dict[str, str] = {
         _normalize_id(nid): nid for nid in node_set
-        if not nid.startswith(STYLESHEET_REFERENCE_PREFIX)
+        if not nid.startswith(STYLESHEET_REFERENCE_PREFIX) and nid not in stub_ids
     }
     # Also map ghost IDs to their canonical AST replacements.
     for ghost_id, canonical_id in _ghost_remap.items():
@@ -2228,7 +2245,7 @@ def build_from_json(extraction: dict, *, directed: bool = False, root: str | Pat
         if resolved is not None:
             return resolved
         if not allow_alias:
-            return raw_id
+            return stub_norm.get(norm, raw_id)
         alias_target = alias_to_id.get(norm)
         if alias_target is not None and _alias_lang_compatible(
             edge_source_file, G.nodes[alias_target].get("source_file")
@@ -2241,7 +2258,7 @@ def build_from_json(extraction: dict, *, directed: bool = False, root: str | Pat
             )
             if not (relation in ("calls", "indirect_call") and is_file_node):
                 return alias_target
-        return raw_id
+        return stub_norm.get(norm, raw_id)
 
     # Iterate edges in a deterministic order. The graph is undirected and stores
     # direction in _src/_tgt; when two edges collapse onto the same node pair the
@@ -2288,9 +2305,9 @@ def build_from_json(extraction: dict, *, directed: bool = False, root: str | Pat
             continue
         # Remap mismatched IDs via normalization before dropping the edge.
         _edge_rel = str(edge.get("relation", ""))
-        if src not in node_set:
+        if src not in node_set or src in stub_ids:
             src = _resolve_endpoint(src, edge.get("source_file"), _edge_rel)
-        if tgt not in node_set:
+        if tgt not in node_set or tgt in stub_ids:
             tgt = _resolve_endpoint(
                 tgt, edge.get("source_file"), _edge_rel,
                 allow_alias=not _is_std_angle_include(edge),
@@ -2356,6 +2373,11 @@ def build_from_json(extraction: dict, *, directed: bool = False, root: str | Pat
             )
         if "source_file" in attrs:
             attrs["source_file"] = _norm_source_file(attrs["source_file"], _root)
+        if "also_seen" in attrs:
+            for evidence in edge_evidence(attrs)[1:]:
+                if evidence.get("source_file"):
+                    evidence["source_file"] = _norm_source_file(evidence["source_file"], _root)
+            _fold_also_seen(attrs, {})
         # Relation aliases are folded before validation, but a still-missing
         # relation has no trustworthy default. Other historically tolerated edge
         # gaps have repair/default paths elsewhere in this builder; relation does
@@ -2455,6 +2477,34 @@ def build_from_json(extraction: dict, *, directed: bool = False, root: str | Pat
                     and not attrs.get("deferred")
                 ):
                     existing["reverse_import"] = True
+                elif incoming_rel in ("calls", "indirect_call"):
+                    # A dropped mutual-call leg is the other direction of a
+                    # real call pair (visitor/descender, recursive descent).
+                    # Stamp the kept edge with the dropped leg's call sites so
+                    # callees/callers/chain/path still see the dropped
+                    # direction (#5944), the way reverse_import keeps an
+                    # import cycle visible (#4839). A pair with several
+                    # dropped call sites accumulates them under also_seen
+                    # instead of keeping only the last one.
+                    new_site = {
+                        "source_file": attrs.get("source_file"),
+                        "source_location": attrs.get("source_location"),
+                    }
+                    stamp = existing.get("reverse_call")
+                    if isinstance(stamp, dict):
+                        known = [
+                            (stamp.get("source_file"), stamp.get("source_location")),
+                            *(
+                                (s.get("source_file"), s.get("source_location"))
+                                for s in stamp.get("also_seen", [])
+                                if isinstance(s, dict)
+                            ),
+                        ]
+                        key = (new_site["source_file"], new_site["source_location"])
+                        if key not in known:
+                            stamp.setdefault("also_seen", []).append(new_site)
+                    else:
+                        existing["reverse_call"] = new_site
                 continue
             # Different relations in opposite directions are two facts that only
             # share a pair because the graph is undirected. A type's
@@ -2540,6 +2590,19 @@ def build_from_json(extraction: dict, *, directed: bool = False, root: str | Pat
             "missing required field 'relation'.",
             file=sys.stderr,
         )
+    # A carried-over stub whose edges now resolve elsewhere is referenced by
+    # nothing; a cold build never mints it, and the raw write path drops it too.
+    if stub_ids:
+        _he_members: set = set()
+        for _he in extraction.get("hyperedges", []) or []:
+            if isinstance(_he, dict):
+                for _key in ("nodes", "members", "node_ids"):
+                    _members = _he.get(_key)
+                    if isinstance(_members, list):
+                        _he_members.update(m for m in _members if isinstance(m, str))
+        for _stub in sorted(stub_ids):
+            if _stub in G and G.degree(_stub) == 0 and _stub not in _he_members:
+                G.remove_node(_stub)
     hyperedges = extraction.get("hyperedges", [])
     if hyperedges:
         # Relativize hyperedge source_file the same way nodes and edges are
@@ -2779,6 +2842,26 @@ def deduplicate_by_label(nodes: list[dict], edges: list[dict]) -> tuple[list[dic
     return deduped_nodes, deduped_edges
 
 
+def _read_existing_graph_json(graph_path: Path) -> "dict | None":
+    """Parse an existing graph.json for an incremental merge.
+
+    Returns None when the file does not exist. Raises ValueError over the size
+    cap and RuntimeError when the file cannot be read or parsed, so callers
+    refuse to overwrite a graph they failed to read.
+    """
+    if not graph_path.exists():
+        return None
+    from graphify.security import check_graph_file_size_cap
+    check_graph_file_size_cap(graph_path)
+    try:
+        return json.loads(graph_path.read_text(encoding="utf-8"))
+    except (json.JSONDecodeError, OSError) as exc:
+        raise RuntimeError(
+            f"Cannot read {graph_path} for incremental merge: {exc}. "
+            "Delete the file and run a full rebuild."
+        ) from exc
+
+
 def _load_existing_graph(graph_path: Path) -> "tuple[list, list, list, bool] | None":
     """Load (nodes, edges, hyperedges, directed) from an existing graph.json for
     an incremental merge, accepting both the ``links`` and ``edges`` spellings
@@ -2796,17 +2879,9 @@ def _load_existing_graph(graph_path: Path) -> "tuple[list, list, list, bool] | N
     exists but cannot be parsed — callers must refuse to overwrite rather
     than silently replace a possibly-recoverable graph.
     """
-    if not graph_path.exists():
+    data = _read_existing_graph_json(graph_path)
+    if data is None:
         return None
-    from graphify.security import check_graph_file_size_cap
-    check_graph_file_size_cap(graph_path)
-    try:
-        data = json.loads(graph_path.read_text(encoding="utf-8"))
-    except (json.JSONDecodeError, OSError) as exc:
-        raise RuntimeError(
-            f"Cannot read {graph_path} for incremental merge: {exc}. "
-            "Delete the file and run a full rebuild."
-        ) from exc
     links_key = "links" if "links" in data else "edges"
     nodes = list(data.get("nodes", []))
     edges = list(data.get(links_key, []))
@@ -3714,4 +3789,30 @@ def prune_repo_from_graph(G: nx.Graph, repo_tag: str) -> int:
     """Remove all nodes tagged with repo_tag from G in-place. Returns count removed."""
     to_remove = [n for n, d in G.nodes(data=True) if d.get("repo") == repo_tag]
     G.remove_nodes_from(to_remove)
+    # Revalidate hyperedge members so removed ids don't dangle (#5452).
+    hyperedges = G.graph.get("hyperedges")
+    if hyperedges and to_remove:
+        removed_set = set(to_remove)
+        kept: list = []
+        for he in hyperedges:
+            if not isinstance(he, dict):
+                kept.append(he)
+                continue
+            members = he.get("nodes")
+            if not isinstance(members, list):
+                kept.append(he)
+                continue
+            valid = []
+            for m in members:
+                try:
+                    drop = m in removed_set
+                except TypeError:
+                    drop = False
+                if not drop:
+                    valid.append(m)
+            if valid:
+                if valid != members:
+                    he = dict(he, nodes=valid)
+                kept.append(he)
+        G.graph["hyperedges"] = kept
     return len(to_remove)

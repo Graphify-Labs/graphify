@@ -6,6 +6,8 @@ We as members, contributors, and leaders pledge to make participation in our com
 
 We pledge to act and interact in ways that contribute to an open, welcoming, diverse, inclusive, and healthy community.
 
+The values behind how Graphify Labs works, and how we treat the community, are in our [Vision & Values](VISION_VALUES.md).
+
 ## Our Standards
 
 Examples of behavior that contributes to a positive environment for our community include:

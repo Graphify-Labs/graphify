@@ -168,3 +168,50 @@ def test_a_slot_holding_two_unrelated_classes_types_nothing(tmp_path):
                         "    static function more($k) { self::$items[$k] = new OtherActions(); }\n"
                         "    static function run($k) { self::$items[$k]->is_game_over(); }\n}\n",
     }) == set()
+
+
+HOLDER = ("<?php\nclass Holder {\n    protected $a;\n"
+          "    function __construct() { $this->a = new Actions(); }\n"
+          "    function run() { $this->a->is_game_over(); }\n}\n")
+
+
+def test_a_protected_property_no_other_class_writes_is_typed(tmp_path):
+    assert _targets(tmp_path, {"Holder.php": HOLDER}) == {"Actions.php"}
+
+
+@pytest.mark.parametrize(("file", "body"), [
+    ("Sub.php", "class Sub extends Holder { function set($xs) { [$this->a] = $xs; } }"),
+    ("Sub.php", "class Sub extends Holder { function set($xs) { foreach ($xs as $this->a) {} } }"),
+    ("Sub.php", "class Sub extends Holder { function set() { fill($this->a); } }"),
+    ("Sub.php", "class Sub extends Holder { function set($k) { $this->$k = new OtherActions(); } }"),
+    ("Sub.php", "class Sub extends Holder { function set() { return function () { $this->a = new OtherActions(); }; } }"),
+    ("Sub.php", "trait Sets { function set() { $this->a = new OtherActions(); } }\n"
+                "class Sub extends Holder { use Sets; }"),
+    ("Setter.php", "class Setter { function set(Holder $h) { $h->a = new OtherActions(); } }"),
+    ("setter.php", "$h = new Holder(); $h->a = new OtherActions();"),
+], ids=["destructured", "foreach", "by-reference", "computed-name", "closure", "trait", "other-class", "no-class"])
+def test_a_shared_property_written_out_of_sight_is_untyped(tmp_path, file, body):
+    # The write is in another file, so only the whole corpus shows it.
+    assert _targets(tmp_path, {"Holder.php": HOLDER, file: f"<?php\n{body}\n"}) == set()
+
+
+def test_a_subclass_storing_an_unrelated_class_leaves_the_property_untyped(tmp_path):
+    assert _targets(tmp_path, {"Holder.php": HOLDER, "Sub.php": (
+        "<?php\nclass Sub extends Holder {\n"
+        "    function set() { $this->a = new OtherActions(); }\n}\n")}) == set()
+
+
+def test_a_private_property_of_a_base_is_not_the_subclass_property(tmp_path):
+    assert _targets(tmp_path, {
+        "Base.php": "<?php\nclass Base {\n    private $a;\n"
+                    "    function setup() { $this->a = new Actions(); }\n}\n",
+        "Sub.php": "<?php\nclass Sub extends Base {\n    public $a;\n"
+                   "    function run() { $this->a->is_game_over(); }\n}\n",
+    }) == set()
+
+
+def test_a_null_check_does_not_untype_a_lazy_property(tmp_path):
+    assert _targets(tmp_path, {"Lazy.php": (
+        "<?php\nclass Lazy {\n    protected $a;\n"
+        "    function get() { if (is_null($this->a)) { $this->a = new Actions(); } return $this->a; }\n"
+        "    function run() { $this->get()->is_game_over(); }\n}\n")}) == {"Actions.php"}

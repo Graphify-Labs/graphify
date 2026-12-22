@@ -48,7 +48,7 @@ from graphify.rcfile import (
     get_language_overrides,
     set_language_overrides,
 )
-from graphify.extractors.engine import _cpp_is_header_guard, _js_import_is_type_only
+from graphify.extractors.engine import _cpp_is_header_guard, _cpp_qualified_matches, _js_import_is_type_only
 from graphify.extractors.typescript_tags import _TS_TYPED_TAG_END_RE, mask_ts_tag_type_arguments
 from graphify.extractors.base import (  # noqa: F401
     _LANGUAGE_BUILTIN_GLOBALS,
@@ -170,6 +170,8 @@ from graphify.extractors.resolution import (  # noqa: E402,F401
     _cpp_source_key,
     _cpp_exact_includes,
     _cpp_include_path,
+    _fold_go_types_into_context,
+    _python_under_type_checking,
     _merge_go_package_types,
     _node_disambiguation_source_key,
     _package_entry_candidates,
@@ -217,13 +219,19 @@ from graphify.extractors.resolution import (  # noqa: E402,F401
     _workspace_globs,
 )
 
-from graphify.symbol_resolution import resolve_bash_source_edges, rust_scoped_call_survivors  # noqa: E402
+from graphify.symbol_resolution import _rust_crate_root, resolve_bash_source_edges, rust_scoped_call_survivors  # noqa: E402
 
-from graphify.extractors.engine import PYTEST_FIXTURE_UNTYPED, REFERENCE_CONTEXTS, _CSHARP_TYPE_PARAMETER_SCOPE_DECLARATIONS, _C_PRIMITIVE_TYPE_NODES, _JAVA_BUILTIN_TYPES, _JAVA_TYPE_PARAMETER_SCOPE_DECLARATIONS, _JS_FUNCTION_VALUE_TYPES, _JS_SCOPE_BOUNDARY, _PYTHON_ANNOTATION_NOISE, _PYTHON_TYPE_CONTAINERS, _RUBY_CLASS_FACTORIES, _c_collect_type_refs, _cpp_collect_type_refs, _cpp_declarator_name, _cpp_local_var_types, _csharp_attribute_names, _csharp_classify_base, _csharp_collect_type_refs, _csharp_extra_walk, _csharp_namespace_id, _csharp_namespace_name, _csharp_pick_overload, _csharp_pre_scan_interfaces, _csharp_type_parameters_in_scope, _dynamic_import_js, _extract_generic, _get_parser, _find_body, _find_require_call, _get_cpp_func_name, _java_annotation_names, _java_collect_type_refs, _java_extra_walk, _java_type_parameters_in_scope, _js_collect_pattern_idents, _js_dispatch_value_idents, _js_extra_walk, _js_local_bound_names, _js_member_assignment_target, _js_module_bound_names, _kotlin_collect_type_refs, _kotlin_function_return_type_node, _kotlin_property_type_node, _kotlin_user_type_name, _php_collect_type_refs, _php_method_return_type_node, _php_name_text, _python_collect_assignment_targets, _python_collect_param_refs, _python_collect_type_refs, _python_local_bound_names, _python_module_bound_names, _python_param_names, _read_csharp_type_name, _require_imports_js, _ruby_const_last_name, _ruby_extra_walk, _ruby_local_class_bindings, _ruby_new_class_name, _scala_collect_type_refs, _semantic_reference_edge, _source_location, _swift_classify_base, _swift_collect_type_refs, _swift_constructor_type, _swift_declaration_keyword, _swift_extra_walk, _swift_local_var_types, _swift_pre_scan, _swift_property_name, _swift_property_type_node, _swift_receiver_name, _swift_user_type_name, _ts_decorator_name, _ts_descendant_decorators, _ts_emit_decorator_edges, _ts_extra_walk, _ts_method_name, _ts_receiver_type_table, take_python_parse  # noqa: E402,F401
+from graphify.extractors.engine import PYTEST_FIXTURE_UNTYPED, REFERENCE_CONTEXTS, _CSHARP_TYPE_PARAMETER_SCOPE_DECLARATIONS, _C_PRIMITIVE_TYPE_NODES, _JAVA_ANNOTATION_NOISE, _JAVA_BUILTIN_TYPES, _JAVA_TYPE_PARAMETER_SCOPE_DECLARATIONS, _JS_FUNCTION_VALUE_TYPES, _JS_SCOPE_BOUNDARY, _PYTHON_ANNOTATION_NOISE, _PYTHON_TYPE_CONTAINERS, _RUBY_CLASS_FACTORIES, _c_collect_type_refs, _cpp_collect_type_refs, _cpp_declarator_name, _cpp_local_var_types, _csharp_attribute_names, _csharp_classify_base, _csharp_collect_type_refs, _csharp_extra_walk, _csharp_namespace_id, _csharp_namespace_name, _csharp_pick_overload, _csharp_pre_scan_interfaces, _csharp_type_parameters_in_scope, _dynamic_import_js, _extract_generic, _get_parser, _find_body, _find_require_call, _first_fitting_overload, _get_cpp_func_name, _java_annotation_names, _java_collect_type_refs, _java_extra_walk, _java_type_parameters_in_scope, _js_collect_pattern_idents, _js_dispatch_value_idents, _js_extra_walk, _js_local_bound_names, _js_member_assignment_target, _js_module_bound_names, _kotlin_collect_type_refs, _kotlin_function_return_type_node, _kotlin_property_type_node, _kotlin_user_type_name, _php_collect_type_refs, _php_method_return_type_node, _php_name_text, _python_collect_assignment_targets, _python_collect_param_refs, _python_collect_type_refs, _python_local_bound_names, _python_module_bound_names, _python_param_names, _read_csharp_type_name, _require_imports_js, _ruby_const_last_name, _ruby_extra_walk, _ruby_local_class_bindings, _ruby_new_class_name, _scala_collect_type_refs, _semantic_reference_edge, _source_location, _swift_classify_base, _swift_collect_type_refs, _swift_constructor_type, _swift_declaration_keyword, _swift_extra_walk, _swift_local_var_types, _swift_pre_scan, _swift_property_name, _swift_property_type_node, _swift_receiver_name, _swift_user_type_name, _ts_decorator_name, _ts_descendant_decorators, _ts_emit_decorator_edges, _ts_extra_walk, _ts_method_name, _ts_receiver_type_table, take_python_parse  # noqa: E402,F401
 
 from graphify.extractors.pascal import _PAS_BEGIN_END_TOKEN_RE, _PAS_CALL_RE, _PAS_END_SEMI_RE, _PAS_IMPL_HEADER_RE, _PAS_KEYWORDS, _PAS_METHOD_DECL_RE, _PAS_MODULE_RE, _PAS_TOKEN_RE, _PAS_TYPE_HEADER_RE, _PAS_USES_RE, _extract_pascal_regex, _pascal_find_body, _pascal_split_bases, _pascal_split_sections, _pascal_split_uses, _pascal_strip_comments, extract_pascal  # noqa: E402,F401
 
-from graphify.extractors.objc import _objc_category_base_stem, _objc_local_var_types, extract_objc  # noqa: E402,F401
+from graphify.extractors.objc import (  # noqa: E402,F401
+    _OBJC_ENUM_TRAILER_RE,
+    _objc_category_base_stem,
+    _objc_enum_text,
+    _objc_local_var_types,
+    extract_objc,
+)
 
 from graphify.extractors.julia import extract_julia  # noqa: E402,F401
 
@@ -430,6 +438,14 @@ def _suppress_ambiguous_python_imports(
         is_module_binding = edge.pop("_python_import_module_binding", False)
         if is_module_binding is True:
             edge["_python_plain_import"] = True
+            if isinstance(module_name, str) and module_name and "." not in module_name:
+                # `import pkg` binds `pkg`; `import pkg.sub` binds `pkg` too, not
+                # `sub`, so only an undotted import binds its target's own name.
+                edge["_python_plain_import_undotted"] = True
+            elif isinstance(module_name, str) and "." in module_name and not edge.get("local_alias"):
+                # `import pkg.sub` binds `pkg`, so code reaches the module by its
+                # whole dotted path, `pkg.sub.f()` (#6161).
+                edge["_python_plain_import_dotted"] = module_name
         marker_only = edge.pop("_python_import_marker_only", False)
         if not module_name:
             if not marker_only:
@@ -942,33 +958,6 @@ def _missing_relative_module_name(attempted: Path, root: Path, raw: str) -> str:
     if parts and parts[-1] == "__init__":
         parts.pop()
     return ".".join(parts) if parts else f"ref:{raw}"
-
-
-def _python_under_type_checking(node, source: bytes) -> bool:
-    """True when ``node`` sits in the body of an ``if TYPE_CHECKING:`` block.
-
-    Matches ``TYPE_CHECKING`` and ``<module>.TYPE_CHECKING`` (``typing.``,
-    ``t.``, ``typing_extensions.``). Only the guarded body counts: the
-    ``else:`` branch of the same ``if`` runs at import time, and so does the
-    body of ``if not TYPE_CHECKING:``.
-    """
-    child, parent = node, node.parent
-    while parent is not None:
-        if (
-            parent.type in ("if_statement", "elif_clause")
-            and parent.child_by_field_name("consequence") == child
-        ):
-            cond = parent.child_by_field_name("condition")
-            if cond is not None and cond.type == "attribute":
-                cond = cond.child_by_field_name("attribute")
-            if (
-                cond is not None
-                and cond.type == "identifier"
-                and _read_text(cond, source) == "TYPE_CHECKING"
-            ):
-                return True
-        child, parent = parent, parent.parent
-    return False
 
 
 def _import_python(
@@ -1856,7 +1845,9 @@ _PHP_CONFIG = LanguageConfig(
     # the constructing method to Foo (engine has a dedicated PHP branch: the
     # class sits in a bare name/qualified_name child, not a field) - the PHP
     # twin of Java #1373 / C# #2997 (#3115).
-    call_types=frozenset({"function_call_expression", "member_call_expression", "scoped_call_expression", "class_constant_access_expression", "object_creation_expression"}),
+    # nullsafe_member_call_expression is `$obj?->method()` (PHP 8.0): the same
+    # object/name/arguments fields as `$obj->method()`, so the same branch.
+    call_types=frozenset({"function_call_expression", "member_call_expression", "nullsafe_member_call_expression", "scoped_call_expression", "class_constant_access_expression", "object_creation_expression"}),
     static_prop_types=frozenset({"scoped_property_access_expression"}),
     helper_fn_names=frozenset({"config"}),
     container_bind_methods=frozenset({"bind", "singleton", "scoped", "instance"}),
@@ -2465,7 +2456,7 @@ def _normalize_ts_import_types(source: bytes, *, tsx: bool = False) -> bytes | N
 
 def extract_python(path: Path, *, root: Path | None = None) -> dict:
     """Extract classes, functions, and imports from a .py file via tree-sitter AST."""
-    result = _extract_generic(path, _PYTHON_CONFIG, scan_root=root)
+    result = _extract_generic(path, _PYTHON_CONFIG, scan_root=root, preserve_call_sites=True)
     # Taken unconditionally: the slot must not outlive the call that filled it.
     parsed = take_python_parse(str(path))
     if "error" not in result:
@@ -2869,8 +2860,13 @@ def _resolve_rescued_specifier(
     resolution rules.
     """
     if raw.startswith("."):
+        # Strip ?query / #fragment before resolving, as bundlers do and as the
+        # static-import path already does (#4860). Without this a cache-busting
+        # `import('./app.js?v=1')` misses on disk and mints a phantom stub whose
+        # id collides with the real `app.js` file node (#5906).
+        specifier = raw.split("#", 1)[0].split("?", 1)[0]
         resolved = _resolve_js_module_path(
-            Path(os.path.normpath(path.parent / raw))
+            Path(os.path.normpath(path.parent / specifier))
         )
         resolved_file = resolved if resolved is not None and resolved.is_file() else None
         return _make_id(str(resolved)), str(resolved), resolved_file, False
@@ -4223,6 +4219,10 @@ def _stamp_cpp_condition_provenance(nodes: list[dict], edges: list[dict]) -> Non
 def extract_cpp(path: Path) -> dict:
     """Extract functions, classes, and includes from a .cpp/.cc/.cxx/.hpp file.
 
+    Also handles Arduino sketches (#6134): a .ino file is parsed as plain C++,
+    since setup()/loop() and the rest of the sketch body are standard C++ once
+    the Arduino build step has prepended the implicit includes and prototypes.
+
     C++/CLI sources are normalized to standard C++ first (#2876); see
     :func:`_normalize_cpp_cli`.
 
@@ -4830,9 +4830,96 @@ def extract_csharp(path: Path) -> dict:
     return _extract_generic(path, _CSHARP_CONFIG, source_override=source_override)
 
 
+# tree-sitter-kotlin 1.1.0 (the bundled grammar) predates explicit backing
+# fields (Kotlin 2.2, KEEP-278): a property written as
+#     val state: StateFlow<S>
+#         field = MutableStateFlow(S())
+# collapses into an ERROR region that can swallow the rest of the file —
+# one real-world case lost lines 74-1324 of a 1482-line file to a single
+# `field =`, and with them every symbol after it. Blanking the `field`
+# keyword (spaces, so line/column positions survive) turns the declaration
+# into a plain initialized property, which the grammar does know; the
+# symbol, its type references and the initializer's calls are preserved.
+# Same contract as the Swift rewrite below (#3376): the rewrite is kept
+# only when the whole file then parses cleanly; a file that already parses,
+# or that still has errors afterwards, is left untouched. Only `field`
+# tokens on lines intersecting an ERROR region are blanked, so the `field`
+# assignments inside custom accessors — which the grammar parses fine —
+# are never touched.
+_KOTLIN_BACKING_FIELD_LINE = re.compile(rb"^([ \t]*)field([ \t]*=)")
+
+
+def _kotlin_error_line_spans(root) -> list[tuple[int, int]]:
+    """(first, last) 0-based line numbers covered by each ERROR node."""
+    spans: list[tuple[int, int]] = []
+
+    def walk(node) -> None:
+        if node.type == "ERROR":
+            spans.append((node.start_point[0], node.end_point[0]))
+            return
+        for child in node.children:
+            walk(child)
+
+    walk(root)
+    return spans
+
+
+def _normalize_kotlin_explicit_backing_fields(source: bytes):
+    """Return ``(source, tree)`` for extraction, or None if Kotlin is unavailable.
+
+    When the original parse has errors and blanking the explicit-backing-field
+    ``field`` keywords inside the ERROR regions makes the file parse cleanly,
+    the rewritten bytes and that clean tree are returned. Otherwise the
+    original source and its already-parsed tree are returned, so a clean file
+    is not parsed again.
+    """
+    parser, parser_error = _get_parser(
+        _KOTLIN_CONFIG.ts_module, _KOTLIN_CONFIG.ts_language_fn
+    )
+    if parser is None or parser_error is not None:
+        return None
+    original = parser.parse(source)
+    if not original.root_node.has_error:
+        return source, original
+    spans = _kotlin_error_line_spans(original.root_node)
+    if not spans:
+        return source, original
+    error_lines: set[int] = set()
+    for first, last in spans:
+        error_lines.update(range(first, last + 1))
+    lines = source.split(b"\n")
+    changed = False
+    for i, line in enumerate(lines):
+        if i not in error_lines:
+            continue
+        m = _KOTLIN_BACKING_FIELD_LINE.match(line)
+        if m:
+            lines[i] = m.group(1) + b"     " + line[len(m.group(1)) + 5:]
+            changed = True
+    if not changed:
+        return source, original
+    fixed = b"\n".join(lines)
+    fixed_tree = parser.parse(fixed)
+    if fixed_tree.root_node.has_error:
+        return source, original
+    return fixed, fixed_tree
+
+
 def extract_kotlin(path: Path) -> dict:
     """Extract classes, objects, functions, and imports from a .kt/.kts file."""
-    return _extract_generic(path, _KOTLIN_CONFIG)
+    try:
+        source = _read_source_bytes(path)
+    except OSError:
+        return _extract_generic(path, _KOTLIN_CONFIG)
+    # Same trailing-newline pad as `extract_swift`, so the reused tree
+    # matches the source we pass as `source_override`.
+    if source and not source.endswith(b"\n"):
+        source = source + b"\n"
+    prepared = _normalize_kotlin_explicit_backing_fields(source)
+    if prepared is None:
+        return _extract_generic(path, _KOTLIN_CONFIG, source_override=source)
+    source, tree = prepared
+    return _extract_generic(path, _KOTLIN_CONFIG, source_override=source, tree=tree)
 
 
 def extract_scala(path: Path) -> dict:
@@ -5233,6 +5320,7 @@ _LANG_FAMILY_BY_EXT: dict[str, str] = {
     ".c": "native", ".h": "native", ".cpp": "native", ".cc": "native",
     ".cxx": "native", ".hpp": "native", ".cu": "native", ".cuh": "native",
     ".metal": "native", ".m": "native", ".mm": "native", ".swift": "native",
+    ".ino": "native",
     # Single-language families
     ".py": "python",
     ".go": "go",
@@ -5255,6 +5343,11 @@ _LANG_FAMILY_BY_EXT: dict[str, str] = {
     ".sh": "shell", ".bash": "shell",
     ".ps1": "powershell", ".psm1": "powershell", ".psd1": "powershell",
 }
+
+
+def _is_yaml_source(source_file: object) -> bool:
+    """Whether a node comes from a YAML file, whose keys the YAML extractor emits."""
+    return bool(source_file) and effective_suffix(str(source_file)).lower() in (".yaml", ".yml")
 
 
 def _lang_family(source_file: object) -> str | None:
@@ -5727,6 +5820,11 @@ def _rewire_unique_stub_nodes(
         if node.get("_cpp_std"):
             continue  # the standard library's own type: never a project symbol (#5219)
         stubs.append(node)
+    # A stub whose id a definition already holds is that definition: an incremental
+    # run sees both when the definition sits in an unchanged file. Rewiring it by
+    # label would move the definition's own edges to a same-named neighbour.
+    defined_ids = {node.get("id") for node in nodes if node.get("source_file")}
+    stubs = [stub for stub in stubs if stub.get("id") not in defined_ids]
 
     # Language families referencing each stub, for the function-merge guard (#1781):
     # a cross-module `references` edge to a function used to dangle on a sourceless
@@ -5760,7 +5858,27 @@ def _rewire_unique_stub_nodes(
         stub_id = str(stub.get("id", ""))
         if not stub_id:
             continue
+        qualifier = stub.get("_cpp_qualifier")
+        if isinstance(qualifier, str) and qualifier:
+            # #5219: `Clock::duration` binds only to a definition whose qualified
+            # name ends with `Clock::duration`. A same-labelled node without that
+            # qualifier (a field `duration` of an unrelated struct) is not it, and
+            # no case-insensitive or function fallback applies.
+            qualified = [
+                c for c in real_by_label.get(_node_label_key(stub), [])
+                if isinstance(c.get("_cpp_qualified"), str)
+                and _cpp_qualified_matches(c["_cpp_qualified"], qualifier, str(stub.get("label", "")))
+            ]
+            target_id = qualified[0].get("id") if len(qualified) == 1 else None
+            if isinstance(target_id, str) and target_id and target_id != stub_id:
+                remap[stub_id] = target_id
+            continue
         candidates = in_stub_crate(stub, real_by_label.get(_node_label_key(stub), []))
+        if stub_families.get(stub_id):
+            # A YAML mapping key (`command:` in a docker-compose file) is data,
+            # not a definition code can name: a stub referenced from code never
+            # binds to one, so a Typer `@app.command()` no longer lands on it.
+            candidates = [c for c in candidates if not _is_yaml_source(c.get("source_file"))]
         if len(candidates) > 1 and all(
             _lang_family(c.get("source_file")) == "rust" for c in candidates
         ):
@@ -6258,6 +6376,37 @@ def _merge_csharp_partial_class_nodes(
                 rc["evidence_owner"] = remap[eo]
 
 
+def _drop_java_lang_annotation_stubs(all_nodes: list[dict], all_edges: list[dict]) -> None:
+    """Drop the attribute edges a Java file left on a `java.lang` marker stub (#5920).
+
+    `@Override`, `@Deprecated` and the other annotations `java.lang` declares
+    are seen by every Java file without an import. Unresolved, each is a
+    sourceless stub that every overriding method in the corpus points at.
+    Runs once type resolution is done, so only what is still a stub goes: a
+    project annotation of the same name, declared in the file or its package
+    or imported, resolved to its declaration and keeps the edge. A stub left
+    with no edge goes too.
+    """
+    names = _JAVA_ANNOTATION_NOISE | {f"java.lang.{n}" for n in _JAVA_ANNOTATION_NOISE}
+    stubs = {
+        n["id"] for n in all_nodes
+        if not n.get("source_file") and n.get("label") in names
+    }
+    if not stubs:
+        return
+    all_edges[:] = [
+        e for e in all_edges
+        if not (
+            e.get("target") in stubs
+            and e.get("relation") == "references"
+            and e.get("context") == "attribute"
+            and effective_suffix(str(e.get("source_file") or "")) == ".java"
+        )
+    ]
+    used = {e.get("source") for e in all_edges} | {e.get("target") for e in all_edges}
+    all_nodes[:] = [n for n in all_nodes if n.get("id") not in stubs or n["id"] in used]
+
+
 def _drop_shadowed_csharp_partial_bases(all_nodes: list[dict], all_edges: list[dict]) -> None:
     """Drop a merged partial type's placeholder base when a real base of the
     same name sits next to it.
@@ -6344,6 +6493,18 @@ def _drop_shadowed_csharp_partial_bases(all_nodes: list[dict], all_edges: list[d
 
 UNRESOLVED_CALLS_KEY = "unresolved_calls"
 _MAX_PARKED_CALLS_PER_NODE = 64
+
+
+def _fold_repeat_call_site(edge: dict, raw_call: dict, confidence: str, score: float) -> None:
+    """Keep a resolved repeat's provenance without adding another dependency."""
+    from .build import _fold_also_seen
+
+    _fold_also_seen(edge, {
+        "confidence": confidence,
+        "confidence_score": score,
+        "source_file": raw_call.get("source_file", ""),
+        "source_location": raw_call.get("source_location"),
+    })
 
 
 def _park_unresolved_member_call(
@@ -6776,8 +6937,25 @@ def _resolve_python_member_calls(
     # to the module in the importing file. Keyed by (importing file, target module)
     # so two files aliasing the same module differently each match their own.
     import_alias_by_filenode: dict[str, dict[str, str]] = {}
+    # Targets of a plain, unaliased, undotted `import pkg` in each file. Only that
+    # form binds a package's own name: `import pkg.sub` binds `pkg`, not `sub`,
+    # and `from pkg import x` / `from . import x` never bind the package.
+    plain_imported_by_filenode: dict[str, set[str]] = {}
+    # Targets of an unaliased dotted `import pkg.sub`, by the path it spells: the
+    # file then calls `pkg.sub.f()` with that whole path as the receiver (#6161).
+    dotted_imported_by_filenode: dict[str, dict[str, set[str]]] = {}
+    # Names a package __init__.py binds by re-export (`from .core import Engine`,
+    # `from .core import helper as assist`), to the defining symbols, so
+    # `pkg.Engine()` resolves although __init__.py does not contain Engine.
+    reexports_by_filenode: dict[str, dict[str, set[str]]] = {}
     external_plain_imports: dict[str, dict[str, list[str]]] = {}
     for e in all_edges:
+        reexport_names = e.get("_python_reexport_names")
+        if e.get("relation") == "imports" and isinstance(reexport_names, list):
+            src, target = e.get("source"), e.get("target")
+            if isinstance(src, str) and isinstance(target, str):
+                for name in reexport_names:
+                    reexports_by_filenode.setdefault(src, {}).setdefault(name, set()).add(target)
         if e.get("relation") in ("imports", "imports_from"):
             imported_by_filenode.setdefault(e.get("source"), set()).add(e.get("target"))
             alias = e.get("local_alias")
@@ -6787,6 +6965,11 @@ def _resolve_python_member_calls(
             src, target = e.get("source"), e.get("target")
             if not isinstance(src, str) or not isinstance(target, str):
                 continue
+            if not e.get("local_alias") and e.get("_python_plain_import_undotted") is True:
+                plain_imported_by_filenode.setdefault(src, set()).add(target)
+            dotted = e.get("_python_plain_import_dotted")
+            if isinstance(dotted, str) and dotted:
+                dotted_imported_by_filenode.setdefault(src, {}).setdefault(dotted, set()).add(target)
             if target in node_by_id or target in contains_children or target in file_of_node:
                 continue
             binding = e.get("local_alias") or target
@@ -6799,7 +6982,19 @@ def _resolve_python_member_calls(
             return ""
         sf = n.get("source_file") or ""
         stem = _source_file_stem(sf) if sf else ""
+        if stem == "__init__":
+            # A package is never bound under the name `__init__` (folded: `init`);
+            # see _package_key for the one import form that binds its name.
+            return ""
         return _key(stem or n.get("label", ""))
+
+    def _package_key(nid: str) -> str:
+        # `import pkg` binds `pkg` to pkg/__init__.py: the package's name is its
+        # directory's. Only consulted for a plain, unaliased, undotted import of `nid`.
+        sf = node_by_id.get(nid, {}).get("source_file") or ""
+        if not sf or _source_file_stem(sf) != "__init__":
+            return ""
+        return _key(Path(sf).parent.name)
 
     existing_pairs = {(e.get("source"), e.get("target")) for e in all_edges}
     # A dispatch-table value is only pre-empted by an edge that already says the
@@ -6809,6 +7004,10 @@ def _resolve_python_member_calls(
         (e.get("source"), e.get("target")) for e in all_edges
         if e.get("relation") in ("calls", "indirect_call")
     }
+    call_edges = {}
+    for edge in all_edges:
+        if edge.get("relation") in ("calls", "indirect_call"):
+            call_edges.setdefault((edge.get("source"), edge.get("target"), edge["relation"]), edge)
     # A method hangs off its class (`method` edge), not its file (`contains`), so
     # the typed-receiver arm finds a method caller's file through its class.
     method_class: dict[str, str] = {}
@@ -6865,7 +7064,50 @@ def _resolve_python_member_calls(
             parent = nid = up
         return None
 
+    def _typed_receiver_class(caller: str, receiver_type: str, exact_label: bool = False) -> "str | None":
+        # The one class named `receiver_type` that the caller's file defines,
+        # imports by name, or reaches through a module it imports (#2553); else None.
+        class_nids = class_def_nids.get(_key(receiver_type), [])
+        if exact_label:
+            class_nids = [nid for nid in class_nids
+                          if node_by_id[nid].get("label") == receiver_type]
+        caller_file = _file_node(caller)
+        if len(class_nids) != 1 or caller_file is None:
+            return None
+        cls = class_nids[0]
+        imported = imported_by_filenode.get(caller_file, set())
+        cls_file = _file_node(cls)
+        if cls_file == caller_file or cls in imported or (cls_file is not None and cls_file in imported):
+            return cls
+        return None
+
+    def _module_holds(module: str, cls: str) -> bool:
+        # Whether `from module import Cls` in a function can mean `cls`: the module
+        # is the class's own file or a package around it. A relative import never
+        # leaves the corpus, so only the dotted part is compared.
+        wanted = [part for part in module.split(".") if part]
+        path = re.split(r"[\\/]", str(node_by_id[cls].get("source_file", "")).rpartition(".")[0])
+        return any(path[i:i + len(wanted)] == wanted for i in range(len(path) - len(wanted) + 1))
+
     resolved_call_sites: dict[tuple[str, tuple[int, ...]], set[str]] = {}
+
+    def _module_member(module: str, callee: str) -> "str | None":
+        # The single definition `callee` names in an imported module, else None.
+        children = contains_children.get(module, {}).get(_key(callee), [])
+        if len(children) > 1:
+            # The key folds case and drops `_`, so `dataclass_schema()` and
+            # `class DataclassSchema` share it; Python names are exact. Among
+            # them, the one named exactly `callee` is the call's target.
+            children = contains_exact.get((module, callee), [])
+        reexported = reexports_by_filenode.get(module, {}).get(callee)
+        if reexported:
+            # Recorded only when __init__.py leaves exactly this name bound to the
+            # import (see _python_import_stays_bound). That beats its own
+            # definitions: one of the same name was rebound by the import, and any
+            # other matched only by the folded key (`pkg.engine()` is not the
+            # package's own `class Engine`).
+            children = sorted(t for t in reexported if t in node_by_id)
+        return children[0] if len(children) == 1 else None  # absent or ambiguous -> None
 
     def _emit_call(
         caller: str, target_nid: "str | None", rc: dict, inferred: bool = False
@@ -6884,6 +7126,9 @@ def _resolve_python_member_calls(
             # invoked, so the same INFERRED `indirect_call` the bare-name path emits,
             # and only to a real callable, never a class used as a value (#2137).
             if (caller, target_nid) in call_like_pairs:
+                previous = call_edges.get((caller, target_nid, "indirect_call"))
+                if previous is not None:
+                    _fold_repeat_call_site(previous, rc, "INFERRED", 0.85)
                 return
             if not node_by_id.get(target_nid, {}).get("_callable") or node_by_id.get(target_nid, {}).get("_callable_class"):
                 return
@@ -6900,6 +7145,7 @@ def _resolve_python_member_calls(
                 "source_location": rc.get("source_location"),
                 "weight": 1.0,
             })
+            call_edges[(caller, target_nid, "indirect_call")] = all_edges[-1]
             return
         if rc.get("_python_attr_read"):
             # An attribute read only runs a property getter, and only the one it
@@ -6914,6 +7160,10 @@ def _resolve_python_member_calls(
             site = (caller, tuple(rc["_python_call_site"]))
             resolved_call_sites.setdefault(site, set()).add(target_nid)
         if (caller, target_nid) in existing_pairs:
+            previous = call_edges.get((caller, target_nid, "calls"))
+            if previous is not None and not rc.get("_python_attr_read"):
+                _fold_repeat_call_site(previous, rc, "INFERRED" if inferred else "EXTRACTED",
+                                       0.85 if inferred else 1.0)
             return
         existing_pairs.add((caller, target_nid))
         if not rc.get("_python_attr_read"):
@@ -6937,6 +7187,8 @@ def _resolve_python_member_calls(
             "source_location": rc.get("source_location"),
             "weight": 1.0,
         })
+        if not rc.get("_python_attr_read"):
+            call_edges[(caller, target_nid, "calls")] = all_edges[-1]
 
     # A changed-files rebuild resolves only its own batch, so a base class that lives
     # in an unchanged file is still a name stub here, while a full build has already
@@ -7029,6 +7281,32 @@ def _resolve_python_member_calls(
                 method_nid = _method_of(class_nids[0], callee)
                 _emit_call(caller, method_nid, rc, inferred=True)
             continue
+        ctor_type = rc.get("_python_ctor_receiver")
+        if ctor_type and not receiver and callee and caller and not rc.get("indirect"):
+            # `Cls().m()` / `mod.Cls().m()`: the receiver is a fresh instance of the
+            # class its constructor names, typed and gated as the local bound by
+            # `obj = Cls()` is in the typed-receiver arm below.
+            cls = _typed_receiver_class(caller, ctor_type)
+            ctor_module = rc.get("_python_ctor_module")
+            if cls is not None and (not ctor_module or _module_holds(ctor_module, cls)):
+                _emit_call(caller, _method_of(cls, callee), rc, inferred=True)
+            continue
+        dotted = rc.get("_python_dotted_receiver")
+        if dotted and not receiver and callee and caller and not rc.get("indirect"):
+            # Dotted module arm (#6161): `pkg.sub.f()` after an unaliased
+            # `import pkg.sub` in the caller's file. The receiver spells the
+            # imported module's whole path, and the extractor found `pkg` bound
+            # by nothing but a module-level import; anything else fails closed.
+            caller_file = _file_node(caller)
+            mods = sorted(dotted_imported_by_filenode.get(caller_file or "", {}).get(dotted, ()))
+            mods = [t for t in mods
+                    if (t in contains_children or t in reexports_by_filenode) and t not in file_of_node]
+            # `import x.y as pkg` also binds `pkg`, to some other module.
+            root_aliased = _key(dotted.split(".", 1)[0]) in import_alias_by_filenode.get(
+                caller_file or "", {}).values()
+            if rc.get("_python_receiver_shadowed") is False and len(mods) == 1 and not root_aliased:
+                _emit_call(caller, _module_member(mods[0], callee), rc)
+            continue
         if not receiver or not callee or not caller:
             continue
         if rc.get("_python_receiver_factory"):
@@ -7075,17 +7353,9 @@ def _resolve_python_member_calls(
             # file, imported by name into it, or inside a module it imports;
             # otherwise emit nothing. The method must be the class's own. A typed
             # local is never an imported module, so the module arm is skipped.
-            class_nids = class_def_nids.get(_key(receiver_type), [])
-            if rc.get("_python_module_instance"):
-                class_nids = [nid for nid in class_nids
-                              if node_by_id[nid].get("label") == receiver_type]
-            caller_file = _file_node(caller)
-            if len(class_nids) == 1 and caller_file is not None:
-                cls = class_nids[0]
-                imported = imported_by_filenode.get(caller_file, set())
-                cls_file = _file_node(cls)
-                if cls_file == caller_file or cls in imported or (cls_file is not None and cls_file in imported):
-                    _emit_call(caller, _method_of(cls, callee), rc, inferred=True)
+            cls = _typed_receiver_class(caller, receiver_type, bool(rc.get("_python_module_instance")))
+            if cls is not None:
+                _emit_call(caller, _method_of(cls, callee), rc, inferred=True)
             continue
         if receiver[:1].isupper():
             # Class arm (#1446): a capitalized receiver is a class reference; an
@@ -7106,21 +7376,15 @@ def _resolve_python_member_calls(
             if caller_file is None and rc.get("indirect") and caller in imported_by_filenode and caller not in file_of_node:
                 caller_file = str(caller)  # a module-level dispatch table: the caller IS the file
             file_aliases = import_alias_by_filenode.get(caller_file, {})
+            plain_imports = plain_imported_by_filenode.get(caller_file or "", set())
             mods = [t for t in imported_by_filenode.get(caller_file, ())
-                    if t in contains_children
+                    if (t in contains_children or t in reexports_by_filenode)
                     and t not in file_of_node
-                    and (_module_stem_key(t) == rkey or file_aliases.get(t) == rkey)]
+                    and (_module_stem_key(t) == rkey or file_aliases.get(t) == rkey
+                         or (t in plain_imports and _package_key(t) == rkey))]
             if len(mods) != 1:  # not an imported module, or ambiguous -> bail
                 continue
-            children = contains_children[mods[0]].get(_key(callee), [])
-            if len(children) > 1:
-                # The key folds case and drops `_`, so `dataclass_schema()` and
-                # `class DataclassSchema` share it; Python names are exact. Among
-                # them, the one named exactly `callee` is the call's target.
-                children = contains_exact.get((mods[0], callee), [])
-            if len(children) != 1:  # absent or ambiguous callable -> bail
-                continue
-            _emit_call(caller, children[0], rc)
+            _emit_call(caller, _module_member(mods[0], callee), rc)
 
     # A local bound to a uniquely resolved method call may take the method's
     # scalar return annotation. Container/union/unknown return types do not name
@@ -7187,10 +7451,20 @@ def _resolve_typescript_member_calls(
         return re.sub(r"[^a-zA-Z0-9]+", "", str(label)).lower()
 
     type_table_by_file: dict[str, dict[str, str]] = {}
+    factory_by_file: dict[str, dict[str, tuple[str, str]]] = {}
+    static_returns: dict[tuple[str, str], str] = {}
     for result in per_file:
         tt = result.get("ts_type_table")
-        if tt and tt.get("path"):
+        if not tt:
+            continue
+        if tt.get("path"):
             type_table_by_file[tt["path"]] = tt.get("table", {})
+            factory = tt.get("factory")
+            if factory:
+                factory_by_file[tt["path"]] = {k: tuple(v) for k, v in factory.items()}
+        for key, ret in (tt.get("static_returns") or {}).items():
+            cls, _sep, method = str(key).partition("\x00")
+            static_returns.setdefault((cls, method), ret)
     # Class fields live on class nodes (`_ts_fields`). One id can carry several
     # nodes (`class UsecaseVisitor` and `const usecaseVisitor` fold together), so
     # gather the fields of every node with that id.
@@ -7199,9 +7473,21 @@ def _resolve_typescript_member_calls(
         for static, attr in ((False, "_ts_fields"), (True, "_ts_static_fields")):
             for fname, ftype in (n.get(attr) or {}).items():
                 ts_fields_by_id.setdefault((str(n.get("id")), static), {}).setdefault(fname, ftype)
-    has_legacy_receiver_evidence = bool(type_table_by_file or ts_fields_by_id)
+    has_legacy_receiver_evidence = bool(type_table_by_file or ts_fields_by_id or factory_by_file)
+
+    def _names_its_type(call: dict) -> bool:
+        # `Type.method()` names the receiver's type in source, so it needs no type
+        # table: a corpus with no annotation (plain JS) still resolves it.
+        receiver = call.get("receiver")
+        return (isinstance(receiver, str) and receiver[:1].isupper()
+                and _lang_family(call.get("source_file")) == "jsts")
+
     if not has_legacy_receiver_evidence and not any(
         call.get("_ts_property_receiver") or call.get("_ts_property_path")
+        or call.get("_ts_super")
+        or call.get("_ts_this")
+        or call.get("_ts_new_receiver")
+        or (call.get("is_member_call") and _names_its_type(call))
         for result in per_file for call in result.get("raw_calls", ())
     ):
         return
@@ -7241,6 +7527,30 @@ def _resolve_typescript_member_calls(
         if isinstance(src, str) and isinstance(tgt, str):
             class_of_method[tgt] = src
 
+    # Factory receivers (#2023): `const x = Ident.method()` named no local type
+    # during the per-file walk, so the walk instead recorded it into
+    # `ts_type_table.factory` (file-scoped) against `static_returns` (corpus-wide,
+    # keyed by (class name, method name)). Both sides must still name exactly one
+    # class — the same single-definition guard every table lookup below uses —
+    # before the binding is folded into the owning file's table, so `x.method()`
+    # resolves through the unchanged lookup that follows. Mirrors the Swift
+    # factory-receiver pass (#2561).
+    if factory_by_file:
+        for path, pending in factory_by_file.items():
+            table = dict(type_table_by_file.get(path, {}))
+            type_table_by_file[path] = table
+            for receiver, bind in pending.items():
+                try:
+                    factory_type, factory_method = bind
+                except (TypeError, ValueError):
+                    continue
+                if len(type_def_nids.get(_key(factory_type), [])) != 1:
+                    continue
+                ret_type = static_returns.get((factory_type, factory_method))
+                if not ret_type or len(type_def_nids.get(_key(ret_type), [])) != 1:
+                    continue
+                table.setdefault(receiver, ret_type)
+
     # Origin maps (#2553), built like the Python resolver's module arm: key on
     # stable NODE ids, not source_file strings (raw_calls keep their original
     # pre-relativization paths, so a string join would miss under an explicit
@@ -7259,10 +7569,15 @@ def _resolve_typescript_member_calls(
     # A property alias requires an exact type binding. Keep named symbol
     # imports distinct from the weaker module-import evidence used elsewhere.
     imported_by_filenode: dict[str, set[str]] = {}
+    module_imports_by_filenode: dict[str, set[str]] = {}
     symbol_imports_by_filenode: dict[str, set[str]] = {}
     for e in all_edges:
         if e.get("relation") in ("imports", "imports_from"):
             imported_by_filenode.setdefault(e.get("source"), set()).add(e.get("target"))
+        if e.get("relation") == "imports_from":
+            source, target = e.get("source"), e.get("target")
+            if isinstance(source, str) and isinstance(target, str):
+                module_imports_by_filenode.setdefault(source, set()).add(target)
         if e.get("relation") == "imports":
             source, target = e.get("source"), e.get("target")
             if isinstance(source, str) and isinstance(target, str):
@@ -7335,6 +7650,65 @@ def _resolve_typescript_member_calls(
                 return hit
         return None
 
+    def _lookup_method(type_nid: str, callee_name: str, *, allow_fuzzy: bool = True) -> tuple[str | None, bool]:
+        method_nid = method_exact.get((type_nid, callee_name))
+        if method_nid is not None:
+            return method_nid, True
+        if allow_fuzzy and (type_nid, _key(callee_name)) not in method_key_ambiguous:
+            return method_index.get((type_nid, _key(callee_name))), False
+        return None, False
+
+    def _resolve_super_method(owner_nid: str, callee_name: str) -> str | None:
+        seen = {owner_nid}
+        level = list(dict.fromkeys(b for b in bases.get(owner_nid, ()) if b not in seen))
+        while level:
+            seen.update(level)
+            hits: set[str] = set()
+            for base_nid in level:
+                method_nid, exact = _lookup_method(base_nid, callee_name)
+                if not method_nid:
+                    continue
+                method_node = node_by_id.get(method_nid, {})
+                if (not exact and str(method_node.get("label", "")).lstrip(".").startswith("#")
+                        and not callee_name.startswith("#")
+                        and not method_node.get("_ts_public_twin")):
+                    continue
+                hits.add(method_nid)
+            if hits:
+                return hits.pop() if len(hits) == 1 else None
+            level = list(dict.fromkeys(
+                nb for b in level for nb in bases.get(b, ()) if nb not in seen
+            ))
+        return None
+
+    def _resolve_inherited_method(owner_nid: str, callee_name: str, *, is_static: bool = False) -> str | None:
+        seen: set[str] = set()
+        level = [owner_nid]
+        while level:
+            seen.update(level)
+            hits: set[str] = set()
+            for cls_nid in level:
+                method_nid = method_exact.get((cls_nid, callee_name))
+                exact = method_nid is not None
+                if not exact and (cls_nid, _key(callee_name)) not in method_key_ambiguous:
+                    method_nid = method_index.get((cls_nid, _key(callee_name)))
+                if not method_nid:
+                    continue
+                method_node = node_by_id.get(method_nid, {})
+                if bool(method_node.get("_ts_static_method")) != is_static:
+                    continue
+                if (not exact and str(method_node.get("label", "")).lstrip(".").startswith("#")
+                        and not callee_name.startswith("#")
+                        and not method_node.get("_ts_public_twin")):
+                    continue
+                hits.add(method_nid)
+            if hits:
+                return hits.pop() if len(hits) == 1 else None
+            level = list(dict.fromkeys(
+                nb for c in level for nb in bases.get(c, ()) if nb not in seen
+            ))
+        return None
+
     all_raw_calls: list[dict] = []
     for result in per_file:
         all_raw_calls.extend(result.get("raw_calls", []))
@@ -7350,13 +7724,40 @@ def _resolve_typescript_member_calls(
         property_receiver = rc.get("_ts_property_receiver")
         if not (receiver or property_path or property_receiver) or not callee or not caller:
             continue
+        if rc.get("_ts_super") or rc.get("_ts_this"):
+            if _lang_family(rc.get("source_file")) != "jsts":
+                continue
+            owner_nid = class_of_method.get(caller)
+            if owner_nid is None:
+                continue
+            if rc.get("_ts_super"):
+                method_nid = _resolve_super_method(owner_nid, str(callee))
+            else:
+                method_nid = _resolve_inherited_method(
+                    owner_nid, str(callee), is_static=bool(rc.get("ts_static_this")),
+                )
+            if not method_nid or method_nid == caller or (caller, method_nid) in existing_pairs:
+                continue
+            existing_pairs.add((caller, method_nid))
+            all_edges.append({
+                "source": caller,
+                "target": method_nid,
+                "relation": "calls",
+                "context": "call",
+                "confidence": "EXTRACTED",
+                "confidence_score": 1.0,
+                "source_file": rc.get("source_file", ""),
+                "source_location": rc.get("source_location"),
+                "weight": 1.0,
+            })
+            continue
         property_file = None
         if property_path is not None:
             hit = property_path_receiver(property_path, caller)
             if hit is None:
                 continue
             property_receiver, property_file = hit
-        if property_receiver is None and not has_legacy_receiver_evidence:
+        if property_receiver is None and not has_legacy_receiver_evidence and not _names_its_type(rc):
             continue
         declaring_nid: str | None = None
         if property_receiver is not None:
@@ -7364,7 +7765,14 @@ def _resolve_typescript_member_calls(
             type_qualified = False
         elif not receiver:
             continue
+        elif rc.get("_ts_new_receiver"):
+            if rc.get("_js_type_receiver_shadowed") or rc.get("_ts_new_namespace_shadowed"):
+                continue  # a parameter, local, or external import shadows the ctor/namespace
+            type_name = receiver
+            type_qualified = False
         elif receiver[:1].isupper():
+            if rc.get("_js_type_receiver_shadowed"):
+                continue  # a parameter or local of that name, not the class
             type_name = receiver
             type_qualified = True  # the receiver names the type in source
         else:
@@ -7395,6 +7803,7 @@ def _resolve_typescript_member_calls(
             # default imports, and node_modules is unscanned, so those are npm names.
             # The caller's family stands in for the `lang` tag TS raw_calls do not carry.
             if (property_receiver is None and not type_qualified
+                    and not (rc.get("_ts_new_receiver") and type_name[:1].isupper())
                     and _lang_family(rc.get("source_file")) == "jsts"):
                 _park_unresolved_member_call(
                     node_by_id.get(caller), callee, type_name, "typescript", rc,
@@ -7412,9 +7821,15 @@ def _resolve_typescript_member_calls(
         # `class Child extends Base` need not import what `Base` holds.
         caller_file = file_of_node.get(declaring_nid or caller)
         imported = imported_by_filenode.get(caller_file, set())
+        mod_imported = module_imports_by_filenode.get(caller_file, set())
 
         def _visible(nid: str) -> bool:
             type_file = file_of_node.get(nid)
+            if rc.get("_ts_new_namespace"):
+                return (
+                    (caller_file is not None and caller_file == type_file)
+                    or (type_file is not None and type_file in mod_imported)
+                )
             return (
                 (caller_file is not None and caller_file == type_file)
                 or nid in imported
@@ -7512,7 +7927,7 @@ def _attach_cpp_out_of_line_methods(
         label = str(node.get("label", ""))
         sf = str(node.get("source_file", ""))
         if (node["id"] in already_owned or not label.endswith("()") or "::" not in label
-                or Path(sf).suffix.lower() not in {".cpp", ".cc", ".cxx", ".h", ".hpp", ".hh", ".hxx", ".cu"}):
+                or Path(sf).suffix.lower() not in {".cpp", ".cc", ".cxx", ".h", ".hpp", ".hh", ".hxx", ".cu", ".ino"}):
             continue
         qualified = node.get("_cpp_qualified")
         if not isinstance(qualified, str) or "::" not in qualified:
@@ -7585,12 +8000,28 @@ def _resolve_cpp_member_calls(
     # excluding non-contained nodes keeps them from making a real type ambiguous.
     contained = {e.get("target") for e in all_edges if e.get("relation") == "contains"}
 
+    qualified_callable_nids: dict[str, list[str]] = {}
     type_def_nids: dict[str, list[str]] = {}
     node_by_id: dict[str, dict] = {}
     for n in all_nodes:
         node_by_id[n.get("id")] = n
         if n.get("source_file") and n.get("id") in contained and _is_type_like_definition(n):
             type_def_nids.setdefault(_key(n.get("label", "")), []).append(n["id"])
+        qname = n.get("_cpp_qualified")
+        if isinstance(qname, str) and "::" in qname and n.get("_callable") and n.get("id") in contained:
+            qualified_callable_nids.setdefault(qname, []).append(n["id"])
+
+    def _resolve_cpp_namespace_callee(receiver: str, callee: str, call_scope: str) -> str | None:
+        if receiver.startswith("::"):
+            cands = qualified_callable_nids.get(f"{receiver.lstrip(':')}::{callee}", [])
+            return cands[0] if len(cands) == 1 else None
+        scope_parts = [p for p in call_scope.split("::") if p]
+        for depth in range(len(scope_parts), -1, -1):
+            prefix = "::".join([*scope_parts[:depth], receiver])
+            cands = qualified_callable_nids.get(f"{prefix}::{callee}", [])
+            if cands:
+                return cands[0] if len(cands) == 1 else None
+        return None
 
     # (type_node_id, method_key) -> method_node_id, and caller -> enclosing type
     # (the owning class) for `this->` calls. A C++ class owns its members via
@@ -7725,6 +8156,7 @@ def _resolve_cpp_member_calls(
             continue
         # Determine the receiver's type and the resulting confidence.
         qualified_fallback_label: str | None = None
+        ns_target: str | None = None
         if "cpp_receiver_chain" in rc:
             type_nid = resolve_chain(rc)
             if type_nid is None:
@@ -7756,11 +8188,19 @@ def _resolve_cpp_member_calls(
                     receiver, rc.get("cpp_call_scope", ""), src_file,
                     rc.get("cpp_call_byte", 0),
                 )
-                if receiver[:1].isupper() and not alias and not type_def_nids.get(_key(receiver)):
-                    _park_unresolved_member_call(node_by_id.get(caller), callee, receiver, "cpp", rc)
-                continue
-            qualified_fallback_label = f"{receiver}::{callee}()"
-            type_qualified = True
+                if not alias:
+                    ns_target = _resolve_cpp_namespace_callee(
+                        receiver, callee, rc.get("cpp_call_scope", ""),
+                    )
+                if ns_target is not None:
+                    type_qualified = True
+                else:
+                    if receiver[:1].isupper() and not alias and not type_def_nids.get(_key(receiver)):
+                        _park_unresolved_member_call(node_by_id.get(caller), callee, receiver, "cpp", rc)
+                    continue
+            else:
+                qualified_fallback_label = f"{receiver}::{callee}()"
+                type_qualified = True
         elif receiver == "this":
             # this->bar(): receiver is the caller's own enclosing class.
             type_nid = enclosing_type.get(caller)
@@ -7814,27 +8254,31 @@ def _resolve_cpp_member_calls(
                 continue
             type_nid = type_defs[0]
             type_qualified = False
-        if "cpp_receiver_chain" in rc or rc.get("cpp_scoped_call"):
-            methods = exact_methods.get((type_nid, callee), set())
-            method_nid = next(iter(methods)) if len(methods) == 1 else None
+        if ns_target is not None:
+            target = ns_target
+            relation = "calls"
         else:
-            # The folded key joins `bar` / `_bar` / `bar_` / `Bar`, which are
-            # separate member nodes of one class: the exact spelling wins when
-            # the type has exactly one member so named.
-            methods = exact_methods.get((type_nid, callee), set())
-            method_nid = (next(iter(methods)) if len(methods) == 1
-                          else method_index.get((type_nid, _key(callee))))
-        if method_nid is None:
-            inherited_owner = type_lookup.member_owner(type_nid, callee, "method")
-            if isinstance(inherited_owner, str) and inherited_owner != type_nid:
-                methods = exact_methods.get((inherited_owner, callee), set())
+            if "cpp_receiver_chain" in rc or rc.get("cpp_scoped_call"):
+                methods = exact_methods.get((type_nid, callee), set())
                 method_nid = next(iter(methods)) if len(methods) == 1 else None
-        if method_nid is None and qualified_fallback_label is not None:
-            candidates = qualified_method_nids.get(qualified_fallback_label, [])
-            if len(candidates) == 1:
-                method_nid = candidates[0]
-        target = method_nid or type_nid
-        relation = "calls" if method_nid else "references"
+            else:
+                # The folded key joins `bar` / `_bar` / `bar_` / `Bar`, which are
+                # separate member nodes of one class: the exact spelling wins when
+                # the type has exactly one member so named.
+                methods = exact_methods.get((type_nid, callee), set())
+                method_nid = (next(iter(methods)) if len(methods) == 1
+                              else method_index.get((type_nid, _key(callee))))
+            if method_nid is None:
+                inherited_owner = type_lookup.member_owner(type_nid, callee, "method")
+                if isinstance(inherited_owner, str) and inherited_owner != type_nid:
+                    methods = exact_methods.get((inherited_owner, callee), set())
+                    method_nid = next(iter(methods)) if len(methods) == 1 else None
+            if method_nid is None and qualified_fallback_label is not None:
+                candidates = qualified_method_nids.get(qualified_fallback_label, [])
+                if len(candidates) == 1:
+                    method_nid = candidates[0]
+            target = method_nid or type_nid
+            relation = "calls" if method_nid else "references"
         if target == caller or (caller, target) in existing_pairs:
             continue
         existing_pairs.add((caller, target))
@@ -7922,8 +8366,9 @@ def _csharp_collapse_overloads(candidates: list[str], argc: object, index: dict)
     Overloads of a name on one type are separate nodes, so a bare-name lookup
     sees them as rival definitions and, all in one file, no tie-breaker can
     choose. The call's argument count picks the overload when exactly one fits;
-    otherwise the first declared one stands for the name, as it did when the
-    overloads were a single node. ``index`` is ``_csharp_overload_index``.
+    otherwise the first declared one that fits it stands for the name (the
+    first declared at all when none fits, as when the overloads were a single
+    node, #5920). ``index`` is ``_csharp_overload_index``.
     """
     owner = index["owner"]
     groups: dict[tuple, list[str]] = {}
@@ -7936,9 +8381,10 @@ def _csharp_collapse_overloads(candidates: list[str], argc: object, index: dict)
         if len(members) == 1:
             keep.add(members[0])
             continue
-        picked = _csharp_pick_overload(
-            [index["node"][m] for m in members], argc if isinstance(argc, int) else None
-        )
+        overloads = [index["node"][m] for m in members]
+        call_argc = argc if isinstance(argc, int) else None
+        picked = (_csharp_pick_overload(overloads, call_argc)
+                  or _first_fitting_overload(overloads, call_argc))
         keep.add(picked["id"] if picked is not None else members[0])
     return [c for c in candidates if c in keep]
 
@@ -8616,10 +9062,16 @@ def _resolve_csharp_extension_calls(
                 chain = chain[:1]
             if not recv_name and chain:
                 if len(chain) > 1:
-                    # `x.F.M()` needs F's declared type, not x's: fail closed
-                    # rather than bind the extension to the root's type.
-                    continue
-                recv_name = chain[0]
+                    if rc.get("receiver_path") != chain:
+                        # `x.F.M()` needs F's declared type, not x's: fail closed
+                        # rather than bind the extension to the root's type.
+                        continue
+                    # `T.P.Ext()` (#5376 records `[T, P]` as both chain and
+                    # path): T names a type, not a value, so there is no root
+                    # type to bind wrongly. Treat the receiver as untyped, like
+                    # the qualified `Ns.T.P.Ext()` and like before #5376.
+                else:
+                    recv_name = chain[0]
             if not recv_name and receiver == "this":
                 owner = method_owner.get(caller)
                 owner_node = node_by_id.get(owner) if owner else None
@@ -8856,15 +9308,108 @@ def _resolve_php_member_calls(
         for base in bases:
             subclasses.setdefault(base, []).append(sub)
 
-    type_table_by_file: dict[str, dict[str, str]] = {}
+    # A raw call cached before receivers were typed per call has no
+    # `php_receiver_type`; its file's cached result still carries the flat
+    # per-file table that typed it then, so it resolves as it did before.
+    legacy_type_tables: dict[str, dict[str, str]] = {}
     scopes_by_file: dict[str, dict[str, dict]] = {}
+    php_class_facts: list[tuple[str, list[dict], list]] = []
+    file_foreign_writes: dict[str, set[str]] = {}
+    foreign_writes: set[str] = set()  # properties some file writes through another object
     for result in per_file:
         tt = result.get("php_type_table")
         if tt and tt.get("path"):
-            type_table_by_file[str(tt["path"])] = tt.get("table", {})
+            legacy_type_tables[str(tt["path"])] = tt.get("table", {})
         sc = result.get("php_scopes")
         if sc and sc.get("path"):
             scopes_by_file[str(sc["path"])] = sc.get("functions", {})
+            php_class_facts.append((str(sc["path"]), result.get("nodes") or [], sc.get("classes", [])))
+            file_foreign_writes[str(sc["path"])] = set(sc.get("foreign_writes", []))
+            foreign_writes |= file_foreign_writes[str(sc["path"])]
+
+    # A closure's node hangs off the file, not the class, so `enclosing_type`
+    # does not know it. Its `self::`/`static::`/`parent::` and `$this` are the
+    # class of the method it is declared in (#6080), found here through the
+    # labels and lines the extractor recorded for both nodes.
+    node_by_ref: dict[tuple[str, str, str], str | None] = {}
+    for node in all_nodes:
+        ref = (str(node.get("source_file", "")), str(node.get("label", "")),
+               str(node.get("source_location", "")))
+        node_by_ref[ref] = None if ref in node_by_ref else node.get("id")
+    def node_id(path: str, file_nodes: list[dict], ref: list) -> str | None:
+        # The node at the recorded position in this file's node list (ids
+        # may since have been salted in place), if it still has that label
+        # and line; otherwise the only node with them, if there is one.
+        label, location = str(ref[0]), str(ref[1])
+        index = ref[2] if len(ref) > 2 else None
+        if isinstance(index, int) and 0 <= index < len(file_nodes):
+            node = file_nodes[index]
+            if (str(node.get("label", "")) == label
+                    and str(node.get("source_location", "")) == location):
+                return node.get("id")
+        return node_by_ref.get((path, label, location))
+
+    # What each class declares about its properties (see _php_receiver_types_at_calls).
+    class_props: dict[str, dict] = {}
+    for path, file_nodes, classes in php_class_facts:
+        for ref, facts in classes:
+            class_nid = node_id(path, file_nodes, ref)
+            if class_nid:
+                class_props.setdefault(class_nid, facts)
+
+    def private_foreign_writes(type_nid: str) -> set[str]:
+        # Only the class's own file can write its private property.
+        return file_foreign_writes.get(str(node_by_id.get(type_nid, {}).get("source_file", "")), set())
+
+    closure_scopes: dict[str, list[dict]] = {}
+    for result in per_file:
+        scopes = result.get("php_closure_scopes") or {}
+        path = str(scopes.get("path", ""))
+        file_nodes = result.get("nodes") or []
+        for scope in scopes.get("closures", []):
+            own, parent = (node_id(path, file_nodes, scope[k]) for k in ("closure", "parent"))
+            if own and parent:
+                closure_scopes.setdefault(own, []).append({**scope, "parent": parent})
+
+    def scope_at(caller: str, line: int | None) -> dict | None:
+        # Route closures with one label share a node, also with one at file
+        # level that has no record: the closure whose lines hold the call is the
+        # context. None (the call is in the file-level one), or several that
+        # disagree (one line holds both, or no line is known), and nothing is.
+        records = closure_scopes[caller]
+        if line is not None:
+            records = [r for r in records
+                       if not r.get("lines") or r["lines"][0] <= line <= r["lines"][1]]
+        if not records:
+            return None
+        keys = ("parent", "no_this", "in_trait", "rebound")
+        first = records[0]
+        if any(tuple(r.get(k) for k in keys) != tuple(first.get(k) for k in keys) for r in records[1:]):
+            return None
+        return first
+
+    def class_of(caller: str, receiver: str, line: int | None = None) -> str | None:
+        # Up through nested closures to the method. `self::`/`parent::` keep the
+        # class unless a closure's scope is rebound; `static::` and `$this` follow
+        # the bound object, so any rebinding loses them. A closure that is, or
+        # sits in, something `static` has no `$this`. In a trait every one of
+        # them names the class that uses the trait, which may override the
+        # trait's method, so a closure there resolves nothing.
+        seen: set[str] = set()
+        while caller in closure_scopes and caller not in seen:
+            seen.add(caller)
+            scope = scope_at(caller, line)
+            if scope is None:
+                return None
+            if scope.get("in_trait"):
+                return None
+            rebound = scope.get("rebound")
+            if rebound == "scope" or (rebound and receiver in ("static", "this")):
+                return None
+            if receiver == "this" and scope.get("no_this"):
+                return None
+            caller = scope["parent"]
+        return enclosing_type.get(caller)
 
     def provided_by(type_nid: str, name: str) -> set[str]:
         # PHP precedence: the class's own method, then its traits' (nearest
@@ -8934,7 +9479,14 @@ def _resolve_php_member_calls(
         defs = type_def_nids.get(class_key(name), [])
         return defs[0] if len(defs) == 1 else None
 
-    unbound = object()  # a local with no binding in its function: fall back to the file table
+    def receiver_type_name(raw_call: dict) -> str | None:
+        # The class the engine typed the receiver with from the call's own scope.
+        if "php_receiver_type" in raw_call:
+            return raw_call["php_receiver_type"] or None
+        return legacy_type_tables.get(
+            str(raw_call.get("source_file", "")), {}).get(str(raw_call.get("receiver") or ""))
+
+    unbound = object()  # a local with no binding in its function: fall back to its scope's type
 
     def origin_type(origin, caller: str, source_file: str, at_byte: int, depth: int = 0):
         """The class node an origin evaluates to, None when a step is unknown, or
@@ -8955,14 +9507,7 @@ def _resolve_php_member_calls(
                 return bases[0] if len(bases) == 1 else None
             return unique_type(origin[1], caller)
         if kind == "prop":
-            declared = type_table_by_file.get(source_file, {}).get(origin[1])
-            if declared:
-                return unique_type(declared, caller)
-            # Untyped: what the class (or the nearest base) stores in it.
-            for type_nid in lineage(enclosing_type.get(caller)):
-                if (type_nid, origin[1]) in prop_types:
-                    return prop_types[(type_nid, origin[1])]
-            return None
+            return property_type(enclosing_type.get(caller), origin[1])
         if kind == "var":
             caller_line = str(node_by_id.get(caller, {}).get("source_location", "")).lstrip("L")
             scope = scopes_by_file.get(source_file, {}).get(caller_line, {})
@@ -9046,6 +9591,52 @@ def _resolve_php_member_calls(
             order.extend(level)
         return order
 
+    def descendants(type_nid: str) -> list[str]:
+        if type_nid not in descendants_memo:
+            found, level = {type_nid: None}, [type_nid]
+            while level:
+                level = [s for nid in level for s in subclasses.get(nid, []) if s not in found]
+                found.update(dict.fromkeys(level))
+            descendants_memo[type_nid] = [nid for nid in found if nid != type_nid]
+        return descendants_memo[type_nid]
+
+    def property_type(type_nid: str | None, prop: str) -> str | None:
+        """The class of `$this->PROP` in TYPE_NID: the nearest declaration up the chain,
+        else what the classes that share the property store in it. A parent and a
+        subclass write the same property unless it is private, so every one of them
+        counts; a write this cannot follow, in any of them or through another object
+        (`$o->PROP = ...`), leaves it untyped."""
+        name = prop.split("[", 1)[0]  # a slot, `p['k']`, is written like its property
+
+        def private_in(nid: str) -> bool:
+            return name in class_props.get(nid, {}).get("private", ())
+
+        # A private property of a base is not this class's property.
+        bases = [nid for nid in lineage(type_nid) if nid == type_nid or not private_in(nid)]
+        for nid in bases:
+            declared = class_props.get(nid, {}).get("declared", {}).get(prop)
+            if declared:
+                return unique_type(declared, nid)
+        if type_nid is None:
+            return None
+        if (type_nid, prop) in property_memo:
+            return property_memo[(type_nid, prop)]
+        if private_in(type_nid):
+            owners = [type_nid]
+            unsafe = name in private_foreign_writes(type_nid)
+        else:
+            owners = bases + [nid for nid in descendants(type_nid) if not private_in(nid)]
+            unsafe = name in foreign_writes
+        for nid in owners:
+            facts = class_props.get(nid, {})
+            unsafe = unsafe or facts.get("closed", False) or name in facts.get("unsafe", ())
+        types: set = set()
+        if not unsafe:
+            for nid in owners:
+                types |= prop_stores.get((nid, prop), set())
+        property_memo[(type_nid, prop)] = common_ancestor(types)
+        return property_memo[(type_nid, prop)]
+
     def common_ancestor(types: set) -> str | None:
         # One class is that class; several meet at their nearest shared base, or nothing.
         if not types:
@@ -9086,7 +9677,9 @@ def _resolve_php_member_calls(
     # Untyped properties and parameters, typed from what is stored in them and what
     # each `new` site or method call hands them. A property handed on (`new Notes($this->f)`)
     # needs another round, so this runs until nothing changes.
-    prop_types: dict[tuple[str, str], str] = {}
+    prop_stores: dict[tuple[str, str], set] = {}
+    property_memo: dict[tuple[str, str], str | None] = {}
+    descendants_memo: dict[str, list[str]] = {}
     param_slots: dict[tuple[str, int], set] = {}
     return_memo: dict[str, str | None] = {}
     php_functions: list[tuple[str, str, dict]] = []
@@ -9134,10 +9727,10 @@ def _resolve_php_member_calls(
                     typed = origin_type(value, nid, path, end_byte - 1) if value else None
                     if isinstance(typed, str):
                         stored.setdefault((owner, prop), set()).add(typed)
-        typed_props = {k: t for k, v in stored.items() if (t := common_ancestor(v))}
-        if typed_props == prop_types and not slots_changed:
+        if stored == prop_stores and not slots_changed:
             break
-        prop_types = typed_props
+        prop_stores = stored
+        property_memo.clear()
     return_memo.clear()
     for nid, path, _scope in php_functions:
         if _is_test_path(path):
@@ -9208,10 +9801,9 @@ def _resolve_php_member_calls(
             # `@return`), the local's nearest earlier assignment, an `@param`/`@var`.
             # INFERRED, like the table rung; a step that names no one class binds nothing.
             # An untyped property is typed from what its class stores in it. `$this->m()`
-            # and a `$this->p->m()` the file table types keep the ladder below, which
+            # and a `$this->p->m()` its own file types keep the ladder below, which
             # also parks a call whose declared class no PHP file defines.
-            untabled_prop = (origin and origin[0] == "prop" and origin[1] not in
-                             type_table_by_file.get(str(raw_call.get("source_file", "")), {}))
+            untyped_prop = origin and origin[0] == "prop" and not receiver_type_name(raw_call)
             if origin and origin[0] == "var" and not raw_call.get("php_scoped"):
                 # A receiver the code shows two or more related classes for (the arms of
                 # an `if`, the callers of an untyped parameter) calls the method on each.
@@ -9222,12 +9814,12 @@ def _resolve_php_member_calls(
                         emit(raw_call, caller, type_nid, key(callee), "INFERRED", virtual=True)
                     continue
             # `self::$p->m()` names no receiver the table could key, only its origin.
-            if (origin and (origin[0] not in ("this", "prop") or untabled_prop or not receiver)
+            if (origin and (origin[0] not in ("this", "prop") or untyped_prop or not receiver)
                     and not raw_call.get("php_scoped")):
                 typed_nid = origin_type(origin, caller, str(raw_call.get("source_file", "")),
                                         int(raw_call.get("php_call_byte") or 0))
-                # A chain with an unknown step falls back to the file table below, as
-                # before this rung existed: it never loses an edge the table found.
+                # A chain with an unknown step falls back to the type the call's own
+                # scope gives, as before this rung existed: it never loses that edge.
                 if typed_nid is None or typed_nid is unbound:
                     typed_nid = unbound
                     if not receiver:
@@ -9241,29 +9833,37 @@ def _resolve_php_member_calls(
             # class at run time; `self::`, `parent::` and a named class do not.
             virtual = False
             receiver_lower = receiver.lower()
-            if receiver_lower in ("self", "static"):
-                type_nid = enclosing_type.get(caller)
+            scoped = raw_call.get("php_scoped")
+            location = str(raw_call.get("source_location") or "")
+            line = int(location[1:]) if location[:1] == "L" and location[1:].isdigit() else None
+            # `self::`/`static::`/`parent::` are keywords only as a `::` scope: a
+            # `$parent->m()` or `$this->parent->m()` receiver is a variable or
+            # property like any other, typed below. class_of() is closure-aware,
+            # so these resolve even inside a closure.
+            if scoped and receiver_lower in ("self", "static"):
+                type_nid = class_of(caller, receiver_lower, line)
                 virtual = receiver_lower == "static"
                 if not type_nid:
                     continue
-            elif receiver_lower == "parent":
-                bases = inherits_bases.get(enclosing_type.get(caller), [])
+            elif scoped and receiver_lower == "parent":
+                bases = inherits_bases.get(class_of(caller, "parent", line) or "", [])
                 if len(bases) != 1:
                     continue
                 type_nid = bases[0]
-            elif receiver_lower == "this" and not raw_call.get("php_scoped"):
+            elif (receiver_lower == "this" and not scoped
+                  and raw_call.get("php_this", receiver == "this")):
                 # `$this->m()`: the enclosing class, exact like `self::`.
-                type_nid = enclosing_type.get(caller)
+                type_nid = class_of(caller, "this", line)
                 virtual = True
                 if not type_nid:
                     continue
             elif not raw_call.get("php_scoped") and not receiver.startswith("$"):
-                # Instance receiver (`$g->m()`, `$this->prop->m()`): the type comes
-                # from the annotation table, never the call site, so this rung is
-                # INFERRED. An untyped, union or longer-chain receiver is absent from
-                # the table and stays unresolved rather than guessing a class name.
-                typed = type_table_by_file.get(
-                    str(raw_call.get("source_file", "")), {}).get(receiver)
+                # Instance receiver (`$g->m()`, `$this->prop->m()`): the engine
+                # typed it from declarations in the call's own scope
+                # (_php_receiver_types_at_calls), never the call site, so this rung
+                # is INFERRED. An untyped, union or longer-chain receiver has no
+                # type ("") and stays unresolved rather than guessing a class name.
+                typed = receiver_type_name(raw_call)
                 if typed is None:
                     continue
                 inferred = virtual = True
@@ -9319,6 +9919,10 @@ def _resolve_java_member_calls(
     inherited from a superclass, types the next step. A local, parameter, or
     field that shadows the class name is not that class. An instance field
     accessed as `Type.field` is not.
+
+    A method reference (`svc::run`) is typed the same way and links as an
+    INFERRED ``indirect_call``. It has no argument list, so an overloaded name
+    binds nothing.
     """
     def key(label: str) -> str:
         return str(label).strip().removeprefix(".").removesuffix("()")
@@ -9347,12 +9951,18 @@ def _resolve_java_member_calls(
             continue
         enclosing_type.setdefault(method, owner)
         method_index.setdefault((owner, key(method_node.get("label", ""))), set()).add(method)
+    # A field initializer or an initializer block is credited to its class, so
+    # the class itself is the caller and encloses its own calls.
+    for type_nids in type_def_nids.values():
+        for type_nid in type_nids:
+            enclosing_type.setdefault(type_nid, type_nid)
 
     def _one(hits: set[str] | list[str], argc: object) -> str | None:
         """The single method ``hits`` name, else None. Several overloads of one
-        class are one method when the call's argument count fits exactly one
-        (#5251); two that both fit, or overloads in different classes, stay
-        ambiguous, as the same-name rule has always treated them."""
+        class are one method: the one the call's argument count fits when
+        exactly one does (#5251), else the first declared (below). Overloads in
+        different classes stay ambiguous, as the same-name rule has always
+        treated them."""
         if len(hits) == 1:
             return next(iter(hits))
         owners = {enclosing_type.get(h) for h in hits}
@@ -9374,7 +9984,9 @@ def _resolve_java_member_calls(
         # Several fit (`run(String)` / `run(int)`) or none does: the first
         # declared overload stands for the name, as it did when overloads were
         # one node, and as the same-file walk and the bare-name fallback pick.
-        return min(hits, key=lambda h: (_line(h), h))
+        # Never one whose arity cannot take the call when another can: a
+        # 2-argument call does not mean `build(A)` (#5920).
+        return min(fits or hits, key=lambda h: (_line(h), h))
 
     existing_pairs = {(edge.get("source"), edge.get("target")) for edge in all_edges}
     # Inherited fields (#3151): a field declared on a superclass - possibly in
@@ -9384,11 +9996,17 @@ def _resolve_java_member_calls(
     # (never node id, see #3150); bind each to its class node, ambiguity skips.
     inherits_bases: dict[str, list[str]] = {}
     supertypes: dict[str, list[str]] = {}
+    enum_constants: dict[tuple[str, str], str] = {}
     for edge in all_edges:
         if edge.get("relation") == "inherits":
             inherits_bases.setdefault(edge["source"], []).append(edge["target"])
         if edge.get("relation") in ("inherits", "implements"):
             supertypes.setdefault(edge["source"], []).append(edge["target"])
+        if edge.get("relation") == "case_of":
+            src, tgt = edge.get("source"), edge.get("target")
+            tgt_node = node_by_id.get(tgt)
+            if src and tgt and tgt_node is not None and tgt_node.get("label"):
+                enum_constants[(src, str(tgt_node["label"]))] = tgt
     class_fields = _bind_member_field_tables(per_file, all_nodes, lang="java")
     static_fields = _bind_member_field_tables(per_file, all_nodes, lang="java_static")
     qualified_types: dict[str, list[str]] = {}
@@ -9459,11 +10077,15 @@ def _resolve_java_member_calls(
 
     def _emit(caller: str, method_nid: str, raw_call: dict, exact: bool) -> None:
         existing_pairs.add((caller, method_nid))
+        # `svc::run` hands the method over to be called later, as an
+        # `indirect_call` does in the other languages (#1566).
+        indirect = bool(raw_call.get("indirect"))
+        exact = exact and not indirect
         all_edges.append({
             "source": caller,
             "target": method_nid,
-            "relation": "calls",
-            "context": "call",
+            "relation": "indirect_call" if indirect else "calls",
+            "context": raw_call.get("context", "argument") if indirect else "call",
             "confidence": "EXTRACTED" if exact else "INFERRED",
             "confidence_score": 1.0 if exact else 0.85,
             "source_file": raw_call.get("source_file", ""),
@@ -9607,11 +10229,16 @@ def _resolve_java_member_calls(
             declared = (
                 _inherited_field_type(owner, chain[1], tables=static_fields) if owner else None
             )
-            return _type_named(*declared) if declared else None
+            if declared:
+                return _type_named(*declared)
+            if owner and (owner, chain[1]) in enum_constants:
+                return owner
+            return None
         return None
 
     for result in per_file:
-        for raw_call in result.get("raw_calls", []):
+        # One edge survives per pair, so direct calls go before method references.
+        for raw_call in sorted(result.get("raw_calls", []), key=lambda c: bool(c.get("indirect"))):
             if raw_call.get("lang") != "java":
                 continue
             receiver = raw_call.get("receiver")
@@ -9627,22 +10254,17 @@ def _resolve_java_member_calls(
                     _emit(caller, method_nid, raw_call, True)
                 continue
             chain = raw_call.get("java_receiver_chain")
-            if chain and not receiver and callee and caller:
-                type_nid = _chain_type(chain, caller)
+            qualified_type = raw_call.get("java_qualified_type")
+            if (chain or qualified_type) and not receiver and callee and caller:
+                type_nid = _chain_type(chain, caller) if chain else None
+                if not type_nid and qualified_type and not _inherited_field_type(
+                    enclosing_type.get(caller), qualified_type.split(".", 1)[0], supertypes,
+                ):
+                    # `demo.Svc::stat`: no such field, so a package or outer type.
+                    type_nid = _type_named(qualified_type, caller)
                 method_nid = _method_on_type_or_bases(type_nid, key(callee), raw_call.get("arity")) if type_nid else None
                 if method_nid and method_nid != caller and (caller, method_nid) not in existing_pairs:
-                    existing_pairs.add((caller, method_nid))
-                    all_edges.append({
-                        "source": caller,
-                        "target": method_nid,
-                        "relation": "calls",
-                        "context": "call",
-                        "confidence": "INFERRED",
-                        "confidence_score": 0.85,
-                        "source_file": raw_call.get("source_file", ""),
-                        "source_location": raw_call.get("source_location"),
-                        "weight": 1.0,
-                    })
+                    _emit(caller, method_nid, raw_call, False)
                 continue
             if not receiver or not callee or not caller:
                 continue
@@ -9690,9 +10312,12 @@ def _resolve_java_member_calls(
                     # merge (#3152). An ambiguous name (>1 declaration) is a
                     # local ambiguity that merging only widens, so it stays
                     # dropped, exactly as the guard below already decided.
-                    _park_unresolved_member_call(
-                        node_by_id.get(caller), callee, type_name, "java", raw_call,
-                    )
+                    # A method reference is not parked: the merge links what it
+                    # parks as a direct call.
+                    if not raw_call.get("indirect"):
+                        _park_unresolved_member_call(
+                            node_by_id.get(caller), callee, type_name, "java", raw_call,
+                        )
                     continue
                 if not type_nid:
                     continue
@@ -9798,9 +10423,9 @@ def _resolve_objc_member_calls(
         enclosing_type.setdefault(tgt, src)
         tnode = node_by_id.get(tgt)
         if tnode is not None:
-            # ObjC method labels carry a +/- sigil (`-doThing`); strip it so the
-            # selector `doThing` keys to the method.
-            method_index[(src, _key(tnode.get("label", "")))] = tgt
+            # Strip the method sigil only. Case and underscores are significant
+            # when a header and implementation declare similar selectors.
+            method_index[(src, str(tnode.get("label", "")).lstrip("+-"))] = tgt
 
     all_raw_calls: list[dict] = []
     for result in per_file:
@@ -9861,12 +10486,11 @@ def _resolve_objc_member_calls(
         only when exactly ONE candidate DEFINES it — two unrelated same-named
         classes that both define it stay ambiguous, so the god-node guard holds.
         """
-        ck = _key(callee)
         if len(type_defs) == 1:
-            mnid = method_index.get((type_defs[0], ck))
+            mnid = method_index.get((type_defs[0], callee))
             return (mnid, "calls") if mnid else (type_defs[0], "references")
         defs = {m for t in type_defs
-                if (m := method_index.get((t, ck))) is not None
+                if (m := method_index.get((t, callee))) is not None
                 and _defines_selector(node_by_id.get(m))}
         if len(defs) == 1:
             return (next(iter(defs)), "calls")
@@ -9902,7 +10526,7 @@ def _resolve_objc_member_calls(
                 continue
             type_defs = [enc]
             type_qualified = True
-        elif receiver[:1].isupper():
+        elif receiver[:1].isupper() and not rc.get("objc_local_type"):
             type_defs = type_def_nids.get(_key(receiver), [])
             if not type_defs:
                 _park_absent(caller, callee, receiver, rc)
@@ -9911,7 +10535,7 @@ def _resolve_objc_member_calls(
         else:
             # Locals shadow fields: the file's `Foo *f` local table first, then the
             # enclosing class's @property/ivar table (covers `[_ivarBar doIt]`).
-            type_name = type_table_by_file.get(src_file, {}).get(receiver)
+            type_name = rc.get("objc_local_type") or type_table_by_file.get(src_file, {}).get(receiver)
             if not type_name:
                 cls = enclosing_type.get(caller)
                 type_name = _field_type_up_chain(cls, receiver) if cls else None
@@ -10001,7 +10625,7 @@ def _jvm_imports_by_file(path: Path, result: dict) -> dict[str, str]:
             md = edge.get("metadata") or {}
             fqn = md.get("target_fqn")
             if fqn:
-                imports[str(fqn).split(".")[-1]] = str(fqn)
+                imports[str(md.get("alias") or str(fqn).split(".")[-1])] = str(fqn)
         return imports
     if suffix != ".java":
         return imports
@@ -10077,6 +10701,14 @@ def _resolve_jvm_references(
         target_node = node_by_id.get(target) or {}
         fqn = str((edge.get("metadata") or {}).get("target_fqn") or "")
         simple = ""
+        supertype = edge.pop("_kotlin_supertype", None)
+        if supertype:
+            if "." in supertype:
+                fqn = supertype
+            else:
+                package = pkg_by_file.get(source_file, "")
+                local = f"{package}.{supertype}" if package else supertype
+                fqn = imports_by_file.get(source_file, {}).get(supertype, local)
         if not fqn:
             label = str(target_node.get("label") or "")
             if target_node and not target_node.get("source_file") and "." in label:
@@ -10099,6 +10731,8 @@ def _resolve_jvm_references(
         if len(candidates) != 1:
             continue
         candidate = candidates[0]
+        if supertype and node_by_id.get(candidate, {}).get("_kotlin_class"):
+            edge["relation"] = "inherits"
         if candidate == target:
             continue
         # Keep the file-level import edge so `affected <File>` still reaches
@@ -10630,6 +11264,102 @@ def _resolve_kotlin_qualified_calls(
         })
 
 
+def _resolve_kotlin_enum_constant_calls(
+    per_file: list[dict],
+    all_nodes: list[dict],
+    all_edges: list[dict],
+) -> None:
+    """Resolve Kotlin method calls on enum constants (`Status.OK.log()` / `pkg.Status.OK.log()`)."""
+    raw = [
+        rc
+        for result in per_file
+        for rc in result.get("raw_calls", [])
+        if rc.get("lang") == "kotlin" and rc.get("qualified_prefix")
+        and "." in str(rc["qualified_prefix"]) and rc.get("callee") and rc.get("caller_nid")
+    ]
+    if not raw:
+        return
+
+    node_by_id: dict[str, dict] = {n.get("id"): n for n in all_nodes}
+    enum_constants: set[tuple[str, str]] = set()
+    enums_by_name: dict[str, list[str]] = {}
+    methods_by_type: dict[str, list[str]] = {}
+    contains_by_source: dict[str, list[str]] = {}
+    seen_enums: set[str] = set()
+    for e in all_edges:
+        rel = e.get("relation")
+        src, tgt = e.get("source"), e.get("target")
+        if rel == "case_of" and src and tgt:
+            tgt_label = str(node_by_id.get(tgt, {}).get("label", ""))
+            if tgt_label:
+                enum_constants.add((src, tgt_label))
+                if src not in seen_enums:
+                    seen_enums.add(src)
+                    enum_label = str(node_by_id.get(src, {}).get("label", ""))
+                    if enum_label:
+                        enums_by_name.setdefault(enum_label, []).append(src)
+        elif rel == "method" and src and tgt:
+            methods_by_type.setdefault(src, []).append(tgt)
+        elif rel == "contains" and src and tgt:
+            contains_by_source.setdefault(src, []).append(tgt)
+
+    if not enum_constants:
+        return
+
+    pkg_enums: dict[str, dict[str, list[str]]] = {}
+    for pkg, results in _kotlin_package_index(per_file).items():
+        by_name = pkg_enums.setdefault(pkg, {})
+        for result in results:
+            file_nid = next(
+                (n["id"] for n in result.get("nodes", [])
+                 if n.get("source_file")
+                 and n.get("label") == Path(str(n["source_file"])).name),
+                None,
+            )
+            if file_nid is None:
+                continue
+            for tgt in contains_by_source.get(file_nid, []):
+                if tgt in seen_enums:
+                    enum_label = str(node_by_id.get(tgt, {}).get("label", ""))
+                    if enum_label:
+                        by_name.setdefault(enum_label, []).append(tgt)
+
+    existing_pairs = {(e.get("source"), e.get("target")) for e in all_edges}
+    for rc in raw:
+        owner_part, _, const_name = str(rc["qualified_prefix"]).rpartition(".")
+        if "." in owner_part:
+            pkg, _, type_name = owner_part.rpartition(".")
+            enum_candidates = pkg_enums.get(pkg, {}).get(type_name, [])
+        else:
+            enum_candidates = enums_by_name.get(owner_part, [])
+        matching_enums = [eid for eid in enum_candidates if (eid, const_name) in enum_constants]
+        if len(matching_enums) != 1:
+            continue
+        wanted = f".{rc['callee']}"
+        method_candidates = [
+            m for m in methods_by_type.get(matching_enums[0], [])
+            if str(node_by_id.get(m, {}).get("label", "")).strip("()") == wanted
+        ]
+        if len(method_candidates) != 1:
+            continue
+        tgt = method_candidates[0]
+        caller = rc["caller_nid"]
+        if tgt == caller or (caller, tgt) in existing_pairs:
+            continue
+        existing_pairs.add((caller, tgt))
+        all_edges.append({
+            "source": caller,
+            "target": tgt,
+            "relation": "calls",
+            "context": "call",
+            "confidence": "EXTRACTED",
+            "confidence_score": 1.0,
+            "source_file": rc.get("source_file", ""),
+            "source_location": rc.get("source_location"),
+            "weight": 1.0,
+        })
+
+
 def _resolve_rust_self_member_calls(
     per_file: list[dict],
     all_nodes: list[dict],
@@ -10783,6 +11513,155 @@ def _resolve_rust_self_member_calls(
         })
 
 
+def _rust_mod_path_matches(mod_segments: list[str], cand_file: str) -> bool:
+    """Match Rust module path segments right-to-left against a `.rs` file path."""
+    last = mod_segments[-1]
+    path = Path(cand_file)
+    if last == "crate":
+        return path.stem in ("lib", "main")
+    if last in ("super", "self"):
+        return False
+    if path.stem == last:
+        cursor = path.parent
+    elif path.stem == "mod" and path.parent.name == last:
+        cursor = path.parent.parent
+    else:
+        return False
+    for seg in reversed(mod_segments[:-1]):
+        if seg in ("crate", "super", "self"):
+            break
+        if cursor.name != seg:
+            return False
+        cursor = cursor.parent
+    return True
+
+
+def _resolve_rust_associated_fn_calls(
+    per_file: list[dict],
+    all_nodes: list[dict],
+    all_edges: list[dict],
+) -> None:
+    """Resolve Rust associated function calls (`Type::make()`, `crate::util::Type::make()`)."""
+    raw = [
+        rc
+        for result in per_file
+        for rc in result.get("raw_calls", [])
+        if rc.get("is_scoped_call")
+        and rc.get("scope_qualifier")
+        and rc.get("callee")
+        and rc.get("caller_nid")
+        and str(rc.get("source_file", "")).endswith(".rs")
+    ]
+    if not raw:
+        return
+
+    node_by_id: dict[str, dict] = {n.get("id"): n for n in all_nodes}
+    contains_targets = {e.get("target") for e in all_edges if e.get("relation") == "contains"}
+    crate_nodes: dict[tuple[str, str], list[str]] = {}
+    crate_decls: dict[tuple[str, str], list[str]] = {}
+    nid_to_file: dict[str, str] = {}
+    for n in all_nodes:
+        sfile = str(n.get("source_file") or "")
+        if not sfile.endswith(".rs"):
+            continue
+        nid = n.get("id")
+        if not nid:
+            continue
+        nid_to_file[nid] = sfile
+        crate = _rust_crate_root(sfile)
+        label = str(n.get("label", ""))
+        crate_nodes.setdefault((crate, label), []).append(nid)
+        if nid in contains_targets:
+            crate_decls.setdefault((crate, label), []).append(nid)
+
+    method_index: dict[tuple[str, str], set[str]] = {}
+    imported_targets_by_file: dict[str, set[str]] = {}
+    file_nid_by_path: dict[str, str] = {}
+    for n in all_nodes:
+        sfile = str(n.get("source_file") or "")
+        if sfile.endswith(".rs") and n.get("label") == Path(sfile).name:
+            file_nid_by_path[sfile] = str(n.get("id", ""))
+    file_path_by_nid = {v: k for k, v in file_nid_by_path.items()}
+    for e in all_edges:
+        rel = e.get("relation")
+        src, tgt = e.get("source"), e.get("target")
+        if rel == "method":
+            tnode = node_by_id.get(tgt)
+            if tnode is not None:
+                name = str(tnode.get("label", "")).strip("()").lstrip(".")
+                method_index.setdefault((src, name), set()).add(tgt)
+        elif rel == "imports_from" and src in file_path_by_nid and tgt:
+            imported_targets_by_file.setdefault(file_path_by_nid[src], set()).add(tgt)
+
+    existing_pairs = {
+        (e.get("source"), e.get("target"))
+        for e in all_edges
+        if e.get("relation") == "calls"
+    }
+    for rc in raw:
+        segments = [
+            s.split("<", 1)[0].strip()
+            for s in str(rc["scope_qualifier"]).split("::")
+        ]
+        segments = [s for s in segments if s]
+        if not segments:
+            continue
+        type_name = segments[-1]
+        if not type_name[:1].isupper() or type_name == "Self":
+            continue
+        caller_file = str(rc.get("source_file", ""))
+        crate = _rust_crate_root(caller_file)
+        mod_segments = segments[:-1]
+        decls = crate_decls.get((crate, type_name), [])
+        all_type_nodes = crate_nodes.get((crate, type_name), [])
+        if mod_segments:
+            matching_decls = [
+                nid for nid in decls
+                if _rust_mod_path_matches(mod_segments, nid_to_file.get(nid, ""))
+            ]
+            if len(matching_decls) != 1:
+                continue
+            if len(decls) <= 1:
+                owner_nids = all_type_nodes
+            else:
+                decl_file = nid_to_file.get(matching_decls[0], "")
+                owner_nids = [
+                    nid for nid in all_type_nodes
+                    if nid_to_file.get(nid, "") == decl_file
+                ]
+        else:
+            if len(decls) != 1:
+                continue
+            decl_nid = decls[0]
+            decl_file = nid_to_file.get(decl_nid, "")
+            imported = imported_targets_by_file.get(caller_file, set())
+            if decl_file != caller_file and decl_nid not in imported and file_nid_by_path.get(decl_file) not in imported:
+                continue
+            owner_nids = all_type_nodes
+        callee = rc["callee"]
+        candidates: set[str] = set()
+        for nid in owner_nids:
+            candidates |= method_index.get((nid, callee), set())
+        if len(candidates) != 1:
+            continue
+        target = next(iter(candidates))
+        caller = rc["caller_nid"]
+        if target == caller or (caller, target) in existing_pairs:
+            continue
+        existing_pairs.add((caller, target))
+        all_edges.append({
+            "source": caller,
+            "target": target,
+            "relation": "calls",
+            "context": "call",
+            "confidence": "EXTRACTED",
+            "confidence_score": 1.0,
+            "source_file": caller_file,
+            "source_location": rc.get("source_location"),
+            "weight": 1.0,
+        })
+
+
 def _resolve_go_member_calls(
     per_file: list[dict],
     all_nodes: list[dict],
@@ -10817,13 +11696,26 @@ def _resolve_go_member_calls(
     package_vars_by_file: dict[str, dict[str, str | None]] = {}
     imports_by_file: dict[str, dict[str, str]] = {}
     package_path_by_file: dict[str, str] = {}
+    func_returns_by_pkg: dict[tuple[str, str], tuple[str, str] | None] = {}
     for result in per_file:
         tt = result.get("go_type_table")
         if tt and tt.get("path"):
             package_vars_by_file[tt["path"]] = tt.get("package_vars", {})
             imports_by_file[tt["path"]] = result.get("go_imports") or {}
-            if tt.get("package_path"):
-                package_path_by_file[tt["path"]] = tt["package_path"]
+            pkg_path = tt.get("package_path")
+            if pkg_path:
+                package_path_by_file[tt["path"]] = pkg_path
+                for fname, ret_type in (tt.get("func_returns") or {}).items():
+                    if "." in ret_type:
+                        rpkg, _, rbare = ret_type.rpartition(".")
+                        val = (rpkg, rbare)
+                    else:
+                        val = (pkg_path, ret_type)
+                    key = (pkg_path, fname)
+                    if key not in func_returns_by_pkg:
+                        func_returns_by_pkg[key] = val
+                    elif func_returns_by_pkg[key] != val:
+                        func_returns_by_pkg[key] = None
 
     def _key(label: object) -> str:
         return str(label or "").strip().removeprefix(".").removesuffix("()")
@@ -10841,6 +11733,9 @@ def _resolve_go_member_calls(
     # about the import path (`api/v1` and `web/v1` even share one); the files that declare
     # the node do, so a node keeps every path it is declared at.
     package_paths_by_nid: dict[str, set[str]] = {}
+    # Every field of a struct, typed or not, embedded types included: a field hides a
+    # method of the same name that an embedded type would promote.
+    field_names_by_type: dict[str, set[str]] = {}
     for n in all_nodes:
         node_by_id[n.get("id")] = n
         if n.get("_callable_class") and _lang_family(n.get("source_file")) == "go":
@@ -10849,6 +11744,8 @@ def _resolve_go_member_calls(
                 package_paths_by_nid.setdefault(n["id"], set()).add(n["_go_package_path"])
         for struct_nid, fields in (n.get("_go_fields") or {}).items():
             fields_by_type.setdefault(struct_nid, []).append(fields)
+        if isinstance(n.get("_go_field_names"), list):
+            field_names_by_type.setdefault(n["id"], set()).update(n["_go_field_names"])
 
     def same_package_types(label: str, caller_package: str | None) -> list[str]:
         candidates = type_def_nids.get(_key(label), [])
@@ -10867,6 +11764,47 @@ def _resolve_go_member_calls(
         if tnode is not None:
             method_index.setdefault(
                 (e.get("source"), _key(tnode.get("label", ""))), []).append(e["target"])
+
+    # `type Server struct{ Base }` / `struct{ *Base }` / `interface{ Reader }`: the
+    # extractor already points each embed at the embedded type's node.
+    embeds_by_type: dict[str, list[str]] = {}
+    for e in all_edges:
+        src, tgt = e.get("source"), e.get("target")
+        if e.get("relation") == "embeds" and isinstance(src, str) and isinstance(tgt, str):
+            embeds_by_type.setdefault(src, []).append(tgt)
+
+    def declared_go_type(nid: str) -> bool:
+        n = node_by_id.get(nid)
+        return bool(n and n.get("_callable_class") and _lang_family(n.get("source_file")) == "go")
+
+    def promoted_methods(type_nid: str, name: str) -> list[str]:
+        """Go's selector rule: `x.f` is the `f` at the shallowest embedding depth, and
+        is illegal unless exactly one `f` sits there. Each level counts the paths that
+        reach a type, so the same type embedded twice at one depth stays ambiguous. A
+        field of that name at the level hides the method; fail closed on it.
+
+        An embedded type this corpus does not declare (`sync.Mutex`, `fmt.Stringer`)
+        has unknown fields and methods. Beside the match it is harmless: a second `f`
+        at that depth would not compile. Shallower, its own `f` would win, so a match
+        below one is dropped."""
+        seen = {type_nid}
+        level = {type_nid: 1}
+        opaque_above = False
+        while level:
+            nxt: dict[str, int] = {}
+            for nid, paths in level.items():
+                for embedded in embeds_by_type.get(nid, ()):
+                    if embedded not in seen:
+                        nxt[embedded] = min(2, nxt.get(embedded, 0) + paths)
+            seen.update(nxt)
+            level = nxt
+            found = [m for nid, paths in level.items()
+                     for m in method_index.get((nid, name), []) * paths]
+            hidden = any(name in field_names_by_type.get(nid, ()) for nid in level)
+            if found or hidden:
+                return found if len(found) == 1 and not hidden and not opaque_above else []
+            opaque_above = opaque_above or not all(declared_go_type(nid) for nid in level)
+        return []
 
     existing_pairs = {(e.get("source"), e.get("target")) for e in all_edges}
     # One edge survives per pair, so direct calls must take priority over method values.
@@ -10887,9 +11825,29 @@ def _resolve_go_member_calls(
                 from_sibling = True
         elif not type_name and not rc.get("receiver_bound"):
             type_name = package_vars_by_file.get(rc.get("source_file", ""), {}).get(receiver)
-        if not type_name or type_name in _LANGUAGE_BUILTIN_GLOBALS:
+        factory_hit: tuple[str, str] | None = None
+        if not type_name and rc.get("_go_receiver_factory"):
+            try:
+                pkg_alias, func_name = rc["_go_receiver_factory"]
+            except (TypeError, ValueError):
+                pkg_alias, func_name = None, ""
+            target_pkg = (
+                imports_by_file.get(rc.get("source_file", ""), {}).get(pkg_alias)
+                if pkg_alias else caller_package
+            )
+            if target_pkg and func_name:
+                factory_hit = func_returns_by_pkg.get((target_pkg, func_name))
+        if factory_hit is not None:
+            ret_pkg, ret_bare = factory_hit
+            if not ret_bare or ret_bare in _LANGUAGE_BUILTIN_GLOBALS:
+                continue
+            type_defs = [
+                nid for nid in type_def_nids.get(_key(ret_bare), [])
+                if ret_pkg in package_paths_by_nid.get(nid, ())
+            ]
+        elif not type_name or type_name in _LANGUAGE_BUILTIN_GLOBALS:
             continue
-        if "." in type_name:
+        elif "." in type_name:
             # `pkg.T`: bind only to the `T` declared at the path this file imports `pkg`
             # from. That is exact import evidence, so it also settles two packages that
             # both declare `T`. No match means stdlib or a module outside this corpus,
@@ -10922,6 +11880,10 @@ def _resolve_go_member_calls(
         if len(type_defs) != 1:  # ambiguous -> bail (god-node guard)
             continue
         targets = method_index.get((type_defs[0], _key(callee)), [])
+        if not targets and _key(callee) not in field_names_by_type.get(type_defs[0], ()):
+            # Not declared on the type itself: a method promoted from an embedded
+            # type (`type Server struct{ Base }` + `s.Log()` -> `Base.Log`).
+            targets = promoted_methods(type_defs[0], _key(callee))
         if len(targets) != 1:
             continue
         target = targets[0]
@@ -11155,6 +12117,33 @@ def _jvm_reachable_candidates(
     ]
 
 
+def _kotlin_reference_candidates(
+    candidates: list[str],
+    caller: str,
+    callee: str,
+    index: tuple[dict[str, str], dict[str, list[str]]],
+    imported_symbols: set[str],
+    same_file: set[str],
+) -> list[str]:
+    """What a Kotlin `::name` in ``caller`` can mean: the method nearest up its
+    class's supertypes, else a top-level function (the caller's file first) or a
+    member the file imports. Another class's method is never in scope.
+
+    ``index`` is method id -> declaring class and class -> its supertypes.
+    """
+    owner_of, supertypes = index
+    seen: set[str] = set()
+    level = [owner_of[caller]] if caller in owner_of else []
+    while level:
+        seen.update(level)
+        if hits := [c for c in candidates if owner_of.get(c) in level]:
+            return hits if len(hits) == 1 else []
+        level = list(dict.fromkeys(b for c in level for b in supertypes.get(c, ()) if b not in seen))
+    imported_by_name = _make_id(callee) in imported_symbols
+    in_scope = [c for c in candidates if c not in owner_of or c in imported_symbols or imported_by_name]
+    return [c for c in in_scope if c in same_file] or in_scope
+
+
 def _resolve_kotlin_member_calls(
     per_file: list[dict],
     all_nodes: list[dict],
@@ -11324,7 +12313,7 @@ register_language_resolver(
 register_language_resolver(
     LanguageResolver(
         "cpp_member_calls",
-        frozenset({".cpp", ".cc", ".cxx", ".hpp", ".cu", ".cuh", ".metal", ".h"}),
+        frozenset({".cpp", ".cc", ".cxx", ".hpp", ".cu", ".cuh", ".metal", ".h", ".ino"}),
         _resolve_cpp_member_calls,
     )
 )
@@ -11354,6 +12343,11 @@ register_language_resolver(
 )
 register_language_resolver(
     LanguageResolver("rust_self_member_calls", frozenset({".rs"}), _resolve_rust_self_member_calls)
+)
+register_language_resolver(
+    LanguageResolver(
+        "rust_associated_fn_calls", frozenset({".rs"}), _resolve_rust_associated_fn_calls
+    )
 )
 register_language_resolver(
     LanguageResolver("vbnet_partial_calls", frozenset({".vb"}), resolve_vbnet_calls)
@@ -11465,6 +12459,13 @@ register_language_resolver(
         "kotlin_qualified_calls", frozenset({".kt", ".kts"}), _resolve_kotlin_qualified_calls
     )
 )
+register_language_resolver(
+    LanguageResolver(
+        "kotlin_enum_constant_calls",
+        frozenset({".kt", ".kts"}),
+        _resolve_kotlin_enum_constant_calls,
+    )
+)
 # Kotlin object/class-qualified member calls resolved across files (#1698):
 # `Receiver.method()` where the receiver's object/class is declared in another
 # file. Same god-node guard as kotlin_qualified_calls; runs in the tail registry.
@@ -11547,14 +12548,17 @@ register_language_resolver(
 
 
 # Inline markdown link: [text](target "optional title"). The negative lookbehind
-# excludes images (![alt](src)). The target stops at whitespace/closing paren so
-# an optional "title" after the URL is dropped; an optional <...> wrapper is too.
+# excludes images (![alt](src)), handled separately by _MD_IMAGE_RE (#1057).
+# The target stops at whitespace/closing paren so an optional "title" after the
+# URL is dropped; an optional <...> wrapper is too.
 # Reference-style link definition line: [label]: target "optional title"
 # Obsidian-style wikilink: [[target]] / [[target|alias]] / [[target#anchor]].
 
 # Extensions graphify creates document file nodes for. A link to one of these
-# resolves to that file's node; links to code/assets are skipped (left to the
-# language extractors).
+# resolves to that file's node; a link to a code file is a deferred citation
+# resolve_markdown_mentions mints once the corpus is known (#4804), and an
+# embedded image (![alt](src)) is cited the same deferred way against
+# whatever image-type nodes the semantic/vision pass extracted from it (#1057).
 
 
 # ── Pascal / Delphi extractor ─────────────────────────────────────────────────
@@ -12590,6 +13594,7 @@ _DISPATCH: dict[str, Any] = {
     ".cu": extract_cpp,
     ".cuh": extract_cpp,
     ".metal": extract_cpp,
+    ".ino": extract_cpp,
     ".rb": extract_ruby, ".rake": extract_ruby,
     ".cs": extract_csharp,
     ".cbl": extract_cobol,
@@ -12804,6 +13809,23 @@ _CPP_HEADER_MARKERS = (
 )
 
 
+def _is_foundation_enum_header(head: bytes) -> bool:
+    """Recognize headers containing only Foundation enum typedefs and directives."""
+    # Splice continuations first so a macro definition or line comment cannot
+    # expose a fake typedef. Leave mixed C headers with their existing parser.
+    text = _objc_enum_text(head)
+    text = re.sub(rb"^[ \t]*#[^\n]*", b"", text, flags=re.MULTILINE)
+    wrapped = re.fullmatch(rb"\s*NS_ASSUME_NONNULL_BEGIN\b(.*)\bNS_ASSUME_NONNULL_END\s*", text, re.DOTALL)
+    if wrapped:
+        text = wrapped[1]
+    text = _OBJC_ENUM_TRAILER_RE.sub(b"};", text)
+    return re.fullmatch(
+        rb"\s*(?:typedef\s+NS_(?:ENUM|OPTIONS|CLOSED_ENUM)\s*"
+        rb"\(\s*\w+(?:\s+\w+)*\s*,\s*\w+\s*\)\s*\{[^{}]*\}\s*;\s*)+",
+        text,
+    ) is not None
+
+
 def _is_objc_source(path: Path) -> bool:
     """Whether a `.m` file is Objective-C rather than MATLAB/Octave (#1702).
 
@@ -12876,6 +13898,10 @@ def _get_extractor(path: Path, *, sniff_headers: bool = True) -> Any | None:
             return _DISPATCH.get(".h")
         head = _sniff_head(path)
         if _is_objc_header(path, head):
+            return extract_objc
+        # Check the complete enum-only shape before the raw C++ markers,
+        # which can also occur in prose inside a header comment.
+        if b"NS_" in head and _is_foundation_enum_header(head):
             return extract_objc
         # A C++ class header routed to extract_c loses the class entirely (the C
         # grammar has no class_specifier). Reroute to extract_cpp (#1547).
@@ -13251,6 +14277,20 @@ def _extract_sequential(
 _PARALLEL_THRESHOLD = 20
 
 
+def _with_resolution_context(all_nodes: list[dict], context: list[dict] | None) -> list[dict]:
+    """Fresh nodes plus the unchanged corpus's, as a full build would see them.
+
+    A fresh node wins on an id collision, except a sourceless stub: `alloc.Manager`
+    in an edited file mints the stub `alloc_manager`, the id of `Manager` declared
+    in the unchanged `alloc/manager.go`. A full build sees both, so the context
+    definition is kept next to the stub rather than hidden by it.
+    """
+    if not context:
+        return all_nodes
+    defined = {n["id"] for n in all_nodes if n.get("source_file")}
+    return all_nodes + [n for n in context if n.get("id") and n["id"] not in defined]
+
+
 def extract(
     paths: list[Path],
     cache_root: Path | None = None,
@@ -13263,6 +14303,7 @@ def extract(
     release_parse_memo: bool = False,
     refresh_astro_cache: bool = False,
     refresh_paths: "Iterable[Path] | None" = None,
+    resolution_context_stub_ids: "Iterable[str] | None" = None,
 ) -> dict:
     """Extract AST nodes and edges from a list of code files.
 
@@ -13314,6 +14355,11 @@ def extract(
             would replay how its imports resolved before that change (an import
             of a module added since stays on its placeholder). Fresh results
             replace the cached ones.
+        resolution_context_stub_ids: bare ids of sourceless stubs that a file
+            NOT being extracted this run holds salted with its path (a type
+            two files reference, `a_swift_int` / `b_swift_int`). A stub of the
+            same id from `paths` is salted too, as it would be had both files
+            been extracted together.
     """
     paths = [Path(p) for p in paths]
     _refresh = frozenset(os.path.abspath(p) for p in (refresh_paths or ()))
@@ -13668,6 +14714,21 @@ def extract(
             _kept = max(len(_res.get("nodes", [])) - 1, 0)
             _line = _pe.get("lossy_error_line") or _pe.get("first_error_line")
             _syntax_error_files.append((_rel, _line, _kept))
+            # Fork addition (kayb28/graphify-fork): persist the same record on
+            # the file node, so it survives into graph.json. The stderr warning
+            # below is transient — once the build scrolls away, every query
+            # surface presents the incomplete map as if it were whole. The
+            # file node is the one whose label is the file's basename and
+            # whose source_file names this file (absolute or root-relative).
+            for _n in _res.get("nodes", []):
+                _sf = str(_n.get("source_file") or "").replace("\\", "/")
+                if _n.get("label") != Path(_rel).name:
+                    continue
+                if _sf == _rel or _sf.endswith("/" + _rel):
+                    _n["partial_extraction"] = {
+                        "error_line": _line,
+                        "symbols_extracted": _kept,
+                    }
     if _syntax_error_files:
         def _describe_syntax_error(rel: str, line: "int | None", kept: int) -> str:
             _where = f"error region at line {line}" if line else "syntax error"
@@ -13790,6 +14851,7 @@ def extract(
             resolution_context_edges=[e for e in resolution_context_edges or []
                                       if _cpp_source_key(e.get("source_file", ""), root) not in refreshed],
             release_parse_memo=release_parse_memo,
+            resolution_context_stub_ids=resolution_context_stub_ids,
         )
     # Function / method / class def ids for the cross-file indirect_call callable
     # guard. Built from the `_callable` node marker AFTER the id-remap / disambiguation
@@ -13827,6 +14889,9 @@ def extract(
     # Same fold for a Go package's type, which every file declaring a method on it mints
     # again under one id; also before disambiguation, which would otherwise split them.
     _merge_go_package_types(all_nodes, all_edges)
+    if resolution_context_nodes:
+        _fold_go_types_into_context(all_nodes, all_edges, root, resolution_context_nodes,
+                                    resolution_context_edges or [])
 
     # Remap file node IDs from absolute-path-derived to the canonical
     # {parent_dir}_{stem} spec form so (a) graph.json edge endpoints are stable
@@ -14435,6 +15500,7 @@ def extract(
     # type path, whatever their (salted) ids.
     _disambiguate_colliding_node_ids(
         all_nodes, all_edges, all_raw_calls, root, context_nodes=resolution_context_nodes,
+        context_stub_ids=resolution_context_stub_ids,
     )
     _merge_csharp_partial_class_nodes(per_file, all_nodes, all_edges, paths, root)
     _canonicalize_csharp_namespace_nodes(all_nodes, all_edges)
@@ -14517,8 +15583,8 @@ def extract(
         if e.get("_rust_use_name", "").isidentifier() and e["target"] not in _real_ids
         and (e["target"], e.get("source_file")) not in _stubbed
     }
-    _rewire_view = all_nodes + list(_use_stubs.values()) + [
-        n for n in resolution_context_nodes or [] if n.get("id") not in _fresh_ids]
+    _rewire_view = _with_resolution_context(
+        all_nodes + list(_use_stubs.values()), resolution_context_nodes)
     _rewire_unique_stub_nodes(_rewire_view, all_edges, root)
     _kept = {id(n) for n in _rewire_view} - {id(n) for n in _use_stubs.values()}
     all_nodes[:] = [n for n in all_nodes if id(n) in _kept]
@@ -14532,6 +15598,7 @@ def extract(
         except Exception as exc:
             import logging
             logging.getLogger(__name__).warning("Java cross-file import resolution failed, skipping: %s", exc)
+        _drop_java_lang_annotation_stubs(all_nodes, all_edges)
 
     # Cross-file C# type-reference resolution: re-point dangling inherits/implements/
     # references edges left on shadow stubs, disambiguating same-named types by the
@@ -14630,28 +15697,13 @@ def extract(
     # indirect_call callable guard (#2438, via the persisted `_callable` /
     # `_callable_class` markers), and — together with resolution_context_edges —
     # the member-call resolvers run by run_language_resolvers (#2437).
-    resolution_nodes = all_nodes
-    if resolution_context_nodes:
-        _fresh_ids = {n["id"] for n in all_nodes}
-        resolution_nodes = all_nodes + [
-            n for n in resolution_context_nodes
-            if n.get("id") and n["id"] not in _fresh_ids
-        ]
+    resolution_nodes = _with_resolution_context(all_nodes, resolution_context_nodes)
     _merge_cpp_forward_classes(all_nodes, all_edges, all_raw_calls, resolution_nodes,
                                resolution_context_edges or [], root)
-    if resolution_context_nodes:
-        fresh_ids = {n["id"] for n in all_nodes}
-        resolution_nodes = all_nodes + [n for n in resolution_context_nodes
-                                        if n.get("id") not in fresh_ids]
-    else:
-        resolution_nodes = all_nodes
+    resolution_nodes = _with_resolution_context(all_nodes, resolution_context_nodes)
     _merge_cpp_member_declarations(all_nodes, all_edges, all_raw_calls, resolution_nodes,
                                    resolution_context_edges or [], root)
-    if resolution_context_nodes:
-        fresh_ids = {n["id"] for n in all_nodes}
-        resolution_nodes = all_nodes + [n for n in resolution_context_nodes if n.get("id") not in fresh_ids]
-    else:
-        resolution_nodes = all_nodes
+    resolution_nodes = _with_resolution_context(all_nodes, resolution_context_nodes)
     # Single fused pass over resolution_nodes building three indexes that were
     # formerly three independent full scans (global_label_to_nids[_ci],
     # callable_nids, class_nids). No node mutation happens between the original
@@ -14742,11 +15794,13 @@ def extract(
     #     from the caller's signature to X is no call and must not suppress it.
     existing_pairs: set[tuple] = set()
     call_like_pairs: set[tuple] = set()
+    call_edges: dict[tuple, dict] = {}
     for e in all_edges:
         rel = e.get("relation")
         existing_pairs.add((e["source"], e["target"]))
         if rel in ("calls", "indirect_call"):
             call_like_pairs.add((e["source"], e["target"]))
+            call_edges.setdefault((e["source"], e["target"], rel), e)
         if rel == "imports":
             file_to_symbol_imports.setdefault(e["source"], set()).add(e["target"])
         elif rel == "imports_from" and not e.get("_rust_use_binding"):
@@ -14847,6 +15901,7 @@ def extract(
     _csharp_outer_type: dict[str, str] | None = None  # nested type nid -> outer type label, built on first use
     _csharp_overload_cache: dict = {}  # filled on first use (#4584)
     _jvm_index = None  # built on first Kotlin/Java bare call (#4935)
+    _kotlin_reference_index = None  # built on first deferred Kotlin `::name`
     for rc in all_raw_calls:
         if rc.get("_ambiguous_python_import"):
             continue
@@ -15081,7 +16136,24 @@ def extract(
         )
         imported_symbols = file_to_symbol_imports.get(caller_file_nid, set())
         imported_modules = file_to_module_imports.get(caller_file_nid, set())
-        if caller_family == "jvm":
+        if rc.get("kotlin_function_reference"):
+            if _kotlin_reference_index is None:
+                owner_of: dict[str, str] = {}
+                supertypes: dict[str, list[str]] = {}
+                for e in all_edges + list(resolution_context_edges or []):
+                    if e.get("relation") == "method":
+                        owner_of[e["target"]] = e["source"]
+                    elif e.get("relation") in ("inherits", "implements"):
+                        supertypes.setdefault(e["source"], []).append(e["target"])
+                _kotlin_reference_index = (owner_of, supertypes)
+            candidates = _kotlin_reference_candidates(
+                candidates, caller, callee, _kotlin_reference_index, imported_symbols,
+                {c for c in candidates
+                 if nid_to_source_file.get(c) == str(rc.get("source_file", "")) and c not in _kotlin_reference_index[0]},
+            )
+            if not candidates:
+                continue
+        elif caller_family == "jvm":
             if _jvm_index is None:
                 _jvm_index = _jvm_scope_index(all_nodes, all_edges)
             candidates = _jvm_reachable_candidates(
@@ -15242,6 +16314,9 @@ def extract(
                     "source_location": rc.get("source_location"),
                     "weight": 1.0,
                 })
+                call_edges[(caller, tgt, "indirect_call")] = all_edges[-1]
+            elif (previous := call_edges.get((caller, tgt, "indirect_call"))) is not None:
+                _fold_repeat_call_site(previous, rc, "INFERRED", 0.85)
             continue
         # #1659: a JS/TS DIRECT call with no import evidence is almost always an
         # unrelated same-named export in a package that was never imported — a
@@ -15293,6 +16368,11 @@ def extract(
                 "source_location": rc.get("source_location"),
                 "weight": 1.0,
             })
+            if not is_rust_constructor:
+                call_edges[(caller, tgt, "calls")] = all_edges[-1]
+        elif tgt != caller and (previous := call_edges.get((caller, tgt, "calls"))) is not None:
+            _fold_repeat_call_site(previous, rc, "EXTRACTED" if has_import_evidence else "INFERRED",
+                                   1.0 if has_import_evidence else 0.85)
 
     # Go: repoint intra-module `imports_from` edges from the synthetic
     # `go_pkg_<import path>` sink onto the imported package's file nodes.
@@ -15347,6 +16427,20 @@ def extract(
     _stamp_python_fixture_paths(per_file, root)
     if resolution_context_nodes or resolution_context_edges:
         _rl_nodes = list(resolution_nodes)
+        # A changed `_test.go` that declares a method on an unchanged file's Go struct
+        # mints its own node for it, which `_fold_go_types_into_context` leaves alone
+        # and which shadows the declaration's above. The field names live only on the
+        # declaration (they hide promoted methods), so lend them to the scratch copy.
+        _ctx_field_names = {
+            n["id"]: n["_go_field_names"] for n in resolution_context_nodes or []
+            if n.get("id") and isinstance(n.get("_go_field_names"), list)
+        }
+        if _ctx_field_names:
+            _rl_nodes = [
+                {**n, "_go_field_names": _ctx_field_names[n["id"]]}
+                if n.get("id") in _ctx_field_names and not n.get("_go_field_names") else n
+                for n in _rl_nodes
+            ]
         _rl_edges = all_edges + list(resolution_context_edges or [])
         _n0, _e0 = len(_rl_nodes), len(_rl_edges)
         run_language_resolvers(paths, per_file, _rl_nodes, _rl_edges)
@@ -15359,11 +16453,25 @@ def extract(
 
     # A Rust `use` group keeps one edge per binding; its v8 edge only served the calls above.
     all_edges[:] = [e for e in all_edges if not e.pop("_rust_use_group", False)]
+    # A `use crate::m::f;` edge still pointing at its bare item placeholder
+    # (`f`) after the resolution pass above never found `m`'s file this run.
+    # An incremental rebuild later that adds exactly that file needs this
+    # path to widen out to this edge's own importer (#5725), since a bare
+    # item placeholder never otherwise carries its module name. Keep
+    # `_rust_use_module_path` on such an edge instead of stripping it
+    # unconditionally; a RESOLVED edge (real node id as its target) has
+    # nothing left to widen toward, so it is stripped as before.
+    # resolution_nodes, not all_nodes: on an incremental run the latter holds
+    # only this run's changed files, so a target already resolved to a node
+    # from the UNCHANGED corpus would otherwise look unresolved and keep the
+    # path info forever.
+    resolved_ids = {n["id"] for n in resolution_nodes if isinstance(n.get("id"), str) and n.get("source_file")}
     for e in all_edges:
         e.pop("_rust_use_binding", None)
         e.pop("_rust_use_name", None)
         e.pop("_rust_pub_use", None)
-        e.pop("_rust_use_module_path", None)
+        if e.get("target") in resolved_ids:
+            e.pop("_rust_use_module_path", None)
     for n in all_nodes:
         n.pop("_rust_use_roots", None)
 
@@ -15437,7 +16545,11 @@ def extract(
         _sf_forms[sf] = entry
         return entry
 
-    for item in all_nodes + all_edges:
+    additional_evidence = [
+        evidence for edge in all_edges if isinstance(edge.get("also_seen"), list)
+        for evidence in edge["also_seen"] if isinstance(evidence, dict)
+    ]
+    for item in all_nodes + all_edges + additional_evidence:
         sf = item.get("source_file")
         if sf:
             sf_path = Path(sf)
@@ -15540,6 +16652,12 @@ def extract(
     for e in all_edges:
         e.pop("local_alias", None)
         e.pop("_python_plain_import", None)
+        e.pop("_python_plain_import_undotted", None)
+        e.pop("_python_plain_import_dotted", None)
+        # `_python_reexport_names` is deliberately NOT popped, like `_callable`
+        # and `_cpp_include_proof`: an incremental rebuild hands it back on an
+        # unchanged package __init__.py's import edges as resolution context,
+        # so a changed file's `pkg.Name()` resolves as in a full build.
 
     # Tag AST provenance so the incremental watch rebuild can distinguish
     # AST-extracted nodes from semantic/LLM nodes. On a full re-extraction
@@ -15573,7 +16691,7 @@ def extract(
     # PurePath is the NATIVE flavour on purpose: on POSIX a backslash is a legal
     # filename character and must be left alone, so this only rewrites paths on
     # the platform where `\` is actually a separator.
-    for _item in (*all_nodes, *all_edges):
+    for _item in (*all_nodes, *all_edges, *additional_evidence):
         _sf = _item.get("source_file")
         if _sf and "\\" in str(_sf):
             _item["source_file"] = PurePath(_sf).as_posix()
@@ -15581,7 +16699,19 @@ def extract(
         if _df and "\\" in str(_df):
             _item["definition_file"] = PurePath(_df).as_posix()
 
+    from .build import _fold_also_seen
+    for edge in all_edges:
+        if "also_seen" in edge:
+            _fold_also_seen(edge, {})
+
     _stamp_cpp_condition_provenance(all_nodes, all_edges)
+
+    # A sourceless stub can share its id with a definition in an unchanged file:
+    # `v1.Node` and `Node` in `v1/types.go` are both `v1_node`. A full build keeps
+    # the definition, but a returned stub replaced it when merged into the graph.
+    if resolution_context_nodes:
+        defined = {n.get("id") for n in resolution_context_nodes if n.get("source_file")}
+        all_nodes[:] = [n for n in all_nodes if n.get("source_file") or n.get("id") not in defined]
 
     return {
         "nodes": all_nodes,

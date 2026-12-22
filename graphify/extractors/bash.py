@@ -350,6 +350,12 @@ def extract_bash_source(
     blocked_vars: set[str] = set()
     unsafe_vars: set[str] = set()
     deferred_fn_sources: list[tuple[str, int]] = []
+    # Set while the sources inside function bodies are processed: their line
+    # says nothing about when they run, so the resolver must not order by it.
+    in_function_body = [False]
+    # Set while a top-level source that may not run is processed: one inside an
+    # `if`, a loop, a `case` or an `&&`/`||` list (#5574).
+    conditional_site = [False]
 
     from graphify.security import sanitize_metadata  # module-level cached import
 
@@ -662,7 +668,7 @@ def extract_bash_source(
                 blocked_vars.add(vn)
                 unsafe_vars.add(vn)
 
-    def _process_source_command(raw: str, line: int) -> None:
+    def _process_source_command(raw: str, line: int, order: int | None = None) -> None:
         # A source target containing a neutralized GHA `${{ ... }}` expression
         # cannot be resolved statically; skip it (#5565).
         if gha_mode and _GHA_EXPR_PLACEHOLDER_VAR in raw:
@@ -685,6 +691,12 @@ def extract_bash_source(
                 entry["var_bases"] = dict(site_bases)
             if site_blocked:
                 entry["blocked_vars"] = list(site_blocked)
+            if in_function_body[0]:
+                entry["in_function"] = True
+            if conditional_site[0]:
+                entry["conditional"] = True
+            if order is not None:
+                entry["source_order"] = order
             bash_sources.append(entry)
 
         def _record_var_source(
@@ -703,6 +715,12 @@ def extract_bash_source(
                 var_entry["blocked_vars"] = list(site_blocked)
             if fallback is not None:
                 var_entry["fallback_target_path"] = str(fallback)
+            if in_function_body[0]:
+                var_entry["in_function"] = True
+            if conditional_site[0]:
+                var_entry["conditional"] = True
+            if order is not None:
+                var_entry["source_order"] = order
             bash_var_sources.append(var_entry)
 
         if raw.startswith((".", "/")):
@@ -866,7 +884,14 @@ def extract_bash_source(
                         raw = _read_text(args[0], source).strip().strip("'\"")
                         line = line_of(node.start_point[0])
                         if parent_nid == file_nid:
-                            _process_source_command(raw, line)
+                            stmt = node.parent
+                            while stmt is not None and stmt.type == "redirected_statement":
+                                stmt = stmt.parent
+                            conditional_site[0] = stmt is None or stmt.type != "program"
+                            # The byte offset orders two sources on one line
+                            # (`source a.sh; source "$X/b.sh"`) as bash runs them.
+                            _process_source_command(raw, line, node.start_byte)
+                            conditional_site[0] = False
                         else:
                             deferred_fn_sources.append((raw, line))
                 elif (
@@ -1002,8 +1027,44 @@ def extract_bash_source(
         invocation_bases[_name] = (_assign.end_byte, None if _name in invocation_bases else _base)
 
     walk(root, file_nid)
+    # What this file leaves set for a script that sources it (#5574): the
+    # top-level state once the file has run. A variable assigned anywhere below
+    # the top level (a branch, a loop, a function body) may or may not be set
+    # when control returns, so it is exported as blocked, never as a base.
+    exported_bases, exported_blocked = _snapshot_var_state()
+    nested_assigned: set[str] = set()
+
+    def _collect_nested_assignments(node, top_level: bool) -> None:
+        if node.type == "variable_assignment" and not top_level:
+            name_node = node.child_by_field_name("name")
+            if name_node is not None and (name := _read_text(name_node, source).strip()):
+                nested_assigned.add(name)
+        elif not top_level and node.type in ("unset_command", "command"):
+            # An `unset` that may or may not run leaves the variable unknown.
+            words = [_read_text(c, source).strip() for c in node.children
+                     if c.type in ("word", "variable_name", "command_name")]
+            if node.type == "command":
+                words = words[1:] if words[:1] == ["unset"] else []
+            elif words[:1] == ["unset"]:
+                words = words[1:]
+            if "-f" not in words:
+                nested_assigned.update(
+                    w for w in words if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", w)
+                )
+        for child in node.children:
+            child_top = top_level and node.type in ("program", "variable_assignments", "declaration_command")
+            _collect_nested_assignments(child, child_top)
+
+    for child in root.children:
+        _collect_nested_assignments(child, True)
+    for name in nested_assigned:
+        exported_bases.pop(name, None)
+    exported_blocked = sorted(set(exported_blocked) | nested_assigned)
+
+    in_function_body[0] = True
     for fn_raw, fn_line in deferred_fn_sources:
         _process_source_command(fn_raw, fn_line)
+    in_function_body[0] = False
 
     # Second pass: cross-function calls
     top_seen: set = set()
@@ -1011,6 +1072,12 @@ def extract_bash_source(
     for fn_nid, body in function_bodies:
         walk_calls(body, fn_nid, set())
 
-    return {"nodes": nodes, "edges": edges,
-            "raw_calls": raw_calls, "bash_sources": bash_sources,
-            "bash_var_sources": bash_var_sources}
+    result: dict[str, Any] = {"nodes": nodes, "edges": edges,
+                              "raw_calls": raw_calls, "bash_sources": bash_sources,
+                              "bash_var_sources": bash_var_sources}
+    if exported_bases or exported_blocked:
+        result["bash_exported_vars"] = {
+            "var_bases": exported_bases,
+            "blocked_vars": exported_blocked,
+        }
+    return result

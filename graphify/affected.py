@@ -283,7 +283,12 @@ def _supertypes(graph: nx.DiGraph, type_id: str, cache: dict[str, list[str]]) ->
     return found
 
 
-def _overridden_members(graph: nx.DiGraph, node: str, cache: dict[str, list[str]]) -> list[str]:
+def _overridden_members(
+    graph: nx.DiGraph,
+    node: str,
+    supertype_cache: dict[str, list[str]],
+    base_member_cache: dict[str, dict[str | None, list[str]]],
+) -> list[str]:
     """The supertype members ``node`` overrides: same-named methods of the types
     its class derives from. A call bound to one of them can run ``node`` at
     runtime (`visitor.head()` typed `NodeVisitor` runs `FormattingVisitor.head`)."""
@@ -294,11 +299,16 @@ def _overridden_members(graph: nx.DiGraph, node: str, cache: dict[str, list[str]
     label = graph.nodes[node].get("label")
     found: list[str] = []
     for owner in owners:
-        for base in _supertypes(graph, owner, cache):
+        for base in _supertypes(graph, owner, supertype_cache):
+            if base not in base_member_cache:
+                by_label: dict[str | None, list[str]] = {}
+                for _s, member, data in graph.out_edges(base, data=True):
+                    if str(data.get("relation", "")) == "method":
+                        member_label = graph.nodes[member].get("label")
+                        by_label.setdefault(member_label, []).append(str(member))
+                base_member_cache[base] = by_label
             same_name = [
-                str(member) for _s, member, data in graph.out_edges(base, data=True)
-                if str(data.get("relation", "")) == "method" and str(member) != node
-                and graph.nodes[member].get("label") == label
+                member for member in base_member_cache[base].get(label, []) if member != node
             ]
             found.extend(_overload_compatible(graph, node, same_name))
     return found
@@ -412,6 +422,7 @@ def affected_nodes(
                 member_queue.append(member)
 
     supertype_cache: dict[str, list[str]] = {}
+    base_member_cache: dict[str, dict[str | None, list[str]]] = {}
     # Overridden members walked without being reported; one that a real edge
     # also reaches (an overload calling the abstract one) is reported then.
     stepping_stones: set[str] = set()
@@ -425,7 +436,7 @@ def affected_nodes(
         # stepping stone, not a hit. Needs edge direction, so directed graphs only
         # (MultiDiGraph, what load_graph returns, is a DiGraph subclass).
         if isinstance(graph, nx.DiGraph):
-            for overridden in _overridden_members(graph, current, supertype_cache):
+            for overridden in _overridden_members(graph, current, supertype_cache, base_member_cache):
                 if overridden not in seen:
                     seen.add(overridden)
                     stepping_stones.add(overridden)

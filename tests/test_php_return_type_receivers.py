@@ -213,9 +213,9 @@ def test_a_primitive_docblock_return_resolves_to_nothing(tmp_path):
     assert targets == set(), targets
 
 
-def test_an_untyped_chain_keeps_the_edge_the_older_rungs_found(tmp_path):
-    # `_factory` has no type, so the chain's type is unknown. The file's flat table types
-    # `$l` from another method, and that edge must survive, as it did before chains.
+def test_an_untyped_chain_takes_no_type_from_another_method(tmp_path):
+    # `_factory` has no type, so the chain's type is unknown. Another method's `League $l`
+    # is a different variable and must not type this one.
     files = {
         "League.php": "<?php\nclass League {\n    public function mark_changed() { return 1; }\n}\n",
         "App.php": "<?php\nclass App {\n    var $_factory;\n    public function keep(League $l) { return $l; }\n"
@@ -223,4 +223,21 @@ def test_an_untyped_chain_keeps_the_edge_the_older_rungs_found(tmp_path):
                    "        $l = $this->_factory->get_league();\n        $l->mark_changed();\n    }\n}\n",
     }
     targets, _ = _targets(tmp_path, files, callee=".mark_changed()")
-    assert targets == {"League.php"}, targets
+    assert targets == set(), targets
+
+
+def test_a_closure_does_not_see_the_methods_variables(tmp_path):
+    # `$l` is the method's parameter; the closure takes no `use ($l)`, and the arrow fn
+    # has a parameter of its own with that name.
+    files = {
+        "League.php": "<?php\nclass League {\n    public function mark_changed() { return 1; }\n}\n",
+        "App.php": "<?php\nclass App {\n    public function run(League $l) {\n"
+                   "        $f = function () {\n            $l->mark_changed();\n        };\n"
+                   "        $g = fn($l) =>\n            $l->mark_changed();\n    }\n}\n",
+    }
+    for name, body in files.items():
+        (tmp_path / name).write_text(body, encoding="utf-8")
+    result = extract([tmp_path / n for n in files], cache_root=tmp_path / "graphify-out", parallel=False)
+    label = {n["id"]: n["label"] for n in result["nodes"]}
+    assert not [e for e in result["edges"]
+                if e["relation"] == "calls" and label[e["target"]] == ".mark_changed()"]

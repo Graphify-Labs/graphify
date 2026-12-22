@@ -39,7 +39,7 @@ _LANG_FAMILY: dict[str, str] = {
     **{e: "go" for e in (".go",)},
     **{e: "rust" for e in (".rs",)},
     **{e: "jvm" for e in (".java", ".kt", ".kts", ".scala")},
-    **{e: "c" for e in (".c", ".h", ".cpp", ".cc", ".cxx", ".hpp")},
+    **{e: "c" for e in (".c", ".h", ".cpp", ".cc", ".cxx", ".hpp", ".ino")},
     **{e: "ruby" for e in (".rb", ".rake")},
     **{e: "swift" for e in (".swift",)},
     **{e: "dotnet" for e in (".cs", ".vb")},
@@ -138,9 +138,18 @@ def god_nodes(G: nx.Graph, top_n: int = 10,
     degree = dict(G.degree())
     hub_threshold: float | None = None
     if exclude_hubs_percentile is not None:
+        if (
+            isinstance(exclude_hubs_percentile, bool)
+            or not math.isfinite(exclude_hubs_percentile)
+            or exclude_hubs_percentile < 0
+            or exclude_hubs_percentile > 100
+        ):
+            raise ValueError(
+                f"exclude_hubs_percentile must be between 0 and 100, got {exclude_hubs_percentile!r}"
+            )
         degrees = sorted(degree.values())
         if degrees:
-            idx = max(0, int(len(degrees) * exclude_hubs_percentile / 100) - 1)
+            idx = min(len(degrees) - 1, max(0, int(len(degrees) * exclude_hubs_percentile / 100) - 1))
             hub_threshold = degrees[idx]
     sorted_nodes = sorted(degree.items(), key=lambda x: x[1], reverse=True)
     result = []
@@ -148,6 +157,12 @@ def god_nodes(G: nx.Graph, top_n: int = 10,
         if hub_threshold is not None and deg > hub_threshold:
             continue
         if _is_file_node(G, node_id) or _is_concept_node(G, node_id) or _is_json_key_node(G, node_id):
+            continue
+        # Prose and media nodes are not code abstractions: a Markdown
+        # heading with many backlinks (a changelog's title node) otherwise
+        # outranks the domain model in an architecture ranking. Same
+        # file_type exclusion the rest of this module applies.
+        if G.nodes[node_id].get("file_type") in ("document", "paper", "image"):
             continue
         if G.nodes[node_id].get("label", "") in _BUILTIN_NOISE_LABELS:
             continue
@@ -765,7 +780,13 @@ def suggest_questions(
             cid = node_community.get(node_id)
             comm_label = community_labels.get(cid, f"Community {cid}") if cid is not None else "unknown"
             neighbors = list(G.neighbors(node_id))
-            neighbor_comms = {node_community.get(n) for n in neighbors if node_community.get(n) != cid}
+            neighbor_comms = sorted(
+                {
+                    c
+                    for n in neighbors
+                    if (c := node_community.get(n)) is not None and c != cid
+                }
+            )
             if neighbor_comms:
                 other_labels = [community_labels.get(c, f"Community {c}") for c in neighbor_comms]
                 questions.append({
@@ -903,10 +924,19 @@ def graph_diff(G_old: nx.Graph, G_new: nx.Graph) -> dict:
             return (u, v, rel)
         return (v, u, rel)
 
+    def _edge_endpoints(u, v, data: dict) -> tuple:
+        raw_src = data.get("_src")
+        raw_tgt = data.get("_tgt")
+        src = u if raw_src is None or raw_src == "" else raw_src
+        tgt = v if raw_tgt is None or raw_tgt == "" else raw_tgt
+        return src, tgt
+
     def edge_dir(data: dict) -> tuple | None:
         # Stored direction of an undirected edge (build_from_json, load_node_link_graph).
-        if "_src" in data and "_tgt" in data:
-            return (data["_src"], data["_tgt"])
+        src = data.get("_src")
+        tgt = data.get("_tgt")
+        if src is not None and src != "" and tgt is not None and tgt != "":
+            return (src, tgt)
         return None
 
     def _collect_edges(G: nx.Graph) -> tuple[dict[tuple, tuple | None], dict[tuple, list[tuple]]]:
@@ -935,8 +965,8 @@ def graph_diff(G_old: nx.Graph, G_new: nx.Graph) -> dict:
 
     new_edges_list = [
         {
-            "source": d.get("_src", u),
-            "target": d.get("_tgt", v),
+            "source": _edge_endpoints(u, v, d)[0],
+            "target": _edge_endpoints(u, v, d)[1],
             "relation": d.get("relation", ""),
             "confidence": d.get("confidence", ""),
         }
@@ -946,8 +976,8 @@ def graph_diff(G_old: nx.Graph, G_new: nx.Graph) -> dict:
 
     removed_edges_list = [
         {
-            "source": d.get("_src", u),
-            "target": d.get("_tgt", v),
+            "source": _edge_endpoints(u, v, d)[0],
+            "target": _edge_endpoints(u, v, d)[1],
             "relation": d.get("relation", ""),
             "confidence": d.get("confidence", ""),
         }
