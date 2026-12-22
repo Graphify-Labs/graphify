@@ -7,6 +7,7 @@ from graphify.extract import (
     _normalize_cpp_cli,
     _normalize_cpp_directive_comments,
     extract,
+    extract_c,
     extract_cpp,
 )
 
@@ -551,6 +552,11 @@ def test_cpp_directive_block_comment_does_not_hide_following_function(tmp_path, 
             True,
         ),
         (b"#include <a/*b*/c.h>\ninline void f() {}\n", False, True),
+        (b"#define ONLY /* c */\ninline void f() {}\n", True, True),
+        (b"#define ONLY(x, /* n */ y) /* c */\ninline void f() {}\n", True, True),
+        (b"#define ONLY \t\r\ninline void f() {}\r\n", True, True),
+        (b"#define ONLY\ninline void f() {}\n", False, True),
+        (b"#define FIRST /* c */ 1\ninline void f() {}\n", True, True),
     ],
     ids=[
         "continued-macro",
@@ -570,6 +576,11 @@ def test_cpp_directive_block_comment_does_not_hide_following_function(tmp_path, 
         "directive-after-splice",
         "conditional-continuation",
         "include-path",
+        "comment-is-all",
+        "comment-is-all-function-like",
+        "only-blanks",
+        "nothing-after-the-name",
+        "comment-before-value",
     ],
 )
 def test_cpp_directive_block_comment_normalization(tmp_path, source, changed, parses):
@@ -588,6 +599,52 @@ def test_cpp_directive_block_comment_normalization(tmp_path, source, changed, pa
     path = tmp_path / "directive.hpp"
     path.write_bytes(source)
     assert (extract_cpp(path).get("parse_errors") is None) is parses
+
+
+@pytest.mark.parametrize("suffix", [".c", ".h", ".cpp", ".hpp"])
+@pytest.mark.parametrize("newline", ["\n", "\r\n"], ids=["lf", "crlf"])
+@pytest.mark.parametrize("name", ["ONLY", "ONLY(x, y)"])
+@pytest.mark.parametrize(
+    "tail",
+    ["", " ", "\t \t", " /* c */", "/* c */", " /* c */ ", " /* c */ /* d */\t", " // c",
+     " \\\n", " \\\n  ", " /* c \\\n  d */", " /* c */ \\\n  /* d */ "],
+    ids=["none", "blank", "tabs", "comment", "comment-next-to-name", "comment-blank",
+         "two-comments", "line-comment", "splice", "splice-blanks", "spliced-comment",
+         "comments-and-splice"],
+)
+def test_line_after_a_define_without_a_value_is_kept(tmp_path, suffix, tail, name, newline):
+    """The grammars read it as the value when blanks, or a blanked comment,
+    follow the name."""
+    define = f"#define {name}{tail}"
+    source = tmp_path / f"only{suffix}"
+    source.write_bytes(
+        f"{define}\nvoid first(void) {{}}\n{define}\n\n#include \"x.h\"\n"
+        .replace("\n", newline).encode("utf-8"),
+    )
+    extracted = (extract_c if suffix in (".c", ".h") else extract_cpp)(source)
+    assert extracted.get("parse_errors") is None
+    lines = {n["label"]: n["source_location"] for n in extracted["nodes"]}
+    assert lines["first()"] == f"L{2 + define.count(chr(10))}"
+    assert "imports" in {e["relation"] for e in extracted["edges"]}
+
+
+@pytest.mark.parametrize("suffix", [".c", ".h"])
+def test_c_directive_block_comment_is_not_a_syntax_error(tmp_path, capsys, suffix):
+    source = tmp_path / f"c{suffix}"
+    source.write_text(
+        "#define RUN_ONCE(x) \\\n"
+        "  do { \\\n"
+        "    run(x); /* the comment */ \\\n"
+        "  } while(0)\n"
+        "void real_function(void) {}\n",
+        encoding="utf-8",
+    )
+    result = extract_c(source)
+    assert result.get("parse_errors") is None
+    node = next(n for n in result["nodes"] if n["label"] == "real_function()")
+    assert node["source_location"] == "L5"
+    extract([source], root=tmp_path, cache_root=tmp_path, parallel=False)
+    assert "syntax errors" not in capsys.readouterr().err
 
 
 def test_cpp_directive_comment_normalization_preserves_byte_offsets():
