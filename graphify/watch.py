@@ -4001,6 +4001,9 @@ def _rebuild_code_inner(
                         "file_type": node.get("file_type"),
                         "type": node.get("type"),
                     }
+                    if effective_suffix(source_file) == ".php":
+                        # Places the file's cached facts (_php_context_facts).
+                        ctx_node["source_location"] = node.get("source_location")
                     # Persisted resolver markers are never re-derived from a
                     # label: callability protects indirect calls (#2438), and
                     # Rust impl identity connects alpha-renamed generic blocks.
@@ -4014,7 +4017,7 @@ def _rebuild_code_inner(
                         "_ts_fields", "_ts_static_fields", "_ts_property_shape",
                         "_ts_required_direct_methods",
                         "_py_fixture", "_py_return_type", "_go_fields", "_go_field_names",
-                        "_go_package_path",
+                        "_go_package_path", "_php_ret", "_php_private", "_php_ns",
                     ):
                         if node.get(marker) or (marker.startswith("_cpp_") and isinstance(node.get(marker), (dict, list))):
                             ctx_node[marker] = node[marker]

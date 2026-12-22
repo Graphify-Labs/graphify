@@ -57,10 +57,11 @@ CASES = {
     "nullsafe property read": ("    private ?Greeter $greeter = null;\n", "$thisARROWgreeter->greet();"),
     "own method": ("    public function own(): void {}\n", "$thisARROWown();"),
     "first-class callable": ("    private ?Greeter $greeter = null;\n", "$f = $this->greeterARROWgreet(...);"),
-    # Must stay unresolved either way: no type, a union, a longer chain.
+    "typed chain": ("    public function make(): ?Greeter { return null; }\n", "$this->make()ARROWgreet();"),
+    # Must stay unresolved either way: no type, a union, a chain with an untyped step.
     "untyped parameter": ("    public function with($g): void { $gARROWgreet(); }\n", ""),
     "union type": ("    public function with(Greeter|Other $g): void { $gARROWgreet(); }\n", ""),
-    "longer chain": ("    public function make(): ?Greeter { return null; }\n", "$this->make()ARROWgreet();"),
+    "untyped chain": ("    public function make() { return build(); }\n", "$this->make()ARROWgreet();"),
 }
 
 
@@ -86,6 +87,7 @@ def test_nullsafe_call_resolves_like_a_plain_one(tmp_path, case):
     ("local from new", ".run()"),
     ("nullsafe property read", ".run()"),
     ("first-class callable", ".run()"),
+    ("typed chain", ".run()"),
 ])
 def test_a_typed_nullsafe_receiver_reaches_the_method(tmp_path, case, caller):
     # The parity test alone would pass if both forms lost the edge.
@@ -97,7 +99,7 @@ def test_a_typed_nullsafe_receiver_reaches_the_method(tmp_path, case, caller):
     assert (caller, ".greet()", "INFERRED") in calls, calls
 
 
-@pytest.mark.parametrize("case", ["untyped parameter", "union type", "longer chain"])
+@pytest.mark.parametrize("case", ["untyped parameter", "union type", "untyped chain"])
 def test_an_untyped_nullsafe_receiver_resolves_to_nothing(tmp_path, case):
     members, run = CASES[case]
     calls = _calls(tmp_path, {
@@ -183,25 +185,28 @@ def test_a_this_call_still_binds_in_the_callers_class(tmp_path, arrow):
 
 @pytest.mark.parametrize("arrow", ["->", "?->"])
 def test_a_receiver_with_no_name_binds_to_no_same_file_method(tmp_path, arrow):
-    # A chain, `new`, or an array element names no typed receiver; the file's own
-    # `save()` must not answer for it.
+    # An untyped chain or an array element names no typed receiver; the file's own
+    # `save()` must not answer for it. A chain through a declared return type does.
     root = tmp_path / "chain"
     root.mkdir()
     (root / "C.php").write_text(
         "<?php\nclass C {\n    public function save(): void {}\n"
-        "    public function make(): C { return $this; }\n"
+        "    public function make() { return build(); }\n"
+        "    public function typed(): C { return $this; }\n"
         f"    public function a(): void {{ $this->make(){arrow}save(); }}\n"
+        f"    public function c(): void {{ $this->typed(){arrow}save(); }}\n"
         f"    public function b(array $xs): void {{ $xs[0]{arrow}save(); }}\n}}\n", encoding="utf-8")
     result = extract([root / "C.php"], cache_root=root / "graphify-out", parallel=False)
     label = {n["id"]: n["label"] for n in result["nodes"]}
     calls = {(label[e["source"]], label[e["target"]]) for e in result["edges"] if e["relation"] == "calls"}
     assert (".a()", ".make()") in calls, calls
-    assert not [c for c in calls if c[1] == ".save()"], calls
+    assert {c for c in calls if c[1] == ".save()"} == {(".c()", ".save()")}, calls
 
 
 # Receiver types are scoped like PHP variables: a parameter types its own
 # function only, a property types `$this->prop` only, and a closure sees an outer
-# variable only through `use` (an arrow fn sees them all).
+# variable only through `use` (an arrow fn sees them all). Of two assignments in a
+# row, the one before the call wins (`f`).
 SCOPED = """<?php
 class Foo { public function bar(): void {} }
 class Other { public function bar(): void {} }
@@ -224,7 +229,7 @@ class U {
 }
 """
 SCOPED_EXPECTED = {
-    "a": "Foo", "b": "Other", "c": None, "d": "Foo", "e": "Other", "f": None, "g": None,
+    "a": "Foo", "b": "Other", "c": None, "d": "Foo", "e": "Other", "f": "Other", "g": None,
     "h": "Foo", "i": "Foo", "j": None, "k": None, "l": None, "m": None, "n": "Foo",
 }
 
@@ -270,8 +275,8 @@ def test_a_variable_named_like_a_keyword_is_not_the_keyword(tmp_path, arrow):
 
 
 # An untyped private property (`private $p;`, the pre-7.4 style) is typed by what
-# its own class assigns to it; a written type always wins. A protected one stays
-# untyped: a parent or subclass in another file may assign it.
+# its own class assigns to it; a written type always wins. A protected one is typed
+# by what every class sharing it assigns (`g`), see tests/test_php_property_types.py.
 PROPS = """<?php
 class Foo { public function bar(): void {} }
 class Other { public function bar(): void {} }
@@ -302,7 +307,7 @@ class P {
     public function g() { $this->sharedARROWbar(); }
 }
 """
-PROPS_EXPECTED = {"a": "Foo", "b": "Other", "c": None, "d": None, "e": None, "f": "Foo", "g": None}
+PROPS_EXPECTED = {"a": "Foo", "b": "Other", "c": None, "d": None, "e": None, "f": "Foo", "g": "Foo"}
 
 
 @pytest.mark.parametrize("arrow", ["->", "?->"])
@@ -344,7 +349,8 @@ def _bar_owner_by_method(tmp_path, source: str) -> dict[str, str | None]:
     return got
 
 
-# Every way PHP rebinds a variable leaves it untyped, so no call on it binds.
+# Every way PHP rebinds a variable leaves it untyped, so no call on it binds,
+# until a plain assignment after it types it again (`static1`).
 REBINDS = """<?php
 class Foo { public function bar(): void {} }
 class Other { public function bar(): void {} }
@@ -355,6 +361,7 @@ class R {
     public function caught(Foo $e) { try {} catch (\\Exception $e) {} $eARROWbar(); }
     public function global1(Foo $x) { global $x; $xARROWbar(); }
     public function static1() { static $x = null; $x = new Foo(); $xARROWbar(); }
+    public function static2() { $x = new Foo(); static $x; $xARROWbar(); }
     public function listed() { $x = new Foo(); [$x] = [1]; $xARROWbar(); }
     public function concat() { $x = new Foo(); $x .= 'a'; $xARROWbar(); }
     public function byRef(Foo $x) { $x = &$y; $xARROWbar(); }
@@ -364,7 +371,7 @@ class R {
 """
 REBINDS_EXPECTED = {
     "useRebound": None, "useKept": "Foo", "refUse": None, "caught": None,
-    "global1": None, "static1": None, "listed": None, "concat": None, "byRef": None,
+    "global1": None, "static1": "Foo", "static2": None, "listed": None, "concat": None, "byRef": None,
     "variadic": None, "arrowParam": "Foo",
 }
 
@@ -374,8 +381,8 @@ def test_every_rebinding_leaves_a_variable_untyped(tmp_path, arrow):
     assert _bar_owner_by_method(tmp_path, REBINDS.replace("ARROW", arrow)) == REBINDS_EXPECTED
 
 
-# A property is typed from its class's assignments only when nothing else can
-# write it; an anonymous class is a class of its own, its constructor arguments
+# A property is typed from its class's assignments only when nothing else
+# writes it (nothing in the corpus writes `pub`); an anonymous class is a class of its own, its constructor arguments
 # are not.
 PROP_WRITES = """<?php
 class Foo { public function bar(): void {} }
@@ -406,8 +413,8 @@ class WithTrait {
 }
 """
 PROP_WRITES_EXPECTED = {
-    "t": None, "__construct": None, "a": None, "b": None, "c": None, "d": None,
-    "e": "Foo", "f": None, "g": "Other", "h": None,
+    "t": None, "__construct": None, "a": "Foo", "b": None, "c": None, "d": None,
+    "e": "Foo", "f": None, "g": "Other", "h": "Foo",
 }
 
 

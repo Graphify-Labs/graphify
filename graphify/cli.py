@@ -5519,6 +5519,7 @@ def dispatch_command(cmd: str) -> None:
                     )
                     if _ctx_stub_ids:
                         ast_kwargs["resolution_context_stub_ids"] = _ctx_stub_ids
+                    from graphify.rcfile import effective_suffix
                     for _node in saved_graph.get("nodes", []):
                         if not _node.get("id") or not _ctx_is_ast_tier(_node):
                             continue
@@ -5532,6 +5533,9 @@ def dispatch_command(cmd: str) -> None:
                             "file_type": _node.get("file_type"),
                             "type": _node.get("type"),
                         }
+                        if effective_suffix(_sf) == ".php":
+                            # Places the file's cached facts (_php_context_facts).
+                            _ctx_node["source_location"] = _node.get("source_location")
                         # Keep bounded resolver identity for unchanged nodes;
                         # these markers cannot be reconstructed from labels.
                         for _marker in (
@@ -5544,7 +5548,7 @@ def dispatch_command(cmd: str) -> None:
                             "_ts_fields", "_ts_static_fields", "_ts_property_shape",
                             "_ts_required_direct_methods",
                             "_py_fixture", "_py_return_type", "_go_fields", "_go_field_names",
-                            "_go_package_path",
+                            "_go_package_path", "_php_ret", "_php_private", "_php_ns",
                         ):
                             if _node.get(_marker) or (_marker.startswith("_cpp_") and isinstance(_node.get(_marker), (dict, list))):
                                 _ctx_node[_marker] = _node[_marker]

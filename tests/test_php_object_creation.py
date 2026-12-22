@@ -95,3 +95,80 @@ def test_cross_file_dispatcher_reaches_the_command_class(tmp_path):
             "    public function attach($bus): void { $bus->dispatch(new AttachRecord(7)); }\n}\n"),
     })
     assert (".attach()", "AttachRecord") in calls
+
+
+# `new X(...)` runs X's constructor, or the nearest one X inherits: the site is a
+# call to that `__construct`, resolved like `X::__construct()` would be.
+
+def _ctor_calls(r, caller_label: str) -> set[str]:
+    """Files whose `__construct` CALLER_LABEL calls."""
+    by_id = {n["id"]: n for n in r["nodes"]}
+    out = set()
+    for e in r["edges"]:
+        if e["relation"] != "calls":
+            continue
+        src, tgt = by_id.get(e["source"], {}), by_id.get(e["target"], {})
+        if src.get("label") == caller_label and tgt.get("label") == ".__construct()":
+            out.add(Path(tgt.get("source_file", "")).name)
+    return out
+
+
+BASE = "<?php\nnamespace App;\nclass Base { public function __construct() {} }\n"
+CHILD = "<?php\nnamespace App;\nclass Child extends Base {}\n"
+
+
+def test_new_calls_the_constructed_class_constructor(tmp_path):
+    _, r = _extract(tmp_path, {"Foo.php": FOO, "Caller.php": (
+        "<?php\nnamespace App;\nclass Caller {\n"
+        "    public function run(): void { $a = new Foo(); }\n}\n")})
+    assert _ctor_calls(r, ".run()") == {"Foo.php"}
+
+
+def test_new_of_a_class_without_one_calls_the_inherited_constructor(tmp_path):
+    _, r = _extract(tmp_path, {"Base.php": BASE, "Child.php": CHILD, "Caller.php": (
+        "<?php\nnamespace App;\nclass Caller {\n"
+        "    public function run(): void { $c = new Child(); }\n}\n")})
+    assert _ctor_calls(r, ".run()") == {"Base.php"}
+
+
+def test_qualified_and_imported_new_call_the_constructor(tmp_path):
+    _, r = _extract(tmp_path, {"Bar.php": BAR, "Caller.php": (
+        "<?php\nnamespace Web;\nuse App\\Bar;\nclass Caller {\n"
+        "    public function a(): void { $b = new Bar(); }\n"
+        "    public function b(): void { $b = new \\App\\Bar(); }\n}\n")})
+    assert _ctor_calls(r, ".a()") == {"Bar.php"}
+    assert _ctor_calls(r, ".b()") == {"Bar.php"}
+
+
+def test_new_self_and_new_parent_call_the_enclosing_and_parent_constructors(tmp_path):
+    _, r = _extract(tmp_path, {"Base.php": BASE, "Kid.php": (
+        "<?php\nnamespace App;\nclass Kid extends Base {\n"
+        "    public function __construct() {}\n"
+        "    public static function make(): self { return new self(); }\n"
+        "    public static function up(): Base { return new parent(); }\n}\n")})
+    assert _ctor_calls(r, ".make()") == {"Kid.php"}
+    assert _ctor_calls(r, ".up()") == {"Base.php"}
+
+
+def test_dynamic_new_and_a_class_with_no_constructor_call_none(tmp_path):
+    _, r = _extract(tmp_path, {"Plain.php": "<?php\nnamespace App;\nclass Plain {}\n",
+                               "Caller.php": (
+        "<?php\nnamespace App;\nclass Caller {\n"
+        "    public function a($cls) { return new $cls(); }\n"
+        "    public function b() { return new Plain(); }\n}\n")})
+    assert _ctor_calls(r, ".a()") == set()
+    assert _ctor_calls(r, ".b()") == set()
+    assert not any(n["label"] in ("__construct", ".__construct()") and not n.get("source_file")
+                   for n in r["nodes"])
+
+
+def test_a_repeated_new_keeps_each_site(tmp_path):
+    _, r = _extract(tmp_path, {"Foo.php": FOO, "Caller.php": (
+        "<?php\nnamespace App;\nclass Caller {\n"
+        "    public function run(): void {\n"
+        "        $a = new Foo();\n"
+        "        $b = new Foo();\n    }\n}\n")})
+    by_id = {n["id"]: n for n in r["nodes"]}
+    sites = {e["source_location"] for e in r["edges"] if e["relation"] == "calls"
+             and by_id[e["target"]]["label"] == ".__construct()"}
+    assert sites == {"L5", "L6"}
