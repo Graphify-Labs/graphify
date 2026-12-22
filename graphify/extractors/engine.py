@@ -7507,6 +7507,41 @@ def _ts_receiver_type_table(
         ctor = new_expr.child_by_field_name("constructor")
         return _read_text(ctor, source) if ctor is not None and ctor.type in ("identifier", "type_identifier") else None
 
+    def _locator_type(call) -> str | None:
+        # `inject(Svc)` (Angular), `resolve(Svc)` / `container.resolve(Svc)`
+        # (tsyringe-style containers) hand back an instance of the class they
+        # are given. Only a class-cased identifier as the first argument binds:
+        # an all-caps token (`inject(DOCUMENT)`), a string, an explicit `<T>`
+        # or any other callee binds nothing. `.resolve` on a capitalised
+        # receiver (`Registry.resolve(K)`, `Promise.resolve(V)`) is a static
+        # call whose return type the factory pass reads instead. The origin
+        # gate still decides whether the class is local.
+        if call.child_by_field_name("type_arguments") is not None:
+            return None
+        fn = call.child_by_field_name("function")
+        if fn is not None and fn.type == "identifier":
+            callee = _read_text(fn, source)
+        elif fn is not None and fn.type == "member_expression":
+            obj = fn.child_by_field_name("object")
+            prop = fn.child_by_field_name("property")
+            if obj is None or (obj.type == "identifier" and (_read_text(obj, source) or "")[:1].isupper()):
+                return None
+            callee = _read_text(prop, source) if prop is not None and prop.type == "property_identifier" else None
+            if callee not in _TS_MEMBER_LOCATORS:
+                return None
+        else:
+            return None
+        if callee not in _TS_LOCATORS:
+            return None
+        args = call.child_by_field_name("arguments")
+        first = next(iter(args.named_children), None) if args is not None else None
+        if first is None or first.type != "identifier":
+            return None
+        tname = _read_text(first, source)
+        if not tname or not tname[:1].isupper() or not any(ch.islower() for ch in tname):
+            return None
+        return tname
+
     constructor_assigned: dict[str, dict[str, set[str]]] = {}
     method_assigned: dict[str, dict[str, set[str]]] = {}
     stack = [root]
@@ -7524,6 +7559,12 @@ def _ts_receiver_type_table(
                     tname = _read_text(ctor, source)
                     if name and tname and name not in table:
                         table[name] = tname
+            elif (name_n is not None and name_n.type == "identifier" and value is not None
+                    and value.type == "call_expression"
+                    and (located := _locator_type(value)) is not None):
+                name = _read_text(name_n, source)
+                if name and name not in table:
+                    table[name] = located
             elif (factory_pending is not None and name_n is not None
                     and name_n.type == "identifier" and value is not None
                     and value.type == "call_expression"):
@@ -7568,6 +7609,8 @@ def _ts_receiver_type_table(
                     tname = _bare_type_ident(ann) or _optional_type_ident(ann)
                 elif value is not None and value.type == "new_expression":
                     tname = _new_type(value)
+                elif value is not None and value.type == "call_expression":
+                    tname = _locator_type(value)
                 name = _read_text(name_n, source)
                 if name and tname:
                     if owner_name is not None:
@@ -7767,6 +7810,13 @@ def _ts_static_factory_returns(root, source: bytes) -> dict[tuple[str, str], str
 
 
 _TS_STATIC_SUFFIX = "\x00static"
+
+# Service-locator calls whose first argument is the class of the instance they
+# return: Angular `inject(Svc)` and tsyringe-style `resolve(Svc)` /
+# `container.resolve(Svc)`. The member form is limited to `.resolve`, since
+# `.get(Key)` is far more often a map lookup than a container.
+_TS_LOCATORS = frozenset({"inject", "resolve"})
+_TS_MEMBER_LOCATORS = frozenset({"resolve"})
 
 
 def _ts_attach_class_fields(result: dict, field_table: dict[str, dict[str, str]], str_path: str) -> None:
