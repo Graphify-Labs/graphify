@@ -5767,6 +5767,17 @@ def _rewire_unique_stub_nodes(
         stub_id = str(stub.get("id", ""))
         if not stub_id:
             continue
+        module = stub.get("_python_annotation_module")
+        if module:
+            files = (python_module_alias_files or {}).get(_make_id(module), set())
+            if len(files) == 1:
+                matches = [
+                    c for c in real_by_label.get(_node_label_key(stub), [])
+                    if str(_resolve_cached(c["source_file"])) in files
+                ]
+                if len(matches) == 1:
+                    remap[stub_id] = matches[0]["id"]
+            continue
         qualifier = stub.get("_cpp_qualifier")
         if isinstance(qualifier, str) and qualifier:
             # #5219: `Clock::duration` binds only to a definition whose qualified

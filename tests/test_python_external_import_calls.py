@@ -239,3 +239,68 @@ def test_annotation_respects_local_class_after_import(tmp_path: Path, forward: b
     )
     result = extract([app], root=tmp_path, parallel=False, cache_root=tmp_path / "out")
     assert [e["target"] for e in result["edges"] if e["relation"] == "references"] == ["app_request"]
+
+
+@pytest.mark.parametrize(
+    ("binding", "target"),
+    [
+        ("def Config(): pass", "app_config"),
+        ("if True:\n    class Config: pass", "app_config"),
+        ("import models\nConfig = models.Config", "models_config"),
+        ("from models import Local\nConfig = Local", "models_local"),
+    ],
+)
+def test_deferred_annotation_follows_module_rebinding(tmp_path: Path, binding: str, target: str) -> None:
+    app = _write(
+        tmp_path, "app.py",
+        "from __future__ import annotations\nfrom ext import Config\n"
+        f"def handle(c: Config): pass\n{binding}\n",
+    )
+    paths = [app]
+    if "models" in binding:
+        paths.append(_write(tmp_path, "models.py", "class Config: pass\nclass Local: pass\n"))
+    result = extract(paths, root=tmp_path, parallel=False, cache_root=tmp_path / "out")
+    assert [e["target"] for e in result["edges"] if e["relation"] == "references"] == [target]
+
+
+def test_namespace_submodule_clears_only_its_own_binding(tmp_path: Path) -> None:
+    from graphify.extractors.resolution import _collect_python_facts_for_path
+
+    app = _write(tmp_path, "app.py", "from nspkg import models as m, missing\ndef f(x: m.Response): pass\n")
+    models = _write(tmp_path, "nspkg/models.py", "class Response: pass\n")
+    facts, _, _ = _collect_python_facts_for_path(app, tmp_path, set())
+    assert facts.python_unresolved_imports[app.resolve()] == {"missing": "nspkg"}
+    result = extract([app, models], root=tmp_path, parallel=False, cache_root=tmp_path / "out")
+    assert [e["target"] for e in result["edges"] if e["relation"] == "references"] == ["nspkg_models_response"]
+
+
+@pytest.mark.parametrize(
+    ("declaration", "name"),
+    [("import requests", "requests"), ("import requests as r", "r"), ("from ext import api as r", "r")],
+)
+def test_qualified_annotations_keep_distinct_modules(tmp_path: Path, declaration: str, name: str) -> None:
+    app = _write(
+        tmp_path, "app.py",
+        f"{declaration}\nimport models as local\n"
+        f"def handle(x: {name}.Response, y: local.Response) -> list[{name}.Response]: pass\n",
+    )
+    models = _write(tmp_path, "models.py", "class Response: pass\n")
+    for _ in range(2):
+        result = extract([app, models], root=tmp_path, parallel=False, cache_root=tmp_path / "out")
+        files = {n["id"]: n["source_file"] for n in result["nodes"]}
+        refs = sorted(
+            (e["context"], files[e["target"]]) for e in result["edges"]
+            if e["relation"] == "references"
+        )
+        assert refs == [("generic_arg", ""), ("parameter_type", ""), ("parameter_type", "models.py")]
+
+
+def test_class_supersedes_earlier_annotation_alias(tmp_path: Path) -> None:
+    app = _write(
+        tmp_path, "app.py",
+        "from ext import Config\nfrom models import Local\nConfig = Local\n"
+        "class Config: pass\ndef handle(c: Config): pass\n",
+    )
+    models = _write(tmp_path, "models.py", "class Local: pass\n")
+    result = extract([app, models], root=tmp_path, parallel=False, cache_root=tmp_path / "out")
+    assert [e["target"] for e in result["edges"] if e["relation"] == "references"] == ["app_config"]

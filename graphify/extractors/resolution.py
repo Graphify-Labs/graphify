@@ -4110,17 +4110,8 @@ def _collect_python_facts_for_path(
             if node.type == "import_from_statement":
                 import_scope_by_node_id[node.id] = scope_source_id
 
-    module_bindings = _python_module_bindings(root_node, source) if path.stem == "__init__" else {}
+    module_bindings = _python_module_bindings(root_node, source)
     for node in _walk_python_tree(root_node):
-        # Walk in source order. A later module class replaces the imported
-        # annotation binding without changing the separate call resolver.
-        if node.type == "class_definition" and unresolved:
-            parent = node.parent
-            if parent is not None and parent.type == "decorated_definition":
-                parent = parent.parent
-            name = node.child_by_field_name("name")
-            if parent is not None and parent.type == "module" and name is not None:
-                unresolved.pop(_read_text(name, source), None)
         imported_pairs: list[tuple[str, str]] = []
         if node.type in ("import_statement", "import_from_statement"):
             imported_pairs = _python_imported_names(node, source)
@@ -4145,7 +4136,10 @@ def _collect_python_facts_for_path(
         target_path = _resolve_python_module_path(module_name, path, root, level)
         if node.parent is not None and node.parent.type == "module":
             for imported, local in imported_pairs:
-                if level == 0 and module_name and target_path is None:
+                if (
+                    level == 0 and module_name and target_path is None
+                    and _python_import_stays_bound(node, local, source, module_bindings)
+                ):
                     unresolved[local] = module_name
                 else:
                     unresolved.pop(local, None)
@@ -4191,6 +4185,9 @@ def _collect_python_facts_for_path(
                         and _make_id(imported_module) in ambiguous_python_modules
                     ):
                         continue
+                    if node.parent is not None and node.parent.type == "module":
+                        # A namespace package has no file, but its submodule does.
+                        unresolved.pop(local_name, None)
                     facts.module_imports.append((path, submodule, line, local_name))
                     continue
             if target_path is None:

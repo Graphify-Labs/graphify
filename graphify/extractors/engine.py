@@ -18,7 +18,9 @@ from graphify.extractors.base import (
 from graphify.ids import DeclIdRegistry, decl_salt, normalize_id
 from graphify.extractors.models import LanguageConfig
 from graphify.extractors.python_scope import _python_param_names, _python_param_shadow_checker
-from graphify.extractors.resolution import _resolve_js_import_target, _walk_js_tree
+from graphify.extractors.resolution import (
+    _python_import_from_module, _python_imported_names, _resolve_js_import_target, _walk_js_tree,
+)
 from graphify.security import sanitize_metadata
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -174,6 +176,62 @@ def _python_type_parameters_in_scope(node, source: bytes) -> frozenset[str]:
     return frozenset(names)
 
 
+class _PythonQualifiedName(str):
+    """Keep the display name while retaining the written module path."""
+
+    qualifier: str
+
+    def __new__(cls, dotted: str) -> "_PythonQualifiedName":
+        qualifier, _, tail = dotted.rpartition(".")
+        obj = super().__new__(cls, tail)
+        obj.qualifier = qualifier
+        return obj
+
+
+def _python_annotation_bindings(root, source: bytes) -> tuple[dict[str, str], dict[str, str]]:
+    """Absolute module prefixes and simple replacements of imported names."""
+    modules: dict[str, str] = {}
+    replacements: dict[str, str] = {}
+    for node in root.named_children:
+        if node.type == "decorated_definition":
+            node = node.child_by_field_name("definition")
+            if node is None:
+                continue
+        if node.type in ("class_definition", "function_definition"):
+            name_node = node.child_by_field_name("name")
+            if name_node is not None:
+                name = _read_text(name_node, source)
+                modules.pop(name, None)
+                replacements.pop(name, None)
+        elif node.type in ("import_statement", "import_from_statement"):
+            prefix = ""
+            if node.type == "import_from_statement":
+                origin = _python_import_from_module(node, source)
+                if not origin or origin[0]:
+                    continue
+                prefix = origin[1] + "."
+            for imported, local in _python_imported_names(node, source):
+                # An unaliased 'import a.b' binds a, not a.b.
+                modules[local] = (
+                    local if not prefix and imported.startswith(local + ".") else prefix + imported
+                )
+                replacements.pop(local, None)
+        elif node.type == "expression_statement" and node.named_children:
+            assignment = node.named_children[0]
+            if assignment.type != "assignment":
+                continue
+            left = assignment.child_by_field_name("left")
+            right = assignment.child_by_field_name("right")
+            if left is None or left.type != "identifier" or right is None:
+                continue
+            name = _read_text(left, source)
+            replacements.pop(name, None)
+            if name in modules and right.type in ("identifier", "attribute"):
+                value = _read_text(right, source)
+                replacements[name] = _PythonQualifiedName(value) if "." in value else value
+    return modules, replacements
+
+
 def _python_collect_type_refs(
     node,
     source: bytes,
@@ -202,7 +260,7 @@ def _python_collect_type_refs(
             out.append((name, "generic_arg" if generic else "type"))
         return
     if t == "attribute":
-        tail = _read_text(node, source).rsplit(".", 1)[-1]
+        tail = _PythonQualifiedName(_read_text(node, source))
         if tail and tail not in _PYTHON_TYPE_CONTAINERS and tail not in _PYTHON_ANNOTATION_NOISE:
             out.append((tail, "generic_arg" if generic else "type"))
         return
@@ -10249,6 +10307,32 @@ def _extract_generic(
 
     cpp_namespace_aliases: dict[str, str] | None = None
 
+    annotation_bindings: tuple[dict[str, str], dict[str, str]] | None = None
+
+    def python_annotation_target(name: str, line: int) -> str:
+        nonlocal annotation_bindings
+        if annotation_bindings is None:
+            annotation_bindings = _python_annotation_bindings(root, source)
+        modules, replacements = annotation_bindings
+        if not isinstance(name, _PythonQualifiedName):
+            name = replacements.get(name, name)
+        if isinstance(name, _PythonQualifiedName):
+            head, dot, rest = name.qualifier.partition(".")
+            if head in modules:
+                module = modules[head] + dot + rest
+                # Different modules can supply the same type in one signature.
+                exact = f"{module}.{name}"
+                nid = _make_id("python_qualified", module, str(name), hashlib.sha1(exact.encode()).hexdigest()[:8])
+                if nid not in seen_ids:
+                    seen_ids.add(nid)
+                    nodes.append({
+                        "id": nid, "label": str(name), "file_type": "code",
+                        "source_file": "", "source_location": "", "origin_file": str_path,
+                        "_python_annotation_module": module,
+                    })
+                return nid
+        return ensure_named_node(str(name), line)
+
     def ensure_named_node(name: str, line: int) -> str:
         nonlocal cpp_namespace_aliases
         if isinstance(name, _CppQualifiedName):
@@ -12579,7 +12663,7 @@ def _extract_generic(
                 params_node = node.child_by_field_name("parameters")
                 for ref_name, role in _python_collect_param_refs(params_node, source):
                     ctx = "generic_arg" if role == "generic_arg" else "parameter_type"
-                    target_nid = ensure_named_node(ref_name, line)
+                    target_nid = python_annotation_target(ref_name, line)
                     if target_nid != func_nid:
                         edges.append(
                             _semantic_reference_edge(func_nid, target_nid, ctx, str_path, line)
@@ -12590,7 +12674,7 @@ def _extract_generic(
                     _python_collect_type_refs(return_type_node, source, False, return_refs)
                     for ref_name, role in return_refs:
                         ctx = "generic_arg" if role == "generic_arg" else "return_type"
-                        target_nid = ensure_named_node(ref_name, line)
+                        target_nid = python_annotation_target(ref_name, line)
                         if target_nid != func_nid:
                             edges.append(
                                 _semantic_reference_edge(func_nid, target_nid, ctx, str_path, line)
