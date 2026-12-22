@@ -569,6 +569,7 @@ def test_dispatch_variants_are_host_specific():
         "droid": "Task(description=",
         "amp": "Task(description=",
         "trae": "Task(description=",
+        "agents": "Agent(description=",
         "vscode": "paste each response back",
         "pi": "`delegate` agent",
     }
@@ -601,11 +602,11 @@ def _part_b_mandatory(core: str) -> str:
     return lines[0]
 
 
-_TASK_TOOL_HOSTS = ("agents", "amp", "droid", "trae")
+_TASK_TOOL_HOSTS = ("amp", "droid", "trae")
 
 
 def test_task_tool_hosts_use_task_consistently_and_pass_the_prompt():
-    """#6263: the four Task-dispatch skills name `Task`, never `Agent tool`.
+    """#6263: the fixed Task-dispatch skills name `Task`, never `Agent tool`.
 
     Their shared Part B and Step B3 text came from core.md ("the Agent tool")
     while Step B2 dispatches with `Task`; the old example also crammed the whole
@@ -621,6 +622,10 @@ def test_task_tool_hosts_use_task_consistently_and_pass_the_prompt():
         b2 = core[core.index("**Step B2"):core.index("**Step B3")]
         b3 = core[core.index("**Step B3 -"):core.index("#### Part C")]
         assert "Uses the `Task` tool" in b2, f"[{key}] Step B2 does not dispatch with Task"
+        assert "Call `Task` once per chunk" in b2, f"[{key}] Step B2 does not call Task"
+        assert "Collect results as each `Task` completes" in b2, (
+            f"[{key}] result collection does not use Task"
+        )
         assert "subagent tool named in Step B2" in b3, f"[{key}] Step B3 lost the Step B2 reference"
 
         assert "Pass the extraction prompt as `prompt`" in b2, (
@@ -640,29 +645,40 @@ def test_task_tool_hosts_use_task_consistently_and_pass_the_prompt():
         )
 
 
-def test_agents_variant_notes_the_agent_alias_only_for_agents():
-    """#6263: the host-generic `agents` variant tells hosts that name `Task` `Agent`.
+def test_agents_variant_uses_one_tool_name_and_notes_task_alias():
+    """#6267: the host-generic `agents` variant names one tool throughout Step B2.
 
-    The hint belongs only to `agents`; amp/droid/trae share the Task dispatch
-    but each targets one host whose tool name is `Task`.
+    Review discussion_r5014456852: an "Agent" note next to a `Task(...)` example
+    and a "collect as each `Task` completes" sentence leaves Agent-named hosts
+    with a call their host cannot make. The generic variant now renders `Agent`
+    in the guidance, the example, and result collection, with a single fallback
+    note for hosts that name the tool `Task`; amp/droid/trae stay on `Task`.
     """
-    alias_hint = "If your host calls this tool `Agent`, use that name."
+    task_fallback = "If your host calls this tool `Task`, use that name throughout this step."
     agents, _ = _platform_artifacts("agents")
-    agents_b2 = agents[agents.index("**Step B2"):agents.index("**Step B3")]
-    assert alias_hint in agents_b2, "agents Step B2 lost the Agent tool alias hint"
-    assert "`Task` tool" in agents_b2
-
-    for key in ("droid", "amp", "trae"):
-        core, _ = _platform_artifacts(key)
-        assert alias_hint not in core, f"[{key}] leaked the agents-only alias hint"
-        assert "calls this tool `Agent`" not in core, f"[{key}] leaked the agents-only alias hint"
+    b2 = agents[agents.index("**Step B2"):agents.index("**Step B3")]
+    assert "Uses the `Agent` tool for parallel subagent dispatch." in b2
+    assert "Call `Agent` once per chunk" in b2
+    assert task_fallback in b2
+    assert "Pass the extraction prompt as `prompt` and a short label as `description`:" in b2
+    assert (
+        'Agent(description="Extract chunk CHUNK_NUM", '
+        'prompt="Your task is to perform the following.'
+    ) in b2
+    assert "Collect results as each `Agent` completes" in b2
+    # No leftover Task-named guidance/example/collection contradiction.
+    assert "Uses the `Task` tool" not in b2
+    assert "Call `Task` once" not in b2
+    assert "Task(description=" not in b2
+    assert "Collect results as each `Task` completes" not in b2
 
     platforms = gen.load_platforms()
-    for key in platforms:
+    for key in sorted(platforms):
         if key == "agents" or platforms[key].bucket != "split":
             continue
         core, _ = _platform_artifacts(key)
-        assert "calls this tool `Agent`" not in core, f"[{key}] leaked the agents-only alias hint"
+        assert task_fallback not in core, f"[{key}] leaked the agents-only Task fallback note"
+        assert "If your host calls this tool" not in core, f"[{key}] leaked the agents-only fallback note"
 
 
 # Every split platform's Step B2 must explicitly name the subagent mechanism the
@@ -679,7 +695,7 @@ _STEP_B2_NAMED_DISPATCH = {
     "pi": ("`subagent` tool", "`delegate` agent"),
     "droid": ("the `Task` tool",),
     "amp": ("the `Task` tool",),
-    "agents": ("the `Task` tool",),
+    "agents": ("the `Agent` tool",),
     "trae": ("the `Task` tool",),
     "vscode": ("using your host's", "subagent tool (a fresh conversation, a parallel pane)"),
 }
@@ -1216,23 +1232,32 @@ def test_agents_renders_its_own_agents_md_hooks_wording():
 
 
 def test_agents_body_matches_amp_modulo_hooks_wording():
-    """The agents skill body is amp's body modulo the agents-only tool alias.
+    """The agents skill body is amp's body modulo hooks wording and Step B2's tool name.
 
     The two platforms differ in the hooks reference's install/uninstall command
-    wording and in the #6263 Step B2 note telling the host-generic `agents`
-    variant to call the `Task` tool `Agent` when its host does. Everything else
-    (core, query, extraction spec, the other six references) is byte-identical,
-    which is why agents still audits cleanly against amp's v8 baseline.
+    wording and in the #6267 Step B2 dispatch tool rendering: the host-generic
+    `agents` variant uses `Agent` (plus a fallback note for hosts that call the
+    tool `Task`), while amp/droid/trae keep the fixed `Task` wording. Everything
+    outside Step B2 and the hooks reference (core, query, extraction spec, the
+    other six references) is byte-identical, which is why agents still audits
+    cleanly against amp's v8 baseline.
     """
     platforms = gen.load_platforms()
     amp = {a.path.rsplit("/", 1)[-1]: a.content for a in gen.render(platforms["amp"])}
     agents = {a.path.rsplit("/", 1)[-1]: a.content for a in gen.render(platforms["agents"])}
-    # The lean-core skill body is identical once the agents-only #6263 alias
-    # note is set aside (single-host platforms must not carry that hint).
-    alias_line = "\n> If your host calls this tool `Agent`, use that name."
-    assert alias_line in agents["skill-agents.md"]
-    assert alias_line not in amp["skill-amp.md"]
-    assert agents["skill-agents.md"].replace(alias_line, "") == amp["skill-amp.md"]
+
+    def _without_step_b2(body: str) -> str:
+        return body[:body.index("**Step B2")] + body[body.index("**Step B3"):]
+
+    # Outside Step B2 the lean-core skill body stays byte-identical.
+    assert _without_step_b2(agents["skill-agents.md"]) == _without_step_b2(amp["skill-amp.md"])
+    # Step B2 is the one sanctioned per-platform dispatch delta (and the only
+    # place in the agents body where the Agent name appears).
+    agents_b2 = agents["skill-agents.md"][
+        agents["skill-agents.md"].index("**Step B2"):agents["skill-agents.md"].index("**Step B3")
+    ]
+    assert "Agent(description=" in agents_b2
+    assert "Task(description=" not in agents_b2
     # Every reference except hooks.md is byte-identical.
     for name in amp:
         if name in ("skill-amp.md", "hooks.md"):

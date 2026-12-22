@@ -1,15 +1,15 @@
 **Step B2 - Dispatch ALL subagents in a single message**
 
-> Uses the `Task` tool for parallel subagent dispatch.
-> Call `Task` once per chunk — ALL in the same response so they run in parallel.@@DISPATCH_NOTE@@
+> Uses the `@@TASK_TOOL@@` tool for parallel subagent dispatch.
+> Call `@@TASK_TOOL@@` once per chunk — ALL in the same response so they run in parallel.@@DISPATCH_NOTE@@
 
 Pass the extraction prompt as `prompt` and a short label as `description`:
 
 ```
-Task(description="Extract chunk CHUNK_NUM", prompt="Your task is to perform the following. Follow the instructions below exactly.\n\n<agent-instructions>\n[extraction prompt, with FILE_LIST, CHUNK_NUM, TOTAL_CHUNKS, DEEP_MODE substituted]\n</agent-instructions>\n\nExecute this now. Output ONLY the structured JSON response.")
+@@TASK_TOOL@@(description="Extract chunk CHUNK_NUM", prompt="Your task is to perform the following. Follow the instructions below exactly.\n\n<agent-instructions>\n[extraction prompt, with FILE_LIST, CHUNK_NUM, TOTAL_CHUNKS, DEEP_MODE substituted]\n</agent-instructions>\n\nExecute this now. Output ONLY the structured JSON response.")
 ```
 
-Each subagent writes its result to its own `graphify-out/.graphify_chunk_NN.json`. Collect results as each `Task` completes and parse each as JSON.
+Each subagent writes its result to its own `graphify-out/.graphify_chunk_NN.json`. Collect results as each `@@TASK_TOOL@@` completes and parse each as JSON.
 
 CHUNK_PATH must be an **absolute** path — derive it before dispatching:
 ```bash
