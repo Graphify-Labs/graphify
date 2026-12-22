@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import importlib
+import itertools
 import json
 import os
 import posixpath
@@ -9779,7 +9780,14 @@ def _resolve_php_member_calls(
             elif not test_double(target, path):
                 outside_lost.add((target, prop))
 
-    for _round in range(6):
+    # A chain of properties is typed one link per round, so the rounds end when one changes
+    # nothing. Some never would: `$n->next->next = load()` untypes `next`, which hides the
+    # write, which types `next` again. Once a state comes back, values only add up and a
+    # write only counts if it did the round before: that ends, and keeps the type.
+    state: tuple = (param_slots, prop_stores, unfollowed, unknown_writes)
+    checkpoint: tuple | None = None  # an earlier state, renewed at rounds 1, 2, 4, 8, ...
+    repeating = False
+    for rounds in itertools.count(1):
         return_memo.clear()
         slots: dict[tuple[str, int], set] = {}
         lent: list[tuple[str | None, str, str, int]] = []  # (class, property, callee, position)
@@ -9801,7 +9809,9 @@ def _resolve_php_member_calls(
                 if method_nid is None:
                     continue
                 hand_over(slots, method_nid, args, nid, path, at_byte)
-        slots_changed = slots != param_slots
+        if repeating:
+            for slot, types in param_slots.items():
+                slots.setdefault(slot, set()).update(types)
         param_slots = slots
         stored: dict[tuple[str, str], set] = {}
         lost = set(outside_lost)
@@ -9848,11 +9858,19 @@ def _resolve_php_member_calls(
                     store(owner, prop, types)
                 else:
                     lost.add((owner, prop.split("[", 1)[0]))
-        if (stored == prop_stores and lost == unfollowed and unknown == unknown_writes
-                and not slots_changed):
+        if repeating:
+            for prop_key, types in prop_stores.items():
+                stored.setdefault(prop_key, set()).update(types)
+            lost &= unfollowed
+            unknown = {path: props & unknown_writes.get(path, set()) for path, props in unknown.items()}
+        previous, state = state, (param_slots, stored, lost, unknown)
+        if state == previous:
             break
         prop_stores, unfollowed, unknown_writes = stored, lost, unknown
         property_memo.clear()
+        repeating = repeating or state == checkpoint
+        if rounds & (rounds - 1) == 0:
+            checkpoint = state
     return_memo.clear()
     for node in all_nodes:
         declared = node.get("_php_ret")

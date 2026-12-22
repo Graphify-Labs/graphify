@@ -461,3 +461,37 @@ def test_a_property_passed_by_reference_takes_what_the_method_assigns(tmp_path, 
         + f"    function swap(Filler $f) {{ {call} }}\n}}\n",
         "Filler.php": f"<?php\nclass Filler {{ {static}function {name}({params}) {{ {body} }} }}\n",
     }) == expected
+
+
+# A class handed from property to property is found however many hands it goes through.
+
+@pytest.mark.parametrize("hops", [6, 7, 25])
+def test_a_long_chain_of_properties_carries_the_class(tmp_path, hops):
+    chain = "".join(f"$this->p{i} = $this->p{i + 1}; " for i in range(hops))
+    assert _targets(tmp_path, {"Holder.php": (
+        f"<?php\nclass Holder {{\n    function __construct() {{ {chain}$this->p{hops} = new Actions(); }}\n"
+        "    function run() { $this->p0->is_done(); }\n}\n")}) == {"Actions.php"}
+
+
+@pytest.mark.parametrize("hops", [6, 12])
+def test_a_long_chain_of_constructors_carries_the_class(tmp_path, hops):
+    keep = "function __construct($x) { $this->x = $x; }"
+    files = {f"C{i}.php": f"<?php\nclass C{i} {{ {keep} function go() {{ return new C{i + 1}($this->x); }} }}\n"
+             for i in range(hops)}
+    files[f"C{hops}.php"] = f"<?php\nclass C{hops} {{ {keep} function run() {{ $this->x->is_done(); }} }}\n"
+    files["Main.php"] = "<?php\nclass Main { function go() { return new C0(new Actions()); } }\n"
+    assert _targets(tmp_path, files) == {"Actions.php"}
+
+
+# `$n->next->next = load()` writes `next` of whatever class `next` holds: typing the
+# property is what shows the write that would untype it, so the two never settle. The
+# answer must not depend on how many rounds came first.
+@pytest.mark.parametrize("hops", [0, 1, 2, 3, 8])
+def test_a_write_reached_through_the_property_it_writes_keeps_the_class(tmp_path, hops):
+    chain = "".join(f"$this->q{i} = $this->q{i + 1}; " for i in range(hops))
+    assert _targets(tmp_path, {
+        "Node.php": "<?php\nclass Node {\n"
+                    f"    function __construct() {{ $this->next = $this->q0; {chain}$this->q{hops} = new Node(); }}\n"
+                    "    function is_done() {}\n    function run() { $this->next->is_done(); }\n}\n",
+        "Filler.php": "<?php\nclass Filler { function fill(Node $n) { $n->next->next = load(); } }\n",
+    }) == {"Node.php"}
