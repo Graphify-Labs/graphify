@@ -221,3 +221,44 @@ def test_label_communities_stops_on_missing_api_key(monkeypatch, capsys):
         )
     assert calls["n"] == 1
     assert "unparseable" not in capsys.readouterr().err
+
+
+def test_label_communities_parallel_cancels_queued_batches_on_config_error(monkeypatch):
+    """#6170: with parallel workers, a config error must not run queued batches.
+
+    Every batch is submitted to the pool up front, and leaving the executor
+    waits for queued work, so without cancelling them each remaining batch
+    repeats the doomed key check before the error reaches the caller.
+    """
+    import threading
+    import time
+
+    import networkx as nx
+
+    lock = threading.Lock()
+    calls = {"n": 0}
+
+    def fake_call_llm(prompt: str, **_kwargs) -> str:
+        with lock:
+            calls["n"] += 1
+            first = calls["n"] == 1
+        if not first:
+            # Keep the other worker busy so the queued batches are still
+            # pending when the first error reaches label_communities.
+            time.sleep(0.3)
+        raise llm_mod.LLMConfigError("No API key for backend 'gemini'.")
+
+    monkeypatch.setattr(llm_mod, "_call_llm", fake_call_llm)
+    communities = {cid: [f"n{cid}"] for cid in range(8)}
+    G = nx.Graph()
+    for cid in communities:
+        G.add_node(f"n{cid}", label=f"node_{cid}")
+    with pytest.raises(llm_mod.LLMConfigError):
+        llm_mod.label_communities(
+            G, communities, backend="gemini", batch_size=1, max_concurrency=2,
+        )
+    # Before the fix all 8 batches ran. Now at most one batch per worker runs,
+    # plus the one the failing worker may pick up before the main thread
+    # cancels the queue (the other worker is still sleeping): the rest are
+    # cancelled.
+    assert calls["n"] <= 3

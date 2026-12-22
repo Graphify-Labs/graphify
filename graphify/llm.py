@@ -4142,8 +4142,16 @@ def label_communities(
     else:
         with ThreadPoolExecutor(max_workers=workers) as pool:
             futures = [pool.submit(_run_batch, b) for b in range(n_batches)]
-            for future in as_completed(futures):
-                _merge(*future.result())
+            try:
+                for future in as_completed(futures):
+                    _merge(*future.result())
+            except LLMConfigError:
+                # Leaving the pool waits for queued work, so cancel the batches
+                # that have not started: each would only repeat the failed
+                # config check (#6170). Batches already running finish fast.
+                for pending in futures:
+                    pending.cancel()
+                raise
 
     if written == 0 and errors:
         # Every batch failed; propagate the lowest-index error so the message is
