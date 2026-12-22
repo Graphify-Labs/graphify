@@ -5,6 +5,10 @@ One ``key=value`` per line, ``#`` comments, blank lines ignored. Keys:
 ``viz_node_limit=<int>``
     Baked into the generated git hooks (see :mod:`graphify.hooks`).
 
+``query_budget=<positive int>`` and ``query_depth=<int 1-6>``
+    Project defaults for the public ``graphify query`` command. Explicit query
+    options override these values; absent settings retain budget 2000, depth 2.
+
 ``language.<ext>=<language | .ext>``
     Treat files with extension ``<ext>`` as the named language for
     classification, extractor dispatch and cross-file resolution (#2961).
@@ -27,6 +31,8 @@ typos from silently disabling classification.
 """
 from __future__ import annotations
 
+import functools
+import os
 import sys
 import threading
 from pathlib import Path
@@ -109,10 +115,17 @@ def parse_language_value(value: str) -> str:
         ) from None
 
 
+_BOOL_VALUES = {
+    "true": True, "1": True, "yes": True, "on": True,
+    "false": False, "0": False, "no": False, "off": False,
+}
+
+
 def load_graphifyrc(root: Path) -> dict:
     """Parse ``<root>/.graphifyrc``. Returns ``{}`` when absent.
 
-    Returned keys: ``viz_node_limit`` (int) and ``languages``
+    Returned keys: ``viz_node_limit``, ``query_budget``, ``query_depth`` (ints),
+    ``demote_docs`` / ``query_demote_docs`` / ``viz_hulls`` (bools), and ``languages``
     (``{".inc": ".php", ...}``) — each present only when the file sets it.
     Unknown keys are ignored so a newer graphify's options do not break an
     older one. Malformed lines raise ``ValueError`` naming the line.
@@ -123,7 +136,10 @@ def load_graphifyrc(root: Path) -> dict:
 
     cfg: dict = {}
     languages: dict[str, str] = {}
-    content = rc_path.read_text(encoding="utf-8")
+    # utf-8-sig: Windows PowerShell 5.1 (`Set-Content -Encoding UTF8`) and older
+    # Notepad save UTF-8 with a BOM. Read as plain utf-8, the BOM became part of
+    # the first key, which then matched nothing and was ignored without a word.
+    content = rc_path.read_text(encoding="utf-8-sig")
     for line_num, raw in enumerate(content.splitlines(), 1):
         line = raw.strip()
         if not line or line.startswith("#"):
@@ -144,6 +160,26 @@ def load_graphifyrc(root: Path) -> dict:
                     f"Invalid viz_node_limit in {rc_path} at line {line_num}: {val!r}. "
                     f"Must be a non-negative integer."
                 ) from exc
+        elif key in {"query_budget", "query_depth"}:
+            requirement = "a positive integer" if key == "query_budget" else "an integer from 1 to 6"
+            try:
+                parsed_val = int(val)
+                if parsed_val <= 0 or (key == "query_depth" and parsed_val > 6):
+                    raise ValueError(requirement)
+                cfg[key] = parsed_val
+            except ValueError as exc:
+                raise ValueError(
+                    f"Invalid {key} in {rc_path} at line {line_num}: {val!r}. "
+                    f"Must be {requirement}."
+                ) from exc
+        elif key in {"demote_docs", "query_demote_docs", "viz_hulls"}:
+            flag = _BOOL_VALUES.get(val.lower())
+            if flag is None:
+                raise ValueError(
+                    f"Invalid {key} in {rc_path} at line {line_num}: {val!r}. "
+                    f"Must be true or false."
+                )
+            cfg[key] = flag
         elif key.startswith("language."):
             ext_part = key[len("language."):].strip()
             if not ext_part or any(ch.isspace() for ch in ext_part):
@@ -224,6 +260,19 @@ def activate_language_overrides(root: Path) -> dict[str, str]:
     return get_language_overrides()
 
 
+@functools.lru_cache(maxsize=65536)
+def _raw_suffix(path_str: str) -> str:
+    """``Path(path_str).suffix`` memoized.
+
+    ``effective_suffix`` is called ~830k times in a build of graphify's own
+    source (``_is_cs_file`` alone accounts for 485k of those in a corpus with no
+    C# files), always on a few thousand distinct path strings. pathlib's suffix
+    builds a Path and walks its parts on every call; the result is a pure
+    function of the string, so cache it.
+    """
+    return Path(path_str).suffix
+
+
 def effective_suffix(path: Path | str) -> str:
     """The suffix graphify should treat ``path`` as having.
 
@@ -231,7 +280,7 @@ def effective_suffix(path: Path | str) -> str:
     the real suffix untouched (case preserved, so callers that distinguish
     ``.F90`` from ``.f90`` keep doing so).
     """
-    suffix = Path(path).suffix
+    suffix = _raw_suffix(os.fspath(path))
     active = _active()
     if not active:
         return suffix

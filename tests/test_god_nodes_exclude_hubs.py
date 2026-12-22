@@ -111,3 +111,9 @@ def test_a_bad_flag_value_is_a_usage_error(tmp_path, monkeypatch, capsys):
         mainmod.main()
     assert info.value.code == 1
     assert "--exclude-hubs" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("bad", [-1, 101, 150, float("nan"), float("inf"), True])
+def test_out_of_range_percentile_raises_value_error(bad):
+    with pytest.raises(ValueError, match="exclude_hubs_percentile"):
+        god_nodes(_graph(), top_n=10, exclude_hubs_percentile=bad)

@@ -95,13 +95,29 @@ ALWAYS_ON_BLOCKS = {
 # Query-first rule: name the exact moment to query (before the first raw grep,
 # search or read) instead of "for codebase questions", which agents read as
 # optional once they have a specific file in mind.
+# Routing text (report: terse-routing). An independent eval showed the terse
+# file:line subcommands are far cheaper than `graphify query` for precise
+# structural lookups (query dumps a subgraph the agent then greps anyway), and
+# that `graphify callers` already runs an rg cross-check. The old "query first for
+# every codebase question" framing is replaced across the always-on blocks with:
+# terse commands for a precise lookup, query for a broad "how does this feature
+# span files" question. This compact clause is shared verbatim by every always-on
+# block's sanctioned edit so the six stay in lockstep.
+_TERSE_CLAUSE = (
+    "For a precise structural lookup, run a terse `file:line` command — `graphify "
+    "def NAME`, `graphify callers NAME` / `graphify callees NAME` (add `--depth 3` "
+    "for callers of callers), `graphify chain FROM TO`, `graphify importers FILE`, "
+    "`graphify tests NAME`, or `graphify outline FILE`; `callers` already cross-checks "
+    "with rg, so do not grep again to confirm."
+)
 _QUERY_FIRST_EDIT = (
     'For codebase questions, first run `graphify query "<question>"` when '
     "graphify-out/graph.json exists.",
-    'When graphify-out/graph.json exists, run `graphify query "<question>"` before '
-    "your first grep, search or source-file read for a codebase question, and put "
-    "this rule in every subagent prompt that explores code. Read raw files only for "
-    "lines the graph or an earlier read already located.",
+    "When graphify-out/graph.json exists, use the graph before your first grep, "
+    "search or source-file read for a codebase question, and put this rule in every "
+    "subagent prompt that explores code. " + _TERSE_CLAUSE + " Use "
+    '`graphify query "<question>"` for a broad question about how a feature spans '
+    "files. Read raw files only for the lines these commands point to.",
 )
 
 # Sanctioned divergences from the frozen always-on baseline above. The roundtrip
@@ -121,6 +137,47 @@ _GRAPH_DIFF_EDIT = (
     " to it in a pull request is expected. Do not flag it as churn or suggest skipping the"
     " graph rebuild or its hooks.",
 )
+# Markdown headings carry their section's line range, and `graphify section` /
+# `get_section` return its text, so agents are told they need not open the .md.
+_SECTION_SENTENCE = (
+    " When the answer is under a Markdown heading, `graphify section \"<heading>\"`"
+    " prints that section's text, so the .md need not be opened."
+)
+_SECTION_EDIT = (
+    '`graphify explain "<concept>"` for focused concepts.',
+    '`graphify explain "<concept>"` for focused concepts.' + _SECTION_SENTENCE,
+)
+_ANTIGRAVITY_SECTION_EDIT = (
+    "/ `get_node` for focused concepts.",
+    "/ `get_node` for focused concepts. When the answer is under a Markdown heading,"
+    " `graphify section \"<heading>\"` / `get_section` returns that section's text,"
+    " so the .md need not be opened.",
+)
+# The terse-routing rewrite for the three always-on blocks that keep their own
+# query-first wording (antigravity names MCP tool aliases; kiro and vscode have no
+# subagent framing). Each swaps "first run query" for "use the graph first" plus the
+# shared terse clause, then routes a broad question to query as before.
+_ANTIGRAVITY_QUERY_FIRST_EDIT = (
+    'For codebase or architecture questions, when `graphify-out/graph.json` exists, '
+    'first run `graphify query "<question>"` (CLI) or `query_graph` (MCP).',
+    "For codebase or architecture questions, when `graphify-out/graph.json` exists, "
+    "use the graph first. " + _TERSE_CLAUSE + " For a broad question about how a "
+    'feature spans files, run `graphify query "<question>"` (CLI) or `query_graph` (MCP).',
+)
+_KIRO_QUERY_FIRST_EDIT = (
+    'For codebase, architecture, or dependency questions, when '
+    '`graphify-out/graph.json` exists, first run `graphify query "<question>"` (or '
+    '`graphify path "<A>" "<B>"` / `graphify explain "<concept>"`).',
+    "For codebase, architecture, or dependency questions, when "
+    "`graphify-out/graph.json` exists, use the graph first. " + _TERSE_CLAUSE + " For a "
+    'broad question about how a feature spans files, run `graphify query "<question>"` '
+    '(or `graphify path "<A>" "<B>"` / `graphify explain "<concept>"`).',
+)
+_VSCODE_QUERY_FIRST_EDIT = (
+    'your first action should be `graphify query "<question>"` when',
+    "use the graph first. " + _TERSE_CLAUSE + " For a broad question about how a "
+    'feature spans files, run `graphify query "<question>"` when',
+)
 ALWAYS_ON_SANCTIONED_EDITS: dict[str, tuple[tuple[str, str], ...]] = {
     # #1530: install guidance must stay host-generic — do not tell agents to
     # invoke a literal `skill` tool with `skill: "graphify"`, which is
@@ -134,9 +191,13 @@ ALWAYS_ON_SANCTIONED_EDITS: dict[str, tuple[tuple[str, str], ...]] = {
         ),
         _QUERY_FIRST_EDIT,
         _GRAPH_DIFF_EDIT,
+        _SECTION_EDIT,
     ),
-    "_CLAUDE_MD_SECTION": (_QUERY_FIRST_EDIT, _GRAPH_DIFF_EDIT),
-    "_GEMINI_MD_SECTION": (_QUERY_FIRST_EDIT, _GRAPH_DIFF_EDIT),
+    "_CLAUDE_MD_SECTION": (_QUERY_FIRST_EDIT, _GRAPH_DIFF_EDIT, _SECTION_EDIT),
+    "_GEMINI_MD_SECTION": (_QUERY_FIRST_EDIT, _GRAPH_DIFF_EDIT, _SECTION_EDIT),
+    "_ANTIGRAVITY_RULES": (_ANTIGRAVITY_QUERY_FIRST_EDIT, _ANTIGRAVITY_SECTION_EDIT),
+    "_KIRO_STEERING": (_KIRO_QUERY_FIRST_EDIT,),
+    "_VSCODE_INSTRUCTIONS_SECTION": (_VSCODE_QUERY_FIRST_EDIT,),
 }
 
 # The full six-value file_type enum (Decision A). Every rendered platform — split
@@ -158,6 +219,10 @@ _SHARED_REFERENCES = {
 _EXTRACTION_SOURCE = {
     "verbose": "references/shared/extraction-spec.md",
     "compact": "references/shared/extraction-spec-compact.md",
+    # Compact prompt for hosts whose subagents write their own chunk file
+    # (the dispatch passes CHUNK_PATH). Codex keeps "compact": its workers
+    # return JSON inline and the orchestrator writes the files.
+    "compact-disk": "references/shared/extraction-spec-compact-disk.md",
 }
 # Single unified query reference + stub: superior vocab-expansion (Step 0) plus
 # CLI traversal plus inline NetworkX fallback, shipped to every platform. The
@@ -1244,6 +1309,34 @@ def _is_persisted_scan_options_fix_line(line: str) -> bool:
     )
 
 
+def _is_input_path_sidecar_fix_line(line: str) -> bool:
+    """Whether a line is part of the INPUT_PATH scan-path injection fix (#4762).
+
+    The monolith runbooks substituted the agent-supplied scan path straight into
+    Python string literals (``detect(Path('INPUT_PATH'))``, ``generate(..,
+    'INPUT_PATH', ..)``, ``detect_incremental(Path('INPUT_PATH'))``,
+    ``_stamped_manifest_files(.., Path('INPUT_PATH'))``), so a scan root whose
+    NAME carried a quote or ``$()`` broke out of the literal and ran as code.
+    Each code block now reads the resolved root from the trusted
+    ``graphify-out/.graphify_root`` that Step 1 writes through a quoted heredoc,
+    and the prose no longer tells the agent to substitute a path. Both the removed
+    v8 lines and the added trusted-root lines (code and prose) match here. The
+    detect/detect_incremental and manifest lines are covered by their own existing
+    predicates; this adds the read line, the generate calls, and the prose.
+    """
+    stripped = line.strip()
+    return (
+        "INPUT_PATH = Path('graphify-out/.graphify_root').read_text(encoding=" in stripped
+        or "result = detect(Path(INPUT_PATH), extra_excludes=" in stripped
+        or "result = detect_incremental(Path(INPUT_PATH), extra_excludes=" in stripped
+        or ", tokens, INPUT_PATH, suggested_questions=questions)" in stripped
+        or ", tokens, 'INPUT_PATH', suggested_questions=questions)" in stripped
+        or stripped.startswith("Replace INPUT_PATH with the actual path")
+        or stripped.startswith("INPUT_PATH is read from `graphify-out/.graphify_root`")
+        or "there is no path to substitute and a scan root containing quotes" in stripped
+    )
+
+
 def _is_worktree_visibility_note_line(line: str) -> bool:
     """Whether a line is the Step 9 working-tree note (#3941).
 
@@ -1342,84 +1435,17 @@ def _is_update_detect_populate_fix_line(line: str) -> bool:
             "}))",
         )
     )
-
-
-_SKILL_INJECTION_FIX_LINES = frozenset({
-    "out = ingest('URL', Path('./raw'), author='AUTHOR', contributor='CONTRIBUTOR')",
-    "print(f'Saved to {out}')",
-    "print(f'error: {e}', file=sys.stderr)",
-    "sys.exit(1)",
-    "import sys",
-    "from graphify.ingest import ingest",
-    "try:",
-    "except ValueError as e:",
-    "except RuntimeError as e:",
-    "Fetch a URL and add it to the corpus, then update the graph.",
-    "After writing the answer, save it back into the graph so it improves future queries:",
-    "After writing the explanation, save it back:",
-    'Replace `QUESTION` with the question, `ANSWER` with your full answer text, `SOURCE_NODES` with the list of node labels you cited. This closes the feedback loop: the next `--update` will extract this Q&A as a node in the graph.',
-    '$(cat graphify-out/.graphify_python) -m graphify save-result --question "QUESTION" --answer "ANSWER" --type query --nodes NODE1 NODE2',
-    '$(cat graphify-out/.graphify_python) -m graphify save-result --question "Path from NODE_A to NODE_B" --answer "ANSWER" --type path_query --nodes NODE_A NODE_B',
-    '$(cat graphify-out/.graphify_python) -m graphify save-result --question "Explain NODE_NAME" --answer "ANSWER" --type explain --nodes NODE_NAME',
-    "Replace `URL` with the actual URL, `AUTHOR` with the user's name if provided, `CONTRIBUTOR` likewise. If the command exits with an error, tell the user what went wrong - do not silently continue. After a successful save, automatically run the `--update` pipeline on `./raw` to merge the new file into the existing graph.",
-    "Replace `URL` with the actual URL, `AUTHOR` with the user's name if provided, `CONTRIBUTOR` likewise. After a successful save, automatically run the `--update` pipeline on `./raw` to merge the new file into the existing graph.",
-    "After writing the answer, save it back into the graph so it improves future queries. Write the question, answer, and cited node labels to temp files with a quoted heredoc - bash performs zero expansion inside `<<'GRAPHIFY_EOF'`, so no escaping is needed even if the text contains quotes, backticks, or `$(...)` - then pass the files to `save-result`:",
-    "cat > graphify-out/.sr_question <<'GRAPHIFY_EOF'",
-    "cat > graphify-out/.sr_answer <<'GRAPHIFY_EOF'",
-    "cat > graphify-out/.sr_nodes <<'GRAPHIFY_EOF'",
-    "GRAPHIFY_EOF",
-    "QUESTION",
-    "ANSWER",
-    "NODE1",
-    "NODE2",
-    '$(cat graphify-out/.graphify_python) -m graphify save-result --question-file graphify-out/.sr_question --answer-file graphify-out/.sr_answer --type query --nodes-file graphify-out/.sr_nodes',
-    'Replace `QUESTION` with the question, `ANSWER` with your full answer text, and the `NODE1`/`NODE2` lines with one node label per line (one line per node you cited - add or remove lines as needed). This closes the feedback loop: the next `--update` will extract this Q&A as a node in the graph.',
-    "Replace the `NODE1`/`NODE2` lines with one node label per line (one line per node you cited - add or remove lines as needed).",
-    "After writing the explanation, save it back. Write the answer (and the two node names, in case either contains shell metacharacters) to temp files with a quoted heredoc - bash performs zero expansion inside `<<'GRAPHIFY_EOF'` - then pass the files to `save-result`:",
-    "Path from NODE_A to NODE_B",
-    "NODE_A",
-    "NODE_B",
-    '$(cat graphify-out/.graphify_python) -m graphify save-result --question-file graphify-out/.sr_question --answer-file graphify-out/.sr_answer --type path_query --nodes-file graphify-out/.sr_nodes',
-    "After writing the explanation, save it back. Write the answer to a temp file with a quoted heredoc - bash performs zero expansion inside `<<'GRAPHIFY_EOF'` - then pass the files to `save-result`:",
-    "Explain NODE_NAME",
-    "NODE_NAME",
-    '$(cat graphify-out/.graphify_python) -m graphify save-result --question-file graphify-out/.sr_question --answer-file graphify-out/.sr_answer --type explain --nodes-file graphify-out/.sr_nodes',
-    "Fetch a URL and add it to the corpus, then update the graph. Write the URL and optional author/contributor as a JSON payload file with a quoted heredoc - bash performs zero expansion inside `<<'GRAPHIFY_EOF'`, so no shell escaping is needed for any field - then pass the file to `graphify add`:",
-    "cat > graphify-out/.add_payload.json <<'GRAPHIFY_EOF'",
-    '{"url": "URL", "author": "AUTHOR", "contributor": "CONTRIBUTOR"}',
-    '$(cat graphify-out/.graphify_python) -m graphify add --from-file graphify-out/.add_payload.json',
-    'Replace `URL` with the actual URL, `AUTHOR` with the user\'s name if provided (omit the `"author"` key entirely if not provided), `CONTRIBUTOR` likewise (omit if not provided). This one line is parsed as JSON, not executed by the shell, so only JSON\'s own escaping rules apply: escape a literal `"` as `\\"` and a literal `\\` as `\\\\` inside any field. If the command exits with an error, tell the user what went wrong - do not silently continue. After a successful save, automatically run the `--update` pipeline on `./raw` to merge the new file into the existing graph.',
-    'Replace `URL` with the actual URL, `AUTHOR` with the user\'s name if provided (omit the `"author"` key entirely if not provided), `CONTRIBUTOR` likewise (omit if not provided). This one line is parsed as JSON, not executed by the shell, so only JSON\'s own escaping rules apply: escape a literal `"` as `\\"` and a literal `\\` as `\\\\` inside any field. After a successful save, automatically run the `--update` pipeline on `./raw` to merge the new file into the existing graph.',
-})
-
-
-def _is_skill_injection_fix_line(line: str) -> bool:
-    """Whether a line is part of the aider/devin save-result/add injection fix (#3640).
-
-    The aider/devin monoliths have no disk-write tool and built `save-result`
-    and `graphify add` from free text (a verbatim question, an LLM-generated
-    answer, a URL/author/contributor) substituted directly into a
-    double-quoted shell argument or a Python string literal inside `-c "..."`.
-    Embedded `$(...)`/backticks or a stray quote in that free text let it run
-    as shell or Python rather than being treated as data. The fix writes the
-    free text to disk first via a single-quoted heredoc (`<<'GRAPHIFY_EOF'`,
-    which bash does not expand at all) and dispatches through `save-result
-    --question-file/--answer-file/--nodes-file` and `add --from-file <json>`,
-    neither of which has an injection surface. Both the removed
-    inline-substitution lines and the added file-based ones match here.
-    """
-    return line.strip() in _SKILL_INJECTION_FIX_LINES
-
-
 # Every line that may differ between a rendered monolith and its pristine v8
 # baseline. Each predicate documents one sanctioned change-class; a blank line is
 # allowed because the multi-line fix blocks insert spacing. Anything else failing
 # all of these is an unsanctioned drift the round-trip must catch.
 _SANCTIONED_MONOLITH_DIFFS = (
+    _is_terse_routing_line,
     _is_enum_line,
     _is_frontmatter_description_line,
     _is_chunk_cleanup_line,
     _is_directed_fix_line,
+    _is_cloud_cta_section_line,
     _is_content_scope_fix_line,
     _is_cache_unlink_fix_line,
     _is_zero_node_guard_fix_line,
@@ -1436,13 +1462,11 @@ _SANCTIONED_MONOLITH_DIFFS = (
     _is_watch_injection_fix_line,
     _is_graph_diff_direction_fix_line,
     _is_persisted_scan_options_fix_line,
+    _is_input_path_sidecar_fix_line,
     _is_worktree_visibility_note_line,
     _is_semantic_origin_stamp_fix_line,
     _is_code_only_fast_path_fix_line,
     _is_update_detect_populate_fix_line,
-    _is_skill_injection_fix_line,
-)
-
 
 def _is_sanctioned_monolith_diff(line: str) -> bool:
     """Whether a single added/removed monolith line is an allowed change."""
@@ -1459,7 +1483,7 @@ def monolith_roundtrip(platform: Platform) -> list[str]:
     unification, the unified frontmatter description, the chunk-cleanup rewrite
     (#1172), the four #1392 runbook fixes (directed propagation, content-only
     semantic scope, stale-cache unlink, and the zero-node/shrink-guard ordering),
-    and semantic-cache source scoping (#1757).
+    semantic-cache source scoping (#1757), and the hub bypass check (#4426).
 
     The comparison is a multiset diff, not a positional zip: a line whose text is
     unchanged but merely *moved* (the report-write line shifted below ``to_json``

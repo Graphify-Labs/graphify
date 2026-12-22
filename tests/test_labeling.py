@@ -455,6 +455,26 @@ def test_label_communities_salvages_truncated_reply(monkeypatch):
     assert labels[1] == "Community 1"         # truncated cid falls back to placeholder
 
 
+def test_parse_label_response_salvage_decodes_json_escapes():
+    """A salvaged pair from a truncated reply decodes its JSON escapes the same
+    way a complete reply does, instead of keeping literal backslashes."""
+    from graphify.llm import _parse_label_response
+
+    truncated = '{"0": "Caf\\u00e9 \\"Core\\" API", "1":'
+    complete = '{"0": "Caf\\u00e9 \\"Core\\" API"}'
+    assert _parse_label_response(complete, [0]) == {0: 'Café "Core" API'}
+    assert _parse_label_response(truncated, [0, 1]) == {0: 'Café "Core" API'}
+
+
+def test_parse_label_response_salvage_keeps_value_with_invalid_escape():
+    """A salvaged value that is not a valid JSON string body is kept as it
+    arrived rather than dropped."""
+    from graphify.llm import _parse_label_response
+
+    truncated = '{"0": "C:\\q Paths", "1":'
+    assert _parse_label_response(truncated, [0, 1]) == {0: "C:\\q Paths"}
+
+
 def test_label_communities_accumulates_token_usage(monkeypatch):
     # #1694: cluster-only mode reported zero labeling cost because token usage
     # from the naming LLM calls was never accumulated. label_communities now
@@ -1040,3 +1060,23 @@ def test_label_cli_drops_sentinel_and_bare_key_echoes(tmp_path, monkeypatch):
     assert labels["0"] == "Order Management"            # real name survives
     assert labels["5"] == "PaymentService"              # sentinel echo dropped -> hub label
     assert labels["7"] == "ShippingService"             # bare-key echo dropped -> hub label
+
+
+def test_label_still_applies_index_matches_scan():
+    """The precomputed membership index gives the same verdict as the scan."""
+    import random
+
+    from graphify.cluster import label_still_applies, members_by_community
+
+    rng = random.Random(7)
+    for _ in range(200):
+        nodes = [f"n{i}" for i in range(rng.randint(1, 40))]
+        previous = {n: rng.randint(0, 5) for n in nodes if rng.random() < 0.9}
+        index = members_by_community(previous)
+        for cid in range(-1, 7):
+            current = [n for n in nodes if rng.random() < 0.4]
+            saved_sig = rng.choice([None, "a", "b"])
+            current_sig = rng.choice([None, "a", "b"])
+            assert label_still_applies(
+                cid, current, previous, saved_sig, current_sig, index
+            ) == label_still_applies(cid, current, previous, saved_sig, current_sig)

@@ -97,24 +97,19 @@ def test_astro_absolute_inputs_no_ghost_import_nodes(tmp_path):
     ]
     assert file_level == content_file_nodes
 
-    # The rescued import edge lands on the canonical real node.
+    # The rescued TypeScript imports land on their canonical nodes. The
+    # unindexed stylesheet uses its exact repo-relative path and extension.
     index_id = _file_node_id(Path("src/pages/work/index.astro"))
     import_edges = {
         (e["source"], e["target"])
         for e in result["edges"]
         if e.get("relation") == "imports_from"
     }
-    assert (index_id, "src_lib_content") in import_edges
-    assert (index_id, "src_config") in import_edges
-
-    # The CSS side-effect import edge must not leak the root either; its
-    # canonical target is derived from the repo-relative path.
-    css_targets = [
-        e["target"] for e in result["edges"]
-        if e.get("relation") == "imports_from" and "global" in str(e.get("target"))
-    ]
-    assert css_targets, "css import edge missing"
-    assert all(t == "src_pages_styles_global" for t in css_targets)
+    assert import_edges == {
+        (index_id, "src_lib_content"),
+        (index_id, "src_config"),
+        (index_id, "ref:stylesheet:src/pages/styles/global.css"),
+    }
 
 
 def test_astro_relative_inputs_keep_canonical_ids(tmp_path, monkeypatch):
