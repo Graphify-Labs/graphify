@@ -607,6 +607,15 @@ def _core_to_powershell(body: str) -> str:
 _DEFAULT_WRITER_AGENT = ("general-purpose agent", '`subagent_type="general-purpose"`')
 _WRITER_AGENT = {"pi-subagents": ("the `delegate` agent", "the `delegate` agent")}
 
+# Step B2's tool-alias note (#6263). The host-generic `agents` variant is loaded
+# by several Agent-Skills hosts; some call the `Task` tool `Agent`, so its Step B2
+# tells the agent to use that name. Keyed by platform key, not dispatch fragment:
+# droid/amp/trae share task-tool-disk but each targets one host whose tool name
+# is `Task`, so the hint must not leak to them.
+_DISPATCH_NOTE = {
+    "agents": "If your host calls this tool `Agent`, use that name.",
+}
+
 
 def _render_core(platform: Platform) -> str:
     """Fill the shared core template's per-platform slots for this platform.
@@ -623,6 +632,16 @@ def _render_core(platform: Platform) -> str:
     install = _read_fragment(f"shell/{platform.shell}.md").rstrip("\n")
     interp_guard = _read_fragment(f"shell/interpreter-guard-{platform.shell}.md").rstrip("\n")
     dispatch = _read_fragment(f"dispatch/{platform.dispatch}.md").rstrip("\n")
+    dispatch_note = _DISPATCH_NOTE.get(platform.key)
+    if dispatch_note:
+        if "@@DISPATCH_NOTE@@" not in dispatch:
+            raise ValueError(
+                f"platform '{platform.key}' has a dispatch note but "
+                f"dispatch/{platform.dispatch}.md has no @@DISPATCH_NOTE@@ slot"
+            )
+        dispatch = dispatch.replace("@@DISPATCH_NOTE@@", f"\n> {dispatch_note}")
+    else:
+        dispatch = dispatch.replace("@@DISPATCH_NOTE@@", "")
     query_stub = _read_fragment(_QUERY_STUB).rstrip("\n")
     writer_agent, writer_agent_arg = _WRITER_AGENT.get(platform.dispatch, _DEFAULT_WRITER_AGENT)
 
