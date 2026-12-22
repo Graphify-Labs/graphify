@@ -1633,8 +1633,8 @@ def _php_opaque_writes(node, source: bytes) -> list[tuple[str, int]]:
     return out
 
 
-def _php_function_scopes(root, source: bytes) -> dict[str, dict]:
-    """Per PHP function, keyed by its first line: typed parameters and local bindings.
+def _php_function_scopes(root, source: bytes) -> dict[int, dict]:
+    """Per PHP function, keyed by its start byte: typed parameters and local bindings.
 
     `params` maps a parameter to its class, from the native type or an `@param`
     docblock. `binds` maps a local to its assignments in source order, each
@@ -1654,7 +1654,7 @@ def _php_function_scopes(root, source: bytes) -> dict[str, dict]:
     origins]`, which types the called method's untyped parameters (a singleton's
     `get_instance($factory)` passing `$factory` on to `new`).
     """
-    scopes: dict[str, dict] = {}
+    scopes: dict[int, dict] = {}
     stack = [root]
     while stack:
         n = stack.pop()
@@ -1739,10 +1739,10 @@ def _php_function_scopes(root, source: bytes) -> dict[str, dict]:
         for entries in binds.values():
             entries.sort(key=lambda b: (b[0], b[1]))
         if params or binds or props or returns or news or calls or any(order):
-            scopes.setdefault(str(n.start_point[0] + 1), {
+            scopes[n.start_byte] = {
                 "params": params, "binds": binds, "order": order,
                 "props": props, "returns": returns, "news": news, "calls": calls,
-            })
+            }
     return scopes
 
 
@@ -11606,6 +11606,7 @@ def _extract_generic(
     php_return_types: dict[str, str] = {}
     php_private_methods: set[str] = set()  # put on nodes as `_php_private`
     php_class_starts: dict[int, str] = {}  # class declaration start byte -> its node
+    php_function_starts: dict[int, str] = {}  # the same for functions and methods
     java_method_scopes: dict[int, tuple[object, str]] = {}
     type_paths: dict[str, str] = {}
     java_package = ""
@@ -14289,6 +14290,7 @@ def _extract_generic(
                                     add_edge(const_src, ptgt, "references_constant",
                                              psub.start_point[0] + 1)
                             pstack.extend(psub.children)
+                php_function_starts[node.start_byte] = func_nid
                 php_ret = _php_return_type(node, source)
                 if php_ret:
                     php_return_types[func_nid] = php_ret
@@ -18041,7 +18043,10 @@ def _extract_generic(
             found = nodes[index]
             return [found.get("label"), found.get("source_location"), index]
 
-        php_scopes = _php_function_scopes(root, source)
+        # Tied to the node, not the line: one line can hold several methods.
+        scope_at_byte = _php_function_scopes(root, source)
+        php_scopes = [[ref, scope_at_byte[start]] for start, nid in php_function_starts.items()
+                      if start in scope_at_byte and (ref := php_node_ref(nid))]
         php_classes = [[ref, php_class_facts[start]] for start, nid in php_class_starts.items()
                        if php_class_facts.get(start) and (ref := php_node_ref(nid))]
         if php_scopes or php_classes or php_foreign_writes:

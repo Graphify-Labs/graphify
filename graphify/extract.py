@@ -9312,8 +9312,7 @@ def _resolve_php_member_calls(
     # `php_receiver_type`; its file's cached result still carries the flat
     # per-file table that typed it then, so it resolves as it did before.
     legacy_type_tables: dict[str, dict[str, str]] = {}
-    scopes_by_file: dict[str, dict[str, dict]] = {}
-    php_class_facts: list[tuple[str, list[dict], list]] = []
+    php_facts: list[tuple[str, list[dict], dict]] = []
     file_foreign_writes: dict[str, set[str]] = {}
     foreign_writes: set[str] = set()  # properties some file writes through another object
     for result in per_file:
@@ -9322,8 +9321,7 @@ def _resolve_php_member_calls(
             legacy_type_tables[str(tt["path"])] = tt.get("table", {})
         sc = result.get("php_scopes")
         if sc and sc.get("path"):
-            scopes_by_file[str(sc["path"])] = sc.get("functions", {})
-            php_class_facts.append((str(sc["path"]), result.get("nodes") or [], sc.get("classes", [])))
+            php_facts.append((str(sc["path"]), result.get("nodes") or [], sc))
             file_foreign_writes[str(sc["path"])] = set(sc.get("foreign_writes", []))
             foreign_writes |= file_foreign_writes[str(sc["path"])]
 
@@ -9349,13 +9347,16 @@ def _resolve_php_member_calls(
                 return node.get("id")
         return node_by_ref.get((path, label, location))
 
-    # What each class declares about its properties (see _php_receiver_types_at_calls).
+    # What each class declares about its properties (see _php_receiver_types_at_calls)
+    # and what each function binds (see _php_function_scopes), by node.
     class_props: dict[str, dict] = {}
-    for path, file_nodes, classes in php_class_facts:
-        for ref, facts in classes:
-            class_nid = node_id(path, file_nodes, ref)
-            if class_nid:
-                class_props.setdefault(class_nid, facts)
+    scope_by_nid: dict[str, dict] = {}
+    for path, file_nodes, sc in php_facts:
+        for table, entries in ((class_props, sc.get("classes", [])), (scope_by_nid, sc.get("functions", []))):
+            for ref, facts in entries:
+                nid = node_id(path, file_nodes, ref)
+                if nid:
+                    table.setdefault(nid, facts)
 
     def private_foreign_writes(type_nid: str) -> set[str]:
         # Only the class's own file can write its private property.
@@ -9509,8 +9510,7 @@ def _resolve_php_member_calls(
         if kind == "prop":
             return property_type(enclosing_type.get(caller), origin[1])
         if kind == "var":
-            caller_line = str(node_by_id.get(caller, {}).get("source_location", "")).lstrip("L")
-            scope = scopes_by_file.get(source_file, {}).get(caller_line, {})
+            scope = scope_by_nid.get(caller, {})
             earlier = [b for b in scope.get("binds", {}).get(origin[1], []) if b[0] <= at_byte]
             if earlier:
                 end_byte, bound = earlier[-1][0], earlier[-1][2]
@@ -9542,8 +9542,7 @@ def _resolve_php_member_calls(
         if not origin or depth > 8:
             return set()
         if origin[0] == "var":
-            caller_line = str(node_by_id.get(caller, {}).get("source_location", "")).lstrip("L")
-            scope = scopes_by_file.get(source_file, {}).get(caller_line, {})
+            scope = scope_by_nid.get(caller, {})
             earlier = [b for b in scope.get("binds", {}).get(origin[1], []) if b[0] <= at_byte]
             if earlier:
                 last = earlier[-1]
@@ -9647,21 +9646,15 @@ def _resolve_php_member_calls(
         rest = [set(chain) for chain in chains[1:]]
         return next((t for t in chains[0] if all(t in other for other in rest)), None)
 
-    def scope_of(nid: str) -> tuple[str, dict]:
-        node = node_by_id.get(nid, {})
-        path = str(node.get("source_file", ""))
-        line = str(node.get("source_location", "")).lstrip("L")
-        return path, scopes_by_file.get(path, {}).get(line, {})
-
     def returned_type(method_nid: str, depth: int):
         # No declared return type: what every typed `return` evaluates to; two
         # unrelated classes give nothing.
         if method_nid in return_memo:
             return return_memo[method_nid]
         return_memo[method_nid] = None  # a recursive return types nothing
-        path, scope = scope_of(method_nid)
+        path = str(node_by_id.get(method_nid, {}).get("source_file", ""))
         types = set()
-        for at_byte, value in scope.get("returns", []):
+        for at_byte, value in scope_by_nid.get(method_nid, {}).get("returns", []):
             typed = origin_type(value, method_nid, path, at_byte, depth) if value else None
             if isinstance(typed, str):
                 types.add(typed)
@@ -9682,14 +9675,8 @@ def _resolve_php_member_calls(
     descendants_memo: dict[str, list[str]] = {}
     param_slots: dict[tuple[str, int], set] = {}
     return_memo: dict[str, str | None] = {}
-    php_functions: list[tuple[str, str, dict]] = []
-    for nid, node in node_by_id.items():
-        path = str(node.get("source_file", ""))
-        if path not in scopes_by_file:
-            continue
-        scope = scopes_by_file[path].get(str(node.get("source_location", "")).lstrip("L"))
-        if scope and (nid in enclosing_type or str(node.get("label", "")).endswith(")")):
-            php_functions.append((nid, path, scope))
+    php_functions = [(nid, str(node_by_id.get(nid, {}).get("source_file", "")), scope)
+                     for nid, scope in scope_by_nid.items()]
     for _round in range(6):
         return_memo.clear()
         slots: dict[tuple[str, int], set] = {}

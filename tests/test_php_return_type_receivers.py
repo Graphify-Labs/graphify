@@ -241,3 +241,38 @@ def test_a_closure_does_not_see_the_methods_variables(tmp_path):
     label = {n["id"]: n["label"] for n in result["nodes"]}
     assert not [e for e in result["edges"]
                 if e["relation"] == "calls" and label[e["target"]] == ".mark_changed()"]
+
+
+@pytest.mark.parametrize("body", [
+    "$x->get()->is_game_over();",
+    "$y = $x->get(); $y->is_game_over();",
+    "$this->use_it($x->get());",
+], ids=["parameter", "local", "passed-on"])
+def test_methods_on_one_line_keep_their_own_types(tmp_path, body):
+    # Every method on the line had one method's parameters and locals.
+    app = (f"<?php\nclass App {{ public function first(Factory $x) {{ {body} }} "
+           f"public function second(OtherFactory $x) {{ {body} }}\n")
+    if "use_it" in body:
+        app = app.replace("$this->use_it", "(new One())->use_it", 1).replace("$this->use_it", "(new Two())->use_it")
+    files = {
+        "Factory.php": "<?php\nclass Factory {\n    public function get(): Actions { return new Actions(); }\n}\n",
+        "OtherFactory.php": "<?php\nclass OtherFactory {\n"
+                            "    public function get(): OtherActions { return new OtherActions(); }\n}\n",
+        "One.php": "<?php\nclass One {\n    public function use_it($first) { $first->is_game_over(); }\n}\n",
+        "Two.php": "<?php\nclass Two {\n    public function use_it($second) { $second->is_game_over(); }\n}\n",
+        "App.php": app + "}\n",
+    }
+    _, edges = _targets(tmp_path, files, caller="")
+    calls = {(e["source_file"].rsplit("/", 1)[-1], e["source"].rsplit("_", 1)[-1],
+              "Other" if "otheractions" in e["target"] else "Actions") for e in edges}
+    if "use_it" in body:
+        assert calls == {("One.php", "it", "Actions"), ("Two.php", "it", "Other")}, calls
+    else:
+        assert calls == {("App.php", "first", "Actions"), ("App.php", "second", "Other")}, calls
+
+
+def test_one_line_classes_keep_their_own_properties(tmp_path):
+    store = "public $p; function __construct() { $this->p = new %s(); } function %s() { $this->p->is_game_over(); }"
+    app = f"<?php\nclass Alpha {{ {store % ('Actions', 'first')} }} class Beta {{ {store % ('OtherActions', 'second')} }}\n"
+    assert _targets(tmp_path, {"App.php": app}, caller="first")[0] == {"Actions.php"}
+    assert _targets(tmp_path, {"App.php": app}, caller="second")[0] == {"OtherActions.php"}
