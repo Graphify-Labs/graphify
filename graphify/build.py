@@ -3757,6 +3757,195 @@ def prefix_graph_for_global(
     return H
 
 
+# ── opt-in cross-graph label unification (#5694) ─────────────────────────────
+#
+# `merge-graphs` namespaces every input graph and composes them, so the same
+# concept in two document corpora stays disconnected. `--unify-labels` opts
+# into this conservative exact-label pass after namespacing and composition.
+# Only known non-code `file_type` values with a non-empty `_norm_label` are
+# eligible; code nodes (the #1205/#3094 conflation this avoids) and external
+# stubs are never touched, and unknown/missing file_type fails closed.
+_UNIFY_NONCODE_FILE_TYPES = frozenset({
+    "concept", "document", "rationale", "paper", "image",
+})
+
+
+def _unify_has_source(node: dict) -> bool:
+    sf = node.get("source_file")
+    return isinstance(sf, str) and bool(sf.strip())
+
+
+def _unify_eligible(node: dict) -> bool:
+    if not isinstance(node, dict):
+        return False
+    if node.get("file_type") not in _UNIFY_NONCODE_FILE_TYPES:
+        return False
+    if node.get("external") is True or node.get("type") == "external":
+        return False
+    repo = node.get("repo")
+    return isinstance(repo, str) and bool(repo)
+
+
+def _unify_edge_rank(attrs: dict) -> tuple:
+    relation = attrs.get("relation")
+    rel = str(relation) if relation is not None else ""
+    return (
+        0 if rel and rel not in _GENERIC_RELATIONS else 1,
+        -_CONFIDENCE_RANK.get(str(attrs.get("confidence", "")), 0),
+        0 if attrs.get("source_location") else 1,
+        rel,
+        str(attrs.get("source_file", "")),
+        str(attrs.get("source_location", "")),
+        json.dumps(attrs, sort_keys=True, default=str, ensure_ascii=False),
+    )
+
+
+def _unify_remap_hyperedges(hyperedges: list, remap: dict[str, str]) -> None:
+    """Redirect hyperedge member ids onto survivors, in place, preserving order."""
+    for he in hyperedges:
+        if not isinstance(he, dict):
+            continue
+        members = he.get("nodes")
+        if not isinstance(members, list):
+            continue
+        seen: set = set()
+        rewired: list = []
+        for member in members:
+            if isinstance(member, str):
+                new_id = remap.get(member, member)
+                entry = new_id
+            elif isinstance(member, dict):
+                raw = member.get("id")
+                new_id = remap.get(raw, raw) if isinstance(raw, str) else raw
+                entry = dict(member, id=new_id) if new_id != raw else member
+            else:
+                new_id, entry = None, member
+            if isinstance(new_id, str):
+                if new_id in seen:
+                    continue
+                seen.add(new_id)
+            rewired.append(entry)
+        he["nodes"] = rewired
+
+
+def unify_non_code_labels(G: nx.Graph) -> int:
+    """Merge exactly-labeled non-code nodes across input graphs (#5694).
+
+    Call on a graph whose nodes were composed from multiple inputs and stamped
+    with ``repo`` by :func:`prefix_graph_for_global`. A normalized label
+    (``_norm_label``) merges only when at least two different ``repo`` values
+    contribute an eligible non-code node (``concept``, ``document``,
+    ``rationale``, ``paper``, ``image``) and every such repo contributes
+    exactly one; any within-graph duplicate leaves the whole label untouched
+    so same-graph nodes are never merged directly or transitively. Ambiguous
+    nodes are left where they are, and external stubs/unknown file types fail
+    closed. Fuzzy/embedding matching and ``global add`` are out of scope.
+
+    Survivor: a source-backed node (non-empty ``source_file``) beats a
+    sourceless stub; ties break on the smallest node id. The survivor keeps its
+    attributes and gains a sorted, unique ``repos`` list naming every merged
+    participant's repo. Incident edges and hyperedge members are redirected to
+    the survivor: created self-loops are dropped, pre-existing ones kept, and
+    colliding simple-graph edges keep a deterministic winner with the loser's
+    evidence folded into ``also_seen`` (the existing dedup convention).
+
+    Returns the number of merged-away nodes (the unified count).
+    """
+    if not isinstance(G, nx.Graph) or G.number_of_nodes() < 2:
+        return 0
+
+    node_data = G.nodes
+    groups: dict[str, dict[str, list[str]]] = {}
+    for nid, data in node_data(data=True):
+        if not isinstance(nid, str) or not _unify_eligible(data):
+            continue
+        raw_label = data.get("label")
+        key = _norm_label(raw_label) if isinstance(raw_label, str) else ""
+        if not key:
+            continue
+        groups.setdefault(key, {}).setdefault(data["repo"], []).append(nid)
+
+    remap: dict[str, str] = {}
+    for key in sorted(groups):
+        by_repo = groups[key]
+        if len(by_repo) < 2:
+            continue
+        if any(len(ids) != 1 for ids in by_repo.values()):
+            continue  # ambiguous within an input graph — leave the label alone
+        reps = [ids[0] for ids in by_repo.values()]
+        survivor = min(
+            reps,
+            key=lambda nid: (0 if _unify_has_source(node_data[nid]) else 1, nid),
+        )
+        losers = [nid for nid in reps if nid != survivor]
+        if not losers:
+            continue
+        repos: set[str] = set()
+        for nid in reps:
+            data = node_data[nid]
+            repo = data.get("repo")
+            if isinstance(repo, str) and repo:
+                repos.add(repo)
+            prior = data.get("repos")
+            if isinstance(prior, list):
+                repos.update(r for r in prior if isinstance(r, str) and r)
+        node_data[survivor]["repos"] = sorted(repos)
+        for nid in losers:
+            remap[nid] = survivor
+
+    if not remap:
+        return 0
+
+    is_multi = G.is_multigraph()
+    edge_snapshot = [(u, v, dict(d)) for u, v, d in G.edges(data=True)]
+    G.remove_edges_from(list(G.edges()))
+    G.remove_nodes_from(sorted(remap))
+
+    mapped: list[tuple] = []
+    for u, v, attrs in edge_snapshot:
+        original_self_loop = u == v
+        nu, nv = remap.get(u, u), remap.get(v, v)
+        if not original_self_loop and nu == nv:
+            continue  # self-loop created by the merge
+        for marker in ("_src", "_tgt"):
+            val = attrs.get(marker)
+            if isinstance(val, str) and val in remap:
+                attrs[marker] = remap[val]
+        mapped.append((nu, nv, attrs))
+
+    if is_multi:
+        # Parallel edges are legitimate in a MultiGraph; keep all of them.
+        mapped.sort(key=lambda e: (
+            str(e[0]), str(e[1]), _unify_edge_rank(e[2]),
+        ))
+        for nu, nv, attrs in mapped:
+            G.add_edge(nu, nv, **attrs)
+    else:
+        by_pair: dict = {}
+        for nu, nv, attrs in mapped:
+            pair = (nu, nv) if G.is_directed() else frozenset((nu, nv))
+            by_pair.setdefault(pair, []).append((nu, nv, attrs))
+        winners: list[tuple] = []
+        for group in by_pair.values():
+            group.sort(key=lambda e: (
+                _unify_edge_rank(e[2]), str(e[0]), str(e[1]),
+            ))
+            winner = group[0]
+            for loser in group[1:]:
+                _fold_also_seen(winner[2], loser[2])
+            winners.append(winner)
+        winners.sort(key=lambda e: (
+            str(e[0]), str(e[1]), _unify_edge_rank(e[2]),
+        ))
+        for nu, nv, attrs in winners:
+            G.add_edge(nu, nv, **attrs)
+
+    hyperedges = G.graph.get("hyperedges")
+    if isinstance(hyperedges, list):
+        _unify_remap_hyperedges(hyperedges, remap)
+    return len(remap)
+
+
 def distinct_repo_tags(graph_paths: "list[Path]") -> "list[str]":
     """Return a unique, human-meaningful repo tag per input graph for merge-graphs.
 
