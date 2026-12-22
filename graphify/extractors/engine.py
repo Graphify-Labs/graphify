@@ -18,7 +18,7 @@ from graphify.extractors.base import (
 from graphify.ids import DeclIdRegistry, decl_salt, normalize_id
 from graphify.extractors.models import LanguageConfig
 from graphify.extractors.python_scope import _python_param_names, _python_param_shadow_checker
-from graphify.extractors.resolution import _resolve_js_import_target, _walk_js_tree
+from graphify.extractors.resolution import _php_fqn_from_raw, _resolve_js_import_target, _walk_js_tree
 from graphify.security import sanitize_metadata
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -1427,12 +1427,15 @@ def _php_if_arm(node):
     return None
 
 
-def _php_doc_type(text: str | None) -> str | None:
-    """The one class a docblock type names, or None.
+def _php_doc_type(text: str | None, at, source: bytes) -> str | None:
+    """The one class a docblock type names where the node AT sits, or None.
 
-    `Foo`, `?Foo`, `Foo|null` and `\\App\\Foo` name `Foo`; `self`, `static` and `$this`
-    name the declaring class (returned as "self"). A union of two classes, a scalar, an
-    array (`Foo[]`) or a generic names no one class, so it types nothing.
+    `Foo`, `?Foo` and `Foo|null` name `Foo`. A qualified name, or one the file imports
+    with `use`, comes back as its full name with a leading `\\` (`\\App\\Foo`), which the
+    resolver binds to that class only, never to another class called `Foo`. `self`,
+    `static` and `$this` name the declaring class (returned as "self"). A union of two
+    classes, a scalar, an array (`Foo[]`) or a generic names no one class, so it types
+    nothing.
     """
     if not text:
         return None
@@ -1445,7 +1448,60 @@ def _php_doc_type(text: str | None) -> str | None:
         return "self"
     if not re.fullmatch(r"\\?[A-Za-z_]\w*(?:\\[A-Za-z_]\w*)*", arm) or arm.lower() in _PHP_DOC_SCALARS:
         return None
-    return arm.rsplit("\\", 1)[-1]
+    if arm.startswith("\\"):
+        return arm
+    namespace, statements = _php_namespace_at(at, source)
+    imports = _php_class_imports(statements, source)
+    if "\\" not in arm and arm.lower() not in imports:
+        return arm
+    return "\\" + _php_fqn_from_raw(arm, namespace, imports)
+
+
+def _php_namespace_at(node, source: bytes) -> tuple[str, list]:
+    """The namespace NODE is in ("" for the global one) and the statements of it: a
+    braced block, or those after a ``namespace X;`` up to the next one."""
+    root = node
+    while root.parent is not None:
+        if root.type == "namespace_definition" and root.child_by_field_name("body") is not None:
+            name = root.child_by_field_name("name")
+            return (_read_text(name, source) if name is not None else "",
+                    list(root.child_by_field_name("body").named_children))
+        root = root.parent
+    current, statements, found = None, [], False
+    for statement in root.named_children:
+        if statement.type == "namespace_definition" and statement.child_by_field_name("body") is None:
+            if found:
+                break
+            current, statements = statement, []
+            continue
+        statements.append(statement)
+        found = found or statement.start_byte <= node.start_byte < statement.end_byte
+    name = current.child_by_field_name("name") if current is not None else None
+    return _read_text(name, source) if name is not None else "", statements
+
+
+def _php_class_imports(statements: list, source: bytes) -> dict[str, str]:
+    """Lowercased alias -> full class name for each `use` among STATEMENTS."""
+    imports: dict[str, str] = {}
+    for statement in statements:
+        if statement.type != "namespace_use_declaration" or any(
+                c.type in ("function", "const") for c in statement.children):
+            continue
+        prefix = next((_read_text(c, source).strip("\\") + "\\" for c in statement.named_children
+                       if c.type == "namespace_name"), "")
+        clauses = [c for part in statement.named_children
+                   for c in (part.named_children if part.type == "namespace_use_group" else [part])]
+        for clause in clauses:
+            if clause.type != "namespace_use_clause" or any(
+                    c.type in ("function", "const") for c in clause.children):
+                continue
+            parts = [_read_text(c, source) for c in clause.named_children
+                     if c.type in ("name", "qualified_name")]
+            if parts:
+                full = prefix + parts[0].lstrip("\\")
+                alias = parts[1] if len(parts) == 2 else full.rsplit("\\", 1)[-1]
+                imports.setdefault(alias.lower(), full)
+    return imports
 
 
 def _php_doc_tags(text: str) -> list[tuple[str, str, str | None]]:
@@ -1480,7 +1536,7 @@ def _php_return_type(method_node, source: bytes) -> str | None:
             return native
     for tag, type_text, _ in _php_doc_tags(_php_docblock(method_node, source)):
         if tag == "return":
-            return _php_doc_type(type_text)
+            return _php_doc_type(type_text, method_node, source)
     return None
 
 
@@ -1663,7 +1719,7 @@ def _php_function_scopes(root, source: bytes) -> dict[int, dict]:
             continue
         params: dict[str, str] = {}
         for tag, type_text, var in _php_doc_tags(_php_docblock(n, source)):
-            doc_type = _php_doc_type(type_text) if tag == "param" and var else None
+            doc_type = _php_doc_type(type_text, n, source) if tag == "param" and var else None
             if doc_type:
                 params.setdefault(var, doc_type)
         formal = n.child_by_field_name("parameters")
@@ -1731,7 +1787,7 @@ def _php_function_scopes(root, source: bytes) -> dict[int, dict]:
             elif m.type == "comment":
                 after = m.next_named_sibling
                 for tag, type_text, var in _php_doc_tags(_read_text(m, source)):
-                    doc_type = _php_doc_type(type_text) if tag == "var" and var else None
+                    doc_type = _php_doc_type(type_text, m, source) if tag == "var" and var else None
                     if doc_type:
                         at = after.end_byte if after is not None else m.end_byte
                         binds.setdefault(var, []).append([at, 1, ["type", doc_type]])
@@ -1972,7 +2028,7 @@ def _php_receiver_types_at_calls(
             # An untyped `var $p;` is often typed only by its `/** @var Foo */`.
             type_name = _php_first_declared_type(n, source) or next(
                 (doc for tag, type_text, _ in _php_doc_tags(_php_docblock(n, source))
-                 if tag == "var" for doc in (_php_doc_type(type_text),) if doc and doc != "self"),
+                 if tag == "var" for doc in (_php_doc_type(type_text, n, source),) if doc and doc != "self"),
                 None)
             modifiers = {c.type: _read_text(c, source) for c in n.children}  # type: ignore[attr-defined]
             visibility = modifiers.get("visibility_modifier", "public").lower()
@@ -10933,29 +10989,8 @@ def _php_closure_class_names(node, src: bytes) -> frozenset[str]:
     ``use Closure;`` imports it there; and every alias from ``use Closure as C;``.
     Only the namespace ``node`` is in counts: a braced block, or the statements
     after a ``namespace X;`` up to the next one."""
-    block = node.parent
-    while block is not None and not (
-            block.type == "namespace_definition" and block.child_by_field_name("body") is not None):
-        block = block.parent
-    if block is not None:
-        namespaced = block.child_by_field_name("name") is not None
-        body = block.child_by_field_name("body")
-        statements = list(body.named_children) if body is not None else []
-    else:
-        root = node
-        while root.parent is not None:
-            root = root.parent
-        current, statements, found = None, [], False
-        for statement in root.named_children:
-            if statement.type == "namespace_definition" and statement.child_by_field_name("body") is None:
-                if found:
-                    break
-                current, statements = statement, []
-                continue
-            statements.append(statement)
-            found = found or statement.start_byte <= node.start_byte < statement.end_byte
-        namespaced = current is not None and current.child_by_field_name("name") is not None
-    names = {"\\closure"} if namespaced else {"\\closure", "closure"}
+    namespace, statements = _php_namespace_at(node, src)
+    names = {"\\closure"} if namespace else {"\\closure", "closure"}
     for statement in statements:
         if statement.type != "namespace_use_declaration":
             continue
@@ -11605,6 +11640,7 @@ def _extract_generic(
     # PHP functions' declared return class (native or `@return`), put on nodes as `_php_ret`.
     php_return_types: dict[str, str] = {}
     php_private_methods: set[str] = set()  # put on nodes as `_php_private`
+    php_namespaces: dict[str, str] = {}  # class node -> namespace, put on nodes as `_php_ns`
     php_class_starts: dict[int, str] = {}  # class declaration start byte -> its node
     php_function_starts: dict[int, str] = {}  # the same for functions and methods
     java_method_scopes: dict[int, tuple[object, str]] = {}
@@ -12170,6 +12206,7 @@ def _extract_generic(
             type_paths[class_nid] = type_path
             if config.ts_module == "tree_sitter_php":
                 php_class_starts[node.start_byte] = class_nid
+                php_namespaces.setdefault(class_nid, _php_namespace_at(node, source)[0])
             class_node = next(n for n in nodes if n["id"] == class_nid)
             class_node["metadata"] = sanitize_metadata({
                 **class_node.get("metadata", {}), "type_path": type_path,
@@ -17942,6 +17979,8 @@ def _extract_generic(
             _n["_java_ret"] = java_return_types[_n["id"]]
         if php_return_types.get(_n["id"]):
             _n["_php_ret"] = php_return_types[_n["id"]]
+        if php_namespaces.get(_n["id"]):
+            _n["_php_ns"] = php_namespaces[_n["id"]]
         if _n["id"] in php_private_methods:
             _n["_php_private"] = True
     # #2551: the parser recovered from syntax errors, so extraction may be

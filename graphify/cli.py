@@ -5544,7 +5544,7 @@ def dispatch_command(cmd: str) -> None:
                             "_ts_fields", "_ts_static_fields", "_ts_property_shape",
                             "_ts_required_direct_methods",
                             "_py_fixture", "_py_return_type", "_go_fields", "_go_field_names",
-                            "_go_package_path",
+                            "_go_package_path", "_php_ret", "_php_private", "_php_ns",
                         ):
                             if _node.get(_marker) or (_marker.startswith("_cpp_") and isinstance(_node.get(_marker), (dict, list))):
                                 _ctx_node[_marker] = _node[_marker]

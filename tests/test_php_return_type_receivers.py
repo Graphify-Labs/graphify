@@ -276,3 +276,40 @@ def test_one_line_classes_keep_their_own_properties(tmp_path):
     app = f"<?php\nclass Alpha {{ {store % ('Actions', 'first')} }} class Beta {{ {store % ('OtherActions', 'second')} }}\n"
     assert _targets(tmp_path, {"App.php": app}, caller="first")[0] == {"Actions.php"}
     assert _targets(tmp_path, {"App.php": app}, caller="second")[0] == {"OtherActions.php"}
+
+
+NS_ACTIONS = "<?php\nnamespace App\\Game;\nclass Rules {\n    public function is_game_over() { return false; }\n}\n"
+
+
+@pytest.mark.parametrize(("header", "doc", "bound"), [
+    ("", "\\Vendor\\Rules", False),
+    ("", "\\App\\Game\\Rules", True),
+    ("", "\\app\\game\\rules|null", True),
+    ("", "\\Rules", False),
+    ("", "Vendor\\Rules", False),
+    ("namespace App;", "Game\\Rules", True),
+    ("namespace App;", "\\Game\\Rules", False),
+    ("use App\\Game;", "Game\\Rules", True),
+    ("use App\\Game as G;", "G\\Rules", True),
+    ("use App\\{Game, Other};", "Game\\Rules", True),
+    ("use Vendor\\Rules;", "Rules", False),
+    ("use App\\Game\\Rules;", "Rules", True),
+    ("use function Vendor\\rules;", "Rules", True),
+    ("", "Rules", True),
+])
+@pytest.mark.parametrize("tag", ["return", "param", "var-local", "var-property"])
+def test_a_full_docblock_name_binds_only_that_class(tmp_path, tag, header, doc, bound):
+    # `\\Vendor\\Rules` lost its namespace and bound to the project's only `Rules`.
+    members = {
+        "return": f"/** @return {doc} */\n    function make() {{ return build(); }}\n"
+                  "    function run() { $this->make()->is_game_over(); }",
+        "param": f"/** @param {doc} $r */\n    function run($r) {{ $r->is_game_over(); }}",
+        "var-local": f"function run() {{\n        /** @var {doc} $r */\n        $r = build();\n"
+                     "        $r->is_game_over();\n    }",
+        "var-property": f"/** @var {doc} */\n    private $r;\n    function run() {{ $this->r->is_game_over(); }}",
+    }[tag]
+    targets, _ = _targets(tmp_path, {
+        "Rules.php": NS_ACTIONS,
+        "App.php": f"<?php\n{header}\nclass App {{\n    {members}\n}}\n",
+    })
+    assert targets == ({"Rules.php"} if bound else set()), targets

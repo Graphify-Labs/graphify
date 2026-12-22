@@ -9477,8 +9477,16 @@ def _resolve_php_member_calls(
             return None
         if name == "self":
             return enclosing_type.get(context_nid or "")
-        defs = type_def_nids.get(class_key(name), [])
+        defs = types_named(name)
         return defs[0] if len(defs) == 1 else None
+
+    def types_named(name: str) -> list[str]:
+        # A full name (`\App\Foo`) is that class only, not every class called `Foo`.
+        defs = type_def_nids.get(class_key(name), [])
+        if not name.startswith("\\"):
+            return defs
+        namespace = name[1:].rpartition("\\")[0].lower()
+        return [nid for nid in defs if str(node_by_id[nid].get("_php_ns", "")).lower() == namespace]
 
     def receiver_type_name(raw_call: dict) -> str | None:
         # The class the engine typed the receiver with from the call's own scope.
@@ -9854,7 +9862,10 @@ def _resolve_php_member_calls(
                 if typed is None:
                     continue
                 inferred = virtual = True
-                type_defs = type_def_nids.get(class_key(typed), [])
+                type_defs = types_named(typed)
+                if not type_defs and typed.startswith("\\"):
+                    # A merged graph matches parked calls by short name alone.
+                    continue
                 if not type_defs:
                     _park_unresolved_member_call(
                         node_by_id.get(caller), callee, typed, "php", raw_call,

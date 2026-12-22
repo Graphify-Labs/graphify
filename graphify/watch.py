@@ -4014,7 +4014,7 @@ def _rebuild_code_inner(
                         "_ts_fields", "_ts_static_fields", "_ts_property_shape",
                         "_ts_required_direct_methods",
                         "_py_fixture", "_py_return_type", "_go_fields", "_go_field_names",
-                        "_go_package_path",
+                        "_go_package_path", "_php_ret", "_php_private", "_php_ns",
                     ):
                         if node.get(marker) or (marker.startswith("_cpp_") and isinstance(node.get(marker), (dict, list))):
                             ctx_node[marker] = node[marker]
