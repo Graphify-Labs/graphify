@@ -229,27 +229,46 @@ def test_label_communities_parallel_cancels_queued_batches_on_config_error(monke
     Every batch is submitted to the pool up front, and leaving the executor
     waits for queued work, so without cancelling them each remaining batch
     repeats the doomed key check before the error reaches the caller.
+
+    Synchronised rather than timed: every call after the first blocks until
+    label_communities has called cancel() on all of its futures, so neither
+    worker can pick up a queued batch before the cancellation, however the
+    threads are scheduled.
     """
+    import concurrent.futures
     import threading
-    import time
 
     import networkx as nx
 
+    n_batches = 8
     lock = threading.Lock()
     calls = {"n": 0}
+    cancels = {"n": 0}
+    all_cancelled = threading.Event()
+    real_cancel = concurrent.futures.Future.cancel
+
+    def counting_cancel(self):
+        result = real_cancel(self)
+        with lock:
+            cancels["n"] += 1
+            if cancels["n"] >= n_batches:
+                all_cancelled.set()
+        return result
 
     def fake_call_llm(prompt: str, **_kwargs) -> str:
         with lock:
             calls["n"] += 1
             first = calls["n"] == 1
         if not first:
-            # Keep the other worker busy so the queued batches are still
-            # pending when the first error reaches label_communities.
-            time.sleep(0.3)
+            # Hold this worker until every future has been cancelled. The
+            # timeout only bounds the run without the fix, where nothing is
+            # ever cancelled.
+            all_cancelled.wait(timeout=2)
         raise llm_mod.LLMConfigError("No API key for backend 'gemini'.")
 
+    monkeypatch.setattr(concurrent.futures.Future, "cancel", counting_cancel)
     monkeypatch.setattr(llm_mod, "_call_llm", fake_call_llm)
-    communities = {cid: [f"n{cid}"] for cid in range(8)}
+    communities = {cid: [f"n{cid}"] for cid in range(n_batches)}
     G = nx.Graph()
     for cid in communities:
         G.add_node(f"n{cid}", label=f"node_{cid}")
@@ -257,8 +276,8 @@ def test_label_communities_parallel_cancels_queued_batches_on_config_error(monke
         llm_mod.label_communities(
             G, communities, backend="gemini", batch_size=1, max_concurrency=2,
         )
-    # Before the fix all 8 batches ran. Now at most one batch per worker runs,
-    # plus the one the failing worker may pick up before the main thread
-    # cancels the queue (the other worker is still sleeping): the rest are
-    # cancelled.
+    # Before the fix all 8 batches ran. Now only batches already running when
+    # the error arrives are called: the failed one, plus at most one held
+    # batch per worker. The rest are cancelled before they start.
+    assert all_cancelled.is_set()
     assert calls["n"] <= 3
