@@ -7998,6 +7998,26 @@ _TS_CLASS_INITIALIZERS = frozenset({
 })
 
 
+def _ts_note_member_static(nodes: list, edges: list, owner_nid: str, nid: str,
+                           is_static: bool, is_new: bool) -> None:
+    """Record on its node whether a JS/TS class member is static.
+
+    A static and an instance member of one name in one class share a node,
+    which then stands for both: it is marked so that no staticness check
+    refuses it. An id that another class's member happens to share (`S_a.b`
+    and `S.a_b`) is left as it is.
+    """
+    if is_new:
+        if is_static and nodes and nodes[-1]["id"] == nid:
+            nodes[-1]["_ts_static_method"] = True
+        return
+    node = next((n for n in reversed(nodes) if n["id"] == nid), None)
+    if (node is not None and bool(node.get("_ts_static_method")) != is_static
+            and any(e["source"] == owner_nid and e["target"] == nid and e["relation"] == "method"
+                    for e in edges)):
+        node["_ts_static_and_instance"] = True
+
+
 def _ts_in_static_method(node) -> bool:
     """Whether ``node`` runs in a `static` method, where `this` is the class.
     Arrow functions keep the enclosing `this`; other functions end the search.
@@ -8975,11 +8995,13 @@ def _js_extra_walk(node, source: bytes, file_nid: str, stem: str, str_path: str,
                 line = node.start_point[0] + 1
                 nid = _js_member_nid(parent_class_nid, node, field_name, source,
                                      js_member_groups if js_member_groups is not None else {})
+                is_new = nid not in seen_ids
                 add_node_fn(nid, f".{field_name}()", line)
                 # `static f = () => ...` hangs off the class, as a static method does.
-                if (any(c.type == "static" for c in node.children)
-                        and nodes and nodes[-1]["id"] == nid):
-                    nodes[-1]["_ts_static_method"] = True
+                _ts_note_member_static(
+                    nodes, edges, parent_class_nid, nid,
+                    any(c.type == "static" for c in node.children), is_new,
+                )
                 add_edge_fn(parent_class_nid, nid, "method", line)
                 if callable_def_nids is not None:
                     callable_def_nids.add(nid)  # arrow class-field is callable
@@ -13989,6 +14011,7 @@ def _extract_generic(
                     # from a nested type can already have claimed its graph ID.
                     owner_node, member_name = ts_merged_methods[node]
                     owner_node.setdefault("_ts_required_direct_methods", []).append(member_name)
+                func_is_new = func_nid not in seen_ids
                 add_node(
                     func_nid,
                     f".{func_name}()",
@@ -13997,10 +14020,11 @@ def _extract_generic(
                     overload_stub=overload_stub,
                 )
                 if (config.ts_module in ("tree_sitter_javascript", "tree_sitter_typescript")
-                        and t in _JS_MEMBER_METHOD_TYPES
-                        and any(c.type == "static" for c in node.children)
-                        and nodes and nodes[-1]["id"] == func_nid):
-                    nodes[-1]["_ts_static_method"] = True
+                        and t in _JS_MEMBER_METHOD_TYPES):
+                    _ts_note_member_static(
+                        nodes, edges, parent_class_nid, func_nid,
+                        any(c.type == "static" for c in node.children), func_is_new,
+                    )
                 # An explicit implementation is never a peer of the ordinary
                 # overloads, and kept out of the group it cannot push a later
                 # ordinary method of the same signature onto a salted id.
@@ -16863,7 +16887,9 @@ def _extract_generic(
                         if (caller_nid in js_initializer_owners and tgt_nid
                                 and (tgt_nid in js_static_method_nids) != _ts_in_static_method(node)):
                             # Left to the cross-file pass, which checks
-                            # staticness level by level up the bases.
+                            # staticness level by level up the bases (and
+                            # accepts a node a static and an instance member
+                            # share).
                             tgt_nid = None
                     elif lexical_calls and not is_member_call:
                         tgt_nid = _lexical_call_target(

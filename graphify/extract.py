@@ -7759,7 +7759,8 @@ def _resolve_typescript_member_calls(
                 if not method_nid:
                     continue
                 method_node = node_by_id.get(method_nid, {})
-                if is_static is not None and bool(method_node.get("_ts_static_method")) != is_static:
+                if (is_static is not None and not method_node.get("_ts_static_and_instance")
+                        and bool(method_node.get("_ts_static_method")) != is_static):
                     continue
                 if (not exact and str(method_node.get("label", "")).lstrip(".").startswith("#")
                         and not callee_name.startswith("#")
@@ -7787,7 +7788,8 @@ def _resolve_typescript_member_calls(
                 if not method_nid:
                     continue
                 method_node = node_by_id.get(method_nid, {})
-                if bool(method_node.get("_ts_static_method")) != is_static:
+                if (not method_node.get("_ts_static_and_instance")
+                        and bool(method_node.get("_ts_static_method")) != is_static):
                     continue
                 if (not exact and str(method_node.get("label", "")).lstrip(".").startswith("#")
                         and not callee_name.startswith("#")

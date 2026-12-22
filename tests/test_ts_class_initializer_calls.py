@@ -135,6 +135,46 @@ export class U {
     assert calls == {("S", "S.f"), ("U", "U.g")}
 
 
+@pytest.mark.parametrize("ext", ["ts", "js"])
+@pytest.mark.parametrize("members", [
+    "load() { return 1; } static load = () => 2;",
+    "static load = () => 2; load() { return 1; }",
+    "static load() { return 2; } load() { return 1; }",
+    "load = () => 1; static load() { return 2; }",
+])
+def test_same_named_static_and_instance_members_are_both_reachable(tmp_path, ext, members):
+    # The two share one node; neither the instance field nor the static
+    # block may lose it to the other's staticness.
+    calls = _calls(tmp_path, f"""export class S {{ {members} a = this.load(); }}
+export class U {{ {members} static {{ this.load(); }} }}
+""", ext)
+    assert calls == {("S", "S.load"), ("U", "U.load")}
+
+
+@pytest.mark.parametrize("ext", ["ts", "js"])
+def test_same_named_static_and_instance_members_of_a_base_class(tmp_path, ext):
+    lib, use = tmp_path / f"base.{ext}", tmp_path / f"use.{ext}"
+    lib.write_text("export class Base { load() { return 1; } static load = () => 2; }\n", encoding="utf-8")
+    use.write_text("""import { Base } from './base';
+export class S extends Base { a = this.load(); }
+export class U extends Base { static { this.load(); } }
+""", encoding="utf-8")
+    result = extract([lib, use], root=tmp_path, cache_root=tmp_path / "cache", parallel=False)
+    label = {n["id"]: n["label"] for n in result["nodes"]}
+    calls = {(label[e["source"]], label[e["target"]]) for e in result["edges"] if e["relation"] == "calls"}
+    assert calls == {("S", ".load()"), ("U", ".load()")}
+
+
+@pytest.mark.parametrize("ext", ["ts", "js"])
+def test_an_id_shared_with_another_class_member_keeps_its_staticness(tmp_path, ext):
+    # `S_a.b` and `S.a_b` map to one id; S's static member must not make
+    # S_a's instance method reachable from a static block.
+    calls = _calls(tmp_path, """export class S_a { b() { return 1; } static { this.b(); } }
+export class S { static a_b() { return 2; } }
+""", ext)
+    assert calls == set()
+
+
 def test_this_field_receiver_is_typed(tmp_path):
     # U, declared later, holds a same-named field of another type.
     calls = _calls(tmp_path, _IMPORT + """export class S {
