@@ -106,6 +106,7 @@ from graphify.extractors.solidity import (  # noqa: F401
 )
 from graphify.extractors.sql import _norm_ident as _sql_norm_ident, extract_sql  # noqa: F401
 from graphify.extractors.terraform import extract_terraform, prepare_terraform, resolve_terraform_modules  # noqa: F401
+from graphify.extractors.mybatis import extract_mybatis, resolve_mybatis_mappers  # noqa: F401
 from graphify.extractors.verilog import extract_verilog  # noqa: F401
 from graphify.extractors.vbnet import extract_vbnet, resolve_vbnet_calls, resolve_vbnet_partial_calls  # noqa: F401
 from graphify.extractors.zig import extract_zig  # noqa: F401
@@ -11958,6 +11959,10 @@ register_language_resolver(
 register_language_resolver(
     LanguageResolver("java_member_calls", frozenset({".java"}), _resolve_java_member_calls)
 )
+# MyBatis mapper XML -> its Java Mapper interface and methods (#5198).
+register_language_resolver(
+    LanguageResolver("mybatis_mappers", frozenset({".xml"}), resolve_mybatis_mappers)
+)
 register_language_resolver(
     LanguageResolver("php_member_calls", frozenset({".php"}), _resolve_php_member_calls)
 )
@@ -13307,6 +13312,8 @@ _DISPATCH: dict[str, Any] = {
     ".robot": extract_robot,
     ".resource": extract_robot,
     ".cls": extract_apex,
+    # Only MyBatis mappers reach extraction: detect admits no other .xml (#5198).
+    ".xml": extract_mybatis,
     ".trigger": extract_apex,
 }
 

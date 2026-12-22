@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<beans xmlns="http://www.springframework.org/schema/beans">
+    <!-- <mapper namespace="com.example.mapper.OrderMapper"> -->
+    <bean id="orderService" class="com.example.service.OrderService"/>
+</beans>

@@ -6544,3 +6544,90 @@ def test_julia_qualified_functor_uses_type_not_variable(tmp_path):
     call_nodes = [n for n in r["nodes"] if n["id"].endswith("_call")]
     # Module-qualified receiver types resolve to the bare type, never the variable.
     assert [n["label"] for n in call_nodes] == ["(Box)()"]
+
+
+# ── MyBatis mapper XML (#5198) ───────────────────────────────────────────────
+
+MYBATIS = FIXTURES / "mybatis_mapper" / "src" / "main"
+MYBATIS_MAPPER = MYBATIS / "resources" / "mapper" / "OrderMapper.xml"
+
+
+def _mybatis_extract(paths, root):
+    from graphify.extract import extract
+    r = extract(sorted(paths), root=root, cache_root=root, parallel=False)
+    lab = {n["id"]: n["label"] for n in r["nodes"]}
+    triples = {(lab.get(e["source"], e["source"]), e["relation"], lab.get(e["target"], e["target"]))
+               for e in r["edges"]}
+    return r, triples
+
+
+def test_mybatis_only_a_mapper_is_code_among_xml_files():
+    from graphify.detect import FileType, classify_file
+    assert classify_file(MYBATIS_MAPPER) == FileType.CODE
+    # A Spring config, even one with a commented-out <mapper namespace=...>.
+    assert classify_file(MYBATIS / "resources" / "applicationContext.xml") is None
+
+
+def test_mybatis_mapper_statements_and_fragments():
+    from graphify.extract import extract_mybatis
+    r = extract_mybatis(MYBATIS_MAPPER)
+    lab = {n["id"]: n["label"] for n in r["nodes"]}
+    assert sorted(lab.values()) == [
+        "<insert id=insertOrder>", "<select id=selectOrder>", "<sql id=orderColumns>", "OrderMapper.xml",
+    ]
+    loc = {n["label"]: n["source_location"] for n in r["nodes"]}
+    assert loc["<select id=selectOrder>"] == "L5"
+    triples = {(lab[e["source"]], e["relation"], lab[e["target"]]) for e in r["edges"]}
+    assert ("<select id=selectOrder>", "references", "<sql id=orderColumns>") in triples
+    assert ("OrderMapper.xml", "contains", "<insert id=insertOrder>") in triples
+
+
+def test_mybatis_mapper_links_to_its_java_interface_and_methods():
+    """#5198: the namespace names the Mapper interface and each statement id its
+    method, so a service's call reaches the SQL statement."""
+    root = FIXTURES / "mybatis_mapper"
+    paths = [p for p in root.rglob("*") if p.suffix in (".java", ".xml") and "applicationContext" not in p.name]
+    _, triples = _mybatis_extract(paths, root)
+    assert ("OrderMapper.xml", "implements", "OrderMapper") in triples
+    assert (".selectOrder()", "references", "<select id=selectOrder>") in triples
+    assert (".insertOrder()", "references", "<insert id=insertOrder>") in triples
+    assert (".selectOrder()", "references", "<insert id=insertOrder>") not in triples
+
+
+def test_mybatis_mapper_for_a_missing_interface_gets_no_java_edge(tmp_path):
+    mapper = tmp_path / "MissingMapper.xml"
+    mapper.write_text(MYBATIS_MAPPER.read_text().replace(
+        "com.example.mapper.OrderMapper", "com.example.mapper.MissingMapper"))
+    java = tmp_path / "OrderMapper.java"
+    java.write_text((MYBATIS / "java" / "com" / "example" / "mapper" / "OrderMapper.java").read_text())
+    r, triples = _mybatis_extract([mapper, java], tmp_path)
+    # The statements are still there, but nothing links them to Java.
+    assert ("MissingMapper.xml", "contains", "<select id=selectOrder>") in triples
+    assert not any(rel == "implements" for _, rel, _ in triples)
+    assert not any(rel == "references" and src.startswith(".") for src, rel, _ in triples)
+    ids = {n["id"] for n in r["nodes"]}
+    assert all(e["source"] in ids and e["target"] in ids for e in r["edges"])
+
+
+def test_mybatis_overloads_all_link_to_the_one_statement(tmp_path):
+    (tmp_path / "M.java").write_text(
+        "package p;\npublic interface M {\n  int count();\n  int count(String s);\n}\n")
+    (tmp_path / "M.xml").write_text(
+        '<mapper namespace="p.M">\n  <select id="count">SELECT 1</select>\n</mapper>\n')
+    r, _ = _mybatis_extract([tmp_path / "M.java", tmp_path / "M.xml"], tmp_path)
+    stmt = next(n["id"] for n in r["nodes"] if n["label"] == "<select id=count>")
+    assert len([e for e in r["edges"] if e["target"] == stmt and e["relation"] == "references"]) == 2
+
+
+def test_mybatis_refuses_entities_and_a_non_mapper_doctype(tmp_path):
+    from graphify.extract import extract_mybatis
+    entity = tmp_path / "a.xml"
+    entity.write_text('<!DOCTYPE mapper [<!ENTITY x "y">]>\n<mapper namespace="p.M"/>\n')
+    assert extract_mybatis(entity)["nodes"] == []
+    assert "error" in extract_mybatis(entity)
+    other = tmp_path / "b.xml"
+    other.write_text('<!DOCTYPE beans SYSTEM "x.dtd">\n<mapper namespace="p.M"/>\n')
+    assert "error" in extract_mybatis(other)
+    not_mapper = tmp_path / "c.xml"
+    not_mapper.write_text('<beans><mapper namespace="p.M"/></beans>\n')
+    assert extract_mybatis(not_mapper).get("skipped")
