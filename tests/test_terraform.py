@@ -567,3 +567,135 @@ data "aws_caller_identity" "current" {}
     r = extract_terraform(_write(tmp_path, "main.tf", body))
     refs = _rel_pairs(r, "references")
     assert ("local.provider", "data.aws_caller_identity.current") in refs
+
+
+READS_SAMPLE = """\
+variable "environment" {
+  type = string
+}
+
+module "network" {
+  source = "./modules/network"
+  name   = var.environment
+}
+
+resource "random_pet" "server" {
+  prefix = var.environment
+}
+
+locals {
+  subnet = module.network.subnet_id
+}
+
+resource "terraform_data" "server" {
+  input            = module.network.subnet_id
+  triggers_replace = random_pet.server.id
+
+  provisioner "local-exec" {
+    command = "echo ${random_pet.server.id}"
+  }
+}
+
+output "server_name" {
+  value = random_pet.server.id
+}
+"""
+
+
+def _reads(r, source: str, target: str):
+    lab = {n["id"]: n["label"] for n in r["nodes"]}
+    matches = [
+        e for e in r["edges"]
+        if e["relation"] == "references"
+        and lab.get(e["source"]) == source and lab.get(e["target"]) == target
+    ]
+    assert len(matches) == 1, matches
+    return matches[0].get("reads")
+
+
+def test_reference_edge_names_the_argument_and_the_attribute_read(tmp_path):
+    """#6265: a `references` edge says which argument holds the reference and
+    which attribute of the target it reads, so "who reads output subnet_id of
+    module.network" can be answered from the graph."""
+    r = extract_terraform(_write(tmp_path, "main.tf", READS_SAMPLE))
+    assert _reads(r, "terraform_data.server", "module.network") == [
+        {"argument": "input", "attribute": "subnet_id", "source_location": "L19"},
+    ]
+    assert _reads(r, "module.network", "var.environment") == [
+        {"argument": "name", "source_location": "L7"},
+    ]
+    assert _reads(r, "output.server_name", "random_pet.server") == [
+        {"argument": "value", "attribute": "id", "source_location": "L28"},
+    ]
+    # A local IS the argument, so only the attribute is recorded.
+    assert _reads(r, "local.subnet", "module.network") == [
+        {"attribute": "subnet_id", "source_location": "L15"},
+    ]
+
+
+def test_every_read_of_one_target_is_kept_including_nested_blocks(tmp_path):
+    """#6265: the graph keeps one edge per block/target pair, so a second read
+    of the same target (here inside a nested `provisioner` block) is listed on
+    that edge instead of being folded away."""
+    r = extract_terraform(_write(tmp_path, "main.tf", READS_SAMPLE))
+    assert _reads(r, "terraform_data.server", "random_pet.server") == [
+        {"argument": "triggers_replace", "attribute": "id", "source_location": "L20"},
+        {"argument": "provisioner.command", "attribute": "id", "source_location": "L23"},
+    ]
+
+
+def test_reads_never_guess_an_attribute_past_an_index_or_for_non_references(tmp_path):
+    """Only a plain `.name` right after the address is an attribute: after an
+    index the read is recorded without one. `provider =` and `depends_on`
+    edges carry no reads."""
+    body = """\
+provider "aws" {
+  alias = "west"
+}
+resource "aws_ami" "base" {}
+data "aws_subnet" "main" {}
+resource "aws_kms_key" "disk" {}
+variable "disks" {}
+resource "aws_instance" "web" {
+  ami        = aws_ami.base[0].id
+  subnet_id  = data.aws_subnet.main.id
+  provider   = aws.west
+  depends_on = [aws_kms_key.disk]
+  dynamic "ebs_block_device" {
+    for_each = var.disks
+    content {
+      kms_key_id = aws_kms_key.disk.arn
+    }
+  }
+}
+"""
+    r = extract_terraform(_write(tmp_path, "main.tf", body))
+    assert _reads(r, "aws_instance.web", "aws_ami.base") == [
+        {"argument": "ami", "source_location": "L9"},
+    ]
+    assert _reads(r, "aws_instance.web", "data.aws_subnet.main") == [
+        {"argument": "subnet_id", "attribute": "id", "source_location": "L10"},
+    ]
+    assert _reads(r, "aws_instance.web", "provider.aws.west") is None
+    assert _reads(r, "aws_instance.web", "aws_kms_key.disk") == [
+        {"argument": "dynamic.content.kms_key_id", "attribute": "arn", "source_location": "L16"},
+    ]
+    lab = {n["id"]: n["label"] for n in r["nodes"]}
+    depends = [e for e in r["edges"] if e["relation"] == "depends_on"]
+    assert [lab.get(e["target"]) for e in depends] == ["aws_kms_key.disk"]
+    assert "reads" not in depends[0]
+
+
+def test_reads_survive_build(tmp_path):
+    """The reads list reaches the built graph unchanged."""
+    r = extract_terraform(_write(tmp_path, "main.tf", READS_SAMPLE))
+    G = build_from_json(r)
+    lab = {n: d.get("label") for n, d in G.nodes(data=True)}
+    reads = [
+        d["reads"] for u, v, d in G.edges(data=True)
+        if {lab[u], lab[v]} == {"terraform_data.server", "random_pet.server"}
+    ]
+    assert reads == [[
+        {"argument": "triggers_replace", "attribute": "id", "source_location": "L20"},
+        {"argument": "provisioner.command", "attribute": "id", "source_location": "L23"},
+    ]]

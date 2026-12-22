@@ -187,6 +187,14 @@ def extract_terraform(path: Path) -> dict:
     it interpolates, e.g. `aws_instance.web` -> `var.region`), and `depends_on`
     (explicit dependency edges).
 
+    A `references` edge carries `reads`: one entry per place the block reads
+    the target, in source order, each with the `argument` the reference sits
+    in (a nested block's arguments as `provisioner.command`; none inside a
+    local, which is itself the argument), the `attribute` of the target that
+    is read when a plain `.name` follows the address (`random_pet.server.id`
+    -> `id`; none after an index or splat), and its `source_location`. Names
+    only, never values (#6265).
+
     Node IDs are scoped by the parent directory, not the file stem, because
     Terraform resources are module(directory)-scoped: a resource defined in
     main.tf is referenced from other .tf files in the same directory. Directory
@@ -218,7 +226,7 @@ def extract_terraform(path: Path) -> dict:
     edges: list[dict] = []
     seen_ids: set[str] = {file_nid}
     nodes_by_id = {file_nid: nodes[0]}
-    seen_edges: set[tuple[str, str, str]] = set()
+    edges_by_key: dict[tuple[str, str, str], dict] = {}
 
     def _read(n) -> str:
         return source[n.start_byte:n.end_byte].decode("utf-8", errors="replace")
@@ -238,17 +246,28 @@ def extract_terraform(path: Path) -> dict:
                           "source_location": f"L{line}", "weight": 1.0})
         return nid
 
-    def _add_edge(src: str, address: str, relation: str, line: int) -> None:
+    def _add_edge(src: str, address: str, relation: str, line: int,
+                  read: dict | None = None) -> None:
         tgt = _make_id(scope, address)
         if src == tgt:
             return
         key = (src, tgt, relation)
-        if key in seen_edges:
-            return
-        seen_edges.add(key)
-        edges.append({"source": src, "target": tgt, "relation": relation,
-                      "confidence": "EXTRACTED", "source_file": str_path,
-                      "source_location": f"L{line}", "weight": 1.0})
+        edge = edges_by_key.get(key)
+        if edge is None:
+            edge = {"source": src, "target": tgt, "relation": relation,
+                    "confidence": "EXTRACTED", "source_file": str_path,
+                    "source_location": f"L{line}", "weight": 1.0}
+            edges_by_key[key] = edge
+            edges.append(edge)
+        # One edge per (block, target) pair, so every place the block reads the
+        # target is kept on that edge, in source order (#6265). Names only,
+        # never values: the argument the reference sits in and the attribute
+        # of the target it reads.
+        if read:
+            entry = {**read, "source_location": f"L{line}"}
+            reads = edge.setdefault("reads", [])
+            if entry not in reads:
+                reads.append(entry)
 
     def _block_parts(block) -> tuple:
         btype = None
@@ -285,19 +304,26 @@ def extract_terraform(path: Path) -> dict:
                     break
         return head, attrs
 
-    def _ref_address(expr):
+    def _ref_address(expr) -> tuple[str | None, str | None]:
+        """Return the referenced block's address and the attribute read from it.
+
+        The attribute is the one name right after the address
+        (`random_pet.server.id` -> `id`, `module.net.subnet_id` -> `subnet_id`).
+        It is None when nothing, or an index/splat, follows the address: the
+        traversal only collects plain `.name` steps.
+        """
         head, attrs = _head_and_attrs(expr)
         if head in _TF_META_HEADS or not head:
-            return None
-        if head == "var":
-            return f"var.{attrs[0]}" if attrs else None
-        if head == "local":
-            return f"local.{attrs[0]}" if attrs else None
-        if head == "module":
-            return f"module.{attrs[0]}" if attrs else None
+            return None, None
         if head == "data":
-            return f"data.{attrs[0]}.{attrs[1]}" if len(attrs) >= 2 else None
-        return f"{head}.{attrs[0]}" if attrs else None
+            if len(attrs) < 2:
+                return None, None
+            address, used = f"data.{attrs[0]}.{attrs[1]}", 2
+        elif attrs:
+            address, used = f"{head}.{attrs[0]}", 1
+        else:
+            return None, None
+        return address, (attrs[used] if len(attrs) > used else None)
 
     def _provider_ref_address(expr):
         # A `provider = aws.west` value names a provider BLOCK by type and
@@ -310,9 +336,16 @@ def extract_terraform(path: Path) -> dict:
             return None
         return f"provider.{head}.{attrs[0]}" if attrs else f"provider.{head}"
 
-    def _collect_refs(node, owner_nid: str, relation: str, in_provider_attr: bool = False) -> None:
+    def _collect_refs(node, owner_nid: str, relation: str, in_provider_attr: bool = False,
+                      block_path: tuple[str, ...] = (), argument: str | None = None) -> None:
         rel = relation
         provider_attr = in_provider_attr
+        if node.type == "block":
+            # A nested block (`provisioner "local-exec" { ... }`): its
+            # arguments are named by the block type path, `provisioner.command`.
+            nested_type = _block_parts(node)[0]
+            if nested_type:
+                block_path = (*block_path, nested_type)
         if node.type == "attribute":
             key_node = node.child_by_field_name("key") or (
                 node.children[0] if node.children else None
@@ -322,13 +355,23 @@ def extract_terraform(path: Path) -> dict:
                 if key_text == "depends_on":
                     rel = "depends_on"
                 provider_attr = key_text == "provider"
+                argument = ".".join((*block_path, key_text))
         if node.type == "variable_expr":
-            addr = _provider_ref_address(node) if provider_attr else _ref_address(node)
-            if addr:
-                _add_edge(owner_nid, addr, rel, node.start_point[0] + 1)
+            line = node.start_point[0] + 1
+            if provider_attr:
+                addr = _provider_ref_address(node)
+                if addr:
+                    _add_edge(owner_nid, addr, rel, line)
+            else:
+                addr, attribute = _ref_address(node)
+                if addr:
+                    read = None
+                    if rel == "references":
+                        read = {k: v for k, v in (("argument", argument), ("attribute", attribute)) if v}
+                    _add_edge(owner_nid, addr, rel, line, read)
         for c in node.children:
             if c.is_named:
-                _collect_refs(c, owner_nid, rel, provider_attr)
+                _collect_refs(c, owner_nid, rel, provider_attr, block_path, argument)
 
     def _clean_val_str(text: str) -> str:
         text = _CONTROL_CHAR_RE.sub("", str(text))
