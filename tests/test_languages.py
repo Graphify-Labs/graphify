@@ -6552,9 +6552,9 @@ MYBATIS = FIXTURES / "mybatis_mapper" / "src" / "main"
 MYBATIS_MAPPER = MYBATIS / "resources" / "mapper" / "OrderMapper.xml"
 
 
-def _mybatis_extract(paths, root):
+def _mybatis_extract(paths, root, cache_root=None):
     from graphify.extract import extract
-    r = extract(sorted(paths), root=root, cache_root=root, parallel=False)
+    r = extract(sorted(paths), root=root, cache_root=cache_root or root, parallel=False)
     lab = {n["id"]: n["label"] for n in r["nodes"]}
     triples = {(lab.get(e["source"], e["source"]), e["relation"], lab.get(e["target"], e["target"]))
                for e in r["edges"]}
@@ -6566,6 +6566,14 @@ def test_mybatis_only_a_mapper_is_code_among_xml_files():
     assert classify_file(MYBATIS_MAPPER) == FileType.CODE
     # A Spring config, even one with a commented-out <mapper namespace=...>.
     assert classify_file(MYBATIS / "resources" / "applicationContext.xml") is None
+
+
+def test_mybatis_root_with_a_quoted_gt_before_namespace_is_a_mapper(tmp_path):
+    from graphify.detect import FileType, classify_file
+    for quote in ('"', "'"):
+        f = tmp_path / f"M{len(quote)}{ord(quote)}.xml"
+        f.write_text(f'<mapper note={quote}a>b{quote} namespace="p.M">\n  <select id="x">SELECT 1</select>\n</mapper>\n')
+        assert classify_file(f) == FileType.CODE
 
 
 def test_mybatis_mapper_statements_and_fragments():
@@ -6582,12 +6590,14 @@ def test_mybatis_mapper_statements_and_fragments():
     assert ("OrderMapper.xml", "contains", "<insert id=insertOrder>") in triples
 
 
-def test_mybatis_mapper_links_to_its_java_interface_and_methods():
+def test_mybatis_mapper_links_to_its_java_interface_and_methods(tmp_path):
     """#5198: the namespace names the Mapper interface and each statement id its
     method, so a service's call reaches the SQL statement."""
     root = FIXTURES / "mybatis_mapper"
     paths = [p for p in root.rglob("*") if p.suffix in (".java", ".xml") and "applicationContext" not in p.name]
-    _, triples = _mybatis_extract(paths, root)
+    _, triples = _mybatis_extract(paths, root, cache_root=tmp_path)
+    # The cache goes to tmp_path, never into the checked-in fixture.
+    assert not (root / "graphify-out").exists()
     assert ("OrderMapper.xml", "implements", "OrderMapper") in triples
     assert (".selectOrder()", "references", "<select id=selectOrder>") in triples
     assert (".insertOrder()", "references", "<insert id=insertOrder>") in triples
@@ -6607,6 +6617,22 @@ def test_mybatis_mapper_for_a_missing_interface_gets_no_java_edge(tmp_path):
     assert not any(rel == "references" and src.startswith(".") for src, rel, _ in triples)
     ids = {n["id"] for n in r["nodes"]}
     assert all(e["source"] in ids and e["target"] in ids for e in r["edges"])
+
+
+def test_mybatis_same_named_mappers_in_two_folders_stay_apart(tmp_path):
+    for pkg in ("a", "b"):
+        (tmp_path / pkg).mkdir()
+        (tmp_path / pkg / "UserMapper.java").write_text(
+            f"package {pkg};\npublic interface UserMapper {{\n  java.util.List findAll();\n}}\n")
+        (tmp_path / pkg / "UserMapper.xml").write_text(
+            f'<mapper namespace="{pkg}.UserMapper">\n  <select id="findAll">SELECT 1</select>\n</mapper>\n')
+    r, _ = _mybatis_extract(sorted(tmp_path.rglob("UserMapper.*")), tmp_path)
+    stmts = {n["id"]: n["source_file"] for n in r["nodes"] if n["label"] == "<select id=findAll>"}
+    assert len(stmts) == 2
+    methods = {n["id"]: n["source_file"] for n in r["nodes"] if n["label"] == ".findAll()"}
+    links = {(Path(methods[e["source"]]).parent.name, Path(stmts[e["target"]]).parent.name)
+             for e in r["edges"] if e["relation"] == "references" and e["target"] in stmts}
+    assert links == {("a", "a"), ("b", "b")}
 
 
 def test_mybatis_overloads_all_link_to_the_one_statement(tmp_path):

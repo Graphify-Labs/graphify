@@ -20,7 +20,7 @@ _MAPPER_MAX_BYTES = 2 * 1024 * 1024
 # The sniff reads only the prolog and root tag.
 _SNIFF_BYTES = 4096
 
-_MAPPER_ROOT_RE = re.compile(rb"<mapper\b[^>]*\bnamespace\s*=", re.DOTALL)
+_MAPPER_ROOT_RE = re.compile(rb"<mapper\b(?:(?:[^>\"']|\"[^\"]*\"|'[^']*')*)\bnamespace\s*=", re.DOTALL)
 # The one DTD a mapper carries: an external-ID reference with no internal
 # subset (no `[`), so it can declare nothing.
 _MAPPER_DOCTYPE_RE = re.compile(
