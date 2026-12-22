@@ -1458,7 +1458,9 @@ def _php_doc_type(text: str | None, at, source: bytes) -> str | None:
 
     `Foo`, `?Foo` and `Foo|null` name `Foo`. A qualified name, or one the file imports
     with `use`, comes back as its full name with a leading `\\` (`\\App\\Foo`), which the
-    resolver binds to that class only, never to another class called `Foo`. `self`,
+    resolver binds to that class only, never to another class called `Foo`. Any other name
+    in a namespace comes back as `App\\Foo`, with no leading `\\`: the resolver takes the
+    `Foo` of that namespace, or the only `Foo` there is when it declares none. `self`,
     `static` and `$this` name the declaring class (returned as "self"). A union of two
     classes, a scalar, an array (`Foo[]`) or a generic names no one class, so it types
     nothing.
@@ -1479,7 +1481,7 @@ def _php_doc_type(text: str | None, at, source: bytes) -> str | None:
     namespace, statements = _php_namespace_at(at, source)
     imports = _php_class_imports(statements, source)
     if "\\" not in arm and arm.lower() not in imports:
-        return arm
+        return f"{namespace}\\{arm}" if namespace else arm
     return "\\" + _php_fqn_from_raw(arm, namespace, imports)
 
 
@@ -1729,9 +1731,10 @@ def _php_function_scopes(
     statement's own assignment, so it types `$x = $vars['x'];`.
 
     `order` lists every parameter by position, typed or not, so a constructor's untyped
-    parameter can be typed from what each `new` site hands it. `props` maps a `$this`
-    property (or a constant-key slot of one) to what the function stores in it, each
-    `[end_byte, origin]`, and `returns` holds each `return` statement's
+    parameter can be typed from what each `new` site hands it, and `by_ref` the positions
+    taken by reference (`&$x`), where the function may write its caller's property.
+    `props` maps a `$this` property (or a constant-key slot of one) to what the function
+    stores in it, each `[end_byte, origin]`, and `returns` holds each `return` statement's
     `[start_byte, origin]`: the resolver types a property from its stores and a function
     with no declared return type (native or `@return`) from its returns, and learns from
     every return which subclasses a factory hands out. `declares_return` tells the
@@ -1759,12 +1762,15 @@ def _php_function_scopes(
                 params.setdefault(var, doc_type)
         formal = n.child_by_field_name("parameters")
         order: list = []
+        by_ref: list[int] = []
         for p in formal.children if formal is not None else ():
             if p.type not in ("simple_parameter", "property_promotion_parameter",
                               "variadic_parameter"):
                 continue
             name = next((_php_variable_text(c, source) for c in p.children
                          if c.type == "variable_name"), None)
+            if any(c.type == "reference_modifier" for c in p.children):
+                by_ref.append(len(order))
             if p.type == "variadic_parameter":
                 # `Foo ...$xs` is an array of Foo, whatever its type or docblock says.
                 order.append(None)
@@ -1842,11 +1848,11 @@ def _php_function_scopes(
             inner.extend(m.children)
         for entries in binds.values():
             entries.sort(key=lambda b: (b[0], b[1]))
-        if params or binds or props or returns or news or calls or writes or any(order):
+        if params or binds or props or returns or news or calls or writes or by_ref or any(order):
             scopes[n.start_byte] = {
                 "params": params, "binds": binds, "order": order,
                 "props": props, "returns": returns, "declares_return": declares_return,
-                "news": news, "calls": calls, "writes": writes,
+                "news": news, "calls": calls, "writes": writes, "by_ref": by_ref,
             }
     return scopes
 

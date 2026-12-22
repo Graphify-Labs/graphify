@@ -335,3 +335,39 @@ def test_a_full_name_no_file_declares_is_not_parked(tmp_path):
         "    function run($r) { $r->is_done(); }\n}\n", encoding="utf-8")
     result = extract([tmp_path / "App.php"], cache_root=tmp_path / "graphify-out", parallel=False)
     assert "unresolved_calls" not in str(result["nodes"])
+
+
+def _plain_name_shop(tag: str, header: str = "namespace App\\Game;") -> str:
+    # `Rules` in a docblock, with no `use` and no namespace of its own.
+    docs = {
+        "return": "    /** @return Rules */\n    function make() { return load(); }\n"
+                  "    function run() { $this->make()->is_done(); }\n",
+        "param": "    /** @param Rules $r */\n    function run($r) { $r->is_done(); }\n",
+        "var": "    /** @var Rules */\n    private $r;\n    function run() { $this->r->is_done(); }\n",
+        "inline-var": "    function run() {\n        /** @var Rules $r */\n        $r = load();\n"
+                      "        $r->is_done();\n    }\n",
+    }
+    return f"<?php\n{header}\nclass Shop {{\n{docs[tag]}}}\n"
+
+
+@pytest.mark.parametrize("tag", ["return", "param", "var", "inline-var"])
+def test_a_plain_docblock_name_is_the_class_of_its_own_namespace(tmp_path, tag):
+    vendor = NS_ACTIONS.replace("App\\Game", "Vendor")
+    assert _targets(tmp_path, {"Rules.php": NS_ACTIONS, "Vendor.php": vendor,
+                               "Shop.php": _plain_name_shop(tag)})[0] == {"Rules.php"}
+
+
+@pytest.mark.parametrize("tag", ["return", "param", "var", "inline-var"])
+def test_a_plain_docblock_name_its_namespace_lacks_is_the_only_class_of_that_name(tmp_path, tag):
+    # Docblocks often leave out the `use`; one candidate is kept, two are a guess.
+    shop = _plain_name_shop(tag, "namespace Other;")
+    assert _targets(tmp_path, {"Rules.php": NS_ACTIONS, "Shop.php": shop})[0] == {"Rules.php"}
+    vendor = NS_ACTIONS.replace("App\\Game", "Vendor")
+    assert _targets(tmp_path, {"Rules.php": NS_ACTIONS, "Vendor.php": vendor, "Shop.php": shop})[0] == set()
+
+
+def test_a_plain_docblock_name_no_file_declares_is_parked_by_its_short_name(tmp_path):
+    (tmp_path / "Shop.php").write_text(_plain_name_shop("var"), encoding="utf-8")
+    result = extract([tmp_path / "Shop.php"], cache_root=tmp_path / "graphify-out", parallel=False)
+    parked = [c for n in result["nodes"] for c in (n.get("metadata") or {}).get("unresolved_calls", [])]
+    assert [c["receiver_type"] for c in parked] == ["Rules"], parked

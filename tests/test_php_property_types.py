@@ -436,3 +436,28 @@ def test_a_fake_shop_in_a_test_file_does_not_change_a_chain(tmp_path):
         "Shops.php": BASE_SHOPS.format(blue="return new Actions();"), "Service.php": SERVICE,
         "tests/ShopTest.php": "<?php\nclass FakeShop extends BaseShop { function get_actions() { return new OtherActions(); } }\n",
     }) == {"Actions.php"}
+
+
+# `$o->fill($this->a)` hands over the property itself when `fill` takes `&$x`: what `fill`
+# assigns to `$x` lands in `$this->a`.
+
+@pytest.mark.parametrize(("params", "body", "expected"), [
+    ("&$x", "$x = new OtherActions();", set()),
+    ("&$x", "$x = load();", set()),
+    ("&$x", "[$x] = load();", set()),
+    ("&...$xs", "$xs[0] = new OtherActions();", set()),
+    ("&$x", "$x = new Actions();", {"Actions.php"}),
+    ("&$x", "$x->is_done();", {"Actions.php"}),
+    ("$x", "$x = new OtherActions();", {"Actions.php"}),
+    ("$x, &$y = null", "$y = new OtherActions();", {"Actions.php"}),
+], ids=["other-class", "unknown", "destructured", "variadic", "same-class", "only-read", "by-value", "other-parameter"])
+@pytest.mark.parametrize("call", ["$f->fill($this->a);", "Filler::fill($this->a);", "new Filler($this->a);"],
+                         ids=["method", "static", "constructor"])
+def test_a_property_passed_by_reference_takes_what_the_method_assigns(tmp_path, params, body, expected, call):
+    name = "__construct" if call.startswith("new") else "fill"
+    static = "static " if "::" in call else ""
+    assert _targets(tmp_path, {
+        "Holder.php": HOLDER.rstrip()[:-1]
+        + f"    function swap(Filler $f) {{ {call} }}\n}}\n",
+        "Filler.php": f"<?php\nclass Filler {{ {static}function {name}({params}) {{ {body} }} }}\n",
+    }) == expected

@@ -9469,12 +9469,15 @@ def _resolve_php_member_calls(
         return defs[0] if len(defs) == 1 else None
 
     def types_named(name: str) -> list[str]:
-        # A full name (`\App\Foo`) is that class only, not every class called `Foo`.
+        # A full name (`\App\Foo`) is that class only, not every class called `Foo`. One
+        # with no leading `\` (`App\Foo`) is a docblock's `Foo` read in `App`: that class
+        # when `App` declares it, else every `Foo`, as for a bare name.
         defs = type_def_nids.get(class_key(name), [])
-        if not name.startswith("\\"):
+        if "\\" not in name:
             return defs
-        namespace = name[1:].rpartition("\\")[0].lower()
-        return [nid for nid in defs if str(node_by_id[nid].get("_php_ns", "")).lower() == namespace]
+        namespace = name.lstrip("\\").rpartition("\\")[0].lower()
+        exact = [nid for nid in defs if str(node_by_id[nid].get("_php_ns", "")).lower() == namespace]
+        return exact if exact or name.startswith("\\") else defs
 
     def receiver_type_name(raw_call: dict) -> str | None:
         # The class the engine typed the receiver with from the call's own scope.
@@ -9757,6 +9760,8 @@ def _resolve_php_member_calls(
         for index, arg in enumerate(args):
             if arg:
                 slots.setdefault((called_nid, index), set()).update(arg_types(arg, caller, path, at_byte))
+            if arg and arg[0] == "prop":
+                lent.append((enclosing_type.get(caller), arg[1], called_nid, index))
 
     def test_double(target: str, path: str) -> bool:
         # What a test does with a production class does not type it.
@@ -9777,6 +9782,7 @@ def _resolve_php_member_calls(
     for _round in range(6):
         return_memo.clear()
         slots: dict[tuple[str, int], set] = {}
+        lent: list[tuple[str | None, str, str, int]] = []  # (class, property, callee, position)
         for nid, path, scope in php_functions:
             if _is_test_path(path):
                 # A test passing a double must not type the production method it calls.
@@ -9827,6 +9833,21 @@ def _resolve_php_member_calls(
                     typed = origin_type(value, nid, path, end_byte - 1) if value else None
                     if isinstance(typed, str):
                         store(owner, prop, {typed})
+        # `$o->fill($this->p)` where `fill(&$x)` assigns `$x`: a store in `p` like any other.
+        for owner, prop, called_nid, index in lent:
+            scope = scope_by_nid.get(called_nid, {})
+            order, by_ref = scope.get("order", []), scope.get("by_ref", [])
+            index = min(index, len(order) - 1)  # `&...$xs` takes the rest
+            if owner is None or index not in by_ref:
+                continue
+            path = str(node_by_id.get(called_nid, {}).get("source_file", ""))
+            entries = scope.get("binds", {}).get(order[index], []) if order[index] else [[0, 0, None]]
+            for end_byte, _order, value, *_ in entries:
+                types = arg_types(value, called_nid, path, end_byte - 1) if value else set()
+                if types:
+                    store(owner, prop, types)
+                else:
+                    lost.add((owner, prop.split("[", 1)[0]))
         if (stored == prop_stores and lost == unfollowed and unknown == unknown_writes
                 and not slots_changed):
             break
@@ -9978,7 +9999,7 @@ def _resolve_php_member_calls(
                     continue
                 if not type_defs:
                     _park_unresolved_member_call(
-                        node_by_id.get(caller), callee, typed, "php", raw_call,
+                        node_by_id.get(caller), callee, typed.rpartition("\\")[2], "php", raw_call,
                     )
                     continue
                 if len(type_defs) != 1:
