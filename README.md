@@ -469,7 +469,6 @@ rule, add `package.json` on its own line in the root `.graphifyignore`.
 The basename matches both the root manifest and manifests in nested packages.
 Graphify already skips `package-lock.json`, `pnpm-lock.yaml`, and `yarn.lock` as graph inputs.
 
-
 ## Project configuration
 
 Create a `.graphifyrc` in the scan root for settings that belong to the project rather than to one run. One `key=value` per line; lines beginning with `#` are comments.
