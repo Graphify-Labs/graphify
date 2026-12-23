@@ -5446,6 +5446,150 @@ def _merge_decl_def_classes(
     all_edges[:] = rewritten
 
 
+def _merge_objc_method_decl_defs(
+    all_nodes: list[dict],
+    all_edges: list[dict],
+    per_file: list[dict] | None = None,
+) -> None:
+    """Fold an ObjC method declared in a header with its sibling-impl definition (#6233).
+
+    ``_merge_decl_def_classes`` collapses header/impl nodes that already share one
+    id. Once a method's id accounts for its kind (`+`/`-`) and complete selector,
+    a header that declares only one of two colliding methods can mint the plain id
+    while the implementation salts both; the two copies of the same method then
+    carry different ids and would stay split. Match them by owner class, method
+    kind and full selector (the persisted ``objc_method_kind`` / ``objc_selector``
+    metadata), keep the header declaration as the surviving node (recording the
+    implementation's file/line as ``definition_file`` / ``definition_location``),
+    and re-point edges and raw-call callers from the dropped id to the keeper.
+    Only clean sibling header/impl families collapse, mirroring the class rule.
+    """
+    method_owner: dict[str, str] = {}
+    ambiguous_owner: set[str] = set()
+    for e in all_edges:
+        if e.get("relation") != "method":
+            continue
+        src, tgt = e.get("source"), e.get("target")
+        if not isinstance(src, str) or not isinstance(tgt, str) or not src or not tgt:
+            continue
+        prior = method_owner.setdefault(tgt, src)
+        if prior != src:
+            ambiguous_owner.add(tgt)
+
+    groups: dict[tuple[str, str, str], list[dict]] = {}
+    for n in all_nodes:
+        if n.get("file_type") != "code":
+            continue
+        meta = n.get("metadata")
+        if not isinstance(meta, dict):
+            continue
+        kind = meta.get("objc_method_kind")
+        selector = meta.get("objc_selector")
+        if kind not in ("+", "-") or not isinstance(selector, str) or not selector:
+            continue
+        nid = n.get("id")
+        sf = str(n.get("source_file") or "")
+        if not isinstance(nid, str) or not nid or not sf or nid in ambiguous_owner:
+            continue
+        owner = method_owner.get(nid)
+        if owner is None:
+            continue
+        groups.setdefault((owner, kind, selector), []).append(n)
+
+    drop_objs: set[int] = set()
+    remap: dict[str, str] = {}
+    for group in groups.values():
+        if len(group) < 2:
+            continue
+        if len({str(n.get("source_file") or "") for n in group}) < 2:
+            continue
+        sibling_keys: set[tuple[str, str]] = set()
+        headers: list[dict] = []
+        ok = True
+        for node in group:
+            sf = str(node.get("source_file") or "")
+            ds = _decldef_class_stem(sf)
+            if ds is None:
+                ok = False
+                break
+            sibling_keys.add(ds)
+            if Path(sf).suffix.lower() in _DECLDEF_HEADER_SUFFIXES:
+                headers.append(node)
+        if not ok or len(sibling_keys) != 1 or not headers:
+            continue
+        base_headers = [h for h in headers if "+" not in _source_stem(h)]
+        if len(base_headers) > 1:
+            continue
+        headers.sort(key=lambda n: (
+            0 if "+" not in _source_stem(n) else 1,
+            str(n.get("source_file") or ""),
+            str(n.get("source_location") or ""),
+            str(n.get("id") or ""),
+        ))
+        keeper = headers[0]
+        keeper_id = keeper.get("id")
+        impls = sorted(
+            (n for n in group
+             if n is not keeper
+             and Path(str(n.get("source_file") or "")).suffix.lower()
+             in _DECLDEF_IMPL_SUFFIXES),
+            key=lambda n: (str(n.get("source_file") or ""),
+                           str(n.get("source_location") or "")),
+        )
+        if impls:
+            definition = impls[0]
+            if definition.get("source_file"):
+                keeper["definition_file"] = definition["source_file"]
+            if definition.get("source_location"):
+                keeper["definition_location"] = definition["source_location"]
+        for node in group:
+            if node is keeper:
+                continue
+            drop_objs.add(id(node))
+            nid = node.get("id")
+            if isinstance(nid, str) and isinstance(keeper_id, str) and nid != keeper_id:
+                remap[nid] = keeper_id
+
+    if not drop_objs:
+        return
+    all_nodes[:] = [n for n in all_nodes if id(n) not in drop_objs]
+    if not remap:
+        return
+    for e in all_edges:
+        src = e.get("source")
+        tgt = e.get("target")
+        if src in remap:
+            e["source"] = remap[src]
+        if tgt in remap:
+            e["target"] = remap[tgt]
+    for result in per_file or []:
+        for rc in result.get("raw_calls", []) or []:
+            if not isinstance(rc, dict):
+                continue
+            cn = rc.get("caller_nid")
+            if cn in remap:
+                rc["caller_nid"] = remap[cn]
+    changed_ids = set(remap) | set(remap.values())
+    seen_keys: set[tuple] = set()
+    rewritten: list[dict] = []
+    for e in all_edges:
+        src, tgt = e.get("source"), e.get("target")
+        if src not in changed_ids and tgt not in changed_ids:
+            rewritten.append(e)
+            continue
+        if src == tgt:
+            continue
+        k = (src, tgt, e.get("relation"), e.get("context"))
+        if e.get("relation") == "calls":
+            # A repeat call site is not a merge twin; keep it for the build's `also_seen`.
+            k += (e.get("source_file"), e.get("source_location"))
+        if k in seen_keys:
+            continue
+        seen_keys.add(k)
+        rewritten.append(e)
+    all_edges[:] = rewritten
+
+
 _GO_COMMENT_RE = re.compile(rb"//[^\n]*|/\*.*?\*/", re.DOTALL)
 _GO_PACKAGE_RE = re.compile(rb"^\s*package\s+([A-Za-z_][A-Za-z0-9_]*)", re.MULTILINE)
 
