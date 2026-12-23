@@ -13618,7 +13618,9 @@ def _objc_marker_scan(
                         pass
                     else:
                         j = end
+                        crossed_line = False
                         while j < len(buf) and buf[j] in (0x20, 0x09, 0x0A, 0x0D):
+                            crossed_line |= buf[j] in (0x0A, 0x0D)
                             j += 1
                         if j >= len(buf):
                             if not final:
@@ -13628,7 +13630,31 @@ def _objc_marker_scan(
                             or 0x41 <= buf[j] <= 0x5A
                             or 0x61 <= buf[j] <= 0x7A
                         ):
-                            return True, state, c, i
+                            if not crossed_line:
+                                return True, state, c, i
+                            # Identifier on a later line: ObjC only when it
+                            # is a declared name (`Foo` then newline, `:`,
+                            # `<`, or a spaced category paren), not the next
+                            # MATLAB statement (`Foo();`, `Foo = 1;`).
+                            k = j + 1
+                            while k < len(buf) and buf[k] in _OC_WORD:
+                                k += 1
+                            if k >= len(buf):
+                                if not final:
+                                    return False, state, prev_sig, i
+                                return True, state, c, i
+                            if buf[k] in (0x0A, 0x0D, 0x3A, 0x3C):
+                                return True, state, c, i
+                            if buf[k] in (0x20, 0x09):
+                                m = k
+                                while m < len(buf) and buf[m] in (0x20, 0x09):
+                                    m += 1
+                                if m >= len(buf):
+                                    if not final:
+                                        return False, state, prev_sig, i
+                                    return True, state, c, i
+                                if buf[m] in (0x0A, 0x0D, 0x28, 0x3A, 0x3C):
+                                    return True, state, c, i
             if c == 0x0A:
                 prev_sig = -1
             elif c not in (0x20, 0x09, 0x0D):

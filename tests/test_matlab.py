@@ -520,6 +520,8 @@ def test_m_function_handles_named_like_objc_directives_stay_matlab(tmp_path):
         ("c.m", "g = @interface(1);\n"),
         ("d.m", "k = @interfaceFoo;\n"),
         ("e.m", "function y = solver(x)\n  f = @interface;\n  y = x + 1;\nend\n"),
+        ("f.m", "f = @interface\nFoo();\n"),
+        ("g.m", "f = @interface\nFoo = 1;\n"),
     )
     for name, source in cases:
         path = tmp_path / name
