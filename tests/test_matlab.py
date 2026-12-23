@@ -509,6 +509,41 @@ def test_m_marker_only_in_string_or_comment_stays_matlab(tmp_path):
         assert _get_extractor(path) is extract_matlab, name
 
 
+def test_m_function_handles_named_like_objc_directives_stay_matlab(tmp_path):
+    # MATLAB handles to functions named interface/protocol/... are not ObjC
+    # declarations: no identifier follows the @, or the name continues past it.
+    from graphify.extract import _get_extractor, extract_matlab, extract_objc
+
+    cases = (
+        ("a.m", "f = @interface;\ny = f();\n"),
+        ("b.m", "h = {@interface, @protocol, @implementation, @import};\n"),
+        ("c.m", "g = @interface(1);\n"),
+        ("d.m", "k = @interfaceFoo;\n"),
+        ("e.m", "function y = solver(x)\n  f = @interface;\n  y = x + 1;\nend\n"),
+    )
+    for name, source in cases:
+        path = tmp_path / name
+        path.write_text(source)
+        assert _get_extractor(path) is extract_matlab, name
+        assert _get_extractor(path) is not extract_objc, name
+
+    # A genuine directive (identifier follower) still routes to ObjC.
+    path = tmp_path / "Foo.m"
+    path.write_text("@interface Foo : NSObject\n@end\n")
+    assert _get_extractor(path) is extract_objc
+
+
+def test_large_m_late_function_handle_stays_matlab(tmp_path):
+    from graphify.extract import _SNIFF_BYTES, _get_extractor, extract_matlab
+
+    padding = "% padding\n" * ((_SNIFF_BYTES // 10) + 1)
+    path = tmp_path / "solver.m"
+    path.write_text(
+        "function y = solver(x)\n" + padding + "  f = @interface;\n  y = x + 1;\nend\n"
+    )
+    assert _get_extractor(path) is extract_matlab
+
+
 def test_large_m_marker_only_in_late_string_stays_matlab(tmp_path):
     from graphify.extract import _SNIFF_BYTES, _get_extractor, extract_matlab
 

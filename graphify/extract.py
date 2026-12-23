@@ -13602,8 +13602,33 @@ def _objc_marker_scan(
             elif c == 0x22:  # "
                 state = _OC_DQ
             elif c in (0x40, 0x23):  # @, #
-                if any(buf.startswith(m, i) for m in _OBJC_HEADER_MARKERS):
-                    return True, state, c, i
+                matched = next(
+                    (m for m in _OBJC_HEADER_MARKERS if buf.startswith(m, i)), None
+                )
+                if matched is not None:
+                    if c == 0x23:  # #import: follower is "<" or '"' in ObjC
+                        return True, state, c, i
+                    # A MATLAB function handle named like a directive
+                    # (`f = @interface;`) is not an ObjC declaration: an
+                    # @-directive counts only when an identifier follows it
+                    # (`@interface Foo`), and a word byte glued to the marker
+                    # is a longer MATLAB handle name (`@interfaceFoo`).
+                    end = i + len(matched)
+                    if end < len(buf) and buf[end] in _OC_WORD:
+                        pass
+                    else:
+                        j = end
+                        while j < len(buf) and buf[j] in (0x20, 0x09):
+                            j += 1
+                        if j >= len(buf):
+                            if not final:
+                                return False, state, prev_sig, i
+                        elif (
+                            buf[j] == 0x5F
+                            or 0x41 <= buf[j] <= 0x5A
+                            or 0x61 <= buf[j] <= 0x7A
+                        ):
+                            return True, state, c, i
             if c == 0x0A:
                 prev_sig = -1
             elif c not in (0x20, 0x09, 0x0D):
@@ -13691,7 +13716,10 @@ def _is_objc_source(path: Path) -> bool:
     _SNIFF_BYTES chunks through _objc_marker_scan, which only counts a marker
     in code position: markers inside MATLAB strings/comments (% line, %{ %}
     block, ''-escaped quotes) or ObjC strings/comments (//, /* */, "...")
-    do not count, in the head window either. Lexer limits: a MATLAB command
+    do not count, in the head window either. A MATLAB function handle named
+    like a directive (`f = @interface;`) does not count either: an
+    @-directive counts only when an identifier follows it (`@interface Foo`).
+    Lexer limits: a MATLAB command
     -form string (``disp '...'``) is recognized only as identifier +
     whitespace + ``'`` -- a spaced transpose (``x = a '``) is misread as a
     string start and swallows code up to the next ``'`` -- an ObjC ``%``
