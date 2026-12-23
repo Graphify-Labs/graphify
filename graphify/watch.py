@@ -2856,23 +2856,25 @@ def _node_community_map(graph_data: dict) -> dict[str, int]:
     return out
 
 
-def _canonical_graph_for_compare(graph_data: dict) -> dict:
-    canonical = dict(graph_data)
-    canonical.pop("built_at_commit", None)
-    # A missing "directed" key means the same thing as "directed": false
-    # everywhere else in the codebase (#2342's --no-cluster path only started
-    # writing the key once it began inheriting it from the existing graph).
-    # Normalise so an old graph.json without the key doesn't register as
-    # "changed" against a freshly-written candidate that now carries
-    # "directed": false explicitly.
-    canonical["directed"] = bool(canonical.get("directed", False))
+def _same_graph(left: dict, right: dict) -> bool:
+    """Compare graph records as multisets, preserving exact JSON scalar types."""
+    def encode(value: object) -> str:
+        return json.dumps(value, sort_keys=True, ensure_ascii=False)
+
+    a, b = dict(left), dict(right)
+    for graph in (a, b):
+        graph.pop("built_at_commit", None)
+        # Legacy graphs omitted empty hyperedges. Keep required collections
+        # and explicit non-list values distinct from an empty list.
+        graph.setdefault("hyperedges", [])
+        graph["directed"] = bool(graph.get("directed", False))
+    # Reuse each record's sort key for equality. Comparing one collection at
+    # a time avoids serializing both entire graphs again after sorting.
     for key in ("nodes", "links", "edges", "hyperedges"):
-        if key in canonical and isinstance(canonical[key], list):
-            canonical[key] = sorted(
-                canonical[key],
-                key=lambda item: json.dumps(item, sort_keys=True, ensure_ascii=False, default=str),
-            )
-    return canonical
+        if isinstance(a.get(key), list) and isinstance(b.get(key), list):
+            if sorted(map(encode, a.pop(key))) != sorted(map(encode, b.pop(key))):
+                return False
+    return encode(a) == encode(b)
 
 
 def _canonical_topology_for_compare(graph_data: dict) -> dict:
@@ -4605,10 +4607,7 @@ def _rebuild_code_inner(
                     )
                     return False
                 try:
-                    same_graph = (
-                        json.dumps(_canonical_graph_for_compare(existing_payload), sort_keys=True, ensure_ascii=False)
-                        == json.dumps(_canonical_graph_for_compare(candidate_graph_data), sort_keys=True, ensure_ascii=False)
-                    )
+                    same_graph = _same_graph(existing_payload, candidate_graph_data)
                 except Exception:
                     same_graph = False
             same_graph = same_graph and not legacy_layout
@@ -4881,10 +4880,7 @@ def _rebuild_code_inner(
                 )
                 return False
             try:
-                same_graph = (
-                    json.dumps(_canonical_graph_for_compare(existing_payload), sort_keys=True, ensure_ascii=False)
-                    == json.dumps(_canonical_graph_for_compare(candidate_graph_data), sort_keys=True, ensure_ascii=False)
-                )
+                same_graph = _same_graph(existing_payload, candidate_graph_data)
             except Exception:
                 same_graph = False
         same_graph = same_graph and not legacy_layout
