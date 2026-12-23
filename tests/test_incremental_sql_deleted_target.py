@@ -18,7 +18,7 @@ from pathlib import Path
 
 import pytest
 
-from graphify.watch import _deleted_import_partners
+from graphify.watch import _invalidated_import_partners
 
 # These exercise SQL cross-file references, which need the SQL grammar. Skip
 # (rather than hard-fail) where tree_sitter_sql is absent (local/dev); CI pins
@@ -170,7 +170,7 @@ def test_sql_referrer_of_a_deleted_file_is_a_partner(tmp_path: Path) -> None:
         return Path(os.path.abspath(tmp_path / sf)).as_posix() if sf else None
 
     code = [tmp_path / n for n in ("orders.sql", "audit.sql", "notes.sql")]
-    partners = _deleted_import_partners(
+    partners = _invalidated_import_partners(
         [], {identity("users.sql")}, code, nodes, edges, identity, set(),
     )
     assert partners == [Path(os.path.abspath(tmp_path / "orders.sql"))]
@@ -186,6 +186,6 @@ def test_non_sql_edge_into_a_deleted_file_is_not_widened(tmp_path: Path) -> None
     def identity(sf: str) -> "str | None":
         return Path(os.path.abspath(tmp_path / sf)).as_posix() if sf else None
 
-    assert _deleted_import_partners(
+    assert _invalidated_import_partners(
         [], {identity("lib.py")}, [tmp_path / "use.py"], nodes, edges, identity, set(),
     ) == []
