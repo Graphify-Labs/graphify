@@ -79,6 +79,8 @@ class _SymbolImportFact:
     scope_id: str | None = None
     # Module-level ESM value import, used for scoped TypeScript call resolution.
     runtime_module_binding: bool = False
+    # A package __init__.py's import that leaves ``local_name`` bound in the package.
+    python_reexport: bool = False
 
 @dataclass(frozen=True)
 class _SymbolAliasFact:

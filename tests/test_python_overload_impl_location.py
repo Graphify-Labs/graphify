@@ -64,6 +64,24 @@ def test_aliased_typing_module_overload_is_recognised(tmp_path):
     assert node["source_location"] == "L5"
 
 
+def test_overloaded_nested_function_is_located_at_its_implementation(tmp_path):
+    # Nested functions are minted by a separate scan, which skipped the
+    # stub check: the node stayed on the first stub (#5891 follow-up).
+    node = _node(tmp_path, (
+        "from typing import overload\n"         # 1
+        "\n"                                    # 2
+        "def outer():\n"                        # 3
+        "    @overload\n"                       # 4
+        "    def inner(x: int) -> int: ...\n"   # 5
+        "    @overload\n"                       # 6
+        "    def inner(x: str) -> str: ...\n"   # 7
+        "    def inner(x):\n"                   # 8
+        "        return x\n"
+        "    return inner\n"
+    ), "inner()")
+    assert node["source_location"] == "L8"
+
+
 def test_implementation_body_calls_stay_on_the_node(tmp_path):
     (tmp_path / "m.py").write_text(
         "from typing import overload\n"

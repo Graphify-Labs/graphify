@@ -135,6 +135,20 @@ preserves existing semantic records. Recognized lockfiles are tracked in the
 manifest and stay outside the extraction corpus. An incomplete AST refresh
 leaves the previous manifest in place so the refresh can retry.
 
+Editing a Python package's `__init__.py` refreshes its live importers in
+both incremental commands. The walk continues through package initializers
+that can re-export a binding, stopping at ordinary clients. A function-local
+import or a reciprocal package import may retain only the resolved symbol
+edge. Importers of a previously re-exported symbol are therefore rechecked
+too, including direct imports of the same definition. The resolver reads
+named export bindings from reachable unchanged initializers without
+replacing their graph records. A wildcard alone supplies no static binding.
+When a function imports a name the resolver cannot trace, it retains a
+deferred dependency on the indexed package initializer. This lets a later
+explicit export refresh the function without claiming a call target or an
+import-time cycle. Older graphs missing both the package link and the
+resolved symbol need a forced rebuild to recover the dependency.
+
 Wiki community audits and relationships on directed graphs include incoming
 and outgoing edges. Each incident edge contributes once per community,
 including distinct reciprocal and parallel edges.
@@ -147,6 +161,18 @@ Go resolves a selector against its visible lexical binding before considering
 a same-named import. An unknown local receiver does not resolve as a package.
 AST cache schema 54 retires older call facts.
 
+A Go method value in a slice, array, map or struct literal (such as
+`[]Handler{s.Ready}`) produces an INFERRED `indirect_call` with `collection`
+context at the selector's line. Nested literals and package variable
+initializers use the same receiver lookup as callback arguments. This covers
+typed receivers and a field on the enclosing method's own receiver. Map keys,
+package functions and ambiguous selectors contribute no method-value edge.
+A type-switch alias uses its case's single named type. Multiple types, `nil`,
+`default` and variables declared by a select receive shadow outer names
+without supplying a concrete receiver. A direct call between the same nodes
+keeps priority. AST cache schema 68 invalidates earlier extractions. Run
+`graphify update . --force` to refresh unchanged callers in an existing graph.
+
 Required extraction fields use string IDs, labels, relations and source paths.
 Assembly retains numeric-ID compatibility, skips malformed identities or
 relations and uses existing fallback rules for missing display and source data.
@@ -158,6 +184,9 @@ Linux watch reconciles the corpus after a watched subtree moves or is
 removed, even when watchdog sends only a directory event.
 Markdown AST cache keys include frontmatter because extraction records
 page metadata and wikilinks. Semantic keys retain the body-only digest.
+A body line such as `- is_a::[[Pattern Form]]` records the author's predicate
+and line in `declared_predicates` on the page's `references` edge. Multiple
+declarations to one page share that edge and retain their original spelling.
 
 Full AST extraction keeps co-indexed symlink aliases and their targets
 as distinct source identities. An explicit resolved import target
@@ -254,6 +283,11 @@ bypasses the per-file AST cache for these caller formats. When only the target
 changes, use `graphify extract <root> --force` to refresh an unchanged caller's
 persisted call edges.
 
+A TS/JS static call that names its class in source, such as `Repo.save()`,
+resolves as `EXTRACTED` to the class's own method when the caller's file sees
+the class. It does not need a type annotation or typed field anywhere in the
+corpus, so plain JavaScript resolves it too.
+
 TypeScript also resolves a call through a local `const` initialized from one
 property of an explicitly typed parameter, including calls inside a closure.
 The parameter's annotation can be an object literal or a non-generic object
@@ -300,13 +334,18 @@ inherited types stay unlinked. Qualified type paths bind their lexical prefix
 before following member types, without falling back to an unrelated owner.
 Inherited field types, including static-field chains, resolve in their declaring
 type's package/import and lexical context rather than the calling subclass's.
+A Java method reference (`svc::run`, `this::run`, `Type::run`) types its receiver
+the same way and links as an INFERRED `indirect_call`; `Type::new`, an overloaded
+name, and a reference outside a method or constructor body get no edge.
 C# passes the complete declared receiver name to
 its namespace/alias/nested-type resolver, honoring lexical shadowing before
 absolute namespace matches. Qualified member-type lookup includes resolved
 base classes, with directly declared nested types hiding inherited candidates.
 Kotlin declarations persist their package as namespace metadata so explicit
 singleton imports also resolve against unchanged files; import aliases constrain
-only their local binding name. Swift preserves qualified nested receiver names
+only their local binding name. An unqualified Kotlin function reference (`::isOk`)
+links as an INFERRED `indirect_call`; a qualified one (`svc::run`) gets no edge.
+Swift preserves qualified nested receiver names
 in static calls and parameter/property annotations and resolves names in
 the caller's lexical type scopes before module-level definitions; an unrelated
 nested declaration does not shadow a top-level type. Qualified constructor
@@ -625,6 +664,12 @@ spelling. Local shadowing, other module bindings, conditional assignments and
 dynamic namespace mutation leave these calls unresolved. Qualified constructors
 and decorated classes are not inferred by this pass. Edges remain `INFERRED`;
 AST cache schema 37 retires Python entries without the instance marker.
+
+A Python method called on a fresh instance, `Cls().m()` or `mod.Cls().m()`,
+is typed by the class its constructor names, as `obj = Cls(); obj.m()` is. The
+class must be unique, visible from the caller's file and own `m`. A factory or
+alternate constructor (`make().m()`, `Cls.from_url().m()`) names no class and
+stays unresolved. Edges are `INFERRED`.
 
 C# partial types merge across files by their path inside the namespace,
 enclosing types first and each with its arity (`` Outer`1.Inner ``), within one
