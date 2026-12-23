@@ -324,6 +324,12 @@ Kotlin declarations persist their package as namespace metadata so explicit
 singleton imports also resolve against unchanged files; import aliases constrain
 only their local binding name. An unqualified Kotlin function reference (`::isOk`)
 links as an INFERRED `indirect_call`; a qualified one (`svc::run`) gets no edge.
+A Kotlin function parameter shadows a same-named method only when it can
+accept the call. For a literal, a variable of known primitive or string type,
+or a lambda, the cross-file pass can rule out a callback input that resolves
+to a unique Kotlin class. Missing, ambiguous and aliased external declarations
+remain unresolved. The caller records the input names so incremental updates
+can recheck the call even when an alias replaces a class in another file.
 Swift preserves qualified nested receiver names
 in static calls and parameter/property annotations and resolves names in
 the caller's lexical type scopes before module-level definitions; an unrelated

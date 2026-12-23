@@ -5535,7 +5535,7 @@ def dispatch_command(cmd: str) -> None:
                         # Keep bounded resolver identity for unchanged nodes;
                         # these markers cannot be reconstructed from labels.
                         for _marker in (
-                            "_callable", "_callable_class", "_elixir_module", "_cpp_qualified",
+                            "_callable", "_callable_class", "_elixir_module", "_cpp_qualified", "_kotlin_class",
                             "_cpp_class_kind", "_cpp_fields", "_cpp_reconcile_files",
                             "_cpp_member_records", "_cpp_lookup", "_cpp_field_positions",
                             "_cpp_type_bindings", "_cpp_include_positions", "_cpp_include_paths",

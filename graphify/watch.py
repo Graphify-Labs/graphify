@@ -1092,6 +1092,38 @@ def _py_shadowed_importers(
     return [corpus[key] for key in sorted(partners)]
 
 
+def _kotlin_callback_partners(
+    targets: list[Path], deleted: set[str], code_files: list[Path], nodes: list[dict],
+    identity: Callable[[str], str | None], exclude: set[Path],
+) -> list[Path]:
+    """Recheck shadowed calls when an input class appears, disappears or becomes an alias."""
+    changed = [p for p in targets if p.suffix.lower() in (".kt", ".kts")]
+    touched = {key for key in deleted if key.lower().endswith((".kt", ".kts"))}
+    if not changed and not touched:
+        return []
+    callers = [n for n in nodes if n.get("_kotlin_callback_inputs") and n.get("source_file")]
+    if not callers:
+        return []
+    watched = {name for n in callers for name in n["_kotlin_callback_inputs"]}
+    touched.update(key for p in changed if (key := identity(str(p))))
+    names = {n["label"].strip("`") for n in nodes if n.get("_callable_class") and n.get("label")
+             and n["label"].strip("`") in watched and identity(str(n.get("source_file") or "")) in touched}
+    # Kotlin declarations need not match filenames. A token match only widens
+    # re-extraction; the resolver still requires a unique class in scope.
+    for path in changed:
+        try:
+            text = path.read_text(encoding="utf-8", errors="replace")
+            tokens = re.findall(r"`[^`\n]+`|\w+", text)
+            names.update(watched.intersection(t.strip("`") for t in tokens))
+        except OSError:
+            continue
+    affected = {identity(n["source_file"]) for n in callers if not names.isdisjoint(n["_kotlin_callback_inputs"])}
+    affected.discard(None)
+    if not affected:
+        return []
+    return [p for p in code_files if p not in exclude and identity(str(p)) in affected and p.is_file()]
+
+
 def _incremental_partners(
     targets: list[Path],
     deleted: "set[str]",
@@ -1132,7 +1164,8 @@ def _incremental_partners(
         targets, deleted, code_files, nodes, edges, identity, exclude,
         already=widened,
     )
-    widened = widened + go_package
+    kotlin = _kotlin_callback_partners(targets, deleted, code_files, nodes, identity, exclude)
+    widened = widened + go_package + kotlin
     shadowed = _js_shadowed_importers(
         widened, code_files, nodes, edges, identity, exclude,
     )
@@ -1146,14 +1179,14 @@ def _incremental_partners(
     )
     # A file the chain adds after the collision pass needs its own collision
     # partners, or it is re-extracted alone and loses the salt a full build gives.
-    later = [*deleted_importers, *added_importers, *go_package, *shadowed, *py_shadowed, *barrel]
+    later = [*deleted_importers, *added_importers, *go_package, *kotlin, *shadowed, *py_shadowed, *barrel]
     if later:
         collision += _id_collision_partners(
             widened + barrel, deleted, code_files, nodes, identity, root, exclude, edges,
         )
     seen = {Path(os.path.abspath(p)).as_posix() for p in targets}
     out: list[Path] = []
-    for p in (*collision, *deleted_importers, *added_importers, *go_package, *shadowed, *py_shadowed, *barrel):
+    for p in (*collision, *later):
         key = Path(os.path.abspath(p)).as_posix()
         if key not in seen:
             seen.add(key)
