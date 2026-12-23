@@ -19,6 +19,7 @@ from typing import Callable
 # Single source of truth in graphify.paths (#1423); re-exported as _GRAPHIFY_OUT.
 from graphify.paths import (
     GRAPHIFY_OUT as _GRAPHIFY_OUT,
+    home_store_conflict,
     is_absolute_any_platform,
     os_replace_with_fallback,
     write_text_atomic,
@@ -3458,6 +3459,10 @@ def _rebuild_code_inner(
     block_on_lock: bool = False,
 ) -> bool:
     if not _stabilize_rebuild_cwd(watch_path):
+        return False
+    conflict = home_store_conflict(watch_path)
+    if conflict:
+        print(f"[graphify watch] error: {conflict}", file=sys.stderr)
         return False
 
     out = watch_path / _GRAPHIFY_OUT

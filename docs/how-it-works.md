@@ -94,6 +94,10 @@ from a subdirectory of the same repo selects the same graph. After `git clean`
 or `git reset`, subsequent commands can reuse the saved graph and cache;
 incremental updates still check the source files for changes.
 
+Because the whole worktree shares one graph, `extract` and `update` refuse to
+replace it with a narrower or unrelated folder. Scan the original root again, or
+set `GRAPHIFY_OUT` to build a separate graph.
+
 The setting is opt-in and must be present for **every** Graphify command that
 should use the external graph. Run commands from within the intended repository:
 an explicit extraction target outside the current worktree does not change the

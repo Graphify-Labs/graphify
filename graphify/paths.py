@@ -618,6 +618,30 @@ def graph_root_for(gp: Path) -> Path:
     return gp.parent
 
 
+def home_store_conflict(target: Path) -> "str | None":
+    """Why scanning ``target`` must not write to the ``GRAPHIFY_HOME`` store.
+
+    Every folder of a worktree shares one store, so scanning a subfolder (or an
+    unrelated path) would replace the saved project graph with a smaller one.
+    Rescanning the saved root, or a folder containing it, is fine.
+    """
+    if (os.environ.get("GRAPHIFY_OUT") or "").strip():
+        return None
+    out = Path(GRAPHIFY_OUT)
+    if not (os.environ.get("GRAPHIFY_HOME") or "").strip() or not out.is_absolute():
+        return None
+    if not (out / "graph.json").is_file():
+        return None
+    saved, scan = graph_root_for(out / "graph.json"), target.resolve()
+    if saved == out or saved == scan or scan in saved.parents:
+        return None
+    return (
+        f"the GRAPHIFY_HOME graph for this project covers {saved}; scanning "
+        f"{scan} would replace it. Scan {saved} instead, or set GRAPHIFY_OUT "
+        "to build a separate graph."
+    )
+
+
 def default_graph_json() -> str:
     """Default ``graph.json`` path under the configured output dir.
 

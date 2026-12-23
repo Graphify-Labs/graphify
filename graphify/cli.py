@@ -4948,6 +4948,12 @@ def dispatch_command(cmd: str) -> None:
         # so a fresh checkout writes graphify-out/ at the project root, matching
         # the skill.md pipeline.
         out_root = (out_dir.resolve() if out_dir else target)
+        from graphify.paths import home_store_conflict
+
+        conflict = home_store_conflict(target)
+        if conflict:
+            print(f"error: {conflict}", file=sys.stderr)
+            sys.exit(1)
         graphify_out = out_root / _GRAPHIFY_OUT
         graphify_out.mkdir(parents=True, exist_ok=True)
         # Persist corpus-shaping options so later update/watch/hook rebuilds

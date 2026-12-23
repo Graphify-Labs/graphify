@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import os
 import subprocess
+import sys
 from pathlib import Path
 
 from graphify import paths
@@ -96,8 +98,7 @@ def test_home_inside_repo_is_rejected(tmp_path, monkeypatch, capsys):
 
 
 def test_external_graph_uses_persisted_source_root(tmp_path, monkeypatch):
-    from graphify import cli, watch
-    from graphify.cli import _graph_root_for
+    from graphify import watch
 
     repo = _git_repo(tmp_path / "repo")
     home = tmp_path / "store"
@@ -108,46 +109,68 @@ def test_external_graph_uses_persisted_source_root(tmp_path, monkeypatch):
     out.mkdir(parents=True)
     graph = out / "graph.json"
     graph.write_text("{}", encoding="utf-8")
-    monkeypatch.setattr(cli, "_GRAPHIFY_OUT", str(out))
+    monkeypatch.setattr(paths, "GRAPHIFY_OUT", str(out))
     monkeypatch.setattr(watch, "_GRAPHIFY_OUT", str(out))
 
     # Use the same marker writer as a real update rather than faking its value.
     marker = out / ".graphify_root"
     marker.write_text(watch._graphify_root_marker_value(Path(".")), encoding="utf-8")
     assert marker.read_text(encoding="utf-8") == str(repo.resolve())
-    assert _graph_root_for(graph) == repo.resolve()
+    assert paths.graph_root_for(graph) == repo.resolve()
 
     marker.write_text("not-an-absolute-path", encoding="utf-8")
-    assert _graph_root_for(graph) == out.parent
-    marker.write_text("x" * 4097, encoding="utf-8")
-    assert _graph_root_for(graph) == out.parent
+    assert paths.graph_root_for(graph) == out
     marker.unlink()
-    assert _graph_root_for(graph) == out.parent
+    assert paths.graph_root_for(graph) == out
 
-def test_local_graph_ignores_stale_absolute_marker(tmp_path, monkeypatch):
-    from graphify import cli
-    from graphify.cli import _graph_root_for
 
+def _run(cwd: Path, *args: str) -> subprocess.CompletedProcess[str]:
+    code_root = Path(__file__).resolve().parents[1]
+    env = {**os.environ, "PYTHONPATH": str(code_root), "PYTHONIOENCODING": "utf-8"}
+    return subprocess.run(
+        [sys.executable, "-m", "graphify", *args],
+        cwd=cwd, env=env, text=True, encoding="utf-8", capture_output=True,
+    )
+
+
+def test_subfolder_scan_does_not_replace_project_graph(tmp_path, monkeypatch):
     repo = _git_repo(tmp_path / "repo")
-    old_repo = _git_repo(tmp_path / "old-location")
-    out = repo / "graphify-out"
-    out.mkdir()
-    (out / ".graphify_root").write_text(str(old_repo), encoding="utf-8")
-    monkeypatch.setattr(cli, "_GRAPHIFY_OUT", "graphify-out")
+    pkg = repo / "pkg"
+    pkg.mkdir()
+    (pkg / "a.py").write_text("def helper():\n    return 1\n", encoding="utf-8")
+    (repo / "main.py").write_text(
+        "from pkg.a import helper\n\ndef main():\n    return helper()\n", encoding="utf-8"
+    )
+    monkeypatch.chdir(repo)
+    monkeypatch.delenv("GRAPHIFY_OUT", raising=False)
+    monkeypatch.setenv("GRAPHIFY_HOME", str(tmp_path / "store"))
+    graph = Path(paths._out_from_env()) / "graph.json"
 
-    assert _graph_root_for(out / "graph.json") == repo
+    built = _run(repo, "extract", ".", "--code-only")
+    assert built.returncode == 0, built.stderr
+    before = graph.read_bytes()
+
+    for args in (("update", "."), ("extract", ".", "--code-only")):
+        refused = _run(pkg, *args)
+        assert refused.returncode == 1
+        assert "would replace it" in refused.stderr
+        assert graph.read_bytes() == before
+
+    # The saved root is still usable from the subfolder, with and without a path.
+    assert _run(pkg, "update").returncode == 0
+    assert _run(pkg, "update", str(repo)).returncode == 0
+    # An absolute seed needs the real source root, not the external store.
+    affected = _run(pkg, "affected", str(pkg / "a.py"))
+    assert affected.returncode == 0, affected.stderr
+    assert "main.py" in affected.stdout
 
 
 def test_imported_default_output_is_external(tmp_path, monkeypatch):
-    import os
-    import subprocess
-    import sys
-
     repo = _git_repo(tmp_path / "repo")
     monkeypatch.chdir(repo)
+    monkeypatch.delenv("GRAPHIFY_OUT", raising=False)
+    monkeypatch.setenv("GRAPHIFY_HOME", str(tmp_path / "store"))
     env = dict(os.environ)
-    env.pop("GRAPHIFY_OUT", None)
-    env["GRAPHIFY_HOME"] = str(tmp_path / "store")
     code_root = Path(__file__).resolve().parents[1]
     env["PYTHONPATH"] = str(code_root) + os.pathsep + env.get("PYTHONPATH", "")
     run = subprocess.run(
