@@ -239,7 +239,12 @@ class _GraphContextCache:
 
         with self._lock:
             entries[resolved_path] = new_entry
-            if not pinned:
+            if pinned:
+                # A retargeted link makes the default resolve to a new path.
+                # Drop the previous graph instead of keeping both in memory.
+                for stale in [path for path in entries if path != resolved_path]:
+                    del entries[stale]
+            else:
                 self._entries.move_to_end(resolved_path)
                 while len(self._entries) > self._max_contexts:
                     self._entries.popitem(last=False)
@@ -3386,7 +3391,9 @@ def _build_server(graph_path: str):
     # Graph contexts comprise one pinned configured default plus a bounded LRU
     # of project_path graphs. This preserves the configured graph's warm index
     # while preventing a shared server from retaining every project it serves.
-    _default_graph_path = str(Path(graph_path).resolve())
+    # The default stays unresolved so a symlink or junction in it is followed on
+    # every request, not only at startup (#6283).
+    _default_graph_path = str(Path(graph_path).absolute())
     _ctx_cache = _GraphContextCache(_max_server_contexts())
 
     def _load_ctx(path: str):
@@ -3397,7 +3404,7 @@ def _build_server(graph_path: str):
         available on the same server.
         """
         resolved_path = str(Path(path).resolve())
-        return _ctx_cache.load(resolved_path, pinned=resolved_path == _default_graph_path)
+        return _ctx_cache.load(resolved_path, pinned=resolved_path == str(Path(_default_graph_path).resolve()))
 
     def _resolve_graph_path(project_path) -> str:
         """Map an optional project_path to a concrete graph.json path. ``None``
@@ -3413,7 +3420,7 @@ def _build_server(graph_path: str):
     # handler run in one synchronous stretch of each call_tool coroutine (no
     # await between them), so a concurrent call never observes a half-applied
     # swap.
-    active_graph_path = _default_graph_path
+    active_graph_path = str(Path(_default_graph_path).resolve())
     try:
         G, communities = _load_ctx(_default_graph_path)
     except (FileNotFoundError, RuntimeError):
@@ -4085,7 +4092,7 @@ def _build_server(graph_path: str):
         # Use _default_graph_path (not active_graph_path, which may have been mutated
         # by a prior project-specific tool call).
         if uri_str == "graphify://report":
-            report_path = Path(_default_graph_path).parent / "GRAPH_REPORT.md"
+            report_path = Path(_default_graph_path).resolve().parent / "GRAPH_REPORT.md"
             if report_path.exists():
                 return report_path.read_text(encoding="utf-8")
             return "GRAPH_REPORT.md not found. Run graphify extract first."
