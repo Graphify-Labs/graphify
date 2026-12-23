@@ -32,6 +32,12 @@ def _render(tmp_path):
     return out.read_text(encoding="utf-8")
 
 
+def test_community_order_controls_reach_small_renderer(tmp_path):
+    html = _render(tmp_path)
+    assert "enableLegendReordering(legendEl)" in html
+    assert "enableLegendGrouping(legendEl, toggleAllCommunities)" in html
+
+
 def _block(html, selector):
     m = re.search(re.escape(selector) + r"\s*\{([^}]*)\}", html)
     assert m, f"missing CSS block {selector}"

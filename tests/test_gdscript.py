@@ -56,6 +56,27 @@ def test_godot_extensions_are_dispatched():
         assert _DISPATCH[ext] is extract_godot_resource
 
 
+def test_godot_edges_are_guarded_as_one_language_family():
+    from graphify.build import build_from_json
+
+    for ext in (".gd", ".tscn", ".tres", ".godot"):
+        source = f"game/main{ext}"
+        target = "lib/helper.py"
+        result = build_from_json({
+            "nodes": [
+                {"id": "source", "label": source, "file_type": "code",
+                 "source_file": source, "source_location": "L1", "_origin": "ast"},
+                {"id": "target", "label": target, "file_type": "code",
+                 "source_file": target, "source_location": "L1", "_origin": "ast"},
+            ],
+            "edges": [{
+                "source": "source", "target": "target", "relation": "imports",
+                "confidence": "EXTRACTED", "source_file": source, "weight": 1.0,
+            }],
+        }, directed=False)
+        assert not result.has_edge("source", "target")
+
+
 @_needs_gdscript
 def test_gdscript_declarations_hang_off_the_class_name(tmp_path):
     root = _project(tmp_path)

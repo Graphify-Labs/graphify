@@ -1,0 +1,125 @@
+"""Go interface dispatch must match a full build on an incremental run.
+
+An interface that embeds another requires the embedded methods too. The
+incremental resolver context carried no `embeds` edges, so an unchanged
+interface counted only its own methods and matched types a full build rejects.
+"""
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+_LLM_ENV_KEYS = (
+    "ANTHROPIC_API_KEY", "OPENAI_API_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY",
+    "MOONSHOT_API_KEY", "DEEPSEEK_API_KEY", "OLLAMA_BASE_URL",
+    "AWS_PROFILE", "AWS_REGION", "AWS_DEFAULT_REGION", "AWS_ACCESS_KEY_ID",
+)
+
+_COMMANDS = {
+    "update": ["update", "."],
+    "extract": ["extract", ".", "--code-only", "--no-cluster"],
+}
+
+
+def _run(project: Path, command: str) -> None:
+    env = {k: v for k, v in os.environ.items() if k not in _LLM_ENV_KEYS}
+    env["GRAPHIFY_BACKEND"] = "none"
+    result = subprocess.run(
+        [sys.executable, "-m", "graphify", *_COMMANDS[command]],
+        cwd=project, capture_output=True, text=True, env=env,
+    )
+    assert result.returncode == 0, result.stderr
+
+
+def _shape(project: Path, command: str) -> tuple[set[str], set[tuple[str, str, str]]]:
+    graph = json.loads((project / "graphify-out" / "graph.json").read_text(encoding="utf-8"))
+    edges = {
+        (edge["source"], edge["target"], edge["relation"])
+        for edge in graph.get("links", graph.get("edges", []))
+    }
+    nodes = {node["id"] for node in graph["nodes"]}
+    if command == "extract":
+        # A repeated `graphify extract` keeps a sourceless stub nothing references
+        # any more (#5726), here the old copy of a deleted or re-salted stub. That
+        # is not what these tests are about, so such orphans are left out.
+        linked = {end for source, target, _ in edges for end in (source, target)}
+        nodes -= {
+            node["id"] for node in graph["nodes"]
+            if not node.get("source_file") and node["id"] not in linked
+        }
+    return nodes, edges
+
+
+def _apply(root: Path, files: "dict[str, str | None]") -> None:
+    """Write ``files``; a ``None`` value deletes the file."""
+    for rel, text in files.items():
+        path = root.joinpath(*rel.split("/"))
+        if text is None:
+            path.unlink()
+            continue
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+
+
+_TREE: dict[str, str] = {
+    "go.mod": "module ex\n\ngo 1.21\n",
+    "iface.go": (
+        "package ex\n\ntype Reader interface{ Read() }\n\n"
+        "type ReadWriter interface {\n\tReader\n\tWrite()\n}\n"
+    ),
+    "w.go": "package ex\n\ntype OnlyWrite struct{}\n\nfunc (OnlyWrite) Write() {}\n",
+    "rw.go": (
+        "package ex\n\ntype Both struct{}\n\n"
+        "func (Both) Read() {}\n\nfunc (Both) Write() {}\n"
+    ),
+}
+
+_CASES: "dict[str, tuple[dict[str, str], dict[str, str | None]]]" = {
+    "go-edit-implementer-file": (
+        _TREE,
+        {"w.go": "package ex\n\ntype OnlyWrite struct{}\n\nfunc (OnlyWrite) Write() {}\n// edited\n"},
+    ),
+    # The edit makes OnlyWrite satisfy ReadWriter through the embedded Reader.
+    "go-implementer-gains-embedded-method": (
+        _TREE,
+        {"w.go": (
+            "package ex\n\ntype OnlyWrite struct{}\n\n"
+            "func (OnlyWrite) Read() {}\n\nfunc (OnlyWrite) Write() {}\n"
+        )},
+    ),
+    # The edit drops the embedded method, so Both no longer satisfies ReadWriter.
+    "go-implementer-loses-embedded-method": (
+        _TREE,
+        {"rw.go": "package ex\n\ntype Both struct{}\n\nfunc (Both) Write() {}\n"},
+    ),
+}
+
+
+@pytest.mark.parametrize("command", sorted(_COMMANDS))
+@pytest.mark.parametrize("case", sorted(_CASES))
+def test_go_dispatch_matches_a_full_build(tmp_path: Path, case: str, command: str) -> None:
+    before, change = _CASES[case]
+
+    # Go ids fold in the package directory name, so both trees use one.
+    incremental = tmp_path / "incremental" / "ex"
+    _apply(incremental, before)
+    _run(incremental, command)
+    _apply(incremental, change)
+    _run(incremental, command)
+
+    full = tmp_path / "full" / "ex"
+    _apply(full, {rel: text for rel, text in {**before, **change}.items() if text is not None})
+    _run(full, command)
+
+    inc_nodes, inc_edges = _shape(incremental, command)
+    full_nodes, full_edges = _shape(full, command)
+    assert inc_edges == full_edges, (
+        f"only incremental: {sorted(inc_edges - full_edges)}; "
+        f"only full build: {sorted(full_edges - inc_edges)}"
+    )
+    assert inc_nodes == full_nodes

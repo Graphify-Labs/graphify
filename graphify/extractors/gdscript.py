@@ -440,18 +440,21 @@ def resolve_gdscript_references(
     aliases: dict[tuple[str, str], str] = {}
     for e in all_edges:
         rel, src, tgt = e.get("relation"), e.get("source"), e.get("target")
-        if rel in ("method", "contains") and tgt in gd and src in gd:
-            kind = gd[tgt].get("kind")
+        if (
+            isinstance(rel, str) and isinstance(src, str) and isinstance(tgt, str)
+            and rel in ("method", "contains") and tgt in gd and src in gd
+        ):
+            kind = str(gd[tgt].get("kind"))
             if kind in ("function", "signal"):
                 members.setdefault(src, {})[(kind, str(gd[tgt].get("name")))] = tgt
                 owner_of[tgt] = src
             elif kind == "class":
                 class_of_file[src] = tgt
-        elif rel == "imports_from" and src in gd:
+        elif isinstance(rel, str) and isinstance(src, str) and isinstance(tgt, str) and rel == "imports_from" and src in gd:
             if gd[src].get("kind") == "autoload":
                 autoload_target[src] = tgt
             alias = e.pop("_gd_alias", None)
-            if alias:
+            if isinstance(alias, str) and alias:
                 aliases[(str(e.get("source_file")), alias)] = tgt
 
     def owner(nid: str) -> str:
@@ -525,7 +528,7 @@ def resolve_gdscript_references(
 
     for rc in refs:
         kind = rc["gd_kind"]
-        caller = rc["caller_nid"]
+        caller = str(rc["caller_nid"])
         scope = owner_of.get(caller, caller)
         if kind == "type":
             target = unique(classes, str(rc.get("name")))
