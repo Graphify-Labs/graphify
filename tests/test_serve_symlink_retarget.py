@@ -7,6 +7,7 @@ repointed at another build.
 from __future__ import annotations
 
 import json
+import threading
 
 import pytest
 
@@ -113,6 +114,39 @@ def test_retargeting_does_not_keep_the_previous_default_in_memory(tmp_path, load
     cache = loads["cache"]
     assert list(cache._pinned) == [str((builds[2] / "graph.json").resolve())]
     assert not cache._entries
+
+
+def test_slow_build_of_the_previous_default_keeps_the_current_one(tmp_path, loads, monkeypatch):
+    first, old, new = (_build(tmp_path / name, name, i + 1) for i, name in enumerate(("first", "old", "new")))
+    link = tmp_path / "current"
+    link.symlink_to(first, target_is_directory=True)
+    server = serve_mod._build_server(str(link / "graph.json"))
+    started, release = threading.Event(), threading.Event()
+    load_entry = serve_mod._GraphContextCache._load_entry
+
+    def slow_for_old(self, resolved_path, key):
+        if resolved_path == str((old / "graph.json").resolve()):
+            started.set()
+            assert release.wait(10)
+        return load_entry(self, resolved_path, key)
+
+    monkeypatch.setattr(serve_mod._GraphContextCache, "_load_entry", slow_for_old)
+    _retarget(link, old)
+    slow = threading.Thread(target=_stats, args=(server,))
+    slow.start()
+    try:
+        assert started.wait(10)
+        _retarget(link, new)
+        assert "Nodes: 3" in _stats(server)
+    finally:
+        release.set()
+        slow.join(10)
+    assert not slow.is_alive()
+
+    assert "Nodes: 3" in _stats(server)
+    current = str((new / "graph.json").resolve())
+    assert loads["paths"].count(current) == 1, "the current default was evicted and parsed again"
+    assert list(loads["cache"]._pinned) == [current]
 
 
 def test_linked_default_keeps_its_own_slot_when_projects_fill_the_cache(tmp_path, loads, monkeypatch):

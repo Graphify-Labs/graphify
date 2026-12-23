@@ -146,6 +146,8 @@ class _GraphContextCache:
         self._max_contexts = max_contexts
         self._entries: OrderedDict[str, dict] = OrderedDict()
         self._pinned: dict[str, dict] = {}
+        # Where the default graph resolves to now; it moves when a link is retargeted.
+        self.default_path: str | None = None
         self._lock = threading.Lock()
         # One in-flight build per (resolved_path, pinned); keyed separately
         # from `_entries`/`_pinned` so a rebuild in progress for one path
@@ -173,6 +175,12 @@ class _GraphContextCache:
             "communities": communities,
         }
         return entry
+
+    def _drop_stale_pinned(self, resolved_path: str) -> None:
+        """Drop earlier default graphs, holding ``_lock``. The current default is
+        kept even when a slow build of an earlier one finishes after it."""
+        for path in self._pinned.keys() - {resolved_path, self.default_path}:
+            del self._pinned[path]
 
     def load(self, resolved_path: str, *, pinned: bool = False) -> tuple[nx.Graph, dict[int, list[str]]]:
         """Return a fresh context, retaining project contexts by LRU order.
@@ -202,7 +210,9 @@ class _GraphContextCache:
             key = (stat_result.st_mtime_ns, stat_result.st_size)
             entry = entries.get(resolved_path)
             if entry is not None and entry["key"] == key:
-                if not pinned:
+                if pinned:
+                    self._drop_stale_pinned(resolved_path)
+                else:
                     self._entries.move_to_end(resolved_path)
                 return entry["G"], entry["communities"]
 
@@ -240,10 +250,7 @@ class _GraphContextCache:
         with self._lock:
             entries[resolved_path] = new_entry
             if pinned:
-                # A retargeted link makes the default resolve to a new path.
-                # Drop the previous graph instead of keeping both in memory.
-                for stale in [path for path in entries if path != resolved_path]:
-                    del entries[stale]
+                self._drop_stale_pinned(resolved_path)
             else:
                 self._entries.move_to_end(resolved_path)
                 while len(self._entries) > self._max_contexts:
@@ -3404,7 +3411,10 @@ def _build_server(graph_path: str):
         available on the same server.
         """
         resolved_path = str(Path(path).resolve())
-        return _ctx_cache.load(resolved_path, pinned=resolved_path == str(Path(_default_graph_path).resolve()))
+        pinned = resolved_path == str(Path(_default_graph_path).resolve())
+        if pinned:
+            _ctx_cache.default_path = resolved_path
+        return _ctx_cache.load(resolved_path, pinned=pinned)
 
     def _resolve_graph_path(project_path) -> str:
         """Map an optional project_path to a concrete graph.json path. ``None``
