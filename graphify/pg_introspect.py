@@ -39,22 +39,37 @@ def introspect_postgres(dsn: str | None = None) -> dict:
             """)
             tables = cur.fetchall()
 
-            # 2. Query views
+            # 2. Query views. information_schema.views.view_definition is NULL
+            # unless the role owns the view, so a read-only role would lose every
+            # 'reads_from' edge (#6286). pg_get_viewdef has no ownership check,
+            # and its pretty form leaves out the nested parentheses around joins
+            # that the SQL grammar can't parse.
             cur.execute("""
-                SELECT table_schema, table_name, view_definition
-                FROM information_schema.views
-                WHERE table_schema NOT IN ('pg_catalog', 'information_schema')
-                ORDER BY table_schema, table_name;
+                SELECT v.table_schema, v.table_name, pg_catalog.pg_get_viewdef(c.oid, true)
+                FROM information_schema.views v
+                JOIN pg_catalog.pg_namespace n ON n.nspname = v.table_schema
+                JOIN pg_catalog.pg_class c
+                  ON c.relnamespace = n.oid AND c.relname = v.table_name
+                WHERE v.table_schema NOT IN ('pg_catalog', 'information_schema')
+                ORDER BY v.table_schema, v.table_name;
             """)
             views = cur.fetchall()
 
-            # 3. Query routines (functions/procedures), including language
+            # 3. Query routines (functions/procedures), including language.
+            # information_schema.routines hides routine_definition the same way;
+            # pg_proc.prosrc is always readable. The privilege check is the one
+            # that view applies, so the same routines are listed.
             cur.execute("""
-                SELECT routine_schema, routine_name, routine_type,
-                       routine_definition, external_language
-                FROM information_schema.routines
-                WHERE routine_schema NOT IN ('pg_catalog', 'information_schema')
-                ORDER BY routine_schema, routine_name;
+                SELECT n.nspname, p.proname,
+                       CASE p.prokind WHEN 'f' THEN 'FUNCTION' WHEN 'p' THEN 'PROCEDURE' END,
+                       p.prosrc, l.lanname
+                FROM pg_catalog.pg_proc p
+                JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace
+                JOIN pg_catalog.pg_language l ON l.oid = p.prolang
+                WHERE n.nspname NOT IN ('pg_catalog', 'information_schema')
+                  AND (pg_catalog.pg_has_role(p.proowner, 'USAGE')
+                       OR pg_catalog.has_function_privilege(p.oid, 'EXECUTE'))
+                ORDER BY n.nspname, p.proname;
             """)
             routines = cur.fetchall()
 
@@ -118,14 +133,17 @@ def introspect_postgres(dsn: str | None = None) -> dict:
             f"FOREIGN KEY ({col_list}) REFERENCES {_quote_ident(r_schema)}.{_quote_ident(r_name)}({ref_col_list});"
         )
 
-    # Views — real body if available, stub if NULL (permission denied)
+    # Views — real body if available, stub if NULL
     for schema, name, body in views:
         if body:
             ddl.append(f"CREATE VIEW {_quote_ident(schema)}.{_quote_ident(name)} AS {body};")
         else:
             ddl.append(f"CREATE VIEW {_quote_ident(schema)}.{_quote_ident(name)} AS SELECT 1;")
 
-    # Functions & Procedures — real body if available, stub if NULL
+    # Functions & Procedures — real body for SQL and PL/pgSQL, stub otherwise.
+    # In other languages the body is not SQL (for C it is the link symbol), and
+    # the grammar's error recovery would give this routine the tables that the
+    # next routines read.
     # Use $gfx$ as the dollar-quote tag to avoid collision with $$ inside bodies.
     # Use external_language from the catalog; fall back to plpgsql if NULL/blank.
     for schema, name, rtype, body, ext_lang in routines:
@@ -133,7 +151,7 @@ def introspect_postgres(dsn: str | None = None) -> dict:
         fn_sig = f"{_quote_ident(schema)}.{_quote_ident(name)}()"
         stub_body = "BEGIN SELECT 1; END;"
         if rtype in ("FUNCTION", "PROCEDURE"):
-            actual_body = body if body else stub_body
+            actual_body = body if body and lang in ("sql", "plpgsql") else stub_body
             # Represent PROCEDUREs as FUNCTION so tree-sitter-sql can parse them
             ddl.append(
                 f"CREATE FUNCTION {fn_sig} RETURNS void"
