@@ -55,6 +55,9 @@ _BINARY_MEDIA_EXTENSIONS = (IMAGE_EXTENSIONS - {'.svg'}) | VIDEO_EXTENSIONS
 # Formats whose word count needs a parser rather than a text read (detect._wc).
 _PARSED_WORD_SUFFIXES = {'.pdf', '.docx', '.xlsx'}
 
+# Oracle APEXlang application exports are code sources.
+CODE_EXTENSIONS.add('.apx')
+
 CORPUS_WARN_THRESHOLD = 50_000    # words - below this, warn "you may not need a graph"
 CORPUS_UPPER_THRESHOLD = 500_000  # words - above this, warn about token cost
 FILE_COUNT_UPPER = 500             # files - above this, warn about token cost
