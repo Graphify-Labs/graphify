@@ -11348,6 +11348,9 @@ def _extract_generic(
     # Kotlin class body (with its companion object) -> method collision groups.
     kotlin_member_groups: dict = {}
     kotlin_aliases: dict[str, str] = {}
+    kotlin_file_objects: set[str] = set()
+    kotlin_bases: dict[str, set[str]] = {}
+    kotlin_extensions: dict[str, set[str]] = {}
     # plain method nid -> {signature: node}, the Kotlin twin of java_overloads.
     kotlin_overloads: dict[str, dict[str, dict]] = {}
     # Kotlin method nid -> parameter names, types and which ones lack a default.
@@ -11881,6 +11884,8 @@ def _extract_generic(
                 if parent_path and not ruby_segments else class_name_for_id
             )
             type_paths[class_nid] = type_path
+            if config.ts_module == "tree_sitter_kotlin" and t == "object_declaration" and node.parent == root:
+                kotlin_file_objects.add(class_name)
             class_node = next(n for n in nodes if n["id"] == class_nid)
             class_node["metadata"] = sanitize_metadata({
                 **class_node.get("metadata", {}), "type_path": type_path,
@@ -12152,6 +12157,7 @@ def _extract_generic(
                         base = _kotlin_user_type_name(user_type_node, source)
                         if not base:
                             continue
+                        kotlin_bases.setdefault(type_path, set()).add(base)
                         base_nid = ensure_named_node(base, line)
                         add_edge(class_nid, base_nid, relation, line)
                         # A secondary constructor calls super() in the body. Keep
@@ -13790,6 +13796,12 @@ def _extract_generic(
                     func_nid = decl_node(func_nid, sanitized_name, "fn",
                                          f"{func_name}()", line, overload_stub=overload_stub)
                 add_edge(file_nid, func_nid, "contains", line)
+                if config.ts_module == "tree_sitter_kotlin" and node.parent == root:
+                    name = node.child_by_field_name("name")
+                    dot = name.prev_sibling if name is not None else None
+                    if dot is not None and dot.type == "." and dot.prev_named_sibling is not None:
+                        receiver = _read_text(dot.prev_named_sibling, source)
+                        kotlin_extensions.setdefault(func_nid, set()).add(receiver)
             callable_def_nids.add(func_nid)  # function / method def is callable
             php_own_scope: dict | None = None  # this closure's record, if it has one
             if (config.ts_module == "tree_sitter_php" and php_callable_stack
@@ -14933,6 +14945,26 @@ def _extract_generic(
                 name = n["label"].strip("()").lstrip(".")
                 kotlin_callable_counts[name] = kotlin_callable_counts.get(name, 0) + 1
 
+    def _kotlin_object_fallback(receiver: str, name: str) -> str | None:
+        # Preserve unique inherited members and extensions, never a method on an unrelated type.
+        if kotlin_callable_counts.get(name) != 1:
+            return None
+        target = label_to_nid.get(name)
+        if not target:
+            return None
+        owner = type_paths.get(kotlin_method_owner.get(target, ""))
+        pending = [receiver]
+        seen: set[str] = set()
+        while pending:
+            current = pending.pop()
+            if current in seen:
+                continue
+            if current == owner or current in kotlin_extensions.get(target, set()):
+                return target
+            seen.add(current)
+            pending.extend(kotlin_bases.get(current, ()))
+        return None
+
     def _kotlin_factory_method(parts: list[str], call, owner: str) -> str | None:
         if len(parts) == 1:
             factory_owner = owner
@@ -15656,26 +15688,13 @@ def _extract_generic(
                         segments = _kotlin_nav_identifier_segments(first, source)
                         if segments is not None and len(segments) >= 3:
                             kotlin_qualified_prefix = ".".join(segments[:-1])
-                        # #1698: the plain `Receiver.method()` shape (exactly
-                        # two segments) is neither a fully qualified name nor
-                        # eligible for member_receiver (same reasoning as
-                        # above). A capitalized receiver here is an object
-                        # singleton or a class/companion member reference —
-                        # statically unambiguous, no type inference needed —
-                        # captured separately so a dedicated cross-file pass
-                        # can resolve it by declared-type name when the in
-                        # file bare name lookup below finds nothing (the
-                        # cross-file case this issue is about; the same-file
-                        # case already resolves through that lookup and never
-                        # reaches raw_calls at all).
-                        elif (
-                            segments is not None and len(segments) == 2
-                            and segments[0][:1].isupper()
-                        ):
-                            kotlin_object_receiver = segments[0]
                         this_field = False
                         if segments is not None and len(segments) == 2:
-                            kotlin_receiver = segments[0] if not segments[0][:1].isupper() else None
+                            # Resolve a local object through its owner, after checking for a shadowing value.
+                            if segments[0][:1].isupper() and segments[0] not in kotlin_file_objects:
+                                kotlin_object_receiver = segments[0]  # Cross-file object or class (#1698).
+                            else:
+                                kotlin_receiver = segments[0]
                         else:
                             head = next((c for c in first.children if c.is_named), None)
                             if head is not None and head.type == "super_expression":
@@ -15690,6 +15709,9 @@ def _extract_generic(
                             kotlin_receiver_type = _kotlin_receiver_type(
                                 node, kotlin_receiver, source, this_field=this_field
                             )
+                            if (kotlin_receiver_type is None and not this_field
+                                    and kotlin_receiver in kotlin_file_objects):
+                                kotlin_receiver_type = kotlin_receiver
             elif config.ts_module == "tree_sitter_scala":
                 # Scala: first child
                 first = node.children[0] if node.children else None
@@ -16487,7 +16509,11 @@ def _extract_generic(
                             owners = kotlin_types_by_label.get(kotlin_receiver_type, [])
                             if len(owners) == 1:
                                 tgt_nid = kotlin_methods_by_owner.get((owners[0], callee_name))
-                        elif kotlin_callable_counts.get(callee_name) == 1:
+                            if (not tgt_nid and kotlin_receiver_type == kotlin_receiver
+                                    and kotlin_receiver_type in kotlin_file_objects):
+                                tgt_nid = _kotlin_object_fallback(kotlin_receiver_type, callee_name)
+                        elif (kotlin_receiver not in kotlin_file_objects
+                              and kotlin_callable_counts.get(callee_name) == 1):
                             # Untyped receiver: the bare name, only when nothing else here shares it.
                             tgt_nid = label_to_nid.get(callee_name)
                 else:
