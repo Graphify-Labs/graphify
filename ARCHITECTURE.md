@@ -109,7 +109,11 @@ input is added, edited, deleted or leaves the scan. The resolvers read the
 fresh AST batch without context from the saved graph, and the usual merge
 preserves existing semantic records. Recognized lockfiles are tracked in the
 manifest and stay outside the extraction corpus. An incomplete AST refresh
-leaves the previous manifest in place so the refresh can retry.
+leaves the previous manifest in place so the refresh can retry. A failed YAML,
+TOML or JSON file never blocks the save. Any other failed source blocks it when
+it has saved records or is a JS/TS module file (Vue, Svelte and Astro
+included) that imports can resolve to. A Helm template that never parsed is
+retried without blocking the save.
 
 Editing a Python package's `__init__.py` refreshes its live importers in
 both incremental commands. The walk continues through package initializers
