@@ -13645,6 +13645,16 @@ def _objc_marker_scan(
                                 return True, state, c, i
                             if buf[k] in (0x0A, 0x0D, 0x3A, 0x3C):
                                 return True, state, c, i
+                            if buf[k] == 0x28:  # `Foo(Category)`, not MATLAB `Foo()`
+                                m = k + 1
+                                if m < len(buf) and 0x41 <= buf[m] <= 0x5A:
+                                    m += 1
+                                    while m < len(buf) and buf[m] in _OC_WORD:
+                                        m += 1
+                                    while m < len(buf) and buf[m] in (0x20, 0x09):
+                                        m += 1
+                                    if m < len(buf) and buf[m] == 0x29:
+                                        return True, state, c, i
                             if buf[k] in (0x20, 0x09):
                                 m = k
                                 while m < len(buf) and buf[m] in (0x20, 0x09):

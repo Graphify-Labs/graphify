@@ -544,6 +544,8 @@ def test_objc_directives_split_across_lines_are_objc(tmp_path):
         ("a.m", "@interface\nFoo\n@end\n@implementation\nFoo\n@end\n"),
         ("b.m", "@interface\r\nFoo\r\n@end\r\n"),
         ("c.m", "@implementation\n\nFoo\n@end\n"),
+        ("d.m", "@interface\nFoo(Category)\n@end\n"),
+        ("e.m", "@interface\nFoo (Category)\n@end\n"),
     ):
         path = tmp_path / name
         path.write_text(source)
