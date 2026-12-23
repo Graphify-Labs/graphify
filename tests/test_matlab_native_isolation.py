@@ -84,7 +84,10 @@ def test_native_member_candidates_exclude_matlab(language, resolver, suffix, nat
     if native_present:
         nodes.extend([
             _node("native_class", "Widget", "native" + suffix, _callable_class=True),
-            _node("native_method", ".work()", "native" + suffix, _callable=True),
+            # ObjC labels carry a +/- sigil with no parens (e.g. "-run");
+            # the shared synthetic label only fits the cpp/swift resolvers.
+            _node("native_method", "-work" if language == "objc" else ".work()",
+                  "native" + suffix, _callable=True),
         ])
         edges.extend([
             {"source": "native_file", "target": "native_class", "relation": "contains"},

@@ -4,8 +4,9 @@ The shared cross-file pass skips member calls and the Go extractor read the rece
 name only to throw it away, so `g.Greet()` on a receiver whose type lives in another
 file produced no edge — the Go twin of the Swift gap in #1356. Each case below pins one
 source of the receiver's type, and the negative cases pin what must stay unresolved: a
-constructor return, a chain that does not start at the method's own receiver, a
-package-qualified type, and an ambiguous type name.
+chain that does not start at the method's own receiver, a package-qualified type, and an
+ambiguous type name. (Constructor/factory returns, once a negative case, now resolve
+through the factory-return table added in #6058.)
 """
 from __future__ import annotations
 
@@ -109,24 +110,30 @@ def test_a_var_declaration_with_an_inferred_address_of_composite_literal_types_t
     assert _greet_edge(calls) is not None, calls
 
 
-def test_a_var_declaration_with_a_non_literal_value_resolves_to_nothing(tmp_path):
-    # Negative control: a type-less `var` bound to a call result (not a composite
-    # literal) carries no type evidence, same as the `:=` form already does not.
+def test_a_var_declaration_from_a_factory_types_the_receiver(tmp_path):
+    # Changed in #6058: a type-less `var` bound to a factory call now types `g`
+    # through the factory's single return type (`*Greeter`), the `var` twin of the
+    # `:=` form below. Previously pinned as a negative control (the pass did not read
+    # constructor returns); the factory-return table makes this an accepted resolve.
     calls, _ = _calls(tmp_path, {
+        "go.mod": "module example.com/app\ngo 1.21\n",
         "svc/greeter.go": GREETER + "\nfunc NewGreeter() *Greeter { return &Greeter{} }\n",
         "svc/app.go": "package svc\n\nfunc Run() {\n\tvar g = NewGreeter()\n\tg.Greet()\n}\n",
     })
-    assert _greet_edge(calls) is None, calls
+    assert _greet_edge(calls) is not None, calls
 
 
-def test_a_constructor_return_resolves_to_nothing(tmp_path):
-    # `g := NewGreeter()` types `g` only by reading the constructor's return type, which
-    # this pass does not do; nothing in the file writes `Greeter` next to `g`.
+def test_a_constructor_return_types_the_receiver(tmp_path):
+    # Changed in #6058: `g := NewGreeter()` now types `g` by reading the constructor's
+    # single return type (`*Greeter`), keyed by (package-path, func-name). This was a
+    # deliberately-pinned negative case on v8; #6058 resolves it as an accepted
+    # accuracy improvement.
     calls, _ = _calls(tmp_path, {
+        "go.mod": "module example.com/app\ngo 1.21\n",
         "svc/greeter.go": GREETER + "\nfunc NewGreeter() *Greeter { return &Greeter{} }\n",
         "svc/app.go": "package svc\n\nfunc Run() {\n\tg := NewGreeter()\n\tg.Greet()\n}\n",
     })
-    assert _greet_edge(calls) is None, calls
+    assert _greet_edge(calls) is not None, calls
 
 
 def test_a_chain_not_rooted_at_the_methods_receiver_resolves_to_nothing(tmp_path):

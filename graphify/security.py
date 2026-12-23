@@ -112,47 +112,58 @@ def validate_url(url: str) -> str:
     """
     parsed = urllib.parse.urlparse(url)
     if parsed.scheme.lower() not in _ALLOWED_SCHEMES:
+        # Do not echo the raw url here: the scheme check runs before the
+        # credential check, so a credential-bearing non-http(s) url
+        # (e.g. ftp://user:pw@host) would otherwise leak its secret.
         raise ValueError(
-            f"Blocked URL scheme '{parsed.scheme}' - only http and https are allowed. "
-            f"Got: {url!r}"
+            f"Blocked URL scheme '{parsed.scheme}' - only http and https are allowed."
         )
 
     if parsed.username is not None or parsed.password is not None:
-        raise ValueError(f"Blocked URL containing embedded credentials. Got: {url!r}")
+        raise ValueError(
+            "Blocked URL containing embedded credentials (credentials redacted from error)"
+        )
 
     try:
         port = parsed.port
     except ValueError as exc:
-        raise ValueError(f"Blocked URL with an invalid port. Got: {url!r}") from exc
+        raise ValueError(f"Blocked URL with an invalid port") from exc
     if port == 0:
-        raise ValueError(f"Blocked URL with port 0. Got: {url!r}")
+        raise ValueError("Blocked URL with port 0")
 
     hostname = parsed.hostname
     if not hostname:
-        raise ValueError(f"Blocked URL without a hostname. Got: {url!r}")
+        raise ValueError("Blocked URL without a hostname")
 
     if hostname:
+        # Normalize hostname by stripping trailing dots (e.g., "localhost." -> "localhost")
+        # This prevents bypassing _BLOCKED_HOSTS via trailing-dot FQDN.
+        hostname = hostname.rstrip(".")
+        if not hostname:
+            raise ValueError("Blocked URL with empty hostname after normalization")
+
         # Block known cloud metadata hostnames
         if hostname.lower() in _BLOCKED_HOSTS:
-            raise ValueError(
-                f"Blocked cloud metadata endpoint '{hostname}'. "
-                f"Got: {url!r}"
-            )
+            raise ValueError(f"Blocked cloud metadata endpoint '{hostname}'")
 
         # Resolve hostname and block private/reserved IP ranges
         try:
             infos = socket.getaddrinfo(hostname, None, socket.AF_UNSPEC, socket.SOCK_STREAM)
             for info in infos:
                 addr = info[4][0]
-                ip = ipaddress.ip_address(addr)
+                try:
+                    ip = ipaddress.ip_address(addr)
+                except ValueError as exc:
+                    raise ValueError(
+                        f"Blocked: unresolvable IP address '{addr}' for hostname '{hostname}'"
+                    ) from exc
                 if _ip_is_blocked(ip):
                     raise ValueError(
-                        f"Blocked private/internal IP {addr} (resolved from '{hostname}'). "
-                        f"Got: {url!r}"
+                        f"Blocked private/internal IP {addr} (resolved from '{hostname}')"
                     )
         except socket.gaierror as exc:
             raise ValueError(
-                f"DNS resolution failed for '{hostname}': {exc}. Got: {url!r}"
+                f"DNS resolution failed for '{hostname}': {exc}"
             ) from exc
 
     return url
@@ -175,6 +186,7 @@ def _resolve_and_validate(host: str, port: int) -> tuple[int, str]:
     address that is not in a blocked range.
 
     Raises OSError if every resolved address is private/reserved/internal,
+    or if any resolved address cannot be parsed as a valid IP,
     matching the failure mode urllib/http.client expect from connect().
     """
     infos = socket.getaddrinfo(host, port, socket.AF_UNSPEC, socket.SOCK_STREAM)
@@ -182,8 +194,10 @@ def _resolve_and_validate(host: str, port: int) -> tuple[int, str]:
         addr = sockaddr[0]
         try:
             ip = ipaddress.ip_address(addr)
-        except ValueError:
-            continue
+        except ValueError as exc:
+            raise OSError(
+                f"SSRF blocked: unresolvable IP address '{addr}' for host '{host}'"
+            ) from exc
         if _ip_is_blocked(ip):
             raise OSError(
                 f"SSRF blocked: IP {addr} resolved from '{host}' is private/reserved"
@@ -194,7 +208,11 @@ def _resolve_and_validate(host: str, port: int) -> tuple[int, str]:
 
 class _SSRFGuardedHTTPConnection(http.client.HTTPConnection):
     """HTTPConnection that resolves + validates DNS once, then connects to the
-    exact validated IP (no second resolution = no DNS-rebind TOCTOU)."""
+    exact validated IP (no second resolution = no DNS-rebind TOCTOU).
+
+    Also validates _tunnel_host when CONNECT tunneling is used, to prevent
+    SSRF bypass via HTTP CONNECT tunnels.
+    """
 
     def connect(self) -> None:
         family, ip = _resolve_and_validate(self.host, self.port)
@@ -204,6 +222,8 @@ class _SSRFGuardedHTTPConnection(http.client.HTTPConnection):
             self.source_address,
         )
         if self._tunnel_host:
+            # Validate the tunnel host before establishing the CONNECT tunnel
+            _resolve_and_validate(self._tunnel_host, self._tunnel_port or self.port)
             self._tunnel()
 
 
@@ -213,6 +233,9 @@ class _SSRFGuardedHTTPSConnection(http.client.HTTPSConnection):
     Connects to the validated IP but performs the TLS handshake with
     server_hostname set to the original hostname so SNI / certificate
     validation work correctly (validating against the IP would break TLS).
+
+    Also validates _tunnel_host when CONNECT tunneling is used, to prevent
+    SSRF bypass via HTTP CONNECT tunnels.
     """
 
     def connect(self) -> None:
@@ -223,6 +246,8 @@ class _SSRFGuardedHTTPSConnection(http.client.HTTPSConnection):
             self.source_address,
         )
         if self._tunnel_host:
+            # Validate the tunnel host before establishing the CONNECT tunnel
+            _resolve_and_validate(self._tunnel_host, self._tunnel_port or self.port)
             self.sock = sock
             self._tunnel()
             sock = self.sock

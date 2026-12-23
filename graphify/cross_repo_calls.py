@@ -42,7 +42,7 @@ UNRESOLVED_CALLS_KEY = "unresolved_calls"
 # just as happily to a Python class of the same name in another repo. Extend this
 # map when another extractor starts parking calls.
 _LANG_SUFFIXES: dict[str, frozenset[str]] = {
-    "cpp": frozenset({".cpp", ".cc", ".cxx", ".hpp", ".hh", ".hxx", ".h", ".cu", ".cuh"}),
+    "cpp": frozenset({".cpp", ".cc", ".cxx", ".hpp", ".hh", ".hxx", ".h", ".cu", ".cuh", ".ino"}),
     "csharp": frozenset({".cs"}),
     "go": frozenset({".go"}),
     "java": frozenset({".java"}),
