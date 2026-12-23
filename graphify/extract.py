@@ -11524,7 +11524,7 @@ def _resolve_rust_associated_fn_calls(
             "relation": "calls",
             "context": "call",
             "confidence": "INFERRED",
-            "confidence_score": 0.9,
+            "confidence_score": 0.85,
             "source_file": caller_file,
             "source_location": rc.get("source_location"),
             "weight": 1.0,
