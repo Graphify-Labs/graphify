@@ -6,6 +6,7 @@ import pytest
 
 import graphify.__main__ as mainmod
 from graphify import extract as extract_mod
+from graphify.watch import _rebuild_code
 
 
 @pytest.fixture
@@ -136,6 +137,51 @@ def test_extract_rechecks_lockfile_but_keeps_ordinary_edits_incremental(
     source.write_text('export function read() { return "modified"; }\n', encoding="utf-8")
     _run(monkeypatch, root, out, raw=True)
     assert batches[2:] == [{"beta.ts"}]
+
+
+@pytest.mark.parametrize("entry", ["extract", "extract-raw", "update"])
+def test_workspace_membership_refreshes_unchanged_importers(tmp_path, monkeypatch, entry):
+    monkeypatch.setattr(mainmod, "_check_skill_version", lambda _: None)
+    monkeypatch.setenv("GRAPHIFY_MAX_WORKERS", "1")
+    root = tmp_path / "source"
+    package = root / "packages" / "ports"
+    package.mkdir(parents=True)
+    (package / "package.json").write_text(
+        '{"name":"@fixture/target","exports":"./index.ts"}',
+        encoding="utf-8",
+    )
+    (package / "index.ts").write_text("export function read() { return 1; }\n", encoding="utf-8")
+    (root / "caller.ts").write_text(
+        'import { read } from "@fixture/target";\nexport function load() { return read(); }\n',
+        encoding="utf-8",
+    )
+    workspace = root / "pnpm-workspace.yaml"
+
+    def refresh(*, incremental):
+        if entry != "update":
+            graph = _run(monkeypatch, root, tmp_path / "output", raw=entry == "extract-raw")
+        else:
+            assert _rebuild_code(root, incremental=incremental, no_cluster=True)
+            path = root / "graphify-out" / "graph.json"
+            graph = json.loads(path.read_text(encoding="utf-8"))
+        nodes = {node["id"]: node for node in graph["nodes"]}
+        return {
+            edge["relation"]
+            for edge in graph.get("links", graph.get("edges", []))
+            if edge.get("source_file") == "caller.ts"
+            and nodes[edge["target"]].get("source_file", "").replace("\\", "/")
+            == "packages/ports/index.ts"
+        }
+
+    workspace.write_text("packages:\n  - packages/*\n", encoding="utf-8")
+    expected = {"imports_from", "imports", "calls"}
+    assert refresh(incremental=False) == expected
+
+    workspace.write_text("packages:\n  - other/*\n", encoding="utf-8")
+    assert refresh(incremental=True) == set()
+
+    workspace.write_text("packages:\n  - packages/*\n", encoding="utf-8")
+    assert refresh(incremental=True) == expected
 
 
 @pytest.mark.parametrize("workers", [1, 2])
