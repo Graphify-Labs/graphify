@@ -7450,20 +7450,28 @@ def test_python_incremental_extraction_preserves_cross_file_inferred_uses(tmp_pa
 
 def test_python_cross_file_resolution_ignores_typescript_nodes(tmp_path):
     """Python import resolution must not target definitions in TypeScript files."""
-    models = tmp_path / "models.ts"
+    python_models = tmp_path / "python_models.py"
+    ts_models = tmp_path / "models.ts"
     use = tmp_path / "use.py"
 
-    models.write_text(
+    python_models.write_text(
+        "class PythonUser:\n    pass\n",
+        encoding="utf-8",
+    )
+    ts_models.write_text(
         "export class User {\n}\n",
         encoding="utf-8",
     )
     use.write_text(
-        "from models import User\n\ndef run():\n    return User()\n",
+        "from python_models import PythonUser\n"
+        "from models import User\n\n"
+        "def run():\n"
+        "    return PythonUser(), User()\n",
         encoding="utf-8",
     )
 
     result = extract(
-        [models, use],
+        [python_models, ts_models, use],
         root=tmp_path,
         cache_root=tmp_path,
     )
@@ -7477,7 +7485,11 @@ def test_python_cross_file_resolution_ignores_typescript_nodes(tmp_path):
         and edge.get("confidence") == "INFERRED"
     ]
 
+    inferred_targets = {edge["target"] for edge in inferred_uses}
+
+    assert "python_models_pythonuser" in inferred_targets
+    assert all(target in node_by_id for target in inferred_targets)
     assert not any(
-        node_by_id.get(edge["target"], {}).get("source_file", "").endswith(".ts")
-        for edge in inferred_uses
+        node_by_id[target].get("source_file", "").endswith(".ts")
+        for target in inferred_targets
     )
