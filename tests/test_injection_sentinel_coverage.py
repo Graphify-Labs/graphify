@@ -64,3 +64,22 @@ def test_a_llama3_turn_forgery_cannot_reach_the_model_intact():
 def test_defanged_text_stays_human_readable():
     out = _neutralise_injection_sentinels("see <|eot_id|> here")
     assert out.replace(ZWSP, "") == "see <|eot_id|> here"
+
+
+def test_wrap_untrusted_redacts_secret_shaped_text_before_it_reaches_the_prompt():
+    doc = (
+        "DATABASE_URL=postgres://admin:hunter2@db.internal/prod\n"
+        "token ghp_abcdefghijklmnopqrstuvwxyz0123456789"
+    )
+    wrapped = _wrap_untrusted("ops/runbook.md", doc)
+    assert "hunter2" not in wrapped
+    assert "ghp_abcdefghijklmnopqrstuvwxyz0123456789" not in wrapped
+    assert "[redacted]" in wrapped
+
+
+def test_wrap_untrusted_hash_still_covers_the_original_unredacted_bytes():
+    import hashlib
+
+    doc = "token ghp_abcdefghijklmnopqrstuvwxyz0123456789"
+    wrapped = _wrap_untrusted("ops/runbook.md", doc)
+    assert hashlib.sha256(doc.encode("utf-8")).hexdigest() in wrapped

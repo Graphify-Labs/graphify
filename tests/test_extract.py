@@ -791,6 +791,41 @@ def test_cross_file_call_god_node_guard_two_real_defs(tmp_path):
     assert save_calls == [], f"god-node guard must bail, got {save_calls}"
 
 
+def test_module_import_does_not_promote_unimported_same_named_call(tmp_path):
+    """#2945: importing a module for a different symbol must not certify a
+    same-named call it never imported.
+
+    ``c.py`` does ``from b import other`` and calls ``_make_id()``. ``_make_id``
+    exists in both ``a.py`` and ``b.py``, but ``c`` never imported it. The edge
+    may still resolve through module evidence (for connectivity), but it must
+    stay INFERRED rather than being labelled EXTRACTED.
+    """
+    (tmp_path / "a.py").write_text("def _make_id(*parts):\n    return 'a'\n")
+    (tmp_path / "b.py").write_text(
+        "def _make_id(*parts):\n    return 'b'\n\n\ndef other():\n    return 1\n"
+    )
+    (tmp_path / "c.py").write_text(
+        "from b import other\n\n\ndef caller():\n    return _make_id('x')\n"
+    )
+
+    result = extract(
+        [tmp_path / "a.py", tmp_path / "b.py", tmp_path / "c.py"],
+        cache_root=tmp_path,
+    )
+    nodes = {n["id"]: n for n in result["nodes"]}
+    calls = [
+        e for e in result["edges"]
+        if e["relation"] == "calls"
+        and nodes[e["source"]]["label"] == "caller()"
+        and nodes[e["target"]]["label"] == "_make_id()"
+    ]
+    assert calls, "the call should still resolve for graph connectivity"
+    assert all(e["confidence"] != "EXTRACTED" for e in calls), (
+        "module-only import evidence must not certify an unimported symbol: "
+        f"{calls}"
+    )
+
+
 def test_cross_file_call_survives_many_test_mocks(tmp_path):
     """One src def + many same-named test stubs + caller => exactly one src edge."""
     src = tmp_path / "src"
@@ -952,17 +987,15 @@ def test_extract_js_module_scope_require_still_single_edge(tmp_path):
     assert len(lazy_edges) == 1
 
 
-def test_extract_js_arrow_function_still_extracted():
+def test_extract_js_arrow_function_still_extracted(tmp_path):
     """Regression: arrow functions in lexical_declaration must still produce nodes."""
     from graphify.extract import extract_js
-    arrow_fixture = FIXTURES / "_arrow_only.js"
-    arrow_fixture.write_text("const greet = () => console.log('hi');\n")
-    try:
-        result = extract_js(arrow_fixture)
-        labels = [n["label"] for n in result["nodes"]]
-        assert "greet()" in labels
-    finally:
-        arrow_fixture.unlink()
+    arrow_fixture = tmp_path / "_arrow_only.js"
+    arrow_fixture.write_text("const greet = () => console.log('hi');\n", encoding="utf-8")
+
+    result = extract_js(arrow_fixture)
+    labels = [n["label"] for n in result["nodes"]]
+    assert "greet()" in labels
 
 
 def test_extract_js_this_assigned_methods(tmp_path):
@@ -2882,12 +2915,12 @@ def test_unqualified_call_binds_to_the_nearest_class_that_declares_it(tmp_path, 
     calls = _single_file_call_pairs(tmp_path, source, ext)
     assert ("svc_outer_a", "svc_outer_b") in calls
     assert ("svc_outer_a", "svc_base_ping") in calls
-    assert ("svc_inner_c", "svc_inner_b") in calls
-    assert ("svc_inner_c", "svc_outer_s") in calls
+    assert ("svc_outer_inner_c", "svc_outer_inner_b") in calls
+    assert ("svc_outer_inner_c", "svc_outer_s") in calls
     assert ("svc_child_run", "svc_child_ping") in calls
     assert not any(tgt.startswith("svc_other_") for _, tgt in calls), calls
-    assert ("svc_outer_a", "svc_inner_b") not in calls
-    assert ("svc_inner_c", "svc_outer_b") not in calls
+    assert ("svc_outer_a", "svc_outer_inner_b") not in calls
+    assert ("svc_outer_inner_c", "svc_outer_b") not in calls
     assert ("svc_child_run", "svc_base_ping") not in calls
     # the second run reads the AST cache written by the first
     assert _single_file_call_pairs(tmp_path, source, ext) == calls
@@ -2907,7 +2940,7 @@ def test_nested_class_declared_after_the_method_does_not_capture_the_call(tmp_pa
     b() in Outer.a to Inner.b."""
     calls = _single_file_call_pairs(tmp_path, _NESTED_SAME_NAME_SOURCES[ext], ext)
     assert ("svc_outer_a", "svc_outer_b") in calls
-    assert ("svc_outer_a", "svc_inner_b") not in calls
+    assert ("svc_outer_a", "svc_outer_inner_b") not in calls
 
 
 # Each fixture has a method that only one class on the caller's path declares and an
@@ -2940,8 +2973,8 @@ _TWO_LEVELS_SOURCES = {
 @pytest.mark.parametrize("ext", sorted(_TWO_LEVELS_SOURCES))
 def test_unqualified_call_walks_out_through_every_enclosing_class(tmp_path, ext):
     calls = _single_file_call_pairs(tmp_path, _TWO_LEVELS_SOURCES[ext], ext)
-    assert ("svc_inner_run", "svc_outer_b") in calls
-    assert ("svc_inner_run", "svc_later_b") not in calls
+    assert ("svc_outer_mid_inner_run", "svc_outer_b") in calls
+    assert ("svc_outer_mid_inner_run", "svc_later_b") not in calls
 
 
 _ENCLOSING_BASE_SOURCES = {
@@ -2955,8 +2988,8 @@ _ENCLOSING_BASE_SOURCES = {
 @pytest.mark.parametrize("ext", sorted(_ENCLOSING_BASE_SOURCES))
 def test_unqualified_call_reaches_a_base_of_the_enclosing_class(tmp_path, ext):
     calls = _single_file_call_pairs(tmp_path, _ENCLOSING_BASE_SOURCES[ext], ext)
-    assert ("svc_inner_run", "svc_base_ping") in calls
-    assert ("svc_inner_run", "svc_other_ping") not in calls
+    assert ("svc_outer_inner_run", "svc_base_ping") in calls
+    assert ("svc_outer_inner_run", "svc_other_ping") not in calls
 
 
 # Scala 3 rejects this shape (b is defined in Outer and inherited in Inner), so Scala has no fixture.
@@ -2971,9 +3004,9 @@ _OWN_BASE_FIRST_SOURCES = {
 def test_unqualified_call_prefers_the_callers_base_to_the_enclosing_class(tmp_path, ext):
     """Inner inherits b() from Base, which is nearer than the b() of the Outer around it."""
     calls = _single_file_call_pairs(tmp_path, _OWN_BASE_FIRST_SOURCES[ext], ext)
-    assert ("svc_inner_run", "svc_base_b") in calls
-    assert ("svc_inner_run", "svc_outer_b") not in calls
-    assert ("svc_inner_run", "svc_other_b") not in calls
+    assert ("svc_outer_inner_run", "svc_base_b") in calls
+    assert ("svc_outer_inner_run", "svc_outer_b") not in calls
+    assert ("svc_outer_inner_run", "svc_other_b") not in calls
 
 
 # A base declared further down the file used to be invisible to the lookup, which then
@@ -3019,11 +3052,11 @@ _BASE_AFTER_SOURCES = {
 @pytest.mark.parametrize("ext", sorted(_BASE_AFTER_SOURCES))
 def test_unqualified_call_reaches_a_base_declared_after_the_class(tmp_path, ext):
     calls = _single_file_call_pairs(tmp_path, _BASE_AFTER_SOURCES[ext], ext)
-    assert ("svc_inner_run", "svc_base_b") in calls
+    assert ("svc_outer_inner_run", "svc_base_b") in calls
     assert ("svc_child_run", "svc_base_ping") in calls
     assert ("svc_leaf_run", "svc_base_ping") in calls
     assert not any(tgt.startswith("svc_other_") for _, tgt in calls), calls
-    assert ("svc_inner_run", "svc_outer_b") not in calls
+    assert ("svc_outer_inner_run", "svc_outer_b") not in calls
 
 
 _ORDER_BLOCKS = {
@@ -3058,7 +3091,7 @@ def test_unqualified_call_targets_do_not_depend_on_declaration_order(tmp_path, e
 
     expected = {
         ("svc_outer_a", "svc_outer_b"), ("svc_outer_a", "svc_base_ping"), ("svc_outer_a", "svc_mid_pong"),
-        ("svc_inner_c", "svc_base_ping"), ("svc_inner_c", "svc_outer_b"),
+        ("svc_outer_inner_c", "svc_base_ping"), ("svc_outer_inner_c", "svc_outer_b"),
     }
     for i, order in enumerate(itertools.permutations(_ORDER_BLOCKS[ext])):
         src_dir = tmp_path / str(i)
@@ -3092,9 +3125,9 @@ _RELATION_SOURCES = {
 @pytest.mark.parametrize("ext", sorted(_RELATION_SOURCES))
 def test_unqualified_call_reaches_an_interface_default_method_or_a_mixed_in_trait(tmp_path, ext):
     calls = _single_file_call_pairs(tmp_path, _RELATION_SOURCES[ext], ext)
-    assert ("svc_inner_run", "svc_greeter_greet") in calls
-    assert ("svc_inner_run", "svc_outer_greet") not in calls
-    assert ("svc_inner_run", "svc_other_greet") not in calls
+    assert ("svc_outer_inner_run", "svc_greeter_greet") in calls
+    assert ("svc_outer_inner_run", "svc_outer_greet") not in calls
+    assert ("svc_outer_inner_run", "svc_other_greet") not in calls
 
 
 def test_csharp_class_does_not_inherit_the_members_of_an_interface(tmp_path):
@@ -3109,10 +3142,10 @@ def test_csharp_class_does_not_inherit_the_members_of_an_interface(tmp_path):
         "interface IThing { void b() {} }\n"
         "interface Thing { void b() {} }\n"
     ), "cs")
-    assert ("svc_inner_run", "svc_outer_b") in calls
-    assert ("svc_inner_run", "svc_ithing_b") not in calls
-    assert ("svc_inner2_run2", "svc_outer_b") in calls
-    assert ("svc_inner2_run2", "svc_thing_b") not in calls
+    assert ("svc_outer_inner_run", "svc_outer_b") in calls
+    assert ("svc_outer_inner_run", "svc_ithing_b") not in calls
+    assert ("svc_outer_inner2_run2", "svc_outer_b") in calls
+    assert ("svc_outer_inner2_run2", "svc_thing_b") not in calls
 
 
 def test_csharp_base_class_named_like_an_interface_is_a_base(tmp_path):
@@ -3126,9 +3159,9 @@ def test_csharp_base_class_named_like_an_interface_is_a_base(tmp_path):
         "class IOBase { public void b() {} }\n"
         "class Other { public void b() {} }\n"
     ), "cs")
-    assert ("svc_inner_run", "svc_iobase_b") in calls
-    assert ("svc_inner_run", "svc_outer_b") not in calls
-    assert ("svc_inner_run", "svc_other_b") not in calls
+    assert ("svc_outer_inner_run", "svc_iobase_b") in calls
+    assert ("svc_outer_inner_run", "svc_outer_b") not in calls
+    assert ("svc_outer_inner_run", "svc_other_b") not in calls
 
 
 _RECEIVER_CALL_SOURCES = {
@@ -3190,24 +3223,26 @@ def test_csharp_two_classes_of_one_name_leave_a_base_unresolved(tmp_path):
     assert ("svc_n3_child_run", "svc_n2_base_ping") not in calls, calls
 
 
-def test_java_same_named_nested_classes_end_the_walk(tmp_path):
-    """Two nested classes with one simple name are one node, so which class lies
-    around it is unknown: the walk neither chooses the first nor the last, and the
-    call keeps the file-wide lookup that applies when no class on the path has the name."""
+def test_java_same_named_nested_classes_resolve_to_their_own_owner(tmp_path):
+    """Two nested classes sharing one simple name (A.Node, B.Node) are now distinct
+    owner-qualified nodes (#5185), so a call in A.Node.run resolves out through its
+    own enclosing A to A.m, never to B.m or a collapsed shared node."""
     calls = _single_file_call_pairs(tmp_path, (
         "class A { void m() {} class Node { void run() { m(); } } }\n"
         "class B { void m() {} class Node {} }\n"
         "class C { void m() {} }\n"
     ), "java")
-    assert ("svc_node_run", "svc_a_m") not in calls
-    assert ("svc_node_run", "svc_b_m") not in calls
-    # a name the shared node itself declares is still its own
+    assert ("svc_a_node_run", "svc_a_m") in calls
+    assert ("svc_a_node_run", "svc_b_m") not in calls
+    assert ("svc_a_node_run", "svc_c_m") not in calls
+    # a name the nested class itself declares is still its own, not the enclosing one
     calls = _single_file_call_pairs(tmp_path, (
         "class A { void m() {} class Node { void m() {} void run() { m(); } } }\n"
         "class B { void m() {} class Node {} }\n"
         "class C { void m() {} }\n"
     ), "java")
-    assert ("svc_node_run", "svc_node_m") in calls
+    assert ("svc_a_node_run", "svc_a_node_m") in calls
+    assert ("svc_a_node_run", "svc_a_m") not in calls
 
 
 def test_java_anonymous_class_reads_the_in_file_type_it_extends(tmp_path):
@@ -3448,8 +3483,11 @@ def test_spawn_cannot_reimport_main_true_for_stdin_caller(monkeypatch):
     assert extract_mod._spawn_cannot_reimport_main() is True
 
 
-def test_spawn_cannot_reimport_main_true_for_repl_without_file(monkeypatch):
-    """A REPL / `python -c` __main__ has no __file__ attribute at all."""
+def test_spawn_cannot_reimport_main_false_for_repl_without_file(monkeypatch):
+    """A REPL / `python -c` __main__ has no __file__ attribute at all, so spawn
+    imports nothing in the worker (get_preparation_data only sets
+    init_main_from_path when __file__ exists) and the pool works: it must not be
+    skipped, or every `python -c` skill step extracts on one core."""
     import multiprocessing
     import __main__
     from graphify import extract as extract_mod
@@ -3457,7 +3495,69 @@ def test_spawn_cannot_reimport_main_true_for_repl_without_file(monkeypatch):
     monkeypatch.setattr(multiprocessing, "get_start_method", lambda allow_none=True: "spawn")
     monkeypatch.setattr(__main__, "__spec__", None, raising=False)
     monkeypatch.delattr(__main__, "__file__", raising=False)
-    assert extract_mod._spawn_cannot_reimport_main() is True
+    assert extract_mod._spawn_cannot_reimport_main() is False
+
+
+@pytest.mark.parametrize(
+    ("platform", "methods", "expected"),
+    [
+        ("darwin", ["spawn", "fork", "forkserver"], True),
+        ("linux", ["fork", "spawn", "forkserver"], False),
+    ],
+    ids=["darwin_default_spawn", "linux_default_fork"],
+)
+def test_spawn_cannot_reimport_main_reads_default_when_start_method_unset(
+    monkeypatch, platform, methods, expected,
+):
+    """Before any pool or set_start_method, get_start_method(allow_none=True) is
+    None even where the default is spawn. The guard must judge the default the
+    pool is about to use; reading None as "not spawn" let the first extraction of
+    a stdin caller on macOS start a pool whose workers all die re-importing
+    `<stdin>`."""
+    import multiprocessing
+    import __main__
+    from graphify import extract as extract_mod
+
+    monkeypatch.setattr(sys, "platform", platform)
+    monkeypatch.setattr(multiprocessing, "get_start_method", lambda allow_none=True: None)
+    monkeypatch.setattr(multiprocessing, "get_all_start_methods", lambda: list(methods))
+    monkeypatch.setattr(__main__, "__spec__", None, raising=False)
+    monkeypatch.setattr(__main__, "__file__", "<stdin>", raising=False)
+    assert extract_mod._spawn_cannot_reimport_main() is expected
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="spawn is the default start method on macOS")
+def test_stdin_caller_first_extraction_skips_the_pool(tmp_path):
+    """End to end: a fresh `python -` process (start method still unset) runs
+    extract() over enough files to want a pool. It must go sequential up front,
+    not start a pool whose workers crash on `<stdin>` and fall back after a
+    BrokenProcessPool, and it must leave the start method unset for the caller."""
+    import subprocess
+
+    from graphify import extract as extract_mod
+
+    src = tmp_path / "src"
+    src.mkdir()
+    for i in range(extract_mod._PARALLEL_THRESHOLD + 1):
+        (src / f"m{i}.py").write_text(f"def f{i}():\n    return {i}\n", encoding="utf-8")
+    program = (
+        "import multiprocessing\n"
+        "from pathlib import Path\n"
+        "from graphify.extract import extract\n"
+        "r = extract(sorted(Path('src').glob('*.py')), root=Path('.'), parallel=True, max_workers=2)\n"
+        "print('NODES', len(r['nodes']))\n"
+        "print('METHOD', multiprocessing.get_start_method(allow_none=True))\n"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-"], input=program, cwd=tmp_path,
+        capture_output=True, text=True, timeout=300,
+    )
+    out = proc.stdout + proc.stderr
+    assert proc.returncode == 0, out
+    assert "BrokenProcessPool" not in out and "Traceback" not in out, out
+    assert "note: running AST extraction sequentially" in out, out
+    assert f"NODES {2 * (extract_mod._PARALLEL_THRESHOLD + 1)}" in out, out
+    assert "METHOD None" in out, out
 
 
 def test_spawn_cannot_reimport_main_false_for_real_script(tmp_path, monkeypatch):
@@ -3993,6 +4093,39 @@ def test_extract_bash_emits_script_invocation_calls(tmp_path, command):
     }]
 
 
+@pytest.mark.parametrize("command", [
+    '"$(dirname "$0")/helpers.sh" --flag',
+    'bash "$(dirname "$0")/helpers.sh" build',
+    '"$(dirname "${BASH_SOURCE[0]}")/helpers.sh"',
+])
+def test_extract_bash_script_invocation_in_own_folder_via_dirname(tmp_path, command):
+    """#5575: `"$(dirname "$0")/x.sh"` is x.sh next to the script."""
+    helpers = tmp_path / "helpers.sh"
+    helpers.write_text("#!/bin/bash\necho helper\n", encoding="utf-8")
+    script = tmp_path / "deploy.sh"
+    script.write_text(f"#!/bin/bash\n{command}\n", encoding="utf-8")
+
+    result = extract_bash(script)
+    targets = [
+        edge["target"] for edge in result["edges"]
+        if edge.get("relation") == "calls" and edge.get("context") == "script_invocation"
+    ]
+
+    assert targets == [_make_id(str(helpers.resolve())) + "__entry"], targets
+
+
+def test_extract_bash_dirname_invocation_with_dotdot_not_followed(tmp_path):
+    """#5575: a path after `$(dirname "$0")/` with `..` in it is left out."""
+    (tmp_path / "helpers.sh").write_text("#!/bin/bash\necho helper\n", encoding="utf-8")
+    (tmp_path / "bin").mkdir()
+    script = tmp_path / "bin" / "deploy.sh"
+    script.write_text('#!/bin/bash\n"$(dirname "$0")/../helpers.sh"\n', encoding="utf-8")
+
+    result = extract_bash(script)
+
+    assert not any(edge.get("context") == "script_invocation" for edge in result["edges"])
+
+
 def test_extract_bash_skips_missing_and_shadowed_script_invocations(tmp_path):
     helpers = tmp_path / "helpers.sh"
     helpers.write_text("#!/bin/bash\necho helper\n", encoding="utf-8")
@@ -4083,6 +4216,39 @@ def test_extract_bash_script_invocation_via_variable_built_path(tmp_path, invoca
         # Transient canonicalization hint (#2243); popped before persist.
         "target_file": str(helpers.resolve()),
     }]
+
+
+def test_bash_invocations_use_tracked_dir_and_shell_shebang(tmp_path):
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    lib = tmp_path / "lib"
+    lib.mkdir()
+    job = lib / "job.sh"
+    helper = bin_dir / "helper"
+    script = bin_dir / "tool"
+    job.write_text("echo job\n", encoding="utf-8")
+    helper.write_text("#!/usr/bin/env bash\necho helper\n", encoding="utf-8")
+    (bin_dir / "other").write_text("#!/usr/bin/env python\n", encoding="utf-8")
+    script.write_text(
+        '#!/bin/sh\nROOT="$(cd "$(dirname "$0")/.." && pwd)"\n'
+        'bash "$ROOT/lib/job.sh" build\n'
+        '"${ROOT}/bin/helper" --flag\n'
+        './helper\n'
+        '"$ROOT/bin/other"\n'
+        'helper\n'
+        'bash helper\n'
+        "'$ROOT/bin/helper'\n",
+        encoding="utf-8",
+    )
+    graph = extract([script, job, helper], root=tmp_path, cache_root=tmp_path)
+    labels = {node["id"]: node["label"] for node in graph["nodes"]}
+    calls = [(labels[e["source"]], labels[e["target"]], e["source_location"])
+             for e in graph["edges"] if e.get("context") == "script_invocation"]
+    assert sorted(calls) == [
+        ("tool script", "helper script", "L4"),
+        ("tool script", "helper script", "L5"),
+        ("tool script", "job.sh script", "L3"),
+    ]
 
 
 def test_extract_bash_variable_built_invocation_with_dynamic_stem_emits_no_edge(tmp_path):
@@ -4372,6 +4538,30 @@ def test_extract_bash_command_substitution_in_assignment_emits_call(tmp_path):
     assert ("neg()", "helper()") in call_pairs
 
 
+def test_extract_bash_command_substitution_in_argument_or_test_emits_call(tmp_path):
+    """#5561: `$(helper)` in a command's argument or in a test runs helper, so
+    it gets a calls edge, as `x=$(helper)` does (#2978)."""
+    script = tmp_path / "a.sh"
+    script.write_text(
+        "#!/usr/bin/env bash\n"
+        "helper() { echo ok; }\n"
+        "arg()     { echo \"at $(helper)\"; }\n"
+        "flag()    { jq -n --arg t \"$(helper)\" '$t'; }\n"
+        "test1()   { [ \"$(helper)\" != \"\" ] && echo ok; }\n"
+        "test2()   { [[ $(helper) == ok ]]; }\n",
+        encoding="utf-8",
+    )
+    result = extract_bash(script)
+    labels = {n["id"]: n["label"] for n in result["nodes"]}
+    call_pairs = [
+        (labels.get(e["source"], e["source"]), labels.get(e["target"], e["target"]))
+        for e in result["edges"]
+        if e["relation"] == "calls"
+    ]
+    for caller in ("arg()", "flag()", "test1()", "test2()"):
+        assert (caller, "helper()") in call_pairs, (caller, call_pairs)
+
+
 def test_extract_bash_process_substitution_not_recorded(tmp_path):
     """`<(helper)` (process substitution) must not be recorded as a call edge."""
     script = tmp_path / "process_substitution.sh"
@@ -4502,6 +4692,45 @@ def test_extract_bash_nested_function_calls_recorded(tmp_path):
     assert (inner_id, do_work_id) in calls, (
         f"inner→do_work call edge must be recorded; got calls={calls}"
     )
+
+
+def test_extract_bash_nested_function_defined_by_its_file(tmp_path):
+    """#5573: a function defined in another's body is its file's, so the outer
+    function's call to it is the only edge between the two and survives."""
+    script = tmp_path / "outer.sh"
+    script.write_text(
+        "outer() {\n"
+        "  inner() { echo hello; }\n"
+        "  inner\n"
+        "}\n"
+    )
+    result = extract_bash(script)
+    ids = {n["label"]: n["id"] for n in result["nodes"]}
+    pairs = {(e["source"], e["target"], e["relation"]) for e in result["edges"]}
+    assert (ids["outer.sh"], ids["inner()"], "defines") in pairs, pairs
+    assert (ids["outer()"], ids["inner()"], "calls") in pairs, pairs
+    assert (ids["outer()"], ids["inner()"], "defines") not in pairs, pairs
+def test_extract_bash_call_after_keyword_following_assignments_recorded(tmp_path):
+    """#5572: a line of assignments only, then `elif ok "$1"; then`, can parse as
+    one command named `elif`; the call to `ok` must still be recorded."""
+    script = tmp_path / "tool.sh"
+    script.write_text(
+        "#!/usr/bin/env bash\n"
+        'ok() { [ -n "$1" ]; }\n'
+        "main() {\n"
+        '  if [ -z "${1:-}" ]; then\n'
+        '    v=a w="$(echo b)"\n'
+        '  elif ok "$1"; then\n'
+        '    echo "$v$w"\n'
+        "  fi\n"
+        "}\n"
+    )
+    result = extract_bash(script)
+    node_id_by_label = {n["label"].rstrip("()"): n["id"] for n in result["nodes"]}
+    calls = {(e["source"], e["target"]) for e in result["edges"] if e.get("relation") == "calls"}
+    assert (node_id_by_label["main"], node_id_by_label["ok"]) in calls, calls
+    callees = {c["callee"] for c in result["raw_calls"]}
+    assert not callees & {"if", "then", "elif", "else", "do", "while", "until"}, callees
 
 
 def test_extract_bash_source_user_defined_emits_calls_not_imports_from(tmp_path):
@@ -4808,6 +5037,46 @@ def test_extract_bash_var_source_script_dir_idiom_still_resolves(tmp_path):
     assert (tmp_path / "lib" / "x.sh").resolve() in targets, targets
 
 
+def test_extract_bash_var_source_script_dir_idiom_keeps_literal_suffix(tmp_path):
+    """#5560: `LIB="$(cd "$(dirname "$0")/.." && pwd)/lib/x"` is lib/x, not the
+    repo root, so `. "$LIB/greet.sh"` resolves to lib/x/greet.sh."""
+    (tmp_path / "lib" / "x").mkdir(parents=True)
+    (tmp_path / "lib" / "x" / "greet.sh").write_text(
+        "greet() { echo hello; }\n", encoding="utf-8"
+    )
+    script = tmp_path / "bin" / "tool"
+    script.parent.mkdir()
+    script.write_text(
+        '#!/usr/bin/env bash\n'
+        'LIB="$(cd "$(dirname "$0")/.." && pwd)/lib/x"\n'
+        '. "$LIB/greet.sh"\n'
+        'main() { greet; }\n'
+        'main\n',
+        encoding="utf-8",
+    )
+    result = extract_bash(script)
+    targets = [Path(s["target_path"]).resolve() for s in result["bash_sources"]]
+    assert (tmp_path / "lib" / "x" / "greet.sh").resolve() in targets, targets
+
+
+def test_extract_bash_var_source_script_dir_idiom_dotdot_suffix_ignored(tmp_path):
+    """#5560: a suffix after `pwd)` with `..` in it is not followed; the base
+    stays the idiom's own folder, as before."""
+    (tmp_path / "lib").mkdir()
+    (tmp_path / "lib" / "y.sh").write_text("y() { :; }\n", encoding="utf-8")
+    (tmp_path / "bin").mkdir()
+    script = tmp_path / "bin" / "tool"
+    script.write_text(
+        '#!/usr/bin/env bash\n'
+        'LIB="$(cd "$(dirname "$0")/.." && pwd)/../outside"\n'
+        '. "$LIB/lib/y.sh"\n',
+        encoding="utf-8",
+    )
+    result = extract_bash(script)
+    targets = [Path(s["target_path"]).resolve() for s in result["bash_sources"]]
+    assert (tmp_path / "lib" / "y.sh").resolve() in targets, targets
+
+
 def test_extract_bash_var_source_untracked_var_keeps_script_dir_guess(tmp_path):
     """An untracked variable (assigned from the environment, or not assigned in
     this file at all) keeps the #2079 script-dir guess rather than binding
@@ -4849,6 +5118,46 @@ def test_extract_bash_source_dirname_cmdsubst_in_argument(tmp_path):
     result = extract_bash(script)
     targets = [Path(s["target_path"]).resolve() for s in result["bash_sources"]]
     assert (tmp_path / "lib" / "y.sh").resolve() in targets, targets
+
+
+def test_extract_bash_source_inline_script_dir_idiom(tmp_path):
+    """#5562: `. "$(cd "$(dirname "$0")/.." && pwd)/lib/greet.sh"` (the
+    script-dir idiom inline, no variable) loads lib/greet.sh."""
+    (tmp_path / "lib").mkdir()
+    (tmp_path / "lib" / "greet.sh").write_text(
+        'greet() { echo "hello $1"; }\n', encoding="utf-8"
+    )
+    (tmp_path / "bin").mkdir()
+    script = tmp_path / "bin" / "tool"
+    script.write_text(
+        '#!/usr/bin/env bash\n'
+        '. "$(cd "$(dirname "$0")/.." && pwd)/lib/greet.sh"\n'
+        'main() { greet world; }\n'
+        'main\n',
+        encoding="utf-8",
+    )
+    result = extract_bash(script)
+    targets = [Path(s["target_path"]).resolve() for s in result["bash_sources"]]
+    assert (tmp_path / "lib" / "greet.sh").resolve() in targets, targets
+    imports = [e for e in result["edges"] if e["relation"] == "imports_from"]
+    assert any(
+        Path(e["target_file"]).resolve() == (tmp_path / "lib" / "greet.sh").resolve()
+        for e in imports
+    ), imports
+
+
+def test_extract_bash_source_inline_script_dir_idiom_rejects_traversal(tmp_path):
+    """#5562: a `..` in the path after the inline idiom is not followed."""
+    (tmp_path / "secret.sh").write_text("s() { :; }\n", encoding="utf-8")
+    (tmp_path / "a" / "bin").mkdir(parents=True)
+    script = tmp_path / "a" / "bin" / "tool"
+    script.write_text(
+        '#!/usr/bin/env bash\n'
+        '. "$(cd "$(dirname "$0")/.." && pwd)/../secret.sh"\n',
+        encoding="utf-8",
+    )
+    result = extract_bash(script)
+    assert result["bash_sources"] == [], result["bash_sources"]
 
 
 def test_extract_bash_source_dirname_cmdsubst_untracked_var(tmp_path):
@@ -4960,6 +5269,449 @@ def test_extract_bash_source_dotdot_tracked_var_cannot_escape_to_root(tmp_path):
     leaked = [e.get("target_file") for e in result["edges"]
               if e.get("relation") == "imports_from" and "secret.sh" in (e.get("target_file") or "")]
     assert not leaked, f"traversal target leaked as an edge: {leaked}"
+
+
+def test_bash_caller_defined_var_resolves_sourced_chain_and_calls_5563(tmp_path):
+    """#5563: entry script defines ROOT and sources lib/alpha.sh, which sources
+    lib/beta.sh via $ROOT and calls beta(); integrates cleanly with #5589."""
+    bin_dir = tmp_path / "bin"
+    lib_dir = tmp_path / "lib"
+    bin_dir.mkdir()
+    lib_dir.mkdir()
+    tool = bin_dir / "tool"
+    alpha = lib_dir / "alpha.sh"
+    beta = lib_dir / "beta.sh"
+    gamma = lib_dir / "gamma.sh"
+    delta = lib_dir / "delta.sh"
+    tool.write_text(
+        '#!/usr/bin/env bash\n'
+        'SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"\n'
+        'ROOT="$(cd "$(dirname "$0")/.." && pwd)"\n'
+        'LIB="$ROOT/lib"\n'
+        '. "$LIB/alpha.sh"\n'
+        '. "$ROOT/lib/gamma.sh"\n'
+        'alpha\n',
+        encoding="utf-8",
+    )
+    alpha.write_text('. "$ROOT/lib/beta.sh"\n. "$(dirname "$SCRIPT_DIR")/lib/delta.sh"\nalpha() { beta; delta_fn; }\n', encoding="utf-8")
+    beta.write_text("beta() { echo beta; }\n", encoding="utf-8")
+    gamma.write_text("gamma() { beta; }\n", encoding="utf-8")
+    delta.write_text("delta_fn() { echo delta; }\n", encoding="utf-8")
+
+    result = extract([tool, alpha, beta, gamma, delta], root=tmp_path, cache_root=tmp_path, parallel=False)
+    imports = {(e["source"], e["target"]) for e in result["edges"] if e.get("relation") == "imports_from"}
+    calls = {(e["source"], e["target"], e.get("confidence")) for e in result["edges"] if e.get("relation") == "calls"}
+    assert ("bin_tool", "lib_alpha") in imports, imports
+    assert ("lib_alpha", "lib_beta") in imports, imports
+    assert ("lib_alpha", "lib_delta") in imports, imports
+    assert ("bin_tool__entry", "lib_alpha_alpha", "EXTRACTED") in calls, calls
+    assert ("lib_alpha_alpha", "lib_beta_beta", "EXTRACTED") in calls, calls
+    assert ("lib_alpha_alpha", "lib_delta_delta_fn", "EXTRACTED") in calls, calls
+    assert ("lib_gamma_gamma", "lib_beta_beta", "INFERRED") in calls, calls
+
+
+def test_bash_source_order_snapshot_and_dynamic_overwrite_5563(tmp_path):
+    """#5563: variables set AFTER a source line must not leak backward; dynamic
+    overwrites or unsets block stale outer loader bases from bleeding through;
+    intra-file reassignments and deferred function-body sources resolve at site."""
+    (tmp_path / "dir_a").mkdir()
+    (tmp_path / "dir_b").mkdir()
+    (tmp_path / "dir_a" / "item.sh").write_text("item_a() { :; }\n", encoding="utf-8")
+    (tmp_path / "dir_b" / "item.sh").write_text("item_b() { :; }\n", encoding="utf-8")
+    early = tmp_path / "early.sh"
+    mid = tmp_path / "mid.sh"
+    late = tmp_path / "late.sh"
+    after_dyn = tmp_path / "after_dyn.sh"
+    after_unset = tmp_path / "after_unset.sh"
+    for f in (early, mid, late, after_dyn, after_unset):
+        f.write_text('. "$BASE/item.sh"\n', encoding="utf-8")
+
+    outer = tmp_path / "outer.sh"
+    inner = tmp_path / "inner.sh"
+    fn_loader = tmp_path / "fn_loader.sh"
+    outer.write_text(
+        '#!/usr/bin/env bash\n'
+        f'BASE="{tmp_path / "dir_a"}"\n'
+        '. ./inner.sh\n',
+        encoding="utf-8",
+    )
+    fn_loader.write_text(
+        '#!/usr/bin/env bash\n'
+        'load_late() { . ./late.sh; }\n'
+        f'export BASE="{tmp_path / "dir_b"}"\n'
+        'load_late\n',
+        encoding="utf-8",
+    )
+    inner.write_text(
+        '#!/usr/bin/env bash\n'
+        f'BASE="{tmp_path / "dir_a"}"\n'
+        '. ./mid.sh\n'
+        'BASE="$RUNTIME_ENV"\n'
+        '. ./after_dyn.sh\n'
+        f'BASE="{tmp_path / "dir_a"}"\n'
+        'unset BASE\n'
+        '. ./after_unset.sh\n',
+        encoding="utf-8",
+    )
+    isolated = tmp_path / "isolated.sh"
+    isolated.write_text(
+        '#!/usr/bin/env bash\n'
+        '. ./early.sh\n'
+        f'BASE="{tmp_path / "dir_a"}"\n',
+        encoding="utf-8",
+    )
+
+    # First check isolated: early.sh sourced BEFORE BASE=... must not see BASE.
+    iso_res = extract(
+        [isolated, early, tmp_path / "dir_a" / "item.sh"],
+        root=tmp_path, cache_root=tmp_path / "c1", parallel=False,
+    )
+    iso_imports = {(e["source"], e["target"]) for e in iso_res["edges"] if e.get("relation") == "imports_from"}
+    assert ("early", "dir_a_item") not in iso_imports, iso_imports
+
+    # Now check snapshot ordering, function-body deferral, dynamic overwrite & unset.
+    res = extract(
+        [outer, inner, fn_loader, mid, late, after_dyn, after_unset,
+         tmp_path / "dir_a" / "item.sh", tmp_path / "dir_b" / "item.sh"],
+        root=tmp_path, cache_root=tmp_path / "c2", parallel=False,
+    )
+    imports = {(e["source"], e["target"]) for e in res["edges"] if e.get("relation") == "imports_from"}
+    assert ("mid", "dir_a_item") in imports, imports
+    assert ("late", "dir_b_item") in imports, imports
+    assert not any(s == "after_dyn" for s, _ in imports), imports
+    assert not any(s == "after_unset" for s, _ in imports), imports
+
+    # Intra-file reassignment uses source-order snapshot per line.
+    seq = tmp_path / "seq.sh"
+    seq.write_text(
+        '#!/usr/bin/env bash\n'
+        'ROOT="$(cd "$(dirname "$0")" && pwd)"\n'
+        'DIR="$ROOT/dir_a"\n'
+        '. "$DIR/item.sh"\n'
+        'DIR="$ROOT/dir_b"\n'
+        '. "$DIR/item.sh"\n',
+        encoding="utf-8",
+    )
+    seq_res = extract(
+        [seq, tmp_path / "dir_a" / "item.sh", tmp_path / "dir_b" / "item.sh"],
+        root=tmp_path, cache_root=tmp_path / "c3", parallel=False,
+    )
+    seq_imports = {(e["source"], e["target"], e["source_location"])
+                   for e in seq_res["edges"] if e.get("relation") == "imports_from"}
+    assert ("seq", "dir_a_item", "L4") in seq_imports, seq_imports
+    assert ("seq", "dir_b_item", "L6") in seq_imports, seq_imports
+
+
+def test_bash_nested_chain_additive_shadowing_and_decoy_supersede_5563(tmp_path):
+    """#5563: nested sourcing propagates variables additively, respects shadowing,
+    supersedes a wrong #2079 local decoy when caller defines VAR, and keeps fallback
+    when no caller defines VAR."""
+    (tmp_path / "lib" / "lib").mkdir(parents=True)
+    (tmp_path / "mod").mkdir()
+    entry = tmp_path / "entry.sh"
+    boot = tmp_path / "lib" / "boot.sh"
+    mid = tmp_path / "lib" / "mid.sh"
+    real_beta = tmp_path / "lib" / "beta.sh"
+    decoy_beta = tmp_path / "lib" / "lib" / "beta.sh"
+    mod_x = tmp_path / "mod" / "x.sh"
+    shadow_dir = tmp_path / "shadow"
+    shadow_dir.mkdir()
+    shadow_x = shadow_dir / "x.sh"
+
+    entry.write_text(
+        '#!/usr/bin/env bash\n'
+        'ROOT="$(cd "$(dirname "$0")" && pwd)"\n'
+        'OVERRIDE="$ROOT/mod"\n'
+        '. "$ROOT/lib/boot.sh"\n',
+        encoding="utf-8",
+    )
+    boot.write_text(
+        f'OVERRIDE="{shadow_dir}"\n'
+        '. "$ROOT/lib/mid.sh"\n',
+        encoding="utf-8",
+    )
+    mid.write_text(
+        '. "$ROOT/lib/beta.sh"\n'
+        '. "$OVERRIDE/x.sh"\n'
+        'call_both() { real_fn; shadow_fn; }\n',
+        encoding="utf-8",
+    )
+    real_beta.write_text("real_fn() { :; }\n", encoding="utf-8")
+    decoy_beta.write_text("real_fn() { :; }\n", encoding="utf-8")
+    mod_x.write_text("shadow_fn() { :; }\n", encoding="utf-8")
+    shadow_x.write_text("shadow_fn() { :; }\n", encoding="utf-8")
+
+    res = extract(
+        [entry, boot, mid, real_beta, decoy_beta, mod_x, shadow_x],
+        root=tmp_path, cache_root=tmp_path / "c_real", parallel=False,
+    )
+    imports = {(e["source"], e["target"]) for e in res["edges"] if e.get("relation") == "imports_from"}
+    calls = {(e["source"], e["target"]) for e in res["edges"] if e.get("relation") == "calls"}
+    assert ("lib_mid", "lib_beta") in imports, imports
+    assert ("lib_mid", "lib_lib_beta") not in imports, f"decoy survived: {imports}"
+    assert ("lib_mid", "shadow_x") in imports, imports
+    assert ("lib_mid", "mod_x") not in imports, f"shadowing failed: {imports}"
+    assert ("lib_mid_call_both", "lib_beta_real_fn") in calls, calls
+    assert ("lib_mid_call_both", "shadow_x_shadow_fn") in calls, calls
+
+    # Without entry/boot, standalone mid keeps #2079 local fallback to lib/lib/beta.sh.
+    standalone = extract(
+        [mid, real_beta, decoy_beta],
+        root=tmp_path, cache_root=tmp_path / "c_fb", parallel=False,
+    )
+    st_imports = {(e["source"], e["target"]) for e in standalone["edges"] if e.get("relation") == "imports_from"}
+    assert ("lib_mid", "lib_lib_beta") in st_imports, st_imports
+
+
+def _bash_5574_theme(tmp_path, tool_body, env_body, *, env2_body=None):
+    (tmp_path / "bin").mkdir()
+    (tmp_path / "lib").mkdir()
+    (tmp_path / "other").mkdir()
+    tool = tmp_path / "bin" / "tool"
+    tool.write_text(
+        '#!/usr/bin/env bash\n'
+        'HERE="$(cd "$(dirname "$0")/.." && pwd)"\n' + tool_body,
+        encoding="utf-8",
+    )
+    files = [tool]
+    env = tmp_path / "lib" / "env.sh"
+    env.write_text(env_body, encoding="utf-8")
+    files.append(env)
+    if env2_body is not None:
+        env2 = tmp_path / "lib" / "env2.sh"
+        env2.write_text(env2_body, encoding="utf-8")
+        files.append(env2)
+    for d in ("lib", "other"):
+        greet = tmp_path / d / "greet.sh"
+        greet.write_text("greet() { echo hello; }\n", encoding="utf-8")
+        files.append(greet)
+    res = extract(files, root=tmp_path, cache_root=tmp_path / "c", parallel=False)
+    imports = {(e["source"], e["target"]) for e in res["edges"] if e.get("relation") == "imports_from"}
+    calls = {(e["source"], e["target"]) for e in res["edges"] if e.get("relation") == "calls"}
+    return imports, calls
+
+
+_ENV_SETS_ROOT_5574 = 'ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"\n'
+
+
+def test_bash_var_set_by_a_file_the_script_loads_resolves_5574(tmp_path):
+    """#5574: a script loads env.sh, which sets ROOT, then loads "$ROOT/lib/greet.sh"."""
+    imports, calls = _bash_5574_theme(
+        tmp_path,
+        '. "$HERE/lib/env.sh"\n. "$ROOT/lib/greet.sh"\ngreet\n',
+        _ENV_SETS_ROOT_5574,
+    )
+    assert ("bin_tool", "lib_env") in imports, imports
+    assert ("bin_tool", "lib_greet") in imports, imports
+    assert ("bin_tool__entry", "lib_greet_greet") in calls, calls
+    assert not any(t == "other_greet" for _, t in imports), imports
+
+
+def test_bash_var_from_a_loaded_file_only_counts_after_the_load_5574(tmp_path):
+    """A source line before the load cannot see what the loaded file sets."""
+    imports, _ = _bash_5574_theme(
+        tmp_path,
+        '. "$ROOT/lib/greet.sh"\n. "$HERE/lib/env.sh"\n',
+        _ENV_SETS_ROOT_5574,
+    )
+    assert ("bin_tool", "lib_env") in imports, imports
+    assert not any(t in ("lib_greet", "other_greet") for _, t in imports), imports
+
+
+@pytest.mark.parametrize("env_body", [
+    "if true; then\n  " + _ENV_SETS_ROOT_5574 + "fi\n",
+    "setup() {\n  " + _ENV_SETS_ROOT_5574 + "}\n",
+    _ENV_SETS_ROOT_5574 + 'if [ -n "$X" ]; then ROOT="$X"; fi\n',
+], ids=["in-branch", "in-function", "reassigned-in-branch"])
+def test_bash_var_set_conditionally_by_a_loaded_file_stays_unresolved_5574(tmp_path, env_body):
+    """An assignment in a branch or a function may not have run: fail closed."""
+    imports, _ = _bash_5574_theme(
+        tmp_path, '. "$HERE/lib/env.sh"\n. "$ROOT/lib/greet.sh"\n', env_body,
+    )
+    assert not any(t in ("lib_greet", "other_greet") for _, t in imports), imports
+
+
+def test_bash_the_last_loaded_file_to_set_a_var_wins_5574(tmp_path):
+    """Two loads set ROOT: the later one decides."""
+    imports, _ = _bash_5574_theme(
+        tmp_path,
+        '. "$HERE/lib/env.sh"\n. "$HERE/lib/env2.sh"\n. "$ROOT/greet.sh"\n',
+        _ENV_SETS_ROOT_5574,
+        env2_body='ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/other"\n',
+    )
+    assert ("bin_tool", "other_greet") in imports, imports
+    assert ("bin_tool", "lib_greet") not in imports, imports
+
+
+def test_bash_a_load_earlier_on_the_same_line_sets_the_var_5574(tmp_path):
+    """`. env.sh; . "$ROOT/..."` on one line: env.sh runs first, so ROOT is set."""
+    imports, _ = _bash_5574_theme(
+        tmp_path,
+        '. "$HERE/lib/env.sh"; . "$ROOT/lib/greet.sh"\n',
+        _ENV_SETS_ROOT_5574,
+    )
+    assert ("bin_tool", "lib_greet") in imports, imports
+    assert ("bin_tool", "other_greet") not in imports, imports
+
+
+def test_bash_a_load_later_on_the_same_line_does_not_set_the_var_5574(tmp_path):
+    """`. "$ROOT/..."; . env.sh` on one line: the site runs before env.sh."""
+    imports, _ = _bash_5574_theme(
+        tmp_path,
+        '. "$ROOT/lib/greet.sh"; . "$HERE/lib/env.sh"\n',
+        _ENV_SETS_ROOT_5574,
+    )
+    assert ("bin_tool", "lib_env") in imports, imports
+    assert not any(t in ("lib_greet", "other_greet") for _, t in imports), imports
+
+
+def test_bash_the_later_of_two_loads_on_one_line_wins_5574(tmp_path):
+    """`. env.sh; . env2.sh` on one line: env2.sh runs last and decides ROOT."""
+    imports, _ = _bash_5574_theme(
+        tmp_path,
+        '. "$HERE/lib/env.sh"; . "$HERE/lib/env2.sh"\n. "$ROOT/greet.sh"\n',
+        _ENV_SETS_ROOT_5574,
+        env2_body='ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/other"\n',
+    )
+    assert ("bin_tool", "other_greet") in imports, imports
+    assert ("bin_tool", "lib_greet") not in imports, imports
+
+
+def test_bash_a_later_load_with_an_unknown_value_blocks_the_var_5574(tmp_path):
+    """A later load sets ROOT to a value we cannot know: no edge, not env.sh's."""
+    imports, _ = _bash_5574_theme(
+        tmp_path,
+        '. "$HERE/lib/env.sh"\n. "$HERE/lib/env2.sh"\n. "$ROOT/lib/greet.sh"\n',
+        _ENV_SETS_ROOT_5574,
+        env2_body='ROOT="$RUNTIME_ROOT"\n',
+    )
+    assert not any(t in ("lib_greet", "other_greet") for _, t in imports), imports
+
+
+def test_bash_loaded_file_var_overrides_the_loaders_value_5574(tmp_path):
+    """bin/tool passes ROOT=other to lib/mid.sh, which then loads env.sh that
+    resets ROOT to lib/: mid's next "$ROOT/greet.sh" is lib/greet.sh (#5574),
+    not the loader's other/greet.sh (#5563)."""
+    (tmp_path / "bin").mkdir()
+    (tmp_path / "lib").mkdir()
+    (tmp_path / "other").mkdir()
+    tool = tmp_path / "bin" / "tool"
+    tool.write_text(
+        '#!/usr/bin/env bash\n'
+        'ROOT="$(cd "$(dirname "$0")/.." && pwd)/other"\n'
+        '. "$ROOT/../lib/mid.sh"\n',
+        encoding="utf-8",
+    )
+    mid = tmp_path / "lib" / "mid.sh"
+    mid.write_text('. "$ROOT/../lib/env.sh"\n. "$ROOT/greet.sh"\n', encoding="utf-8")
+    env = tmp_path / "lib" / "env.sh"
+    env.write_text('ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"\n', encoding="utf-8")
+    files = [tool, mid, env]
+    for d in ("lib", "other"):
+        greet = tmp_path / d / "greet.sh"
+        greet.write_text("greet() { :; }\n", encoding="utf-8")
+        files.append(greet)
+    res = extract(files, root=tmp_path, cache_root=tmp_path / "c", parallel=False)
+    imports = {(e["source"], e["target"]) for e in res["edges"] if e.get("relation") == "imports_from"}
+    assert ("bin_tool", "lib_mid") in imports, imports
+    assert ("lib_mid", "lib_env") in imports, imports
+    assert ("lib_mid", "lib_greet") in imports, imports
+    assert ("lib_mid", "other_greet") not in imports, imports
+
+
+@pytest.mark.parametrize("tool_body", [
+    'if [ -f "$HERE/lib/env.sh" ]; then . "$HERE/lib/env.sh"; fi\n. "$ROOT/lib/greet.sh"\n',
+    '[ -f "$HERE/lib/env.sh" ] && . "$HERE/lib/env.sh"\n. "$ROOT/lib/greet.sh"\n',
+    'while false; do . "$HERE/lib/env.sh"; done\n. "$ROOT/lib/greet.sh"\n',
+], ids=["if", "and-list", "loop"])
+def test_bash_a_conditional_load_does_not_set_vars_5574(tmp_path, tool_body):
+    """A load that may not run cannot decide what a later source sees."""
+    imports, _ = _bash_5574_theme(tmp_path, tool_body, _ENV_SETS_ROOT_5574)
+    assert not any(t in ("lib_greet", "other_greet") for _, t in imports), imports
+
+
+@pytest.mark.parametrize("unset_line", [
+    'if [ -n "$X" ]; then unset ROOT; fi\n',
+    '[ -n "$X" ] && unset ROOT\n',
+    'reset() { unset ROOT; }\n',
+], ids=["if", "and-list", "in-function"])
+def test_bash_a_conditional_unset_in_a_loaded_file_blocks_the_var_5574(tmp_path, unset_line):
+    """ROOT may be unset when env.sh returns, so its earlier value is not known."""
+    imports, _ = _bash_5574_theme(
+        tmp_path,
+        '. "$HERE/lib/env.sh"\n. "$ROOT/lib/greet.sh"\n',
+        _ENV_SETS_ROOT_5574 + unset_line,
+    )
+    assert not any(t in ("lib_greet", "other_greet") for _, t in imports), imports
+
+
+def test_bash_a_load_inside_a_function_does_not_set_vars_by_line_5574(tmp_path):
+    """A source in a function body runs when the function is called, not on its line."""
+    imports, _ = _bash_5574_theme(
+        tmp_path,
+        'load_env() { . "$HERE/lib/env.sh"; }\n. "$ROOT/lib/greet.sh"\nload_env\n',
+        _ENV_SETS_ROOT_5574,
+    )
+    assert not any(t in ("lib_greet", "other_greet") for _, t in imports), imports
+
+
+def test_bash_caller_var_fail_closed_and_cache_portability_5563(tmp_path):
+    """#5563: unknown vars, traversal escaping scan_root, and out-of-root bases emit
+    no edges; warm AST cache copied to a new root reproduces identical ids."""
+    import shutil
+
+    outside = tmp_path / "outside.sh"
+    outside.write_text("secret() { :; }\n", encoding="utf-8")
+
+    def build_tree(base: Path) -> tuple[Path, list[Path]]:
+        proj = base / "proj"
+        (proj / "bin").mkdir(parents=True)
+        (proj / "lib").mkdir()
+        tool = proj / "bin" / "tool"
+        alpha = proj / "lib" / "alpha.sh"
+        beta = proj / "lib" / "beta.sh"
+        tool.write_text(
+            '#!/usr/bin/env bash\n'
+            'ROOT="$(cd "$(dirname "$0")/.." && pwd)"\n'
+            '. "$ROOT/lib/alpha.sh"\n'
+            'alpha\n',
+            encoding="utf-8",
+        )
+        alpha.write_text(
+            '. "$ROOT/lib/beta.sh"\n'
+            '. "$UNKNOWN/lib/beta.sh"\n'
+            '. "$ROOT/../../outside.sh"\n'
+            'alpha() { beta; }\n',
+            encoding="utf-8",
+        )
+        beta.write_text("beta() { :; }\n", encoding="utf-8")
+        return proj, [tool, alpha, beta]
+
+    proj_a, files_a = build_tree(tmp_path / "root_a")
+    res_a = extract(files_a, root=proj_a, cache_root=proj_a, parallel=False)
+    imports_a = {(e["source"], e["target"]) for e in res_a["edges"] if e.get("relation") == "imports_from"}
+    assert ("lib_alpha", "lib_beta") in imports_a
+    assert not any("outside" in str(e.get("target", "")) for e in res_a["edges"])
+
+    proj_b_parent = tmp_path / "root_b"
+    proj_b_parent.mkdir()
+    proj_b = proj_b_parent / "proj"
+    shutil.copytree(proj_a, proj_b)
+    files_b = [proj_b / "bin" / "tool", proj_b / "lib" / "alpha.sh", proj_b / "lib" / "beta.sh"]
+
+    warm_b = extract(files_b, root=proj_b, cache_root=proj_b, parallel=False)
+    cold_b = extract(files_b, root=proj_b, cache_root=tmp_path / "cold_b_cache", parallel=False)
+    warm_ids = (
+        sorted(n["id"] for n in warm_b["nodes"]),
+        sorted((e["source"], e["target"], e["relation"]) for e in warm_b["edges"]),
+    )
+    cold_ids = (
+        sorted(n["id"] for n in cold_b["nodes"]),
+        sorted((e["source"], e["target"], e["relation"]) for e in cold_b["edges"]),
+    )
+    assert warm_ids == cold_ids
+    assert not any("root_a" in s for s in warm_ids[0])
+    assert ("lib_alpha_alpha", "lib_beta_beta", "calls") in warm_ids[1]
 
 
 # ---------------------------------------------------------------------------
@@ -5113,7 +5865,9 @@ def test_extract_json_large_file_skipped(tmp_path):
     # Write a JSON file just over 1 MiB
     big.write_bytes(b'{"x": "' + b"a" * (1_048_576) + b'"}')
     result = extract_json(big)
-    assert "error" in result
+    # Declined by design (#1224 size cap), so it is a skip, not a failed source.
+    assert "error" not in result
+    assert "skipped" in result
     assert result["nodes"] == []
 
 
@@ -5624,6 +6378,47 @@ def test_extract_progress_final_line_uses_consistent_denominator(tmp_path, capsy
     # final progress line reports the uncached count (100), not the total (105)
     assert "100/100 uncached files (100%)" in out
     assert "105/105 files" not in out, "final line must not switch to total_files (#1693)"
+
+
+def test_extract_reports_ast_cache_hit_rate_over_file_total(tmp_path, capsys):
+    # #4740: every progress line counts against uncached_work, so a run whose
+    # only uncached files are the JS/TS ones ends at "5/5 uncached files (100%)"
+    # and reads as a perfect cache hit rate. The new "AST cache:" line reports
+    # the hit rate against the FILE TOTAL, so the denominator cannot shrink to
+    # the uncached set.
+    py = []
+    for i in range(100):
+        p = tmp_path / f"m{i}.py"
+        p.write_text(f"def f{i}():\n    return {i}\n")
+        py.append(p)
+    ts = []
+    for i in range(5):
+        p = tmp_path / f"t{i}.ts"  # JS/TS bypass the AST cache entirely
+        p.write_text(f"export function g{i}() {{ return {i}; }}\n")
+        ts.append(p)
+
+    # 1. cold run: nothing is cached yet, so the hit count is 0 of the total
+    extract(py, cache_root=tmp_path, parallel=False)
+    out = capsys.readouterr().out
+    assert "AST cache: 0/100 files served from cache (0%); 100 to extract" in out
+    assert "100/100 uncached files (100%)" in out  # progress line is unchanged
+
+    # 2. warm run over the cacheable-only corpus: every file served from cache
+    extract(py, cache_root=tmp_path, parallel=False)
+    out = capsys.readouterr().out
+    assert "AST cache: 100/100 files served from cache (100%); 0 to extract" in out
+
+    # 3. mixed corpus: only the 5 .ts files are uncached, so the progress line
+    #    reports "5/5 uncached files (100%)" while the real hit rate over the 105
+    #    files is 95%. This is the case the fix exists for.
+    extract(py + ts, cache_root=tmp_path, parallel=False)
+    out = capsys.readouterr().out
+    assert "AST cache: 100/105 files served from cache (95%); 5 to extract" in out
+    assert "5/5 uncached files (100%)" in out, (
+        "the progress line still counts the uncached set; only the summary line "
+        "reports the total (#4740)"
+    )
+    assert "105/105 uncached files" not in out
 
 
 def test_get_extractor_routes_matlab_m_away_from_objc(tmp_path):
@@ -6237,6 +7032,57 @@ def test_3252_metadata_preservation(tmp_path):
     assert node_by_id[param_ref["target"]]["source_file"] == "models.py"
 
 
+def test_3252_repoint_visits_only_the_importing_files_edges(tmp_path, monkeypatch):
+    """#4980: the #3252 repoint pass must not scan every edge once per file.
+
+    It used to loop over all of ``all_edges`` for each Python file with import
+    targets, so the pass cost files x edges. Counting full passes over
+    ``all_edges`` shows the count no longer grows with the number of importing
+    files, and every consumer's reference is still repointed.
+    """
+    import graphify.extract as extract_mod
+
+    (tmp_path / "models.py").write_text("class User:\n    pass\n", encoding="utf-8")
+    consumers = [tmp_path / f"service_{i}.py" for i in range(8)]
+    for i, path in enumerate(consumers):
+        path.write_text(
+            f"from models import User\ndef get_user_{i}(u: User) -> User:\n    pass\n",
+            encoding="utf-8",
+        )
+
+    class _CountingEdges(list):
+        full_passes = 0
+
+        def __iter__(self):
+            self.full_passes += 1
+            return super().__iter__()
+
+    passes: list[int] = []
+    real_resolve = extract_mod._resolve_cross_file_imports
+
+    def counting_resolve(per_file, paths, all_nodes=None, all_edges=None, **kwargs):
+        edges = _CountingEdges(all_edges or [])
+        result = real_resolve(per_file, paths, all_nodes, edges, **kwargs)
+        passes.append(edges.full_passes)
+        return result
+
+    monkeypatch.setattr(extract_mod, "_resolve_cross_file_imports", counting_resolve)
+    res = extract([tmp_path / "models.py", *consumers], root=tmp_path, cache_root=tmp_path)
+
+    assert passes, "cross-file import resolution did not run"
+    # One pass builds the per-file index; two more collect the still-referenced ids.
+    # The old code added one full pass per importing file (8 here).
+    assert max(passes) <= 3, passes
+
+    node_by_id = {n["id"]: n for n in res["nodes"]}
+    param_refs = [
+        e for e in res["edges"]
+        if e.get("relation") == "references" and e.get("context") == "parameter_type"
+    ]
+    assert len(param_refs) == len(consumers)
+    assert all(node_by_id[e["target"]]["source_file"] == "models.py" for e in param_refs)
+
+
 def test_python_external_calls_survive_real_incremental_context(tmp_path):
     """A changed caller shares an external stub with an unchanged caller."""
     import subprocess
@@ -6273,3 +7119,264 @@ def test_python_external_calls_survive_real_incremental_context(tmp_path):
     assert "incremental scan" in incremental_stdout
     assert "AST extraction on 2 code files" in incremental_stdout
     assert incremental_calls == [("ext_a_fetch_a", "requests", "L5"), ("ext_b_fetch_b", "requests", "L4")]
+
+
+# ── #4569: a package.json dependency has a manifest entry (key node) and a ref node ──
+import networkx as nx  # noqa: E402
+
+_PKG = """{
+  "name": "demo",
+  "version": "1.0.0",
+  "scripts": {"build": "vite build"},
+  "%s": {
+    "react": "^19.0.0"
+  }
+}
+"""
+_TSX = 'import React from "react";\nexport const App = () => React.createElement("div");\n'
+_DEP_BLOCKS = ("dependencies", "devDependencies", "peerDependencies", "optionalDependencies")
+
+
+def _built(tmp_path, files):
+    paths = []
+    for name, body in files.items():
+        path = tmp_path / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(body, encoding="utf-8")
+        paths.append(path)
+    return build_from_json(extract(paths, cache_root=tmp_path, parallel=False), directed=True)
+
+
+def _manifest(G, manifest="package.json"):
+    return next(n for n, d in G.nodes(data=True)
+                if str(d.get("source_file", "")).endswith(manifest) and str(d.get("label", "")).endswith("package.json"))
+
+
+def _entries(G, name, manifest="package.json"):
+    """A manifest's entries for dependency `name`, found by their place in the graph and not by
+    label: every node a dependency block `contains` for it (a fix may decorate the label as
+    `name@range`), plus every node the manifest `imports` under that name."""
+    def is_entry(label):
+        return label == name or str(label).startswith(name + "@")
+
+    root, found = _manifest(G, manifest), []
+    for _, block, d in G.edges(root, data=True):
+        if d.get("relation") == "contains" and G.nodes[block].get("label") in _DEP_BLOCKS:
+            found += [c for _, c, e in G.edges(block, data=True)
+                      if e.get("relation") == "contains" and is_entry(G.nodes[c].get("label"))]
+    found += [t for _, t, d in G.edges(root, data=True)
+              if d.get("relation") == "imports" and is_entry(G.nodes[t].get("label"))]
+    return list(dict.fromkeys(found))
+
+
+def _node(G, label, suffix):
+    return next(n for n, d in G.nodes(data=True)
+                if d.get("label") == label and str(d.get("source_file", "")).endswith(suffix))
+
+
+def _hops(G, a, b):
+    U = G.to_undirected()
+    return nx.shortest_path_length(U, a, b) if nx.has_path(U, a, b) else None
+
+
+def test_a_dependency_entry_is_connected_to_the_code_that_imports_the_package(tmp_path):
+    G = _built(tmp_path, {"package.json": _PKG % "dependencies", "src/main.tsx": _TSX})
+    main, entries = _node(G, "main.tsx", "main.tsx"), _entries(G, "react")
+    assert entries
+    for entry in entries:
+        hops = _hops(G, entry, main)
+        assert hops is not None and hops <= 2, f"{entry} is {hops} hops from main.tsx"
+
+
+@pytest.mark.parametrize("key", _DEP_BLOCKS)
+def test_every_dependency_block_connects_its_entries_to_the_importing_code(tmp_path, key):
+    G = _built(tmp_path, {"package.json": _PKG % key, "src/main.tsx": _TSX})
+    main = _node(G, "main.tsx", "main.tsx")
+    entries = _entries(G, "react")
+    assert entries
+    for entry in entries:
+        hops = _hops(G, entry, main)
+        assert hops is not None and hops <= 2, f"{key}: {entry} is {hops} hops away"
+
+
+def test_no_import_runs_between_two_nodes_with_the_same_label_and_no_edge_is_a_self_loop(tmp_path):
+    G = _built(tmp_path, {"package.json": _PKG % "dependencies", "src/main.tsx": _TSX})
+    for u, v, d in G.edges(data=True):
+        assert u != v, f"self-loop {u}"
+        if d.get("relation") in ("imports", "imports_from"):
+            assert G.nodes[u].get("label") != G.nodes[v].get("label"), f"{d['relation']}: {u} -> {v}"
+
+
+def test_a_dependency_named_like_a_local_module_stays_a_namespaced_external_ref(tmp_path):
+    pkg = '{\n  "name": "demo",\n  "dependencies": {\n    "utils": "^1.0.0"\n  }\n}\n'
+    G = _built(tmp_path, {"package.json": pkg, "src/utils.ts": "export const x = 1;\n"})
+    local = _node(G, "utils.ts", "utils.ts")
+    manifest = _manifest(G)
+    targets = [v for _, v, d in G.edges(manifest, data=True) if d.get("relation") == "imports"]
+    assert targets and local not in targets
+    assert all(t.startswith("ref") and G.nodes[t].get("file_type") == "concept" for t in targets), targets
+
+
+def test_the_line_that_declares_a_dependency_is_still_recorded(tmp_path):
+    G = _built(tmp_path, {"package.json": _PKG % "dependencies", "src/main.tsx": _TSX})
+    react = set(_entries(G, "react"))
+    on_a_node = any(G.nodes[n].get("source_location") == "L6" for n in react)
+    on_an_edge = any(d.get("source_location") == "L6" and str(d.get("source_file", "")).endswith("package.json")
+                     and (u in react or v in react) for u, v, d in G.edges(data=True))
+    assert on_a_node or on_an_edge
+
+
+def test_two_manifests_that_depend_on_react_each_keep_their_declaring_line(tmp_path):
+    a = _PKG % "dependencies"                      # react is on line 6
+    b = '{\n  "name": "b",\n  "dependencies": {\n    "left-pad": "1",\n    "react": "^18.0.0"\n  }\n}\n'  # line 5
+    G = _built(tmp_path, {"a/package.json": a, "a/src/index.tsx": _TSX, "b/package.json": b, "b/src/index.tsx": _TSX + "// b\n"})
+    for manifest, line in (("a/package.json", "L6"), ("b/package.json", "L5")):
+        entries = set(_entries(G, "react", manifest))
+        on_a_node = any(G.nodes[n].get("source_location") == line for n in entries)
+        on_an_edge = any(d.get("source_location") == line and str(d.get("source_file", "")).endswith(manifest)
+                         and (u in entries or v in entries) for u, v, d in G.edges(data=True))
+        assert on_a_node or on_an_edge, f"{manifest} lost its declaring line"
+
+
+def test_keys_that_are_not_dependencies_are_unchanged(tmp_path):
+    path = tmp_path / "package.json"
+    path.write_text('{\n  "name": "demo",\n  "version": "1.0.0",\n  "scripts": {"build": "vite build"}\n}\n')
+    result = extract_json(path)
+    assert sorted(n["label"] for n in result["nodes"]) == ["build", "name", "package.json", "scripts", "version"]
+    assert {e["relation"] for e in result["edges"]} == {"contains"}
+    assert len(result["edges"]) == 4
+
+
+def test_a_cache_entry_from_before_the_dependency_link_is_not_served(tmp_path, monkeypatch):
+    import graphify.cache as cache_mod
+    from graphify.cache import save_cached
+
+    path = tmp_path / "package.json"
+    path.write_text(_PKG % "dependencies", encoding="utf-8")
+    current = cache_mod._AST_CACHE_SCHEMA
+    monkeypatch.setattr(cache_mod, "_AST_CACHE_SCHEMA", 20)  # the schema before this fix (v8, 0.9.93)
+    stale = {"nodes": [{"id": "stale_sentinel", "label": "STALE", "file_type": "code",
+                        "source_file": str(path), "source_location": "L1"}], "edges": []}
+    save_cached(path, stale, tmp_path, cache_root=tmp_path)
+    monkeypatch.setattr(cache_mod, "_AST_CACHE_SCHEMA", current)
+    result = extract([path], cache_root=tmp_path, parallel=False)
+    assert "stale_sentinel" not in {n["id"] for n in result["nodes"]}
+
+
+def test_a_dependency_has_a_single_node_labelled_with_its_bare_name(tmp_path):
+    G = _built(tmp_path, {"package.json": _PKG % "dependencies", "src/main.tsx": _TSX})
+    assert len([n for n, d in G.nodes(data=True) if d.get("label") == "react"]) == 1
+
+
+# Known gap, not part of #4569: with two package.json files the manifests' ref nodes are
+# file-qualified (a_package_json_ref_react) while the code imports an external stub
+# `ref_react`, so no fix to the key/ref split can connect them. strict=True flags the day
+# that is fixed, so this xfail can be turned into a plain test.
+@pytest.mark.xfail(strict=True, reason="two-manifest corpora qualify the manifests' ref ids; the code imports a separate `ref_react` stub")
+def test_in_a_two_manifest_corpus_the_code_reaches_its_own_manifest_entry(tmp_path):
+    a = _PKG % "dependencies"
+    G = _built(tmp_path, {"a/package.json": a, "a/src/index.tsx": _TSX, "b/package.json": a, "b/src/index.tsx": _TSX + "// b\n"})
+    index = _node(G, "a/src/index.tsx", "a/src/index.tsx")
+    entries = _entries(G, "react", "a/package.json")
+    assert entries
+    for entry in entries:
+        hops = _hops(G, entry, index)
+        assert hops is not None and hops <= 3, f"{entry} is {hops} hops from a/src/index.tsx"
+
+
+def test_no_edge_of_any_relation_joins_two_nodes_with_the_same_label(tmp_path):
+    """#1764's concern was a view that reads `react -> react`; H3 only covers imports."""
+    G = _built(tmp_path, {"package.json": _PKG % "dependencies", "src/main.tsx": _TSX})
+    same = [(G.nodes[u]["label"], d.get("relation"), G.nodes[v]["label"]) for u, v, d in G.edges(data=True)
+            if G.nodes[u].get("label") == G.nodes[v].get("label")]
+    assert same == []
+
+
+def test_the_package_name_resolves_to_a_single_node_for_explain_and_affected(tmp_path):
+    from graphify.affected import resolve_seed
+    from graphify.serve import _resolve_single_node
+
+    G = _built(tmp_path, {"package.json": _PKG % "dependencies", "src/main.tsx": _TSX})
+    nid, refusal = _resolve_single_node(G, "react")   # what `graphify explain react` calls
+    assert nid is not None, refusal
+    assert resolve_seed(G, "react") is not None       # what `graphify affected react` calls
+
+
+def test_a_dev_dependency_nothing_imports_is_not_reported_isolated(tmp_path):
+    from graphify.analyze import god_nodes, surprising_connections
+    from graphify.cluster import cluster, score_all
+    from graphify.report import generate
+
+    pkg = '{\n  "name": "demo",\n  "devDependencies": {\n    "@types/react": "^19.0.0"\n  }\n}\n'
+    G = _built(tmp_path, {"package.json": pkg, "src/main.tsx": _TSX})
+    communities = cluster(G)
+    text = generate(G, communities, score_all(G, communities), {c: f"c{c}" for c in communities},
+                    god_nodes(G), surprising_connections(G, communities),
+                    {"total_files": 2, "total_words": 0, "files": {}}, {"input": 0, "output": 0}, str(tmp_path))
+    isolated = [ln for ln in text.splitlines() if "isolated node(s)" in ln]
+    assert not any("@types/react" in ln for ln in isolated), isolated
+
+
+# ── #4569: the manifest entry's label carries its version range ──
+
+def _dep_entry(tmp_path, value):
+    path = tmp_path / "package.json"
+    path.write_text(json.dumps({"name": "demo", "dependencies": {"react": value}}, indent=2) + "\n", encoding="utf-8")
+    result = extract_json(path)
+    entry = next(n for n in result["nodes"] if n["id"].endswith("_dependencies_react"))
+    return entry["label"], result
+
+
+@pytest.mark.parametrize("value,label", [
+    ("^19.0.0", "react@^19.0.0"), ("workspace:*", "react@workspace:*"), ("file:../x", "react@file:../x"),
+    ("npm:other@1.0.0", "react@npm:other@1.0.0"), ("github:user/repo#abc123", "react@github:user/repo#abc123"),
+    ("https://example.com/pkg.tgz", "react@https://example.com/pkg.tgz"),
+    ("^1.0.0   ||   ^2.0.0", "react@^1.0.0 || ^2.0.0"),
+    ("https://example.com/" + "a" * 180, "react@https://example.com/" + "a" * 17 + "..."),
+], ids=["caret", "workspace", "file", "alias", "git", "url", "spaced", "long"])
+def test_the_manifest_entry_label_carries_a_one_line_capped_version(tmp_path, value, label):
+    assert _dep_entry(tmp_path, value)[0] == label
+
+
+def test_the_ref_node_keeps_the_bare_name_whatever_the_range(tmp_path):
+    for value in ("^19.0.0", "workspace:*", "https://example.com/" + "a" * 180):
+        _, result = _dep_entry(tmp_path, value)
+        ref = [n for n in result["nodes"] if n["file_type"] == "concept"]
+        assert [(n["id"], n["label"]) for n in ref] == [("ref_react", "react")]
+
+
+@pytest.mark.parametrize("value", ["", "   "], ids=["empty", "blank"])
+def test_an_empty_or_blank_version_keeps_the_bare_name_and_makes_no_ref_or_link(tmp_path, value):
+    label, result = _dep_entry(tmp_path, value)
+    assert label == "react"
+    assert [n for n in result["nodes"] if n["file_type"] == "concept"] == []
+    assert {e["relation"] for e in result["edges"]} == {"contains"}
+
+
+def test_dependency_values_that_are_not_strings_are_extracted_as_before(tmp_path):
+    path = tmp_path / "package.json"
+    path.write_text(json.dumps({
+        "name": "demo",
+        "dependencies": {"num": 1, "obj": {"version": "1.0.0", "nested": "x"}, "arr": ["a", "b"],
+                         "nul": None, "flag": True, "empty": ""},
+        "devDependencies": {"float": 1.5}}, indent=2) + "\n", encoding="utf-8")
+    result = extract_json(path)
+    assert sorted(n["label"] for n in result["nodes"]) == sorted([
+        "package.json", "name", "dependencies", "num", "obj", "version", "nested", "arr", "nul", "flag",
+        "empty", "devDependencies", "float"])
+    assert {e["relation"] for e in result["edges"]} == {"contains"}
+    assert not [n for n in result["nodes"] if n["file_type"] == "concept"]
+
+
+def test_a_key_shared_by_two_sibling_blocks_is_labelled_with_the_range_on_its_own_line(tmp_path):
+    """Two blocks that each hold `dependencies.semver` mint one key node (its id carries only the
+    immediate parent). Its label and its line must describe the same entry."""
+    text = ('{\n  "name": "demo",\n  "a": {\n    "dependencies": {\n      "semver": "^7.5.0"\n    }\n  },\n'
+            '  "b": {\n    "dependencies": {\n      "semver": "^6.0.0"\n    }\n  }\n}\n')
+    path = tmp_path / "package.json"
+    path.write_text(text, encoding="utf-8")
+    shared = [n for n in extract_json(path)["nodes"] if n["id"].endswith("_dependencies_semver")]
+    assert len(shared) == 1
+    label, line = shared[0]["label"], int(shared[0]["source_location"][1:])
+    assert label.startswith("semver@"), label
+    assert label.split("@", 1)[1] in text.splitlines()[line - 1], (label, line)
