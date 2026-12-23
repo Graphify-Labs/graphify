@@ -15175,12 +15175,22 @@ def extract(
     if py_paths:
         py_results = [r for r, p in zip(per_file, paths) if effective_suffix(p) == ".py"]
         try:
+            resolution_nodes = _with_resolution_context(
+                all_nodes, resolution_context_nodes
+            )
             cross_file_edges = _resolve_cross_file_imports(
-                py_results, py_paths,
-                _with_resolution_context(all_nodes, resolution_context_nodes),
+                py_results,
+                py_paths,
+                resolution_nodes,
                 all_edges,
                 ambiguous_python_modules=ambiguous_python_modules,
             )
+
+            if resolution_nodes is not all_nodes:
+                retained_node_ids = {id(node) for node in resolution_nodes}
+                all_nodes[:] = [
+                    node for node in all_nodes if id(node) in retained_node_ids
+                ]
             all_edges.extend(cross_file_edges)
         except Exception as exc:
             import logging

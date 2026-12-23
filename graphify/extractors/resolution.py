@@ -4747,6 +4747,9 @@ def _resolve_cross_file_imports(
         if not src:
             continue
         src_path = Path(src)
+        if effective_suffix(src_path) != ".py":
+            continue
+
         fq_stem = _file_stem(src_path)
         label = node.get("label", "")
         nid = node.get("id", "")

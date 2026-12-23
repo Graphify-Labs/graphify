@@ -7446,3 +7446,38 @@ def test_python_incremental_extraction_preserves_cross_file_inferred_uses(tmp_pa
     assert "incremental scan" in incremental_stdout
     assert "AST extraction on 1 code files" in incremental_stdout
     assert ("use_run", "cls_cls") in incremental_uses
+
+
+def test_python_cross_file_resolution_ignores_typescript_nodes(tmp_path):
+    """Python import resolution must not target definitions in TypeScript files."""
+    models = tmp_path / "models.ts"
+    use = tmp_path / "use.py"
+
+    models.write_text(
+        "export class User {\n}\n",
+        encoding="utf-8",
+    )
+    use.write_text(
+        "from models import User\n\ndef run():\n    return User()\n",
+        encoding="utf-8",
+    )
+
+    result = extract(
+        [models, use],
+        root=tmp_path,
+        cache_root=tmp_path,
+    )
+
+    node_by_id = {node["id"]: node for node in result["nodes"]}
+
+    inferred_uses = [
+        edge
+        for edge in result["edges"]
+        if edge.get("relation") == "uses"
+        and edge.get("confidence") == "INFERRED"
+    ]
+
+    assert not any(
+        node_by_id.get(edge["target"], {}).get("source_file", "").endswith(".ts")
+        for edge in inferred_uses
+    )
