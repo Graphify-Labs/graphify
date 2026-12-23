@@ -336,6 +336,62 @@ def _fold_also_seen(winner: dict, loser: dict) -> None:
     else:
         winner.pop("also_seen", None)
 
+
+def _other_relation_entries(d: dict) -> list[dict]:
+    """The well-formed ``other_relations`` entries of an edge: a relation plus its provenance."""
+    raw = d.get("other_relations")
+    if not isinstance(raw, list):
+        return []
+    out: list[dict] = []
+    for entry in raw:
+        if not isinstance(entry, dict):
+            continue
+        rel = entry.get("relation")
+        if isinstance(rel, str) and rel:
+            out.append({"relation": rel, **_evidence(entry)})
+    return out
+
+
+def _fold_other_relations(winner: dict, loser: dict | None = None) -> None:
+    """Record ``loser``'s sites on ``winner`` when a different relation replaces it (#6281).
+
+    A simple graph keeps one edge per pair, so when two specific relations meet
+    on one pair only one survives. ``also_seen`` holds the surviving relation's
+    own sites and must not mix in another relation's (#5490), so the replaced
+    relation's sites, its own and its ``also_seen``, go to ``other_relations``,
+    each tagged with that relation. Entries already carried by either edge are
+    kept. An entry that names the winner's own relation is same-relation
+    evidence and is folded into ``also_seen`` instead. With no ``loser`` this
+    only sanitizes and dedupes, so re-feeding graph.json is idempotent.
+    """
+    win_rel = winner.get("relation")
+    pending = _other_relation_entries(winner)
+    if loser is not None:
+        pending += _other_relation_entries(loser)
+        loser_rel = loser.get("relation")
+        if isinstance(loser_rel, str) and loser_rel and loser_rel != win_rel:
+            pending += [{"relation": loser_rel, **_evidence(ev)} for ev in edge_evidence(loser)]
+    kept: list[dict] = []
+    seen: set[tuple] = set()
+    with_sites: set[str] = set()
+    for entry in pending:
+        if entry["relation"] == win_rel:
+            _fold_also_seen(winner, entry)
+            continue
+        key = tuple(sorted(entry.items()))
+        if key in seen:
+            continue
+        seen.add(key)
+        kept.append(entry)
+        if len(entry) > 1:
+            with_sites.add(entry["relation"])
+    # A bare {"relation": r} says only that r was seen; drop it once r has a site.
+    kept = [e for e in kept if len(e) > 1 or e["relation"] not in with_sites]
+    if kept:
+        winner["other_relations"] = sorted(kept, key=lambda e: (e["relation"], _evidence_sort_key(e)))
+    else:
+        winner.pop("other_relations", None)
+
 # Import-family relations whose target may legitimately be a module OUTSIDE the
 # graph (stdlib, a third-party dependency, another repo). Historically the edge
 # to such a target was dropped, which left the in-memory graph clean but let the
@@ -2378,6 +2434,12 @@ def build_from_json(extraction: dict, *, directed: bool = False, root: str | Pat
                 if evidence.get("source_file"):
                     evidence["source_file"] = _norm_source_file(evidence["source_file"], _root)
             _fold_also_seen(attrs, {})
+        if "other_relations" in attrs:
+            _fold_other_relations(attrs)
+            for entry in attrs.get("other_relations", []):
+                if entry.get("source_file"):
+                    entry["source_file"] = _norm_source_file(entry["source_file"], _root)
+            _fold_other_relations(attrs)
         # Relation aliases are folded before validation, but a still-missing
         # relation has no trustworthy default. Other historically tolerated edge
         # gaps have repair/default paths elsewhere in this builder; relation does
@@ -2547,6 +2609,7 @@ def build_from_json(extraction: dict, *, directed: bool = False, root: str | Pat
                 incoming_rank = _CONFIDENCE_RANK.get(incoming_conf, 0)
                 if existing_rank > incoming_rank:
                     _fold_also_seen(existing_attrs, attrs)
+                    _fold_other_relations(existing_attrs, attrs)
                     continue
                 if existing_rank == incoming_rank:
                     # An AST edge keeps its pair against a semantic copy of the same
@@ -2560,10 +2623,12 @@ def build_from_json(extraction: dict, *, directed: bool = False, root: str | Pat
                     if existing_ast != incoming_ast:
                         if existing_ast:
                             _fold_also_seen(existing_attrs, attrs)
+                            _fold_other_relations(existing_attrs, attrs)
                             continue
                         # The incoming AST edge replaces the semantic copy below.
                     elif existing_attrs.get("source_location") and not attrs.get("source_location"):
                         _fold_also_seen(existing_attrs, attrs)
+                        _fold_other_relations(existing_attrs, attrs)
                         continue
                     else:
                         existing_score = existing_attrs.get("confidence_score")
@@ -2574,13 +2639,31 @@ def build_from_json(extraction: dict, *, directed: bool = False, root: str | Pat
                             and existing_score > incoming_score
                         ):
                             _fold_also_seen(existing_attrs, attrs)
+                            _fold_other_relations(existing_attrs, attrs)
                             continue
                 _fold_also_seen(attrs, existing_attrs)
+                _fold_other_relations(attrs, existing_attrs)
+            elif (
+                existing_rel is not None
+                and existing_rel not in _GENERIC_RELATIONS
+                and attrs.get("relation") not in _GENERIC_RELATIONS
+                and (G.is_directed() or (
+                    existing_attrs.get("_src") == attrs.get("_src")
+                    and existing_attrs.get("_tgt") == attrs.get("_tgt")
+                ))
+            ):
+                # Two specific relations along one direction: which survives is
+                # deliberately unranked (test_relation_collapse_precedence), but
+                # the replaced one's sites are kept under its own name, so its
+                # calls are not lost with it (#6281). An opposite-direction
+                # loser is not recorded: on an undirected pair its entry would
+                # read as running the winner's way.
+                _fold_other_relations(attrs, existing_attrs)
             # add_edge merges into the stored dict: a field only the loser
             # carried (its score, its line, its also_seen) would otherwise stay
             # on the winner. That holds when a different relation replaces the
             # stored edge too: its also_seen records another relation's sites.
-            for _key in (*_EVIDENCE_KEYS, "also_seen"):
+            for _key in (*_EVIDENCE_KEYS, "also_seen", "other_relations"):
                 if _key not in attrs:
                     existing_attrs.pop(_key, None)
         G.add_edge(src, tgt, **attrs)
