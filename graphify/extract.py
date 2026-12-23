@@ -164,6 +164,7 @@ from graphify.extractors.resolution import (  # noqa: E402,F401
     _load_workspace_packages,
     _match_tsconfig_alias,
     _merge_decl_def_classes,
+    _merge_objc_method_decl_defs,
     _merge_cpp_forward_classes,
     _merge_cpp_member_declarations,
     _cpp_reconciliation_paths,
@@ -10034,7 +10035,7 @@ def _resolve_objc_member_calls(
                 and _is_type_like_definition(n) and not _is_protocol_declaration(n)):
             type_def_nids.setdefault(_key(n.get("label", "")), []).append(n["id"])
 
-    method_index: dict[tuple[str, str], str] = {}
+    method_index: dict[tuple[str, str, str], str] = {}
     enclosing_type: dict[str, str] = {}
     for e in all_edges:
         if e.get("relation") != "method":
@@ -10043,9 +10044,20 @@ def _resolve_objc_member_calls(
         enclosing_type.setdefault(tgt, src)
         tnode = node_by_id.get(tgt)
         if tnode is not None:
-            # Strip the method sigil only. Case and underscores are significant
-            # when a header and implementation declare similar selectors.
-            method_index[(src, str(tnode.get("label", "")).lstrip("+-"))] = tgt
+            # Key by method kind (+ class / - instance) and full selector (#6233):
+            # +refresh and -refresh are distinct methods, and compound selectors
+            # that concatenate alike differ by their colon-separated spelling.
+            label = str(tnode.get("label", ""))
+            meta = tnode.get("metadata") if isinstance(tnode.get("metadata"), dict) else {}
+            kind = meta.get("objc_method_kind") or (label[:1] if label[:1] in "+-" else "-")
+            # Legacy fallback: strip the method sigil only. Case and underscores
+            # are significant when a header and implementation declare similar
+            # selectors.
+            legacy = label.lstrip("+-")
+            method_index[(src, kind, legacy)] = tgt
+            selector = meta.get("objc_selector")
+            if isinstance(selector, str) and selector:
+                method_index[(src, kind, selector)] = tgt
 
     all_raw_calls: list[dict] = []
     for result in per_file:
@@ -10096,21 +10108,36 @@ def _resolve_objc_member_calls(
             return True
         return Path(str(n.get("source_file", ""))).suffix.lower() in (".m", ".mm")
 
-    def _resolve_member_target(type_defs: list[str], callee: str):
+    def _resolve_member_target(type_defs: list[str], callee: str, kind: str, selector: str):
         """Target node + relation for a selector sent to ``type_defs`` (or (None, None)).
 
         One candidate: the selector's method, else the class node (``references``).
         Several candidates with the same class name are a class split across
         directories or categories that ``_merge_decl_def_classes`` left unmerged
         (its fold is dir-local, #1556). Union their members and bind the selector
-        only when exactly ONE candidate DEFINES it — two unrelated same-named
+        only when exactly ONE candidate DEFINES it - two unrelated same-named
         classes that both define it stay ambiguous, so the god-node guard holds.
+        Kind and selector are matched so a class method send never binds to an
+        instance method sharing its selector (#6233).
         """
+        def _lookup(owner: str) -> str | None:
+            hit = (method_index.get((owner, kind, selector))
+                   or method_index.get((owner, kind, callee)))
+            if hit is not None:
+                return hit
+            # Preserve the historical single-kind resolution: a class with only
+            # one method kind still answers a send whose written receiver kind
+            # differs, as it did before kind was indexed (e.g. an older category
+            # declaring only `-useIt` while a caller writes `[Base useIt]`).
+            other = "+" if kind == "-" else "-"
+            return (method_index.get((owner, other, selector))
+                    or method_index.get((owner, other, callee)))
+
         if len(type_defs) == 1:
-            mnid = method_index.get((type_defs[0], callee))
+            mnid = _lookup(type_defs[0])
             return (mnid, "calls") if mnid else (type_defs[0], "references")
         defs = {m for t in type_defs
-                if (m := method_index.get((t, callee))) is not None
+                if (m := _lookup(t)) is not None
                 and _defines_selector(node_by_id.get(m))}
         if len(defs) == 1:
             return (next(iter(defs)), "calls")
@@ -10127,6 +10154,11 @@ def _resolve_objc_member_calls(
         src_file = rc.get("source_file", "")
         if rc.get("lang") != "objc":
             continue
+        rc_kind = rc.get("objc_method_kind")
+        kind = rc_kind if rc_kind in ("+", "-") else None
+        selector = rc.get("objc_selector")
+        if not isinstance(selector, str) or not selector:
+            selector = callee
         if rc.get("receiver_kind") == "self_field":
             # `[self.bar doIt]`: the extractor stamped the BARE field name; type it
             # via the caller's own class's @property/ivar table. Checked before the
@@ -10140,18 +10172,25 @@ def _resolve_objc_member_calls(
                 _park_absent(caller, callee, type_name, rc)
                 continue
             type_qualified = False
+            if kind is None:
+                kind = "-"
         elif receiver in ("self", "super"):
             enc = enclosing_type.get(caller)
             if not enc:
                 continue
             type_defs = [enc]
             type_qualified = True
+            if kind is None:
+                caller_label = str((node_by_id.get(caller) or {}).get("label", ""))
+                kind = caller_label[:1] if caller_label[:1] in "+-" else "-"
         elif receiver[:1].isupper() and not rc.get("objc_local_type"):
             type_defs = type_def_nids.get(_key(receiver), [])
             if not type_defs:
                 _park_absent(caller, callee, receiver, rc)
                 continue
             type_qualified = True
+            if kind is None:
+                kind = "+"
         else:
             # Locals shadow fields: the file's `Foo *f` local table first, then the
             # enclosing class's @property/ivar table (covers `[_ivarBar doIt]`).
@@ -10166,7 +10205,9 @@ def _resolve_objc_member_calls(
                 _park_absent(caller, callee, type_name, rc)
                 continue
             type_qualified = False
-        target, relation = _resolve_member_target(type_defs, callee)
+            if kind is None:
+                kind = "-"
+        target, relation = _resolve_member_target(type_defs, callee, kind, selector)
         if target is None:
             continue
         if target == caller or (caller, target) in existing_pairs:
@@ -14505,6 +14546,10 @@ def extract(
     # them (foo_h vs foo_cpp), so the collapse must happen first. Collapsing here
     # also means disambiguation sees one source_file per id and won't split them.
     _merge_decl_def_classes(all_nodes, all_edges)
+    # ObjC methods whose header declaration and impl definition minted different
+    # colliding ids (e.g. the header only declares +refresh while the impl has
+    # both +refresh and -refresh): fold by owner + kind + full selector (#6233).
+    _merge_objc_method_decl_defs(all_nodes, all_edges, per_file)
 
     # Same fold for a Go package's type, which every file declaring a method on it mints
     # again under one id; also before disambiguation, which would otherwise split them.

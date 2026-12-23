@@ -5,12 +5,12 @@ from graphify.extractors.base import _file_stem, _make_id, _read_source_bytes, _
 from graphify.extractors.engine import (
     _cpp_declarator_name,
     _semantic_reference_edge,
-    _underscore_salted_nid,
 )
 from graphify.extractors.resolution import _resolve_c_include_path
 from graphify.security import sanitize_metadata
 from pathlib import Path
 from typing import Any
+import hashlib
 import re
 
 # A category stem splits only when both halves look like plain ObjC identifiers, so
@@ -145,6 +145,7 @@ def extract_objc(path: Path) -> dict:
     seen_ids: set[str] = set()
     method_bodies: list[tuple[str, Any, str]] = []
     selectors: dict[tuple[str, str, tuple[str, ...], int], str] = {}
+    method_meta: dict[str, tuple[str, str, tuple[str, ...], int]] = {}
     # #1556: unresolved message sends saved for the cross-file ObjC resolver, plus a
     # per-file `var -> ClassName` table from `Foo *f = ...;` local declarations.
     raw_calls: list[dict] = []
@@ -156,11 +157,14 @@ def extract_objc(path: Path) -> dict:
     # same (class, field) tombstones the entry (None) — drop, don't guess.
     objc_field_types: dict[str, dict[str, str | None]] = {}
 
-    def add_node(nid: str, label: str, line: int, markers: tuple[str, ...] = ()) -> None:
+    def add_node(nid: str, label: str, line: int, markers: tuple[str, ...] = (),
+                 metadata: dict | None = None) -> None:
         if nid not in seen_ids:
             seen_ids.add(nid)
             node = {"id": nid, "label": label, "file_type": "code",
                     "source_file": str_path, "source_location": f"L{line}"}
+            if metadata:
+                node["metadata"] = sanitize_metadata(metadata)
             for marker in markers:
                 node[marker] = True
             nodes.append(node)
@@ -479,21 +483,36 @@ def extract_objc(path: Path) -> dict:
 
     macro_enums = _macro_enum_members()
 
-    # make_id casefolds and strips leading/trailing underscores, and a method's id
-    # was minted as plain _make_id(container, name) with no collision check, unlike
-    # every other object-oriented extractor (#3302, #4415, #5058, #5151, #5380). Two
-    # methods of one @interface/@implementation/@protocol differing only by a leading
-    # underscore or by case, such as -setup and -_setup (a common ObjC convention for
-    # a public method and its private helper), minted one node id; the second
-    # declaration overwrote the first, and its own calls were credited to the
-    # survivor instead.
-    #
-    # Pre scan every container's direct method/selector names, grouped by the id
-    # each name would fold to (one level down from the container, the same shape
-    # _make_id(stem, name) groups file level declarations by elsewhere), so a
-    # collision within one container's method set is told apart from an unrelated
-    # collision in a different container that happens to share a selector name.
-    method_name_groups: dict[str, set[str]] = {}
+    # make_id casefolds and strips leading/trailing underscores, and a method's
+    # identity is more than its concatenated selector text. Three collisions used
+    # to mint one node id and drop the second method (#3302, #4415, #5058, #5151,
+    # #5380):
+    #   * `-setup` / `-_setup` and case-only twins (raw name folds);
+    #   * `+refresh` / `-refresh` (same selector, different method kind);
+    #   * `-moveLayout:intoGroupType:` / `-moveLayoutintoGroupType:` (same
+    #     concatenation, different selector-part boundaries).
+    # A non-colliding method keeps its plain id. A colliding group uses the
+    # public-name rule for underscore/case twins (a unique public name keeps the
+    # plain id, others get the existing name salt), and an identity-keyed salt
+    # when distinct method identities share one raw name, so the outcome never
+    # depends on declaration order (#6233). Header declarations and sibling
+    # implementations that land on different ids are folded later by
+    # `_merge_objc_method_decl_defs` using the persisted kind/selector metadata.
+    def _method_parts(node) -> tuple[str, tuple[str, ...], int]:
+        prefix = "-"
+        for child in node.children:
+            if child.type in ("+", "-"):
+                prefix = child.type
+                break
+        parts = tuple(_read(c) for c in node.children if c.type == "identifier")
+        arity = sum(c.type == "method_parameter" for c in node.children)
+        return prefix, parts, arity
+
+    def _selector_text(parts: tuple[str, ...], arity: int) -> str:
+        return ":".join(parts) + (":" if arity else "")
+
+    # plain id -> {identity: raw concatenated method_name}
+    method_groups: dict[str, dict[tuple[str, str, tuple[str, ...], int], str]] = {}
 
     def _scan_method_groups(node, container_nid: str | None = None) -> None:
         t = node.type
@@ -520,16 +539,40 @@ def extract_objc(path: Path) -> dict:
                 container_nid = _make_id(stem, name)
         elif t in ("method_declaration", "method_definition"):
             if container_nid is not None:
-                parts = [_read(c) for c in node.children if c.type == "identifier"]
-                method_name = "".join(parts) if parts else None
+                prefix, parts, arity = _method_parts(node)
+                method_name = "".join(parts)
                 if method_name:
-                    key = _make_id(container_nid, method_name)
-                    method_name_groups.setdefault(key, set()).add(method_name)
+                    plain = _make_id(container_nid, method_name)
+                    method_groups.setdefault(plain, {})[
+                        (container_nid, prefix, parts, arity)
+                    ] = method_name
             return
         for child in node.children:
             _scan_method_groups(child, container_nid)
 
     _scan_method_groups(root)
+    method_id_plan: dict[tuple[str, str, tuple[str, ...], int], str] = {}
+    for plain, entries in method_groups.items():
+        name_counts: dict[str, int] = {}
+        for name in entries.values():
+            name_counts[name] = name_counts.get(name, 0) + 1
+        public = [
+            identity for identity, name in entries.items()
+            if not name.startswith("_") and name_counts[name] == 1
+        ]
+        for identity, name in entries.items():
+            _container, prefix, parts, arity = identity
+            if len(entries) == 1 or (len(public) == 1 and identity == public[0]):
+                method_nid = plain
+            elif name_counts[name] == 1:
+                # Preserve the existing underscore/case-twin salt (#5390).
+                salt = hashlib.sha1(name.encode("utf-8"), usedforsecurity=False).hexdigest()[:6]
+                method_nid = _make_id(plain, salt)
+            else:
+                identity_key = f"{prefix}\x1f{_selector_text(parts, arity)}"
+                salt = hashlib.sha1(identity_key.encode("utf-8"), usedforsecurity=False).hexdigest()[:6]
+                method_nid = _make_id(plain, salt)
+            method_id_plan[identity] = method_nid
 
     def walk(node, parent_nid: str | None = None) -> None:
         t = node.type
@@ -710,23 +753,21 @@ def extract_objc(path: Path) -> dict:
             # several for a compound one (-tableView:numberOfRowsInSection: ->
             # "tableViewnumberOfRowsInSection"); method_parameter holds the arg
             # types/names, not selector keywords, so it is correctly skipped.
-            prefix = "-"
-            for child in node.children:
-                if child.type in ("+", "-"):
-                    prefix = child.type
-                    break
-            parts = [_read(c) for c in node.children if c.type == "identifier"]
+            prefix, parts, arity = _method_parts(node)
             method_name = "".join(parts) if parts else None
             if method_name:
-                method_nid = _underscore_salted_nid(
-                    _make_id(container, method_name), method_name, method_name_groups,
+                identity = (container, prefix, parts, arity)
+                selector = _selector_text(parts, arity)
+                method_nid = method_id_plan.get(identity, _make_id(container, method_name))
+                add_node(
+                    method_nid, f"{prefix}{method_name}", line, _CALLABLE,
+                    metadata={"objc_method_kind": prefix, "objc_selector": selector},
                 )
-                add_node(method_nid, f"{prefix}{method_name}", line, _CALLABLE)
-                arity = sum(c.type == "method_parameter" for c in node.children)
-                selectors[container, prefix, tuple(parts), arity] = method_nid
+                selectors[container, prefix, parts, arity] = method_nid
                 add_edge(container, method_nid, "method", line)
                 if t == "method_definition":
                     method_bodies.append((method_nid, node, container))
+                    method_meta[method_nid] = (container, prefix, parts, arity)
             return
 
         if t == "type_definition":
@@ -842,6 +883,10 @@ def extract_objc(path: Path) -> dict:
                             owner = local_classes.get(local_type)
                         elif name in local_classes:
                             owner, kind = local_classes[name], "+"
+                        elif name[:1].isupper():
+                            # Unknown capitalized receiver is a class message send
+                            # (resolved cross-file), not an instance send (#6233).
+                            kind = "+"
                     elif recv is not None and recv.type == "message_expression":
                         inner = recv.child_by_field_name("receiver")
                         selector = recv.child_by_field_name("method")
@@ -849,6 +894,7 @@ def extract_objc(path: Path) -> dict:
                                 and selector is not None and _read(selector) == "alloc"):
                             owner = local_classes.get(_read(inner))
                     arity = sum(c.type == ":" for c in n.children)
+                    selector = ":".join(sel_parts) + (":" if arity else "")
                     local_name = (owner, method_name) in local_names
                     candidate = None
                     visited: set[str] = set()
@@ -874,6 +920,8 @@ def extract_objc(path: Path) -> dict:
                             "source_file": str_path,
                             "source_location": f"L{n.start_point[0] + 1}",
                             "receiver": name,
+                            "objc_method_kind": kind,
+                            "objc_selector": selector,
                             "lang": "objc",
                         })
                         if local_type:
@@ -898,6 +946,8 @@ def extract_objc(path: Path) -> dict:
                                 "source_location": f"L{n.start_point[0] + 1}",
                                 "receiver": _read(kids[2]),
                                 "receiver_kind": "self_field",
+                                "objc_method_kind": kind,
+                                "objc_selector": selector,
                                 "lang": "objc",
                             })
             elif n.type == "field_expression":
@@ -910,8 +960,13 @@ def extract_objc(path: Path) -> dict:
                 for child in n.children:
                     if child.type == "field_identifier":
                         field_name = _read(child)
-                        target = _make_id(container_nid, field_name)
-                        if target in sibling_nids and target != caller_nid:
+                        target = None
+                        for kind in (caller_kind, "+" if caller_kind == "-" else "-"):
+                            cand = selectors.get((container_nid, kind, (field_name,), 0))
+                            if cand in sibling_nids:
+                                target = cand
+                                break
+                        if target and target != caller_nid:
                             pair = (caller_nid, target)
                             if pair not in seen_calls:
                                 seen_calls.add(pair)
@@ -925,12 +980,14 @@ def extract_objc(path: Path) -> dict:
                 # only when exactly one method matches, to avoid ambiguous fan-out.
                 # Exact match (not a suffix) keeps -doThing distinct from
                 # -reallyDoThing (#1475).
-                sel_parts = [_read(c) for c in n.children if c.type == "identifier"]
-                sel_name = "".join(sel_parts)
-                if sel_name:
+                sel_parts = tuple(_read(c) for c in n.children if c.type == "identifier")
+                sel_arity = sum(c.type == ":" for c in n.children)
+                if sel_parts:
                     matches = sorted({
-                        m for m, _, cont in method_bodies
-                        if m == _make_id(cont, sel_name) and m != caller_nid
+                        m for m, meta in method_meta.items()
+                        if m != caller_nid
+                        and meta[2] == sel_parts
+                        and meta[3] == sel_arity
                     })
                     if len(matches) == 1:
                         pair = (caller_nid, matches[0])
