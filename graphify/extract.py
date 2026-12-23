@@ -13618,7 +13618,7 @@ def _objc_marker_scan(
                         pass
                     else:
                         j = end
-                        while j < len(buf) and buf[j] in (0x20, 0x09):
+                        while j < len(buf) and buf[j] in (0x20, 0x09, 0x0A, 0x0D):
                             j += 1
                         if j >= len(buf):
                             if not final:

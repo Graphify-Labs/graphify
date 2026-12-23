@@ -533,6 +533,22 @@ def test_m_function_handles_named_like_objc_directives_stay_matlab(tmp_path):
     assert _get_extractor(path) is extract_objc
 
 
+def test_objc_directives_split_across_lines_are_objc(tmp_path):
+    # `@interface\nFoo` is a declaration split across lines, not a MATLAB
+    # handle: the identifier follower may sit after line breaks.
+    from graphify.extract import _get_extractor, extract_matlab, extract_objc
+
+    for name, source in (
+        ("a.m", "@interface\nFoo\n@end\n@implementation\nFoo\n@end\n"),
+        ("b.m", "@interface\r\nFoo\r\n@end\r\n"),
+        ("c.m", "@implementation\n\nFoo\n@end\n"),
+    ):
+        path = tmp_path / name
+        path.write_text(source)
+        assert _get_extractor(path) is extract_objc, name
+        assert _get_extractor(path) is not extract_matlab, name
+
+
 def test_large_m_late_function_handle_stays_matlab(tmp_path):
     from graphify.extract import _SNIFF_BYTES, _get_extractor, extract_matlab
 
