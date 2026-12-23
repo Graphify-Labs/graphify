@@ -2540,6 +2540,12 @@ def build_from_json(extraction: dict, *, directed: bool = False, root: str | Pat
                 and existing_rel not in _GENERIC_RELATIONS
             ):
                 continue
+            # Likewise a file that both imports a symbol and calls it from
+            # module-level code: `imports` sorts after `calls`, so the call was
+            # overwritten. The call implies the import; the import does not imply
+            # the call. (`indirect_call` already wins by sorting last.)
+            if attrs.get("relation") == "imports" and existing_rel == "calls":
+                continue
             if existing_rel == attrs.get("relation"):
                 existing_conf = existing_attrs.get("confidence")
                 incoming_conf = attrs.get("confidence")

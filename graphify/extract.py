@@ -15956,7 +15956,14 @@ def extract(
         # A C# `new X()` from a method that also names X in its signature
         # already has a `references` edge to X; only a call-like edge makes
         # this one redundant.
-        taken = call_like_pairs if rc.get("csharp_new") else existing_pairs
+        # A JS/TS call in a module-level anonymous closure has the file node as its
+        # caller (#3124), and the file node always has an `imports` edge to a
+        # symbol it imports. The import is not the call, so it must not pre-empt it.
+        js_file_call = (
+            caller == caller_file_nid
+            and effective_suffix(str(rc.get("source_file", ""))) in _JS_TS_CALL_SUFFIXES
+        )
+        taken = call_like_pairs if rc.get("csharp_new") or js_file_call else existing_pairs
         if tgt != caller and (caller, tgt) not in taken:
             existing_pairs.add((caller, tgt))
             call_like_pairs.add((caller, tgt))
