@@ -2,7 +2,9 @@
 from __future__ import annotations
 
 import importlib.util as _ilu
+import json
 import shutil
+import subprocess
 import sys
 from pathlib import Path
 
@@ -183,11 +185,12 @@ def test_godot_scene_links_scripts_scenes_and_signal_handlers(tmp_path):
     loads = {(e["context"], Path(e["target_file"]).name) for e in r["edges"]
              if e["relation"] == "imports_from"}
     assert loads == {("Script", "player.gd"), ("PackedScene", "bullet.tscn")}   # no texture
-    handlers = [e for e in r["edges"] if e["relation"] == "references"]
+    handlers = [rc for rc in r["raw_calls"] if rc["gd_kind"] == "scene_handler"]
     # the "." connection has no script on the root node, so it is dropped
     assert len(handlers) == 1
     assert handlers[0]["context"] == "signal pressed"
-    assert Path(handlers[0]["target_file"]).name == "player.gd"
+    assert Path(handlers[0]["resource"]).name == "player.gd"
+    assert handlers[0]["name"] == "_on_jumped"
 
 
 def test_godot_project_declares_autoloads_and_main_scene(tmp_path):
@@ -268,3 +271,266 @@ def test_gdscript_missing_grammar_reports_install_hint(tmp_path, monkeypatch, ca
     r = extract([script], cache_root=tmp_path)
     assert r["nodes"] == []
     assert 'pip install "graphifyy[gdscript]"' in capsys.readouterr().err
+
+
+def _write_files(root, **files):
+    for name, text in files.items():
+        path = root / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+
+
+@_needs_gdscript
+def test_path_extends_with_scene_twin(tmp_path):
+    _write_files(tmp_path, **{
+        "project.godot": "", "player.gd": "func run():\n\tpass\n", "player.tscn": "[gd_scene]\n",
+        "child.gd": 'extends "res://player.gd"\nfunc go():\n\trun()\n',
+    })
+    result = _extract(tmp_path)
+    assert _pairs(result, "inherits") == {("child.gd:child.gd", "player.gd:player.gd")}
+    assert _pairs(result, "calls") == {("child.gd:.go()", "player.gd:.run()")}
+
+
+@_needs_gdscript
+def test_inline_class_name_extends(tmp_path):
+    _write_files(tmp_path, **{"a.gd": "class_name A\n", "b.gd": "class_name B extends A\n"})
+    assert _pairs(_extract(tmp_path), "inherits") == {("b.gd:B", "a.gd:A")}
+
+
+@_needs_gdscript
+def test_constructor_body(tmp_path):
+    _write_files(tmp_path, **{"a.gd": "func _init():\n\tstart()\nfunc start():\n\tpass\n"})
+    assert _pairs(_extract(tmp_path), "calls") == {("a.gd:._init()", "a.gd:.start()")}
+
+
+def _update(cwd, arg, root, *options):
+    run = subprocess.run([sys.executable, "-m", "graphify", "update", str(arg), "--no-cluster", *options],
+                         cwd=cwd, check=True, capture_output=True, text=True)
+    graph = json.loads((root / "graphify-out/graph.json").read_text(encoding="utf-8"))
+    return {**graph, "edges": graph["links"]}, run.stdout
+
+
+@_needs_gdscript
+@pytest.mark.parametrize("invocation", ["absolute", "dot", "relative", "nested"])
+def test_update_scene_only_preserves_handler(tmp_path, invocation):
+    root = tmp_path / "repo" if invocation == "nested" else tmp_path / "game"
+    project = root / "client" if invocation == "nested" else root
+    shutil.copytree(FIXTURE, project)
+    scene = project / "scenes/main.tscn"
+    cwd, arg = {
+        "absolute": (tmp_path, root), "dot": (root, "."),
+        "relative": (tmp_path, "game"), "nested": (tmp_path, "repo"),
+    }[invocation]
+
+    handler = ("main.tscn:main.tscn", "player.gd:._on_jumped()")
+    first, _ = _update(cwd, arg, root)
+    assert handler in _pairs(first, "references")
+    with scene.open("a", encoding="utf-8") as stream:
+        stream.write("\n; scene-only edit\n")
+    incremental, log = _update(cwd, arg, root)
+    assert "re-extracting 1 of" in log
+    fresh, _ = _update(cwd, arg, root, "--force")
+    assert handler in _pairs(fresh, "references")
+    assert _pairs(incremental, "references") == _pairs(fresh, "references")
+
+
+@_needs_gdscript
+@pytest.mark.parametrize(("name", "relation"), [
+    ("path.gd", "inherits"), ("named.gd", "calls"), ("project.godot", "imports_from"),
+])
+def test_update_relative_nested_project_resolves_unchanged_dependencies(tmp_path, name, relation):
+    root = tmp_path / "repo"
+    project = root / "client"
+    _write_files(project, **{
+        "project.godot": '[autoload]\nState="*uid://abc"\n',
+        "base.gd": "class_name Base\nfunc callback():\n\tpass\n",
+        "path.gd": 'extends "res://base.gd"\n',
+        "named.gd": "extends Base\nfunc go():\n\tState.work()\n",
+        "state.gd": "func work():\n\tpass\n",
+        "state.gd.uid": "uid://abc\n",
+    })
+    initial, _ = _update(tmp_path, "repo", root)
+    assert _pairs(initial, "inherits") == {("path.gd:path.gd", "base.gd:base.gd"),
+                                            ("named.gd:named.gd", "base.gd:Base")}
+    assert _pairs(initial, "calls") == {("named.gd:.go()", "state.gd:.work()")}
+    assert _pairs(initial, "imports_from") == {("project.godot:State", "state.gd:state.gd")}
+    with (project / name).open("a", encoding="utf-8") as stream:
+        stream.write("\n; edit\n" if name == "project.godot" else "\n# edit\n")
+    changed, log = _update(tmp_path, "repo", root)
+    assert "re-extracting 1 of" in log
+    assert _pairs(changed, relation) == _pairs(initial, relation)
+    assert _pairs(changed, "inherits") == _pairs(initial, "inherits")
+
+
+@_needs_gdscript
+def test_symlinked_root_mixes_warm_cache_and_fresh_sources(tmp_path, capsys):
+    project = tmp_path / "real"
+    alias = tmp_path / "alias"
+    _write_files(project, **{
+        "project.godot": "",
+        "base.gd": "func work():\n\tpass\n",
+        "child.gd": 'extends "res://twin.gd"\nfunc start():\n\twork()\n',
+    })
+    (project / "twin.gd").symlink_to("base.gd")
+    alias.symlink_to(project, target_is_directory=True)
+    cold = _extract(project)
+    assert _pairs(cold, "inherits") == {("child.gd:child.gd", "twin.gd:twin.gd")}
+    with (alias / "child.gd").open("a", encoding="utf-8") as stream:
+        stream.write("\n# edit\n")
+    warm = _extract(alias)
+    assert "3/4 files served from cache" in capsys.readouterr().out
+    assert _pairs(warm, "inherits") == _pairs(cold, "inherits")
+    assert _pairs(warm, "calls") == _pairs(cold, "calls")
+
+
+def _handler_scene(script, method):
+    return (f'[gd_scene]\n[ext_resource type="Script" path="res://{script}" id="1"]\n'
+            '[node name="Root" type="Node"]\nscript = ExtResource("1")\n'
+            f'[connection signal="pressed" from="Button" to="." method="{method}"]\n')
+
+
+@_needs_gdscript
+def test_scene_handler_uses_exact_method_spelling(tmp_path):
+    _write_files(tmp_path, **{
+        "project.godot": "", "a.tscn": _handler_scene("a.gd", "_foo"),
+        "a.gd": "func foo():\n\tpass\nfunc _foo():\n\tpass\n",
+    })
+    result = _extract(tmp_path)
+    assert _pairs(result, "method") == {("a.gd:a.gd", "a.gd:.foo()"), ("a.gd:a.gd", "a.gd:._foo()")}
+    assert _pairs(result, "references") == {("a.tscn:a.tscn", "a.gd:._foo()")}
+
+
+@_needs_gdscript
+def test_scene_handler_can_be_inherited(tmp_path):
+    _write_files(tmp_path, **{
+        "project.godot": "", "scene.tscn": _handler_scene("child.gd", "callback"),
+        "base.gd": "func callback():\n\tpass\n", "child.gd": 'extends "res://base.gd"\n',
+    })
+    assert _pairs(_extract(tmp_path), "references") == {("scene.tscn:scene.tscn", "base.gd:.callback()")}
+
+
+@_needs_gdscript
+def test_inner_extends_prefers_lexical_class(tmp_path):
+    _write_files(tmp_path, **{
+        "global.gd": "class_name A\n",
+        "local.gd": "class B extends A:\n\tpass\nclass A:\n\tpass\n",
+    })
+    assert _pairs(_extract(tmp_path), "inherits") == {("local.gd:B", "local.gd:A")}
+
+
+@_needs_gdscript
+def test_inner_preload_aliases_are_not_shared(tmp_path):
+    _write_files(tmp_path, **{
+        "left.gd": "static func work():\n\tpass\n", "right.gd": "static func work():\n\tpass\n",
+        "a.gd": ('class Left:\n\tconst T = preload("left.gd")\n\tfunc left():\n\t\tT.work()\n'
+                 'class Right:\n\tconst T = preload("right.gd")\n\tfunc right():\n\t\tT.work()\n'
+                 'func outside():\n\tT.work()\n'),
+    })
+    assert _pairs(_extract(tmp_path), "calls") == {
+        ("a.gd:.left()", "left.gd:.work()"), ("a.gd:.right()", "right.gd:.work()"),
+    }
+
+
+@_needs_gdscript
+def test_names_are_project_local_with_relative_context(tmp_path):
+    _write_files(tmp_path, **{
+        "one/project.godot": '[autoload]\nState="*res://state1.gd"\n',
+        "one/state1.gd": "func work():\n\tpass\n",
+        "one/a1.gd": "class_name A\n", "one/caller.gd": "extends A\nfunc go():\n\tState.work()\n",
+        "two/project.godot": '[autoload]\nState="*res://state2.gd"\nOther="*res://state2.gd"\n',
+        "two/state2.gd": "func work():\n\tpass\n",
+        "two/a2.gd": "class_name A\n", "two/b.gd": "class_name B\n",
+        "one/foreign.gd": "extends B\nfunc go():\n\tOther.work()\n",
+    })
+    full = _extract(tmp_path)
+    assert _pairs(full, "inherits") == {("caller.gd:caller.gd", "a1.gd:A")}
+    assert _pairs(full, "calls") == {("caller.gd:.go()", "state1.gd:.work()")}
+    caller = tmp_path / "one/caller.gd"
+    nodes, edges = _as_watch_context(full, caller)
+    changed = _extract(tmp_path, [caller], resolution_context_nodes=nodes, resolution_context_edges=edges)
+    combined = {**changed, "nodes": changed["nodes"] + nodes}
+    assert _pairs(combined, "inherits") == _pairs(full, "inherits")
+    assert _pairs(combined, "calls") == _pairs(full, "calls")
+
+
+@_needs_gdscript
+@pytest.mark.parametrize("connection", ["$Button.pressed.connect(_on_hit)", "x.connect(_on_hit.bind(1))"])
+def test_connect_callback_forms(tmp_path, connection):
+    _write_files(tmp_path, **{"a.gd": f"func go():\n\t{connection}\nfunc _on_hit(x = 0):\n\tpass\n"})
+    assert _pairs(_extract(tmp_path), "references") == {("a.gd:.go()", "a.gd:._on_hit()")}
+
+
+@_needs_gdscript
+@pytest.mark.parametrize("modifier", ["export", "onready"])
+def test_legacy_variable_declarations(tmp_path, modifier):
+    _write_files(tmp_path, **{
+        "item.gd": "class_name Item\n",
+        "a.gd": f"{modifier} var item: Item = prepare()\nfunc prepare():\n\tpass\n",
+    })
+    result = _extract(tmp_path)
+    assert _pairs(result, "references") == {("a.gd:a.gd", "item.gd:Item")}
+    assert _pairs(result, "calls") == {("a.gd:a.gd", "a.gd:.prepare()")}
+
+
+@_needs_gdscript
+def test_autoload_signal_like_method_names(tmp_path):
+    _write_files(tmp_path, **{
+        "project.godot": '[autoload]\nState="*res://state.gd"\n',
+        "state.gd": "func connect():\n\tpass\nfunc disconnect():\n\tpass\nfunc emit():\n\tpass\n",
+        "a.gd": "func go():\n\tState.connect()\n\tState.disconnect()\n\tState.emit()\n",
+    })
+    assert _pairs(_extract(tmp_path), "calls") == {
+        ("a.gd:.go()", f"state.gd:.{name}()") for name in ("connect", "disconnect", "emit")
+    }
+
+
+@_needs_gdscript
+def test_two_aliases_for_one_preload_target(tmp_path):
+    _write_files(tmp_path, **{
+        "target.gd": "static func first():\n\tpass\nstatic func second():\n\tpass\n",
+        "a.gd": ('const A = preload("target.gd")\nconst B = preload("target.gd")\n'
+                 'func go():\n\tA.first()\n\tB.second()\n'),
+    })
+    assert _pairs(_extract(tmp_path), "calls") == {
+        ("a.gd:.go()", f"target.gd:.{name}()") for name in ("first", "second")
+    }
+
+
+@_needs_gdscript
+def test_uid_autoloads_are_project_local_and_not_cached(tmp_path):
+    _write_files(tmp_path, **{
+        "one/project.godot": '[autoload]\nState="*uid://abc"\nScene="*uid://def"\n',
+        "one/state.gd": "func work():\n\tpass\n", "one/state.gd.uid": "uid://abc\n",
+        "one/hud.tscn": '[gd_scene format=3 uid="uid://def"]\n',
+        "one/a.gd": "func go():\n\tState.work()\n",
+        "two/project.godot": "", "two/foreign.gd": "func work():\n\tpass\n",
+        "two/foreign.gd.uid": "uid://abc\n",
+    })
+    first = _extract(tmp_path)
+    assert _pairs(first, "imports_from") == {
+        ("project.godot:State", "state.gd:state.gd"), ("project.godot:Scene", "hud.tscn:hud.tscn"),
+    }
+    assert _pairs(first, "calls") == {("a.gd:.go()", "state.gd:.work()")}
+    _write_files(tmp_path, **{"one/state.gd.uid": "uid://ghi\n"})
+    assert _pairs(_extract(tmp_path), "imports_from") == {("project.godot:Scene", "hud.tscn:hud.tscn")}
+
+
+@_needs_gdscript
+def test_gdscript_resolver_does_not_mutate_alias_edges(tmp_path):
+    from copy import deepcopy
+
+    from graphify.extractors.gdscript import resolve_gdscript_references
+
+    _write_files(tmp_path, **{
+        "target.gd": "static func work():\n\tpass\n",
+        "a.gd": 'const T = preload("target.gd")\nfunc go():\n\tT.work()\n',
+    })
+    fragments = [extract_gdscript(path) for path in _godot_files(tmp_path)]
+    nodes = [n for fragment in fragments for n in fragment["nodes"]]
+    edges = [e for fragment in fragments for e in fragment["edges"]]
+    before = deepcopy(edges)
+    resolve_gdscript_references(fragments, nodes, edges)
+    assert edges[:len(before)] == before
+    result = _extract(tmp_path)
+    assert _pairs(result, "calls") == {("a.gd:.go()", "target.gd:.work()")}
+    assert not any("_gd_alias" in e for e in result["edges"])

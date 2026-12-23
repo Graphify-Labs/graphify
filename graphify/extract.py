@@ -12008,7 +12008,9 @@ register_language_resolver(
     )
 )
 register_language_resolver(
-    LanguageResolver("gdscript_references", frozenset({".gd"}), resolve_gdscript_references)
+    LanguageResolver(
+        "gdscript_references", frozenset({".gd", ".tscn", ".tres", ".godot"}), resolve_gdscript_references
+    )
 )
 register_language_resolver(
     LanguageResolver(
@@ -16058,6 +16060,9 @@ def extract(
     # unchanged file is ever emitted, and the ambiguity guards count the same
     # candidates a full build would (the context is the whole unchanged corpus).
     _stamp_python_fixture_paths(per_file, root)
+    for rc in all_raw_calls:
+        if rc.get("language") == "gdscript":
+            rc["gd_root"] = walked_root
     if resolution_context_nodes or resolution_context_edges:
         _rl_nodes = list(resolution_nodes)
         # A changed `_test.go` that declares a method on an unchanged file's Go struct
@@ -16284,6 +16289,7 @@ def extract(
     # so it cannot be popped at that earlier point without breaking the fix.
     for e in all_edges:
         e.pop("local_alias", None)
+        e.pop("_gd_alias", None)
         e.pop("_python_plain_import", None)
         e.pop("_python_plain_import_undotted", None)
         e.pop("_python_plain_import_dotted", None)

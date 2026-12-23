@@ -7,8 +7,8 @@ needed:
 
 * ``[ext_resource path="res://…"]`` naming a script, scene or resource ->
   ``imports_from`` that file (the scene attaches, instances or uses it).
-* ``[connection signal="s" from="A" to="B" method="m"]`` -> ``references`` to
-  ``m`` on the script attached to node ``B`` in the same scene.
+* ``[connection signal="s" from="A" to="B" method="m"]`` -> deferred
+  ``references`` to ``m`` on node ``B``'s script or its base.
 * ``project.godot`` ``[autoload]`` entries -> an autoload node that
   ``imports_from`` its script; ``run/main_scene`` -> ``references`` the scene.
 
@@ -64,6 +64,7 @@ def extract_godot_resource(path: Path) -> dict:
     except OSError as exc:
         return {"nodes": [], "edges": [], "error": f"cannot read {path}: {exc}"}
 
+    path = path.absolute()
     source_file = str(path)
     file_id = _make_id(source_file)
     project_root = path.parent if path.name == "project.godot" else godot_project_root(path)
@@ -76,6 +77,15 @@ def extract_godot_resource(path: Path) -> dict:
         "metadata": {"language": "godot", "kind": "file"},
     }]
     edges: list[dict[str, Any]] = []
+    raw_calls: list[dict[str, Any]] = []
+
+    def add_ref(caller: str, kind: str, line: int, ref: str, **fields: Any) -> None:
+        raw_calls.append({
+            "caller_nid": caller, "gd_kind": kind, "resource": ref,
+            "source_file": source_file, "source_location": f"L{line}",
+            "language": "gdscript", "is_member_call": True, "callee": "",
+            **fields,
+        })
 
     def add_edge(src: str, tgt: str, relation: str, line: int, context: str | None,
                  target_file: Path | None = None) -> None:
@@ -116,25 +126,30 @@ def extract_godot_resource(path: Path) -> dict:
                         "metadata": {"language": "gdscript", "kind": "autoload", "name": key},
                     })
                     add_edge(file_id, autoload_id, "contains", line, "autoload")
-                    target = linked(_unquote(value).lstrip("*"))
+                    ref = _unquote(value).lstrip("*")
+                    target = linked(ref)
                     if target is not None:
                         add_edge(autoload_id, _make_id(str(target)), "imports_from", line,
                                  "autoload", target)
+                    elif ref.startswith("uid://"):
+                        add_ref(autoload_id, "autoload_uid", line, ref)
                 elif kind == "application" and key == "run/main_scene":
                     target = linked(_unquote(value))
                     if target is not None:
                         add_edge(file_id, _make_id(str(target)), "references", line,
                                  "main_scene", target)
-        return {"nodes": nodes, "edges": edges}
+        return {"nodes": nodes, "edges": edges, "raw_calls": raw_calls}
 
-    resources: dict[str, Path] = {}     # ext_resource id -> file
-    scripts: dict[str, Path] = {}       # scene node path -> attached script
+    resources: dict[str, str] = {}   # ext_resource id -> script resource path
+    scripts: dict[str, str] = {}     # scene node path -> attached script resource path
     for kind, attrs, props, line in sections:
         if kind == "ext_resource":
-            target = linked(attrs.get("path", ""))
+            ref = attrs.get("path", "")
+            target = linked(ref)
             if target is None:
                 continue
-            resources[attrs.get("id", "")] = target
+            if target.suffix == ".gd":
+                resources[attrs.get("id", "")] = ref
             add_edge(file_id, _make_id(str(target)), "imports_from", line,
                      attrs.get("type") or None, target)
         elif kind == "node":
@@ -148,8 +163,8 @@ def extract_godot_resource(path: Path) -> dict:
         elif kind == "connection":
             script = scripts.get(attrs.get("to", ""))
             method = attrs.get("method")
-            if script is None or not method or script.suffix != ".gd":
+            if script is None or not method:
                 continue
-            add_edge(file_id, _make_id(_file_stem(script), method), "references", line,
-                     f"signal {attrs.get('signal', '')}".strip(), script)
-    return {"nodes": nodes, "edges": edges}
+            add_ref(file_id, "scene_handler", line, script, name=method,
+                    context=f"signal {attrs.get('signal', '')}".strip())
+    return {"nodes": nodes, "edges": edges, "raw_calls": raw_calls}

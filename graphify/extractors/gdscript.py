@@ -6,9 +6,9 @@ declares ``class_name``, so the global name is what owns them.
 
 The per-file pass only reads the file it is given. What it can settle there it
 emits as edges: same-file calls, ``self.f()``, local signal ``connect``/``emit``,
-``preload``/``load`` of another script or scene, and ``extends "res://…"``.
-Everything that needs another file (a ``class_name``, an autoload, an inherited
-method or signal, a ``preload`` alias's members) is left as a ``raw_calls``
+and ``preload``/``load`` of another script or scene.
+Lookup of a base class, a ``class_name``, an autoload, an inherited
+method or signal, or a ``preload`` alias's members is left as a ``raw_calls``
 entry with ``language: "gdscript"`` and resolved by
 ``resolve_gdscript_references`` against the whole corpus. That keeps a cached
 per-file result valid when some other script changes, and lets an incremental
@@ -23,10 +23,14 @@ binds them to an unrelated script that happens to define the same name.
 from __future__ import annotations
 
 import os
+import re
+from collections import defaultdict
+from functools import cache
 from pathlib import Path
 from typing import Any
 
 from graphify.extractors.base import _file_stem, _make_id, _read_source_bytes, _read_text
+from graphify.ids import DeclIdRegistry
 
 _LANGUAGE = "gdscript"
 _SIGNAL_METHODS = frozenset({"connect", "disconnect", "emit", "is_connected"})
@@ -73,6 +77,7 @@ def extract_gdscript(path: Path) -> dict:
     except Exception as exc:
         return {"nodes": [], "edges": [], "error": f"GDScript grammar failed to load: {exc}"}
 
+    path = path.absolute()
     source_file = str(path)
     stem = _file_stem(path)
     file_id = _make_id(source_file)
@@ -82,6 +87,7 @@ def extract_gdscript(path: Path) -> dict:
     raw_calls: list[dict[str, Any]] = []
     seen_ids: set[str] = set()
     seen_edges: set[tuple[str, str, str]] = set()
+    decl_ids = DeclIdRegistry((file_id,))
 
     def text(node) -> str:
         return _read_text(node, source)
@@ -175,7 +181,21 @@ def extract_gdscript(path: Path) -> dict:
     bodies: list[tuple[str, Any, str, str]] = []   # (caller, body, scope, func name)
     member_values: list[tuple[Any, str]] = []      # top-level var/const initialisers
     type_refs: list[tuple[str, str, int]] = []     # (scope, `var x: Name` type, line)
-    aliases: dict[str, Path] = {}                  # const Alias := preload("x.gd")
+    enclosing: dict[str, str] = {}
+    scope_names = {owner_id: ""}
+    bindings: dict[str, dict[str, Path | None]] = defaultdict(dict)
+    base_names: list[tuple[str, str, int]] = []
+
+    def lexical_scopes(scope: str):
+        while True:
+            yield scope
+            if scope not in enclosing:
+                break
+            scope = enclosing[scope]
+
+    def inner_class(scope: str, name: str) -> str | None:
+        return next((scopes[s][("class", name)] for s in lexical_scopes(scope)
+                     if ("class", name) in scopes[s]), None)
 
     def emit_extends(node, owner: str) -> None:
         spec = node.named_children[0] if node.named_children else None
@@ -183,14 +203,11 @@ def extract_gdscript(path: Path) -> dict:
             return
         ref = string_value(spec)
         if ref is not None:
-            target = resolve_res_path(ref, path, project_root)
-            if target is not None and target.suffix == ".gd":
-                add_edge(owner, _make_id(str(target)), "inherits", line_of(node),
-                         target_file=str(target))
+            add_ref(owner, line_of(node), "extends_path", resource=ref)
             return
         name = plain_type(spec) if spec.type == "type" else None
         if name is not None:
-            add_ref(owner, line_of(node), "extends", name=name)
+            base_names.append((owner, name, line_of(node)))
 
     def load_target(call) -> Path | None:
         """The script or scene a ``preload("…")`` / ``load("…")`` names."""
@@ -207,7 +224,7 @@ def extract_gdscript(path: Path) -> dict:
     def declare(node, scope: str, scope_stem: str, top: bool) -> None:
         t = node.type
         name_node = node.child_by_field_name("name")
-        name = text(name_node) if name_node is not None else None
+        name = "_init" if t == "constructor_definition" else text(name_node) if name_node is not None else None
         line = line_of(node)
         members = scopes[scope]
         if t == "extends_statement":
@@ -215,8 +232,8 @@ def extract_gdscript(path: Path) -> dict:
             return
         if name is None:
             return
-        if t == "function_definition":
-            nid = _make_id(scope_stem, name)
+        if t in ("function_definition", "constructor_definition"):
+            nid = decl_ids.resolve(_make_id(scope_stem, name), name, "function", seen_ids)
             add_node(nid, f".{name}()", line, "function", name, callable_node=True)
             add_edge(scope, nid, "method", line)
             members[("function", name)] = nid
@@ -232,7 +249,7 @@ def extract_gdscript(path: Path) -> dict:
             nid = _make_id(scope_stem, "enum", name)
             add_node(nid, name, line, "enum", name)
             add_edge(scope, nid, "contains", line)
-        elif t in ("const_statement", "variable_statement"):
+        elif t in ("const_statement", "variable_statement", "export_variable_statement", "onready_variable_statement"):
             if t == "const_statement":
                 nid = _make_id(scope_stem, "const", name)
                 add_node(nid, name, line, "constant", name)
@@ -244,16 +261,16 @@ def extract_gdscript(path: Path) -> dict:
             if value is not None:
                 if top:
                     member_values.append((value, scope))
-                if t == "const_statement" and value.type == "call":
-                    target = load_target(value)
-                    if target is not None:
-                        aliases[name] = target
+            target = load_target(value) if t == "const_statement" and value is not None and value.type == "call" else None
+            bindings[scope][name] = target if name not in bindings[scope] else None
         elif t == "class_definition":
-            nid = _make_id(scope_stem, "class", name)
+            nid = decl_ids.resolve(_make_id(scope_stem, "class", name), name, "inner_class", seen_ids)
             add_node(nid, name, line, "inner_class", name)
             add_edge(scope, nid, "contains", line)
             members[("class", name)] = nid
             scopes[nid] = {}
+            enclosing[nid] = scope
+            scope_names[nid] = f"{scope_names[scope]}.{name}"
             ext = node.child_by_field_name("extends")
             if ext is not None:
                 emit_extends(ext, nid)
@@ -262,13 +279,24 @@ def extract_gdscript(path: Path) -> dict:
                 declare(member, nid, f"{scope_stem}/{name}", False)
 
     for child in root.named_children:
-        if child.type != "class_name_statement":
+        if child.type == "class_name_statement":
+            ext = child.child_by_field_name("extends")
+            if ext is not None:
+                emit_extends(ext, owner_id)
+        else:
             declare(child, owner_id, stem, True)
+
+    for scope, name, line in base_names:
+        inner = inner_class(enclosing.get(scope, scope), name)
+        if inner is not None:
+            add_edge(scope, inner, "inherits", line, context="extends")
+        else:
+            add_ref(scope, line, "extends", name=name)
 
     # Member type annotations (`var weapon: Weapon`): an inner class of this
     # script, or another script's class_name for the resolver.
     for scope, type_name, line in type_refs:
-        inner = scopes[owner_id].get(("class", type_name))
+        inner = inner_class(scope, type_name)
         if inner is not None:
             add_edge(scope, inner, "references", line, context="type")
         elif scope == owner_id:
@@ -276,7 +304,11 @@ def extract_gdscript(path: Path) -> dict:
 
     # preload/load anywhere in the file: an import of that script or scene.
     # A const alias is tagged so the resolver can follow `Alias.method()`.
-    alias_of = {target: name for name, target in aliases.items()}
+    alias_of: dict[Path, list[tuple[str, str]]] = defaultdict(list)
+    for scope, names in bindings.items():
+        for name, target in names.items():
+            if target is not None:
+                alias_of[target].append((scope_names[scope], name))
 
     def walk_loads(node) -> None:
         if node.type == "call":
@@ -305,13 +337,29 @@ def extract_gdscript(path: Path) -> dict:
             return
         if first.type == "attribute":
             parts = first.named_children
-            if len(parts) == 2 and all(p.type == "identifier" for p in parts) and text(parts[0]) == "self":
-                first = parts[1]
-        if first.type != "identifier":
+            if parts and parts[-1].type == "attribute_call":
+                method = parts[-1].named_children[0]
+                if method.type != "identifier" or text(method) != "bind":
+                    return
+                parts = parts[:-1]
+            if len(parts) == 2 and parts[0].type == "identifier" and text(parts[0]) == "self":
+                parts = parts[1:]
+        else:
+            parts = [first]
+        if len(parts) != 1 or parts[0].type != "identifier":
             return
-        nid = scopes[scope].get(("function", text(first)))
+        nid = scopes[scope].get(("function", text(parts[0])))
         if nid is not None:
             add_edge(caller, nid, "references", line, context="connect")
+
+    def external_receiver(caller: str, scope: str, line: int, kind: str, head: str, **fields: Any) -> None:
+        for lexical in lexical_scopes(scope):
+            if head in bindings.get(lexical, {}):
+                if bindings[lexical][head] is not None:
+                    add_ref(caller, line, kind, receiver=head, alias_scope=scope_names[lexical], **fields)
+                return
+        if scope == owner_id:
+            add_ref(caller, line, kind, receiver=head, **fields)
 
     def handle_call(node, caller: str, scope: str, func_name: str, top: bool) -> None:
         kids = node.named_children
@@ -344,16 +392,18 @@ def extract_gdscript(path: Path) -> dict:
         if call_at is None:
             return
         chain = kids[:call_at]
-        if not chain or not all(c.type == "identifier" for c in chain):
-            return   # `$Node.f()`, `get_node(...).f()`, `foo().f()`: receiver unknown here
         call = kids[call_at]
         method_node = next((c for c in call.named_children if c.type == "identifier"), None)
         if method_node is None:
             return
         method = text(method_node)
         args = call.child_by_field_name("arguments")
-        names = [text(c) for c in chain]
         line = line_of(node)
+        if not chain or not all(c.type == "identifier" for c in chain):
+            if method == "connect":
+                callback(args, scope, caller, line)
+            return
+        names = [text(c) for c in chain]
         head = names[0]
         if head == "self":
             names = names[1:]
@@ -364,14 +414,15 @@ def extract_gdscript(path: Path) -> dict:
             return
 
         if method in _SIGNAL_METHODS and names:
-            if len(names) == 1:
-                local_signal(scope, names[0], caller, line, top, method)
-            elif len(names) == 2 and head != "self" and top:
-                add_ref(caller, line, "receiver_signal", receiver=names[0], name=names[1],
-                        context=method)
             if method == "connect":
                 callback(args, scope, caller, line)
-            return
+            if len(names) == 1 and (head == "self" or ("signal", head) in scopes[scope]):
+                local_signal(scope, names[0], caller, line, top, method)
+                return
+            if len(names) == 2 and head != "self":
+                external_receiver(caller, scope, line, "receiver_signal", head, name=names[1], context=method)
+            if len(names) != 1:
+                return
 
         if head == "self":
             if not names:
@@ -383,7 +434,7 @@ def extract_gdscript(path: Path) -> dict:
             return
 
         if len(names) == 1:
-            inner = scopes[owner_id].get(("class", head))
+            inner = inner_class(scope, head)
             if inner is not None:
                 if method == "new":
                     add_edge(caller, inner, "references", line, context="instantiates")
@@ -392,8 +443,8 @@ def extract_gdscript(path: Path) -> dict:
                     if nid is not None:
                         add_edge(caller, nid, "calls", line, context="call")
                 return
-            if top:
-                add_ref(caller, line, "receiver_call", receiver=head, callee=method)
+            external_receiver(caller, scope, line, "receiver_call", head, callee=method,
+                              signal_fallback=method in _SIGNAL_METHODS)
 
     def walk_calls(node, caller: str, scope: str, func_name: str, top: bool) -> None:
         if node.type == "call":
@@ -420,24 +471,52 @@ def resolve_gdscript_references(
     ``class_name``, one autoload with that name. Every edge it adds is sourced by
     a re-extracted file; unchanged files only serve as targets.
     """
-    def meta(node: dict) -> dict:
-        m = node.get("metadata")
-        return m if isinstance(m, dict) and m.get("language") == _LANGUAGE else {}
+    refs = [
+        rc for result in per_file for rc in result.get("raw_calls", [])
+        if rc.get("language") == _LANGUAGE and rc.get("gd_kind")
+    ]
+    if not refs:
+        return
+    from graphify.build import _prune_identity
 
-    gd = {n["id"]: meta(n) for n in all_nodes if n.get("id") and meta(n)}
-    classes: dict[str, list[str]] = {}
-    autoloads: dict[str, list[str]] = {}
-    for nid, m in gd.items():
-        if m.get("kind") == "class":
-            classes.setdefault(str(m.get("name")), []).append(nid)
-        elif m.get("kind") == "autoload":
-            autoloads.setdefault(str(m.get("name")), []).append(nid)
+    root = refs[0].get("gd_root", Path.cwd())
+
+    @cache
+    def source_identity(source: str) -> Path:
+        return Path(_prune_identity(source, str(root)) or source)
+
+    def source_path(record: dict) -> Path:
+        return source_identity(record.get("_gd_source_path") or record["source_file"])
+
+    projects: dict[Path, Path | None] = {}
+
+    def project(path: Path) -> Path | None:
+        if path.parent not in projects:
+            projects[path.parent] = godot_project_root(path)
+        return projects[path.parent]
+
+    gd: dict[str, dict] = {}
+    names: dict[tuple[str, Path | None, str], set[str]] = defaultdict(set)
+    files: dict[Path, set[str]] = defaultdict(set)
+    for node in all_nodes:
+        m = node.get("metadata")
+        if not isinstance(m, dict) or m.get("language") not in (_LANGUAGE, "godot") or not node.get("source_file"):
+            continue
+        nid, kind = node["id"], m.get("kind")
+        if m["language"] == _LANGUAGE:
+            gd[nid] = m
+        if kind == "file":
+            files[source_path(node)].add(nid)
+        elif kind in ("class", "autoload"):
+            name = m["name"]
+            names[(kind, project(source_path(node)), name)].add(nid)
+            names[(kind, None, name)].add(nid)  # unrooted scripts retain corpus-wide lookup
 
     members: dict[str, dict[tuple[str, str], str]] = {}
     owner_of: dict[str, str] = {}
     class_of_file: dict[str, str] = {}
     autoload_target: dict[str, str] = {}
-    aliases: dict[tuple[str, str], str] = {}
+    aliases: dict[tuple[Path, str, str], set[str]] = defaultdict(set)
     for e in all_edges:
         rel, src, tgt = e.get("relation"), e.get("source"), e.get("target")
         if (
@@ -450,23 +529,31 @@ def resolve_gdscript_references(
                 owner_of[tgt] = src
             elif kind == "class":
                 class_of_file[src] = tgt
-        elif isinstance(rel, str) and isinstance(src, str) and isinstance(tgt, str) and rel == "imports_from" and src in gd:
+        elif rel == "imports_from" and isinstance(src, str) and isinstance(tgt, str) and src in gd:
             if gd[src].get("kind") == "autoload":
                 autoload_target[src] = tgt
-            alias = e.pop("_gd_alias", None)
-            if isinstance(alias, str) and alias:
-                aliases[(str(e.get("source_file")), alias)] = tgt
+            for scope, alias in e.get("_gd_alias", ()):
+                aliases[(source_path(e), scope, alias)].add(tgt)
 
     def owner(nid: str) -> str:
         return class_of_file.get(nid, nid)
 
-    def unique(table: dict[str, list[str]], name: str) -> str | None:
-        hits = table.get(name, [])
-        return hits[0] if len(hits) == 1 else None
+    def unique(hits: set[str]) -> str | None:
+        return next(iter(hits)) if len(hits) == 1 else None
+
+    def named(rc: dict, kind: str, name: str) -> set[str]:
+        return names.get((kind, project(source_path(rc)), name), set())
+
+    def script_file(rc: dict) -> str | None:
+        path = source_path(rc)
+        target = resolve_res_path(rc["resource"], path, project(path))
+        if target is not None and target.suffix == ".gd":
+            return unique(files.get(source_identity(str(target)), set()))
+        return None
 
     existing = {(e.get("source"), e.get("target"), e.get("relation")) for e in all_edges}
 
-    def add(rc: dict, src: str, tgt: str, relation: str, context: str) -> None:
+    def add(rc: dict, src: str, tgt: str, relation: str, context: str | None = None) -> None:
         if src == tgt or (src, tgt, relation) in existing:
             return
         existing.add((src, tgt, relation))
@@ -474,7 +561,7 @@ def resolve_gdscript_references(
             "source": src,
             "target": tgt,
             "relation": relation,
-            "context": context,
+            **({"context": context} if context else {}),
             "confidence": "EXTRACTED",
             "confidence_score": 1.0,
             "source_file": rc.get("source_file", ""),
@@ -482,29 +569,28 @@ def resolve_gdscript_references(
             "weight": 1.0,
         })
 
-    refs = [
-        rc for result in per_file for rc in result.get("raw_calls", [])
-        if rc.get("language") == _LANGUAGE and rc.get("gd_kind")
-    ]
-
     # Inheritance first: the member lookups below walk it.
     for rc in refs:
         if rc["gd_kind"] == "extends":
-            target = unique(classes, str(rc.get("name")))
+            target = unique(named(rc, "class", rc["name"]))
             if target is not None:
                 add(rc, rc["caller_nid"], target, "inherits", "extends")
+        elif rc["gd_kind"] == "extends_path":
+            target = script_file(rc)
+            if target is not None:
+                add(rc, rc["caller_nid"], target, "inherits")
 
-    parent: dict[str, str] = {}
+    parents: dict[str, set[str]] = defaultdict(set)
     for e in all_edges:
         if e.get("relation") == "inherits" and e.get("source") in gd and e.get("target") in gd:
-            parent[owner(e["source"])] = owner(e["target"])
+            parents[owner(e["source"])].add(owner(e["target"]))
 
     def lineage(start: str, include_self: bool) -> list[str]:
         out = [start] if include_self else []
         seen = {start}
         current = start
-        while current in parent and parent[current] not in seen:
-            current = parent[current]
+        while (base := unique(parents.get(current, set()))) is not None and base not in seen:
+            current = base
             seen.add(current)
             out.append(current)
         return out
@@ -517,21 +603,56 @@ def resolve_gdscript_references(
         return None
 
     def receiver(rc: dict) -> str | None:
-        name = str(rc.get("receiver"))
-        target = aliases.get((str(rc.get("source_file")), name))
-        if target is None:
-            auto = unique(autoloads, name)
-            target = autoload_target.get(auto) if auto is not None else None
-        if target is None:
-            target = unique(classes, name)
-        return owner(target) if target is not None else None
+        name = rc["receiver"]
+        if "alias_scope" in rc:
+            return unique(aliases.get((source_path(rc), rc["alias_scope"], name), set()))
+        auto = named(rc, "autoload", name)
+        if auto:
+            nid = unique(auto)
+            return autoload_target.get(nid) if nid is not None else None
+        return unique(named(rc, "class", name))
+
+    uid_refs = [rc for rc in refs if rc["gd_kind"] == "autoload_uid"]
+    if uid_refs:
+        wanted = {project(source_path(rc)) for rc in uid_refs}
+        uids: dict[tuple[Path | None, str], set[str]] = defaultdict(set)
+        for path, ids in files.items():
+            if path.suffix not in (".gd", ".tscn"):
+                continue
+            scope = project(path)
+            if scope is None or scope not in wanted:
+                continue
+            uid_path = path.with_suffix(".gd.uid") if path.suffix == ".gd" else path
+            try:
+                if not uid_path.is_file() or not uid_path.resolve().is_relative_to(root.resolve()):
+                    continue
+                with uid_path.open(encoding="utf-8-sig", errors="replace") as stream:
+                    header = stream.readline(4096).strip()
+            except (OSError, RuntimeError):
+                continue
+            match = re.fullmatch(r"(uid://[a-z0-9]+)", header) if path.suffix == ".gd" else (
+                re.search(r'\buid="(uid://[a-z0-9]+)"', header) if header.startswith("[gd_scene ") else None
+            )
+            if match:
+                uids[(scope, match[1])].update(ids)
+        for rc in uid_refs:
+            target = unique(uids.get((project(source_path(rc)), rc["resource"]), set()))
+            if target is not None:
+                caller = rc["caller_nid"]
+                autoload_target[caller] = target
+                add(rc, caller, target, "imports_from", "autoload")
 
     for rc in refs:
         kind = rc["gd_kind"]
         caller = str(rc["caller_nid"])
         scope = owner_of.get(caller, caller)
-        if kind == "type":
-            target = unique(classes, str(rc.get("name")))
+        if kind == "scene_handler":
+            script = script_file(rc)
+            target = lookup(script, "function", rc["name"]) if script is not None else None
+            if target is not None:
+                add(rc, caller, target, "references", rc["context"])
+        elif kind == "type":
+            target = unique(named(rc, "class", rc["name"]))
             if target is not None:
                 add(rc, caller, target, "references", "type")
         elif kind == "call":
@@ -544,9 +665,15 @@ def resolve_gdscript_references(
             if target is not None:
                 add(rc, caller, target, "uses", str(rc.get("context")))
         elif kind in ("receiver_call", "receiver_signal"):
-            target_owner = receiver(rc)
-            if target_owner is None:
+            if rc.get("signal_fallback"):
+                signal = lookup(scope, "signal", rc["receiver"])
+                if signal is not None:
+                    add(rc, caller, signal, "uses", rc["callee"])
+                    continue
+            target_receiver = receiver(rc)
+            if target_receiver is None:
                 continue
+            target_owner = owner(target_receiver)
             if kind == "receiver_signal":
                 target = lookup(target_owner, "signal", str(rc.get("name")))
                 if target is not None:
