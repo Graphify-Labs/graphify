@@ -4638,6 +4638,46 @@ def _lexical_call_target(
         cls = method_owner.get(outer, outer) if outer else None
     return label_to_nid.get(callee)
 
+_PYTHON_COMPREHENSIONS = (
+    "list_comprehension", "set_comprehension", "dictionary_comprehension", "generator_expression",
+)
+
+
+def _python_receiver_bound_locally(
+    call, name: str, source: bytes, cache: dict[int, tuple[set[str], set[str]]],
+) -> bool:
+    """Check comprehension targets and function locals in scope at ``call``."""
+    node = call
+    while (parent := node.parent) is not None:
+        if parent.type in _PYTHON_COMPREHENSIONS:
+            clauses = [child for child in parent.named_children if child.type == "for_in_clause"]
+            if clauses and node == clauses[0]:
+                iterable = node.child_by_field_name("right")
+                # Python evaluates the first iterable in the enclosing scope.
+                if iterable is not None and iterable.start_byte <= call.start_byte < iterable.end_byte:
+                    node = parent
+                    continue
+            names: set[str] = set()
+            for clause in clauses:
+                _python_collect_assignment_targets(clause.child_by_field_name("left"), source, names)
+            if name in names:
+                return True
+        elif parent.type == "function_definition" and node == parent.child_by_field_name("body"):
+            if parent.id not in cache:
+                cache[parent.id] = (
+                    _python_local_bound_names(parent, source, comprehension_targets=False),
+                    _python_global_names(parent, source),
+                )
+            locals_, globals_ = cache[parent.id]
+            if name in globals_:
+                return False
+            if name in locals_:
+                return True
+        # A class body can still close over a surrounding function's locals.
+        node = parent
+    return False
+
+
 def _python_collect_as_target(node, source: bytes, out: set[str]) -> None:
     """Names bound by the `as` target of a `with_item` or `except_clause`.
 
@@ -11047,6 +11087,8 @@ def _extract_generic(
         _python_param_shadow_checker(source)
         if config.ts_module == "tree_sitter_python" else None
     )
+    # Function node id -> its locals without comprehension targets (#6163).
+    python_receiver_locals: dict[int, tuple[set[str], set[str]]] = {}
     python_module_instances = (
         _python_module_instance_types(root, source)
         if config.ts_module == "tree_sitter_python" else {}
@@ -16651,6 +16693,16 @@ def _extract_generic(
                                 rc_entry["_python_receiver_shadowed"] = python_receiver_shadowed(
                                     node, member_receiver or ""
                                 )
+                            if member_receiver and (
+                                _python_lambda_param_shadows(node, member_receiver)
+                                or _python_receiver_bound_locally(
+                                    node, member_receiver, source, python_receiver_locals
+                                )
+                            ):
+                                # A parameter or local of the calling function (or
+                                # one it closes over): a value, never the module or
+                                # class of that name imported at file level (#6163).
+                                rc_entry["_python_receiver_local"] = True
                         # Python `self.X.m()`: stamp X's class when the
                         # enclosing class bound it to exactly one (#2860).
                         if config.ts_module == "tree_sitter_python" and is_member_call:
