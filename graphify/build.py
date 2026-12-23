@@ -336,6 +336,58 @@ def _fold_also_seen(winner: dict, loser: dict) -> None:
     else:
         winner.pop("also_seen", None)
 
+
+def _fold_other_relations(winner: dict, loser: dict) -> None:
+    """Record a different-relation loser's provenance on the winner (#6281).
+
+    When two edges on one node pair carry different relations, one relation
+    survives the collision and the other used to vanish with all of its call
+    sites. ``other_relations`` keeps each lost relation next to its provenance,
+    the way ``also_seen`` keeps weaker same-relation evidence (#4881). A
+    separate field, because ``also_seen`` means "the same relation was seen
+    here too" and mixing relations into it makes a full build and ``graphify
+    update`` disagree (#5490). Entries repeat neither the winner's own
+    provenance under the loser's relation nor each other, so re-feeding a
+    written graph.json through the build is idempotent.
+    """
+    loser_rel = loser.get("relation")
+    if not loser_rel:
+        return
+    kept: list[dict] = []
+    known: set[tuple] = set()
+    own = _evidence(winner)
+    own_rel = winner.get("relation")
+
+    def _add(entry: dict) -> None:
+        rel = entry.get("relation")
+        ev = {k: entry[k] for k in _EVIDENCE_KEYS if k in entry}
+        if not rel or not ev:
+            return
+        if rel == own_rel and ev.items() <= own.items():
+            return
+        key = (rel, tuple(sorted(ev.items())))
+        if key not in known:
+            known.add(key)
+            kept.append({"relation": rel, **ev})
+
+    for prior in winner.get("other_relations") or []:
+        if isinstance(prior, dict):
+            _add(prior)
+    # A third relation replacing this winner must not drop what an earlier
+    # collision on the stored edge already recorded.
+    for prior in loser.get("other_relations") or []:
+        if isinstance(prior, dict):
+            _add(prior)
+    for raw in (loser, *edge_evidence(loser)[1:]):
+        _add({"relation": loser_rel, **_evidence(raw)})
+    if kept:
+        winner["other_relations"] = sorted(
+            kept, key=lambda e: (_evidence_sort_key(e), str(e.get("relation", "")))
+        )
+    else:
+        winner.pop("other_relations", None)
+
+
 # Import-family relations whose target may legitimately be a module OUTSIDE the
 # graph (stdlib, a third-party dependency, another repo). Historically the edge
 # to such a target was dropped, which left the in-memory graph clean but let the
@@ -2576,6 +2628,13 @@ def build_from_json(extraction: dict, *, directed: bool = False, root: str | Pat
                             _fold_also_seen(existing_attrs, attrs)
                             continue
                 _fold_also_seen(attrs, existing_attrs)
+            else:
+                # A different relation replaces the stored one. The loser's
+                # provenance must not vanish with it (#6281): record it under
+                # other_relations, a separate field — also_seen means "the
+                # same relation was seen here too", and mixing relations into
+                # it makes a full build and `graphify update` disagree (#5490).
+                _fold_other_relations(attrs, existing_attrs)
             # add_edge merges into the stored dict: a field only the loser
             # carried (its score, its line, its also_seen) would otherwise stay
             # on the winner. That holds when a different relation replaces the
