@@ -7320,7 +7320,11 @@ def _resolve_python_member_calls(
             targets = (external_plain_imports.get(caller_file, {}).get(receiver, [])
                        if caller_file is not None else [])
             if len(targets) == 1:
-                _emit_call(caller, targets[0], rc)
+                # An outer-scope call such as `@pytest.fixture(...)` on a
+                # decorator names an external module, which has no node of its
+                # own; emitting a call there would leave a dangling target.
+                if not rc.get("_python_outer_scope"):
+                    _emit_call(caller, targets[0], rc)
                 continue
             if targets:
                 continue

@@ -8308,12 +8308,60 @@ def _scan_js_nested_function_declarations(
     scan(container_node, parent_nid, named=True)
 
 
+def _python_default_value_nodes(def_node) -> list:
+    """The default-value AST nodes of a Python function's parameters (#6246).
+
+    Parameters themselves are never walked for calls: only the `value` field of
+    a default (`x=leaf()`, keyword-only included, typed or untyped) holds an
+    expression evaluated when the `def` runs. Annotations are deliberately
+    skipped so they keep emitting only their existing type references.
+    """
+    params = def_node.child_by_field_name("parameters")
+    if params is None:
+        return []
+    values = []
+    for child in params.children:
+        if child.type not in ("default_parameter", "typed_default_parameter"):
+            continue
+        value = child.child_by_field_name("value")
+        if value is not None:
+            values.append(value)
+    return values
+
+
+def _python_definition_decorators(def_node) -> list:
+    """Decorator AST nodes wrapped around a Python function/class definition."""
+    parent = def_node.parent
+    if (parent is not None and parent.type == "decorated_definition"
+            and parent.child_by_field_name("definition") == def_node):
+        return [c for c in parent.children if c.type == "decorator"]
+    return []
+
+
+def _python_inside_function(def_node) -> bool:
+    """True when *def_node* is lexically nested inside another function body.
+
+    An enclosing function's body walk already reaches a nested function's
+    decorators (they sit outside its `function_definition` boundary), so
+    decorator call roots are only added for module/class-level definitions.
+    """
+    parent = def_node.parent
+    while parent is not None:
+        if parent.type == "function_definition":
+            return True
+        if parent.type == "module":
+            return False
+        parent = parent.parent
+    return False
+
+
 def _scan_python_nested_function_declarations(
     container_node, parent_nid: str, *, source: bytes, config,
     add_node, add_edge, callable_def_nids: set | None,
     local_bound_names: dict | None, function_bodies: list,
     scope_parents: dict[str, str] | None = None,
     lexical_nids_by_scope: dict[str, dict[str, str]] | None = None,
+    callable_defs: list | None = None,
 ) -> None:
     """Emit a node + `contains` edge for every function lexically nested inside
     *container_node*, scoped under *parent_nid*, track its body, and record lexical
@@ -8345,6 +8393,8 @@ def _scan_python_nested_function_declarations(
                 add_node(nested_nid, f"{func_name}()", line,
                          overload_stub=_python_is_overload(target, source))
                 add_edge(parent_nid, nested_nid, "contains", line)
+                if callable_defs is not None:
+                    callable_defs.append((target, nested_nid))
                 if callable_def_nids is not None:
                     callable_def_nids.add(nested_nid)
                 if local_bound_names is not None:
@@ -8365,6 +8415,7 @@ def _scan_python_nested_function_declarations(
                         function_bodies=function_bodies,
                         scope_parents=scope_parents,
                         lexical_nids_by_scope=lexical_nids_by_scope,
+                        callable_defs=callable_defs,
                     )
         else:
             _scan_python_nested_function_declarations(
@@ -8375,6 +8426,7 @@ def _scan_python_nested_function_declarations(
                 function_bodies=function_bodies,
                 scope_parents=scope_parents,
                 lexical_nids_by_scope=lexical_nids_by_scope,
+                callable_defs=callable_defs,
             )
 
 
@@ -11264,6 +11316,12 @@ def _extract_generic(
     python_underscore_groups: dict[str, set[str]] = {}
     if config.ts_module == "tree_sitter_python":
         python_underscore_groups = _python_pre_scan_underscore_collisions(root, source, stem)
+    # Python call sites that live outside every function body (#6246): the AST
+    # nodes recorded here with their owning node ids drive the outer call walk
+    # after function_bodies (module statements, class bases/bodies/decorators,
+    # function decorators and parameter defaults).
+    python_callable_defs: list[tuple[object, str]] = []
+    python_class_defs: list[tuple[object, str]] = []
     # Callable ids an `@overload` stub claimed first; the implementation moves them.
     python_overload_stub_nids: set[str] = set()
     lua_field_groups: dict[str, set[str]] = {}
@@ -11794,6 +11852,8 @@ def _extract_generic(
                 class_node["metadata"] = sanitize_metadata(class_metadata)
             callable_def_nids.add(class_nid)  # a class is callable (constructor)
             callable_class_nids.add(class_nid)  # ...but only via its constructor (#2137)
+            if config.ts_module == "tree_sitter_python":
+                python_class_defs.append((node, class_nid))
             if config.ts_module == "tree_sitter_cpp":
                 qualified = _cpp_qualified_name(node, class_name, source)
                 cpp_qualified_names[class_nid] = (
@@ -13665,6 +13725,8 @@ def _extract_generic(
                                          f"{func_name}()", line, overload_stub=overload_stub)
                 add_edge(file_nid, func_nid, "contains", line)
             callable_def_nids.add(func_nid)  # function / method def is callable
+            if config.ts_module == "tree_sitter_python":
+                python_callable_defs.append((node, func_nid))
             php_own_scope: dict | None = None  # this closure's record, if it has one
             if (config.ts_module == "tree_sitter_php" and php_callable_stack
                     and t in ("anonymous_function", "arrow_function")):
@@ -14151,6 +14213,7 @@ def _extract_generic(
                         function_bodies=function_bodies,
                         scope_parents=scope_parents,
                         lexical_nids_by_scope=lexical_nids_by_scope,
+                        callable_defs=python_callable_defs,
                     )
                 if config.ts_module == "tree_sitter_php":
                     # Manually walk the body to find nested closures, passing the 
@@ -15307,7 +15370,17 @@ def _extract_generic(
         # from _csharp_method_receiver_types, resolved positionally (#2472).
         receiver_types: dict[str, str] | tuple | None = None,
         extra_locals: frozenset[str] = frozenset(),
+        python_skip_definitions: bool = False,
+        python_outer_scope: bool = False,
     ) -> None:
+        # Python outer-scope roots (module statements, class bodies, decorators,
+        # defaults) walk expressions that may contain nested defs/classes. Those
+        # definitions own their own roots, so skip them here; a function-body
+        # walk keeps python_skip_definitions=False so a nested function's
+        # decorator still stays with the enclosing function (#6246).
+        if (python_skip_definitions and config.ts_module == "tree_sitter_python"
+                and node.type in ("function_definition", "class_definition", "decorated_definition")):
+            return
         if node.type in config.function_boundary_types:
             # JS/TS: an inline/returned closure not separately tracked in
             # function_bodies would otherwise drop its calls at this boundary.
@@ -15330,7 +15403,11 @@ def _extract_generic(
                     # closures compound the same way on their own recursion.
                     closure_locals = extra_locals | _js_local_bound_names(node, source)
                     for child in node.children:
-                        walk_calls(child, caller_nid, receiver_types, closure_locals)
+                        walk_calls(
+                            child, caller_nid, receiver_types, closure_locals,
+                            python_skip_definitions=python_skip_definitions,
+                            python_outer_scope=python_outer_scope,
+                        )
             # C/C++: tree-sitter does not expand macros, so a block macro such
             # as `FOR_EACH_ITEM(it) { work(it); }` inside a function body can
             # parse as a nested `function_definition`. C has no nested
@@ -15344,7 +15421,11 @@ def _extract_generic(
                     and node.parent.type == "compound_statement"):
                 body = node.child_by_field_name("body")
                 if body is not None and body not in _tracked_body_ids:
-                    walk_calls(body, caller_nid, receiver_types, extra_locals)
+                    walk_calls(
+                        body, caller_nid, receiver_types, extra_locals,
+                        python_skip_definitions=python_skip_definitions,
+                        python_outer_scope=python_outer_scope,
+                    )
             # Kotlin: a local function (`suspend fun runPass(...)` inside
             # another function's body) gets no node of its own, so without
             # this its calls vanish — the enclosing function's walk is the
@@ -15363,7 +15444,11 @@ def _extract_generic(
                 body = _find_body(node, config)
                 if body is None or body not in _tracked_body_ids:
                     for child in node.children:
-                        walk_calls(child, caller_nid, receiver_types, extra_locals)
+                        walk_calls(
+                            child, caller_nid, receiver_types, extra_locals,
+                            python_skip_definitions=python_skip_definitions,
+                            python_outer_scope=python_outer_scope,
+                        )
             return
 
         # CommonJS imports are valid at any lexical depth.  The module-level
@@ -15417,7 +15502,11 @@ def _extract_generic(
                                       edges, seen_dyn_import_pairs):
                     # Still recurse into children (import().then(...) may have calls)
                     for child in node.children:
-                        walk_calls(child, caller_nid, receiver_types, extra_locals)
+                        walk_calls(
+                            child, caller_nid, receiver_types, extra_locals,
+                            python_skip_definitions=python_skip_definitions,
+                            python_outer_scope=python_outer_scope,
+                        )
                     return
 
             callee_name: str | None = None
@@ -16843,6 +16932,12 @@ def _extract_generic(
                         if kotlin_receiver_type:
                             rc_entry["lang"] = "kotlin"
                             rc_entry["kotlin_receiver_type"] = kotlin_receiver_type
+                        if python_outer_scope and config.ts_module == "tree_sitter_python":
+                            # Stamp outer-scope call sites so the member resolver
+                            # does not turn `@pytest.fixture(...)` / module-level
+                            # external-module calls into edges to a bare external
+                            # module id that has no node (#6246).
+                            rc_entry["_python_outer_scope"] = True
                         raw_calls.append(rc_entry)
 
             # Indirect dispatch: a function passed BY NAME as a call argument
@@ -17145,7 +17240,11 @@ def _extract_generic(
                 extra_locals = extra_locals | subtree_names
 
         for child in node.children:
-            walk_calls(child, caller_nid, receiver_types, extra_locals)
+            walk_calls(
+                child, caller_nid, receiver_types, extra_locals,
+                python_skip_definitions=python_skip_definitions,
+                python_outer_scope=python_outer_scope,
+            )
 
     # Python: type `self.X` per class from the bindings in its methods so
     # `self.X.m()` can resolve corpus-side (#2860). Conflicting or untypable
@@ -17326,6 +17425,75 @@ def _extract_generic(
             | frozenset(java_local_names_by_body.get(id(body_node), ()))
             | python_enclosing_locals.get(caller_nid, frozenset()),
         )
+
+    # Python call sites that run when a module/class/function is defined (#6246):
+    # the function_bodies walk above only starts at body blocks, so calls in
+    # module statements, class bases/bodies/decorators, function decorators and
+    # parameter defaults were never visited and their callees looked uncalled.
+    if config.ts_module == "tree_sitter_python":
+        python_module_bound = _python_module_bound_names(root, source)
+        python_extra_call_roots: list[tuple[str, object, frozenset[str]]] = []
+
+        def _python_outer_scope_locals(def_node) -> frozenset[str]:
+            """Names bound in the scopes around a definition, for shadow guards."""
+            names: set[str] = set(python_module_bound)
+            parent = def_node.parent
+            while parent is not None:
+                if parent.type == "function_definition":
+                    names |= _python_local_bound_names(parent, source)
+                elif parent.type == "class_definition":
+                    parent_body = parent.child_by_field_name("body")
+                    if parent_body is not None:
+                        names |= _python_module_bound_names(parent_body, source)
+                parent = parent.parent
+            return frozenset(names)
+
+        # Module-level statements (assignments, if/for/with/try blocks, ...):
+        # a call at import time belongs to the file node. Definitions are their
+        # own roots below.
+        for child in root.children:
+            if child.type in ("function_definition", "class_definition", "decorated_definition"):
+                continue
+            python_extra_call_roots.append(
+                (file_nid, child, frozenset(python_module_bound))
+            )
+        # Function decorators and parameter defaults, owned by the function that
+        # runs them. A nested function's default belongs to that nested function;
+        # its decorator is already reached by the enclosing body walk.
+        for func_node, func_nid in python_callable_defs:
+            outer_locals = _python_outer_scope_locals(func_node)
+            for value_node in _python_default_value_nodes(func_node):
+                python_extra_call_roots.append((func_nid, value_node, outer_locals))
+            if not _python_inside_function(func_node):
+                for deco_node in _python_definition_decorators(func_node):
+                    python_extra_call_roots.append((func_nid, deco_node, outer_locals))
+        # Class bases, class-body statements and class decorators, owned by the
+        # class node. Nested classes and methods are separate roots.
+        for cls_node, cls_nid in python_class_defs:
+            cls_outer_locals = _python_outer_scope_locals(cls_node)
+            bases = cls_node.child_by_field_name("superclasses")
+            if bases is not None:
+                python_extra_call_roots.append((cls_nid, bases, cls_outer_locals))
+            body = cls_node.child_by_field_name("body")
+            if body is not None:
+                class_body_locals = cls_outer_locals | frozenset(
+                    _python_module_bound_names(body, source)
+                )
+                for stmt in body.children:
+                    if stmt.type in ("function_definition", "class_definition", "decorated_definition"):
+                        continue
+                    python_extra_call_roots.append((cls_nid, stmt, class_body_locals))
+            for deco_node in _python_definition_decorators(cls_node):
+                python_extra_call_roots.append((cls_nid, deco_node, cls_outer_locals))
+        for owner_nid, call_root, outer_locals in python_extra_call_roots:
+            walk_calls(
+                call_root,
+                owner_nid,
+                None,
+                outer_locals,
+                python_skip_definitions=True,
+                python_outer_scope=True,
+            )
 
     # #1356: walk property/field initializers (collected above). walk_calls
     # self-guards against re-entering function bodies and dedups via
