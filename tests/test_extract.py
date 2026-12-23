@@ -7380,3 +7380,69 @@ def test_a_key_shared_by_two_sibling_blocks_is_labelled_with_the_range_on_its_ow
     label, line = shared[0]["label"], int(shared[0]["source_location"][1:])
     assert label.startswith("semver@"), label
     assert label.split("@", 1)[1] in text.splitlines()[line - 1], (label, line)
+def test_python_incremental_extraction_preserves_cross_file_inferred_uses(tmp_path):
+    """A changed importer must retain inferred uses edges to unchanged modules (#6277)."""
+    import subprocess
+
+    (tmp_path / "cls.py").write_text(
+        "class Cls:\n    def m(self):\n        return 1\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "use.py").write_text(
+        "from cls import Cls\n\ndef run():\n    return Cls().m()\n",
+        encoding="utf-8",
+    )
+
+    env = {
+        k: v
+        for k, v in os.environ.items()
+        if k
+        in {
+            "PATH",
+            "HOME",
+            "USERPROFILE",
+            "SYSTEMROOT",
+            "TMPDIR",
+            "LANG",
+            "LC_ALL",
+            "PYTHONDONTWRITEBYTECODE",
+        }
+    }
+    env["PYTHONPATH"] = str(Path(__file__).resolve().parents[1])
+
+    def run():
+        result = subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "graphify",
+                "extract",
+                str(tmp_path),
+                "--code-only",
+                "--no-cluster",
+            ],
+            cwd=tmp_path,
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        assert result.returncode == 0, result.stdout + result.stderr
+
+        graph = json.loads((tmp_path / "graphify-out" / "graph.json").read_text())
+        return result.stdout, {
+            (edge["source"], edge["target"])
+            for edge in graph["edges"]
+            if edge.get("relation") == "uses" and edge.get("confidence") == "INFERRED"
+        }
+
+    full_stdout, full_uses = run()
+    assert "AST extraction on 2 code files" in full_stdout
+    assert ("use_run", "cls_cls") in full_uses
+
+    with (tmp_path / "use.py").open("a", encoding="utf-8") as f:
+        f.write("# changed\n")
+
+    incremental_stdout, incremental_uses = run()
+    assert "incremental scan" in incremental_stdout
+    assert "AST extraction on 1 code files" in incremental_stdout
+    assert ("use_run", "cls_cls") in incremental_uses

@@ -15176,7 +15176,9 @@ def extract(
         py_results = [r for r, p in zip(per_file, paths) if effective_suffix(p) == ".py"]
         try:
             cross_file_edges = _resolve_cross_file_imports(
-                py_results, py_paths, all_nodes, all_edges,
+                py_results, py_paths,
+                _with_resolution_context(all_nodes, resolution_context_nodes),
+                all_edges,
                 ambiguous_python_modules=ambiguous_python_modules,
             )
             all_edges.extend(cross_file_edges)

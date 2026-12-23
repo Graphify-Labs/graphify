@@ -4736,29 +4736,34 @@ def _resolve_cross_file_imports(
     # name is known — first writer wins when names collide (inherently ambiguous).
     stem_to_entities: dict[str, dict[str, str]] = {}
     bare_to_qualified: dict[str, str] = {}
-    for file_result in per_file:
-        for node in file_result.get("nodes", []):
-            src = node.get("source_file", "")
-            if not src:
-                continue
-            src_path = Path(src)
-            fq_stem = _file_stem(src_path)
-            label = node.get("label", "")
-            nid = node.get("id", "")
-            # Index class-level entities only. Function/method labels end in "()"
-            # so are excluded by the `endswith(")")` filter; file nodes end in ".py";
-            # private/internal labels start with "_"; rationale nodes carry
-            # file_type=="rationale" and must never participate in cross-file
-            # import resolution (#563).
-            if (
-                label
-                and not label.endswith((")", ".py"))
-                and "_" not in label[:1]
-                and node.get("file_type") != "rationale"
-            ):
-                stem_to_entities.setdefault(fq_stem, {})[label] = nid
-                if src_path.stem not in bare_to_qualified:
-                    bare_to_qualified[src_path.stem] = fq_stem
+    index_nodes = (
+        all_nodes
+        if all_nodes is not None
+        else [node for file_result in per_file for node in file_result.get("nodes", [])]
+    )
+
+    for node in index_nodes:
+        src = node.get("source_file", "")
+        if not src:
+            continue
+        src_path = Path(src)
+        fq_stem = _file_stem(src_path)
+        label = node.get("label", "")
+        nid = node.get("id", "")
+        # Index class-level entities only. Function/method labels end in "()"
+        # so are excluded by the `endswith(")")` filter; file nodes end in ".py";
+        # private/internal labels start with "_"; rationale nodes carry
+        # file_type=="rationale" and must never participate in cross-file
+        # import resolution (#563).
+        if (
+            label
+            and not label.endswith((")", ".py"))
+            and "_" not in label[:1]
+            and node.get("file_type") != "rationale"
+        ):
+            stem_to_entities.setdefault(fq_stem, {})[label] = nid
+            if src_path.stem not in bare_to_qualified:
+                bare_to_qualified[src_path.stem] = fq_stem
     # Every stem under each path suffix that follows a separator, so an
     # absolute import's suffix lookup is one dict hit instead of a scan of
     # every stem per import. Lists keep stem_to_entities order.
