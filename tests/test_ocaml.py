@@ -288,3 +288,163 @@ def test_single_module_and_class_are_unaffected(tmp_path):
     assert {"Solo", "v"} <= _labels(r)
     node = next(n for n in r["nodes"] if n["label"] == "Solo")
     assert node["source_location"] == "L1"
+
+
+def _calls(r) -> set[tuple[str, str]]:
+    """Resolved (EXTRACTED) calls as ids relative to the file's own prefix."""
+    prefix = r["nodes"][0]["id"].removesuffix("ml")
+    return {
+        (e["source"].removeprefix(prefix), e["target"].removeprefix(prefix))
+        for e in r["edges"]
+        if e["relation"] == "calls" and e["confidence"] == "EXTRACTED"
+    }
+
+
+SIBLINGS = """\
+module Circle = struct
+  type t = Unit | Sized of float
+  let create r = Sized r
+  let double r = create (r *. 2.)
+end
+
+module Square = struct
+  type t = Unit | Side of float
+  let create s = Side s
+  let double s = create (s *. 2.)
+end
+
+let run () = Square.create 1.
+"""
+
+
+def test_same_named_members_of_sibling_modules_stay_apart(tmp_path):
+    """Every id was `<file>_<name>`, so `Circle.create` and `Square.create` were
+    one node and `Square.create ()` linked to the one in `Circle`."""
+    r = extract_ocaml(_write(tmp_path, "s.ml", SIBLINGS))
+    for name, lines in (("t", {"L2", "L8"}), ("create", {"L3", "L9"}),
+                        ("double", {"L4", "L10"}), ("Unit", {"L2", "L8"})):
+        found = [n for n in r["nodes"] if n["label"] == name]
+        assert {n["source_location"] for n in found} == lines, name
+        assert len({n["id"] for n in found}) == 2, name
+    assert _calls(r) == {("circle_double", "circle_create"),
+                         ("square_double", "square_create"), ("run", "square_create")}
+
+
+def test_interface_members_of_sibling_modules_stay_apart(tmp_path):
+    src = "module A : sig val f : int end\nmodule B : sig val f : int end\n"
+    r = extract_ocaml(_write(tmp_path, "s.mli", src))
+    assert {("A", "f"), ("B", "f")} <= _rel_pairs(r, "contains")
+    assert len([n for n in r["nodes"] if n["label"] == "f"]) == 2
+
+
+def test_top_level_ids_are_unchanged(tmp_path):
+    """Only a definition inside a module gets a longer id."""
+    from graphify.extractors.base import _file_stem, _make_id
+
+    p = _write(tmp_path, "s.ml", "type shape = Dot\nlet area x = x\nmodule M = struct end\n")
+    ids = {n["id"] for n in extract_ocaml(p)["nodes"]}
+    stem = _file_stem(p)
+    assert {_make_id(stem, "shape"), _make_id(stem, "area"), _make_id(stem, "M"),
+            _make_id(stem, "shape", "Dot")} <= ids
+
+
+@pytest.mark.parametrize("src, labels", [
+    # Types, values and modules are separate namespaces in OCaml.
+    ("type t = int\nlet t = 1\n", ["t", "t"]),
+    ("module Shape = struct end\nlet shape = 1\ntype shape = int\n", ["Shape", "shape", "shape"]),
+    ("module type S = sig end\nmodule S = struct end\n", ["S", "S"]),
+    # A prime, a leading underscore or case is dropped from an id, not from a name.
+    ("let f x = x\nlet f' x = f x\nlet _f x = x\n", ["_f", "f", "f'"]),
+    ("class c = object val n = 1 method n = n end\n", ["c", "n", "n"]),
+    # The same definition again, or its signature, is still one node.
+    ("let x = 1\nlet x = 2\n", ["x"]),
+    ("module M : sig val f : int end = struct let f = 1 end\n", ["M", "f"]),
+])
+def test_names_that_normalize_alike_stay_apart(tmp_path, src, labels):
+    r = extract_ocaml(_write(tmp_path, "s.ml", src))
+    assert sorted(n["label"] for n in r["nodes"][1:]) == labels
+
+
+def test_ids_do_not_depend_on_where_the_project_is(tmp_path):
+    """An id salted to avoid a clash must not hash the absolute path."""
+    from graphify.extract import extract
+
+    ids = []
+    for home in ("one", "two"):
+        root = tmp_path / home
+        root.mkdir()
+        f = _write(root, "s.ml", "module M = struct type t = int let t = 1 let t' = 2 end\n")
+        r = extract([f], cache_root=root, parallel=False)
+        ids.append(sorted(n["id"] for n in r["nodes"]))
+    assert ids[0] == ids[1] and len(set(ids[0])) == 5
+
+
+_AB = """\
+module A = struct let f x = x let g x = x module Deep = struct let h x = x end end
+module B = struct let f x = x let g x = x end
+"""
+
+
+@pytest.mark.parametrize("src, expected", [
+    # Qualified, nested, aliased, included and functor-made modules.
+    ("let run () = A.f 1; B.f 2", {("run", "a_f"), ("run", "b_f")}),
+    ("let run () = A.Deep.h 1", {("run", "a_deep_h")}),
+    ("module X = B\nlet run () = X.f 1", {("run", "b_f")}),
+    ("module X = A.Deep\nlet run () = X.h 1", {("run", "a_deep_h")}),
+    ("module X = (B : S)\nlet run () = X.f 1", {("run", "b_f")}),
+    ("module C = struct include B let z x = f x end\nlet run () = C.g 1",
+     {("c_z", "b_f"), ("run", "b_g")}),
+    ("module Make (K : Key) = struct let mk x = x end\nmodule I = Make (Int)\nlet run () = I.mk 1",
+     {("run", "make_mk")}),
+    ("module Make = functor (K : Key) -> struct let mk x = x end\nmodule I = Make (Int)\n"
+     "let run () = I.mk 1", {("run", "make_mk")}),
+    ("let run () = let module Q = B in Q.f 1", {("run", "b_f")}),
+    # `open`, in all its forms, and only as far as it reaches.
+    ("open B\nlet run () = f 1", {("run", "b_f")}),
+    ("open A\nopen B\nlet run () = f 1", {("run", "b_f")}),
+    ("open A\nlet f x = x\nlet run () = f 1; g 1", {("run", "f"), ("run", "a_g")}),
+    ("let f x = x\nopen A\nlet run () = f 1", {("run", "a_f")}),
+    ("let run () = ignore B.[f 1]; g 1", {("run", "b_f")}),
+    ("let run () = let open B in f 1\nlet after () = f 1", {("run", "b_f")}),
+    ("let run () = B.(f 1)\nlet after () = f 1", {("run", "b_f")}),
+    ("module C = struct open B end\nlet run () = C.f 1", set()),  # `open` exports nothing
+    # Enclosing modules, innermost first.
+    ("let f x = x\nmodule C = struct let run () = f 1 end", {("c_run", "f")}),
+    ("let f x = x\nmodule C = struct let f x = x let run () = f 1 end", {("c_run", "c_f")}),
+    # A binding is visible after its definition, or inside it with `rec`.
+    ("let f x = x\nmodule C = struct let f x = f x end", {("c_f", "f")}),
+    ("module C = struct let f x = f x end", set()),
+    ("module C = struct let rec f x = f x end", {("c_f", "c_f")}),
+    ("module C = struct let rec p x = q x and q x = p x end", {("c_p", "c_q"), ("c_q", "c_p")}),
+    ("module C = struct let run () = late 1 let late x = x end", set()),
+    ("module rec C : S = struct let run () = D.d 1 end and D : S = struct let d x = x end",
+     {("c_run", "d_d")}),
+    # Nothing in this file is the target.
+    ("let run () = Ext.f 1", set()),
+    ("module X = Ext\nlet run () = X.f 1", set()),
+    ("module X = Ext.Make (B)\nlet run () = X.f 1", set()),
+    ("module Make (B : S) = struct let run () = B.f 1 end", set()),  # parameter, not module B
+    ("let run f = f 1", set()),
+    ("let run () = A.missing 1", set()),
+    ("type f = int\nlet run f = f 1", set()),
+    ("module rec C : S = D and D : S = C\nlet run () = C.f 1", set()),
+    ("module rec C : S = struct include D end and D : S = struct include C end\n"
+     "let run () = C.f 1", set()),
+])
+def test_calls_follow_ocaml_scoping(tmp_path, src, expected):
+    r = extract_ocaml(_write(tmp_path, "s.ml", _AB + src + "\n"))
+    assert "error" not in r
+    assert _calls(r) == expected
+    ids = {n["id"] for n in r["nodes"]}
+    assert all(e["source"] in ids and e["target"] in ids for e in r["edges"])
+
+
+def test_unresolved_calls_do_not_point_back_at_this_file(tmp_path):
+    """A bare-name stub is later rewired onto a unique definition of that name, so
+    a call that is known not to reach this file's `f` must not leave one."""
+    r = extract_ocaml(_write(
+        tmp_path, "s.ml",
+        "module A = struct let f x = x end\n"
+        "let by_param f = f 1\nlet external_ () = Ext.f 1\nlet cross () = Geo.area 1\n"))
+    stubs = {n["label"] for n in r["nodes"] if not n["source_file"]}
+    assert stubs == {"Ext.f", "area"}
