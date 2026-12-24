@@ -3653,6 +3653,24 @@ def test_powershell_non_scope_prefix_is_kept(tmp_path):
     assert not _edge_labels(r, "calls")
 
 
+@pytest.mark.parametrize("global_first", [True, False])
+def test_powershell_global_function_beside_a_same_named_one_stays_apart(tmp_path, global_first):
+    """Run as a child script these are two functions, so neither declaration is lost.
+    A bare call reaches the script-scope one, a `global:` call the global one."""
+    decls = ["function global:Helper { 1 }\n", "function Helper { 2 }\n"]
+    f = tmp_path / "mod.ps1"
+    f.write_text(
+        "".join(decls if global_first else decls[::-1])
+        + "function Run { Helper }\n"
+        "function RunGlobal { global:Helper }\n"
+    )
+    r = extract_powershell(f)
+    assert {"global:Helper()", "Helper()"} <= {n["label"] for n in r["nodes"]}
+    calls = _edge_labels(r, "calls")
+    assert ("Run", "Helper") in calls and ("RunGlobal", "global:Helper") in calls
+    assert ("Run", "global:Helper") not in calls
+
+
 def test_powershell_scope_modifier_without_a_name_is_kept(tmp_path):
     """`function script:` parses but names nothing, so it must not become `()`."""
     f = tmp_path / "mod.ps1"
