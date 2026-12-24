@@ -16,6 +16,12 @@ from graphify.extractors.base import (
 )
 
 
+# Shell-script suffixes the bash extractor resolves as source/invocation
+# targets. `.zsh` is included so zsh files route through the same source-edge
+# pass (#2825); `.ksh` is accepted for symmetry with the shebang dispatcher.
+_SHELL_SUFFIXES = (".sh", ".bash", ".zsh", ".ksh")
+
+
 # Leading `${VAR}` / `$VAR` expansion segment(s) of a `source` path argument. The
 # canonical `BENCH_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"` idiom makes
 # such a variable resolve to the script's own directory, so the literal suffix that
@@ -511,19 +517,19 @@ def extract_bash_source(
                     if tracked is None or offset >= operand.start_byte or ".." in match[3].split("/"):
                         return None
                     base, raw = tracked, match[3]
-                elif not runner and word.startswith("$") and word.endswith(".sh"):
+                elif not runner and word.startswith("$") and word.endswith(_SHELL_SUFFIXES):
                     raw = _bash_source_suffix(word)  # Legacy script-dir guess for direct runs.
         if not raw:
             return None
-        if not raw.endswith(".sh"):
+        if not raw.endswith(_SHELL_SUFFIXES):
             # A bare command is looked up on PATH. Only inspect extensionless
-            # path operands, after applying the same scan-root gate as .sh files.
+            # path operands, after applying the same scan-root gate as shell files.
             if Path(raw).suffix or raw.startswith("-") or "/" not in word:
                 return None
         resolved = _resolve_safe(base / raw, scan_root)
         if resolved is None or not resolved.is_file():
             return None
-        if not raw.endswith(".sh") and _shebang_interpreter(resolved) not in {"bash", "sh"}:
+        if not raw.endswith(_SHELL_SUFFIXES) and _shebang_interpreter(resolved) not in {"bash", "sh", "zsh", "ksh"}:
             return None
         return resolved
 
