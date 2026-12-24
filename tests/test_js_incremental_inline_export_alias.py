@@ -15,8 +15,6 @@ from pathlib import Path
 
 import pytest
 
-from graphify.watch import _rebuild_code
-
 _BASE = (
     "export const BASE_LIMIT = 5;\n"
     "export function baseRun() { return 1; }\n"
@@ -56,20 +54,17 @@ def _write_corpus(root: Path, middle: str, main: str) -> None:
         (root / name).write_text(body, encoding="utf-8")
 
 
-def _update(root: Path, runner: str, *changed: str) -> None:
-    if runner == "watcher":
-        assert _rebuild_code(
-            root, changed_paths=[root / name for name in changed] or None,
-            no_cluster=True, acquire_lock=False,
-        )
-        return
+def _run(root: Path, command: str) -> None:
     env = {
         key: value for key, value in os.environ.items()
         if not key.endswith("_API_KEY") and not key.startswith(("GRAPHIFY_", "OLLAMA_", "AWS_"))
     }
     env.update(PYTHONHASHSEED="0", PYTHONPATH=str(Path(__file__).resolve().parents[1]))
+    args = [command, ".", "--no-cluster"]
+    if command == "extract":
+        args.append("--code-only")
     result = subprocess.run(
-        [sys.executable, "-m", "graphify", "extract", ".", "--code-only", "--no-cluster"],
+        [sys.executable, "-m", "graphify", *args],
         cwd=root, env=env, capture_output=True, text=True, timeout=60,
     )
     assert result.returncode == 0, result.stdout + result.stderr
@@ -86,21 +81,20 @@ def _graph(root: Path) -> tuple[set[tuple], set[tuple]]:
     return nodes, edges
 
 
-@pytest.mark.parametrize("runner", ["cli", "watcher"])
+@pytest.mark.parametrize("command", ["extract", "update"])
 @pytest.mark.parametrize("case", sorted(_CASES))
-def test_edited_importer_resolves_through_unchanged_inline_export(tmp_path, monkeypatch, case, runner):
-    monkeypatch.setenv("GRAPHIFY_MAX_WORKERS", "1")
+def test_edited_importer_resolves_through_unchanged_inline_export(tmp_path, case, command):
     middle, main, expected = _CASES[case]
     edited = main + "// edited\n"
     warm, cold = tmp_path / "warm", tmp_path / "cold"
 
     _write_corpus(warm, middle, main)
-    _update(warm, runner)
+    _run(warm, command)
     (warm / "main.ts").write_text(edited, encoding="utf-8")
-    _update(warm, runner, "main.ts")
+    _run(warm, command)
 
     _write_corpus(cold, middle, edited)
-    _update(cold, runner)
+    _run(cold, command)
 
     want = _graph(cold)
     assert expected <= {edge[:3] for edge in want[1]}
