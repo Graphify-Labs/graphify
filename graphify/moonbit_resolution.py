@@ -54,12 +54,13 @@ def _metadata(path: Path, text: str) -> tuple[str, str, dict]:
                   lambda m: m[0] if m[0].startswith('"') else " ", text, flags=re.S)
     fields = dict(re.findall(r'(?m)^\s*(name|source)\s*=\s*"([^"]+)"', text))
     for scope, body in _dsl_import_blocks(text):
-        for name, alias in re.findall(r'"([^"]+)"(?:\s+@([\w]+))?', body):
+        for name, alias in re.findall(r'"([^"]+)"(?:\s+@(\w+(?:/\w+)*))?', body):
             _add_import(imports, scope, name.split("@")[0], alias or None)
     return fields.get("name", ""), fields.get("source", ""), imports
 
 
-_ENTRY = r'S+(?:\s+@\w+)?'
+# An alias may carry slashes: `"moonbitlang/core/immut/sorted_map" @immut/sorted_map`.
+_ENTRY = r'S+(?:\s+@\w+(?:/\w+)*)?'
 _BLOCK_BODY = re.compile(rf'\s*(?:{_ENTRY}\s*(?:,\s*{_ENTRY}\s*)*,?\s*)?')
 
 

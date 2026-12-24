@@ -334,6 +334,27 @@ def test_dsl_test_imports_are_scoped(tmp_path):
 
 
 @needs_moonbit
+def test_dsl_alias_with_slashes(tmp_path):
+    """`"a/b/lib" @immut/lib` binds `@immut/lib.f`, as MoonBit core writes it."""
+    files = _two_packages({
+        "app/moon.pkg": 'import { "example/game/lib" @immut/math }\n',
+    })
+    files = {k: v.replace("@math.", "@immut/math.") if k.endswith(".mbt") else v
+             for k, v in files.items()}
+    assert any("@immut/math." in v for v in files.values())
+    _write(tmp_path, files)
+    calls = {(s, t) for s, r, t in _edges(_extract_tree(tmp_path)) if r == "calls"}
+    assert ("app_main_run", "lib_lib_read") in calls
+
+
+@pytest.mark.parametrize("alias", ["@immut/", "@/math"])
+def test_dsl_malformed_slashed_alias(tmp_path, alias):
+    path = tmp_path / "moon.pkg"
+    path.write_text(f'import {{ "a/b" {alias} }}\n')
+    assert "malformed import block" in extract_moonbit(path)["error"]
+
+
+@needs_moonbit
 def test_dsl_qualifier_needs_no_space(tmp_path):
     """`for"test"` is still a test qualifier: production code gets no edge."""
     _write(tmp_path, _two_packages({
