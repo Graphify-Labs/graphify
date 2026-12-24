@@ -202,7 +202,9 @@ modules reached by the fresh batch's imports and re-exports. It follows
 re-export chains and imports used by re-exported local bindings. Unchanged
 files supply resolver facts only, with their existing graph nodes and edges
 retaining source ownership. This lets a changed caller resolve through a
-barrel exactly as in a full build.
+barrel exactly as in a full build. The live module inventory accepts both bare
+file labels and directory-qualified labels used to disambiguate duplicate
+basenames. Rebuild graphs already missing these edges with `graphify update . --force`.
 
 Semantic response recovery requires one authoritative graph fragment. Multiple
 independent nonempty candidates or a top-level array of two or more fragments
