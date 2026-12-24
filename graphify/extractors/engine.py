@@ -11769,6 +11769,20 @@ def _extract_generic(
         add_node(resolved, label, line, **kwargs)
         return resolved
 
+    # Both JVM walks visit anonymous declarations in source order. Keep the first
+    # id (and every unambiguous id) stable, even when siblings move between lines.
+    anonymous_ordinals: dict[str, int] = {}
+
+    def anonymous_owner_id(func_nid: str, label: str, line: int) -> str:
+        base = _make_id(func_nid, f"object:{label}", f"L{line}")
+        if base not in seen_ids:
+            return base
+        ordinal = anonymous_ordinals.get(base, 1) + 1
+        while f"{base}_{ordinal}" in seen_ids:
+            ordinal += 1
+        anonymous_ordinals[base] = ordinal
+        return f"{base}_{ordinal}"
+
     def cpp_record_qualified(nid: str, qualified: str) -> None:
         # Two declarations folding onto one id under different qualifiers
         # leave it unknown (""), which matches no qualified reference.
@@ -14586,9 +14600,7 @@ def _extract_generic(
                             lit_bases[0][0] if lit_bases
                             else f"object@L{lit_line}"
                         )
-                        obj_nid = _make_id(
-                            func_nid, f"object:{obj_label}", f"L{lit_line}"
-                        )
+                        obj_nid = anonymous_owner_id(func_nid, obj_label, lit_line)
                         add_node(obj_nid, obj_label, lit_line)
                         add_edge(func_nid, obj_nid, "contains", lit_line)
                         kotlin_anonymous_owners.add(obj_nid)
@@ -14641,9 +14653,7 @@ def _extract_generic(
                         type_node = anon.child_by_field_name("type")
                         base = _read_text(type_node, source).strip() if type_node else ""
                         obj_label = base or f"object@L{anon_line}"
-                        obj_nid = _make_id(
-                            func_nid, f"object:{obj_label}", f"L{anon_line}"
-                        )
+                        obj_nid = anonymous_owner_id(func_nid, obj_label, anon_line)
                         add_node(obj_nid, obj_label, anon_line)
                         add_edge(func_nid, obj_nid, "contains", anon_line)
                         callable_def_nids.add(obj_nid)
