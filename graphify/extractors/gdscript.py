@@ -179,11 +179,12 @@ def extract_gdscript(path: Path) -> dict:
     # members maps (kind, name) -> node id inside that scope.
     scopes: dict[str, dict[tuple[str, str], str]] = {owner_id: {}}
     bodies: list[tuple[str, Any, str, str]] = []   # (caller, body, scope, func name)
-    member_values: list[tuple[Any, str]] = []      # top-level var/const initialisers
+    member_values: list[tuple[Any, str]] = []      # class-level var/const initialisers
     type_refs: list[tuple[str, str, int]] = []     # (scope, `var x: Name` type, line)
     enclosing: dict[str, str] = {}
     scope_names = {owner_id: ""}
     bindings: dict[str, dict[str, Path | None]] = defaultdict(dict)
+    locals_of: dict[str, set[str]] = defaultdict(set)   # caller -> params and locals
     base_names: list[tuple[str, str, int]] = []
 
     def lexical_scopes(scope: str):
@@ -221,7 +222,21 @@ def extract_gdscript(path: Path) -> dict:
             return None
         return target
 
-    def declare(node, scope: str, scope_stem: str, top: bool) -> None:
+    def bound_names(node) -> set[str]:
+        """Every parameter, local, loop and match name under ``node``, block scope ignored."""
+        found = []
+        if node.type in ("parameters", "pattern_binding"):
+            # Comments and `\` continuations are named nodes too, so pick the identifier.
+            slots = node.named_children if node.type == "parameters" else [node]
+            found = [slot if slot.type == "identifier" else
+                     next((c for c in slot.named_children if c.type == "identifier"), None) for slot in slots]
+        elif node.type in ("variable_statement", "const_statement"):
+            found = [node.child_by_field_name("name")]
+        elif node.type == "for_statement":
+            found = [node.child_by_field_name("left")]
+        return {text(n) for n in found if n is not None}.union(*map(bound_names, node.named_children))
+
+    def declare(node, scope: str, scope_stem: str) -> None:
         t = node.type
         name_node = node.child_by_field_name("name")
         name = "_init" if t == "constructor_definition" else text(name_node) if name_node is not None else None
@@ -237,6 +252,7 @@ def extract_gdscript(path: Path) -> dict:
             add_node(nid, f".{name}()", line, "function", name, callable_node=True)
             add_edge(scope, nid, "method", line)
             members[("function", name)] = nid
+            locals_of[nid] |= bound_names(node)
             body = node.child_by_field_name("body")
             if body is not None:
                 bodies.append((nid, body, scope, name))
@@ -259,8 +275,8 @@ def extract_gdscript(path: Path) -> dict:
                 type_refs.append((scope, type_name, line))
             value = node.child_by_field_name("value")
             if value is not None:
-                if top:
-                    member_values.append((value, scope))
+                member_values.append((value, scope))
+                locals_of[scope] |= bound_names(value)
             target = load_target(value) if t == "const_statement" and value is not None and value.type == "call" else None
             bindings[scope][name] = target if name not in bindings[scope] else None
         elif t == "class_definition":
@@ -276,7 +292,7 @@ def extract_gdscript(path: Path) -> dict:
                 emit_extends(ext, nid)
             body = node.child_by_field_name("body")
             for member in body.named_children if body is not None else ():
-                declare(member, nid, f"{scope_stem}/{name}", False)
+                declare(member, nid, f"{scope_stem}/{name}")
 
     for child in root.named_children:
         if child.type == "class_name_statement":
@@ -284,7 +300,7 @@ def extract_gdscript(path: Path) -> dict:
             if ext is not None:
                 emit_extends(ext, owner_id)
         else:
-            declare(child, owner_id, stem, True)
+            declare(child, owner_id, stem)
 
     for scope, name, line in base_names:
         inner = inner_class(enclosing.get(scope, scope), name)
@@ -299,8 +315,8 @@ def extract_gdscript(path: Path) -> dict:
         inner = inner_class(scope, type_name)
         if inner is not None:
             add_edge(scope, inner, "references", line, context="type")
-        elif scope == owner_id:
-            add_ref(owner_id, line, "type", name=type_name)
+        else:
+            add_ref(scope, line, "type", name=type_name)
 
     # preload/load anywhere in the file: an import of that script or scene.
     # A const alias is tagged so the resolver can follow `Alias.method()`.
@@ -324,17 +340,18 @@ def extract_gdscript(path: Path) -> dict:
 
     walk_loads(root)
 
-    def local_signal(scope: str, name: str, caller: str, line: int, top: bool, context: str) -> None:
+    def local_signal(scope: str, name: str, caller: str, line: int, context: str) -> None:
         nid = scopes[scope].get(("signal", name))
         if nid is not None:
             add_edge(caller, nid, "uses", line, context=context)
-        elif top:
+        else:
             add_ref(caller, line, "signal", name=name, context=context)
 
     def callback(args, scope: str, caller: str, line: int) -> None:
         first = args.named_children[0] if args is not None and args.named_children else None
         if first is None:
             return
+        via_self = False
         if first.type == "attribute":
             parts = first.named_children
             if parts and parts[-1].type == "attribute_call":
@@ -344,13 +361,20 @@ def extract_gdscript(path: Path) -> dict:
                 parts = parts[:-1]
             if len(parts) == 2 and parts[0].type == "identifier" and text(parts[0]) == "self":
                 parts = parts[1:]
+                via_self = True
         else:
             parts = [first]
         if len(parts) != 1 or parts[0].type != "identifier":
             return
-        nid = scopes[scope].get(("function", text(parts[0])))
+        name = text(parts[0])
+        # A variable holding a Callable is not the method; `self.x` skips locals.
+        if name in bindings[scope] or (not via_self and name in locals_of[caller]):
+            return
+        nid = scopes[scope].get(("function", name))
         if nid is not None:
             add_edge(caller, nid, "references", line, context="connect")
+        else:
+            add_ref(caller, line, "callback", name=name, context="connect")
 
     def external_receiver(caller: str, scope: str, line: int, kind: str, head: str, **fields: Any) -> None:
         for lexical in lexical_scopes(scope):
@@ -358,10 +382,9 @@ def extract_gdscript(path: Path) -> dict:
                 if bindings[lexical][head] is not None:
                     add_ref(caller, line, kind, receiver=head, alias_scope=scope_names[lexical], **fields)
                 return
-        if scope == owner_id:
-            add_ref(caller, line, kind, receiver=head, **fields)
+        add_ref(caller, line, kind, receiver=head, **fields)
 
-    def handle_call(node, caller: str, scope: str, func_name: str, top: bool) -> None:
+    def handle_call(node, caller: str, scope: str, func_name: str) -> None:
         kids = node.named_children
         if not kids or kids[0].type != "identifier":
             return
@@ -374,19 +397,18 @@ def extract_gdscript(path: Path) -> dict:
             args = args_node.named_children if args_node is not None else []
             name = string_value(args[0]) if args else None
             if name:
-                local_signal(scope, name, caller, line, top, "emit")
+                local_signal(scope, name, caller, line, "emit")
             return
         if fn == "super":
-            if top:
-                add_ref(caller, line, "call", callee=func_name, super=True)
+            add_ref(caller, line, "call", callee=func_name, super=True)
             return
         nid = scopes[scope].get(("function", fn))
         if nid is not None:
             add_edge(caller, nid, "calls", line, context="call")
-        elif top:
+        else:
             add_ref(caller, line, "call", callee=fn)
 
-    def handle_attribute(node, caller: str, scope: str, top: bool) -> None:
+    def handle_attribute(node, caller: str, scope: str) -> None:
         kids = node.named_children
         call_at = next((i for i, c in enumerate(kids) if c.type == "attribute_call"), None)
         if call_at is None:
@@ -409,15 +431,16 @@ def extract_gdscript(path: Path) -> dict:
             names = names[1:]
 
         if head == "super":
-            if len(names) == 1 and top:
+            if len(names) == 1:
                 add_ref(caller, line, "call", callee=method, super=True)
             return
 
         if method in _SIGNAL_METHODS and names:
             if method == "connect":
                 callback(args, scope, caller, line)
-            if len(names) == 1 and (head == "self" or ("signal", head) in scopes[scope]):
-                local_signal(scope, names[0], caller, line, top, method)
+            if len(names) == 1 and (head == "self" or (
+                    ("signal", head) in scopes[scope] and head not in locals_of[caller])):
+                local_signal(scope, names[0], caller, line, method)
                 return
             if len(names) == 2 and head != "self":
                 external_receiver(caller, scope, line, "receiver_signal", head, name=names[1], context=method)
@@ -429,7 +452,7 @@ def extract_gdscript(path: Path) -> dict:
                 nid = scopes[scope].get(("function", method))
                 if nid is not None:
                     add_edge(caller, nid, "calls", line, context="call")
-                elif top:
+                else:
                     add_ref(caller, line, "call", callee=method)
             return
 
@@ -444,20 +467,20 @@ def extract_gdscript(path: Path) -> dict:
                         add_edge(caller, nid, "calls", line, context="call")
                 return
             external_receiver(caller, scope, line, "receiver_call", head, callee=method,
-                              signal_fallback=method in _SIGNAL_METHODS)
+                              signal_fallback=method in _SIGNAL_METHODS and head not in locals_of[caller])
 
-    def walk_calls(node, caller: str, scope: str, func_name: str, top: bool) -> None:
+    def walk_calls(node, caller: str, scope: str, func_name: str) -> None:
         if node.type == "call":
-            handle_call(node, caller, scope, func_name, top)
+            handle_call(node, caller, scope, func_name)
         elif node.type == "attribute":
-            handle_attribute(node, caller, scope, top)
+            handle_attribute(node, caller, scope)
         for c in node.named_children:
-            walk_calls(c, caller, scope, func_name, top)
+            walk_calls(c, caller, scope, func_name)
 
     for caller, body, scope, func_name in bodies:
-        walk_calls(body, caller, scope, func_name, scope == owner_id)
+        walk_calls(body, caller, scope, func_name)
     for value, scope in member_values:
-        walk_calls(value, scope, scope, "", True)
+        walk_calls(value, scope, scope, "")
 
     return {"nodes": nodes, "edges": edges, "raw_calls": raw_calls}
 
@@ -660,6 +683,10 @@ def resolve_gdscript_references(
                             include_self=not rc.get("super"))
             if target is not None:
                 add(rc, caller, target, "calls", "call")
+        elif kind == "callback":
+            target = lookup(scope, "function", rc["name"])
+            if target is not None:
+                add(rc, caller, target, "references", "connect")
         elif kind == "signal":
             target = lookup(scope, "signal", str(rc.get("name")))
             if target is not None:

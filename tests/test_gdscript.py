@@ -534,3 +534,189 @@ def test_gdscript_resolver_does_not_mutate_alias_edges(tmp_path):
     result = _extract(tmp_path)
     assert _pairs(result, "calls") == {("a.gd:.go()", "target.gd:.work()")}
     assert not any("_gd_alias" in e for e in result["edges"])
+
+
+@_needs_gdscript
+@pytest.mark.parametrize(("extends", "parent"), [
+    ("Base", "a.gd:Base"), ("Global", "base.gd:Global"), ('"res://path.gd"', "path.gd:path.gd"),
+])
+def test_inner_class_calls_inherited_methods(tmp_path, extends, parent):
+    methods = "func hit():\n\tpass\nfunc jab():\n\tpass\nfunc kick():\n\tpass\n"
+    local = "class Base:\n" + "".join(f"\t{line}\n" for line in methods.splitlines())
+    _write_files(tmp_path, **{
+        "project.godot": "", "base.gd": "class_name Global\n" + methods, "path.gd": methods,
+        "a.gd": (local if extends == "Base" else "") + (
+            f"class Child extends {extends}:\n"
+            "\tvar value = hit()\n"
+            "\tfunc run():\n\t\thit()\n"
+            "\tfunc me():\n\t\tself.jab()\n"
+            "\tfunc later():\n\t\tvar f = func(): kick()\n"
+            "\tfunc up():\n\t\tsuper.jab()\n"
+            "\tfunc kick():\n\t\tsuper()\n"
+        ),
+    })
+    result = _extract(tmp_path)
+    assert ("a.gd:Child", parent) in _pairs(result, "inherits")
+    target = parent.split(":")[0]
+    # `later` calls Child's own kick(), which shadows the parent's
+    assert _pairs(result, "calls") == {
+        ("a.gd:Child", f"{target}:.hit()"), ("a.gd:.run()", f"{target}:.hit()"),
+        ("a.gd:.me()", f"{target}:.jab()"), ("a.gd:.later()", "a.gd:.kick()"),
+        ("a.gd:.up()", f"{target}:.jab()"), ("a.gd:.kick()", f"{target}:.kick()"),
+    }
+
+
+@_needs_gdscript
+def test_inner_class_uses_inherited_signals_and_global_names(tmp_path):
+    _write_files(tmp_path, **{
+        "project.godot": '[autoload]\nState="*res://state.gd"\n',
+        "state.gd": "signal paused\nfunc work():\n\tpass\n",
+        "base.gd": "class_name Base\nsignal died\nsignal hurt\nsignal left\nsignal won\n",
+        "a.gd": ("class Child extends Base:\n"
+                 "\tvar other: Base\n"
+                 "\tfunc bare():\n\t\tdied.emit()\n"
+                 "\tfunc me():\n\t\tself.hurt.emit()\n"
+                 "\tfunc legacy():\n\t\temit_signal(\"left\")\n"
+                 "\tfunc hook():\n\t\twon.connect(bare)\n"
+                 "\tfunc auto():\n\t\tState.work()\n\t\tState.paused.connect(bare)\n"),
+    })
+    result = _extract(tmp_path)
+    assert _pairs(result, "uses") == {
+        ("a.gd:.bare()", "base.gd:signal died"), ("a.gd:.me()", "base.gd:signal hurt"),
+        ("a.gd:.legacy()", "base.gd:signal left"), ("a.gd:.hook()", "base.gd:signal won"),
+        ("a.gd:.auto()", "state.gd:signal paused"),
+    }
+    assert _pairs(result, "calls") == {("a.gd:.auto()", "state.gd:.work()")}
+    assert ("a.gd:Child", "base.gd:Base") in _pairs(result, "references")
+
+
+@_needs_gdscript
+@pytest.mark.parametrize("extends", ["", " extends Other"])
+def test_inner_class_never_reaches_the_outer_script(tmp_path, extends):
+    _write_files(tmp_path, **{
+        "project.godot": "",
+        "base.gd": "class_name Base\nsignal died\nfunc inherited():\n\tpass\n",
+        "other.gd": "class_name Other\n",
+        "a.gd": ("extends Base\nsignal own\nfunc hit():\n\tpass\n"
+                 f"class Child{extends}:\n"
+                 "\tvar value = hit()\n"
+                 "\tfunc run():\n\t\thit()\n\t\tself.hit()\n\t\tsuper.hit()\n\t\tinherited()\n"
+                 "\t\tsuper.inherited()\n\t\town.emit()\n\t\tdied.emit()\n\t\temit_signal(\"died\")\n"),
+    })
+    result = _extract(tmp_path)
+    assert not _pairs(result, "calls")
+    assert not _pairs(result, "uses")
+
+
+@_needs_gdscript
+@pytest.mark.parametrize(("header", "parent"), [
+    ("extends Global\n", "base.gd"), ('extends "res://path.gd"\n', "path.gd"),
+    ("class Child extends Global:\n", "base.gd"),
+])
+def test_connect_callback_can_be_inherited(tmp_path, header, parent):
+    methods = "".join(f"func on_{n}(x = 0):\n\tpass\n" for n in "abcde")
+    body = ("func go(s):\n\ts.connect(on_a)\n\ts.connect(on_b.bind(1))\n\ts.connect(self.on_c)\n"
+            "\ts.connect(self.on_d.bind(1))\n\t$Button.pressed.connect(on_e)\n")
+    if header.startswith("class"):
+        body = "".join(f"\t{line}\n" for line in body.splitlines())
+    _write_files(tmp_path, **{
+        "project.godot": "", "base.gd": "class_name Global\n" + methods, "path.gd": methods,
+        "a.gd": header + body,
+    })
+    result = _extract(tmp_path)
+    assert {e["context"] for e in result["edges"] if e["relation"] == "references"} == {"connect"}
+    assert _pairs(result, "references") == {
+        ("a.gd:.go()", f"{parent}:.on_{n}()") for n in "abcde"
+    }
+
+
+@_needs_gdscript
+@pytest.mark.parametrize("body", [
+    "func go(s, hit):\n\ts.connect(hit)\n",
+    "func go(s, hit: Callable = Callable()):\n\ts.connect(hit.bind(1))\n",
+    "func _init(hit):\n\tx.pressed.connect(hit)\n",
+    "func go(s):\n\tvar hit = make()\n\ts.connect(hit)\n",
+    "func go(s):\n\tconst hit = null\n\ts.connect(hit)\n",
+    "func go(s, all):\n\tfor hit in all:\n\t\ts.connect(hit)\n",
+    "func go(s, v):\n\tmatch v:\n\t\t[var hit]:\n\t\t\ts.connect(hit)\n",
+    "func go(s):\n\tvar f = func(hit): s.connect(hit)\n",
+    "var f = func(s, hit): s.connect(hit)\n",
+    "var hit: Callable\nfunc go(s):\n\ts.connect(hit)\n\ts.connect(self.hit)\n",
+])
+def test_connect_bound_name_is_not_an_inherited_method(tmp_path, body):
+    _write_files(tmp_path, **{
+        "base.gd": "class_name Base\nfunc hit():\n\tpass\n", "a.gd": "extends Base\n" + body,
+    })
+    assert not _pairs(_extract(tmp_path), "references")
+
+
+@_needs_gdscript
+def test_connect_parameter_shadows_own_method_but_not_self(tmp_path):
+    _write_files(tmp_path, **{
+        "a.gd": ("func hit():\n\tpass\nfunc go(s, hit):\n\ts.connect(hit)\n"
+                 "func again(s, hit):\n\ts.connect(self.hit)\n"),
+    })
+    assert _pairs(_extract(tmp_path), "references") == {("a.gd:.again()", "a.gd:.hit()")}
+
+
+@_needs_gdscript
+def test_inner_class_connect_never_reaches_the_outer_script(tmp_path):
+    _write_files(tmp_path, **{
+        "base.gd": "class_name Base\nfunc inherited():\n\tpass\n",
+        "a.gd": ("extends Base\nfunc hit():\n\tpass\n"
+                 "class Child:\n\tfunc go(s):\n\t\ts.connect(hit)\n\t\ts.connect(self.hit)\n"
+                 "\t\ts.connect(inherited.bind(1))\n"),
+    })
+    assert not _pairs(_extract(tmp_path), "references")
+
+
+@_needs_gdscript
+def test_script_without_class_name_is_not_its_inner_class(tmp_path):
+    _write_files(tmp_path, **{
+        "project.godot": "",
+        "outer.gd": "func hit():\n\tpass\nclass Inner:\n\tfunc other():\n\t\tpass\n",
+        "child.gd": 'extends "res://outer.gd"\nfunc go():\n\thit()\n\tother()\n',
+    })
+    assert _pairs(_extract(tmp_path), "calls") == {("child.gd:.go()", "outer.gd:.hit()")}
+
+
+@_needs_gdscript
+@pytest.mark.parametrize("go", [
+    "func go(s, # c\n\t\thit):\n\ts.connect(hit)\n\ts.connect(other)\n",
+    "func go(s, \\\n\t\thit):\n\ts.connect(hit)\n\ts.connect(other)\n",
+    "func go(s):\n\tvar f = func(a, # c\n\t\thit): s.connect(hit)\n\ts.connect(other)\n",
+    "func go(s):\n\tvar f = func(a, \\\n\t\thit): s.connect(hit)\n\ts.connect(other)\n",
+    "func go(s, ...\\\n\t\thit):\n\ts.connect(hit)\n\ts.connect(other)\n",
+    "func go(s, v):\n\tmatch v:\n\t\tvar \\\nhit:\n\t\t\ts.connect(hit)\n\ts.connect(other)\n",
+])
+def test_comments_and_continuations_around_bound_names(tmp_path, go):
+    _write_files(tmp_path, **{
+        "base.gd": "class_name Base\nfunc hit():\n\tpass\nfunc other():\n\tpass\n",
+        "a.gd": "extends Base\n" + go + "func after():\n\tpass\n",
+    })
+    result = _extract(tmp_path)
+    assert {("a.gd:a.gd", "a.gd:.go()"), ("a.gd:a.gd", "a.gd:.after()")} <= _pairs(result, "method")
+    assert _pairs(result, "references") == {("a.gd:.go()", "base.gd:.other()")}
+
+
+@_needs_gdscript
+@pytest.mark.parametrize("header", ["extends Base\n", "class C extends Base:\n"])
+@pytest.mark.parametrize("own", ["", "signal died\n"])
+@pytest.mark.parametrize("shadow", [
+    "func shadowed(died):\n\tdied.emit()\n",
+    "func shadowed(died):\n\tdied.connect(shadowed)\n",
+    "func shadowed():\n\tvar died = make()\n\tdied.emit()\n",
+    "func shadowed():\n\tvar died = make()\n\tdied.connect(shadowed)\n",
+])
+def test_bound_name_is_not_a_signal(tmp_path, header, own, shadow):
+    body = own + shadow + ("func bare():\n\tdied.emit()\n"
+                           "func via_self(died):\n\tself.died.emit()\n"
+                           "var value = died.emit()\n")
+    if header.startswith("class"):
+        body = "".join(f"\t{line}\n" for line in body.splitlines())
+    _write_files(tmp_path, **{"base.gd": "class_name Base\nsignal died\n", "a.gd": header + body})
+    target = "a.gd:signal died" if own else "base.gd:signal died"
+    holder = "a.gd:C" if header.startswith("class") else "a.gd:a.gd"
+    assert _pairs(_extract(tmp_path), "uses") == {
+        ("a.gd:.bare()", target), ("a.gd:.via_self()", target), (holder, target),
+    }
