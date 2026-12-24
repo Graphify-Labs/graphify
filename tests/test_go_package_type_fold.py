@@ -154,3 +154,30 @@ def test_an_external_test_package_with_a_method_only_type_stays_split(tmp_path):
         "svc/b_test.go": "package svc_test\n\nfunc (f *Fixture) Reset() {}\n",
     })
     assert len(_nodes(result, "Fixture")) == 2
+
+
+def test_an_exported_interface_and_its_unexported_struct_stay_split(tmp_path):
+    # #6150: ids fold case, so `Service` and `service` share one id. The exported
+    # interface and the unexported struct implementing it are different Go types and
+    # must not fold together just because they are in the same directory.
+    result = _extract(tmp_path, {
+        "go.mod": "module example.com/m\n\ngo 1.22\n",
+        "app/services/interfaces.go": ("package services\n\n"
+                                       "type Service interface { Common() Common }\n"
+                                       "type Common interface { GetStore(id int64) error }\n"),
+        "app/services/services.go": ("package services\n\ntype service struct{ c Common }\n"
+                                     "func (s *service) Common() Common { return s.c }\n"
+                                     "func New() Service { return &service{} }\n"),
+        "app/delivery/app.go": ("package delivery\n\nimport \"example.com/m/app/services\"\n\n"
+                                "func NewApp(svc services.Service) { _ = svc.Common() }\n"),
+        "app/other/services/x.go": ("package services\n\ntype service struct{}\n"
+                                    "func (s *service) Ping() {}\n"),
+    })
+    services = _nodes(result, "Service")
+    lowers = _nodes(result, "service")
+    assert len(services) == 1, [n["id"] for n in services]
+    assert len(lowers) == 2, [n["source_file"] for n in lowers]
+    file_names = sorted(Path(str(n["source_file"])).name for n in lowers)
+    assert file_names == ["services.go", "x.go"], file_names
+    new_app = next(n for n in result["nodes"] if n["label"] == "NewApp()")
+    assert ".Common()" in _edges_from(result, new_app["id"], "calls")

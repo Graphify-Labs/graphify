@@ -7,6 +7,7 @@ singleton community while the hub itself was reattached by majority vote.
 from __future__ import annotations
 
 import networkx as nx
+import pytest
 
 from graphify.cluster import cluster
 
@@ -73,3 +74,9 @@ def test_exclude_hubs_self_loop_only_node_is_left_alone():
     G.add_edge("solo", "solo")
     communities = cluster(G, exclude_hubs_percentile=90)
     assert ["solo"] in communities.values()
+
+
+@pytest.mark.parametrize("bad", [-1, 101, 150, float("nan"), float("inf"), True])
+def test_cluster_out_of_range_percentile_raises_value_error(bad):
+    with pytest.raises(ValueError, match="exclude_hubs_percentile"):
+        cluster(_hub_with_private_leaves(), exclude_hubs_percentile=bad)

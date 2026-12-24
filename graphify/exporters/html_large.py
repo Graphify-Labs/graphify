@@ -1122,18 +1122,22 @@ _LARGE_SCRIPT = r"""
   const legendEl = $('legend');
   const selectAllCb = $('select-all-cb');
   function updateSelectAllState() {
+    syncLegendGroups();
     if (!selectAllCb) return;
     const total = legend.length;
     const hidden = hiddenCommunities.size;
     selectAllCb.checked = hidden === 0;
     selectAllCb.indeterminate = hidden > 0 && hidden < total;
   }
-  function toggleAllCommunities(hide) {
-    document.querySelectorAll('.legend-item').forEach((item) => {
+  function toggleAllCommunities(hide, scope = document) {
+    const selected = new Set();
+    scope.querySelectorAll('.legend-item').forEach((item) => {
+      selected.add(item.dataset.community);
       hide ? item.classList.add('dimmed') : item.classList.remove('dimmed');
     });
-    document.querySelectorAll('.legend-cb').forEach((cb) => { cb.checked = !hide; });
+    scope.querySelectorAll('.legend-cb').forEach((cb) => { cb.checked = !hide; });
     for (const item of legend) {
+      if (!selected.has(item.communityId)) continue;
       if (hide) hiddenCommunities.add(item.cid); else hiddenCommunities.delete(item.cid);
     }
     updateSelectAllState();
@@ -1181,6 +1185,7 @@ _LARGE_SCRIPT = r"""
       legendEl.append(row);
     }
     enableLegendReordering(legendEl);
+    enableLegendGrouping(legendEl, toggleAllCommunities);
   }
   updateSelectAllState();
 

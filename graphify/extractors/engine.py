@@ -1,6 +1,8 @@
 """engine — moved verbatim from graphify/extract.py."""
 from __future__ import annotations
 
+from collections import ChainMap
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 import hashlib
 import importlib
@@ -18,7 +20,10 @@ from graphify.extractors.base import (
 from graphify.ids import DeclIdRegistry, decl_salt, normalize_id
 from graphify.extractors.models import LanguageConfig
 from graphify.extractors.python_scope import _python_param_names, _python_param_shadow_checker
-from graphify.extractors.resolution import _resolve_js_import_target, _walk_js_tree
+from graphify.extractors.resolution import (
+    _is_type_like_definition, _python_import_from_module, _python_imported_names,
+    _resolve_js_import_target, _walk_js_tree,
+)
 from graphify.security import sanitize_metadata
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -174,6 +179,62 @@ def _python_type_parameters_in_scope(node, source: bytes) -> frozenset[str]:
     return frozenset(names)
 
 
+class _PythonQualifiedName(str):
+    """Keep the display name while retaining the written module path."""
+
+    qualifier: str
+
+    def __new__(cls, dotted: str) -> "_PythonQualifiedName":
+        qualifier, _, tail = dotted.rpartition(".")
+        obj = super().__new__(cls, tail)
+        obj.qualifier = qualifier
+        return obj
+
+
+def _python_annotation_bindings(root, source: bytes) -> tuple[dict[str, str], dict[str, str]]:
+    """Absolute module prefixes and simple replacements of imported names."""
+    modules: dict[str, str] = {}
+    replacements: dict[str, str] = {}
+    for node in root.named_children:
+        if node.type == "decorated_definition":
+            node = node.child_by_field_name("definition")
+            if node is None:
+                continue
+        if node.type in ("class_definition", "function_definition"):
+            name_node = node.child_by_field_name("name")
+            if name_node is not None:
+                name = _read_text(name_node, source)
+                modules.pop(name, None)
+                replacements.pop(name, None)
+        elif node.type in ("import_statement", "import_from_statement"):
+            prefix = ""
+            if node.type == "import_from_statement":
+                origin = _python_import_from_module(node, source)
+                if not origin or origin[0]:
+                    continue
+                prefix = origin[1] + "."
+            for imported, local in _python_imported_names(node, source):
+                # An unaliased 'import a.b' binds a, not a.b.
+                modules[local] = (
+                    local if not prefix and imported.startswith(local + ".") else prefix + imported
+                )
+                replacements.pop(local, None)
+        elif node.type == "expression_statement" and node.named_children:
+            assignment = node.named_children[0]
+            if assignment.type != "assignment":
+                continue
+            left = assignment.child_by_field_name("left")
+            right = assignment.child_by_field_name("right")
+            if left is None or left.type != "identifier" or right is None:
+                continue
+            name = _read_text(left, source)
+            replacements.pop(name, None)
+            if name in modules and right.type in ("identifier", "attribute"):
+                value = _read_text(right, source)
+                replacements[name] = _PythonQualifiedName(value) if "." in value else value
+    return modules, replacements
+
+
 def _python_collect_type_refs(
     node,
     source: bytes,
@@ -202,7 +263,7 @@ def _python_collect_type_refs(
             out.append((name, "generic_arg" if generic else "type"))
         return
     if t == "attribute":
-        tail = _read_text(node, source).rsplit(".", 1)[-1]
+        tail = _PythonQualifiedName(_read_text(node, source))
         if tail and tail not in _PYTHON_TYPE_CONTAINERS and tail not in _PYTHON_ANNOTATION_NOISE:
             out.append((tail, "generic_arg" if generic else "type"))
         return
@@ -824,6 +885,17 @@ def _java_collect_type_refs(
                 )
 
 
+def _java_creation_type(node, source: bytes) -> str:
+    """Read the type path in new Outer.Inner<T>(), ignoring comments and type arguments."""
+    if node.type == "type_identifier":
+        return _read_text(node, source)
+    return ".".join(
+        _java_creation_type(child, source)
+        for child in node.named_children
+        if child.type in ("type_identifier", "scoped_type_identifier", "generic_type")
+    )
+
+
 def _java_receiver_type_name(type_node, source: bytes) -> str | None:
     """Return the concrete declared type usable for Java receiver resolution."""
     if type_node is None:
@@ -944,11 +1016,38 @@ def _java_dotted_name(node, source: bytes) -> str | None:
     return ".".join([_read_text(node, source), *reversed(parts)])
 
 
+class _JavaNameUnion:
+    """Names bound by either of two sets, read in place instead of copied."""
+
+    __slots__ = ("first", "second")
+
+    def __init__(self, first, second) -> None:
+        self.first = first
+        self.second = second
+
+    def __contains__(self, name: object) -> bool:
+        return name in self.first or name in self.second
+
+
+class _JavaFieldNames:
+    """The field names a Java receiver can be: a class's fields minus the
+    scope's own names, read in place instead of copied for every call."""
+
+    __slots__ = ("fields", "shadowed")
+
+    def __init__(self, fields: dict, shadowed: frozenset[str]) -> None:
+        self.fields = fields
+        self.shadowed = shadowed
+
+    def __contains__(self, name: object) -> bool:
+        return name in self.fields and name not in self.shadowed
+
+
 def _java_type_chain_leaf(
     chain: list,
     receiver_types: dict,
-    bound_names: set[str] | None = None,
-    field_names: set[str] | None = None,
+    bound_names: set[str] | _JavaNameUnion | None = None,
+    field_names: set[str] | _JavaFieldNames | None = None,
 ) -> list | None:
     """Replace the ["name", x] leaf of a receiver chain with x's declared type
     (["type", T]); a capitalized name nothing declares is a type itself
@@ -1008,30 +1107,103 @@ _JAVA_LISTED_BINDINGS = frozenset({
 })
 
 
+_JAVA_CALLABLE_DECLARATIONS = frozenset({
+    "method_declaration", "constructor_declaration", "compact_constructor_declaration",
+})
+
+
+# What walk_calls leaves to a body of its own (the Java config's
+# function_boundary_types). A compact constructor is not one: walk_calls walks
+# it as part of the code around it, so its names belong to that scope.
+_JAVA_WALK_BOUNDARIES = frozenset({"method_declaration", "constructor_declaration"})
+
+
+def _java_scope_parts(scope_node):
+    """``(parameters, body)`` of a Java method scope. A field initializer value
+    or an initializer block is its own body and has no parameters."""
+    if scope_node.type in _JAVA_CALLABLE_DECLARATIONS:
+        return scope_node.child_by_field_name("parameters"), scope_node.child_by_field_name("body")
+    return None, scope_node
+
+
+def _java_in_anonymous_class(member_node) -> bool:
+    """True for a member of an anonymous class body (`new Runnable() { ... }`).
+    The code that creates the object already walks that body for calls, so its
+    field values and `{ }` blocks are not initializers of their own."""
+    body = member_node.parent
+    return (body is not None and body.type == "class_body"
+            and body.parent is not None and body.parent.type == "object_creation_expression")
+
+
 def _java_bound_names(method_node, source: bytes) -> set[str]:
-    """Every name a Java method binds itself, typed or not: parameters, locals
-    (`var` too), lambda, catch, for-each, resource and pattern variables.
+    """Every name a Java method binds for its whole body, typed or not:
+    parameters, locals (`var` too), catch, for-each, resource and pattern
+    variables.
 
     A receiver outside this set and the class's own fields can only be a field
-    the class inherits (or one of an enclosing class), never a local."""
+    the class inherits (or one of an enclosing class), never a local. A method
+    or constructor of an anonymous or local class declared inside is walked as
+    a scope of its own: its parameters and locals are not in scope here. A
+    lambda's parameters and a nested type body's fields are in scope only
+    inside that lambda or body; walk_calls adds them there
+    (`_java_subtree_names`)."""
     names: set[str] = set()
-    stack = [method_node.child_by_field_name("parameters"), method_node.child_by_field_name("body")]
+    stack = list(_java_scope_parts(method_node))
     while stack:
         node = stack.pop()
-        if node is None:
+        if node is None or node.type in _JAVA_WALK_BOUNDARIES:
             continue
-        if node.type in _JAVA_NAMED_BINDINGS:
-            name_node = node.child_by_field_name("name")
-            if name_node is not None and name_node.type == "identifier":
-                names.add(_read_text(name_node, source))
-        elif node.type in _JAVA_LISTED_BINDINGS:
-            names.update(_read_text(c, source) for c in node.children if c.type == "identifier")
-        elif node.type == "lambda_expression":
-            params = node.child_by_field_name("parameters")
-            if params is not None and params.type == "identifier":
-                names.add(_read_text(params, source))
+        if node.type == "lambda_expression":
+            stack.append(node.child_by_field_name("body"))
+            continue
+        if node.type in ("field_declaration", "constant_declaration"):
+            stack.extend(declarator.child_by_field_name("value")
+                         for declarator in node.children_by_field_name("declarator"))
+            continue
+        names.update(_java_binding_names_at(node, source))
         stack.extend(node.children)
     return names
+
+
+def _java_binding_names_at(node, source: bytes) -> list[str]:
+    """The names one Java node itself binds (not its descendants)."""
+    if node.type in _JAVA_NAMED_BINDINGS:
+        name_node = node.child_by_field_name("name")
+        if name_node is not None and name_node.type == "identifier":
+            return [_read_text(name_node, source)]
+    elif node.type in _JAVA_LISTED_BINDINGS:
+        return [_read_text(c, source) for c in node.children if c.type == "identifier"]
+    return []
+
+
+# The bodies whose members a nested type declares: an anonymous or local
+# class, record, enum or interface walked in place keeps its fields here.
+_JAVA_TYPE_BODIES = frozenset({
+    "class_body", "interface_body", "enum_body_declarations", "annotation_type_body",
+})
+
+
+def _java_subtree_names(node, source: bytes) -> frozenset[str]:
+    """Names in scope only inside ``node``: a lambda's parameters, or the
+    fields of a type body (an anonymous or local type walked in place)."""
+    if node.type == "lambda_expression":
+        params = node.child_by_field_name("parameters")
+        if params is None:
+            return frozenset()
+        if params.type == "identifier":
+            return frozenset({_read_text(params, source)})
+        found: set[str] = set()
+        stack = [params]
+        while stack:
+            current = stack.pop()
+            found.update(_java_binding_names_at(current, source))
+            stack.extend(current.children)
+        return frozenset(found)
+    if node.type in _JAVA_TYPE_BODIES:
+        return frozenset(name for member in node.children
+                         if member.type in ("field_declaration", "constant_declaration")
+                         for name in _java_declarator_names(member, source))
+    return frozenset()
 
 
 def _java_lambda_parameters(
@@ -1068,12 +1240,15 @@ def _java_method_receiver_types(
     method_node,
     source: bytes,
     field_types: dict[str, str],
+    fields_only: dict[str, str] | None = None,
 ) -> dict[str, str]:
     """Build the receiver type table visible to one Java method.
 
     Current-class fields are the base scope, and parameters shadow them for the
     full method. Conflicting local declarations are omitted because raw call
-    facts do not retain lexical scope.
+    facts do not retain lexical scope. ``fields_only``, the table built from
+    ``field_types`` alone, is returned as is when the scope binds nothing, so
+    a class's many field initializers share one table instead of a copy each.
     """
     method_types: dict[str, str] = {}
     ambiguous: set[str] = set()
@@ -1088,7 +1263,7 @@ def _java_method_receiver_types(
         else:
             method_types[name] = type_name
 
-    params = method_node.child_by_field_name("parameters")
+    params, body = _java_scope_parts(method_node)
     if params is not None:
         for param in params.children:
             if param.type not in ("formal_parameter", "spread_parameter"):
@@ -1110,8 +1285,12 @@ def _java_method_receiver_types(
                 else:
                     bind(name, type_name)
 
-    body = method_node.child_by_field_name("body")
-    stack = list(body.children) if body is not None else []
+    if body is None:
+        stack = []
+    elif method_node.type in _JAVA_CALLABLE_DECLARATIONS:
+        stack = list(body.children)
+    else:  # an initializer: the value itself may be a lambda
+        stack = [body]
     while stack:
         node = stack.pop()
         if node.type in (
@@ -1144,6 +1323,8 @@ def _java_method_receiver_types(
                     bind(name, type_name)
         stack.extend(node.children)
 
+    if fields_only is not None and not method_types and not ambiguous:
+        return fields_only
     table = dict(field_types)
     table.update(method_types)
     for name in ambiguous:
@@ -1292,44 +1473,289 @@ def _php_first_declared_type(node, source: bytes) -> str | None:
                  if name), None)
 
 
-def _php_receiver_type_table(root, source: bytes, table: dict[str, str]) -> None:
-    """Collect ``name -> TypeName`` for every PHP receiver whose type is written down.
+_PHP_CALLABLE_TYPES = frozenset({
+    "function_definition", "method_declaration", "anonymous_function", "arrow_function",
+})
+_PHP_CLASS_SCOPE_TYPES = frozenset({
+    "class_declaration", "trait_declaration", "enum_declaration",
+    "interface_declaration", "anonymous_class",
+})
+_PHP_MEMBER_CALL_TYPES = ("member_call_expression", "nullsafe_member_call_expression")
 
-    Four sources, all needed: a typed property (`private Greeter $g;`), a constructor
-    promotion (`__construct(private Greeter $g)`), a typed parameter, and
-    `$g = new Greeter()`. File-scoped and flat, first binding wins — a parameter
-    shadowing a property in another method must not retype the property's own calls.
-    Children are pushed reversed so the walk yields document order and "first" means
-    first in the file.
+
+# An untyped property is typed from its class's own assignments only where no
+# code outside that class body can write it: `public` can be written anywhere, and
+# `protected` by any parent or subclass, in files this one never sees.
+_PHP_ASSIGN_TYPED_VISIBILITY = frozenset({"private"})
+
+
+class _PhpScope:
+    """One PHP variable scope: a function, method, closure, arrow fn or the file."""
+    __slots__ = ("kind", "parent", "vars", "params", "uses", "ref_uses")
+
+    def __init__(self, kind: str, parent: "_PhpScope | None") -> None:
+        self.kind, self.parent = kind, parent
+        self.vars: dict[str, str | None] = {}
+        self.params: set[str] = set()
+        self.uses: set[str] = set()
+        self.ref_uses: set[str] = set()
+
+
+class _PhpClassProps:
+    """A class's property types: declared ones, else what its own methods assign."""
+    __slots__ = ("declared", "untyped", "assigned", "closed")
+
+    def __init__(self, closed: bool) -> None:
+        self.declared: dict[str, str | None] = {}
+        # Untyped, non-static properties declared here that only this class body can write.
+        self.untyped: set[str] = set()
+        # (property, `new` class or None, variable name or None, scope of the write)
+        self.assigned: list[tuple[str, str | None, str | None, "_PhpScope"]] = []
+        # A trait, or a class using one: trait code writes properties unseen here.
+        self.closed = closed
+
+
+def _php_bind(table: dict[str, str | None], name: str | None, type_name: str | None) -> None:
+    # Two different bindings of one name make it untyped: fail closed.
+    if not name or name == "this":
+        return
+    if name in table and table[name] != type_name:
+        table[name] = None
+    else:
+        table.setdefault(name, type_name)
+
+
+def _php_new_class_name(node, source: bytes) -> str | None:
+    """`Foo` for `new Foo(...)`; None for `new self`, `new $cls`, `new class {}`."""
+    if node is None or node.type != "object_creation_expression":
+        return None
+    for c in node.children:
+        if c.type in ("name", "qualified_name"):
+            text = _php_name_text(c, source)
+            return None if not text or text.lower() in ("self", "static", "parent") else text
+        if c.type == "anonymous_class":
+            return None
+    return None
+
+
+def _php_property_name(node, source: bytes) -> tuple[str, bool] | None:
+    """``(p, is $this)`` for `$x->p` / `$x?->p`; None for anything else (`$x->{$p}`)."""
+    if node is None or node.type not in ("member_access_expression", "nullsafe_member_access_expression"):
+        return None
+    inner, field = node.child_by_field_name("object"), node.child_by_field_name("name")
+    if field is None or field.type != "name":
+        return None
+    return _read_text(field, source), (
+        inner is not None and inner.type == "variable_name"
+        and _php_variable_text(inner, source) == "this")
+
+
+def _php_receiver_types_at_calls(root, source: bytes) -> dict[int, tuple[str, str | None]]:
+    """``call start byte -> (receiver name, declared type or None)``, scoped like PHP.
+
+    A per-file table keyed by bare name typed a name by its first binding
+    anywhere in the file, so `a(Foo $g)` typed the `$g` of `b(Other $g)`, and a
+    parameter named like a property typed `$this->prop`. Here a `$var` receiver
+    is typed only by the bindings of its own function (parameters, `$v = new
+    T()`). An arrow fn also sees its parent's variables and a closure the ones
+    its `use` clause lists; a write inside either still counts against the
+    imported type, and a `use (&$v)` write counts in the parent too.
+
+    A `$this->prop` receiver is typed by the enclosing class's property
+    declaration or promoted constructor parameter. An untyped `private`
+    property declared in that class is typed by what the class body
+    assigns to it (`$this->p = new T()`, or `$this->p = $v` with `$v` typed in
+    that function), unless the class is a trait or uses one, or the file writes
+    it any other way (`$other->p = ...`, a destructuring or foreach target,
+    `&$this->p`, a call argument the callee may take by reference) or writes any
+    property by a computed name (`$this->$k = $v`).
+
+    A name bound to two types, or to anything but `new T()` (a call result, a
+    foreach value, a catch, a destructuring, `global`, `static`, `.=`, `=&`), is
+    untyped. Flow-insensitive by design: one answer for every call in the scope.
     """
-    stack = [root]
+    out: dict[int, tuple[str, str | None]] = {}
+    pending: list[tuple[int, str, str, _PhpScope, _PhpClassProps | None]] = []
+    closures: list[_PhpScope] = []
+    # Property names the file writes other than by `$this->p = ...` in a class body,
+    # and whether it writes a property by a computed name (`$this->$k = $v`).
+    foreign_writes: set[str] = set()
+    dynamic_write = False
+
+    def untype_targets(node, scope: _PhpScope) -> None:
+        # Everything a destructuring or foreach target writes is untyped.
+        walk = [node]
+        while walk:
+            w = walk.pop()
+            if w.type == "variable_name":
+                _php_bind(scope.vars, _php_variable_text(w, source), None)
+                continue
+            prop = _php_property_name(w, source)
+            if prop:
+                foreign_writes.add(prop[0])
+            walk.extend(w.named_children)
+
+    def write(left, right, props: _PhpClassProps | None, scope: _PhpScope, plain: bool) -> None:
+        nonlocal dynamic_write
+        if left is None:
+            return
+        if left.type == "variable_name":
+            _php_bind(scope.vars, _php_variable_text(left, source),
+                      _php_new_class_name(right, source) if plain else None)
+        elif left.type in ("list_literal", "array_creation_expression"):
+            untype_targets(left, scope)
+        else:
+            prop = _php_property_name(left, source)
+            if prop is None:
+                if left.type in ("member_access_expression", "nullsafe_member_access_expression"):
+                    dynamic_write = True
+                return
+            if not prop[1] or props is None or not plain:
+                foreign_writes.add(prop[0])
+            else:
+                props.assigned.append((
+                    prop[0], _php_new_class_name(right, source),
+                    _php_variable_text(right, source) if right is not None
+                    and right.type == "variable_name" else None, scope))
+
+    file_scope = _PhpScope("file", None)
+    stack: list[tuple[object, _PhpScope, _PhpClassProps | None]] = [(root, file_scope, None)]
     while stack:
-        n = stack.pop()
-        t = n.type
-        if t == "property_declaration":
+        n, scope, props = stack.pop()
+        t = n.type  # type: ignore[attr-defined]
+        if t in _PHP_CLASS_SCOPE_TYPES:
+            body = next((c for c in n.named_children if c.type == "declaration_list"), None)  # type: ignore[attr-defined]
+            uses_trait = body is not None and any(c.type == "use_declaration" for c in body.named_children)
+            outer_props = props
+            props = _PhpClassProps(closed=t == "trait_declaration" or uses_trait)
+            # `new class($this->p)`: the arguments run in the enclosing method.
+            stack.extend((c, scope, outer_props if c.type == "arguments" else props)
+                         for c in reversed(n.named_children))  # type: ignore[attr-defined]
+            continue
+        if t in _PHP_CALLABLE_TYPES:
+            kind = {"arrow_function": "arrow", "anonymous_function": "closure"}.get(t, "function")
+            # A named function or method sees nothing of the code around it.
+            scope = _PhpScope(kind, scope if kind != "function" else None)
+            if kind == "closure":
+                closures.append(scope)
+            for c in n.children:  # type: ignore[attr-defined]
+                if c.type == "formal_parameters":
+                    for param in c.children:
+                        name = next((_php_variable_text(v, source) for v in param.children
+                                     if v.type == "variable_name"), None)
+                        if not name:
+                            continue
+                        # A variadic `Foo ...$xs` is an array: a parameter, never typed.
+                        scope.params.add(name)
+                        if param.type in ("simple_parameter", "property_promotion_parameter"):
+                            type_name = _php_first_declared_type(param, source)
+                            _php_bind(scope.vars, name, type_name)
+                            if param.type == "property_promotion_parameter" and props is not None:
+                                _php_bind(props.declared, name, type_name)
+                elif c.type == "anonymous_function_use_clause":
+                    for v in c.children:
+                        target = v if v.type == "variable_name" else next(
+                            (x for x in v.children if x.type == "variable_name"), None)
+                        name = _php_variable_text(target, source)
+                        if name:
+                            scope.uses.add(name)
+                            if v.type == "by_ref":
+                                scope.ref_uses.add(name)
+        elif t == "property_declaration" and props is not None:
             type_name = _php_first_declared_type(n, source)
-            for element in n.children if type_name else ():
+            modifiers = {c.type: _read_text(c, source) for c in n.children}  # type: ignore[attr-defined]
+            visibility = modifiers.get("visibility_modifier", "public")
+            for element in n.children:  # type: ignore[attr-defined]
                 if element.type != "property_element":
                     continue
                 name = next((_php_variable_text(c, source) for c in element.children
                              if c.type == "variable_name"), None)
-                if name and name not in table:
-                    table[name] = type_name
-        elif t in ("property_promotion_parameter", "simple_parameter"):
-            type_name = _php_first_declared_type(n, source)
-            name = next((_php_variable_text(c, source) for c in n.children
-                         if c.type == "variable_name"), None)
-            if name and type_name and name not in table:
-                table[name] = type_name
+                if type_name:
+                    _php_bind(props.declared, name, type_name)
+                elif name and visibility in _PHP_ASSIGN_TYPED_VISIBILITY and "static_modifier" not in modifiers:
+                    props.untyped.add(name)
         elif t == "assignment_expression":
-            right = n.child_by_field_name("right")
-            if right is not None and right.type == "object_creation_expression":
-                name = _php_variable_text(n.child_by_field_name("left"), source)
-                type_name = next((_php_name_text(c, source) for c in right.children
-                                  if c.type in ("name", "qualified_name")), None)
-                if name and type_name and name not in table:
-                    table[name] = type_name
-        stack.extend(reversed(n.children))
+            write(n.child_by_field_name("left"), n.child_by_field_name("right"), props, scope, True)  # type: ignore[attr-defined]
+        elif t in ("augmented_assignment_expression", "reference_assignment_expression"):
+            write(n.child_by_field_name("left"), None, props, scope, False)  # type: ignore[attr-defined]
+            if t == "reference_assignment_expression":
+                # `$r = &$this->p`: every later write to `$r` writes `p`.
+                untype_targets(n.child_by_field_name("right"), scope)  # type: ignore[attr-defined]
+        elif t in ("by_ref", "argument"):
+            # `&$this->p` (`[&$this->p] = ...`, `foreach (... as &$this->p)`), and
+            # `fill($this->p)`: the callee may take it by reference (`fill(&$x)`)
+            # and the signature is usually in another file.
+            for c in n.named_children:  # type: ignore[attr-defined]
+                while c.type == "parenthesized_expression" and c.named_children:
+                    c = c.named_children[0]  # `fill(($this->p))` still passes it by reference
+                prop = _php_property_name(c, source)
+                if prop:
+                    foreign_writes.add(prop[0])
+        elif t == "foreach_statement":
+            after_as = False
+            for c in n.children:  # type: ignore[attr-defined]
+                if c.type == "as":
+                    after_as = True
+                elif c.type == ")":
+                    break
+                elif after_as and c.is_named:
+                    untype_targets(c, scope)
+        elif t in ("catch_clause", "global_declaration", "static_variable_declaration"):
+            for c in n.children:  # type: ignore[attr-defined]
+                if c.type == "variable_name":
+                    _php_bind(scope.vars, _php_variable_text(c, source), None)
+        elif t in _PHP_MEMBER_CALL_TYPES:
+            obj = n.child_by_field_name("object")  # type: ignore[attr-defined]
+            start = n.start_byte  # type: ignore[attr-defined]
+            if obj is not None and obj.type == "variable_name":
+                name = _php_variable_text(obj, source)
+                if name and name != "this":
+                    pending.append((start, "var", name, scope, props))
+            else:
+                prop = _php_property_name(obj, source)
+                if prop and prop[1]:
+                    pending.append((start, "prop", prop[0], scope, props))
+        stack.extend((c, scope, props) for c in reversed(n.named_children))  # type: ignore[attr-defined]
+
+    # A `use (&$v)` closure writes the parent's `$v`: innermost first, so a
+    # write two closures deep reaches every scope that shares the variable.
+    for closure in reversed(closures):
+        for name in closure.ref_uses:
+            if name in closure.vars and closure.parent is not None:
+                _php_bind(closure.parent.vars, name, closure.vars[name])
+
+    def var_type(scope: _PhpScope | None, name: str) -> str | None:
+        if scope is None:
+            return None
+        inherits = name not in scope.params and (
+            scope.kind == "arrow" or (scope.kind == "closure" and name in scope.uses))
+        if not inherits:
+            return scope.vars.get(name)
+        outer = var_type(scope.parent, name)
+        if name not in scope.vars:
+            return outer
+        return outer if scope.vars[name] == outer else None
+
+    prop_types: dict[int, dict[str, str | None]] = {}
+
+    def prop_type(props: _PhpClassProps | None, name: str) -> str | None:
+        if props is None:
+            return None
+        if name in props.declared:
+            return props.declared[name]
+        if props.closed or name not in props.untyped or name in foreign_writes or dynamic_write:
+            return None
+        table = prop_types.get(id(props))
+        if table is None:
+            table = {}
+            for prop, new_class, var, scope in props.assigned:
+                _php_bind(table, prop, new_class or (var_type(scope, var) if var else None))
+            prop_types[id(props)] = table
+        return table.get(name)
+
+    for start, kind, name, scope, props in pending:
+        out[start] = (name, prop_type(props, name) if kind == "prop" else var_type(scope, name))
+    return out
 
 
 def _php_method_return_type_node(method_node):
@@ -2412,6 +2838,408 @@ def _java_argc(call_node) -> int | None:
     args = call_node.child_by_field_name("arguments")
     return sum(1 for c in args.children if c.is_named and c.type not in ("line_comment", "block_comment")) if args is not None else 0
 
+
+
+def _kotlin_function_signature(node, source: bytes) -> tuple[str, dict]:
+    """A Kotlin function's parameter-type signature and the argument counts it accepts.
+
+    The signature (``"String,Int,vararg Int"``, prefixed with ``"Recv."`` for an
+    extension function and ``"companion "`` for a companion object member) tells overloads of one name apart. The metadata (``arity``, plus ``min_arity`` for parameters with a
+    default value and ``variadic`` for a ``vararg``) lets a call site pick the
+    overload its argument count fits, as for Java (#5251) and C# (#4584).
+    """
+    params = next((c for c in node.children if c.type == "function_value_parameters"), None)
+    parts: list[str] = []
+    arity = 0
+    required = 0
+    variadic = False
+    pending_vararg = False
+    children = list(params.children) if params is not None else []
+    for i, c in enumerate(children):
+        if c.type == "parameter_modifiers":
+            pending_vararg = any(
+                _read_text(m, source).strip() == "vararg"
+                for m in c.children if m.type == "parameter_modifier"
+            )
+        elif c.type == "parameter":
+            type_node = next(
+                (x for x in c.children if x.is_named and x.type not in ("identifier", "simple_identifier")),
+                None,
+            )
+            text = "".join(_read_text(type_node, source).split()) if type_node is not None else ""
+            # The default follows the parameter node; accept it inside too.
+            has_default = ((i + 1 < len(children) and children[i + 1].type == "=")
+                           or any(x.type == "=" for x in c.children))
+            if pending_vararg:
+                parts.append("vararg " + text)
+                variadic = True
+            else:
+                parts.append(text)
+                if not has_default:
+                    required += 1
+            arity += 1
+            pending_vararg = False
+    meta: dict = {"arity": arity}
+    if variadic:
+        meta["variadic"] = True
+    if variadic or required != arity:
+        meta["min_arity"] = required
+    signature = ",".join(parts)
+    # An extension function's receiver is part of what tells it apart:
+    # ``fun String.greet()`` and ``fun Int.greet()`` can sit side by side.
+    kids = list(node.children)
+    dot = next((i for i, c in enumerate(kids) if c.type == "."), None)
+    if dot is not None and dot > 0 and kids[dot - 1].is_named:
+        receiver = "".join(_read_text(kids[dot - 1], source).split())
+        signature = receiver + "." + signature
+    # A companion object's members take the class's id, and a companion
+    # ``fun clear()`` may sit beside the class's own ``fun clear()``.
+    body = node.parent
+    if (body is not None and body.type in _KOTLIN_MEMBER_BODY_TYPES
+            and body.parent is not None and body.parent.type == "companion_object"):
+        signature = "companion " + signature
+    return signature, meta
+
+
+def _kotlin_argc(call_node) -> int | None:
+    """Argument count of a Kotlin ``call_expression``, or None for anything else.
+
+    A trailing lambda (``run(a) { }``) is one more argument. A spread
+    (``run(*items)``) passes an unknown number, so it gives None.
+    """
+    if call_node.type != "call_expression":
+        return None
+    # `run(a) { }` parses as a call_expression wrapping `run(a)`; the walk
+    # meets the inner one, so count from the outermost. Only a bare trailing
+    # lambda wraps a call that way: in `f(1)(2)` the outer call passes its
+    # arguments to whatever `f(1)` returns, not to `f`.
+    while (call_node.parent is not None and _kotlin_is_lambda_wrapper(call_node.parent)
+           and call_node.parent.children[0] == call_node):
+        call_node = call_node.parent
+    argc = 0
+    while call_node is not None:
+        inner = None
+        for c in call_node.children:
+            if c.type == "call_expression":
+                if _kotlin_is_lambda_wrapper(call_node):
+                    inner = c
+            elif c.type == "value_arguments":
+                for a in c.children:
+                    if a.type != "value_argument":
+                        continue
+                    if any(x.type in ("*", "spread_expression") for x in a.children):
+                        return None
+                    argc += 1
+            elif c.type == "annotated_lambda":
+                argc += 1
+        call_node = inner
+    return argc
+
+
+def _kotlin_is_lambda_wrapper(node) -> bool:
+    """True for the ``call_expression`` a bare trailing lambda adds around a call."""
+    kids = node.children
+    return (node.type == "call_expression" and len(kids) == 2
+            and kids[0].type == "call_expression" and kids[1].type == "annotated_lambda")
+
+
+def _kotlin_in_companion(node) -> bool:
+    """True when ``node`` sits in a companion object rather than its class."""
+    n = node.parent
+    while n is not None:
+        if n.type == "companion_object":
+            return True
+        if n.type in ("class_declaration", "object_declaration", "object_literal"):
+            return False
+        n = n.parent
+    return False
+
+
+def _kotlin_param_types(node, source: bytes) -> list[str]:
+    """Parameter types of a Kotlin function in order, ``vararg`` ones prefixed."""
+    params = next((c for c in node.children if c.type == "function_value_parameters"), None)
+    types: list[str] = []
+    pending_vararg = False
+    for c in (params.children if params is not None else []):
+        if c.type == "parameter_modifiers":
+            pending_vararg = any(
+                _read_text(m, source).strip() == "vararg"
+                for m in c.children if m.type == "parameter_modifier"
+            )
+        elif c.type == "parameter":
+            type_node = next(
+                (x for x in c.children if x.is_named and x.type not in ("identifier", "simple_identifier")),
+                None,
+            )
+            text = "".join(_read_text(type_node, source).split()) if type_node is not None else ""
+            types.append(("vararg " if pending_vararg else "") + text)
+            pending_vararg = False
+    return types
+
+
+def _kotlin_param_names(node, source: bytes) -> list[str]:
+    """Parameter names of a Kotlin function in order."""
+    params = next((c for c in node.children if c.type == "function_value_parameters"), None)
+    names: list[str] = []
+    for c in (params.children if params is not None else []):
+        if c.type == "parameter":
+            name = next((x for x in c.children if x.type in ("identifier", "simple_identifier")), None)
+            names.append(_read_text(name, source).strip() if name is not None else "")
+    return names
+
+
+def _kotlin_param_required(node, source: bytes) -> list[bool]:
+    """Whether each parameter of a Kotlin function must be passed (no default, not ``vararg``)."""
+    params = next((c for c in node.children if c.type == "function_value_parameters"), None)
+    children = list(params.children) if params is not None else []
+    required: list[bool] = []
+    vararg = False
+    for i, c in enumerate(children):
+        if c.type == "parameter_modifiers":
+            vararg = any(_read_text(m, source).strip() == "vararg"
+                         for m in c.children if m.type == "parameter_modifier")
+        elif c.type == "parameter":
+            has_default = ((i + 1 < len(children) and children[i + 1].type == "=")
+                           or any(x.type == "=" for x in c.children))
+            required.append(not has_default and not vararg)
+            vararg = False
+    return required
+
+
+def _kotlin_call_args(call_node, source: bytes) -> tuple[list[tuple[str | None, object]], int] | None:
+    """The value arguments of a Kotlin call as ``(name, expression)`` and its trailing lambda count.
+
+    ``name`` is None for a positional argument; a spread (``*items``) has
+    ``"*"`` as its expression. None for anything but a ``call_expression``.
+    """
+    if call_node.type != "call_expression":
+        return None
+    while (call_node.parent is not None and _kotlin_is_lambda_wrapper(call_node.parent)
+           and call_node.parent.children[0] == call_node):
+        call_node = call_node.parent
+    levels = []
+    while call_node is not None:
+        levels.append(call_node)
+        call_node = (call_node.children[0] if _kotlin_is_lambda_wrapper(call_node) else None)
+    args: list[tuple[str | None, object]] = []
+    lambdas = 0
+    for level in reversed(levels):
+        for c in level.children:
+            if c.type == "annotated_lambda":
+                lambdas += 1
+            elif c.type == "value_arguments":
+                for a in c.children:
+                    if a.type != "value_argument":
+                        continue
+                    kids = a.children
+                    if any(x.type in ("*", "spread_expression") for x in kids):
+                        args.append((None, "*"))
+                    elif (len(kids) >= 3 and kids[1].type == "="
+                          and kids[0].type in ("identifier", "simple_identifier")):
+                        args.append((_read_text(kids[0], source).strip(), kids[2]))
+                    else:
+                        args.append((None, next((x for x in kids if x.is_named), None)))
+    return args, lambdas
+
+
+def _kotlin_bind_args(args: list[tuple[str | None, object]], lambdas: int,
+                      params: tuple[list[str], list[str], list[bool]]) -> list[int] | None:
+    """The parameter each argument of a call lands on, or None when the overload cannot take it.
+
+    Positional arguments fill the free parameters in order (a ``vararg`` takes
+    all the rest), named ones go to their parameter and a trailing lambda to the
+    last. Every parameter without a default must end up with an argument:
+    ``f(1)`` cannot skip a defaulted first parameter to reach a required
+    second one.
+    """
+    names, types, required = params
+    n = len(types)
+    vararg = next((i for i, t in enumerate(types) if t.startswith("vararg ")), None)
+    bound = [False] * n
+    out: list[int] = []
+    pos = 0
+    for name, _ in args:
+        if name is None:
+            # A named argument in its own position lets positional ones follow it.
+            while pos < n and bound[pos] and pos != vararg:
+                pos += 1
+        if name is not None:
+            if name not in names:
+                return None
+            i = names.index(name)
+            if bound[i]:
+                return None
+        elif vararg is not None and pos >= vararg:
+            i = vararg
+        elif pos < n:
+            i = pos
+            pos += 1
+        else:
+            return None
+        bound[i] = True
+        out.append(i)
+    if lambdas:
+        if lambdas > 1 or n == 0 or (bound[n - 1] and n - 1 != vararg):
+            return None
+        # A lambda cannot be an Int or a String; other types may be function types.
+        last = types[n - 1].removeprefix("vararg ").removesuffix("?").removeprefix("kotlin.")
+        if last in _KOTLIN_LITERAL_TYPES:
+            return None
+        bound[n - 1] = True
+    if any(r and not b for r, b in zip(required, bound)):
+        return None
+    return out
+
+
+def _kotlin_named_args(call_node, source: bytes) -> list[str]:
+    """Names used by the named arguments (``flag = true``) of a Kotlin call."""
+    args = next((c for c in call_node.children if c.type == "value_arguments"), None)
+    names: list[str] = []
+    for a in (args.children if args is not None else []):
+        if a.type != "value_argument":
+            continue
+        kids = a.children
+        if len(kids) >= 3 and kids[1].type == "=" and kids[0].type in ("identifier", "simple_identifier"):
+            names.append(_read_text(kids[0], source).strip())
+    return names
+
+
+# Integer literals also fit the narrower and wider integer types when that is
+# the expected type, but Kotlin prefers the exact one.
+_KOTLIN_LITERAL_FITS = {
+    "Int": ("Int", "Long", "Short", "Byte"),
+    "Long": ("Long",),
+    "Double": ("Double",),
+    "Float": ("Float",),
+    "String": ("String",),
+    "Char": ("Char",),
+    "Boolean": ("Boolean",),
+}
+_KOTLIN_LITERAL_TYPES = {"Int", "Long", "Short", "Byte", "Double", "Float",
+                         "String", "Char", "Boolean"}
+
+
+_KOTLIN_INT_RANGES = {
+    "Byte": (-(2 ** 7), 2 ** 7 - 1),
+    "Short": (-(2 ** 15), 2 ** 15 - 1),
+    "Int": (-(2 ** 31), 2 ** 31 - 1),
+}
+
+
+def _kotlin_int_value(text: str) -> int | None:
+    """Value of a Kotlin integer literal (``1_000``, ``0x7F``, ``0b101``, ``2L``)."""
+    t = text.replace("_", "").replace(" ", "").rstrip("lL").lower()
+    sign = -1 if t.startswith("-") else 1
+    t = t.lstrip("+-")
+    try:
+        if t.startswith("0x"):
+            return sign * int(t[2:], 16)
+        if t.startswith("0b"):
+            return sign * int(t[2:], 2)
+        return sign * int(t, 10)
+    except ValueError:
+        return None
+
+
+def _kotlin_literal_type(arg, source: bytes) -> str | None:
+    """The type of a literal argument (``"s"``, ``1``, ``-2L``, ``true``), else None."""
+    t = arg.type
+    text = _read_text(arg, source).strip()
+    if t == "unary_expression" and arg.child_count == 2 and arg.children[0].type in ("-", "+"):
+        # `-1000`: a signed number literal has the type of the number.
+        operand = arg.children[1]
+        if operand.type not in ("number_literal", "float_literal"):
+            return None
+        at = _kotlin_literal_type(operand, source)
+        value = _kotlin_int_value(text) if at == "Int" else None
+        if value is not None and value < _KOTLIN_INT_RANGES["Int"][0]:
+            return "Long"
+        return at
+    if t in ("string_literal", "multiline_string_literal"):
+        return "String"
+    if t == "character_literal":
+        return "Char"
+    if t == "number_literal":
+        if text.rstrip("lL").endswith(("u", "U")):
+            return None  # unsigned
+        if text.endswith(("L", "l")):
+            return "Long"
+        value = _kotlin_int_value(text)
+        # A literal past Int's range is a Long literal even without `L`.
+        if value is not None and value > _KOTLIN_INT_RANGES["Int"][1]:
+            return "Long"
+        return "Int"
+    if t == "float_literal":
+        return "Float" if text.endswith(("f", "F")) else "Double"
+    if t == "boolean_literal" or (t == "identifier" and text in ("true", "false")):
+        return "Boolean"
+    return None
+
+
+def _kotlin_applicable(overloads: list[dict], call_node, source: bytes,
+                       params: dict[str, tuple[list[str], list[str], list[bool]]]) -> list[dict]:
+    """The overloads whose parameters can take the arguments of a call.
+
+    Empty when the call cannot be read or none fit (the target may then live
+    outside the file); the caller falls back to the argument count.
+    """
+    call = _kotlin_call_args(call_node, source)
+    if call is None:
+        return []
+    args, lambdas = call
+    return [n for n in overloads
+            if n["id"] in params and _kotlin_bind_args(args, lambdas, params[n["id"]]) is not None]
+
+
+def _kotlin_pick_by_literals(overloads: list[dict], call_node, source: bytes,
+                             params: dict[str, tuple[list[str], list[str], list[bool]]]) -> dict | None:
+    """The one overload the literal arguments of a call fit, or None.
+
+    Same-arity overloads (``show(Int)`` / ``show(String)``) differ only by
+    type. Where an argument is a literal its type is known, which rules out
+    overloads whose parameter there is a different basic type. A named
+    argument (``show(flag = true)``) is checked against the parameter it
+    names. Anything else (a variable, an expression) is not judged.
+    """
+    call = _kotlin_call_args(call_node, source)
+    if call is None:
+        return None
+    args, lambdas = call
+    arg_types: list[str | None] = []
+    arg_values: list[int | None] = []
+    for _, expr in args:
+        at = _kotlin_literal_type(expr, source) if expr not in (None, "*") else None
+        arg_types.append(at)
+        arg_values.append(_kotlin_int_value(_read_text(expr, source).strip()) if at == "Int" else None)
+    if not any(arg_types) and not any(name for name, _ in args):
+        return None
+
+    def fit(n: dict, exact: bool) -> bool:
+        info = params.get(n["id"])
+        if info is None:
+            return False
+        slots = _kotlin_bind_args(args, lambdas, info)
+        if slots is None:
+            return False
+        types = info[1]
+        for i, at in enumerate(arg_types):
+            if at is None:
+                continue
+            pt = types[slots[i]].removeprefix("vararg ").removesuffix("?").removeprefix("kotlin.")
+            if pt not in _KOTLIN_LITERAL_TYPES:
+                continue  # Any, generics, own types: not judged
+            if pt != at if exact else pt not in _KOTLIN_LITERAL_FITS[at]:
+                return False
+            # `pick(1000)` cannot mean pick(Byte): the value has to fit.
+            low_high = _KOTLIN_INT_RANGES.get(pt)
+            if low_high and arg_values[i] is not None and not low_high[0] <= arg_values[i] <= low_high[1]:
+                return False
+        return True
+
+    fits = [n for n in overloads if fit(n, False)]
+    if len(fits) > 1:
+        fits = [n for n in fits if fit(n, True)]
+    return fits[0] if len(fits) == 1 else None
 
 _KOTLIN_MEMBER_BODY_TYPES = ("class_body", "enum_class_body")
 
@@ -3771,7 +4599,7 @@ def _self_call_target(
         scope = scope_parents.get(scope)
     fallback = label_to_nid.get(callee)
     if not scope:
-        return None if require_method_owner else fallback
+        return None if (require_method_owner or receiver == "super") else fallback
     level = [method_owner[scope]]
     seen: set[str] = set()
     skip_own = receiver == "super"
@@ -3791,7 +4619,7 @@ def _self_call_target(
         level = list(dict.fromkeys(
             base for c in level for base in class_bases.get(c, ()) if base not in seen
         ))
-    return None if fallback in method_owner else fallback
+    return None if (fallback in method_owner or receiver == "super") else fallback
 
 # Languages whose unqualified `m()` call binds through _lexical_call_target, with
 # the relations that bring a supertype's methods into a class: a Java interface's
@@ -3882,11 +4710,120 @@ def _lexical_call_target(
         cls = method_owner.get(outer, outer) if outer else None
     return label_to_nid.get(callee)
 
+_PYTHON_COMPREHENSIONS = (
+    "list_comprehension", "set_comprehension", "dictionary_comprehension", "generator_expression",
+)
+
+
+def _python_receiver_bound_locally(
+    call, name: str, source: bytes, cache: dict[int, tuple[set[str], set[str]]],
+) -> bool:
+    """Check comprehension targets and function locals in scope at ``call``."""
+    node = call
+    while (parent := node.parent) is not None:
+        if parent.type in _PYTHON_COMPREHENSIONS:
+            clauses = [child for child in parent.named_children if child.type == "for_in_clause"]
+            if clauses and node == clauses[0]:
+                iterable = node.child_by_field_name("right")
+                # Python evaluates the first iterable in the enclosing scope.
+                if iterable is not None and iterable.start_byte <= call.start_byte < iterable.end_byte:
+                    node = parent
+                    continue
+            names: set[str] = set()
+            for clause in clauses:
+                _python_collect_assignment_targets(clause.child_by_field_name("left"), source, names)
+            if name in names:
+                return True
+        elif parent.type == "function_definition" and node == parent.child_by_field_name("body"):
+            if parent.id not in cache:
+                cache[parent.id] = (
+                    _python_local_bound_names(parent, source, comprehension_targets=False),
+                    _python_global_names(parent, source),
+                )
+            locals_, globals_ = cache[parent.id]
+            if name in globals_:
+                return False
+            if name in locals_:
+                return True
+        # A class body can still close over a surrounding function's locals.
+        node = parent
+    return False
+
+
+def _python_collect_as_target(node, source: bytes, out: set[str]) -> None:
+    """Names bound by the `as` target of a `with_item` or `except_clause`.
+
+    tree-sitter-python puts the target on a nested `as_pattern` (`with_item ->
+    as_pattern[alias] -> as_pattern_target`), not on the item itself, so reading
+    an `alias` field off the item finds nothing (#6159).
+    """
+    alias = node.child_by_field_name("alias")
+    if alias is None:
+        for child in node.named_children:
+            if child.type == "as_pattern":
+                alias = child.child_by_field_name("alias")
+                break
+    if alias is None:
+        return
+    pending = [alias]
+    while pending:
+        node = pending.pop()
+        if node.type == "identifier":
+            out.add(_read_text(node, source))
+        elif node.type in ("as_pattern_target", "tuple", "list", "list_splat",
+                           "parenthesized_expression", "pattern_list",
+                           "tuple_pattern", "list_pattern"):
+            # `as (a, b)` / `as [a, *b]` parse as expression nodes here.
+            pending.extend(node.named_children)
+
+
+def _python_collect_case_captures(node, source: bytes, out: set[str]) -> None:
+    """Names a `match` case pattern captures.
+
+    A bare name (`case x`, `[x, *rest]`, `{"k": x}`, `P(a=x)`, `... as x`)
+    binds a local. A dotted name (`case Color.RED`) is a value pattern, a class
+    pattern's class name is a reference, and a keyword pattern's keyword names
+    an attribute; none of those bind anything.
+    """
+    t = node.type
+    if t == "dotted_name":
+        parts = [c for c in node.named_children if c.type == "identifier"]
+        if len(parts) == 1:
+            out.add(_read_text(parts[0], source))
+        return
+    if t in ("splat_pattern", "as_pattern"):
+        for child in node.named_children:
+            if child.type == "identifier":
+                out.add(_read_text(child, source))
+            else:
+                _python_collect_case_captures(child, source, out)
+        return
+    if t == "class_pattern":
+        for child in node.named_children:
+            if child.type != "dotted_name":
+                _python_collect_case_captures(child, source, out)
+        return
+    if t == "keyword_pattern":
+        for child in node.named_children[1:]:
+            _python_collect_case_captures(child, source, out)
+        return
+    if t == "dict_pattern":
+        for child in node.children_by_field_name("value"):
+            _python_collect_case_captures(child, source, out)
+        for child in node.named_children:
+            if child.type == "splat_pattern":
+                _python_collect_case_captures(child, source, out)
+        return
+    for child in node.named_children:
+        _python_collect_case_captures(child, source, out)
+
+
 def _python_local_bound_names(
     func_def_node, source: bytes, *, comprehension_targets: bool = True
 ) -> set[str]:
     """Names bound LOCALLY inside a Python function: parameters plus assignment,
-    `for`, `with ... as`, and comprehension targets.
+    `for`, `with ... as`, `except ... as`, `match` capture, walrus and
+    comprehension targets.
 
     Used by the indirect-dispatch guard to reject a call-argument identifier that
     is a parameter or a local binding — it names a local value, not the module-
@@ -3920,8 +4857,13 @@ def _python_local_bound_names(
                     if item.type == "with_clause":
                         for wi in item.children:
                             if wi.type == "with_item":
-                                alias = wi.child_by_field_name("alias")
-                                _python_collect_assignment_targets(alias, source, bound)
+                                _python_collect_as_target(wi, source, bound)
+            elif t == "except_clause":  # `except E as e` and `except* E as e`
+                _python_collect_as_target(child, source, bound)
+            elif t == "case_clause":  # `match` capture patterns (#6159)
+                for pattern in child.children:
+                    if pattern.type == "case_pattern":
+                        _python_collect_case_captures(pattern, source, bound)
             elif t == "named_expression":  # walrus :=
                 _python_collect_assignment_targets(
                     child.child_by_field_name("name"), source, bound
@@ -4155,7 +5097,10 @@ def _python_receiver_shadow_checker(root, source: bytes, *, module_bindings=None
         scopes[key] = (bound, plain_imports, unsafe)
         return scopes[key]
 
-    def is_shadowed(call, receiver: str) -> bool:
+    def is_shadowed(call, receiver: str, *, package_root: bool = False) -> bool:
+        # `package_root`: the receiver is the root of a dotted module path
+        # (`pkg` in `pkg.sub.f()`). `import pkg.a` and `import pkg.b` both bind
+        # `pkg` to the same package, so repeated plain imports are fine (#6161).
         node = call
         found_module = False
         while node is not None:
@@ -4167,6 +5112,9 @@ def _python_receiver_shadow_checker(root, source: bytes, *, module_bindings=None
                     found_module = True
                     if module_bindings is not None:
                         if receiver not in module_bindings or plain_imports.get(receiver):
+                            return True
+                    elif package_root:
+                        if not plain_imports.get(receiver):
                             return True
                     elif plain_imports.get(receiver) != 1:
                         return True
@@ -4337,6 +5285,25 @@ def _python_property_reads(
                     **typed,
                 })
     return out
+
+
+def _python_dotted_name(node, source: bytes) -> str | None:
+    """``a.b.c`` when ``node`` is an attribute chain of plain names, else None.
+
+    A call, subscript or any other expression anywhere in the chain gives None:
+    only a spelled-out module path can name an imported module (#6161).
+    """
+    parts: list[str] = []
+    while node is not None and node.type == "attribute":
+        attr = node.child_by_field_name("attribute")
+        if attr is None or attr.type != "identifier":
+            return None
+        parts.append(_read_text(attr, source))
+        node = node.child_by_field_name("object")
+    if node is None or node.type != "identifier":
+        return None
+    parts.append(_read_text(node, source))
+    return ".".join(reversed(parts))
 
 
 def _python_self_attr(node, source: bytes) -> str | None:
@@ -5988,6 +6955,10 @@ def _cpp_local_binding_ranges(body, source: bytes) -> dict[str, list[tuple[int, 
         declarator = function.child_by_field_name("declarator")
         if declarator is not None:
             stack.append(declarator)
+        # A constructor's member-initializer list sits beside the body and is
+        # walked for calls with this function's table, so the lambda parameters
+        # and captures declared in it must be bound here too.
+        stack.extend(c for c in function.children if c.type == "field_initializer_list")
     while stack:
         node = stack.pop()
         if node.type in {"class_specifier", "struct_specifier", "function_definition"}:
@@ -6331,11 +7302,36 @@ def _csharp_deferred_call(invocation, source: bytes) -> list | None:
     return ["call", recv, _read_text(name_node, source), args]
 
 
+def _csharp_initializer_values(node) -> list:
+    """The `= value` expressions of a C# field, property or event declaration.
+
+    `int a = F(), b = G();` has one per declarator. A property's `=> F()` is
+    an accessor body that runs on every read, not an initializer.
+    """
+    if node.type == "property_declaration":
+        value = node.child_by_field_name("value")
+        return [] if value is None or value.type == "arrow_expression_clause" else [value]
+    values = []
+    for declaration in node.children:
+        if declaration.type != "variable_declaration":
+            continue
+        for declarator in declaration.children:
+            if declarator.type != "variable_declarator":
+                continue
+            seen_eq = False
+            for child in declarator.children:
+                if seen_eq and child.is_named and child.type != "comment":
+                    values.append(child)
+                    break
+                seen_eq = seen_eq or child.type == "="
+    return values
+
+
 def _csharp_method_receiver_types(
     method_node,
     source: bytes,
     field_types: dict[str, str],
-) -> tuple[dict[str, list[tuple[int, int, str | list | None]]], dict[str, str | None]]:
+) -> tuple[dict[str, list[tuple[int, int, str | list | None]]], Mapping[str, str | None]]:
     """Build the SCOPED receiver bindings visible to one C# method (#2299, #2472).
 
     The C# twin of ``_java_method_receiver_types``, but positional: instead of
@@ -6356,11 +7352,17 @@ def _csharp_method_receiver_types(
     deliberately conservative — a pattern binding (``is T x``, ``case T x:``)
     spans its whole enclosing block, which is over-wide, but over-wide only
     ever produces ties (drop), never a wrong bind. The class-field conflict
-    rule is unchanged: a local binding disagreeing with a same-named
-    field/property's type drops the name entirely. Residual limitation:
+    rule: a local, or a method's parameter, disagreeing with a same-named
+    field/property's type drops the name entirely; a lambda's parameter, whose
+    scope is exact, hides the field inside the lambda only. Residual limitation:
     ``out var x`` itself stays untyped — resolving it from the callee's
     ``out`` parameter signature is a separate, pre-existing gap.
+
+    ``method_node`` may also be a field, property or event initializer value: a
+    scope of its own with no parameters. Only a lambda declares a local there,
+    so only an over-wide pattern or ``out`` binding drops a field's name.
     """
+    is_initializer = not method_node.type.endswith("_declaration")
     bindings: dict[str, list[tuple[int, int, str | list | None]]] = {}
     field_poisoned: set[str] = set()
     # `foreach (var x in field)` loops, typed once every local is bound so a
@@ -6369,20 +7371,20 @@ def _csharp_method_receiver_types(
 
     def bind(
         name: str | None, type_name: str | list | None, scope_node,
-        elem_type: str | None = None,
+        elem_type: str | None = None, poison: bool = not is_initializer,
     ) -> None:
         if not name or scope_node is None:
             return
         # `name[]` carries the element type for `name[i].M()` (#4246); every
         # binding shadows it too, so an untyped local still hides a field's.
         for key, value in ((name, type_name), (name + "[]", elem_type)):
-            if field_types.get(key) not in (None, value):
+            if poison and field_types.get(key) not in (None, value):
                 field_poisoned.add(key)
             bindings.setdefault(key, []).append(
                 (scope_node.start_byte, scope_node.end_byte, value)
             )
 
-    def bind_parameter(param, scope_node) -> None:
+    def bind_parameter(param, scope_node, poison: bool = not is_initializer) -> None:
         name_node = param.child_by_field_name("name")
         if name_node is not None:
             ptype = param.child_by_field_name("type")
@@ -6391,24 +7393,35 @@ def _csharp_method_receiver_types(
                 _csharp_receiver_type_name(ptype, source),
                 scope_node,
                 _csharp_element_type_name(ptype, source),
+                poison,
             )
 
-    body = method_node.child_by_field_name("body")
+    # An initializer value can itself be a lambda, whose `body` and
+    # `parameters` are not a method's: the walk below binds them.
+    body = None if is_initializer else method_node.child_by_field_name("body")
     # Parameters scope to the BODY range: a parameter and an (illegal)
     # same-named top-level local share one C# declaration space, and equal
     # ranges tie at the call site — drop, never a guess.
     param_scope = body if body is not None else method_node
-    params = method_node.child_by_field_name("parameters")
+    params = None if is_initializer else method_node.child_by_field_name("parameters")
     if params is not None:
         for param in params.children:
             if param.type == "parameter":
                 bind_parameter(param, param_scope)
 
-    stack = (
-        [(child, param_scope) for child in body.children]
-        if body is not None
-        else []
-    )
+    if is_initializer:
+        stack = [(method_node, method_node)]
+    elif body is not None:
+        stack = [(child, param_scope) for child in body.children]
+    else:
+        # A property or indexer: its accessor bodies and `=> F()` share the
+        # declaration's scope. An `= F()` initializer is a scope of its own.
+        value = method_node.child_by_field_name("value")
+        stack = [
+            (part, param_scope)
+            for part in (method_node.child_by_field_name("accessors"), value)
+            if part is not None and (part is not value or part.type == "arrow_expression_clause")
+        ]
     while stack:
         node, scope = stack.pop()
         if node.type in (
@@ -6419,21 +7432,23 @@ def _csharp_method_receiver_types(
             "enum_declaration",
         ):
             continue
-        if node.type == "lambda_expression":
-            # A lambda parameter is visible exactly inside the lambda: a typed
+        if node.type in ("lambda_expression", "anonymous_method_expression"):
+            # A lambda parameter (or a `delegate (T x) { }` one) hides a field
+            # inside the lambda only, so the field keeps its type outside it.
+            # It is visible exactly inside the lambda: a typed
             # one binds its type there, an untyped one (`x => ...`,
             # `(z) => ...`) binds None so calls on it inside the lambda stay
             # unstamped — without wiping a same-named outer binding (#2472).
             lam_params = node.child_by_field_name("parameters")
             if lam_params is not None:
                 if lam_params.type == "implicit_parameter":
-                    bind(_read_text(lam_params, source), None, node)
+                    bind(_read_text(lam_params, source), None, node, poison=False)
                 else:
                     for param in lam_params.children:
                         if param.type == "parameter":
-                            bind_parameter(param, node)
+                            bind_parameter(param, node, poison=False)
                         elif param.type == "implicit_parameter":
-                            bind(_read_text(param, source), None, node)
+                            bind(_read_text(param, source), None, node, poison=False)
         elif node.type == "local_function_statement":
             lf_params = node.child_by_field_name("parameters")
             if lf_params is not None:
@@ -6514,35 +7529,38 @@ def _csharp_method_receiver_types(
                         node.child_by_field_name("type"), source
                     ),
                     scope,
+                    poison=True,
                 )
         child_scope = (
             node
             if node.type in (
-                "block", "lambda_expression", "local_function_statement"
+                "block", "lambda_expression", "anonymous_method_expression",
+                "local_function_statement",
             )
             else scope
         )
         stack.extend((child, child_scope) for child in node.children)
 
     for name, field, suffix, loop in pending_loops:
-        shadowed = any(
+        # `this.field` is never the local or parameter of that name.
+        over = _read_text(loop.child_by_field_name("right"), source)
+        shadowed = re.match(r"this\b", over) is None and any(
             start <= loop.start_byte < end for start, end, _ in bindings.get(field, [])
         )
         bind(name, None if shadowed else field_types.get(field + suffix + "{}"), loop)
 
     # A poisoned field stays in the base scope as None: it types nothing, but
     # the name is still declared, so it is never read as a type name.
-    base: dict[str, str | None] = {
-        name: None if name in field_poisoned else type_name
-        for name, type_name in field_types.items()
-    }
+    # Overlaid on the class's table rather than copied from it: a type can have
+    # thousands of initialized fields, each a scope of its own.
+    base: Mapping[str, str | None] = ChainMap(dict.fromkeys(field_poisoned), field_types)
     for name in field_poisoned:
         bindings.pop(name, None)
     return bindings, base
 
 
 def _csharp_scoped_receiver_type(
-    table: tuple[dict[str, list[tuple[int, int, str | list | None]]], dict[str, str | None]] | None,
+    table: tuple[dict[str, list[tuple[int, int, str | list | None]]], Mapping[str, str | None]] | None,
     name: str | None,
     call_byte: int,
 ) -> str | list | None:
@@ -6560,6 +7578,10 @@ def _csharp_scoped_receiver_type(
     if not table or not name:
         return None
     bindings, base = table
+    if call_byte < 0:
+        # `this.x`: the field itself, whatever local or parameter shares its
+        # name, so a name dropped for a bare `x` is still typed here.
+        return (base.parents if isinstance(base, ChainMap) else base).get(name)
     candidates = [
         b for b in bindings.get(name, ())
         if b[0] <= call_byte < b[1]
@@ -6574,7 +7596,7 @@ def _csharp_scoped_receiver_type(
 
 
 def _csharp_receiver_is_declared(
-    table: tuple[dict[str, list[tuple[int, int, str | list | None]]], dict[str, str | None]] | None,
+    table: tuple[dict[str, list[tuple[int, int, str | list | None]]], Mapping[str, str | None]] | None,
     name: str,
     call_byte: int,
 ) -> bool:
@@ -6938,12 +7960,49 @@ def _ts_attach_class_fields(result: dict, field_table: dict[str, dict[str, str]]
                 node[attr] = kept
 
 
+def _ts_attach_static_returns(result: dict, static_returns: dict[tuple[str, str], str],
+                              str_path: str) -> None:
+    """Put each class's static factory returns on its node as `_ts_static_returns`.
+
+    `ts_type_table.static_returns` lives only in this file's per-file result, so
+    a changed-files rebuild that re-extracts a caller of `Svc.create()` but not
+    the file declaring `Svc` never saw what `create` returns. The class node is
+    carried into that rebuild's resolution context like `_ts_fields`, so the
+    same facts go on it: {class name: {method: return type}}, the class name kept
+    as written because node labels can fold a class with a same-named const."""
+    def _fold(label: str) -> str:
+        return "".join(c for c in str(label) if c.isascii() and c.isalnum()).lower()
+
+    by_class: dict[str, dict[str, dict[str, str]]] = {}
+    for (cls, method), ret in sorted(static_returns.items()):
+        by_class.setdefault(_fold(cls), {}).setdefault(cls, {})[method] = ret
+    if not by_class:
+        return
+    for node in result.get("nodes", []):
+        if node.get("source_file") != str_path or not _is_type_like_definition(node):
+            continue
+        returns = by_class.get(_fold(node.get("label", "")))
+        if returns:
+            node["_ts_static_returns"] = returns
+
+
 def _ts_in_static_method(node) -> bool:
     """Whether ``node`` runs in a `static` method, where `this` is the class.
     Arrow functions keep the enclosing `this`; other functions end the search."""
     while node is not None:
         if node.type == "method_definition":
             return any(c.type == "static" for c in node.children)
+        if node.type in _TS_FUNCTION_NODES and node.type != "arrow_function":
+            return False
+        node = node.parent
+    return False
+
+
+def _ts_this_owner_is_class_method(node) -> bool:
+    """Whether ``node``'s lexical `this` belongs to a class method (not an object-literal arrow)."""
+    while node is not None:
+        if node.type == "method_definition":
+            return node.parent is not None and node.parent.type == "class_body"
         if node.type in _TS_FUNCTION_NODES and node.type != "arrow_function":
             return False
         node = node.parent
@@ -8675,6 +9734,12 @@ def _kotlin_nav_identifier_segments(nav, source: bytes) -> list[str] | None:
             return None
         segments.append(_read_text(tail, source))
         node = head
+    # The Kotlin grammar attaches the prefix in !Rule.ready() to Rule.
+    # Leave postfix !! and an explicitly grouped (!value) receiver alone.
+    if node is not None and node.type == "unary_expression":
+        operator = node.child_by_field_name("operator")
+        if operator is not None and operator.type == "!":
+            node = node.child_by_field_name("argument")
     if node is None or node.type not in ("simple_identifier", "identifier"):
         return None
     segments.append(_read_text(node, source))
@@ -8685,16 +9750,60 @@ def _kotlin_nav_identifier_segments(nav, source: bytes) -> list[str] | None:
 _KOTLIN_IDENTIFIERS = ("identifier", "simple_identifier", "type_identifier")
 
 
+def _kotlin_receiver_call_parts(call, source: bytes) -> tuple[Node, list[str]] | None:
+    """Return the receiver call and its name segments, or None for a non-call receiver."""
+    while call is not None and call.type in ("parenthesized_expression", "unary_expression"):
+        if call.type == "parenthesized_expression":
+            call = next((c for c in call.named_children if not c.is_extra), None)
+        else:
+            operator = call.child_by_field_name("operator")
+            if operator is None or operator.type != "!!":
+                return None
+            call = call.child_by_field_name("argument")
+    if call is None or call.type != "call_expression":
+        return None
+    factory = next(iter(call.named_children), None)
+    if factory is not None and factory.type == "navigation_expression":
+        parts = factory.named_children
+        if len(parts) == 2 and parts[0].type == "this_expression":
+            factory = parts[1]
+        else:
+            return call, _kotlin_nav_identifier_segments(factory, source) or []
+    if factory is not None and factory.type in _KOTLIN_IDENTIFIERS:
+        return call, [_read_text(factory, source)]
+    return call, []
+
+
+def _kotlin_returns_this(body, owner_name: str, source: bytes) -> bool:
+    """Recognize an inferred expression body returning the declaring instance."""
+    if body.type != "function_body" or body.parent is None:
+        return False
+    parts = [c for c in body.children if not c.is_extra]
+    if len(parts) != 2 or parts[0].type != "=" or parts[1].has_error:
+        return False
+    expr = parts[1]
+    while expr.type == "parenthesized_expression":
+        inner = [c for c in expr.named_children if not c.is_extra]
+        if len(inner) != 1:
+            return False
+        expr = inner[0]
+    # A label can name an outer instance, and an extension's plain this is its receiver.
+    decl = body.parent
+    return (expr.type == "this_expression" and _read_text(expr, source) in ("this", f"this@{owner_name}")
+            and not any(c.type == "." for c in decl.children)
+            and _kotlin_function_return_type_node(decl) is None)
+
+
 def _kotlin_type_name(type_node, source: bytes) -> str | None:
-    """`Greeter`, `a.b.Greeter`, `Greeter?` and `Box<T>` name `Greeter`/`Box`; other types name nothing."""
+    """Keep the written qualifier so `other.Title` cannot bind to a local alias `Title`."""
     if type_node is not None and type_node.type == "nullable_type":
         type_node = next((c for c in type_node.children if c.type == "user_type"), None)
     if type_node is None or type_node.type != "user_type":
         return None
     # Older grammars nest each dotted segment in a simple_user_type.
     parts = [c for c in type_node.children if c.type == "simple_user_type"] or [type_node]
-    names = [c for c in parts[-1].children if c.type in _KOTLIN_IDENTIFIERS]
-    return _read_text(names[-1 if len(parts) == 1 else 0], source) if names else None
+    names = [_read_text(c, source) for part in parts for c in part.children if c.type in _KOTLIN_IDENTIFIERS]
+    return ".".join(names) or None
 
 
 def _kotlin_declared_type(decl, initializer, source: bytes) -> str:
@@ -8738,6 +9847,12 @@ def _kotlin_property_binding(prop, name: str, source: bytes) -> str | None:
 
 
 def _kotlin_receiver_type(call, name: str, source: bytes, *, this_field: bool = False) -> str | None:
+    """Member lookup uses the short type name, even for a qualified declaration."""
+    binding = _kotlin_binding_type(call, name, source, this_field=this_field)
+    return binding.rsplit(".", 1)[-1] if binding else binding
+
+
+def _kotlin_binding_type(call, name: str, source: bytes, *, this_field: bool = False) -> str | None:
     """Declared type of receiver `name` at `call`, by Kotlin's lexical scoping.
 
     "" means a binding in scope hides the name but gives no type, None that
@@ -8799,6 +9914,101 @@ def _kotlin_receiver_type(call, name: str, source: bytes, *, this_field: bool = 
                 return None
         node = node.parent
     return None
+
+
+def _kotlin_callback_type(call, name: str, source: bytes):
+    """Find the nearest parameter named like the bare callee, including captured parameters."""
+    scope = call.parent
+    while scope is not None:
+        if scope.type in ("function_declaration", "anonymous_function", "secondary_constructor"):
+            params = next((c for c in scope.children if c.type == "function_value_parameters"), None)
+            for param in params.children if params is not None else ():
+                if param.type == "parameter" and _kotlin_binding_name(param, source) == name:
+                    return next((c for c in param.children if c.type == "function_type"), None)
+        scope = scope.parent
+    return None
+
+
+def _kotlin_alias_target(name: str, aliases: dict[str, str]) -> str | None:
+    """Follow same-file type aliases, leaving cycles unresolved."""
+    seen: set[str] = set()
+    while name in aliases:
+        if name in seen:
+            return None
+        seen.add(name)
+        name = aliases[name]
+    return name
+
+
+def _kotlin_callback_inputs(
+    call, name: str, source: bytes, local_types: dict[str, bool], aliases: dict[str, str],
+) -> list[str] | None:
+    """None rules out the callback. Otherwise return inputs to check against classes in other files.
+
+    An empty list means the callback hides the method without needing a cross-file check.
+    """
+    fn = _kotlin_callback_type(call, name, source)
+    if fn is None or any(c.type == "." for c in fn.children):
+        return None
+    slots = next((c for c in fn.children if c.type == "function_type_parameters"), None)
+    parsed = _kotlin_call_args(call, source)
+    if slots is None or parsed is None:
+        return None
+    args, trailing = parsed
+    inputs = [c for c in slots.named_children if not c.is_extra]
+    if len(args) + trailing != len(inputs):
+        return None
+
+    def input_type(name: str | None, scope) -> str | None:
+        if not name or name in _kotlin_type_parameters_in_scope(scope, source):
+            return None
+        if name in aliases:
+            return _kotlin_alias_target(name, aliases)
+        short = name.removeprefix("kotlin.")
+        return short if short in _KOTLIN_LITERAL_TYPES else name
+
+    def is_lambda(expr) -> bool:
+        # Unwrap labels and parentheses, but not a call that invokes the lambda.
+        while expr is not None and expr.type in (
+            "parenthesized_expression", "labeled_expression", "annotated_expression",
+        ):
+            expr = next((c for c in reversed(expr.named_children) if not c.is_extra), None)
+        return expr is not None and expr.type == "lambda_literal"
+
+    pending: list[str] = []
+    for index, slot in enumerate(inputs):
+        # A trailing lambda occupies a slot after the parenthesized arguments.
+        keyword, expr = args[index] if index < len(args) else (None, None)
+        # Function values take positional arguments. A different signature can
+        # still select a real method, even when the names match.
+        if keyword or expr == "*":
+            return None
+        expected = (_kotlin_declared_type(slot, None, source) if slot.type == "parameter"
+                    else _kotlin_type_name(slot, source))
+        expected = input_type(expected, fn)
+        if not expected:
+            continue
+        if index >= len(args) or is_lambda(expr):
+            # A Kotlin fun interface can accept a lambda through SAM conversion.
+            if local_types.get(expected, False):
+                continue
+        else:
+            literal = _kotlin_literal_type(expr, source)
+            if literal:
+                if expected in _KOTLIN_LITERAL_FITS[literal]:
+                    continue
+            elif getattr(expr, "type", None) in _KOTLIN_IDENTIFIERS:
+                actual = input_type(_kotlin_binding_type(call, _read_text(expr, source), source), call)
+                if actual not in _KOTLIN_LITERAL_TYPES or actual == expected:
+                    continue
+            else:
+                continue
+        if expected in _KOTLIN_LITERAL_TYPES or expected in local_types:
+            return None
+        # Only a known class rules out this argument. A type alias or a
+        # supertype such as CharSequence might accept it.
+        pending.append(expected)
+    return pending
 
 
 def _first_parse_error_line(root) -> int:
@@ -9579,6 +10789,314 @@ _PHP_LANGUAGE_CONSTRUCTS = frozenset({
     "array", "die", "empty", "eval", "exit", "isset", "list", "unset",
 })
 
+# Calls that are handed a closure but only look at it, never run it (#6080).
+_PHP_CLOSURE_INSPECTORS = _PHP_LANGUAGE_CONSTRUCTS | frozenset({
+    "get_class", "gettype", "get_debug_type", "is_callable", "is_null", "is_object",
+    "print_r", "spl_object_hash", "spl_object_id", "var_dump", "var_export",
+})
+
+
+_PHP_CLASS_LIKE_TYPES = ("class_declaration", "anonymous_class", "trait_declaration",
+                         "interface_declaration", "enum_declaration")
+
+
+def _php_unwrap(node):
+    """``(node, parent)`` with the parentheses around ``node`` climbed out of."""
+    child, parent = node, node.parent
+    while parent is not None and parent.type == "parenthesized_expression":
+        child, parent = parent, parent.parent
+    return child, parent
+
+
+def _php_closure_class_names(node, src: bytes) -> frozenset[str]:
+    """Lowercased names, as written, that mean PHP's ``\\Closure`` where
+    ``node`` sits (#6080): ``\\closure`` always; bare ``closure`` in the global
+    namespace (inside a named one it names ``<namespace>\\Closure``) or once
+    ``use Closure;`` imports it there; and every alias from ``use Closure as C;``.
+    Only the namespace ``node`` is in counts: a braced block, or the statements
+    after a ``namespace X;`` up to the next one."""
+    block = node.parent
+    while block is not None and not (
+            block.type == "namespace_definition" and block.child_by_field_name("body") is not None):
+        block = block.parent
+    if block is not None:
+        namespaced = block.child_by_field_name("name") is not None
+        body = block.child_by_field_name("body")
+        statements = list(body.named_children) if body is not None else []
+    else:
+        root = node
+        while root.parent is not None:
+            root = root.parent
+        current, statements, found = None, [], False
+        for statement in root.named_children:
+            if statement.type == "namespace_definition" and statement.child_by_field_name("body") is None:
+                if found:
+                    break
+                current, statements = statement, []
+                continue
+            statements.append(statement)
+            found = found or statement.start_byte <= node.start_byte < statement.end_byte
+        namespaced = current is not None and current.child_by_field_name("name") is not None
+    names = {"\\closure"} if namespaced else {"\\closure", "closure"}
+    for statement in statements:
+        if statement.type != "namespace_use_declaration":
+            continue
+        # `use function`/`use const` import no class, and a group's clauses
+        # (`use Foo\{Closure}`) are relative to its prefix.
+        for clause in statement.named_children:
+            if clause.type != "namespace_use_clause" or any(
+                    c.type in ("function", "const") for c in clause.children):
+                continue
+            parts = [c for c in clause.named_children if c.type in ("name", "qualified_name")]
+            if parts and _read_text(parts[0], src).lstrip("\\").lower() == "closure":
+                names.add(_read_text(parts[-1], src).lower() if len(parts) == 2 else "closure")
+    return frozenset(names)
+
+
+def _php_closure_use(value_node, src: bytes) -> str:
+    """What one use of a closure value (the closure itself, or a variable that
+    holds it) does with it (#6080). See ``_php_closure_rebinding``.
+
+    ``"this"``/``"scope"``: rebinds it (a kept ``bindTo``/``Closure::bind`` copy,
+    ``->call()``, ``macro()``); ``"copy"``: a rebound copy nobody keeps;
+    ``"runs"``: runs or hands on the closure itself (called, ``->__invoke()``,
+    passed to another call, returned, stored in a property); ``"inspect"``: only
+    looks at it; ``"assign"``: is the right side of a plain ``$v = ...``;
+    ``"reassign"``: is the variable a plain ``$v = ...`` replaces; ``"unknown"``:
+    anything else, which may hand it on unseen.
+    """
+    child, parent = _php_unwrap(value_node)
+    if parent is None:
+        return "unknown"
+
+    def arguments_of(call) -> list:
+        args = call.child_by_field_name("arguments")
+        return [c for c in args.named_children if c.type in ("argument", "variadic_placeholder")] \
+            if args is not None else []
+
+    def plain(args: list) -> bool:
+        # Only positional arguments can be matched up: not named, not spread.
+        return all(a.type == "argument" and a.child_by_field_name("name") is None
+                   and not any(c.type == "variadic_unpacking" for c in a.named_children) for a in args)
+
+    def keeps_class(call, args: list, position: int) -> bool:
+        # The scope argument at POSITION keeps the closure's class: left out,
+        # 'static', `self::class`, `__CLASS__` or the enclosing class's own
+        # `Name::class`. Anything else (another class, an object, or null,
+        # which clears it) may change it.
+        if len(args) <= position:
+            return True
+        value = args[position].named_children
+        if len(value) != 1:
+            return False
+        node = value[0]
+        text = _read_text(node, src)
+        if node.type in ("string", "encapsed_string"):
+            return text[1:-1] == "static"
+        if node.type == "name":
+            return text.lower() == "__class__"
+        if node.type != "class_constant_access_expression" or not text.lower().endswith("::class"):
+            return False
+        named = text[: -len("::class")].strip().lower()
+        if named == "self":
+            return True
+        owner = call.parent
+        while owner is not None and owner.type not in _PHP_CLASS_LIKE_TYPES:
+            owner = owner.parent
+        owner_name = owner.child_by_field_name("name") if owner is not None else None
+        return owner_name is not None and named == _read_text(owner_name, src).lower()
+
+    def discarded(call) -> bool:
+        # `bindTo()` and `bind()` return a rebound copy and leave the closure
+        # itself as it was: a copy nobody keeps never runs.
+        statement = _php_unwrap(call)[1]
+        return statement is not None and statement.type == "expression_statement"
+
+    kind = parent.type
+    if kind in ("member_call_expression", "nullsafe_member_call_expression"):
+        receiver, name_node = parent.child_by_field_name("object"), parent.child_by_field_name("name")
+        if receiver is not None and receiver.id == child.id and name_node is not None:
+            name = _read_text(name_node, src).lower()
+            args = arguments_of(parent)
+            if name == "call":
+                return "scope"
+            if name == "__invoke":
+                return "runs"
+            if name == "bindto":
+                if not plain(args):
+                    return "scope"
+                if discarded(parent):
+                    return "copy"
+                return "this" if keeps_class(parent, args, 1) else "scope"
+        return "unknown"
+    if kind == "function_call_expression":
+        function = parent.child_by_field_name("function")
+        if function is not None and function.id == child.id:
+            # `$fn(...)` makes a new closure from it rather than running it.
+            return "unknown" if any(a.type == "variadic_placeholder" for a in arguments_of(parent)) else "runs"
+        return "unknown"
+    if kind == "argument" and parent.parent is not None and parent.parent.type == "arguments":
+        call = parent.parent.parent
+        if call is None or call.type not in ("function_call_expression", "member_call_expression",
+                                             "nullsafe_member_call_expression", "scoped_call_expression"):
+            return "unknown"
+        name_node = call.child_by_field_name("function" if call.type == "function_call_expression" else "name")
+        name = _read_text(name_node, src).lstrip("\\").lower() if name_node is not None else ""
+        if name == "macro":
+            # Laravel's `Macroable::macro` binds the closure to the macro's
+            # class; the receiver is usually outside the corpus, so every call
+            # named `macro` counts.
+            return "scope"
+        scope = call.child_by_field_name("scope") if call.type == "scoped_call_expression" else None
+        if scope is not None and _read_text(scope, src).lower() in _php_closure_class_names(call, src):
+            args = arguments_of(call)
+            if name != "bind" or not plain(args) or args[0].id != parent.id:
+                return "unknown"  # `Closure::fromCallable(fn)`, named or spread arguments
+            if discarded(call):
+                return "copy"
+            return "this" if keeps_class(call, args, 2) else "scope"
+        return "inspect" if name in _PHP_CLOSURE_INSPECTORS else "runs"
+    if kind in ("return_statement", "yield_expression"):
+        return "runs"
+    if kind == "arrow_function" and parent.child_by_field_name("body") is not None \
+            and parent.child_by_field_name("body").id == child.id:
+        return "runs"
+    if kind in ("expression_statement", "anonymous_function_use_clause", "simple_parameter"):
+        return "inspect"
+    if kind == "unary_op_expression":
+        return "inspect"
+    if kind == "binary_expression":
+        operator = parent.child_by_field_name("operator")
+        op = _read_text(operator, src).lower() if operator is not None else ""
+        return "inspect" if op in ("===", "!==", "==", "!=", "<>", "instanceof") else "unknown"
+    if kind == "assignment_expression":
+        left, right = parent.child_by_field_name("left"), parent.child_by_field_name("right")
+        if left is not None and left.id == child.id:
+            return "reassign" if child.type == "variable_name" else "unknown"
+        if right is not None and right.id == child.id and left is not None:
+            if left.type == "variable_name":
+                statement = _php_unwrap(parent)[1]
+                return "assign" if statement is not None and statement.type == "expression_statement" else "unknown"
+            if left.type in ("member_access_expression", "nullsafe_member_access_expression",
+                             "scoped_property_access_expression"):
+                return "runs"  # stored in a property: followed no further
+        return "unknown"
+    return "unknown"
+
+
+def _php_variable_index(body, src: bytes, cache: dict) -> dict:
+    """Every ``$name`` in ``body`` (a callable or the file), by name, with the
+    nested closures it sits in. Nested functions and classes have their own
+    variables and are left out. Built once per body (#6080)."""
+    index = cache.get(("vars", body.id))
+    if index is None:
+        index = {}
+        pending: list[tuple] = [(body, ())]
+        while pending:
+            node, chain = pending.pop()
+            if node.id != body.id:
+                if node.type in ("anonymous_function", "arrow_function"):
+                    chain = (*chain, node)
+                elif node.type in ("method_declaration", "function_definition") or node.type in _PHP_CLASS_LIKE_TYPES:
+                    continue
+            if node.type == "variable_name":
+                index.setdefault(_read_text(node, src), []).append((node, chain))
+            pending.extend((c, chain) for c in node.children)
+        cache[("vars", body.id)] = index
+    return index
+
+
+def _php_shares_variable(callable_node, variable: str, src: bytes, cache: dict) -> bool:
+    """Does a nested closure see the outer ``variable``? Not through a parameter
+    of that name; an anonymous function only through ``use ($fn)``; an arrow
+    function captures it."""
+    key = ("shares", callable_node.id, variable)
+    if key not in cache:
+        params = callable_node.child_by_field_name("parameters")
+        shadowed = any(
+            p.child_by_field_name("name") is not None
+            and _read_text(p.child_by_field_name("name"), src) == variable
+            for p in (params.named_children if params is not None else ()))
+        if shadowed:
+            cache[key] = False
+        elif callable_node.type == "arrow_function":
+            cache[key] = True
+        else:
+            clause = next((c for c in callable_node.children if c.type == "anonymous_function_use_clause"), None)
+            cache[key] = clause is not None and any(
+                c.type in ("variable_name", "by_ref") and _read_text(c, src).lstrip("&").strip() == variable
+                for c in clause.named_children)
+    return cache[key]
+
+
+def _php_closure_rebinding(closure_node, src: bytes, cache: dict | None = None) -> str | None:
+    """How a closure is rebound before it runs (#6080), or None.
+
+    ``"this"``: only its object changes, so ``$this`` and ``static::`` are no
+    longer the enclosing class's while ``self::`` and ``parent::`` still are:
+    ``(fn)->bindTo($obj)`` and ``Closure::bind(fn, $obj)``, whose scope argument
+    defaults to 'static', keeping the current class.
+
+    ``"scope"``: its class scope may change too, so none of them is known:
+    ``bindTo``/``Closure::bind`` given another scope, ``(fn)->call($obj)``
+    (which runs it in ``$obj``'s class), any ``macro(...)`` call, and any use
+    this cannot follow (the closure in an array, a ternary, a destructuring,
+    or a variable copied, captured by reference or handed on in an unknown
+    way). That fails closed: no edge rather than a possibly wrong one.
+
+    A closure stored in a plain local variable (``$fn = function () {...};``)
+    is followed through every use of that variable in the same callable,
+    nested closures that share it included, and the strongest rebinding wins.
+    ``bindTo()`` and ``bind()`` make a copy, so if the variable is never
+    assigned again and the original visibly still runs as well (``$fn()``,
+    ``$fn->__invoke()``, handed to another call, or returned), its own calls
+    are real and it counts as not rebound.
+    """
+    cache = {} if cache is None else cache
+    use = _php_closure_use(closure_node, src)
+    if use in ("this", "scope"):
+        return use
+    if use == "unknown":
+        return "scope"
+    if use != "assign":
+        return None
+    assignment = _php_unwrap(closure_node)[1]
+    left = assignment.child_by_field_name("left") if assignment is not None else None
+    if assignment is None or left is None:
+        return "scope"
+    variable = _read_text(left, src)
+    body = assignment.parent
+    while body is not None and body.type not in _PHP_CALLABLE_TYPES and body.type != "program":
+        body = body.parent
+    if body is None:
+        return "scope"
+    if body.type == "anonymous_function":
+        # Captured by reference from outside (`use (&$fn)`): set here, used there.
+        clause = next((c for c in body.children if c.type == "anonymous_function_use_clause"), None)
+        if clause is not None and any(c.type == "by_ref" and _read_text(c, src).lstrip("&").strip() == variable
+                                      for c in clause.named_children):
+            return "scope"
+    kind: str | None = None
+    runs = reassigned = False
+    for occurrence, chain in _php_variable_index(body, src, cache).get(variable, ()):
+        if occurrence.id == left.id:
+            continue
+        if not all(_php_shares_variable(nested, variable, src, cache) for nested in chain):
+            continue
+        found = _php_closure_use(occurrence, src)
+        if found in ("unknown", "assign"):
+            return "scope"  # handed on, or copied to another variable, unseen
+        if found == "scope" or (found == "this" and kind is None):
+            kind = found
+        elif found == "runs":
+            runs = True
+        elif found == "reassign":
+            reassigned = True
+    if kind is not None and runs and not reassigned:
+        return None
+    return kind
+
+
 def _php_get_route_name(closure_node, src: bytes) -> str | None:
     """Walk up the AST to extract grouped routing prefixes (#3409)."""
     prefixes = []
@@ -9819,6 +11337,8 @@ def _extract_generic(
         _python_param_shadow_checker(source)
         if config.ts_module == "tree_sitter_python" else None
     )
+    # Function node id -> its locals without comprehension targets (#6163).
+    python_receiver_locals: dict[int, tuple[set[str], set[str]]] = {}
     python_module_instances = (
         _python_module_instance_types(root, source)
         if config.ts_module == "tree_sitter_python" else {}
@@ -9847,6 +11367,7 @@ def _extract_generic(
     # invocation (`select(Model)`, exception tuples), so the cross-file indirect_call
     # guard excludes them to avoid false edges (#2137).
     callable_class_nids: set[str] = set()
+    java_anonymous_nids: set[str] = set()
     cpp_qualified_names: dict[str, str] = {}
     cpp_classes: dict[str, list] = {}
     if config.ts_module == "tree_sitter_cpp":
@@ -9924,6 +11445,11 @@ def _extract_generic(
     # PHP only: ordinal counter for anonymous closures, keyed by scope id
     # (parent_class_nid or stem). Stable across line-only edits (#3409).
     php_closure_counts: dict[str, int] = {}
+    # PHP only: the callable each closure is declared in (#6080), and the stack
+    # of callables whose bodies are being walked for nested closures.
+    php_closure_scopes: dict[str, list[dict]] = {}
+    php_rebinding_cache: dict = {}  # per-file variable indexes for _php_closure_rebinding
+    php_callable_stack: list[tuple[str, bool, bool]] = []  # (id, has no `$this`, in a trait)
     pending_listen_edges: list[tuple[str, str, int]] = []
 
     # tree-sitter-swift parses both `class Foo` and `extension Foo` as
@@ -10013,6 +11539,17 @@ def _extract_generic(
     java_overloads: dict[str, dict[str, dict]] = {}
     # Kotlin class body (with its companion object) -> method collision groups.
     kotlin_member_groups: dict = {}
+    kotlin_anonymous_owners: set[str] = set()
+    kotlin_aliases: dict[str, str] = {}
+    kotlin_file_objects: set[str] = set()
+    kotlin_bases: dict[str, set[str]] = {}
+    kotlin_extensions: dict[str, set[str]] = {}
+    # plain method nid -> {signature: node}, the Kotlin twin of java_overloads.
+    kotlin_overloads: dict[str, dict[str, dict]] = {}
+    # Kotlin method nid -> parameter names, types and which ones lack a default.
+    kotlin_params: dict[str, tuple[list[str], list[str], list[bool]]] = {}
+    # Top-level type name -> whether it is a Kotlin fun interface.
+    kotlin_local_types: dict[str, bool] = {}
     # Swift type (class body and same-file extensions) -> method collision groups.
     swift_member_groups: dict = {}
     # C++ class body -> member-function collision groups, filled lazily.
@@ -10083,6 +11620,32 @@ def _extract_generic(
         edges.append(edge)
 
     cpp_namespace_aliases: dict[str, str] | None = None
+
+    annotation_bindings: tuple[dict[str, str], dict[str, str]] | None = None
+
+    def python_annotation_target(name: str, line: int) -> str:
+        nonlocal annotation_bindings
+        if annotation_bindings is None:
+            annotation_bindings = _python_annotation_bindings(root, source)
+        modules, replacements = annotation_bindings
+        if not isinstance(name, _PythonQualifiedName):
+            name = replacements.get(name, name)
+        if isinstance(name, _PythonQualifiedName):
+            head, dot, rest = name.qualifier.partition(".")
+            if head in modules:
+                module = modules[head] + dot + rest
+                # Different modules can supply the same type in one signature.
+                exact = f"{module}.{name}"
+                nid = _make_id("python_qualified", module, str(name), hashlib.sha1(exact.encode()).hexdigest()[:8])
+                if nid not in seen_ids:
+                    seen_ids.add(nid)
+                    nodes.append({
+                        "id": nid, "label": str(name), "file_type": "code",
+                        "source_file": "", "source_location": "", "origin_file": str_path,
+                        "_python_annotation_module": module,
+                    })
+                return nid
+        return ensure_named_node(str(name), line)
 
     def ensure_named_node(name: str, line: int) -> str:
         nonlocal cpp_namespace_aliases
@@ -10268,9 +11831,10 @@ def _extract_generic(
 
         `get { ... }` / `set => ...` and an expression body (`int P => F();`)
         run code just like a method, so their calls belong to the member. An
-        auto-accessor (`get;`) and an initializer (`= F();`, which runs in the
-        constructor) have no body here. The declaration is the scope, so an
-        indexer's parameters type receivers in every accessor.
+        auto-accessor (`get;`) has no body, and an initializer (`= F();`) runs
+        when the type is set up, so its calls are the type's. The declaration
+        is the scope, so an indexer's parameters type receivers in every
+        accessor.
         """
         bodies = []
         accessors = decl.child_by_field_name("accessors")
@@ -10516,6 +12080,8 @@ def _extract_generic(
                 if parent_path and not ruby_segments else class_name_for_id
             )
             type_paths[class_nid] = type_path
+            if config.ts_module == "tree_sitter_kotlin" and t == "object_declaration" and node.parent == root:
+                kotlin_file_objects.add(class_name)
             class_node = next(n for n in nodes if n["id"] == class_nid)
             class_node["metadata"] = sanitize_metadata({
                 **class_node.get("metadata", {}), "type_path": type_path,
@@ -10729,6 +12295,31 @@ def _extract_generic(
 
             # Kotlin-specific: delegation_specifiers → inherits (constructor_invocation) / implements (user_type)
             if config.ts_module == "tree_sitter_kotlin":
+                if node.parent == root and t in ("class_declaration", "object_declaration"):
+                    kotlin_local_types[class_name] = any(c.type == "fun" for c in node.children)
+                if any(c.type == "class" for c in node.children):
+                    class_node["_kotlin_class"] = True
+                if t == "type_alias" and node.parent == root:
+                    target = next((c for c in node.named_children if c.type in ("user_type", "nullable_type")), None)
+                    if target is not None and target.type == "nullable_type":
+                        target = next((c for c in target.named_children if c.type == "user_type"), None)
+                    # A qualified other.Router must not bind to a local Router by its last segment.
+                    if target is not None and not any(c.type == "." for c in target.children):
+                        alias_type = _kotlin_type_name(target, source)
+                        if alias_type and alias_type not in _kotlin_type_parameters_in_scope(node, source):
+                            kotlin_aliases[class_name] = alias_type
+                        refs: list[tuple[str, str]] = []
+                        _kotlin_collect_type_refs(target, source, False, refs)
+                        for ref_name, role in refs:
+                            target_nid = ensure_named_node(ref_name, line)
+                            if target_nid != class_nid:
+                                add_edge(
+                                    class_nid,
+                                    target_nid,
+                                    "references",
+                                    line,
+                                    context="generic_arg" if role == "generic_arg" else None,
+                                )
                 for child in node.children:
                     if child.type != "delegation_specifiers":
                         continue
@@ -10764,8 +12355,16 @@ def _extract_generic(
                         base = _kotlin_user_type_name(user_type_node, source)
                         if not base:
                             continue
+                        kotlin_bases.setdefault(type_path, set()).add(base)
                         base_nid = ensure_named_node(base, line)
                         add_edge(class_nid, base_nid, relation, line)
+                        # A secondary constructor calls super() in the body. Keep
+                        # the written name until the JVM index can tell whether
+                        # this bare supertype is a class or an interface.
+                        if user_type_node.parent == spec and class_node.get("_kotlin_class"):
+                            edges[-1]["_kotlin_supertype"] = ".".join(
+                                _read_text(c, source) for c in user_type_node.children if c.type in _KOTLIN_IDENTIFIERS
+                            )
                         for arg_child in user_type_node.children:
                             if arg_child.type != "type_arguments":
                                 continue
@@ -11531,6 +13130,18 @@ def _extract_generic(
             return
 
         if (config.ts_module == "tree_sitter_c_sharp"
+                and t in ("field_declaration", "property_declaration",
+                          "event_field_declaration")
+                and parent_class_nid):
+            # `private readonly Client _c = Factory.Build();`: the value runs
+            # when the type or an instance is set up, before any constructor
+            # body, so its calls belong to the type, as a Java field
+            # initializer's do (#6132).
+            for value in _csharp_initializer_values(node):
+                initializer_nodes.append((parent_class_nid, value))
+                csharp_method_scopes[id(value)] = (value, parent_class_nid)
+
+        if (config.ts_module == "tree_sitter_c_sharp"
                 and t == "field_declaration"
                 and parent_class_nid):
             type_node = node.child_by_field_name("type")
@@ -11711,7 +13322,31 @@ def _extract_generic(
                     if target_nid != parent_class_nid:
                         add_edge(parent_class_nid, target_nid, "references",
                                  line, context=ctx)
+            # `private final Log log = LogFactory.getLog(A.class);`: the value is
+            # code that runs when the class or instance is set up, so its calls
+            # belong to the class, as a Kotlin property initializer's do (#2565).
+            for declarator in ([] if _java_in_anonymous_class(node)
+                               else node.children_by_field_name("declarator")):
+                value = declarator.child_by_field_name("value")
+                if value is not None:
+                    initializer_nodes.append((parent_class_nid, value))
+                    java_method_scopes[id(value)] = (value, parent_class_nid)
             return
+
+        if (config.ts_module == "tree_sitter_java"
+                and parent_class_nid
+                and (t == "static_initializer"
+                     or (t == "block" and node.parent is not None
+                         and node.parent.type in ("class_body", "enum_body_declarations")))
+                and not _java_in_anonymous_class(node)):
+            # `static { register(); }` and an instance initializer `{ init(); }`
+            # have no node of their own: credit their calls to the class, as a
+            # Kotlin `init` block's are (#4935). Its locals are scoped like a
+            # method's, so it gets a receiver table of its own. The walk goes on
+            # into the block: an anonymous or local class declared in it has
+            # methods of its own, which walk_calls leaves to their own bodies.
+            initializer_nodes.append((parent_class_nid, node))
+            java_method_scopes[id(node)] = (node, parent_class_nid)
 
         if (config.ts_module == "tree_sitter_java"
                 and t == "annotation_type_element_declaration"
@@ -12244,6 +13879,17 @@ def _extract_generic(
                     func_nid = _kotlin_member_nid(
                         parent_class_nid, node, sanitized_name, source, kotlin_member_groups
                     )
+                    # Overloads share a name, so they minted one id and the
+                    # later ones vanished into the first, taking their calls
+                    # with them (#6117). The first declaration keeps the plain
+                    # id; each other signature gets its own, as for Java.
+                    kotlin_sig, kotlin_sig_meta = _kotlin_function_signature(node, source)
+                    kotlin_group = kotlin_overloads.setdefault(func_nid, {})
+                    if kotlin_group and kotlin_sig not in kotlin_group:
+                        salt = hashlib.sha1(
+                            kotlin_sig.encode("utf-8"), usedforsecurity=False
+                        ).hexdigest()[:6]
+                        func_nid = _make_id(func_nid, salt)
                 elif (config.ts_module == "tree_sitter_swift"
                       and t in _SWIFT_MEMBER_CALLABLE_TYPES):
                     func_nid = _swift_member_nid(
@@ -12291,6 +13937,8 @@ def _extract_generic(
                     method_metadata = {**java_sig_meta, "signature": java_sig}
                 elif config.ts_module == "tree_sitter_java" and t == "constructor_declaration":
                     method_metadata = {"kind": "constructor"}
+                elif config.ts_module == "tree_sitter_kotlin" and t == "function_declaration":
+                    method_metadata = {**kotlin_sig_meta, "signature": kotlin_sig}
                 if ts_merged_methods and func_nid not in seen_ids and node in ts_merged_methods:
                     # A member must own the emitted node. A same-named method
                     # from a nested type can already have claimed its graph ID.
@@ -12303,6 +13951,11 @@ def _extract_generic(
                     metadata=method_metadata,
                     overload_stub=overload_stub,
                 )
+                if (config.ts_module in ("tree_sitter_javascript", "tree_sitter_typescript")
+                        and t in _JS_MEMBER_METHOD_TYPES
+                        and any(c.type == "static" for c in node.children)
+                        and nodes and nodes[-1]["id"] == func_nid):
+                    nodes[-1]["_ts_static_method"] = True
                 # An explicit implementation is never a peer of the ordinary
                 # overloads, and kept out of the group it cannot push a later
                 # ordinary method of the same signature onto a salted id.
@@ -12313,6 +13966,12 @@ def _extract_generic(
                 if (config.ts_module == "tree_sitter_java" and t == "method_declaration"
                         and java_sig not in java_group and nodes and nodes[-1]["id"] == func_nid):
                     java_group[java_sig] = nodes[-1]
+                if (config.ts_module == "tree_sitter_kotlin" and t == "function_declaration"
+                        and kotlin_sig not in kotlin_group and nodes and nodes[-1]["id"] == func_nid):
+                    kotlin_group[kotlin_sig] = nodes[-1]
+                    kotlin_params[func_nid] = (_kotlin_param_names(node, source),
+                                               _kotlin_param_types(node, source),
+                                               _kotlin_param_required(node, source))
                 add_edge(parent_class_nid, func_nid, "method", line)
                 if config.ts_module == "tree_sitter_c_sharp" and t == "method_declaration":
                     csharp_method_returns.setdefault(parent_class_nid, {}).setdefault(
@@ -12347,15 +14006,48 @@ def _extract_generic(
                     func_nid = decl_node(func_nid, sanitized_name, "fn",
                                          f"{func_name}()", line, overload_stub=overload_stub)
                 add_edge(file_nid, func_nid, "contains", line)
+                if config.ts_module == "tree_sitter_kotlin" and node.parent == root:
+                    name = node.child_by_field_name("name")
+                    dot = name.prev_sibling if name is not None else None
+                    if dot is not None and dot.type == "." and dot.prev_named_sibling is not None:
+                        receiver = _read_text(dot.prev_named_sibling, source)
+                        kotlin_extensions.setdefault(func_nid, set()).add(receiver)
             callable_def_nids.add(func_nid)  # function / method def is callable
-            if config.ts_module == "tree_sitter_cpp" and (parent_class_nid or "::" in func_name):
-                qualified = _cpp_qualified_name(node, func_name, source)
-                cpp_qualified_names[func_nid] = (
-                    qualified if cpp_qualified_names.get(func_nid, qualified) == qualified else ""
-                )
-                member_node = next(n for n in nodes if n["id"] == func_nid)
-                member_node.setdefault("_cpp_member_records", []).append(
-                    _cpp_member_record(node, declarator, func_name, source))
+            php_own_scope: dict | None = None  # this closure's record, if it has one
+            if (config.ts_module == "tree_sitter_php" and php_callable_stack
+                    and t in ("anonymous_function", "arrow_function")):
+                # A closure's node hangs off the file, but its `self::`/`$this`
+                # are the enclosing method's class (#6080): record which callable
+                # it sits in, whether it has a `$this` at all (not when it or the
+                # callable around it is `static`), and how it is rebound.
+                parent_nid, parent_no_this, parent_in_trait = php_callable_stack[-1]
+                # Route closures with the same label share one node, so a node
+                # may hold several closures: each keeps its own record and
+                # lines, and the resolver picks one by the line of each call.
+                php_own_scope = {
+                    "parent": parent_nid,
+                    "no_this": parent_no_this or any(
+                        c.type == "static_modifier" for c in node.children),
+                    "in_trait": parent_in_trait,
+                    "rebound": _php_closure_rebinding(node, source, php_rebinding_cache),
+                    "lines": [node.start_point[0] + 1, node.end_point[0] + 1],
+                }
+                php_closure_scopes.setdefault(func_nid, []).append(php_own_scope)
+            if config.ts_module == "tree_sitter_cpp":
+                if parent_class_nid or "::" in func_name:
+                    qualified = _cpp_qualified_name(node, func_name, source)
+                    cpp_qualified_names[func_nid] = (
+                        qualified if cpp_qualified_names.get(func_nid, qualified) == qualified else ""
+                    )
+                    member_node = next(n for n in nodes if n["id"] == func_nid)
+                    member_node.setdefault("_cpp_member_records", []).append(
+                        _cpp_member_record(node, declarator, func_name, source))
+                else:
+                    qualified = _cpp_qualified_name(node, func_name, source)
+                    if "::" in qualified:
+                        cpp_qualified_names[func_nid] = (
+                            qualified if cpp_qualified_names.get(func_nid, qualified) == qualified else ""
+                        )
             if config.ts_module == "tree_sitter_python":
                 local_bound_names[func_nid] = _python_local_bound_names(node, source)
             elif config.ts_module in ("tree_sitter_javascript", "tree_sitter_typescript"):
@@ -12365,7 +14057,7 @@ def _extract_generic(
                 params_node = node.child_by_field_name("parameters")
                 for ref_name, role in _python_collect_param_refs(params_node, source):
                     ctx = "generic_arg" if role == "generic_arg" else "parameter_type"
-                    target_nid = ensure_named_node(ref_name, line)
+                    target_nid = python_annotation_target(ref_name, line)
                     if target_nid != func_nid:
                         edges.append(
                             _semantic_reference_edge(func_nid, target_nid, ctx, str_path, line)
@@ -12376,7 +14068,7 @@ def _extract_generic(
                     _python_collect_type_refs(return_type_node, source, False, return_refs)
                     for ref_name, role in return_refs:
                         ctx = "generic_arg" if role == "generic_arg" else "return_type"
-                        target_nid = ensure_named_node(ref_name, line)
+                        target_nid = python_annotation_target(ref_name, line)
                         if target_nid != func_nid:
                             edges.append(
                                 _semantic_reference_edge(func_nid, target_nid, ctx, str_path, line)
@@ -12748,6 +14440,22 @@ def _extract_generic(
                 )
 
             body = _find_body(node, config)
+            # C++: a constructor's member-initializer list (`S() : v(make()) {}`)
+            # sits beside the body, not inside it, so its calls were never
+            # walked. Walk it as an initializer owned by the constructor, as a
+            # Kotlin `init` block is (#4935), not as a second body: per-body
+            # tables keyed by the function id (local bindings) stay the body's.
+            # A constructor written as a function-try-block (`S::S() try : v(make())
+            # {} catch (...) {}`) has no return type, and tree-sitter-cpp then
+            # leaves its `try_statement` off the `body` field, so the whole
+            # constructor had no body; that statement holds the list, the body
+            # and the handlers, and is the body, as it is for `void f() try {}`.
+            if config.ts_module == "tree_sitter_cpp" and node.type == "function_definition":
+                for child in node.children:
+                    if child.type == "field_initializer_list":
+                        initializer_nodes.append((func_nid, child))
+                    elif body is None and child.type == "try_statement":
+                        body = child
             # JS/TS: capture callable members assigned directly in a function
             # body. Besides constructor-style `this.X = fn`, factories commonly
             # create an object literal and assign its public surface with
@@ -12795,7 +14503,23 @@ def _extract_generic(
                 if config.ts_module == "tree_sitter_php":
                     # Manually walk the body to find nested closures, passing the 
                     # body node itself so `walk()` visits its children.
-                    walk(body, parent_class_nid=parent_class_nid)
+                    if php_own_scope is not None:  # a closure inside a callable
+                        no_this = php_own_scope["no_this"]
+                        in_trait = php_own_scope["in_trait"]
+                    else:  # a plain function, or a static method, has no `$this`
+                        no_this = t != "method_declaration" or any(
+                            c.type == "static_modifier" for c in node.children)
+                        owner = node.parent
+                        while owner is not None and owner.type not in (
+                                "class_declaration", "trait_declaration", "interface_declaration",
+                                "enum_declaration", "anonymous_class", "program"):
+                            owner = owner.parent
+                        in_trait = owner is not None and owner.type == "trait_declaration"
+                    php_callable_stack.append((func_nid, no_this, in_trait))
+                    try:
+                        walk(body, parent_class_nid=parent_class_nid)
+                    finally:
+                        php_callable_stack.pop()
                 if config.ts_module == "tree_sitter_kotlin":
                     # #2347: Kotlin anonymous objects (`object : Foo { … }`,
                     # node type `object_literal`). The function branch never
@@ -12867,6 +14591,7 @@ def _extract_generic(
                         )
                         add_node(obj_nid, obj_label, lit_line)
                         add_edge(func_nid, obj_nid, "contains", lit_line)
+                        kotlin_anonymous_owners.add(obj_nid)
                         callable_def_nids.add(obj_nid)
                         callable_class_nids.add(obj_nid)
                         for base, relation in lit_bases:
@@ -12923,6 +14648,7 @@ def _extract_generic(
                         add_edge(func_nid, obj_nid, "contains", anon_line)
                         callable_def_nids.add(obj_nid)
                         callable_class_nids.add(obj_nid)
+                        java_anonymous_nids.add(obj_nid)
                         anon_body = next(
                             (c for c in anon.children if c.type == "class_body"),
                             None,
@@ -12968,6 +14694,21 @@ def _extract_generic(
                                   parent_class_nid, add_node, add_edge,
                                   ensure_named_node):
                 return
+
+        if config.ts_module == "tree_sitter_java" and parent_class_nid:
+            # An enum constant's arguments (`RED(load())`) and an interface
+            # constant's value (`int X = load();`) run when the type is set up,
+            # like a static field's: credit their calls to the type. Not handled
+            # here otherwise, so the walk below still sees these nodes.
+            type_inits = []
+            if t == "enum_constant":
+                type_inits = [c for c in node.children if c.type == "argument_list"]
+            elif t == "constant_declaration":
+                type_inits = [value for declarator in node.children_by_field_name("declarator")
+                              if (value := declarator.child_by_field_name("value")) is not None]
+            for type_init in type_inits:
+                initializer_nodes.append((parent_class_nid, type_init))
+                java_method_scopes[id(type_init)] = (type_init, parent_class_nid)
 
         # Groovy shares Java's `enum_constant` node shape (name field + optional
         # class_body), so it reuses the Java enum-constant handler to emit a node
@@ -13276,6 +15017,12 @@ def _extract_generic(
         if len(_java_peers) > 1:
             for _peer in _java_peers:
                 csharp_overload_peers[_peer["id"]] = _java_peers
+    # Kotlin overloads (#6117) too.
+    for _kotlin_group in kotlin_overloads.values():
+        _kotlin_peers = list(_kotlin_group.values())
+        if len(_kotlin_peers) > 1:
+            for _peer in _kotlin_peers:
+                csharp_overload_peers[_peer["id"]] = _kotlin_peers
 
     seen_call_pairs: set[tuple[str, str]] = set()
     seen_indirect_pairs: set[tuple[str, str]] = set()  # Python indirect_call dedup
@@ -13367,15 +15114,37 @@ def _extract_generic(
     # and how many declarations share each callable name.
     kotlin_types_by_label: dict[str, list[str]] = {}
     kotlin_methods_by_owner: dict[tuple[str, str], str] = {}
+    kotlin_overloaded_methods: set[str] = set()
     kotlin_callable_counts: dict[str, int] = {}
     kotlin_method_owner: dict[str, str] = {}
+    kotlin_return_types: dict[str, str] = {}
+    kotlin_factory_targets: dict[Node, str | None] = {}
     if config.ts_module == "tree_sitter_kotlin":
         kotlin_labels = {n["id"]: n["label"] for n in nodes}
         for e in edges:
             if e["relation"] == "method":
                 name = kotlin_labels.get(e["target"], "").strip("()").lstrip(".")
-                kotlin_methods_by_owner.setdefault((e["source"], name), e["target"])
+                # Overloads can share a node ID. Check for repeated method edges on the same owner.
+                key = (e["source"], name)
+                if key in kotlin_methods_by_owner:
+                    kotlin_overloaded_methods.add(kotlin_methods_by_owner[key])
+                else:
+                    kotlin_methods_by_owner[key] = e["target"]
                 kotlin_method_owner.setdefault(e["target"], e["source"])
+            elif e.get("context") == "return_type":
+                # A later declaration may still have a temporary ID here. Follow aliases by name
+                # for call resolution only, keeping the original return-type edge intact.
+                target = e["target"]
+                name = type_paths.get(target, kotlin_labels.get(target, ""))
+                if name in kotlin_aliases and (expanded := _kotlin_alias_target(name, kotlin_aliases)):
+                    resolved = decl_registry.lookup(expanded, kinds=("type",))
+                    if resolved and type_paths.get(resolved) == expanded:
+                        target = resolved
+                kotlin_return_types[e["source"]] = target
+        for method, body in function_bodies:
+            owner = kotlin_method_owner.get(method)
+            if owner and _kotlin_returns_this(body, kotlin_labels.get(owner, ""), source):
+                kotlin_return_types[method] = owner
         for owner in {owner for owner, _ in kotlin_methods_by_owner}:
             kotlin_types_by_label.setdefault(kotlin_labels.get(owner, ""), []).append(owner)
         for n in nodes:
@@ -13383,9 +15152,55 @@ def _extract_generic(
                 name = n["label"].strip("()").lstrip(".")
                 kotlin_callable_counts[name] = kotlin_callable_counts.get(name, 0) + 1
 
+    def _kotlin_object_fallback(receiver: str, name: str) -> str | None:
+        # Preserve unique inherited members and extensions, never a method on an unrelated type.
+        if kotlin_callable_counts.get(name) != 1:
+            return None
+        target = label_to_nid.get(name)
+        if not target:
+            return None
+        owner = type_paths.get(kotlin_method_owner.get(target, ""))
+        pending = [receiver]
+        seen: set[str] = set()
+        while pending:
+            current = pending.pop()
+            if current in seen:
+                continue
+            if current == owner or current in kotlin_extensions.get(target, set()):
+                return target
+            seen.add(current)
+            pending.extend(kotlin_bases.get(current, ()))
+        return None
+
+    def _kotlin_factory_method(parts: list[str], call, owner: str) -> str | None:
+        if len(parts) == 1:
+            factory_owner = owner
+        elif len(parts) == 2:
+            # A binding can shadow the object in Registry.active().value().
+            qualifier = parts[0]
+            type_name = _kotlin_receiver_type(call, qualifier, source)
+            if type_name is None and qualifier[:1].isupper():
+                type_name = qualifier
+            candidates = kotlin_types_by_label.get(type_name, []) if type_name else []
+            if len(candidates) != 1:
+                return None
+            factory_owner = candidates[0]
+        else:
+            return None
+        return kotlin_methods_by_owner.get((factory_owner, parts[-1]))
+
+    # Every table is complete by now and no caller mutates the result, so each
+    # (table, class) is merged once: a class with thousands of fields has as
+    # many initializer scopes, and re-merging per scope is quadratic.
+    _fields_up_chain_memo: dict = {}
+
     def _fields_up_chain(tables: dict, class_nid) -> dict:
         if not class_nid:
             return {}
+        key = (id(tables), class_nid)
+        cached = _fields_up_chain_memo.get(key)
+        if cached is not None:
+            return cached
         merged: dict = {}
         seen: set = set()
         queue = [class_nid]
@@ -13397,32 +15212,51 @@ def _extract_generic(
             for _name, _tname in tables.get(cls, {}).items():
                 merged.setdefault(_name, _tname)
             queue.extend(_local_bases.get(cls, []))
+        _fields_up_chain_memo[key] = merged
         return merged
+
+    _java_fields_only_tables: dict = {}
+
+    def _java_fields_only_table(class_nid) -> dict[str, str]:
+        if class_nid not in _java_fields_only_tables:
+            fields = _fields_up_chain(java_field_types, class_nid)
+            table = dict(fields)
+            table.update({f"this.{name}": type_name for name, type_name in fields.items()})
+            _java_fields_only_tables[class_nid] = table
+        return _java_fields_only_tables[class_nid]
 
     java_receiver_types = {
         body_id: _java_method_receiver_types(
             method_node,
             source,
             _fields_up_chain(java_field_types, class_nid),
+            _java_fields_only_table(class_nid),
         )
         for body_id, (method_node, class_nid) in java_method_scopes.items()
     }
     # Names a Java receiver can be without being an inherited field. Keyed by
-    # caller node: overloads share one node, so their names are pooled.
+    # caller node: overloads share one node, so their names are pooled. A
+    # class's initializers share the class's node but not their locals: each
+    # one's own names reach walk_calls as its extra_locals instead.
     java_bound_names: dict[str, set[str]] = {}
     java_local_names_by_body = {
         body_id: _java_bound_names(method_node, source)
         for body_id, (method_node, _) in java_method_scopes.items()
     }
     _java_body_caller = {id(body): nid for nid, body in function_bodies}
+    _java_initializer_ids = {id(init) for _, init in initializer_nodes}
+    _java_body_caller.update((id(init), owner) for owner, init in initializer_nodes)
     _java_field_name_tables = {c: dict.fromkeys(names, "") for c, names in java_field_names.items()}
-    for body_id, (method_node, class_nid) in java_method_scopes.items():
+    _java_caller_classes: set = set()
+    for body_id, (_, class_nid) in java_method_scopes.items():
         caller = _java_body_caller.get(body_id)
         if caller:
-            java_bound_names.setdefault(caller, set()).update(
-                java_local_names_by_body[body_id],
-                _fields_up_chain(_java_field_name_tables, class_nid),
-            )
+            bound_names = java_bound_names.setdefault(caller, set())
+            if body_id not in _java_initializer_ids:
+                bound_names.update(java_local_names_by_body[body_id])
+            if (caller, class_nid) not in _java_caller_classes:
+                _java_caller_classes.add((caller, class_nid))
+                bound_names.update(_fields_up_chain(_java_field_name_tables, class_nid))
     csharp_receiver_types = {
         body_id: _csharp_method_receiver_types(
             method_node,
@@ -13444,9 +15278,11 @@ def _extract_generic(
         the name straight through. ``loc_node`` supplies the source line. A caller
         that already knows which same-file definition is meant passes ``ref_nid``.
         """
-        if config.ts_module in ("tree_sitter_javascript", "tree_sitter_typescript"):
+        if config.ts_module in (
+            "tree_sitter_javascript", "tree_sitter_typescript", "tree_sitter_python",
+        ):
             # A nested function in scope wins over the file-wide name map, the
-            # same lookup the direct-call path does.
+            # same lookup the direct-call path does (#6159 for Python).
             curr_scope = scope_nid
             while curr_scope and ref_nid is None:
                 ref_nid = lexical_nids_by_scope.get(curr_scope, {}).get(ident_name)
@@ -13612,6 +15448,17 @@ def _extract_generic(
             return
         if config.ts_module == "tree_sitter_python" and _python_lambda_param_shadows(ident, ident_name):
             return
+        # A function-local import binds the name for this scope, so a same-named
+        # definition in this file is not what it names. Nothing here knows the
+        # import's own target, so fail closed exactly as the direct-call path
+        # does rather than let the cross-file pass fall back to that same-file
+        # twin (#5421, #6159). Without a twin the name resolves normally.
+        if (
+            config.ts_module == "tree_sitter_python"
+            and ident_name in label_to_nid
+            and _python_call_shadowed_by_local_import(ident, ident_name, source)
+        ):
+            return
         _emit_indirect_by_name(ident_name, ident, scope_nid, context)
 
     def _python_dispatch_value_idents(coll_node):
@@ -13739,9 +15586,9 @@ def _extract_generic(
                              extra_locals: frozenset[str]) -> None:
         """Record on a Java raw call what types its receiver, for the resolver."""
         member_receiver = rc_entry["receiver"]
-        field_names = set(_fields_up_chain(
+        field_names = _JavaFieldNames(_fields_up_chain(
             _java_field_name_tables, method_owner.get(caller_nid, caller_nid),
-        )) - extra_locals
+        ), extra_locals)
         if member_receiver and (is_this_field or member_receiver in field_names):
             rc_entry["receiver_field"] = member_receiver.removeprefix("this.")
         receiver_type = (receiver_types or {}).get(member_receiver or "")
@@ -13749,7 +15596,8 @@ def _extract_generic(
             rc_entry["receiver_type"] = receiver_type
         elif (rc_entry["is_member_call"] and member_receiver
                 and member_receiver.isidentifier()
-                and member_receiver not in java_bound_names.get(caller_nid, ())):
+                and member_receiver not in java_bound_names.get(caller_nid, ())
+                and member_receiver not in extra_locals):
             # Not a local, a parameter or a field of the class
             # here: a field it inherits from another file, whose
             # type only the resolver can see.
@@ -13758,11 +15606,36 @@ def _extract_generic(
             chain = _java_type_chain_leaf(
                 receiver_chain,
                 receiver_types if isinstance(receiver_types, dict) else {},
-                java_bound_names.get(caller_nid),
+                _JavaNameUnion(java_bound_names.get(caller_nid, ()), extra_locals),
                 field_names,
             )
             if chain:
                 rc_entry["java_receiver_chain"] = chain
+
+    def _java_enclosing_field(caller_nid: str, name: str) -> bool:
+        cls = class_parent.get(method_owner.get(caller_nid, ""), "")
+        seen: set[str] = set()
+        while cls and cls not in seen:
+            seen.add(cls)
+            if name in _fields_up_chain(_java_field_name_tables, cls):
+                return True
+            cls = class_parent.get(cls, "")
+        return False
+
+    def _java_stamp_qualified_type(rc_entry: dict, expr_node, caller_nid: str,
+                                   receiver_types, extra_locals: frozenset[str]) -> None:
+        """Stamp `java_qualified_type` for `pkg.Type.m()` / `pkg.Type::m` when unshadowed."""
+        if expr_node is None or rc_entry.get("receiver"):
+            return
+        dotted = _java_dotted_name(expr_node, source)
+        if not dotted:
+            return
+        head = dotted.split(".", 1)[0]
+        if (head != "this" and head not in extra_locals
+                and head not in (receiver_types or {})
+                and head not in java_bound_names.get(caller_nid, ())
+                and not _java_enclosing_field(caller_nid, head)):
+            rc_entry["java_qualified_type"] = dotted
 
     def _emit_kotlin_function_reference(name: str, loc_node, caller_nid: str) -> None:
         """`::name` is a method of the caller's own class, else one it inherits, else a
@@ -13837,6 +15710,25 @@ def _extract_generic(
                 body = node.child_by_field_name("body")
                 if body is not None and body not in _tracked_body_ids:
                     walk_calls(body, caller_nid, receiver_types, extra_locals)
+            # Kotlin: a local function (`suspend fun runPass(...)` inside
+            # another function's body) gets no node of its own, so without
+            # this its calls vanish — the enclosing function's walk is the
+            # only one that ever reaches them, and the boundary return drops
+            # them (a real case lost the only call to the migration pool's
+            # ranking step, flagged by callers' own rg cross-check). Walk
+            # its children with the enclosing caller, like the JS closure
+            # case above. Only a declaration sitting directly in a block or
+            # statement list qualifies: a class member (parent class_body)
+            # or a top-level function (parent source_file) is tracked and
+            # keeps its boundary, and a tracked body is never re-walked.
+            elif (config.ts_module == "tree_sitter_kotlin"
+                    and node.type == "function_declaration"
+                    and node.parent is not None
+                    and node.parent.type in ("block", "statements")):
+                body = _find_body(node, config)
+                if body is None or body not in _tracked_body_ids:
+                    for child in node.children:
+                        walk_calls(child, caller_nid, receiver_types, extra_locals)
             return
 
         # CommonJS imports are valid at any lexical depth.  The module-level
@@ -13903,23 +15795,32 @@ def _extract_generic(
             is_scoped_call: bool = False
             swift_receiver: str | None = None
             member_receiver: str | None = None
+            # Python `pkg.mod.f()`: the dotted module path the receiver spells.
+            python_dotted_receiver: str | None = None
+            # PHP: the receiver is the `$this` variable itself (`$this->m()`),
+            # not a property that happens to be called `this`.
+            php_this_receiver = False
             # Python `Cls().m()`: the class its constructor receiver names.
             python_ctor_receiver: str | None = None
             python_ctor_module = ""
             ts_property_receiver: tuple[str, bool] | None = None
             ts_property_path: list | None = None
             ts_destructured_method = False
+            ts_new_receiver = False
+            ts_new_namespace: str | None = None
             ts_destructured_scope = None
             kotlin_qualified_prefix: str | None = None
             kotlin_object_receiver: str | None = None
             # Kotlin `x.m()` / `this.x.m()`: the receiver variable and its declared type.
             kotlin_receiver: str | None = None
             kotlin_receiver_type: str | None = None
+            kotlin_call_receiver: tuple[Node, list[str]] | None = None
             csharp_qualified_prefix: str | None = None
             csharp_receiver_chain: list[str] | None = None
             # `N.T.M()` / `N.T.P.M()`: the receiver as a dotted type path,
             # optionally ending in one static member, resolved cross-file.
             csharp_receiver_path: list[str] | None = None
+            csharp_this_field = False  # the receiver was written `this.x`
             java_receiver_chain: list | None = None
             lua_self_qualified: bool = False  # Lua self:m() rewritten to Table:m
 
@@ -13976,6 +15877,16 @@ def _extract_generic(
                 if first:
                     if first.type in ("simple_identifier", "identifier"):
                         callee_name = _read_text(first, source)
+                        inputs = _kotlin_callback_inputs(node, callee_name, source, kotlin_local_types, kotlin_aliases)
+                        if inputs is not None:
+                            owner = kotlin_method_owner.get(caller_nid)
+                            if inputs and owner and (owner, callee_name) in kotlin_methods_by_owner:
+                                raw_calls.append({
+                                    "lang": "kotlin", "caller_nid": caller_nid, "callee": callee_name,
+                                    "is_member_call": True, "kotlin_callback_inputs": inputs,
+                                    "source_file": str_path, "source_location": f"L{node.start_point[0] + 1}",
+                                })
+                            callee_name = None
                     elif first.type == "navigation_expression":
                         is_member_call = True
                         for child in reversed(first.children):
@@ -13995,36 +15906,30 @@ def _extract_generic(
                         segments = _kotlin_nav_identifier_segments(first, source)
                         if segments is not None and len(segments) >= 3:
                             kotlin_qualified_prefix = ".".join(segments[:-1])
-                        # #1698: the plain `Receiver.method()` shape (exactly
-                        # two segments) is neither a fully qualified name nor
-                        # eligible for member_receiver (same reasoning as
-                        # above). A capitalized receiver here is an object
-                        # singleton or a class/companion member reference —
-                        # statically unambiguous, no type inference needed —
-                        # captured separately so a dedicated cross-file pass
-                        # can resolve it by declared-type name when the in
-                        # file bare name lookup below finds nothing (the
-                        # cross-file case this issue is about; the same-file
-                        # case already resolves through that lookup and never
-                        # reaches raw_calls at all).
-                        elif (
-                            segments is not None and len(segments) == 2
-                            and segments[0][:1].isupper()
-                        ):
-                            kotlin_object_receiver = segments[0]
                         this_field = False
                         if segments is not None and len(segments) == 2:
-                            kotlin_receiver = segments[0] if not segments[0][:1].isupper() else None
+                            # Resolve a local object through its owner, after checking for a shadowing value.
+                            if segments[0][:1].isupper() and segments[0] not in kotlin_file_objects:
+                                kotlin_object_receiver = segments[0]  # Cross-file object or class (#1698).
+                            else:
+                                kotlin_receiver = segments[0]
                         else:
                             head = next((c for c in first.children if c.is_named), None)
-                            parts = [c for c in head.children if c.is_named] if head is not None else []
-                            if (head is not None and head.type == "navigation_expression" and len(parts) == 2
-                                    and parts[0].type == "this_expression" and parts[1].type in _KOTLIN_IDENTIFIERS):
-                                kotlin_receiver, this_field = _read_text(parts[1], source), True
+                            if head is not None and head.type == "super_expression":
+                                self_receiver = "super"
+                            else:
+                                kotlin_call_receiver = _kotlin_receiver_call_parts(head, source)
+                                parts = [c for c in head.children if c.is_named] if head is not None else []
+                                if (head is not None and head.type == "navigation_expression" and len(parts) == 2
+                                        and parts[0].type == "this_expression" and parts[1].type in _KOTLIN_IDENTIFIERS):
+                                    kotlin_receiver, this_field = _read_text(parts[1], source), True
                         if kotlin_receiver:
                             kotlin_receiver_type = _kotlin_receiver_type(
                                 node, kotlin_receiver, source, this_field=this_field
                             )
+                            if (kotlin_receiver_type is None and not this_field
+                                    and kotlin_receiver in kotlin_file_objects):
+                                kotlin_receiver_type = kotlin_receiver
             elif config.ts_module == "tree_sitter_scala":
                 # Scala: first child
                 first = node.children[0] if node.children else None
@@ -14121,6 +16026,7 @@ def _extract_generic(
                                 and fname.type == "identifier"
                             ):
                                 member_receiver = _read_text(fname, source)
+                                csharp_this_field = True
                             elif (
                                 inner is not None
                                 and inner.type == "identifier"
@@ -14322,7 +16228,8 @@ def _extract_generic(
                     if scope_node:
                         member_receiver = _read_text(scope_node, source)
                 else:
-                    # member_call_expression: $obj->method()
+                    # member_call_expression: $obj->method(), and its nullsafe
+                    # twin $obj?->method(), which has the same fields
                     is_member_call = True
                     name_node = node.child_by_field_name("name")
                     if name_node:
@@ -14338,7 +16245,9 @@ def _extract_generic(
                     obj = node.child_by_field_name("object")
                     if obj is not None and obj.type == "variable_name":
                         member_receiver = _php_variable_text(obj, source)
-                    elif obj is not None and obj.type == "member_access_expression":
+                        php_this_receiver = member_receiver == "this"
+                    elif obj is not None and obj.type in (
+                            "member_access_expression", "nullsafe_member_access_expression"):
                         inner = obj.child_by_field_name("object")
                         if inner is not None and inner.type == "variable_name" and (
                                 _php_variable_text(inner, source) == "this"):
@@ -14387,9 +16296,9 @@ def _extract_generic(
                     # not `name`, so the generic path misses it (#1373).
                     type_node = node.child_by_field_name("type")
                     if type_node is not None:
-                        raw = _read_text(type_node, source).split("<", 1)[0].strip()
-                        if raw:
-                            callee_name = raw.rsplit(".", 1)[-1]
+                        callee_name = _java_creation_type(type_node, source)
+                        # Defer qualified names to Java's lexical type lookup (#6248).
+                        is_member_call = "." in callee_name
                 elif node.type == "method_invocation":
                     name_node = node.child_by_field_name("name")
                     if name_node is not None:
@@ -14507,6 +16416,16 @@ def _extract_generic(
                             elif (
                                 config.ts_module == "tree_sitter_python"
                                 and obj is not None
+                                and obj.type == "attribute"
+                            ):
+                                # `pkg.mod.f()` after `import pkg.mod`: keep the
+                                # dotted path for the module arm (#6161). Only a
+                                # chain of plain names qualifies; `receiver`
+                                # stays unset, as for any other non-name object.
+                                python_dotted_receiver = _python_dotted_name(obj, source)
+                            elif (
+                                config.ts_module == "tree_sitter_python"
+                                and obj is not None
                                 and obj.type == "call"
                             ):
                                 # ``super().method()`` has a call node as its
@@ -14537,6 +16456,22 @@ def _extract_generic(
                                         if local_module is not None:
                                             python_ctor_receiver = _python_class_ref(receiver_func, source)
                                             python_ctor_module = local_module
+                            elif (
+                                config.ts_module in ("tree_sitter_javascript", "tree_sitter_typescript")
+                                and obj is not None
+                                and obj.type == "new_expression"
+                            ):
+                                ctor = obj.child_by_field_name("constructor")
+                                if ctor is not None and ctor.type == "identifier":
+                                    member_receiver = _read_text(ctor, source)
+                                elif ctor is not None and ctor.type == "member_expression":
+                                    ctor_obj = ctor.child_by_field_name("object")
+                                    prop = ctor.child_by_field_name("property")
+                                    if ctor_obj is not None and ctor_obj.type == "identifier" and prop is not None:
+                                        ts_new_namespace = _read_text(ctor_obj, source)
+                                        member_receiver = _read_text(prop, source)
+                                if member_receiver:
+                                    ts_new_receiver = True
                             elif (obj is not None
                                   and obj.type in config.call_accessor_node_types
                                   and config.call_accessor_object_field):
@@ -14718,6 +16653,18 @@ def _extract_generic(
                          or (cpp_binding is None and member_receiver in cpp_unknown_fields.get(
                              method_owner.get(caller_nid, ""), ())))
                 )
+                # PHP: `$x->m()` / `$this->inner->m()` names a method of the
+                # receiver's class, never "whatever `m` this file declares". The
+                # bare-name map bound a delegating `save() { $this->inner->save(); }`
+                # to itself, a false EXTRACTED self-loop, and `$x->helper()` to a
+                # free function `helper()`. Defer it to _resolve_php_member_calls,
+                # which types the receiver; an untyped one gets no edge. Only
+                # `$this->m()` may bind in the file: it names the caller's class.
+                _php_member_defer = (
+                    config.ts_module == "tree_sitter_php"
+                    and node.type in _PHP_MEMBER_CALL_TYPES
+                    and not php_this_receiver
+                )
                 ts_local_binding = None
                 if (not is_member_call and ts_destructured_scope is not None
                         and ts_destructured_scope.type != "program"):
@@ -14749,7 +16696,12 @@ def _extract_generic(
                             ts_callable_scopes.local_alias_calls.append(
                                 (caller_nid, local_target, node.start_point[0] + 1)
                             )
-                if ts_local_binding is not None and ts_callable_scopes is not None:
+                if kotlin_factory_targets and node in kotlin_factory_targets:
+                    tgt_nid = kotlin_factory_targets.pop(node)
+                    if tgt_nid is None:
+                        # The overloads are local. Cross-file resolution would pick one by name again.
+                        callee_name = None
+                elif ts_local_binding is not None and ts_callable_scopes is not None:
                     tgt_nid = ts_callable_scopes.bindings.get(ts_local_binding, {}).get(callee_name)
                     if (tgt_nid is None and caller_nid in ts_callable_scopes.body_owners
                             and node.type == "call_expression"):
@@ -14762,7 +16714,7 @@ def _extract_generic(
                             ts_callable_scopes.local_alias_calls.append(
                                 (caller_nid, local_target, node.start_point[0] + 1)
                             )
-                elif _python_defer or _java_defer or _csharp_defer or _kotlin_member_defer or _swift_defer or _js_member_defer or _cpp_member_defer or (_builtin_member_call and not php_builtin_self_call) or _lua_member_defer or is_scoped_call or (
+                elif _python_defer or _java_defer or _csharp_defer or _kotlin_member_defer or _swift_defer or _js_member_defer or _cpp_member_defer or (_builtin_member_call and not php_builtin_self_call) or _lua_member_defer or _php_member_defer or is_scoped_call or (
                     is_member_call
                     and member_receiver
                     and (
@@ -14776,7 +16728,11 @@ def _extract_generic(
                             owners = kotlin_types_by_label.get(kotlin_receiver_type, [])
                             if len(owners) == 1:
                                 tgt_nid = kotlin_methods_by_owner.get((owners[0], callee_name))
-                        elif kotlin_callable_counts.get(callee_name) == 1:
+                            if (not tgt_nid and kotlin_receiver_type == kotlin_receiver
+                                    and kotlin_receiver_type in kotlin_file_objects):
+                                tgt_nid = _kotlin_object_fallback(kotlin_receiver_type, callee_name)
+                        elif (kotlin_receiver not in kotlin_file_objects
+                              and kotlin_callable_counts.get(callee_name) == 1):
                             # Untyped receiver: the bare name, only when nothing else here shares it.
                             tgt_nid = label_to_nid.get(callee_name)
                 else:
@@ -14840,6 +16796,35 @@ def _extract_generic(
                         )
                     else:
                         tgt_nid = label_to_nid.get(callee_name)
+                        # In value() = active().value(), the last name alone cannot
+                        # prove recursion. Keep it only for a unique local factory
+                        # known to return the caller's class.
+                        # With per-overload nodes (#6118) the bare name can resolve
+                        # to a SIBLING overload rather than the caller itself, so the
+                        # guard fires when tgt is the caller OR any member of the
+                        # caller's own class.
+                        _caller_owner = kotlin_method_owner.get(caller_nid)
+                        # The file-wide name lookup cannot prove that a call result is a particular
+                        # anonymous object. Keep the existing same-owner factory check below.
+                        if kotlin_call_receiver is not None and tgt_nid is not None:
+                            target_owner = kotlin_method_owner.get(tgt_nid)
+                            if target_owner in kotlin_anonymous_owners and target_owner != _caller_owner:
+                                tgt_nid = None
+                        if kotlin_call_receiver is not None and tgt_nid is not None and (
+                            tgt_nid == caller_nid
+                            or (_caller_owner is not None
+                                and kotlin_method_owner.get(tgt_nid) == _caller_owner)
+                        ):
+                            factory, parts = kotlin_call_receiver
+                            owner = _caller_owner
+                            method = _kotlin_factory_method(parts, factory, owner) if owner else None
+                            if method:
+                                # Record ambiguity too, so the inner call cannot fall back to a bare name.
+                                if method in kotlin_overloaded_methods:
+                                    method = None
+                                kotlin_factory_targets[factory] = method
+                            if not method or kotlin_return_types.get(method) != owner:
+                                tgt_nid = None
                     # A qualified `new A.B.Foo()` whose bare name matches only a
                     # sourceless stub in this file would bind the call to the stub
                     # and never reach _resolve_csharp_qualified_calls, the one pass
@@ -14875,8 +16860,58 @@ def _extract_generic(
                 # it (#4584, #5920).
                 if tgt_nid in csharp_overload_peers:
                     peers = csharp_overload_peers[tgt_nid]
-                    call_argc = _java_argc(node) if config.ts_module == "tree_sitter_java" else _csharp_argc(node)
-                    picked = (_csharp_pick_overload(peers, call_argc)
+                    picked = None
+                    kotlin_pools: list[list[dict]] = []
+                    if config.ts_module == "tree_sitter_java":
+                        call_argc = _java_argc(node)
+                    elif config.ts_module == "tree_sitter_kotlin":
+                        call_argc = _kotlin_argc(node)
+                        # A class and its companion may both declare the name.
+                        # Inside the companion only its own functions are in
+                        # scope; inside the class, `this` wins over the
+                        # companion, which is reached only when nothing fits.
+                        in_companion = _kotlin_in_companion(node)
+                        scoped = [p for p in peers
+                                  if str((p.get("metadata") or {}).get("signature", "")
+                                         ).startswith("companion ") == in_companion]
+                        if scoped and len(scoped) < len(peers):
+                            if in_companion:
+                                peers = scoped
+                            kotlin_pools.append(scoped)
+                        kotlin_pools.append(peers)
+                        for pool in kotlin_pools:
+                            # Drop overloads the arguments cannot bind to (a
+                            # named argument they lack, a required parameter
+                            # left without an argument).
+                            pool = _kotlin_applicable(pool, node, source, kotlin_params) or pool
+                            argc_fits = ([p for p in pool
+                                          if _first_fitting_overload([p], call_argc)]
+                                         if call_argc is not None else pool)
+                            # Same-arity overloads differ by type: a literal
+                            # argument can still tell them apart.
+                            picked = (_csharp_pick_overload(pool, call_argc)
+                                      or (_kotlin_pick_by_literals(argc_fits, node, source,
+                                                                   kotlin_params)
+                                          if len(argc_fits) > 1 else None)
+                                      or _first_fitting_overload(pool, call_argc))
+                            if picked is None and call_argc is None and node.type == "call_expression":
+                                # Only a spread (`many(*items)`) leaves the count
+                                # unknown, and it can only fill a vararg parameter;
+                                # its named arguments must name real parameters,
+                                # and their literal types can tell two apart.
+                                named = _kotlin_named_args(node, source)
+                                spread_fits = [p for p in pool
+                                               if (p.get("metadata") or {}).get("variadic")
+                                               and all(n in kotlin_params.get(p["id"], ((),))[0]
+                                                       for n in named)]
+                                picked = ((_kotlin_pick_by_literals(spread_fits, node, source, kotlin_params)
+                                           if len(spread_fits) > 1 else None)
+                                          or next(iter(spread_fits), None))
+                            if picked is not None:
+                                break
+                    else:
+                        call_argc = _csharp_argc(node)
+                    picked = (picked or _csharp_pick_overload(peers, call_argc)
                               or _first_fitting_overload(peers, call_argc))
                     tgt_nid = (picked or peers[0])["id"]
                 if (config.ts_module == "tree_sitter_c_sharp"
@@ -14943,13 +16978,27 @@ def _extract_generic(
                         if config.ts_module in (
                             "tree_sitter_javascript", "tree_sitter_typescript",
                         ) and is_member_call:
+                            if self_receiver == "super":
+                                rc_entry["receiver"] = "super"
+                                rc_entry["_ts_super"] = True
+                            if self_receiver == "this" and _ts_this_owner_is_class_method(node):
+                                rc_entry["receiver"] = "this"
+                                rc_entry["_ts_this"] = True
+                                if _ts_in_static_method(node):
+                                    rc_entry["ts_static_this"] = True
                             rc_entry["_js_receiver_shadowed"] = bool(
                                 member_receiver and _js_receiver_binding_scope(
                                     node, member_receiver, source, js_receiver_bindings,
                                 )
                             )
-                            if member_receiver and member_receiver[:1].isupper() and _js_type_receiver_shadowed(
-                                node, member_receiver, source, js_receiver_bindings,
+                            if member_receiver and not ts_new_namespace and (
+                                (member_receiver[:1].isupper() or ts_new_receiver)
+                                and (
+                                    (ts_new_receiver and member_receiver in js_external_imports)
+                                    or _js_type_receiver_shadowed(
+                                        node, member_receiver, source, js_receiver_bindings,
+                                    )
+                                )
                             ):
                                 rc_entry["_js_type_receiver_shadowed"] = True
                             rc_entry["_js_construct"] = node.type == "new_expression"
@@ -14959,10 +17008,39 @@ def _extract_generic(
                                 rc_entry["_ts_property_path"] = ts_property_path
                             if ts_destructured_method:
                                 rc_entry["_ts_destructured_method"] = True
+                            if ts_new_receiver:
+                                rc_entry["_ts_new_receiver"] = True
+                                if ts_new_namespace:
+                                    rc_entry["_ts_new_namespace"] = ts_new_namespace
+                                    if (
+                                        ts_new_namespace in js_external_imports
+                                        or _js_type_receiver_shadowed(
+                                            node, ts_new_namespace, source, js_receiver_bindings,
+                                        )
+                                    ):
+                                        rc_entry["_ts_new_namespace_shadowed"] = True
                         if python_receiver_shadowed is not None and is_member_call:
-                            rc_entry["_python_receiver_shadowed"] = python_receiver_shadowed(
-                                node, member_receiver or ""
-                            )
+                            if python_dotted_receiver and not member_receiver:
+                                # The chain's root name (`pkg`) is the binding
+                                # the import made; it must not be rebound.
+                                rc_entry["_python_dotted_receiver"] = python_dotted_receiver
+                                rc_entry["_python_receiver_shadowed"] = python_receiver_shadowed(
+                                    node, python_dotted_receiver.split(".", 1)[0], package_root=True
+                                )
+                            else:
+                                rc_entry["_python_receiver_shadowed"] = python_receiver_shadowed(
+                                    node, member_receiver or ""
+                                )
+                            if member_receiver and (
+                                _python_lambda_param_shadows(node, member_receiver)
+                                or _python_receiver_bound_locally(
+                                    node, member_receiver, source, python_receiver_locals
+                                )
+                            ):
+                                # A parameter or local of the calling function (or
+                                # one it closes over): a value, never the module or
+                                # class of that name imported at file level (#6163).
+                                rc_entry["_python_receiver_local"] = True
                         # Python `self.X.m()`: stamp X's class when the
                         # enclosing class bound it to exactly one (#2860).
                         if config.ts_module == "tree_sitter_python" and is_member_call:
@@ -15042,6 +17120,10 @@ def _extract_generic(
                         # per-file table instead of reading it as a class name.
                         if config.ts_module == "tree_sitter_php":
                             rc_entry["php_scoped"] = is_scoped_call
+                            if node.type in _PHP_MEMBER_CALL_TYPES:
+                                # Typed after the walk, by the call's own scope.
+                                rc_entry["php_this"] = php_this_receiver
+                                rc_entry["php_call_byte"] = node.start_byte
                         # C#: tag the raw_call so _resolve_csharp_member_calls claims
                         # it, and stamp the receiver's type from the method's SCOPED
                         # bindings by the call's byte offset (#1609, per-method since
@@ -15063,8 +17145,11 @@ def _extract_generic(
                                 rc_entry["receiver_chain"] = csharp_receiver_chain
                             if csharp_receiver_path:
                                 rc_entry["receiver_path"] = csharp_receiver_path
+                            # `this.x` is the field whatever local or parameter
+                            # is named `x`; no binding spans offset -1.
+                            receiver_byte = -1 if csharp_this_field else node.start_byte
                             receiver_type = _csharp_scoped_receiver_type(
-                                receiver_types, member_receiver, node.start_byte
+                                receiver_types, member_receiver, receiver_byte
                             )
                             if isinstance(receiver_type, list) and receiver_type[0] == "member":
                                 # `var a = T.P; a.M()` (#5376): `a` has P's declared
@@ -15116,13 +17201,15 @@ def _extract_generic(
                                 rc_entry["receiver_type"] = receiver_type
                             elif member_receiver and not _csharp_receiver_is_declared(
                                 receiver_types if isinstance(receiver_types, tuple)
-                                else None, member_receiver, node.start_byte,
+                                else None, member_receiver, receiver_byte,
                             ):
                                 # Not a value in scope: `_Pair.Make()` and
                                 # `pair.Create()` name a type, whatever its case.
                                 rc_entry["receiver_undeclared"] = True
                         if config.ts_module == "tree_sitter_java":
                             rc_entry["lang"] = "java"
+                            if is_member_call and node.type == "object_creation_expression":
+                                rc_entry["java_constructor"] = True
                             java_argc = _java_argc(node)
                             if java_argc is not None:
                                 rc_entry["arity"] = java_argc
@@ -15130,6 +17217,11 @@ def _extract_generic(
                                 rc_entry, caller_nid, is_this_field_call,
                                 java_receiver_chain, receiver_types, extra_locals,
                             )
+                            if is_member_call and node.type == "method_invocation":
+                                _java_stamp_qualified_type(
+                                    rc_entry, node.child_by_field_name("object"),
+                                    caller_nid, receiver_types, extra_locals,
+                                )
                         # Kotlin fully-qualified call (#2550): the dotted prefix +
                         # lang tag let _resolve_kotlin_qualified_calls claim it.
                         if kotlin_qualified_prefix:
@@ -15146,6 +17238,9 @@ def _extract_generic(
                         if kotlin_receiver_type:
                             rc_entry["lang"] = "kotlin"
                             rc_entry["kotlin_receiver_type"] = kotlin_receiver_type
+                        if config.ts_module == "tree_sitter_kotlin" and self_receiver == "super":
+                            rc_entry["lang"] = "kotlin"
+                            rc_entry["kotlin_super"] = True
                         raw_calls.append(rc_entry)
 
             # Indirect dispatch: a function passed BY NAME as a call argument
@@ -15235,7 +17330,7 @@ def _extract_generic(
                             })
 
             # Service container bindings: $this->app->bind(Foo::class, Bar::class)
-            if (node.type == "member_call_expression"
+            if (node.type in _PHP_MEMBER_CALL_TYPES
                     and callee_name
                     and callee_name in config.container_bind_methods):
                 args_node = node.child_by_field_name("arguments")
@@ -15344,12 +17439,9 @@ def _extract_generic(
                 )
                 # `demo.Svc::stat` parses like a field read. It can name a type
                 # unless a local, parameter or field has its first name.
-                dotted = _java_dotted_name(reference[0], source)
-                if dotted:
-                    head = dotted.split(".", 1)[0]
-                    if (head not in extra_locals and head not in (receiver_types or {})
-                            and head not in java_bound_names.get(caller_nid, ())):
-                        rc_entry["java_qualified_type"] = dotted
+                _java_stamp_qualified_type(
+                    rc_entry, reference[0], caller_nid, receiver_types, extra_locals,
+                )
                 raw_calls.append(rc_entry)
 
         # Kotlin function reference (`xs.filter(::isOk)`): the function is handed
@@ -15442,6 +17534,14 @@ def _extract_generic(
                 if loop_locals:
                     extra_locals = extra_locals | frozenset(loop_locals)
 
+        # Java: a lambda's parameters and a nested class body's fields are in
+        # scope only inside it, so they shadow a field for that subtree alone.
+        if config.ts_module == "tree_sitter_java" and (
+                node.type == "lambda_expression" or node.type in _JAVA_TYPE_BODIES):
+            subtree_names = _java_subtree_names(node, source)
+            if subtree_names:
+                extra_locals = extra_locals | subtree_names
+
         for child in node.children:
             walk_calls(child, caller_nid, receiver_types, extra_locals)
 
@@ -15517,7 +17617,14 @@ def _extract_generic(
             _cpp_local_var_types(body_node, source, fn_table)
             _cpp_parameter_types(body_node, source, fn_table)
             _fold(fn_table)
-            cpp_local_bindings[_caller_nid] = _cpp_local_binding_ranges(body_node, source)
+            # Overloads share one id (`S(const std::string& s)`, `S(const char* s)`).
+            # Assigning here let the last overload's table replace the others,
+            # so `s.data()` in the first one found no binding for `s` and bound
+            # by bare name to the file's `data()`. Each range covers only its own
+            # declaration's scope, so merging the overloads' tables is exact.
+            overload_bindings = cpp_local_bindings.setdefault(_caller_nid, {})
+            for name, ranges in _cpp_local_binding_ranges(body_node, source).items():
+                overload_bindings.setdefault(name, []).extend(ranges)
         field_table: dict[str, str] = {}
         _cpp_field_types(root, source, field_table)
         _fold(field_table)
@@ -15622,7 +17729,12 @@ def _extract_generic(
     # self-guards against re-entering function bodies and dedups via
     # seen_call_pairs, so a closure inside an initializer is not double-walked.
     for owner_nid, init_node in initializer_nodes:
-        walk_calls(init_node, owner_nid)
+        walk_calls(
+            init_node,
+            owner_nid,
+            receiver_types_by_body.get(id(init_node)),
+            frozenset(java_local_names_by_body.get(id(init_node), ())),
+        )
 
     # ── Event listener pass ───────────────────────────────────────────────────
     seen_listen_pairs: set[tuple[str, str]] = set()
@@ -15828,6 +17940,8 @@ def _extract_generic(
                     # Class def: callable only via constructor. The indirect_call
                     # guard excludes these to avoid false edges (#2137).
                     n["_callable_class"] = True
+                    if n["id"] in java_anonymous_nids:
+                        n["_java_anonymous"] = True
     if swift_extensions:
         result["swift_extensions"] = swift_extensions
     # TS/JS: augment the constructor-injection type table with local `new`
@@ -15846,12 +17960,48 @@ def _extract_generic(
         ts_static_returns = _ts_static_factory_returns(root, source)
         _ts_mark_public_twins(root, source, result)
         _ts_attach_class_fields(result, ts_field_types, str_path)
+        _ts_attach_static_returns(result, ts_static_returns, str_path)
     if config.ts_module == "tree_sitter_cpp":
         file_node = next(n for n in nodes if n["id"] == file_nid)
         (file_node["_cpp_type_bindings"], file_node["_cpp_include_positions"],
          file_node["_cpp_include_paths"]) = _cpp_resolution_facts(root, source)
     if config.ts_module == "tree_sitter_php":
-        _php_receiver_type_table(root, source, type_table)
+        php_types_at = None
+        for rc in raw_calls:
+            call_byte = rc.pop("php_call_byte", None)
+            if call_byte is None:
+                continue
+            if php_types_at is None:
+                php_types_at = _php_receiver_types_at_calls(root, source)
+            hit = php_types_at.get(call_byte)
+            # "" = untyped in the call's own scope: no edge.
+            rc["php_receiver_type"] = (hit[1] or "") if hit and hit[0] == rc.get("receiver") else ""
+        if php_closure_scopes:
+            # By position in this file's node list, checked against label and
+            # line, not by id. Ids are unique within this file (add_node keeps
+            # the first node per id), but one that collides with another file's
+            # is salted after this pass (_disambiguate_colliding_node_ids), which
+            # rewrites the node in place. Label and line alone can repeat: two
+            # one-line methods `f` on the same line.
+            php_node_index = {n["id"]: i for i, n in enumerate(nodes)}
+
+            def php_node_ref(nid: str) -> list | None:
+                index = php_node_index.get(nid)
+                if index is None:
+                    return None
+                found = nodes[index]
+                return [found.get("label"), found.get("source_location"), index]
+
+            php_closures = []
+            for closure_nid, records in php_closure_scopes.items():
+                for scope in records:
+                    own, parent = php_node_ref(closure_nid), php_node_ref(scope["parent"])
+                    if own and parent:
+                        php_closures.append({"closure": own, "parent": parent,
+                                             "no_this": scope["no_this"], "in_trait": scope["in_trait"],
+                                             "rebound": scope["rebound"], "lines": scope["lines"]})
+            if php_closures:
+                result["php_closure_scopes"] = {"path": str_path, "closures": php_closures}
     if config.ts_module == "tree_sitter_swift":
         if type_table or swift_factory_bindings:
             result["swift_type_table"] = {"path": str_path, "table": type_table}
@@ -15876,8 +18026,6 @@ def _extract_generic(
                 }
         elif config.ts_module == "tree_sitter_cpp":
             result["cpp_type_table"] = {"path": str_path, "table": type_table}
-        elif config.ts_module == "tree_sitter_php":
-            result["php_type_table"] = {"path": str_path, "table": type_table}
     return result
 
 def _ts_mark_public_twins(root, source: bytes, result: dict) -> None:

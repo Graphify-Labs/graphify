@@ -109,7 +109,25 @@ input is added, edited, deleted or leaves the scan. The resolvers read the
 fresh AST batch without context from the saved graph, and the usual merge
 preserves existing semantic records. Recognized lockfiles are tracked in the
 manifest and stay outside the extraction corpus. An incomplete AST refresh
-leaves the previous manifest in place so the refresh can retry.
+leaves the previous manifest in place so the refresh can retry. A failed YAML,
+TOML or JSON file never blocks the save. Any other failed source blocks it when
+it has saved records or is a JS/TS module file (Vue, Svelte and Astro
+included) that imports can resolve to. A Helm template that never parsed is
+retried without blocking the save.
+
+Editing a Python package's `__init__.py` refreshes its live importers in
+both incremental commands. The walk continues through package initializers
+that can re-export a binding, stopping at ordinary clients. A function-local
+import or a reciprocal package import may retain only the resolved symbol
+edge. Importers of a previously re-exported symbol are therefore rechecked
+too, including direct imports of the same definition. The resolver reads
+named export bindings from reachable unchanged initializers without
+replacing their graph records. A wildcard alone supplies no static binding.
+When a function imports a name the resolver cannot trace, it retains a
+deferred dependency on the indexed package initializer. This lets a later
+explicit export refresh the function without claiming a call target or an
+import-time cycle. Older graphs missing both the package link and the
+resolved symbol need a forced rebuild to recover the dependency.
 
 Wiki community audits and relationships on directed graphs include incoming
 and outgoing edges. Each incident edge contributes once per community,
@@ -123,6 +141,18 @@ Go resolves a selector against its visible lexical binding before considering
 a same-named import. An unknown local receiver does not resolve as a package.
 AST cache schema 54 retires older call facts.
 
+A Go method value in a slice, array, map or struct literal (such as
+`[]Handler{s.Ready}`) produces an INFERRED `indirect_call` with `collection`
+context at the selector's line. Nested literals and package variable
+initializers use the same receiver lookup as callback arguments. This covers
+typed receivers and a field on the enclosing method's own receiver. Map keys,
+package functions and ambiguous selectors contribute no method-value edge.
+A type-switch alias uses its case's single named type. Multiple types, `nil`,
+`default` and variables declared by a select receive shadow outer names
+without supplying a concrete receiver. A direct call between the same nodes
+keeps priority. AST cache schema 68 invalidates earlier extractions. Run
+`graphify update . --force` to refresh unchanged callers in an existing graph.
+
 Required extraction fields use string IDs, labels, relations and source paths.
 Assembly retains numeric-ID compatibility, skips malformed identities or
 relations and uses existing fallback rules for missing display and source data.
@@ -134,6 +164,9 @@ Linux watch reconciles the corpus after a watched subtree moves or is
 removed, even when watchdog sends only a directory event.
 Markdown AST cache keys include frontmatter because extraction records
 page metadata and wikilinks. Semantic keys retain the body-only digest.
+A body line such as `- is_a::[[Pattern Form]]` records the author's predicate
+and line in `declared_predicates` on the page's `references` edge. Multiple
+declarations to one page share that edge and retain their original spelling.
 
 Full AST extraction keeps co-indexed symlink aliases and their targets
 as distinct source identities. An explicit resolved import target
@@ -233,7 +266,10 @@ persisted call edges.
 A TS/JS static call that names its class in source, such as `Repo.save()`,
 resolves as `EXTRACTED` to the class's own method when the caller's file sees
 the class. It does not need a type annotation or typed field anywhere in the
-corpus, so plain JavaScript resolves it too.
+corpus, so plain JavaScript resolves it too. In `this.Repo.save()`, `Repo` is a
+field even when a class has the same name. The call is `INFERRED` from the
+field's type on the owning class, including a JavaScript assignment such as
+`this.Repo = new Repo()`. The field name alone cannot establish a call edge.
 
 TypeScript also resolves a call through a local `const` initialized from one
 property of an explicitly typed parameter, including calls inside a closure.
@@ -279,6 +315,11 @@ locals/parameters/fields, casts, and declared factory returns. Nested member
 types inherited from resolved supertypes participate in lexical lookup; ambiguous
 inherited types stay unlinked. Qualified type paths bind their lexical prefix
 before following member types, without falling back to an unrelated owner.
+A qualified creation such as `new Host.Base()` uses that same type lookup.
+Only an explicit constructor on the resolved type can supply the constructor
+target. An implicit constructor is represented by the type itself. Incremental
+updates revisit callers of a changed Java type or constructor so adding or
+removing the explicit constructor can move the call between these nodes.
 Inherited field types, including static-field chains, resolve in their declaring
 type's package/import and lexical context rather than the calling subclass's.
 A Java method reference (`svc::run`, `this::run`, `Type::run`) types its receiver
@@ -292,6 +333,12 @@ Kotlin declarations persist their package as namespace metadata so explicit
 singleton imports also resolve against unchanged files; import aliases constrain
 only their local binding name. An unqualified Kotlin function reference (`::isOk`)
 links as an INFERRED `indirect_call`; a qualified one (`svc::run`) gets no edge.
+A Kotlin function parameter shadows a same-named method only when it can
+accept the call. For a literal, a variable of known primitive or string type,
+or a lambda, the cross-file pass can rule out a callback input that resolves
+to a unique Kotlin class. Missing, ambiguous and aliased external declarations
+remain unresolved. The caller records the input names so incremental updates
+can recheck the call even when an alias replaces a class in another file.
 Swift preserves qualified nested receiver names
 in static calls and parameter/property annotations and resolves names in
 the caller's lexical type scopes before module-level definitions; an unrelated
@@ -303,6 +350,15 @@ explicit targets stay unlinked rather than falling back to an unrelated name.
 
 AST cache schema 47 retires flat nested IDs and incomplete scope facts.
 Unchanged type metadata is preserved by CLI/watch incremental resolution.
+Editing a Java provider also refreshes its recorded importers, indexed Java
+package peers, and transitive import/re-export dependents in both incremental
+commands. Package membership comes from persisted Java type facts, not directory
+names, so callers without imports are included. This conservatively
+includes body-only edits, since provider declarations can change which method an
+unchanged caller selects. Files outside these dependencies and no-op updates stay
+out of the batch.
+Dependencies without a recorded import path or shared indexed package still
+require a forced rebuild, including references from a newly adopted package.
 Existing persisted graphs and source-evidence artifacts with old IDs require
 a full code rebuild: `graphify extract . --code-only --force`.
 
