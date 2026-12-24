@@ -188,8 +188,8 @@ constraint-dependencies = ["filelock>=4.3.0"]
 
 [tool.uv.sources]
 # Local/CI only: uv omits sources from published metadata, so PyPI uploads keep
-# a plain requirement. dfd97c9a is the grammar the MoonBit extractor targets.
-tree-sitter-moonbit = { git = "https://github.com/moonbitlang/tree-sitter-moonbit", rev = "dfd97c9a2556bea9b1a72b193f8c61fb447aba52" }
+# a plain requirement. 6cf40c41 is the grammar the MoonBit extractor targets.
+tree-sitter-moonbit = { git = "https://github.com/moonbitlang/tree-sitter-moonbit", rev = "6cf40c415f7627c118c5f3735175d00aa2fb59aa" }
 
 [tool.setuptools]
 packages = ["graphify", "graphify.extractors", "graphify.exporters"]

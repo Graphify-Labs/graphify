@@ -326,7 +326,7 @@ Pi has no `PreToolUse` hook, so `graphify pi guard install` registers a native P
 | `chinese` | Chinese query segmentation (jieba) | `uv tool install "graphifyy[chinese]"` |
 | `all` | Everything above | `uv tool install "graphifyy[all]"` |
 
-MoonBit (`.mbt`, `.mbti`, `moon.pkg`, `moon.mod`, `moon.pkg.json`, `moon.mod.json`) needs a newer `tree-sitter-moonbit` grammar than its only PyPI release. **From PyPI, `graphifyy[moonbit]` (and `[all]`) currently installs the stale `tree-sitter-moonbit` 1.0.0, which the extractor rejects with an error naming the fix.** Pip users must install the grammar from git: `pip install "tree-sitter-moonbit @ git+https://github.com/moonbitlang/tree-sitter-moonbit@dfd97c9a"`. In a source checkout, `uv sync --extra moonbit` (or `--all-extras`) builds that commit from git; this needs a C compiler. Without a usable grammar, the manifests still produce package and import nodes, and graphify warns that the `.mbt`/`.mbti` files contributed nothing.
+MoonBit (`.mbt`, `.mbti`, `moon.pkg`, `moon.mod`, `moon.pkg.json`, `moon.mod.json`) needs a newer `tree-sitter-moonbit` grammar than its only PyPI release. **From PyPI, `graphifyy[moonbit]` (and `[all]`) currently installs the stale `tree-sitter-moonbit` 1.0.0, which the extractor rejects with an error naming the fix.** Pip users must install the grammar from git: `pip install "tree-sitter-moonbit @ git+https://github.com/moonbitlang/tree-sitter-moonbit@6cf40c41"`. In a source checkout, `uv sync --extra moonbit` (or `--all-extras`) builds that commit from git; this needs a C compiler. Without a usable grammar, the manifests still produce package and import nodes, and graphify warns that the `.mbt`/`.mbti` files contributed nothing.
 
 </details>
 

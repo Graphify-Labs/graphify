@@ -297,7 +297,7 @@ _REQUIRED_NODE_KINDS = ("import_declaration", "impl_declaration", "tuple_struct_
 _REQUIRED_FIELDS = ("path",)
 _GRAMMAR_HINT = (
     "install it from git: pip install 'tree-sitter-moonbit @ "
-    "git+https://github.com/moonbitlang/tree-sitter-moonbit@dfd97c9a'; the PyPI 1.0.0 release is too old"
+    "git+https://github.com/moonbitlang/tree-sitter-moonbit@6cf40c41'; the PyPI 1.0.0 release is too old"
 )
 
 
