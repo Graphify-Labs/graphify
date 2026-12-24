@@ -259,6 +259,48 @@ int operator+(int x) { return x; }
 """
 
 
+QUALIFIED_TYPE_MM = """\
+void logMessage(const std::string &m) {}
+std::string formatTag(int x) { return {}; }
+int /* operator */ operatorCommentHelper(void) { return 1; }
+int /* Foo::bar */ qualifiedCommentHelper(void) { return 2; }
+int // template<int>
+lineCommentHelper(void) { return 3; }
+__attribute__((objc_root_class))
+@interface Box
+@end
+@implementation Box
+- (int)value { return 0; }
+@end
+void Foo::bar(int x) {}
+template<typename T> void tmpl(T x) {}
+int operator+(int x) { return x; }
+"""
+
+
+def test_mm_helpers_with_namespace_qualified_types_are_extracted(tmp_path: Path) -> None:
+    result = extract_objc(_write(tmp_path / "Qualified.mm", QUALIFIED_TYPE_MM))
+    file_nid = _one(result, "Qualified.mm")["id"]
+    for label in (
+        "logMessage()",
+        "formatTag()",
+        "operatorCommentHelper()",
+        "qualifiedCommentHelper()",
+        "lineCommentHelper()",
+    ):
+        helper = _one(result, label)
+        assert helper.get("_callable") is True
+        assert any(
+            e["source"] == file_nid and e["target"] == helper["id"] and e["relation"] == "contains"
+            for e in result["edges"]
+        )
+    labels = {n["label"] for n in result["nodes"]}
+    assert "bar()" not in labels
+    assert "tmpl()" not in labels
+    assert "operator()" not in labels
+    assert _one(result, "-value")["id"].endswith("_qualified_box_value")
+
+
 def test_header_comments_do_not_hide_file_scope_c_helpers(tmp_path: Path) -> None:
     result = extract_objc(_write(tmp_path / "Comments.mm", COMMENT_HEADER_MM))
     file_nid = _one(result, "Comments.mm")["id"]

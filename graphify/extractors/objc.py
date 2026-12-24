@@ -163,20 +163,70 @@ def _objc_function_is_file_scope(node) -> bool:
     return False
 
 
+def _objc_find_function_declarator(node):
+    """Return the first nested function_declarator, if any."""
+    if node.type == "function_declarator":
+        return node
+    for child in node.children:
+        found = _objc_find_function_declarator(child)
+        if found is not None:
+            return found
+    return None
+
+
+def _objc_cpp_declarator_excluded(prefix: bytes, declarator, source: bytes) -> bool:
+    """True for C++ template / qualified / operator declarators."""
+    decl_head = _strip_c_comments(
+        source[declarator.start_byte:declarator.end_byte]
+    ).split(b"(", 1)[0]
+    if _OBJC_TEMPLATE_PREFIX_RE.search(prefix):
+        return True
+    # `Foo::bar` leaves `::` immediately before the declarator; a qualified
+    # return type such as `std::string helper` does not.
+    if prefix.rstrip().endswith(b"::"):
+        return True
+    if b"::" in decl_head or _OBJC_OPERATOR_RE.search(decl_head):
+        return True
+    # Conversion operators parse as `operator int()`.
+    return bool(_OBJC_OPERATOR_RE.search(prefix))
+
+
 def _objc_file_scope_c_function_name(node, source: bytes) -> str | None:
     """Name of a file-scope C function definition, or None when it should be skipped."""
     if not _objc_function_is_file_scope(node):
         return None
     body = node.child_by_field_name("body")
     declarator = node.child_by_field_name("declarator")
-    if body is None or declarator is None or declarator.has_error:
+    if body is None or declarator is None:
+        return None
+    prefix = _strip_c_comments(source[node.start_byte:declarator.start_byte])
+    # Parameter / return-type `::` is valid in .mm helpers; only the declarator
+    # head decides qualified names and operators.
+    if _objc_cpp_declarator_excluded(prefix, declarator, source):
+        return None
+    if any(child.type == "generic_specifier" for child in node.children):
+        return None
+    name = _objc_c_func_name(declarator, source)
+    if not name:
+        return None
+    return name
+
+
+def _objc_file_scope_labeled_c_function_name(node, source: bytes) -> str | None:
+    """Recover `Ns::Type name(...) { }` that tree-sitter-objc parses as a label."""
+    if not _objc_function_is_file_scope(node):
+        return None
+    body = next((child for child in node.children if child.type == "compound_statement"), None)
+    if body is None:
         return None
     header = _strip_c_comments(source[node.start_byte:body.start_byte])
-    prefix = _strip_c_comments(source[node.start_byte:declarator.start_byte])
-    # Skip C++ qualified / template / operator declarators and empty/error shapes.
-    if b"::" in header or _OBJC_TEMPLATE_PREFIX_RE.search(prefix) or _OBJC_OPERATOR_RE.search(header):
+    if b"::" not in header:
         return None
-    if any(child.type in ("ERROR", "generic_specifier") for child in node.children):
+    declarator = _objc_find_function_declarator(node)
+    if declarator is None:
+        return None
+    prefix = _strip_c_comments(source[node.start_byte:declarator.start_byte])
+    if _objc_cpp_declarator_excluded(prefix, declarator, source):
         return None
     name = _objc_c_func_name(declarator, source)
     if not name:
@@ -861,6 +911,17 @@ def extract_objc(path: Path) -> dict:
             # extractor: file-scoped id, `name()` label, `_callable`, contains
             # from the file. Prototypes are `declaration` nodes and stay out.
             name = _objc_file_scope_c_function_name(node, source)
+            if name:
+                func_nid = _make_id(stem, name)
+                add_node(func_nid, f"{name}()", line, _CALLABLE)
+                add_edge(file_nid, func_nid, "contains", line)
+            for child in node.children:
+                walk(child, parent_nid)
+            return
+
+        if t == "labeled_statement":
+            # tree-sitter-objc reads `std::string helper(...) { }` as a label.
+            name = _objc_file_scope_labeled_c_function_name(node, source)
             if name:
                 func_nid = _make_id(stem, name)
                 add_node(func_nid, f"{name}()", line, _CALLABLE)
