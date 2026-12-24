@@ -122,6 +122,12 @@ _OBJC_FILE_SCOPE_WRAPPERS = frozenset({
 })
 _OBJC_TEMPLATE_PREFIX_RE = re.compile(rb"\btemplate\s*<")
 _OBJC_OPERATOR_RE = re.compile(rb"\boperator\b")
+_OBJC_C_COMMENT_RE = re.compile(rb"/\*.*?\*/|//[^\r\n]*", re.DOTALL)
+
+
+def _strip_c_comments(data: bytes) -> bytes:
+    """Drop C comments so header scans ignore comment text."""
+    return _OBJC_C_COMMENT_RE.sub(b" ", data)
 
 
 def _objc_c_func_name(node, source: bytes) -> str | None:
@@ -165,8 +171,8 @@ def _objc_file_scope_c_function_name(node, source: bytes) -> str | None:
     declarator = node.child_by_field_name("declarator")
     if body is None or declarator is None or declarator.has_error:
         return None
-    header = source[node.start_byte:body.start_byte]
-    prefix = source[node.start_byte:declarator.start_byte]
+    header = _strip_c_comments(source[node.start_byte:body.start_byte])
+    prefix = _strip_c_comments(source[node.start_byte:declarator.start_byte])
     # Skip C++ qualified / template / operator declarators and empty/error shapes.
     if b"::" in header or _OBJC_TEMPLATE_PREFIX_RE.search(prefix) or _OBJC_OPERATOR_RE.search(header):
         return None
