@@ -3000,6 +3000,11 @@ def _tier_replacement_sources(
     return new_ast_sources, new_sem_sources
 
 
+def _replaced_dispatch(edge: dict, methods: set[str] | None) -> bool:
+    return bool(methods and edge.get("relation") == "dispatches_to" and _is_ast_tier(edge)
+                and edge.get("source") in methods and edge.get("target") in methods)
+
+
 def merge_raw_extraction(
     new: dict,
     graph_path: str | Path,
@@ -3007,6 +3012,7 @@ def merge_raw_extraction(
     root: "str | Path | None" = None,
     *,
     ast_sources: "Iterable[str | Path] | None" = None,
+    refreshed_go_methods: set[str] | None = None,
 ) -> dict:
     """Merge the existing raw graph.json forward into a fresh raw extraction
     (the ``extract --no-cluster`` incremental path, #2169).
@@ -3132,7 +3138,9 @@ def merge_raw_extraction(
                 unverified_semantic_shrink[canon_sf] = (prior_count, fresh_count)
 
     new["nodes"] = [n for n in existing_nodes if not _dropped(n)] + list(new.get("nodes", []))
-    new["edges"] = [e for e in existing_edges if not _dropped(e)] + list(new.get("edges", []))
+    new["edges"] = [
+        e for e in existing_edges if not _dropped(e) and not _replaced_dispatch(e, refreshed_go_methods)
+    ] + list(new.get("edges", []))
     carried_hyper = [he for he in existing_hyperedges if not _dropped(he)]
     if carried_hyper or new.get("hyperedges"):
         new["hyperedges"] = carried_hyper + list(new.get("hyperedges", []))
@@ -3151,6 +3159,7 @@ def build_merge(
     dedup_llm_backend: str | None = None,
     root: str | Path | None = None,
     ast_sources: "Iterable[str | Path] | None" = None,
+    refreshed_go_methods: set[str] | None = None,
 ) -> nx.Graph:
     """Load existing graph.json and return it merged with ``new_chunks``.
 
@@ -3289,7 +3298,9 @@ def build_merge(
             own = new_ast_sources if _is_ast_tier(item) else new_sem_sources
             return sf not in own and _norm_source_file(sf, _replace_root) not in own
         existing_nodes = [n for n in existing_nodes if _kept(n)]
-        existing_edges = [e for e in existing_edges if _kept(e)]
+        existing_edges = [
+            e for e in existing_edges if _kept(e) and not _replaced_dispatch(e, refreshed_go_methods)
+        ]
         replaced_n = _disk_n - len(existing_nodes)
         if replaced_n:
             print(

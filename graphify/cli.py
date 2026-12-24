@@ -5421,8 +5421,10 @@ def dispatch_command(cmd: str) -> None:
         if not (code_files or deleted_files or excluded_files or graph_stale_sources):
             saved_graph = None
         ast_result: dict = {"nodes": [], "edges": [], "input_tokens": 0, "output_tokens": 0}
+        _refreshed_go_methods: set[str] = set()
         if code_files or saved_graph is not None:
             from graphify.extract import extract as _ast_extract
+            from graphify.go_dispatch import refreshed_go_methods
             # Anchor the cache at the output root, not the scanned project:
             # with --out, a <target>/graphify-out/cache/ would leak a
             # graphify-out/ dir into a project that asked for external output.
@@ -5536,6 +5538,8 @@ def dispatch_command(cmd: str) -> None:
                             "file_type": _node.get("file_type"),
                             "type": _node.get("type"),
                         }
+                        if str(_sf).lower().endswith(".go"):
+                            _ctx_node["source_location"] = _node.get("source_location")
                         # Keep bounded resolver identity for unchanged nodes;
                         # these markers cannot be reconstructed from labels.
                         for _marker in (
@@ -5548,7 +5552,7 @@ def dispatch_command(cmd: str) -> None:
                             "_ts_fields", "_ts_static_fields", "_ts_static_returns", "_ts_property_shape",
                             "_ts_required_direct_methods",
                             "_py_fixture", "_py_return_type", "_go_fields", "_go_field_names",
-                            "_go_package_path",
+                            "_go_package_path", "_go_method_shape",
                         ):
                             if _node.get(_marker) or (_marker.startswith("_cpp_") and isinstance(_node.get(_marker), (dict, list))):
                                 _ctx_node[_marker] = _node[_marker]
@@ -5670,8 +5674,8 @@ def dispatch_command(cmd: str) -> None:
                 ast_result = {"nodes": [], "edges": [], "input_tokens": 0, "output_tokens": 0}
                 _ast_pass_incomplete = True
                 _extraction_incomplete = True  # the whole AST pass was lost
-            # Only extract() reads the resolution context; free it before the
-            # semantic pass and graph build.
+            _refreshed_go_methods = refreshed_go_methods(ast_result, ast_kwargs.get("resolution_context_nodes", []))
+            # Free the resolution context before the semantic pass and graph build.
             del ast_kwargs
         # An unresolved `import()` target is a node whose source_file is the
         # specifier; _stale_graph_sources reads that unscanned path as deleted.
@@ -6208,6 +6212,7 @@ def dispatch_command(cmd: str) -> None:
                 try:
                     merged = _merge_raw_extraction(
                         merged,
+                        refreshed_go_methods=_refreshed_go_methods,
                         graph_path=existing_graph_path,
                         prune_sources=_raw_prune_sources or None,
                         root=target,
@@ -6372,6 +6377,7 @@ def dispatch_command(cmd: str) -> None:
             try:
                 G = _build_merge(
                     [merged],
+                    refreshed_go_methods=_refreshed_go_methods,
                     graph_path=existing_graph_path,
                     prune_sources=_prune_sources or None,
                     dedup=not no_dedup,

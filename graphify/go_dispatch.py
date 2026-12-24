@@ -16,8 +16,9 @@ mechanism; they are not added to the graph.
 
 A named type T implements interface I here when T's methods (value and
 pointer receivers alike: the extractor hangs both off T's node) include every
-method name I requires. Names only: method nodes carry no signature, and Go has
-no overloads to tell apart. The guards:
+method name I requires. When both signatures are available, their parameter
+counts, result counts and variadic flags must also agree. Types are not
+compared. Other guards:
 
 - Both ends are declared in a `.go` file, as in the C# and Swift passes.
 - An interface with no methods (`interface{}`, `any`) or only a type set is
@@ -30,8 +31,8 @@ no overloads to tell apart. The guards:
 - An unexported method name (`run()`) can only be implemented in the
   interface's own package, so only types in the same directory count.
 - An interface matched by more than `_MAX_IMPLICIT_IMPLEMENTERS` types is
-  skipped. Name-only matching makes a lone common name (`Close`, `String`)
-  match unrelated types, and past this many the edges say little. The builtin
+  skipped. A lone common name (`Close`, `String`) can match unrelated types
+  even with the same signature. The builtin
   `error` and `fmt.Stringer` are not in the corpus, so they never match; a
   local redeclaration of either is matched like any other interface.
 
@@ -60,6 +61,25 @@ def _is_go_interface(node: dict | None) -> bool:
     return isinstance(meta, dict) and meta.get("language") == "go" and meta.get("kind") == "interface"
 
 
+def refreshed_go_methods(result: dict, context_nodes: list[dict]) -> set[str]:
+    """The Go pass recomputes dispatch across fresh AND unchanged methods.
+
+    The saved edge belongs to the implementation file. When only an interface
+    changes, a now-incompatible edge would otherwise survive both merge paths.
+    Only retire old edges within this run's live, successfully resolved scope.
+    """
+    if not context_nodes or result.get("failed_sources") or result.get("skipped_sources"):
+        return set()
+    from graphify.rcfile import effective_suffix
+
+    if not any(effective_suffix(p) in _GO_SUFFIXES for p in result.get("extracted_sources", ())):
+        return set()
+    return {
+        node["id"] for nodes in (context_nodes, result["nodes"]) for node in nodes
+        if node.get("_go_method_shape")
+    }
+
+
 def resolve_go_interface_dispatch(
     per_file: list[dict],
     all_nodes: list[dict],
@@ -71,7 +91,7 @@ def resolve_go_interface_dispatch(
         return
     node_by_id = {n.get("id"): n for n in all_nodes}
 
-    method_names: dict[str, set[str]] = {}
+    methods: dict[str, dict[str, list[int] | None]] = {}
     embeds: dict[str, set[str]] = {}
     type_set_constrained: set[str] = set()
     for e in all_edges:
@@ -79,32 +99,32 @@ def resolve_go_interface_dispatch(
         if rel == "method":
             mnode = node_by_id.get(e.get("target"))
             if mnode is not None and declared_in(mnode, _GO_SUFFIXES) and method_label(mnode):
-                method_names.setdefault(source, set()).add(method_label(mnode))
+                methods.setdefault(source, {})[method_label(mnode)] = mnode.get("_go_method_shape")
         elif source in interfaces and rel == "embeds":
             embeds.setdefault(source, set()).add(e.get("target"))
         elif source in interfaces and rel == "references" and e.get("context") == "type_constraint":
             type_set_constrained.add(source)
 
-    def required(iface: str, visiting: frozenset[str] = frozenset()) -> set[str] | None:
+    def required(iface: str, visiting: frozenset[str] = frozenset()) -> dict[str, list[int] | None] | None:
         # None: the method set is not fully known (an embedded interface outside
         # the corpus, or an embedding cycle, which Go rejects anyway).
-        names = set(method_names.get(iface, ()))
+        requirements = dict(methods.get(iface, {}))
         for embedded in embeds.get(iface, ()):
             if embedded not in interfaces or embedded in visiting:
                 return None
             inner = required(embedded, visiting | {iface})
             if inner is None:
                 return None
-            names |= inner
-        return names
+            requirements.update(inner)
+        return requirements
 
     candidates = {
-        owner: names for owner, names in method_names.items()
+        owner: provided for owner, provided in methods.items()
         if owner not in interfaces and declared_in(node_by_id.get(owner), _GO_SUFFIXES)
     }
     inferred: list[dict] = []
     for iface, iface_node in interfaces.items():
-        if iface in type_set_constrained or not method_names.get(iface):
+        if iface in type_set_constrained or not methods.get(iface):
             continue
         needed = required(iface)
         if not needed:
@@ -112,8 +132,10 @@ def resolve_go_interface_dispatch(
         package = PurePath(str(iface_node.get("source_file"))).parent
         same_package_only = any(not name[:1].isupper() for name in needed)
         impls = [
-            owner for owner, names in candidates.items()
-            if needed <= names
+            owner for owner, provided in candidates.items()
+            if needed.keys() <= provided.keys()
+            and all(shape is None or provided[name] is None or shape == provided[name]
+                    for name, shape in needed.items())
             and (not same_package_only
                  or PurePath(str(node_by_id[owner].get("source_file"))).parent == package)
         ]
