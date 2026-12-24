@@ -747,12 +747,13 @@ def extract_objc(path: Path) -> dict:
                     break
             if name:
                 proto_nid = _make_id(stem, name)
-                if not _inside_preproc_conditional(node):
-                    if proto_nid in protocol_nids:
-                        ambiguous_protocol_nids.add(proto_nid)
-                    else:
-                        protocol_nids.add(proto_nid)
-                        protocol_defs[name] = proto_nid
+                if _inside_preproc_conditional(node):
+                    ambiguous_protocol_nids.add(proto_nid)
+                elif proto_nid in protocol_nids:
+                    ambiguous_protocol_nids.add(proto_nid)
+                else:
+                    protocol_nids.add(proto_nid)
+                    protocol_defs[name] = proto_nid
                 # A protocol is a type declaration like any other interface, and
                 # the engine marks a Java/C# interface the same way.
                 add_node(proto_nid, f"<{name}>", line, _CALLABLE_CLASS)

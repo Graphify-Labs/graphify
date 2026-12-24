@@ -83,6 +83,18 @@ def test_duplicate_protocol_declarations_add_no_edge(tmp_path):
     assert _refs(result) == []
 
 
+@pytest.mark.parametrize("conditional_first", [True, False])
+def test_conditional_redeclaration_marks_protocol_ambiguous(tmp_path, conditional_first):
+    unconditional = "@protocol Feature\n@end\n"
+    conditional = "#ifdef X\n@protocol Feature\n@end\n#endif\n"
+    order = conditional + unconditional if conditional_first else unconditional + conditional
+    result = _extract_objc(tmp_path, order + """@implementation Reader
+- (Protocol *)feature { return @protocol(Feature); }
+@end
+""")
+    assert _refs(result) == []
+
+
 @pytest.mark.parametrize("protocol_first", [True, False])
 def test_class_protocol_name_collision_adds_no_edge(tmp_path, protocol_first):
     protocol = "@protocol Feature\n@end\n"
