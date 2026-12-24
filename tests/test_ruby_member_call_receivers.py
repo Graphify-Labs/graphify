@@ -90,6 +90,23 @@ def test_self_class_call_does_not_bind_to_an_instance_method(tmp_path):
     assert calls == set()
 
 
+def test_instance_method_does_not_hide_an_inherited_singleton_method(tmp_path):
+    calls = _calls(tmp_path, a=(
+        "class Base\n  def self.limit\n    9\n  end\nend\n"
+        "class Url < Base\n  def limit\n    self.class.limit\n  end\nend\n"
+    ))
+    assert calls == {("a_url_limit", "a_base_limit")}
+
+
+def test_singleton_method_sharing_a_name_is_not_skipped_for_an_inherited_one(tmp_path):
+    calls = _calls(tmp_path, a=(
+        "class Base\n  def self.limit\n    9\n  end\nend\n"
+        "class Url < Base\n  def self.limit\n    8\n  end\n"
+        "  def limit\n    1\n  end\n  def to_s\n    self.class.limit\n  end\nend\n"
+    ))
+    assert calls == set()
+
+
 def test_self_class_in_a_module_is_the_including_class(tmp_path):
     calls = _calls(tmp_path, a=(
         "module Worker\n  def self.settings\n    1\n  end\n"

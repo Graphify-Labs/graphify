@@ -15125,6 +15125,13 @@ def _extract_generic(
                 edges, _LEXICAL_CALL_LANGUAGES[config.ts_module], label_by_nid, nid_to_sf,
                 method_owner, methods_by_owner, class_parent, csharp_interface_names,
             )
+    # `self.class.m()` skips a class's instance `m`, so it can't hide an
+    # inherited singleton `m`. A name a class declares both ways stays in: it is
+    # the nearest match, though its merged node is no certain target.
+    ruby_class_methods = {
+        key: nid for key, nid in methods_by_owner.items()
+        if ruby_method_kinds.get(nid) != {"instance"}
+    } if config.ts_module == "tree_sitter_ruby" else {}
 
     # Kotlin: this file's types by name and their methods, for `x.m()` on a typed receiver,
     # and how many declarations share each callable name.
@@ -16760,7 +16767,7 @@ def _extract_generic(
                         # singleton methods, own or inherited, can be meant.
                         own = _self_call_target(
                             caller_nid, callee_name, "self",
-                            label_to_nid, scope_parents, method_owner, methods_by_owner,
+                            label_to_nid, scope_parents, method_owner, ruby_class_methods,
                             _local_bases,
                         )
                         if own is not None and ruby_method_kinds.get(own) == {"singleton"}:
