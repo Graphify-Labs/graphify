@@ -2,6 +2,40 @@
 
 Full release notes with details on each version: [GitHub Releases](https://github.com/Graphify-Labs/graphify/releases)
 
+## 0.9.133 (2026-12-23)
+
+A resolver-accuracy and incremental-correctness release across Rust, Kotlin, Java, C#, Objective-C, Pascal, Python, TypeScript/JavaScript and PHP, plus a set of watch/incremental fixes. The Rust, Kotlin, Java, C#, Objective-C, Pascal and Python extractor changes alter extraction output, so the AST cache schema bumps (70 to 71) and those inputs re-extract on the first build after upgrading; the TS/JS fixes and the watch/incremental fixes need no rebuild.
+
+### Rust
+- **rust** method calls resolve on struct-literal receivers (`Foo { .. }.m()`) (#6243) and on chained factory receivers (`Builder::new().build().run()`, including blocklisted builder terminals) (#6245). Thanks @Gaurav-meena95.
+
+### Kotlin
+- **kotlin** same-file object calls resolve through their declared owner (#6234) and chained calls no longer bind to unrelated anonymous objects (#6235); a function parameter that shadows a member call is respected (#6237). Thanks @xiongjianxu. `super.method()` calls resolve along the base chain (#6238, thanks @Gaurav-meena95).
+
+### Java
+- **java** qualified constructor calls resolve through the declaring type (#6254, thanks @xiongjianxu), and method calls on package-qualified enum constants resolve (#6187, thanks @Gaurav-meena95).
+
+### C#
+- **csharp** calls in field and property initializers are credited to the enclosing class (#6262, thanks @FazeelUsmani).
+
+### Objective-C
+- **objc** the receiver is checked before dot syntax is linked to a sibling getter (#6252), and getter reads stay separate from explicit message sends (#6253). Thanks @xiongjianxu.
+
+### Pascal
+- **pascal** the regex fallback handles bodyless classes, class-of references, and implementation types (#6257, thanks @kvnloo).
+
+### Python
+- **python** a parameter or local named like an imported module is no longer treated as that module (#6169, thanks @koustavx08); external imports are respected when resolving annotation references (#6176, thanks @Rishi94523); submodule imports and calls from from-imports resolve (#6197, thanks @Gaurav-meena95); and distinct import-guided call sites are preserved (#6220, thanks @samonide).
+
+### TypeScript / JavaScript
+- **ts/js** `export * as` namespace member calls resolve (#6090), namespace-qualified heritage clauses resolve (#6145) — thanks @Gaurav-meena95 — and a capitalized `this` field resolves through its declared type (#6124, thanks @saad1mtiaz).
+
+### PHP
+- **php** `$this->prop->m()` no longer self-binds (#6085, thanks @Yi-111-a).
+
+### Incremental & watch
+- **watch** JVM supertypes resolve against unchanged files on an incremental rebuild (#6201, thanks @noahkwon-web); Java imports are revisited when a same-named file is added (#6236, thanks @xiongjianxu) and importers refresh after a Java provider declaration edit (#6271, thanks @Samearth17); JS/TS resolution-input invalidation is scoped to the enclosing root (#6200, thanks @sawgatio); a source that never parses no longer blocks the manifest after a JS/TS resolver change (#6260, thanks @FazeelUsmani); an unchanged SQL referrer re-extracts when the file defining its table is deleted (#6276) and a re-extracted Python importer's `uses` edge resolves against unchanged modules (#6278) and a TS/JS static-factory receiver stays typed across a run (#6274) — thanks @0xkaushik-ai. Exact graph comparisons reuse serialized records (#6177, thanks @Rishi94523), and Python alias and wrapper transitions gain update coverage (#6261, thanks @zzaratustraa).
+
 ## 0.9.132 (2026-12-20)
 
 A large resolver-accuracy release across Go, Kotlin, PHP, Python, TypeScript/JavaScript, Rust and Markdown, plus terse/query/analyze refinements. The Go, Kotlin, PHP, Python and Markdown extractor changes alter extraction output, so the AST cache schema bumps (68 to 70) and those inputs re-extract on the first build after upgrading; the TS/JS fixes, the Rust and incremental fixes, and the query/analyze/HTML changes need no rebuild.
