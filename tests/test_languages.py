@@ -3816,6 +3816,54 @@ def test_js_closure_inside_object_literal_method_belongs_to_the_method(tmp_path)
     assert ("Factory", "other()") in calls
 
 
+@pytest.mark.parametrize("initializer", ["{%s}", "service({%s})"])
+def test_js_same_named_object_literal_methods_keep_all_their_calls(tmp_path, initializer):
+    """Two nested objects with a `run()` share one node, which carries both bodies' calls (#2419)."""
+    f = tmp_path / "same_name.js"
+    f.write_text(
+        "function helper() { return 1; }\n"
+        "function other() { return 2; }\n"
+        "export const A = " + initializer % (
+            "a: { run(other) { return [1].map(() => helper()); } }, "
+            "b: { run() { return [1].map(() => other()); } }"
+        ) + ";\n"
+    )
+    r = extract_js(f)
+    assert _labels(r).count(".run()") == 1
+    calls = _calls(r)
+    # `other` is a parameter of the first `run`, but not of the second.
+    assert {(".run()", "helper()"), (".run()", "other()")} <= calls
+    assert not {c for c in calls if c[0] == "A"}
+
+
+def test_js_object_literal_methods_differing_only_by_case_are_separate(tmp_path):
+    """`run` and `Run` make the same id, so they are salted like class members (#2419)."""
+    f = tmp_path / "case.js"
+    f.write_text(
+        "function helper() { return 1; }\n"
+        "function other() { return 2; }\n"
+        "export const A = { run() { return helper(); }, Run() { return other(); } };\n"
+    )
+    r = extract_js(f)
+    assert _owner_of(r, ".run()") == _owner_of(r, ".Run()") == {"A"}
+    assert _calls(r) == {(".run()", "helper()"), (".Run()", "other()")}
+
+
+def test_js_object_literal_accessors_are_not_methods(tmp_path):
+    """Getters and setters are skipped; methods named `get` and `set` are not (#2419)."""
+    f = tmp_path / "accessors.js"
+    f.write_text(
+        "export const A = {\n"
+        "  get token() { return 1; },\n"
+        "  set token(v) {},\n"
+        "  get() { return 2; },\n"
+        "  set(v) {},\n"
+        "};\n"
+    )
+    methods = {label for label in _labels(extract_js(f)) if label.startswith(".")}
+    assert methods == {".get()", ".set()"}
+
+
 def test_ts_object_literal_methods_owned_by_const(tmp_path):
     """TypeScript shares `_js_extra_walk`, so the same path must be active (#2419)."""
     f = tmp_path / "obj_literal.ts"

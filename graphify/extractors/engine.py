@@ -8402,11 +8402,12 @@ def _js_object_literal_methods(value) -> list:
 
     Descends only through structural containers (object literals, pairs, call
     arguments, wrapper expressions) and stops at `_JS_OBJECT_SCAN_STOP_TYPES`
-    plus each collected `method_definition` (its body is a separate scope).
+    plus each `method_definition` (its body is a separate scope). Getters and
+    setters are skipped, as in `_ts_direct_callables`: nothing calls them by name.
 
     Methods are flattened onto the binding, so two nested objects under the same
-    const with a same-named method collapse to one node — nested property-path
-    ownership is not modelled.
+    const with a same-named method share one node that carries the calls of both —
+    nested property-path ownership is not modelled.
     """
     found = []
     stack = [value]
@@ -8416,10 +8417,11 @@ def _js_object_literal_methods(value) -> list:
             if child.type in _JS_OBJECT_SCAN_STOP_TYPES:
                 continue
             if child.type == "method_definition":
-                found.append(child)
+                if not any(c.type in ("get", "set") for c in child.children):
+                    found.append(child)
                 continue  # do not traverse the body
             stack.append(child)
-    return found
+    return sorted(found, key=lambda meth: meth.start_byte)
 
 def _js_member_assignment_target(left, source: bytes):
     """Classify the symbol an `assignment_expression` LHS defines when its RHS
@@ -8961,27 +8963,32 @@ def _js_extra_walk(node, source: bytes, file_nid: str, stem: str, str_path: str,
                             # This branch returns True, so the main walker never
                             # descends into the initializer — shorthand methods
                             # inside it would otherwise be lost (#2419).
-                            emitted: dict[str, Any] = {}
-                            for meth in _js_object_literal_methods(value):
+                            methods = _js_object_literal_methods(value)
+                            emitted: set[str] = set()
+                            for meth in methods:
                                 meth_name_node = meth.child_by_field_name("name")
                                 if meth_name_node is None:
                                     continue
                                 meth_name = _read_text(meth_name_node, source)
                                 if not normalize_id(meth_name):
                                     continue
-                                meth_nid = _make_id(const_nid, meth_name)
-                                if meth_nid in emitted:
-                                    continue
-                                emitted[meth_nid] = meth
-                                meth_line = meth.start_point[0] + 1
-                                add_node_fn(meth_nid, f".{meth_name}()", meth_line)
-                                add_edge_fn(const_nid, meth_nid, "method", meth_line)
-                                if callable_def_nids is not None:
-                                    callable_def_nids.add(meth_nid)
-                                if local_bound_names is not None:
-                                    local_bound_names[meth_nid] = _js_local_bound_names(meth, source)
+                                meth_nid = _js_member_nid(
+                                    const_nid, meth, meth_name, source,
+                                    js_member_groups if js_member_groups is not None else {})
+                                if meth_nid not in emitted:
+                                    emitted.add(meth_nid)
+                                    meth_line = meth.start_point[0] + 1
+                                    add_node_fn(meth_nid, f".{meth_name}()", meth_line)
+                                    add_edge_fn(const_nid, meth_nid, "method", meth_line)
+                                    if callable_def_nids is not None:
+                                        callable_def_nids.add(meth_nid)
                                 meth_body = meth.child_by_field_name("body")
                                 if meth_body:
+                                    # Keyed by body, not node: same-named methods
+                                    # share a node but not their params/locals.
+                                    if closure_locals_by_body is not None:
+                                        closure_locals_by_body[id(meth_body)] = (
+                                            _js_local_bound_names(meth, source))
                                     function_bodies.append((meth_nid, meth_body))
                             # #2552: `const handler = wrapper(async (req) => …)`
                             # created the const node above but, unlike the arrow
@@ -9003,10 +9010,10 @@ def _js_extra_walk(node, source: bytes, file_nid: str, stem: str, str_path: str,
                                 closures: list = []
                                 _js_topmost_closures(inner, closures)
                                 for closure in closures:
-                                    # A closure inside a method emitted above is
-                                    # reached from that method, not the const.
+                                    # A closure inside a method above is reached
+                                    # from that method, not the const.
                                     if any(m.start_byte <= closure.start_byte < m.end_byte
-                                           for m in emitted.values()):
+                                           for m in methods):
                                         continue
                                     # #2568: keep each sibling closure's
                                     # params/locals scoped to its OWN body
