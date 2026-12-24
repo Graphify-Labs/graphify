@@ -184,3 +184,58 @@ def test_added_file_widens_only_importers_whose_placeholder_names_it(
     tmp_path: Path, added: str, expected: list[str]
 ) -> None:
     assert _partners(tmp_path, added) == expected
+
+
+@pytest.mark.parametrize("command", sorted(_COMMANDS))
+def test_java_restored_import_with_a_same_named_file_in_another_package(tmp_path, command):
+    files = {
+        "store/Policy.java": (
+            "package store;\nimport lib.Prefs;\n"
+            "class Policy { int load() { return Prefs.get(); } }\n"
+        ),
+        "other/Prefs.java": (
+            "package other;\npublic class Prefs { public static int get() { return 2; } }\n"
+        ),
+    }
+    provider = {"lib/Prefs.java": "package lib;\npublic class Prefs { public static int get() { return 1; } }\n"}
+    full = tmp_path / "full"
+    _write(full, {**files, **provider})
+    _run(full, command)
+    expected_nodes, expected = _shape(full)
+    call = ("store_policy_policy_load", "lib_prefs_prefs_get", "calls")
+    assert call in expected
+
+    project = tmp_path / "incremental"
+    _write(project, files)
+    _run(project, command)
+    for phase in ("add", "restore"):
+        _write(project, provider)
+        _run(project, command)
+        nodes, edges = _shape(project)
+        assert nodes == expected_nodes, phase
+        assert call in edges, phase
+        assert edges == expected, phase
+        if phase == "add":
+            (project / "lib/Prefs.java").unlink()
+            _run(project, command)
+            assert not any(rel == "calls" for _, _, rel in _shape(project)[1])
+
+
+def test_java_file_alias_widens_only_matching_java_importers(tmp_path):
+    from graphify.watch import _added_import_partners
+
+    sources = ["Policy.java", "Other.java", "Caller.kt", "NonImport.java", "other/Prefs.java", "lib/Prefs.java"]
+    _write(tmp_path, dict.fromkeys(sources, ""))
+    files = [tmp_path / name for name in sources]
+    nodes = [{"id": "other_prefs", "source_file": "other/Prefs.java", "label": "other/Prefs.java"}]
+    edges = [
+        {"source_file": name, "target": "other_prefs", "relation": rel, "_origin": "ast"}
+        for name, rel in [("Policy.java", "imports"), ("Caller.kt", "imports"), ("NonImport.java", "calls")]
+    ]
+
+    def identity(source):
+        return (tmp_path / source).resolve().as_posix()
+
+    assert _added_import_partners([files[-1]], files, nodes, edges, identity, set()) == [files[0]]
+    assert _added_import_partners([files[1]], files, nodes, edges, identity, set()) == []
+    assert _added_import_partners([files[-2]], files, nodes, edges, identity, set()) == []
