@@ -203,6 +203,37 @@ def test_link_retargeted_during_a_request_keeps_only_the_current_default(tmp_pat
     assert not loads["cache"]._entries, "an earlier default was kept as a project graph"
 
 
+def test_link_that_cannot_be_resolved_during_a_build_does_not_block_later_ones(tmp_path, loads, monkeypatch):
+    old = _build(tmp_path / "old", "old", 1)
+    link = tmp_path / "current"
+    link.symlink_to(old, target_is_directory=True)
+    server = serve_mod._build_server(str(link / "graph.json"))
+    load_entry = serve_mod._GraphContextCache._load_entry
+    resolve = Path.resolve
+
+    def broken(self, *args, **kwargs):
+        # What Python 3.12 and older raise for a link loop.
+        if self == link / "graph.json":
+            raise RuntimeError("Symlink loop")
+        return resolve(self, *args, **kwargs)
+
+    def break_link_while_building(self, resolved_path, key):
+        entry = load_entry(self, resolved_path, key)
+        monkeypatch.setattr(Path, "resolve", broken)
+        return entry
+
+    (old / "graph.json").write_text((old / "graph.json").read_text(encoding="utf-8") + " ", encoding="utf-8")
+    monkeypatch.setattr(serve_mod._GraphContextCache, "_load_entry", break_link_while_building)
+    _stats(server)
+
+    monkeypatch.setattr(Path, "resolve", resolve)
+    monkeypatch.setattr(serve_mod._GraphContextCache, "_load_entry", load_entry)
+    assert not loads["cache"]._loading
+    new_graph = (_build(tmp_path / "new", "new", 3) / "graph.json").read_text(encoding="utf-8")
+    (old / "graph.json").write_text(new_graph, encoding="utf-8")
+    assert "Nodes: 3" in _stats(server)
+
+
 def test_linked_default_keeps_its_own_slot_when_projects_fill_the_cache(tmp_path, loads, monkeypatch):
     monkeypatch.setenv("GRAPHIFY_MAX_CONTEXTS", "1")
     link = tmp_path / "current"

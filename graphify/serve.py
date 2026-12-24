@@ -184,7 +184,10 @@ class _GraphContextCache:
         """
         if self._default_path is None:
             return
-        current = str(Path(self._default_path).resolve())
+        try:
+            current = str(Path(self._default_path).resolve())
+        except (OSError, RuntimeError):  # e.g. a link loop; the next request cleans up
+            return
         if current in self._pinned:
             for path in self._pinned.keys() - {current}:
                 del self._pinned[path]
