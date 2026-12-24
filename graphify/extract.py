@@ -7748,7 +7748,7 @@ def _resolve_typescript_member_calls(
             return method_index.get((type_nid, _key(callee_name))), False
         return None, False
 
-    def _resolve_super_method(owner_nid: str, callee_name: str) -> str | None:
+    def _resolve_super_method(owner_nid: str, callee_name: str, *, is_static: bool | None = None) -> str | None:
         seen = {owner_nid}
         level = list(dict.fromkeys(b for b in bases.get(owner_nid, ()) if b not in seen))
         while level:
@@ -7759,6 +7759,9 @@ def _resolve_typescript_member_calls(
                 if not method_nid:
                     continue
                 method_node = node_by_id.get(method_nid, {})
+                if (is_static is not None and not method_node.get("_ts_static_and_instance")
+                        and bool(method_node.get("_ts_static_method")) != is_static):
+                    continue
                 if (not exact and str(method_node.get("label", "")).lstrip(".").startswith("#")
                         and not callee_name.startswith("#")
                         and not method_node.get("_ts_public_twin")):
@@ -7785,7 +7788,8 @@ def _resolve_typescript_member_calls(
                 if not method_nid:
                     continue
                 method_node = node_by_id.get(method_nid, {})
-                if bool(method_node.get("_ts_static_method")) != is_static:
+                if (not method_node.get("_ts_static_and_instance")
+                        and bool(method_node.get("_ts_static_method")) != is_static):
                     continue
                 if (not exact and str(method_node.get("label", "")).lstrip(".").startswith("#")
                         and not callee_name.startswith("#")
@@ -7804,6 +7808,13 @@ def _resolve_typescript_member_calls(
         all_raw_calls.extend(result.get("raw_calls", []))
 
     existing_pairs = {(e.get("source"), e.get("target")) for e in all_edges}
+    # A class calling its own method from an initializer already holds a
+    # `method` edge to it: only an existing call stands in for this one.
+    call_pairs = {(e.get("source"), e.get("target")) for e in all_edges if e.get("relation") == "calls"}
+
+    def _already_linked(rc: dict, pair: tuple) -> bool:
+        return pair in (call_pairs if rc.get("_ts_type_caller") else existing_pairs)
+
     for rc in all_raw_calls:
         if not rc.get("is_member_call"):
             continue
@@ -7817,18 +7828,26 @@ def _resolve_typescript_member_calls(
         if rc.get("_ts_super") or rc.get("_ts_this"):
             if _lang_family(rc.get("source_file")) != "jsts":
                 continue
-            owner_nid = class_of_method.get(caller)
+            # A field initializer's or static block's caller is the class.
+            owner_nid = caller if rc.get("_ts_type_caller") else class_of_method.get(caller)
             if owner_nid is None:
                 continue
             if rc.get("_ts_super"):
-                method_nid = _resolve_super_method(owner_nid, str(callee))
+                # From an initializer, staticness is known: a static field or
+                # block reaches the base's static methods, an instance one its
+                # instance methods.
+                method_nid = _resolve_super_method(
+                    owner_nid, str(callee),
+                    is_static=bool(rc.get("ts_static_this")) if rc.get("_ts_type_caller") else None,
+                )
             else:
                 method_nid = _resolve_inherited_method(
                     owner_nid, str(callee), is_static=bool(rc.get("ts_static_this")),
                 )
-            if not method_nid or method_nid == caller or (caller, method_nid) in existing_pairs:
+            if not method_nid or method_nid == caller or _already_linked(rc, (caller, method_nid)):
                 continue
             existing_pairs.add((caller, method_nid))
+            call_pairs.add((caller, method_nid))
             all_edges.append({
                 "source": caller,
                 "target": method_nid,
@@ -7868,7 +7887,10 @@ def _resolve_typescript_member_calls(
         else:
             type_qualified = False
             type_name = None
-            owner_nid = class_of_method.get(caller) if rc.get("ts_this_field") else None
+            owner_nid = (
+                (caller if rc.get("_ts_type_caller") else class_of_method.get(caller))
+                if rc.get("ts_this_field") else None
+            )
             if owner_nid is not None:
                 # `this.x` in a method of a known class reads that class's fields
                 # (declared, parameter properties, constructor assignments), then
@@ -7964,9 +7986,10 @@ def _resolve_typescript_member_calls(
                 and not str(callee).startswith("#")
                 and not method_node.get("_ts_public_twin")):
             continue
-        if method_nid == caller or (caller, method_nid) in existing_pairs:
+        if method_nid == caller or _already_linked(rc, (caller, method_nid)):
             continue
         existing_pairs.add((caller, method_nid))
+        call_pairs.add((caller, method_nid))
         # `Type.method()` names the receiver type explicitly in source —
         # EXTRACTED; a receiver typed via the constructor-injection/local table
         # is inference — INFERRED (the Swift/C#/Java ternary).
