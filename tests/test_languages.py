@@ -6068,6 +6068,89 @@ def test_zig_member_call_does_not_cross_resolve_to_a_same_named_free_function(tm
     assert ("caller()", "helper()") not in calls
 
 
+_ZIG_TWO_TYPES = """
+const std = @import("std");
+const other = @import("other.zig");
+const Arena = std.heap.ArenaAllocator;
+
+const Parser = struct {
+    pub fn init() Parser { return .{}; }
+    pub fn deinit(self: *Parser) void { _ = self; }
+    pub fn next(self: *Parser) void { _ = self; }
+};
+
+const Lexer = struct {
+    const Self = @This();
+    pub fn init() !Self { return .{}; }
+    pub fn deinit(self: *Self) void { _ = self; }
+    pub fn reset(self: *Self) void { self.deinit(); }
+};
+"""
+
+
+@_needs_zig
+@pytest.mark.parametrize("body, expected", [
+    # The receiver names or holds a type declared in this file.
+    ("fn caller() void { _ = Lexer.init(); }", {"lexer_init"}),
+    ("fn caller() void { var l = try Lexer.init(); defer l.deinit(); }",
+     {"lexer_init", "lexer_deinit"}),
+    ("fn caller() void { var l: Lexer = .init(); l.deinit(); }", {"lexer_init", "lexer_deinit"}),
+    ("fn caller() void { var l: Lexer = try .init(); }", {"lexer_init"}),
+    ("fn caller() void { var l = Lexer{}; l.deinit(); }", {"lexer_deinit"}),
+    ("fn caller(l: ?*Lexer) void { l.?.deinit(); }", {"lexer_deinit"}),
+    ("const L = Lexer;\nfn caller() void { _ = L.init(); }", {"lexer_init"}),
+    ("fn make() Lexer { return .{}; }\nfn caller() void { var l = make(); l.deinit(); }",
+     {"make", "lexer_deinit"}),
+    # The receiver lives in std or another module: nothing here is the target.
+    ("fn caller() void { var a = std.heap.ArenaAllocator.init(x); a.deinit(); }", set()),
+    ("fn caller() void { var a = Arena.init(x); a.deinit(); }", set()),
+    ("fn caller(it: *std.mem.TokenIterator) void { it.next(); }", set()),
+    ("fn caller() void { _ = other.Thing.init(); }", set()),
+    ("fn caller() void { const S = struct {}; S.next(); }", set()),
+    # The receiver is unknown: only a method one type declares is a safe match.
+    ("fn caller(x: anytype) void { x.next(); x.deinit(); }", {"parser_next"}),
+    ("fn caller(h: *other.Handle) void { h.parser.next(); }", {"parser_next"}),
+    ("fn caller(a: std.mem.Allocator) void { const p = a.create(Parser); p.next(); }",
+     {"parser_next"}),
+    ("fn caller(x: anytype) void { if (x) |v| { v.next(); } else { const v = std.a; } }",
+     {"parser_next"}),
+    ("fn caller(f: *const fn (Lexer) void) void { _ = Lexer.init(); }", {"lexer_init"}),
+])
+def test_zig_member_call_binds_to_its_receivers_type(tmp_path, body, expected):
+    """`Lexer.init()` and `std...init()` both used to bind to `Parser.init`, the
+    first `.init()` in the file, because the receiver was never looked at."""
+    f = tmp_path / "z.zig"
+    f.write_text(_ZIG_TWO_TYPES + body + "\n", encoding="utf-8")
+    r = extract_zig(f)
+    assert "error" not in r
+    assert len({n["id"] for n in r["nodes"] if n["label"] == ".init()"}) == 2
+    caller = next(n["id"] for n in r["nodes"] if n["label"] == "caller()")
+    prefix = caller.removesuffix("caller")
+    calls = {e["target"].removeprefix(prefix) for e in r["edges"]
+             if e["relation"] == "calls" and e["source"] == caller}
+    assert calls == expected
+
+
+@_needs_zig
+def test_zig_self_call_binds_to_the_enclosing_type(tmp_path):
+    f = tmp_path / "z.zig"
+    f.write_text(_ZIG_TWO_TYPES, encoding="utf-8")
+    calls = [(e["source"], e["target"]) for e in extract_zig(f)["edges"]
+             if e["relation"] == "calls"]
+    assert len(calls) == 1
+    assert calls[0][0].endswith("lexer_reset") and calls[0][1].endswith("lexer_deinit")
+
+
+@_needs_zig
+def test_zig_self_referential_bindings_terminate(tmp_path):
+    f = tmp_path / "z.zig"
+    chain = "".join(f"const v{i} = std.f(v{i + 1}, v{i + 1}, v{i + 1});" for i in range(60))
+    f.write_text(
+        _ZIG_TWO_TYPES + "const A = B;\nconst B = A;\n"
+        "fn caller() void { A.next(); " + chain + " v0.next(); }\n", encoding="utf-8")
+    assert "error" not in extract_zig(f)
+
+
 @_needs_commonlisp
 def test_cl_ids_are_path_qualified_across_directories(tmp_path):
     """Two same-named .lisp files in DIFFERENT directories must mint distinct
