@@ -42,11 +42,67 @@ _PREPROC_CONDITIONAL_TYPES = frozenset({
 })
 
 
-def _inside_preproc_conditional(node) -> bool:
-    """True when *node* sits inside a preprocessor conditional branch."""
+def _preproc_identifier_text(node, source: bytes) -> str | None:
+    ident = next((c for c in node.children if c.type == "identifier"), None)
+    if ident is None:
+        return None
+    return source[ident.start_byte:ident.end_byte].decode("utf-8", errors="replace")
+
+
+def _is_include_guard(node, source: bytes) -> bool:
+    """True when *node* is a whole-file include guard, not a conditional branch.
+
+    A guard is a top-level ``#ifndef NAME`` / ``#ifdef NAME`` /
+    ``#if !defined(NAME)`` that wraps the file body (only comments, includes
+    and directives may sit outside it) and opens with ``#define NAME`` for the
+    same name. A header wrapped in one is compiled unconditionally when
+    included, so its declarations are not conditional.
+    """
+    if node.type not in ("preproc_ifdef", "preproc_if"):
+        return False
+    parent = node.parent
+    if parent is None or parent.type != "translation_unit":
+        return False
+    for sibling in parent.children:
+        if sibling == node or sibling.type in ("comment", "preproc_include", "preproc_call"):
+            continue
+        return False
+    if node.type == "preproc_ifdef":
+        directive = node.children[0].type if node.children else ""
+        if directive not in ("#ifndef", "#ifdef"):
+            return False
+        guard_name = _preproc_identifier_text(node, source)
+    else:
+        cond = next((c for c in node.children if c.type == "unary_expression"), None)
+        if cond is None or not any(c.type == "!" for c in cond.children):
+            return False
+        defined = next((c for c in cond.children if c.type == "preproc_defined"), None)
+        if defined is None:
+            return False
+        guard_name = _preproc_identifier_text(defined, source)
+    if not guard_name:
+        return False
+    for child in node.children:
+        if not child.is_named or child.type in (
+            "identifier", "unary_expression", "preproc_defined", "preproc_include",
+            "preproc_call", "comment",
+        ):
+            continue
+        if child.type == "preproc_def":
+            return _preproc_identifier_text(child, source) == guard_name
+        return False
+    return False
+
+
+def _inside_preproc_conditional(node, source: bytes) -> bool:
+    """True when *node* sits inside a preprocessor conditional branch.
+
+    A whole-file include guard is not a branch: it wraps the entire file and is
+    compiled unconditionally when the header is included.
+    """
     parent = node.parent
     while parent is not None:
-        if parent.type in _PREPROC_CONDITIONAL_TYPES:
+        if parent.type in _PREPROC_CONDITIONAL_TYPES and not _is_include_guard(parent, source):
             return True
         parent = parent.parent
     return False
@@ -747,7 +803,7 @@ def extract_objc(path: Path) -> dict:
                     break
             if name:
                 proto_nid = _make_id(stem, name)
-                if _inside_preproc_conditional(node):
+                if _inside_preproc_conditional(node, source):
                     ambiguous_protocol_nids.add(proto_nid)
                 elif proto_nid in protocol_nids:
                     ambiguous_protocol_nids.add(proto_nid)
@@ -1040,7 +1096,7 @@ def extract_objc(path: Path) -> dict:
                 # same-file protocol definition; a conditional-compilation
                 # branch, forward-only declaration or colliding identity adds
                 # nothing.
-                if not _inside_preproc_conditional(n):
+                if not _inside_preproc_conditional(n, source):
                     proto_name = _protocol_literal_name(n)
                     target = resolvable_protocols.get(proto_name) if proto_name else None
                     if target and target != caller_nid:
