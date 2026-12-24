@@ -5423,6 +5423,16 @@ def _merge_decl_def_classes(
             continue
         if any(record.get("zero_args") for n in group for record in n.get("_cpp_member_records", [])):
             continue
+        # ObjC keeps protocol and class names in separate namespaces, so a
+        # protocol node (`<Name>`) and a class node (`Name`) can share an id
+        # across a sibling .h/.m pair. They are distinct entities: never fold
+        # one into the other, leave the collision for disambiguation to split.
+        protocol_flags = {
+            str(n.get("label", "")).startswith("<") and str(n.get("label", "")).endswith(">")
+            for n in group
+        }
+        if len(protocol_flags) > 1:
+            continue
         # The distinct source files of this collision must form a clean sibling
         # header/impl set with exactly one header. Each file must parse as a
         # header/impl file (others -> bail), share one directory + base stem.
