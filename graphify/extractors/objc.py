@@ -111,8 +111,75 @@ def _objc_local_var_types(body_node, source: bytes, table: dict[str, str]) -> di
             stack.append(c)
     return declarations
 
+
+# File-scope C helpers in .m/.mm files (#6251). Prototypes stay declarations.
+_OBJC_FILE_SCOPE_WRAPPERS = frozenset({
+    "preproc_if",
+    "preproc_ifdef",
+    "preproc_else",
+    "preproc_elif",
+    "linkage_specification",
+})
+_OBJC_TEMPLATE_PREFIX_RE = re.compile(rb"\btemplate\s*<")
+_OBJC_OPERATOR_RE = re.compile(rb"\boperator\b")
+
+
+def _objc_c_func_name(node, source: bytes) -> str | None:
+    """Recursively unwrap a C declarator to the innermost identifier."""
+    if node.type == "identifier":
+        return _read_text(node, source)
+    decl = node.child_by_field_name("declarator")
+    if decl:
+        return _objc_c_func_name(decl, source)
+    for child in node.children:
+        if child.type == "identifier":
+            return _read_text(child, source)
+    return None
+
+
+def _objc_function_is_file_scope(node) -> bool:
+    """True when `#if` / `extern "C"` wrappers from this definition reach the root."""
+    parent = node.parent
+    while parent is not None:
+        kind = parent.type
+        if kind == "translation_unit":
+            return True
+        if kind in _OBJC_FILE_SCOPE_WRAPPERS:
+            parent = parent.parent
+            continue
+        if kind == "declaration_list":
+            enclosing = parent.parent
+            if enclosing is None or enclosing.type != "linkage_specification":
+                return False
+            parent = enclosing
+            continue
+        return False
+    return False
+
+
+def _objc_file_scope_c_function_name(node, source: bytes) -> str | None:
+    """Name of a file-scope C function definition, or None when it should be skipped."""
+    if not _objc_function_is_file_scope(node):
+        return None
+    body = node.child_by_field_name("body")
+    declarator = node.child_by_field_name("declarator")
+    if body is None or declarator is None or declarator.has_error:
+        return None
+    header = source[node.start_byte:body.start_byte]
+    prefix = source[node.start_byte:declarator.start_byte]
+    # Skip C++ qualified / template / operator declarators and empty/error shapes.
+    if b"::" in header or _OBJC_TEMPLATE_PREFIX_RE.search(prefix) or _OBJC_OPERATOR_RE.search(header):
+        return None
+    if any(child.type in ("ERROR", "generic_specifier") for child in node.children):
+        return None
+    name = _objc_c_func_name(declarator, source)
+    if not name:
+        return None
+    return name
+
+
 def extract_objc(path: Path) -> dict:
-    """Extract interfaces, implementations, protocols, methods, and imports from .m/.mm/.h files."""
+    """Extract interfaces, implementations, protocols, methods, file-scope C functions, and imports from .m/.mm/.h files."""
     try:
         import tree_sitter_objc as tsobjc
         from tree_sitter import Language, Parser
@@ -781,6 +848,19 @@ def extract_objc(path: Path) -> dict:
             )
             if name and any(c.type == "enumerator_list" for c in node.children):
                 _emit_enum(node, name, line)
+            return
+
+        if t == "function_definition":
+            # File-scope C helpers next to ObjC classes (#6251). Match the C
+            # extractor: file-scoped id, `name()` label, `_callable`, contains
+            # from the file. Prototypes are `declaration` nodes and stay out.
+            name = _objc_file_scope_c_function_name(node, source)
+            if name:
+                func_nid = _make_id(stem, name)
+                add_node(func_nid, f"{name}()", line, _CALLABLE)
+                add_edge(file_nid, func_nid, "contains", line)
+            for child in node.children:
+                walk(child, parent_nid)
             return
 
         for child in node.children:
