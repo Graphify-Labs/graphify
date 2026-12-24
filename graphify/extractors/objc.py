@@ -35,6 +35,22 @@ _OBJC_ENUM_TRAILER_RE = re.compile(
 _CALLABLE = ("_callable",)
 _CALLABLE_CLASS = ("_callable", "_callable_class")
 
+# Preprocessor conditional branches: the parser sees every branch, but only one
+# is compiled, so a reference inside one is not a certain source-backed fact.
+_PREPROC_CONDITIONAL_TYPES = frozenset({
+    "preproc_if", "preproc_ifdef", "preproc_else", "preproc_elif", "preproc_elifdef",
+})
+
+
+def _inside_preproc_conditional(node) -> bool:
+    """True when *node* sits inside a preprocessor conditional branch."""
+    parent = node.parent
+    while parent is not None:
+        if parent.type in _PREPROC_CONDITIONAL_TYPES:
+            return True
+        parent = parent.parent
+    return False
+
 
 def _objc_enum_text(data: bytes) -> bytes:
     """Splice lines and strip comments for matching only. Keep the parser's source bytes intact."""
@@ -155,6 +171,15 @@ def extract_objc(path: Path) -> dict:
     # `[self.bar doIt]` / `[_bar doIt]` receiver. A conflicting redeclaration of the
     # same (class, field) tombstones the entry (None) — drop, don't guess.
     objc_field_types: dict[str, dict[str, str | None]] = {}
+    # #6304: complete same-file protocol definitions an `@protocol(Name)`
+    # literal may reference. Keyed by node id so a class/protocol name
+    # collision, a duplicate declaration, or a conditional declaration all
+    # fail closed instead of binding to an ambiguous identity.
+    protocol_defs: dict[str, str] = {}
+    protocol_nids: set[str] = set()
+    ambiguous_protocol_nids: set[str] = set()
+    class_nids: set[str] = set()
+    other_type_nids: set[str] = set()
 
     def add_node(nid: str, label: str, line: int, markers: tuple[str, ...] = ()) -> None:
         if nid not in seen_ids:
@@ -187,6 +212,24 @@ def extract_objc(path: Path) -> dict:
     def _get_name(node, field: str) -> str | None:
         n = node.child_by_field_name(field)
         return _read(n) if n else None
+
+    def _protocol_literal_name(node) -> str | None:
+        """Return the protocol name in an `@protocol(Name)` expression, else None."""
+        if node.type != "at_expression":
+            return None
+        call = next((c for c in node.children if c.type == "call_expression"), None)
+        if call is None:
+            return None
+        callee = next((c for c in call.children if c.type == "identifier"), None)
+        if callee is None or _read(callee) != "protocol":
+            return None
+        args = next((c for c in call.children if c.type == "argument_list"), None)
+        if args is None:
+            return None
+        named = [c for c in args.named_children if c.type != "comment"]
+        if len(named) != 1 or named[0].type != "identifier":
+            return None
+        return _read(named[0])
 
     def _is_instance_pointer(method_type, class_name: str) -> bool:
         """Match one pointer to this class, ignoring Objective-C parameter qualifiers."""
@@ -301,6 +344,7 @@ def extract_objc(path: Path) -> dict:
         `enum`/`typedef enum` definitions were dropped entirely.
         """
         enum_nid = _make_id(stem, name)
+        other_type_nids.add(enum_nid)
         add_node(enum_nid, name, line)
         add_edge(file_nid, enum_nid, "contains", line)
         if mapped_members is None:
@@ -618,6 +662,7 @@ def extract_objc(path: Path) -> dict:
             # produced fine when the members lived in `Foo.h` (#1556).
             cls_stem = _objc_category_base_stem(stem) if _objc_is_category(node) else stem
             cls_nid = _make_id(cls_stem, name)
+            class_nids.add(cls_nid)
             add_node(cls_nid, name, line, _CALLABLE_CLASS)
             add_edge(file_nid, cls_nid, "contains", line)
             # superclass is second identifier after ':'
@@ -682,6 +727,7 @@ def extract_objc(path: Path) -> dict:
                 return
             impl_stem = _objc_category_base_stem(stem) if _objc_is_category(node) else stem
             impl_nid = _make_id(impl_stem, name)
+            class_nids.add(impl_nid)
             if impl_nid not in seen_ids:
                 add_node(impl_nid, name, line, _CALLABLE_CLASS)
                 add_edge(file_nid, impl_nid, "contains", line)
@@ -701,6 +747,12 @@ def extract_objc(path: Path) -> dict:
                     break
             if name:
                 proto_nid = _make_id(stem, name)
+                if not _inside_preproc_conditional(node):
+                    if proto_nid in protocol_nids:
+                        ambiguous_protocol_nids.add(proto_nid)
+                    else:
+                        protocol_nids.add(proto_nid)
+                        protocol_defs[name] = proto_nid
                 # A protocol is a type declaration like any other interface, and
                 # the engine marks a Java/C# interface the same way.
                 add_node(proto_nid, f"<{name}>", line, _CALLABLE_CLASS)
@@ -789,6 +841,19 @@ def extract_objc(path: Path) -> dict:
     walk(root)
     for name, line, members in macro_enums:
         _emit_enum(None, name, line, members)
+
+    # #6304: only a unique, complete, unconditional same-file protocol
+    # definition whose node id did not collide with a class or enum is a safe
+    # `@protocol(Name)` target.
+    node_by_id = {n["id"]: n for n in nodes}
+    resolvable_protocols: dict[str, str] = {}
+    for pname, pnid in protocol_defs.items():
+        if pnid in ambiguous_protocol_nids or pnid in class_nids or pnid in other_type_nids:
+            continue
+        pnode = node_by_id.get(pnid)
+        if pnode is None or pnode.get("label") != f"<{pname}>" or not pnode.get("_callable_class"):
+            continue
+        resolvable_protocols[pname] = pnid
 
     # Second pass: resolve calls inside method bodies
     local_classes = {n["label"]: n["id"] for n in nodes if n.get("_callable_class")}
@@ -968,6 +1033,18 @@ def extract_objc(path: Path) -> dict:
                                 add_edge(caller_nid, target, "accesses",
                                          n.start_point[0] + 1,
                                          confidence="EXTRACTED", weight=1.0)
+            elif n.type == "at_expression":
+                # #6304: `@protocol(Feature)` is a compile-time protocol object
+                # literal. Link the enclosing method to a unique, complete,
+                # same-file protocol definition; a conditional-compilation
+                # branch, forward-only declaration or colliding identity adds
+                # nothing.
+                if not _inside_preproc_conditional(n):
+                    proto_name = _protocol_literal_name(n)
+                    target = resolvable_protocols.get(proto_name) if proto_name else None
+                    if target and target != caller_nid:
+                        edges.append(_semantic_reference_edge(
+                            caller_nid, target, "value", str_path, n.start_point[0] + 1))
             elif n.type == "selector_expression":
                 # @selector(doSomething:withParam:) — compile-time method ref.
                 # Match the selector name EXACTLY (a method id is

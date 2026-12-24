@@ -1,0 +1,198 @@
+"""An explicit `@protocol(Name)` literal links its method to the protocol (#6304).
+
+The ObjC extractor already mints a node for a complete `@protocol Feature`
+declaration and for the enclosing method, but a method that requests the
+runtime protocol object with `@protocol(Feature)` had no edge between them.
+Only a unique, complete, unconditional same-file protocol definition is a safe
+target: forward-only declarations, colliding class/enum identities, duplicate
+declarations and preprocessor conditional branches all fail closed.
+"""
+
+from pathlib import Path
+
+import pytest
+
+from graphify.extract import extract, extract_objc
+
+
+def _refs(result: dict) -> list[tuple[str, str, str, str]]:
+    labels = {n["id"]: n.get("label", "") for n in result["nodes"]}
+    return [
+        (labels.get(e["source"], ""), labels.get(e["target"], ""),
+         e.get("source_location", ""), e.get("context", ""))
+        for e in result["edges"]
+        if e.get("relation") == "references"
+    ]
+
+
+def _extract_objc(tmp_path: Path, text: str, name: str = "Reader.m") -> dict:
+    path = tmp_path / name
+    path.write_text(text, encoding="utf-8")
+    result = extract_objc(path)
+    assert "error" not in result
+    return result
+
+
+_ISSUE_SAMPLE = """@protocol Feature
+- (void)show;
+@end
+__attribute__((objc_root_class))
+@interface Reader
+@end
+@implementation Reader
+- (Protocol *)feature { return @protocol(Feature); }
+- (Protocol *)other { /* @protocol(Feature) */ return (Protocol *)0; }
+- (const char *)text { return "@protocol(Feature)"; }
+@end
+"""
+
+
+@pytest.mark.parametrize("name", ["Reader.m", "Reader.mm"])
+def test_protocol_literal_links_enclosing_method_to_same_file_protocol(tmp_path, name):
+    result = _extract_objc(tmp_path, _ISSUE_SAMPLE, name=name)
+    assert _refs(result) == [("-feature", "<Feature>", "L8", "value")]
+    edge = next(e for e in result["edges"] if e["relation"] == "references")
+    assert edge["confidence"] == "EXTRACTED"
+
+
+def test_protocol_literal_edge_survives_corpus_extract(tmp_path):
+    path = tmp_path / "Reader.m"
+    path.write_text(_ISSUE_SAMPLE, encoding="utf-8")
+    result = extract([path], root=tmp_path, cache_root=tmp_path / "cache", parallel=False)
+    assert _refs(result) == [("-feature", "<Feature>", "L8", "value")]
+
+
+def test_forward_only_protocol_declaration_adds_no_edge(tmp_path):
+    result = _extract_objc(tmp_path, """@protocol Feature;
+@implementation Reader
+- (Protocol *)feature { return @protocol(Feature); }
+@end
+""")
+    assert _refs(result) == []
+
+
+def test_duplicate_protocol_declarations_add_no_edge(tmp_path):
+    result = _extract_objc(tmp_path, """@protocol Feature
+@end
+@protocol Feature
+@end
+@implementation Reader
+- (Protocol *)feature { return @protocol(Feature); }
+@end
+""")
+    assert _refs(result) == []
+
+
+@pytest.mark.parametrize("protocol_first", [True, False])
+def test_class_protocol_name_collision_adds_no_edge(tmp_path, protocol_first):
+    protocol = "@protocol Feature\n@end\n"
+    interface = "@interface Feature\n@end\n"
+    order = protocol + interface if protocol_first else interface + protocol
+    result = _extract_objc(tmp_path, order + """@implementation Reader
+- (Protocol *)feature { return @protocol(Feature); }
+@end
+""")
+    assert _refs(result) == []
+
+
+@pytest.mark.parametrize("protocol_first", [True, False])
+def test_enum_protocol_name_collision_adds_no_edge(tmp_path, protocol_first):
+    protocol = "@protocol Feature\n@end\n"
+    enum = "enum Feature { One };\n"
+    order = protocol + enum if protocol_first else enum + protocol
+    result = _extract_objc(tmp_path, order + """@implementation Reader
+- (Protocol *)feature { return @protocol(Feature); }
+@end
+""")
+    assert _refs(result) == []
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "#ifdef X\n  return @protocol(Feature);\n#endif\n  return nil;",
+        "#if X\n  return @protocol(Feature);\n#else\n  return @protocol(Feature);\n#endif",
+    ],
+)
+def test_preprocessor_conditional_branch_adds_no_edge(tmp_path, body):
+    result = _extract_objc(tmp_path, f"""@protocol Feature
+@end
+@implementation Reader
+- (Protocol *)feature {{
+{body}
+}}
+@end
+""")
+    assert _refs(result) == []
+
+
+def test_runtime_conditional_branch_keeps_the_edge(tmp_path):
+    result = _extract_objc(tmp_path, """@protocol Feature
+@end
+@implementation Reader
+- (Protocol *)feature {
+  if (ready) { return @protocol(Feature); }
+  return nil;
+}
+@end
+""")
+    assert _refs(result) == [("-feature", "<Feature>", "L5", "value")]
+
+
+def test_unknown_protocol_literal_adds_no_edge(tmp_path):
+    result = _extract_objc(tmp_path, """@implementation Reader
+- (Protocol *)feature { return @protocol(Missing); }
+@end
+""")
+    assert _refs(result) == []
+
+
+def test_other_at_expression_adds_no_edge(tmp_path):
+    result = _extract_objc(tmp_path, """@protocol Feature
+@end
+@implementation Reader
+- (const char *)name { return @encode(Feature); }
+@end
+""")
+    assert _refs(result) == []
+
+
+def test_cross_file_protocol_literal_adds_no_edge(tmp_path):
+    (tmp_path / "Feature.h").write_text("@protocol Feature\n- (void)show;\n@end\n", encoding="utf-8")
+    result = _extract_objc(tmp_path, """#import "Feature.h"
+@implementation Reader
+- (Protocol *)feature { return @protocol(Feature); }
+@end
+""")
+    assert _refs(result) == []
+
+
+def test_sibling_header_class_does_not_steal_the_protocol_target(tmp_path):
+    (tmp_path / "Reader.h").write_text("@interface Feature\n@end\n", encoding="utf-8")
+    (tmp_path / "Reader.m").write_text("""@protocol Feature
+@end
+@implementation Reader
+- (Protocol *)feature { return @protocol(Feature); }
+@end
+""", encoding="utf-8")
+    result = extract(sorted(tmp_path.glob("*")), root=tmp_path,
+                     cache_root=tmp_path / "cache", parallel=False)
+    assert _refs(result) == [("-feature", "<Feature>", "L4", "value")]
+    labels = {n.get("label") for n in result["nodes"]}
+    assert {"Feature", "<Feature>"} <= labels
+
+
+def test_multiple_literals_keep_each_location(tmp_path):
+    result = _extract_objc(tmp_path, """@protocol Feature
+@end
+@implementation Reader
+- (Protocol *)feature {
+  Protocol *first = @protocol(Feature);
+  return @protocol(Feature);
+}
+@end
+""")
+    assert _refs(result) == [
+        ("-feature", "<Feature>", "L5", "value"),
+        ("-feature", "<Feature>", "L6", "value"),
+    ]
