@@ -111,8 +111,131 @@ def _objc_local_var_types(body_node, source: bytes, table: dict[str, str]) -> di
             stack.append(c)
     return declarations
 
+
+# File-scope C helpers in .m/.mm files (#6251). Prototypes stay declarations.
+_OBJC_FILE_SCOPE_WRAPPERS = frozenset({
+    "preproc_if",
+    "preproc_ifdef",
+    "preproc_else",
+    "preproc_elif",
+    "linkage_specification",
+})
+_OBJC_TEMPLATE_PREFIX_RE = re.compile(rb"\btemplate\s*<")
+_OBJC_OPERATOR_RE = re.compile(rb"\boperator\b")
+_OBJC_C_COMMENT_RE = re.compile(rb"/\*.*?\*/|//[^\r\n]*", re.DOTALL)
+
+
+def _strip_c_comments(data: bytes) -> bytes:
+    """Drop C comments so header scans ignore comment text."""
+    return _OBJC_C_COMMENT_RE.sub(b" ", data)
+
+
+def _objc_c_func_name(node, source: bytes) -> str | None:
+    """Recursively unwrap a C declarator to the innermost identifier."""
+    if node.type == "identifier":
+        return _read_text(node, source)
+    decl = node.child_by_field_name("declarator")
+    if decl:
+        return _objc_c_func_name(decl, source)
+    for child in node.children:
+        if child.type == "identifier":
+            return _read_text(child, source)
+    return None
+
+
+def _objc_function_is_file_scope(node) -> bool:
+    """True when `#if` / `extern "C"` wrappers from this definition reach the root."""
+    parent = node.parent
+    while parent is not None:
+        kind = parent.type
+        if kind == "translation_unit":
+            return True
+        if kind in _OBJC_FILE_SCOPE_WRAPPERS:
+            parent = parent.parent
+            continue
+        if kind == "declaration_list":
+            enclosing = parent.parent
+            if enclosing is None or enclosing.type != "linkage_specification":
+                return False
+            parent = enclosing
+            continue
+        return False
+    return False
+
+
+def _objc_find_function_declarator(node):
+    """Return the first nested function_declarator, if any."""
+    if node.type == "function_declarator":
+        return node
+    for child in node.children:
+        found = _objc_find_function_declarator(child)
+        if found is not None:
+            return found
+    return None
+
+
+def _objc_cpp_declarator_excluded(prefix: bytes, declarator, source: bytes) -> bool:
+    """True for C++ template / qualified / operator declarators."""
+    decl_head = _strip_c_comments(
+        source[declarator.start_byte:declarator.end_byte]
+    ).split(b"(", 1)[0]
+    if _OBJC_TEMPLATE_PREFIX_RE.search(prefix):
+        return True
+    # `Foo::bar` leaves `::` immediately before the declarator; a qualified
+    # return type such as `std::string helper` does not.
+    if prefix.rstrip().endswith(b"::"):
+        return True
+    if b"::" in decl_head or _OBJC_OPERATOR_RE.search(decl_head):
+        return True
+    # Conversion operators parse as `operator int()`.
+    return bool(_OBJC_OPERATOR_RE.search(prefix))
+
+
+def _objc_file_scope_c_function_name(node, source: bytes) -> str | None:
+    """Name of a file-scope C function definition, or None when it should be skipped."""
+    if not _objc_function_is_file_scope(node):
+        return None
+    body = node.child_by_field_name("body")
+    declarator = node.child_by_field_name("declarator")
+    if body is None or declarator is None:
+        return None
+    prefix = _strip_c_comments(source[node.start_byte:declarator.start_byte])
+    # Parameter / return-type `::` is valid in .mm helpers; only the declarator
+    # head decides qualified names and operators.
+    if _objc_cpp_declarator_excluded(prefix, declarator, source):
+        return None
+    if any(child.type == "generic_specifier" for child in node.children):
+        return None
+    name = _objc_c_func_name(declarator, source)
+    if not name:
+        return None
+    return name
+
+
+def _objc_file_scope_labeled_c_function_name(node, source: bytes) -> str | None:
+    """Recover `Ns::Type name(...) { }` that tree-sitter-objc parses as a label."""
+    if not _objc_function_is_file_scope(node):
+        return None
+    body = next((child for child in node.children if child.type == "compound_statement"), None)
+    if body is None:
+        return None
+    header = _strip_c_comments(source[node.start_byte:body.start_byte])
+    if b"::" not in header:
+        return None
+    declarator = _objc_find_function_declarator(node)
+    if declarator is None:
+        return None
+    prefix = _strip_c_comments(source[node.start_byte:declarator.start_byte])
+    if _objc_cpp_declarator_excluded(prefix, declarator, source):
+        return None
+    name = _objc_c_func_name(declarator, source)
+    if not name:
+        return None
+    return name
+
+
 def extract_objc(path: Path) -> dict:
-    """Extract interfaces, implementations, protocols, methods, and imports from .m/.mm/.h files."""
+    """Extract interfaces, implementations, protocols, methods, file-scope C functions, and imports from .m/.mm/.h files."""
     try:
         import tree_sitter_objc as tsobjc
         from tree_sitter import Language, Parser
@@ -781,6 +904,30 @@ def extract_objc(path: Path) -> dict:
             )
             if name and any(c.type == "enumerator_list" for c in node.children):
                 _emit_enum(node, name, line)
+            return
+
+        if t == "function_definition":
+            # File-scope C helpers next to ObjC classes (#6251). Match the C
+            # extractor: file-scoped id, `name()` label, `_callable`, contains
+            # from the file. Prototypes are `declaration` nodes and stay out.
+            name = _objc_file_scope_c_function_name(node, source)
+            if name:
+                func_nid = _make_id(stem, name)
+                add_node(func_nid, f"{name}()", line, _CALLABLE)
+                add_edge(file_nid, func_nid, "contains", line)
+            for child in node.children:
+                walk(child, parent_nid)
+            return
+
+        if t == "labeled_statement":
+            # tree-sitter-objc reads `std::string helper(...) { }` as a label.
+            name = _objc_file_scope_labeled_c_function_name(node, source)
+            if name:
+                func_nid = _make_id(stem, name)
+                add_node(func_nid, f"{name}()", line, _CALLABLE)
+                add_edge(file_nid, func_nid, "contains", line)
+            for child in node.children:
+                walk(child, parent_nid)
             return
 
         for child in node.children:
