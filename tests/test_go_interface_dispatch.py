@@ -7,8 +7,8 @@ is no `implements` edge for the shared dispatch mechanism to read, and the
 concrete method used to sit unreachable from every call through the interface.
 
 `resolve_go_interface_dispatch` infers the implementers from method sets (every
-method name the interface requires) and links each requirement to the matching
-method. Confidence falls as the implementer count grows (0.85 / 0.75 / 0.65).
+method name the interface requires with a compatible signature shape) and links
+each requirement to the matching method. Confidence falls as the implementer count grows (0.85 / 0.75 / 0.65).
 """
 from __future__ import annotations
 
@@ -220,3 +220,68 @@ def test_a_non_go_interface_is_untouched(tmp_path):
     ]
     resolve_go_interface_dispatch([], nodes, edges)
     assert not any(e["relation"] == "dispatches_to" for e in edges)
+
+
+def test_incompatible_signatures_do_not_contribute_to_dispatch_or_confidence(tmp_path):
+    dispatch, r = _extract(tmp_path, {"api.go": """package api
+type Reader interface { Read(int) int }
+type Good struct{}
+func (*Good) Read(x int) (n int) { return x }
+type NoArgs struct{}
+func (NoArgs) Read() int { return 0 }
+type TwoResults struct{}
+func (TwoResults) Read(x int) (int, error) { return x, nil }
+type Variadic struct{}
+func (Variadic) Read(xs ...int) int { return len(xs) }
+"""})
+    assert dispatch == {(_find(r, ".Read()", "reader"), _find(r, ".Read()", "good"))}
+    edge, = [e for e in r["edges"] if e["relation"] == "dispatches_to"]
+    assert edge["confidence"] == "INFERRED"
+    assert edge["confidence_score"] == 0.85
+
+
+def test_grouped_names_and_variadic_requirements_in_an_embedded_interface(tmp_path):
+    dispatch, r = _extract(tmp_path, {"api.go": """package api
+type Base interface { Write(a, b int, tail ...int) (x, y int) }
+type Writer interface { Base; Flush() }
+type Good struct{}
+func (Good) Write(int, int, ...int) (int, int) { return 0, 0 }
+func (Good) Flush() {}
+type Bad struct{}
+func (Bad) Write(a, b, c int) (x, y int) { return }
+func (Bad) Flush() {}
+"""})
+    assert dispatch == {
+        (_find(r, ".Write()", "base"), _find(r, ".Write()", "good")),
+        (_find(r, ".Flush()", "writer"), _find(r, ".Flush()", "good")),
+    }
+
+
+def test_filter_incompatible_methods_before_the_implementer_cap(tmp_path):
+    from graphify.go_dispatch import _MAX_IMPLICIT_IMPLEMENTERS
+
+    extras = "".join(
+        f"type Bad{i} struct{{}}\nfunc (Bad{i}) Read() int {{ return 0 }}\n"
+        for i in range(_MAX_IMPLICIT_IMPLEMENTERS)
+    )
+    dispatch, r = _extract(tmp_path, {"api.go": (
+        "package api\ntype Reader interface { Read(int) int }\n"
+        "type Good struct{}\nfunc (Good) Read(x int) int { return x }\n" + extras
+    )})
+    assert dispatch == {(_find(r, ".Read()", "reader"), _find(r, ".Read()", "good"))}
+
+
+def test_missing_saved_signature_preserves_name_based_matching(tmp_path):
+    from graphify.go_dispatch import resolve_go_interface_dispatch
+
+    _, graph = _extract(tmp_path, {"old.go": (
+        "package api\ntype Reader interface { Read(int) int }\n"
+        "type Old struct{}\nfunc (Old) Read() int { return 0 }\n"
+    )})
+    old = _find(graph, ".Read()", "old_read")
+    for node in graph["nodes"]:
+        if node["id"] == old:
+            node.pop("_go_method_shape")
+    edges = graph["edges"]
+    resolve_go_interface_dispatch([], graph["nodes"], edges)
+    assert any(e["relation"] == "dispatches_to" and e["target"] == old for e in edges)

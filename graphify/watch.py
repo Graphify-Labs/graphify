@@ -2360,6 +2360,7 @@ def _reconcile_existing_graph(
     deleted_source_identities: set[str],
     is_ignored_always: Callable[[Path], bool] | None = None,
     is_ignored_full: Callable[[Path], bool] | None = None,
+    refreshed_go_methods: set[str] | None = None,
 ) -> tuple[dict, dict]:
     """Merge fresh extraction with preserved graph entries and evict stale sources.
 
@@ -2701,6 +2702,8 @@ def _reconcile_existing_graph(
                 )
             )
 
+        from graphify.build import _replaced_dispatch
+
         existing_edges = existing.get("links", existing.get("edges", []))
         preserved_edges = [
             edge
@@ -2708,6 +2711,7 @@ def _reconcile_existing_graph(
             if edge.get("source") in all_ids
             and edge.get("target") in all_ids
             and not _edge_evicted(edge)
+            and not _replaced_dispatch(edge, refreshed_go_methods)
         ]
         # `reverse_import` stands for the target file's import back, which the
         # undirected build dropped in favour of this edge (#4839); `reverse_call`
@@ -4299,6 +4303,8 @@ def _rebuild_code_inner(
                         "file_type": node.get("file_type"),
                         "type": node.get("type"),
                     }
+                    if str(source_file).lower().endswith(".go"):
+                        ctx_node["source_location"] = node.get("source_location")
                     # Persisted resolver markers are never re-derived from a
                     # label: callability protects indirect calls (#2438), and
                     # Rust impl identity connects alpha-renamed generic blocks.
@@ -4312,7 +4318,7 @@ def _rebuild_code_inner(
                         "_ts_fields", "_ts_static_fields", "_ts_static_returns", "_ts_property_shape",
                         "_ts_required_direct_methods",
                         "_py_fixture", "_py_return_type", "_go_fields", "_go_field_names",
-                        "_go_package_path",
+                        "_go_package_path", "_go_method_shape",
                     ):
                         if node.get(marker) or (marker.startswith("_cpp_") and isinstance(node.get(marker), (dict, list))):
                             ctx_node[marker] = node[marker]
@@ -4515,6 +4521,8 @@ def _rebuild_code_inner(
         # source_file matches a path that was changed (re-extracted) or deleted —
         # otherwise the old nodes for those files would survive forever.
         try:
+            from graphify.go_dispatch import refreshed_go_methods
+
             result, existing_graph_data = _reconcile_existing_graph(
                 existing_graph,
                 result,
@@ -4523,6 +4531,7 @@ def _rebuild_code_inner(
                 watch_root=watch_root,
                 code_files=code_files,
                 extract_targets=extract_targets,
+                refreshed_go_methods=refreshed_go_methods(result, resolution_context_nodes, resolution_context_edges),
                 full_rebuild=changed_paths is None,
                 deleted_paths=deleted_paths,
                 deleted_source_identities=deleted_source_identities,

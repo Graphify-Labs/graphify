@@ -174,6 +174,29 @@ def _go_strip_generic_args(type_text: str) -> str:
     return type_text.split("[", 1)[0].strip()
 
 
+def _go_method_shape(node) -> list[int] | None:
+    """Parameter count, result count and variadic flag, excluding the receiver.
+
+    Keep a JSON list so a cached method compares equal to a fresh one.
+    """
+    params = node.child_by_field_name("parameters")
+    result = node.child_by_field_name("result")
+    if params is None or params.has_error or (result is not None and result.has_error):
+        return None
+
+    def count(group) -> int:
+        # A single declaration can bind several names, as in (x, y int).
+        return sum(
+            max(1, len(child.children_by_field_name("name")))
+            for child in group.named_children
+            if child.type in ("parameter_declaration", "variadic_parameter_declaration")
+        )
+
+    results = 0 if result is None else count(result) if result.type == "parameter_list" else 1
+    variadic = any(c.type == "variadic_parameter_declaration" for c in params.named_children)
+    return [count(params), results, variadic]
+
+
 def _go_single_type_name(node, source: bytes) -> str | None:
     """The one declared type a Go type expression names, or None.
 
@@ -534,7 +557,7 @@ def extract_go(path: Path) -> dict:
     # local package name (including aliases) -> written Go import path
     go_imported_pkgs: dict[str, str] = {}
 
-    def add_node(nid: str, label: str, line: int) -> None:
+    def add_node(nid: str, label: str, line: int, *, method=None) -> None:
         if nid not in seen_ids:
             seen_ids.add(nid)
             nodes.append({
@@ -544,6 +567,10 @@ def extract_go(path: Path) -> dict:
                 "source_file": str_path,
                 "source_location": f"L{line}",
             })
+            if method is not None:
+                shape = _go_method_shape(method)
+                if shape is not None:
+                    nodes[-1]["_go_method_shape"] = shape
 
     def add_edge(src: str, tgt: str, relation: str, line: int,
                  confidence: str = "EXTRACTED", weight: float = 1.0,
@@ -828,7 +855,7 @@ def extract_go(path: Path) -> dict:
                 add_node(parent_nid, receiver_type, line)
                 callable_class_nids.add(parent_nid)
                 method_nid = symbol_nid(_make_id(parent_nid, method_name), method_name)
-                add_node(method_nid, f".{method_name}()", line)
+                add_node(method_nid, f".{method_name}()", line, method=node)
                 add_edge(parent_nid, method_nid, "method", line)
             else:
                 method_nid = symbol_nid(_make_id(stem, method_name), method_name)
@@ -925,7 +952,7 @@ def extract_go(path: Path) -> dict:
                             m_name = _read_text(m_name_node, source)
                             m_line = elem.start_point[0] + 1
                             m_nid = symbol_nid(_make_id(type_nid, m_name), m_name)
-                            add_node(m_nid, f".{m_name}()", m_line)
+                            add_node(m_nid, f".{m_name}()", m_line, method=elem)
                             add_edge(type_nid, m_nid, "method", m_line)
                             emit_go_method_refs(elem, m_nid, m_line, type_params)
                             continue
