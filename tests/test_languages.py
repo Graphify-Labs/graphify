@@ -6101,19 +6101,42 @@ const Lexer = struct {
     ("const L = Lexer;\nfn caller() void { _ = L.init(); }", {"lexer_init"}),
     ("fn make() Lexer { return .{}; }\nfn caller() void { var l = make(); l.deinit(); }",
      {"make", "lexer_deinit"}),
+    ("fn get() ?Lexer { return null; }\nfn caller() void { var l = get() orelse return; l.deinit(); }",
+     {"get", "lexer_deinit"}),
+    ("const Pair = struct { p: Parser, l: ?*Lexer };\nfn caller(x: *Pair) void { x.l.?.deinit(); }",
+     {"lexer_deinit"}),
+    ("const Mode = enum { on, off, fn deinit(m: Mode) void { _ = m; } };\n"
+     "fn caller() void { Mode.on.deinit(); }", {"mode_deinit"}),
+    # The same name in sibling blocks is two variables, each with its own type.
+    ("fn caller() void { { var a = Parser{}; a.deinit(); } { var a = Lexer{}; a.deinit(); } }",
+     {"parser_deinit", "lexer_deinit"}),
+    ("fn caller(x: anytype) void { { var a = Lexer{}; a.deinit(); } if (x) |a| { a.deinit(); } }",
+     {"lexer_deinit"}),
+    ("fn caller(x: anytype) void { if (x) |a| { _ = a; } else { var a = Lexer{}; a.deinit(); } }",
+     {"lexer_deinit"}),
+    ("fn caller(f: *const fn (l: Parser) void, l: *Lexer) void { l.deinit(); }", {"lexer_deinit"}),
     # The receiver lives in std or another module: nothing here is the target.
     ("fn caller() void { var a = std.heap.ArenaAllocator.init(x); a.deinit(); }", set()),
     ("fn caller() void { var a = Arena.init(x); a.deinit(); }", set()),
     ("fn caller(it: *std.mem.TokenIterator) void { it.next(); }", set()),
     ("fn caller() void { _ = other.Thing.init(); }", set()),
+    ("fn caller() void { other.sub.Thing.next(); }", set()),
+    ("const up = @import(\"../std.zig\");\n"
+     "fn caller() void { var it = up.mem.split(x); it.next(); }", set()),
+    ("const Own = struct { it: std.mem.TokenIterator };\nfn caller(o: *Own) void { o.it.next(); }",
+     set()),
+    ("const Own = struct { gpa: std.mem.Allocator };\n"
+     "fn caller(o: *Own) void { var it = std.io.lines(o.gpa); it.next(); }", set()),
     ("fn caller() void { const S = struct {}; S.next(); }", set()),
     # The receiver is unknown: only a method one type declares is a safe match.
     ("fn caller(x: anytype) void { x.next(); x.deinit(); }", {"parser_next"}),
+    ("fn helper() void {}\nfn caller(x: anytype) void { x.helper(); }", set()),
     ("fn caller(h: *other.Handle) void { h.parser.next(); }", {"parser_next"}),
     ("fn caller(a: std.mem.Allocator) void { const p = a.create(Parser); p.next(); }",
      {"parser_next"}),
     ("fn caller(x: anytype) void { if (x) |v| { v.next(); } else { const v = std.a; } }",
      {"parser_next"}),
+    ("fn caller() void { const x = .{}; x.next(); }", {"parser_next"}),
     ("fn caller(f: *const fn (Lexer) void) void { _ = Lexer.init(); }", {"lexer_init"}),
 ])
 def test_zig_member_call_binds_to_its_receivers_type(tmp_path, body, expected):
@@ -6139,6 +6162,56 @@ def test_zig_self_call_binds_to_the_enclosing_type(tmp_path):
              if e["relation"] == "calls"]
     assert len(calls) == 1
     assert calls[0][0].endswith("lexer_reset") and calls[0][1].endswith("lexer_deinit")
+
+
+@_needs_zig
+def test_zig_file_that_is_a_struct_resolves_self_calls(tmp_path):
+    """A Zig file is itself a struct, usually named with `const Self = @This()`, so
+    `self.x()` reaches the file's own function -- not a nested type's `x`."""
+    f = tmp_path / "Queue.zig"
+    f.write_text(
+        "const Self = @This();\nlexer: Lexer,\n"
+        "const Lexer = struct { pub fn flush(self: *Lexer) void { _ = self; } };\n"
+        "pub fn flush(self: *Self) void { _ = self; }\n"
+        "pub fn a(self: *Self) void { self.flush(); }\n"
+        "pub fn b(self: *Self) void { self.lexer.flush(); }\n", encoding="utf-8")
+    calls = {(e["source"].rsplit("_", 1)[1], e["target"].endswith("lexer_flush"))
+             for e in extract_zig(f)["edges"] if e["relation"] == "calls"}
+    assert calls == {("a", False), ("b", True)}
+
+
+@_needs_zig
+@pytest.mark.parametrize("top_level", [False, True])
+def test_zig_same_named_nested_types_stay_apart(tmp_path, top_level):
+    """`A.Inner` and `B.Inner` shared one node, merging their methods. A top-level
+    type keeps the plain id even when a nested one is declared before it."""
+    inner = "const Inner = struct { pub fn init() Inner { return .{}; } };\n"
+    f = tmp_path / "z.zig"
+    f.write_text(
+        f"const A = struct {{ {inner} pub fn go() void {{ _ = Inner.init(); }} }};\n"
+        f"const B = struct {{ {inner} pub fn go() void {{ _ = Inner.init(); }} }};\n"
+        + (inner if top_level else "")
+        + "fn both() void { _ = A.Inner.init(); _ = B.Inner.init(); }\n", encoding="utf-8")
+    r = extract_zig(f)
+    prefix = next(n["id"] for n in r["nodes"] if n["label"] == "A").removesuffix("a")
+    ids = {n["id"].removeprefix(prefix) for n in r["nodes"] if n["label"] == "Inner"}
+    a = "a_inner" if top_level else "inner"
+    assert ids == {a, "b_inner"} | ({"inner"} if top_level else set())
+    calls = {(e["source"].removeprefix(prefix), e["target"].removeprefix(prefix))
+             for e in r["edges"] if e["relation"] == "calls"}
+    assert calls == {("a_go", f"{a}_init"), ("b_go", "b_inner_init"),
+                     ("both", f"{a}_init"), ("both", "b_inner_init")}
+
+
+@_needs_zig
+def test_zig_very_long_receiver_chain_keeps_the_rest_of_the_file(tmp_path):
+    f = tmp_path / "z.zig"
+    chain = "".join(f"const v{i} = v{i - 1}.x;" for i in range(1, 1500))
+    f.write_text(_ZIG_TWO_TYPES + "fn caller(v0: Lexer) void { " + chain +
+                 " v1499.deinit(); _ = Lexer.init(); }\n", encoding="utf-8")
+    calls = {e["target"] for e in extract_zig(f)["edges"]
+             if e["relation"] == "calls" and e["source"].endswith("caller")}
+    assert len(calls) == 1 and calls.pop().endswith("lexer_init")
 
 
 @_needs_zig

@@ -48,9 +48,11 @@ def extract_zig(path: Path) -> dict:
     edges: list[dict] = []
     seen_ids: set[str] = set()
     function_bodies: list[tuple[str, Any, str]] = []
-    # Container-level names, keyed by (scope id, name): a type id for a container
-    # declared in this file, otherwise the node that gives the name its type/value.
+    # Container-level names and fields, keyed by (scope id, name): a type id when
+    # that is known outright, otherwise the node that gives the name its type/value.
+    # The file is a scope too: a Zig file is itself a struct.
     decls: dict[tuple[str, str], Any] = {}
+    fields: dict[tuple[str, str], Any] = {}
     parent_scope: dict[str, str] = {}
     methods: dict[tuple[str, str], str] = {}
     return_types: dict[tuple[str, str], Any] = {}
@@ -108,6 +110,32 @@ def extract_zig(path: Path) -> dict:
         value = node.child_by_field_name("type") or node.named_children[-1]
         return _read_text(name_node, source), None if value == name_node else value
 
+    def add_fields(container, nid: str) -> None:
+        for child in container.children:
+            if child.type != "container_field":
+                continue
+            name_node = child.child_by_field_name("name") or next(
+                (c for c in child.children if c.type == "identifier"), None)
+            type_node = child.child_by_field_name("type")
+            if name_node is None:
+                continue
+            if container.type == "enum_declaration":
+                fields[(nid, _read_text(name_node, source))] = nid
+            elif type_node is not None and type_node.type not in _CONTAINER_TYPES:
+                fields[(nid, _read_text(name_node, source))] = type_node
+
+    def add_container(name: str, container, scope: str) -> str:
+        """Declare a named container and return its id. Two types can each nest an
+        `Inner`: a top-level type, else the first nested one, keeps the plain id and
+        any other is qualified by its owner."""
+        nid = _make_id(stem, name)
+        if parent_scope.setdefault(nid, scope) != scope and scope != file_nid:
+            nid = _make_id(scope, name)
+            parent_scope.setdefault(nid, scope)
+        decls[(scope, name)] = nid
+        add_fields(container, nid)
+        return nid
+
     def walk(node, parent_struct_nid: str | None = None) -> None:
         t = node.type
         scope = parent_struct_nid or file_nid
@@ -149,11 +177,11 @@ def extract_zig(path: Path) -> dict:
                     func_nid = _make_id(parent_struct_nid, func_name)
                     add_node(func_nid, f".{func_name}()", line)
                     add_edge(parent_struct_nid, func_nid, "method", line)
-                    methods[(scope, func_name)] = func_nid
                 else:
                     func_nid = _make_id(stem, func_name)
                     add_node(func_nid, f"{func_name}()", line)
                     add_edge(file_nid, func_nid, "contains", line)
+                methods[(scope, func_name)] = func_nid
                 body = node.child_by_field_name("body")
                 if body:
                     function_bodies.append((func_nid, node, scope))
@@ -178,11 +206,9 @@ def extract_zig(path: Path) -> dict:
                 if name_node:
                     struct_name = _read_text(name_node, source)
                     line = node.start_point[0] + 1
-                    struct_nid = _make_id(stem, struct_name)
+                    struct_nid = add_container(struct_name, value_node, scope)
                     add_node(struct_nid, struct_name, line)
                     add_edge(file_nid, struct_nid, "contains", line)
-                    decls[(scope, struct_name)] = struct_nid
-                    parent_scope.setdefault(struct_nid, scope)
                     for child in value_node.children:
                         walk(child, parent_struct_nid=struct_nid)
                 return
@@ -191,11 +217,9 @@ def extract_zig(path: Path) -> dict:
                 if name_node:
                     type_name = _read_text(name_node, source)
                     line = node.start_point[0] + 1
-                    type_nid = _make_id(stem, type_name)
+                    type_nid = add_container(type_name, value_node, scope)
                     add_node(type_nid, type_name, line)
                     add_edge(file_nid, type_nid, "contains", line)
-                    decls[(scope, type_name)] = type_nid
-                    parent_scope.setdefault(type_nid, scope)
                     # Zig enums and tagged unions can declare methods just like
                     # structs (`pub fn ...` inside the container). Recurse so those
                     # methods — and the calls made from their bodies — are captured
@@ -237,6 +261,12 @@ def extract_zig(path: Path) -> dict:
         for child in node.children:
             walk(child, parent_struct_nid)
 
+    add_fields(root, file_nid)
+    for child in root.children:
+        if child.type == "variable_declaration":
+            bound = binding(child)
+            if bound and any(c.type in _CONTAINER_TYPES for c in child.children):
+                parent_scope[_make_id(stem, bound[0])] = file_nid
     walk(root)
 
     seen_call_pairs: set[tuple[str, str]] = set()
@@ -258,10 +288,11 @@ def extract_zig(path: Path) -> dict:
         t = node.type
         if t == "identifier":
             name = _read_text(node, source)
-            if name in local:
-                # Sibling blocks may reuse a name; only an agreed answer counts.
-                found = {resolve_type(n, scope, local) for n in local[name]}
-                return found.pop() if len(found) == 1 else None
+            visible = [(block.start_byte, value) for block, value in local.get(name, ())
+                       if block.start_byte <= node.start_byte < block.end_byte]
+            if visible:
+                # Sibling blocks may reuse a name: the innermost block wins.
+                return resolve_type(max(visible, key=lambda b: b[0])[1], scope, local)
             at: str | None = scope
             while at is not None:
                 if (at, name) in decls:
@@ -276,7 +307,8 @@ def extract_zig(path: Path) -> dict:
             if text.startswith("@cImport"):
                 return _STD
             if text.startswith("@import"):
-                return _STD if '"std"' in text or '"builtin"' in text else _FOREIGN
+                is_std = any(m in text for m in ('"std"', '"builtin"', '"std.zig"', '/std.zig"'))
+                return _STD if is_std else _FOREIGN
             return None
         if t in _CONTAINER_TYPES:
             return _FOREIGN  # a function-local type: it has no nodes in the graph
@@ -286,16 +318,20 @@ def extract_zig(path: Path) -> dict:
             inner = node.child_by_field_name("ok") or (
                 node.named_children[-1] if node.named_children else None)
             return resolve_type(inner, scope, local)
-        if t in ("struct_initializer", "catch_expression"):
-            return resolve_type(node.named_children[0], scope, local)
+        if (t in ("struct_initializer", "catch_expression")
+                or t == "binary_expression" and any(c.type == "orelse" for c in node.children)):
+            return resolve_type(next(iter(node.named_children), None), scope, local)
         if t == "field_expression":
             owner = resolve_type(node.child_by_field_name("object"), scope, local)
             member_name = _read_text(node.child_by_field_name("member"), source)
             if owner == _FOREIGN and not member_name[:1].isupper():
-                return None  # a field of another module's value may hold this file's type
+                # `handle.parser`: a field of another module's value may hold this
+                # file's type. `other.sub` is just a longer path into that module.
+                root_name = _read_text(node, source).split(".")[0]
+                return None if root_name in local else _FOREIGN
             if owner in (None, _STD, _FOREIGN):
                 return owner
-            member = decls.get((owner, member_name))
+            member = decls.get((owner, member_name), fields.get((owner, member_name)))
             return member if isinstance(member, str) else resolve_type(member, owner, {})
         if t == "call_expression":
             fn = node.child_by_field_name("function")
@@ -321,14 +357,16 @@ def extract_zig(path: Path) -> dict:
         stack = [c for c in call.named_children if c != fn]
         while stack:
             n = stack.pop()
-            if (n.type in ("identifier", "builtin_function")
+            if (n.type in ("identifier", "builtin_function", "field_expression")
                     and resolve_type(n, scope, local) not in (None, _STD, _FOREIGN)):
                 return True
-            stack.extend(n.named_children)
+            if n.type != "field_expression":  # `self.gpa` says nothing about self's type
+                stack.extend(n.named_children)
         return False
 
     def local_bindings(func_node) -> dict[str, list]:
-        """Parameters, locals and `|captures|` of a function, by name."""
+        """Parameters, locals and `|captures|` of a function, by name, each with the
+        node it is visible in."""
         found: dict[str, list] = {}
         stack = list(func_node.named_children)
         while stack:
@@ -338,10 +376,11 @@ def extract_zig(path: Path) -> dict:
             if n.type in ("parameter", "variable_declaration"):
                 bound = binding(n)
                 if bound:
-                    found.setdefault(bound[0], []).append(bound[1])
+                    block = n.parent.parent if n.type == "parameter" else n.parent
+                    found.setdefault(bound[0], []).append((block, bound[1]))
             elif n.type == "payload":
                 for c in n.named_children:
-                    found.setdefault(_read_text(c, source), []).append(None)
+                    found.setdefault(_read_text(c, source), []).append((n.parent, None))
             stack.extend(n.named_children)
         return found
 
@@ -354,11 +393,15 @@ def extract_zig(path: Path) -> dict:
                 holder = holder.parent
             if holder.type == "variable_declaration":
                 receiver = holder.child_by_field_name("type")
-        owner = resolve_type(receiver, scope, local)
+        try:
+            owner = resolve_type(receiver, scope, local)
+        except RecursionError:  # an absurdly long chain; keep the rest of the file
+            owner = None
         if owner is not None:
             return methods.get((owner, callee))
         # Receiver unknown: bind only a name that a single type in the file declares.
-        candidates = {nid for (_, name), nid in methods.items() if name == callee}
+        candidates = {nid for (at, name), nid in methods.items()
+                      if name == callee and at != file_nid}
         return candidates.pop() if len(candidates) == 1 else None
 
     def walk_calls(node, caller_nid: str, scope: str, local: dict[str, list]) -> None:
