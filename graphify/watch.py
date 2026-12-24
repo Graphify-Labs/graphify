@@ -4531,7 +4531,7 @@ def _rebuild_code_inner(
                 watch_root=watch_root,
                 code_files=code_files,
                 extract_targets=extract_targets,
-                refreshed_go_methods=refreshed_go_methods(result, resolution_context_nodes),
+                refreshed_go_methods=refreshed_go_methods(result, resolution_context_nodes, resolution_context_edges),
                 full_rebuild=changed_paths is None,
                 deleted_paths=deleted_paths,
                 deleted_source_identities=deleted_source_identities,

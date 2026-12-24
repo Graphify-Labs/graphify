@@ -61,7 +61,7 @@ def _is_go_interface(node: dict | None) -> bool:
     return isinstance(meta, dict) and meta.get("language") == "go" and meta.get("kind") == "interface"
 
 
-def refreshed_go_methods(result: dict, context_nodes: list[dict]) -> set[str]:
+def refreshed_go_methods(result: dict, context_nodes: list[dict], context_edges: list[dict]) -> set[str]:
     """The Go pass recomputes dispatch across fresh AND unchanged methods.
 
     The saved edge belongs to the implementation file. When only an interface
@@ -74,9 +74,15 @@ def refreshed_go_methods(result: dict, context_nodes: list[dict]) -> set[str]:
 
     if not any(effective_suffix(p) in _GO_SUFFIXES for p in result.get("extracted_sources", ())):
         return set()
+    # The resolver also matches methods by name when an old graph or an
+    # incomplete declaration supplies no signature. Use the same ownership edges.
+    method_ids = {
+        edge.get("target") for edges in (context_edges, result["edges"]) for edge in edges
+        if edge.get("relation") == "method"
+    }
     return {
         node["id"] for nodes in (context_nodes, result["nodes"]) for node in nodes
-        if node.get("_go_method_shape")
+        if node["id"] in method_ids and declared_in(node, _GO_SUFFIXES) and method_label(node)
     }
 
 

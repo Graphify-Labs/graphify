@@ -5674,7 +5674,11 @@ def dispatch_command(cmd: str) -> None:
                 ast_result = {"nodes": [], "edges": [], "input_tokens": 0, "output_tokens": 0}
                 _ast_pass_incomplete = True
                 _extraction_incomplete = True  # the whole AST pass was lost
-            _refreshed_go_methods = refreshed_go_methods(ast_result, ast_kwargs.get("resolution_context_nodes", []))
+            _refreshed_go_methods = refreshed_go_methods(
+                ast_result,
+                ast_kwargs.get("resolution_context_nodes", []),
+                ast_kwargs.get("resolution_context_edges", []),
+            )
             # Free the resolution context before the semantic pass and graph build.
             del ast_kwargs
         # An unresolved `import()` target is a node whose source_file is the
