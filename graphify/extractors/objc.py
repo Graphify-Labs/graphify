@@ -52,11 +52,12 @@ def _preproc_identifier_text(node, source: bytes) -> str | None:
 def _is_include_guard(node, source: bytes) -> bool:
     """True when *node* is a whole-file include guard, not a conditional branch.
 
-    A guard is a top-level ``#ifndef NAME`` / ``#ifdef NAME`` /
-    ``#if !defined(NAME)`` that wraps the file body (only comments, includes
-    and directives may sit outside it) and opens with ``#define NAME`` for the
-    same name. A header wrapped in one is compiled unconditionally when
-    included, so its declarations are not conditional.
+    A guard is a top-level ``#ifndef NAME`` / ``#if !defined(NAME)`` that
+    wraps the file body (only comments, includes and directives may sit
+    outside it) and opens with ``#define NAME`` for the same name. A header
+    wrapped in one is compiled unconditionally when included, so its
+    declarations are not conditional. ``#ifdef NAME`` is never a guard: a
+    matching ``#define NAME`` inside it does not make the body unconditional.
     """
     if node.type not in ("preproc_ifdef", "preproc_if"):
         return False
@@ -69,7 +70,7 @@ def _is_include_guard(node, source: bytes) -> bool:
         return False
     if node.type == "preproc_ifdef":
         directive = node.children[0].type if node.children else ""
-        if directive not in ("#ifndef", "#ifdef"):
+        if directive != "#ifndef":
             return False
         guard_name = _preproc_identifier_text(node, source)
     else:

@@ -155,6 +155,19 @@ def test_whole_file_conditional_without_guard_define_is_not_linked(tmp_path):
     assert _refs(result) == []
 
 
+def test_whole_file_ifdef_with_matching_define_is_not_linked(tmp_path):
+    result = _extract_objc(tmp_path, """#ifdef FEATURE
+#define FEATURE
+@protocol Feature
+@end
+@implementation Reader
+- (Protocol *)feature { return @protocol(Feature); }
+@end
+#endif
+""")
+    assert _refs(result) == []
+
+
 @pytest.mark.parametrize("protocol_first", [True, False])
 def test_class_protocol_name_collision_adds_no_edge(tmp_path, protocol_first):
     protocol = "@protocol Feature\n@end\n"
