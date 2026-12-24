@@ -95,6 +95,66 @@ def test_conditional_redeclaration_marks_protocol_ambiguous(tmp_path, conditiona
     assert _refs(result) == []
 
 
+@pytest.mark.parametrize(
+    "guard",
+    [
+        "#ifndef FEATURE_H\n#define FEATURE_H\n",
+        "#if !defined(FEATURE_H)\n#define FEATURE_H\n",
+    ],
+)
+def test_include_guarded_protocol_is_linked(tmp_path, guard):
+    result = _extract_objc(tmp_path, f"""{guard}@protocol Feature
+- (void)show;
+@end
+@interface Reader
+@end
+@implementation Reader
+- (Protocol *)feature {{ return @protocol(Feature); }}
+@end
+#endif
+""")
+    assert _refs(result) == [("-feature", "<Feature>", "L9", "value")]
+
+
+def test_include_guard_after_import_is_linked(tmp_path):
+    result = _extract_objc(tmp_path, """#import <Foundation/Foundation.h>
+#ifndef FEATURE_H
+#define FEATURE_H
+@protocol Feature
+@end
+@implementation Reader
+- (Protocol *)feature { return @protocol(Feature); }
+@end
+#endif
+""")
+    assert _refs(result) == [("-feature", "<Feature>", "L7", "value")]
+
+
+def test_partial_conditional_protocol_is_not_linked(tmp_path):
+    result = _extract_objc(tmp_path, """#ifndef FEATURE_H
+#define FEATURE_H
+@protocol Feature
+@end
+#endif
+@implementation Reader
+- (Protocol *)feature { return @protocol(Feature); }
+@end
+""")
+    assert _refs(result) == []
+
+
+def test_whole_file_conditional_without_guard_define_is_not_linked(tmp_path):
+    result = _extract_objc(tmp_path, """#ifdef DEBUG
+@protocol Feature
+@end
+@implementation Reader
+- (Protocol *)feature { return @protocol(Feature); }
+@end
+#endif
+""")
+    assert _refs(result) == []
+
+
 @pytest.mark.parametrize("protocol_first", [True, False])
 def test_class_protocol_name_collision_adds_no_edge(tmp_path, protocol_first):
     protocol = "@protocol Feature\n@end\n"
