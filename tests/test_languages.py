@@ -3621,10 +3621,12 @@ def test_powershell_scope_qualified_call_resolves(tmp_path):
     f.write_text(
         "function Write-Log { param($m) $m }\n"
         "function Start-Work { script:Write-Log 'hi' }\n"
+        "function Reset-Work { global:Write-Log 'hi' }\n"
         "function Stop-Work { global:Get-External }\n"
     )
     r = extract_powershell(f)
     assert ("Start-Work", "Write-Log") in _edge_labels(r, "calls")
+    assert ("Reset-Work", "Write-Log") in _edge_labels(r, "calls")
     assert "Get-External" in {c["callee"] for c in r["raw_calls"]}
 
 
@@ -3669,6 +3671,32 @@ def test_powershell_global_function_beside_a_same_named_one_stays_apart(tmp_path
     calls = _edge_labels(r, "calls")
     assert ("Run", "Helper") in calls and ("RunGlobal", "global:Helper") in calls
     assert ("Run", "global:Helper") not in calls
+
+
+def test_powershell_global_function_beside_one_in_a_begin_block_stays_apart(tmp_path):
+    """A file-scope begin block runs in the script scope, unlike a function body."""
+    f = tmp_path / "mod.ps1"
+    f.write_text("begin {\n    function global:Helper { 1 }\n    function Helper { 2 }\n}\n")
+    labels = {n["label"] for n in extract_powershell(f)["nodes"]}
+    assert {"global:Helper()", "Helper()"} <= labels
+
+
+@pytest.mark.parametrize("other", [
+    "function Wrapper { function Helper { 2 } }\n",
+    "Invoke-Command { function Helper { 2 } }\n",
+    "class C { [void] M() { function Helper { 2 } } }\n",
+])
+def test_powershell_inner_function_does_not_take_a_global_functions_calls(tmp_path, other):
+    """A `Helper` declared inside a function, script block or method is not visible at
+    file level, so a bare call there still reaches `function global:Helper`."""
+    f = tmp_path / "mod.ps1"
+    f.write_text("function global:Helper { 1 }\n" + other + "function Run { Helper }\n")
+    r = extract_powershell(f)
+    helper = next(n for n in r["nodes"] if n["source_location"] == "L1" and n["label"] != f.name)
+    run = next(n for n in r["nodes"] if n["label"] == "Run()")
+    assert (run["id"], helper["id"]) in {
+        (e["source"], e["target"]) for e in r["edges"] if e["relation"] == "calls"
+    }
 
 
 def test_powershell_scope_modifier_without_a_name_is_kept(tmp_path):

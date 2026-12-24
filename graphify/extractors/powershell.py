@@ -118,19 +118,28 @@ def extract_powershell(path: Path) -> dict:
                         return _read_text(tid, source)
         return None
 
-    def _function_names(node):
+    def _file_level_function_names(node):
+        # Skips what a function, class or script block declares inside itself: a bare
+        # call at file level cannot reach it.
         for child in node.children:
             if child.type == "function_statement":
                 name_node = next((c for c in child.children if c.type == "function_name"), None)
                 if name_node:
                     yield _read_text(name_node, source)
-            yield from _function_names(child)
+                continue
+            if child.type == "class_statement":
+                continue
+            if child.type == "command":
+                cmd = next((c for c in child.children if c.type == "command_name"), None)
+                if cmd is None or _read_text(cmd, source).lower() not in _PS_NAMED_BLOCK_CMDS:
+                    continue
+            yield from _file_level_function_names(child)
 
     # `function global:Foo` next to a script-scope `function Foo` is one function or
     # two depending on how the script is run, so keep the global one as its own node.
     script_scope_names = {
         _PS_SCOPE_MODIFIER_RE.sub("", name).lower()
-        for name in _function_names(root) if not name.lower().startswith("global:")
+        for name in _file_level_function_names(root) if not name.lower().startswith("global:")
     }
 
     def walk(node, parent_class_nid: str | None = None) -> None:
