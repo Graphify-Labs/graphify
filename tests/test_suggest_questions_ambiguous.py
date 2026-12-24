@@ -80,10 +80,13 @@ def test_ambiguous_edges_capped_at_top_n():
         G_many.add_edge(str(i % 500), str((i + 1) % 500), confidence="AMBIGUOUS")
 
     tracemalloc.start()
-    qs_many = suggest_questions(G_many, {}, {}, top_n=7)
-    _, peak = tracemalloc.get_traced_memory()
-    tracemalloc.stop()
+    try:
+        qs_many = suggest_questions(G_many, {}, {}, top_n=7)
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
 
     assert len(qs_many) == 7
     assert all(q["type"] == "ambiguous_edge" and q.get("low_confidence") is True for q in qs_many)
+    assert qs_many == suggest_questions(G_many, {}, {}, top_n=20)[:7]
     assert peak < 500_000
