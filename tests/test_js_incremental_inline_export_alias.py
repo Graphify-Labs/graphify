@@ -52,6 +52,8 @@ def _write_corpus(root: Path, middle: str, main: str) -> None:
     root.mkdir(parents=True, exist_ok=True)
     for name, body in (("base.ts", _BASE), ("middle.ts", _IMPORT + middle), ("main.ts", main)):
         (root / name).write_text(body, encoding="utf-8")
+    # Outrank Git ignore rules set on this machine or in a repo around tmp_path.
+    (root / ".graphifyignore").write_text("!*.ts\n", encoding="utf-8")
 
 
 def _run(root: Path, command: str) -> None:
