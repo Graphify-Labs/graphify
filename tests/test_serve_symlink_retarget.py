@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import threading
+from pathlib import Path
 
 import pytest
 
@@ -130,7 +131,16 @@ def test_slow_build_of_the_previous_default_keeps_the_current_one(tmp_path, load
             assert release.wait(10)
         return load_entry(self, resolved_path, key)
 
+    load = serve_mod._GraphContextCache.load
+    pinned_after = []
+
+    def record_pinned(self, resolved_path, *, pinned=False):
+        result = load(self, resolved_path, pinned=pinned)
+        pinned_after.append((resolved_path, list(self._pinned)))
+        return result
+
     monkeypatch.setattr(serve_mod._GraphContextCache, "_load_entry", slow_for_old)
+    monkeypatch.setattr(serve_mod._GraphContextCache, "load", record_pinned)
     _retarget(link, old)
     slow = threading.Thread(target=_stats, args=(server,))
     slow.start()
@@ -143,10 +153,54 @@ def test_slow_build_of_the_previous_default_keeps_the_current_one(tmp_path, load
         slow.join(10)
     assert not slow.is_alive()
 
-    assert "Nodes: 3" in _stats(server)
     current = str((new / "graph.json").resolve())
+    # The late build must not stay pinned beside the current default.
+    assert (str((old / "graph.json").resolve()), [current]) in pinned_after
+    assert "Nodes: 3" in _stats(server)
     assert loads["paths"].count(current) == 1, "the current default was evicted and parsed again"
     assert list(loads["cache"]._pinned) == [current]
+
+
+@pytest.mark.parametrize("lookup", [1, 2])
+def test_link_retargeted_during_a_request_keeps_only_the_current_default(tmp_path, loads, monkeypatch, lookup):
+    """A request may look the link up just before it moves and use the answer just after."""
+    old, new = _build(tmp_path / "old", "old", 1), _build(tmp_path / "new", "new", 3)
+    link = tmp_path / "current"
+    link.symlink_to(old, target_is_directory=True)
+    server = serve_mod._build_server(str(link / "graph.json"))
+    paused, release = threading.Event(), threading.Event()
+    resolve = Path.resolve
+    lookups = []
+
+    def pause_after_lookup(self, *args, **kwargs):
+        resolved = resolve(self, *args, **kwargs)
+        # Lookups made under the cache lock cannot interleave with a request.
+        if (threading.current_thread() is not threading.main_thread()
+                and self == link / "graph.json" and not loads["cache"]._lock.locked()):
+            lookups.append(resolved)
+            if len(lookups) == lookup:
+                paused.set()
+                assert release.wait(10)
+        return resolved
+
+    monkeypatch.setattr(Path, "resolve", pause_after_lookup)
+    early = threading.Thread(target=_stats, args=(server,))
+    early.start()
+    try:
+        assert paused.wait(10)
+        monkeypatch.setattr(Path, "resolve", resolve)
+        _retarget(link, new)
+        assert "Nodes: 3" in _stats(server)
+    finally:
+        release.set()
+        early.join(10)
+    assert not early.is_alive()
+
+    current = str((new / "graph.json").resolve())
+    assert "Nodes: 3" in _stats(server)
+    assert loads["paths"].count(current) == 1, "the current default was evicted and parsed again"
+    assert list(loads["cache"]._pinned) == [current]
+    assert not loads["cache"]._entries, "an earlier default was kept as a project graph"
 
 
 def test_linked_default_keeps_its_own_slot_when_projects_fill_the_cache(tmp_path, loads, monkeypatch):

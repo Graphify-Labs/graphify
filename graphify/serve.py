@@ -142,12 +142,12 @@ def _max_server_contexts() -> int:
 class _GraphContextCache:
     """Thread-safe graph contexts: one pinned default plus an LRU of projects."""
 
-    def __init__(self, max_contexts: int):
+    def __init__(self, max_contexts: int, default_path: str | None = None):
         self._max_contexts = max_contexts
+        # Kept unresolved: a link in it can be retargeted at any time.
+        self._default_path = default_path
         self._entries: OrderedDict[str, dict] = OrderedDict()
         self._pinned: dict[str, dict] = {}
-        # Where the default graph resolves to now; it moves when a link is retargeted.
-        self.default_path: str | None = None
         self._lock = threading.Lock()
         # One in-flight build per (resolved_path, pinned); keyed separately
         # from `_entries`/`_pinned` so a rebuild in progress for one path
@@ -176,11 +176,18 @@ class _GraphContextCache:
         }
         return entry
 
-    def _drop_stale_pinned(self, resolved_path: str) -> None:
-        """Drop earlier default graphs, holding ``_lock``. The current default is
-        kept even when a slow build of an earlier one finishes after it."""
-        for path in self._pinned.keys() - {resolved_path, self.default_path}:
-            del self._pinned[path]
+    def _drop_stale_pinned(self) -> None:
+        """Drop earlier default graphs, holding ``_lock``.
+
+        The link is read here, not taken from the request, because a slow build
+        of an earlier default can finish after the current one was loaded.
+        """
+        if self._default_path is None:
+            return
+        current = str(Path(self._default_path).resolve())
+        if current in self._pinned:
+            for path in self._pinned.keys() - {current}:
+                del self._pinned[path]
 
     def load(self, resolved_path: str, *, pinned: bool = False) -> tuple[nx.Graph, dict[int, list[str]]]:
         """Return a fresh context, retaining project contexts by LRU order.
@@ -211,7 +218,7 @@ class _GraphContextCache:
             entry = entries.get(resolved_path)
             if entry is not None and entry["key"] == key:
                 if pinned:
-                    self._drop_stale_pinned(resolved_path)
+                    self._drop_stale_pinned()
                 else:
                     self._entries.move_to_end(resolved_path)
                 return entry["G"], entry["communities"]
@@ -250,7 +257,7 @@ class _GraphContextCache:
         with self._lock:
             entries[resolved_path] = new_entry
             if pinned:
-                self._drop_stale_pinned(resolved_path)
+                self._drop_stale_pinned()
             else:
                 self._entries.move_to_end(resolved_path)
                 while len(self._entries) > self._max_contexts:
@@ -3401,7 +3408,7 @@ def _build_server(graph_path: str):
     # The default stays unresolved so a symlink or junction in it is followed on
     # every request, not only at startup (#6283).
     _default_graph_path = str(Path(graph_path).absolute())
-    _ctx_cache = _GraphContextCache(_max_server_contexts())
+    _ctx_cache = _GraphContextCache(_max_server_contexts(), _default_graph_path)
 
     def _load_ctx(path: str):
         """Return the current default or project graph context as a tool error.
@@ -3411,9 +3418,7 @@ def _build_server(graph_path: str):
         available on the same server.
         """
         resolved_path = str(Path(path).resolve())
-        pinned = resolved_path == str(Path(_default_graph_path).resolve())
-        if pinned:
-            _ctx_cache.default_path = resolved_path
+        pinned = path == _default_graph_path or resolved_path == str(Path(_default_graph_path).resolve())
         return _ctx_cache.load(resolved_path, pinned=pinned)
 
     def _resolve_graph_path(project_path) -> str:
