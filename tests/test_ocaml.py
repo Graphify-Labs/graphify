@@ -7,7 +7,7 @@ import pytest
 
 pytest.importorskip("tree_sitter_ocaml")
 
-from graphify.extract import extract_ocaml
+from graphify.extract import extract, extract_ocaml
 
 
 def _write(tmp_path: Path, name: str, body: str) -> Path:
@@ -367,8 +367,6 @@ def test_names_that_normalize_alike_stay_apart(tmp_path, src, labels):
 
 def test_ids_do_not_depend_on_where_the_project_is(tmp_path):
     """An id salted to avoid a clash must not hash the absolute path."""
-    from graphify.extract import extract
-
     ids = []
     for home in ("one", "two"):
         root = tmp_path / home
@@ -419,6 +417,24 @@ module B = struct let f x = x let g x = x end
     ("module C = struct let run () = late 1 let late x = x end", set()),
     ("module rec C : S = struct let run () = D.d 1 end and D : S = struct let d x = x end",
      {("c_run", "d_d")}),
+    # A parameter or local hides a definition only within its own scope.
+    ("let f x = x\nlet run f = f 1\nlet after () = f 1", {("after", "f")}),
+    ("let f x = x\nlet run () = let f = f 1 in f", {("run", "f")}),
+    ("let f x = x\nlet run ?(f = f 1) () = f 2", {("run", "f")}),
+    ("let f x = x\nlet run x = (match x with Some f -> 1 | None -> f 2)", {("run", "f")}),
+    ("let f x = x\nlet run () = (let f = 1 in f); f 2", {("run", "f")}),
+    ("let f x = x\nlet run { f = g } = f 1", {("run", "f")}),  # binds g, not f
+    ("let f x = x\nclass c f = object method m = f 1 end\nlet after () = f 1", {("after", "f")}),
+    ("open A\nlet run f = f 1", set()),
+    ("let run f = A.(f 1)", {("run", "a_f")}),  # the inner `open` hides the parameter
+    ("let run f = let open A in f 1", {("run", "a_f")}),
+    ("let run f = A.f 1", {("run", "a_f")}),
+    ("let run f = let module L = struct let f x = x let go () = f 1 end in 1",
+     {("l_go", "l_f")}),
+    ("let run () = let module A = B in A.f 1\nlet after () = A.f 1",
+     {("run", "b_f"), ("after", "a_f")}),
+    ("let run (module A : S) = A.f 1\nlet after () = A.f 1", {("after", "a_f")}),
+    ("let run x = let (module A) = x in A.f 1", set()),
     # Nothing in this file is the target.
     ("let run () = Ext.f 1", set()),
     ("module X = Ext\nlet run () = X.f 1", set()),
@@ -448,3 +464,48 @@ def test_unresolved_calls_do_not_point_back_at_this_file(tmp_path):
         "let by_param f = f 1\nlet external_ () = Ext.f 1\nlet cross () = Geo.area 1\n"))
     stubs = {n["label"] for n in r["nodes"] if not n["source_file"]}
     assert stubs == {"Ext.f", "area"}
+
+
+@pytest.mark.parametrize("src", [
+    "let run f = f 1",
+    "let run ~f = f 1",
+    "let run ~(f : int -> int) = f 1",
+    "let run ?f () = f 1",
+    "let run ~g:f = f 1",
+    "let run ?(f = g) () = f 1",
+    "let run (a, f) = f 1",
+    "let run (x as f) = f 1",
+    "let run { f; _ } = f 1",
+    "let run { M.f; _ } = f 1",
+    "let run { g = f } = f 1",
+    "let run = fun f -> ignore 1; f 1",
+    "let run = function Some f when f 1 -> f 2 | _ -> 3",
+    "let run x = match x with (`A f | `B f) -> ignore 1; f 1",
+    "let run () = try 1 with E f -> f 1",
+    "let run () = let f x = x in ignore 1; f 1",
+    "let run () = let rec f x = f x in f 1",
+    "let run () = let (g, f) = 1 in f 1",
+    "let run () = let g = 1 and f = 2 in f 1",
+    "let run () = let* f = 1 in f 1",
+    "let run f = List.iter (fun x -> f x) []",
+    "let run f = let module L = struct let go () = f 1 end in 1",
+    "class c f = object method m = f 1 end",
+    "class c = fun f -> object method m = f 1 end",
+    "class c x = let f = x in object method m = f 1 end",
+    "class c = object val f = 1 method m = f 1 end",
+    "class c = object method m f = f 1 end",
+])
+@pytest.mark.parametrize("before", ["", "let f x = x\n"])
+def test_calls_to_parameters_and_locals_are_not_linked(tmp_path, before, src):
+    """Neither to this file's `f` nor, through a stub, to another file's."""
+    r = extract_ocaml(_write(tmp_path, "s.ml", before + src + "\n"))
+    assert "error" not in r
+    label = {n["id"]: n["label"] for n in r["nodes"]}
+    assert "f" not in {label[e["target"]] for e in r["edges"] if e["relation"] == "calls"}
+
+
+def test_calling_a_parameter_does_not_reach_another_file(tmp_path):
+    a = _write(tmp_path, "a.ml", "let apply f x = f x\nlet direct () = area 1\n")
+    b = _write(tmp_path, "b.ml", "let f x = x\nlet area x = x\n")
+    r = extract([a, b], cache_root=tmp_path, parallel=False)
+    assert _rel_pairs(r, "calls") == {("direct", "area")}

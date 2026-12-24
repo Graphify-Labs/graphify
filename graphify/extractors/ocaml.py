@@ -15,8 +15,8 @@ from graphify.ids import decl_salt
 from graphify.rcfile import effective_suffix
 
 
-# A name bound to something this file does not define (a functor parameter, an
-# alias of an external module). Falsy, but distinct from None = "not bound".
+# A name bound to something that has no node in this file (a parameter, a local,
+# an alias of an external module). Falsy, but distinct from None = "not bound".
 _OUTSIDE = ""
 _MODULE_WRAPPERS = ("typed_module_expression", "parenthesized_module_expression", "functor")
 
@@ -52,10 +52,11 @@ def extract_ocaml(path: Path) -> dict:
     owners: dict[str, tuple[str, str, str]] = {}
     declared_names: set[str] = set()
     # Scope tables, filled on pass 1 and read on pass 2. `bindings` maps (kind,
-    # container id, name) to every binding of that name in order, each with the
-    # byte offset it is visible from. Its target is a node id, `(module
-    # expression, container id)` for an alias or functor application, or _OUTSIDE.
-    bindings: dict[tuple[str, str, str], list[tuple[int, Any]]] = {}
+    # container id, name) to every binding of that name, each with the byte
+    # offsets it is visible from and until (infinity unless it is local to an
+    # expression). Its target is a node id, `(module expression, container id)`
+    # for an alias or functor application, or _OUTSIDE.
+    bindings: dict[tuple[str, str, str], list[tuple[int, float, Any]]] = {}
     parent: dict[str, str] = {}
     # container id -> (visible from, visible until, module expression, included)
     opened: dict[str, list[tuple[int, float, Any, bool]]] = {}
@@ -171,14 +172,38 @@ def extract_ocaml(path: Path) -> dict:
             "defines" if container == file_nid else "contains"), line_of(node))
         return nid
 
-    def bind(kind: str, container: str, name: str, start: int, target) -> None:
-        bindings.setdefault((kind, container, name), []).append((start, target))
+    def bind(kind: str, container: str, name: str, start: int, target,
+             until: float = math.inf) -> None:
+        bindings.setdefault((kind, container, name), []).append((start, until, target))
+
+    def bind_locals(node, container: str, start: int, until: float) -> None:
+        """Bind the names in the pattern of a parameter, match case or local
+        `let`. They get no node, but hide any definition of the same name."""
+        pattern = node.child_by_field_name("pattern")
+        stack = [pattern] if pattern is not None else []
+        while stack:
+            n = stack.pop()
+            kind, name = "value", None
+            if n.type in ("value_name", "value_pattern"):
+                name = _read_text(n, source)
+            elif n.type == "field_pattern" and n.child_by_field_name("pattern") is None:
+                name = named_child_text(n.named_children[0], "field_name")  # `{ f; _ }`
+            elif n.type == "package_pattern":  # `(module M : S)`
+                kind, name = "module", named_child_text(n, "module_name")
+            if name:
+                bind(kind, container, name, start, _OUTSIDE, until)
+            stack.extend(n.named_children)
 
     def visible_from(definition) -> int:
         """`let` and `module` are in scope only after their definition, unless
         `rec`: in `let map t = map t` the inner `map` is an earlier one."""
         recursive = any(c.type == "rec" for c in definition.children)
         return definition.start_byte if recursive else definition.end_byte
+
+    def visible_until(definition) -> float:
+        """`let ... in e` ends with `e`; a structure item stays in scope."""
+        outer = definition.parent
+        return outer.end_byte if outer and outer.type == "let_expression" else math.inf
 
     def emit_type(binding, container_nid: str) -> None:
         type_name = named_child_text(binding, "type_constructor")
@@ -205,9 +230,8 @@ def extract_ocaml(path: Path) -> dict:
             if name:
                 add_edge(container_nid, ref_stub(name), "imports_from", line_of(node),
                          confidence="INFERRED")
-                outer = node.parent  # `let open M in e` ends with the expression
-                until = outer.end_byte if outer and outer.type == "let_expression" else math.inf
-                opened.setdefault(container_nid, []).append((node.end_byte, until, mp, False))
+                opened.setdefault(container_nid, []).append(
+                    (node.end_byte, visible_until(node), mp, False))
             return
 
         if t == "local_open_expression":  # M.(e), M.[e], M.{e}
@@ -241,7 +265,7 @@ def extract_ocaml(path: Path) -> dict:
                     is_alias = body is not None and body.type in (
                         "module_path", "module_application")
                     bind("module", container_nid, mname, visible_from(node),
-                         (body, container_nid) if is_alias else mnid)
+                         (body, container_nid) if is_alias else mnid, visible_until(node))
                     for param in params:
                         if param.type == "module_parameter":
                             pname = named_child_text(param, "module_name")
@@ -275,6 +299,8 @@ def extract_ocaml(path: Path) -> dict:
                 if vname and is_toplevel:
                     new_scope = declare(container_nid, vname, "value", lb)
                     bind("value", container_nid, vname, visible_from(node), new_scope)
+                elif visible_until(node) < math.inf:
+                    bind_locals(lb, container_nid, visible_from(node), visible_until(node))
                 # Descend into the body (unit/pattern/local bindings keep the
                 # outer scope) to collect nested definitions and call sites.
                 for child in lb.children:
@@ -316,6 +342,15 @@ def extract_ocaml(path: Path) -> dict:
                     continue
                 cnid = declare(container_nid, cname, "class", binding)
                 parent[cnid] = container_nid
+                header = binding  # `class c f = let g = ... in object ... end`
+                while header is not None:
+                    for child in header.children:
+                        if child.type == "parameter":
+                            bind_locals(child, cnid, child.end_byte, header.end_byte)
+                        elif child.type == "value_definition":
+                            for lb in child.children:
+                                bind_locals(lb, cnid, visible_from(child), header.end_byte)
+                    header = header.child_by_field_name("body")
                 body = _find_object_body(binding)
                 if body is not None:
                     for member in body.children:
@@ -342,7 +377,13 @@ def extract_ocaml(path: Path) -> dict:
                             if not vname:
                                 continue
                             declare(cnid, vname, "field", member)
+                            bind("value", cnid, vname, member.end_byte, _OUTSIDE, body.end_byte)
             return
+
+        if t == "parameter" and node.parent:
+            bind_locals(node, container_nid, node.end_byte, node.parent.end_byte)
+        elif t == "match_case":
+            bind_locals(node, container_nid, node.start_byte, node.end_byte)
 
         if t == "application_expression":
             fn = node.named_children[0] if node.named_children else None
@@ -399,8 +440,8 @@ def extract_ocaml(path: Path) -> dict:
         """The latest binding of `name` in one container that is visible at offset
         `at` (infinity = from outside): its own, one an `include` brings in, or one
         an `open` does, which ends before infinity as it exports nothing. None if
-        there is none, _OUTSIDE if it is bound to something not in this file."""
-        own = [b for b in bindings.get((kind, container, name), ()) if b[0] <= at]
+        there is none, _OUTSIDE if it is bound to something with no node here."""
+        own = [b for b in bindings.get((kind, container, name), ()) if b[0] <= at <= b[1]]
         for start, end, module, included in reversed(opened.get(container, ())):
             if own and start <= own[-1][0]:
                 break
@@ -409,7 +450,7 @@ def extract_ocaml(path: Path) -> dict:
                 found = member(kind, source_module, name) if source_module else None
                 if found is not None:
                     return found
-        return settle(own[-1][1]) if own else None
+        return settle(own[-1][2]) if own else None
 
     def lookup(kind: str, container: str, name: str, at: int) -> str | None:
         scope: str | None = container
@@ -426,6 +467,8 @@ def extract_ocaml(path: Path) -> dict:
         else:
             module = resolve_module(qualifier, container)
             target = member("value", module, callee) if module else None
+        if target == _OUTSIDE:
+            continue  # a parameter or a local
         if target:
             add_edge(caller, target, "calls", line)
         elif callee not in declared_names:
@@ -437,7 +480,7 @@ def extract_ocaml(path: Path) -> dict:
             # `create`: a bare-name stub would be rewired onto that `create` (a
             # self-loop when it is the caller), so key it by the full path.
             add_edge(caller, ref_stub(full_path), "calls", line, confidence="INFERRED")
-        # else: a parameter, a local, or a name from an external `open`. The
-        # declaration this file has under that name is not in scope here.
+        # else: a name from an external `open`. The declaration this file has
+        # under that name is not in scope here.
 
     return {"nodes": nodes, "edges": edges}
