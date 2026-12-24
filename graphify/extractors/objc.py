@@ -188,6 +188,25 @@ def extract_objc(path: Path) -> dict:
         n = node.child_by_field_name(field)
         return _read(n) if n else None
 
+    def _is_instance_pointer(method_type, class_name: str) -> bool:
+        """Match one pointer to this class, ignoring Objective-C parameter qualifiers."""
+        typ = next((c for c in method_type.named_children if c.type == "type_name"), None)
+        if typ is None or method_type.has_error:
+            return False
+        parts = [
+            c for c in typ.named_children
+            if c.type not in ("type_qualifier", "protocol_qualifier", "comment")
+        ]
+        # The grammar can parse these leading nullability specifiers as type identifiers.
+        if len(parts) == 3 and _read(parts[0]) in ("nonnull", "null_unspecified"):
+            parts = parts[1:]
+        return (
+            len(parts) == 2
+            and parts[0].type == "type_identifier" and _read(parts[0]) == class_name
+            and parts[1].type == "abstract_pointer_declarator"
+            and parts[1].child_by_field_name("declarator") is None
+        )
+
     def _type_identifiers(node):
         """Yield every type_identifier under a property's type node, descending
         through generic_specifier/type_name so NSArray<Product *> yields both
@@ -778,17 +797,48 @@ def extract_objc(path: Path) -> dict:
     # The cross-file index lacks arity and method kind. Do not let it
     # retry a local declaration rejected on those grounds.
     local_names = {(owner, "".join(parts)) for owner, _, parts, _ in selectors}
+    class_names = {nid: name for name, nid in local_classes.items()}
     class_method_nids: dict[str, set[str]] = {}
     for m_nid, _, container_nid in method_bodies:
         class_method_nids.setdefault(container_nid, set()).add(m_nid)
     seen_calls: set[tuple[str, str]] = set()
+    # A dot read and an explicit message to its getter each have their own first location.
+    seen_accesses: set[tuple[str, str]] = set()
 
     for caller_nid, body_node, container_nid in method_bodies:
         declarations = _objc_local_var_types(body_node, source, objc_type_table)
         sibling_nids = class_method_nids.get(container_nid, set())
         caller_kind = next((c.type for c in body_node.children if c.type in ("+", "-")), "-")
 
-        def walk_calls(n, local_types: dict[str, str]) -> None:
+        class_name = class_names.get(container_nid)
+
+        def walk_calls(n, local_types: dict[str, str], dot_receivers: dict[str, str]) -> None:
+            # Keep evidence for sibling getters lexical. The file-wide type table
+            # can contain a same-named local from an entirely different method.
+            if n.type in ("compound_statement", "for_statement", "block_literal"):
+                dot_receivers = dot_receivers.copy()
+            if n.type == "method_parameter":
+                param = next((c for c in n.children if c.type == "identifier"), None)
+                declared = next((c for c in n.children if c.type == "method_type"), None)
+                if param and declared and class_name:
+                    dot_receivers[_read(param)] = "-" if _is_instance_pointer(declared, class_name) else ""
+            elif n.type in ("declaration", "parameter_declaration", "for_statement"):
+                # Fast enumeration puts the declarator directly on the for statement.
+                decls = n.children_by_field_name("declarator")
+                if n.type == "for_statement" and n.child_by_field_name("type") is not None:
+                    decls = [c for c in n.children if c.type in ("identifier", "pointer_declarator")][:1]
+                for decl in decls:
+                    if decl.type == "init_declarator":
+                        decl = decl.child_by_field_name("declarator")
+                    if decl is None:
+                        continue
+                    var = _cpp_declarator_name(decl, source)
+                    if var:
+                        inner = decl.child_by_field_name("declarator")
+                        pointer = decl.type == "pointer_declarator" and inner and inner.type == "identifier"
+                        same_class = class_name and _get_name(n, "type") == class_name
+                        dot_receivers[var] = "-" if pointer and same_class else ""
+
             if declarations:
                 if n.type in ("compound_statement", "for_statement"):
                     local_types = local_types.copy()
@@ -901,20 +951,20 @@ def extract_objc(path: Path) -> dict:
                                 "lang": "objc",
                             })
             elif n.type == "field_expression":
-                # self.name / self.product.name — dot-syntax sugar for [self name].
-                # Resolve to a sibling method of the SAME class, matched by EXACT
-                # node id (a method id is _make_id(container, name)). A suffix
-                # substring match would mis-resolve self.name -> -surname and would
-                # let a substring-colliding sibling (-surname) suppress the real
-                # -name edge, so it must be an exact match (#1475).
-                for child in n.children:
-                    if child.type == "field_identifier":
-                        field_name = _read(child)
-                        target = _make_id(container_nid, field_name)
-                        if target in sibling_nids and target != caller_nid:
+                # Only the immediate receiver of a dot can establish the owner.
+                # Still descend into chains so self.child.name keeps self.child.
+                recv = n.child_by_field_name("argument")
+                while recv is not None and recv.type == "parenthesized_expression" and recv.named_child_count == 1:
+                    recv = recv.named_child(0)
+                if recv is not None and recv.type == "identifier" and _get_name(n, "operator") == ".":
+                    kind = dot_receivers.get(_read(recv))
+                    field_name = _get_name(n, "field")
+                    if kind and field_name:
+                        target = selectors.get((container_nid, kind, (field_name,), 0))
+                        if target and target in sibling_nids and target != caller_nid:
                             pair = (caller_nid, target)
-                            if pair not in seen_calls:
-                                seen_calls.add(pair)
+                            if pair not in seen_accesses:
+                                seen_accesses.add(pair)
                                 add_edge(caller_nid, target, "accesses",
                                          n.start_point[0] + 1,
                                          confidence="EXTRACTED", weight=1.0)
@@ -941,8 +991,11 @@ def extract_objc(path: Path) -> dict:
                                      confidence="EXTRACTED", weight=1.0,
                                      context="call")
             for child in n.children:
-                walk_calls(child, local_types)
-        walk_calls(body_node, {})
+                walk_calls(child, local_types, dot_receivers)
+        receivers = {"self": caller_kind}
+        if class_name:
+            receivers[class_name] = "+"
+        walk_calls(body_node, {}, receivers)
 
     result = {"nodes": nodes, "edges": edges, "raw_calls": raw_calls,
               "input_tokens": 0, "output_tokens": 0}

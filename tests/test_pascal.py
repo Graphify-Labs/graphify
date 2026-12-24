@@ -495,3 +495,153 @@ def test_pascal_no_duplicate_method_edges_regex():
     from graphify.extract import _extract_pascal_regex
     r = _extract_pascal_regex(FIXTURES / "sample.pas")
     assert _dup_edges(r) == {}, f"duplicate edges: {_dup_edges(r)}"
+
+
+@pytest.mark.parametrize("use_regex", [False, True], ids=["tree-sitter", "regex-fallback"])
+def test_pascal_oneline_and_forward_class_do_not_swallow_next_class(tmp_path, use_regex):
+    from graphify.extractors.pascal import _extract_pascal_regex, extract_pascal
+
+    fn = _extract_pascal_regex if use_regex else extract_pascal
+    p = tmp_path / "oneline.pas"
+    p.write_text(
+        "unit OneLine;\ninterface\nuses SysUtils;\ntype\n"
+        "  TForward = class;\n  EWidgetError = class(Exception);\n"
+        "  TWidget = class\n  public\n    procedure Paint;\n    function Size: Integer;\n  end;\n"
+        "  TForward = class\n  public\n    procedure Go;\n  end;\n"
+        "implementation\nprocedure TWidget.Paint;\nbegin\nend;\n"
+        "function TWidget.Size: Integer;\nbegin\n  Result := 0;\nend;\n"
+        "procedure TForward.Go;\nbegin\nend;\nend.\n",
+        encoding="utf-8",
+    )
+    r = fn(p)
+    id_to_label = {n["id"]: n["label"] for n in r["nodes"]}
+    for name in ("TWidget", "EWidgetError", "TForward", "Paint()", "Size()", "Go()"):
+        assert _labels(r).count(name) == 1
+    assert not [e for e in r["edges"] if e["relation"] == "method" and e["source"] == _node_id_by_label(r, "EWidgetError")]
+    assert {id_to_label[e["target"]] for e in r["edges"] if e["relation"] == "method" and e["source"] == _node_id_by_label(r, "TWidget")} == {"Paint()", "Size()"}
+    assert {id_to_label[e["target"]] for e in r["edges"] if e["relation"] == "method" and e["source"] == _node_id_by_label(r, "TForward")} == {"Go()"}
+
+
+@pytest.mark.parametrize("use_regex", [False, True], ids=["tree-sitter", "regex-fallback"])
+def test_pascal_class_of_and_implementation_section_classes(tmp_path, use_regex):
+    from graphify.extractors.pascal import _extract_pascal_regex, extract_pascal
+
+    fn = _extract_pascal_regex if use_regex else extract_pascal
+    p_ref = tmp_path / "classof.pas"
+    p_ref.write_text(
+        "unit ClassOf;\ninterface\ntype\n"
+        "  TBase = class\n  public\n    function Kind: Integer; virtual; abstract;\n  end;\n"
+        "  TBaseClass = class of TBase;\n"
+        "  TDerived = class(TBase)\n  public\n    function Kind: Integer; override;\n  end;\n"
+        "implementation\nfunction TDerived.Kind: Integer;\nbegin\n  Result := 1;\nend;\nend.\n",
+        encoding="utf-8",
+    )
+    r = fn(p_ref)
+    id_to_label = {n["id"]: n["label"] for n in r["nodes"]}
+    assert _labels(r).count("TDerived") == 1
+    tderived_id, tbase_id = _node_id_by_label(r, "TDerived"), _node_id_by_label(r, "TBase")
+    assert any(e["source"] == tderived_id and e["target"] == tbase_id and e["relation"] == "inherits" for e in r["edges"])
+    assert {id_to_label[e["target"]] for e in r["edges"] if e["relation"] == "method" and e["source"] == tderived_id} == {"Kind()"}
+
+    p_impl = tmp_path / "implclass.pas"
+    p_impl.write_text(
+        "unit ImplClass;\ninterface\nprocedure Run;\nimplementation\ntype\n"
+        "  THelper = class\n  public\n    procedure Work;\n  end;\n"
+        "procedure THelper.Work;\nbegin\nend;\n"
+        "procedure Run;\nvar\n  H: THelper;\nbegin\n  H := THelper.Create;\n  H.Work;\n  H.Free;\nend;\nend.\n",
+        encoding="utf-8",
+    )
+    r2 = fn(p_impl)
+    assert _labels(r2).count("THelper") == 1 and _labels(r2).count("Work()") == 1
+    thelper_id, work_id = _node_id_by_label(r2, "THelper"), _node_id_by_label(r2, "Work()")
+    assert any(e["source"] == thelper_id and e["target"] == work_id and e["relation"] == "method" for e in r2["edges"])
+    assert not any(e["target"] == work_id and e["relation"] == "contains" for e in r2["edges"])
+
+
+@pytest.mark.parametrize("section", ["interface", "implementation"])
+def test_pascal_regex_methods_after_nested_types(tmp_path, section):
+    from graphify.extractors.pascal import _extract_pascal_regex
+
+    p = tmp_path / "nested.pas"
+    implementation = "implementation\n"
+    p.write_text(
+        "unit Nested;\ninterface\n"
+        + (implementation if section == "implementation" else "")
+        + "type TOuter = class\n  type\n"
+        "    TInner = record\n      Data: record X: Integer; end;\n    end;\n"
+        "    TForward = class;\n    TRef = class of TForward;\n"
+        "    THelper = class\n      procedure Hidden;\n    end;\n"
+        "  const EndText = 'end;';\n  public\n    procedure Foo;\n  end;\n"
+        + (implementation if section == "interface" else "") + "end.\n", encoding="utf-8",
+    )
+    r = _extract_pascal_regex(p)
+    labels = {n["id"]: n["label"] for n in r["nodes"]}
+    assert [(labels[e["source"]], labels[e["target"]], e["relation"]) for e in r["edges"]
+            if labels[e["target"]] in {"Foo()", "Hidden()"}] == [("TOuter", "Foo()", "method")]
+
+
+def test_pascal_regex_variant_record_does_not_end_outer_class(tmp_path):
+    from graphify.extractors.pascal import _extract_pascal_regex
+
+    p = tmp_path / "variant.pas"
+    p.write_text(
+        "unit Variant;\ninterface\ntype\n  TOuter = class\n  type\n"
+        "    TInner = record X: Integer; end;\n"
+        "    TCase = packed record\n      case B: Boolean of\n"
+        "        True: (X: Integer);\n        False: (R: record Y: Byte; end);\n    end;\n"
+        "  procedure Foo;\n  end;\nimplementation\nend.\n",
+        encoding="utf-8",
+    )
+    r = _extract_pascal_regex(p)
+    labels = {n["id"]: n["label"] for n in r["nodes"]}
+    assert [(labels[e["source"]], labels[e["target"]]) for e in _edges_with_relation(r, "method")] == [("TOuter", "Foo()")]
+
+
+@pytest.mark.parametrize("literal", [
+    "'TFake = class'",
+    "'it''s TFake = class'",
+    "'{ TFake = class'",
+    "'procedure TFake;'",
+    "'end; TFake(1)'",
+    "'''\n  TFake = class\n  it's\n  '''",
+], ids=["type", "escaped-quote", "comment-opener", "procedure", "end-and-call", "multiline"])
+def test_pascal_regex_ignores_declarations_in_strings(tmp_path, literal):
+    from graphify.extractors.pascal import _extract_pascal_regex
+
+    p = tmp_path / "strings.pas"
+    source = (
+        "unit Strings;\ninterface\nuses Helper in 'Helper.pas', SysUtils;\nimplementation\n"
+        f"procedure Run;\nbegin\n  WriteLn({literal});\n  Later;\nend;\n"
+        "procedure Later;\nbegin\nend;\nend.\n"
+    )
+    p.write_text(source, encoding="utf-8")
+    r = _extract_pascal_regex(p)
+    labels = {n["id"]: n["label"] for n in r["nodes"]}
+    assert set(labels.values()) == {"strings.pas", "Strings", "Run()", "Later()"}
+    assert r["raw_calls"] == []
+    assert [(labels[e["source"]], labels[e["target"]]) for e in _edges_with_relation(r, "calls")] == [("Run()", "Later()")]
+    assert len(_edges_with_relation(r, "imports")) == 2
+    later = next(e for e in _edges_with_relation(r, "contains") if labels[e["target"]] == "Later()")
+    assert later["source_location"] == f"L{source[:source.index('procedure Later')].count(chr(10)) + 1}"
+
+
+@pytest.mark.parametrize("prefix", [
+    "// don't break\n",
+    "{ don't break }\n",
+    "(* don't break *)\n",
+    "{$MESSAGE 'don''t'}\n",
+    "procedure Q; asm cmp al, \"'\" end;\n",
+], ids=["line", "brace", "paren", "directive", "asm-quote"])
+def test_pascal_regex_stray_apostrophe_keeps_following_class(tmp_path, prefix):
+    from graphify.extractors.pascal import _extract_pascal_regex
+
+    p = tmp_path / "apostrophe.pas"
+    p.write_text(
+        "unit Apostrophe;\ninterface\nimplementation\n" + prefix
+        + "type\n  TReal = class\n    procedure Foo;\n  end;\nconst S = 'x';\nend.\n",
+        encoding="utf-8",
+    )
+    r = _extract_pascal_regex(p)
+    labels = {n["id"]: n["label"] for n in r["nodes"]}
+    assert [(labels[e["source"]], labels[e["target"]], e["source_location"])
+            for e in _edges_with_relation(r, "method")] == [("TReal", "Foo()", "L7")]
