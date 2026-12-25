@@ -4055,14 +4055,22 @@ def dispatch_command(cmd: str) -> None:
         # hyperedge list replaced ours instead of joining it (#6322).
         from graphify.paths import merge_hyperedges, stored_hyperedges
         # The base tells which side edited or deleted a hyperedge. git passes an
-        # empty file when there is no common version, so an unusable one is not
-        # an error: without it both lists are unioned.
+        # empty file when there is no common version, so an unreadable one is not
+        # an error: without it both lists are unioned. An oversized one is, like
+        # the other two inputs: ignoring it would silently bring deletions back.
         _base_hyperedges: list = []
         try:
-            if Path(_base_path).stat().st_size <= _MERGE_MAX_BYTES:
-                _base_data = json.loads(Path(_base_path).read_text(encoding="utf-8"))
-                if isinstance(_base_data, dict):
-                    _base_hyperedges = stored_hyperedges(_base_data)
+            _base_size = Path(_base_path).stat().st_size
+            if _base_size > _MERGE_MAX_BYTES:
+                print(
+                    f"[graphify merge-driver] base graph.json {_base_path} is {_base_size} "
+                    f"bytes, exceeds {_MERGE_MAX_BYTES}-byte cap; aborting merge.",
+                    file=sys.stderr,
+                )
+                sys.exit(1)
+            _base_data = json.loads(Path(_base_path).read_text(encoding="utf-8"))
+            if isinstance(_base_data, dict):
+                _base_hyperedges = stored_hyperedges(_base_data)
         except (OSError, ValueError):
             pass
         _hyperedges = merge_hyperedges(
