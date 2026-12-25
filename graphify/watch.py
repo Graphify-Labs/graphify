@@ -1200,6 +1200,7 @@ def _sqlalchemy_model_partners(
     deleted: set[str],
     code_files: list[Path],
     nodes: list[dict],
+    edges: list[dict],
     identity: Callable[[str], str | None],
     exclude: set[Path],
 ) -> list[Path]:
@@ -1207,28 +1208,41 @@ def _sqlalchemy_model_partners(
 
     A model links to the one table or model its text fits. An added file can
     supply it or make it ambiguous, and a deleted one can do the reverse.
+
+    A graph written by an older version does not record its models, so files
+    that import SQLAlchemy or SQLModel are candidates as well.
     """
     from graphify.sqlalchemy_models import KEY_SQLALCHEMY_MODEL, may_have_sqlalchemy_models
+
+    def reads(path: Path, test: Callable[[bytes], bool]) -> bool:
+        try:
+            return path.suffix.lower() == ".py" and test(path.read_bytes())
+        except OSError:
+            return False
 
     models = {
         identity(str(n["source_file"])) for n in nodes
         if n.get("source_file") and (n.get("metadata") or {}).get(KEY_SQLALCHEMY_MODEL)
-    } - {None}
-    if not models:
-        return []
+    }
     touched = deleted | {key for p in targets if (key := identity(str(p)))}
-    if not (touched & models or any(key.lower().endswith(".sql") for key in touched)):
-        for path in targets:
-            try:
-                if path.suffix.lower() == ".py" and may_have_sqlalchemy_models(path.read_bytes()):
-                    break
-            except OSError:
-                continue
-        else:
-            return []
+    if not (
+        touched & models
+        or any(key.lower().endswith(".sql") for key in touched)
+        or any(reads(p, may_have_sqlalchemy_models) for p in targets)
+    ):
+        return []
+    importers = {
+        identity(str(e["source_file"])) for e in edges
+        if e.get("relation") in ("imports", "imports_from") and e.get("source_file")
+        and str(e.get("target")).split("_")[0] in ("sqlalchemy", "sqlmodel")
+    }
+    candidates = (models | importers) - touched - {None}
+    if not candidates:
+        return []
     return [
-        p for p in code_files if identity(str(p)) in models - touched
-        and Path(os.path.abspath(p)) not in exclude and p.is_file()
+        p for p in code_files
+        if identity(str(p)) in candidates and Path(os.path.abspath(p)) not in exclude
+        and reads(p, lambda source: b"__tablename__" in source)
     ]
 
 
@@ -1280,7 +1294,9 @@ def _incremental_partners(
         already=widened,
     )
     kotlin = _kotlin_callback_partners(targets, deleted, code_files, nodes, identity, exclude)
-    models = _sqlalchemy_model_partners(targets, deleted, code_files, nodes, identity, exclude)
+    models = _sqlalchemy_model_partners(
+        targets, deleted, code_files, nodes, edges, identity, exclude,
+    )
     widened = widened + go_package + kotlin + models
     shadowed = _js_shadowed_importers(
         widened, code_files, nodes, edges, identity, exclude,
