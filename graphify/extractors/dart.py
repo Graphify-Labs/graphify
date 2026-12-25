@@ -24,8 +24,21 @@ _DART_TYPE_BODY_HEADER_RE = re.compile(
     r"(?<![\w$])(?:(?:abstract|sealed|base|interface|final|mixin)\s+)*"
     r"(?:(?:class|mixin|enum)\s+[\w$]|extension(?:\s+[\w$]|\s*<))"
 )
-# A type name as written in a declaration: UpperCamelCase, maybe private or generated.
-_DART_TYPE_NAME_RE = re.compile(r"[_$]*[A-Z][\w$]*")
+# Words that can never name a type: Dart's reserved words, the built-in
+# identifiers a type may not be declared with, and `await` / `yield`. Inside a
+# function body a "type" spelled like one of these is a statement
+# (`return value;`, `await x;`, `throw e;`), not a declaration.
+_DART_NON_TYPE_WORDS = frozenset({
+    "assert", "break", "case", "catch", "class", "const", "continue", "default", "do",
+    "else", "enum", "extends", "false", "final", "finally", "for", "if", "in", "is",
+    "new", "null", "rethrow", "return", "super", "switch", "this", "throw", "true",
+    "try", "var", "void", "while", "with",
+    "abstract", "as", "covariant", "deferred", "export", "extension", "external",
+    "factory", "get", "implements", "import", "interface", "late", "library", "mixin",
+    "operator", "part", "required", "set", "static", "typedef",
+    "await", "yield",
+})
+_DART_IDENTIFIER_RE = re.compile(r"[A-Za-z_$][\w$]*")
 _DART_QUOTE_RE = re.compile(r"['\"]")
 _DART_STRING_STOP_RE = re.compile(r"[\\\n$'\"]")
 _DART_INTERPOLATION_STOP_RE = re.compile(r"['\"{}]")
@@ -757,14 +770,14 @@ def extract_dart(path: Path) -> dict:
             continue
         # A local of a function body is not a declaration of the file. A typed
         # local (`AuthService auth = ...`) still shows that the file uses the
-        # type, so that reference is kept; a lowercase "type" there is a
-        # statement keyword (`return value;`), not a type.
+        # type, so that reference is kept, unless the "type" is a word no type
+        # can be named (`return value;` is a statement, not a declaration).
         in_body = _in_dart_function_body(body_spans, m.start(2) if single_name else m.start(3))
-        if in_body and not (
-            single_name and var_type
-            and _DART_TYPE_NAME_RE.fullmatch(var_type.split("<")[0].split(".")[-1].strip().rstrip("?"))
-        ):
-            continue
+        if in_body:
+            type_word = var_type.split("<")[0].split(".")[-1].strip().rstrip("?") if var_type else ""
+            if not (single_name and _DART_IDENTIFIER_RE.fullmatch(type_word)
+                    and type_word not in _DART_NON_TYPE_WORDS):
+                continue
 
         if single_name:
             if single_name not in {"if", "for", "while", "switch", "catch", "return"}:

@@ -96,6 +96,7 @@ def test_locals_of_a_top_level_function_stay_out_of_the_file(tmp_path: Path) -> 
           String label = 'x';
           late Repo repo;
           AuthService? auth;
+          jsonMap data = load();
           print(doubled + count);
         }
 
@@ -108,10 +109,11 @@ def test_locals_of_a_top_level_function_stay_out_of_the_file(tmp_path: Path) -> 
     defined = _defined_labels(result)
     assert {"main", "configure"} <= defined
     # A nested local function is local to its body, like a local variable.
-    assert defined.isdisjoint({"doubled", "count", "label", "repo", "auth", "attempts", "retryOnce"})
-    # The file still uses the types its locals are declared with, nullable or not.
+    assert defined.isdisjoint({"doubled", "count", "label", "repo", "auth", "data", "attempts", "retryOnce"})
+    # The file still uses the types its locals are declared with: nullable, or
+    # named in lowercase (legal Dart, if unusual).
     referenced = {label.rstrip("?") for label in _labels_by_relation(result, "references")}
-    assert {"Repo", "AuthService"} <= referenced
+    assert {"Repo", "AuthService", "jsonMap"} <= referenced
 
 
 def test_a_string_in_a_function_header_does_not_make_it_a_type(tmp_path: Path) -> None:
