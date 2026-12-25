@@ -1,6 +1,7 @@
 """Dart extractor. Moved verbatim from graphify/extract.py."""
 from __future__ import annotations
 
+import bisect
 import re
 
 from pathlib import Path
@@ -15,6 +16,152 @@ _TYPEDEF_LINE = re.compile(r"\s*typedef\b")
 _DART_DECL_BODY_RE = re.compile(r"\s*(?:(?:async|sync)\*?\s*)?(?:\{|=>)")
 _DART_DECL_PREFIX_RE = re.compile(r"(?:typedef|class|mixin|enum|extension\s+type)\s+$")
 _DART_EXPR_PREFIX_RE = re.compile(r"(?:\b(?:return|await|throw|yield|new|const|else)|[.=(\[,:?&|!+\-*/])$")
+# The text between the previous `;`, `{` or `}` and a `{` declares the block a
+# type body: a class, mixin, enum or extension (`extension type`, the unnamed
+# `extension on T` and `extension<T> on List<T>`), after any modifiers. A Dart
+# name may start with `$`, as generated classes do (`$FooCopyWith`).
+_DART_TYPE_BODY_HEADER_RE = re.compile(
+    r"(?<![\w$])(?:(?:abstract|sealed|base|interface|final|mixin)\s+)*"
+    r"(?:(?:class|mixin|enum)\s+[\w$]|extension(?:\s+[\w$]|\s*<))"
+)
+# A type name as written in a declaration: UpperCamelCase, maybe private or generated.
+_DART_TYPE_NAME_RE = re.compile(r"[_$]*[A-Z][\w$]*")
+_DART_QUOTE_RE = re.compile(r"['\"]")
+_DART_STRING_STOP_RE = re.compile(r"[\\\n$'\"]")
+_DART_INTERPOLATION_STOP_RE = re.compile(r"['\"{}]")
+_DART_SCOPE_TOKEN_RE = re.compile(r"[{}()\[\];]")
+
+
+def _dart_string_end(text: str, start: int) -> int:
+    """Index just past the string literal whose opening quote is at ``start``.
+
+    Follows raw (`r'...'`) and triple-quoted strings, backslash escapes, and
+    `${...}` interpolations with strings nested inside them. A one-line string
+    left open ends at the newline.
+    """
+    n = len(text)
+    quote = text[start]
+    raw = start > 0 and text[start - 1] == "r" and not (start > 1 and (text[start - 2].isalnum() or text[start - 2] in "_$"))
+    close = quote * 3 if text.startswith(quote * 3, start) else quote
+    i = start + len(close)
+    while i < n:
+        m = _DART_STRING_STOP_RE.search(text, i)
+        if m is None:
+            return n
+        i = m.start()
+        ch = text[i]
+        if ch == "\\":
+            i += 1 if raw else 2
+        elif text.startswith(close, i):
+            return i + len(close)
+        elif ch == "\n" and len(close) == 1:
+            return i
+        elif ch == "$" and not raw and text.startswith("${", i):
+            i = _dart_interpolation_end(text, i + 2)
+        else:
+            i += 1
+    return n
+
+
+def _dart_interpolation_end(text: str, start: int) -> int:
+    """Index just past the `}` closing the `${` interpolation whose body starts at ``start``."""
+    depth = 1
+    i = start
+    while True:
+        m = _DART_INTERPOLATION_STOP_RE.search(text, i)
+        if m is None:
+            return len(text)
+        i = m.start()
+        ch = text[i]
+        if ch in "'\"":
+            i = _dart_string_end(text, i)
+            continue
+        depth += 1 if ch == "{" else -1
+        i += 1
+        if depth == 0:
+            return i
+
+
+def _dart_code_without_strings(text: str) -> str:
+    """``text`` with every string literal blanked to spaces, offsets unchanged."""
+    parts: list[str] = []
+    pos = 0
+    while (m := _DART_QUOTE_RE.search(text, pos)) is not None:
+        end = _dart_string_end(text, m.start())
+        parts.append(text[pos:m.start()])
+        parts.append(" " * (end - m.start()))
+        pos = end
+    parts.append(text[pos:])
+    return "".join(parts)
+
+
+def _dart_function_body_spans(text: str) -> list[tuple[int, int]]:
+    """Sorted `(start, end)` spans of the outermost blocks that are not type bodies.
+
+    The variable and function passes record a declaration only at file top
+    level or directly inside a class, mixin, enum or extension body. Any other
+    `{ ... }` (a function or closure body, a statement block, a collection
+    literal) holds statements, so a match inside one is not a declaration.
+    Their 0-2-space indentation limit cannot tell on its own: the body of a
+    top-level function sits at two spaces, the standard Dart indent.
+
+    String literals are blanked first, so a brace or a keyword inside one
+    counts for nothing. A `{` inside parentheses or brackets (a record type
+    `Cubit<({bool loading})>`, named parameters, a map argument) belongs to
+    the surrounding declaration, so it does not end that declaration's header.
+    If braces, parentheses or brackets do not balance (text the comment
+    stripper left behind, such as the tail of a nested `/* /* */ */`), the
+    scan is not trusted: no spans are returned and the passes keep their
+    indentation limit alone. Text that is not Dart, such as a Mason template
+    header `class {{name}}Page {`, is not recognized as a type body.
+    """
+    code = _dart_code_without_strings(text)
+    spans: list[tuple[int, int]] = []
+    # One entry per open brace: (type body?, paren depth outside the brace)
+    stack: list[tuple[bool, int]] = []
+    non_type_open = 0
+    span_start = 0
+    boundary = 0  # just past the last `;`, or `{` / `}` outside parentheses
+    parens = 0
+    for m in _DART_SCOPE_TOKEN_RE.finditer(code):
+        i = m.start()
+        ch = code[i]
+        if ch in "([":
+            parens += 1
+        elif ch in ")]":
+            if parens == 0:
+                return []
+            parens -= 1
+        elif ch == ";":
+            boundary = i + 1
+        elif ch == "{":
+            is_type = (parens == 0 and non_type_open == 0
+                       and _DART_TYPE_BODY_HEADER_RE.search(code, boundary, i) is not None)
+            if not is_type:
+                if non_type_open == 0:
+                    span_start = i
+                non_type_open += 1
+            stack.append((is_type, parens))
+            if parens == 0:
+                boundary = i + 1
+            parens = 0
+        else:
+            if not stack or parens:
+                return []
+            is_type, parens = stack.pop()
+            if not is_type:
+                non_type_open -= 1
+                if non_type_open == 0:
+                    spans.append((span_start, i + 1))
+            if parens == 0:
+                boundary = i + 1
+    return [] if stack or parens else spans
+
+
+def _in_dart_function_body(spans: list[tuple[int, int]], offset: int) -> bool:
+    """True when ``offset`` falls inside one of ``_dart_function_body_spans``."""
+    k = bisect.bisect_right(spans, (offset, float("inf"))) - 1
+    return k >= 0 and spans[k][0] < offset < spans[k][1]
 
 
 def _parse_dart_type_params(raw_params: str) -> set[str]:
@@ -594,7 +741,10 @@ def extract_dart(path: Path) -> dict:
                     type_param_spans.append((dm.start(), decl_end, decl_tps))
 
     # 4. Top-level and class-level variable declarations (generic variables, records, late, and destructuring)
-    # Restrict indentation to 0-2 spaces to avoid matching local variables inside functions or switch expressions
+    # Restrict indentation to 0-2 spaces to avoid matching local variables inside functions or switch expressions.
+    # A top-level function's body sits at two spaces too, so a match inside any
+    # function body is skipped as well (#6320).
+    body_spans = _dart_function_body_spans(src_clean)
     var_pattern = r"^\s{0,2}(?:late\s+)?(?:(?:final|const|var)\s+)?(?:\([^)]+\)\s+|([a-zA-Z0-9_<>,.?]+(?:\s+[a-zA-Z0-9_<>,.?]+){0,3})\s+)?(?:(\w+)|(?:\w+\s*)?\(([^)]+)\))\s*(?:=|$|;)"
     for m in re.finditer(var_pattern, src_clean, re.MULTILINE):
         var_type = m.group(1)
@@ -605,13 +755,24 @@ def extract_dart(path: Path) -> dict:
             continue
         if _TYPEDEF_LINE.match(m.group(0)):  # declared as an alias in 2.5
             continue
+        # A local of a function body is not a declaration of the file. A typed
+        # local (`AuthService auth = ...`) still shows that the file uses the
+        # type, so that reference is kept; a lowercase "type" there is a
+        # statement keyword (`return value;`), not a type.
+        in_body = _in_dart_function_body(body_spans, m.start(2) if single_name else m.start(3))
+        if in_body and not (
+            single_name and var_type
+            and _DART_TYPE_NAME_RE.fullmatch(var_type.split("<")[0].split(".")[-1].strip().rstrip("?"))
+        ):
+            continue
 
         if single_name:
             if single_name not in {"if", "for", "while", "switch", "catch", "return"}:
                 var_line = _line_at(m.start(2))
-                var_nid = _make_id(stem, single_name)
-                add_node(var_nid, single_name, line=var_line)
-                add_edge(file_nid, var_nid, "defines", line=var_line)
+                if not in_body:
+                    var_nid = _make_id(stem, single_name)
+                    add_node(var_nid, single_name, line=var_line)
+                    add_edge(file_nid, var_nid, "defines", line=var_line)
 
                 if var_type and var_type not in {"String", "int", "double", "bool", "num", "dynamic", "Object", "List", "Map", "Set", "void"}:
                     clean_type = var_type.split("<")[0].split(".")[-1].strip()
@@ -636,6 +797,8 @@ def extract_dart(path: Path) -> dict:
     method_matches: list[tuple[re.Match, str]] = []
     for m in re.finditer(method_pattern, src_clean, re.MULTILINE):
         if _TYPEDEF_LINE.match(m.group(0)):  # legacy alias, declared in 2.5
+            continue
+        if _in_dart_function_body(body_spans, m.start(1)):  # a statement, e.g. `return f(x);`
             continue
         raw_name = m.group(1)
         name = raw_name.split(".")[-1]
