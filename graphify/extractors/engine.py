@@ -4710,6 +4710,38 @@ def _lexical_call_target(
         cls = method_owner.get(outer, outer) if outer else None
     return label_to_nid.get(callee)
 
+def _scala_member_target(
+    owner: str,
+    callee: str,
+    methods_by_owner: dict[tuple[str, str], str],
+    class_bases: dict[str, list[str]],
+    *,
+    inherited: bool = False,
+) -> str | None:
+    """The ``callee`` that ``owner`` declares or inherits in this file.
+
+    ``inherited`` (``super.m()``) skips the owner's own. Of several inherited
+    ones, an override wins over what it overrides; two unrelated ones are a tie
+    and bind nothing.
+    """
+    if not inherited and (owner, callee) in methods_by_owner:
+        return methods_by_owner[owner, callee]
+
+    def ancestors(cls: str) -> set[str]:
+        found: set[str] = set()
+        pending = list(class_bases.get(cls, ()))
+        while pending:
+            base = pending.pop()
+            if base not in found:
+                found.add(base)
+                pending.extend(class_bases.get(base, ()))
+        return found
+
+    declaring = {c for c in ancestors(owner) if c != owner and (c, callee) in methods_by_owner}
+    overridden = {c for c in declaring if any(c in ancestors(d) for d in declaring if d != c)}
+    left = declaring - overridden
+    return methods_by_owner[left.pop(), callee] if len(left) == 1 else None
+
 _PYTHON_COMPREHENSIONS = (
     "list_comprehension", "set_comprehension", "dictionary_comprehension", "generator_expression",
 )
@@ -9434,6 +9466,240 @@ def _scala_extension_receiver_name(node, source: bytes) -> str | None:
     if not name or name in _scala_type_parameters_in_scope(node, source):
         return None
     return name
+
+_SCALA_BLOCKS = ("block", "indented_block", "case_clause", "lambda_expression")
+_SCALA_BODIES = ("template_body", "with_template_body", "enum_body")
+_SCALA_VALUE_DEFINITIONS = ("val_definition", "var_definition", "val_declaration", "var_declaration")
+
+
+class _ScalaScopes:
+    """Types of the names in scope at a Scala call, by lexical scoping.
+
+    A type is the name of a class of this file, or "" when the source does not
+    say or the class has no node here. Lookups return None when a scope does not
+    declare the name at all, so the nearest declaration decides: an untyped one
+    hides a typed one further out. Each scope's declarations are read once.
+    """
+
+    def __init__(self, source: bytes) -> None:
+        self.source = source
+        self._scopes: dict[int, tuple[dict[str, Node | None], dict[str, Node]]] = {}
+
+    def _text(self, node) -> str:
+        return _read_text(node, self.source) if node is not None else ""
+
+    def _declared(self, scope) -> tuple[dict[str, Node | None], dict[str, Node]]:
+        """Names declared directly in `scope`: types (the definition of each, None
+        when it is no class with a node) and values (the statement declaring each)."""
+        if scope.id in self._scopes:
+            return self._scopes[scope.id]
+        types: dict[str, Node | None] = {}
+        values: dict[str, Node] = {}
+        for stmt in scope.named_children:
+            name = self._text(stmt.child_by_field_name("name"))
+            if stmt.type == "type_parameters":
+                for param in stmt.named_children:
+                    while param.named_children:
+                        param = param.named_children[0]
+                    types[self._text(param)] = None
+            elif stmt.type in ("class_definition", "trait_definition", "enum_definition"):
+                types.setdefault(name, None if scope.type in _SCALA_BLOCKS else stmt)
+            elif stmt.type == "type_definition":
+                types.setdefault(name, None)
+            elif stmt.type in _SCALA_VALUE_DEFINITIONS:
+                pattern = stmt.child_by_field_name("pattern") or stmt.child_by_field_name("name")
+                for bound in self._pattern(pattern) if pattern is not None else ():
+                    values.setdefault(bound, stmt)
+            elif stmt.type == "self_type" and stmt.named_children:
+                values.setdefault(self._text(stmt.named_children[0]), stmt)
+            elif stmt.type in ("object_definition", "function_definition",
+                               "function_declaration", "given_definition"):
+                values.setdefault(name, stmt)
+        self._scopes[scope.id] = types, values
+        return types, values
+
+    def _pattern(self, pattern) -> dict[str, Node | None]:
+        """Names a pattern binds, each with its type node when it has one."""
+        if pattern.type == "identifier":
+            return {self._text(pattern): None}
+        names: dict[str, Node | None] = {}
+        for child in pattern.named_children:
+            names.update(self._pattern(child))
+        if pattern.type == "typed_pattern":
+            names[self._text(pattern.child_by_field_name("pattern"))] = pattern.child_by_field_name("type")
+        return names
+
+    def type_name(self, node) -> str:
+        """The class a type names. A `Service` nested in some other object is not
+        the `Service` a file imports, and a qualified `java.util.Random` often sits
+        inside a class called `Random` that is not the type meant."""
+        while node is not None and node.type in ("generic_type", "lazy_parameter_type"):
+            node = node.child_by_field_name("type") or next(iter(node.named_children), None)
+        if node is None or self._class(node) is None:
+            return ""
+        return self._text(node)
+
+    def _class(self, node):
+        """Definition of the class a type identifier names."""
+        name = self._text(node) if node.type == "type_identifier" else ""
+        scope = node.parent if name else None
+        while scope is not None:
+            types, _ = self._declared(scope)
+            if name in types:
+                return types[name]
+            scope = scope.parent
+        return None
+
+    def _inherited(self, instance, name: str, seen: frozenset[int] = frozenset()) -> str | None:
+        """Type of the field `name` a class, or `new Repo { ... }`, gets from a base here."""
+        pending = [instance] if instance.type == "instance_expression" else [
+            c for c in instance.children if c.type == "extends_clause"]
+        while pending:
+            node = pending.pop()
+            if node.type != "type_identifier":
+                pending.extend(c for c in node.named_children if c.type in (
+                    "type_identifier", "generic_type", "compound_type"))
+                continue
+            base = self._class(node)
+            if base is None or base.id in seen:
+                continue
+            for body in (c for c in base.children if c.type in _SCALA_BODIES):
+                stmt = self._declared(body)[1].get(name)
+                if stmt is not None and stmt.type != "self_type" and not self._private(stmt):
+                    return self._value(body, name)
+            for param in (p for c in base.children if c.type == "class_parameters" for p in c.named_children):
+                if (any(c.type in ("val", "var") for c in param.children) and not self._private(param)
+                        and self._text(param.child_by_field_name("name")) == name):
+                    return self.type_name(param.child_by_field_name("type"))
+            found = self._inherited(base, name, seen | {base.id})
+            if found is not None:
+                return found
+        return None
+
+    def _private(self, stmt) -> bool:
+        return any(c.type == "modifiers" and self._text(c).split()[:1] == ["private"] for c in stmt.children)
+
+    def new_type(self, node) -> str:
+        """`Repo` for the expression `new Repo(...)`, else ""."""
+        while node is not None and node.type == "parenthesized_expression" and node.named_child_count == 1:
+            node = node.named_children[0]
+        if node is None or node.type != "instance_expression" or not node.named_children:
+            return ""
+        return self.type_name(node.named_children[0])
+
+    def _value(self, scope, name: str) -> str | None:
+        """Type of the `name` declared directly in a block or body."""
+        stmt = self._declared(scope)[1].get(name)
+        if stmt is None:
+            return None
+        if stmt.type == "self_type":
+            # `self: Other =>` may take a method from Other, and `new Repo { self => }`
+            # from its own body.
+            instance = self._instance(scope)
+            if stmt.named_child_count > 1 or instance is None or instance.type == "instance_expression":
+                return ""
+            return self._text(instance.child_by_field_name("name"))
+        if stmt.type == "object_definition":
+            return "" if scope.type in _SCALA_BLOCKS else name
+        if stmt.type in _SCALA_VALUE_DEFINITIONS:
+            pattern = stmt.child_by_field_name("pattern") or stmt.child_by_field_name("name")
+            if pattern is None or pattern.type not in ("identifier", "identifiers"):
+                return ""
+            declared = stmt.child_by_field_name("type")
+            return self.type_name(declared) if declared is not None else self.new_type(
+                stmt.child_by_field_name("value"))
+        if any(c.type == "parameters" for c in stmt.children):
+            return ""
+        return self.type_name(stmt.child_by_field_name("return_type"))
+
+    def _parameter(self, scope, name: str) -> str | None:
+        """Type of the parameter `name` in any parameter list of a class or method."""
+        for clause in scope.children:
+            if clause.type in ("parameters", "class_parameters", "bindings"):
+                for param in clause.named_children:
+                    if self._text(param.child_by_field_name("name")) == name:
+                        return self.type_name(param.child_by_field_name("type"))
+        return None
+
+    def _bound(self, scope, name: str) -> str | None:
+        """Type `scope` itself gives `name`."""
+        if scope.type == "case_clause":
+            pattern = scope.child_by_field_name("pattern")
+            names = self._pattern(pattern) if pattern is not None else {}
+            if name in names:
+                return self.type_name(names[name])
+        elif scope.type == "for_expression":
+            for enumerator in (e for c in scope.children if c.type == "enumerators" for e in c.named_children):
+                names = self._pattern(enumerator.named_children[0]) if enumerator.named_children else {}
+                if name in names:
+                    return self.type_name(names[name])
+        elif scope.type == "lambda_expression":
+            bare = [c for c in scope.children_by_field_name("parameters") if c.is_named]
+            if bare and bare[0].type == "identifier" and self._text(bare[0]) == name:
+                return self.type_name(bare[1]) if len(bare) > 1 else ""
+        if scope.type not in _SCALA_BODIES:
+            bound = self._parameter(scope, name)
+            if bound is not None:
+                return bound
+        return self._value(scope, name)
+
+    def _value_in_scope(self, call, name: str) -> str:
+        scope = call.parent
+        while scope is not None:
+            bound = self._bound(scope, name)
+            if bound is None and scope.type in (*_SCALA_OWNER_TYPES, "instance_expression"):
+                bound = self._inherited(scope, name)
+            if bound is not None:
+                return bound
+            scope = scope.parent
+        return ""
+
+    def _instance(self, node):
+        """The class definition, or `new Repo { ... }`, whose `this` holds at `node`."""
+        scope = node.parent
+        while scope is not None and scope.type not in (*_SCALA_OWNER_TYPES, "given_definition"):
+            if scope.type == "instance_expression" and any(c.type == "template_body" for c in scope.children):
+                break
+            scope = scope.parent
+        return scope
+
+    def receiver(self, call, receiver) -> tuple[str, str]:
+        """What `receiver.m()` is called on: ("this" | "super", "") for the caller's
+        own instance, else ("", type)."""
+        while receiver.type == "parenthesized_expression" and receiver.named_child_count == 1:
+            receiver = receiver.named_children[0]
+        if receiver.type == "generic_function":  # super[Base].m()
+            named = receiver.child_by_field_name("type_arguments")
+            is_super = self._text(receiver.child_by_field_name("function")) == "super"
+            return "", self.type_name(named.named_children[0]) if is_super and named is not None else ""
+        if receiver.type == "identifier":
+            name = self._text(receiver)
+            if name not in ("this", "super"):
+                return "", self._value_in_scope(call, name)
+            instance = self._instance(call)
+            if instance is not None and instance.type == "instance_expression":
+                # Inside `new Repo { ... }`, `this` is that Repo, not the class around it,
+                # unless the body declares the method itself: that one has no node.
+                callee = self._text(call.named_children[0].child_by_field_name("field"))
+                own = name == "this" and any(callee in self._declared(c)[1] for c in instance.children
+                                             if c.type in _SCALA_BODIES)
+                return "", "" if own else self.new_type(instance)
+            return name, ""
+        if receiver.type == "field_expression":
+            outer = self._text(receiver.child_by_field_name("value"))
+            field = self._text(receiver.child_by_field_name("field"))
+            if field == "this":  # Outer.this.m()
+                return "", outer
+            instance = self._instance(call) if outer == "this" else None
+            if instance is not None:  # this.repo.m()
+                for scope in (instance, *(c for c in instance.children if c.type in _SCALA_BODIES)):
+                    bound = self._bound(scope, field)
+                    if bound is not None:
+                        return "", bound
+                return "", self._inherited(instance, field) or ""
+            return "", ""
+        return "", self.new_type(receiver)
+
 
 def _scala_extra_walk(node, source: bytes, file_nid: str, stem: str, str_path: str,
                       nodes: list, edges: list, seen_ids: set, function_bodies: list,
@@ -15109,6 +15375,16 @@ def _extract_generic(
                 edges, _LEXICAL_CALL_LANGUAGES[config.ts_module], label_by_nid, nid_to_sf,
                 method_owner, methods_by_owner, class_parent, csharp_interface_names,
             )
+    # Scala: this file's types by name, for `x.m()` on a typed receiver, and the
+    # classes nested in each, for `Outer.Inner(...)`.
+    scala_types: dict[str, list[str]] = {}
+    scala_nested: dict[tuple[str, str], str] = {}
+    scala_scopes = _ScalaScopes(source)
+    if config.ts_module == "tree_sitter_scala":
+        for nid in dict.fromkeys([*method_owner.values(), *lexical_bases, *class_parent]):
+            scala_types.setdefault(label_by_nid.get(nid, ""), []).append(nid)
+        for nid, outer in class_parent.items():
+            scala_nested[outer, label_by_nid.get(nid, "")] = nid
 
     # Kotlin: this file's types by name and their methods, for `x.m()` on a typed receiver,
     # and how many declarations share each callable name.
@@ -15788,6 +16064,7 @@ def _extract_generic(
             callee_name: str | None = None
             is_member_call: bool = False
             is_this_field_call: bool = False
+            scala_receiver_type = ""
             # `this.m()` / `self.m()` / `super.m()` (and Swift's/Ruby's implicit
             # self): kept apart from member_receiver, which feeds the
             # receiver-typed resolvers and raw_calls.
@@ -15946,6 +16223,10 @@ def _extract_generic(
                                 if child.type == "identifier":
                                     callee_name = _read_text(child, source)
                                     break
+                        receiver = first.child_by_field_name("value")
+                        if receiver is not None:
+                            scala_self, scala_receiver_type = scala_scopes.receiver(node, receiver)
+                            self_receiver = scala_self or None
             elif config.ts_module == "tree_sitter_php" and node.type == "object_creation_expression":
                 # PHP `new Foo(...)` keeps the class in a bare name/qualified_name
                 # child (no field), so the generic call path never names it and a
@@ -16586,6 +16867,10 @@ def _extract_generic(
                 _kotlin_member_defer = (
                     config.ts_module == "tree_sitter_kotlin" and is_member_call and kotlin_receiver is not None
                 )
+                # Scala `x.m()` names a method of x's type. The bare-name map bound
+                # `def save(r) = repo.save(r)` to itself, a false EXTRACTED self-loop,
+                # and `this.save(r)` to whichever class declared `save` last.
+                _scala_member_defer = config.ts_module == "tree_sitter_scala" and is_member_call
                 _swift_defer = (
                     config.ts_module == "tree_sitter_swift"
                     and is_member_call and not self_receiver
@@ -16714,7 +16999,7 @@ def _extract_generic(
                             ts_callable_scopes.local_alias_calls.append(
                                 (caller_nid, local_target, node.start_point[0] + 1)
                             )
-                elif _python_defer or _java_defer or _csharp_defer or _kotlin_member_defer or _swift_defer or _js_member_defer or _cpp_member_defer or (_builtin_member_call and not php_builtin_self_call) or _lua_member_defer or _php_member_defer or is_scoped_call or (
+                elif _python_defer or _java_defer or _csharp_defer or _kotlin_member_defer or _scala_member_defer or _swift_defer or _js_member_defer or _cpp_member_defer or (_builtin_member_call and not php_builtin_self_call) or _lua_member_defer or _php_member_defer or is_scoped_call or (
                     is_member_call
                     and member_receiver
                     and (
@@ -16723,6 +17008,16 @@ def _extract_generic(
                     )
                 ):
                     tgt_nid = None
+                    if _scala_member_defer and not _builtin_member_call:
+                        owners = (
+                            [method_owner[caller_nid]] if self_receiver and caller_nid in method_owner
+                            else scala_types.get(scala_receiver_type, []) if scala_receiver_type else []
+                        )
+                        if len(owners) == 1:
+                            tgt_nid = _scala_member_target(
+                                owners[0], callee_name, methods_by_owner, lexical_bases,
+                                inherited=self_receiver == "super",
+                            ) or scala_nested.get((owners[0], callee_name))
                     if _kotlin_member_defer and not _builtin_member_call:
                         if kotlin_receiver_type:
                             owners = kotlin_types_by_label.get(kotlin_receiver_type, [])
