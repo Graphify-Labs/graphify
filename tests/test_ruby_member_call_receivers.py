@@ -98,13 +98,13 @@ def test_instance_method_does_not_hide_an_inherited_singleton_method(tmp_path):
     assert calls == {("a_url_limit", "a_base_limit")}
 
 
-def test_singleton_method_sharing_a_name_is_not_skipped_for_an_inherited_one(tmp_path):
+def test_own_singleton_method_wins_when_an_instance_method_shares_its_name(tmp_path):
     calls = _calls(tmp_path, a=(
         "class Base\n  def self.limit\n    9\n  end\nend\n"
         "class Url < Base\n  def self.limit\n    8\n  end\n"
         "  def limit\n    1\n  end\n  def to_s\n    self.class.limit\n  end\nend\n"
     ))
-    assert calls == set()
+    assert calls == {("a_url_to_s", "a_url_limit")}
 
 
 def test_self_class_in_a_module_is_the_including_class(tmp_path):

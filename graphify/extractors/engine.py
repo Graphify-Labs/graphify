@@ -15126,8 +15126,8 @@ def _extract_generic(
                 method_owner, methods_by_owner, class_parent, csharp_interface_names,
             )
     # `self.class.m()` skips a class's instance `m`, so it can't hide an
-    # inherited singleton `m`. A name a class declares both ways stays in: it is
-    # the nearest match, though its merged node is no certain target.
+    # inherited singleton `m`. A name a class declares both ways stays in: its
+    # one node stands for the singleton method too, as for `Klass.m()`.
     ruby_class_methods = {
         key: nid for key, nid in methods_by_owner.items()
         if ruby_method_kinds.get(nid) != {"instance"}
@@ -16770,7 +16770,7 @@ def _extract_generic(
                             label_to_nid, scope_parents, method_owner, ruby_class_methods,
                             _local_bases,
                         )
-                        if own is not None and ruby_method_kinds.get(own) == {"singleton"}:
+                        if own is not None and "singleton" in ruby_method_kinds.get(own, ()):
                             tgt_nid = own
                     if _kotlin_member_defer and not _builtin_member_call:
                         if kotlin_receiver_type:
