@@ -1382,3 +1382,83 @@ def test_csharp_external_type_shares_one_placeholder_across_files(tmp_path: Path
         n.get("label") == "List" and not n.get("source_file") and n.get("id") != stub_id
         for n in result["nodes"]
     )
+
+
+def test_csharp_global_namespace_using_alias_resolves(tmp_path: Path):
+    # A `using` alias targeting a type in the global namespace has no dot in its
+    # target FQN; rpartition(".") returns ("", "", "GlobalType"), which must
+    # preserve simple_name rather than overwriting it with the empty namespace.
+    global_file = _write(tmp_path / "Global.cs", "public class GlobalType {}\n")
+    use_file = _write(
+        tmp_path / "Use.cs",
+        "using G = GlobalType;\nnamespace App { public class Use : G {} }\n",
+    )
+    result = extract([global_file, use_file], cache_root=tmp_path)
+
+    defs = _defs(result, "GlobalType")
+    assert len(defs) == 1
+    use_defs = _defs(result, "Use")
+    assert len(use_defs) == 1
+    inh = {
+        (e["source"], e["target"])
+        for e in result["edges"]
+        if e.get("relation") == "inherits"
+    }
+    assert (use_defs[0]["id"], defs[0]["id"]) in inh, (
+        "global-namespace alias `using G = GlobalType;` must resolve Use : G to GlobalType"
+    )
+
+
+def test_csharp_out_of_scope_using_alias_does_not_shadow_sibling_namespace_type(
+    tmp_path: Path,
+):
+    # A namespace-scoped `using Foo = Other.Bar;` in namespace Alpha is out of
+    # scope inside sibling namespace Beta, so `Beta.B : Foo` must resolve to
+    # `Beta.Foo` rather than short-circuiting to a sourceless stub.
+    other = _write(tmp_path / "Other.cs", "namespace Other { public class Bar {} }\n")
+    multi = _write(
+        tmp_path / "File.cs",
+        "namespace Alpha { using Foo = Other.Bar; public class A : Foo {} }\n"
+        "namespace Beta { public class Foo {} public class B : Foo {} }\n",
+    )
+    result = extract([other, multi], cache_root=tmp_path)
+
+    bar = _defs(result, "Bar")[0]
+    beta_foo = _defs(result, "Foo")[0]
+    class_a = _defs(result, "A")[0]
+    class_b = _defs(result, "B")[0]
+    inh = {
+        (e["source"], e["target"])
+        for e in result["edges"]
+        if e.get("relation") == "inherits"
+    }
+    assert (class_a["id"], bar["id"]) in inh
+    assert (class_b["id"], beta_foo["id"]) in inh, (
+        "out-of-scope alias `Foo` in Alpha must not shadow `Beta.Foo` in sibling namespace Beta"
+    )
+
+
+def test_csharp_out_of_scope_using_alias_does_not_shadow_dotted_receiver(
+    tmp_path: Path,
+):
+    other = _write(tmp_path / "Other.cs", "namespace Other { public class Bar {} }\n")
+    multi = _write(
+        tmp_path / "File.cs",
+        "namespace Alpha { using Foo = Other.Bar; public class A : Foo {} }\n"
+        "namespace Beta {\n"
+        "    public class Foo { public class Inner { public static void Ping() {} } }\n"
+        "    public class B { public void Run() { Foo.Inner.Ping(); } }\n"
+        "}\n",
+    )
+    result = extract([other, multi], cache_root=tmp_path)
+
+    run = next(n for n in result["nodes"] if n.get("label") == ".Run()")
+    ping = next(n for n in result["nodes"] if n.get("label") == ".Ping()")
+    calls = {
+        (e["source"], e["target"])
+        for e in result["edges"]
+        if e.get("relation") == "calls"
+    }
+    assert (run["id"], ping["id"]) in calls, (
+        "out-of-scope alias `Foo` in Alpha must not break `Foo.Inner.Ping()` in Beta"
+    )
