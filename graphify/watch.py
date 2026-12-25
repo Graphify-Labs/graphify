@@ -2389,6 +2389,11 @@ def _reconcile_existing_graph(
     existing = _read_existing_graph_json(existing_graph)
     if existing is None:
         return result, existing_graph_data
+    # This path reads the raw dict, so fold a nested-only hyperedge set (what
+    # the git merge driver used to write) onto the top-level key read below, or
+    # the rebuild after a merge deletes every hyperedge (#6322).
+    from graphify.paths import stored_hyperedges
+    existing["hyperedges"] = stored_hyperedges(existing)
     existing_graph_data = existing
 
     # Backfill tier provenance on legacy items (#2334), mirroring
