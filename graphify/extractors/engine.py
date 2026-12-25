@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from collections import ChainMap
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 import hashlib
 import importlib
@@ -3416,16 +3416,81 @@ def _lua_field_leaf(name: str) -> str:
     return name.rsplit(".", 1)[-1]
 
 
-def _lua_pre_scan_field_collisions(root, source: bytes, stem: str) -> dict[str, set[str]]:
+def _lua_key_name(table: str | None, key, source: bytes) -> str | None:
+    """Name of one table entry: `M.load` for `M.load`, `M["load"]` and
+    `{ load = ... }`, `M["a/b"]` for a string that is no identifier. None for a
+    computed key (`M[k]`, `{ [k] = ... }`)."""
+    if not table or key is None:
+        return None
+    text = _read_text(key, source).strip("\"'")
+    if not text:
+        return None
+    if key.type == "string" and not text.isidentifier():
+        return f'{table}["{text}"]'
+    computed = key.type != "string" and key.prev_sibling is not None and key.prev_sibling.type == "["
+    return None if computed else f"{table}.{text}"
+
+
+def _lua_target_name(target, source: bytes) -> str | None:
+    if target.type == "identifier":
+        return _read_text(target, source)
+    table = target.child_by_field_name("table")
+    if table is None:
+        return None
+    return _lua_key_name(_lua_target_name(table, source),
+                         target.child_by_field_name("field"), source)
+
+
+def _lua_named_functions(statement, source: bytes) -> list[tuple[Any, str]]:
+    """The functions an `assignment_statement` names: `f = function() end`,
+    `M.f = function() end` and `M = { f = function() end }`."""
+    lists = {c.type: c for c in statement.children}
+    if "variable_list" not in lists or "expression_list" not in lists:
+        return []
+    pending = [
+        (value, _lua_target_name(target, source))
+        for target, value in zip(lists["variable_list"].children_by_field_name("name"),
+                                 lists["expression_list"].children_by_field_name("value"))
+    ]
+    found = []
+    for value, name in pending:  # grows while tables are opened
+        if name and value.type == "function_definition":
+            found.append((value, name))
+        elif name and value.type == "table_constructor":
+            for item in value.named_children:
+                entry = item.child_by_field_name("value")
+                if entry is not None and entry.type in ("function_definition", "table_constructor"):
+                    key = item.child_by_field_name("name")
+                    pending.append((entry, _lua_key_name(name, key, source)))
+    return found
+
+
+def _lua_pre_scan_function_names(root, source: bytes) -> dict[Any, str]:
+    names: dict[Any, str] = {}
+    stack = [root]
+    while stack:
+        n = stack.pop()
+        if n.type == "assignment_statement":
+            names.update(_lua_named_functions(n, source))
+        stack.extend(n.children)
+    return names
+
+
+def _lua_pre_scan_field_collisions(root, source: bytes, stem: str,
+                                   assigned: Iterable[str] = ()) -> dict[str, set[str]]:
     """Group a Lua file's table-field functions by the id they would get.
 
     ``make_id`` drops ``_`` and folds case, so ``function M._load()`` /
     ``function M.load()`` (or ``Runner:_start()`` / ``Runner:start()``) in one
     file minted one id: the second declaration vanished and its calls were
     credited to its twin. Only dotted/colon names are grouped; a bare
-    ``_x`` / ``x`` pair is the module-level rule's (#2810).
+    ``_x`` / ``x`` pair is the module-level rule's (#2810). ``assigned`` holds
+    the names of the functions written as `M.load = function() end`.
     """
     names: dict[str, set[str]] = {}
+    for text in map(_lua_field_name, assigned):
+        if not text.isidentifier() and normalize_id(_lua_field_leaf(text)):
+            names.setdefault(_make_id(stem, text), set()).add(text)
     stack = [root]
     while stack:
         n = stack.pop()
@@ -11565,8 +11630,11 @@ def _extract_generic(
     # Callable ids an `@overload` stub claimed first; the implementation moves them.
     python_overload_stub_nids: set[str] = set()
     lua_field_groups: dict[str, set[str]] = {}
+    lua_function_names: dict[Any, str] = {}
     if config.ts_module == "tree_sitter_lua":
-        lua_field_groups = _lua_pre_scan_field_collisions(root, source, stem)
+        lua_function_names = _lua_pre_scan_function_names(root, source)
+        lua_field_groups = _lua_pre_scan_field_collisions(
+            root, source, stem, lua_function_names.values())
 
     def add_node(nid: str, label: str, line: int, *, node_type: str | None = None,
                  metadata: dict | None = None, overload_stub: bool = False) -> None:
@@ -11925,8 +11993,11 @@ def _extract_generic(
             config.import_handler(node, source, file_nid, stem, edges, str_path, scope_stack)
             return
 
-        # Import types
-        if t in config.import_types:
+        # Import types. A Lua `local f = function() end` has the node type of a
+        # `local x = require("x")`, but is walked: any `require` in it is found there.
+        if t in config.import_types and not (
+                lua_function_names
+                and any(_lua_named_functions(c, source) for c in node.children)):
             if config.import_handler:
                 if config.ts_module == "tree_sitter_python":
                     imported_modules = config.import_handler(
@@ -13732,10 +13803,13 @@ def _extract_generic(
             return
 
         # Function types
-        if t in config.function_types:
+        lua_function_name = lua_function_names.get(node) if lua_function_names else None
+        if t in config.function_types or lua_function_name:
             # Swift deinit/subscript have no name field — resolve before generic fallback
-            if t == "deinit_declaration":
-                func_name: str | None = "deinit"
+            if lua_function_name:
+                func_name: str | None = lua_function_name
+            elif t == "deinit_declaration":
+                func_name = "deinit"
             elif t == "subscript_declaration":
                 func_name = "subscript"
             elif config.resolve_function_name_fn is not None:
@@ -14500,6 +14574,9 @@ def _extract_generic(
                         scope_parents=scope_parents,
                         lexical_nids_by_scope=lexical_nids_by_scope,
                     )
+                if lua_function_name:
+                    # What is declared inside keeps its own node, as in a callback.
+                    walk(body, parent_class_nid)
                 if config.ts_module == "tree_sitter_php":
                     # Manually walk the body to find nested closures, passing the 
                     # body node itself so `walk()` visits its children.
@@ -15673,6 +15750,9 @@ def _extract_generic(
         receiver_types: dict[str, str] | tuple | None = None,
         extra_locals: frozenset[str] = frozenset(),
     ) -> None:
+        if (lua_function_names and node in lua_function_names
+                and node.child_by_field_name("body") in _tracked_body_ids):
+            return  # `f = function() end` with a node of its own
         if node.type in config.function_boundary_types:
             # JS/TS: an inline/returned closure not separately tracked in
             # function_bodies would otherwise drop its calls at this boundary.
