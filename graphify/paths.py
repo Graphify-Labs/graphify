@@ -787,19 +787,29 @@ def stored_hyperedges(data: dict) -> list:
     return nested if isinstance(nested, list) else []
 
 
-def union_hyperedges(current: list, other: list) -> list:
+def _hyperedge_key(he: object) -> str:
+    """Merge identity of a hyperedge: its ``id``, or its whole value without one."""
+    hid = he.get("id") if isinstance(he, dict) else None
+    # Not truthiness: 0 is a real id, while "" identifies nothing.
+    has_id = hid is not None and hid != ""
+    return json.dumps(["id", hid] if has_id else ["value", he], sort_keys=True)
+
+
+def union_hyperedges(current: list, other: list, base: "list | tuple" = ()) -> list:
     """Union two hyperedge lists, keeping first-seen order.
 
-    Entries sharing an ``id`` collapse to the one from ``other``, matching how
-    nx.compose resolves node and edge attributes. Entries with no ``id``, or an
-    empty one, have no identity to match on, so only exact duplicates collapse.
+    An ``id`` names one hyperedge, so entries sharing it collapse to a single
+    one. If only one side changed it since ``base``, that change is kept; if both
+    did, ``other`` wins, matching how nx.compose resolves node and edge
+    attributes. Entries with no ``id``, or an empty one, have no identity to
+    match on, so only exact duplicates collapse.
     """
-    merged: dict[str, object] = {}
-    for he in (*current, *other):
-        hid = he.get("id") if isinstance(he, dict) else None
-        # Not truthiness: 0 is a real id, while "" identifies nothing.
-        has_id = hid is not None and hid != ""
-        key = json.dumps(["id", hid] if has_id else ["value", he], sort_keys=True)
+    base_by_key = {_hyperedge_key(he): he for he in base}
+    merged = {_hyperedge_key(he): he for he in current}
+    for he in other:
+        key = _hyperedge_key(he)
+        if key in merged and key in base_by_key and he == base_by_key[key]:
+            continue  # unchanged on the other side: keep the current edit
         merged[key] = he
     return list(merged.values())
 

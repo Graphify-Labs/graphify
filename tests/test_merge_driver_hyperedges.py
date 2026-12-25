@@ -33,8 +33,8 @@ def _write_graph(path: Path, hyperedges: list | None, *, slots: str = "both") ->
     return path
 
 
-def _merge(tmp_path: Path, current: Path, other: Path) -> dict:
-    base = _write_graph(tmp_path / "base.json", [])
+def _merge(tmp_path: Path, current: Path, other: Path, base: Path | None = None) -> dict:
+    base = base or _write_graph(tmp_path / "base.json", [])
     r = subprocess.run(
         [sys.executable, "-m", "graphify", "merge-driver", str(base), str(current), str(other)],
         cwd=tmp_path, capture_output=True, text=True,
@@ -87,6 +87,30 @@ def test_merge_driver_treats_empty_id_as_no_id(tmp_path):
     cur = _write_graph(tmp_path / "cur.json", [_he("", "ours")])
     oth = _write_graph(tmp_path / "oth.json", [_he("", "theirs")])
     assert [h["label"] for h in _merge(tmp_path, cur, oth)["hyperedges"]] == ["ours", "theirs"]
+
+
+@pytest.mark.parametrize("ours, theirs, expected", [
+    ("edited", "original", "edited"),   # only we changed it
+    ("original", "edited", "edited"),   # only they changed it
+    ("ours", "theirs", "theirs"),       # both did: other side wins, like nodes
+])
+def test_merge_driver_keeps_an_edit_made_on_one_side(tmp_path, ours, theirs, expected):
+    base = _write_graph(tmp_path / "base.json", [_he("x", "original")])
+    cur = _write_graph(tmp_path / "cur.json", [_he("x", ours)])
+    oth = _write_graph(tmp_path / "oth.json", [_he("x", theirs)])
+    merged = _merge(tmp_path, cur, oth, base)
+    assert [(h["id"], h["label"]) for h in merged["hyperedges"]] == [("x", expected)]
+
+
+@pytest.mark.parametrize("content", ["", "{broken", "[]"])
+def test_merge_driver_tolerates_an_unusable_base(tmp_path, content):
+    """git passes an empty base when both branches added graph.json."""
+    base = tmp_path / "base.json"
+    base.write_text(content, encoding="utf-8")
+    cur = _write_graph(tmp_path / "cur.json", [_he("ours")])
+    oth = _write_graph(tmp_path / "oth.json", [_he("theirs")])
+    merged = _merge(tmp_path, cur, oth, base)
+    assert [h["id"] for h in merged["hyperedges"]] == ["ours", "theirs"]
 
 
 def _built_repo(tmp_path: Path) -> tuple[Path, Path, dict]:
