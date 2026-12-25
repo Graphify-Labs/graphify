@@ -119,6 +119,12 @@ end
     ]
 
 
+def test_functions_in_a_callback_assigned_to_a_local_are_found(tmp_path):
+    r = _extract(tmp_path, "local ok = pcall(function()\n  function M.a() end\n  M.b = function() M.a() end\nend)\n")
+    assert _functions(r) == {"M.a()", "M.b()"}
+    assert _calls(r) == [("M.b", "M.a")]
+
+
 def test_calls_of_a_function_without_a_node_go_to_the_enclosing_one(tmp_path):
     r = _extract(tmp_path, "local function helper() end\n"
                            "function M.run()\n  local inner = function() helper() end\nend\n")
@@ -132,10 +138,13 @@ def test_calls_of_a_function_without_a_node_go_to_the_enclosing_one(tmp_path):
     ('M.f = function()\n  local x = require("a")\nend', [("a", "2")]),
     ('local M = {\n  a = require("a"),\n  f = function() end,\n}', [("a", "2")]),
     ('local a, f = require("a").new(), function() end', [("a", "1")]),
-    # A local that names no function is read as before, even next to one that does.
-    ("local f = function() end\nlocal cmd = \"lua require('a')\"", [("a", "2")]),
+    ('local a, b = require("a"), require("b")', [("a", "1"), ("b", "1")]),
+    # Only a call is an import, not text that looks like one.
+    ("local cmd = \"lua require('a')\"", []),
+    ("local x = 1 -- require('a')", []),
+    ("local x = {\n  -- require('a')\n}", []),
 ])
-def test_require_is_recorded_once(tmp_path, src, expected):
+def test_each_require_call_is_recorded_once(tmp_path, src, expected):
     assert _imports(_extract(tmp_path, src + "\n")) == expected
 
 

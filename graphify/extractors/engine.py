@@ -3445,8 +3445,6 @@ def _lua_named_functions(statement, source: bytes) -> list[tuple[Any, str]]:
     """The functions an `assignment_statement` names: `f = function() end`,
     `M.f = function() end` and `M = { f = function() end }`."""
     lists = {c.type: c for c in statement.children}
-    if "variable_list" not in lists or "expression_list" not in lists:
-        return []
     pending = [
         (value, _lua_target_name(target, source))
         for target, value in zip(lists["variable_list"].children_by_field_name("name"),
@@ -11993,11 +11991,8 @@ def _extract_generic(
             config.import_handler(node, source, file_nid, stem, edges, str_path, scope_stack)
             return
 
-        # Import types. A Lua `local f = function() end` has the node type of a
-        # `local x = require("x")`, but is walked: any `require` in it is found there.
-        if t in config.import_types and not (
-                lua_function_names
-                and any(_lua_named_functions(c, source) for c in node.children)):
+        # Import types
+        if t in config.import_types:
             if config.import_handler:
                 if config.ts_module == "tree_sitter_python":
                     imported_modules = config.import_handler(

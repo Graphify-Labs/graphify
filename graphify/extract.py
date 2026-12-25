@@ -1905,7 +1905,7 @@ _PHP_CONFIG = LanguageConfig(
 
 
 def _import_lua(node, source: bytes, file_nid: str, stem: str, edges: list, str_path: str, scope_stack: list[str] | None = None) -> None:
-    """Extract require('module') from Lua variable_declaration nodes."""
+    """Extract the module from a Lua ``require('module')`` call."""
     text = _read_text(node, source)
     import re
     m = re.search(r"""require\s*[\('"]\s*['"]?([^'")\s]+)""", text)
@@ -1932,7 +1932,6 @@ _LUA_CONFIG = LanguageConfig(
     ts_language_fn="language",
     class_types=frozenset(),
     function_types=frozenset({"function_declaration"}),
-    import_types=frozenset({"variable_declaration"}),
     call_types=frozenset({"function_call"}),
     call_function_field="name",
     call_accessor_node_types=frozenset({"method_index_expression"}),
