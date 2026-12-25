@@ -720,3 +720,142 @@ def test_bound_name_is_not_a_signal(tmp_path, header, own, shadow):
     assert _pairs(_extract(tmp_path), "uses") == {
         ("a.gd:.bare()", target), ("a.gd:.via_self()", target), (holder, target),
     }
+
+
+def _scoping_project(tmp_path, body):
+    """``a.gd`` with an own method/signal and an inherited one of each."""
+    _write_files(tmp_path, **{
+        "base.gd": "class_name Base\nsignal died\nfunc jab():\n\tpass\n",
+        "a.gd": "extends Base\nsignal hurt\nfunc hit():\n\tpass\n" + body,
+    })
+    return _extract(tmp_path)
+
+
+@_needs_gdscript
+@pytest.mark.parametrize("binder", [
+    "\tvar f = func(hit, jab): print(hit, jab)\n",
+    "\ts.connect(func(hit, jab): print(hit, jab))\n",
+    "\tvar f = func():\n\t\tvar hit = 1\n\t\tvar jab = 2\n",
+])
+def test_lambda_names_do_not_shadow_the_enclosing_method(tmp_path, binder):
+    body = "func go(s, t):\n\ts.connect(hit)\n" + binder + "\tt.connect(jab)\n\tt.connect(hit.bind(1))\n"
+    assert _pairs(_scoping_project(tmp_path, body), "references") == {
+        ("a.gd:.go()", "a.gd:.hit()"), ("a.gd:.go()", "base.gd:.jab()"),
+    }
+
+
+@_needs_gdscript
+@pytest.mark.parametrize("binder", [
+    "\tvar f = func(died, hurt): print(died, hurt)\n",
+    "\tvar f = func():\n\t\tvar died = 1\n\t\tvar hurt = 2\n",
+])
+def test_lambda_names_do_not_shadow_signals_outside_it(tmp_path, binder):
+    body = "func go():\n" + binder + "\tdied.emit()\n\thurt.emit()\n"
+    assert _pairs(_scoping_project(tmp_path, body), "uses") == {
+        ("a.gd:.go()", "a.gd:signal hurt"), ("a.gd:.go()", "base.gd:signal died"),
+    }
+
+
+@_needs_gdscript
+@pytest.mark.parametrize("body", [
+    "func go(s):\n\tvar f = func(hit, jab, died, hurt):\n"
+    "\t\ts.connect(hit)\n\t\ts.connect(jab)\n\t\tdied.emit()\n\t\thurt.emit()\n",
+    "func go(s):\n\tvar f = func(hit, jab, died, hurt):\n\t\tvar g = func():\n"
+    "\t\t\ts.connect(hit)\n\t\t\ts.connect(jab)\n\t\t\tdied.emit()\n\t\t\thurt.emit()\n",
+    "func go(s, hit, jab, died, hurt):\n\tvar f = func():\n"
+    "\t\ts.connect(hit)\n\t\ts.connect(jab)\n\t\tdied.emit()\n\t\thurt.emit()\n",
+])
+def test_bound_names_shadow_inside_lambdas(tmp_path, body):
+    result = _scoping_project(tmp_path, body)
+    assert not _pairs(result, "references")
+    assert not _pairs(result, "uses")
+
+
+@_needs_gdscript
+def test_initialiser_lambda_parameters_stay_in_their_lambda(tmp_path):
+    body = "var f = func(s, hit): s.connect(hit)\nvar g = func(s): s.connect(hit)\n"
+    assert _pairs(_scoping_project(tmp_path, body), "references") == {("a.gd:a.gd", "a.gd:.hit()")}
+
+
+@_needs_gdscript
+@pytest.mark.parametrize("body", [
+    "func go(s, x):\n\tif x:\n\t\tvar hit = 1\n\ts.connect(hit)\n",
+    "func go(s):\n\ts.connect(hit)\n\tvar hit = 1\n",
+    "func go(s, all):\n\tfor hit in all:\n\t\tpass\n\ts.connect(hit)\n",
+    "func go(s, v):\n\tmatch v:\n\t\t[var hit]:\n\t\t\tpass\n\t\t_:\n\t\t\ts.connect(hit)\n",
+])
+def test_locals_end_with_their_block(tmp_path, body):
+    assert _pairs(_scoping_project(tmp_path, body), "references") == {("a.gd:.go()", "a.gd:.hit()")}
+
+
+@_needs_gdscript
+@pytest.mark.parametrize("body", [
+    "func go(s, x):\n\tvar hit = 1\n\tif x:\n\t\ts.connect(hit)\n",
+    "func go(s, all):\n\tfor hit in all:\n\t\tif s:\n\t\t\ts.connect(hit)\n",
+    "func go(s, v):\n\tmatch v:\n\t\t{\"k\": var hit} when hit:\n\t\t\ts.connect(hit)\n",
+    "func go(s, ...hit: Array):\n\ts.connect(hit)\n",
+])
+def test_locals_reach_nested_blocks(tmp_path, body):
+    assert not _pairs(_scoping_project(tmp_path, body), "references")
+
+
+@_needs_gdscript
+def test_parameter_default_is_not_a_bound_name(tmp_path):
+    body = "func go(s, a = hit, b: Callable = jab):\n\ts.connect(hit)\n\ts.connect(jab)\n"
+    assert _pairs(_scoping_project(tmp_path, body), "references") == {
+        ("a.gd:.go()", "a.gd:.hit()"), ("a.gd:.go()", "base.gd:.jab()"),
+    }
+
+
+@_needs_gdscript
+@pytest.mark.parametrize("body", [
+    "func go(s):\n\tif s:\n\t\tvar jab = make()\n# note\n\t\ts.connect(jab)\n",
+    "func go(s):\n\tif s:\n\t\tvar died = make()\n# note\n\t\tdied.emit()\n",
+    "func go(s):\r\n\tif s:\r\n\t\tvar jab = make()\r\n# note\r\n\t\ts.connect(jab)\r\n",
+    "func go(s):\n\tfor x in s:\n\t\tvar jab = make()\n\t# note\n\t\ts.connect(jab)\n",
+    "func go(s):\n\tvar f = func():\n\t\tvar died = make()\n# note\n\t\tdied.emit()\n",
+    "func go(s):\n\tif s:\n\t\tvar jab = make()\n#region x\n\t\ts.connect(jab)\n#endregion\n",
+])
+def test_outdented_comment_does_not_end_a_block(tmp_path, body):
+    result = _scoping_project(tmp_path, body)
+    assert not _pairs(result, "references")
+    assert not _pairs(result, "uses")
+
+
+@_needs_gdscript
+@pytest.mark.parametrize("comment", ["#region x", "#endregion"])
+def test_statements_after_an_outdented_region_stay_in_the_method(tmp_path, comment):
+    result = _scoping_project(tmp_path, f"func go(s):\n\tpass\n{comment}\n\ts.connect(jab)\n")
+    assert _pairs(result, "references") == {("a.gd:.go()", "base.gd:.jab()")}
+    assert [e["source_location"] for e in result["edges"] if e["relation"] == "references"] == ["L8"]
+
+
+@_needs_gdscript
+@pytest.mark.parametrize("prefix", [
+    'var t = """\n# x """\n', "var t = '''\n# x '''\n", 'var t = "\n# x"\n', "var t = '\n\t# x'\n",
+    'var t = "a \\" b\n# x"\n', '# don\'t\nvar t = 1  # "\n', "var t = 1 + \\\n# c\n\t2\n",
+])
+def test_comment_blanking_leaves_strings_and_code_alone(tmp_path, prefix):
+    result = _scoping_project(tmp_path, prefix + "func go(s):\n\ts.connect(jab)\n\t\t# end")
+    assert ("a.gd:a.gd", "a.gd:.go()") in _pairs(result, "method")
+    assert _pairs(result, "references") == {("a.gd:.go()", "base.gd:.jab()")}
+
+
+@_needs_gdscript
+def test_for_variable_is_not_bound_in_its_iterable(tmp_path):
+    body = "func go(s):\n\tfor jab in s.connect(jab):\n\t\ts.connect(jab)\n"
+    assert _pairs(_scoping_project(tmp_path, body), "references") == {("a.gd:.go()", "base.gd:.jab()")}
+
+
+def test_comment_blanking_takes_unclosed_quotes_to_the_end():
+    from graphify.extractors.gdscript import _blank_comment_lines
+
+    source = b'\\"' * 50_000
+    assert _blank_comment_lines(source) == source
+
+
+@_needs_gdscript
+def test_quote_in_a_trailing_comment_does_not_open_a_string(tmp_path):
+    body = ("func go(s):\n\tif s:\n\t\tvar jab = 1  # \"\n# note\n"
+            "\t\tvar b = \"x\"\n\t\ts.connect(jab)\n")
+    assert not _pairs(_scoping_project(tmp_path, body), "references")
