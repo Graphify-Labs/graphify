@@ -791,13 +791,15 @@ def union_hyperedges(current: list, other: list) -> list:
     """Union two hyperedge lists, keeping first-seen order.
 
     Entries sharing an ``id`` collapse to the one from ``other``, matching how
-    nx.compose resolves node and edge attributes. Entries without an ``id`` have
-    no identity to match on, so only exact duplicates collapse.
+    nx.compose resolves node and edge attributes. Entries with no ``id``, or an
+    empty one, have no identity to match on, so only exact duplicates collapse.
     """
     merged: dict[str, object] = {}
     for he in (*current, *other):
         hid = he.get("id") if isinstance(he, dict) else None
-        key = json.dumps(["id", hid] if hid else ["value", he], sort_keys=True)
+        # Not truthiness: 0 is a real id, while "" identifies nothing.
+        has_id = hid is not None and hid != ""
+        key = json.dumps(["id", hid] if has_id else ["value", he], sort_keys=True)
         merged[key] = he
     return list(merged.values())
 

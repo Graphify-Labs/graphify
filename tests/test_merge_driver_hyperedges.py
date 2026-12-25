@@ -13,7 +13,7 @@ from graphify.watch import _rebuild_code
 NODES = ("a", "b", "c")
 
 
-def _he(hid: str | None, label: str = "flow") -> dict:
+def _he(hid: str | int | None, label: str = "flow") -> dict:
     he = {"label": label, "nodes": list(NODES), "source_file": "app.py"}
     return he if hid is None else {"id": hid, **he}
 
@@ -73,6 +73,20 @@ def test_merge_driver_keeps_idless_hyperedges_without_duplicating_shared_ones(tm
     oth = _write_graph(tmp_path / "oth.json", [_he(None, "shared"), _he(None, "theirs")])
     merged = _merge(tmp_path, cur, oth)
     assert [h["label"] for h in merged["hyperedges"]] == ["shared", "ours", "theirs"]
+
+
+def test_merge_driver_matches_hyperedges_with_id_zero(tmp_path):
+    """0 is falsy but still an id, so the other side's entry replaces ours."""
+    cur = _write_graph(tmp_path / "cur.json", [_he(0, "old")])
+    oth = _write_graph(tmp_path / "oth.json", [_he(0, "new")])
+    assert [h["label"] for h in _merge(tmp_path, cur, oth)["hyperedges"]] == ["new"]
+
+
+def test_merge_driver_treats_empty_id_as_no_id(tmp_path):
+    """An empty id identifies nothing: distinct entries must not collapse."""
+    cur = _write_graph(tmp_path / "cur.json", [_he("", "ours")])
+    oth = _write_graph(tmp_path / "oth.json", [_he("", "theirs")])
+    assert [h["label"] for h in _merge(tmp_path, cur, oth)["hyperedges"]] == ["ours", "theirs"]
 
 
 def _built_repo(tmp_path: Path) -> tuple[Path, Path, dict]:
