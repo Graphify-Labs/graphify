@@ -116,6 +116,31 @@ class C { def typed(m: Mix): Int = m.go(1) }
     assert calls == {("Mix.viaThis", "Q.go"), ("Mix.viaSuper", "Q.go"), ("C.typed", "Q.go")}
 
 
+@pytest.mark.parametrize("header, target", [
+    ("class C extends Left with Right", "Right.go"),
+    ("class C extends Right with Left", "Left.go"),
+    ("class C extends Both with Left", "Right.go"),
+    ("class C extends Impl with Declares", "Impl.go"),
+])
+def test_unrelated_overrides_follow_the_trait_order(tmp_path, header, target):
+    """The rightmost trait wins, unless it was already mixed in or only declares the method."""
+    calls = _calls(tmp_path, f"""
+trait Root {{ def go(i: Int): Int = i }}
+trait Left extends Root {{ override def go(i: Int): Int = i }}
+trait Right extends Root {{ override def go(i: Int): Int = i }}
+class Both extends Left with Right
+trait Declares {{ def go(i: Int): Int }}
+class Impl {{ def go(i: Int): Int = i }}
+{header} {{
+  def viaThis(): Int = this.go(1)
+  def viaSuper(): Int = super.go(1)
+}}
+""")
+    assert {t for c, t in calls if c == "C.viaThis"} == {target}
+    if "Declares" not in header:
+        assert {t for c, t in calls if c == "C.viaSuper"} == {target}
+
+
 def test_inherited_field_hides_an_outer_name(tmp_path):
     calls = _calls(tmp_path, f"""{TYPES}
 trait HasRepo {{ val repo: Other = new Other }}

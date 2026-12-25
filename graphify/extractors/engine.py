@@ -4710,37 +4710,43 @@ def _lexical_call_target(
         cls = method_owner.get(outer, outer) if outer else None
     return label_to_nid.get(callee)
 
+def _scala_linearization(
+    cls: str, class_bases: dict[str, list[str]], orders: dict[str, list[str]],
+) -> list[str]:
+    """``cls`` and its in-file bases, in the order Scala looks a member up.
+
+    The rightmost base comes first, and a base reached twice counts where it
+    comes last, so an override precedes what it overrides. ``orders`` keeps the
+    results for the file.
+    """
+    if cls not in orders:
+        orders[cls] = []  # a cycle, which only broken source has, ends here
+        order = [cls]
+        for base in reversed(class_bases.get(cls, ())):
+            order += _scala_linearization(base, class_bases, orders)
+        orders[cls] = list(reversed(dict.fromkeys(reversed(order))))
+    return orders[cls]
+
 def _scala_member_target(
     owner: str,
     callee: str,
     methods_by_owner: dict[tuple[str, str], str],
     class_bases: dict[str, list[str]],
+    concrete: set[str],
+    orders: dict[str, list[str]],
     *,
     inherited: bool = False,
 ) -> str | None:
     """The ``callee`` that ``owner`` declares or inherits in this file.
 
-    ``inherited`` (``super.m()``) skips the owner's own. Of several inherited
-    ones, an override wins over what it overrides; two unrelated ones are a tie
-    and bind nothing.
+    ``inherited`` (``super.m()``) skips the owner's own. A method with a body
+    wins over one a later trait only declares.
     """
     if not inherited and (owner, callee) in methods_by_owner:
         return methods_by_owner[owner, callee]
-
-    def ancestors(cls: str) -> set[str]:
-        found: set[str] = set()
-        pending = list(class_bases.get(cls, ()))
-        while pending:
-            base = pending.pop()
-            if base not in found:
-                found.add(base)
-                pending.extend(class_bases.get(base, ()))
-        return found
-
-    declaring = {c for c in ancestors(owner) if c != owner and (c, callee) in methods_by_owner}
-    overridden = {c for c in declaring if any(c in ancestors(d) for d in declaring if d != c)}
-    left = declaring - overridden
-    return methods_by_owner[left.pop(), callee] if len(left) == 1 else None
+    found = [methods_by_owner[c, callee] for c in _scala_linearization(owner, class_bases, orders)[1:]
+             if (c, callee) in methods_by_owner]
+    return next((nid for nid in found if nid in concrete), found[0] if found else None)
 
 _PYTHON_COMPREHENSIONS = (
     "list_comprehension", "set_comprehension", "dictionary_comprehension", "generator_expression",
@@ -15380,6 +15386,8 @@ def _extract_generic(
     scala_types: dict[str, list[str]] = {}
     scala_nested: dict[tuple[str, str], str] = {}
     scala_scopes = _ScalaScopes(source)
+    scala_concrete = {nid for nid, _ in function_bodies}
+    scala_orders: dict[str, list[str]] = {}
     if config.ts_module == "tree_sitter_scala":
         for nid in dict.fromkeys([*method_owner.values(), *lexical_bases, *class_parent]):
             scala_types.setdefault(label_by_nid.get(nid, ""), []).append(nid)
@@ -17016,7 +17024,7 @@ def _extract_generic(
                         if len(owners) == 1:
                             tgt_nid = _scala_member_target(
                                 owners[0], callee_name, methods_by_owner, lexical_bases,
-                                inherited=self_receiver == "super",
+                                scala_concrete, scala_orders, inherited=self_receiver == "super",
                             ) or scala_nested.get((owners[0], callee_name))
                     if _kotlin_member_defer and not _builtin_member_call:
                         if kotlin_receiver_type:
