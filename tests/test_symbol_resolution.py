@@ -328,6 +328,130 @@ def test_resolve_python_import_guided_calls_emits_extracted_edge(tmp_path: Path)
     ]
 
 
+def test_resolve_python_import_guided_calls_preserves_distinct_call_sites(tmp_path: Path) -> None:
+    """Issue #6218: multiple calls to an imported alias from one caller must keep
+    one edge per distinct source_location while still deduplicating identical sites.
+    """
+    pkg = tmp_path / "pkg"
+    pkg.mkdir()
+    api = pkg / "api.py"
+    caller = pkg / "t.py"
+    api.write_text("def leaf(value):\n    return value\n", encoding="utf-8")
+    caller.write_text(
+        "from pkg.api import leaf as subject\n\ndef test_leaf():\n    subject(1)\n    return subject(2)\n",
+        encoding="utf-8",
+    )
+
+    per_file = [
+        {"raw_calls": []},
+        {
+            "raw_calls": [
+                {
+                    "caller_nid": "pkg_t_test_leaf",
+                    "callee": "subject",
+                    "is_member_call": False,
+                    "source_file": str(caller),
+                    "source_location": "L4",
+                },
+                {
+                    "caller_nid": "pkg_t_test_leaf",
+                    "callee": "subject",
+                    "is_member_call": False,
+                    "source_file": str(caller),
+                    "source_location": "L5",
+                },
+                {
+                    "caller_nid": "pkg_t_test_leaf",
+                    "callee": "subject",
+                    "is_member_call": False,
+                    "source_file": str(caller),
+                    "source_location": "L4",
+                },
+            ]
+        },
+    ]
+    nodes = [
+        {"id": "pkg_t_test_leaf", "label": "test_leaf()", "file_type": "code", "source_file": str(caller)},
+        {"id": "pkg_api_leaf", "label": "leaf()", "file_type": "code", "source_file": str(api)},
+    ]
+
+    edges = resolve_python_import_guided_calls(per_file, [api, caller], nodes, [])
+
+    assert [(e["source"], e["target"], e["relation"], e["source_location"]) for e in edges] == [
+        ("pkg_t_test_leaf", "pkg_api_leaf", "calls", "L4"),
+        ("pkg_t_test_leaf", "pkg_api_leaf", "calls", "L5"),
+    ]
+    assert resolve_python_import_guided_calls(per_file, [api, caller], nodes, edges) == []
+
+
+def test_resolve_python_import_guided_calls_skips_when_locationless_edge_exists(
+    tmp_path: Path,
+) -> None:
+    """PR #6220 risk finding: a pre-existing calls edge without source_location
+    covers the (caller, target) pair and must not be duplicated by located calls,
+    while a located existing edge still allows other call sites to be emitted.
+    """
+    pkg = tmp_path / "pkg"
+    pkg.mkdir()
+    api = pkg / "api.py"
+    caller = pkg / "t.py"
+    api.write_text("def leaf(value):\n    return value\n", encoding="utf-8")
+    caller.write_text(
+        "from pkg.api import leaf as subject\n\ndef test_leaf():\n    subject(1)\n    return subject(2)\n",
+        encoding="utf-8",
+    )
+
+    per_file = [
+        {"raw_calls": []},
+        {
+            "raw_calls": [
+                {
+                    "caller_nid": "pkg_t_test_leaf",
+                    "callee": "subject",
+                    "is_member_call": False,
+                    "source_file": str(caller),
+                    "source_location": "L4",
+                },
+                {
+                    "caller_nid": "pkg_t_test_leaf",
+                    "callee": "subject",
+                    "is_member_call": False,
+                    "source_file": str(caller),
+                    "source_location": "L5",
+                },
+            ]
+        },
+    ]
+    nodes = [
+        {"id": "pkg_t_test_leaf", "label": "test_leaf()", "file_type": "code", "source_file": str(caller)},
+        {"id": "pkg_api_leaf", "label": "leaf()", "file_type": "code", "source_file": str(api)},
+    ]
+
+    for existing_location_edge in (
+        {"source": "pkg_t_test_leaf", "target": "pkg_api_leaf", "relation": "calls"},
+        {"source": "pkg_t_test_leaf", "target": "pkg_api_leaf", "relation": "calls", "source_location": ""},
+        {"source": "pkg_t_test_leaf", "target": "pkg_api_leaf", "relation": "calls", "source_location": None},
+    ):
+        assert resolve_python_import_guided_calls(per_file, [api, caller], nodes, [existing_location_edge]) == []
+
+    # A located existing edge only deduplicates its own site; L5 is still preserved.
+    located_existing = [
+        {"source": "pkg_t_test_leaf", "target": "pkg_api_leaf", "relation": "calls", "source_location": "L4"}
+    ]
+    after_located = resolve_python_import_guided_calls(per_file, [api, caller], nodes, located_existing)
+    assert [(e["source"], e["target"], e["relation"], e["source_location"]) for e in after_located] == [
+        ("pkg_t_test_leaf", "pkg_api_leaf", "calls", "L5"),
+    ]
+
+    # A locationless non-calls edge must not suppress calls edges.
+    non_call_existing = [{"source": "pkg_t_test_leaf", "target": "pkg_api_leaf", "relation": "contains"}]
+    after_non_call = resolve_python_import_guided_calls(per_file, [api, caller], nodes, non_call_existing)
+    assert [(e["source"], e["target"], e["relation"], e["source_location"]) for e in after_non_call] == [
+        ("pkg_t_test_leaf", "pkg_api_leaf", "calls", "L4"),
+        ("pkg_t_test_leaf", "pkg_api_leaf", "calls", "L5"),
+    ]
+
+
 # ═══════════════════════════════════════════════════════════════════════════════
 # ── Bash source edges resolver tests ──────────────────────────────────────────
 # ═══════════════════════════════════════════════════════════════════════════════
