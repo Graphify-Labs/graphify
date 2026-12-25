@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import json
 
+import pytest
+
 from graphify.affected import affected_nodes, load_graph
 from graphify.extract import extract
 from graphify.watch import _rebuild_code
@@ -222,10 +224,19 @@ def test_table_and_model_changes_refresh_unchanged_models(tmp_path, monkeypatch)
     assert update("user.py", "x = 1\n") == {table}
 
 
-def test_added_table_reaches_models_of_a_graph_without_model_metadata(tmp_path, monkeypatch):
+@pytest.mark.parametrize("files", [
+    {"order.py": _ORDER, "base.py": "Base = object\n"},
+    # The model file does not import SQLAlchemy itself.
+    {
+        "db/base.py": "from sqlalchemy.orm import declarative_base\nBase = declarative_base()\n",
+        "db/__init__.py": "from .base import Base\n",
+        "order.py": _model("Order", "orders", "", "from db import Base\n"),
+    },
+])
+def test_added_table_reaches_models_of_a_graph_without_model_metadata(tmp_path, monkeypatch, files):
     """A graph written before models were recorded names none of them."""
     monkeypatch.chdir(tmp_path)
-    _write(tmp_path, {"order.py": _ORDER, "base.py": "Base = object\n"})
+    _write(tmp_path, files)
     assert _rebuild_code(tmp_path)
     data = _graph(tmp_path)
     recorded = [n["metadata"].pop("sqlalchemy_model", None) for n in data["nodes"] if n.get("metadata")]

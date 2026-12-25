@@ -1195,6 +1195,35 @@ def _java_constructor_callers(
     ]
 
 
+def _possible_sqlalchemy_model_files(nodes: list[dict], edges: list[dict]) -> set[str]:
+    """Python files that may hold a model, for a graph that does not record them.
+
+    A file qualifies when it imports SQLAlchemy or SQLModel, or when it subclasses
+    something and its imports lead to a file that does.
+    """
+    sources = {n["id"]: n["source_file"] for n in nodes if n.get("id") and n.get("source_file")}
+    importers: set[str] = set()
+    imported_by: dict[str, set[str]] = {}
+    subclassing: set[str] = set()
+    for edge in edges:
+        source_file, target = str(edge.get("source_file") or ""), str(edge.get("target"))
+        if not source_file.lower().endswith(".py"):
+            continue
+        if edge.get("relation") == "inherits":
+            subclassing.add(source_file)
+        elif edge.get("relation") in ("imports", "imports_from"):
+            if target in sources:
+                imported_by.setdefault(sources[target], set()).add(source_file)
+            elif target.split("_")[0] in ("sqlalchemy", "sqlmodel"):
+                importers.add(source_file)
+    reached, queue = set(importers), list(importers)
+    while queue:
+        found = imported_by.get(queue.pop(), set()) - reached
+        reached |= found
+        queue.extend(found)
+    return importers | (reached & subclassing)
+
+
 def _sqlalchemy_model_partners(
     targets: list[Path],
     deleted: set[str],
@@ -1209,8 +1238,8 @@ def _sqlalchemy_model_partners(
     A model links to the one table or model its text fits. An added file can
     supply it or make it ambiguous, and a deleted one can do the reverse.
 
-    A graph written by an older version does not record its models, so files
-    that import SQLAlchemy or SQLModel are candidates as well.
+    A graph written by an older version does not record its models, so the files
+    that may hold one are read instead. This run then records them.
     """
     from graphify.sqlalchemy_models import KEY_SQLALCHEMY_MODEL, may_have_sqlalchemy_models
 
@@ -1231,12 +1260,8 @@ def _sqlalchemy_model_partners(
         or any(reads(p, may_have_sqlalchemy_models) for p in targets)
     ):
         return []
-    importers = {
-        identity(str(e["source_file"])) for e in edges
-        if e.get("relation") in ("imports", "imports_from") and e.get("source_file")
-        and str(e.get("target")).split("_")[0] in ("sqlalchemy", "sqlmodel")
-    }
-    candidates = (models | importers) - touched - {None}
+    candidates = models or {identity(f) for f in _possible_sqlalchemy_model_files(nodes, edges)}
+    candidates -= touched | {None}
     if not candidates:
         return []
     return [
