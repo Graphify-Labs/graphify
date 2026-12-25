@@ -4354,6 +4354,9 @@ def _rebuild_code_inner(
                                 "full_name",
                                 "accepted_arities",
                                 "namespace",
+                                # SQLAlchemy: a re-extracted model finds the
+                                # models of unchanged files by table and name.
+                                "sqlalchemy_model",
                             )
                             if key in metadata
                         }
