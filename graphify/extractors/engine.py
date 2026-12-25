@@ -4719,12 +4719,17 @@ def _scala_linearization(
     comes last, so an override precedes what it overrides. ``orders`` keeps the
     results for the file.
     """
-    if cls not in orders:
-        orders[cls] = []  # a cycle, which only broken source has, ends here
-        order = [cls]
-        for base in reversed(class_bases.get(cls, ())):
-            order += _scala_linearization(base, class_bases, orders)
-        orders[cls] = list(reversed(dict.fromkeys(reversed(order))))
+    pending = [] if cls in orders else [cls]
+    while pending:
+        current = pending[-1]
+        bases = class_bases.get(current, ())
+        if current not in orders:
+            orders[current] = []  # a cycle, which only broken source has, ends here
+            pending += [base for base in bases if base not in orders]
+            continue
+        order = [current, *(c for base in reversed(bases) for c in orders[base])]
+        orders[current] = list(reversed(dict.fromkeys(reversed(order))))
+        pending.pop()
     return orders[cls]
 
 def _scala_member_target(

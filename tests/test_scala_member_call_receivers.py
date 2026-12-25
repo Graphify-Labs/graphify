@@ -141,6 +141,16 @@ class Impl {{ def go(i: Int): Int = i }}
         assert {t for c, t in calls if c == "C.viaSuper"} == {target}
 
 
+def test_long_inheritance_chain(tmp_path):
+    chain = "\n".join(f"class C{i} extends C{i - 1}" for i in range(1, 1500))
+    calls = _calls(tmp_path, f"""
+class C0 {{ def go(i: Int): Int = i }}
+{chain}
+class C extends C1499 {{ def run(): Int = this.go(1) }}
+""")
+    assert calls == {("C.run", "C0.go")}
+
+
 def test_inherited_field_hides_an_outer_name(tmp_path):
     calls = _calls(tmp_path, f"""{TYPES}
 trait HasRepo {{ val repo: Other = new Other }}
