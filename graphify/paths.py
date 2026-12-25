@@ -795,22 +795,36 @@ def _hyperedge_key(he: object) -> str:
     return json.dumps(["id", hid] if has_id else ["value", he], sort_keys=True)
 
 
-def union_hyperedges(current: list, other: list, base: "list | tuple" = ()) -> list:
-    """Union two hyperedge lists, keeping first-seen order.
+def merge_hyperedges(current: list, other: list, base: "list | tuple" = ()) -> list:
+    """Three-way merge of two hyperedge lists, keeping first-seen order.
 
-    An ``id`` names one hyperedge, so entries sharing it collapse to a single
-    one. If only one side changed it since ``base``, that change is kept; if both
-    did, ``other`` wins, matching how nx.compose resolves node and edge
-    attributes. Entries with no ``id``, or an empty one, have no identity to
-    match on, so only exact duplicates collapse.
+    An edit or deletion made on only one side since ``base`` is kept, and an edit
+    beats a deletion. If both sides edited an entry, ``other`` wins, matching how
+    nx.compose resolves node and edge attributes: an ``id`` names one hyperedge,
+    so both versions cannot stay. Entries with no ``id``, or an empty one, match
+    only exact duplicates.
+
+    A side with no hyperedges at all is not read as having deleted them. That is
+    what a rebuild by an affected release left behind (#6322), and honouring it
+    would spread the loss; the semantic pass is the only way to get them back.
     """
-    base_by_key = {_hyperedge_key(he): he for he in base}
-    merged = {_hyperedge_key(he): he for he in current}
-    for he in other:
-        key = _hyperedge_key(he)
-        if key in merged and key in base_by_key and he == base_by_key[key]:
-            continue  # unchanged on the other side: keep the current edit
-        merged[key] = he
+    ours = {_hyperedge_key(he): he for he in current}
+    theirs = {_hyperedge_key(he): he for he in other}
+    before = {_hyperedge_key(he): he for he in base} if ours and theirs else {}
+
+    def unchanged(key: str, he: object) -> bool:
+        return key in before and before[key] == he
+
+    merged = {}
+    for key, he in ours.items():
+        if key not in theirs:
+            if not unchanged(key, he):  # else the other side deleted it
+                merged[key] = he
+        else:
+            merged[key] = he if unchanged(key, theirs[key]) else theirs[key]
+    for key, he in theirs.items():
+        if key not in ours and not unchanged(key, he):  # else we deleted it
+            merged[key] = he
     return list(merged.values())
 
 

@@ -4053,10 +4053,10 @@ def dispatch_command(cmd: str) -> None:
         merged = _nx.compose(G_cur, G_oth)
         # compose merges graph attrs with dict.update, so the other side's
         # hyperedge list replaced ours instead of joining it (#6322).
-        from graphify.paths import stored_hyperedges, union_hyperedges
-        # The base only tells which side edited a shared hyperedge. git passes an
+        from graphify.paths import merge_hyperedges, stored_hyperedges
+        # The base tells which side edited or deleted a hyperedge. git passes an
         # empty file when there is no common version, so an unusable one is not
-        # an error: without it the other side wins.
+        # an error: without it both lists are unioned.
         _base_hyperedges: list = []
         try:
             if Path(_base_path).stat().st_size <= _MERGE_MAX_BYTES:
@@ -4065,7 +4065,7 @@ def dispatch_command(cmd: str) -> None:
                     _base_hyperedges = stored_hyperedges(_base_data)
         except (OSError, ValueError):
             pass
-        _hyperedges = union_hyperedges(
+        _hyperedges = merge_hyperedges(
             stored_hyperedges(_cur_data), stored_hyperedges(_oth_data), _base_hyperedges
         )
         merged.graph["hyperedges"] = _hyperedges

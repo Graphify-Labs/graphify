@@ -102,6 +102,46 @@ def test_merge_driver_keeps_an_edit_made_on_one_side(tmp_path, ours, theirs, exp
     assert [(h["id"], h["label"]) for h in merged["hyperedges"]] == [("x", expected)]
 
 
+_KEEP = _he("keep")
+
+
+@pytest.mark.parametrize("ours, theirs, expected", [
+    ([_KEEP], [_KEEP, _he("x")], ["keep"]),                 # we deleted it
+    ([_KEEP, _he("x")], [_KEEP], ["keep"]),                 # they deleted it
+    ([_KEEP], [_KEEP], ["keep"]),                           # both did
+    ([_KEEP], [_KEEP, _he("x", "edited")], ["keep", "x"]),  # deleted here, edited there
+    ([_KEEP, _he("x", "edited")], [_KEEP], ["keep", "x"]),  # edited here, deleted there
+])
+def test_merge_driver_honours_a_deletion_unless_the_other_side_edited(
+    tmp_path, ours, theirs, expected
+):
+    base = _write_graph(tmp_path / "base.json", [_KEEP, _he("x")])
+    cur = _write_graph(tmp_path / "cur.json", ours)
+    oth = _write_graph(tmp_path / "oth.json", theirs)
+    assert [h["id"] for h in _merge(tmp_path, cur, oth, base)["hyperedges"]] == expected
+
+
+def test_merge_driver_replaces_an_edited_idless_hyperedge(tmp_path):
+    """Without an id an edit is a removal plus an addition; the old copy must go."""
+    base = _write_graph(tmp_path / "base.json", [_KEEP, _he(None, "old")])
+    cur = _write_graph(tmp_path / "cur.json", [_KEEP, _he(None, "new")])
+    oth = _write_graph(tmp_path / "oth.json", [_KEEP, _he(None, "old")])
+    merged = _merge(tmp_path, cur, oth, base)
+    assert [h["label"] for h in merged["hyperedges"]] == ["flow", "new"]
+
+
+@pytest.mark.parametrize("wiped", [None, []])
+@pytest.mark.parametrize("wiped_side", ["ours", "theirs"])
+def test_merge_driver_does_not_spread_a_wiped_hyperedge_list(tmp_path, wiped, wiped_side):
+    """An empty side is what the #6322 rebuild left behind, not a set of deletions."""
+    base = _write_graph(tmp_path / "base.json", [_he("a"), _he("b")])
+    empty = _write_graph(tmp_path / "empty.json", wiped)
+    full = _write_graph(tmp_path / "full.json", [_he("a"), _he("b"), _he("c")])
+    cur, oth = (empty, full) if wiped_side == "ours" else (full, empty)
+    merged = _merge(tmp_path, cur, oth, base)
+    assert [h["id"] for h in merged["hyperedges"]] == ["a", "b", "c"]
+
+
 @pytest.mark.parametrize("content", ["", "{broken", "[]"])
 def test_merge_driver_tolerates_an_unusable_base(tmp_path, content):
     """git passes an empty base when both branches added graph.json."""
