@@ -768,6 +768,40 @@ def restore_arc_direction(data: dict) -> dict:
     ])
 
 
+def stored_hyperedges(data: dict) -> list:
+    """Return the hyperedges persisted in a parsed graph.json, from either slot.
+
+    to_json writes BOTH a top-level ``hyperedges`` key and the nested
+    ``graph.hyperedges``, but node_link_data-only writers emit just the nested
+    one (#2485). A top-level LIST wins: it is the canonical slot, so an explicit
+    ``[]`` there must not be resurrected from a stale nested copy (the CLI's
+    source pruner also edits only the top-level key). A missing, null, or
+    otherwise malformed top-level value falls back to the nested list instead of
+    dropping a set that is still readable.
+    """
+    top_level = data.get("hyperedges")
+    if isinstance(top_level, list):
+        return top_level
+    graph_attrs = data.get("graph")
+    nested = graph_attrs.get("hyperedges") if isinstance(graph_attrs, dict) else None
+    return nested if isinstance(nested, list) else []
+
+
+def union_hyperedges(current: list, other: list) -> list:
+    """Union two hyperedge lists, keeping first-seen order.
+
+    Entries sharing an ``id`` collapse to the one from ``other``, matching how
+    nx.compose resolves node and edge attributes. Entries without an ``id`` have
+    no identity to match on, so only exact duplicates collapse.
+    """
+    merged: dict[str, object] = {}
+    for he in (*current, *other):
+        hid = he.get("id") if isinstance(he, dict) else None
+        key = json.dumps(["id", hid] if hid else ["value", he], sort_keys=True)
+        merged[key] = he
+    return list(merged.values())
+
+
 def load_node_link_graph(path_or_data):
     """Load a graphify graph.json into a networkx graph, accepting both writers.
 
