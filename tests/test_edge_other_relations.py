@@ -138,3 +138,23 @@ def test_same_relation_collision_still_folds_into_also_seen():
     assert d["source_location"] == "L20"
     assert [e["source_location"] for e in d["also_seen"]] == ["L10"]
     assert "other_relations" not in d
+
+
+def test_malformed_list_relation_provenance_does_not_crash():
+    """A saved other_relations entry whose relation is a non-empty list (not a
+    string) used to blow up the dedupe key with ``TypeError: unhashable``; it
+    is sanitized away like the other malformed shapes (#6285)."""
+    edge = _edge("indirect_call", 30)
+    edge["other_relations"] = [
+        {"relation": ["calls"], "confidence": "EXTRACTED",
+         "source_file": "m.py", "source_location": "L10"},
+        {"relation": "contains", "confidence": "EXTRACTED",
+         "source_file": "m.py", "source_location": "L20"},
+    ]
+    ext = _extraction(lines=(10,), relation="calls")
+    ext["edges"].append(edge)
+    d = _pair(build_from_json(ext))
+    assert sorted((e["relation"], e["source_location"]) for e in d["other_relations"]) == [
+        ("calls", "L10"),
+        ("contains", "L20"),
+    ]

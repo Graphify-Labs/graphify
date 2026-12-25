@@ -361,7 +361,11 @@ def _fold_other_relations(winner: dict, loser: dict) -> None:
     def _add(entry: dict) -> None:
         rel = entry.get("relation")
         ev = {k: entry[k] for k in _EVIDENCE_KEYS if k in entry}
-        if not rel or not ev:
+        # Saved provenance can be malformed (#6285): a relation must be a
+        # non-empty string for the dedupe key below to be hashable and for
+        # the written graph to stay valid, so anything else is sanitized
+        # away, same as the other malformed shapes.
+        if not isinstance(rel, str) or not rel or not ev:
             return
         if rel == own_rel and ev.items() <= own.items():
             return
