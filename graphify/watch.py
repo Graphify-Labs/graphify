@@ -1195,6 +1195,43 @@ def _java_constructor_callers(
     ]
 
 
+def _sqlalchemy_model_partners(
+    targets: list[Path],
+    deleted: set[str],
+    code_files: list[Path],
+    nodes: list[dict],
+    identity: Callable[[str], str | None],
+    exclude: set[Path],
+) -> list[Path]:
+    """Unchanged model files, when a table or model they may name has changed.
+
+    A model links to the one table or model its text fits. An added file can
+    supply it or make it ambiguous, and a deleted one can do the reverse.
+    """
+    from graphify.sqlalchemy_models import KEY_SQLALCHEMY_MODEL, may_have_sqlalchemy_models
+
+    models = {
+        identity(str(n["source_file"])) for n in nodes
+        if n.get("source_file") and (n.get("metadata") or {}).get(KEY_SQLALCHEMY_MODEL)
+    } - {None}
+    if not models:
+        return []
+    touched = deleted | {key for p in targets if (key := identity(str(p)))}
+    if not (touched & models or any(key.lower().endswith(".sql") for key in touched)):
+        for path in targets:
+            try:
+                if path.suffix.lower() == ".py" and may_have_sqlalchemy_models(path.read_bytes()):
+                    break
+            except OSError:
+                continue
+        else:
+            return []
+    return [
+        p for p in code_files if identity(str(p)) in models - touched
+        and Path(os.path.abspath(p)) not in exclude and p.is_file()
+    ]
+
+
 def _incremental_partners(
     targets: list[Path],
     deleted: "set[str]",
@@ -1212,7 +1249,8 @@ def _incremental_partners(
     waiting on a placeholder an added file may satisfy, then the JS/TS and
     Python importers whose import an added file now resolves or shadows
     (including package ``__init__.py`` submodules), importers of edited Python
-    package initializers and their parent packages, then the JS/TS importers of
+    package initializers and their parent packages, the SQLAlchemy models when a
+    table or another model changed, then the JS/TS importers of
     any barrel among the widened set, so a barrel's colliding sibling and a
     deleted partial's importers are both followed.
     """
@@ -1242,7 +1280,8 @@ def _incremental_partners(
         already=widened,
     )
     kotlin = _kotlin_callback_partners(targets, deleted, code_files, nodes, identity, exclude)
-    widened = widened + go_package + kotlin
+    models = _sqlalchemy_model_partners(targets, deleted, code_files, nodes, identity, exclude)
+    widened = widened + go_package + kotlin + models
     shadowed = _js_shadowed_importers(
         widened, code_files, nodes, edges, identity, exclude,
     )
@@ -1256,7 +1295,7 @@ def _incremental_partners(
     )
     # A file the chain adds after the collision pass needs its own collision
     # partners, or it is re-extracted alone and loses the salt a full build gives.
-    later = [*java_callers, *invalidated_importers, *added_importers, *go_package, *kotlin, *shadowed, *py_shadowed, *barrel]
+    later = [*java_callers, *invalidated_importers, *added_importers, *go_package, *kotlin, *models, *shadowed, *py_shadowed, *barrel]
     if later:
         collision += _id_collision_partners(
             widened + barrel, deleted, code_files, nodes, identity, root, exclude, edges,

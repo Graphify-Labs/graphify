@@ -192,3 +192,31 @@ def test_affected_table_finds_models_and_incremental_keeps_links(tmp_path, monke
     order.write_text(_ORDER + "    note = Column(Integer)\n", encoding="utf-8")
     assert _rebuild_code(tmp_path, changed_paths=[order])
     assert _contexts(tmp_path) == expected
+
+
+def test_table_and_model_changes_refresh_unchanged_models(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    _write(tmp_path, {"order.py": _ORDER, "base.py": "Base = object\n"})
+    assert _rebuild_code(tmp_path)
+    assert _contexts(tmp_path) == set()
+
+    def update(name, text):
+        path = tmp_path / name
+        if text is None:
+            path.unlink()
+        else:
+            path.write_text(text, encoding="utf-8")
+        assert _rebuild_code(tmp_path, changed_paths=[path])
+        return _contexts(tmp_path)
+
+    table = ("Order", "orders", "orm_table")
+    foreign_key = ("Order", "User", "foreign_key")
+    user_table = ("User", "users", "orm_table")
+    assert update("s.sql", _SQL) == {table}
+    assert update("user.py", _USER) == {table, foreign_key, user_table}
+    # A second table or model of the same name leaves nothing proven.
+    assert update("t.sql", _SQL) == {foreign_key}
+    assert update("t.sql", None) == {table, foreign_key, user_table}
+    assert update("user2.py", _USER) == {table}
+    assert update("user2.py", None) == {table, foreign_key, user_table}
+    assert update("user.py", "x = 1\n") == {table}

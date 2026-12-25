@@ -290,9 +290,8 @@ def resolve_sqlalchemy_models(
     """Add ``references`` edges from the freshly read model classes.
 
     Unchanged files take part through the metadata on their class nodes, so a
-    re-extracted model keeps its links to them. A change elsewhere that makes an
-    unchanged file's name resolve differently is seen when that file is next
-    extracted.
+    re-extracted model keeps its links to them. When a table or model changes,
+    ``watch._sqlalchemy_model_partners`` re-extracts the unchanged models too.
     """
     fresh: dict[str, dict] = {}
     for result in per_file:
