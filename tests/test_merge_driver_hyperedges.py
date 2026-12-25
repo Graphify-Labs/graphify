@@ -142,6 +142,50 @@ def test_merge_driver_does_not_spread_a_wiped_hyperedge_list(tmp_path, wiped, wi
     assert [h["id"] for h in merged["hyperedges"]] == ["a", "b", "c"]
 
 
+def _from(source_file: str, label: str) -> dict:
+    """A hyperedge with id "x": the semantic pass can pick one id for two files."""
+    return {**_he("x", label), "source_file": source_file}
+
+
+_A, _B, _B2 = _from("a.md", "A"), _from("b.md", "B"), _from("b.md", "B2")
+_C, _C2 = _from("a.md", "C"), _from("a.md", "C2")  # same id AND file as _A
+
+
+@pytest.mark.parametrize("base, ours, theirs, expected", [
+    ([_A, _B], [_A, _B], [_A, _B], ["A", "B"]),       # untouched
+    ([], [_A], [_B], ["A", "B"]),                     # each branch added its own
+    ([_A, _B], [_B], [_A, _B2], ["B2"]),              # one deleted, its twin edited
+    ([_A, _C], [_A, _C], [_A, _C], ["A", "C"]),       # not even the file tells them apart
+    ([_A, _C], [_A], [_A, _C], ["A"]),                # ... and we deleted one
+    ([_A, _C], [_A, _C], [_A, _C2], ["A", "C2"]),     # ... and they edited one
+])
+def test_merge_driver_keeps_distinct_hyperedges_sharing_an_id(
+    tmp_path, base, ours, theirs, expected
+):
+    base_path = _write_graph(tmp_path / "base.json", base)
+    cur = _write_graph(tmp_path / "cur.json", ours)
+    oth = _write_graph(tmp_path / "oth.json", theirs)
+    merged = _merge(tmp_path, cur, oth, base_path)
+    assert [h["label"] for h in merged["hyperedges"]] == expected
+
+
+def test_merge_driver_rejects_an_oversized_base(tmp_path):
+    """Merging without it would bring deletions back, so leave git a conflict."""
+    base = _write_graph(tmp_path / "base.json", [_KEEP, _he("x")])
+    with base.open("ab") as f:
+        f.truncate(50 * 1024 * 1024 + 1)
+    cur = _write_graph(tmp_path / "cur.json", [_KEEP])
+    oth = _write_graph(tmp_path / "oth.json", [_KEEP, _he("x")])
+    before = cur.read_bytes()
+    r = subprocess.run(
+        [sys.executable, "-m", "graphify", "merge-driver", str(base), str(cur), str(oth)],
+        cwd=tmp_path, capture_output=True, text=True,
+    )
+    assert r.returncode == 1
+    assert "exceeds" in r.stderr
+    assert cur.read_bytes() == before
+
+
 @pytest.mark.parametrize("content", ["", "{broken", "[]"])
 def test_merge_driver_tolerates_an_unusable_base(tmp_path, content):
     """git passes an empty base when both branches added graph.json."""

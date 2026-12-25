@@ -788,11 +788,16 @@ def stored_hyperedges(data: dict) -> list:
 
 
 def _hyperedge_key(he: object) -> str:
-    """Merge identity of a hyperedge: its ``id``, or its whole value without one."""
+    """Merge identity of a hyperedge: ``id`` plus source file, or its whole value.
+
+    The id alone is not unique. The semantic pass names hyperedges per file, and
+    build() keeps both when two files get the same id.
+    """
     hid = he.get("id") if isinstance(he, dict) else None
     # Not truthiness: 0 is a real id, while "" identifies nothing.
-    has_id = hid is not None and hid != ""
-    return json.dumps(["id", hid] if has_id else ["value", he], sort_keys=True)
+    if isinstance(he, dict) and hid is not None and hid != "":
+        return json.dumps(["id", hid, he.get("source_file")])
+    return json.dumps(["value", he], sort_keys=True)
 
 
 def merge_hyperedges(current: list, other: list, base: "list | tuple" = ()) -> list:
@@ -800,17 +805,33 @@ def merge_hyperedges(current: list, other: list, base: "list | tuple" = ()) -> l
 
     An edit or deletion made on only one side since ``base`` is kept, and an edit
     beats a deletion. If both sides edited an entry, ``other`` wins, matching how
-    nx.compose resolves node and edge attributes: an ``id`` names one hyperedge,
-    so both versions cannot stay. Entries with no ``id``, or an empty one, match
-    only exact duplicates.
+    nx.compose resolves node and edge attributes. Entries that cannot be told
+    apart by identity (no ``id``, or one list holding several with the same id
+    and source file) match only exact duplicates, so none is silently dropped.
 
     A side with no hyperedges at all is not read as having deleted them. That is
     what a rebuild by an affected release left behind (#6322), and honouring it
     would spread the loss; the semantic pass is the only way to get them back.
     """
-    ours = {_hyperedge_key(he): he for he in current}
-    theirs = {_hyperedge_key(he): he for he in other}
-    before = {_hyperedge_key(he): he for he in base} if ours and theirs else {}
+    ambiguous = set()
+    for side in (current, other, base):
+        seen: dict = {}
+        for he in side:
+            key = _hyperedge_key(he)
+            if seen.setdefault(key, he) != he:
+                ambiguous.add(key)
+
+    def by_key(side: "list | tuple") -> dict:
+        keyed = {}
+        for he in side:
+            key = _hyperedge_key(he)
+            if key in ambiguous:
+                key = json.dumps(["value", he], sort_keys=True)
+            keyed[key] = he
+        return keyed
+
+    ours, theirs = by_key(current), by_key(other)
+    before = by_key(base) if ours and theirs else {}
 
     def unchanged(key: str, he: object) -> bool:
         return key in before and before[key] == he
