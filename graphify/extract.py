@@ -4256,9 +4256,18 @@ def _stamp_cpp_condition_provenance(nodes: list[dict], edges: list[dict]) -> Non
                     stamp(entry, "file", "line")
 
 
-# A Qt QML registration macro standing on its own line in a class body.
+# A Qt QML registration macro standing on its own line. Named explicitly: a
+# project's own QML_* functions are ordinary calls and must survive.
 _CPP_QML_MACRO_RE = re.compile(
-    rb'^[ \t]*QML_[A-Z_]+'
+    rb'^[ \t]*QML_(?:'
+    rb'ADDED_IN_MINOR_VERSION|ANONYMOUS|ATTACHED|'
+    rb'CONSTRUCTIBLE_VALUE|CUSTOMPARSER|ELEMENT|EXTENDED|'
+    rb'EXTENDED_NAMESPACE|FOREIGN|FOREIGN_NAMESPACE|'
+    rb'IMPLEMENTS_INTERFACES|INTERFACE|NAMED_ELEMENT|'
+    rb'NAMESPACE_EXTENDED|REMOVED_IN_MINOR_VERSION|'
+    rb'SEQUENTIAL_CONTAINER|SINGLETON|STRUCTURED_VALUE|UNAVAILABLE|'
+    rb'UNCREATABLE|VALUE_TYPE'
+    rb')\b'
     rb'(?:[ \t]*\((?:[^()"\n]|"(?:\\.|[^"\\\n])*")*\))?'
     rb'[ \t]*;?(?=[ \t]*(?://|/\*|\r?$))',
     re.MULTILINE,

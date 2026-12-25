@@ -68,3 +68,24 @@ def test_comments_literals_and_other_uses_are_untouched() -> None:
     )
 
     assert _normalize_cpp_qml_macros(source) == source
+
+
+def test_calls_to_other_qml_prefixed_names_are_kept(tmp_path: Path) -> None:
+    source = tmp_path / "log.cpp"
+    source.write_text(
+        'void QML_LOG_WARN(const char *m) {}\n'
+        "void run()\n{\n"
+        '    QML_LOG_WARN("ready");\n'
+        "}\n",
+        encoding="utf-8",
+    )
+
+    result = extract_cpp(source)
+    labels = {node["id"]: node["label"] for node in result["nodes"]}
+    calls = {
+        (labels.get(edge["source"]), labels.get(edge["target"]))
+        for edge in result["edges"]
+        if edge["relation"] == "calls"
+    }
+
+    assert ("run()", "QML_LOG_WARN()") in calls
