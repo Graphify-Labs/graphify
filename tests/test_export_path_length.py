@@ -9,9 +9,11 @@ directory therefore overruns MAX_PATH, and `graphify export obsidian` /
 `export wiki` die mid-write with FileNotFoundError, leaving a half-written
 vault behind.
 
-The budget math is exercised on every platform by faking `os.name`, and the
-exporters' wiring is exercised by forcing a small budget, so this suite has
-real teeth on the Linux CI runners as well as on Windows.
+The MAX_PATH budget math is exercised on every platform by faking `os.name`,
+and the exporters' wiring is exercised by forcing a small budget, so this suite
+has real teeth on the Linux CI runners as well as on Windows. The POSIX
+NAME_MAX tests run on POSIX only: faking `os.name` there would need
+`os.pathconf` and `PosixPath`, which Windows does not have.
 """
 import json
 import os
@@ -53,6 +55,10 @@ def _fake_windows(monkeypatch):
 # stem_filename_budget: the budget math
 # ---------------------------------------------------------------------------
 
+_posix_only = pytest.mark.skipif(os.name == "nt", reason="NAME_MAX budget is the POSIX branch")
+
+
+@_posix_only
 def test_budget_is_untouched_on_posix(monkeypatch):
     monkeypatch.setattr(os, "name", "posix")
     # Even an absurdly deep directory must not change POSIX behaviour: the
@@ -104,6 +110,7 @@ def _fake_name_max(monkeypatch, name_max):
     monkeypatch.setattr(os, "pathconf", lambda _path, _name: name_max)
 
 
+@_posix_only
 def test_budget_shrinks_to_a_low_posix_name_max(monkeypatch):
     # #2109: eCryptfs reports NAME_MAX=143. The longest name the budget allows
     # (stem + reserved suffix/prefix + ".md") has to fit in those 143 bytes.
@@ -112,11 +119,13 @@ def test_budget_shrinks_to_a_low_posix_name_max(monkeypatch):
     assert budget + 5 + len(".md") == 143
 
 
+@_posix_only
 def test_budget_is_unchanged_at_the_conventional_name_max(monkeypatch):
     _fake_name_max(monkeypatch, 255)
     assert stem_filename_budget("/home/me/vault", reserve=16) == 200
 
 
+@_posix_only
 def test_budget_asks_the_nearest_existing_ancestor(tmp_path, monkeypatch):
     # The export directory may not exist yet when the budget is computed.
     monkeypatch.setattr(os, "name", "posix")
@@ -130,6 +139,7 @@ def test_budget_asks_the_nearest_existing_ancestor(tmp_path, monkeypatch):
     assert stem_filename_budget(tmp_path / "not" / "yet", reserve=5) == 135
 
 
+@_posix_only
 def test_budget_keeps_the_limit_when_name_max_is_unavailable(monkeypatch):
     monkeypatch.setattr(os, "name", "posix")
 
@@ -140,6 +150,7 @@ def test_budget_keeps_the_limit_when_name_max_is_unavailable(monkeypatch):
     assert stem_filename_budget("/home/me/vault", reserve=5) == 200
 
 
+@_posix_only
 def test_budget_never_exceeds_the_room_a_tiny_name_max_leaves(monkeypatch):
     # The floor keeps room for _cap_filename's digest, but a filesystem that
     # allows fewer bytes than that must still get a name it accepts.
