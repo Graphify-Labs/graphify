@@ -262,4 +262,8 @@ def test_added_table_reaches_models_when_only_some_are_recorded(tmp_path, monkey
 
     (tmp_path / "s.sql").write_text(_SQL, encoding="utf-8")
     assert _rebuild_code(tmp_path, changed_paths=[tmp_path / "s.sql"])
-    assert {("User", "users", "orm_table"), ("Order", "orders", "orm_table")} <= _contexts(tmp_path)
+    assert _contexts(tmp_path) == {
+        ("User", "users", "orm_table"),
+        ("Order", "orders", "orm_table"),
+        ("Order", "User", "foreign_key"),
+    }
