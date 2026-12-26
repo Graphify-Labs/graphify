@@ -39,19 +39,25 @@ def extract_ocaml(path: Path) -> dict:
     edges: list[dict] = []
     seen_ids: set[str] = set()
 
-    # Same-file definition table for call resolution. A name defined more than
-    # once in the file is marked ambiguous and never resolved locally.
-    local_defs: dict[str, str] = {}
-    ambiguous: set[str] = set()
+    # Same-file definition table for call resolution, keyed by the ENCLOSING
+    # MODULE chain rather than globally by bare name: two modules of one file
+    # may both define `create` (almost every OCaml submodule has its own `t`,
+    # `create`, `compare` or `to_string`), and those are distinct definitions,
+    # not duplicates to collapse (#6317).
+    defs_by_scope: dict[tuple[str, ...], dict[str, str]] = {}
+    # (module_chain, name) pairs whose name is defined more than once in the
+    # same scope: never resolved locally, matching the old `ambiguous` rule.
+    ambiguous: set[tuple[tuple[str, ...], str]] = set()
+    all_def_names: set[str] = set()
     # Names of modules DEFINED in this file. Used to decide whether a qualified
     # call `M.f` may bind to a local `f`: if `M` is not a local module it is an
     # external library (e.g. `Reg_spec.create`), so binding to a same-named local
     # `f` would be a false edge (and a self-loop when the caller is that `f`).
     local_modules: set[str] = set()
     # (caller_nid, callee_name, qualifier_root_module_or_None, full_path_text,
-    # line) recorded on pass 1, resolved on pass 2 so that forward references
-    # (e.g. `let rec ... and ...`) resolve correctly.
-    call_sites: list[tuple[str, str, str | None, str, int]] = []
+    # line, module_chain) recorded on pass 1, resolved on pass 2 so that forward
+    # references (e.g. `let rec ... and ...`) resolve correctly.
+    call_sites: list[tuple[str, str, str | None, str, int, tuple[str, ...]]] = []
 
     def add_node(nid: str, label: str, line: int) -> None:
         if nid not in seen_ids:
@@ -78,6 +84,20 @@ def extract_ocaml(path: Path) -> dict:
 
     file_nid = _make_id(str(path))
     add_node(file_nid, path.name, 1)
+
+    def def_id(container_nid: str, name: str) -> str:
+        """A definition's node id is qualified by its enclosing container:
+        top-level names hang off the file stem, names inside a module (or a
+        nested module chain) off that container's id -- so `Circle.create` and
+        `Square.create` of one file get distinct nodes (#6317)."""
+        if container_nid == file_nid:
+            return _make_id(stem, name)
+        return _make_id(container_nid, name)
+
+    def type_id(container_nid: str, name: str) -> str:
+        """A type shares its name space with values (`type t` / `let t` are two
+        definitions in OCaml), so type ids carry a `type` kind segment."""
+        return _make_id(def_id(container_nid, "type"), name)
 
     def ref_stub(name: str) -> str:
         """Mint a SOURCELESS stub for a cross-file reference target (an `open`ed
@@ -149,24 +169,50 @@ def extract_ocaml(path: Path) -> dict:
         mn = next((c for c in node.children if c.type == "module_name"), None)
         return _read_text(mn, source) if mn is not None else None
 
-    def register_def(name: str, nid: str) -> None:
-        if name in ambiguous:
+    def register_def(name: str, nid: str, scope: tuple[str, ...]) -> None:
+        all_def_names.add(name)
+        key = (scope, name)
+        if key in ambiguous:
             return
-        if name in local_defs and local_defs[name] != nid:
-            ambiguous.add(name)
-            local_defs.pop(name, None)
+        defs = defs_by_scope.setdefault(scope, {})
+        if name in defs and defs[name] != nid:
+            ambiguous.add(key)
+            defs.pop(name, None)
             return
-        local_defs[name] = nid
+        defs[name] = nid
 
-    def emit_type(binding, container_nid: str) -> None:
+    def resolve_bare(name: str, scope: tuple[str, ...]) -> str | None:
+        """Resolve an unqualified call: innermost enclosing module scope
+        outward (OCaml lexical scoping), then the file scope. A name defined
+        twice in one scope stays ambiguous; outside the caller's scope chain a
+        definition only binds when it is unique in the file (a conservative
+        stand-in for `open`ed modules)."""
+        for i in range(len(scope), -1, -1):
+            defs = defs_by_scope.get(scope[:i])
+            if defs and name in defs:
+                return defs[name]
+        holders = [defs[name] for defs in defs_by_scope.values() if name in defs]
+        return holders[0] if len(holders) == 1 else None
+
+    def resolve_qualified(module: str, name: str, scope: tuple[str, ...]) -> str | None:
+        """Resolve `M.f` where `M` is a module defined in this file: the member
+        of THAT module, looked up from the caller's scope outward, so
+        `Square.create` reaches Square's `create` (#6317)."""
+        for i in range(len(scope), -1, -1):
+            defs = defs_by_scope.get(scope[:i] + (module,))
+            if defs and name in defs:
+                return defs[name]
+        return None
+
+    def emit_type(binding, container_nid: str, scope: tuple[str, ...]) -> None:
         type_name = named_child_text(binding, "type_constructor")
         if not type_name:
             return
         line = line_of(binding)
-        nid = _make_id(stem, type_name)
+        nid = type_id(container_nid, type_name)
         add_node(nid, type_name, line)
         add_edge(container_nid, nid, "defines" if container_nid == file_nid else "contains", line)
-        register_def(type_name, nid)
+        register_def(type_name, nid, scope)
         # Variant constructors: variant_declaration -> constructor_declaration -> constructor_name
         for vd in binding.children:
             if vd.type != "variant_declaration":
@@ -177,11 +223,12 @@ def extract_ocaml(path: Path) -> dict:
                 cname = named_child_text(cd, "constructor_name")
                 if not cname:
                     continue
-                cnid = _make_id(stem, type_name, cname)
+                cnid = _make_id(nid, cname)
                 add_node(cnid, cname, line_of(cd))
                 add_edge(nid, cnid, "contains", line_of(cd))
 
-    def walk(node, container_nid: str, enclosing_value: str) -> None:
+    def walk(node, container_nid: str, enclosing_value: str,
+             scope: tuple[str, ...]) -> None:
         t = node.type
 
         if t == "open_module":
@@ -206,28 +253,28 @@ def extract_ocaml(path: Path) -> dict:
                 mname = named_child_text(binding, "module_name")
                 if mname:
                     line = line_of(binding)
-                    mnid = _make_id(stem, mname)
+                    mnid = def_id(container_nid, mname)
                     add_node(mnid, mname, line)
                     add_edge(container_nid, mnid,
                              "defines" if container_nid == file_nid else "contains", line)
-                    register_def(mname, mnid)
+                    register_def(mname, mnid, scope)
                     local_modules.add(mname)
                     for child in binding.children:
-                        walk(child, mnid, enclosing_value)
+                        walk(child, mnid, enclosing_value, scope + (mname,))
             return
 
         if t == "module_type_definition":  # .mli
             mname = named_child_text(node, "module_type_name")
             if mname:
                 line = line_of(node)
-                mnid = _make_id(stem, mname)
+                mnid = def_id(container_nid, mname)
                 add_node(mnid, mname, line)
                 add_edge(container_nid, mnid,
                          "defines" if container_nid == file_nid else "contains", line)
-                register_def(mname, mnid)
+                register_def(mname, mnid, scope)
                 local_modules.add(mname)
                 for child in node.children:
-                    walk(child, mnid, enclosing_value)
+                    walk(child, mnid, enclosing_value, scope + (mname,))
                 return
 
         if t == "value_definition":  # .ml
@@ -244,33 +291,33 @@ def extract_ocaml(path: Path) -> dict:
                 new_scope = enclosing_value
                 if vname and is_toplevel:
                     line = line_of(lb)
-                    nid = _make_id(stem, vname)
+                    nid = def_id(container_nid, vname)
                     add_node(nid, vname, line)
                     add_edge(container_nid, nid,
                              "defines" if container_nid == file_nid else "contains", line)
-                    register_def(vname, nid)
+                    register_def(vname, nid, scope)
                     new_scope = nid
                 # Descend into the body (unit/pattern/local bindings keep the
                 # outer scope) to collect nested definitions and call sites.
                 for child in lb.children:
-                    walk(child, container_nid, new_scope)
+                    walk(child, container_nid, new_scope, scope)
             return
 
         if t == "value_specification":  # .mli
             vname = named_child_text(node, "value_name")
             if vname:
                 line = line_of(node)
-                nid = _make_id(stem, vname)
+                nid = def_id(container_nid, vname)
                 add_node(nid, vname, line)
                 add_edge(container_nid, nid,
                          "defines" if container_nid == file_nid else "contains", line)
-                register_def(vname, nid)
+                register_def(vname, nid, scope)
             return
 
         if t == "type_definition":
             for binding in node.children:
                 if binding.type == "type_binding":
-                    emit_type(binding, container_nid)
+                    emit_type(binding, container_nid, scope)
             return
 
         if t == "class_definition":
@@ -294,11 +341,11 @@ def extract_ocaml(path: Path) -> dict:
                 if not cname:
                     continue
                 line = line_of(binding)
-                cnid = _make_id(stem, cname)
+                cnid = def_id(container_nid, cname)
                 add_node(cnid, cname, line)
                 add_edge(container_nid, cnid,
                          "defines" if container_nid == file_nid else "contains", line)
-                register_def(cname, cnid)
+                register_def(cname, cnid, scope)
                 body = _find_object_body(binding)
                 if body is not None:
                     for member in body.children:
@@ -307,7 +354,7 @@ def extract_ocaml(path: Path) -> dict:
                             if not mname:
                                 continue
                             mline = line_of(member)
-                            mnid = _make_id(stem, cname, mname)
+                            mnid = _make_id(cnid, mname)
                             add_node(mnid, mname, mline)
                             # A method is a callable class member, so use the
                             # "method" relation every other extractor emits
@@ -322,14 +369,14 @@ def extract_ocaml(path: Path) -> dict:
                             # never as a bare `m ...`, so binding a bare call
                             # to a same-named method would be a false edge.
                             for child in member.children:
-                                walk(child, cnid, mnid)
+                                walk(child, cnid, mnid, scope)
                         elif member.type in ("instance_variable_definition",
                                              "instance_variable_specification"):
                             vname = named_child_text(member, "instance_variable_name")
                             if not vname:
                                 continue
                             vline = line_of(member)
-                            vnid = _make_id(stem, cname, vname)
+                            vnid = _make_id(cnid, vname)
                             add_node(vnid, vname, vline)
                             add_edge(cnid, vnid, "contains", vline)
             return
@@ -341,31 +388,38 @@ def extract_ocaml(path: Path) -> dict:
                 if callee:
                     caller = enclosing_value if enclosing_value else file_nid
                     call_sites.append((caller, callee, path_root_module(fn),
-                                       _read_text(fn, source), line_of(node)))
+                                       _read_text(fn, source), line_of(node), scope))
             # Fall through: arguments may contain further applications/definitions.
 
         for child in node.children:
-            walk(child, container_nid, enclosing_value)
+            walk(child, container_nid, enclosing_value, scope)
 
-    walk(root, file_nid, "")
+    walk(root, file_nid, "", ())
 
-    for caller, callee, qualifier, full_path, line in call_sites:
+    for caller, callee, qualifier, full_path, line, scope in call_sites:
         # A qualified call `M.f` where `M` is NOT a module defined in this file
         # is an external-library call (e.g. `Reg_spec.create`). Binding it to a
         # same-named local `f` would be a false edge (and a `create -> create`
         # self-loop when the caller is that local `f`), so keep it distinct: a
         # stub keyed by the FULL qualified name (`Reg_spec.create`) never
         # collapses onto the local `f` in the corpus rewire. Unqualified calls,
-        # and qualified calls into a locally-defined module, still resolve to a
-        # local definition; a bare-name stub still allows the cross-file rewire
+        # and qualified calls into a locally-defined module, resolve within the
+        # caller's scope; a bare-name stub still allows the cross-file rewire
         # to collapse `Geo.area` onto another file's `area` (#hardcaml).
         if qualifier is not None and qualifier not in local_modules:
-            if callee in local_defs:
+            if callee in all_def_names:
                 add_edge(caller, ref_stub(full_path), "calls", line, confidence="INFERRED")
             else:
                 add_edge(caller, ref_stub(callee), "calls", line, confidence="INFERRED")
-        elif callee in local_defs:
-            add_edge(caller, local_defs[callee], "calls", line)
+            continue
+        if qualifier is not None:
+            target = resolve_qualified(qualifier, callee, scope)
+            if target is not None:
+                add_edge(caller, target, "calls", line)
+                continue
+        target = resolve_bare(callee, scope)
+        if target is not None:
+            add_edge(caller, target, "calls", line)
         else:
             add_edge(caller, ref_stub(callee), "calls", line, confidence="INFERRED")
 

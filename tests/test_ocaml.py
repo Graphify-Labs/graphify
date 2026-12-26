@@ -280,6 +280,68 @@ def test_and_chained_classes_are_not_dropped(tmp_path):
     assert {("alpha", "m"), ("beta", "n")} <= method
 
 
+SAME_NAME_MODULES = """\
+module Circle = struct
+  type t = float
+  let create r = r
+  let double c = create (c *. 2.)
+end
+
+module Square = struct
+  type t = float
+  let create s = s
+  let double s = create (s *. 2.)
+end
+
+let run () = Square.create 1.
+"""
+
+
+def test_same_named_defs_in_different_modules_get_distinct_nodes(tmp_path):
+    """Two modules of one file may define the same name (`t`, `create`,
+    `double`); each is its own definition and must get its own node, not
+    collapse into the first (#6317)."""
+    r = extract_ocaml(_write(tmp_path, "shapes.ml", SAME_NAME_MODULES))
+    assert "error" not in r
+    ids = [n["id"] for n in r["nodes"]]
+    # 3 files-level/module nodes + 3 definitions per module + run
+    for label, count in (("t", 2), ("create", 2), ("double", 2)):
+        assert sum(1 for n in r["nodes"] if n["label"] == label) == count, label
+    assert len(ids) == len(set(ids))
+
+
+def test_qualified_call_binds_to_that_modules_member(tmp_path):
+    """`Square.create 1.` must link to the `create` defined in Square, and
+    each module's `double` to its own `create` (#6317)."""
+    r = extract_ocaml(_write(tmp_path, "shapes.ml", SAME_NAME_MODULES))
+    lab = {n["id"]: n["label"] for n in r["nodes"]}
+    module_of_member = {e["target"]: e["source"] for e in r["edges"]
+                        if e["relation"] == "contains"}
+    module_id = {n["id"] for n in r["nodes"]
+                 if n["label"] in ("Circle", "Square")}
+    calls = [e for e in r["edges"] if e["relation"] == "calls"]
+    # run's `Square.create` lands on a create contained by the Square module
+    run_target = next(e["target"] for e in calls if lab[e["source"]] == "run")
+    assert lab[run_target] == "create"
+    assert module_of_member[run_target] in module_id
+    # each module's double calls its own create, not the other's
+    for e in calls:
+        if lab[e["source"]] == "double":
+            assert lab[e["target"]] == "create"
+            assert module_of_member[e["target"]] == module_of_member[e["source"]]
+
+
+def test_type_and_value_with_same_name_stay_distinct(tmp_path):
+    """`type t` and `let t` are two definitions in OCaml; they must not share
+    a node (#6317)."""
+    src = "module M = struct\n  type t = int\n  let t = 1\nend\n"
+    r = extract_ocaml(_write(tmp_path, "m.ml", src))
+    assert "error" not in r
+    ts = [n for n in r["nodes"] if n["label"] == "t"]
+    assert len(ts) == 2
+    assert len({n["id"] for n in ts}) == 2
+
+
 def test_single_module_and_class_are_unaffected(tmp_path):
     """Control: a lone module/class (no `and` chain) must still resolve to
     its own name and line, not the file's or each other's."""
