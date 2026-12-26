@@ -119,3 +119,18 @@ def test_help_lists_project_query_defaults_and_depth_range():
     assert "query_budget" in result.stdout and "query_depth" in result.stdout
     assert "selected graph project's .graphifyrc" in result.stdout
     assert "Explicit options override project values" in result.stdout
+
+
+def test_help_section_example_uses_the_path_scoped_form_the_resolver_accepts():
+    """#6160: the `section` help advertised `"docs/api.md#X"`, but
+    `resolve_section_query` only scopes a heading to a file with `path::X`
+    (the form the MCP `get_section` schema documents), so the advertised
+    example always printed "No node matching". The help must show `::`."""
+    r = subprocess.run(
+        [PYTHON, "-m", "graphify", "--help"],
+        capture_output=True,
+        text=True,
+    )
+    assert r.returncode == 0, f"--help should exit 0: {r.stderr}"
+    assert '"docs/api.md::X" picks X in one file' in r.stdout
+    assert "docs/api.md#X" not in r.stdout
