@@ -697,6 +697,38 @@ def test_monoliths_carry_the_1392_runbook_fixes():
         assert "if not wrote:" in body
 
 
+def test_needs_update_dot_fix_sanctions_only_the_correct_direction():
+    """#2671: the dotted cleanup line and the dotless fix must not swap sides.
+
+    The monolith round trip guard is a multiset diff: a change class is
+    sanctioned only if it shows up on the side (added or removed) that the
+    real fix actually produced. If a future edit reintroduced the pre fix
+    dotted ``rm -f graphify-out/.needs_update`` line (as an added line) while
+    removing the dotless one, that regression must NOT be waved through by
+    the same predicate that allows the original fix, or the guard would be
+    blind to exactly the mistake it exists to catch.
+    """
+    old_dotted = "rm -f graphify-out/.needs_update 2>/dev/null || true"
+    new_dotless = "rm -f graphify-out/needs_update 2>/dev/null || true"
+
+    # The real fix: dotted line removed, dotless line added. Both sanctioned.
+    assert gen._is_sanctioned_monolith_diff(old_dotted, added=False)
+    assert gen._is_sanctioned_monolith_diff(new_dotless, added=True)
+
+    # The regression direction: dotted line added back, dotless line removed.
+    # Neither side may be sanctioned, or the guard would miss the reversion.
+    assert not gen._is_sanctioned_monolith_diff(old_dotted, added=True)
+    assert not gen._is_sanctioned_monolith_diff(new_dotless, added=False)
+
+    # The actual fix is applied in both monoliths: only the dotless form
+    # survives in the rendered body.
+    platforms = gen.load_platforms()
+    for key in ("aider", "devin"):
+        body = gen.render(platforms[key])[0].content
+        assert new_dotless in body
+        assert old_dotted not in body
+
+
 def test_monoliths_scope_semantic_cache_writes_to_uncached_files():
     """#1757: generated monoliths pass the dispatched-file allowlist when
     replacing semantic cache entries."""
