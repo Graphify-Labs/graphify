@@ -768,6 +768,87 @@ def restore_arc_direction(data: dict) -> dict:
     ])
 
 
+def stored_hyperedges(data: dict) -> list:
+    """Return the hyperedges persisted in a parsed graph.json, from either slot.
+
+    to_json writes BOTH a top-level ``hyperedges`` key and the nested
+    ``graph.hyperedges``, but node_link_data-only writers emit just the nested
+    one (#2485). A top-level LIST wins: it is the canonical slot, so an explicit
+    ``[]`` there must not be resurrected from a stale nested copy (the CLI's
+    source pruner also edits only the top-level key). A missing, null, or
+    otherwise malformed top-level value falls back to the nested list instead of
+    dropping a set that is still readable.
+    """
+    top_level = data.get("hyperedges")
+    if isinstance(top_level, list):
+        return top_level
+    graph_attrs = data.get("graph")
+    nested = graph_attrs.get("hyperedges") if isinstance(graph_attrs, dict) else None
+    return nested if isinstance(nested, list) else []
+
+
+def _hyperedge_key(he: object) -> str:
+    """Merge identity of a hyperedge: ``id`` plus source file, or its whole value.
+
+    The id alone is not unique. The semantic pass names hyperedges per file, and
+    build() keeps both when two files get the same id.
+    """
+    hid = he.get("id") if isinstance(he, dict) else None
+    # Not truthiness: 0 is a real id, while "" identifies nothing.
+    if isinstance(he, dict) and hid is not None and hid != "":
+        return json.dumps(["id", hid, he.get("source_file")])
+    return json.dumps(["value", he], sort_keys=True)
+
+
+def merge_hyperedges(current: list, other: list, base: "list | tuple" = ()) -> list:
+    """Three-way merge of two hyperedge lists, keeping first-seen order.
+
+    An edit or deletion made on only one side since ``base`` is kept, and an edit
+    beats a deletion. If both sides edited an entry, ``other`` wins, matching how
+    nx.compose resolves node and edge attributes. Entries that cannot be told
+    apart by identity (no ``id``, or one list holding several with the same id
+    and source file) match only exact duplicates, so none is silently dropped.
+
+    A side with no hyperedges at all is not read as having deleted them. That is
+    what a rebuild by an affected release left behind (#6322), and honouring it
+    would spread the loss; the semantic pass is the only way to get them back.
+    """
+    ambiguous = set()
+    for side in (current, other, base):
+        seen: dict = {}
+        for he in side:
+            key = _hyperedge_key(he)
+            if seen.setdefault(key, he) != he:
+                ambiguous.add(key)
+
+    def by_key(side: "list | tuple") -> dict:
+        keyed = {}
+        for he in side:
+            key = _hyperedge_key(he)
+            if key in ambiguous:
+                key = json.dumps(["value", he], sort_keys=True)
+            keyed[key] = he
+        return keyed
+
+    ours, theirs = by_key(current), by_key(other)
+    before = by_key(base) if ours and theirs else {}
+
+    def unchanged(key: str, he: object) -> bool:
+        return key in before and before[key] == he
+
+    merged = {}
+    for key, he in ours.items():
+        if key not in theirs:
+            if not unchanged(key, he):  # else the other side deleted it
+                merged[key] = he
+        else:
+            merged[key] = he if unchanged(key, theirs[key]) else theirs[key]
+    for key, he in theirs.items():
+        if key not in ours and not unchanged(key, he):  # else we deleted it
+            merged[key] = he
+    return list(merged.values())
+
+
 def load_node_link_graph(path_or_data):
     """Load a graphify graph.json into a networkx graph, accepting both writers.
 

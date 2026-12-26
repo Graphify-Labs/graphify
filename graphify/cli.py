@@ -4046,12 +4046,38 @@ def dispatch_command(cmd: str) -> None:
             from graphify.paths import load_node_link_graph as _lnlg
             return _lnlg(data), data
         try:
-            G_cur, _ = _load_graph(_current_path)
-            G_oth, _ = _load_graph(_other_path)
+            G_cur, _cur_data = _load_graph(_current_path)
+            G_oth, _oth_data = _load_graph(_other_path)
         except Exception as exc:
             print(f"[graphify merge-driver] error loading graphs: {exc}", file=sys.stderr)
             sys.exit(1)  # surface the conflict so git doesn't accept a corrupt merge
         merged = _nx.compose(G_cur, G_oth)
+        # compose merges graph attrs with dict.update, so the other side's
+        # hyperedge list replaced ours instead of joining it (#6322).
+        from graphify.paths import merge_hyperedges, stored_hyperedges
+        # The base tells which side edited or deleted a hyperedge. git passes an
+        # empty file when there is no common version, so an unreadable one is not
+        # an error: without it both lists are unioned. An oversized one is, like
+        # the other two inputs: ignoring it would silently bring deletions back.
+        _base_hyperedges: list = []
+        try:
+            _base_size = Path(_base_path).stat().st_size
+            if _base_size > _MERGE_MAX_BYTES:
+                print(
+                    f"[graphify merge-driver] base graph.json {_base_path} is {_base_size} "
+                    f"bytes, exceeds {_MERGE_MAX_BYTES}-byte cap; aborting merge.",
+                    file=sys.stderr,
+                )
+                sys.exit(1)
+            _base_data = json.loads(Path(_base_path).read_text(encoding="utf-8"))
+            if isinstance(_base_data, dict):
+                _base_hyperedges = stored_hyperedges(_base_data)
+        except (OSError, ValueError):
+            pass
+        _hyperedges = merge_hyperedges(
+            stored_hyperedges(_cur_data), stored_hyperedges(_oth_data), _base_hyperedges
+        )
+        merged.graph["hyperedges"] = _hyperedges
         if merged.number_of_nodes() > _MERGE_MAX_NODES:
             print(
                 f"[graphify merge-driver] merged graph has {merged.number_of_nodes()} nodes, "
@@ -4069,6 +4095,9 @@ def dispatch_command(cmd: str) -> None:
             _ts, _tt = _link.pop("_src", None), _link.pop("_tgt", None)
             if _ts is not None and _tt is not None:
                 _link["source"], _link["target"] = _ts, _tt
+        # node_link_data emits only the nested graph.hyperedges; write the
+        # canonical top-level slot too, as to_json does (#2485).
+        out_data["hyperedges"] = _hyperedges
         from graphify.paths import write_json_atomic
         write_json_atomic(_current_path, out_data, compact=True)
         sys.exit(0)

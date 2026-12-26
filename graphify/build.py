@@ -2899,26 +2899,11 @@ def _load_existing_graph(graph_path: Path) -> "tuple[list, list, list, bool] | N
     links_key = "links" if "links" in data else "edges"
     nodes = list(data.get("nodes", []))
     edges = list(data.get(links_key, []))
-    # Hyperedge persistence is dual-slot (#2485): to_json writes BOTH a
-    # top-level `hyperedges` key and the nested `graph.hyperedges` (node_link
-    # graph attrs), but node_link_data-only writers emit just the nested slot.
-    # build_from_json already folds the nested slot onto the top-level key;
-    # this loader must do the same or an incremental merge silently drops a
-    # nested-only graph's whole hyperedge set — the data loss #5081 reported,
-    # still reachable through that writer shape.
-    #
-    # A top-level LIST wins: it is the canonical slot, so an explicit [] there
-    # must not be resurrected from a stale nested copy (the CLI's source pruner
-    # also edits only the top-level key). A missing, null, or otherwise
-    # malformed top-level value falls back to the nested list instead of
-    # dropping a set that is still readable.
-    top_level = data.get("hyperedges")
-    if isinstance(top_level, list):
-        hyperedges = top_level
-    else:
-        graph_attrs = data.get("graph")
-        nested = graph_attrs.get("hyperedges") if isinstance(graph_attrs, dict) else None
-        hyperedges = nested if isinstance(nested, list) else []
+    # Hyperedge persistence is dual-slot (#2485): reading only the top-level key
+    # silently drops a nested-only graph's whole hyperedge set on an incremental
+    # merge (#5081).
+    from graphify.paths import stored_hyperedges
+    hyperedges = stored_hyperedges(data)
     # Backfill tier provenance on legacy items (#2334): _origin is stamped at
     # extraction time only (extract.py for AST, and the semantic path never
     # stamps), so pre-0.9.16 graphs and externally-merged fragments carry
