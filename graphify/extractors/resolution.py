@@ -4633,13 +4633,15 @@ def _collect_js_reexport_context(
     if not pending:
         return
 
+    from graphify.build import _is_file_node_label
+
     root = _resolve_cached(root)
     live_modules = set()
     for node in nodes:
         source = node.get("source_file")
         # A file node is the live inventory entry, including barrels without
         # any declarations of their own.
-        if not source or node.get("label") != Path(source).name:
+        if not source or not _is_file_node_label(node.get("label"), source):
             continue
         path = _js_source_path(source, root)
         if path is not None and path.is_relative_to(root) and effective_suffix(path) in _JS_CACHE_BYPASS_SUFFIXES:
