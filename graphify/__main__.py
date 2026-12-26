@@ -136,7 +136,7 @@ from graphify.cli import (  # noqa: E402,F401
     _run_hook_guard,
     _SEARCH_NUDGE,
     _READ_NUDGE,
-    _HOOK_SOURCE_EXTS,
+    _hook_source_exts,
     _GEMINI_NUDGE_TEXT,
 )
 

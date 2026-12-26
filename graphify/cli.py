@@ -121,12 +121,40 @@ _SEARCH_DENY = json.dumps({
         ),
     }
 }, ensure_ascii=False, separators=(",", ":")) + "\n"
-_HOOK_SOURCE_EXTS = (
-    '.py', '.js', '.cjs', '.ts', '.tsx', '.jsx', '.astro', '.vue', '.svelte', '.ejs', '.go',
-    '.rs', '.java', '.rb', '.c', '.h', '.cpp', '.hpp', '.cc', '.ino', '.cs', '.kt',
-    '.swift', '.php', '.scala', '.lua', '.ps1', '.psm1', '.psd1',  # #4271: PowerShell sources are graphable too
-    '.sh', '.md', '.rst', '.txt', '.mdx',
-)
+# Prose files the Read/Bash-read nudge also covers. Everything else comes from
+# detect.CODE_EXTENSIONS (see _hook_source_exts), so a language added there is
+# covered here too (#6034: a hand-kept copy here missed .dart and 86 others).
+_HOOK_DOC_EXTS = frozenset({'.md', '.rst', '.txt', '.mdx'})
+# Config/data formats detect.py extracts but whose Read stays silent: nudging on
+# package.json or a CI yaml is noise (#1463, test_silent_on_json_config).
+_HOOK_SKIP_CODE_EXTS = frozenset({'.json', '.yaml', '.yml'})
+_hook_source_exts_cache: "frozenset[str] | None" = None
+
+
+def _hook_source_exts() -> "frozenset[str]":
+    """Lowercased extensions whose Read gets the graph nudge (#6034).
+
+    Built from ``detect.CODE_EXTENSIONS`` on first use and cached. The import is
+    deferred so commands that never run the hook do not load detect.py. Callers
+    lowercase the extension before testing, so mixed-case entries such as
+    ``.F90`` are folded here.
+    """
+    global _hook_source_exts_cache
+    if _hook_source_exts_cache is None:
+        from graphify.detect import CODE_EXTENSIONS
+        _hook_source_exts_cache = (
+            frozenset(e.lower() for e in CODE_EXTENSIONS) - _HOOK_SKIP_CODE_EXTS
+        ) | _HOOK_DOC_EXTS
+    return _hook_source_exts_cache
+
+
+def __getattr__(name: str):
+    # Back-compat: ``_HOOK_SOURCE_EXTS`` was a module constant; resolve it lazily.
+    if name == "_HOOK_SOURCE_EXTS":
+        return _hook_source_exts()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
 _GEMINI_NUDGE_TEXT = (
     'graphify: knowledge graph at graphify-out/. For focused questions, run '
     '`graphify query "<question>"` (scoped subgraph, usually much smaller than '
@@ -1613,7 +1641,7 @@ def _bash_read_target(cmd_str: str, cwd: str = "") -> "str | None":
                 continue
             seg = f.lower().replace("\\", "/").rsplit("/", 1)[-1]
             ext = "." + seg.rsplit(".", 1)[-1]
-            if "." not in seg or ext not in _HOOK_SOURCE_EXTS or ext in _BASH_READ_SKIP_EXTS:
+            if "." not in seg or ext not in _hook_source_exts() or ext in _BASH_READ_SKIP_EXTS:
                 continue
             try:
                 p = Path(f.replace("\\", "/"))
@@ -1830,7 +1858,8 @@ def _run_hook_guard(kind: str, strict: bool = False) -> None:
                 for seg in [v.lower().replace("\\", "/").rsplit("/", 1)[-1]]
                 if "." in seg
             ]
-            if not any(tl in _HOOK_SOURCE_EXTS for tl in tails):
+            exts = _hook_source_exts()
+            if not any(tl in exts for tl in tails):
                 return
             # #1840 (a): skip files outside the graph's project. cwd (or
             # CLAUDE_PROJECT_DIR, which Claude Code sets) is the project root, since
