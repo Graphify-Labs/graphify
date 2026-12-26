@@ -119,3 +119,18 @@ def test_help_lists_project_query_defaults_and_depth_range():
     assert "query_budget" in result.stdout and "query_depth" in result.stdout
     assert "selected graph project's .graphifyrc" in result.stdout
     assert "Explicit options override project values" in result.stdout
+
+
+def test_help_lists_agents_install_and_uninstall():
+    """#6208: `graphify agents install` / `uninstall` (alias `skills`) are
+    dispatched by dispatch_install_cli but had no line in `graphify --help`,
+    unlike their amp twin, so the generic Agent-Skills target was undiscoverable."""
+    r = subprocess.run(
+        [PYTHON, "-m", "graphify", "--help"],
+        capture_output=True,
+        text=True,
+    )
+    assert r.returncode == 0, f"--help should exit 0: {r.stderr}"
+    assert "  agents install  " in r.stdout, "`graphify --help` must list agents install (#6208)"
+    assert "  agents uninstall  " in r.stdout, "`graphify --help` must list agents uninstall (#6208)"
+    assert "alias: skills" in r.stdout, "`graphify --help` must mention the skills alias (#6208)"
