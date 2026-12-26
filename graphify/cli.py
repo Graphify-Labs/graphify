@@ -4832,29 +4832,46 @@ def dispatch_command(cmd: str) -> None:
                 sys.exit(2)
             return v
 
+        def _take_extract_flag(flag: str, noun: str = "value") -> tuple[str | None, int]:
+            article = "an" if noun[:1].lower() in "aeiou" else "a"
+            arg = args[i]
+            if arg == flag:
+                if i + 1 >= len(args) or not args[i + 1]:
+                    print(f"error: {flag} requires {article} {noun}", file=sys.stderr)
+                    sys.exit(2)
+                return args[i + 1], i + 2
+            if arg.startswith(f"{flag}="):
+                val = arg.split("=", 1)[1]
+                if not val:
+                    print(f"error: {flag} requires {article} {noun}", file=sys.stderr)
+                    sys.exit(2)
+                return val, i + 1
+            return None, i
+
+        def _parse_optional_float(name: str, raw: str) -> float:
+            try:
+                return float(raw)
+            except ValueError:
+                print(f"error: {name} must be a number (got {raw!r})", file=sys.stderr)
+                sys.exit(2)
+
         args = sys.argv[3:] if has_path else sys.argv[2:]
         i = 0
         while i < len(args):
             a = args[i]
-            if a == "--backend" and i + 1 < len(args):
-                backend = args[i + 1]; i += 2
-            elif a.startswith("--backend="):
-                backend = a.split("=", 1)[1]; i += 1
-            elif a == "--model" and i + 1 < len(args):
-                model = args[i + 1]; i += 2
-            elif a.startswith("--model="):
-                model = a.split("=", 1)[1]; i += 1
-            elif a == "--mode" and i + 1 < len(args):
-                extract_mode = args[i + 1]; i += 2
-            elif a.startswith("--mode="):
-                extract_mode = a.split("=", 1)[1]; i += 1
-            elif a in ("--out", "--output") and i + 1 < len(args):
+            if (val_and_next := _take_extract_flag("--backend", "backend"))[0] is not None:
+                backend = val_and_next[0]; i = val_and_next[1]
+            elif (val_and_next := _take_extract_flag("--model", "model"))[0] is not None:
+                model = val_and_next[0]; i = val_and_next[1]
+            elif (val_and_next := _take_extract_flag("--mode", "mode"))[0] is not None:
+                extract_mode = val_and_next[0]; i = val_and_next[1]
+            elif (val_and_next := _take_extract_flag("--out", "path"))[0] is not None:
+                out_dir = Path(val_and_next[0]); i = val_and_next[1]
+            elif (val_and_next := _take_extract_flag("--output", "path"))[0] is not None:
                 # --output is an alias of --out (#2004): it was silently dropped
                 # before, and `graphify tree` already documents --output, so the
                 # mistake is natural. (--output= does not startswith --out=.)
-                out_dir = Path(args[i + 1]); i += 2
-            elif a.startswith(("--out=", "--output=")):
-                out_dir = Path(a.split("=", 1)[1]); i += 1
+                out_dir = Path(val_and_next[0]); i = val_and_next[1]
             elif a == "--no-cluster":
                 no_cluster = True; i += 1
             elif a == "--dedup-llm":
@@ -4869,40 +4886,24 @@ def dispatch_command(cmd: str) -> None:
                 no_gitignore = True; i += 1
             elif a == "--global":
                 global_merge = True; i += 1
-            elif a == "--as" and i + 1 < len(args):
-                global_repo_tag = args[i + 1]; i += 2
-            elif a == "--max-workers" and i + 1 < len(args):
-                cli_max_workers = _parse_int("--max-workers", args[i + 1]); i += 2
-            elif a.startswith("--max-workers="):
-                cli_max_workers = _parse_int("--max-workers", a.split("=", 1)[1]); i += 1
-            elif a == "--token-budget" and i + 1 < len(args):
-                cli_token_budget = _parse_int("--token-budget", args[i + 1]); i += 2
-            elif a.startswith("--token-budget="):
-                cli_token_budget = _parse_int("--token-budget", a.split("=", 1)[1]); i += 1
-            elif a == "--max-concurrency" and i + 1 < len(args):
-                cli_max_concurrency = _parse_int("--max-concurrency", args[i + 1]); i += 2
-            elif a.startswith("--max-concurrency="):
-                cli_max_concurrency = _parse_int("--max-concurrency", a.split("=", 1)[1]); i += 1
-            elif a == "--api-timeout" and i + 1 < len(args):
-                cli_api_timeout = _parse_float("--api-timeout", args[i + 1]); i += 2
-            elif a.startswith("--api-timeout="):
-                cli_api_timeout = _parse_float("--api-timeout", a.split("=", 1)[1]); i += 1
-            elif a == "--resolution" and i + 1 < len(args):
-                cli_resolution = _parse_float("--resolution", args[i + 1]); i += 2
-            elif a.startswith("--resolution="):
-                cli_resolution = _parse_float("--resolution", a.split("=", 1)[1]); i += 1
-            elif a == "--exclude-hubs" and i + 1 < len(args):
-                cli_exclude_hubs = float(args[i + 1]); i += 2
-            elif a.startswith("--exclude-hubs="):
-                cli_exclude_hubs = float(a.split("=", 1)[1]); i += 1
-            elif a == "--exclude" and i + 1 < len(args):
-                cli_excludes.append(args[i + 1]); i += 2
-            elif a.startswith("--exclude="):
-                cli_excludes.append(a.split("=", 1)[1]); i += 1
-            elif a == "--postgres" and i + 1 < len(args):
-                cli_postgres_dsn = args[i + 1]; i += 2
-            elif a.startswith("--postgres="):
-                cli_postgres_dsn = a.split("=", 1)[1]; i += 1
+            elif (val_and_next := _take_extract_flag("--as", "repo tag"))[0] is not None:
+                global_repo_tag = val_and_next[0]; i = val_and_next[1]
+            elif (val_and_next := _take_extract_flag("--max-workers", "integer"))[0] is not None:
+                cli_max_workers = _parse_int("--max-workers", val_and_next[0]); i = val_and_next[1]
+            elif (val_and_next := _take_extract_flag("--token-budget", "integer"))[0] is not None:
+                cli_token_budget = _parse_int("--token-budget", val_and_next[0]); i = val_and_next[1]
+            elif (val_and_next := _take_extract_flag("--max-concurrency", "integer"))[0] is not None:
+                cli_max_concurrency = _parse_int("--max-concurrency", val_and_next[0]); i = val_and_next[1]
+            elif (val_and_next := _take_extract_flag("--api-timeout", "number"))[0] is not None:
+                cli_api_timeout = _parse_float("--api-timeout", val_and_next[0]); i = val_and_next[1]
+            elif (val_and_next := _take_extract_flag("--resolution", "number"))[0] is not None:
+                cli_resolution = _parse_float("--resolution", val_and_next[0]); i = val_and_next[1]
+            elif (val_and_next := _take_extract_flag("--exclude-hubs", "number"))[0] is not None:
+                cli_exclude_hubs = _parse_optional_float("--exclude-hubs", val_and_next[0]); i = val_and_next[1]
+            elif (val_and_next := _take_extract_flag("--exclude", "pattern"))[0] is not None:
+                cli_excludes.append(val_and_next[0]); i = val_and_next[1]
+            elif (val_and_next := _take_extract_flag("--postgres", "DSN"))[0] is not None:
+                cli_postgres_dsn = val_and_next[0]; i = val_and_next[1]
             elif a == "--cargo":
                 cli_cargo = True
                 i += 1
