@@ -1195,79 +1195,46 @@ def _java_constructor_callers(
     ]
 
 
-def _possible_sqlalchemy_model_files(nodes: list[dict], edges: list[dict]) -> set[str]:
-    """Python files that may hold a model, whether or not the graph records it.
-
-    A file qualifies when it imports SQLAlchemy or SQLModel, or when it subclasses
-    something and its imports lead to a file that does.
-    """
-    sources = {n["id"]: n["source_file"] for n in nodes if n.get("id") and n.get("source_file")}
-    importers: set[str] = set()
-    imported_by: dict[str, set[str]] = {}
-    subclassing: set[str] = set()
-    for edge in edges:
-        source_file, target = str(edge.get("source_file") or ""), str(edge.get("target"))
-        if not source_file.lower().endswith(".py"):
-            continue
-        if edge.get("relation") == "inherits":
-            subclassing.add(source_file)
-        elif edge.get("relation") in ("imports", "imports_from"):
-            if target in sources:
-                imported_by.setdefault(sources[target], set()).add(source_file)
-            elif target.split("_")[0] in ("sqlalchemy", "sqlmodel"):
-                importers.add(source_file)
-    reached, queue = set(importers), list(importers)
-    while queue:
-        found = imported_by.get(queue.pop(), set()) - reached
-        reached |= found
-        queue.extend(found)
-    return importers | (reached & subclassing)
-
-
 def _sqlalchemy_model_partners(
     targets: list[Path],
     deleted: set[str],
     code_files: list[Path],
     nodes: list[dict],
-    edges: list[dict],
     identity: Callable[[str], str | None],
     exclude: set[Path],
 ) -> list[Path]:
-    """Unchanged model files, when a table or model they may name has changed.
+    """Every unchanged model file, when any table or model has changed.
 
-    A model links to the one table or model its text fits. An added file can
-    supply it or make it ambiguous, and a deleted one can do the reverse.
-
-    A graph written by an older version records none of its models, or only those
-    extracted since, so the files that may hold one are read as well.
+    A model links to the one table or model its text fits, so each link depends
+    on the whole set: an added file can supply the match or make it ambiguous,
+    and a deleted one can do the reverse.
     """
     from graphify.sqlalchemy_models import KEY_SQLALCHEMY_MODEL, may_have_sqlalchemy_models
-
-    def reads(path: Path, test: Callable[[bytes], bool]) -> bool:
-        try:
-            return path.suffix.lower() == ".py" and test(path.read_bytes())
-        except OSError:
-            return False
 
     models = {
         identity(str(n["source_file"])) for n in nodes
         if n.get("source_file") and (n.get("metadata") or {}).get(KEY_SQLALCHEMY_MODEL)
-    }
+    } - {None}
+    if not models:
+        return []
+
+    def holds_model(path: Path) -> bool:
+        try:
+            return path.suffix.lower() == ".py" and may_have_sqlalchemy_models(path.read_bytes())
+        except OSError:
+            return False
+
     touched = deleted | {key for p in targets if (key := identity(str(p)))}
     if not (
         touched & models
         or any(key.lower().endswith(".sql") for key in touched)
-        or any(reads(p, may_have_sqlalchemy_models) for p in targets)
+        or any(holds_model(p) for p in targets)
     ):
         return []
-    possible = {identity(f) for f in _possible_sqlalchemy_model_files(nodes, edges)}
-    candidates = (models | possible) - touched - {None}
-    if not candidates:
-        return []
+    unchanged = models - touched
     return [
-        p for p in code_files
-        if identity(str(p)) in candidates and Path(os.path.abspath(p)) not in exclude
-        and reads(p, lambda source: b"__tablename__" in source)
+        p for p in code_files if identity(str(p)) in unchanged
+        and Path(os.path.abspath(p)) not in exclude and p.is_file()
     ]
 
 
@@ -1320,7 +1287,7 @@ def _incremental_partners(
     )
     kotlin = _kotlin_callback_partners(targets, deleted, code_files, nodes, identity, exclude)
     models = _sqlalchemy_model_partners(
-        targets, deleted, code_files, nodes, edges, identity, exclude,
+        targets, deleted, code_files, nodes, identity, exclude,
     )
     widened = widened + go_package + kotlin + models
     shadowed = _js_shadowed_importers(

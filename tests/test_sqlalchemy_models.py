@@ -3,8 +3,6 @@ from __future__ import annotations
 
 import json
 
-import pytest
-
 from graphify.affected import affected_nodes, load_graph
 from graphify.extract import extract
 from graphify.watch import _rebuild_code
@@ -222,48 +220,3 @@ def test_table_and_model_changes_refresh_unchanged_models(tmp_path, monkeypatch)
     assert update("user2.py", _USER) == {table}
     assert update("user2.py", None) == {table, foreign_key, user_table}
     assert update("user.py", "x = 1\n") == {table}
-
-
-@pytest.mark.parametrize("files", [
-    {"order.py": _ORDER, "base.py": "Base = object\n"},
-    # The model file does not import SQLAlchemy itself.
-    {
-        "db/base.py": "from sqlalchemy.orm import declarative_base\nBase = declarative_base()\n",
-        "db/__init__.py": "from .base import Base\n",
-        "order.py": _model("Order", "orders", "", "from db import Base\n"),
-    },
-])
-def test_added_table_reaches_models_of_a_graph_without_model_metadata(tmp_path, monkeypatch, files):
-    """A graph written before models were recorded names none of them."""
-    monkeypatch.chdir(tmp_path)
-    _write(tmp_path, files)
-    assert _rebuild_code(tmp_path)
-    data = _graph(tmp_path)
-    recorded = [n["metadata"].pop("sqlalchemy_model", None) for n in data["nodes"] if n.get("metadata")]
-    assert any(recorded)
-    (tmp_path / "graphify-out" / "graph.json").write_text(json.dumps(data), encoding="utf-8")
-
-    (tmp_path / "s.sql").write_text(_SQL, encoding="utf-8")
-    assert _rebuild_code(tmp_path, changed_paths=[tmp_path / "s.sql"])
-    assert _contexts(tmp_path) == {("Order", "orders", "orm_table")}
-
-
-def test_added_table_reaches_models_when_only_some_are_recorded(tmp_path, monkeypatch):
-    """After an upgrade, re-extracting one model file records that one only."""
-    monkeypatch.chdir(tmp_path)
-    # Two bases: models that share one are already re-extracted together.
-    other_base = _ORDER.replace("from .base import Base", "from .root import Root").replace("(Base)", "(Root)")
-    _write(tmp_path, {"user.py": _USER, "order.py": other_base})
-    assert _rebuild_code(tmp_path)
-    data = _graph(tmp_path)
-    order = next(n for n in data["nodes"] if n["label"] == "Order")
-    assert order["metadata"].pop("sqlalchemy_model")
-    (tmp_path / "graphify-out" / "graph.json").write_text(json.dumps(data), encoding="utf-8")
-
-    (tmp_path / "s.sql").write_text(_SQL, encoding="utf-8")
-    assert _rebuild_code(tmp_path, changed_paths=[tmp_path / "s.sql"])
-    assert _contexts(tmp_path) == {
-        ("User", "users", "orm_table"),
-        ("Order", "orders", "orm_table"),
-        ("Order", "User", "foreign_key"),
-    }
