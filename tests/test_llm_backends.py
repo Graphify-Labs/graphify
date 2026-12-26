@@ -2047,33 +2047,75 @@ def _clear_every_backend_signal(monkeypatch):
         monkeypatch.delenv(env_key, raising=False)
 
 
-def test_labelling_falls_back_to_the_claude_cli_instead_of_placeholders(monkeypatch):
-    """The one backend with no API key must not cost you your community names.
-
-    `detect_backend` is key-based, so claude-cli can never be found there. On a
-    machine with the Claude Code CLI and no key, labelling therefore announced "no
-    LLM backend configured", replaced every real name with a `Community N`
-    placeholder, and exited 0 — overwriting a good graph with a worse one while
-    reporting success.
-
-    Detection itself is deliberately NOT widened: extraction refuses to run without
-    a configured backend and points at --code-only, and that contract stays.
+def test_labelling_does_not_fall_back_to_claude_cli_without_explicit_opt_in(monkeypatch):
+    """#6203: an incidental `claude` binary on PATH must not receive node labels
+    unless the user explicitly opts in via --backend claude-cli or
+    GRAPHIFY_BACKEND=claude-cli.
     """
     _clear_every_backend_signal(monkeypatch)
     monkeypatch.setattr(shutil, "which", lambda name: "/usr/local/bin/claude")
-    seen = {}
+    seen: list[str] = []
+
+    def _spy_label(G, communities, *, backend, **kwargs):  # pragma: no cover
+        seen.append(backend)
+        return {int(c): f"Named {c}" for c in communities}
+
+    monkeypatch.setattr(llm, "label_communities", _spy_label)
+
+    labels, source = llm.generate_community_labels(None, [0, 1], quiet=True)
+
+    assert seen == [], f"label_communities must not run implicitly (got {seen!r})"
+    assert source == "placeholder"
+    assert labels == {0: "Community 0", 1: "Community 1"}
+
+
+def test_labelling_uses_claude_cli_when_explicitly_requested(monkeypatch):
+    """#6203: explicit GRAPHIFY_BACKEND=claude-cli and backend='claude-cli'
+    still route community labeling through the Claude CLI.
+    """
+    _clear_every_backend_signal(monkeypatch)
+    monkeypatch.setattr(shutil, "which", lambda name: "/usr/local/bin/claude")
+    seen = []
 
     def _fake_label(G, communities, *, backend, **kwargs):
-        seen["backend"] = backend
+        seen.append(backend)
         return {int(c): f"Named {c}" for c in communities}
 
     monkeypatch.setattr(llm, "label_communities", _fake_label)
 
+    monkeypatch.setenv("GRAPHIFY_BACKEND", "claude-cli")
     labels, source = llm.generate_community_labels(None, [0, 1], quiet=True)
-
-    assert seen["backend"] == "claude-cli"
     assert source == "llm"
     assert labels == {0: "Named 0", 1: "Named 1"}
+
+    monkeypatch.delenv("GRAPHIFY_BACKEND", raising=False)
+    labels, source = llm.generate_community_labels(
+        None, [0, 1], backend="claude-cli", quiet=True
+    )
+    assert source == "llm"
+    assert labels == {0: "Named 0", 1: "Named 1"}
+    assert seen == ["claude-cli", "claude-cli"]
+
+
+def test_labelling_no_backend_message_mentions_claude_cli_opt_in(monkeypatch, capsys):
+    """When claude is on PATH with no key, tell the user how to opt in explicitly."""
+    _clear_every_backend_signal(monkeypatch)
+    monkeypatch.setattr(shutil, "which", lambda name: "/usr/local/bin/claude")
+    seen: list[str] = []
+    monkeypatch.setattr(
+        llm,
+        "label_communities",
+        lambda G, communities, *, backend, **kwargs: (seen.append(backend), {})[1],
+    )
+
+    labels, source = llm.generate_community_labels(None, [0, 1])
+
+    assert seen == []
+    assert source == "placeholder"
+    assert labels == {0: "Community 0", 1: "Community 1"}
+    err = capsys.readouterr().err
+    assert "--backend claude-cli" in err
+    assert "GRAPHIFY_BACKEND=claude-cli" in err
 
 
 def test_labelling_still_placeholders_when_no_cli_and_no_key(monkeypatch):
