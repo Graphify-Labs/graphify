@@ -10418,6 +10418,22 @@ def _ruby_new_class_name(node, source: bytes) -> str | None:
         return None
     return _read_text(recv, source)
 
+def _ruby_is_own_class(recv, source: bytes) -> bool:
+    """Whether ``recv`` is ``self.class`` written directly inside a class.
+
+    In a module's method ``self.class`` is whatever class includes the module,
+    never the module itself, so it names nothing in this file.
+    """
+    if recv.type != "call":
+        return False
+    obj, meth = recv.child_by_field_name("receiver"), recv.child_by_field_name("method")
+    if obj is None or obj.type != "self" or meth is None or _read_text(meth, source) != "class":
+        return False
+    scope = recv.parent
+    while scope is not None and scope.type not in ("class", "module"):
+        scope = scope.parent
+    return scope is not None and scope.type == "class"
+
 def _python_class_ref(node, source: bytes) -> str | None:
     """The single class a Python annotation or constructor callee names, else None.
 
@@ -15399,6 +15415,14 @@ def _extract_generic(
         for nid, outer in class_parent.items():
             scala_nested[outer, label_by_nid.get(nid, "")] = nid
 
+    # `self.class.m()` skips a class's instance `m`, so it can't hide an
+    # inherited singleton `m`. A name a class declares both ways stays in: its
+    # one node stands for the singleton method too, as for `Klass.m()`.
+    ruby_class_methods = {
+        key: nid for key, nid in methods_by_owner.items()
+        if ruby_method_kinds.get(nid) != {"instance"}
+    } if config.ts_module == "tree_sitter_ruby" else {}
+
     # Kotlin: this file's types by name and their methods, for `x.m()` on a typed receiver,
     # and how many declarations share each callable name.
     kotlin_types_by_label: dict[str, list[str]] = {}
@@ -16076,6 +16100,7 @@ def _extract_generic(
 
             callee_name: str | None = None
             is_member_call: bool = False
+            ruby_self_class_call = False
             is_this_field_call: bool = False
             scala_receiver_type = ""
             # `this.m()` / `self.m()` / `super.m()` (and Swift's/Ruby's implicit
@@ -16628,6 +16653,8 @@ def _extract_generic(
                         # god-node guard only catches an ambiguous match, not a
                         # unique-but-wrong one (#3078).
                         member_receiver = _ruby_const_full_name(recv, source) or None
+                    else:
+                        ruby_self_class_call = _ruby_is_own_class(recv, source)
             else:
                 # Generic: get callee from call_function_field (or constructor on new_expression)
                 func_node = node.child_by_field_name(config.call_function_field) if config.call_function_field else None
@@ -16963,6 +16990,19 @@ def _extract_generic(
                     and node.type in _PHP_MEMBER_CALL_TYPES
                     and not php_this_receiver
                 )
+                # Ruby: `x.m()` names a method of x's class. The bare-name map
+                # bound a delegating `def save(rec) = rec.save` or
+                # `def to_s = name.to_s` to itself, a false EXTRACTED self-loop,
+                # even for a local already typed by `x = Klass.new`. Defer it to
+                # resolve_ruby_member_calls, which binds by the receiver's class;
+                # an untyped receiver gets no edge. A bare or `self.` call sets
+                # `self_receiver` and still binds in the file, and so does
+                # `self.class.m()`, to a singleton method of the caller's class.
+                _ruby_member_defer = (
+                    config.ts_module == "tree_sitter_ruby"
+                    and is_member_call
+                    and not self_receiver
+                )
                 ts_local_binding = None
                 if (not is_member_call and ts_destructured_scope is not None
                         and ts_destructured_scope.type != "program"):
@@ -17012,7 +17052,7 @@ def _extract_generic(
                             ts_callable_scopes.local_alias_calls.append(
                                 (caller_nid, local_target, node.start_point[0] + 1)
                             )
-                elif _python_defer or _java_defer or _csharp_defer or _kotlin_member_defer or _scala_member_defer or _swift_defer or _js_member_defer or _cpp_member_defer or (_builtin_member_call and not php_builtin_self_call) or _lua_member_defer or _php_member_defer or is_scoped_call or (
+                elif _python_defer or _java_defer or _csharp_defer or _kotlin_member_defer or _scala_member_defer or _swift_defer or _js_member_defer or _cpp_member_defer or (_builtin_member_call and not php_builtin_self_call) or _lua_member_defer or _php_member_defer or _ruby_member_defer or is_scoped_call or (
                     is_member_call
                     and member_receiver
                     and (
@@ -17031,6 +17071,16 @@ def _extract_generic(
                                 owners[0], callee_name, methods_by_owner, lexical_bases,
                                 scala_concrete, scala_orders, inherited=self_receiver == "super",
                             ) or scala_nested.get((owners[0], callee_name))
+                    if ruby_self_class_call and ruby_method_kinds.get(caller_nid) == {"instance"}:
+                        # The receiver is the caller's own class, so only its
+                        # singleton methods, own or inherited, can be meant.
+                        own = _self_call_target(
+                            caller_nid, callee_name, "self",
+                            label_to_nid, scope_parents, method_owner, ruby_class_methods,
+                            _local_bases,
+                        )
+                        if own is not None and "singleton" in ruby_method_kinds.get(own, ()):
+                            tgt_nid = own
                     if _kotlin_member_defer and not _builtin_member_call:
                         if kotlin_receiver_type:
                             owners = kotlin_types_by_label.get(kotlin_receiver_type, [])
