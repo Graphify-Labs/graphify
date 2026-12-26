@@ -56,7 +56,7 @@
 **शुरू करें** (30 सेकंड)। Python 3.11.5–3.14 और uv (या pipx) चाहिए:
 
 ```bash
-uv tool install graphifyy      # install the CLI (or: pipx install graphifyy)
+uv tool install --python 3.14 graphifyy      # install the CLI (or: pipx install graphifyy)
 graphify install               # sets up Claude Code (the default)
 ```
 
@@ -222,7 +222,7 @@ curl -LsSf https://astral.sh/uv/install.sh | sh
 **इंस्टॉल विधियां** (कोई एक चुनें):
 
 ```bash
-uv tool install graphifyy   # recommended, isolated env (if 'graphify' isn't found after, run: uv tool update-shell)
+uv tool install --python 3.14 graphifyy   # recommended, isolated env (if 'graphify' isn't found after, run: uv tool update-shell)
 pipx install graphifyy      # alternative
 pip install graphifyy       # may need PATH setup, see Troubleshooting below
 ```
@@ -280,7 +280,7 @@ Codex यूज़र्स को समानांतर एक्सट्�
 
 `--platform agents` (alias `--platform skills`) जेनेरिक क्रॉस-फ्रेमवर्क [Agent-Skills](https://github.com/anthropics/skills) लोकेशन को लक्षित करता है: स्पेक का यूज़र-ग्लोबल `~/.agents/skills/` (जिसे `npx skills` और स्पेक-अनुरूप फ्रेमवर्क पढ़ते हैं) ग्लोबल इंस्टॉल के लिए, और `./.agents/skills/` किसी प्रोजेक्ट (`--project`) इंस्टॉल के लिए। सादा `graphify install` डिज़ाइन से सिंगल-प्लेटफॉर्म (Claude Code) ही रहता है: जब आप चाहते हैं कि स्किल किसी भी ऐसे फ्रेमवर्क द्वारा खोजी जा सके जो `.agents/skills` पढ़ता है, तब नामित `agents` प्लेटफॉर्म उपयोग करें।
 
-Pi के पास कोई `PreToolUse` hook नहीं है, इसलिए `graphify pi guard install` एक नेटिव Pi एक्सटेंशन रजिस्टर करता है (Pi के अपने `pi install <package directory>` के ज़रिए) जो Pi के `read`, `grep`, `find` और सर्च-शैली के `bash` कॉल से पहले इंस्टॉल किए गए `graphify hook-guard` को चलाता है। फ्रेश/स्टेल ग्राफ निर्णय और `GRAPHIFY_HOOK_STRICT=1` वाला प्रति-सेशन-एक-बार इंडेक्स्ड-रीड इनकार उसी नीति से आते हैं, इसलिए Pi, Claude Code के hook व्यवहार से मेल खाता है; मार्गदर्शन एक `<system-reminder source="graphify">` स्टीयरिंग संदेश के रूप में आता है। इसके लिए Pi 0.58.4 या नया चाहिए: पुराने संस्करण एक स्टीयरिंग संदेश को समानांतर tool-call बैच के बाकी हिस्से को छोड़ने देते हैं। यह पैकेज Graphify इंस्टॉलेशन के भीतर आता है, इसलिए Graphify को स्थायी रूप से इंस्टॉल करें (`uv tool install graphifyy` या `pipx install graphifyy`, `uvx` नहीं), इंस्टॉल या अपग्रेड के बाद Pi को रीस्टार्ट करें, और इसे `graphify pi guard uninstall` से हटाएं। केवल लोकल फाइल लक्ष्यों का निरीक्षण होता है; hook को प्रोजेक्ट के बाहर एक absolute `PATH` प्रविष्टि पर `graphify` चाहिए, यह दो-सेकंड, 256 KiB-इन/64 KiB-आउट कॉल तक सीमित है, और fail open होता है। यही पैकेज [Oh My Pi](https://github.com/can1357/oh-my-pi) में भी लोड होता है: `omp plugin install "$(graphify pi guard path)"`। रजिस्टर किया गया पथ Python संस्करण और venv रखता है, इसलिए इनमें से कोई भी बदलने के बाद `graphify pi guard install` दोबारा चलाएं, और पुरानी प्रविष्टि को `pi remove <old path>` से हटाएं।
+Pi के पास कोई `PreToolUse` hook नहीं है, इसलिए `graphify pi guard install` एक नेटिव Pi एक्सटेंशन रजिस्टर करता है (Pi के अपने `pi install <package directory>` के ज़रिए) जो Pi के `read`, `grep`, `find` और सर्च-शैली के `bash` कॉल से पहले इंस्टॉल किए गए `graphify hook-guard` को चलाता है। फ्रेश/स्टेल ग्राफ निर्णय और `GRAPHIFY_HOOK_STRICT=1` वाला प्रति-सेशन-एक-बार इंडेक्स्ड-रीड इनकार उसी नीति से आते हैं, इसलिए Pi, Claude Code के hook व्यवहार से मेल खाता है; मार्गदर्शन एक `<system-reminder source="graphify">` स्टीयरिंग संदेश के रूप में आता है। इसके लिए Pi 0.58.4 या नया चाहिए: पुराने संस्करण एक स्टीयरिंग संदेश को समानांतर tool-call बैच के बाकी हिस्से को छोड़ने देते हैं। यह पैकेज Graphify इंस्टॉलेशन के भीतर आता है, इसलिए Graphify को स्थायी रूप से इंस्टॉल करें (`uv tool install --python 3.14 graphifyy` या `pipx install graphifyy`, `uvx` नहीं), इंस्टॉल या अपग्रेड के बाद Pi को रीस्टार्ट करें, और इसे `graphify pi guard uninstall` से हटाएं। केवल लोकल फाइल लक्ष्यों का निरीक्षण होता है; hook को प्रोजेक्ट के बाहर एक absolute `PATH` प्रविष्टि पर `graphify` चाहिए, यह दो-सेकंड, 256 KiB-इन/64 KiB-आउट कॉल तक सीमित है, और fail open होता है। यही पैकेज [Oh My Pi](https://github.com/can1357/oh-my-pi) में भी लोड होता है: `omp plugin install "$(graphify pi guard path)"`। रजिस्टर किया गया पथ Python संस्करण और venv रखता है, इसलिए इनमें से कोई भी बदलने के बाद `graphify pi guard install` दोबारा चलाएं, और पुरानी प्रविष्टि को `pi remove <old path>` से हटाएं।
 
 > Codex `/graphify` के बजाय `$graphify` उपयोग करता है।
 
@@ -291,31 +291,31 @@ Pi के पास कोई `PreToolUse` hook नहीं है, इसल�
 
 | Extra | यह क्या जोड़ता है | Install |
 |---|---|---|
-| `pdf` | PDF एक्सट्रैक्शन | `uv tool install "graphifyy[pdf]"` |
-| `office` | `.docx` और `.xlsx` सपोर्ट | `uv tool install "graphifyy[office]"` |
-| `google` | Google Sheets रेंडरिंग | `uv tool install "graphifyy[google]"` |
-| `video` | वीडियो/ऑडियो ट्रांसक्रिप्शन (faster-whisper + yt-dlp) | `uv tool install "graphifyy[video]"` |
-| `mcp` | MCP stdio सर्वर | `uv tool install "graphifyy[mcp]"` |
-| `neo4j` | Neo4j push सपोर्ट | `uv tool install "graphifyy[neo4j]"` |
-| `falkordb` | FalkorDB push सपोर्ट | `uv tool install "graphifyy[falkordb]"` |
-| `svg` | SVG ग्राफ एक्सपोर्ट | `uv tool install "graphifyy[svg]"` |
-| `leiden` | Leiden समुदाय पहचान (Python < 3.13 पर graspologic; 3.13+ पर नेटिव बैकएंड) | `uv tool install "graphifyy[leiden]"` |
-| `ollama` | Ollama लोकल इन्फरेंस | `uv tool install "graphifyy[ollama]"` |
-| `openai` | OpenAI / OpenAI-संगत API | `uv tool install "graphifyy[openai]"` |
-| `gemini` | Google Gemini API | `uv tool install "graphifyy[gemini]"` |
-| `anthropic` | Anthropic Claude API (`--backend claude`, `ANTHROPIC_API_KEY` उपयोग करता है) | `uv tool install "graphifyy[anthropic]"` |
-| `bedrock` | AWS Bedrock (IAM उपयोग करता है, कोई API की नहीं) | `uv tool install "graphifyy[bedrock]"` |
-| `azure` | Azure OpenAI Service (`--backend azure`, `AZURE_OPENAI_API_KEY` + `AZURE_OPENAI_ENDPOINT` उपयोग करता है) | `uv tool install "graphifyy[openai]"` |
-| `sql` | SQL schema एक्सट्रैक्शन | `uv tool install "graphifyy[sql]"` |
-| `postgres` | लाइव PostgreSQL introspection (`--postgres DSN`) | `uv tool install "graphifyy[postgres]"` |
-| `dm` | BYOND DreamMaker `.dm`/`.dme` AST एक्सट्रैक्शन (यदि आपके प्लेटफॉर्म के लिए कोई wheel मेल न खाए तो एक C कंपाइलर + `python3-dev` की ज़रूरत हो सकती है) | `uv tool install "graphifyy[dm]"` |
-| `terraform` | Terraform / HCL `.tf`/`.tfvars`/`.hcl` AST एक्सट्रैक्शन | `uv tool install "graphifyy[terraform]"` |
-| `pascal` | Pascal / Delphi `.pas`/`.dpr`/`.dpk`/`.inc` AST एक्सट्रैक्शन (अधिक सटीक `calls`/`inherits` एज; अनुपस्थित होने पर regex एक्सट्रैक्टर पर फॉलबैक करता है) | `uv tool install "graphifyy[pascal]"` |
-| `ocaml` | OCaml `.ml`/`.mli` AST एक्सट्रैक्शन | `uv tool install "graphifyy[ocaml]"` |
-| `commonlisp` | Common Lisp `.lisp`/`.cl`/`.lsp`/`.asd` AST एक्सट्रैक्शन | `uv tool install "graphifyy[commonlisp]"` |
-| `robot` | Robot Framework `.robot`/`.resource` एक्सट्रैक्शन (suites, test cases, keywords, keyword-call और resource/library import एज) | `uv tool install "graphifyy[robot]"` |
-| `chinese` | चीनी query सेगमेंटेशन (jieba) | `uv tool install "graphifyy[chinese]"` |
-| `all` | ऊपर दिया गया सब कुछ | `uv tool install "graphifyy[all]"` |
+| `pdf` | PDF एक्सट्रैक्शन | `uv tool install --python 3.14 "graphifyy[pdf]"` |
+| `office` | `.docx` और `.xlsx` सपोर्ट | `uv tool install --python 3.14 "graphifyy[office]"` |
+| `google` | Google Sheets रेंडरिंग | `uv tool install --python 3.14 "graphifyy[google]"` |
+| `video` | वीडियो/ऑडियो ट्रांसक्रिप्शन (faster-whisper + yt-dlp) | `uv tool install --python 3.14 "graphifyy[video]"` |
+| `mcp` | MCP stdio सर्वर | `uv tool install --python 3.14 "graphifyy[mcp]"` |
+| `neo4j` | Neo4j push सपोर्ट | `uv tool install --python 3.14 "graphifyy[neo4j]"` |
+| `falkordb` | FalkorDB push सपोर्ट | `uv tool install --python 3.14 "graphifyy[falkordb]"` |
+| `svg` | SVG ग्राफ एक्सपोर्ट | `uv tool install --python 3.14 "graphifyy[svg]"` |
+| `leiden` | Leiden समुदाय पहचान (Python < 3.13 पर graspologic; 3.13+ पर नेटिव बैकएंड) | `uv tool install --python 3.14 "graphifyy[leiden]"` |
+| `ollama` | Ollama लोकल इन्फरेंस | `uv tool install --python 3.14 "graphifyy[ollama]"` |
+| `openai` | OpenAI / OpenAI-संगत API | `uv tool install --python 3.14 "graphifyy[openai]"` |
+| `gemini` | Google Gemini API | `uv tool install --python 3.14 "graphifyy[gemini]"` |
+| `anthropic` | Anthropic Claude API (`--backend claude`, `ANTHROPIC_API_KEY` उपयोग करता है) | `uv tool install --python 3.14 "graphifyy[anthropic]"` |
+| `bedrock` | AWS Bedrock (IAM उपयोग करता है, कोई API की नहीं) | `uv tool install --python 3.14 "graphifyy[bedrock]"` |
+| `azure` | Azure OpenAI Service (`--backend azure`, `AZURE_OPENAI_API_KEY` + `AZURE_OPENAI_ENDPOINT` उपयोग करता है) | `uv tool install --python 3.14 "graphifyy[openai]"` |
+| `sql` | SQL schema एक्सट्रैक्शन | `uv tool install --python 3.14 "graphifyy[sql]"` |
+| `postgres` | लाइव PostgreSQL introspection (`--postgres DSN`) | `uv tool install --python 3.14 "graphifyy[postgres]"` |
+| `dm` | BYOND DreamMaker `.dm`/`.dme` AST एक्सट्रैक्शन (यदि आपके प्लेटफॉर्म के लिए कोई wheel मेल न खाए तो एक C कंपाइलर + `python3-dev` की ज़रूरत हो सकती है) | `uv tool install --python 3.14 "graphifyy[dm]"` |
+| `terraform` | Terraform / HCL `.tf`/`.tfvars`/`.hcl` AST एक्सट्रैक्शन | `uv tool install --python 3.14 "graphifyy[terraform]"` |
+| `pascal` | Pascal / Delphi `.pas`/`.dpr`/`.dpk`/`.inc` AST एक्सट्रैक्शन (अधिक सटीक `calls`/`inherits` एज; अनुपस्थित होने पर regex एक्सट्रैक्टर पर फॉलबैक करता है) | `uv tool install --python 3.14 "graphifyy[pascal]"` |
+| `ocaml` | OCaml `.ml`/`.mli` AST एक्सट्रैक्शन | `uv tool install --python 3.14 "graphifyy[ocaml]"` |
+| `commonlisp` | Common Lisp `.lisp`/`.cl`/`.lsp`/`.asd` AST एक्सट्रैक्शन | `uv tool install --python 3.14 "graphifyy[commonlisp]"` |
+| `robot` | Robot Framework `.robot`/`.resource` एक्सट्रैक्शन (suites, test cases, keywords, keyword-call और resource/library import एज) | `uv tool install --python 3.14 "graphifyy[robot]"` |
+| `chinese` | चीनी query सेगमेंटेशन (jieba) | `uv tool install --python 3.14 "graphifyy[chinese]"` |
+| `all` | ऊपर दिया गया सब कुछ | `uv tool install --python 3.14 "graphifyy[all]"` |
 
 </details>
 
@@ -370,7 +370,7 @@ gemini extensions install https://github.com/Graphify-Labs/Graphify-gemini-exten
 
 [![Install in Gemini CLI](https://img.shields.io/badge/Gemini%20CLI-Install%20extension-4285F4?logo=googlegemini&logoColor=white)](https://github.com/Graphify-Labs/Graphify-gemini-extension)
 
-लोकल रहना पसंद करते हैं? `uv tool install "graphifyy[mcp]"` के साथ stdio सर्वर इंस्टॉल करें और अपने खुद के `graph.json` के विरुद्ध `graphify-mcp` चलाएं — किसी अकाउंट की ज़रूरत नहीं।
+लोकल रहना पसंद करते हैं? `uv tool install --python 3.14 "graphifyy[mcp]"` के साथ stdio सर्वर इंस्टॉल करें और अपने खुद के `graph.json` के विरुद्ध `graphify-mcp` चलाएं — किसी अकाउंट की ज़रूरत नहीं।
 
 कनेक्ट होने के बाद, आपके एजेंट को ये tools मिलते हैं:
 
