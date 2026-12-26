@@ -271,16 +271,32 @@ def _parse_gomod(text: str) -> dict | None:
             if m:
                 name = m.group(1)
                 continue
-        if re.match(r'^require\s*\(', s):
-            in_block = True
-            continue
-        if in_block:
-            if s.startswith(')'):
+        open_m = re.match(r'^require\s*\((.*)', s)
+        if open_m:
+            rest = open_m.group(1).split("//", 1)[0].strip()
+            if ")" in rest:
+                body = rest.split(")", 1)[0].strip()
                 in_block = False
-                continue
-            dm = re.match(r'^(\S+)\s+v\S+', s)
+            else:
+                body = rest
+                in_block = True
+            dm = re.match(r'^(\S+)\s+v\S+', body)
             if dm:
                 deps.append(dm.group(1))
+            continue
+        if in_block:
+            code = s.split("//", 1)[0].strip()
+            if code.startswith(')'):
+                in_block = False
+                continue
+            closes = ')' in code
+            if closes:
+                code = code.split(')', 1)[0].strip()
+            dm = re.match(r'^(\S+)\s+v\S+', code)
+            if dm:
+                deps.append(dm.group(1))
+            if closes:
+                in_block = False
         else:
             dm = re.match(r'^require\s+(\S+)\s+v\S+', s)
             if dm:
