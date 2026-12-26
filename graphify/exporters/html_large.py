@@ -537,6 +537,16 @@ _LARGE_SCRIPT = r"""
   const layoutSelect = $('map-layout');
   const detailSelect = $('map-detail');
   const originalPositions = pos.slice();
+  // Aggregated HTML contains a community graph plus a compact member index.
+  // Only the community level has edges in that representation.
+  const indexed = legend.some(item => item.indexedMembers);
+  const members = [];
+  if (indexed) {
+    for (const item of legend) {
+      for (const entry of item.indexedMembers) members.push({cid: item.cid, entry});
+    }
+  }
+  const showSymbols = () => !indexed && detailSelect.value === 'symbols';
 
   const historyStack = [];
   const levels = ['communities', 'folders', 'files', 'symbols'];
@@ -567,45 +577,56 @@ _LARGE_SCRIPT = r"""
     const byKey = new Map();
     groupAtNode = new Uint32Array(n);
     groupAtNode.fill(0xffffffff);
-    for (let i = 0; i < n; i++) {
-      const cid = community[i];
+    const count = indexed ? members.length : n;
+    for (let i = 0; i < count; i++) {
       if (active && !active.has(i)) continue;
-      const path = (sources[sourceIds[i]] || '(no source)').replaceAll('\\', '/');
+      const cid = indexed ? members[i].cid : community[i];
+      const source = indexed ? members[i].entry[0] : sources[sourceIds[i]];
+      const path = (source || '(no source)').replaceAll('\\', '/');
       const slash = path.lastIndexOf('/');
       const folder = slash < 0 ? '.' : path.slice(0, slash);
       const key = level === 'folders' ? folder : groupByFile ? path : '';
-      const id = cid + ':' + key;
+      const id = indexed && level === 'symbols' ? i : cid + ':' + key;
       let group = byKey.get(id);
       if (!group) {
         group = {cid, key, members: [], x: 0, y: 0, index: byKey.size};
         byKey.set(id, group);
       }
       group.members.push(i);
-      group.x += originalPositions[i * 2];
-      group.y += originalPositions[i * 2 + 1];
-      groupAtNode[i] = group.index;
+      if (!indexed) {
+        group.x += originalPositions[i * 2];
+        group.y += originalPositions[i * 2 + 1];
+        groupAtNode[i] = group.index;
+      }
+    }
+    if (indexed && level === 'communities') {
+      for (let i = 0; i < n; i++) {
+        const group = byKey.get(community[i] + ':');
+        if (group) groupAtNode[i] = group.index;
+      }
     }
     groups = Array.from(byKey.values());
     for (const g of groups) {
       g.x /= g.members.length;
       g.y /= g.members.length;
       g.radius = 12 + 8 * Math.sqrt(g.members.length);
-      g.name = g.key || nameByCid.get(g.cid) || String(g.cid);
+      g.name = indexed && level === 'symbols' ? members[g.members[0]].entry[1]
+        : g.key || nameByCid.get(g.cid) || String(g.cid);
     }
     // The precomputed radial positions already keep each file together.
     // Grid and path layouts allocate one cell per community or active group.
-    if (layout === 'radial' && level === 'symbols') {
+    if (layout === 'radial' && showSymbols()) {
       pos.set(originalPositions);
     } else {
       const order = groups.slice();
       if (layout === 'paths') {
-        const pathOf = g => g.key || sources[sourceIds[g.members[0]]] || '';
+        const pathOf = g => g.key || (indexed ? members[g.members[0]].entry[0] : sources[sourceIds[g.members[0]]]) || '';
         order.sort((a, b) => pathOf(a).localeCompare(pathOf(b)) || a.cid - b.cid);
       } else {
         order.sort((a, b) => b.members.length - a.members.length || a.cid - b.cid);
       }
       // Reserve distinct sectors even for folders with interleaving paths.
-      if (layout === 'radial' && order.length) {
+      if ((layout === 'radial' || layout === 'clusters') && order.length) {
         order[0].x = order[0].y = 0;
         let inner = order[0].radius;
         for (let start = 1, angle = 0; start < order.length; angle += 2.4) {
@@ -629,7 +650,7 @@ _LARGE_SCRIPT = r"""
           start = end;
         }
       }
-      if (layout !== 'radial') {
+      if (layout !== 'radial' && layout !== 'clusters') {
         const cols = Math.max(1, Math.ceil(Math.sqrt(order.length * 1.35)));
         const colWidths = new Float64Array(cols);
         const rowHeights = new Float64Array(Math.ceil(order.length / cols));
@@ -651,7 +672,7 @@ _LARGE_SCRIPT = r"""
           g.y = rowHeights[Math.floor(index / cols)];
         });
       }
-      if (level === 'symbols') order.forEach(g => {
+      if (showSymbols()) order.forEach(g => {
         const ids = g.members.slice().sort((a,b) => sourceIds[a] - sourceIds[b] || a - b);
         const side = Math.ceil(Math.sqrt(ids.length));
         ids.forEach((i, j) => {
@@ -666,7 +687,7 @@ _LARGE_SCRIPT = r"""
     centerX.clear();
     centerY.clear();
     groupEdges = [];
-    if (level === 'symbols') {
+    if (showSymbols()) {
       for (let i = 0; i < n; i++) {
         if (active && !active.has(i)) continue;
         const x = pos[2*i], y = pos[2*i+1], cid = community[i];
@@ -678,7 +699,8 @@ _LARGE_SCRIPT = r"""
       }
     } else {
       const pairs = new Map();
-      for (let e = 0; e < m; e++) {
+      const edgeCount = indexed && level !== 'communities' ? 0 : m;
+      for (let e = 0; e < edgeCount; e++) {
         const a = groupAtNode[edgeSrc[e]], b = groupAtNode[edgeTgt[e]];
         if (a === b || a >= groups.length || b >= groups.length) continue;
         const key = Math.min(a,b) * groups.length + Math.max(a,b);
@@ -694,7 +716,7 @@ _LARGE_SCRIPT = r"""
       maxY = Math.max(maxY, g.y + g.radius);
     }
     if (!groups.length) { minX = minY = 0; maxX = maxY = 1; }
-    if (active && level === 'symbols') {
+    if (active && showSymbols()) {
       minX = minY = Infinity;
       maxX = maxY = -Infinity;
       for (const i of active) {
@@ -710,7 +732,16 @@ _LARGE_SCRIPT = r"""
     canvas.title = '';
     fit();
   }
-  layoutSelect.onchange = applyView;
+  layoutSelect.onchange = () => {
+    // Selecting Clusters must also work from the individual-symbol view.
+    if (layoutSelect.value === 'clusters' && detailSelect.value === 'symbols') {
+      detailSelect.value = historyStack.at(-1)?.level || 'communities';
+      if (historyStack.length) historyStack.pop();
+      restoreScope();
+      return;
+    }
+    applyView();
+  };
   detailSelect.onchange = () => {
     historyStack.length = 0;
     restoreScope();
@@ -750,11 +781,33 @@ _LARGE_SCRIPT = r"""
       ctx.fill();
       ctx.globalAlpha = 1;
       ctx.stroke();
+      // Show the density of the original members without storing extra graph
+      // nodes. Limit painted dots to the available pixels at overview zoom.
+      if (layoutSelect.value === 'clusters' && r > 3 && g.members.length > 1) {
+        const dots = Math.min(g.members.length, Math.ceil(Math.min(r, Math.hypot(w,h)) ** 2 / 6));
+        ctx.beginPath();
+        for (let j = 0; j < dots; j++) {
+          const a = j * 2.399963229728653;
+          const d = (r - 2) * Math.sqrt((j + 0.5) / dots);
+          ctx.rect(x + Math.cos(a)*d - 1, y + Math.sin(a)*d - 1, 2, 2);
+        }
+        ctx.fill();
+      }
       if (!showLabels || r < 14) continue;
       const name = g.name.split('/').pop() || g.name;
+      const fits = ctx.measureText(name).width < 1.85 * r;
+      const width = Math.max(ctx.measureText(String(g.members.length)).width, fits ? ctx.measureText(name).width : 0);
+      ctx.fillStyle = t.bg;
+      ctx.globalAlpha = 0.88;
+      ctx.fillRect(x - width/2 - 4, y - 16, width + 8, 32);
+      ctx.globalAlpha = 1;
       ctx.fillStyle = t.label;
-      if (ctx.measureText(name).width < 1.85 * r) ctx.fillText(name, x, y - 8);
-      ctx.fillText(String(g.members.length), x, y + 7);
+      if (indexed && detailSelect.value === 'symbols') {
+        ctx.fillText(name, x, y, 1.8 * r);
+      } else {
+        if (fits) ctx.fillText(name, x, y - 8);
+        ctx.fillText(String(g.members.length), x, y + 7);
+      }
     }
     ctx.restore();
   }
@@ -1092,7 +1145,7 @@ _LARGE_SCRIPT = r"""
     ctx.clearRect(0, 0, w, h);
     ctx.fillStyle = t.bg;
     ctx.fillRect(0, 0, w, h);
-    if (detailSelect.value !== 'symbols') {
+    if (!showSymbols()) {
       drawGroups(t, w, h);
       overlay.getContext('2d').clearRect(0, 0, w, h);
       if (loading) loading.classList.add('hidden');
@@ -1270,6 +1323,18 @@ _LARGE_SCRIPT = r"""
 
   function focusIndex(i) {
     if (i < 0 || i >= n) return;
+    if (indexed) {
+      detailSelect.value = 'communities';
+      historyStack.length = 0;
+      restoreScope();
+      const group = groups[groupAtNode[i]];
+      if (!group) return;
+      camera.x = group.x;
+      camera.y = group.y;
+      camera.scale = Math.min(8, Math.min(canvas.clientWidth, canvas.clientHeight) / (3 * group.radius));
+      requestDraw();
+      return;
+    }
     if (detailSelect.value !== 'symbols' || (active && !active.has(i))) {
       detailSelect.value = 'symbols';
       historyStack.length = 0;
@@ -1311,7 +1376,7 @@ _LARGE_SCRIPT = r"""
       requestDraw();
       return;
     }
-    if (detailSelect.value !== 'symbols') {
+    if (!showSymbols()) {
       const hit = groupAt(mx, my);
       canvas.style.cursor = hit ? 'pointer' : 'grab';
       canvas.title = hit ? hit.g.name + ' (' + hit.g.members.length + ' nodes)' : '';
@@ -1328,10 +1393,15 @@ _LARGE_SCRIPT = r"""
     dragging = false;
     if (dragMoved) return;
     const rect = canvas.getBoundingClientRect();
-    if (detailSelect.value !== 'symbols') {
+    if (!showSymbols()) {
       const hit = groupAt(e.clientX - rect.left, e.clientY - rect.top);
       if (!hit) return;
       const {g} = hit;
+      if (indexed && detailSelect.value === 'symbols') {
+        const [path, label, id] = members[g.members[0]].entry;
+        $('info-content').textContent = [label, path, id].join(' | ');
+        return;
+      }
       historyStack.push({members:g.members, name:g.name, level:detailSelect.value});
       detailSelect.value = levels[levels.indexOf(detailSelect.value) + 1];
       restoreScope();
@@ -1530,6 +1600,11 @@ _LARGE_SCRIPT = r"""
     requestDraw();
   });
 
+  if (indexed || n > 5000) {
+    layoutSelect.value = 'clusters';
+    detailSelect.value = 'communities';
+    applyView();
+  }
   // Initial paint.  resize() calls fit() on the first successful layout.
   resize();
 })().catch((err) => {
@@ -1604,9 +1679,9 @@ def to_large_html(
   <div id="graph-toolbar">
     <button type="button" id="map-back" hidden>Back</button>
     <select id="map-layout" aria-label="Layout" title="Layout">
-      <option value="radial">Radial</option><option value="grid">Grid</option><option value="paths">Source paths</option>
+      <option value="clusters">Clusters</option><option value="radial">Radial</option><option value="grid">Grid</option><option value="paths">Source paths</option>
     </select>
-    <select {'disabled title="Browse original members in the legend"' if member_index is not None else ''} id="map-detail" aria-label="Detail">
+    <select id="map-detail" aria-label="Detail">
       <option value="communities">Communities</option><option value="folders">Folders</option>
       <option value="files">Files</option><option value="symbols" selected>Symbols</option>
     </select>

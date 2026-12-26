@@ -1,6 +1,10 @@
 """Regressions for path navigation and preservation of nested members."""
 import json
+import shutil
+import subprocess
 from io import StringIO
+
+import pytest
 
 import networkx as nx
 
@@ -36,3 +40,58 @@ def test_single_community_keeps_source_index_above_limit(tmp_path):
     html = out.read_text(encoding="utf8")
     assert "indexedMembers" in html and "src/f.cpp" in html and "src/g.cpp" in html
     assert "</script><script>unsafe()" not in html
+
+
+def test_explorer_opens_single_backslash_windows_paths(tmp_path):
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("Node.js required for the HTML explorer")
+    g = nx.Graph()
+    g.add_node("fn", source_file=r"src\nested\f.cpp", label="parse")
+    out = tmp_path / "graph.html"
+    to_html(g, {0: ["fn"]}, str(out))
+    html = out.read_text(encoding="utf8")
+    explorer = html[html.index("function attachExplorer("):html.index("function enableLegendGrouping(")]
+    payload = html.split("const RAW_NODES = ", 1)[1].split(";", 1)[0]
+    script = "const RAW_NODES = " + payload + ";\n" + r'''
+const assert = require('node:assert/strict');
+function element() {
+  return {
+    children: [], style: {}, focus() {},
+    appendChild(el) { this.children.push(el); },
+    append(el) { this.children.push(el); },
+    replaceChildren() { this.children = []; },
+    addEventListener(type, fn) { this['on' + type] = fn; },
+  };
+}
+const wrap = element(), row = element();
+const document = {createElement: element, getElementById: () => wrap};
+const member = RAW_NODES[0];
+attachExplorer(row, 'Demo', () => [[member.source_file, member.label, member.id]], null);
+row.children[0].onclick({stopPropagation() {}});
+const pane = wrap.children[0];
+for (const part of ['src/', 'nested/', 'f.cpp']) {
+  const child = pane.children.find(el => el.textContent.includes(part));
+  assert.ok(child, part);
+  child.onclick();
+}
+assert.equal(pane.children.at(-1).textContent, 'parse');
+'''
+    result = subprocess.run([node, "-e", explorer + script], capture_output=True, text=True, timeout=10)
+    assert result.returncode == 0, result.stderr
+
+
+def test_aggregated_canvas_preserves_member_sizes_and_detail_controls(tmp_path):
+    graph = nx.Graph()
+    for i in range(12):
+        graph.add_node(str(i), source_file=f"src/part{i}/file.cpp", label=f"fn{i}")
+    out = tmp_path / "graph.html"
+    groups = {45: [str(i) for i in range(11)], 98: ["11"]}
+    assert to_html(graph, groups, str(out), node_limit=3, force_canvas=True)
+    html = out.read_text(encoding="utf-8")
+    assert '<select id="map-detail"' in html
+    assert 'value="clusters"' in html
+    meta = json.loads(html.split('id="graphify-meta" type="application/json">', 1)[1].split('</script>', 1)[0])
+    assert meta["node_count"] == 2
+    counts = {entry["communityId"]: len(entry["indexedMembers"]) for entry in meta["legend"]}
+    assert counts == {"45": 11, "98": 1}

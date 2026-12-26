@@ -1359,3 +1359,18 @@ def test_cluster_only_accepts_file_mention_folded_into_ast_twin(tmp_path):
     assert (out / "GRAPH_REPORT.md").exists()
     ids = {n["id"] for n in json.loads((out / "graph.json").read_text(encoding="utf-8"))["nodes"]}
     assert ids == {"readme", "src_config"}
+
+
+@pytest.mark.parametrize("options", [[], ["--canvas"], ["--node-limit", "1"]])
+def test_html_rejects_oversized_graph_before_parsing(tmp_path, options):
+    graph = tmp_path / "graph.json"
+    # Invalid JSON would produce a decode error if the size guard let it through.
+    graph.write_bytes(b"invalid")
+    target = tmp_path / "graph.html"
+    target.write_bytes(b"previous export")
+    result = _run(["export", "html", "--graph", str(graph), *options], tmp_path,
+                  env={**os.environ, "GRAPHIFY_MAX_GRAPH_BYTES": "6"})
+    assert result.returncode == 1
+    assert "exceeds" in result.stderr and "GRAPHIFY_MAX_GRAPH_BYTES" in result.stderr
+    assert "JSONDecodeError" not in result.stderr
+    assert target.read_bytes() == b"previous export"

@@ -4330,7 +4330,7 @@ def dispatch_command(cmd: str) -> None:
         callflow_max_diagram_nodes = 18
         callflow_max_diagram_edges = 24
         analysis_path = Path(_GRAPHIFY_OUT) / ".graphify_analysis.json"
-        from graphify.exporters.html import MAX_NODES_FOR_VIZ, _viz_node_limit
+        from graphify.exporters.html import _viz_node_limit
         node_limit = _viz_node_limit()
         force_canvas = False
         no_viz = False
@@ -4459,30 +4459,9 @@ def dispatch_command(cmd: str) -> None:
 
         from networkx.readwrite import json_graph as _jg
         from graphify.paths import consumed_graph_rows, restore_arc_direction
-        from graphify.security import check_graph_file_size_cap as _check_cap
 
-        # Solution 3 (#1019): for the HTML view, an oversized graph.json should
-        # not be a hard error. Detect the over-cap condition here and fall back
-        # to the community-aggregation view (node_limit=128000) below instead of
-        # exiting 1. All other subcommands keep the hard cap.
-        _over_cap = False
-        try:
-            _check_cap(graph_path)
-        except ValueError as _cap_err:
-            if subcmd == "html":
-                _over_cap = True
-                try:
-                    _over_cap_bytes = graph_path.stat().st_size
-                except OSError:
-                    _over_cap_bytes = -1
-                print(
-                    f"warning: graph.json exceeds cap ({_over_cap_bytes} bytes); "
-                    f"falling back to community-aggregation view (node_limit=128000)",
-                    file=sys.stderr,
-                )
-            else:
-                print(f"error: {_cap_err}", file=sys.stderr)
-                sys.exit(1)
+        # Node aggregation runs after parsing and cannot bound input memory.
+        _enforce_graph_size_cap_or_exit(graph_path)
         _raw = json.loads(graph_path.read_text(encoding="utf-8"))
         if "links" not in _raw and "edges" in _raw:
             _raw = dict(_raw, links=_raw["edges"])
@@ -4586,17 +4565,12 @@ def dispatch_command(cmd: str) -> None:
                     html_target.unlink()
                 print("--no-viz: skipped graph.html")
             else:
-                # Over-cap fallback (#1019): force the community-aggregation
-                # path so the oversized graph still renders a usable artifact.
-                _effective_node_limit = MAX_NODES_FOR_VIZ if _over_cap else node_limit
                 _to_html(G, communities, str(out_dir / "graph.html"),
-                         community_labels=labels or None, node_limit=_effective_node_limit,
+                         community_labels=labels or None, node_limit=node_limit,
                          force_canvas=force_canvas,
                          show_hulls=_resolve_viz_show_hulls(graph_path, no_hulls=no_hulls))
-                if G.number_of_nodes() <= _effective_node_limit:
+                if G.number_of_nodes() <= node_limit:
                     print(f"graph.html written - open in any browser, no server needed")
-                if _over_cap:
-                    sys.exit(0)
 
         elif subcmd == "obsidian":
             from graphify.export import to_obsidian as _to_obsidian, to_canvas as _to_canvas
