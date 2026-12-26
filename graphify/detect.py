@@ -127,7 +127,7 @@ def _zip_within_caps(path: Path) -> bool:
 # Both sets are checked against path.parts[:-1] (parents only) so a root-level
 # file named "credentials" or "secrets" is not falsely flagged by this stage.
 _CREDENTIAL_STORE_DIRS = frozenset({
-    ".ssh", ".gnupg", ".aws", ".gcloud",
+    ".ssh", ".gnupg", ".aws", ".gcloud", ".kube", ".azure",
 })
 
 # Bare-name directories that are as often legitimate source packages (Go
@@ -142,7 +142,14 @@ _AMBIGUOUS_SENSITIVE_DIRS = frozenset({
 # (extensions, exact credential-store names) and always apply.
 _SENSITIVE_PATTERNS = [
     re.compile(r'(^|[\\/])\.(env|envrc)(\.|$)', re.IGNORECASE),
-    re.compile(r'\.(pem|key|p12|pfx|cert|crt|der|p8)$', re.IGNORECASE),
+    # Suffix-style env files: prod.env.json / local.env.yaml hold the same live
+    # values as .env but do not start with a dot. Source extensions stay out so
+    # e.g. app.env.py is still graphable.
+    re.compile(
+        r'(^|[\\/])[^\\/]*\.env(\.(json|ya?ml|toml|ini|conf|txt))?$',
+        re.IGNORECASE,
+    ),
+    re.compile(r'\.(pem|key|p12|pfx|cert|crt|der|p8|jks|keystore)$', re.IGNORECASE),
     # SSH/GPG private keys. Left boundary + IGNORECASE so `grid_rsa` (alpha before
     # `id_rsa`) and `ID_RSA` are handled correctly, not matched as a substring.
     re.compile(r'(^|[^A-Za-z0-9])(id_rsa|id_dsa|id_ecdsa|id_ed25519)(\.pub)?$', re.IGNORECASE),
@@ -150,6 +157,25 @@ _SENSITIVE_PATTERNS = [
     # Auth/credential dotfiles that routinely hold tokens (#2106: .npmrc/.pypirc/
     # .git-credentials/.boto were silently indexed before).
     re.compile(r'(\.netrc|\.pgpass|\.htpasswd|\.npmrc|\.pypirc|\.git-credentials|\.boto)$', re.IGNORECASE),
+    # Cloud / infrastructure credential stores and state files (#6206).
+    # `.kube/` and `.azure/` are handled as credential-store directories above;
+    # `.docker/config.json` is exact because `.docker/` often holds build scripts.
+    re.compile(
+        r'(^|[\\/])(?:\.docker[\\/]config\.json|kubeconfig(?:\.(?:ya?ml|json|conf))?'
+        r'|terraform\.tfstate(?:\.backup)?|\.sops\.ya?ml)$',
+        re.IGNORECASE,
+    ),
+    # Framework production configs that routinely carry live connection strings,
+    # signing keys or admin passwords.
+    re.compile(
+        r'(^|[\\/])(?:database\.ya?ml|local_settings\.py|wp-config\.php|auth\.json)$',
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r'(^|[\\/])(?:appsettings(?:\.(?:[^.\\/]+\.)?)(?:production|prod|staging)\.json'
+        r'|application[.-](?:production|prod|staging)\.(?:ya?ml|properties))$',
+        re.IGNORECASE,
+    ),
     # NOTE: aws_credentials/gcloud_credentials/service_account moved to the
     # boundary-checked Stage 3 keyword path (#2106). The old unbounded
     # `service.account` substring (regex `.` wildcard) matched real source like
@@ -188,7 +214,64 @@ _GENERIC_KEYWORD_PATTERNS = [
     # (#2106; was an unbounded Stage 2 substring). aws_credentials/gcloud_credentials
     # are already covered by the `credential` keyword above.
     re.compile(r'(?<![a-zA-Z0-9])service[._-]?account(?![a-zA-Z])', re.IGNORECASE),
+    # api_key / api-key / api_keys / apikey stores. Real source modules named
+    # api_keys.py stay graphable through the _is_graphable_source carve-out.
+    re.compile(r'(?<![a-zA-Z0-9])api[._\- ]?keys?(?![a-zA-Z])', re.IGNORECASE),
 ]
+
+# Topic words that mark a prose filename as a note ABOUT credentials rather
+# than a credential dump: `password-policy-discussion.md` stays graphable.
+_PROSE_TOPIC_WORDS = frozenset({
+    "policy", "policies", "discussion", "guide", "guides", "overview",
+    "architecture", "design", "tutorial", "documentation", "docs", "doc",
+    "standard", "standards", "management", "rotation", "audit", "auditing",
+    "best", "practices", "principle", "principles", "concept", "concepts",
+    "lifecycle", "economics", "notes", "note", "setup", "privacy", "security",
+    "introduction", "intro", "explained", "comparison", "review", "reference",
+})
+
+# Concrete environment/store qualifiers that turn a prose name with a credential
+# keyword into a credential dump: `prod-api-tokens.md`, `db-credentials-runbook.md`.
+_PROSE_CREDENTIAL_QUALIFIERS = frozenset({
+    "prod", "production", "staging", "live", "dev", "local", "api", "db",
+    "database", "aws", "gcp", "azure", "github", "gitlab", "npm", "docker",
+    "oauth", "jwt", "ssh", "tls", "kube", "kubernetes", "terraform", "deploy",
+    "deployment", "backup", "dump", "export", "master", "admin", "root",
+    "service", "cloud", "personal", "access",
+})
+
+
+def _is_prose_credential_store(path: Path) -> bool:
+    """True for a prose file whose name explicitly names credentials as contents.
+
+    The generic Stage 3 keyword gate spares multi-word prose topic slugs, which
+    also let credential-named notes like ``prod-api-tokens.md`` or
+    ``db-credentials-runbook.md`` through (#6206). Topic-noun slugs
+    (``password-policy-discussion.md``, ``privacy-tokens.md``) stay graphable;
+    a name with a concrete environment/store qualifier, or a short name whose
+    head word is a credential keyword, is dropped. Bare plural ``TOKENS.md``
+    keeps its design-token exemption (#3527).
+    """
+    if path.suffix.lower() not in _PROSE_EXTS:
+        return False
+    stem = Path(path.name).stem.lstrip('.') or Path(path.name).stem
+    if _BARE_PLURAL_TOKENS.fullmatch(stem):
+        return False
+    words = [w for w in _WORD_SPLIT.split(stem) if w]
+    if not words:
+        return False
+    lower = {w.lower() for w in words}
+    if lower & _PROSE_TOPIC_WORDS:
+        return False
+    if not any(pat.search(stem) for pat in _GENERIC_KEYWORD_PATTERNS):
+        return False
+    if lower & _PROSE_CREDENTIAL_QUALIFIERS:
+        return True
+    # No qualifier: only a short name whose final word is the credential keyword
+    # reads as a dump (my-secrets.md); topic compounds were spared above.
+    return len(words) <= 3 and any(
+        pat.search(words[-1]) for pat in _GENERIC_KEYWORD_PATTERNS
+    )
 
 # Prose/note formats: a heavily-linked wiki article whose topic slug ends in a
 # keyword (privacy-tokens.md, token-economics.md) is a document ABOUT the topic,
@@ -313,6 +396,15 @@ def _is_sensitive(path: Path) -> bool:
     # on .env / .envrc are the usual "safe to commit" convention — keep them
     # in the graph without opening a broad Stage 2 allowlist (#2184 / #1921).
     name = path.name
+    # Docker's client config stores registry credentials at `.docker/config.json`.
+    # Match that pair only instead of dropping every file under `.docker/`, which
+    # frequently holds Dockerfiles and build scripts.
+    if (
+        name.lower() == "config.json"
+        and len(path.parts) >= 2
+        and path.parts[-2].lower() == ".docker"
+    ):
+        return True
     if any(p.search(name) for p in _SENSITIVE_PATTERNS) and not _is_env_template(name):
         return True
     # Stage 3: generic keywords, only when load-bearing in the name. Do NOT let a
@@ -325,8 +417,13 @@ def _is_sensitive(path: Path) -> bool:
     # id_rsa, ...) still apply to everything regardless of extension.
     if _generic_keyword_hit(name):
         # Genuine source AND multi-word prose notes are exempt; a bare-keyword
-        # name (secrets.md, token.txt) still drops (#1666, #2106).
+        # name (secrets.md, token.txt) still drops (#1666, #2106). A prose name
+        # that explicitly says its contents are credentials is not a topic note.
+        if _is_prose_credential_store(path):
+            return True
         return not (_is_graphable_source(path) or _is_prose_note(path))
+    if _is_prose_credential_store(path):
+        return True
     return False
 
 

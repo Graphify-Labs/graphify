@@ -767,3 +767,69 @@ def test_redact_secrets_sk_prefix_prose_untouched():
     benign = "# NOTE: use the sk-learn-compatible-estimator-wrapper here"
     assert redact_secrets(benign) == benign
     assert "[redacted]" in redact_secrets("key sk-proj-" + "a1" * 12)
+
+
+def test_redact_secrets_aws_secret_access_key_assignment():
+    from graphify.security import redact_secrets
+    secret = "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"
+    out = redact_secrets(f"AWS_SECRET_ACCESS_KEY={secret}")
+    assert secret not in out
+    assert out == "AWS_SECRET_ACCESS_KEY=[redacted]"
+
+
+def test_redact_secrets_generic_key_value_assignments():
+    from graphify.security import redact_secrets
+    cases = [
+        ('password = "hunter2"', 'password = "[redacted]"'),
+        ("api_key: 'abc123def456'", "api_key: '[redacted]'"),
+        ("client_secret=s3cr3t-value", "client_secret=[redacted]"),
+        ('"password": "hunter2"', '"password": "[redacted]"'),
+        ("db_password = 'correcthorsebatterystaple'", "db_password = '[redacted]'"),
+    ]
+    for text, expected in cases:
+        out = redact_secrets(text)
+        assert out == expected, (text, out)
+        assert "hunter2" not in out and "abc123def456" not in out
+
+
+def test_redact_secrets_connection_string_passwords():
+    from graphify.security import redact_secrets
+    ado = "Server=db;User Id=svc;Password=hunter2;Database=app"
+    assert redact_secrets(ado) == "Server=db;User Id=svc;Password=[redacted];Database=app"
+    libpq = "host=db password=s3cr3t!9 user=svc"
+    assert redact_secrets(libpq) == "host=db password=[redacted] user=svc"
+
+
+def test_redact_secrets_multi_cloud_shapes():
+    from graphify.security import redact_secrets
+    secrets = [
+        "LTAI" + "5tAbCdEfGhIjKlMnOpQr",
+        "AKID" + "z8krbsJ5yKBZQpn74WFkmLPx3gnPhESA",
+        "ya29." + "a0AfH6SMBx" * 3,
+    ]
+    for secret in secrets:
+        out = redact_secrets(f"see {secret} here")
+        assert secret not in out and "[redacted]" in out, secret
+    sas = "https://acct.blob.core.windows.net/c/b?sv=2022&sig=abcdefghijklmnopqrstuvwxyz%2F123%3D&se=2026"
+    out = redact_secrets(sas)
+    assert out == "https://acct.blob.core.windows.net/c/b?sv=2022&sig=[redacted]&se=2026"
+
+
+def test_redact_secret_assignments_leave_benign_code_and_prose_alone():
+    from graphify.security import redact_secrets
+    for benign in (
+        'password = os.getenv("DB_PASSWORD")',
+        "tokenizer = 'wordpiece'",
+        "password: required",
+        "api_key_required = true",
+        "LTAI prefix documents the Alibaba key format",
+    ):
+        assert redact_secrets(benign) == benign, benign
+
+
+def test_redact_secrets_is_idempotent_on_assignments():
+    from graphify.security import redact_secrets
+    text = 'Server=db;Password=hunter2; AWS_SECRET_ACCESS_KEY=wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY'
+    once = redact_secrets(text)
+    assert "hunter2" not in once and "wJalrXUtnFEMI" not in once
+    assert redact_secrets(once) == once
