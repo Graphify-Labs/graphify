@@ -92,6 +92,56 @@ def test_neighbor_lines_relation_filter_combines_with_direction(tmp_path):
     assert len(out_calls) == 1 and "dependency_module_00.ts [calls]" in out_calls[0], out_calls
 
 
+def test_direction_follows_src_tgt_markers_on_a_flipped_arc(tmp_path):
+    """A legacy canonicalized file can store an arc flipped, with the true direction in
+    `_src`/`_tgt` (#2309). `importer` imports `svc` and `svc` imports `dep`, both flipped."""
+    nodes = [{"id": n, "label": f"{n}.ts", "source_file": f"src/{n}.ts"}
+             for n in ("svc", "importer", "dep", "plain")]
+    links = [
+        {"source": "svc", "target": "importer", "_src": "importer", "_tgt": "svc", "relation": "imports_from",
+         "confidence": "EXTRACTED", "source_file": "src/importer.ts", "source_location": "L3"},
+        {"source": "dep", "target": "svc", "_src": "svc", "_tgt": "dep", "relation": "imports_from",
+         "confidence": "EXTRACTED", "source_file": "src/svc.ts", "source_location": "L1"},
+        {"source": "svc", "target": "plain", "relation": "imports_from",
+         "confidence": "EXTRACTED", "source_file": "src/svc.ts", "source_location": "L2"},
+        {"source": "svc", "target": "svc", "relation": "calls",
+         "confidence": "EXTRACTED", "source_file": "src/svc.ts", "source_location": "L9"},
+    ]
+    p = tmp_path / "graph.json"
+    p.write_text(json.dumps({"directed": True, "multigraph": True, "graph": {},
+                             "nodes": nodes, "links": links}), encoding="utf-8")
+    G = _load_graph(str(p))
+
+    def labels(lines):
+        return sorted(line.split()[1] for line in lines)
+
+    incoming = _neighbor_lines(G, "svc", direction="in")
+    assert incoming == _in(incoming) and labels(incoming) == ["importer.ts", "svc.ts"], incoming
+    outgoing = _neighbor_lines(G, "svc", direction="out")
+    assert outgoing == _out(outgoing) and labels(outgoing) == ["dep.ts", "plain.ts", "svc.ts"], outgoing
+    assert _neighbor_lines(G, "svc") == outgoing + incoming
+
+
+def test_direction_ignores_unusable_src_markers(tmp_path):
+    """A null, empty or dangling `_src` says nothing: the stored arc order stands."""
+    for i, marker in enumerate((None, "", "gone")):
+        nodes = [{"id": n, "label": f"{n}.ts", "source_file": f"src/{n}.ts"} for n in ("svc", "importer", "dep")]
+        links = [
+            {"source": "importer", "target": "svc", "_src": marker, "_tgt": marker, "relation": "imports_from",
+             "confidence": "EXTRACTED", "source_file": "src/importer.ts", "source_location": "L3"},
+            {"source": "svc", "target": "dep", "_src": marker, "_tgt": marker, "relation": "imports_from",
+             "confidence": "EXTRACTED", "source_file": "src/svc.ts", "source_location": "L1"},
+        ]
+        p = tmp_path / f"graph{i}.json"
+        p.write_text(json.dumps({"directed": True, "multigraph": True, "graph": {},
+                                 "nodes": nodes, "links": links}), encoding="utf-8")
+        G = _load_graph(str(p))
+        incoming = _neighbor_lines(G, "svc", direction="in")
+        outgoing = _neighbor_lines(G, "svc", direction="out")
+        assert len(incoming) == 1 and "importer.ts" in incoming[0], (marker, incoming)
+        assert len(outgoing) == 1 and "dep.ts" in outgoing[0], (marker, outgoing)
+
+
 def test_truncated_both_still_reports_the_incoming_side(tmp_path):
     G = _load_graph(_hub_graph_json(tmp_path))
     edges = _neighbor_lines(G, "svc")

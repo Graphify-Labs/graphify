@@ -3290,6 +3290,10 @@ def _neighbor_lines(
     their own metadata (#4500); ``edge_data()`` would return only the first.
     ``direction`` keeps only outgoing (``"out"``, ``-->``) or incoming (``"in"``,
     ``<--``) edges; ``"both"`` lists outgoing first, then incoming.
+
+    An edge's side is its TRUE direction, not the loaded arc order: a link persisted
+    in flipped endpoint order names the other endpoint in its ``_src`` marker (#2309).
+    A missing, empty or dangling marker leaves the edge on its stored side.
     """
     def _edge_at(d: dict) -> str:
         # Edge location = the relation SITE (call/import line) in the source
@@ -3299,26 +3303,26 @@ def _neighbor_lines(
             f" at={sanitize_label(str(d.get('source_file') or ''))}:{sanitize_label(loc)}"
             if loc else ""
         )
-    lines: list[str] = []
-    for nb in (G.successors(nid) if direction != "in" else ()):
-        for d in edge_datas(G, nid, nb):
-            rel = d.get("relation", "")
-            if rel_filter and rel_filter not in rel.lower():
-                continue
-            lines.append(
-                f"  --> {sanitize_label(G.nodes[nb].get('label', nb))} "
-                f"[{sanitize_label(str(rel))}] [{sanitize_label(_confidence_tag(d))}]{_edge_at(d)}"
-            )
-    for nb in (G.predecessors(nid) if direction != "out" else ()):
-        for d in edge_datas(G, nb, nid):
-            rel = d.get("relation", "")
-            if rel_filter and rel_filter not in rel.lower():
-                continue
-            lines.append(
-                f"  <-- {sanitize_label(G.nodes[nb].get('label', nb))} "
-                f"[{sanitize_label(str(rel))}] [{sanitize_label(_confidence_tag(d))}]{_edge_at(d)}"
-            )
-    return lines
+    incident = [
+        (nb, d, nb == nid or d.get("_src") != nb) for nb in G.successors(nid) for d in edge_datas(G, nid, nb)
+    ] + [
+        (nb, d, nb != nid and d.get("_src") == nid) for nb in G.predecessors(nid) for d in edge_datas(G, nb, nid)
+    ]
+    out_lines: list[str] = []
+    in_lines: list[str] = []
+    for nb, d, outgoing in incident:
+        rel = d.get("relation", "")
+        if rel_filter and rel_filter not in rel.lower():
+            continue
+        (out_lines if outgoing else in_lines).append(
+            f"  {'-->' if outgoing else '<--'} {sanitize_label(G.nodes[nb].get('label', nb))} "
+            f"[{sanitize_label(str(rel))}] [{sanitize_label(_confidence_tag(d))}]{_edge_at(d)}"
+        )
+    if direction == "out":
+        return out_lines
+    if direction == "in":
+        return in_lines
+    return out_lines + in_lines
 
 
 _NEIGHBORS_NARROW_HINT = (
