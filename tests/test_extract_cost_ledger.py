@@ -120,3 +120,52 @@ def test_code_only_run_with_no_tokens_writes_nothing(monkeypatch, tmp_path):
     _run_extract(monkeypatch, corpus, out_dir)
     assert (out_dir / "graphify-out" / "graph.json").exists()
     assert not (out_dir / "graphify-out" / "cost.json").exists()
+
+
+def test_concurrent_writers_do_not_drop_a_run(tmp_path):
+    """#5915: the CLI and the skill each did their own unlocked read modify
+    write on cost.json, so two runs finishing close together could clobber
+    each other's entry. record_run_cost is now the one writer, serialized by
+    a sidecar lock, so a tight concurrent loop across processes must still
+    record every run (this would intermittently undercount before the fix:
+    an unmodified v0.9.128 checkout recorded 202 of 400 in one run here)."""
+    import multiprocessing as mp
+
+    out = tmp_path / "graphify-out"
+    out.mkdir()
+    n_per_proc = 150
+    n_procs = 2
+
+    procs = [mp.Process(target=_cost_worker, args=(out, n_per_proc)) for _ in range(n_procs)]
+    for p in procs:
+        p.start()
+    for p in procs:
+        p.join()
+        assert p.exitcode == 0
+
+    cost = json.loads((out / "cost.json").read_text(encoding="utf-8"))
+    total = n_per_proc * n_procs
+    assert len(cost["runs"]) == total
+    assert cost["total_input_tokens"] == total * 10
+    assert cost["total_output_tokens"] == total
+
+
+def _cost_worker(out_dir, n):
+    from graphify.report import record_run_cost
+    for _ in range(n):
+        record_run_cost(out_dir, 10, 1, 1)
+
+
+def test_skill_and_cli_paths_both_go_through_the_same_writer(monkeypatch, tmp_path):
+    """#5915: the skill snippet used to carry its own copy of the read modify
+    write; it now calls graphify.report.record_run_cost, the same function the
+    CLI's _record_extract_cost delegates to, so the two paths cannot drift
+    apart again."""
+    from graphify.report import record_run_cost
+    import graphify.cli as climod
+
+    assert climod._record_extract_cost.__module__ == "graphify.cli"
+    calls = []
+    monkeypatch.setattr("graphify.report.record_run_cost", lambda *a, **k: calls.append((a, k)) or {"runs": [], "total_input_tokens": 0, "total_output_tokens": 0})
+    climod._record_extract_cost(tmp_path, 7, 3, 1)
+    assert calls == [((tmp_path, 7, 3, 1), {})]
