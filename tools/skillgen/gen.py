@@ -1539,6 +1539,20 @@ def _is_terse_routing_line(line: str) -> bool:
     return line.strip() in _TERSE_ROUTING_BLOCK_LINES
 
 
+def _is_short_label_rule_fix_line(line: str) -> bool:
+    """Whether a line is part of the short-label extraction fix (#449).
+
+    The monoliths' schema block gave no guidance on `label` length or content, so
+    a semantic subagent could write a whole summary sentence into it. A long
+    free-form label racks up incidental substring-tier matches in query seed
+    selection and wins the no-backend community labeler's hub-name pick, crowding
+    out the precise short labels code nodes get (#449). Both monoliths gain one
+    label RULE bullet in their extraction rules list, next to the existing
+    source_file RULE line the reference variants already carry.
+    """
+    return "label RULE:" in line
+
+
 # Every line that may differ between a rendered monolith and its pristine v8
 # baseline. Each predicate documents one sanctioned change-class; a blank line is
 # allowed because the multi-line fix blocks insert spacing. Anything else failing
@@ -1575,7 +1589,9 @@ _SANCTIONED_MONOLITH_DIFFS = (
     _is_when_to_build_guidance_line,
     _is_hub_bypass_check_fix_line,
     _is_get_section_tool_line,
+    _is_short_label_rule_fix_line,
 )
+
 
 
 def _is_sanctioned_monolith_diff(line: str) -> bool:
