@@ -79,6 +79,8 @@ def run_language_resolvers(
     # the PHP resolvers, not Pascal's.
     from graphify.rcfile import effective_suffix
     suffixes_present = {effective_suffix(p) for p in paths}
+    # Dispatch accepts any case (`.MBT`), so activation must too.
+    suffixes_present |= {suffix.lower() for suffix in suffixes_present}
     for resolver in active:
         if not (resolver.suffixes & suffixes_present):
             continue

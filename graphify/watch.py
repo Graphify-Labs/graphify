@@ -1130,6 +1130,31 @@ def _py_shadowed_importers(
     return [corpus[key] for key in sorted(partners)]
 
 
+def _moonbit_partners(
+    targets: list[Path],
+    deleted: "set[str]",
+    code_files: list[Path],
+    exclude: "set[Path]",
+) -> list[Path]:
+    """Every MoonBit file, when any MoonBit source or manifest changed or went away.
+
+    A MoonBit call binds through the caller's manifest aliases and the callee
+    package's whole declaration set, so an edit to a manifest or to any
+    declaration can add, remove or redirect edges held by unchanged files.
+    These partners need resolution only, not reparsing: MoonBit per-file
+    results hold no resolved targets, so callers pass them as extraction paths
+    but NOT as ``refresh_paths``, and their AST cache entries are reused.
+    """
+    def is_moonbit(path) -> bool:
+        return effective_suffix(path).lower() in MOONBIT_SUFFIXES
+
+    if not any(is_moonbit(p) for p in targets) and not any(is_moonbit(p) for p in deleted):
+        return []
+    skip = {Path(os.path.abspath(p)).as_posix() for p in (*targets, *exclude)}
+    return [p for p in code_files
+            if is_moonbit(p) and Path(os.path.abspath(p)).as_posix() not in skip]
+
+
 def _kotlin_callback_partners(
     targets: list[Path], deleted: set[str], code_files: list[Path], nodes: list[dict],
     identity: Callable[[str], str | None], exclude: set[Path],
@@ -1218,11 +1243,17 @@ def _incremental_partners(
     """
     nodes = stored_graph.get("nodes", [])
     edges = stored_graph.get("links", stored_graph.get("edges", []))
+    # MoonBit partners join the batch (callers add them through
+    # _moonbit_partners), so their id-collision partners must join too, or a
+    # salted id a full build keeps turns bare. They are resolution-only and are
+    # left out of the returned refresh list.
+    moonbit = _moonbit_partners(targets, deleted, code_files, exclude)
+    resolution_only = {Path(os.path.abspath(p)).as_posix() for p in moonbit}
     collision = _id_collision_partners(
-        targets, deleted, code_files, nodes, identity, root, exclude, edges,
+        targets + moonbit, deleted, code_files, nodes, identity, root, exclude, edges,
     )
     java_callers = _java_constructor_callers(targets, code_files, nodes, edges, identity, exclude)
-    widened = targets + collision + java_callers
+    widened = targets + moonbit + collision + java_callers
     invalidated = deleted | {
         key for path in targets
         if path.suffix.lower() == ".java" and (key := identity(str(path)))
@@ -1261,7 +1292,7 @@ def _incremental_partners(
         collision += _id_collision_partners(
             widened + barrel, deleted, code_files, nodes, identity, root, exclude, edges,
         )
-    seen = {Path(os.path.abspath(p)).as_posix() for p in targets}
+    seen = {Path(os.path.abspath(p)).as_posix() for p in targets} | resolution_only
     out: list[Path] = []
     for p in (*collision, *later):
         key = Path(os.path.abspath(p)).as_posix()
@@ -1521,6 +1552,7 @@ from graphify.detect import (
     ignored_predicate,
 )
 from graphify.rcfile import (
+    MOONBIT_SUFFIXES,
     RC_FILENAME,
     activate_language_overrides,
     effective_suffix,
@@ -4267,6 +4299,15 @@ def _rebuild_code_inner(
                     {Path(os.path.abspath(p)) for p in semantic_doc_files},
                 )
                 extract_targets = extract_targets + neighbour_partners
+                # MoonBit partners are resolution-only: read from the AST
+                # cache, never refreshed (_incremental_partners leaves them out).
+                moonbit_partners = _moonbit_partners(
+                    extract_targets,
+                    deleted_source_identities,
+                    code_files,
+                    {Path(os.path.abspath(p)) for p in semantic_doc_files},
+                )
+                extract_targets = extract_targets + moonbit_partners
                 ctx_live = {
                     ctx_paths.absolute_identity(str(p), project_root) for p in code_files
                 }
@@ -4317,9 +4358,14 @@ def _rebuild_code_inner(
                         "_ts_required_direct_methods",
                         "_py_fixture", "_py_return_type", "_go_fields", "_go_field_names",
                         "_go_package_path",
+                        "moonbit_kind", "moonbit_name", "moonbit_imports", "moonbit_source", "moonbit_refs",
                     ):
                         if node.get(marker) or (marker.startswith("_cpp_") and isinstance(node.get(marker), (dict, list))):
                             ctx_node[marker] = node[marker]
+                    if node.get("moonbit_kind"):
+                        # MoonBit resolves by directory; anchor the stored
+                        # relative path like ctx_identity above.
+                        ctx_node["_moonbit_ctx_dir"] = Path(ctx_identity or source_file).parent.as_posix()
                     metadata = node.get("metadata")
                     if isinstance(metadata, dict):
                         fwd_metadata = {

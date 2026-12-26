@@ -448,6 +448,50 @@ an array element, a call argument, an object value, an assignment, a bare statem
 level the edge comes from the file; inside a function body it comes from that callable, as a declared require there
 does. A computed specifier, `require.resolve(...)` and `obj.require(...)` name no known module and give no edge.
 
+MoonBit (`graphify/extractors/moonbit.py`, `graphify/moonbit_resolution.py`) records only top-level
+declarations of `.mbt` and `.mbti` files (functions, methods, structs, enums, traits, `type`, `typealias`,
+impls, tests, `let`, `const`); local bindings and lambdas belong to their enclosing declaration. A file whose
+parse contains an `ERROR` or `MISSING` node is a failed extraction, so the update guard keeps its last good
+nodes; so is a `moon.pkg` whose brackets, strings, import blocks or `for "test"`/`for "wbtest"` qualifier do
+not parse (the qualifier is read without depending on whitespace, and a truncated `f`/`fo` is an error), or a
+JSON manifest that is not JSON. `typealias @pkg.T` declares `T`. The exact basenames `moon.mod`, `moon.pkg`,
+`moon.mod.json` and `moon.pkg.json` get synthetic suffixes (`rcfile.MOONBIT_MANIFEST_SUFFIXES`), so other
+`.json`, `.mod` and `.pkg` files keep their handlers and the manifests key their own AST cache entries.
+Suffixes match in any case (`.MBT`).
+
+The per-file extractor emits only `contains` edges and records every call, type reference and `impl` trait as
+`moonbit_refs`. A name bound by a parameter, `let`/`guard let` pattern, match or catch arm or `for` binder is
+local within its scope, and calls through it are not recorded. An `is` pattern in an `if`, `while` or `guard`
+condition (also inside parentheses and `&&`) binds in the rest of the condition and the body, not the `else`;
+`guard x is P(v)` binds `v` for the rest of the block. Scopes are read from the structural children, so
+comments do not shift them. After all files are known, the resolver names each package from its module
+manifest and binds a ref only when exactly one declaration of a fitting kind matches in the target package
+directory, preferring a `.mbt` body over its generated `.mbti` signature; the check is package-wide, also for
+same-file names. `@alias.name` binds through the caller's manifest only: imports are kept per scope (`import`,
+`test-import`/`for "test"`, `wbtest-import`/`for "wbtest"`), a `_test.mbt` file sees `import` plus `test`, a
+`_wbtest.mbt` file `import` plus `wbtest`, and an alias bound to two different packages gives no edge. When
+`moon.pkg` and `moon.pkg.json` (or both module manifests) coexist, their facts are merged, so a disagreement
+is a conflict in any input order. Bare names follow compilation units: production code and `.mbti` see
+production declarations, a `_wbtest.mbt` file production plus white-box declarations, and a `_test.mbt` file
+(a separate package) other black-box declarations only; `@alias.name` sees the target's production
+declarations. Literal import paths bind by full package name. A method call on a parameter or `let` annotated
+with a package type (`x : @m.Box`, then `x.get()`) binds to `Box::get`; a receiver or `T::method(x)` owner
+that is a type parameter of the enclosing declaration, other value receivers, trait dispatch, re-exports,
+unbound aliases and packages outside the scanned tree give no edge. Like Go package-level calls, the bound
+edges are `EXTRACTED`. A grammar that lacks the node kinds the extractor reads (the PyPI 1.0.0 release) is
+refused with a `failed to load` error instead of yielding empty files.
+
+A manifest edit or a change to any package's declarations can add, remove or redirect edges held by unchanged
+files, so an incremental run (`extract` against a saved graph, `update`, `watch`) that touches or deletes any
+MoonBit file passes every other MoonBit file back through extraction (`watch._moonbit_partners`). These
+partners need resolution only: MoonBit per-file results hold no resolved targets, so they are never
+`refresh_paths` (also as importers of a deleted file) and come from the AST cache without a reparse. They join
+the batch before id-collision discovery, so a colliding non-MoonBit file joins too and salted ids stay as a
+full build gives them. The context builders in `cli.py` and `watch.py` still forward the `moonbit_*` fields
+and anchor stored relative paths as `_moonbit_ctx_dir`, matching the absolute directory the resolver stamps on
+this run's nodes; the resolver emits only edges with a re-extracted endpoint and removes both in-memory keys
+before returning.
+
 
 ## Semantic provenance during file-node folding
 

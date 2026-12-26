@@ -29,6 +29,7 @@ import sys
 import unicodedata
 from collections.abc import Iterable
 from pathlib import Path
+from .rcfile import MOONBIT_MANIFEST_SUFFIXES, MOONBIT_SUFFIXES
 import networkx as nx
 from .ids import STYLESHEET_REFERENCE_PREFIX
 from .ids import make_id, normalize_id as _normalize_id
@@ -594,6 +595,7 @@ def finalize_raw_graph_endpoints(data: dict) -> None:
 # edge (#1547/#1556) is dropped. Kept local to build.py (not imported from extract.py,
 # which imports build.py — a cycle) and deliberately mirrors extract._LANG_FAMILY_BY_EXT.
 _EDGE_LANG_FAMILY: dict[str, str] = {
+    **dict.fromkeys(MOONBIT_SUFFIXES, "moonbit"),
     ".py": "py", ".pyi": "py",
     ".js": "js", ".mjs": "js", ".cjs": "js", ".jsx": "js",
     ".ts": "js", ".tsx": "js", ".mts": "js", ".cts": "js",
@@ -2279,7 +2281,8 @@ def build_from_json(extraction: dict, *, directed: bool = False, root: str | Pat
         s = str(sf) if sf else ""
         ext = _ext_cache.get(s)
         if ext is None:
-            ext = Path(s).suffix.lower()
+            path = Path(s)
+            ext = MOONBIT_MANIFEST_SUFFIXES.get(path.name, path.suffix.lower())
             _ext_cache[s] = ext
         return ext
 

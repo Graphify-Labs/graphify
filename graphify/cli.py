@@ -5491,6 +5491,7 @@ def dispatch_command(cmd: str) -> None:
                     from graphify.watch import (
                         _context_salted_stub_ids,
                         _incremental_partners,
+                        _moonbit_partners,
                     )
                     _neighbour_partners = _incremental_partners(
                         list(code_files),
@@ -5511,6 +5512,19 @@ def dispatch_command(cmd: str) -> None:
                     # their AST cache entry replays the old resolution.
                     if _neighbour_partners:
                         ast_kwargs["refresh_paths"] = _neighbour_partners
+                    # MoonBit partners need resolution only: read from the AST
+                    # cache, never refreshed.
+                    code_files = code_files + _moonbit_partners(
+                        list(code_files),
+                        {
+                            _i for _i in (
+                                _ctx_identity(p)
+                                for p in [*deleted_files, *excluded_files, *graph_stale_sources]
+                            ) if _i
+                        },
+                        [Path(p) for p in files_by_type.get("code", [])],
+                        set(),
+                    )
                     _ctx_live.difference_update(_ctx_identity(p) for p in code_files)
                     # Sourceless stub ids an unchanged file holds salted with its
                     # path: a re-extracted file referencing the same type salts
@@ -5550,9 +5564,14 @@ def dispatch_command(cmd: str) -> None:
                             "_ts_required_direct_methods",
                             "_py_fixture", "_py_return_type", "_go_fields", "_go_field_names",
                             "_go_package_path",
+                            "moonbit_kind", "moonbit_name", "moonbit_imports", "moonbit_source", "moonbit_refs",
                         ):
                             if _node.get(_marker) or (_marker.startswith("_cpp_") and isinstance(_node.get(_marker), (dict, list))):
                                 _ctx_node[_marker] = _node[_marker]
+                        if _node.get("moonbit_kind"):
+                            # MoonBit resolves by directory; anchor the stored
+                            # relative path like the ctx_live identity above.
+                            _ctx_node["_moonbit_ctx_dir"] = Path(_ctx_identity(_sf) or _sf).parent.as_posix()
                         _metadata = _node.get("metadata")
                         if isinstance(_metadata, dict):
                             _fwd_metadata = {
