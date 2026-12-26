@@ -437,6 +437,8 @@ graphify prs --triage              # AI ranks your review queue (uses whatever b
 graphify prs --conflicts           # PRs sharing graph subsystems: merge-order risk
 ```
 
+`GRAPHIFY_BACKEND=none` skips AI triage even when `GRAPHIFY_TRIAGE_BACKEND` is set. The PR dashboard still queries GitHub. Otherwise, triage uses `GRAPHIFY_TRIAGE_BACKEND` or standard backend detection. Select `claude-cli` explicitly to use Claude Code.
+
 See the [full command reference](#full-command-reference) below.
 
 ---
