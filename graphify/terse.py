@@ -929,11 +929,15 @@ def _pop_graph_flag(args: list[str]) -> tuple[list[str], str]:
     i = 0
     while i < len(args):
         a = args[i]
-        if a == "--graph" and i + 1 < len(args):
+        if a == "--graph":
+            if i + 1 >= len(args) or not args[i + 1].strip():
+                raise ValueError("--graph requires a path")
             graph_path = args[i + 1]
             i += 2
         elif a.startswith("--graph="):
             graph_path = a.split("=", 1)[1]
+            if not graph_path.strip():
+                raise ValueError("--graph requires a path")
             i += 1
         else:
             rest.append(a)
@@ -967,7 +971,10 @@ def dispatch_terse(cmd: str, argv: list[str], out=None, err=None) -> int:
         i = 0
         while i < len(args):
             a = args[i]
-            if a == "--depth" and i + 1 < len(args):
+            if a == "--depth":
+                if i + 1 >= len(args):
+                    print("error: --depth requires an integer", file=err)
+                    return 1
                 try:
                     depth = int(args[i + 1])
                 except ValueError:
@@ -989,7 +996,11 @@ def dispatch_terse(cmd: str, argv: list[str], out=None, err=None) -> int:
             print("error: --depth must be >= 1", file=err)
             return 1
 
-    args, graph_path = _pop_graph_flag(args)
+    try:
+        args, graph_path = _pop_graph_flag(args)
+    except ValueError as exc:
+        print(f"error: {exc}", file=err)
+        return 1
 
     # Arity check.
     need = 2 if cmd == "chain" else 1
