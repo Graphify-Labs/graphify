@@ -40,7 +40,7 @@ _MEMBER_EXPANSION_DEPTH = 8
 IMPORT_RELATIONS = frozenset({"imports", "imports_from"})
 
 TERSE_COMMANDS = frozenset(
-    {"def", "callers", "callees", "chain", "importers", "tests", "outline"}
+    {"def", "callers", "callees", "chain", "importers", "tests", "outline", "browse"}
 )
 
 # Node file_types that describe prose/evidence attached to a file rather than a
@@ -948,6 +948,7 @@ _USAGE = {
     "chain": "Usage: graphify chain FROM TO [--graph path]",
     "importers": "Usage: graphify importers FILE_OR_MODULE [--graph path]",
     "tests": "Usage: graphify tests NAME [--graph path]",
+    "browse": "Usage: graphify browse [PATH] [--community ID] [--offset N] [--limit N] [--graph PATH]",
     "outline": "Usage: graphify outline FILE [--graph path]",
 }
 
@@ -990,6 +991,32 @@ def dispatch_terse(cmd: str, argv: list[str], out=None, err=None) -> int:
             return 1
 
     args, graph_path = _pop_graph_flag(args)
+
+    if cmd == "browse":
+        import argparse
+        from graphify.browse import browse_members
+
+        parser = argparse.ArgumentParser(prog="graphify browse", exit_on_error=False)
+        parser.add_argument("path", nargs="?", default="")
+        parser.add_argument("--community", type=int)
+        parser.add_argument("--offset", type=int, default=0)
+        parser.add_argument("--limit", type=int, default=100)
+        try:
+            opts, unknown = parser.parse_known_args(args)
+        except argparse.ArgumentError as exc:
+            print(str(exc), file=err)
+            return 1
+        if unknown or opts.offset < 0 or opts.limit < 1:
+            print(usage, file=err)
+            return 1
+        loaded = load_graph(graph_path)
+        if isinstance(loaded, tuple):
+            print(loaded[1], file=err)
+            return 1
+        members = ((nid, data) for nid, data in loaded.nodes.items()
+                   if opts.community is None or str(data.get("community")) == str(opts.community))
+        print("\n".join(browse_members(members, opts.path, opts.offset, opts.limit)), file=out)
+        return 0
 
     # Arity check.
     need = 2 if cmd == "chain" else 1
