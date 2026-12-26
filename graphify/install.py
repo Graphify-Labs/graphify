@@ -1064,7 +1064,25 @@ def _print_banner() -> None:
         print("\n" + "\n".join(lines) + "\n")
     except Exception:
         pass
-def install(platform: str = "claude", *, project: bool = False, project_dir: Path | None = None) -> None:
+def _skip_claude_md_from_env() -> bool:
+    """True when GRAPHIFY_NO_CLAUDE_MD opts out of the CLAUDE.md registration.
+
+    Stripped, lowercased truthy values (1/true/yes/on) enable the opt-out; unset,
+    empty, or any other value (0/false/no/off, typos) leave the default behavior.
+    """
+    raw = os.environ.get("GRAPHIFY_NO_CLAUDE_MD")
+    if raw is None:
+        return False
+    return raw.strip().lower() in {"1", "true", "yes", "on"}
+
+
+def install(
+    platform: str = "claude",
+    *,
+    project: bool = False,
+    project_dir: Path | None = None,
+    skip_claude_md: bool = False,
+) -> None:
     _print_banner()
     platform = _canonical_platform(platform)
     if platform == "gemini":
@@ -1101,36 +1119,46 @@ def install(platform: str = "claude", *, project: bool = False, project_dir: Pat
         shutil.copy(command_src, command_dst)
         print(f"  command installed ->  {command_dst}")
 
+    # Skill-only opt-out (#6029): skip the instruction-file registrations below
+    # entirely; the skill files above install either way.
+    should_skip = skip_claude_md or _skip_claude_md_from_env()
+
     if cfg["claude_md"]:
-        # Register in the matching Claude Code scope. Honor CLAUDE_CONFIG_DIR
-        # for the global (non-project) case, same as _platform_skill_destination
-        # does for the skill copy path (#527) -- this always-on registration
-        # path was missed by that fix (#2694).
-        if project:
-            # Never create .claude/CLAUDE.md beside an AGENTS.md Claude Code reads:
-            # it would hide that AGENTS.md. Register in the AGENTS.md instead.
-            claude_md = _claude_instructions_file(project_dir)
-            if claude_md.name != "AGENTS.md":
-                claude_md = project_dir / ".claude" / "CLAUDE.md"
-            skill_ref = ".claude/skills/graphify/SKILL.md"
-        elif os.environ.get("CLAUDE_CONFIG_DIR"):
-            config_dir = Path(os.environ["CLAUDE_CONFIG_DIR"])
-            claude_md = config_dir / "CLAUDE.md"
-            skill_ref = str(config_dir / "skills" / "graphify" / "SKILL.md")
+        if should_skip:
+            print("  CLAUDE.md        ->  skipped")
         else:
-            claude_md = Path.home() / ".claude" / "CLAUDE.md"
-            skill_ref = "~/.claude/skills/graphify/SKILL.md"
-        _register_always_on_block(
-            claude_md, "  CLAUDE.md        ->  ", _skill_registration(skill_ref)
-        )
+            # Register in the matching Claude Code scope. Honor CLAUDE_CONFIG_DIR
+            # for the global (non-project) case, same as _platform_skill_destination
+            # does for the skill copy path (#527) -- this always-on registration
+            # path was missed by that fix (#2694).
+            if project:
+                # Never create .claude/CLAUDE.md beside an AGENTS.md Claude Code reads:
+                # it would hide that AGENTS.md. Register in the AGENTS.md instead.
+                claude_md = _claude_instructions_file(project_dir)
+                if claude_md.name != "AGENTS.md":
+                    claude_md = project_dir / ".claude" / "CLAUDE.md"
+                skill_ref = ".claude/skills/graphify/SKILL.md"
+            elif os.environ.get("CLAUDE_CONFIG_DIR"):
+                config_dir = Path(os.environ["CLAUDE_CONFIG_DIR"])
+                claude_md = config_dir / "CLAUDE.md"
+                skill_ref = str(config_dir / "skills" / "graphify" / "SKILL.md")
+            else:
+                claude_md = Path.home() / ".claude" / "CLAUDE.md"
+                skill_ref = "~/.claude/skills/graphify/SKILL.md"
+            _register_always_on_block(
+                claude_md, "  CLAUDE.md        ->  ", _skill_registration(skill_ref)
+            )
 
     if platform == "codebuddy":
         # Register in ~/.codebuddy/CODEBUDDY.md (CodeBuddy only)
-        _register_always_on_block(
-            Path.home() / ".codebuddy" / "CODEBUDDY.md",
-            "  CODEBUDDY.md     ->  ",
-            _skill_registration("~/.codebuddy/skills/graphify/SKILL.md"),
-        )
+        if should_skip:
+            print("  CODEBUDDY.md     ->  skipped")
+        else:
+            _register_always_on_block(
+                Path.home() / ".codebuddy" / "CODEBUDDY.md",
+                "  CODEBUDDY.md     ->  ",
+                _skill_registration("~/.codebuddy/skills/graphify/SKILL.md"),
+            )
 
     if platform == "opencode":
         _install_opencode_plugin(_opencode_dir(project=project, project_dir=project_dir))
@@ -1148,11 +1176,14 @@ def install(platform: str = "claude", *, project: bool = False, project_dir: Pat
     print()
 def _print_install_usage() -> None:
     platforms = ", ".join([*_PLATFORM_CONFIG, "gemini", "cursor"])
-    print("Usage: graphify install [--project] [--strict] [--platform P|P]")
+    print("Usage: graphify install [--project] [--strict] "
+          "[--no-claude-md|--skill-only] [--platform P|P]")
     print(f"Platforms: {platforms}")
     print("  --strict  block the first raw Read or dedicated Grep per session "
           "unless recently oriented with `graphify query` "
           "(Claude Code project hooks only; needs --project; Bash/Glob stay advisory)")
+    print("  --no-claude-md, --skill-only  install the skill files only; skip the "
+          "CLAUDE.md registration block (also honors GRAPHIFY_NO_CLAUDE_MD=1)")
 _CLAUDE_MD_MARKER = "## graphify"
 _CODEBUDDY_MD_MARKER = "## graphify"
 _AGENTS_MD_MARKER = "## graphify"
@@ -2198,16 +2229,33 @@ def _agents_platform_uninstall(project_dir: Path | None = None) -> None:
     if removed:
         print("skill removed")
     _agents_uninstall(project_dir or Path("."), platform="agents")
-def _project_install(platform_name: str, project_dir: Path | None = None, strict: bool = False) -> None:
+def _project_install(
+    platform_name: str,
+    project_dir: Path | None = None,
+    strict: bool = False,
+    *,
+    skip_claude_md: bool = False,
+) -> None:
     """Install platform skill/config files in the current project."""
     project_dir = project_dir or Path(".")
     platform_name = _canonical_platform(platform_name)
     if platform_name in ("claude", "windows"):
         # Section first: the registration install() writes would otherwise be an
         # existing .claude/CLAUDE.md that claude_install then picks over CLAUDE.md.
-        target = claude_install(project_dir, strict=strict, project=True)
-        install(platform=platform_name, project=True, project_dir=project_dir)
-        _print_project_git_add_hint([project_dir / ".claude", target])
+        # When skipping (#6029), claude_install never writes target, so the
+        # git-add hint must not name a file this install did not create or touch.
+        should_skip = skip_claude_md or _skip_claude_md_from_env()
+        target = claude_install(
+            project_dir, strict=strict, project=True, skip_claude_md=skip_claude_md
+        )
+        install(
+            platform=platform_name, project=True, project_dir=project_dir,
+            skip_claude_md=skip_claude_md,
+        )
+        hint_paths = [project_dir / ".claude"]
+        if not should_skip:
+            hint_paths.append(target)
+        _print_project_git_add_hint(hint_paths)
     elif platform_name == "gemini":
         gemini_install(project_dir, project=True)
     elif platform_name == "cursor":
@@ -2242,7 +2290,10 @@ def _project_install(platform_name: str, project_dir: Path | None = None, strict
         skill_dst = _copy_skill_file(platform_name, project=True, project_dir=project_dir)
         _print_project_git_add_hint([_project_scope_root(skill_dst, project_dir)])
     else:
-        install(platform=platform_name, project=True, project_dir=project_dir)
+        install(
+            platform=platform_name, project=True, project_dir=project_dir,
+            skip_claude_md=skip_claude_md,
+        )
 def _project_uninstall(platform_name: str, project_dir: Path | None = None) -> None:
     """Remove project-scoped platform skill/config files only."""
     project_dir = project_dir or Path(".")
@@ -2396,26 +2447,39 @@ def _claude_instructions_file(project_dir: Path) -> Path:
     return project_dir / "CLAUDE.md"
 
 
-def claude_install(project_dir: Path | None = None, strict: bool = False, project: bool = False) -> Path:
+def claude_install(
+    project_dir: Path | None = None,
+    strict: bool = False,
+    project: bool = False,
+    *,
+    skip_claude_md: bool = False,
+) -> Path:
     """Write the graphify section to the file Claude Code reads: CLAUDE.md, or
     the project's AGENTS.md when Claude Code reads that instead. Returns that file."""
     target = _claude_instructions_file(project_dir or Path("."))
-    # AGENTS.md takes the AGENTS.md block, a superset of the CLAUDE.md one, so a
-    # Claude install never strips lines other AGENTS.md readers rely on.
-    block = _always_on("agents-md" if target.name == "AGENTS.md" else "claude-md")
-
-    if target.exists():
-        content, newline = _read_keep_newline(target)
-        new_content = _replace_or_append_section(content, _CLAUDE_MD_MARKER, block)
+    # Skill-only opt-out (#6029): skip the instruction-file section but still
+    # install the PreToolUse hook below. Never create/touch/write through the
+    # target (including a symlinked CLAUDE.md) when skipping.
+    should_skip = skip_claude_md or _skip_claude_md_from_env()
+    if should_skip:
+        print("  CLAUDE.md        ->  skipped")
     else:
-        content, newline = "", "\n"
-        new_content = block
+        # AGENTS.md takes the AGENTS.md block, a superset of the CLAUDE.md one, so a
+        # Claude install never strips lines other AGENTS.md readers rely on.
+        block = _always_on("agents-md" if target.name == "AGENTS.md" else "claude-md")
 
-    if target.exists() and new_content == content:
-        print(f"graphify already configured in {target.resolve()} (no change)")
-    else:
-        _write_keep_newline(target, new_content, newline)
-        print(f"graphify section written to {target.resolve()}")
+        if target.exists():
+            content, newline = _read_keep_newline(target)
+            new_content = _replace_or_append_section(content, _CLAUDE_MD_MARKER, block)
+        else:
+            content, newline = "", "\n"
+            new_content = block
+
+        if target.exists() and new_content == content:
+            print(f"graphify already configured in {target.resolve()} (no change)")
+        else:
+            _write_keep_newline(target, new_content, newline)
+            print(f"graphify section written to {target.resolve()}")
 
     # Always re-install the Claude Code PreToolUse hook so an old hook
     # payload (e.g. pre-issue-#580 wording) is replaced on upgrade.
@@ -2813,6 +2877,7 @@ def dispatch_install_cli(cmd: str) -> bool:
         selected_platform: str | None = None
         project_scope = False
         strict = False
+        skip_claude_md = False
         args = sys.argv[2:]
         i = 0
         while i < len(args):
@@ -2825,6 +2890,9 @@ def dispatch_install_cli(cmd: str) -> bool:
                 i += 1
             elif arg == "--strict":
                 strict = True
+                i += 1
+            elif arg in ("--no-claude-md", "--skill-only"):
+                skip_claude_md = True
                 i += 1
             elif arg.startswith("--platform="):
                 candidate = arg.split("=", 1)[1]
@@ -2854,7 +2922,9 @@ def dispatch_install_cli(cmd: str) -> bool:
                 i += 1
         chosen_platform = selected_platform or default_platform
         if project_scope:
-            _project_install(chosen_platform, Path("."), strict=strict)
+            _project_install(
+                chosen_platform, Path("."), strict=strict, skip_claude_md=skip_claude_md
+            )
         else:
             if strict:
                 print(
@@ -2862,7 +2932,7 @@ def dispatch_install_cli(cmd: str) -> bool:
                     "`graphify install --project --strict` or `graphify claude install --strict`.",
                     file=sys.stderr,
                 )
-            install(platform=chosen_platform)
+            install(platform=chosen_platform, skip_claude_md=skip_claude_md)
     elif cmd == "uninstall":
         args = sys.argv[2:]
         purge = "--purge" in args
@@ -2899,10 +2969,13 @@ def dispatch_install_cli(cmd: str) -> bool:
         subcmd = sys.argv[2] if len(sys.argv) > 2 else ""
         if subcmd == "install":
             _strict = "--strict" in sys.argv[3:]
+            _skip_claude_md = "--no-claude-md" in sys.argv[3:] or "--skill-only" in sys.argv[3:]
             if "--project" in sys.argv[3:]:
-                _project_install("claude", Path("."), strict=_strict)
+                _project_install(
+                    "claude", Path("."), strict=_strict, skip_claude_md=_skip_claude_md
+                )
             else:
-                claude_install(strict=_strict)
+                claude_install(strict=_strict, skip_claude_md=_skip_claude_md)
         elif subcmd == "uninstall":
             if "--project" in sys.argv[3:]:
                 _project_uninstall("claude", Path("."))
