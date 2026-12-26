@@ -563,16 +563,19 @@ def to_json(G: nx.Graph, communities: dict[int, list[str]], output_path: str, *,
     # sees a spurious change on every round-trip. Emit a stable order — the
     # identity keys first, then the remaining keys sorted — so the serialized
     # form is invariant regardless of how the attribute was stored in memory.
-    def _canonical(item: dict, lead: tuple[str, ...]) -> dict:
-        leading = [k for k in lead if k in item]
-        rest = sorted(k for k in item if k not in leading)
-        return {k: item[k] for k in (*leading, *rest)}
+    def _canonical(item: dict, lead: tuple[str, ...], lead_set: frozenset[str]) -> dict:
+        out = {k: item[k] for k in lead if k in item}
+        for k in sorted(item):
+            if k not in lead_set:
+                out[k] = item[k]
+        return out
 
     def _canonicalize_in_place(items: list, lead: tuple[str, ...]) -> None:
         # Replace each dict in place so the old one is freed at once, instead
         # of holding two full copies of the node/link lists.
+        lead_set = frozenset(lead)
         for i, item in enumerate(items):
-            items[i] = _canonical(item, lead)
+            items[i] = _canonical(item, lead, lead_set)
 
     _canonicalize_in_place(data["nodes"], ("id", "label"))
     _canonicalize_in_place(data["links"], ("source", "target", "relation"))
