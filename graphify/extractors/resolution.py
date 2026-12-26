@@ -2169,6 +2169,10 @@ def _apply_symbol_resolution_facts(
             # Only a single candidate: a barrel exporting one name from two modules
             # leaves the edge on the barrel rather than guess (#2034).
             barrel_key = (_resolve_cached(import_fact.target_path), import_fact.imported_name)
+            # An unchanged module can declare the name itself (`export const A = B`).
+            # Its stored id is not the raw id compared with owned_ids above.
+            if symbol_nodes.get(barrel_key) in context_symbol_ids and barrel_key not in member_symbol_keys:
+                break
             candidates, _ = exported_candidates(barrel_key, frozenset())
             if len(candidates) == 1:
                 origin = next(iter(candidates))
@@ -3316,7 +3320,14 @@ def _collect_js_symbol_resolution_facts(
         scoped_imports: dict[str, list[tuple[Path, str]]] = {}
         if collect_runtime_bindings:
             _collect_js_module_value_bindings(_resolve_cached(path), root_node, source, facts)
-        candidates = root_node.named_children if exports_only else _walk_js_tree(root_node)
+        candidates = _walk_js_tree(root_node)
+        if exports_only:
+            # `export const A = B` nests its declaration in the export statement.
+            # Without it, an alias to an imported B would be missed.
+            candidates = [
+                node for statement in root_node.named_children
+                for node in (statement, statement.child_by_field_name("declaration"))
+            ]
         indexed = [
             node for node in candidates
             if node is not None and node.type in _JS_FACT_NODE_TYPES
