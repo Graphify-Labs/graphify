@@ -595,6 +595,7 @@ _pypdf_missing_warned = False
 # Unreadable PDFs are per-file, so warn once per path: detect() counts words and
 # the semantic pass reads the text again, and the same file must not warn twice.
 _pdf_failed_warned: set[str] = set()
+_pdf_ocr_warned: set[str] = set()
 
 
 def extract_pdf_text(path: Path) -> str:
@@ -603,6 +604,10 @@ def extract_pdf_text(path: Path) -> str:
     Returns ``""`` when the file cannot be read (malformed, encrypted, ...), the
     same as for a PDF with no text, but warns on stderr naming the file and the
     error first (#4527), so a failed read is not mistaken for an empty document.
+
+    When pypdf sees little or no text (image-only / scanned PDFs), fall back to
+    OCR via pdftoppm + tesseract when both are installed, and warn once per path
+    when the text stays near-empty, so a scanned file is never invisible.
     """
     if not _file_within_size_cap(path):
         return ""
@@ -625,7 +630,7 @@ def extract_pdf_text(path: Path) -> str:
             text = page.extract_text()
             if text:
                 pages.append(text)
-        return "\n".join(pages)
+        out = "\n".join(pages)
     except Exception as exc:
         key = str(path)
         if key not in _pdf_failed_warned:
@@ -637,6 +642,71 @@ def extract_pdf_text(path: Path) -> str:
                 file=sys.stderr,
             )
         return ""
+    return _pdf_ocr_fallback(path, out)
+
+def _pdf_ocr_fallback(path: Path, out: str) -> str:
+    """OCR fallback for image-only / scanned PDFs.
+
+    pypdf reads only the text layer; a scanned PDF yields ``""`` (or a sliver of
+    embedded metadata) and is otherwise indistinguishable from an empty file.
+    When pdftoppm and tesseract are both installed, render the first pages and
+    OCR them; the OCR text wins only when it beats the pypdf extraction. The
+    tools are optional system binaries checked with shutil.which, so absence is
+    plain degradation, never an error. Near-empty results warn once per path.
+    """
+    if len(out) >= 200:
+        return out
+    import shutil
+    import tempfile
+
+    if not (shutil.which("pdftoppm") and shutil.which("tesseract")):
+        key = str(path)
+        if key not in _pdf_ocr_warned:
+            _pdf_ocr_warned.add(key)
+            print(
+                f"[graphify] WARNING: near-empty PDF text ({len(out)} chars): "
+                f"{path.name} -- scanned image, or OCR tools unavailable?",
+                file=sys.stderr,
+            )
+        return out
+    ocr_text = ""
+    try:
+        with tempfile.TemporaryDirectory() as td:
+            subprocess.run(
+                ["pdftoppm", "-r", "150", "-png", "-l", "20",
+                 str(path), f"{td}/pg"],
+                timeout=180,
+                check=False,
+            )
+            pages_ocr = []
+            for img in sorted(Path(td).glob("pg-*.png")):
+                r = subprocess.run(
+                    ["tesseract", img, "stdout"],
+                    capture_output=True,
+                    text=True,
+                    timeout=120,
+                )
+                if r.stdout:
+                    pages_ocr.append(r.stdout)
+            ocr_text = "\n".join(pages_ocr)
+    except Exception:
+        return out
+    if len(ocr_text) > len(out):
+        print(
+            f"[graphify] OCR fallback: {path.name} -> {len(ocr_text)} chars "
+            f"(pypdf: {len(out)})",
+            file=sys.stderr,
+        )
+        return ocr_text
+    key = str(path)
+    if key not in _pdf_ocr_warned:
+        _pdf_ocr_warned.add(key)
+        print(
+            f"[graphify] WARNING: near-empty PDF text ({len(out)} chars): "
+            f"{path.name} -- scanned image, or OCR tools unavailable?",
+            file=sys.stderr,
+        )
+    return out
 
 
 _W = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
