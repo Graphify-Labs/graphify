@@ -1814,7 +1814,7 @@ def test_exact_pass_checks_a_linear_number_of_pairs(monkeypatch, protected):
                  for i in range(50))
     kept, _ = deduplicate_entities(nodes, [], communities={}, protected_ids=protected)
     assert sorted(n["file_type"] for n in kept) == ["concept", "rationale"]
-    assert checks <= 2 * len(nodes)
+    assert 0 < checks <= 2 * len(nodes)
 
 
 def test_exact_pass_keeps_separate_protected_components():
