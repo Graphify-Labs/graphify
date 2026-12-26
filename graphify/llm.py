@@ -3393,6 +3393,17 @@ def _merge_into(merged: dict, result: dict) -> None:
         )
 
 
+class _BackendConfigError(ValueError):
+    """A backend setup error raised before any request is sent (unknown backend,
+    missing API key or endpoint, unsafe Ollama URL, invalid Ollama seed,
+    malformed GRAPHIFY_CLAUDE_CLI_ARGS).
+
+    A ``ValueError`` subclass, so existing callers that catch ``ValueError``
+    still do; community labeling re-raises it instead of split-retrying it as a
+    parse failure (#6170).
+    """
+
+
 def _call_llm(
     prompt: str,
     *,
@@ -3418,16 +3429,19 @@ def _call_llm(
     `ImportError` (F-038). Adding the function here re-enables it.
     """
     if backend not in BACKENDS:
-        raise ValueError(f"Unknown backend {backend!r}")
-    ollama_seed = _resolve_ollama_seed() if backend == "ollama" else None
-    cfg = BACKENDS[backend]
-    key = _get_backend_api_key(backend)
-    if not key and backend == "ollama":
-        ollama_url = _resolve_ollama_base_url(cfg.get("base_url", ""))
-        _validate_ollama_base_url(ollama_url)
-        key = "ollama"
+        raise _BackendConfigError(f"Unknown backend {backend!r}")
+    try:
+        ollama_seed = _resolve_ollama_seed() if backend == "ollama" else None
+        cfg = BACKENDS[backend]
+        key = _get_backend_api_key(backend)
+        if not key and backend == "ollama":
+            ollama_url = _resolve_ollama_base_url(cfg.get("base_url", ""))
+            _validate_ollama_base_url(ollama_url)
+            key = "ollama"
+    except ValueError as exc:
+        raise _BackendConfigError(str(exc)) from exc
     if not key and backend not in ("bedrock", "claude-cli"):
-        raise ValueError(
+        raise _BackendConfigError(
             f"No API key for backend '{backend}'. Set {_format_backend_env_keys(backend)}."
         )
     mdl = model or _default_model_for_backend(backend)
@@ -3467,7 +3481,10 @@ def _call_llm(
                 raise RuntimeError("Claude Code CLI not found on $PATH")
         elif shutil.which("claude") is None:
             raise RuntimeError("Claude Code CLI not found on $PATH")
-        cli_args = _claude_cli_args(claude_cmd)
+        try:
+            cli_args = _claude_cli_args(claude_cmd)
+        except ValueError as exc:
+            raise _BackendConfigError(str(exc)) from exc
         cli_model = (
             mdl if model is not None
             else os.environ.get("GRAPHIFY_CLAUDE_CLI_MODEL", "").strip()
@@ -3535,7 +3552,7 @@ def _call_llm(
     if backend == "azure":
         endpoint = os.environ.get("AZURE_OPENAI_ENDPOINT", "").strip()
         if not endpoint:
-            raise ValueError(
+            raise _BackendConfigError(
                 "Azure OpenAI backend requires AZURE_OPENAI_ENDPOINT to be set."
             )
         azure_client = _azure_client(key, endpoint)
@@ -3976,6 +3993,10 @@ def _label_batch_with_retry(
     try:
         text = _call_llm(prompt, **call_kwargs)
         parsed = _parse_label_response(text, batch_cids)
+    except _BackendConfigError:
+        # Raised before any request (#6170): splitting cannot fix it, and
+        # retrying would report it as "still unparseable".
+        raise
     except (json.JSONDecodeError, ValueError) as exc:
         # Parse failure. If we can still split, retry each half on a smaller
         # prompt (smaller output → less likely to truncate/mangle). At the base
@@ -4013,6 +4034,8 @@ def _label_batch_with_retry(
                 backend=backend, model=model, depth=depth + 1, max_depth=max_depth,
                 usage_out=usage_out,
             )
+        except _BackendConfigError:
+            raise
         except (json.JSONDecodeError, ValueError) as exc:
             failure = failure or exc
     # Nothing named at all: re-raise, so the caller still skips the batch.
