@@ -159,9 +159,9 @@ def test_large_graph_exposes_edge_relations(tmp_path):
 def test_to_html_without_node_limit_raises_above_default(tmp_path, monkeypatch):
     """A bare to_html() call keeps the strict pre-existing contract: no
     explicit node_limit means an oversized graph raises instead of silently
-    aggregating (the CLI always passes its 5000 default explicitly)."""
+    aggregating (the CLI always passes its 128000 default explicitly)."""
     monkeypatch.delenv("GRAPHIFY_VIZ_NODE_LIMIT", raising=False)
-    G, communities, _labels = _large_graph(5001)
+    G, communities, _labels = _large_graph(128001)
     with pytest.raises(ValueError, match="too large for HTML viz"):
         to_html(G, communities, str(tmp_path / "graph.html"))
 

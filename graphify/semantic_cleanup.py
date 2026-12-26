@@ -30,8 +30,8 @@ MAX_SEMANTIC_FRAGMENT_BYTES = 25 * 1024 * 1024
 MAX_SEMANTIC_FRAGMENT_NODES = 10_000
 MAX_SEMANTIC_FRAGMENT_EDGES = 100_000
 MAX_SEMANTIC_FRAGMENT_HYPEREDGES = 10_000
-MAX_SEMANTIC_HYPEREDGE_NODES = 256
-MAX_SEMANTIC_ID_LENGTH = 256
+MAX_SEMANTIC_HYPEREDGE_NODES = 768
+MAX_SEMANTIC_ID_LENGTH = 768
 VALID_SEMANTIC_FILE_TYPES = frozenset({"code", "document", "paper", "image", "rationale", "concept"})
 # Unicode word characters are allowed: build's normalize_id preserves CJK /
 # Cyrillic / accented-Latin identifiers, so an ASCII-only gate would reject valid

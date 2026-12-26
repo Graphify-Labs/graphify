@@ -150,7 +150,7 @@ _JS_REFRESH_INERT_SUFFIXES = frozenset({".json", ".yaml", ".yml", ".toml"})
 # at the end of dispatch_command). Kept as a module constant so the dispatcher
 # and any future caller agree on the set.
 _TERSE_COMMANDS = frozenset(
-    {"def", "callers", "callees", "chain", "importers", "tests", "outline"}
+    {"def", "callers", "callees", "chain", "importers", "tests", "outline", "browse"}
 )
 
 
@@ -2472,7 +2472,7 @@ def dispatch_command(cmd: str) -> None:
         except (ValueError, OSError) as exc:
             print(f"warning: ignoring project settings in {graph_root / RC_FILENAME}: {exc}", file=sys.stderr)
             project_settings = {}
-        effective_budget = budget if budget is not None else project_settings.get("query_budget", 2000)
+        effective_budget = budget if budget is not None else project_settings.get("query_budget", 4000)
         effective_depth = depth if depth is not None else project_settings.get("query_depth", 2)
         effective_demote_docs = (
             demote_docs_flag
@@ -4301,7 +4301,7 @@ def dispatch_command(cmd: str) -> None:
         subcmd = sys.argv[2] if len(sys.argv) > 2 else ""
         if subcmd not in ("html", "callflow-html", "obsidian", "wiki", "svg", "graphml", "neo4j", "falkordb"):
             print("Usage: graphify export <format>", file=sys.stderr)
-            print("  html      [--graph PATH] [--labels PATH] [--node-limit N] [--no-viz] [--no-hulls]", file=sys.stderr)
+            print("  html      [--graph PATH] [--labels PATH] [--node-limit N] [--canvas] [--no-viz] [--no-hulls]", file=sys.stderr)
             print("  callflow-html [GRAPH|DIR] [--graph PATH] [--labels PATH] [--report PATH] [--sections PATH] [--output HTML]", file=sys.stderr)
             print("            [--lang auto|zh-CN|en] [--max-sections N] [--diagram-scale N]", file=sys.stderr)
             print("  obsidian  [--graph PATH] [--labels PATH] [--dir PATH]", file=sys.stderr)
@@ -4330,7 +4330,9 @@ def dispatch_command(cmd: str) -> None:
         callflow_max_diagram_nodes = 18
         callflow_max_diagram_edges = 24
         analysis_path = Path(_GRAPHIFY_OUT) / ".graphify_analysis.json"
-        node_limit = 5000
+        from graphify.exporters.html import MAX_NODES_FOR_VIZ, _viz_node_limit
+        node_limit = _viz_node_limit()
+        force_canvas = False
         no_viz = False
         no_hulls = False
         obsidian_dir = Path(_GRAPHIFY_OUT) / "obsidian"
@@ -4393,6 +4395,9 @@ def dispatch_command(cmd: str) -> None:
                 print("  --max-diagram-nodes N  representative nodes per section (default 18)")
                 print("  --max-diagram-edges N  representative edges per section (default 24)")
                 sys.exit(0)
+            elif a == "--canvas" and subcmd == "html":
+                force_canvas = True
+                i += 1
             elif a == "--node-limit" and i + 1 < len(args):
                 node_limit = int(args[i + 1]); i += 2
             elif a == "--no-viz":
@@ -4458,7 +4463,7 @@ def dispatch_command(cmd: str) -> None:
 
         # Solution 3 (#1019): for the HTML view, an oversized graph.json should
         # not be a hard error. Detect the over-cap condition here and fall back
-        # to the community-aggregation view (node_limit=5000) below instead of
+        # to the community-aggregation view (node_limit=128000) below instead of
         # exiting 1. All other subcommands keep the hard cap.
         _over_cap = False
         try:
@@ -4472,7 +4477,7 @@ def dispatch_command(cmd: str) -> None:
                     _over_cap_bytes = -1
                 print(
                     f"warning: graph.json exceeds cap ({_over_cap_bytes} bytes); "
-                    f"falling back to community-aggregation view (node_limit=5000)",
+                    f"falling back to community-aggregation view (node_limit=128000)",
                     file=sys.stderr,
                 )
             else:
@@ -4583,9 +4588,10 @@ def dispatch_command(cmd: str) -> None:
             else:
                 # Over-cap fallback (#1019): force the community-aggregation
                 # path so the oversized graph still renders a usable artifact.
-                _effective_node_limit = 5000 if _over_cap else node_limit
+                _effective_node_limit = MAX_NODES_FOR_VIZ if _over_cap else node_limit
                 _to_html(G, communities, str(out_dir / "graph.html"),
                          community_labels=labels or None, node_limit=_effective_node_limit,
+                         force_canvas=force_canvas,
                          show_hulls=_resolve_viz_show_hulls(graph_path, no_hulls=no_hulls))
                 if G.number_of_nodes() <= _effective_node_limit:
                     print(f"graph.html written - open in any browser, no server needed")

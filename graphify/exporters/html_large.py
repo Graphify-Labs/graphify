@@ -52,8 +52,7 @@ _LEARNING_STALE_BIT = 4
 # Layout constants (world units).  The camera fits them to the viewport, so
 # these only control relative spacing / cluster density.
 _NODE_SPACING = 10.0
-_COMMUNITY_PAD = 2.0 * _NODE_SPACING
-_ROW_WIDTH_FACTOR = 1.15
+_GOLDEN_ANGLE = 2.399963229728653
 
 
 def _pack(typecode: str, values: list[Any]) -> bytes:
@@ -68,58 +67,78 @@ def _large_layout(
     G: nx.Graph,
     node_community: dict[Any, Any],
 ) -> dict[Any, tuple[float, float]]:
-    """Deterministic community-packed layout, O(nodes + communities).
+    """Pack communities in staggered rings and keep related source files near each other."""
+    groups: dict[Any, list[Any]] = defaultdict(list)
+    for node in G:
+        groups[node_community.get(node, 0)].append(node)
 
-    Communities are sorted by size and shelf-packed as padded squares.  Nodes
-    inside a community use a golden-angle spiral, which gives an even,
-    non-overlapping cluster without a force simulation.  Cross-community edges
-    therefore become chords between clusters, while each cluster stays
-    readable at low zoom.
-    """
-    members_by_cid: dict[Any, list[Any]] = defaultdict(list)
-    for node_id in G.nodes():
-        members_by_cid[node_community.get(node_id, 0)].append(node_id)
+    def source(node):
+        return str(G.nodes[node].get("source_file") or "").replace(chr(92), "/")
 
-    order = sorted(
-        members_by_cid.items(),
-        key=lambda item: (-len(item[1]), str(item[0])),
-    )
-    boxes: list[tuple[Any, list[Any], float]] = []
-    for cid, members in order:
-        n = max(1, len(members))
-        side = 2.0 * _NODE_SPACING * math.sqrt(n) + _COMMUNITY_PAD
-        boxes.append((cid, members, side))
+    # Each disk reserves a margin for its outermost nodes. Scale the gutter
+    # with the cluster so even large neighbors stay distinct when zoomed out.
+    disks = []
+    for cid, members in groups.items():
+        extent = 0.72 * _NODE_SPACING * math.sqrt(len(members) - 0.5)
+        disks.append((cid, members, extent * 1.12 + _NODE_SPACING))
+    disks.sort(key=lambda item: (-len(item[1]), str(item[0])))
+    if not disks:
+        return {}
 
-    total_area = sum(side * side for _, _, side in boxes)
-    row_width = max(40.0 * _NODE_SPACING, math.sqrt(total_area) * _ROW_WIDTH_FACTOR)
+    centers = {disks[0][0]: (0.0, 0.0)}
+    inner = disks[0][2]
+    start = 1
+    rotation = 0.0
+    while start < len(disks):
+        # Tangents from the origin delimit disjoint angular sectors. Each
+        # disk touches the previous ring's envelope at its inner edge.
+        used = 0.0
+        ring = []
+        for index in range(start, len(disks)):
+            cid, _, radius = disks[index]
+            half = math.asin(radius / (inner + radius))
+            if used + 2 * half > math.tau:
+                break
+            ring.append((cid, radius, half))
+            used += 2 * half
+        gap = (math.tau - used) / len(ring)
+        angle = rotation
+        for cid, radius, half in ring:
+            angle += half + gap / 2
+            distance = inner + radius
+            centers[cid] = (distance * math.cos(angle), distance * math.sin(angle))
+            angle += half + gap / 2
+        inner += 2 * ring[0][1]
+        rotation += _GOLDEN_ANGLE
+        start += len(ring)
 
-    centers: dict[Any, tuple[float, float]] = {}
-    x = y = 0.0
-    row_h = 0.0
-    for cid, _members, side in boxes:
-        if x > 0.0 and x + side > row_width:
-            x = 0.0
-            y += row_h + _COMMUNITY_PAD
-            row_h = 0.0
-        centers[cid] = (x + side / 2.0, y + side / 2.0)
-        x += side + _COMMUNITY_PAD
-        row_h = max(row_h, side)
-
-    positions: dict[Any, tuple[float, float]] = {}
-    for cid, members, _side in boxes:
+    positions = {}
+    for cid, members, _ in disks:
         cx, cy = centers[cid]
-        n = len(members)
-        for i, node_id in enumerate(members):
-            if n == 1:
-                positions[node_id] = (cx, cy)
-                continue
+        if len(members) == 1:
+            positions[members[0]] = (cx, cy)
+            continue
+        points = []
+        for i in range(len(members)):
             radius = _NODE_SPACING * 0.72 * math.sqrt(i + 0.5)
-            angle = i * 2.399963229728653  # golden angle
-            positions[node_id] = (
-                cx + radius * math.cos(angle),
-                cy + radius * math.sin(angle),
-            )
+            angle = i * _GOLDEN_ANGLE
+            points.append((cx + radius * math.cos(angle), cy + radius * math.sin(angle)))
+        if len({source(node) for node in members}) > 1:
+            # A spatial traversal maps consecutive paths to compact regions
+            # of the disk without changing community IDs or node spacing.
+            members.sort(key=lambda node: (source(node), str(node)))
+            points = _spatial_order(points)
+        positions.update(zip(members, points))
     return positions
+
+
+def _spatial_order(points: list[tuple[float, float]], axis: int = 0):
+    """Visit neighboring points together by alternating median cuts."""
+    if len(points) <= 1:
+        return points
+    points.sort(key=lambda point: point[axis])
+    mid = len(points) // 2
+    return _spatial_order(points[:mid], 1 - axis) + _spatial_order(points[mid:], 1 - axis)
 
 
 def _learning_code(entry: dict[str, Any] | None) -> int:
@@ -335,6 +354,10 @@ _LARGE_EXTRA_STYLES = """
   #graph canvas { touch-action: none; cursor: grab; }
   #graph canvas:active { cursor: grabbing; }
   #graph-toolbar { position: absolute; top: 12px; left: 12px; z-index: 6; display: flex; gap: 6px; }
+  #graph-toolbar { flex-wrap: wrap; max-width: calc(100% - 24px); }
+  #graph-toolbar select { padding: 5px; color: var(--text); background: var(--panel); border: 1px solid var(--input-border); border-radius: 5px; font-size: 12px; }
+  #map-scope { flex-basis: 100%; width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font: 12px system-ui; color: var(--text); }
+  #map-scope:empty { display: none; }
   #graph-toolbar button {
     background: var(--panel); color: var(--text-2); border: 1px solid var(--input-border);
     border-radius: 5px; padding: 5px 9px; font-size: 12px; cursor: pointer;
@@ -511,6 +534,234 @@ _LARGE_SCRIPT = r"""
   const hiddenCommunities = new Set();
 
   const TAU = Math.PI * 2;
+  const layoutSelect = $('map-layout');
+  const detailSelect = $('map-detail');
+  const originalPositions = pos.slice();
+
+  const historyStack = [];
+  const levels = ['communities', 'folders', 'files', 'symbols'];
+  const backButton = $('map-back');
+  const scopeName = $('map-scope');
+  let active = null;
+  function restoreScope() {
+    const parent = historyStack.at(-1);
+    active = parent ? new Set(parent.members) : null;
+    backButton.hidden = !parent;
+    scopeName.textContent = parent ? parent.name : '';
+    scopeName.title = scopeName.textContent;
+    applyView();
+  }
+  backButton.onclick = () => {
+    detailSelect.value = historyStack.pop().level;
+    restoreScope();
+  };
+  let groups = [];
+  let visibleGroups = [];
+  let groupEdges = [];
+  let groupAtNode = null;
+
+  function applyView() {
+    const layout = layoutSelect.value;
+    const level = detailSelect.value;
+    const groupByFile = level === 'files' || (layout === 'paths' && level === 'symbols');
+    const byKey = new Map();
+    groupAtNode = new Uint32Array(n);
+    groupAtNode.fill(0xffffffff);
+    for (let i = 0; i < n; i++) {
+      const cid = community[i];
+      if (active && !active.has(i)) continue;
+      const path = (sources[sourceIds[i]] || '(no source)').replaceAll('\\', '/');
+      const slash = path.lastIndexOf('/');
+      const folder = slash < 0 ? '.' : path.slice(0, slash);
+      const key = level === 'folders' ? folder : groupByFile ? path : '';
+      const id = cid + ':' + key;
+      let group = byKey.get(id);
+      if (!group) {
+        group = {cid, key, members: [], x: 0, y: 0, index: byKey.size};
+        byKey.set(id, group);
+      }
+      group.members.push(i);
+      group.x += originalPositions[i * 2];
+      group.y += originalPositions[i * 2 + 1];
+      groupAtNode[i] = group.index;
+    }
+    groups = Array.from(byKey.values());
+    for (const g of groups) {
+      g.x /= g.members.length;
+      g.y /= g.members.length;
+      g.radius = 12 + 8 * Math.sqrt(g.members.length);
+      g.name = g.key || nameByCid.get(g.cid) || String(g.cid);
+    }
+    // The precomputed radial positions already keep each file together.
+    // Grid and path layouts allocate one cell per community or active group.
+    if (layout === 'radial' && level === 'symbols') {
+      pos.set(originalPositions);
+    } else {
+      const order = groups.slice();
+      if (layout === 'paths') {
+        const pathOf = g => g.key || sources[sourceIds[g.members[0]]] || '';
+        order.sort((a, b) => pathOf(a).localeCompare(pathOf(b)) || a.cid - b.cid);
+      } else {
+        order.sort((a, b) => b.members.length - a.members.length || a.cid - b.cid);
+      }
+      // Reserve distinct sectors even for folders with interleaving paths.
+      if (layout === 'radial' && order.length) {
+        order[0].x = order[0].y = 0;
+        let inner = order[0].radius;
+        for (let start = 1, angle = 0; start < order.length; angle += 2.4) {
+          let end = start, used = 0;
+          while (end < order.length) {
+            const g = order[end];
+            g.half = Math.asin(g.radius / (inner + g.radius));
+            if (used + 2*g.half > TAU) break;
+            used += 2*g.half;
+            end++;
+          }
+          const gap = (TAU - used) / (end - start);
+          for (let j = start; j < end; j++) {
+            const g = order[j];
+            angle += g.half + gap/2;
+            g.x = Math.cos(angle) * (inner + g.radius);
+            g.y = Math.sin(angle) * (inner + g.radius);
+            angle += g.half + gap/2;
+          }
+          inner += 2 * order[start].radius;
+          start = end;
+        }
+      }
+      if (layout !== 'radial') {
+        const cols = Math.max(1, Math.ceil(Math.sqrt(order.length * 1.35)));
+        const colWidths = new Float64Array(cols);
+        const rowHeights = new Float64Array(Math.ceil(order.length / cols));
+        order.forEach((g, i) => {
+          const col = i % cols, row = Math.floor(i / cols);
+          colWidths[col] = Math.max(colWidths[col], g.radius * 2);
+          rowHeights[row] = Math.max(rowHeights[row], g.radius * 2);
+        });
+        for (const sizes of [colWidths, rowHeights]) {
+          let start = 0;
+          for (let j = 0; j < sizes.length; j++) {
+            const span = sizes[j];
+            sizes[j] = start + span / 2;
+            start += span;
+          }
+        }
+        order.forEach((g, index) => {
+          g.x = colWidths[index % cols];
+          g.y = rowHeights[Math.floor(index / cols)];
+        });
+      }
+      if (level === 'symbols') order.forEach(g => {
+        const ids = g.members.slice().sort((a,b) => sourceIds[a] - sourceIds[b] || a - b);
+        const side = Math.ceil(Math.sqrt(ids.length));
+        ids.forEach((i, j) => {
+          pos[2*i] = g.x + (j % side - (side - 1) / 2) * 10;
+          pos[2*i+1] = g.y + (Math.floor(j / side) - (side - 1) / 2) * 10;
+        });
+      });
+    }
+    minX = minY = Infinity;
+    maxX = maxY = -Infinity;
+    grid.clear();
+    centerX.clear();
+    centerY.clear();
+    groupEdges = [];
+    if (level === 'symbols') {
+      for (let i = 0; i < n; i++) {
+        if (active && !active.has(i)) continue;
+        const x = pos[2*i], y = pos[2*i+1], cid = community[i];
+        const key = cellKey(Math.floor(x / GRID), Math.floor(y / GRID));
+        if (!grid.has(key)) grid.set(key, []);
+        grid.get(key).push(i);
+        centerX.set(cid, (centerX.get(cid) || 0) + x / centerN.get(cid));
+        centerY.set(cid, (centerY.get(cid) || 0) + y / centerN.get(cid));
+      }
+    } else {
+      const pairs = new Map();
+      for (let e = 0; e < m; e++) {
+        const a = groupAtNode[edgeSrc[e]], b = groupAtNode[edgeTgt[e]];
+        if (a === b || a >= groups.length || b >= groups.length) continue;
+        const key = Math.min(a,b) * groups.length + Math.max(a,b);
+        if (!pairs.has(key)) pairs.set(key, {a: groups[a], b: groups[b], count: 0});
+        pairs.get(key).count++;
+      }
+      groupEdges = Array.from(pairs.values()).sort((a,b) => b.count - a.count);
+    }
+    for (const g of groups) {
+      minX = Math.min(minX, g.x - g.radius);
+      minY = Math.min(minY, g.y - g.radius);
+      maxX = Math.max(maxX, g.x + g.radius);
+      maxY = Math.max(maxY, g.y + g.radius);
+    }
+    if (!groups.length) { minX = minY = 0; maxX = maxY = 1; }
+    if (active && level === 'symbols') {
+      minX = minY = Infinity;
+      maxX = maxY = -Infinity;
+      for (const i of active) {
+        minX = Math.min(minX, pos[2*i] - 8);
+        maxX = Math.max(maxX, pos[2*i] + 8);
+        minY = Math.min(minY, pos[2*i+1] - 8);
+        maxY = Math.max(maxY, pos[2*i+1] + 8);
+      }
+    }
+    hovered = selected = -1;
+    $('info-content').replaceChildren();
+    canvas.style.cursor = 'grab';
+    canvas.title = '';
+    fit();
+  }
+  layoutSelect.onchange = applyView;
+  detailSelect.onchange = () => {
+    historyStack.length = 0;
+    restoreScope();
+  };
+
+  function drawGroups(t, w, h) {
+    visibleGroups = [];
+    if (showEdges) {
+      ctx.strokeStyle = t.edgeStrong;
+      ctx.globalAlpha = 0.35;
+      ctx.beginPath();
+      let drawn = 0;
+      for (const {a,b} of groupEdges) {
+        if (hiddenCommunities.has(a.cid) || hiddenCommunities.has(b.cid)) continue;
+        const x = screenX(a.x), y = screenY(a.y), u = screenX(b.x), v = screenY(b.y);
+        if (Math.max(x,u)<0 || Math.min(x,u)>w || Math.max(y,v)<0 || Math.min(y,v)>h) continue;
+        ctx.moveTo(x,y);
+        ctx.lineTo(u,v);
+        if (++drawn >= 4500) break;
+      }
+      ctx.stroke();
+      ctx.globalAlpha = 1;
+    }
+    ctx.save();
+    ctx.font = 'bold 12px system-ui';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    for (const g of groups) {
+      if (hiddenCommunities.has(g.cid)) continue;
+      const x = screenX(g.x), y = screenY(g.y), r = Math.max(2, g.radius * camera.scale * 0.87);
+      if (x + r < 0 || x - r > w || y + r < 0 || y - r > h) continue;
+      visibleGroups.push({x,y,r,g});
+      ctx.strokeStyle = ctx.fillStyle = colorByCid.get(g.cid) || '#888';
+      ctx.beginPath();
+      ctx.arc(x,y,r,0,TAU);
+      ctx.globalAlpha = 0.32;
+      ctx.fill();
+      ctx.globalAlpha = 1;
+      ctx.stroke();
+      if (!showLabels || r < 14) continue;
+      const name = g.name.split('/').pop() || g.name;
+      ctx.fillStyle = t.label;
+      if (ctx.measureText(name).width < 1.85 * r) ctx.fillText(name, x, y - 8);
+      ctx.fillText(String(g.members.length), x, y + 7);
+    }
+    ctx.restore();
+  }
+  function groupAt(x, y) {
+    return visibleGroups.find(({x:cx,y:cy,r}) => (x-cx)**2 + (y-cy)**2 <= r*r);
+  }
+
   const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
 
   function screenX(x) {
@@ -623,6 +874,7 @@ _LARGE_SCRIPT = r"""
         const extracted = conf === 0;
         if ((pass === 0) !== extracted) continue;
         const a = edgeSrc[e], b = edgeTgt[e];
+        if (active && (!active.has(a) || !active.has(b))) continue;
         if (hiddenCommunities.size &&
             (hiddenCommunities.has(community[a]) || hiddenCommunities.has(community[b]))) continue;
         if (!allEdges && community[a] === community[b]) continue;
@@ -635,7 +887,7 @@ _LARGE_SCRIPT = r"""
         drawn++;
       }
       ctx.strokeStyle = pass === 0 ? t.edgeStrong : t.edgeWeak;
-      ctx.globalAlpha = scale < 0.75 ? 0.6 : 1;
+      ctx.globalAlpha = scale < 0.75 ? 0.32 : 1;
       ctx.lineWidth = pass === 0
         ? clamp(scale * 0.45, 0.45, 1.2)
         : clamp(scale * 0.3, 0.35, 0.9);
@@ -658,6 +910,7 @@ _LARGE_SCRIPT = r"""
       ctx.fillStyle = colorByCid.get(cid) || '#888888';
       ctx.beginPath();
       for (const i of members) {
+        if (active && !active.has(i)) continue;
         const x = pos[i * 2], y = pos[i * 2 + 1];
         if (x < minWorldX || x > maxWorldX || y < minWorldY || y > maxWorldY) continue;
         const sx = screenX(x), sy = screenY(y);
@@ -682,7 +935,7 @@ _LARGE_SCRIPT = r"""
           const code = learning[i];
           const status = code & 3;
           if (status === 0 || (pass === 0 ? status !== 1 : status !== 2)) continue;
-          if (hiddenCommunities.has(community[i])) continue;
+          if ((active && !active.has(i)) || hiddenCommunities.has(community[i])) continue;
           const x = pos[i * 2], y = pos[i * 2 + 1];
           if (x < minWorldX || x > maxWorldX || y < minWorldY || y > maxWorldY) continue;
           const sx = screenX(x), sy = screenY(y);
@@ -718,7 +971,7 @@ _LARGE_SCRIPT = r"""
     let drawn = 0;
     for (const i of topNodes) {
       if (drawn >= maxLabels) break;
-      if (hiddenCommunities.has(community[i])) continue;
+      if ((active && !active.has(i)) || hiddenCommunities.has(community[i])) continue;
       const x = pos[i * 2], y = pos[i * 2 + 1];
       if (x < minWorldX || x > maxWorldX || y < minWorldY || y > maxWorldY) continue;
       const sx = screenX(x), sy = screenY(y);
@@ -749,7 +1002,17 @@ _LARGE_SCRIPT = r"""
       if (cx < minWorldX || cx > maxWorldX || cy < minWorldY || cy > maxWorldY) continue;
       const px = screenX(cx);
       const py = screenY(cy);
-      const width = ctx.measureText(item.label).width + 8;
+      const diameter = 14.4 * Math.sqrt(centerN.get(item.cid)) * camera.scale;
+      if (diameter < 22) continue;
+      let text = item.label;
+      const maxWidth = Math.min(w - 16, Math.max(84, diameter * 1.15));
+      const parts = text.split(/[\\/]/);
+      while (parts.length > 1 && ctx.measureText(text).width > maxWidth) {
+        parts.shift();
+        text = '…/' + parts.join('/');
+      }
+      if (ctx.measureText(text).width > maxWidth) continue;
+      const width = ctx.measureText(text).width + 8;
       const left = px - width / 2;
       const top = py - 8;
       const right = left + width;
@@ -757,14 +1020,15 @@ _LARGE_SCRIPT = r"""
       // Largest communities are first (legend is count-sorted); skip a label
       // that would overlap one already placed on screen instead of stacking a
       // row of unreadable pills.
-      if (placed.some((r) => !(right < r.left || left > r.right || bottom < r.top || top > r.bottom))) continue;
+      if (left < 4 || right > w - 4 || top < 4 || bottom > h - 4) continue;
+      if (placed.some((r) => !(right + 6 < r.left || left > r.right + 6 || bottom + 4 < r.top || top > r.bottom + 4))) continue;
       placed.push({ left, top, right, bottom });
       ctx.globalAlpha = 0.72;
       ctx.fillStyle = t.bg;
       ctx.fillRect(left, top, width, 16);
       ctx.globalAlpha = 0.9;
       ctx.fillStyle = item.color;
-      ctx.fillText(item.label, px, py);
+      ctx.fillText(text, px, py);
       drawn++;
     }
     ctx.globalAlpha = 1;
@@ -794,7 +1058,7 @@ _LARGE_SCRIPT = r"""
       const he = meta.hyperedges[h];
       const points = [];
       for (const i of he.nodes) {
-        if (hiddenCommunities.has(community[i])) continue;
+        if ((active && !active.has(i)) || hiddenCommunities.has(community[i])) continue;
         points.push({ x: pos[i * 2], y: pos[i * 2 + 1] });
       }
       if (points.length < 2) continue;
@@ -828,12 +1092,19 @@ _LARGE_SCRIPT = r"""
     ctx.clearRect(0, 0, w, h);
     ctx.fillStyle = t.bg;
     ctx.fillRect(0, 0, w, h);
+    if (detailSelect.value !== 'symbols') {
+      drawGroups(t, w, h);
+      overlay.getContext('2d').clearRect(0, 0, w, h);
+      if (loading) loading.classList.add('hidden');
+      root.dataset.graphifyReady = '1';
+      return;
+    }
     if (showEdges) drawEdges(t);
     drawNodes(t);
     drawHyperedges();
     if (showLabels) {
       drawLabels(t);
-      drawCommunityLabels(t);
+      if (!active && layoutSelect.value !== 'paths') drawCommunityLabels(t);
     }
     drawOverlay();
     if (loading) loading.classList.add('hidden');
@@ -851,7 +1122,7 @@ _LARGE_SCRIPT = r"""
     if (selected >= 0) ids.add(selected);
     if (!ids.size) return;
     for (const i of ids) {
-      if (hiddenCommunities.has(community[i])) continue;
+      if ((active && !active.has(i)) || hiddenCommunities.has(community[i])) continue;
       const sx = screenX(pos[i * 2]);
       const sy = screenY(pos[i * 2 + 1]);
       const r = nodeRadius(i) + (i === selected ? 4 : 3);
@@ -894,7 +1165,7 @@ _LARGE_SCRIPT = r"""
       const rel = relations[edgeRelation[e]] || '';
       if (!rel) continue;
       const nb = edgeSrc[e] === i ? edgeTgt[e] : edgeSrc[e];
-      if (hiddenCommunities.has(community[nb])) continue;
+      if ((active && !active.has(nb)) || hiddenCommunities.has(community[nb])) continue;
       const bx = screenX(pos[nb * 2]);
       const by = screenY(pos[nb * 2 + 1]);
       if (Math.hypot(bx - ax, by - ay) < 34) continue;
@@ -927,7 +1198,7 @@ _LARGE_SCRIPT = r"""
         const bucket = grid.get(cellKey(gx + dx, gy + dy));
         if (!bucket) continue;
         for (const i of bucket) {
-          if (hiddenCommunities.has(community[i])) continue;
+          if ((active && !active.has(i)) || hiddenCommunities.has(community[i])) continue;
           const ddx = pos[i * 2] - wx;
           const ddy = pos[i * 2 + 1] - wy;
           const d2 = ddx * ddx + ddy * ddy;
@@ -999,6 +1270,11 @@ _LARGE_SCRIPT = r"""
 
   function focusIndex(i) {
     if (i < 0 || i >= n) return;
+    if (detailSelect.value !== 'symbols' || (active && !active.has(i))) {
+      detailSelect.value = 'symbols';
+      historyStack.length = 0;
+      restoreScope();
+    }
     const x = pos[i * 2], y = pos[i * 2 + 1];
     camera.x = x;
     camera.y = y;
@@ -1035,6 +1311,12 @@ _LARGE_SCRIPT = r"""
       requestDraw();
       return;
     }
+    if (detailSelect.value !== 'symbols') {
+      const hit = groupAt(mx, my);
+      canvas.style.cursor = hit ? 'pointer' : 'grab';
+      canvas.title = hit ? hit.g.name + ' (' + hit.g.members.length + ' nodes)' : '';
+      return;
+    }
     const next = pick(mx, my);
     if (next !== hovered) {
       hovered = next;
@@ -1046,6 +1328,15 @@ _LARGE_SCRIPT = r"""
     dragging = false;
     if (dragMoved) return;
     const rect = canvas.getBoundingClientRect();
+    if (detailSelect.value !== 'symbols') {
+      const hit = groupAt(e.clientX - rect.left, e.clientY - rect.top);
+      if (!hit) return;
+      const {g} = hit;
+      historyStack.push({members:g.members, name:g.name, level:detailSelect.value});
+      detailSelect.value = levels[levels.indexOf(detailSelect.value) + 1];
+      restoreScope();
+      return;
+    }
     const i = pick(e.clientX - rect.left, e.clientY - rect.top);
     if (i >= 0) {
       selected = i;
@@ -1182,6 +1473,11 @@ _LARGE_SCRIPT = r"""
         cb.checked = !cb.checked;
         cb.dispatchEvent(new Event('change'));
       });
+      const indices = membersByCommunity.get(item.cid);
+      if (indices && indices.length) {
+        attachExplorer(row, item.label, () => item.indexedMembers || indices.map(i => [sources[sourceIds[i]], labels[i], i]),
+                       item.indexedMembers ? null : focusIndex);
+      }
       legendEl.append(row);
     }
     enableLegendReordering(legendEl);
@@ -1220,7 +1516,7 @@ _LARGE_SCRIPT = r"""
   applyTheme(themePref());
 
   // Toolbar.
-  $('fit-btn').addEventListener('click', () => fit());
+  $('fit-btn').addEventListener('click', applyView);
   const edgesBtn = $('edges-btn');
   edgesBtn.addEventListener('click', () => {
     showEdges = !showEdges;
@@ -1255,6 +1551,7 @@ def to_large_html(
     member_counts: dict[Any, int] | None = None,
     learning_overlay: dict | None = None,
     title: str | None = None,
+    member_index: dict | None = None,
 ) -> bool:
     """Write the self-contained Canvas renderer for a large graph."""
     from graphify.exporters.html import _LEGEND_ORDER_JS, _html_document_title, _html_styles
@@ -1268,6 +1565,10 @@ def to_large_html(
         member_counts=member_counts,
         learning_overlay=learning_overlay,
     )
+    if member_index is not None:
+        for entry in meta["legend"]:
+            entry["indexedMembers"] = member_index.get(entry["communityId"], [])
+        meta_json = json.dumps(meta, ensure_ascii=True, separators=(",", ":")).replace("<", "\\u003c")
     n = meta["node_count"]
     m = meta["edge_count"]
     communities_n = meta["community_count"]
@@ -1301,9 +1602,18 @@ def to_large_html(
   <canvas id="graph-canvas" aria-label="Graph canvas"></canvas>
   <canvas id="overlay-canvas" aria-hidden="true"></canvas>
   <div id="graph-toolbar">
+    <button type="button" id="map-back" hidden>Back</button>
+    <select id="map-layout" aria-label="Layout" title="Layout">
+      <option value="radial">Radial</option><option value="grid">Grid</option><option value="paths">Source paths</option>
+    </select>
+    <select {'disabled title="Browse original members in the legend"' if member_index is not None else ''} id="map-detail" aria-label="Detail">
+      <option value="communities">Communities</option><option value="folders">Folders</option>
+      <option value="files">Files</option><option value="symbols" selected>Symbols</option>
+    </select>
     <button type="button" id="fit-btn">Fit</button>
     <button type="button" id="edges-btn" aria-pressed="true">Edges</button>
     <button type="button" id="labels-btn" aria-pressed="true">Labels</button>
+    <span id="map-scope" aria-live="polite"></span>
   </div>
   <div id="loading">Decoding {n:,} nodes / {m:,} edges&hellip;</div>
 </div>
