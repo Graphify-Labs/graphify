@@ -169,3 +169,115 @@ def test_label_batch_retry_keeps_a_safe_output_token_floor(monkeypatch):
 
     assert result == {1: "Label 1", 2: "Label 2"}
     assert token_budgets == [512, 512, 512]
+
+
+def test_label_batch_does_not_retry_missing_api_key(monkeypatch):
+    """#6170: a missing API key is a configuration error, not a parse failure.
+
+    ``_call_llm`` raises before any request is sent. The labeling retry used
+    to catch that as an unparseable reply and bisect the batch, re-issuing the
+    doomed call up to ``2**(max_depth+1) - 1`` times (15 at the default depth)
+    and printing a misleading "still unparseable" line for each leaf.
+    """
+    for var in ("GEMINI_API_KEY", "GOOGLE_API_KEY"):
+        monkeypatch.delenv(var, raising=False)
+    calls = {"n": 0}
+    real_call_llm = llm_mod._call_llm
+
+    def counting_call_llm(prompt: str, **kwargs) -> str:
+        calls["n"] += 1
+        return real_call_llm(prompt, **kwargs)
+
+    monkeypatch.setattr(llm_mod, "_call_llm", counting_call_llm)
+    monkeypatch.setattr(llm_mod, "_get_backend_api_key", lambda _backend: "")
+
+    batch_cids = [1, 2, 3, 4, 5, 6, 7, 8]
+    batch_lines = [f"Community {cid}: node_{cid}" for cid in batch_cids]
+    with pytest.raises(llm_mod.LLMConfigError, match="No API key"):
+        llm_mod._label_batch_with_retry(
+            batch_cids, batch_lines, backend="gemini", model=None,
+        )
+    assert calls["n"] == 1
+
+
+def test_label_communities_stops_on_missing_api_key(monkeypatch, capsys):
+    """#6170: a config error aborts labeling instead of failing every batch."""
+    calls = {"n": 0}
+
+    def fake_call_llm(prompt: str, **_kwargs) -> str:
+        calls["n"] += 1
+        raise llm_mod.LLMConfigError("No API key for backend 'gemini'.")
+
+    monkeypatch.setattr(llm_mod, "_call_llm", fake_call_llm)
+    communities = {cid: [f"n{cid}"] for cid in range(6)}
+    import networkx as nx
+
+    G = nx.Graph()
+    for cid in communities:
+        G.add_node(f"n{cid}", label=f"node_{cid}")
+    with pytest.raises(llm_mod.LLMConfigError):
+        llm_mod.label_communities(
+            G, communities, backend="gemini", batch_size=2, max_concurrency=1,
+        )
+    assert calls["n"] == 1
+    assert "unparseable" not in capsys.readouterr().err
+
+
+def test_label_communities_parallel_cancels_queued_batches_on_config_error(monkeypatch):
+    """#6170: with parallel workers, a config error must not run queued batches.
+
+    Every batch is submitted to the pool up front, and leaving the executor
+    waits for queued work, so without cancelling them each remaining batch
+    repeats the doomed key check before the error reaches the caller.
+
+    Synchronised rather than timed: every call after the first blocks until
+    label_communities has called cancel() on all of its futures, so neither
+    worker can pick up a queued batch before the cancellation, however the
+    threads are scheduled.
+    """
+    import concurrent.futures
+    import threading
+
+    import networkx as nx
+
+    n_batches = 8
+    lock = threading.Lock()
+    calls = {"n": 0}
+    cancels = {"n": 0}
+    all_cancelled = threading.Event()
+    real_cancel = concurrent.futures.Future.cancel
+
+    def counting_cancel(self):
+        result = real_cancel(self)
+        with lock:
+            cancels["n"] += 1
+            if cancels["n"] >= n_batches:
+                all_cancelled.set()
+        return result
+
+    def fake_call_llm(prompt: str, **_kwargs) -> str:
+        with lock:
+            calls["n"] += 1
+            first = calls["n"] == 1
+        if not first:
+            # Hold this worker until every future has been cancelled. The
+            # timeout only bounds the run without the fix, where nothing is
+            # ever cancelled.
+            all_cancelled.wait(timeout=2)
+        raise llm_mod.LLMConfigError("No API key for backend 'gemini'.")
+
+    monkeypatch.setattr(concurrent.futures.Future, "cancel", counting_cancel)
+    monkeypatch.setattr(llm_mod, "_call_llm", fake_call_llm)
+    communities = {cid: [f"n{cid}"] for cid in range(n_batches)}
+    G = nx.Graph()
+    for cid in communities:
+        G.add_node(f"n{cid}", label=f"node_{cid}")
+    with pytest.raises(llm_mod.LLMConfigError):
+        llm_mod.label_communities(
+            G, communities, backend="gemini", batch_size=1, max_concurrency=2,
+        )
+    # Before the fix all 8 batches ran. Now only batches already running when
+    # the error arrives are called: the failed one, plus at most one held
+    # batch per worker. The rest are cancelled before they start.
+    assert all_cancelled.is_set()
+    assert calls["n"] <= 3
