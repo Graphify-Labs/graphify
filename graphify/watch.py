@@ -1196,7 +1196,7 @@ def _java_constructor_callers(
 
 
 def _possible_sqlalchemy_model_files(nodes: list[dict], edges: list[dict]) -> set[str]:
-    """Python files that may hold a model, for a graph that does not record them.
+    """Python files that may hold a model, whether or not the graph records it.
 
     A file qualifies when it imports SQLAlchemy or SQLModel, or when it subclasses
     something and its imports lead to a file that does.
@@ -1238,8 +1238,8 @@ def _sqlalchemy_model_partners(
     A model links to the one table or model its text fits. An added file can
     supply it or make it ambiguous, and a deleted one can do the reverse.
 
-    A graph written by an older version does not record its models, so the files
-    that may hold one are read instead. This run then records them.
+    A graph written by an older version records none of its models, or only those
+    extracted since, so the files that may hold one are read as well.
     """
     from graphify.sqlalchemy_models import KEY_SQLALCHEMY_MODEL, may_have_sqlalchemy_models
 
@@ -1260,8 +1260,8 @@ def _sqlalchemy_model_partners(
         or any(reads(p, may_have_sqlalchemy_models) for p in targets)
     ):
         return []
-    candidates = models or {identity(f) for f in _possible_sqlalchemy_model_files(nodes, edges)}
-    candidates -= touched | {None}
+    possible = {identity(f) for f in _possible_sqlalchemy_model_files(nodes, edges)}
+    candidates = (models | possible) - touched - {None}
     if not candidates:
         return []
     return [

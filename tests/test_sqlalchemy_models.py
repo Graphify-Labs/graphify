@@ -246,3 +246,20 @@ def test_added_table_reaches_models_of_a_graph_without_model_metadata(tmp_path, 
     (tmp_path / "s.sql").write_text(_SQL, encoding="utf-8")
     assert _rebuild_code(tmp_path, changed_paths=[tmp_path / "s.sql"])
     assert _contexts(tmp_path) == {("Order", "orders", "orm_table")}
+
+
+def test_added_table_reaches_models_when_only_some_are_recorded(tmp_path, monkeypatch):
+    """After an upgrade, re-extracting one model file records that one only."""
+    monkeypatch.chdir(tmp_path)
+    # Two bases: models that share one are already re-extracted together.
+    other_base = _ORDER.replace("from .base import Base", "from .root import Root").replace("(Base)", "(Root)")
+    _write(tmp_path, {"user.py": _USER, "order.py": other_base})
+    assert _rebuild_code(tmp_path)
+    data = _graph(tmp_path)
+    order = next(n for n in data["nodes"] if n["label"] == "Order")
+    assert order["metadata"].pop("sqlalchemy_model")
+    (tmp_path / "graphify-out" / "graph.json").write_text(json.dumps(data), encoding="utf-8")
+
+    (tmp_path / "s.sql").write_text(_SQL, encoding="utf-8")
+    assert _rebuild_code(tmp_path, changed_paths=[tmp_path / "s.sql"])
+    assert {("User", "users", "orm_table"), ("Order", "orders", "orm_table")} <= _contexts(tmp_path)
