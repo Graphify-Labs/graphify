@@ -1101,19 +1101,25 @@ def _shortest_unique_suffix(sf: str, all_sfs: "set[str]") -> str:
 def _file_label_reassignments(items: "list[tuple]") -> dict:
     """Given (key, label, source_file) triples, return {key: new_label} for file
     nodes whose basename collides with another's — the shortest unique
-    directory-qualified suffix (#2032). Keys of non-colliding/basename-unique file
-    nodes are omitted (their label stays bare)."""
+    directory-qualified suffix (#2032). A file node whose basename no longer
+    collides gets its bare basename back: a node carried over from an earlier
+    graph can still hold the qualified label from when it did, e.g. after its
+    same-named sibling was deleted. Other keys are omitted."""
     from collections import Counter, defaultdict
     groups: dict[str, list[tuple]] = defaultdict(list)
     for key, label, sf in items:
         if sf and label and _is_file_node_label(str(label), str(sf)):
             basename = str(sf).replace("\\", "/").rsplit("/", 1)[-1]
-            groups[basename].append((key, str(sf)))
+            groups[basename].append((key, str(sf), str(label)))
     out: dict = {}
-    for members in groups.values():
-        distinct = {sf for _, sf in members}
+    for basename, members in groups.items():
+        distinct = {sf for _, sf, _ in members}
         if len(distinct) < 2:
-            continue  # no collision — leave the bare basename label
+            # No collision: the bare basename, also for a stale qualified label.
+            for key, _, label in members:
+                if label != basename:
+                    out[key] = basename
+            continue
 
         # Batch-compute shortest unique suffixes in O(M * D) linear time
         # instead of O(M^2 * D) all-pairs comparisons (#2032).
@@ -1136,7 +1142,7 @@ def _file_label_reassignments(items: "list[tuple]") -> dict:
                     break
             label_by_sf[sf] = resolved if resolved is not None else "/".join(parts)
 
-        for key, sf in members:
+        for key, sf, _ in members:
             out[key] = label_by_sf[sf]
     return out
 
