@@ -4256,6 +4256,47 @@ def _stamp_cpp_condition_provenance(nodes: list[dict], edges: list[dict]) -> Non
                     stamp(entry, "file", "line")
 
 
+# A Qt QML registration macro standing on its own line. Named explicitly: a
+# project's own QML_* functions are ordinary calls and must survive.
+_CPP_QML_MACRO_RE = re.compile(
+    rb'^[ \t]*QML_(?:'
+    rb'ADDED_IN_MINOR_VERSION|ANONYMOUS|ATTACHED|'
+    rb'CONSTRUCTIBLE_VALUE|CUSTOMPARSER|ELEMENT|EXTENDED|'
+    rb'EXTENDED_NAMESPACE|FOREIGN|FOREIGN_NAMESPACE|'
+    rb'IMPLEMENTS_INTERFACES|INTERFACE|NAMED_ELEMENT|'
+    rb'NAMESPACE_EXTENDED|REMOVED_IN_MINOR_VERSION|'
+    rb'SEQUENTIAL_CONTAINER|SINGLETON|STRUCTURED_VALUE|UNAVAILABLE|'
+    rb'UNCREATABLE|VALUE_TYPE'
+    rb')\b'
+    rb'(?:[ \t]*\((?:[^()"\n]|"(?:\\.|[^"\\\n])*")*\))?'
+    rb'[ \t]*;?(?=[ \t]*(?://|/\*|\r?$))',
+    re.MULTILINE,
+)
+
+
+def _normalize_cpp_qml_macros(source: bytes) -> bytes:
+    """Blank Qt's ``QML_*`` registration macros, preserving byte offsets.
+
+    They expand to declarations but carry no ``;``, so tree-sitter-cpp can lose
+    the whole enclosing class. Only a macro alone on its line (optionally
+    followed by a comment) is matched; arguments that span lines or nest
+    parentheses are unsupported.
+    """
+    if not _CPP_QML_MACRO_RE.search(source):
+        return source
+
+    excluded_spans = _cpp_comment_and_literal_spans(source)
+    excluded_starts = [start for start, _ in excluded_spans]
+
+    def repl(m: re.Match[bytes]) -> bytes:
+        index = bisect_right(excluded_starts, m.start()) - 1
+        if index >= 0 and m.start() < excluded_spans[index][1]:
+            return m.group(0)
+        return b" " * len(m.group(0))
+
+    return _CPP_QML_MACRO_RE.sub(repl, source)
+
+
 def extract_cpp(path: Path) -> dict:
     """Extract functions, classes, and includes from a .cpp/.cc/.cxx/.hpp file.
 
@@ -4276,6 +4317,7 @@ def extract_cpp(path: Path) -> dict:
         return _augment_cpp_string_tests(path, _extract_generic(path, _CPP_CONFIG))
     source_override = _normalize_cpp_cli(source) or source
     source_override = _normalize_cpp_export_macros(source_override)
+    source_override = _normalize_cpp_qml_macros(source_override)
     source_override = _normalize_cpp_directive_comments(source_override)
     result = _extract_generic(
         path, _CPP_CONFIG, source_override=source_override
