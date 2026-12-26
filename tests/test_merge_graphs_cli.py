@@ -12,6 +12,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
+
 PYTHON = sys.executable
 
 
@@ -451,3 +453,26 @@ def test_merge_graphs_reports_nothing_when_no_external_collision(tmp_path):
     assert r.returncode == 0, r.stderr
     assert "unified" not in r.stdout
     assert "Merged 2 graphs -> 4 nodes" in r.stdout
+
+
+@pytest.mark.parametrize(
+    ("cmd", "prefix", "flag", "noun"),
+    [
+        ("add", ["graphify", "add", "https://example.com"], "--author", "value"),
+        ("add", ["graphify", "add", "https://example.com"], "--contributor", "value"),
+        ("add", ["graphify", "add", "https://example.com"], "--dir", "path"),
+        ("merge-graphs", ["graphify", "merge-graphs", "a.json", "b.json"], "--out", "path"),
+        ("merge-graphs", ["graphify", "merge-graphs", "a.json", "b.json"], "--previous", "path"),
+        ("clone", ["graphify", "clone", "https://github.com/org/repo"], "--branch", "value"),
+        ("clone", ["graphify", "clone", "https://github.com/org/repo"], "--out", "path"),
+    ],
+)
+def test_add_merge_clone_reject_missing_flag_values(monkeypatch, capsys, cmd, prefix, flag, noun):
+    from graphify.cli import dispatch_command
+
+    for extra in ([flag], [flag, ""], [f"{flag}="]):
+        monkeypatch.setattr(sys, "argv", [*prefix, *extra])
+        with pytest.raises(SystemExit) as exc:
+            dispatch_command(cmd)
+        assert exc.value.code == 1
+        assert f"error: {flag} requires a {noun}" in capsys.readouterr().err
