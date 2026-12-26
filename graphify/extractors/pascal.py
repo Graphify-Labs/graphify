@@ -9,7 +9,8 @@ from typing import Any, Callable
 
 
 _PAS_TOKEN_RE = re.compile(
-    r"'(?:''|[^'])*'"
+    r"'''[^\S\n]*\n.*?\n[^\S\n]*'''"  # Delphi 12 multiline string
+    r"|'(?:''|[^'\n])*'"
     r"|\{[^}]*\}"
     r"|\(\*.*?\*\)"
     r"|//[^\n]*",
@@ -29,20 +30,49 @@ _PAS_USES_RE = re.compile(
 _PAS_TYPE_HEADER_RE = re.compile(
     r"\b(?P<name>[A-Za-z_]\w*)(?:\s*<[^>]+>)?\s*=\s*(?:packed\s+)?"
     r"(?P<kind>class|interface|record)\b"
+    r"(?:\s+(?:abstract|sealed)\b)?"
     r"(?:\s*\(\s*(?P<bases>[^)]*)\s*\))?",
     re.IGNORECASE,
+)
+
+_PAS_NO_TYPE_BODY_RE = re.compile(
+    r"\s*(?P<class_of>of\s+[A-Za-z_][\w.]*(?:\s*<[^>]+>)?\s*)?;", re.IGNORECASE,
 )
 
 _PAS_END_SEMI_RE = re.compile(r"\bend\s*;", re.IGNORECASE)
 
 _PAS_METHOD_DECL_RE = re.compile(
     r"\b(?:procedure|function|constructor|destructor|operator)\s+"
-    r"(?P<name>[A-Za-z_]\w*)"
+    r"(?P<method>[A-Za-z_]\w*)"
     r"(?:\s*\([^)]*\))?"
     r"(?:\s*:\s*[\w<>,\s.]+)?"
     r"\s*;",
     re.IGNORECASE,
 )
+
+_PAS_TYPE_BODY_RE = re.compile(
+    _PAS_TYPE_HEADER_RE.pattern
+    + r"|(?<!&)\brecord\b|[:=]\s*(?:packed\s+)?object\b|(?P<end>(?<!&)\bend\b)|"
+    + _PAS_METHOD_DECL_RE.pattern, re.IGNORECASE,
+)
+
+def _pascal_type_body(text: str, start: int) -> tuple[int, list[re.Match[str]]]:
+    """Balance nested types, collecting method declarations at the outer depth."""
+    depth = 1
+    methods = []
+    for token in _PAS_TYPE_BODY_RE.finditer(text, start):
+        if token["end"]:
+            depth -= 1
+            if depth == 0:
+                end = _PAS_END_SEMI_RE.match(text, token.start())
+                return (end.end(), methods) if end else (len(text), [])
+        elif token["method"]:
+            if depth == 1:
+                methods.append(token)
+        elif not _PAS_NO_TYPE_BODY_RE.match(text, token.end()):
+            depth += 1
+    return len(text), []
+
 
 _PAS_IMPL_HEADER_RE = re.compile(
     r"\b(?:procedure|function|constructor|destructor|operator)\s+"
@@ -75,12 +105,15 @@ _PAS_KEYWORDS = frozenset({
 })
 
 def _pascal_strip_comments(text: str) -> str:
-    """Strip Pascal comments ({}, (* *), //) while preserving newlines."""
+    """Blank Pascal comments ({}, (* *), //) and string contents.
+
+    Offsets and newlines are preserved. String quotes are kept so that
+    ``uses Foo in 'Foo.pas'`` still splits on ``in``.
+    """
     def _sub(m: re.Match) -> str:
         tok = m.group(0)
-        if tok.startswith("'"):
-            return tok
-        return "".join(c if c == "\n" else " " for c in tok)
+        blank = "".join(c if c == "\n" else " " for c in tok)
+        return f"'{blank[1:-1]}'" if tok.startswith("'") else blank
     return _PAS_TOKEN_RE.sub(_sub, text)
 
 def _pascal_split_sections(text: str) -> tuple[str, int, str, int]:
@@ -446,9 +479,12 @@ def _extract_pascal_regex(path: Path) -> dict:
                 tgt_nid = _pascal_resolve_unit(path, unit_name)
                 _add_edge(module_nid, tgt_nid, "imports", line, context="import")
 
-    # Type declarations (classes / interfaces) in interface section
-    search_text = iface_text if iface_text else stripped
-    search_off = iface_off if iface_text else 0
+    # Type declarations (classes / interfaces / records) across interface and
+    # implementation sections. Track type body spans inside impl_text so method
+    # declarations inside implementation-private types are not re-parsed below.
+    search_text = stripped
+    search_off = 0
+    impl_type_spans: list[tuple[int, int]] = []
     pos = 0
     while pos < len(search_text):
         hm = _PAS_TYPE_HEADER_RE.search(search_text, pos)
@@ -456,6 +492,10 @@ def _extract_pascal_regex(path: Path) -> dict:
             break
         type_name = hm.group("name")
         bases_raw = hm.group("bases") or ""
+        suffix = _PAS_NO_TYPE_BODY_RE.match(search_text, hm.end())
+        if suffix and suffix["class_of"]:
+            pos = suffix.end()
+            continue
         line = _lineno(stripped, search_off + hm.start())
         cls_nid = _make_id(stem, type_name)
         _add_node(cls_nid, type_name, line)
@@ -487,25 +527,30 @@ def _extract_pascal_regex(path: Path) -> dict:
                         _add_node(base_nid, base_name, line)
             _add_edge(cls_nid, base_nid, "inherits", line)
 
-        # Find class body (up to next end;)
-        end_m = _PAS_END_SEMI_RE.search(search_text, hm.end())
-        body_text = search_text[hm.end():end_m.start()] if end_m else ""
-        body_off = search_off + hm.end()
+        if suffix:  # One-line or forward declaration.
+            pos = suffix.end()
+            continue
+
+        span_end, methods = _pascal_type_body(search_text, hm.end())
+        if hm.start() >= impl_off:
+            impl_type_spans.append((hm.start() - impl_off, span_end - impl_off))
 
         # Forward method declarations inside the class body
-        for mm in _PAS_METHOD_DECL_RE.finditer(body_text):
-            mname = mm.group("name")
-            mline = _lineno(stripped, body_off + mm.start())
+        for mm in methods:
+            mname = mm["method"]
+            mline = _lineno(stripped, mm.start())
             method_nid = _make_id(cls_nid, mname)
             _add_node(method_nid, f"{mname}()", mline)
             _add_edge(cls_nid, method_nid, "method", mline)
 
-        pos = end_m.end() if end_m else len(search_text)
+        pos = span_end
 
     # Implementation headers (procedure/function/constructor/destructor)
     impl_records: list[tuple[str, int, str, str, str]] = []
     # (proc_nid, line, body_text, container, name_lower)
     for fm in _PAS_IMPL_HEADER_RE.finditer(impl_text):
+        if any(s <= fm.start() < e for s, e in impl_type_spans):
+            continue
         qualified = fm.group("qual")
         line = _lineno(stripped, impl_off + fm.start())
         if "." in qualified:
