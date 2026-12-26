@@ -459,7 +459,11 @@ def _cross_community_surprises(
     # Build node → community map
     node_community = _node_community_map(communities)
 
-    surprises = []
+    # Keep the first top_n distinct pairs at each confidence level.
+    # A later pair already has top_n distinct pairs ahead of it, even if
+    # some of those pairs also appear at a higher priority.
+    order = {"AMBIGUOUS": 0, "INFERRED": 1, "EXTRACTED": 2}
+    buckets: list[dict] = [{} for _ in range(len(order) + 1)]
     for u, v, data in G.edges(data=True):
         cid_u = node_community.get(u)
         cid_v = node_community.get(v)
@@ -471,8 +475,21 @@ def _cross_community_surprises(
         relation = data.get("relation", "")
         if relation in ("imports", "imports_from", "contains", "method"):
             continue
-        # This edge crosses community boundaries - interesting
         confidence = data.get("confidence", "EXTRACTED")
+        bucket = buckets[order.get(confidence, len(order))]
+        if len(bucket) < top_n:
+            pair = (cid_u, cid_v) if cid_u <= cid_v else (cid_v, cid_u)
+            bucket.setdefault(pair, (u, v, data))
+
+    # First occurrence wins, in confidence order and then edge order.
+    selected = {}
+    for bucket in buckets:
+        for pair, edge in bucket.items():
+            selected.setdefault(pair, edge)
+
+    surprises = []
+    for u, v, data in selected.values():
+        cid_u, cid_v = node_community[u], node_community[v]
         src_id = data.get("_src", u)
         if src_id not in G.nodes:
             src_id = u
@@ -486,26 +503,13 @@ def _cross_community_surprises(
                 G.nodes[src_id].get("source_file", ""),
                 G.nodes[tgt_id].get("source_file", ""),
             ],
-            "confidence": confidence,
-            "relation": relation,
+            "confidence": data.get("confidence", "EXTRACTED"),
+            "relation": data.get("relation", ""),
             "note": f"Bridges community {cid_u} → community {cid_v}",
-            "_pair": tuple(sorted([cid_u, cid_v])),
         })
-
-    # Sort: AMBIGUOUS first, then INFERRED, then EXTRACTED
-    order = {"AMBIGUOUS": 0, "INFERRED": 1, "EXTRACTED": 2}
-    surprises.sort(key=lambda x: order.get(x["confidence"], 3))
-
-    # Deduplicate by community pair - one representative edge per (A→B) boundary.
-    # Without this, a single high-betweenness god node dominates all results.
-    seen_pairs: set[tuple] = set()
-    deduped = []
-    for s in surprises:
-        pair = s.pop("_pair")
-        if pair not in seen_pairs:
-            seen_pairs.add(pair)
-            deduped.append(s)
-    return deduped[:top_n]
+        if len(surprises) == top_n:
+            break
+    return surprises
 
 
 # networkx 3.5 changed how sampled betweenness scores are rescaled.

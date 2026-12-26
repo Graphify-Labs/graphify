@@ -88,6 +88,33 @@ def test_surprising_connections_single_file_uses_community_bridges():
     assert len(surprises) > 0
 
 
+def test_community_bridges_only_format_winning_pairs(monkeypatch):
+    direction_reads = []
+
+    class EdgeData(dict):
+        def get(self, key, default=None):
+            if key == "_src":
+                direction_reads.append(self["relation"])
+            return super().get(key, default)
+
+    monkeypatch.setattr(nx.MultiDiGraph, "edge_attr_dict_factory", EdgeData)
+    graph = nx.MultiDiGraph()
+    graph.add_nodes_from("abcd", source_file="single.py")
+    graph.add_edge("a", "b", relation="early", confidence="INFERRED")
+    graph.add_edge("a", "b", relation="parallel", confidence="INFERRED")
+    graph.add_edge("a", "c", relation="second", confidence="INFERRED")
+    graph.add_edge("a", "d", relation="third", confidence="INFERRED")
+    graph.add_edge("b", "a", relation="late", confidence="AMBIGUOUS", _src="a", _tgt="b")
+    communities = {i: [node] for i, node in enumerate(graph)}
+
+    rows = surprising_connections(graph, communities, top_n=2)
+
+    assert [row["relation"] for row in rows] == ["late", "second"]
+    assert (rows[0]["source"], rows[0]["target"]) == ("a", "b")
+    assert rows[0]["note"] == "Bridges community 1 → community 0"
+    assert direction_reads == ["late", "second"]
+
+
 def test_surprising_connections_ambiguous_scores_higher_than_extracted():
     """AMBIGUOUS edge should score higher than an otherwise identical EXTRACTED edge."""
     G = nx.Graph()
