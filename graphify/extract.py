@@ -38,6 +38,12 @@ from .dfm_resolution import resolve_dfm_handlers
 from .pascal_resolution import resolve_pascal_inherited_calls
 from .pascal_singleton_resolution import resolve_pascal_singleton_calls
 from .cpp_resolution import CppTypeLookup
+from .sqlalchemy_models import (
+    KEY_SQLALCHEMY_FACTS,
+    collect_model_facts,
+    may_have_sqlalchemy_models,
+    resolve_sqlalchemy_models,
+)
 from .markdown_resolution import MARKDOWN_MENTION_SUFFIXES, resolve_markdown_mentions
 
 # --- migrated to graphify/extractors/ (see graphify/extractors/MIGRATION.md) ---
@@ -2219,6 +2225,31 @@ def _extract_python_rationale(path: Path, result: dict, parsed=None) -> None:
             _add_rationale(stripped, lineno, file_nid)
 
 
+def _stamp_sqlalchemy_models(path: Path, result: dict, parsed=None) -> None:
+    """Add one callee-less raw_call per mapped class with its table name and
+    references, for ``resolve_sqlalchemy_models``."""
+    try:
+        source, tree = parsed if parsed is not None else (_read_source_bytes(path, warn=False), None)
+        if not may_have_sqlalchemy_models(source):
+            return
+        if tree is None:
+            import tree_sitter_python as tspython
+            from tree_sitter import Language, Parser
+            tree = Parser(Language(tspython.language())).parse(source)
+    except Exception:
+        return
+    class_ids = {(n.get("label"), n.get("source_location")): n["id"] for n in result.get("nodes", [])}
+    for name, line, facts in collect_model_facts(tree.root_node):
+        nid = class_ids.get((name, f"L{line}"))
+        if nid is not None:
+            result.setdefault("raw_calls", []).append({
+                "caller_nid": nid,
+                "source_file": str(path),
+                "source_location": f"L{line}",
+                KEY_SQLALCHEMY_FACTS: facts,
+            })
+
+
 # ── TypeScript import type normalization (#3154) ──────────────────────────────
 # tree-sitter-typescript misparses `import(...)` types used inside explicit call-
 # expression type arguments (e.g. `f<typeof import("mod")>()` or
@@ -2501,6 +2532,7 @@ def extract_python(path: Path, *, root: Path | None = None) -> dict:
     parsed = take_python_parse(str(path))
     if "error" not in result:
         _extract_python_rationale(path, result, parsed)
+        _stamp_sqlalchemy_models(path, result, parsed)
     return result
 
 
@@ -12434,6 +12466,9 @@ register_language_resolver(
         frozenset({".pas", ".pp", ".dpr", ".dpk", ".inc"}),
         resolve_pascal_singleton_calls,
     )
+)
+register_language_resolver(
+    LanguageResolver("sqlalchemy_models", frozenset({".py"}), resolve_sqlalchemy_models)
 )
 # Delphi/Lazarus form-to-unit resolution: a form (.dfm/.lfm) and the unit that
 # implements it are extracted independently, so the form's class node and its
