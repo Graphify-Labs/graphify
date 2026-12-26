@@ -472,7 +472,7 @@ def _render_frontmatter(platform: Platform) -> str:
 # untranslated bash to the Windows variant. ``_POWERSHELL_BANNED_TOKENS`` is the
 # belt-and-braces post-check on the final body.
 
-_PY_INVOKE_POSIX = '$(cat graphify-out/.graphify_python) -c "'
+_PY_INVOKE_POSIX = '"$(cat graphify-out/.graphify_python)" -c "'
 _PY_INVOKE_PS_OPEN = "@'"
 _PY_INVOKE_PS_CLOSE = "'@ | & (Get-Content graphify-out\\.graphify_python) -"
 _MKDIR_POSIX = "mkdir -p graphify-out"
@@ -1262,6 +1262,56 @@ def _is_step1_root_marker_fix_line(line: str) -> bool:
     )
 
 
+_GRAPHIFY_PYTHON_QUOTE_FIX_OLD_LINES = frozenset({
+    '$(cat graphify-out/.graphify_python) -c "',
+    '**In every subsequent bash block, replace `python3` with `$(cat graphify-out/.graphify_python)` to use the correct interpreter.**',
+    '$(cat graphify-out/.graphify_python) -m graphify save-result --question "QUESTION" --answer "ANSWER" --type query --nodes NODE1 NODE2',
+    '$(cat graphify-out/.graphify_python) -m graphify save-result --question "Path from NODE_A to NODE_B" --answer "ANSWER" --type path_query --nodes NODE_A NODE_B',
+    '$(cat graphify-out/.graphify_python) -m graphify save-result --question "Explain NODE_NAME" --answer "ANSWER" --type explain --nodes NODE_NAME',
+})
+
+_GRAPHIFY_PYTHON_QUOTE_FIX_NEW_LINES = frozenset({
+    '"$(cat graphify-out/.graphify_python)" -c "',
+    '**In every subsequent bash block, replace `python3` with `"$(cat graphify-out/.graphify_python)"` to use the correct interpreter.**',
+    '"$(cat graphify-out/.graphify_python)" -m graphify save-result --question "QUESTION" --answer "ANSWER" --type query --nodes NODE1 NODE2',
+    '"$(cat graphify-out/.graphify_python)" -m graphify save-result --question "Path from NODE_A to NODE_B" --answer "ANSWER" --type path_query --nodes NODE_A NODE_B',
+    '"$(cat graphify-out/.graphify_python)" -m graphify save-result --question "Explain NODE_NAME" --answer "ANSWER" --type explain --nodes NODE_NAME',
+})
+
+
+def _is_graphify_python_quote_fix_removed_line(line: str) -> bool:
+    """Whether a removed line is the pre fix #2856 bare interpreter invocation.
+
+    Every monolith invoked the saved interpreter as a bare
+    ``$(cat graphify-out/.graphify_python)`` command word. Unquoted command
+    substitution is subject to word splitting, so an interpreter path containing
+    a space (a `uv tool`/pipx venv under a username with a space, or a Windows
+    install under ``C:\\Program Files\\...`` reached through Git Bash or WSL)
+    broke into multiple words and the invocation failed. Quoting it as
+    ``"$(cat graphify-out/.graphify_python)"`` keeps the path one shell word.
+
+    This predicate and _is_graphify_python_quote_fix_added_line are split by
+    direction on purpose: a line is sanctioned as removed only when it is this
+    OLD bare form, and sanctioned as added only when it is the NEW quoted form
+    checked by the other predicate. A single predicate covering both forms
+    would also sanction a future diff going the other way (a regression that
+    adds back a bare line and removes a quoted one), which would defeat the
+    guard this fix exists to add. Membership is checked after stripping, so
+    the update runbook fast path block's indented copy of this line matches
+    without needing separate substring handling.
+    """
+    return line.strip() in _GRAPHIFY_PYTHON_QUOTE_FIX_OLD_LINES
+
+
+def _is_graphify_python_quote_fix_added_line(line: str) -> bool:
+    """Whether an added line is the post fix #2856 quoted interpreter invocation.
+
+    See _is_graphify_python_quote_fix_removed_line for why the old and new
+    forms are checked by two direction scoped predicates instead of one.
+    """
+    return line.strip() in _GRAPHIFY_PYTHON_QUOTE_FIX_NEW_LINES
+
+
 def _is_watch_injection_fix_line(line: str) -> bool:
     """Whether a line is part of the --watch INPUT_PATH injection fix (#3844).
 
@@ -1274,7 +1324,7 @@ def _is_watch_injection_fix_line(line: str) -> bool:
     stripped = line.strip()
     return (
         stripped == "python3 -m graphify.watch INPUT_PATH --debounce 3"
-        or stripped == '$(cat graphify-out/.graphify_python) -m graphify.watch "$(cat graphify-out/.graphify_root)" --debounce 3'
+        or stripped == '"$(cat graphify-out/.graphify_python)" -m graphify.watch "$(cat graphify-out/.graphify_root)" --debounce 3'
         or stripped == "Replace INPUT_PATH with the folder to watch. Behavior depends on what changed:"
         or stripped == "This watches the same folder graphify extracted, read from the trusted `graphify-out/.graphify_root` that Step 1 resolved - there is no path to substitute, so a scan root containing shell metacharacters can never be re-interpreted here. Behavior depends on what changed:"
     )
@@ -1397,7 +1447,7 @@ def _is_code_only_fast_path_fix_line(line: str) -> bool:
             'import json',
             'from pathlib import Path',
             '"',
-            '$(cat graphify-out/.graphify_python) -c "',
+            '"$(cat graphify-out/.graphify_python)" -c "',
             "if [ ! -f .graphify_extract.json ]; then",
             "if [ ! -f graphify-out/.graphify_extract.json ]; then",
         )
@@ -1577,10 +1627,36 @@ _SANCTIONED_MONOLITH_DIFFS = (
     _is_get_section_tool_line,
 )
 
+# Predicates that must sanction only one direction of the multiset diff: a
+# line sanctioned as removed here must not also be sanctioned as added, and
+# vice versa, otherwise a regression that reintroduces the old, wrong form
+# would slip past the round trip guard unnoticed. Most change classes above
+# do not need this split because their old and new text never collide across
+# directions; add a predicate here only when that assumption would otherwise
+# be violated (see _is_graphify_python_quote_fix_removed_line for why #2856
+# needed it).
+_SANCTIONED_MONOLITH_REMOVED_ONLY_DIFFS = (
+    _is_graphify_python_quote_fix_removed_line,
+)
+_SANCTIONED_MONOLITH_ADDED_ONLY_DIFFS = (
+    _is_graphify_python_quote_fix_added_line,
+)
 
-def _is_sanctioned_monolith_diff(line: str) -> bool:
-    """Whether a single added/removed monolith line is an allowed change."""
-    return not line.strip() or any(pred(line) for pred in _SANCTIONED_MONOLITH_DIFFS)
+
+def _is_sanctioned_monolith_diff(line: str, *, added: bool) -> bool:
+    """Whether a single added/removed monolith line is an allowed change.
+
+    ``added`` says which side of the multiset diff ``line`` came from, so a
+    direction scoped predicate (see ``_SANCTIONED_MONOLITH_ADDED_ONLY_DIFFS``/
+    ``_SANCTIONED_MONOLITH_REMOVED_ONLY_DIFFS``) only sanctions it on its own
+    side.
+    """
+    if not line.strip() or any(pred(line) for pred in _SANCTIONED_MONOLITH_DIFFS):
+        return True
+    direction_preds = (
+        _SANCTIONED_MONOLITH_ADDED_ONLY_DIFFS if added else _SANCTIONED_MONOLITH_REMOVED_ONLY_DIFFS
+    )
+    return any(pred(line) for pred in direction_preds)
 
 
 def monolith_roundtrip(platform: Platform) -> list[str]:
@@ -1617,8 +1693,14 @@ def monolith_roundtrip(platform: Platform) -> list[str]:
     removed = Counter(original_lines) - Counter(rendered_lines)
 
     problems: list[str] = []
-    for line in list(added.elements()) + list(removed.elements()):
-        if _is_sanctioned_monolith_diff(line):
+    for line in added.elements():
+        if _is_sanctioned_monolith_diff(line, added=True):
+            continue
+        problems.append(
+            f"[{platform.key}] unsanctioned monolith change vs pristine v8: {line!r}"
+        )
+    for line in removed.elements():
+        if _is_sanctioned_monolith_diff(line, added=False):
             continue
         problems.append(
             f"[{platform.key}] unsanctioned monolith change vs pristine v8: {line!r}"
