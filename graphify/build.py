@@ -306,16 +306,31 @@ def edge_evidence(d: dict) -> list[dict]:
     return [d, *(a for a in also if isinstance(a, dict))] if isinstance(also, list) else [d]
 
 
+def _parse_line_loc(loc: object) -> int | None:
+    if isinstance(loc, str) and len(loc) > 1 and loc[0] == "L":
+        digits = loc[1:]
+        if digits.isascii() and digits.isdigit():
+            return int(digits)
+    return None
+
+
 def edge_lines(d: dict) -> list[int]:
     """Every line of an edge's own file where it was seen, ascending: ``source_location`` plus ``also_seen``."""
+    also = d.get("also_seen")
+    if not isinstance(also, list):
+        line = _parse_line_loc(d.get("source_location"))
+        return [line] if line is not None else []
     own = d.get("source_file")
     lines: set[int] = set()
-    for ev in edge_evidence(d):
-        if ev is not d and ev.get("source_file") not in (None, "", own):
+    first = _parse_line_loc(d.get("source_location"))
+    if first is not None:
+        lines.add(first)
+    for ev in also:
+        if not isinstance(ev, dict) or ev.get("source_file") not in (None, "", own):
             continue
-        m = re.fullmatch(r"L(\d+)", str(ev.get("source_location") or ""))
-        if m:
-            lines.add(int(m.group(1)))
+        line = _parse_line_loc(ev.get("source_location"))
+        if line is not None:
+            lines.add(line)
     return sorted(lines)
 
 
