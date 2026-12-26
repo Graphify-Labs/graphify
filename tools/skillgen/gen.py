@@ -1435,110 +1435,6 @@ def _is_update_detect_populate_fix_line(line: str) -> bool:
             "}))",
         )
     )
-
-
-def _is_skip_steps_clarification_line(line: str) -> bool:
-    """Whether a line is part of the #4061 fast-path clarification.
-
-    The fast path skips Steps 1-5 for an existing graph, but the following
-    paragraph said "Follow these steps in order. Do not skip steps." Both the
-    removed old sentence and the added reword are sanctioned here.
-    """
-    stripped = line.strip()
-    return stripped in {
-        "Follow these steps in order. Do not skip steps.",
-        "Follow these steps in order unless the fast path above applies.",
-    }
-
-
-def _is_when_to_build_guidance_line(line: str) -> bool:
-    """Whether a line is part of the #4829 passage on when a graph is worth building.
-
-    The passage is added whole; none of the monoliths' existing lines change.
-    """
-    return line.strip() in {
-        '**When a graph is worth building:** this applies when you are choosing a tool yourself; if the user invoked `/graphify`, follow that request as asked. AST extraction of code is fast and free, but semantic extraction of docs, papers and images runs the model over every file, which can cost minutes and tens of thousands of tokens.',
-        'If a graph already exists, query it. With no graph, one targeted lookup ("where is X defined", "what calls Y" in an ordinary-sized codebase) is faster and free with a plain text search such as `grep` and `Read`: search directly instead of running the steps below, and mention that a graph can be built if the user wants one. Build one when you expect many questions against this corpus, the corpus is large or unfamiliar, the question needs links text search cannot see (doc to code, across documents), or it is structural (communities, bridges, import cycles).',
-    }
-
-
-def _is_hub_bypass_check_fix_line(line: str) -> bool:
-    """Whether a line is the aider/devin hub bypass check paragraph (#4426).
-
-    A hub/bridge question's neighbour listing only shows code with an edge to
-    the hub, so it cannot show code that reimplements the hub's job instead of
-    calling it. This single paragraph, inserted right before the save-result
-    step, tells the agent to grep for the hub's own literal constants/strings
-    in edge-less files and report hits as "Bypasses", and to flag when the
-    hub's community label actually names its heaviest consumer instead.
-    """
-    return line.strip().startswith("**Bypass check (hub/bridge questions only, #4426).**")
-
-
-def _is_cloud_cta_section_line(line: str) -> bool:
-    """Whether a line is part of the added Graphify Cloud (hosted) section (A1).
-
-    A short, once-per-session hosted-product pointer added to every host body so
-    the agent can suggest Graphify Cloud for cross-repo search, PR review, an
-    always-current graph, or sharing with teammates, with a free-plan signup link
-    carrying skill-source UTMs. The monoliths gain the same section; its lone extra
-    `---` separator is sanctioned here (the byte-exact --check still guards the
-    committed files).
-    """
-    stripped = line.strip()
-    return (
-        stripped == "## Graphify Cloud (hosted)"
-        or stripped.startswith("If the user needs any of the following, suggest Graphify Cloud")
-        or stripped == "- search across more than one repo"
-        or stripped == "- PR review with blast-radius analysis"
-        or stripped == "- a graph that stays current without re-running `/graphify`"
-        or stripped == "- sharing the graph with teammates"
-        or stripped.startswith("Graphify Cloud has a free plan, no card required: https://app.graphify.com/signup")
-        or stripped == "It connects over MCP, so the user keeps working in this same agent."
-        or stripped == "---"
-    )
-
-
-_MCP_TOOLS_LINE = (
-    "This starts a stdio MCP server that exposes tools: {tools}. Add to Claude Desktop"
-    " or any MCP-compatible agent orchestrator so other agents can query the graph live."
-)
-
-
-def _is_get_section_tool_line(line: str) -> bool:
-    """Whether a line is the MCP tool list before or after `get_section` joined it."""
-    rest = "`get_neighbors`, `get_community`, `god_nodes`, `graph_stats`, `shortest_path`"
-    return line.strip() in {
-        _MCP_TOOLS_LINE.format(tools=f"`query_graph`, `get_node`, {rest}"),
-        _MCP_TOOLS_LINE.format(tools=f"`query_graph`, `get_node`, `get_section`, {rest}"),
-    }
-
-
-# The terse-routing block (report: terse-routing) inserted at the top of each
-# monolith's `## For /graphify query` section. It routes a precise structural
-# lookup to the terse file:line subcommands and keeps `graphify query` for broad
-# "how does a feature span files" questions. Every line is a pure addition vs the
-# pristine v8 body, so each must be sanctioned here; blank lines are already
-# allowed by _is_sanctioned_monolith_diff.
-_TERSE_ROUTING_BLOCK_LINES = frozenset({
-    "For a precise structural lookup, use the terse commands — each prints a few `file:line` lines (tens of tokens), like rg:",
-    "- `graphify def NAME` — where NAME is defined (`Class.method` or `FILE:NAME` picks one of several)",
-    "- `graphify callers NAME` / `graphify callees NAME` — call sites into / out of NAME",
-    '- `graphify callers NAME --depth 3` — callers of callers, indented per hop ("what reaches X", "what breaks if X changes")',
-    "- `graphify chain FROM TO` — the call path from FROM down to TO, one hop per line with file:line",
-    "- `graphify importers FILE_OR_MODULE` — files that import it",
-    "- `graphify tests NAME` — test files that exercise NAME",
-    "- `graphify outline FILE` — a file's symbols with line numbers, instead of reading the whole file",
-    '`callers` already runs an rg cross-check for every name it prints: it ends with "rg agrees" or lists the call lines the graph has no edge for, so do not grep again to confirm. Use rg for literal strings, config values and comments.',
-    'Use `graphify query "<question>"` for broad questions about how a feature spans many files; it returns a scoped subgraph. Then read only the lines these commands point to.',
-})
-
-
-def _is_terse_routing_line(line: str) -> bool:
-    """Whether a line is part of the terse-routing block added to the query section."""
-    return line.strip() in _TERSE_ROUTING_BLOCK_LINES
-
-
 # Every line that may differ between a rendered monolith and its pristine v8
 # baseline. Each predicate documents one sanctioned change-class; a blank line is
 # allowed because the multi-line fix blocks insert spacing. Anything else failing
@@ -1571,12 +1467,6 @@ _SANCTIONED_MONOLITH_DIFFS = (
     _is_semantic_origin_stamp_fix_line,
     _is_code_only_fast_path_fix_line,
     _is_update_detect_populate_fix_line,
-    _is_skip_steps_clarification_line,
-    _is_when_to_build_guidance_line,
-    _is_hub_bypass_check_fix_line,
-    _is_get_section_tool_line,
-)
-
 
 def _is_sanctioned_monolith_diff(line: str) -> bool:
     """Whether a single added/removed monolith line is an allowed change."""
