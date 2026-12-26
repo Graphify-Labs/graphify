@@ -241,3 +241,24 @@ def test_query_graph_rejects_missing_or_non_string_question(mcp):
         assert "error: question must be a string" in _call(
             client, headers, "query_graph", args, req_id
         )
+
+
+def test_query_graph_validates_context_filter(mcp):
+    client, headers = mcp
+    for req_id, bad in enumerate([123, True, ["call", 42], [""]], 20):
+        assert "error: context_filter must be a list of non-empty strings" in _call(
+            client, headers, "query_graph", {"question": "helper", "context_filter": bad}, req_id
+        )
+    # String context_filter is normalized to [str] rather than split into characters.
+    out = _call(client, headers, "query_graph", {"question": "helper", "context_filter": "call"}, 30)
+    assert "error:" not in out
+
+
+def test_get_neighbors_rejects_non_string_relation_filter(mcp):
+    client, headers = mcp
+    for req_id, bad in enumerate([123, True, ["calls"]], 40):
+        assert "error: relation_filter must be a string" in _call(
+            client, headers, "get_neighbors", {"label": "helper()", "relation_filter": bad}, req_id
+        )
+    ok = _call(client, headers, "get_neighbors", {"label": "helper()", "relation_filter": "calls"}, 50)
+    assert "Neighbors of" in ok
