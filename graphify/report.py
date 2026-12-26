@@ -136,7 +136,7 @@ def _learning_section(lines: list, learning: dict | None, top_n: int = 10) -> No
     if dead_ends:
         lines += ["", "**Known dead ends** — questions that led nowhere; don't re-derive."]
         for d in dead_ends:
-            nodes = ", ".join(f"`{n}`" for n in d.get("nodes", []))
+            nodes = ", ".join(f"`{n}`" for n in (d.get("nodes") or []))
             lines.append(f"- \"{d.get('question', '')}\""
                          + (f" -> {nodes}" if nodes else ""))
 
