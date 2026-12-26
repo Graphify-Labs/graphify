@@ -197,7 +197,7 @@ network.on('afterDrawing', function(ctx) {{
 _LEGEND_ORDER_JS = r"""
 function normalizeSourcePath(path) {
   // U+005C is one Windows path separator in the emitted JavaScript.
-  return (path || '(no source)').replaceAll('\u005c', '/');
+  return (path || '(no source)').replaceAll('\\', '/');
 }
 
 // Open only the selected branch. All names come from the graph, including
