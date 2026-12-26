@@ -22,6 +22,9 @@ def _make_mock_psycopg(tables, views, routines, fks,
     ``fks`` rows must be 7-tuples:
         (constraint_name, t_schema, t_name, [cols], r_schema, r_name, [r_cols])
     ``connect_raises``, if set, is an exception *instance* raised by connect().
+
+    The connected role owns nothing, so information_schema returns NULL for
+    every view and routine body, as PostgreSQL does.
     """
 
     executed_queries: list[str] = []
@@ -42,8 +45,12 @@ def _make_mock_psycopg(tables, views, routines, fks,
             if "information_schema.tables" in q:
                 return tables
             elif "information_schema.views" in q:
-                return views
+                if "pg_get_viewdef" in q:
+                    return views
+                return [(schema, name, None) for schema, name, _ in views]
             elif "information_schema.routines" in q:
+                return [(*row[:3], None, row[4]) for row in routines]
+            elif "pg_catalog.pg_proc" in q:
                 return routines
             elif "pg_constraint" in q:
                 return fks
@@ -287,22 +294,16 @@ def test_pg_introspect_fk_edges_survive_unparseable_function_stubs():
     """#1854: FK edges must survive routines whose reconstructed DDL the SQL
     grammar cannot parse.
 
-    A C-language routine's "body" from information_schema.routines is just the
-    C symbol name, so its reconstructed stub —
-        CREATE FUNCTION "public"."levenshtein"() RETURNS void
-            AS $gfx$ levenshtein $gfx$ LANGUAGE c;
-    — is unparseable, and tree-sitter's error recovery consumes the statements
-    that follow it. With FK ALTER TABLEs emitted after the function DDL, every
-    'references' edge was silently lost on any DB with a common extension
-    installed (uuid-ossp, pgcrypto, pg_trgm, fuzzystrmatch, …). FKs must be
-    emitted before the routine DDL so an unparseable stub can only damage
-    what follows it."""
+    tree-sitter's error recovery consumes the statements that follow an
+    unparseable body. With FK ALTER TABLEs emitted after the function DDL, every
+    'references' edge was silently lost. FKs must be emitted before the routine
+    DDL so an unparseable body can only damage what follows it."""
     n = 6
     mock_tables = [("public", f"t{i}", "BASE TABLE") for i in range(n + 1)]
     mock_views = []
-    # One C-language extension routine (unparseable stub) + one plpgsql routine
+    # One routine with an unparseable body + one plpgsql routine
     mock_routines = [
-        ("public", "levenshtein", "FUNCTION", "levenshtein", "C"),
+        ("public", "broken", "FUNCTION", "SELECT 'unterminated", "SQL"),
         ("public", "trigfunc", "FUNCTION", "BEGIN SELECT 1; END;", "PLPGSQL"),
     ]
     mock_fks = [
@@ -448,3 +449,70 @@ def test_pg_introspect_uri_forward_slashes():
         assert "\\" not in node["source_file"]
         assert "postgresql:/some-host/some-db" in node["source_file"]
 
+
+def _edge_pairs(res, relation):
+    labels = {node["id"]: node["label"] for node in res["nodes"]}
+    return {
+        (labels[e["source"]], labels[e["target"]])
+        for e in res["edges"]
+        if e["relation"] == relation
+    }
+
+
+def test_pg_introspect_reads_bodies_the_role_does_not_own():
+    """#6286: information_schema returns a NULL view_definition and
+    routine_definition unless the role owns the object, so a read-only role
+    got a stub for every view and function and lost their edges."""
+    mock_tables = [
+        ("public", "orders", "BASE TABLE"),
+        ("public", "audit", "BASE TABLE"),
+    ]
+    mock_views = [("public", "order_ids", "SELECT id FROM public.orders")]
+    mock_routines = [
+        ("public", "count_orders", "FUNCTION", "SELECT count(*) FROM public.orders", "sql"),
+        ("public", "log_it", "PROCEDURE", "BEGIN INSERT INTO public.audit SELECT 1; END;", "plpgsql"),
+    ]
+
+    mock_psycopg = _make_mock_psycopg(mock_tables, mock_views, mock_routines, [])
+
+    with patch.dict("sys.modules", {"psycopg": mock_psycopg}):
+        res = introspect_postgres("postgresql://readonly:secret@myhost/mydb")
+
+    assert _edge_pairs(res, "reads_from") == {
+        (_q("public", "order_ids"), _q("public", "orders")),
+        (f'{_q("public", "count_orders")}()', _q("public", "orders")),
+    }
+    assert _edge_pairs(res, "writes_to") == {
+        (f'{_q("public", "log_it")}()', _q("public", "audit")),
+    }
+
+
+@pytest.mark.parametrize(
+    ("language", "body"),
+    [
+        pytest.param("c", "pgp_pub_decrypt_bytea", id="c-link-symbol"),
+        pytest.param(
+            "plperl",
+            "my ($x) = @_; my $rv = spi_exec_query('SELECT 1'); return $rv->{rows}[0]->{id};",
+            id="plperl",
+        ),
+    ],
+)
+def test_pg_introspect_non_sql_routine_gets_no_edges_from_later_routines(language, body):
+    """A body in another language is not SQL. Parsing it as SQL made error
+    recovery credit the routine with the tables read by the routines after it."""
+    mock_tables = [("public", "orders", "BASE TABLE")]
+    mock_routines = [
+        ("extensions", "ext_fn", "FUNCTION", body, language),
+        ("public", "count_orders", "FUNCTION", "SELECT count(*) FROM public.orders", "sql"),
+    ]
+
+    mock_psycopg = _make_mock_psycopg(mock_tables, [], mock_routines, [])
+
+    with patch.dict("sys.modules", {"psycopg": mock_psycopg}):
+        res = introspect_postgres("postgresql://readonly:secret@myhost/mydb")
+
+    assert f'{_q("extensions", "ext_fn")}()' in {n["label"] for n in res["nodes"]}
+    assert _edge_pairs(res, "reads_from") == {
+        (f'{_q("public", "count_orders")}()', _q("public", "orders")),
+    }
