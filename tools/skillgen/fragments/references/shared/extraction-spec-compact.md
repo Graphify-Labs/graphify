@@ -17,7 +17,8 @@ tail is lost and the file is never retried (#2225). Report what you read in a to
 "coverage" object mapping each FILE_LIST path to its line count, e.g.
 {"coverage": {"docs/plan.md": 452}} - a short count is caught and retried. Give EVERY path an
 entry: 0 for a file you never opened, with NOTHING emitted for it (never derive nodes from a file
-name), and pages read for a PDF. A missing or 0 entry is treated as unread and retried.
+name), pages read for a PDF, and 1 for an image once you have viewed it. A missing or 0 entry is
+treated as unread and retried.
 
 Rules:
 - EXTRACTED: relationship explicit in source (import, call, citation)

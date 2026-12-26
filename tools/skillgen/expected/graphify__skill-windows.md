@@ -366,6 +366,7 @@ A subagent that only read the first Read call's worth of a long file still write
 import json, glob
 from pathlib import Path
 from graphify.cache import drop_unreported_chunk_sources
+from graphify.detect import IMAGE_EXTENSIONS, PAPER_EXTENSIONS
 
 INPUT_PATH = Path('graphify-out/.graphify_root').read_text(encoding="utf-8-sig").strip()
 covered = {}
@@ -380,6 +381,11 @@ for src, n in sorted(covered.items()):
     if not p.is_absolute():
         p = Path(INPUT_PATH) / src
     if not p.is_file():
+        continue
+    # Images have no line count and a PDF's coverage counts pages, so comparing
+    # either with newline bytes marks a complete read as partial on every run.
+    # Coverage 0 or missing is still caught as unread by drop_unreported_chunk_sources.
+    if p.suffix.lower() in IMAGE_EXTENSIONS | PAPER_EXTENSIONS:
         continue
     total = sum(1 for _ in p.open(encoding='utf-8', errors='replace'))
     if total and n < total:

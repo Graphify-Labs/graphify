@@ -1319,6 +1319,58 @@ def test_coverage_check_flags_a_partly_read_file_and_clears_a_complete_one(
     assert (out / ".graphify_partial.txt").read_text(encoding="utf-8") == ""
 
 
+def test_coverage_check_does_not_line_count_images_or_pdfs(tmp_path, capsys, monkeypatch):
+    """A fully viewed image or PDF is not marked partial; an unviewed image still is.
+
+    Step B3.5 compares reported coverage with line count for text files. Images
+    have no line count and a PDF's coverage is pages, so line-counting either
+    marked a complete read partial (and re-dispatched it on every --update).
+    """
+    import json as _json
+
+    monkeypatch.chdir(tmp_path)
+    core, _ = _platform_artifacts("claude")
+    body = _substituted(_step_body(core, "covered[src] = max("), tmp_path)
+    out = tmp_path / "graphify-out"
+
+    img = tmp_path / "a.png"
+    img.write_bytes(b"\x89PNG\r\n\x1a\n" + b"\n" * 900)
+    pdf = tmp_path / "paper.pdf"
+    pdf.write_text("%PDF-1.4\n" + "x\n" * 500, encoding="utf-8")
+    doc = tmp_path / "notes.md"
+    doc.write_text("line\n" * 10, encoding="utf-8")
+    (out / ".graphify_uncached.txt").write_text(
+        "\n".join(str(p) for p in (img, pdf, doc)), encoding="utf-8"
+    )
+
+    # a.png reports 1 (viewed), paper.pdf reports 2 pages read, notes.md 10/10 lines.
+    _write_chunk(out, {
+        "nodes": [], "edges": [], "hyperedges": [],
+        "coverage": {str(img): 1, str(pdf): 2, str(doc): 10},
+    })
+    exec(compile(body, "step-b35", "exec"), {"__name__": "__main__"})
+    printed = capsys.readouterr().out
+    assert "Coverage OK" in printed, printed
+    assert "partly read" not in printed and "no coverage" not in printed, printed
+    assert (out / ".graphify_partial.txt").read_text(encoding="utf-8") == ""
+
+    # An unviewed image (coverage 0) is still caught as unread, and its guessed node dropped.
+    _write_chunk(out, {
+        "nodes": [{"id": "a_pic", "label": "a.png", "file_type": "image",
+                   "source_file": str(img)}],
+        "edges": [], "hyperedges": [],
+        "coverage": {str(img): 0, str(pdf): 2, str(doc): 10},
+    })
+    exec(compile(body, "step-b35", "exec"), {"__name__": "__main__"})
+    printed = capsys.readouterr().out
+    assert "1 file(s) reported no coverage" in printed, printed
+    assert "partly read" not in printed, printed
+    flagged = (out / ".graphify_partial.txt").read_text(encoding="utf-8").splitlines()
+    assert flagged == [str(img)], flagged
+    chunk = _json.loads((out / ".graphify_chunk_01.json").read_text(encoding="utf-8"))
+    assert chunk["nodes"] == [], chunk["nodes"]
+
+
 def test_a_partly_read_file_is_cached_as_a_miss_so_the_next_update_retries_it(
     tmp_path, capsys, monkeypatch
 ):
@@ -1433,7 +1485,12 @@ def test_step4_skill_honors_force_flag_on_shrink(tmp_path, capsys, monkeypatch):
 # (graphify.cache.drop_unreported_chunk_sources).
 
 def _unreported_fixture(tmp_path: Path) -> dict:
-    """A chunk where read.md was read, never.md/zero.md were not, plus edge cases."""
+    """A chunk where read.md and pic.png were read, never.md/zero.md were not, plus edge cases.
+
+    The image carries a positive coverage count (1) because the extraction contract
+    asks for 1 once an image has been viewed; unread images are flagged by the same
+    missing/0 rule as any other file (#6289).
+    """
     import json as _json
 
     out = tmp_path / "graphify-out"
@@ -1488,7 +1545,7 @@ def _unreported_fixture(tmp_path: Path) -> dict:
             hyper("h_kept", ["read_a", "shared", "pic_p"], r),
             hyper("h_never", ["read_a", "shared", "pic_p"], n),     # attributed to an unread file
         ],
-        "coverage": {str(r): 10, str(z): 0},
+        "coverage": {str(r): 10, str(z): 0, str(p): 1},
         "input_tokens": 0, "output_tokens": 0,
     })
     # Part A's AST output: never.md also guessed the code id src_lib_util, so read.md's
@@ -1515,7 +1572,7 @@ def test_drop_unreported_chunk_sources_drops_by_source_file_and_returns_unread(t
     f = _unreported_fixture(tmp_path)
     unread, dropped = drop_unreported_chunk_sources(f["out"], tmp_path)
     assert unread == [str(f["never"]), str(f["zero"])], (
-        f"only unread files may be returned (not the image, the empty or the deleted file), got {unread}"
+        f"only unread files may be returned (not the viewed image, the empty or the deleted file), got {unread}"
     )
     assert dropped == 8, dropped  # 4 nodes, 2 edges, 2 hyperedges
 
@@ -1529,6 +1586,52 @@ def test_drop_unreported_chunk_sources_drops_by_source_file_and_returns_unread(t
 
     # Idempotent: a second call finds the same files and drops nothing more.
     assert drop_unreported_chunk_sources(f["out"], tmp_path) == (unread, 0)
+
+
+def test_drop_unreported_chunk_sources_flags_an_unviewed_image(tmp_path):
+    """An image with no coverage entry (or 0) is unread even though it has no line count."""
+    import json as _json
+
+    from graphify.cache import drop_unreported_chunk_sources
+
+    out = tmp_path / "graphify-out"
+    out.mkdir(parents=True, exist_ok=True)
+    doc = tmp_path / "notes.md"
+    doc.write_text("n\n" * 4, encoding="utf-8")
+    img = tmp_path / "diagram.png"
+    img.write_bytes(b"\x89PNG\r\n\x1a\n" + b"\n" * 20)
+
+    def chunk_payload(include_image_coverage: bool):
+        coverage = {str(doc): 4}
+        if include_image_coverage:
+            coverage[str(img)] = 1
+        return {
+            "nodes": [
+                {"id": "doc_a", "label": "doc_a", "file_type": "document",
+                 "source_file": str(doc)},
+                {"id": "img_guess", "label": "img_guess", "file_type": "image",
+                 "source_file": str(img)},
+            ],
+            "edges": [],
+            "hyperedges": [],
+            "coverage": coverage,
+        }
+
+    (out / ".graphify_uncached.txt").write_text(f"{doc}\n{img}", encoding="utf-8")
+    chunk = out / ".graphify_chunk_01.json"
+
+    chunk.write_text(_json.dumps(chunk_payload(False)), encoding="utf-8")
+    unread, dropped = drop_unreported_chunk_sources(out, tmp_path)
+    assert unread == [str(img)], f"an unviewed image must be treated as unread, got {unread}"
+    assert dropped == 1, dropped
+    kept = [n["id"] for n in _json.loads(chunk.read_text(encoding="utf-8"))["nodes"]]
+    assert kept == ["doc_a"], kept
+
+    # Once the subagent reports 1 for the viewed image, it is no longer unread.
+    chunk.write_text(_json.dumps(chunk_payload(True)), encoding="utf-8")
+    assert drop_unreported_chunk_sources(out, tmp_path) == ([], 0)
+    kept = [n["id"] for n in _json.loads(chunk.read_text(encoding="utf-8"))["nodes"]]
+    assert kept == ["doc_a", "img_guess"], kept
 
 
 def test_drop_unreported_chunk_sources_without_a_dispatch_list_is_a_no_op(tmp_path):
@@ -1640,6 +1743,9 @@ def test_extraction_specs_require_a_coverage_entry_for_every_file():
         assert "EVERY" in spec and "never opened" in spec, f"[{key}] no entry rule for unopened files"
         assert "never derive" in spec.lower(), f"[{key}] no rule against nodes from file names"
         assert "PDF" in spec, f"[{key}] no coverage unit for files read as pages"
+        assert "image" in spec.lower() and "viewed" in spec.lower(), (
+            f"[{key}] no coverage unit for images (1 once viewed, 0 when unread)"
+        )
     assert seen_variants == {"verbose", "compact", "compact-disk"}, (
         "this test must cover every spec variant, not just one"
     )
