@@ -13,7 +13,7 @@ from networkx.readwrite import json_graph
 
 import graphify.__main__ as mainmod
 from graphify.build import build_from_json
-from graphify.serve import _path_confidence_line, _shortest_path_text
+from graphify.serve import _MAX_SHORTEST_PATHS, _path_confidence_line, _shortest_path_text
 
 REPORT_SUMMARY = "Path confidence: INFERRED (weakest hop 2: dispatches_to, score 0.75)"
 
@@ -337,3 +337,47 @@ def test_local_code_node_with_a_ref_prefixed_id_is_not_a_hub():
     })
     out = _shortest_path_text(G, {"source": "A", "target": "B"})
     assert "ref_utils.py" in out and "Note:" not in out, out
+
+
+def _many_package_hubs_graph(with_real_route: bool):
+    """More equal-length package routes than `_MAX_SHORTEST_PATHS` enumerates.
+
+    `ctrl` and `roll` both import every package. The `ref_` ids sort before
+    "svc", so the one route through a real shared file falls past the cap.
+    """
+    names = [("ref_pkg_%03d" % i, "@scope/pkg-%03d" % i) for i in range(_MAX_SHORTEST_PATHS + 20)]
+    nodes = [
+        {"id": "ctrl", "label": "orders.controller.ts", "file_type": "code", "source_file": "src/orders.controller.ts"},
+        {"id": "roll", "label": "billing-renewal.service.ts", "file_type": "code",
+         "source_file": "src/billing-renewal.service.ts"},
+        *({"id": nid, "label": label, "file_type": "concept", "source_file": "package.json"} for nid, label in names),
+    ]
+    middle = [nid for nid, _ in names]
+    if with_real_route:
+        nodes.append({"id": "svc", "label": "orders.service.ts", "file_type": "code",
+                      "source_file": "src/orders.service.ts"})
+        middle.append("svc")
+    edges = [
+        {"source": end, "target": mid, "relation": "imports_from", "confidence": "EXTRACTED",
+         "source_file": f"src/{end}.ts", "source_location": f"L{i + 1}"}
+        for end in ("ctrl", "roll") for i, mid in enumerate(middle)
+    ]
+    return build_from_json({"nodes": nodes, "edges": edges, "hyperedges": []})
+
+
+def test_hub_free_route_past_the_enumeration_cap_is_still_found():
+    """The cap bounds how many tied routes are ranked. It must not hide the one
+    route that avoids a hub, nor let the note deny that it exists."""
+    G = _many_package_hubs_graph(with_real_route=True)
+    out = _shortest_path_text(G, {"source": "ctrl", "target": "roll", "undirected": True})
+    assert "orders.service.ts" in out, out
+    assert "@scope/pkg-" not in out and "Note:" not in out, out
+    assert "256+ equal-length routes" in out, out
+
+
+def test_hub_note_holds_when_the_enumeration_was_capped():
+    """Capped and every tied route uses a hub: the note is still shown."""
+    G = _many_package_hubs_graph(with_real_route=False)
+    out = _shortest_path_text(G, {"source": "ctrl", "target": "roll", "undirected": True})
+    assert out.startswith("Shortest path (2 hops):"), out
+    assert out.splitlines()[-1].startswith("Note: this path goes through @scope/pkg-"), out
