@@ -3962,24 +3962,12 @@ def dispatch_command(cmd: str) -> None:
         top_k_edges = 0
         project_label: "_Opt[str]" = None
         args = sys.argv[2:]
+        _tree_opts: dict[str, str] = {}
+        _value_flags = {"--graph", "--output", "--root", "--max-children", "--top-k-edges", "--label"}
         i_arg = 0
         while i_arg < len(args):
             a = args[i_arg]
-            if a == "--graph" and i_arg + 1 < len(args):
-                graph_path = Path(args[i_arg + 1]); i_arg += 2
-            elif a.startswith("--graph="):
-                graph_path = Path(a.split("=", 1)[1]); i_arg += 1
-            elif a == "--output" and i_arg + 1 < len(args):
-                output_path = Path(args[i_arg + 1]); i_arg += 2
-            elif a == "--root" and i_arg + 1 < len(args):
-                root = args[i_arg + 1]; i_arg += 2
-            elif a == "--max-children" and i_arg + 1 < len(args):
-                max_children = int(args[i_arg + 1]); i_arg += 2
-            elif a == "--top-k-edges" and i_arg + 1 < len(args):
-                top_k_edges = int(args[i_arg + 1]); i_arg += 2
-            elif a == "--label" and i_arg + 1 < len(args):
-                project_label = args[i_arg + 1]; i_arg += 2
-            elif a in ("-h", "--help"):
+            if a in ("-h", "--help"):
                 print("Usage: graphify tree [--graph PATH] [--output HTML]")
                 print("  --graph PATH         path to graph.json (default graphify-out/graph.json)")
                 print("  --output HTML        output path (default graphify-out/GRAPH_TREE.html)")
@@ -3988,8 +3976,44 @@ def dispatch_command(cmd: str) -> None:
                 print("  --top-k-edges N      pre-compute top-K outbound edges per symbol (default 12)")
                 print("  --label NAME         project label shown in the page header")
                 return
+            flag, sep, eq_val = a.partition("=")
+            if flag in _value_flags:
+                if sep:
+                    if not eq_val:
+                        print(f"error: {flag} requires a value", file=sys.stderr)
+                        sys.exit(1)
+                    _tree_opts[flag] = eq_val
+                    i_arg += 1
+                else:
+                    if i_arg + 1 >= len(args) or not args[i_arg + 1]:
+                        print(f"error: {flag} requires a value", file=sys.stderr)
+                        sys.exit(1)
+                    _tree_opts[flag] = args[i_arg + 1]
+                    i_arg += 2
             else:
                 i_arg += 1
+        if "--graph" in _tree_opts:
+            graph_path = Path(_tree_opts["--graph"])
+        if "--output" in _tree_opts:
+            output_path = Path(_tree_opts["--output"])
+        if "--root" in _tree_opts:
+            root = _tree_opts["--root"]
+        if "--label" in _tree_opts:
+            project_label = _tree_opts["--label"]
+        for int_flag in ("--max-children", "--top-k-edges"):
+            if int_flag in _tree_opts:
+                try:
+                    parsed = int(_tree_opts[int_flag])
+                except ValueError:
+                    print(f"error: {int_flag} must be an integer", file=sys.stderr)
+                    sys.exit(1)
+                if parsed < 0:
+                    print(f"error: {int_flag} must be nonnegative", file=sys.stderr)
+                    sys.exit(1)
+                if int_flag == "--max-children":
+                    max_children = parsed
+                else:
+                    top_k_edges = parsed
         if not graph_path.is_file():
             print(f"error: graph.json not found at {graph_path}", file=sys.stderr)
             sys.exit(1)
