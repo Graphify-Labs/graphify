@@ -1170,6 +1170,84 @@ def test_windows_skill_writes_marker_files_without_a_bom():
         "the BOM-less encoding object must be constructed in the windows render"
 
 
+def _extract_interp_guard_block(core: str) -> str:
+    idx = core.index("Interpreter guard for subcommands")
+    fence = core.index("```bash", idx)
+    end = core.index("```", fence + len("```bash"))
+    return core[fence + len("```bash\n"):end]
+
+
+def test_interpreter_guard_repairs_a_saved_path_that_cannot_import_graphify(tmp_path):
+    """#2183: a stale or wrong `.graphify_python` must be re-detected, not trusted.
+
+    The guard used to only check that the file existed, so a path left over
+    from a different machine, or written by a pipx shebang that strips a
+    graphify-less interpreter, was accepted forever: every subsequent
+    subcommand died with ModuleNotFoundError. The guard now also verifies the
+    saved interpreter can still import graphify, re-running the same
+    detection Step 1 uses when it cannot.
+    """
+    import os
+    import shutil
+    import subprocess
+
+    bash = shutil.which("bash")
+    if not bash:
+        pytest.skip("bash unavailable")
+
+    core, _ = _platform_artifacts("claude")
+    guard = _extract_interp_guard_block(core)
+
+    out = tmp_path / "graphify-out"
+    out.mkdir()
+    (out / ".graphify_python").write_text("/nonexistent/path/to/python\n")
+
+    fakebin = tmp_path / "fakebin"
+    fakebin.mkdir()
+    graphify_bin = fakebin / "graphify"
+    graphify_bin.write_text(f"#!{sys.executable}\n")
+    graphify_bin.chmod(0o755)
+
+    env = dict(os.environ, PATH=f"{fakebin}:/usr/bin:/bin", PYTHONPATH=str(REPO_ROOT))
+    result = subprocess.run([bash, "-c", guard], cwd=tmp_path, env=env,
+                            capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr
+    saved = (out / ".graphify_python").read_text().strip()
+    assert saved == sys.executable, (
+        f"guard kept the broken path instead of re-detecting it: {saved!r}\n{result.stderr}"
+    )
+
+
+def test_interpreter_guard_leaves_a_working_saved_path_alone(tmp_path):
+    """A `.graphify_python` that already imports graphify must not be touched."""
+    import os
+    import shutil
+    import subprocess
+
+    bash = shutil.which("bash")
+    if not bash:
+        pytest.skip("bash unavailable")
+
+    core, _ = _platform_artifacts("claude")
+    guard = _extract_interp_guard_block(core)
+
+    out = tmp_path / "graphify-out"
+    out.mkdir()
+    (out / ".graphify_python").write_text(sys.executable)
+
+    fakebin = tmp_path / "fakebin"
+    fakebin.mkdir()
+    graphify_bin = fakebin / "graphify"
+    graphify_bin.write_text("#!/nonexistent/broken/interpreter\n")
+    graphify_bin.chmod(0o755)
+
+    env = dict(os.environ, PATH=f"{fakebin}:/usr/bin:/bin", PYTHONPATH=str(REPO_ROOT))
+    result = subprocess.run([bash, "-c", guard], cwd=tmp_path, env=env,
+                            capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr
+    assert (out / ".graphify_python").read_text().strip() == sys.executable
+
+
 # --- #2225: a partly-read file must never be a permanent, silent loss ----------
 #
 # The skill path hands files to subagents, and the Read tool caps a single call at

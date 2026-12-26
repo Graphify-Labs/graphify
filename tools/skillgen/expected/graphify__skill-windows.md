@@ -805,18 +805,87 @@ The graph is the map. Your job after the pipeline is to be the guide.
 Before running any subcommand below (`--update`, `--cluster-only`, `query`, `path`, `explain`, `add`), check that `.graphify_python` exists. If it's missing (e.g. user deleted `graphify-out/`), re-resolve the interpreter first:
 
 ```powershell
-if (-not (Test-Path graphify-out\.graphify_python)) {
-    $GRAPHIFY_PYTHON = $null
-    $graphifyCmd = Get-Command graphify -ErrorAction SilentlyContinue
-    if ($graphifyCmd) {
-        # The interpreter that owns the graphify entry point sits next to it
-        # (<env>\Scripts\python.exe for uv tool, pipx, and venv installs).
-        $py = Join-Path (Split-Path $graphifyCmd.Source) "python.exe"
-        if (Test-Path $py) { $GRAPHIFY_PYTHON = $py }
+$GraphifyPythonFile = "graphify-out\.graphify_python"
+$NeedsDetect = $true
+if (Test-Path $GraphifyPythonFile) {
+    $SavedPython = Get-Content $GraphifyPythonFile -Raw
+    if ($SavedPython) {
+        & $SavedPython.Trim() -c "import graphify" 2>$null
+        if ($LASTEXITCODE -eq 0) { $NeedsDetect = $false }
     }
-    if (-not $GRAPHIFY_PYTHON) { $GRAPHIFY_PYTHON = "python" }
+}
+
+if ($NeedsDetect) {
+    $GRAPHIFY_PYTHON = $null
+
+    function Find-GraphifyPython([switch]$ForInstall) {
+        # 1. uv tool install — 'uv tool dir' is authoritative, respects UV_TOOL_DIR automatically
+        if (Get-Command uv -ErrorAction SilentlyContinue) {
+            $uvDir = (uv tool dir 2>$null).Trim()
+            if ($uvDir) {
+                $py = Join-Path $uvDir "graphifyy\Scripts\python.exe"
+                if (Test-Path $py) {
+                    & $py -c "import graphify" 2>$null
+                    if ($LASTEXITCODE -eq 0) { return $py }
+                }
+            }
+        }
+        # 2. pipx install — 'pipx environment' respects PIPX_HOME automatically
+        if (Get-Command pipx -ErrorAction SilentlyContinue) {
+            $venvs = (pipx environment --value PIPX_LOCAL_VENVS 2>$null).Trim()
+            if ($venvs) {
+                $py = Join-Path $venvs "graphifyy\Scripts\python.exe"
+                if (Test-Path $py) {
+                    & $py -c "import graphify" 2>$null
+                    if ($LASTEXITCODE -eq 0) { return $py }
+                }
+            }
+        }
+        # 3. Active environment, Python Install Manager shim, and registered runtimes
+        $pyCmd = Get-Command python -ErrorAction SilentlyContinue
+        $candidates = @(
+            if ($pyCmd) { $pyCmd.Source }
+            if ($env:LOCALAPPDATA) { Join-Path $env:LOCALAPPDATA "Python\bin\python.exe" }
+            if (Get-Command py -ErrorAction SilentlyContinue) {
+                foreach ($line in (py -0p 2>$null)) {
+                    if ($line -match '^\s*-\S+\s+(?:\*\s*)?(.+?)\s*$') {
+                        $Matches[1].Trim('"')
+                    }
+                }
+            }
+        )
+        $probe = "import graphify, sys; print(sys.executable)"
+        if ($ForInstall) {
+            $probe = "import sys; sys.exit(1) if not (3,11,5) <= sys.version_info[:3] < (3,15) else print(sys.executable)"
+        }
+        foreach ($candidate in $candidates) {
+            if (Test-Path -LiteralPath $candidate -PathType Leaf) {
+                $exe = & $candidate -c $probe 2>$null
+                if ($LASTEXITCODE -eq 0 -and $exe) { return $exe.Trim() }
+            }
+        }
+        return $null
+    }
+
+    # Try to find the right Python (uv → pipx → active env)
+    $GRAPHIFY_PYTHON = Find-GraphifyPython
+
+    # Not found — install then re-detect
+    if (-not $GRAPHIFY_PYTHON) {
+        if (Get-Command uv -ErrorAction SilentlyContinue) {
+            uv tool install --upgrade graphifyy -q 2>&1 | Select-Object -Last 3
+        } else {
+            $installPython = Find-GraphifyPython -ForInstall
+            if (-not $installPython) { throw "Graphify needs Python 3.11.5 through 3.14." }
+            & $installPython -m pip install graphifyy -q 2>&1 | Select-Object -Last 3
+        }
+        $GRAPHIFY_PYTHON = Find-GraphifyPython
+        if (-not $GRAPHIFY_PYTHON) { throw "Could not find an interpreter with graphify installed." }
+    }
+
     New-Item -ItemType Directory -Force -Path graphify-out | Out-Null
-    & $GRAPHIFY_PYTHON -c "import sys; open('graphify-out/.graphify_python', 'w', encoding='utf-8').write(sys.executable)"
+    $Utf8NoBom = New-Object System.Text.UTF8Encoding $false
+    [System.IO.File]::WriteAllText((Join-Path $PWD $GraphifyPythonFile), [string]$GRAPHIFY_PYTHON, $Utf8NoBom)
 }
 ```
 
