@@ -3801,9 +3801,13 @@ def _rebuild_code_inner(
                 full = not incremental_effective
             else:
                 full = False
+            # A queued incremental request also overrides this caller's own path
+            # list, as in the late-arrival drain below: the derived change set
+            # already contains those paths, and passing them would suppress the
+            # derivation the queued request is waiting for.
             merged = (
                 _merge_changed_paths(changed_paths, pending)
-                if changed_paths is not None and not full
+                if changed_paths is not None and not full and not queued_incremental
                 else None
             )
             ok = _rebuild_code(

@@ -7,6 +7,25 @@ Full release notes with details on each version: [GitHub Releases](https://githu
 - Notebook sidecars refuse existing symlinks and replace their own directory entry atomically, so a final-component symlink or hardlink cannot redirect a write. The configured output directory remains trusted; this is not protection against concurrent replacement of its ancestors.
 - Normalize the notebook filename stem and provenance header to NFC as well as the path hash, keeping names and payloads stable across NFC/NFD checkouts.
 
+## 0.9.134 (2026-12-26)
+
+A new-language receiver-resolution wave plus a set of incremental/watch correctness fixes. The Scala, Ruby, Zig, Dart, OCaml, PowerShell and Rust extractor changes alter extraction output, so the AST cache schema bumps (71 to 72) and those inputs re-extract on the first build after upgrading; the bare JS/TS call fix also re-extracts cached Astro files. The remaining incremental/watch fixes need no rebuild.
+
+### New-language call resolution
+- **scala** a member call binds by the receiver's declared type (parameter, `val x: T`, `new T`, implicit val, `def r: T`) instead of by name alone, so `repo.save()` no longer records a self-call; an untyped or ambiguous receiver emits no edge (#6338, thanks @aryanbonigala).
+- **ruby** a member call binds by the receiver's class rather than by name, and `self.class.m()` resolves to a singleton method; an untyped or ambiguous receiver emits no edge (#6319, thanks @aryanbonigala).
+- **zig** a dotted method call binds to its receiver's type instead of the first same-named method in the file, so `Lexer.init()` and `std.heap.ArenaAllocator.init()` no longer bind to `Parser.init`; an external or unknown receiver fabricates no local edge, and same-named nested types stay distinct (#6315, thanks @Ayushraj06-bit).
+- **rust** a method call on a chained field receiver (`Builder::new().build().run()`, `self.helper().ping()`) resolves through its return type and fails closed when the type is unresolved (#6311, thanks @Gaurav-meena95).
+- **dart** statements in a top-level function body at standard 2-space indent are no longer scanned as declarations, so call sites, locals and statement keywords stop fabricating definition nodes (#6320, thanks @Deepanshu-Mehta).
+- **ocaml** definition ids are qualified by their enclosing module, so same-named members of sibling modules (`Circle.create` vs `Square.create`) stay distinct and bind correctly; ambiguous or out-of-scope bare calls fail closed (#6317, thanks @Ayushraj06-bit).
+- **powershell** a `function script:Foo` declaration is named `Foo`, so a bare `Foo` call resolves (same-file and cross-file); a `global:` function stays its own node when a same-named script-scope function exists (#6128, thanks @Ayushraj06-bit).
+
+### Incremental & watch
+- **extract** a bare JS/TS call or identifier reference no longer binds to a same-file class method (a method needs a receiver like `this.fetch()`); a bare call to a free function or import still resolves (#6298, thanks @krishna-bairagi). An incremental update keeps JS/TS edges through an unchanged module's inline export alias (`export const A = B`) (#6314, thanks @AndresDiagoM) and through a module whose basename collides with another file (#6312, thanks @Samearth17). A call inside a module-level anonymous closure keeps its `calls` edge even when the file also imports that symbol (#6297, thanks @ibraheem-latif).
+- **build** a file node reverts to its bare basename once a same-named sibling is deleted, instead of keeping its directory-qualified label (#6136, thanks @0xkaushik-ai).
+- **cluster** `cluster-only` and `label` preserve isolated external import stubs when reclustering, so the shrink guard no longer refuses the write and leaves the report stale (#6258, thanks @nostitos).
+- **watch** a queued incremental request is honoured when an explicit-path rebuild wins the lock, instead of being drained without running (#6153, thanks @bobthearsonist).
+
 ## 0.9.133 (2026-12-23)
 
 A resolver-accuracy and incremental-correctness release across Rust, Kotlin, Java, C#, Objective-C, Pascal, Python, TypeScript/JavaScript and PHP, plus a set of watch/incremental fixes. The Rust, Kotlin, Java, C#, Objective-C, Pascal and Python extractor changes alter extraction output, so the AST cache schema bumps (70 to 71) and those inputs re-extract on the first build after upgrading; the TS/JS fixes and the watch/incremental fixes need no rebuild.
