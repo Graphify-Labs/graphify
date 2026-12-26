@@ -4663,7 +4663,34 @@ def dispatch_command(cmd: str) -> None:
     elif cmd == "benchmark":
         from graphify.benchmark import run_benchmark, print_benchmark
 
-        graph_path = sys.argv[2] if len(sys.argv) > 2 else _default_graph_path()
+        graph_path = _default_graph_path()
+        args = sys.argv[2:]
+        i = 0
+        saw_positional = False
+        while i < len(args):
+            a = args[i]
+            if a == "--graph":
+                if i + 1 >= len(args) or not args[i + 1]:
+                    print("error: --graph requires a path", file=sys.stderr)
+                    sys.exit(1)
+                graph_path = args[i + 1]
+                i += 2
+            elif a.startswith("--graph="):
+                val = a.split("=", 1)[1]
+                if not val:
+                    print("error: --graph requires a path", file=sys.stderr)
+                    sys.exit(1)
+                graph_path = val
+                i += 1
+            elif a in ("-h", "--help"):
+                print("Usage: graphify benchmark [GRAPH] [--graph PATH]")
+                sys.exit(0)
+            elif not a.startswith("-") and not saw_positional:
+                graph_path = a
+                saw_positional = True
+                i += 1
+            else:
+                i += 1
         _enforce_graph_size_cap_or_exit(Path(graph_path))
         # Try to load corpus_words from detect output
         corpus_words = None
