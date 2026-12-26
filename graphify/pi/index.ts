@@ -12,6 +12,8 @@ import { fileURLToPath } from "node:url";
 const INPUT_LIMIT = 256 * 1024;
 const OUTPUT_LIMIT = 64 * 1024;
 const TIMEOUT_MS = 2000;
+const TOOL_TIMEOUT_MS = 30_000;
+const TOOL_OUTPUT_LIMIT = 1024 * 1024;
 // Host tool name -> the Claude Code tool name hook-guard expects. OMP has `glob`
 // (its `path` is the pattern); Pi has `find` (`pattern` relative to `path`). OMP's
 // own `find` is a semantic search without `pattern`, so it is left alone.
@@ -31,9 +33,28 @@ type HostContext = {
   isProjectTrusted?: () => boolean;
   sessionManager: { getSessionId(): string };
 };
+type ToolResult = {
+  content: Array<{ type: "text"; text: string }>;
+  details?: Record<string, unknown>;
+  isError?: boolean;
+};
+type ToolDefinition = {
+  name: string;
+  label: string;
+  description: string;
+  parameters: Record<string, unknown>;
+  execute(
+    toolCallId: string,
+    params: Record<string, unknown>,
+    signal: AbortSignal | undefined,
+    onUpdate: unknown,
+    ctx: HostContext,
+  ): Promise<ToolResult>;
+};
 type HostAPI = {
   on(event: string, handler: (event: never, ctx: HostContext) => unknown): void;
   sendMessage?(message: { customType: string; content: string; display: boolean }, options: { deliverAs: "steer" }): void;
+  registerTool?(tool: ToolDefinition): void;
   // Present only on OMP, which hands extensions its own module.
   pi?: unknown;
 };
@@ -106,7 +127,303 @@ function runGuard(command: string, kind: string, payload: string, cwd: string, s
   return promise;
 }
 
+function toolError(text: string, details?: Record<string, unknown>): ToolResult {
+  return { content: [{ type: "text", text }], isError: true, ...(details ? { details } : {}) };
+}
+
+function isNonEmptyString(value: unknown): value is string {
+  return typeof value === "string" && value.trim().length > 0;
+}
+
+function isIntInRange(value: unknown, min: number, max = Number.MAX_SAFE_INTEGER): value is number {
+  return typeof value === "number" && Number.isInteger(value) && value >= min && value <= max;
+}
+
+function isStringArray(value: unknown): value is string[] {
+  return Array.isArray(value) && value.every(isNonEmptyString);
+}
+
+function appendGraphArg(args: string[], graph: unknown): string | undefined {
+  if (graph === undefined) return undefined;
+  if (!isNonEmptyString(graph)) return "Invalid parameter: 'graph' must be a non-empty string.";
+  args.push("--graph", graph);
+  return undefined;
+}
+
+function runGraphifyTool(args: string[], ctx: HostContext, signal: AbortSignal | undefined): Promise<ToolResult> {
+  if (!(ctx.isProjectTrusted?.() ?? true)) {
+    return Promise.resolve(toolError("Graphify tools are disabled for untrusted projects.", { reason: "untrusted" }));
+  }
+  if (signal?.aborted) {
+    return Promise.resolve(toolError("Graphify tool execution was cancelled.", { reason: "aborted" }));
+  }
+  let command: string | undefined;
+  try {
+    command = installedCommand(ctx.cwd);
+  } catch {
+    return Promise.resolve(toolError("Failed to inspect project path when locating 'graphify'.", { reason: "not_found" }));
+  }
+  if (!command) {
+    return Promise.resolve(toolError(
+      "Graphify CLI ('graphify') was not found on PATH outside the project. Install graphifyy (e.g. `uv tool install graphifyy`) and ensure it is on an absolute PATH entry.",
+      { reason: "not_found" },
+    ));
+  }
+  const { promise, resolve: done } = Promise.withResolvers<ToolResult>();
+  execFile(command, args, {
+    cwd: ctx.cwd,
+    encoding: "utf8",
+    timeout: TOOL_TIMEOUT_MS,
+    killSignal: "SIGKILL",
+    maxBuffer: TOOL_OUTPUT_LIMIT,
+    signal,
+    env: process.env,
+  }, (error, stdout, stderr) => {
+    const combined = [stdout, stderr].map(part => part.trim()).filter(Boolean).join("\n");
+    if (!error) {
+      done({ content: [{ type: "text", text: combined || "(no output)" }], details: { exitCode: 0 } });
+      return;
+    }
+    const err = error as NodeJS.ErrnoException & { killed?: boolean; signal?: NodeJS.Signals | null };
+    if (err.code === "ERR_CHILD_PROCESS_STDIO_MAXBUFFER") {
+      done(toolError(
+        `Graphify output exceeded the ${TOOL_OUTPUT_LIMIT / (1024 * 1024)} MiB limit. Retry with narrower parameters (for example, a smaller budget, depth, or top value).`,
+        { code: err.code },
+      ));
+      return;
+    }
+    if (err.code === "ENOENT") {
+      done(toolError(
+        "Graphify CLI executable could not be started (ENOENT). Verify that `graphify` is installed and accessible on PATH.",
+        { code: "ENOENT" },
+      ));
+      return;
+    }
+    if (signal?.aborted || err.name === "AbortError") {
+      done(toolError("Graphify tool execution was cancelled.", { reason: "aborted" }));
+      return;
+    }
+    if (err.killed && err.signal === "SIGKILL") {
+      done(toolError(
+        `Graphify command timed out after ${TOOL_TIMEOUT_MS / 1000}s.`,
+        { reason: "timeout" },
+      ));
+      return;
+    }
+    if (err.code === 3) {
+      const body = combined || "Multiple nodes matched. Retry with a more specific label or exact node ID.";
+      done(toolError(`Ambiguous node match (exit code 3):\n${body}`, { exitCode: 3 }));
+      return;
+    }
+    if (err.code === 4) {
+      const body = combined || "No matching node found in graph.json.";
+      done(toolError(`No matching node (exit code 4):\n${body}`, { exitCode: 4 }));
+      return;
+    }
+    const exitCode = typeof err.code === "number" ? err.code : undefined;
+    const detail = combined || err.message || "Command failed.";
+    const prefix = exitCode !== undefined ? `Graphify exited with code ${exitCode}:\n` : "Graphify failed:\n";
+    done(toolError(`${prefix}${detail}`, exitCode !== undefined ? { exitCode } : { code: err.code }));
+  });
+  return promise;
+}
+
+function registerGraphifyTools(api: HostAPI): void {
+  const register = api.registerTool;
+  if (typeof register !== "function") return;
+
+  register({
+    name: "graphify_query",
+    label: "Graphify Query",
+    description: "Traverse the local Graphify knowledge graph (BFS by default, or DFS) to answer a natural-language question or explore from seed nodes. Read-only.",
+    parameters: {
+      type: "object",
+      additionalProperties: false,
+      required: ["question"],
+      properties: {
+        question: { type: "string", description: "Natural-language question or topic to search in the graph." },
+        seed: { type: "array", items: { type: "string" }, description: "Optional node IDs, labels, or file paths to start traversal from." },
+        dfs: { type: "boolean", description: "Use depth-first traversal instead of breadth-first." },
+        budget: { type: "integer", minimum: 1, description: "Maximum output token budget." },
+        depth: { type: "integer", minimum: 1, maximum: 6, description: "Traversal depth (1-6)." },
+        graph: { type: "string", description: "Path to graph.json (defaults to graphify-out/graph.json)." },
+      },
+    },
+    execute: (_toolCallId, params, signal, _onUpdate, ctx) => {
+      if (!isNonEmptyString(params?.question)) {
+        return Promise.resolve(toolError("Invalid parameter: 'question' must be a non-empty string.", { reason: "invalid_params" }));
+      }
+      const args = ["query", params.question];
+      if (params.seed !== undefined) {
+        if (!isStringArray(params.seed)) {
+          return Promise.resolve(toolError("Invalid parameter: 'seed' must be an array of non-empty strings.", { reason: "invalid_params" }));
+        }
+        for (const seed of params.seed) args.push("--seed", seed);
+      }
+      if (params.dfs !== undefined) {
+        if (typeof params.dfs !== "boolean") {
+          return Promise.resolve(toolError("Invalid parameter: 'dfs' must be a boolean.", { reason: "invalid_params" }));
+        }
+        if (params.dfs) args.push("--dfs");
+      }
+      if (params.budget !== undefined) {
+        if (!isIntInRange(params.budget, 1)) {
+          return Promise.resolve(toolError("Invalid parameter: 'budget' must be a positive integer.", { reason: "invalid_params" }));
+        }
+        args.push("--budget", String(params.budget));
+      }
+      if (params.depth !== undefined) {
+        if (!isIntInRange(params.depth, 1, 6)) {
+          return Promise.resolve(toolError("Invalid parameter: 'depth' must be an integer between 1 and 6.", { reason: "invalid_params" }));
+        }
+        args.push("--depth", String(params.depth));
+      }
+      const graphErr = appendGraphArg(args, params.graph);
+      if (graphErr) return Promise.resolve(toolError(graphErr, { reason: "invalid_params" }));
+      return runGraphifyTool(args, ctx, signal);
+    },
+  });
+
+  register({
+    name: "graphify_explain",
+    label: "Graphify Explain",
+    description: "Inspect a single node's definition, community, and incoming/outgoing edges in the local Graphify knowledge graph. Read-only.",
+    parameters: {
+      type: "object",
+      additionalProperties: false,
+      required: ["node"],
+      properties: {
+        node: { type: "string", description: "Node label or exact node ID to explain." },
+        all: { type: "boolean", description: "Show all connections instead of truncating." },
+        graph: { type: "string", description: "Path to graph.json (defaults to graphify-out/graph.json)." },
+      },
+    },
+    execute: (_toolCallId, params, signal, _onUpdate, ctx) => {
+      if (!isNonEmptyString(params?.node)) {
+        return Promise.resolve(toolError("Invalid parameter: 'node' must be a non-empty string.", { reason: "invalid_params" }));
+      }
+      const args = ["explain", params.node];
+      if (params.all !== undefined) {
+        if (typeof params.all !== "boolean") {
+          return Promise.resolve(toolError("Invalid parameter: 'all' must be a boolean.", { reason: "invalid_params" }));
+        }
+        if (params.all) args.push("--all");
+      }
+      const graphErr = appendGraphArg(args, params.graph);
+      if (graphErr) return Promise.resolve(toolError(graphErr, { reason: "invalid_params" }));
+      return runGraphifyTool(args, ctx, signal);
+    },
+  });
+
+  register({
+    name: "graphify_path",
+    label: "Graphify Path",
+    description: "Trace the shortest path between two nodes in the local Graphify knowledge graph. Read-only.",
+    parameters: {
+      type: "object",
+      additionalProperties: false,
+      required: ["source", "target"],
+      properties: {
+        source: { type: "string", description: "Source node label or exact node ID." },
+        target: { type: "string", description: "Target node label or exact node ID." },
+        undirected: { type: "boolean", description: "Ignore edge direction when searching for the shortest path." },
+        graph: { type: "string", description: "Path to graph.json (defaults to graphify-out/graph.json)." },
+      },
+    },
+    execute: (_toolCallId, params, signal, _onUpdate, ctx) => {
+      if (!isNonEmptyString(params?.source)) {
+        return Promise.resolve(toolError("Invalid parameter: 'source' must be a non-empty string.", { reason: "invalid_params" }));
+      }
+      if (!isNonEmptyString(params?.target)) {
+        return Promise.resolve(toolError("Invalid parameter: 'target' must be a non-empty string.", { reason: "invalid_params" }));
+      }
+      const args = ["path", params.source, params.target];
+      if (params.undirected !== undefined) {
+        if (typeof params.undirected !== "boolean") {
+          return Promise.resolve(toolError("Invalid parameter: 'undirected' must be a boolean.", { reason: "invalid_params" }));
+        }
+        if (params.undirected) args.push("--undirected");
+      }
+      const graphErr = appendGraphArg(args, params.graph);
+      if (graphErr) return Promise.resolve(toolError(graphErr, { reason: "invalid_params" }));
+      return runGraphifyTool(args, ctx, signal);
+    },
+  });
+
+  register({
+    name: "graphify_affected",
+    label: "Graphify Affected",
+    description: "Run reverse traversal to find downstream nodes impacted if the given node changes. Read-only.",
+    parameters: {
+      type: "object",
+      additionalProperties: false,
+      required: ["node"],
+      properties: {
+        node: { type: "string", description: "Node label, ID, or file path to trace blast radius from." },
+        depth: { type: "integer", minimum: 1, description: "Reverse traversal depth (defaults to 2)." },
+        relation: { type: "array", items: { type: "string" }, description: "Optional edge relations to traverse in reverse." },
+        graph: { type: "string", description: "Path to graph.json (defaults to graphify-out/graph.json)." },
+      },
+    },
+    execute: (_toolCallId, params, signal, _onUpdate, ctx) => {
+      if (!isNonEmptyString(params?.node)) {
+        return Promise.resolve(toolError("Invalid parameter: 'node' must be a non-empty string.", { reason: "invalid_params" }));
+      }
+      const args = ["affected", params.node];
+      if (params.depth !== undefined) {
+        if (!isIntInRange(params.depth, 1)) {
+          return Promise.resolve(toolError("Invalid parameter: 'depth' must be a positive integer.", { reason: "invalid_params" }));
+        }
+        args.push("--depth", String(params.depth));
+      }
+      if (params.relation !== undefined) {
+        if (!isStringArray(params.relation)) {
+          return Promise.resolve(toolError("Invalid parameter: 'relation' must be an array of non-empty strings.", { reason: "invalid_params" }));
+        }
+        for (const relation of params.relation) args.push("--relation", relation);
+      }
+      const graphErr = appendGraphArg(args, params.graph);
+      if (graphErr) return Promise.resolve(toolError(graphErr, { reason: "invalid_params" }));
+      return runGraphifyTool(args, ctx, signal);
+    },
+  });
+
+  register({
+    name: "graphify_god_nodes",
+    label: "Graphify God Nodes",
+    description: "List the highest-degree architectural hubs in the local Graphify knowledge graph. Read-only.",
+    parameters: {
+      type: "object",
+      additionalProperties: false,
+      properties: {
+        top: { type: "integer", minimum: 0, description: "Number of hub nodes to return (defaults to 10)." },
+        json: { type: "boolean", description: "Emit JSON instead of formatted text." },
+        graph: { type: "string", description: "Path to graph.json (defaults to graphify-out/graph.json)." },
+      },
+    },
+    execute: (_toolCallId, params, signal, _onUpdate, ctx) => {
+      const args = ["god-nodes"];
+      if (params?.top !== undefined) {
+        if (!isIntInRange(params.top, 0)) {
+          return Promise.resolve(toolError("Invalid parameter: 'top' must be a non-negative integer.", { reason: "invalid_params" }));
+        }
+        args.push("--top", String(params.top));
+      }
+      if (params?.json !== undefined) {
+        if (typeof params.json !== "boolean") {
+          return Promise.resolve(toolError("Invalid parameter: 'json' must be a boolean.", { reason: "invalid_params" }));
+        }
+        if (params.json) args.push("--json");
+      }
+      const graphErr = appendGraphArg(args, params?.graph);
+      if (graphErr) return Promise.resolve(toolError(graphErr, { reason: "invalid_params" }));
+      return runGraphifyTool(args, ctx, signal);
+    },
+  });
+}
+
 export default function graphify(api: HostAPI): void {
+  registerGraphifyTools(api);
   // OMP delivers `additionalContext` from tool_call as a separate passive
   // developer message after the batch: deduplicated, dropped for denied or
   // failed calls, and shown on the tool card. Pi has no such channel, so it
