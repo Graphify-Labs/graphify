@@ -180,7 +180,7 @@ package = true
 constraint-dependencies = ["filelock>=4.3.0"]
 
 [tool.setuptools]
-packages = ["graphify", "graphify.extractors", "graphify.exporters"]
+packages = ["graphify", "graphify.extractors", "graphify.extractors.laravel", "graphify.exporters"]
 include-package-data = false
 
 [tool.setuptools.package-data]
