@@ -799,3 +799,35 @@ def test_load_cached_partition_rejects_string_nodes():
         cache_path.write_text(json.dumps(valid))
         result = _load_cached_partition(cache_path, topo_hash)
         assert result == {0: ["a", "b", "c"]}
+
+
+def test_induced_rows_native_leiden_matches_subgraph(monkeypatch):
+    """_sorted_native_edges and _partition with induced rows match G.subgraph(nodes)
+    without constructing a NetworkX SubGraph view."""
+    from graphify.cluster import _induced_rows, _partition, _sorted_native_edges
+
+    G = nx.Graph()
+    G.add_edge("a", "b", confidence="EXTRACTED", weight=1.0)
+    G.add_edge("b", "c", confidence="AMBIGUOUS", weight=2.0)
+    G.add_edge("a", "c", confidence="INFERRED")
+    G.add_edge("a", "a", confidence="EXTRACTED", weight=0.5)
+    # External edges and disconnected nodes that must be excluded
+    G.add_edge("c", "ext1", confidence="EXTRACTED", weight=5.0)
+    G.add_edge("ext1", "ext2", confidence="EXTRACTED", weight=1.0)
+    G.add_node("isolated_in")
+
+    subset = ["isolated_in", "c", "a", "b"]
+    induced = _induced_rows(G, subset)
+
+    expected_edges = _sorted_native_edges(G.subgraph(subset), ambiguous_scale=0.35)
+    actual_edges = _sorted_native_edges(G, ambiguous_scale=0.35, induced=induced)
+    assert actual_edges == expected_edges
+
+    expected_partition = _partition(G.subgraph(subset).copy(), resolution=1.0, ambiguous_scale=0.35)
+
+    def _forbid_subgraph(*args, **kwargs):
+        raise AssertionError("G.subgraph should not be called when induced rows are used")
+
+    monkeypatch.setattr(G, "subgraph", _forbid_subgraph)
+    actual_partition = _partition(G, resolution=1.0, ambiguous_scale=0.35, nodes=subset)
+    assert actual_partition == expected_partition
