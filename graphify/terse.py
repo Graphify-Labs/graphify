@@ -194,6 +194,53 @@ def _basename(path: str) -> str:
     return PurePosixPath(_norm_path(path)).name
 
 
+def _strip_dot_slash(path: str) -> str:
+    while path.startswith("./"):
+        path = path[2:]
+    return path
+
+
+def _is_abs_norm(path: str) -> bool:
+    return path.startswith("/") or (len(path) >= 3 and path[1:3] == ":/" and path[0].isalpha())
+
+
+def _match_source_file(sf: str, target: str) -> str | None:
+    """Match a node's ``source_file`` against ``target``, respecting directory prefixes.
+
+    When ``target`` contains a path separator (``a/config.py`` or ``a/config``),
+    relative targets match normalized paths equal to or ending with ``/<target>``,
+    and absolute targets match repo-relative paths that suffix-match ``/<sf>``.
+    Bare targets (``config.py`` or ``config``) match by basename or stem.
+    Returns ``"exact"``, ``"stem"``, or ``None``.
+    """
+    sf_norm = _strip_dot_slash(_norm_path(sf))
+    t_norm = _strip_dot_slash(_norm_path(target))
+    if not sf_norm or not t_norm:
+        return None
+    if _is_abs_norm(t_norm):
+        if sf_norm == t_norm or t_norm.endswith("/" + sf_norm):
+            return "exact"
+        bsf = _basename(sf_norm)
+        sf_stem = sf_norm.rsplit(".", 1)[0] if "." in bsf else sf_norm
+        if sf_stem == t_norm or t_norm.endswith("/" + sf_stem):
+            return "stem"
+        return None
+    if "/" in t_norm:
+        if sf_norm == t_norm or sf_norm.endswith("/" + t_norm):
+            return "exact"
+        bsf = _basename(sf_norm)
+        sf_stem = sf_norm.rsplit(".", 1)[0] if "." in bsf else sf_norm
+        if sf_stem == t_norm or sf_stem.endswith("/" + t_norm):
+            return "stem"
+        return None
+    bsf = _basename(sf_norm)
+    if bsf == t_norm:
+        return "exact"
+    if bsf.rsplit(".", 1)[0] == t_norm:
+        return "stem"
+    return None
+
+
 def _parse_name(name: str) -> tuple[str | None, str]:
     """Split a ``FILE:NAME`` qualifier. Returns (file_or_None, symbol).
 
@@ -223,11 +270,6 @@ def resolve(graph: TerseGraph, name: str) -> list[dict]:
     sym_has_dot = "." in sym
     sym_simple = _simple(sym)
     class_part = sym.rsplit(".", 1)[0] if sym_has_dot else ""
-
-    file_filter_norm = None
-    if file_filter:
-        bn = _basename(file_filter)
-        file_filter_norm = {bn, bn.rsplit(".", 1)[0]}
 
     # Class membership for `Class.method` disambiguation. In many languages
     # (notably Python) the method node's label drops the class ("".resolve()""),
@@ -264,11 +306,8 @@ def resolve(graph: TerseGraph, name: str) -> list[dict]:
             ok = node_sym == sym or _simple(node_sym) == sym_simple
         if not ok:
             continue
-        if file_filter_norm is not None:
-            sf = str(node.get("source_file") or "")
-            bn = _basename(sf)
-            if bn not in file_filter_norm and bn.rsplit(".", 1)[0] not in file_filter_norm:
-                continue
+        if file_filter is not None and _match_source_file(str(node.get("source_file") or ""), file_filter) is None:
+            continue
         matches.append(node)
 
     # Collapse exact duplicate (id) nodes and give a byte-stable order.
@@ -762,10 +801,10 @@ def cmd_importers(graph: TerseGraph, target: str, out, err) -> int:
         if nid == target:
             target_ids.add(nid)
         elif sf:
-            bsf = _basename(sf)
-            if bsf == bn:
+            kind = _match_source_file(sf, target)
+            if kind == "exact":
                 exact_ids.add(nid)
-            elif bsf.rsplit(".", 1)[0] == bn:
+            elif kind == "stem":
                 stem_ids.add(nid)
         elif {label, label.rsplit(".", 1)[0]} & wanted:
             target_ids.add(nid)
@@ -861,7 +900,6 @@ def cmd_tests(graph: TerseGraph, name: str, out, err) -> int:
 
 
 def cmd_outline(graph: TerseGraph, target: str, out, err) -> int:
-    bn = _basename(target)
     # The target names a FILE, so match it against each node's source_file only.
     # Matching node labels too pulled in every file holding a symbol or Markdown
     # heading that happens to be named like the target (`# config` in a doc for
@@ -873,12 +911,12 @@ def cmd_outline(graph: TerseGraph, target: str, out, err) -> int:
     by_stem: set[str] = set()
     for n in graph.nodes.values():
         sf = str(n.get("source_file") or "")
-        bsf = _basename(sf)
         if not sf:
             continue
-        if bsf == bn:
+        kind = _match_source_file(sf, target)
+        if kind == "exact":
             exact.add(sf)
-        elif bsf.rsplit(".", 1)[0] == bn:
+        elif kind == "stem":
             by_stem.add(sf)
     source_files = exact or by_stem
     if not source_files:
