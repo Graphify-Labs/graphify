@@ -15238,15 +15238,17 @@ def _extract_generic(
     _case_of_targets = {
         e.get("target") for e in edges if e.get("relation") == "case_of"
     }
-    # Python: a bare `f()` in a method body never names a method (those are only
-    # reachable through self/cls/the class); it reads locals, enclosing
-    # functions, then module globals. The file-wide map lets a method shadow a
-    # same-named module function or import, so the call walk falls back to this
-    # method-free map instead.
-    python_free_label_to_nid: dict[str, str] = {}
-    _python_method_nids = (
+    # Python and JS/TS: a bare `f()` never names a class method (except inside a
+    # Python class body itself); methods require a receiver (`self`/`cls`/`this`/
+    # `obj`). The file-wide map lets a method shadow a same-named module function,
+    # import, or global (such as `fetch()`), so bare calls and JS/TS indirect
+    # references fall back to this method-free map instead (#4933, #6298).
+    free_label_to_nid: dict[str, str] = {}
+    _bare_call_method_nids = (
         {e["target"] for e in edges if e.get("relation") == "method"}
-        if config.ts_module == "tree_sitter_python" else set()
+        if config.ts_module in (
+            "tree_sitter_python", "tree_sitter_javascript", "tree_sitter_typescript",
+        ) else set()
     )
     for n in nodes:
         nid_to_sf[n["id"]] = str(n.get("source_file") or "")
@@ -15280,8 +15282,10 @@ def _extract_generic(
         if n["id"] not in scope_parents:
             label_to_nid[normalised] = n["id"]
             label_to_nid_ci[normalised.lower()] = n["id"]
-            if config.ts_module == "tree_sitter_python" and n["id"] not in _python_method_nids:
-                python_free_label_to_nid[normalised] = n["id"]
+            if config.ts_module in (
+                "tree_sitter_python", "tree_sitter_javascript", "tree_sitter_typescript",
+            ) and n["id"] not in _bare_call_method_nids:
+                free_label_to_nid[normalised] = n["id"]
         elif config.ts_module in ("tree_sitter_javascript", "tree_sitter_typescript"):
             # A JS/TS nested function is only visible inside its parent, and the
             # scoped lookup already finds it there. Kept out of the file-wide map,
@@ -15601,7 +15605,11 @@ def _extract_generic(
                 ref_nid = lexical_nids_by_scope.get(curr_scope, {}).get(ident_name)
                 curr_scope = scope_parents.get(curr_scope)
         if ref_nid is None:
-            ref_nid = label_to_nid.get(ident_name)
+            ref_nid = (
+                free_label_to_nid.get(ident_name)
+                if config.ts_module in ("tree_sitter_javascript", "tree_sitter_typescript")
+                else label_to_nid.get(ident_name)
+            )
         # Defer to the cross-file resolver when the name is not defined in this file
         # (`from .h import fn`), or resolves to an import-surfaced FOREIGN symbol whose
         # definition (and callability) lives in another file (JS/TS named imports map
@@ -17115,14 +17123,19 @@ def _extract_generic(
                                 curr_scope = scope_parents.get(curr_scope)
                             if not tgt_nid:
                                 tgt_nid = label_to_nid.get(callee_name)
-                        # A class-body call (`x = f()` beside `def f`) may still
-                        # name the class's own method; a method body may not.
-                        if (
-                            config.ts_module == "tree_sitter_python"
-                            and tgt_nid in method_owner
-                            and method_owner[tgt_nid] != caller_nid
+                        # A Python class-body call (`x = f()` beside `def f`) may
+                        # still name the class's own method; a Python method body
+                        # and any JS/TS bare call may not (#4933, #6298).
+                        if tgt_nid in method_owner and (
+                            (
+                                config.ts_module == "tree_sitter_python"
+                                and method_owner[tgt_nid] != caller_nid
+                            )
+                            or config.ts_module in (
+                                "tree_sitter_javascript", "tree_sitter_typescript",
+                            )
                         ):
-                            tgt_nid = python_free_label_to_nid.get(callee_name)
+                            tgt_nid = free_label_to_nid.get(callee_name)
                     elif self_receiver or (
                         config.ts_module == "tree_sitter_python"
                         and is_member_call
