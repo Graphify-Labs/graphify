@@ -1008,6 +1008,19 @@ def test_backup_semantic_marker(tmp_path):
     assert (result / ".graphify_semantic_marker").exists()
 
 
+def test_backup_includes_graph_html(tmp_path):
+    """graph.html is snapshotted before cluster-only --no-viz can unlink it (#2402)."""
+    from graphify.export import backup_if_protected
+    (tmp_path / "graph.json").write_text('{"nodes":[],"links":[]}')
+    (tmp_path / ".graphify_semantic_marker").write_text("{}")
+    (tmp_path / "graph.html").write_text("<html>previous visualization</html>")
+    result = backup_if_protected(tmp_path)
+    assert result is not None
+    saved = result / "graph.html"
+    assert saved.exists()
+    assert saved.read_text() == "<html>previous visualization</html>"
+
+
 def test_backup_curated_labels(tmp_path):
     """graph.json + non-default label in .graphify_labels.json → backup taken."""
     import json
