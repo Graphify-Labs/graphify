@@ -237,3 +237,37 @@ def test_dispatch_command_provider_add_rejects_non_finite_or_negative_pricing(
     assert exc.value.code == 1
     assert "invalid price for --pricing-input" in capsys.readouterr().err
     assert not providers_file.exists()
+
+
+@pytest.mark.parametrize("payload", ["null", "[]", '{"bad": null}'])
+def test_dispatch_command_provider_handles_non_dict_json(tmp_path, monkeypatch, capsys, payload):
+    import sys
+    from graphify import cli, llm
+
+    providers_file = tmp_path / "providers.json"
+    providers_file.write_text(payload, encoding="utf-8")
+    monkeypatch.setattr(llm, "_custom_providers_path", lambda global_=True: providers_file)
+
+    monkeypatch.setattr(sys, "argv", ["graphify", "provider", "list"])
+    cli.dispatch_command("provider")
+    capsys.readouterr()
+
+    for subcmd in ("show", "remove"):
+        monkeypatch.setattr(sys, "argv", ["graphify", "provider", subcmd, "missing"])
+        with pytest.raises(SystemExit) as exc:
+            cli.dispatch_command("provider")
+        assert exc.value.code == 1
+        assert "not found" in capsys.readouterr().err
+
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "graphify", "provider", "add", "mycustom",
+            "--base-url=http://localhost:8080/v1",
+            "--default-model=model-x",
+            "--env-key=MY_KEY",
+        ],
+    )
+    cli.dispatch_command("provider")
+    assert "mycustom" in providers_file.read_text(encoding="utf-8")

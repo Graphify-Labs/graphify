@@ -2134,31 +2134,31 @@ def dispatch_command(cmd: str) -> None:
         subcmd = sys.argv[2] if len(sys.argv) > 2 else ""
         global_path = _custom_providers_path(global_=True)
 
+        def _load_providers() -> dict:
+            if not global_path.is_file():
+                return {}
+            try:
+                loaded = _json.loads(global_path.read_text(encoding="utf-8"))
+            except Exception:
+                return {}
+            return loaded if isinstance(loaded, dict) else {}
+
         if subcmd == "list":
             global_path.parent.mkdir(parents=True, exist_ok=True)
-            existing: dict = {}
-            if global_path.is_file():
-                try:
-                    existing = _json.loads(global_path.read_text(encoding="utf-8"))
-                except Exception:
-                    pass
+            existing = _load_providers()
             if not existing:
                 print("No custom providers registered.")
             else:
-                for name in existing:
-                    print(f"  {name}  ({existing[name].get('base_url', '')})")
+                for name, cfg in existing.items():
+                    base = cfg.get("base_url", "") if isinstance(cfg, dict) else ""
+                    print(f"  {name}  ({base})")
 
         elif subcmd == "show":
             name = sys.argv[3] if len(sys.argv) > 3 else ""
             if not name:
                 print("Usage: graphify provider show <name>", file=sys.stderr)
                 sys.exit(1)
-            existing = {}
-            if global_path.is_file():
-                try:
-                    existing = _json.loads(global_path.read_text(encoding="utf-8"))
-                except Exception:
-                    pass
+            existing = _load_providers()
             if name not in existing:
                 print(f"Provider '{name}' not found.", file=sys.stderr)
                 sys.exit(1)
@@ -2233,12 +2233,7 @@ def dispatch_command(cmd: str) -> None:
                 print(f"Error: refusing to add provider with unsafe base_url {base_url!r}.", file=sys.stderr)
                 sys.exit(1)
             global_path.parent.mkdir(parents=True, exist_ok=True)
-            existing = {}
-            if global_path.is_file():
-                try:
-                    existing = _json.loads(global_path.read_text(encoding="utf-8"))
-                except Exception:
-                    pass
+            existing = _load_providers()
             existing[name] = {
                 "base_url": base_url,
                 "default_model": default_model,
@@ -2254,12 +2249,7 @@ def dispatch_command(cmd: str) -> None:
             if not name:
                 print("Usage: graphify provider remove <name>", file=sys.stderr)
                 sys.exit(1)
-            existing = {}
-            if global_path.is_file():
-                try:
-                    existing = _json.loads(global_path.read_text(encoding="utf-8"))
-                except Exception:
-                    pass
+            existing = _load_providers()
             if name not in existing:
                 print(f"Provider '{name}' not found.", file=sys.stderr)
                 sys.exit(1)
