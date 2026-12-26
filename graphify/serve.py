@@ -238,6 +238,10 @@ class _GraphContextCache:
             raise
 
         with self._lock:
+            if pinned:
+                # A default symlink may now point at a different graph. Keep
+                # only one pinned context even after repeated retargeting.
+                self._pinned.clear()
             entries[resolved_path] = new_entry
             if not pinned:
                 self._entries.move_to_end(resolved_path)
@@ -3386,7 +3390,7 @@ def _build_server(graph_path: str):
     # Graph contexts comprise one pinned configured default plus a bounded LRU
     # of project_path graphs. This preserves the configured graph's warm index
     # while preventing a shared server from retaining every project it serves.
-    _default_graph_path = str(Path(graph_path).resolve())
+    _default_graph_path = os.path.abspath(graph_path)
     _ctx_cache = _GraphContextCache(_max_server_contexts())
 
     def _load_ctx(path: str):
@@ -3397,7 +3401,8 @@ def _build_server(graph_path: str):
         available on the same server.
         """
         resolved_path = str(Path(path).resolve())
-        return _ctx_cache.load(resolved_path, pinned=resolved_path == _default_graph_path)
+        is_default = path == _default_graph_path or resolved_path == str(Path(_default_graph_path).resolve())
+        return _ctx_cache.load(resolved_path, pinned=is_default)
 
     def _resolve_graph_path(project_path) -> str:
         """Map an optional project_path to a concrete graph.json path. ``None``
