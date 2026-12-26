@@ -1796,6 +1796,45 @@ def test_exact_pass_still_merges_crossfile_concepts():
     assert len(result_nodes) == 1
 
 
+@pytest.mark.parametrize("protected", [set(), {"anchor"}])
+def test_exact_pass_checks_a_linear_number_of_pairs(monkeypatch, protected):
+    import graphify.dedup as dedup
+
+    original = dedup._crossfile_fileanchored_blocked
+    checks = 0
+
+    def count_checks(left, right):
+        nonlocal checks
+        checks += 1
+        return original(left, right)
+
+    monkeypatch.setattr(dedup, "_crossfile_fileanchored_blocked", count_checks)
+    nodes = [_doc("anchor", "Decisions", "a.md", "rationale")]
+    nodes.extend(_doc(f"item_{i}", "Decisions", f"notes/{i}.md", "concept")
+                 for i in range(50))
+    kept, _ = deduplicate_entities(nodes, [], communities={}, protected_ids=protected)
+    assert sorted(n["file_type"] for n in kept) == ["concept", "rationale"]
+    assert checks <= 2 * len(nodes)
+
+
+def test_exact_pass_keeps_separate_protected_components():
+    # Same-file merges attach the first two concepts to different protected
+    # documents. The free concept joins the first one in sorted ID order.
+    nodes = [
+        _doc("p1", "Decisions", "a.md"),
+        _doc("p2", "Decisions", "b.md"),
+        _doc("c2", "Decisions", "b.md", "concept"),
+        _doc("c1", "Decisions", "a.md", "concept"),
+        _doc("c3", "Decisions", "c.md", "concept"),
+    ]
+    remap = {}
+    kept, _ = deduplicate_entities(
+        nodes, [], communities={}, protected_ids={"p1", "p2"}, remap_out=remap,
+    )
+    assert {n["id"] for n in kept} == {"p1", "p2"}
+    assert remap == {"c1": "p1", "c2": "p2", "c3": "p1"}
+
+
 def test_exact_pass_merges_concepts_beside_a_blocked_document():
     """A document winner must not leave the two concept nodes unjoined."""
     nodes = [
