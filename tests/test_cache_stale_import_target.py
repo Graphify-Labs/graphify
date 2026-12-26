@@ -105,3 +105,29 @@ def test_warm_update_after_removing_an_imported_module_matches_a_cold_build(tmp_
     warm_ids, warm_edges = graph(warm)
     assert not [i for i in warm_ids if "checkout_warm" in i], "a node id embeds the checkout path"
     assert (warm_ids, warm_edges) == graph(cold)
+
+
+def test_ast_cache_target_presence_checks_each_path_once(tmp_path, monkeypatch):
+    from graphify import cache
+
+    present = tmp_path / "present.py"
+    present.touch()
+    result = {
+        "edges": [{"target_file": "missing.py"}] * 100
+        + [{"target_file": present.name}] * 10
+    }
+    checked = []
+    original = cache._target_file_present
+
+    def record(target, root):
+        checked.append(target)
+        return original(target, root)
+
+    monkeypatch.setattr(cache, "_target_file_present", record)
+    assert cache._present_target_files(result, tmp_path) == ["present.py"]
+    assert checked == ["missing.py", "present.py"]
+
+    (tmp_path / "missing.py").touch()
+    checked.clear()
+    assert cache._present_target_files(result, tmp_path) == ["missing.py", "present.py"]
+    assert checked == ["missing.py", "present.py"]
