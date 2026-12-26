@@ -533,3 +533,27 @@ def test_query_root_unexpected_runtime_error_propagates(monkeypatch, tmp_path, o
     monkeypatch.setattr(Path, operation, unexpected)
     with pytest.raises(RuntimeError, match="unexpected marker operation"):
         _graph_root_for(directory / "graph.json")
+
+
+@pytest.mark.parametrize(
+    ("extra_args", "expected_err"),
+    [
+        (["--context"], "--context requires a value"),
+        (["--context", ""], "--context requires a value"),
+        (["--context="], "--context requires a value"),
+        (["--graph"], "--graph requires a path"),
+        (["--graph", ""], "--graph requires a path"),
+        (["--graph="], "--graph requires a path"),
+    ],
+)
+def test_query_cli_rejects_missing_context_and_graph_values(monkeypatch, tmp_path, capsys, extra_args, expected_err):
+    import sys
+    from graphify.cli import dispatch_command
+
+    gp = _write_graph(tmp_path)
+    base = ["graphify", "query", "helper"] if extra_args[0].startswith("--graph") else ["graphify", "query", "helper", "--graph", str(gp)]
+    monkeypatch.setattr(sys, "argv", [*base, *extra_args])
+    with pytest.raises(SystemExit) as exc:
+        dispatch_command("query")
+    assert exc.value.code == 1
+    assert expected_err in capsys.readouterr().err

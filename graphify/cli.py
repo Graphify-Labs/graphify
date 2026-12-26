@@ -2378,11 +2378,18 @@ def dispatch_command(cmd: str) -> None:
                     exclusions.append(re.compile(pattern))
                 except re.error as exc:
                     sys.exit(f"error: invalid --exclude regex: {exc}")
-            elif args[i] == "--context" and i + 1 < len(args):
+            elif args[i] == "--context":
+                if i + 1 >= len(args) or not args[i + 1]:
+                    print("error: --context requires a value", file=sys.stderr)
+                    sys.exit(1)
                 context_filters.append(args[i + 1])
                 i += 2
             elif args[i].startswith("--context="):
-                context_filters.append(args[i].split("=", 1)[1])
+                val = args[i].split("=", 1)[1]
+                if not val:
+                    print("error: --context requires a value", file=sys.stderr)
+                    sys.exit(1)
+                context_filters.append(val)
                 i += 1
             elif args[i] == "--seed" and i + 1 < len(args):
                 seeds.append(args[i + 1])
@@ -2394,11 +2401,18 @@ def dispatch_command(cmd: str) -> None:
                 # Fail closed: a --seed with no value must not quietly become a keyword query.
                 print("error: --seed needs a value (node id, label or file path)", file=sys.stderr)
                 sys.exit(1)
-            elif args[i] == "--graph" and i + 1 < len(args):
+            elif args[i] == "--graph":
+                if i + 1 >= len(args) or not args[i + 1]:
+                    print("error: --graph requires a path", file=sys.stderr)
+                    sys.exit(1)
                 graph_path = args[i + 1]
                 i += 2
             elif args[i].startswith("--graph="):
-                graph_path = args[i].split("=", 1)[1]
+                val = args[i].split("=", 1)[1]
+                if not val:
+                    print("error: --graph requires a path", file=sys.stderr)
+                    sys.exit(1)
+                graph_path = val
                 i += 1
             else:
                 i += 1
