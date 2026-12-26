@@ -463,14 +463,23 @@ def extract_yaml(path: Path) -> dict:
         with path.open("rb") as _f:
             raw = _f.read(_YAML_MAX_BYTES + 1)
         if len(raw) > _YAML_MAX_BYTES:
-            return {"nodes": [], "edges": [], "error": "yaml file too large to index"}
+            # Declined by design, like the oversized branch of extract_json: an
+            # error is a failed source, which the manifest never stamps.
+            return {"nodes": [], "edges": [], "skipped": "yaml file over 1 MiB (not indexed)"}
         text = raw.decode("utf-8", errors="ignore")
         docs = list(yaml.load_all(text, Loader=_permissive_loader()))
         # The constructed values drive the config gate and document labels; the
         # composed node tree (same documents, same order, nothing constructed)
         # supplies keys as written and their lines, which construction discards.
         trees = list(yaml.compose_all(text, Loader=yaml.SafeLoader))
-    except Exception as exc:  # noqa: BLE001 - surface any parse failure to caller
+    except yaml.YAMLError:
+        # A template (Helm, Go text/template) or a deliberately broken fixture
+        # fails the same way on every run until its bytes change, and changed
+        # bytes are re-extracted anyway. As an error it was a failed source that
+        # the manifest never stamps, so every `graphify update` re-queued it and
+        # re-ran the whole pipeline on an unchanged tree (#5131).
+        return {"nodes": [], "edges": [], "skipped": "yaml that does not parse (not indexed)"}
+    except Exception as exc:  # noqa: BLE001 - surface any other failure to caller
         return {"nodes": [], "edges": [], "error": str(exc)}
 
     structured = [(d, n) for d, n in zip(docs, trees) if isinstance(d, (dict, list))]

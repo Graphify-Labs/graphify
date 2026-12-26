@@ -111,8 +111,33 @@ def test_unsafe_yaml_tag_does_not_execute(tmp_path):
         f"danger: !!python/object/apply:os.system ['touch {marker}']\n",
     )
     result = extract_yaml(path)
-    assert "error" in result
+    # Declined like any YAML that does not parse, and never executed.
+    assert "error" not in result
+    assert result["nodes"] == []
     assert not marker.exists(), "safe_load must not execute the python tag"
+
+
+def test_yaml_that_does_not_parse_is_declined_not_failed(tmp_path):
+    """A Helm or Go template is not YAML until rendered. It fails the same way on
+    every run, so it is declined (stamped, never re-queued) rather than reported
+    as a failed source the incremental manifest re-extracts forever (#5131)."""
+    path = _write(
+        tmp_path / "deployment.yaml",
+        "metadata:\n  name: {{ .Release.Name }}\n{{- if .Values.extra }}\nextra: true\n{{- end }}\n",
+    )
+    result = extract_yaml(path)
+    assert "error" not in result
+    assert result["skipped"] == "yaml that does not parse (not indexed)"
+    assert result["nodes"] == []
+
+
+def test_oversized_yaml_is_declined_not_failed(tmp_path):
+    big = tmp_path / "big.yaml"
+    big.write_bytes(b"key: " + b"a" * 1_048_576 + b"\n")
+    result = extract_yaml(big)
+    assert "error" not in result
+    assert "skipped" in result
+    assert result["nodes"] == []
 
 
 def test_cloudformation_intrinsic_tags_do_not_fail_the_whole_file(tmp_path):
@@ -153,7 +178,9 @@ def test_cloudformation_intrinsic_tag_still_does_not_execute_python_tag(tmp_path
         f"danger: !!python/object/apply:os.system ['touch {marker}']\n",
     )
     result = extract_yaml(path)
-    assert "error" in result
+    # Declined like any YAML that does not parse, and never executed.
+    assert "error" not in result
+    assert result["nodes"] == []
     assert not marker.exists(), "safe_load must not execute the python tag"
 
 
