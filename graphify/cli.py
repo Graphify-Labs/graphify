@@ -4079,6 +4079,7 @@ def dispatch_command(cmd: str) -> None:
         graph_paths: list[Path] = []
         out_path = Path(_GRAPHIFY_OUT) / "merged-graph.json"
         previous_path: "Path | None" = None
+        unify_labels = False
         i = 0
         while i < len(args):
             if args[i] == "--out" and i + 1 < len(args):
@@ -4087,13 +4088,17 @@ def dispatch_command(cmd: str) -> None:
             elif args[i] == "--previous" and i + 1 < len(args):
                 previous_path = Path(args[i + 1])
                 i += 2
+            elif args[i] == "--unify-labels":
+                unify_labels = True
+                i += 1
             else:
                 graph_paths.append(Path(args[i]))
                 i += 1
         if len(graph_paths) < 2:
             print(
                 "Usage: graphify merge-graphs <graph1.json> <graph2.json> [...] "
-                "[--out merged.json] [--previous previous-merged-graph.json]",
+                "[--out merged.json] [--previous previous-merged-graph.json] "
+                "[--unify-labels]",
                 file=sys.stderr,
             )
             sys.exit(1)
@@ -4249,6 +4254,16 @@ def dispatch_command(cmd: str) -> None:
         if collected_hyperedges:
             from graphify.export import attach_hyperedges as _attach
             _attach(merged, collected_hyperedges)
+        # Count external-stub collisions before opt-in label unification so
+        # the existing external report stays accurate (#5694).
+        unified = input_node_total - merged.number_of_nodes()
+        if unify_labels:
+            from graphify.build import unify_non_code_labels as _unify_labels
+            label_unified = _unify_labels(merged)
+            print(
+                f"  unified {label_unified} non-code node(s) across inputs "
+                "by normalized label"
+            )
         try:
             out_data = _jg.node_link_data(merged, edges="links")
         except TypeError:
@@ -4268,7 +4283,6 @@ def dispatch_command(cmd: str) -> None:
         out_path.parent.mkdir(parents=True, exist_ok=True)
         from graphify.paths import write_json_atomic as _wja
         _wja(out_path, out_data, compact=True)
-        unified = input_node_total - merged.number_of_nodes()
         if unified > 0:
             print(f"  unified {unified} external node(s) shared across repos")
         print(f"Merged {len(graphs)} graphs -> {merged.number_of_nodes()} nodes, {merged.number_of_edges()} edges")
