@@ -1,4 +1,7 @@
 """Tests for token-aware chunking and parallel chunk execution in graphify.llm."""
+import os
+import subprocess
+import sys
 import threading
 import time
 from pathlib import Path
@@ -16,6 +19,27 @@ def no_tokenizer():
     from graphify import llm
     with patch.object(llm, "_TOKENIZER", None):
         yield
+
+
+def test_importing_llm_does_not_load_tiktoken(tmp_path):
+    """Importing graphify.llm must not call tiktoken.get_encoding on a cold cache."""
+    marker = tmp_path / "loaded.txt"
+    (tmp_path / "tiktoken.py").write_text(
+        "from pathlib import Path\n"
+        "def get_encoding(name):\n"
+        f"    Path({str(marker)!r}).write_text(name)\n"
+        "    raise RuntimeError('no network in tests')\n",
+        encoding="utf-8",
+    )
+    root = Path(__file__).resolve().parents[1]
+    env = dict(os.environ)
+    env["PYTHONPATH"] = os.pathsep.join([str(tmp_path), str(root), env.get("PYTHONPATH", "")])
+    result = subprocess.run(
+        [sys.executable, "-c", "import graphify.llm"],
+        cwd=root, env=env, capture_output=True, text=True,
+    )
+    assert result.returncode == 0, result.stderr
+    assert not marker.exists(), "tiktoken was initialized while importing graphify.llm"
 
 
 # ---- Token-aware packing -----------------------------------------------------
