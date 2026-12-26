@@ -24,8 +24,11 @@ dependencies = [
     # A resolver is free to pick 0.23.2 for the runtime and 0.25.x for the
     # grammars, which then fails every parse with "Incompatible Language
     # version 15". Floor at the oldest runtime that can load them; this also
-    # matches what uv.lock already resolves to.
-    "tree-sitter>=0.25,<0.26",
+    # matches what uv.lock already resolves to. The cap admits 0.26 and 0.27:
+    # 0.26 removed Language.version, Language.query(), and the timeout_micros
+    # attributes, none of which graphify uses, so projects already on a newer
+    # runtime can share an environment with graphify.
+    "tree-sitter>=0.25,<0.28",
     "tree-sitter-python>=0.23,<0.26",
     "tree-sitter-javascript>=0.23,<0.26",
     "tree-sitter-typescript>=0.23,<0.25",
