@@ -661,6 +661,55 @@ def test_monoliths_change_only_sanctioned_lines():
         assert UNIFIED_DESCRIPTION in rendered
 
 
+def test_subagent_capability_wording_predicate_does_not_overmatch():
+    """Review finding on #2525: a bare "general-purpose"/"Write and Bash
+    access" substring check also matches unrelated, unchanged lines (the
+    dispatch fragments' own worked example showing `subagent_type=
+    "general-purpose"` as example syntax), which would silently stop the
+    round trip check from catching real corruption of those lines. The
+    predicate must match only the two changed lines' actual old and new
+    forms, not any line that merely mentions either phrase."""
+    removed = gen._is_subagent_capability_wording_fix_removed_line
+    added = gen._is_subagent_capability_wording_fix_added_line
+    assert removed('- If the file is missing, the subagent was likely dispatched as read-only — '
+              'print a warning: "chunk N missing from disk — subagent may have been '
+              'read-only. Re-run with general-purpose agent." Do not silently skip.')
+    assert removed('If more than half the chunks failed or are missing, stop and tell the user '
+              'to re-run and ensure `subagent_type="general-purpose"` is used.')
+    assert added('- If the file is missing, the subagent was likely dispatched as a read-only '
+              'type — print a warning: "chunk N missing from disk — subagent may have '
+              'been dispatched without Write and Bash access. Re-run with a subagent '
+              'type that has both." Do not silently skip.')
+    assert added('If more than half the chunks failed or are missing, stop and tell the user '
+              'to re-run using a subagent type that has Write and Bash access '
+              '(`general-purpose` by default; any host-permitted type with those two '
+              'tools otherwise).')
+    assert not removed('Task(subagent_type="general-purpose", prompt="...")')
+    assert not removed('subagent_type="general-purpose"')
+    assert not added('Task(subagent_type="general-purpose", prompt="...")')
+    assert not added('subagent_type="general-purpose"')
+
+
+def test_subagent_capability_wording_sanctions_only_the_correct_direction():
+    """#2525: the old general-purpose-only wording and the new capability-named
+    wording must not swap sides — a future accidental reversion back to the old
+    wording must still be caught by the round trip guard, not silently sanctioned."""
+    old_line = ('If more than half the chunks failed or are missing, stop and tell the user '
+                'to re-run and ensure `subagent_type="general-purpose"` is used.')
+    new_line = ('If more than half the chunks failed or are missing, stop and tell the user '
+                'to re-run using a subagent type that has Write and Bash access '
+                '(`general-purpose` by default; any host-permitted type with those two '
+                'tools otherwise).')
+    assert gen._is_sanctioned_monolith_diff(old_line, added=False)
+    assert gen._is_sanctioned_monolith_diff(new_line, added=True)
+    assert not gen._is_sanctioned_monolith_diff(old_line, added=True)
+    assert not gen._is_sanctioned_monolith_diff(new_line, added=False)
+    platforms = gen.load_platforms()
+    body = gen.render(platforms["devin"])[0].content
+    assert new_line in body
+    assert old_line not in body
+
+
 def test_monoliths_carry_the_1392_runbook_fixes():
     """The four #1392 data-loss/correctness fixes are present in both monoliths.
 
