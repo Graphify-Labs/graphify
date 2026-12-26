@@ -1387,3 +1387,21 @@ def test_cluster_only_accepts_file_mention_folded_into_ast_twin(tmp_path):
     assert (out / "GRAPH_REPORT.md").exists()
     ids = {n["id"] for n in json.loads((out / "graph.json").read_text(encoding="utf-8"))["nodes"]}
     assert ids == {"readme", "src_config"}
+
+
+@pytest.mark.parametrize(
+    ("flag_args", "expected_err"),
+    [
+        (["--graph"], "--graph requires a path"),
+        (["--graph="], "--graph requires a path"),
+        (["--labels"], "--labels requires a path"),
+        (["--node-limit"], "--node-limit requires an integer"),
+        (["--node-limit", "abc"], "--node-limit must be an integer"),
+        (["--diagram-scale", "abc"], "--diagram-scale must be a number"),
+    ],
+)
+def test_export_rejects_missing_or_invalid_flag_values(tmp_path, flag_args, expected_err):
+    r = _run(["export", "html", *flag_args], tmp_path)
+    assert r.returncode == 1
+    assert expected_err in r.stderr
+    assert "Traceback" not in r.stderr

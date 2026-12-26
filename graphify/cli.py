@@ -4347,43 +4347,40 @@ def dispatch_command(cmd: str) -> None:
             os.environ.get("FALKORDB_PASSWORD") if subcmd == "falkordb"
             else os.environ.get("NEO4J_PASSWORD")
         ) or None
+        def _take_export_flag(flag: str, noun: str = "value") -> tuple[str | None, int]:
+            article = "an" if noun[:1].lower() in "aeiou" else "a"
+            arg = args[i]
+            if arg == flag:
+                if i + 1 >= len(args) or not args[i + 1]:
+                    print(f"error: {flag} requires {article} {noun}", file=sys.stderr)
+                    sys.exit(1)
+                return args[i + 1], i + 2
+            if arg.startswith(f"{flag}="):
+                val = arg.split("=", 1)[1]
+                if not val:
+                    print(f"error: {flag} requires {article} {noun}", file=sys.stderr)
+                    sys.exit(1)
+                return val, i + 1
+            return None, i
+
+        def _parse_int_flag(flag: str, raw: str) -> int:
+            try:
+                return int(raw)
+            except ValueError:
+                print(f"error: {flag} must be an integer, got '{raw}'", file=sys.stderr)
+                sys.exit(1)
+
+        def _parse_float_flag(flag: str, raw: str) -> float:
+            try:
+                return float(raw)
+            except ValueError:
+                print(f"error: {flag} must be a number, got '{raw}'", file=sys.stderr)
+                sys.exit(1)
+
         i = 0
         while i < len(args):
             a = args[i]
-            if a == "--graph" and i + 1 < len(args):
-                graph_path = Path(args[i + 1])
-                graph_path_explicit = True
-                i += 2
-            elif a.startswith("--graph="):
-                graph_path = Path(a.split("=", 1)[1])
-                graph_path_explicit = True
-                i += 1
-            elif a == "--labels" and i + 1 < len(args):
-                labels_path = Path(args[i + 1])
-                labels_path_explicit = True
-                i += 2
-            elif a == "--report" and i + 1 < len(args):
-                report_path = Path(args[i + 1])
-                report_path_explicit = True
-                i += 2
-            elif a == "--sections" and i + 1 < len(args):
-                sections_path = Path(args[i + 1]); i += 2
-            elif a == "--output" and i + 1 < len(args):
-                callflow_output = Path(args[i + 1]).expanduser()
-                if not callflow_output.is_absolute():
-                    callflow_output = Path.cwd() / callflow_output
-                i += 2
-            elif a == "--lang" and i + 1 < len(args):
-                callflow_lang = args[i + 1]; i += 2
-            elif a == "--max-sections" and i + 1 < len(args):
-                callflow_max_sections = int(args[i + 1]); i += 2
-            elif a == "--diagram-scale" and i + 1 < len(args):
-                callflow_diagram_scale = float(args[i + 1]); i += 2
-            elif a == "--max-diagram-nodes" and i + 1 < len(args):
-                callflow_max_diagram_nodes = int(args[i + 1]); i += 2
-            elif a == "--max-diagram-edges" and i + 1 < len(args):
-                callflow_max_diagram_edges = int(args[i + 1]); i += 2
-            elif a in ("-h", "--help") and subcmd == "callflow-html":
+            if a in ("-h", "--help") and subcmd == "callflow-html":
                 print("Usage: graphify export callflow-html [GRAPH|DIR] [--graph PATH] [--labels PATH]")
                 print("  --report PATH          path to GRAPH_REPORT.md")
                 print("  --sections PATH        JSON section definitions")
@@ -4394,20 +4391,49 @@ def dispatch_command(cmd: str) -> None:
                 print("  --max-diagram-nodes N  representative nodes per section (default 18)")
                 print("  --max-diagram-edges N  representative edges per section (default 24)")
                 sys.exit(0)
-            elif a == "--node-limit" and i + 1 < len(args):
-                node_limit = int(args[i + 1]); i += 2
+            if (val_and_next := _take_export_flag("--graph", "path"))[0] is not None:
+                graph_path = Path(val_and_next[0])
+                graph_path_explicit = True
+                i = val_and_next[1]
+            elif (val_and_next := _take_export_flag("--labels", "path"))[0] is not None:
+                labels_path = Path(val_and_next[0])
+                labels_path_explicit = True
+                i = val_and_next[1]
+            elif (val_and_next := _take_export_flag("--report", "path"))[0] is not None:
+                report_path = Path(val_and_next[0])
+                report_path_explicit = True
+                i = val_and_next[1]
+            elif (val_and_next := _take_export_flag("--sections", "path"))[0] is not None:
+                sections_path = Path(val_and_next[0]); i = val_and_next[1]
+            elif (val_and_next := _take_export_flag("--output", "path"))[0] is not None:
+                callflow_output = Path(val_and_next[0]).expanduser()
+                if not callflow_output.is_absolute():
+                    callflow_output = Path.cwd() / callflow_output
+                i = val_and_next[1]
+            elif (val_and_next := _take_export_flag("--lang", "language"))[0] is not None:
+                callflow_lang = val_and_next[0]; i = val_and_next[1]
+            elif (val_and_next := _take_export_flag("--max-sections", "integer"))[0] is not None:
+                callflow_max_sections = _parse_int_flag("--max-sections", val_and_next[0]); i = val_and_next[1]
+            elif (val_and_next := _take_export_flag("--diagram-scale", "number"))[0] is not None:
+                callflow_diagram_scale = _parse_float_flag("--diagram-scale", val_and_next[0]); i = val_and_next[1]
+            elif (val_and_next := _take_export_flag("--max-diagram-nodes", "integer"))[0] is not None:
+                callflow_max_diagram_nodes = _parse_int_flag("--max-diagram-nodes", val_and_next[0]); i = val_and_next[1]
+            elif (val_and_next := _take_export_flag("--max-diagram-edges", "integer"))[0] is not None:
+                callflow_max_diagram_edges = _parse_int_flag("--max-diagram-edges", val_and_next[0]); i = val_and_next[1]
+            elif (val_and_next := _take_export_flag("--node-limit", "integer"))[0] is not None:
+                node_limit = _parse_int_flag("--node-limit", val_and_next[0]); i = val_and_next[1]
             elif a == "--no-viz":
                 no_viz = True; i += 1
             elif a == "--no-hulls":
                 no_hulls = True; i += 1
-            elif a == "--dir" and i + 1 < len(args):
-                obsidian_dir = Path(args[i + 1]); i += 2
-            elif a == "--push" and i + 1 < len(args):
-                push_uri = args[i + 1]; i += 2
-            elif a == "--user" and i + 1 < len(args):
-                push_user = args[i + 1]; i += 2
-            elif a == "--password" and i + 1 < len(args):
-                push_password = args[i + 1]; i += 2
+            elif (val_and_next := _take_export_flag("--dir", "directory"))[0] is not None:
+                obsidian_dir = Path(val_and_next[0]); i = val_and_next[1]
+            elif (val_and_next := _take_export_flag("--push", "URI"))[0] is not None:
+                push_uri = val_and_next[0]; i = val_and_next[1]
+            elif (val_and_next := _take_export_flag("--user", "username"))[0] is not None:
+                push_user = val_and_next[0]; i = val_and_next[1]
+            elif (val_and_next := _take_export_flag("--password", "password"))[0] is not None:
+                push_password = val_and_next[0]; i = val_and_next[1]
             elif subcmd == "callflow-html" and not a.startswith("-") and not graph_path_explicit:
                 candidate = Path(a)
                 if candidate.name == "graph.json" or candidate.suffix.lower() == ".json":
