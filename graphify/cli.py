@@ -4691,10 +4691,20 @@ def dispatch_command(cmd: str) -> None:
             tag = None
             i = 0
             while i < len(args):
-                if args[i] == "--as" and i + 1 < len(args):
+                a = args[i]
+                if a == "--as":
+                    if i + 1 >= len(args) or not args[i + 1]:
+                        print("error: --as requires a repo tag", file=sys.stderr)
+                        sys.exit(1)
                     tag = args[i + 1]; i += 2
+                elif a.startswith("--as="):
+                    val = a.split("=", 1)[1]
+                    if not val:
+                        print("error: --as requires a repo tag", file=sys.stderr)
+                        sys.exit(1)
+                    tag = val; i += 1
                 elif not source:
-                    source = Path(args[i]); i += 1
+                    source = Path(a); i += 1
                 else:
                     i += 1
             if not source:
@@ -4736,7 +4746,8 @@ def dispatch_command(cmd: str) -> None:
             else:
                 print(f"Global graph: {_global_path()}")
                 for tag, info in repos.items():
-                    print(f"  {tag}: {info.get('node_count', '?')} nodes, added {info.get('added_at', '?')[:10]}")
+                    added_at = str(info.get("added_at") or "?")[:10]
+                    print(f"  {tag}: {info.get('node_count', '?')} nodes, added {added_at}")
         elif subcmd == "path":
             print(_global_path())
         else:
