@@ -3212,7 +3212,7 @@ def dispatch_command(cmd: str) -> None:
         _touch_query_stamp(gp)
 
     elif cmd == "section":
-        _section_usage = ('Usage: graphify section "<heading>" | "path/file.md#<heading>" '
+        _section_usage = ('Usage: graphify section "<heading>" | "path/file.md::<heading>" '
                           '[--max-chars N] [--graph path]')
         if len(sys.argv) < 3:
             print(_section_usage, file=sys.stderr)
