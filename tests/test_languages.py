@@ -3601,6 +3601,111 @@ def test_powershell_functions_in_file_scope_begin_block_are_extracted(tmp_path):
     assert ("Get-Foo", "Get-Bar") in _edge_labels(r, "calls")
 
 
+@pytest.mark.parametrize("scope", ["global:", "script:", "local:", "private:", "SCRIPT:"])
+def test_powershell_scope_qualified_function_is_named_without_its_scope(tmp_path, scope):
+    """`function script:Write-Log` declares `Write-Log`, so a bare call reaches it."""
+    f = tmp_path / "mod.ps1"
+    f.write_text(
+        f"function {scope}Write-Log {{ param($m) $m }}\n"
+        "function Start-Work { Write-Log 'hi' }\n"
+    )
+    r = extract_powershell(f)
+    labels = {n["label"] for n in r["nodes"]}
+    assert "Write-Log()" in labels, f"Scope modifier kept in the name; labels={labels}"
+    assert ("Start-Work", "Write-Log") in _edge_labels(r, "calls")
+
+
+def test_powershell_scope_qualified_call_resolves(tmp_path):
+    """`script:Write-Log` calls the same function a bare `Write-Log` does."""
+    f = tmp_path / "mod.ps1"
+    f.write_text(
+        "function Write-Log { param($m) $m }\n"
+        "function Start-Work { script:Write-Log 'hi' }\n"
+        "function Reset-Work { global:Write-Log 'hi' }\n"
+        "function Stop-Work { global:Get-External }\n"
+    )
+    r = extract_powershell(f)
+    assert ("Start-Work", "Write-Log") in _edge_labels(r, "calls")
+    assert ("Reset-Work", "Write-Log") in _edge_labels(r, "calls")
+    assert "Get-External" in {c["callee"] for c in r["raw_calls"]}
+
+
+def test_powershell_scope_qualified_function_resolves_across_files(tmp_path):
+    from graphify.extract import extract
+
+    lib = tmp_path / "log.ps1"
+    lib.write_text("function global:Write-Log { param($m) $m }\n")
+    main = tmp_path / "main.ps1"
+    main.write_text(". .\\log.ps1\nfunction Start-Work { Write-Log 'hi' }\n")
+    r = extract([lib, main], cache_root=tmp_path, parallel=False)
+    assert ("Start-Work", "Write-Log") in _edge_labels(r, "calls")
+
+
+def test_powershell_non_scope_prefix_is_kept(tmp_path):
+    """Only a scope modifier is dropped. `function env:Write-Log` and a
+    module-qualified `Logger\\Write-Log` do not name the local `Write-Log`."""
+    f = tmp_path / "mod.ps1"
+    f.write_text(
+        "function env:Write-Log { 1 }\n"
+        "function Start-Work { Write-Log 'hi' }\n"
+        "function Stop-Work { Logger\\Write-Log 'hi' }\n"
+    )
+    r = extract_powershell(f)
+    assert "env:Write-Log()" in {n["label"] for n in r["nodes"]}
+    assert not _edge_labels(r, "calls")
+
+
+@pytest.mark.parametrize("global_first", [True, False])
+def test_powershell_global_function_beside_a_same_named_one_stays_apart(tmp_path, global_first):
+    """Run as a child script these are two functions, so neither declaration is lost.
+    A bare call reaches the script-scope one, a `global:` call the global one."""
+    decls = ["function global:Helper { 1 }\n", "function Helper { 2 }\n"]
+    f = tmp_path / "mod.ps1"
+    f.write_text(
+        "".join(decls if global_first else decls[::-1])
+        + "function Run { Helper }\n"
+        "function RunGlobal { global:Helper }\n"
+    )
+    r = extract_powershell(f)
+    assert {"global:Helper()", "Helper()"} <= {n["label"] for n in r["nodes"]}
+    calls = _edge_labels(r, "calls")
+    assert ("Run", "Helper") in calls and ("RunGlobal", "global:Helper") in calls
+    assert ("Run", "global:Helper") not in calls
+
+
+def test_powershell_global_function_beside_one_in_a_begin_block_stays_apart(tmp_path):
+    """A file-scope begin block runs in the script scope, unlike a function body."""
+    f = tmp_path / "mod.ps1"
+    f.write_text("begin {\n    function global:Helper { 1 }\n    function Helper { 2 }\n}\n")
+    labels = {n["label"] for n in extract_powershell(f)["nodes"]}
+    assert {"global:Helper()", "Helper()"} <= labels
+
+
+@pytest.mark.parametrize("other", [
+    "function Wrapper { function Helper { 2 } }\n",
+    "Invoke-Command { function Helper { 2 } }\n",
+    "class C { [void] M() { function Helper { 2 } } }\n",
+])
+def test_powershell_inner_function_does_not_take_a_global_functions_calls(tmp_path, other):
+    """A `Helper` declared inside a function, script block or method is not visible at
+    file level, so a bare call there still reaches `function global:Helper`."""
+    f = tmp_path / "mod.ps1"
+    f.write_text("function global:Helper { 1 }\n" + other + "function Run { Helper }\n")
+    r = extract_powershell(f)
+    helper = next(n for n in r["nodes"] if n["source_location"] == "L1" and n["label"] != f.name)
+    run = next(n for n in r["nodes"] if n["label"] == "Run()")
+    assert (run["id"], helper["id"]) in {
+        (e["source"], e["target"]) for e in r["edges"] if e["relation"] == "calls"
+    }
+
+
+def test_powershell_scope_modifier_without_a_name_is_kept(tmp_path):
+    """`function script:` parses but names nothing, so it must not become `()`."""
+    f = tmp_path / "mod.ps1"
+    f.write_text("function script: { 1 }\n")
+    assert "script:()" in {n["label"] for n in extract_powershell(f)["nodes"]}
+
+
 # ── TypeScript dynamic imports ───────────────────────────────────────────────
 
 def test_ts_dynamic_import_no_error():
@@ -6066,6 +6171,181 @@ def test_zig_member_call_does_not_cross_resolve_to_a_same_named_free_function(tm
     }
     assert ("caller()", ".helper()") in calls
     assert ("caller()", "helper()") not in calls
+
+
+_ZIG_TWO_TYPES = """
+const std = @import("std");
+const other = @import("other.zig");
+const Arena = std.heap.ArenaAllocator;
+
+const Parser = struct {
+    pub fn init() Parser { return .{}; }
+    pub fn deinit(self: *Parser) void { _ = self; }
+    pub fn next(self: *Parser) void { _ = self; }
+};
+
+const Lexer = struct {
+    const Self = @This();
+    pub fn init() !Self { return .{}; }
+    pub fn deinit(self: *Self) void { _ = self; }
+    pub fn reset(self: *Self) void { self.deinit(); }
+};
+"""
+
+
+@_needs_zig
+@pytest.mark.parametrize("body, expected", [
+    # The receiver names or holds a type declared in this file.
+    ("fn caller() void { _ = Lexer.init(); }", {"lexer_init"}),
+    ("fn caller() void { var l = try Lexer.init(); defer l.deinit(); }",
+     {"lexer_init", "lexer_deinit"}),
+    ("fn caller() void { var l: Lexer = .init(); l.deinit(); }", {"lexer_init", "lexer_deinit"}),
+    ("fn caller() void { var l: Lexer = try .init(); }", {"lexer_init"}),
+    ("fn caller() void { var l = Lexer{}; l.deinit(); }", {"lexer_deinit"}),
+    ("fn caller(l: ?*Lexer) void { l.?.deinit(); }", {"lexer_deinit"}),
+    ("const L = Lexer;\nfn caller() void { _ = L.init(); }", {"lexer_init"}),
+    ("fn make() Lexer { return .{}; }\nfn caller() void { var l = make(); l.deinit(); }",
+     {"make", "lexer_deinit"}),
+    ("fn get() ?Lexer { return null; }\nfn caller() void { var l = get() orelse return; l.deinit(); }",
+     {"get", "lexer_deinit"}),
+    ("const Pair = struct { p: Parser, l: ?*Lexer };\nfn caller(x: *Pair) void { x.l.?.deinit(); }",
+     {"lexer_deinit"}),
+    ("const Mode = enum { on, off, fn deinit(m: Mode) void { _ = m; } };\n"
+     "fn caller() void { Mode.on.deinit(); }", {"mode_deinit"}),
+    # The same name in sibling blocks is two variables, each with its own type.
+    ("fn caller() void { { var a = Parser{}; a.deinit(); } { var a = Lexer{}; a.deinit(); } }",
+     {"parser_deinit", "lexer_deinit"}),
+    ("fn caller(x: anytype) void { { var a = Lexer{}; a.deinit(); } if (x) |a| { a.deinit(); } }",
+     {"lexer_deinit"}),
+    ("fn caller(x: anytype) void { if (x) |a| { _ = a; } else { var a = Lexer{}; a.deinit(); } }",
+     {"lexer_deinit"}),
+    ("fn caller(f: *const fn (l: Parser) void, l: *Lexer) void { l.deinit(); }", {"lexer_deinit"}),
+    # The receiver lives in std or another module: nothing here is the target.
+    ("fn caller() void { var a = std.heap.ArenaAllocator.init(x); a.deinit(); }", set()),
+    ("fn caller() void { var a = Arena.init(x); a.deinit(); }", set()),
+    ("fn caller(it: *std.mem.TokenIterator) void { it.next(); }", set()),
+    ("fn caller() void { _ = other.Thing.init(); }", set()),
+    ("fn caller() void { other.sub.Thing.next(); }", set()),
+    ("const up = @import(\"../std.zig\");\n"
+     "fn caller() void { var it = up.mem.split(x); it.next(); }", set()),
+    ("const Own = struct { it: std.mem.TokenIterator };\nfn caller(o: *Own) void { o.it.next(); }",
+     set()),
+    ("const Own = struct { gpa: std.mem.Allocator };\n"
+     "fn caller(o: *Own) void { var it = std.io.lines(o.gpa); it.next(); }", set()),
+    ("fn caller() void { const S = struct {}; S.next(); }", set()),
+    # The receiver is unknown: only a method one type declares is a safe match.
+    ("fn caller(x: anytype) void { x.next(); x.deinit(); }", {"parser_next"}),
+    ("fn helper() void {}\nfn caller(x: anytype) void { x.helper(); }", set()),
+    ("fn caller(h: *other.Handle) void { h.parser.next(); }", {"parser_next"}),
+    ("fn caller(a: std.mem.Allocator) void { const p = a.create(Parser); p.next(); }",
+     {"parser_next"}),
+    ("fn caller(x: anytype) void { if (x) |v| { v.next(); } else { const v = std.a; } }",
+     {"parser_next"}),
+    ("fn caller() void { const x = .{}; x.next(); }", {"parser_next"}),
+    ("fn caller(f: *const fn (Lexer) void) void { _ = Lexer.init(); }", {"lexer_init"}),
+])
+def test_zig_member_call_binds_to_its_receivers_type(tmp_path, body, expected):
+    """`Lexer.init()` and `std...init()` both used to bind to `Parser.init`, the
+    first `.init()` in the file, because the receiver was never looked at."""
+    f = tmp_path / "z.zig"
+    f.write_text(_ZIG_TWO_TYPES + body + "\n", encoding="utf-8")
+    r = extract_zig(f)
+    assert "error" not in r
+    assert len({n["id"] for n in r["nodes"] if n["label"] == ".init()"}) == 2
+    caller = next(n["id"] for n in r["nodes"] if n["label"] == "caller()")
+    prefix = caller.removesuffix("caller")
+    calls = {e["target"].removeprefix(prefix) for e in r["edges"]
+             if e["relation"] == "calls" and e["source"] == caller}
+    assert calls == expected
+
+
+@_needs_zig
+def test_zig_unknown_receiver_guess_is_inferred_not_extracted(tmp_path):
+    """A dotted call whose receiver type is resolved is EXTRACTED; a call on an
+    unknown receiver bound only because a single type declares the name is a
+    guess, so it is INFERRED (on the rubric), not a full-confidence edge."""
+    f = tmp_path / "z.zig"
+    f.write_text(
+        _ZIG_TWO_TYPES
+        + "fn exact() void { var l: Lexer = undefined; l.reset(); }\n"
+        + "fn guess(x: anytype) void { x.next(); }\n",
+        encoding="utf-8")
+    r = extract_zig(f)
+    assert "error" not in r
+    conf = {e["target"].rsplit("_", 1)[1]: e["confidence"]
+            for e in r["edges"] if e["relation"] == "calls"}
+    assert conf.get("reset") == "EXTRACTED"   # receiver type known
+    assert conf.get("next") == "INFERRED"     # receiver unknown, sole-declarer guess
+
+
+@_needs_zig
+def test_zig_self_call_binds_to_the_enclosing_type(tmp_path):
+    f = tmp_path / "z.zig"
+    f.write_text(_ZIG_TWO_TYPES, encoding="utf-8")
+    calls = [(e["source"], e["target"]) for e in extract_zig(f)["edges"]
+             if e["relation"] == "calls"]
+    assert len(calls) == 1
+    assert calls[0][0].endswith("lexer_reset") and calls[0][1].endswith("lexer_deinit")
+
+
+@_needs_zig
+def test_zig_file_that_is_a_struct_resolves_self_calls(tmp_path):
+    """A Zig file is itself a struct, usually named with `const Self = @This()`, so
+    `self.x()` reaches the file's own function -- not a nested type's `x`."""
+    f = tmp_path / "Queue.zig"
+    f.write_text(
+        "const Self = @This();\nlexer: Lexer,\n"
+        "const Lexer = struct { pub fn flush(self: *Lexer) void { _ = self; } };\n"
+        "pub fn flush(self: *Self) void { _ = self; }\n"
+        "pub fn a(self: *Self) void { self.flush(); }\n"
+        "pub fn b(self: *Self) void { self.lexer.flush(); }\n", encoding="utf-8")
+    calls = {(e["source"].rsplit("_", 1)[1], e["target"].endswith("lexer_flush"))
+             for e in extract_zig(f)["edges"] if e["relation"] == "calls"}
+    assert calls == {("a", False), ("b", True)}
+
+
+@_needs_zig
+@pytest.mark.parametrize("top_level", [False, True])
+def test_zig_same_named_nested_types_stay_apart(tmp_path, top_level):
+    """`A.Inner` and `B.Inner` shared one node, merging their methods. A top-level
+    type keeps the plain id even when a nested one is declared before it."""
+    inner = "const Inner = struct { pub fn init() Inner { return .{}; } };\n"
+    f = tmp_path / "z.zig"
+    f.write_text(
+        f"const A = struct {{ {inner} pub fn go() void {{ _ = Inner.init(); }} }};\n"
+        f"const B = struct {{ {inner} pub fn go() void {{ _ = Inner.init(); }} }};\n"
+        + (inner if top_level else "")
+        + "fn both() void { _ = A.Inner.init(); _ = B.Inner.init(); }\n", encoding="utf-8")
+    r = extract_zig(f)
+    prefix = next(n["id"] for n in r["nodes"] if n["label"] == "A").removesuffix("a")
+    ids = {n["id"].removeprefix(prefix) for n in r["nodes"] if n["label"] == "Inner"}
+    a = "a_inner" if top_level else "inner"
+    assert ids == {a, "b_inner"} | ({"inner"} if top_level else set())
+    calls = {(e["source"].removeprefix(prefix), e["target"].removeprefix(prefix))
+             for e in r["edges"] if e["relation"] == "calls"}
+    assert calls == {("a_go", f"{a}_init"), ("b_go", "b_inner_init"),
+                     ("both", f"{a}_init"), ("both", "b_inner_init")}
+
+
+@_needs_zig
+def test_zig_very_long_receiver_chain_keeps_the_rest_of_the_file(tmp_path):
+    f = tmp_path / "z.zig"
+    chain = "".join(f"const v{i} = v{i - 1}.x;" for i in range(1, 1500))
+    f.write_text(_ZIG_TWO_TYPES + "fn caller(v0: Lexer) void { " + chain +
+                 " v1499.deinit(); _ = Lexer.init(); }\n", encoding="utf-8")
+    calls = {e["target"] for e in extract_zig(f)["edges"]
+             if e["relation"] == "calls" and e["source"].endswith("caller")}
+    assert len(calls) == 1 and calls.pop().endswith("lexer_init")
+
+
+@_needs_zig
+def test_zig_self_referential_bindings_terminate(tmp_path):
+    f = tmp_path / "z.zig"
+    chain = "".join(f"const v{i} = std.f(v{i + 1}, v{i + 1}, v{i + 1});" for i in range(60))
+    f.write_text(
+        _ZIG_TWO_TYPES + "const A = B;\nconst B = A;\n"
+        "fn caller() void { A.next(); " + chain + " v0.next(); }\n", encoding="utf-8")
+    assert "error" not in extract_zig(f)
 
 
 @_needs_commonlisp

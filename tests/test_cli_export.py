@@ -1015,6 +1015,34 @@ def test_cluster_only_happy_path_exits_zero(tmp_path):
     assert "communities" in r.stdout
 
 
+@pytest.mark.parametrize("command", ["cluster-only", "label"])
+def test_reclustering_preserves_external_stubs(tmp_path, command):
+    """Filtering out an import can leave its stub isolated in a saved graph."""
+    out = tmp_path / "graphify-out"
+    out.mkdir()
+    path = out / "graph.json"
+    stub = {"external": True, "type": "external", "file_type": "concept", "source_file": ""}
+    nodes = [
+        {"id": "a", "label": "a.py", "file_type": "code", "source_file": "a.py"},
+        {"id": "b", "label": "b.py", "file_type": "code", "source_file": "b.py"},
+        {**stub, "id": "unused", "label": "unused"},
+        {**stub, "id": "member", "label": "member"},
+    ]
+    links = [{"source": "a", "target": "b", "relation": "imports",
+              "confidence": "EXTRACTED", "confidence_score": 1.0, "source_file": "a.py"}]
+    group = {"id": "group", "nodes": ["a", "b", "member"], "relation": "participate_in"}
+    path.write_text(json.dumps({"nodes": nodes, "links": links, "hyperedges": [group]}), encoding="utf-8")
+
+    result = _run([command, ".", "--no-viz"], tmp_path, env={**os.environ, "GRAPHIFY_BACKEND": "none"})
+
+    assert result.returncode == 0, result.stderr
+    saved = json.loads(path.read_text(encoding="utf-8"))
+    assert {node["id"] for node in saved["nodes"]} == {"a", "b", "unused", "member"}
+    assert saved["links"] == links
+    assert saved["hyperedges"][0]["nodes"] == group["nodes"]
+    assert (out / "GRAPH_REPORT.md").is_file()
+
+
 def test_cluster_only_preserves_parallel_edges(tmp_path):
     """#3999: cluster-only reloads graph.json into a simple Graph (one edge per
     node pair) to re-cluster, then used to write THAT back out, silently

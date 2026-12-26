@@ -9,6 +9,7 @@ unique basenames are left bare. Ids/edges are never changed — only labels.
 from __future__ import annotations
 
 import networkx as nx
+import pytest
 
 from graphify.build import (
     _disambiguate_file_node_labels,
@@ -156,3 +157,70 @@ def test_duplicate_source_files_with_distinct_keys():
     assert reassigned["ast_po"] == "process-order/index.ts"
     assert reassigned["doc_po"] == "process-order/index.ts"
     assert reassigned["ast_sr"] == "send-receipt/index.ts"
+
+
+def test_label_goes_back_to_basename_once_the_collision_is_gone():
+    """A node carried over from an earlier graph keeps the qualified label it
+    got while a same-named sibling existed; once the sibling is gone a full
+    build labels it with the bare basename, so the pass must too."""
+    G = nx.DiGraph()
+    G.add_node("x_utils", label="x/utils.py", file_type="code", source_file="x/utils.py")
+    G.add_node("sym", label="x/utils.py", file_type="code", source_file="y/x/utils.py.md")
+    _disambiguate_file_node_labels(G)
+    assert G.nodes["x_utils"]["label"] == "utils.py"
+    assert G.nodes["sym"]["label"] == "x/utils.py", "not a file label for its source"
+
+    nodes = [{"id": "x_util", "label": "x/util.ts", "file_type": "code", "source_file": "x/util.ts"}]
+    disambiguate_file_labels_in_nodes(nodes)
+    assert nodes[0]["label"] == "util.ts"
+
+
+def test_shrinking_three_way_collision_shortens_the_survivors():
+    G = nx.DiGraph()
+    for nid, sf in [("a", "a/x/index.ts"), ("b", "b/x/index.ts"), ("c", "c/index.ts")]:
+        G.add_node(nid, label="index.ts", file_type="code", source_file=sf)
+    _disambiguate_file_node_labels(G)
+    assert G.nodes["a"]["label"] == "a/x/index.ts"
+    G.remove_node("b")
+    _disambiguate_file_node_labels(G)
+    assert G.nodes["a"]["label"] == "x/index.ts"
+    assert G.nodes["c"]["label"] == "c/index.ts"
+
+
+@pytest.mark.parametrize("command", ["update", "extract"])
+@pytest.mark.parametrize("name", ["utils.py", "util.c", "util.ts"])
+def test_incremental_run_drops_the_qualifier_when_the_sibling_is_deleted(
+    tmp_path, command: str, name: str
+) -> None:
+    import json
+    import os
+    import subprocess
+    import sys
+
+    args = {"update": ["update", "."], "extract": ["extract", ".", "--code-only", "--no-cluster"]}[command]
+    # No ambient GRAPHIFY_* setting (GRAPHIFY_FORCE would turn both runs into
+    # full builds) and no LLM credentials.
+    env = {k: v for k, v in os.environ.items()
+           if not k.startswith("GRAPHIFY_") and not k.endswith("_API_KEY")
+           and k not in ("OLLAMA_BASE_URL", "AWS_PROFILE")}
+    env["GRAPHIFY_BACKEND"] = "none"
+    body = "int FN(void) { return 1; }\n" if name.endswith(".c") else (
+        "export function FN() { return 1; }\n" if name.endswith(".ts") else "def FN():\n    return 1\n")
+    for d in ("x", "y"):
+        (tmp_path / d).mkdir()
+        (tmp_path / d / name).write_text(body.replace("FN", f"fn_{d}"), encoding="utf-8")
+
+    def run() -> dict:
+        result = subprocess.run([sys.executable, "-m", "graphify", *args], cwd=tmp_path,
+                                capture_output=True, text=True, env=env)
+        assert result.returncode == 0, result.stderr
+        graph = json.loads((tmp_path / "graphify-out" / "graph.json").read_text(encoding="utf-8"))
+        # The fixture parsed: each live file's function is in the graph.
+        functions = {n["label"] for n in graph["nodes"]}
+        assert "fn_x()" in functions, sorted(functions)
+        return {n.get("source_file"): n["label"] for n in graph["nodes"]
+                if n.get("source_file") and n["label"] in (name, f"x/{name}", f"y/{name}")}
+
+    assert run()[f"x/{name}"] == f"x/{name}"
+    (tmp_path / "y" / name).unlink()
+    assert run() == {f"x/{name}": name}
