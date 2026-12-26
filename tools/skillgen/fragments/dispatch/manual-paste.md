@@ -1,8 +1,8 @@
 **Step B2 - Dispatch subagents and paste their responses**
 
 > **No automated subagent tool:** this host has no parallel Agent/Task API, so
-> extraction is driven by hand. Dispatch a subagent per chunk however the host
-> allows (a fresh conversation, a parallel pane), then paste each response back.
+> extraction is driven by hand. Dispatch one subagent per chunk using your host's
+> subagent tool (a fresh conversation, a parallel pane), then paste each response back.
 
 For each chunk of uncached files (20-25 per chunk), give a subagent the extraction prompt below. When it returns, paste its JSON response and write it to that chunk's file so Step B3 can collect it:
 
