@@ -2057,6 +2057,23 @@ def _resolve_graphify_exe(project: bool = False) -> str:
                 found = str(candidate)
                 break
     return (found or "graphify").replace("\\", "/")
+def _preflight_codex_hook(project_dir: Path) -> None:
+    """Validate an existing .codex/hooks.json before writing any project files.
+
+    A bad existing hooks file must abort the project install before the skill
+    directory or AGENTS.md is touched, instead of leaving a partial install
+    behind after _install_codex_hook refuses the file (#2416).
+    """
+    hooks_path = project_dir / ".codex" / "hooks.json"
+    existing = _read_settings_for_merge(hooks_path)
+    hooks = existing.get("hooks", {})
+    if not isinstance(hooks, dict):
+        _refuse_to_modify(hooks_path)
+    pre_tool = hooks.get("PreToolUse", [])
+    if not isinstance(pre_tool, list):
+        _refuse_to_modify(hooks_path)
+
+
 def _install_codex_hook(project_dir: Path, project: bool = False) -> None:
     """Add graphify PreToolUse hook to .codex/hooks.json.
 
@@ -2217,6 +2234,8 @@ def _project_install(platform_name: str, project_dir: Path | None = None, strict
         _kiro_install(project_dir)
         _print_project_git_add_hint([project_dir / ".kiro"])
     elif platform_name in ("aider", "amp", "codex", "opencode", "claw", "droid", "trae", "trae-cn", "hermes"):
+        if platform_name == "codex":
+            _preflight_codex_hook(project_dir)
         skill_dst = _copy_skill_file(platform_name, project=True, project_dir=project_dir)
         _agents_install(project_dir, platform_name, project=True)
         hint_paths = [_project_scope_root(skill_dst, project_dir), project_dir / "AGENTS.md"]
