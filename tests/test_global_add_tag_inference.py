@@ -114,3 +114,29 @@ def test_remove_can_address_a_repo_registered_under_an_empty_tag(monkeypatch, tm
 
     assert "" not in _manifest(store)
     assert _nodes(store) == []
+
+
+def test_global_add_rejects_missing_as_and_supports_equals_form(monkeypatch, tmp_path, store, capsys):
+    graph = tmp_path / "graph.json"
+    _write_graph(graph)
+
+    for bad in (["--as"], ["--as="]):
+        assert _run(monkeypatch, ["graphify", "global", "add", str(graph), *bad]) == 1
+        assert "--as requires a repo tag" in capsys.readouterr().err
+
+    assert _run(monkeypatch, ["graphify", "global", "add", str(graph), "--as=chosen"]) == 0
+    assert list(_manifest(store)) == ["chosen"]
+
+
+def test_global_list_handles_null_added_at(monkeypatch, store, capsys):
+    import json
+    from graphify import global_graph
+
+    global_graph._GLOBAL_DIR.mkdir(parents=True, exist_ok=True)
+    global_graph._GLOBAL_MANIFEST.write_text(
+        json.dumps({"repos": {"demo": {"node_count": 3, "added_at": None}}}),
+        encoding="utf-8",
+    )
+
+    assert _run(monkeypatch, ["graphify", "global", "list"]) == 0
+    assert "demo: 3 nodes, added ?" in capsys.readouterr().out
