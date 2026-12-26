@@ -2,6 +2,11 @@
 
 Full release notes with details on each version: [GitHub Releases](https://github.com/Graphify-Labs/graphify/releases)
 
+## Unreleased — notebook review follow-up
+
+- Notebook sidecars refuse existing symlinks and replace their own directory entry atomically, so a final-component symlink or hardlink cannot redirect a write. The configured output directory remains trusted; this is not protection against concurrent replacement of its ancestors.
+- Normalize the notebook filename stem and provenance header to NFC as well as the path hash, keeping names and payloads stable across NFC/NFD checkouts.
+
 ## 0.9.134 (2026-12-26)
 
 A new-language receiver-resolution wave plus a set of incremental/watch correctness fixes. The Scala, Ruby, Zig, Dart, OCaml, PowerShell and Rust extractor changes alter extraction output, so the AST cache schema bumps (71 to 72) and those inputs re-extract on the first build after upgrading; the bare JS/TS call fix also re-extracts cached Astro files. The remaining incremental/watch fixes need no rebuild.
