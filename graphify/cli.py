@@ -2597,8 +2597,7 @@ def dispatch_command(cmd: str) -> None:
         # (#2706). The graph is written to <root>/<GRAPHIFY_OUT_NAME>/graph.json,
         # so the root is the output dir's parent; a graph pointed at directly by
         # --graph falls back to its own directory.
-        from graphify.paths import GRAPHIFY_OUT_NAME
-        graph_root = gp.parent.parent if gp.parent.name == GRAPHIFY_OUT_NAME else gp.parent
+        graph_root = _graph_root_for(gp)
         # Resolve once so an unresolvable seed can set the documented exit code
         # (3 = ambiguous name, 4 = no matching node), matching `explain`; a
         # script could not branch on `affected` while it always exited 0 (#4792).
@@ -4954,6 +4953,12 @@ def dispatch_command(cmd: str) -> None:
         # so a fresh checkout writes graphify-out/ at the project root, matching
         # the skill.md pipeline.
         out_root = (out_dir.resolve() if out_dir else target)
+        from graphify.paths import home_store_conflict
+
+        conflict = home_store_conflict(target)
+        if conflict:
+            print(f"error: {conflict}", file=sys.stderr)
+            sys.exit(1)
         graphify_out = out_root / _GRAPHIFY_OUT
         graphify_out.mkdir(parents=True, exist_ok=True)
         # Persist corpus-shaping options so later update/watch/hook rebuilds
