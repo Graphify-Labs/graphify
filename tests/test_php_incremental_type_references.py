@@ -83,3 +83,20 @@ def test_edited_php_file_links_to_the_class_its_namespace_names(tmp_path):
     edges = {(s, r, t) for s, r, t, _ in _graph(root)[1]}
     assert ("web_page_page", "inherits", "other_base_base") in edges
     assert ("web_page_page", "inherits", "app_base_base") not in edges
+
+
+def test_updating_a_relative_subdirectory_keeps_links_to_unchanged_classes(tmp_path, monkeypatch):
+    # Run from the parent, stored paths are relative to it, not to the scanned directory.
+    page = "<?php\n" + _USERS["use"]
+    graphs = []
+    for name, first in (("updated", page), ("fresh", page + "// note\n")):
+        cwd = tmp_path / name
+        _write(cwd / "p", {"app/Base.php": _BASE, "web/Page.php": first})
+        monkeypatch.chdir(cwd)
+        assert _rebuild_code(Path("p"), no_cluster=True)
+        if first == page:
+            _write(cwd / "p", {"web/Page.php": page + "// note\n"})
+            assert _rebuild_code(Path("p"), no_cluster=True, incremental=True)
+        graphs.append(_graph(cwd / "p"))
+
+    assert graphs[0] == graphs[1]
