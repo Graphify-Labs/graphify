@@ -1279,22 +1279,11 @@ def _install_gemini_hook(project_dir: Path, project: bool = False) -> None:
     _write_settings_with_backup(settings_path, settings)
     print("  .gemini/settings.json  ->  BeforeTool hook registered")
 def _uninstall_gemini_hook(project_dir: Path) -> None:
-    settings_path = project_dir / ".gemini" / "settings.json"
-    if not settings_path.exists():
-        return
-    try:
-        settings = json.loads(settings_path.read_text(encoding="utf-8"))
-    except json.JSONDecodeError:
-        return
-    before_tool = settings.get("hooks", {}).get("BeforeTool", [])
-    if not isinstance(before_tool, list):
-        return
-    filtered = _strip_graphify_hooks(before_tool)
-    if filtered == before_tool:
-        return
-    settings["hooks"]["BeforeTool"] = filtered
-    _write_settings_with_backup(settings_path, settings)
-    print("  .gemini/settings.json  ->  BeforeTool hook removed")
+    _strip_hook_events(
+        project_dir / ".gemini" / "settings.json",
+        ("BeforeTool",),
+        "  .gemini/settings.json  ->  BeforeTool hook removed",
+    )
 def gemini_uninstall(project_dir: Path | None = None, *, project: bool = False, remove_user_skill: bool | None = None) -> None:
     """Remove the graphify section from GEMINI.md, uninstall hook, and remove skill file.
 
@@ -2104,22 +2093,11 @@ def _install_codex_hook(project_dir: Path, project: bool = False) -> None:
 
 def _uninstall_codex_hook(project_dir: Path) -> None:
     """Remove graphify PreToolUse hook from .codex/hooks.json."""
-    hooks_path = project_dir / ".codex" / "hooks.json"
-    if not hooks_path.exists():
-        return
-    try:
-        existing = json.loads(hooks_path.read_text(encoding="utf-8"))
-    except json.JSONDecodeError:
-        return
-    pre_tool = existing.get("hooks", {}).get("PreToolUse", [])
-    if not isinstance(pre_tool, list):
-        return
-    filtered = _strip_graphify_hooks(pre_tool)
-    if filtered == pre_tool:
-        return
-    existing["hooks"]["PreToolUse"] = filtered
-    _write_settings_with_backup(hooks_path, existing)
-    print(f"  .codex/hooks.json  ->  PreToolUse hook removed")
+    _strip_hook_events(
+        project_dir / ".codex" / "hooks.json",
+        ("PreToolUse",),
+        "  .codex/hooks.json  ->  PreToolUse hook removed",
+    )
 def _agents_install(project_dir: Path, platform: str, project: bool = False) -> None:
     """Write the graphify section to the local AGENTS.md for always-on platforms."""
     target = (project_dir or Path(".")) / "AGENTS.md"
@@ -2469,21 +2447,24 @@ def _uninstall_claude_hook(project_dir: Path) -> None:
     claude_dir = project_dir / ".claude"
     for name in ("settings.json", "settings.local.json"):
         _strip_graphify_hook(claude_dir / name)
-def _strip_graphify_hook(settings_path: Path) -> None:
-    """Drop graphify PreToolUse and SessionStart hooks from a single Claude
-    settings file, if present."""
+def _strip_hook_events(
+    settings_path: Path, events: tuple[str, ...], message: str | None = None
+) -> None:
+    """Drop graphify entries for *events* from a JSON settings/hooks file."""
     if not settings_path.exists():
         return
     try:
         settings = json.loads(settings_path.read_text(encoding="utf-8"))
     except json.JSONDecodeError:
         return
-    hooks = settings.get("hooks", {})
+    if not isinstance(settings, dict):
+        return
+    hooks = settings.get("hooks")
     if not isinstance(hooks, dict):
         return
     removed = []
-    for event in ("PreToolUse", "SessionStart"):
-        groups = hooks.get(event, [])
+    for event in events:
+        groups = hooks.get(event)
         if not isinstance(groups, list):
             continue
         filtered = _strip_graphify_hooks(groups)
@@ -2493,8 +2474,17 @@ def _strip_graphify_hook(settings_path: Path) -> None:
     if not removed:
         return
     _write_settings_with_backup(settings_path, settings)
-    for event in removed:
-        print(f"  .claude/{settings_path.name}  ->  {event} hook removed")
+    if message is not None:
+        print(message)
+    else:
+        for event in removed:
+            print(f"  .claude/{settings_path.name}  ->  {event} hook removed")
+
+
+def _strip_graphify_hook(settings_path: Path) -> None:
+    """Drop graphify PreToolUse and SessionStart hooks from a single Claude
+    settings file, if present."""
+    _strip_hook_events(settings_path, ("PreToolUse", "SessionStart"))
 
 
 def _unsafe_purge_reason(out: Path, project_dir: Path) -> str | None:
@@ -2712,22 +2702,11 @@ def _install_codebuddy_hook(project_dir: Path) -> None:
     print(f"  .codebuddy/settings.json  ->  PreToolUse hooks registered")
 def _uninstall_codebuddy_hook(project_dir: Path) -> None:
     """Remove graphify PreToolUse hook from .codebuddy/settings.json."""
-    settings_path = project_dir / ".codebuddy" / "settings.json"
-    if not settings_path.exists():
-        return
-    try:
-        settings = json.loads(settings_path.read_text(encoding="utf-8"))
-    except json.JSONDecodeError:
-        return
-    pre_tool = settings.get("hooks", {}).get("PreToolUse", [])
-    if not isinstance(pre_tool, list):
-        return
-    filtered = _strip_graphify_hooks(pre_tool)
-    if filtered == pre_tool:
-        return
-    settings["hooks"]["PreToolUse"] = filtered
-    _write_settings_with_backup(settings_path, settings)
-    print(f"  .codebuddy/settings.json  ->  PreToolUse hook removed")
+    _strip_hook_events(
+        project_dir / ".codebuddy" / "settings.json",
+        ("PreToolUse",),
+        "  .codebuddy/settings.json  ->  PreToolUse hook removed",
+    )
 def codebuddy_uninstall(project_dir: Path | None = None, *, project: bool = False, remove_user_skill: bool | None = None) -> None:
     """Remove the graphify skill tree (SKILL.md + references/) and the CODEBUDDY.md section.
 

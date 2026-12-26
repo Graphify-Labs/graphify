@@ -201,3 +201,16 @@ def test_strip_drops_only_emptied_groups_and_passes_malformed_through():
         "not-a-dict",
         {"matcher": "Bash", "hooks": "not-a-list"},
     ]
+
+
+@pytest.mark.parametrize("platform", sorted(_INSTALLERS))
+@pytest.mark.parametrize("payload", ['{"hooks": null}', '{"hooks": []}', "[]", "null"])
+def test_uninstall_ignores_non_dict_settings_or_hooks(tmp_path, platform, payload):
+    _, uninstall, rel_path, _ = _INSTALLERS[platform]
+    settings_path = tmp_path / rel_path
+    settings_path.parent.mkdir(parents=True, exist_ok=True)
+    settings_path.write_text(payload, encoding="utf-8")
+
+    uninstall(tmp_path)
+
+    assert settings_path.read_text(encoding="utf-8") == payload
