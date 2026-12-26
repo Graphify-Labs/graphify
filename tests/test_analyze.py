@@ -1137,3 +1137,41 @@ def test_graph_diff_ignores_null_or_empty_src_tgt_and_preserves_zero():
     diff_added = graph_diff(nx.Graph(), G_added)
     pairs = {(e["source"], e["target"]) for e in diff_added["new_edges"]}
     assert pairs == {("a", "b"), (0, "b")}
+
+
+def test_cross_file_surprises_skips_same_file_and_caches_node_checks(monkeypatch):
+    import graphify.analyze as analyze_mod
+
+    G = nx.Graph()
+    # Same-file nodes and edges (should be skipped before _is_file_node / _is_concept_node)
+    G.add_node("a1", label="func_a1", source_file="a.py")
+    G.add_node("a2", label="func_a2", source_file="a.py")
+    G.add_edge("a1", "a2", relation="calls", confidence="EXTRACTED")
+    # File hub in a.py
+    G.add_node("a_hub", label="a.py", source_file="a.py")
+    # Cross-file semantic edge between real nodes
+    G.add_node("b1", label="func_b1", source_file="b.py")
+    G.add_edge("a1", "b1", relation="calls", confidence="INFERRED")
+    # Cross-file edge involving a file hub (should be filtered out)
+    G.add_edge("a_hub", "b1", relation="references", confidence="INFERRED")
+    # Cross-file edge involving a concept node (no extension -> should be filtered out)
+    G.add_node("concept1", label="Concept", source_file="concept_doc")
+    G.add_edge("concept1", "b1", relation="references", confidence="INFERRED")
+
+    file_calls = []
+    orig_is_file = analyze_mod._is_file_node
+
+    def tracked_is_file(graph, node_id):
+        file_calls.append(node_id)
+        return orig_is_file(graph, node_id)
+
+    monkeypatch.setattr(analyze_mod, "_is_file_node", tracked_is_file)
+
+    communities = {0: ["a1", "a2", "a_hub"], 1: ["b1", "concept1"]}
+    results = analyze_mod.surprising_connections(G, communities, top_n=5)
+    assert len(results) == 1
+    assert {results[0]["source"], results[0]["target"]} == {"func_a1", "func_b1"}
+    # a2 only had a same-file edge, so _is_file_node should never be called for it,
+    # and b1 should be checked at most once thanks to per-call caching.
+    assert "a2" not in file_calls
+    assert file_calls.count("b1") == 1
