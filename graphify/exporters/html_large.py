@@ -582,7 +582,7 @@ _LARGE_SCRIPT = r"""
       if (active && !active.has(i)) continue;
       const cid = indexed ? members[i].cid : community[i];
       const source = indexed ? members[i].entry[0] : sources[sourceIds[i]];
-      const path = (source || '(no source)').replaceAll('\\', '/');
+      const path = normalizeSourcePath(source);
       const slash = path.lastIndexOf('/');
       const folder = slash < 0 ? '.' : path.slice(0, slash);
       const key = level === 'folders' ? folder : groupByFile ? path : '';
@@ -620,7 +620,9 @@ _LARGE_SCRIPT = r"""
     } else {
       const order = groups.slice();
       if (layout === 'paths') {
-        const pathOf = g => g.key || (indexed ? members[g.members[0]].entry[0] : sources[sourceIds[g.members[0]]]) || '';
+        const pathOf = g => g.key || normalizeSourcePath(
+          indexed ? members[g.members[0]].entry[0] : sources[sourceIds[g.members[0]]]
+        );
         order.sort((a, b) => pathOf(a).localeCompare(pathOf(b)) || a.cid - b.cid);
       } else {
         order.sort((a, b) => b.members.length - a.members.length || a.cid - b.cid);

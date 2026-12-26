@@ -195,6 +195,11 @@ network.on('afterDrawing', function(ctx) {{
 </script>"""
 
 _LEGEND_ORDER_JS = r"""
+function normalizeSourcePath(path) {
+  // U+005C is one Windows path separator in the emitted JavaScript.
+  return (path || '(no source)').replaceAll('\u005c', '/');
+}
+
 // Open only the selected branch. All names come from the graph, including
 // in aggregated exports, and must be treated as untrusted text.
 function attachExplorer(row, title, getMembers, focus) {
@@ -272,7 +277,7 @@ function attachExplorer(row, title, getMembers, focus) {
       if (offset + 80 < entries.length) button('Next \u203a', () => render(items, depth, offset + 80));
     }
     const items = getMembers().map(([path, label, id]) => ({
-      parts: (path || '(no source)').replaceAll('\\', '/').split('/').filter(Boolean),
+      parts: normalizeSourcePath(path).split('/').filter(Boolean),
       label, id
     }));
     render(items, 0);

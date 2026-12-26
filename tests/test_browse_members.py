@@ -42,19 +42,34 @@ def test_single_community_keeps_source_index_above_limit(tmp_path):
     assert "</script><script>unsafe()" not in html
 
 
-def test_explorer_opens_single_backslash_windows_paths(tmp_path):
+@pytest.mark.parametrize("options", [
+    {},
+    {"node_limit": 1},
+    {"node_limit": 1, "force_canvas": True},
+], ids=["vis", "aggregated-vis", "aggregated-canvas"])
+def test_explorer_opens_single_backslash_windows_paths(tmp_path, options):
     node = shutil.which("node")
     if not node:
         pytest.skip("Node.js required for the HTML explorer")
     g = nx.Graph()
     g.add_node("fn", source_file=r"src\nested\f.cpp", label="parse")
+    g.add_node("other", source_file="src/other.cpp", label="other")
     out = tmp_path / "graph.html"
-    to_html(g, {0: ["fn"]}, str(out))
+    assert to_html(g, {0: list(g)}, str(out), **options)
     html = out.read_text(encoding="utf8")
-    explorer = html[html.index("function attachExplorer("):html.index("function enableLegendGrouping(")]
-    payload = html.split("const RAW_NODES = ", 1)[1].split(";", 1)[0]
-    script = "const RAW_NODES = " + payload + ";\n" + r'''
+    explorer = html[html.index("function normalizeSourcePath("):html.index("function enableLegendGrouping(")]
+    if options.get("force_canvas"):
+        meta = json.loads(html.split('id="graphify-meta" type="application/json">', 1)[1].split('</script>', 1)[0])
+        members = meta["legend"][0]["indexedMembers"]
+    else:
+        nodes, _ = json.JSONDecoder().raw_decode(html.split("const RAW_NODES = ", 1)[1])
+        members = nodes[0].get("indexedMembers") or [
+            [n["source_file"], n["label"], n["id"]] for n in nodes
+        ]
+    script = "const members = " + json.dumps(members) + ";\n" + r'''
 const assert = require('node:assert/strict');
+assert.equal(normalizeSourcePath(String.raw`C:\src\lib/f.cpp`), 'C:/src/lib/f.cpp');
+assert.equal(normalizeSourcePath('src/nested/f.cpp'), 'src/nested/f.cpp');
 function element() {
   return {
     children: [], style: {}, focus() {},
@@ -66,18 +81,20 @@ function element() {
 }
 const wrap = element(), row = element();
 const document = {createElement: element, getElementById: () => wrap};
-const member = RAW_NODES[0];
-attachExplorer(row, 'Demo', () => [[member.source_file, member.label, member.id]], null);
+attachExplorer(row, 'Demo', () => members, null);
 row.children[0].onclick({stopPropagation() {}});
 const pane = wrap.children[0];
 for (const part of ['src/', 'nested/', 'f.cpp']) {
   const child = pane.children.find(el => el.textContent.includes(part));
+  assert.equal(pane.children.filter(el => el.textContent.includes(part)).length, 1);
   assert.ok(child, part);
   child.onclick();
 }
 assert.equal(pane.children.at(-1).textContent, 'parse');
 '''
-    result = subprocess.run([node, "-e", explorer + script], capture_output=True, text=True, timeout=10)
+    result = subprocess.run(
+        [node, "-e", explorer + script], capture_output=True, text=True, timeout=10
+    )
     assert result.returncode == 0, result.stderr
 
 
