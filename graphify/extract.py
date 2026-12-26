@@ -19,7 +19,7 @@ from typing import Any, Callable, Iterable
 from .cache import load_cached, save_cached
 from .cargo_introspect import package_name
 from .ids import STYLESHEET_REFERENCE_PREFIX
-from .security import redact_secrets
+from .security import _METADATA_MAX_DEPTH, redact_secrets
 from .mcp_ingest import extract_mcp_config, is_mcp_config_path
 from .manifest_ingest import extract_package_manifest, is_package_manifest_path
 from .resolver_registry import (
@@ -249,17 +249,65 @@ def _raise_recursion_limit() -> None:
         sys.setrecursionlimit(_RECURSION_LIMIT)
 
 
-def _redact_rationale_labels(result: dict) -> dict:
-    """Redact credential shapes from every rationale node label.
+def _unique_redacted_key(existing: dict[object, object], key: object) -> object:
+    """Return a redacted mapping key that does not collide with keys already in *existing*."""
+    if not isinstance(key, str):
+        return key
+    redacted = redact_secrets(key)
+    if redacted not in existing:
+        return redacted
+    n = 2
+    candidate = f"{redacted} ({n})"
+    while candidate in existing:
+        n += 1
+        candidate = f"{redacted} ({n})"
+    return candidate
 
-    Rationale labels are free text copied out of comments and docstrings, so
-    this runs on every extractor's output (before it is cached) rather than
-    relying on each language extractor to call ``redact_secrets`` itself.
+
+def _redact_nested(value: object, *, _depth: int = 0) -> object:
+    """Recursively redact credential shapes inside extracted attributes/metadata."""
+    if isinstance(value, str):
+        return redact_secrets(value)
+    if isinstance(value, dict):
+        if _depth >= _METADATA_MAX_DEPTH:
+            return {}
+        out: dict[object, object] = {}
+        for k, v in value.items():
+            out[_unique_redacted_key(out, k)] = _redact_nested(v, _depth=_depth + 1)
+        return out
+    if isinstance(value, list):
+        if _depth >= _METADATA_MAX_DEPTH:
+            return []
+        return [_redact_nested(item, _depth=_depth + 1) for item in value]
+    if isinstance(value, tuple):
+        if _depth >= _METADATA_MAX_DEPTH:
+            return ()
+        return tuple(_redact_nested(item, _depth=_depth + 1) for item in value)
+    return value
+
+
+def _redact_rationale_labels(result: dict) -> dict:
+    """Redact credential shapes from extracted node labels, attributes, and metadata.
+
+    Runs on every extractor's output (before it is cached) rather than relying
+    on each language extractor to call ``redact_secrets`` itself.
     """
     for node in result.get("nodes") or ():
         label = node.get("label")
-        if node.get("file_type") == "rationale" and isinstance(label, str):
+        if isinstance(label, str):
             node["label"] = redact_secrets(label)
+        for field_name in ("attributes", "metadata"):
+            if field_name in node and node[field_name] is not None:
+                node[field_name] = _redact_nested(node[field_name])
+        module_source = node.get("module_source")
+        if isinstance(module_source, str):
+            node["module_source"] = redact_secrets(module_source)
+    for edge in result.get("edges") or ():
+        if "metadata" in edge and edge["metadata"] is not None:
+            edge["metadata"] = _redact_nested(edge["metadata"])
+        ctx = edge.get("context")
+        if isinstance(ctx, str):
+            edge["context"] = redact_secrets(ctx)
     return result
 
 

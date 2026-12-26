@@ -691,3 +691,90 @@ def test_redact_rationale_labels_covers_any_extractor():
     out = _redact_rationale_labels(result)
     assert out["nodes"][0]["label"] == "WHY: [redacted]"
     assert out["nodes"][1]["label"] == "deploy"
+
+
+def test_redact_rationale_labels_redacts_non_rationale_nodes_and_attributes():
+    from graphify.extract import _redact_rationale_labels
+    result = {
+        "nodes": [
+            {
+                "id": "c1",
+                "label": f"Deploy with {_GH_TOKEN}",
+                "file_type": "code",
+                "attributes": {
+                    "endpoint": "https://admin:SuperSecret123@internal.example.com/api",
+                    "nested": [{"url": f"Bearer {_AWS_KEY}1234567890"}],
+                },
+                "metadata": {"note": f"key={_AWS_KEY}"},
+            },
+            {
+                "id": "d1",
+                "label": "plain heading",
+                "file_type": "document",
+                "attributes": {"count": 3, "flag": True},
+            },
+        ],
+        "edges": [
+            {
+                "source": "c1",
+                "target": "d1",
+                "context": f"token {_GH_TOKEN}",
+                "metadata": {"url": "postgres://svc:hunter2@db.internal/app"},
+            }
+        ],
+    }
+    out = _redact_rationale_labels(result)
+    n0 = out["nodes"][0]
+    assert n0["label"] == "Deploy with [redacted]"
+    assert n0["attributes"]["endpoint"] == "https://[redacted]@internal.example.com/api"
+    assert _AWS_KEY not in n0["attributes"]["nested"][0]["url"]
+    assert n0["metadata"]["note"] == "key=[redacted]"
+    assert out["nodes"][1]["label"] == "plain heading"
+    assert out["nodes"][1]["attributes"] == {"count": 3, "flag": True}
+    assert out["edges"][0]["context"] == "token [redacted]"
+    assert out["edges"][0]["metadata"]["url"] == "postgres://[redacted]@db.internal/app"
+
+
+def test_redact_rationale_labels_does_not_leak_secrets_past_max_depth():
+    import json
+    from graphify.extract import _redact_rationale_labels
+
+    deep: dict = {"token": _GH_TOKEN}
+    for _ in range(15):
+        deep = {"nested": deep}
+    deep_list: object = [_GH_TOKEN]
+    for _ in range(15):
+        deep_list = [deep_list]
+
+    result = {
+        "nodes": [
+            {"id": "c1", "label": "ok", "file_type": "code", "metadata": deep, "attributes": {"items": deep_list}}
+        ]
+    }
+    out = _redact_rationale_labels(result)
+    assert _GH_TOKEN not in json.dumps(out)
+
+
+def test_redact_rationale_labels_preserves_values_on_redacted_key_collision():
+    from graphify.extract import _redact_rationale_labels
+
+    second_tok = "ghp_" + "z9Y8x7W6v5U4t3S2r1Q0p9O8n7M6l5K4j3I2"
+    result = {
+        "nodes": [
+            {
+                "id": "c1",
+                "label": "ok",
+                "file_type": "code",
+                "metadata": {
+                    _GH_TOKEN: "first_val",
+                    "[redacted]": "literal_val",
+                    second_tok: "third_val",
+                },
+            }
+        ]
+    }
+    out = _redact_rationale_labels(result)
+    md = out["nodes"][0]["metadata"]
+    assert len(md) == 3
+    assert set(md.values()) == {"first_val", "literal_val", "third_val"}
+    assert _GH_TOKEN not in md and second_tok not in md

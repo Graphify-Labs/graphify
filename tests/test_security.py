@@ -573,6 +573,19 @@ def test_sanitize_metadata_string_caps_length():
     assert len(result) <= _METADATA_MAX_VALUE_LEN
 
 
+def test_sanitize_metadata_string_does_not_split_html_entity():
+    # '"' escapes to '&quot;' starting at index 510; naive slicing at 512 would leave '&q'.
+    raw_quote = "a" * (_METADATA_MAX_VALUE_LEN - 2) + '"rest'
+    out_quote = _sanitize_metadata_string(raw_quote)
+    assert out_quote == "a" * (_METADATA_MAX_VALUE_LEN - 2)
+    assert len(out_quote) <= _METADATA_MAX_VALUE_LEN
+
+    raw_amp = "a" * (_METADATA_MAX_VALUE_LEN - 3) + "&rest"
+    out_amp = _sanitize_metadata_string(raw_amp)
+    assert out_amp == "a" * (_METADATA_MAX_VALUE_LEN - 3)
+    assert len(out_amp) <= _METADATA_MAX_VALUE_LEN
+
+
 def test_sanitize_metadata_string_coerces_non_string():
     # Non-str/dict/list/scalar inputs route through string sanitisation.
     class _Custom:
@@ -661,6 +674,68 @@ def test_sanitize_metadata_bool_not_coerced_to_int():
     assert out["flag_t"] is True
     assert out["flag_f"] is False
     assert out["num"] == 1
+
+
+def test_sanitize_metadata_redacts_secrets():
+    gh_tok = "ghp_" + "a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8"
+    jwt = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.abc123def456"
+    long_prefix = "x" * (_METADATA_MAX_VALUE_LEN - 11) + " "
+    out = sanitize_metadata({
+        "endpoint": "https://admin:SuperSecret123@internal.example.com/api",
+        "header": f"Bearer {jwt}",
+        "nested": {"token_text": f"use {gh_tok}"},
+        "items": [f"token={gh_tok}", "plain"],
+        "boundary": f"{long_prefix}{gh_tok}",
+    })
+    assert out["endpoint"] == "https://[redacted]@internal.example.com/api"
+    assert out["header"] == "Bearer [redacted]"
+    assert isinstance(out["nested"], dict)
+    assert out["nested"]["token_text"] == "use [redacted]"
+    assert out["items"] == ["token=[redacted]", "plain"]
+    assert isinstance(out["boundary"], str)
+    assert "ghp_" not in out["boundary"]
+    assert len(out["boundary"]) <= _METADATA_MAX_VALUE_LEN
+
+
+def test_sanitize_metadata_enforces_max_attributes():
+    from graphify.security import _METADATA_MAX_ATTRIBUTES
+
+    huge = {f"key_{i}": i for i in range(_METADATA_MAX_ATTRIBUTES + 50)}
+    out = sanitize_metadata(huge)
+    assert len(out) == _METADATA_MAX_ATTRIBUTES
+
+
+def test_sanitize_metadata_enforces_max_depth():
+    # Deeply nested dicts and lists must be bounded rather than hitting
+    # RecursionError or emitting arbitrarily deep payloads.
+    deep_dict: dict[str, Any] = {}
+    cur = deep_dict
+    for _ in range(50):
+        nxt: dict[str, Any] = {}
+        cur["a"] = nxt
+        cur = nxt
+    cur["leaf"] = "secret"
+
+    out_dict = sanitize_metadata(deep_dict)
+    depth = 0
+    node: Any = out_dict
+    while isinstance(node, dict) and "a" in node:
+        depth += 1
+        node = node["a"]
+    assert depth <= 10
+    assert node == {}
+
+    deep_list: Any = ["leaf"]
+    for _ in range(50):
+        deep_list = [deep_list]
+    out_list = _sanitize_metadata_value(deep_list)
+    list_depth = 0
+    cur_list: Any = out_list
+    while isinstance(cur_list, list) and cur_list:
+        list_depth += 1
+        cur_list = cur_list[0]
+    assert list_depth <= 10
+    assert cur_list == []
 
 
 # ── redact_secrets ────────────────────────────────────────────────────────────
