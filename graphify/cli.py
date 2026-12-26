@@ -2984,7 +2984,7 @@ def dispatch_command(cmd: str) -> None:
                 _und = _nx.Graph()
                 _und.add_nodes_from(sorted(G.nodes))
                 _und.add_edges_from(sorted((min(u, v), max(u, v)) for u, v in G.edges()))
-                path_nodes, _n_routes, _routes_capped = _weakest_shortest_path(
+                path_nodes, _eligible, _excluded = _weakest_shortest_path(
                     _und, G, src_nid, tgt_nid)
             else:
                 # Directed by default (#2487). True direction is NOT raw arc
@@ -3012,7 +3012,7 @@ def dispatch_command(cmd: str) -> None:
                     for u, v, d in G.edges(data=True)
                     if d.get("relation") == "contains" or d.get("reverse_call")
                 ))
-                path_nodes, _n_routes, _routes_capped = _weakest_shortest_path(
+                path_nodes, _eligible, _excluded = _weakest_shortest_path(
                     _dg, G, src_nid, tgt_nid)
         except (_nx.NetworkXNoPath, _nx.NodeNotFound):
             if undirected:
@@ -3067,11 +3067,7 @@ def dispatch_command(cmd: str) -> None:
             else:
                 segments.append(f"<--{rel}{conf_str}-- {G.nodes[v].get('label', v)}")
         print(f"Shortest path ({hops} hops):\n  " + " ".join(segments))
-        _summary = _path_confidence_line(hop_datas)
-        if _summary and _n_routes > 1:
-            # Several routes tie on length; report the weakest's confidence so it
-            # never overstates how sure the connection is (#4881).
-            _summary += f" (weakest of {'256+' if _routes_capped else _n_routes} equal-length routes)"
+        _summary = _path_confidence_line(hop_datas, _eligible, _excluded)
         if _summary:
             print(_summary)
         from graphify import querylog
