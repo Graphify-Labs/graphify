@@ -3,6 +3,7 @@ import math
 import re
 import tempfile
 from pathlib import Path
+import pytest
 from graphify.build import build_from_json
 from graphify.cluster import cluster
 from graphify.export import to_json, to_cypher, to_graphml, to_html, to_canvas, to_obsidian, to_svg
@@ -1123,6 +1124,26 @@ def test_backup_same_day_retries_missing_sidecar(tmp_path, monkeypatch, capsys):
 
 # ── GRAPHIFY_BACKUP_KEEP: bounded dated backups ──────────────────────────────
 
+_BACKUP_TODAY = "2026-06-15"
+
+
+@pytest.fixture
+def backup_env(monkeypatch):
+    """A fixed "today" after the January 2026 fixture folders, and no backup
+    settings inherited from the shell, so neither can change what is kept."""
+    from datetime import date
+    import graphify.export as export_mod
+
+    class _FixedDate(date):
+        @classmethod
+        def today(cls):
+            return cls.fromisoformat(_BACKUP_TODAY)
+
+    monkeypatch.setattr(export_mod, "date", _FixedDate)
+    monkeypatch.delenv("GRAPHIFY_NO_BACKUP", raising=False)
+    monkeypatch.delenv("GRAPHIFY_BACKUP_KEEP", raising=False)
+
+
 def _protected_graph_with_backups(tmp_path, dates):
     """A protected graph plus pre-existing dated backup folders."""
     (tmp_path / "graph.json").write_text('{"nodes":[],"links":[]}')
@@ -1138,65 +1159,58 @@ def _dated_dirs(tmp_path):
                   if p.is_dir() and re.fullmatch(r"\d{4}-\d{2}-\d{2}", p.name))
 
 
-def test_backup_keep_unset_keeps_every_backup(tmp_path, monkeypatch):
+def test_backup_keep_unset_keeps_every_backup(tmp_path, backup_env):
     """Without GRAPHIFY_BACKUP_KEEP nothing is pruned (unchanged default)."""
-    from datetime import date
     from graphify.export import backup_if_protected
-    monkeypatch.delenv("GRAPHIFY_BACKUP_KEEP", raising=False)
     old = ["2026-01-01", "2026-01-02", "2026-01-03", "2026-01-04"]
     _protected_graph_with_backups(tmp_path, old)
     assert backup_if_protected(tmp_path) is not None
-    assert _dated_dirs(tmp_path) == sorted(old + [date.today().isoformat()])
+    assert _dated_dirs(tmp_path) == sorted(old + [_BACKUP_TODAY])
 
 
-def test_backup_keep_prunes_oldest(tmp_path, monkeypatch, capsys):
+def test_backup_keep_prunes_oldest(tmp_path, backup_env, monkeypatch, capsys):
     """GRAPHIFY_BACKUP_KEEP=N keeps the N newest dated folders, today included."""
-    from datetime import date
     from graphify.export import backup_if_protected
     monkeypatch.setenv("GRAPHIFY_BACKUP_KEEP", "2")
     _protected_graph_with_backups(tmp_path, ["2026-01-01", "2026-01-02", "2026-01-03"])
     result = backup_if_protected(tmp_path)
-    assert result is not None and result.name == date.today().isoformat()
-    assert _dated_dirs(tmp_path) == ["2026-01-03", date.today().isoformat()]
+    assert result is not None and result.name == _BACKUP_TODAY
+    assert _dated_dirs(tmp_path) == ["2026-01-03", _BACKUP_TODAY]
     assert "removed 2 older backup(s)" in capsys.readouterr().out
 
 
-def test_backup_keep_one_keeps_today(tmp_path, monkeypatch):
+def test_backup_keep_one_keeps_today(tmp_path, backup_env, monkeypatch):
     """KEEP=1 leaves exactly today's backup, which holds the pre-overwrite graph."""
-    from datetime import date
     from graphify.export import backup_if_protected
     monkeypatch.setenv("GRAPHIFY_BACKUP_KEEP", "1")
     _protected_graph_with_backups(tmp_path, ["2026-01-01"])
     result = backup_if_protected(tmp_path)
-    assert _dated_dirs(tmp_path) == [date.today().isoformat()]
+    assert _dated_dirs(tmp_path) == [_BACKUP_TODAY]
     assert (result / "graph.json").exists()
 
 
-def test_backup_keep_never_removes_today_even_if_future_dated(tmp_path, monkeypatch):
+def test_backup_keep_never_removes_today_even_if_future_dated(tmp_path, backup_env, monkeypatch):
     """A folder dated after today sorts last; today's backup is still kept,
     and the limit still holds."""
-    from datetime import date
     from graphify.export import backup_if_protected
     monkeypatch.setenv("GRAPHIFY_BACKUP_KEEP", "1")
     _protected_graph_with_backups(tmp_path, ["2026-01-01", "2999-12-31"])
     backup_if_protected(tmp_path)
-    assert _dated_dirs(tmp_path) == [date.today().isoformat()]
+    assert _dated_dirs(tmp_path) == [_BACKUP_TODAY]
 
 
-def test_backup_keep_counts_today_with_future_dated_folder(tmp_path, monkeypatch):
+def test_backup_keep_counts_today_with_future_dated_folder(tmp_path, backup_env, monkeypatch):
     """KEEP=2 with a future-dated folder: today plus the newest other folder."""
-    from datetime import date
     from graphify.export import backup_if_protected
     monkeypatch.setenv("GRAPHIFY_BACKUP_KEEP", "2")
     _protected_graph_with_backups(tmp_path, ["2026-01-01", "2026-01-02", "2999-12-31"])
     backup_if_protected(tmp_path)
-    assert _dated_dirs(tmp_path) == sorted([date.today().isoformat(), "2999-12-31"])
+    assert _dated_dirs(tmp_path) == sorted([_BACKUP_TODAY, "2999-12-31"])
 
 
-def test_backup_keep_prunes_on_identical_same_day_backup(tmp_path, monkeypatch):
+def test_backup_keep_prunes_on_identical_same_day_backup(tmp_path, backup_env, monkeypatch):
     """The no-copy path (identical same-day backup) also applies the limit."""
     from graphify.export import backup_if_protected
-    monkeypatch.delenv("GRAPHIFY_BACKUP_KEEP", raising=False)
     _protected_graph_with_backups(tmp_path, ["2026-01-01", "2026-01-02"])
     assert backup_if_protected(tmp_path) is not None
     monkeypatch.setenv("GRAPHIFY_BACKUP_KEEP", "1")
@@ -1204,7 +1218,7 @@ def test_backup_keep_prunes_on_identical_same_day_backup(tmp_path, monkeypatch):
     assert len(_dated_dirs(tmp_path)) == 1
 
 
-def test_backup_keep_leaves_non_backup_entries(tmp_path, monkeypatch):
+def test_backup_keep_leaves_non_backup_entries(tmp_path, backup_env, monkeypatch):
     """Only YYYY-MM-DD folders with a real date are pruned."""
     from graphify.export import backup_if_protected
     monkeypatch.setenv("GRAPHIFY_BACKUP_KEEP", "1")
@@ -1218,7 +1232,7 @@ def test_backup_keep_leaves_non_backup_entries(tmp_path, monkeypatch):
     assert not (tmp_path / "2026-01-01").exists()
 
 
-def test_backup_keep_invalid_value_warns_and_keeps_all(tmp_path, monkeypatch, capsys):
+def test_backup_keep_invalid_value_warns_and_keeps_all(tmp_path, backup_env, monkeypatch, capsys):
     """A non-integer, zero or negative value warns and deletes nothing."""
     from graphify.export import backup_if_protected
     old = ["2026-01-01", "2026-01-02"]
@@ -1232,7 +1246,7 @@ def test_backup_keep_invalid_value_warns_and_keeps_all(tmp_path, monkeypatch, ca
         assert "GRAPHIFY_BACKUP_KEEP" in capsys.readouterr().err
 
 
-def test_backup_keep_not_applied_when_backup_fails(tmp_path, monkeypatch):
+def test_backup_keep_not_applied_when_backup_fails(tmp_path, backup_env, monkeypatch):
     """A failed backup never prunes: the old snapshots are the only safety net."""
     import shutil
     from graphify.export import backup_if_protected
@@ -1250,7 +1264,7 @@ def test_backup_keep_not_applied_when_backup_fails(tmp_path, monkeypatch):
     assert {"2026-01-01", "2026-01-02"} <= set(_dated_dirs(tmp_path))
 
 
-def test_backup_keep_ignored_when_backups_disabled(tmp_path, monkeypatch):
+def test_backup_keep_ignored_when_backups_disabled(tmp_path, backup_env, monkeypatch):
     """GRAPHIFY_NO_BACKUP=1 wins: no backup, and nothing is pruned."""
     from graphify.export import backup_if_protected
     monkeypatch.setenv("GRAPHIFY_NO_BACKUP", "1")
