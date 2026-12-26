@@ -162,8 +162,41 @@ def _gh(*args: str, cwd: str | Path | None = None) -> list | dict | None:
         return None
 
 
+_REPO_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*(?:/[A-Za-z0-9][A-Za-z0-9._-]*){1,2}$")
+
+
+def validate_repo(repo: object) -> tuple[str | None, str | None]:
+    """Validate an optional GitHub repo slug (OWNER/REPO or HOST/OWNER/REPO)."""
+    if repo is None or repo == "":
+        return None, None
+    if not isinstance(repo, str) or ".." in repo or not _REPO_RE.match(repo):
+        return None, "error: repo must be in OWNER/REPO or HOST/OWNER/REPO format"
+    return repo, None
+
+
+def validate_base(base: object) -> tuple[str | None, str | None]:
+    """Validate an optional git branch name (rejecting non-strings, whitespace, and leading '-')."""
+    if base is None or base == "":
+        return None, None
+    if (
+        not isinstance(base, str)
+        or base.startswith("-")
+        or any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in base)
+    ):
+        return None, "error: base must be a valid branch name"
+    return base, None
+
+
+def _require_valid_repo(repo: object) -> str | None:
+    clean, err = validate_repo(repo)
+    if err is not None:
+        raise ValueError(err)
+    return clean
+
+
 def _detect_default_branch(repo: str | None = None, cwd: str | Path | None = None) -> str:
     """Auto-detect the repo's default branch via gh, then git, then fall back to 'main'."""
+    repo = _require_valid_repo(repo)
     # Try gh first — works for any repo, not just the current directory
     args = ["repo", "view"]
     if repo:
@@ -254,6 +287,7 @@ def fetch_prs(
     limit: int = 50,
     cwd: str | Path | None = None,
 ) -> list[PRInfo]:
+    repo = _require_valid_repo(repo)
     resolved_base = base or _detect_default_branch(repo, cwd=cwd)
     args = [
         "pr", "list", "--state", "open", "--limit", str(limit),
@@ -275,6 +309,7 @@ def fetch_pr(
     base: str | None = None,
     cwd: str | Path | None = None,
 ) -> PRInfo | None:
+    repo = _require_valid_repo(repo)
     resolved_base = base or _detect_default_branch(repo, cwd=cwd)
     args = [
         "pr", "view", str(number),
@@ -298,6 +333,7 @@ def fetch_pr_files(
     repo: str | None = None,
     cwd: str | Path | None = None,
 ) -> list[str]:
+    repo = _require_valid_repo(repo)
     args = ["pr", "diff", str(number), "--name-only"]
     if repo:
         args += ["--repo", repo]
