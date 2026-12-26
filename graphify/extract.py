@@ -15512,7 +15512,8 @@ def extract(
     if _php_sel:
         try:
             _resolve_php_type_references(
-                [r for r, _ in _php_sel], [p for _, p in _php_sel], all_nodes, all_edges
+                [r for r, _ in _php_sel], [p for _, p in _php_sel], all_nodes, all_edges,
+                context_nodes=resolution_context_nodes, root=root,
             )
         except Exception as exc:
             import logging

@@ -6390,11 +6390,16 @@ def _php_fqn_from_raw(raw: str, ns: str, uses: dict[str, str]) -> str:
     return f"{ns}\\{raw}" if ns else raw
 
 
+_PHP_SUFFIXES = frozenset({".php", ".phtml", ".php3", ".php4", ".php5", ".php7", ".phps"})
+
+
 def _resolve_php_type_references(
     per_file: list[dict],
     paths: list[Path],
     all_nodes: list[dict],
     all_edges: list[dict],
+    context_nodes: list[dict] | None = None,
+    root: Path | None = None,
 ) -> None:
     """Disambiguate PHP inherits/implements/mixes_in/imports/references targets
     using each file's ``namespace`` declaration and ``use`` imports (#1923).
@@ -6408,6 +6413,10 @@ def _resolve_php_type_references(
     FQN-labeled sourceless stub, which the bare-label rewire cannot collapse.
     References with no namespace facts are left untouched so the unique-label
     rewire keeps handling plain (non-namespaced) PHP as before.
+
+    An incremental run re-extracts only the changed files; ``context_nodes``
+    carries the classes of the unchanged ones. Without them a ``use`` of an
+    unchanged class looks external and its edges move to a stub.
     """
     try:
         import tree_sitter_php as tsphp
@@ -6538,6 +6547,50 @@ def _resolve_php_type_references(
         fqn = f"{ns}\\{label}" if ns else label
         fqn_to_id.setdefault(fqn.lower(), nid)
 
+    # Classes of unchanged files, by lower bare name. Their files are read only
+    # when a changed file names such a class.
+    context_by_bare: dict[str, list[tuple[str, str]]] = {}
+    for node in context_nodes or []:
+        label = str(node.get("label") or "").strip()
+        src = str(node.get("source_file") or "")
+        nid = node.get("id")
+        if not (label and src and nid) or src in ns_by_file:
+            continue
+        if label.endswith(")") or "." in label or effective_suffix(src).lower() not in _PHP_SUFFIXES:
+            continue
+        context_by_bare.setdefault(label.lower(), []).append((src, nid))
+    context_ns: dict[str, str | None] = {}  # None: unreadable or multi-namespace
+
+    def _context_namespace(src: str) -> str | None:
+        if src not in context_ns:
+            path = Path(src)
+            if not path.is_absolute() and root is not None:
+                path = root / path
+            try:
+                source = _read_source_bytes(path, warn=False)
+                found = {
+                    _read_text(c, source)
+                    for n in parser.parse(source).root_node.children
+                    if n.type == "namespace_definition"
+                    for c in n.children if c.type == "namespace_name"
+                }
+            except Exception:
+                context_ns[src] = None
+            else:
+                context_ns[src] = None if len(found) > 1 else next(iter(found), "")
+        return context_ns[src]
+
+    def _definition_of(fqn: str) -> str | None:
+        found = fqn_to_id.get(fqn.lower())
+        if found:
+            return found
+        ns, _, bare = fqn.lower().rpartition("\\")
+        for src, nid in context_by_bare.get(bare, ()):
+            context_namespace = _context_namespace(src)
+            if context_namespace is not None and context_namespace.lower() == ns:
+                return nid
+        return None
+
     node_ids = {n.get("id") for n in all_nodes if n.get("id")}
     stub_label: dict[str, str] = {
         n["id"]: n.get("label", "")
@@ -6600,7 +6653,7 @@ def _resolve_php_type_references(
         else:
             continue  # no namespace facts: legacy unique-label rewire applies
 
-        resolved = fqn_to_id.get(fqn.lower())
+        resolved = _definition_of(fqn)
         if resolved and resolved != tgt:
             edge["target"] = resolved
             repointed_from.add(tgt)
