@@ -4434,6 +4434,12 @@ def _rebuild_code_inner(
                 resolution_context_edges = []
                 resolution_context_stub_ids = set()
 
+        # extract() anchors relative sources at watch_root, the stored ones are
+        # relative to project_root.
+        _rebase_relative_source_files(
+            {"nodes": resolution_context_nodes, "edges": resolution_context_edges},
+            project_root, watch_root,
+        )
         commit = _git_head(cwd=watch_root)
         result = extract(
             extract_targets,
