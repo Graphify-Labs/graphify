@@ -12,6 +12,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
+
 PYTHON = sys.executable
 
 
@@ -451,3 +453,44 @@ def test_merge_graphs_reports_nothing_when_no_external_collision(tmp_path):
     assert r.returncode == 0, r.stderr
     assert "unified" not in r.stdout
     assert "Merged 2 graphs -> 4 nodes" in r.stdout
+
+
+# A malformed INPUT graph used to end in a raw Python traceback, while a bad
+# --previous file, a missing input and an oversized one each already produced
+# a single `error:` line. Each shape below reached a different unguarded line.
+_MALFORMED_INPUTS = {
+    "invalid_json": b"{not json",
+    "not_utf8": b"\xff\xfe\x00{",
+    "top_level_list": b"[1, 2]",
+    "top_level_string": b'"x"',
+    "no_nodes_key": b'{"links": []}',
+    "nodes_not_a_list": b'{"nodes": {"a": 1}, "links": []}',
+    "node_not_an_object": b'{"nodes": ["a"], "links": []}',
+    "links_not_a_list": b'{"nodes": [{"id": "a"}], "links": 5}',
+    "link_not_an_object": b'{"nodes": [{"id": "a"}], "links": ["x"]}',
+    "link_missing_target": b'{"nodes": [{"id": "a"}], "links": [{"source": "a"}]}',
+    # These load, then fail while the graph is prefixed for merging.
+    "unhashable_link_endpoint": b'{"nodes": [{"id": "a"}], "links": [{"source": [], "target": "a"}]}',
+    "graph_attrs_not_an_object": b'{"nodes": [{"id": "a"}], "links": [], "graph": [1]}',
+    # json.loads raises a plain ValueError past the integer-digit limit and a
+    # RecursionError on nesting too deep to parse.
+    "integer_past_digit_limit": b'{"nodes": [{"id": ' + b"9" * 5000 + b'}], "links": []}',
+    "nesting_too_deep": b"[" * 100000,
+}
+
+
+@pytest.mark.parametrize("shape", sorted(_MALFORMED_INPUTS))
+def test_merge_graphs_malformed_input_errors_gracefully(shape, tmp_path):
+    good = tmp_path / "r1" / "graphify-out" / "graph.json"
+    bad = tmp_path / "r2" / "graphify-out" / "graph.json"
+    _write(good, directed=False, multigraph=False, node_id="x")
+    bad.parent.mkdir(parents=True, exist_ok=True)
+    bad.write_bytes(_MALFORMED_INPUTS[shape])
+    out = tmp_path / "merged.json"
+
+    r = _run(["merge-graphs", str(good), str(bad), "--out", str(out)], tmp_path)
+    assert r.returncode == 1
+    assert "Traceback" not in r.stderr, r.stderr
+    error_lines = [ln for ln in r.stderr.splitlines() if ln.startswith("error:")]
+    assert len(error_lines) == 1 and str(bad) in error_lines[0], r.stderr
+    assert not out.exists()
