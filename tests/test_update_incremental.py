@@ -431,3 +431,72 @@ def test_cli_update_force_keeps_the_full_path(tmp_path: Path) -> None:
     forced = _cli(["update", ".", "--force"], root)
     assert forced.returncode == 0, forced.stderr
     assert "Incremental:" not in forced.stdout
+
+
+def _drop_calls(root: Path) -> None:
+    """Leave the graph as an extractor that did not find ``calls`` edges would."""
+    path = root / "graphify-out" / "graph.json"
+    data = json.loads(path.read_text())
+    data["links"] = [e for e in data["links"] if e["relation"] != "calls"]
+    path.write_text(json.dumps(data))
+
+
+def _has_calls(root: Path) -> bool:
+    data = json.loads((root / "graphify-out" / "graph.json").read_text())
+    return any(e["relation"] == "calls" for e in data["links"])
+
+
+@pytest.mark.parametrize("stamped", [True, False], ids=["stamp", "graph-json-only"])
+def test_graph_from_another_version_is_rebuilt_once(
+    built: Path, monkeypatch: pytest.MonkeyPatch, stamped: bool
+) -> None:
+    """No file changed, but the extractor did, so every file is out of date.
+
+    ``graphify extract`` writes no build stamp. The version in graph.json is all
+    there is to go by then.
+    """
+    _drop_calls(built)
+    if not stamped:
+        out = built / "graphify-out"
+        (out / ".graphify_build_state.json").unlink()
+        data = json.loads((out / "graph.json").read_text())
+        # Hyperedges come before the version, so it can be far into the file.
+        data["graph"] = {"hyperedges": [{"label": "x" * 100_000}], **data["graph"]}
+        (out / "graph.json").write_text(json.dumps(data))
+    monkeypatch.setattr("graphify.cache._EXTRACTOR_VERSION", "999.0.0")
+
+    calls = _spy_extract(monkeypatch)
+    assert _rebuild_code(built, incremental=True, acquire_lock=False) is True
+    assert _has_calls(built)
+    assert len(calls) == 1
+
+    assert _rebuild_code(built, incremental=True, acquire_lock=False) is True
+    assert len(calls) == 1, "the graph is current now, so nothing is left to extract"
+
+
+def test_hook_rebuild_does_not_vouch_for_files_it_kept(
+    built: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The hook re-extracts the files it names. The rest are still the old ones."""
+    _drop_calls(built)
+    monkeypatch.setattr("graphify.cache._AST_CACHE_SCHEMA", 10_000)
+    changed = built / "src" / "b.py"
+    changed.write_text("def fb():\n    return 2\n")
+    assert _rebuild_code(built, changed_paths=[changed], acquire_lock=False) is True
+    assert not _has_calls(built)
+
+    assert _rebuild_code(built, incremental=True, acquire_lock=False) is True
+    assert _has_calls(built)
+
+
+def test_graph_without_a_version_stays_incremental(
+    built: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    out = built / "graphify-out"
+    (out / ".graphify_build_state.json").unlink()
+    data = json.loads((out / "graph.json").read_text())
+    del data["graph"]["graphify_version"]
+    (out / "graph.json").write_text(json.dumps(data))
+    calls = _spy_extract(monkeypatch)
+    assert _rebuild_code(built, incremental=True, acquire_lock=False) is True
+    assert calls == []
