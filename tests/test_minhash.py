@@ -2,7 +2,16 @@
 from __future__ import annotations
 import numpy as np
 import pytest
-from graphify._minhash import MinHash, MinHashLSH, _optimal_lsh_params
+import graphify._minhash as _minhash
+from graphify._minhash import (
+    USING_RUST_MINHASH,
+    MinHash,
+    MinHashLSH,
+    _LSH_PARAMS_CACHE,
+    _optimal_lsh_params,
+    _optimal_lsh_params_py,
+    make_minhashes_batch,
+)
 
 
 def _minhash_for(text: str, num_perm: int = 128) -> MinHash:
@@ -99,3 +108,50 @@ def test_dedup_import_does_not_pull_scipy_or_numpy_testing():
     import graphify.dedup  # noqa: F401
     assert "scipy" not in sys.modules
     assert "numpy.testing" not in sys.modules
+
+
+@pytest.mark.skipif(not USING_RUST_MINHASH, reason="optional Rust minhash shared library not built")
+def test_rust_minhash_parity_with_python():
+    assert USING_RUST_MINHASH is True
+    for thresh in (0.3, 0.5, 0.7, 0.85):
+        for nperm in (64, 128):
+            _LSH_PARAMS_CACHE.pop((thresh, nperm), None)
+            assert _optimal_lsh_params(thresh, nperm) == _optimal_lsh_params_py(thresh, nperm)
+
+    samples = [
+        "",
+        "a",
+        "ab",
+        "graph extractor",
+        "graphextractor",
+        "authentication manager",
+        "authentication managers",
+        "हिंदी शब्द",
+    ]
+    rust_sketches = make_minhashes_batch(samples, num_perm=128)
+    assert len(rust_sketches) == len(samples)
+    for text, rm in zip(samples, rust_sketches):
+        stripped = text.replace(" ", "")
+        shingles = {stripped} if len(stripped) < 3 else {stripped[i : i + 3] for i in range(len(stripped) - 2)}
+        pm = MinHash(num_perm=128)
+        for s in shingles:
+            pm.update(s.encode("utf-8"))
+        assert np.array_equal(rm.hashvalues, pm.hashvalues), f"Mismatch on {text!r}"
+
+
+def test_make_minhashes_batch_python_fallback(monkeypatch):
+    monkeypatch.setattr(_minhash, "_RUST_LIB", None)
+    monkeypatch.delitem(_LSH_PARAMS_CACHE, (0.5, 128), raising=False)
+    assert _optimal_lsh_params(0.5, 128) == _optimal_lsh_params_py(0.5, 128)
+    assert make_minhashes_batch([], num_perm=128) == []
+
+    samples = ["", "a", "ab", "graph extractor", "graphextractor", "हिंदी शब्द"]
+    sketches = make_minhashes_batch(samples, num_perm=128)
+    assert len(sketches) == len(samples)
+    for text, m in zip(samples, sketches):
+        stripped = text.replace(" ", "")
+        shingles = {stripped} if len(stripped) < 3 else {stripped[i : i + 3] for i in range(len(stripped) - 2)}
+        expected = MinHash(num_perm=128)
+        for s in shingles:
+            expected.update(s.encode("utf-8"))
+        assert np.array_equal(m.hashvalues, expected.hashvalues), f"Mismatch on {text!r}"
