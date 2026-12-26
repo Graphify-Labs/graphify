@@ -1490,6 +1490,20 @@ def _apply_symbol_resolution_facts(
     # corpus has far fewer files than nodes and edges, so resolve each string once.
     js_source_path = functools.cache(functools.partial(_js_source_path, root=root))
 
+    # Memoize path resolution for this call so the per-fact loops below do not
+    # pay an os.getcwd() syscall on every relative path (#perf). The process cwd
+    # does not change during one resolution pass; chdir between calls still
+    # misses because the memo is local to this invocation.
+    _global_resolve_cached = globals()["_resolve_cached"]
+    _local_resolve_memo: dict[Path | str, Path] = {}
+
+    def _resolve_cached(path: Path | str) -> Path:
+        resolved = _local_resolve_memo.get(path)
+        if resolved is None:
+            resolved = _global_resolve_cached(path)
+            _local_resolve_memo[path] = resolved
+        return resolved
+
     path_by_resolved: dict[Path, Path] = {}
     real_inputs: set[Path] = set()
     alias_targets: set[Path] = set()
