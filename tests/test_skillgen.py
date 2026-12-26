@@ -661,6 +661,26 @@ def test_monoliths_change_only_sanctioned_lines():
         assert UNIFIED_DESCRIPTION in rendered
 
 
+def test_monolith_roundtrip_caps_generic_shell_lines(monkeypatch):
+    """Generic shell lines are sanctioned only up to the sanctioned blocks'
+    copy count (#4812 review): one extra bare fence / ``import json`` /
+    ``new_extraction = json.loads(...)`` anywhere else must flag as drift,
+    not pass by matching a predicate."""
+    platforms = gen.load_platforms()
+    real_render = gen.render
+
+    def render_with_drift(platform):
+        arts = real_render(platform)
+        drift = "\n```\nimport json\nnew_extraction = json.loads(Path('x').read_text())\n"
+        arts[0] = type(arts[0])(path=arts[0].path, content=arts[0].content + drift)
+        return arts
+
+    monkeypatch.setattr(gen, "render", render_with_drift)
+    for key in ("aider", "devin"):
+        problems = gen.monolith_roundtrip(platforms[key])
+        assert len(problems) == 3, f"[{key}]\n" + "\n".join(problems)
+
+
 def test_monoliths_carry_the_1392_runbook_fixes():
     """The four #1392 data-loss/correctness fixes are present in both monoliths.
 
@@ -731,6 +751,125 @@ def test_generated_runbooks_pass_root_to_save_manifest():
                     f"{path.relative_to(REPO_ROOT)}: save_manifest without root= (#1417): {ln.strip()!r}"
                 )
     assert checked >= 4, f"expected save_manifest calls across the runbooks, found {checked}"
+
+
+def _update_merge_body(core: str) -> str:
+    """The --update merge payload from a rendered monolith.
+
+    ``_step_body`` cannot see this fence: Aider's copy closes with ``" ``
+    (trailing space), which its exact-match delimiter never terminates, so
+    the body is discarded at the next invoke line. Extract by marker
+    instead, unescaping exactly as ``_python_step_bodies`` does.
+    """
+    lines = core.split("\n")
+    marker = next(i for i, ln in enumerate(lines) if "G_existing.update(G_new)" in ln)
+    start = next(
+        i for i in range(marker, -1, -1) if lines[i] == gen._PY_INVOKE_POSIX
+    )
+    end = next(i for i in range(marker, len(lines)) if lines[i].strip() == '"')
+    return "\n".join(gen._unescape_bash_dq(x) for x in lines[start + 1 : end])
+
+
+def _update_manifest_body(core: str) -> str:
+    """The --update manifest-save payload from a rendered monolith.
+
+    The save runs in its own block after Step 4 wrote ``graph.json``, so it
+    cannot be reached with ``_step_body`` (see ``_update_merge_body`` for why
+    the fence is extracted by marker instead). Extract by the
+    ``[graphify update] Manifest saved.`` print, unescaping exactly as
+    ``_python_step_bodies`` does.
+    """
+    assert core.count("[graphify update] Manifest saved.") == 1
+    lines = core.split("\n")
+    marker = next(i for i, ln in enumerate(lines) if "[graphify update] Manifest saved." in ln)
+    start = next(
+        i for i in range(marker, -1, -1) if lines[i] == gen._PY_INVOKE_POSIX
+    )
+    end = next(i for i in range(marker, len(lines)) if lines[i].strip() == '"')
+    return "\n".join(gen._unescape_bash_dq(x) for x in lines[start + 1 : end])
+
+
+@pytest.mark.parametrize("host", ["aider", "devin"])
+def test_monolith_update_saves_manifest_after_step4(tmp_path, monkeypatch, host):
+    """#4812 follow-up: the manifest is saved only after Step 4 wrote the graph.
+
+    The Aider/Devin runbooks detected and merged incremental changes but
+    first saved the manifest inside the merge block, before ``graph.json``
+    was written, so a failure in Steps 4-8 left the manifest ahead of the
+    persisted graph. Execute the rendered merge block, require the manifest
+    to be untouched, then simulate Step 4's durable graph write, run the
+    manifest-save block, and require the manifest to drop the deleted file
+    while keeping every unchanged row identical — the same invariant the
+    split-host runbook carries.
+
+    Each host sees only its own sidecar paths (Aider: working directory,
+    Devin: ``graphify-out/``), so a fragment reading the other host's
+    location fails here instead of being masked by a file written to both.
+    """
+    import json as _json
+
+    from graphify.detect import detect_incremental, load_manifest, save_manifest
+
+    monkeypatch.chdir(tmp_path)
+    out = tmp_path / "graphify-out"
+    out.mkdir()
+    docs = [tmp_path / f"doc{i}.md" for i in range(5)]
+    for p in docs:
+        p.write_text("# A real document\nUnchanged semantic content.\n", encoding="utf-8")
+    save_manifest({"document": [str(p) for p in docs]}, root=tmp_path)
+    before = load_manifest(root=tmp_path)
+    docs[0].unlink()
+    incremental = detect_incremental(tmp_path)
+    assert incremental["new_total"] == 0
+    assert len(incremental["deleted_files"]) == 1
+    # The merge block reads the existing graph and this run's extraction;
+    # each host addresses both sidecars from its own detect block, so write
+    # them only where that host reads them.
+    prefix = tmp_path if host == "aider" else out
+    (out / "graph.json").write_text(
+        _json.dumps(
+            {"directed": True, "multigraph": False, "graph": {},
+             "nodes": [{"id": "seed"}], "links": []}
+        ),
+        encoding="utf-8",
+    )
+    extraction = _json.dumps({"nodes": [], "edges": []})
+    (prefix / ".graphify_extract.json").write_text(extraction, encoding="utf-8")
+    (prefix / ".graphify_incremental.json").write_text(
+        _json.dumps(incremental), encoding="utf-8"
+    )
+    core, _ = _platform_artifacts(host)
+    merge_body = _substituted(_update_merge_body(core), tmp_path)
+    exec(compile(merge_body, f"{host}-update-merge", "exec"), {"IS_DIRECTED": True})
+    # The merge alone must not advance the manifest: the deleted file is
+    # still stamped and every row is byte-identical to the baseline.
+    untouched = load_manifest(root=tmp_path)
+    assert untouched == before
+    # Simulate Step 4's durable write of the merged graph, then run the
+    # manifest-save block that follows it in the runbook.
+    (out / "graph.json").write_text(
+        _json.dumps(
+            {"directed": True, "multigraph": False, "graph": {},
+             "nodes": [{"id": "seed"}], "links": []}
+        ),
+        encoding="utf-8",
+    )
+    save_body = _substituted(_update_manifest_body(core), tmp_path)
+    exec(compile(save_body, f"{host}-update-manifest-save", "exec"), {})
+    after = load_manifest(root=tmp_path)
+    assert str(docs[0]) not in after
+    for p in docs[1:]:
+        assert after[str(p)] == before[str(p)]
+    # The harness files below are not part of the corpus the runbook sees;
+    # drop them before re-diffing so only the docs are judged.
+    (tmp_path / ".graphify_extract.json").unlink(missing_ok=True)
+    (tmp_path / ".graphify_incremental.json").unlink(missing_ok=True)
+    (out / ".graphify_extract.json").unlink(missing_ok=True)
+    (out / ".graphify_incremental.json").unlink(missing_ok=True)
+    (tmp_path / "extraction-spec.md").unlink(missing_ok=True)
+    following = detect_incremental(tmp_path)
+    assert following["new_total"] == 0
+    assert following["deleted_files"] == []
 
 
 def test_devin_keeps_its_multi_field_frontmatter():

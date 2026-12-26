@@ -1142,6 +1142,44 @@ def _is_manifest_stamp_fix_line(line: str) -> bool:
     )
 
 
+def _is_update_manifest_save_fix_line(line: str) -> bool:
+    """Whether a line is part of the monolith --update manifest fix (#4812).
+
+    Aider and Devin run each fenced Python block in a fresh interpreter, so
+    the ``save_manifest`` import in the earlier detect block is not available
+    in the merge block where the baseline must be advanced. The rest of the
+    added manifest code is already covered by the #2015/rooted-manifest
+    predicates.
+    """
+    return line.strip() == "from graphify.detect import save_manifest"
+
+
+def _is_update_manifest_reorder_line(line: str) -> bool:
+    """Whether a line is part of moving the monolith --update manifest save
+    after the Step 4 graph write (#4812 follow-up).
+
+    The save previously ran inside the merge block, before ``graph.json`` was
+    written, so a failure in Steps 4-8 left the manifest ahead of the
+    persisted graph. The save now runs in its own block between Step 4 and
+    Step 5, recomputing the stamped files from the persisted incremental
+    result and extraction. These are the block's lead-in prose, ordering
+    comment, second read of this run's extraction, and print. The block's
+    generic shell lines (fences, ``import json`` etc.) are not matched here:
+    they are capped by count in ``_GENERIC_SHELL_LINE_BUDGET`` so an unrelated
+    copy elsewhere in the monolith still flags as drift.
+    """
+    s = line.strip()
+    return (
+        s.startswith("Only after Step 4 has written")
+        or (s.startswith("#") and "#4812" in s)
+        or "'[graphify update] Manifest saved.'" in s
+        or s in (
+            "new_extraction = json.loads(Path('.graphify_extract.json').read_text())",
+            "new_extraction = json.loads(Path('graphify-out/.graphify_extract.json').read_text())",
+        )
+    )
+
+
 def _is_sensitive_reporting_fix_line(line: str) -> bool:
     """The #2106 change to how a non-empty ``skipped_sensitive`` is reported: the
     skill now lists the skipped file names instead of only a count, so a
@@ -1392,12 +1430,6 @@ def _is_code_only_fast_path_fix_line(line: str) -> bool:
     s = line.strip()
     return (
         s in (
-            "```",
-            "```bash",
-            'import json',
-            'from pathlib import Path',
-            '"',
-            '$(cat graphify-out/.graphify_python) -c "',
             "if [ ! -f .graphify_extract.json ]; then",
             "if [ ! -f graphify-out/.graphify_extract.json ]; then",
         )
@@ -1543,6 +1575,21 @@ def _is_terse_routing_line(line: str) -> bool:
 # baseline. Each predicate documents one sanctioned change-class; a blank line is
 # allowed because the multi-line fix blocks insert spacing. Anything else failing
 # all of these is an unsanctioned drift the round-trip must catch.
+# Generic shell lines shared by the sanctioned added blocks (#4447 fast path,
+# #4812 manifest save, and the --update detect populate). Matching them by
+# text alone would let an unrelated copy anywhere in the monolith pass as
+# sanctioned, so monolith_roundtrip caps how many net-added copies of each
+# are allowed: exactly the copies the sanctioned blocks add (3 per monolith).
+_GENERIC_SHELL_LINE_BUDGET = {
+    "```": 3,
+    "```bash": 3,
+    "import json": 3,
+    "from pathlib import Path": 3,
+    '"': 3,
+    '$(cat graphify-out/.graphify_python) -c "': 3,
+}
+
+
 _SANCTIONED_MONOLITH_DIFFS = (
     _is_terse_routing_line,
     _is_enum_line,
@@ -1555,6 +1602,8 @@ _SANCTIONED_MONOLITH_DIFFS = (
     _is_zero_node_guard_fix_line,
     _is_manifest_root_fix_line,
     _is_manifest_stamp_fix_line,
+    _is_update_manifest_save_fix_line,
+    _is_update_manifest_reorder_line,
     _is_sensitive_reporting_fix_line,
     _is_no_api_key_fix_line,
     _is_shebang_allowlist_fix_line,
@@ -1617,7 +1666,18 @@ def monolith_roundtrip(platform: Platform) -> list[str]:
     removed = Counter(original_lines) - Counter(rendered_lines)
 
     problems: list[str] = []
-    for line in list(added.elements()) + list(removed.elements()):
+    shell_budget = dict(_GENERIC_SHELL_LINE_BUDGET)
+    for line in added.elements():
+        stripped = line.strip()
+        if stripped in shell_budget and shell_budget[stripped] > 0:
+            shell_budget[stripped] -= 1
+            continue
+        if _is_sanctioned_monolith_diff(line):
+            continue
+        problems.append(
+            f"[{platform.key}] unsanctioned monolith change vs pristine v8: {line!r}"
+        )
+    for line in removed.elements():
         if _is_sanctioned_monolith_diff(line):
             continue
         problems.append(
