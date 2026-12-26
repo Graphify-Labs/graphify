@@ -366,7 +366,9 @@ def resolve_sqlalchemy_models(
         linked.add((source, target))
         all_edges.append({
             "source": source, "target": target, "relation": "references",
-            "context": context, "confidence": "EXTRACTED", "weight": 1.0,
+            # The name is in the source, but which node it means is matched here.
+            "context": context, "confidence": "INFERRED", "confidence_score": 0.85,
+            "weight": 1.0,
             "source_file": fresh[source]["source_file"], "source_location": f"L{line}",
         })
 

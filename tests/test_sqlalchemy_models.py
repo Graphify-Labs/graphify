@@ -220,3 +220,15 @@ def test_table_and_model_changes_refresh_unchanged_models(tmp_path, monkeypatch)
     assert update("user2.py", _USER) == {table}
     assert update("user2.py", None) == {table, foreign_key, user_table}
     assert update("user.py", "x = 1\n") == {table}
+
+
+def test_links_are_inferred(tmp_path):
+    """The source holds a name. Which node it means is worked out across files."""
+    user = _USER + '    team = relationship("Team")\n'
+    files = {"user.py": user, "order.py": _ORDER, "team.py": _model("Team", "teams"), "s.sql": _SQL}
+    result = extract(_write(tmp_path, files), cache_root=tmp_path, parallel=False)
+    labels = {
+        e["context"]: (e["confidence"], e["confidence_score"]) for e in result["edges"]
+        if e.get("context") in ("orm_table", "foreign_key", "relationship")
+    }
+    assert labels == dict.fromkeys(("orm_table", "foreign_key", "relationship"), ("INFERRED", 0.85))
