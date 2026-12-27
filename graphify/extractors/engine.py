@@ -15489,8 +15489,10 @@ def _extract_generic(
             pending.extend(kotlin_bases.get(current, ()))
         return None
 
-    def _kotlin_factory_method(parts: list[str], call, owner: str) -> str | None:
+    def _kotlin_factory_method(parts: list[str], call, owner: str | None) -> str | None:
         if len(parts) == 1:
+            if not owner:
+                return None
             factory_owner = owner
         elif len(parts) == 2:
             # A binding can shadow the object in Registry.active().value().
@@ -17181,20 +17183,22 @@ def _extract_generic(
                             target_owner = kotlin_method_owner.get(tgt_nid)
                             if target_owner in kotlin_anonymous_owners and target_owner != _caller_owner:
                                 tgt_nid = None
-                        if kotlin_call_receiver is not None and tgt_nid is not None and (
-                            tgt_nid == caller_nid
-                            or (_caller_owner is not None
-                                and kotlin_method_owner.get(tgt_nid) == _caller_owner)
-                        ):
+                        if kotlin_call_receiver is not None and tgt_nid is not None:
                             factory, parts = kotlin_call_receiver
-                            owner = _caller_owner
-                            method = _kotlin_factory_method(parts, factory, owner) if owner else None
+                            method = _kotlin_factory_method(parts, factory, _caller_owner)
                             if method:
                                 # Record ambiguity too, so the inner call cannot fall back to a bare name.
                                 if method in kotlin_overloaded_methods:
                                     method = None
                                 kotlin_factory_targets[factory] = method
-                            if not method or kotlin_return_types.get(method) != owner:
+                            ret_owner = kotlin_return_types.get(method) if method else None
+                            if ret_owner is not None:
+                                tgt_nid = kotlin_methods_by_owner.get((ret_owner, callee_name))
+                            elif (
+                                tgt_nid == caller_nid
+                                or (_caller_owner is not None and kotlin_method_owner.get(tgt_nid) == _caller_owner)
+                                or (kotlin_method_owner.get(tgt_nid) is not None and (method is not None or bool(parts)))
+                            ):
                                 tgt_nid = None
                     # A qualified `new A.B.Foo()` whose bare name matches only a
                     # sourceless stub in this file would bind the call to the stub
