@@ -247,6 +247,7 @@ def test_dispatch_command_provider_handles_non_dict_json(tmp_path, monkeypatch, 
     providers_file = tmp_path / "providers.json"
     providers_file.write_text(payload, encoding="utf-8")
     monkeypatch.setattr(llm, "_custom_providers_path", lambda global_=True: providers_file)
+    monkeypatch.delitem(llm.BACKENDS, "mycustom", raising=False)
 
     monkeypatch.setattr(sys, "argv", ["graphify", "provider", "list"])
     cli.dispatch_command("provider")
