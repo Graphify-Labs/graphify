@@ -166,7 +166,8 @@ class DeclIdRegistry:
         self._spelled: dict[str, str] = {}
         self._respelled: dict[tuple[str, str, str], str] = {}
 
-    def resolve(self, nid: str, name: str, kind: str, taken) -> str:
+    def resolve(self, nid: str, name: str, kind: str, taken, *,
+                register_lookup: bool = True) -> str:
         key = (kind, nid)
         owner = self._owners.get(nid)
         if owner == key:
@@ -179,7 +180,7 @@ class DeclIdRegistry:
             respelled = self._respelled.get((kind, nid, name))
             if respelled is not None:
                 return respelled
-            candidate = self._salt(nid, name, kind, taken)
+            candidate = self._salt(nid, name, kind, taken, register_lookup=register_lookup)
             self._owners[candidate] = (kind, candidate)
             self._assigned[(kind, candidate)] = candidate
             self._respelled[(kind, nid, name)] = candidate
@@ -188,7 +189,8 @@ class DeclIdRegistry:
             self._owners[nid] = key
             self._assigned[key] = nid
             self._spelled[nid] = name
-            self._by_name.setdefault((kind, normalize_id(name)), set()).add(nid)
+            if register_lookup:
+                self._by_name.setdefault((kind, normalize_id(name)), set()).add(nid)
             return nid
         assigned = self._assigned.get(key)
         if assigned is not None:
@@ -203,12 +205,13 @@ class DeclIdRegistry:
                 and nid not in self._salted
                 and (owner[0] == kind or self._spelled.get(nid) == name)):
             return nid
-        candidate = self._salt(nid, name, kind, taken)
+        candidate = self._salt(nid, name, kind, taken, register_lookup=register_lookup)
         self._owners[candidate] = key
         self._assigned[key] = candidate
         return candidate
 
-    def _salt(self, nid: str, name: str, kind: str, taken) -> str:
+    def _salt(self, nid: str, name: str, kind: str, taken, *,
+              register_lookup: bool = True) -> str:
         """Mint and record a salted id for ``name``; the caller records ownership."""
         base = make_id(nid, decl_salt(name))
         candidate = base
@@ -218,7 +221,8 @@ class DeclIdRegistry:
             counter += 1
         self._salted.add(candidate)
         self._spelled[candidate] = name
-        self._by_name.setdefault((kind, normalize_id(name)), set()).add(candidate)
+        if register_lookup:
+            self._by_name.setdefault((kind, normalize_id(name)), set()).add(candidate)
         return candidate
 
     def lookup(self, name: str, kinds=("type", "fn", "var", "ns", "alias")) -> str | None:
