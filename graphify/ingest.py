@@ -2,6 +2,7 @@
 from __future__ import annotations
 from collections.abc import Callable
 from contextlib import suppress
+import html as html_lib
 import json
 import re
 import uuid
@@ -95,6 +96,19 @@ def _fetch_html(url: str) -> str:
     return safe_fetch_text(url)
 
 
+def _html_text(fragment: str, tag_gap: str = "") -> str:
+    """The text of an HTML fragment: tags become *tag_gap*, entities are decoded.
+
+    Tags go first, so an escaped ``&lt;div&gt;`` stays in the text.
+    """
+    return html_lib.unescape(re.sub(r"<[^>]+>", tag_gap, fragment)).strip()
+
+
+def _html_line(fragment: str, tag_gap: str = "") -> str:
+    """:func:`_html_text` on one line, so no value can end a heading early."""
+    return re.sub(r"\s+", " ", _html_text(fragment, tag_gap)).strip()
+
+
 def _html_to_markdown(html: str, url: str) -> str:
     """Convert HTML to clean markdown. Uses markdownify if available, else basic strip."""
     # Always pre-strip script/style so their text content never leaks into output
@@ -105,9 +119,7 @@ def _html_to_markdown(html: str, url: str) -> str:
         return markdownify(html, heading_style="ATX", bullets="-", strip=["img"])
     except ImportError:
         # Fallback: basic tag strip
-        text = re.sub(r"<[^>]+>", " ", html)
-        text = re.sub(r"\s+", " ", text).strip()
-        return text[:8000]
+        return _html_line(html, tag_gap=" ")[:8000]
 
 
 def _fetch_tweet(url: str, author: str | None, contributor: str | None) -> tuple[str, str]:
@@ -124,7 +136,7 @@ def _fetch_tweet(url: str, author: str | None, contributor: str | None) -> tuple
     oembed_api = f"https://publish.twitter.com/oembed?url={urllib.parse.quote(oembed_url)}&omit_script=true"
     try:
         data = json.loads(safe_fetch_text(oembed_api))
-        tweet_text = re.sub(r"<[^>]+>", "", data.get("html", "")).strip()
+        tweet_text = _html_text(data.get("html", ""))
         tweet_author = data.get("author_name", "unknown")
     except Exception:
         # oEmbed failed - save URL stub
@@ -155,7 +167,7 @@ def _fetch_webpage(url: str, author: str | None, contributor: str | None) -> tup
     html = _fetch_html(url)
     # Extract title
     title_match = re.search(r"<title[^>]*>(.*?)</title>", html, re.IGNORECASE | re.DOTALL)
-    title = re.sub(r"\s+", " ", title_match.group(1)).strip() if title_match else url
+    title = re.sub(r"\s+", " ", html_lib.unescape(title_match.group(1))).strip() if title_match else url
 
     markdown = _html_to_markdown(html, url)
     now = datetime.now(timezone.utc).isoformat()
@@ -187,12 +199,14 @@ def _fetch_arxiv(url: str, author: str | None, contributor: str | None) -> tuple
         api_url = f"https://export.arxiv.org/abs/{arxiv_id.group(1)}"
         try:
             html = _fetch_html(api_url)
+            # Each field opens with its on-page label ("Title:", "Abstract:").
+            html = re.sub(r'<span class="descriptor">.*?</span>', "", html, flags=re.DOTALL | re.IGNORECASE)
             abstract_match = re.search(r'class="abstract[^"]*"[^>]*>(.*?)</blockquote>', html, re.DOTALL | re.IGNORECASE)
-            abstract = re.sub(r"<[^>]+>", "", abstract_match.group(1)).strip() if abstract_match else ""
+            abstract = _html_text(abstract_match.group(1)) if abstract_match else ""
             title_match = re.search(r'class="title[^"]*"[^>]*>(.*?)</h1>', html, re.DOTALL | re.IGNORECASE)
-            title = re.sub(r"<[^>]+>", " ", title_match.group(1)).strip() if title_match else arxiv_id.group(1)
+            title = _html_line(title_match.group(1), tag_gap=" ") if title_match else arxiv_id.group(1)
             authors_match = re.search(r'class="authors"[^>]*>(.*?)</div>', html, re.DOTALL | re.IGNORECASE)
-            paper_authors = re.sub(r"<[^>]+>", "", authors_match.group(1)).strip() if authors_match else ""
+            paper_authors = _html_line(authors_match.group(1)) if authors_match else ""
         except Exception:
             title, abstract, paper_authors = arxiv_id.group(1), "", ""
     else:
