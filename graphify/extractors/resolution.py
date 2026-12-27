@@ -5404,13 +5404,15 @@ def _merge_decl_def_classes(
     This pass runs BEFORE disambiguation and collapses each such id-collision to
     ONE node — the header (declaration) variant, consistent with the #1475
     header_remaps direction — so disambiguation sees a single source_file per id
-    and leaves it alone, and the downstream resolvers see ONE definition. Because
-    the colliding nodes already share an id, no edge re-pointing is needed: every
-    edge that referenced the impl symbol already points at the surviving id. We
-    only drop the redundant duplicate node and prefer the header's label — but
-    the dropped impl node's provenance is preserved on the survivor as
-    ``definition_file`` / ``definition_location``, so the definition site is
-    still reachable from the merged node.
+    and leaves it alone, and the downstream resolvers see ONE definition. The
+    colliding nodes normally share an id, so no edge re-pointing is needed: every
+    edge that referenced the impl symbol already points at the surviving id. An
+    ObjC class salted apart from a same-named protocol in its own file carries a
+    different id from its sibling-file counterpart, so its edges are re-pointed
+    to the surviving id. We only drop the redundant duplicate node and prefer the
+    header's label — but the dropped impl node's provenance is preserved on the
+    survivor as ``definition_file`` / ``definition_location``, so the definition
+    site is still reachable from the merged node.
 
     GOD-NODE GUARDS (false merges are the main risk):
 
@@ -5432,6 +5434,8 @@ def _merge_decl_def_classes(
     id-collision across the same sibling file set and collapses by the same rule.
     """
     # Group every code node by id, recording the distinct source files involved.
+    # An ObjC class container salted apart from a same-named protocol in its own
+    # file records the plain id as its base, so sibling files still fold together.
     by_id: dict[str, list[dict]] = {}
     for n in all_nodes:
         if n.get("file_type") != "code":
@@ -5440,7 +5444,8 @@ def _merge_decl_def_classes(
         sf = str(n.get("source_file", ""))
         if not isinstance(nid, str) or not nid or not sf:
             continue
-        by_id.setdefault(nid, []).append(n)
+        key = n.get("_objc_class_base_id") or n.get("_objc_base_id") or nid
+        by_id.setdefault(key, []).append(n)
 
     # Actual C++ classes and their members need include/scope proof even when
     # sibling stems collide. Let disambiguation retain them before reconciliation.
@@ -5473,11 +5478,26 @@ def _merge_decl_def_classes(
         if protocol_files and class_files:
             mixed_container_files[nid] = (protocol_files, class_files)
 
+    # The ObjC extractor marks each method node with the kind of container that
+    # declared it, so a class method in a file that also declares a same-named
+    # protocol is not mistaken for a protocol requirement (and vice versa).
+    member_kind: dict[tuple[str, str], str] = {}
+    for n in all_nodes:
+        nid = n.get("id")
+        if not isinstance(nid, str) or not nid:
+            continue
+        sf = str(n.get("source_file", ""))
+        if n.get("_objc_protocol_member"):
+            member_kind[(nid, sf)] = "protocol"
+        elif n.get("_objc_class_member"):
+            member_kind[(nid, sf)] = "class"
+
     # Identify, per surviving id, which node to keep (header preferred). We can't
     # mutate all_nodes mid-scan, so collect a set of node object ids to drop.
     drop_objs: set[int] = set()
     merged_ids: set[str] = set()
     merged_files: dict[str, set[str]] = {}
+    id_remap: dict[tuple[str, str], str] = {}
     for nid, group in by_id.items():
         if len(group) < 2:
             continue
@@ -5497,22 +5517,27 @@ def _merge_decl_def_classes(
             key=len,
             default=None,
         )
+        protocol_files: set[str] = set()
+        class_files: set[str] = set()
         if container is not None:
             protocol_files, class_files = mixed_container_files[container]
-            for node in group:
+        for node in group:
+            if node.get("_objc_protocol_member"):
+                key: object = "protocol"
+            elif node.get("_objc_class_member"):
+                key = "class"
+            elif container is not None:
                 sf = str(node.get("source_file", ""))
                 if sf in protocol_files:
-                    key: object = "protocol"
+                    key = "protocol"
                 elif sf in class_files:
                     key = "class"
                 else:
                     key = "other"
-                subsets.setdefault(key, []).append(node)
-        else:
-            for node in group:
+            else:
                 label = str(node.get("label", ""))
-                is_protocol = label.startswith("<") and label.endswith(">")
-                subsets.setdefault(is_protocol, []).append(node)
+                key = label.startswith("<") and label.endswith(">")
+            subsets.setdefault(key, []).append(node)
         for subset in subsets.values():
             if len(subset) < 2:
                 continue
@@ -5573,13 +5598,17 @@ def _merge_decl_def_classes(
                 if definition.get("source_location"):
                     keeper["definition_location"] = definition["source_location"]
 
-            merged_files.setdefault(nid, set()).update(
-                str(n.get("source_file", "")) for n in subset
-            )
+            subset_files = {str(n.get("source_file", "")) for n in subset}
+            keeper_id = str(keeper.get("id", ""))
             for node in subset:
+                node_id = str(node.get("id", ""))
+                if node_id:
+                    merged_ids.add(node_id)
+                    merged_files.setdefault(node_id, set()).update(subset_files)
                 if node is not keeper:
                     drop_objs.add(id(node))
-                    merged_ids.add(nid)
+                    if node_id != keeper_id:
+                        id_remap[(node_id, str(node.get("source_file", "")))] = keeper_id
 
     if not drop_objs:
         return
@@ -5601,6 +5630,15 @@ def _merge_decl_def_classes(
     for e in all_edges:
         src = e.get("source")
         tgt = e.get("target")
+        edge_file = str(e.get("source_file", ""))
+        kind = (member_kind.get((str(tgt), edge_file))
+                or member_kind.get((str(src), edge_file)))
+        remapped_src = id_remap.get((str(src), edge_file))
+        if remapped_src is not None:
+            e["source"] = src = remapped_src
+        remapped_tgt = id_remap.get((str(tgt), edge_file))
+        if remapped_tgt is not None:
+            e["target"] = tgt = remapped_tgt
         if src not in merged_ids and tgt not in merged_ids:
             rewritten.append(e)
             continue
@@ -5613,15 +5651,17 @@ def _merge_decl_def_classes(
             merged_sources |= merged_files.get(src, set())
         if tgt in merged_ids:
             merged_sources |= merged_files.get(tgt, set())
-        if e.get("source_file") not in merged_sources:
+        if edge_file not in merged_sources:
             rewritten.append(e)
-            continue
-        if src == tgt:
             continue
         k = (src, tgt, e.get("relation"), e.get("context"))
         if e.get("relation") == "calls":
             # A repeat call site is not a merge twin; keep it for the build's `also_seen`.
             k += (e.get("source_file"), e.get("source_location"))
+        if kind:
+            # A protocol requirement and a class method can share an id before
+            # disambiguation; their edges are not twins.
+            k += (kind,)
         if k in seen_keys:
             continue
         seen_keys.add(k)

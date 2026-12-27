@@ -310,8 +310,54 @@ def test_mixed_protocol_merge_keeps_class_method_edge(tmp_path):
     methods = {n["id"]: n for n in result["nodes"] if n.get("label") == "-show"}
     assert len(methods) == 2
     edges = {(e["source"], e["target"]) for e in result["edges"] if e.get("relation") == "method"}
-    assert any(src == protocol["id"] and tgt in methods for src, tgt in edges)
-    assert any(src == cls["id"] and tgt in methods for src, tgt in edges)
+    protocol_method = next(i for i, n in methods.items() if Path(n["source_file"]).name == "Feature.h")
+    class_method = next(i for i, n in methods.items() if Path(n["source_file"]).name == "Feature.mm")
+    assert (protocol["id"], protocol_method) in edges
+    assert (cls["id"], class_method) in edges
+
+
+def test_class_method_in_shared_protocol_file_is_not_folded_into_protocol(tmp_path):
+    (tmp_path / "Feature.h").write_text("@protocol Feature\n- (void)hide;\n@end\n", encoding="utf-8")
+    (tmp_path / "Feature.m").write_text(
+        "@protocol Feature\n- (void)show;\n@end\n"
+        "@implementation Feature\n- (void)hide {}\n@end\n",
+        encoding="utf-8",
+    )
+    result = extract(sorted(tmp_path.glob("*")), root=tmp_path,
+                     cache_root=tmp_path / "cache", parallel=False)
+    protocol = next(n for n in result["nodes"] if n.get("label") == "<Feature>")
+    cls = next(n for n in result["nodes"] if n.get("label") == "Feature")
+    hides = {n["id"]: n for n in result["nodes"] if n.get("label") == "-hide"}
+    assert len(hides) == 2
+    protocol_hide = next(i for i, n in hides.items() if Path(n["source_file"]).name == "Feature.h")
+    class_hide = next(i for i, n in hides.items() if Path(n["source_file"]).name == "Feature.m")
+    assert hides[protocol_hide].get("definition_file") is None
+    edges = {(e["source"], e["target"]) for e in result["edges"] if e.get("relation") == "method"}
+    assert (protocol["id"], protocol_hide) in edges
+    assert (cls["id"], class_hide) in edges
+
+
+def test_class_methods_link_when_protocol_and_class_share_a_header(tmp_path):
+    (tmp_path / "Feature.h").write_text(
+        "@protocol Feature\n- (void)show;\n@end\n"
+        "@interface Feature\n- (void)hide;\n@end\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "Feature.m").write_text(
+        "@implementation Feature\n- (void)hide {}\n@end\n", encoding="utf-8"
+    )
+    result = extract(sorted(tmp_path.glob("*")), root=tmp_path,
+                     cache_root=tmp_path / "cache", parallel=False)
+    protocol = next(n for n in result["nodes"] if n.get("label") == "<Feature>")
+    cls = next(n for n in result["nodes"] if n.get("label") == "Feature")
+    assert Path(cls["source_file"]).name == "Feature.h"
+    assert Path(cls["definition_file"]).name == "Feature.m"
+    hides = [n for n in result["nodes"] if n.get("label") == "-hide"]
+    assert len(hides) == 1
+    assert Path(hides[0]["definition_file"]).name == "Feature.m"
+    edges = {(e["source"], e["target"]) for e in result["edges"] if e.get("relation") == "method"}
+    assert (cls["id"], hides[0]["id"]) in edges
+    assert all(src != protocol["id"] for src, tgt in edges if tgt == hides[0]["id"])
 
 
 def test_multiple_literals_keep_each_location(tmp_path):

@@ -61,6 +61,34 @@ def test_recursive_call_survives_a_header_impl_fold(tmp_path):
     assert ("rec_fact", "rec_fact", "calls") in edges
 
 
+def test_recursive_call_inside_a_merged_pair_survives(tmp_path):
+    (tmp_path / "Widget.h").write_text(
+        "class Widget {\n"
+        "public:\n"
+        "    int depth(int n) {\n"
+        "        if (n <= 0) return 0;\n"
+        "        return 1 + depth(n - 1);\n"
+        "    }\n"
+        "};\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "Widget.cpp").write_text(
+        '#include "Widget.h"\n'
+        "int Widget::depth(int n) {\n"
+        "    if (n <= 0) return 0;\n"
+        "    return 1 + depth(n - 1);\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    paths = sorted(p for p in tmp_path.rglob("*") if p.is_file())
+    result = extract(paths, cache_root=tmp_path / "cache", parallel=False)
+    depth = next(n for n in result["nodes"] if n.get("label") == ".depth()")
+    assert Path(depth["definition_file"]).name == "Widget.cpp"
+    assert (depth["id"], depth["id"], "calls") in {
+        (e["source"], e["target"], e["relation"]) for e in result["edges"]
+    }
+
+
 def test_header_impl_pair_is_still_folded_once(tmp_path):
     paths = _corpus(tmp_path)
     result = extract(paths, cache_root=tmp_path)
