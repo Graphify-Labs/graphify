@@ -425,6 +425,9 @@ graphify export callflow-html      # Mermaid architecture/call-flow HTML (auto-r
 /graphify path "UserService" "DatabasePool"
 /graphify explain "RateLimiter"
 
+graphify update . --history         # keep a bitemporal history beside graph.json
+graphify history at-commit <sha>    # reconstruct the graph as it was at a commit
+
 /graphify add https://arxiv.org/abs/1706.03762   # fetch a paper and add it
 /graphify add <youtube-url>                       # transcribe and add a video
 
@@ -539,6 +542,32 @@ Repeated Python calls retain their unique file/line evidence in `also_seen`
 when dependency edges are merged, including raw/incremental graph output.
 `callers` reads those additional locations and still uses `rg` to report
 source matches whose call sites are genuinely absent from the graph.
+
+---
+
+## Query the graph over time (bitemporal history)
+
+`graph.json` is a snapshot: each rebuild overwrites the last. Add `--history` and graphify also keeps an append-only **bitemporal log** beside it (`graphify-out/history.json`), so you can ask what the graph looked like at any point, reconstruct any past commit exactly, and pull the source lines behind a fact. Facts are never deleted: a symbol or edge that disappears has its interval closed (a tombstone), and every prior version stays queryable. `graph.json` and existing commands are unchanged.
+
+```bash
+graphify update . --history        # fold each rebuild into the history log
+```
+
+Three independent axes: **valid time** (when a fact was true in the code, from the commit date), **transaction time** (when graphify recorded it), and **commit** (the git SHA), so reconstruction stays correct even when commit dates collide or arrive out of order.
+
+| Command | What it answers |
+|---|---|
+| `graphify history as-of <ISO> [--tx <ISO>]` | the graph as it was at a valid / transaction instant |
+| `graphify history at-commit <sha>` | the graph exactly as it stood at a git commit |
+| `graphify history timeline <node-or-edge>` | a symbol's version history across commits |
+| `graphify history cite <selector> [--at-commit <sha>]` | the source lines backing a fact, read from that commit's git blob |
+| `graphify history neighbors <id> [--at-commit <sha>]` | the edges and nodes incident to one symbol in a chosen view |
+| `graphify history stats` | live vs tombstoned fact counts |
+
+For a history too large to hold in memory, `graphify history export-sqlite <db>` writes an indexed store, and `history as-of` / `at-commit` / `neighbors --store <db>` answer from streamed, indexed queries that reconstruct identically to the JSON log.
+
+> [!NOTE]
+> **Want history always-on?** [Graphify](https://app.graphify.com/signup?utm_source=github&utm_medium=readme&utm_campaign=oss) keeps a live, versioned graph across your whole SDLC, with monorepo and cross-repo history and pull-request review over time. **[Start free, no card required](https://app.graphify.com/signup?utm_source=github&utm_medium=readme&utm_campaign=oss)**.
 
 ---
 

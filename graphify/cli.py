@@ -247,6 +247,280 @@ def _default_graph_path() -> str:
     return str(Path(_GRAPHIFY_OUT) / "graph.json")
 
 
+def _history_paths(scan_root: "str | Path") -> "tuple[Path, Path]":
+    """``(graph.json, history.json)`` for a scanned root, honouring GRAPHIFY_OUT."""
+    out = Path(_GRAPHIFY_OUT)
+    out_dir = out if out.is_absolute() else Path(scan_root) / out
+    return out_dir / "graph.json", out_dir / "history.json"
+
+
+def _ingest_history_sidecar(scan_root: "str | Path") -> None:
+    """Fold the freshly built graph.json into the bitemporal history sidecar.
+
+    Valid time is the repo's HEAD commit time when available (the snapshot the
+    facts were extracted from), else the transaction time. Non-fatal: a history
+    failure must never fail the build itself.
+    """
+    from graphify import bitemporal as _bt
+    graph_json, history_json = _history_paths(scan_root)
+    if not graph_json.exists():
+        return
+    try:
+        graph = json.loads(graph_json.read_text(encoding="utf-8"))
+        history = _bt.load_history(history_json)
+        tx_time = _bt.now_iso()
+        valid_time = _bt.git_commit_time(scan_root) or tx_time
+        commit = _bt.git_head_sha(scan_root)
+        report = _bt.ingest(history, graph, valid_time=valid_time, tx_time=tx_time,
+                            commit=commit)
+        _bt.save_history(history_json, history)
+    except Exception as exc:  # pragma: no cover - defensive
+        print(f"[graphify history] skipped: {exc}", file=sys.stderr)
+        return
+    d = report.as_dict()
+    print(
+        f"History updated ({history_json}): "
+        f"+{d['added']} new, {d['reappeared']} reappeared, {d['revised']} revised, {d['superseded']} corrected, "
+        f"{d['tombstoned']} tombstoned, {d['unchanged']} unchanged "
+        f"(valid_time={valid_time})"
+    )
+
+
+_HISTORY_USAGE = (
+    "Usage:\n"
+    "  graphify history stats [--history PATH]\n"
+    "  graphify history timeline <node-or-edge-selector> [--history PATH]\n"
+    "  graphify history as-of <ISO> [--tx ISO] [--out PATH] [--store DB] [--history PATH]\n"
+    "  graphify history at-commit <sha> [--out PATH] [--store DB] [--history PATH]\n"
+    "  graphify history cite <selector> [--at-commit SHA | --as-of ISO [--tx ISO]]\n"
+    "                          [--repo PATH] [--context N] [--history PATH]\n"
+    "  graphify history neighbors <node-id> [--at-commit SHA | --as-of ISO [--tx ISO]]\n"
+    "                          [--store DB] [--history PATH]\n"
+    "  graphify history export-sqlite <db-path> [--history PATH]\n"
+    "  graphify history ingest <graph.json> [--valid ISO] [--tx ISO] [--commit SHA]\n"
+    "                          [--policy tx-latest|confidence|valid-latest]\n"
+    "                          [--partial] [--history PATH]"
+)
+
+
+def _cmd_history(argv: "list[str]") -> None:
+    """The `graphify history` subcommands: stats, timeline, as-of, ingest."""
+    from graphify import bitemporal as _bt
+    if not argv:
+        print(_HISTORY_USAGE, file=sys.stderr)
+        sys.exit(2)
+    sub, rest = argv[0], argv[1:]
+
+    def pop_opt(name: str, default=None):
+        if name in rest:
+            i = rest.index(name)
+            if i + 1 >= len(rest):
+                print(f"error: {name} requires a value", file=sys.stderr)
+                sys.exit(2)
+            val = rest[i + 1]
+            del rest[i:i + 2]
+            return val
+        return default
+
+    history_path = Path(pop_opt("--history") or (Path(_GRAPHIFY_OUT) / "history.json"))
+
+    if sub == "stats":
+        history = _bt.load_history(history_path)
+        s = _bt.stats(history)
+        print(f"history: {history_path}  (schema {s['schema']})")
+        print(f"  nodes: {s['node_entities']} entities, {s['node_versions']} versions, "
+              f"{s['node_live']} live, {s['node_tombstoned']} tombstoned")
+        print(f"  edges: {s['edge_entities']} entities, {s['edge_versions']} versions, "
+              f"{s['edge_live']} live, {s['edge_tombstoned']} tombstoned")
+        print(f"  commits recorded: {s['commits']}")
+        return
+
+    if sub == "timeline":
+        if not rest:
+            print("Usage: graphify history timeline <selector> [--history PATH]", file=sys.stderr)
+            sys.exit(2)
+        selector = rest[0]
+        history = _bt.load_history(history_path)
+        rows = _bt.timeline(history, selector)
+        if not rows:
+            print(f"no history for '{selector}'")
+            return
+        for r in rows:
+            closed_v = r["valid_to"] or "open"
+            closed_t = r["tx_to"] or "current"
+            tag = r["relation"] or r["confidence"] or r["kind"]
+            print(f"[{r['kind']}] {r['entity']} ({tag})")
+            print(f"    valid: {r['valid_from']} -> {closed_v}")
+            print(f"    tx:    {r['tx_from']} -> {closed_t}")
+        return
+
+    if sub == "neighbors":
+        if not rest:
+            print("Usage: graphify history neighbors <node-id> [--at-commit SHA | --as-of ISO [--tx ISO]] "
+                  "[--store DB] [--history PATH]", file=sys.stderr)
+            sys.exit(2)
+        sha = pop_opt("--at-commit")
+        valid_at = pop_opt("--as-of")
+        tx_at = pop_opt("--tx")
+        store = pop_opt("--store")
+        node_id = rest[0]
+        try:
+            if store:
+                sub_g = _bt.neighbors_sqlite(store, node_id, sha=sha,
+                                             valid_at=valid_at, tx_at=tx_at)
+            else:
+                history = _bt.load_history(history_path)
+                sub_g = _bt.neighbors(history, node_id, sha=sha,
+                                      valid_at=valid_at, tx_at=tx_at)
+        except (KeyError, ValueError) as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            sys.exit(4)
+        if sub_g["node"] is None and not sub_g["edges"]:
+            print(f"no neighbourhood for '{node_id}' in this view")
+            return
+        lbl = (sub_g["node"] or {}).get("label", node_id)
+        print(f"{lbl}  ({len(sub_g['edges'])} edges, {len(sub_g['neighbors'])} neighbours)")
+        for e in sub_g["edges"]:
+            s, t, rel = e.get("source"), e.get("target"), e.get("relation", "")
+            print(f"  [{rel}] {s} -> {t}")
+        return
+
+    if sub == "export-sqlite":
+        if not rest:
+            print("Usage: graphify history export-sqlite <db-path> [--history PATH]", file=sys.stderr)
+            sys.exit(2)
+        db_path = rest[0]
+        history = _bt.load_history(history_path)
+        summary = _bt.export_sqlite(history, db_path)
+        print(f"wrote {summary['versions']} versions, {summary['commits']} commits "
+              f"to {db_path}")
+        return
+
+    if sub == "as-of":
+        if not rest:
+            print("Usage: graphify history as-of <ISO-time> [--tx ISO] [--out PATH] [--store DB]", file=sys.stderr)
+            sys.exit(2)
+        out_path = pop_opt("--out")
+        tx_at = pop_opt("--tx")
+        store = pop_opt("--store")
+        valid_at = rest[0] if rest else None
+        if store:
+            graph = _bt.as_of_sqlite(store, valid_at=valid_at, tx_at=tx_at)
+        else:
+            history = _bt.load_history(history_path)
+            graph = _bt.as_of(history, valid_at=valid_at, tx_at=tx_at)
+        if out_path:
+            from graphify.paths import write_json_atomic
+            write_json_atomic(Path(out_path), graph, compact=True)
+            print(f"wrote {len(graph['nodes'])} nodes, {len(graph['links'])} edges to {out_path} "
+                  f"(valid_at={valid_at}, tx_at={tx_at or 'now'})")
+        else:
+            print(json.dumps(graph))
+        return
+
+    if sub == "at-commit":
+        if not rest:
+            print("Usage: graphify history at-commit <sha> [--out PATH] [--store DB]", file=sys.stderr)
+            sys.exit(2)
+        out_path = pop_opt("--out")
+        store = pop_opt("--store")
+        sha = rest[0]
+        try:
+            if store:
+                graph = _bt.at_commit_sqlite(store, sha)
+            else:
+                history = _bt.load_history(history_path)
+                graph = _bt.at_commit(history, sha)
+        except (KeyError, ValueError) as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            sys.exit(4)
+        if out_path:
+            from graphify.paths import write_json_atomic
+            write_json_atomic(Path(out_path), graph, compact=True)
+            print(f"wrote {len(graph['nodes'])} nodes, {len(graph['links'])} edges to {out_path} "
+                  f"(at commit {sha})")
+        else:
+            print(json.dumps(graph))
+        return
+
+    if sub == "cite":
+        if not rest:
+            print("Usage: graphify history cite <selector> [--at-commit SHA | --as-of ISO [--tx ISO]] "
+                  "[--repo PATH] [--context N] [--history PATH]", file=sys.stderr)
+            sys.exit(2)
+        sha = pop_opt("--at-commit")
+        valid_at = pop_opt("--as-of")
+        tx_at = pop_opt("--tx")
+        repo_root = pop_opt("--repo") or "."
+        try:
+            context = int(pop_opt("--context", "0"))
+        except ValueError:
+            print("error: --context must be an integer", file=sys.stderr)
+            sys.exit(2)
+        selector = rest[0]
+        history = _bt.load_history(history_path)
+        try:
+            rows = _bt.cite(history, selector, repo_root=repo_root, sha=sha,
+                            valid_at=valid_at, tx_at=tx_at, context=context)
+        except (KeyError, ValueError) as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            sys.exit(4)
+        if not rows:
+            print(f"no history for '{selector}'")
+            return
+        for r in rows:
+            where = f" @ {r['source']}" if r.get("source") else ""
+            loc = f"{r['file']}:{r['line']}" if r.get("file") and r.get("line") else "(no location)"
+            print(f"[{r['kind']}] {r['entity']}  {loc}{where}")
+            if r.get("text"):
+                for ln in r["text"]:
+                    print(f"  {ln['n']:>5}  {ln['line']}")
+            else:
+                print(f"  -- {r.get('reason', 'unavailable')}")
+        return
+
+    if sub == "ingest":
+        if not rest:
+            print("Usage: graphify history ingest <graph.json> [...]", file=sys.stderr)
+            sys.exit(2)
+        policy = pop_opt("--policy", _bt.ConflictPolicy.TX_LATEST)
+        if policy not in _bt.ConflictPolicy.ALL:
+            print(f"error: --policy must be one of {', '.join(_bt.ConflictPolicy.ALL)}",
+                  file=sys.stderr)
+            sys.exit(2)
+        valid_time = pop_opt("--valid")
+        tx_time = pop_opt("--tx")
+        commit = pop_opt("--commit")
+        partial = "--partial" in rest
+        if partial:
+            rest.remove("--partial")
+        graph_json = Path(rest[0])
+        if not graph_json.exists():
+            print(f"error: not found: {graph_json}", file=sys.stderr)
+            sys.exit(1)
+        graph = json.loads(graph_json.read_text(encoding="utf-8"))
+        history = _bt.load_history(history_path)
+        tx_time = tx_time or _bt.now_iso()
+        valid_time = valid_time or _bt.git_commit_time(graph_json.parent) or tx_time
+        if commit is None:
+            commit = _bt.git_head_sha(graph_json.parent)
+        report = _bt.ingest(history, graph, valid_time=valid_time, tx_time=tx_time,
+                            policy=policy, scope_full=not partial, commit=commit)
+        _bt.save_history(history_path, history)
+        d = report.as_dict()
+        print(f"ingested {graph_json} with policy={policy} "
+              f"(valid_time={valid_time}, commit={(commit or '-')[:12]}):")
+        print(f"  +{d['added']} new, {d['reappeared']} reappeared, {d['revised']} revised, "
+              f"{d['superseded']} corrected, "
+              f"{d['kept_existing']} kept, {d['tombstoned']} tombstoned, "
+              f"{d['unchanged']} unchanged")
+        return
+
+    print(f"error: unknown history subcommand '{sub}'", file=sys.stderr)
+    print(_HISTORY_USAGE, file=sys.stderr)
+    sys.exit(2)
+
+
 # Hint for a firing nudge: the graph nodes behind this very call and a command
 # to run, so the nudge shows what the graph knows instead of only asking for it.
 # A direct label scan of graph.json, not `graphify query`: loading the full query
@@ -3853,6 +4127,7 @@ def dispatch_command(cmd: str) -> None:
     elif cmd == "update":
         force = os.environ.get("GRAPHIFY_FORCE", "").lower() in ("1", "true", "yes")
         no_cluster = False
+        with_history = False
         args = sys.argv[2:]
         watch_arg: str | None = None
         for a in args:
@@ -3861,6 +4136,9 @@ def dispatch_command(cmd: str) -> None:
                 continue
             if a == "--no-cluster":
                 no_cluster = True
+                continue
+            if a == "--history":
+                with_history = True
                 continue
             if a.startswith("-"):
                 print(f"error: unknown update option: {a}", file=sys.stderr)
@@ -3903,6 +4181,8 @@ def dispatch_command(cmd: str) -> None:
             no_cluster=no_cluster,
             block_on_lock=True,
         )
+        if ok and with_history:
+            _ingest_history_sidecar(watch_path)
         if ok:
             print("Code graph updated. For doc/paper/image changes run /graphify --update in your AI assistant.")
             if not (
@@ -3919,6 +4199,9 @@ def dispatch_command(cmd: str) -> None:
                 file=sys.stderr,
             )
             sys.exit(1)
+
+    elif cmd == "history":
+        _cmd_history(sys.argv[2:])
 
     elif cmd == "hook-check":
         # Codex Desktop rejects hookSpecificOutput.additionalContext on PreToolUse.
