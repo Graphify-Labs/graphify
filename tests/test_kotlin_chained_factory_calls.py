@@ -99,3 +99,28 @@ def test_kotlin_overloaded_factory_receiver_fails_closed(tmp_path: Path) -> None
     calls = _owner_calls(result)
     assert ("caller()", "Other.run()") not in calls
     assert ("caller()", "Product.run()") not in calls
+
+
+def test_kotlin_chained_factory_resolves_inherited_method_on_return_type(tmp_path: Path) -> None:
+    app_kt = tmp_path / "App.kt"
+    app_kt.write_text(
+        "open class Base {\n"
+        "    fun inherited() {}\n"
+        "}\n"
+        "class Product : Base()\n"
+        "class Other {\n"
+        "    fun inherited() {}\n"
+        "}\n"
+        "object Builder {\n"
+        "    fun make(): Product = Product()\n"
+        "}\n"
+        "fun caller() {\n"
+        "    Builder.make().inherited()\n"
+        "}\n",
+        encoding="utf-8",
+    )
+
+    result = extract([app_kt], root=tmp_path, cache_root=tmp_path, parallel=False)
+    calls = _owner_calls(result)
+    assert ("caller()", "Base.inherited()") in calls
+    assert ("caller()", "Other.inherited()") not in calls
