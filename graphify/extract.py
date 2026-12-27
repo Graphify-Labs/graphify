@@ -6152,6 +6152,8 @@ def _merge_swift_extensions(
     per_file: list[dict],
     all_nodes: list[dict],
     all_edges: list[dict],
+    context_nodes: list[dict] | None = None,
+    context_edges: list[dict] | None = None,
 ) -> None:
     """Collapse cross-file Swift `extension Foo` nodes into the canonical `Foo`.
 
@@ -6162,11 +6164,21 @@ def _merge_swift_extensions(
     nodes redirect onto it. Extensions of types outside the corpus (no match)
     and ambiguous labels (more than one match) are left untouched — picking
     arbitrarily would invent edges.
+
+    ``context_nodes``/``context_edges`` are an incremental run's unchanged files:
+    the type may be declared in one of them. They are only looked up. A Swift
+    context node counts only if it is marked as a declared type, so two files
+    extending an external `UIView` are not folded into each other.
     """
     extension_nids: set[str] = set()
     extension_labels: dict[str, str] = {}
+    # A type extended in its own file shares its id with that extension. It is
+    # still the declaration, so it must stay a merge target for the other files.
+    declared = {n.get("id") for n in all_nodes if n.get("_swift_type")}
     for result in per_file:
         for ext in result.get("swift_extensions", []) or []:
+            if ext["nid"] in declared:
+                continue
             extension_nids.add(ext["nid"])
             extension_labels[ext["nid"]] = ext["label"]
 
@@ -6177,10 +6189,17 @@ def _merge_swift_extensions(
     # bare-reference shadow nodes (`let x: Foo`) carry a source_file but are NOT
     # contained, so excluding them keeps a stub from making a real type look
     # ambiguous — same predicate the Swift member-call resolver uses (#2538).
-    contained = {e.get("target") for e in all_edges if e.get("relation") == "contains"}
+    contained = {
+        e.get("target") for e in [*all_edges, *(context_edges or [])]
+        if e.get("relation") == "contains"
+    }
+    declared_context = [
+        n for n in context_nodes or []
+        if n.get("_swift_type") or not str(n.get("source_file") or "").lower().endswith(".swift")
+    ]
 
     label_to_canonical: dict[str, list[str]] = {}
-    for n in all_nodes:
+    for n in _with_resolution_context(all_nodes, declared_context):
         if n.get("id") in extension_nids:
             continue
         label = n.get("label")
@@ -15589,7 +15608,9 @@ def extract(
     _repoint_python_package_imports(paths, all_nodes, all_edges, root)
     _repoint_python_sibling_imports(paths, all_nodes, all_edges, root)
     _repoint_python_sys_path_imports(per_file, all_nodes, all_edges, root)
-    _merge_swift_extensions(per_file, all_nodes, all_edges)
+    _merge_swift_extensions(
+        per_file, all_nodes, all_edges, resolution_context_nodes, resolution_context_edges,
+    )
     # Salt colliding ids apart BEFORE the C# partial merge. The merge rewires the
     # edges of every half onto the canonical half's id; if that id collides with
     # another file's node (`Spec.cs` next to `_Spec.cs`, `Cfg/Helpers.cs` next to
