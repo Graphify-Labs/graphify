@@ -446,11 +446,13 @@ See the [full command reference](#full-command-reference) below.
 
 ## Labeling and rendering limits
 
-- **`--batch-size`**: 100 communities per labeling call by default, sized for a ~16k-token context (~150 tokens/community). Use `--batch-size 40` for an 8k window. Context overflow is not split-retried; failed batches keep hub-derived names.
-- **`--missing-only`**: `label --missing-only` keeps existing labels and names only unnamed / `Community N` entries. Use `label` (full relabel) to refresh names after the community set changes.
-- **`.graphify_labels.json.sig`**: records the community membership signature; labels survive a re-cluster only while it matches.
-- **`export html`**: 5,000-node default; above it graphify renders an aggregated community view. Use `--node-limit N`. `GRAPHIFY_VIZ_NODE_LIMIT` / `.graphifyrc` `viz_node_limit=N` apply to `cluster-only`, `update`, `watch`, and hooks, not `export html`.
-- **Leiden fallback**: without the `leiden` extra, clustering silently uses networkx Louvain. Switching later reshuffles every community, so plan a full relabel.
+| Setting | Behavior |
+|---|---|
+| `--batch-size` | 100 communities per labeling call by default (sized for ~16k context, ~150 tokens each). Use `--batch-size 40` for an 8k window. Overflow is not split-retried; failed batches keep hub-derived names. |
+| `--missing-only` | `label --missing-only` keeps existing labels and names only unnamed / `Community N` entries. Use `label` to refresh after the community set changes. |
+| `.graphify_labels.json.sig` | Records the community membership signature; labels survive a re-cluster only while it matches. |
+| `export html` | 5,000-node default; above it graphify renders an aggregated community view (`--node-limit N`). `GRAPHIFY_VIZ_NODE_LIMIT` / `.graphifyrc` `viz_node_limit=N` apply to `cluster-only`, `update`, `watch`, and hooks, not `export html`. |
+| Leiden fallback | Without the `leiden` extra, clustering silently uses networkx Louvain. Switching later reshuffles every community, so plan a full relabel. |
 
 ---
 
@@ -575,9 +577,11 @@ For a history too large to hold in memory, `graphify history export-sqlite <db>`
 
 Backends, API keys, hook behavior, and tuning are controlled by environment variables. Full table: **[Configuration](https://docs.graphify.com/reference/configuration)**.
 
-- **Claude API prompt caching**: `GRAPHIFY_CLAUDE_PROMPT_CACHE` controls system-prompt caching for `--backend claude`. Unset or blank keeps caching enabled; `1`, `true`, `yes`, or `on` explicitly enables it, and `0`, `false`, `no`, or `off` disables it (case-insensitive, surrounding whitespace ignored). Invalid values raise an error before sending a request. For example, run `GRAPHIFY_CLAUDE_PROMPT_CACHE=0 graphify extract . --backend claude` when an Anthropic-compatible endpoint rejects `cache_control`. Disabling sends the original plain-text system prompt. The setting applies equally to official Anthropic and custom `ANTHROPIC_BASE_URL` / `ANTHROPIC_MODEL` endpoints, including deep mode; it does not affect Bedrock, Claude CLI, or Graphify's local extraction cache. Enabling requests caching but cannot guarantee cache hits: the endpoint/model must support it and the prompt must meet its minimum length. Unsupported caching errors are not silently retried without caching.
-- **Claude CLI model**: `GRAPHIFY_CLAUDE_CLI_MODEL` overrides the model for the `claude-cli` backend (default: Opus). `haiku` or `sonnet` are usually enough for community naming; the semantic extraction pass benefits from a larger model.
-- **Claude CLI arguments** — Set `GRAPHIFY_CLAUDE_CLI_ARGS` to pass additional flags during extraction and labeling. Use shell-style quoting inside the value to keep an argument together. For example, the value `--strict-mcp-config --mcp-config '{"mcpServers":{}}'` runs with an empty MCP server list.
+| Variable | Default | What it does |
+|---|---|---|
+| `GRAPHIFY_CLAUDE_PROMPT_CACHE` | on | System-prompt caching for `--backend claude`. `0`/`false`/`no`/`off` disables it (e.g. when an Anthropic-compatible endpoint rejects `cache_control`); invalid values error before the request. Applies to Anthropic and custom `ANTHROPIC_BASE_URL` / `ANTHROPIC_MODEL` endpoints, not Bedrock, Claude CLI, or the local cache. Caching is requested, not guaranteed, and unsupported-cache errors are not silently retried. |
+| `GRAPHIFY_CLAUDE_CLI_MODEL` | Opus | Model for the `claude-cli` backend. `haiku` or `sonnet` suffice for community naming; the semantic extraction pass benefits from a larger model. |
+| `GRAPHIFY_CLAUDE_CLI_ARGS` | (none) | Extra flags passed during extraction and labeling, shell-quoted. E.g. `--strict-mcp-config --mcp-config '{"mcpServers":{}}'` runs with an empty MCP server list. |
 
 ---
 
