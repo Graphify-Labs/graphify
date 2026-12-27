@@ -1056,8 +1056,8 @@ def _resolve_c_include_path(raw: str, str_path: str) -> "Path | None":
         return candidate
     return None
 
-def _resolve_lua_import_target(raw_module: str, str_path: str) -> str:
-    """Resolve a Lua require() module name to a node id.
+def _resolve_lua_import_target(raw_module: str, str_path: str) -> tuple[str, Path | None]:
+    """Resolve a Lua require() module name to a node id and the file it names, if found.
 
     Lua module names use dots as path separators: `require("pkg.b")` looks for
     `pkg/b.lua` (or `pkg/b/init.lua`) relative to a package root. We probe the
@@ -1069,7 +1069,7 @@ def _resolve_lua_import_target(raw_module: str, str_path: str) -> str:
     resolution pass instead of dropping the edge entirely (#1075).
     """
     if not raw_module:
-        return ""
+        return "", None
     rel = raw_module.replace(".", "/")
     try:
         start_dir = Path(str_path).parent
@@ -1083,15 +1083,15 @@ def _resolve_lua_import_target(raw_module: str, str_path: str) -> str:
             for suffix in (".lua", ".luau"):
                 cand = probe / f"{rel}{suffix}"
                 if cand.is_file():
-                    return _make_id(str(cand))
+                    return _make_id(str(cand)), cand
             for suffix in (".lua", ".luau"):
                 cand = probe / rel / f"init{suffix}"
                 if cand.is_file():
-                    return _make_id(str(cand))
+                    return _make_id(str(cand)), cand
             if probe.parent == probe:
                 break
             probe = probe.parent
-    return _make_id(raw_module)
+    return _make_id(raw_module), None
 
 _VUE_SCRIPT_RE = re.compile(
     r"""(<script\b(?:"[^"]*"|'[^']*'|[^>"'])*>)([\s\S]*?)(</script\s*>)""",

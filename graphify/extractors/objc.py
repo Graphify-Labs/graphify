@@ -576,6 +576,10 @@ def extract_objc(path: Path) -> dict:
                             resolved = _resolve_c_include_path(raw, str_path)
                             if resolved is not None:
                                 add_edge(file_nid, _make_id(str(resolved)), "imports", line, context="import")
+                                # Stamp the resolved target, as _import_c does (#2243):
+                                # when the header is outside this batch, nothing else
+                                # relativizes its id.
+                                edges[-1]["target_file"] = str(resolved)
                             else:
                                 module = raw.split("/")[-1].replace(".h", "")
                                 if module:
