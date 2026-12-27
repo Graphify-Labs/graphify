@@ -446,24 +446,32 @@ def _has_calls(root: Path) -> bool:
     return any(e["relation"] == "calls" for e in data["links"])
 
 
-@pytest.mark.parametrize("stamped", [True, False], ids=["stamp", "graph-json-only"])
-def test_graph_from_another_version_is_rebuilt_once(
-    built: Path, monkeypatch: pytest.MonkeyPatch, stamped: bool
-) -> None:
-    """No file changed, but the extractor did, so every file is out of date.
+def _edit_graph_section(root: Path, **values: object) -> None:
+    path = root / "graphify-out" / "graph.json"
+    data = json.loads(path.read_text())
+    data["graph"] = {**values, **{k: v for k, v in data["graph"].items() if k not in values}}
+    path.write_text(json.dumps({**data, "graph": {k: v for k, v in data["graph"].items() if v}}))
 
-    ``graphify extract`` writes no build stamp. The version in graph.json is all
-    there is to go by then.
-    """
+
+@pytest.mark.parametrize("case", ["upgraded", "upgraded-no-stamp", "rewritten-by-older", "unknown"])
+def test_graph_from_another_version_is_rebuilt_once(
+    built: Path, monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    """No file changed, but the unchanged files may come from another extractor."""
     _drop_calls(built)
-    if not stamped:
-        out = built / "graphify-out"
-        (out / ".graphify_build_state.json").unlink()
-        data = json.loads((out / "graph.json").read_text())
-        # Hyperedges come before the version, so it can be far into the file.
-        data["graph"] = {"hyperedges": [{"label": "x" * 100_000}], **data["graph"]}
-        (out / "graph.json").write_text(json.dumps(data))
-    monkeypatch.setattr("graphify.cache._EXTRACTOR_VERSION", "999.0.0")
+    stamp = built / "graphify-out" / ".graphify_build_state.json"
+    if case.startswith("upgraded"):
+        monkeypatch.setattr("graphify.cache._EXTRACTOR_VERSION", "999.0.0")
+    if case == "upgraded-no-stamp":  # `graphify extract` writes none
+        stamp.unlink()
+        # Hyperedges come before the version, and text in them is not the version.
+        text = '"graphify_version":"999.0.0"' + "x" * 100_000
+        _edit_graph_section(built, hyperedges=[{"label": text}])
+    elif case == "rewritten-by-older":  # the stamp still names this version
+        _edit_graph_section(built, graphify_version="0.0.1")
+    elif case == "unknown":
+        stamp.unlink()
+        _edit_graph_section(built, graphify_version=None)
 
     calls = _spy_extract(monkeypatch)
     assert _rebuild_code(built, incremental=True, acquire_lock=False) is True
@@ -472,6 +480,17 @@ def test_graph_from_another_version_is_rebuilt_once(
 
     assert _rebuild_code(built, incremental=True, acquire_lock=False) is True
     assert len(calls) == 1, "the graph is current now, so nothing is left to extract"
+
+
+def test_upgrade_that_changes_nothing_is_not_repeated(
+    built: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """graph.json is not written again then, so it keeps naming the old version."""
+    monkeypatch.setattr("graphify.cache._EXTRACTOR_VERSION", "999.0.0")
+    calls = _spy_extract(monkeypatch)
+    for _ in range(3):
+        assert _rebuild_code(built, incremental=True, acquire_lock=False) is True
+    assert len(calls) == 1
 
 
 def test_hook_rebuild_does_not_vouch_for_files_it_kept(
@@ -487,16 +506,3 @@ def test_hook_rebuild_does_not_vouch_for_files_it_kept(
 
     assert _rebuild_code(built, incremental=True, acquire_lock=False) is True
     assert _has_calls(built)
-
-
-def test_graph_without_a_version_stays_incremental(
-    built: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    out = built / "graphify-out"
-    (out / ".graphify_build_state.json").unlink()
-    data = json.loads((out / "graph.json").read_text())
-    del data["graph"]["graphify_version"]
-    (out / "graph.json").write_text(json.dumps(data))
-    calls = _spy_extract(monkeypatch)
-    assert _rebuild_code(built, incremental=True, acquire_lock=False) is True
-    assert calls == []
