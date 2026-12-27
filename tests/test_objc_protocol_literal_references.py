@@ -267,6 +267,22 @@ def test_sibling_header_class_does_not_steal_the_protocol_target(tmp_path):
     assert {"Feature", "<Feature>"} <= labels
 
 
+def test_mixed_class_and_protocol_collision_still_merges_protocol_pair(tmp_path):
+    (tmp_path / "Feature.h").write_text("@protocol Feature\n- (void)show;\n@end\n", encoding="utf-8")
+    (tmp_path / "Feature.m").write_text("@protocol Feature\n- (void)hide;\n@end\n", encoding="utf-8")
+    (tmp_path / "Feature.mm").write_text("@interface Feature\n@end\n@implementation Feature\n@end\n", encoding="utf-8")
+    result = extract(sorted(tmp_path.glob("*")), root=tmp_path,
+                     cache_root=tmp_path / "cache", parallel=False)
+    protocols = [n for n in result["nodes"] if n.get("label") == "<Feature>"]
+    classes = [n for n in result["nodes"] if n.get("label") == "Feature"]
+    assert len(protocols) == 1
+    assert Path(protocols[0]["source_file"]).name == "Feature.h"
+    assert Path(protocols[0]["definition_file"]).name == "Feature.m"
+    assert protocols[0]["definition_location"] == "L1"
+    assert len(classes) == 1
+    assert Path(classes[0]["source_file"]).name == "Feature.mm"
+
+
 def test_multiple_literals_keep_each_location(tmp_path):
     result = _extract_objc(tmp_path, """@protocol Feature
 @end

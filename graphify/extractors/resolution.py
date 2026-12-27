@@ -5467,74 +5467,78 @@ def _merge_decl_def_classes(
         # ObjC keeps protocol and class names in separate namespaces, so a
         # protocol node (`<Name>`) and a class node (`Name`) can share an id
         # across a sibling .h/.m pair. They are distinct entities: never fold
-        # one into the other, leave the collision for disambiguation to split.
-        protocol_flags = {
-            str(n.get("label", "")).startswith("<") and str(n.get("label", "")).endswith(">")
-            for n in group
-        }
-        if len(protocol_flags) > 1:
-            continue
-        # The distinct source files of this collision must form a clean sibling
-        # header/impl set with exactly one header. Each file must parse as a
-        # header/impl file (others -> bail), share one directory + base stem.
-        sibling_keys: set[tuple[str, str]] = set()
-        headers: list[dict] = []
-        ok = True
+        # one into the other, but still merge same-kind declarations and
+        # definitions within each subset, leaving the cross-kind collision for
+        # disambiguation to split.
+        subsets: dict[bool, list[dict]] = {}
         for node in group:
-            sf = str(node.get("source_file", ""))
-            ds = _decldef_class_stem(sf)
-            if ds is None:
-                ok = False
-                break
-            sibling_keys.add(ds)
-            if Path(sf).suffix.lower() in _DECLDEF_HEADER_SUFFIXES:
-                headers.append(node)
-        if not ok:
-            continue
-        # All from one (dir, base_stem) sibling family. Pick the declaring header.
-        # Usually there is exactly one. An ObjC class whose members are split across
-        # categories has several (`Foo.h`, `Foo+Cat.h`) — fold those too, keeping the
-        # BASE header (the stem with no `+`), or the lowest-sorting category header
-        # when the base class lives outside the corpus (`NSString+Trim.h`). Two
-        # NON-category headers still bail to disambiguation, as before, so an
-        # unrelated `Foo.h` / `Foo.hpp` pair is untouched.
-        if len(sibling_keys) != 1 or not headers:
-            continue
-        if len(headers) == 1:
-            keeper = headers[0]
-        else:
-            base_headers = [h for h in headers if "+" not in _source_stem(h)]
-            if len(base_headers) > 1:
+            label = str(node.get("label", ""))
+            is_protocol = label.startswith("<") and label.endswith(">")
+            subsets.setdefault(is_protocol, []).append(node)
+        for subset in subsets.values():
+            if len(subset) < 2:
                 continue
-            keeper = base_headers[0] if base_headers else min(headers, key=_source_stem)
-        # The keeper is the DECLARATION, so without this the graph reports the
-        # header as the symbol's only location and the definition site — the file
-        # and line a reader actually wants — is discarded with the dropped node.
-        # Recorded as separate attributes: the survivor's id, label and
-        # source_file are untouched, so no existing graph is re-keyed, no edge
-        # moves, and the single-definition guarantee downstream resolvers rely on
-        # is unchanged. Chosen deterministically (lowest source_file, then
-        # location) so an ObjC class whose members are split across several
-        # category impls does not depend on node arrival order.
-        impls = sorted(
-            (n for n in group
-             if n is not keeper
-             and Path(str(n.get("source_file", ""))).suffix.lower()
-             in _DECLDEF_IMPL_SUFFIXES),
-            key=lambda n: (str(n.get("source_file", "")),
-                           str(n.get("source_location", ""))),
-        )
-        if impls:
-            definition = impls[0]
-            if definition.get("source_file"):
-                keeper["definition_file"] = definition["source_file"]
-            if definition.get("source_location"):
-                keeper["definition_location"] = definition["source_location"]
+            # The distinct source files of this collision must form a clean sibling
+            # header/impl set with exactly one header. Each file must parse as a
+            # header/impl file (others -> bail), share one directory + base stem.
+            sibling_keys: set[tuple[str, str]] = set()
+            headers: list[dict] = []
+            ok = True
+            for node in subset:
+                sf = str(node.get("source_file", ""))
+                ds = _decldef_class_stem(sf)
+                if ds is None:
+                    ok = False
+                    break
+                sibling_keys.add(ds)
+                if Path(sf).suffix.lower() in _DECLDEF_HEADER_SUFFIXES:
+                    headers.append(node)
+            if not ok:
+                continue
+            # All from one (dir, base_stem) sibling family. Pick the declaring header.
+            # Usually there is exactly one. An ObjC class whose members are split across
+            # categories has several (`Foo.h`, `Foo+Cat.h`) — fold those too, keeping the
+            # BASE header (the stem with no `+`), or the lowest-sorting category header
+            # when the base class lives outside the corpus (`NSString+Trim.h`). Two
+            # NON-category headers still bail to disambiguation, as before, so an
+            # unrelated `Foo.h` / `Foo.hpp` pair is untouched.
+            if len(sibling_keys) != 1 or not headers:
+                continue
+            if len(headers) == 1:
+                keeper = headers[0]
+            else:
+                base_headers = [h for h in headers if "+" not in _source_stem(h)]
+                if len(base_headers) > 1:
+                    continue
+                keeper = base_headers[0] if base_headers else min(headers, key=_source_stem)
+            # The keeper is the DECLARATION, so without this the graph reports the
+            # header as the symbol's only location and the definition site — the file
+            # and line a reader actually wants — is discarded with the dropped node.
+            # Recorded as separate attributes: the survivor's id, label and
+            # source_file are untouched, so no existing graph is re-keyed, no edge
+            # moves, and the single-definition guarantee downstream resolvers rely on
+            # is unchanged. Chosen deterministically (lowest source_file, then
+            # location) so an ObjC class whose members are split across several
+            # category impls does not depend on node arrival order.
+            impls = sorted(
+                (n for n in subset
+                 if n is not keeper
+                 and Path(str(n.get("source_file", ""))).suffix.lower()
+                 in _DECLDEF_IMPL_SUFFIXES),
+                key=lambda n: (str(n.get("source_file", "")),
+                               str(n.get("source_location", ""))),
+            )
+            if impls:
+                definition = impls[0]
+                if definition.get("source_file"):
+                    keeper["definition_file"] = definition["source_file"]
+                if definition.get("source_location"):
+                    keeper["definition_location"] = definition["source_location"]
 
-        for node in group:
-            if node is not keeper:
-                drop_objs.add(id(node))
-                merged_ids.add(nid)
+            for node in subset:
+                if node is not keeper:
+                    drop_objs.add(id(node))
+                    merged_ids.add(nid)
 
     if not drop_objs:
         return
