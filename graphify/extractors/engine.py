@@ -17226,11 +17226,42 @@ def _extract_generic(
                                 kotlin_factory_targets[factory] = method
                             ret_owner = kotlin_return_types.get(method) if method else None
                             if ret_owner is not None:
-                                tgt_nid = kotlin_methods_by_owner.get((ret_owner, callee_name))
+                                resolved_tgt = kotlin_methods_by_owner.get((ret_owner, callee_name))
+                                if resolved_tgt is None:
+                                    ret_name = type_paths.get(ret_owner, kotlin_labels.get(ret_owner, ""))
+                                    if ret_name in kotlin_aliases:
+                                        expanded = _kotlin_alias_target(ret_name, kotlin_aliases)
+                                        if expanded:
+                                            ret_name = expanded
+                                    if ret_name:
+                                        level = [ret_name]
+                                        seen_bases: set[str] = set()
+                                        while level and resolved_tgt is None:
+                                            seen_bases.update(level)
+                                            hits = {
+                                                kotlin_methods_by_owner[(cand, callee_name)]
+                                                for bname in level
+                                                for cand in kotlin_types_by_label.get(bname.rsplit(".", 1)[-1], ())
+                                                if (cand, callee_name) in kotlin_methods_by_owner
+                                            }
+                                            if len(hits) == 1:
+                                                resolved_tgt = hits.pop()
+                                                break
+                                            if len(hits) > 1:
+                                                break
+                                            level = [
+                                                nxt
+                                                for bname in level
+                                                for nxt in kotlin_bases.get(bname, ())
+                                                if nxt not in seen_bases
+                                            ]
+                                        if resolved_tgt is None:
+                                            resolved_tgt = _kotlin_object_fallback(ret_name, callee_name)
+                                tgt_nid = resolved_tgt
                             elif (
                                 tgt_nid == caller_nid
                                 or (_caller_owner is not None and kotlin_method_owner.get(tgt_nid) == _caller_owner)
-                                or (kotlin_method_owner.get(tgt_nid) is not None and (method is not None or bool(parts)))
+                                or (kotlin_method_owner.get(tgt_nid) is not None and bool(parts))
                             ):
                                 tgt_nid = None
                     # C#: disambiguate `new Type()` and qualified `new Ns.Type()`
