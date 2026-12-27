@@ -173,45 +173,43 @@ class DeclIdRegistry:
         if owner == key:
             first = self._spelled.get(nid, name)
             if name == first or name.strip("_") != first.strip("_"):
-                return self._assigned[key]
-            # Same kind, spelled apart only by underscores (`_save` then
-            # `save`): two declarations, not a re-declaration (#2810). Salted
-            # from the spelling like any other collision, memoised per spelling.
-            respelled = self._respelled.get((kind, nid, name))
-            if respelled is not None:
-                return respelled
-            candidate = self._salt(nid, name, kind, taken, register_lookup=register_lookup)
-            self._owners[candidate] = (kind, candidate)
-            self._assigned[(kind, candidate)] = candidate
-            self._respelled[(kind, nid, name)] = candidate
-            return candidate
-        if nid not in taken and owner is None:
+                resolved = self._assigned[key]
+            else:
+                # Same kind, spelled apart only by underscores (`_save` then
+                # `save`): two declarations, not a re-declaration (#2810). Salted
+                # from the spelling like any other collision, memoised per spelling.
+                resolved = self._respelled.get((kind, nid, name))
+                if resolved is None:
+                    resolved = self._salt(nid, name, kind, taken)
+                    self._owners[resolved] = (kind, resolved)
+                    self._assigned[(kind, resolved)] = resolved
+                    self._respelled[(kind, nid, name)] = resolved
+        elif nid not in taken and owner is None:
             self._owners[nid] = key
             self._assigned[key] = nid
             self._spelled[nid] = name
-            if register_lookup:
-                self._by_name.setdefault((kind, normalize_id(name)), set()).add(nid)
-            return nid
-        assigned = self._assigned.get(key)
-        if assigned is not None:
-            return assigned
-        # An id already used by a real declaration is a duplicate reference to
-        # that declaration (prototype owner, same name re-declared); reuse it
-        # instead of minting a second node. Only a salted id, whose owner stole
-        # the spelling from this declaration, forces a counter-salt (#4854). A
-        # different kind only counts as a duplicate when spelled the same (TS
-        # `class Foo` + `namespace Foo`): `class Foo` + `function foo` are two (#4904).
-        if (nid in taken and owner is not None and owner[0] != "file"
+            resolved = nid
+        elif (assigned := self._assigned.get(key)) is not None:
+            resolved = assigned
+        elif (nid in taken and owner is not None and owner[0] != "file"
                 and nid not in self._salted
                 and (owner[0] == kind or self._spelled.get(nid) == name)):
-            return nid
-        candidate = self._salt(nid, name, kind, taken, register_lookup=register_lookup)
-        self._owners[candidate] = key
-        self._assigned[key] = candidate
-        return candidate
+            # An id already used by a real declaration is a duplicate reference to
+            # that declaration (prototype owner, same name re-declared); reuse it
+            # instead of minting a second node. Only a salted id, whose owner stole
+            # the spelling from this declaration, forces a counter-salt (#4854). A
+            # different kind only counts as a duplicate when spelled the same (TS
+            # `class Foo` + `namespace Foo`): `class Foo` + `function foo` are two (#4904).
+            resolved = nid
+        else:
+            resolved = self._salt(nid, name, kind, taken)
+            self._owners[resolved] = key
+            self._assigned[key] = resolved
+        if register_lookup:
+            self._by_name.setdefault((kind, normalize_id(name)), set()).add(resolved)
+        return resolved
 
-    def _salt(self, nid: str, name: str, kind: str, taken, *,
-              register_lookup: bool = True) -> str:
+    def _salt(self, nid: str, name: str, kind: str, taken) -> str:
         """Mint and record a salted id for ``name``; the caller records ownership."""
         base = make_id(nid, decl_salt(name))
         candidate = base
@@ -221,8 +219,6 @@ class DeclIdRegistry:
             counter += 1
         self._salted.add(candidate)
         self._spelled[candidate] = name
-        if register_lookup:
-            self._by_name.setdefault((kind, normalize_id(name)), set()).add(candidate)
         return candidate
 
     def lookup(self, name: str, kinds=("type", "fn", "var", "ns", "alias")) -> str | None:

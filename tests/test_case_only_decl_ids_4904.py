@@ -110,4 +110,24 @@ def test_registry_register_lookup_false_does_not_pollute_file_lookup():
     assert salted != "a_store_record"
     assert registry.lookup("record", kinds=("fn",)) is None
 
+    # Reusing a same-spelling or _respelled-memoized id with register_lookup=True
+    # indexes it even if the first declaration used register_lookup=False.
+    taken2 = set()
+    reg2 = DeclIdRegistry()
+    assert reg2.resolve("a_save", "_save", "fn", taken2, register_lookup=False) == "a_save"
+    taken2.add("a_save")
+    assert reg2.lookup("_save", kinds=("fn",)) is None
+    assert reg2.resolve("a_save", "_save", "fn", taken2, register_lookup=True) == "a_save"
+    assert reg2.lookup("_save", kinds=("fn",)) == "a_save"
+
+    reg3 = DeclIdRegistry()
+    taken3 = set()
+    assert reg3.resolve("a_save", "_save", "fn", taken3, register_lookup=False) == "a_save"
+    taken3.add("a_save")
+    save_salted = reg3.resolve("a_save", "save", "fn", taken3, register_lookup=False)
+    taken3.add(save_salted)
+    assert reg3.lookup("save", kinds=("fn",)) is None
+    assert reg3.resolve("a_save", "save", "fn", taken3, register_lookup=True) == save_salted
+    assert reg3.lookup("save", kinds=("fn",)) == save_salted
+
 
