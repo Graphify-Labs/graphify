@@ -6824,3 +6824,111 @@ def test_julia_qualified_functor_uses_type_not_variable(tmp_path):
     call_nodes = [n for n in r["nodes"] if n["id"].endswith("_call")]
     # Module-qualified receiver types resolve to the bare type, never the variable.
     assert [n["label"] for n in call_nodes] == ["(Box)()"]
+
+
+@pytest.mark.parametrize("suffix", [".vhd", ".vhdl", ".VHD", ".VHDL"])
+def test_vhdl_detection_and_dispatch(suffix):
+    from graphify.detect import FileType, classify_file
+    from graphify.extract import _get_extractor
+
+    path = Path(f"counter{suffix}")
+    assert classify_file(path) is FileType.CODE
+    assert _get_extractor(path) is not None
+
+
+def _vhdl_result(path):
+    pytest.importorskip("tree_sitter_language_pack")
+    from graphify.extract import _get_extractor
+
+    extractor = _get_extractor(path)
+    assert extractor is not None
+    return extractor(path)
+
+
+def test_vhdl_design_units_have_distinct_ids_and_provenance():
+    path = FIXTURES / "sample.vhd"
+    result = _vhdl_result(path)
+    assert "error" not in result
+    assert [n["label"] for n in result["nodes"]] == [
+        "sample.vhd", "Counter", "RTL", "Other", "RTL", "Math", "Math (body)"
+    ]
+    assert len({n["id"] for n in result["nodes"]}) == 7
+    assert [n["source_location"] for n in result["nodes"]] == [
+        "L1", "L2", "L6", "L15", "L17", "L21", "L24"
+    ]
+    assert all(n["source_file"] == str(path) for n in result["nodes"])
+    nodes = {n["id"]: n for n in result["nodes"]}
+    references = [e for e in result["edges"] if e["relation"] == "implements"]
+    assert [(nodes[e["target"]]["label"], e["source_location"]) for e in references] == [
+        ("Counter", "L6"), ("Other", "L17")
+    ]
+    assert all(e["source"] in nodes and e["target"] in nodes for e in result["edges"])
+    assert result == _vhdl_result(path)
+
+
+def test_vhdl_entity_binding_is_case_insensitive_and_stays_local(tmp_path):
+    path = tmp_path / "counter.vhdl"
+    path.write_text(
+        "entity Counter is end entity;\n"
+        "architecture RTL of counter is begin end architecture;\n"
+        "architecture Other of Missing is begin end architecture;\n",
+        encoding="utf-8",
+    )
+    result = _vhdl_result(path)
+    assert "error" not in result
+    assert len([e for e in result["edges"] if e["relation"] == "implements"]) == 1
+    assert not any(n["label"] == "Missing" for n in result["nodes"])
+
+
+def test_vhdl_parse_failure_returns_error_without_partial_nodes(tmp_path):
+    path = tmp_path / "broken.vhd"
+    path.write_text("entity Good is end entity;\nentity Broken is port (", encoding="utf-8")
+    result = _vhdl_result(path)
+    assert result.get("error")
+    assert result["nodes"] == []
+    assert result["edges"] == []
+
+
+def test_vhdl_collection_and_cached_extraction_preserve_design_units(tmp_path):
+    pytest.importorskip("tree_sitter_language_pack")
+    from graphify.extract import collect_files, extract
+
+    path = tmp_path / "sample.vhd"
+    path.write_bytes((FIXTURES / "sample.vhd").read_bytes())
+    paths = collect_files(tmp_path)
+    assert path in paths
+    cold = extract(paths, root=tmp_path, cache_root=tmp_path, parallel=False)
+    warm = extract(paths, root=tmp_path, cache_root=tmp_path, parallel=False)
+    assert [(n["id"], n["label"]) for n in cold["nodes"]] == [
+        (n["id"], n["label"]) for n in warm["nodes"]
+    ]
+    assert len([n for n in cold["nodes"] if n["label"] == "RTL"]) == 2
+    assert len([e for e in cold["edges"] if e["relation"] == "implements"]) == 2
+
+
+def test_vhdl_missing_grammar_is_reported(monkeypatch):
+    import sys
+    from graphify.extractors.vhdl import extract_vhdl
+
+    monkeypatch.setitem(sys.modules, "tree_sitter_language_pack", None)
+    result = extract_vhdl(FIXTURES / "sample.vhd")
+    assert result == {
+        "nodes": [], "edges": [], "error": "tree-sitter-language-pack not installed"
+    }
+
+
+def test_vhdl_extended_identifiers_keep_case(tmp_path):
+    path = tmp_path / "extended.vhd"
+    path.write_text(
+        "entity \\Counter\\ is end entity;\n"
+        "entity \\counter\\ is end entity;\n"
+        "architecture RTL of \\Counter\\ is begin end architecture;\n",
+        encoding="utf-8",
+    )
+    result = _vhdl_result(path)
+    assert "error" not in result
+    entities = [n for n in result["nodes"] if n.get("metadata", {}).get("kind") == "entity"]
+    assert len({n["id"] for n in entities}) == 2
+    assert [e["target"] for e in result["edges"] if e["relation"] == "implements"] == [
+        entities[0]["id"]
+    ]
