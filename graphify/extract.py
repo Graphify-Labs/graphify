@@ -6478,7 +6478,11 @@ def _drop_java_lang_annotation_stubs(all_nodes: list[dict], all_edges: list[dict
     all_nodes[:] = [n for n in all_nodes if n.get("id") not in stubs or n["id"] in used]
 
 
-def _drop_shadowed_csharp_partial_bases(all_nodes: list[dict], all_edges: list[dict]) -> None:
+def _drop_shadowed_csharp_partial_bases(
+    all_nodes: list[dict],
+    all_edges: list[dict],
+    context_nodes: list[dict] | None = None,
+) -> None:
     """Drop a merged partial type's placeholder base when a real base of the
     same name sits next to it.
 
@@ -6493,8 +6497,12 @@ def _drop_shadowed_csharp_partial_bases(all_nodes: list[dict], all_edges: list[d
     qualified (`Other.IFoo`) or through a `using` alias of that name can be a
     different type that only shares the simple name, so it stays. When several
     halves resolve the same real base, their edges collapse into one.
+    ``context_nodes`` are an incremental run's unchanged definitions, which a
+    base may resolve to; they are only looked up.
     """
-    nodes_by_id = {str(n.get("id", "")): n for n in all_nodes}
+    nodes_by_id = {
+        str(n.get("id", "")): n for n in _with_resolution_context(all_nodes, context_nodes)
+    }
 
     # `using X = ...;` aliases per file, from the import edges the C# extractor
     # emits (the same source the C# name resolver reads).
@@ -15609,16 +15617,22 @@ def extract(
     if cs_paths:
         cs_results = [r for r, p in zip(per_file, paths) if effective_suffix(p).lower() in _DOTNET_TYPE_EXTS]
         try:
-            _resolve_csharp_type_references(cs_results, cs_paths, all_nodes, all_edges)
+            _resolve_csharp_type_references(
+                cs_results, cs_paths, all_nodes, all_edges,
+                resolution_context_nodes, resolution_context_edges,
+            )
         except Exception as exc:
             import logging
             logging.getLogger(__name__).warning("C# type-reference resolution failed, skipping: %s", exc)
         try:
-            _resolve_cross_file_csharp_imports(cs_results, cs_paths, all_nodes, all_edges)
+            _resolve_cross_file_csharp_imports(
+                cs_results, cs_paths, all_nodes, all_edges,
+                resolution_context_nodes, resolution_context_edges,
+            )
         except Exception as exc:
             import logging
             logging.getLogger(__name__).warning("C# cross-file import resolution failed, skipping: %s", exc)
-        _drop_shadowed_csharp_partial_bases(all_nodes, all_edges)
+        _drop_shadowed_csharp_partial_bases(all_nodes, all_edges, resolution_context_nodes)
 
     # Cross-file Bash source-backed call resolution: a call to a function defined
     # in a file this one `source`s is left unresolved by the per-file extractor

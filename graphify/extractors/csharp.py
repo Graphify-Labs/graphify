@@ -154,6 +154,14 @@ def _pick_nearest_candidate(
     return candidates[0][0]
 
 
+def _with_context_definitions(all_nodes: list[dict], context: list[dict] | None) -> list[dict]:
+    """Fresh nodes plus the unchanged corpus's; a fresh definition wins on an id clash."""
+    if not context:
+        return all_nodes
+    defined = {n["id"] for n in all_nodes if n.get("id") and n.get("source_file")}
+    return all_nodes + [n for n in context if n.get("id") and n["id"] not in defined]
+
+
 def _strip_trailing_csharp_generic_args(target_fqn: str) -> str:
     target_fqn = target_fqn.strip()
     if not target_fqn.endswith(">"):
@@ -175,6 +183,8 @@ def _resolve_cross_file_csharp_imports(
     paths: list[Path],
     all_nodes: list[dict],
     all_edges: list[dict],
+    context_nodes: list[dict] | None = None,
+    context_edges: list[dict] | None = None,
 ) -> None:
     """Re-point resolvable C# ``using`` import edges to canonical internal nodes.
 
@@ -183,11 +193,16 @@ def _resolve_cross_file_csharp_imports(
     the simple type name exists in the shared C# type-definition index. ``using
     static`` and nested type aliases remain deliberate gaps because they need
     member/nested-type modeling beyond this import pass.
+
+    ``context_nodes``/``context_edges`` are the unchanged corpus of an
+    incremental run: valid targets, never edited or returned.
     """
     _ = (per_file, paths)
+    index_nodes = _with_context_definitions(all_nodes, context_nodes)
+    index_edges = all_edges + context_edges if context_edges else all_edges
     namespace_id_by_label: dict[str, str] = {}
     namespace_candidates: dict[str, list[tuple[str, str]]] = {}
-    for node in sorted(all_nodes, key=_definition_sort_key):
+    for node in sorted(index_nodes, key=_definition_sort_key):
         if node.get("type") != "namespace":
             continue
         label = node.get("label")
@@ -198,7 +213,7 @@ def _resolve_cross_file_csharp_imports(
                 (nid, str(node.get("source_file") or ""))
             )
 
-    type_def_candidates = _build_csharp_type_def_candidates(all_nodes, all_edges)
+    type_def_candidates = _build_csharp_type_def_candidates(index_nodes, index_edges)
     if not namespace_id_by_label and not type_def_candidates:
         return
 
@@ -852,6 +867,8 @@ def _resolve_csharp_type_references(
     paths: list[Path],
     all_nodes: list[dict],
     all_edges: list[dict],
+    context_nodes: list[dict] | None = None,
+    context_edges: list[dict] | None = None,
 ) -> None:
     """Arbitrate all C# ``inherits``/``implements``/``references`` targets.
 
@@ -859,10 +876,18 @@ def _resolve_csharp_type_references(
     pass is the single soundness gate: it uses only graph-stamped namespace/import
     facts, keeps a binding only when the referenced simple name resolves to one
     in-scope real type definition, and otherwise leaves the edge on a dangling stub.
+
+    ``context_nodes``/``context_edges`` are the unchanged corpus of an
+    incremental run. Without them a re-extracted file could bind only to types
+    declared in the same batch, and every other base and type reference became
+    a stub. They widen the index only: never edited or returned.
     """
     _ = (per_file, paths)
 
-    resolver = CsharpNameResolver(all_nodes, all_edges)
+    resolver = CsharpNameResolver(
+        _with_context_definitions(all_nodes, context_nodes),
+        all_edges + context_edges if context_edges else all_edges,
+    )
     node_by_id = resolver.node_by_id
     aliases_by_file = resolver.aliases_by_file
 

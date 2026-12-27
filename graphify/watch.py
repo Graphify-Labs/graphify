@@ -4377,8 +4377,12 @@ def _rebuild_code_inner(
                         "contains", "method", "inherits", "imports", "imports_from",
                         "embeds",
                     ):
+                        # C# type lookup needs the members of an unchanged type, or
+                        # an enum case or property sharing a type's name passes for it.
                         if not (edge.get("relation") == "references"
-                                and edge.get("context") in ("return_type", "type_constraint")):
+                                and edge.get("context") in ("return_type", "type_constraint")
+                                or edge.get("relation") in ("case_of", "defines")
+                                and str(edge.get("source_file") or "").endswith(".cs")):
                             continue
                     if not _is_ast_tier(edge):
                         continue
