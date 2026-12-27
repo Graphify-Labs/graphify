@@ -16131,11 +16131,27 @@ def extract(
             candidates = [candidate for candidate in candidates if candidate not in _method_nids]
         elif (
             not rc.get("is_member_call")
-            and str(rc.get("source_file", "")).endswith(".swift")
+            and (
+                str(rc.get("source_file", "")).endswith(".swift")
+                or (
+                    not rc.get("kotlin_function_reference")
+                    and (
+                        rc.get("lang") in ("java", "csharp")
+                        or str(rc.get("source_file", "")).endswith(
+                            (".java", ".cs", ".scala", ".cpp", ".cc", ".cxx", ".hpp", ".h", ".cu", ".cuh")
+                        )
+                    )
+                )
+            )
         ):
             # In Swift, _self_call_target already checked the caller's own type
-            # and in-file bases; free functions cannot reach class methods.
-            # Any same-file method still reaching this fallback is unrelated.
+            # and in-file bases; free functions cannot reach class methods (#6375).
+            # For Java/C#/Scala/C++, _lexical_call_target already checked the
+            # caller's own class, in-file bases, and enclosing classes (#6358).
+            # The C++ family also covers inline methods in headers (.h/.cu/.cuh),
+            # where the engine still parses with tree_sitter_cpp. Any same-file
+            # method that still reaches this fallback belongs to an unrelated
+            # class and must not bind by bare name alone.
             rc_sf = str(rc.get("source_file", ""))
             candidates = [
                 candidate for candidate in candidates
