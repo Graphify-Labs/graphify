@@ -7,6 +7,13 @@ Full release notes with details on each version: [GitHub Releases](https://githu
 - Notebook sidecars refuse existing symlinks and replace their own directory entry atomically, so a final-component symlink or hardlink cannot redirect a write. The configured output directory remains trusted; this is not protection against concurrent replacement of its ancestors.
 - Normalize the notebook filename stem and provenance header to NFC as well as the path hash, keeping names and payloads stable across NFC/NFD checkouts.
 
+## 0.9.135 (2026-12-27)
+
+Adds Blood as a new extractable language. A brand-new extension has no prior cached extractions, so there is no AST cache schema bump and nothing re-extracts on upgrade.
+
+### New language
+- **blood** graphify now extracts [Blood](https://github.com/anomalyco/blood) source (`.blood`), Anomaly's Rust-like systems language. The extractor is a regex pass (no Python tree-sitter binding exists yet) that emits nodes for namespaces, free functions, methods, structs, enums (with a `case_of` edge per variant), traits, type aliases, consts, `service`/`layer`/`bundle` declarations, and `test`/`prop` blocks; `contains`/`method`/`case_of` structure edges; an `implements` edge for `impl Trait for Type`; and `calls` edges for same-file free-function calls, with member and full-path calls (`obj.m()`, `std.sys.Fs.open()`) reported for cross-file resolution. It handles the forms that appear across the full Blood source tree: namespace-qualified declarations (`fn std.Ordering.then` is a method on `Ordering`, `fn std.num.by_key` a free function, `pub enum std.Option` the type `Option`); raw identifiers (`std.r#test.Asserts` is `std.test.Asserts`, and the escaped keyword is not read as an item); the `needs`/`fails`/`provide` effect clauses between a function's return type and its body (stepped over, whether `fails { E }` or bare `fails E`, so the real body is scanned); `package.blood`/`workspace.blood` manifests, with a dependency edge per `deps` entry; and the `recur` loop self-call (not reported as a function call). Validated over the ~6,400-file Blood monorepo with no parse errors. No AST cache schema bump: a brand-new extension has no prior cached extractions to invalidate.
+
 ## 0.9.134 (2026-12-26)
 
 A new-language receiver-resolution wave plus a set of incremental/watch correctness fixes. The Scala, Ruby, Zig, Dart, OCaml, PowerShell and Rust extractor changes alter extraction output, so the AST cache schema bumps (71 to 72) and those inputs re-extract on the first build after upgrading; the bare JS/TS call fix also re-extracts cached Astro files. The remaining incremental/watch fixes need no rebuild.
