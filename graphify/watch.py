@@ -3957,7 +3957,9 @@ def _rebuild_code_inner(
 
         # An incremental rebuild keeps the nodes of every file it does not
         # extract, so it is only right on a graph this extractor wrote.
-        graph_epoch = _graph_epoch(out, _build_state_now["epoch"])
+        graph_epoch = _build_state_now["epoch"]
+        if incremental or changed_paths is not None:
+            graph_epoch = _graph_epoch(out, graph_epoch)
         if incremental and changed_paths is None and graph_epoch != _build_state_now["epoch"]:
             if (out / "graph.json").is_file():
                 print(

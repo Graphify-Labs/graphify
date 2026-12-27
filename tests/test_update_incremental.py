@@ -450,7 +450,7 @@ def _edit_graph_section(root: Path, **values: object) -> None:
     path = root / "graphify-out" / "graph.json"
     data = json.loads(path.read_text())
     data["graph"] = {**values, **{k: v for k, v in data["graph"].items() if k not in values}}
-    path.write_text(json.dumps({**data, "graph": {k: v for k, v in data["graph"].items() if v}}))
+    path.write_text(json.dumps({**data, "graph": {k: v for k, v in data["graph"].items() if v is not None}}))
 
 
 @pytest.mark.parametrize("case", ["upgraded", "upgraded-no-stamp", "rewritten-by-older", "unknown"])
@@ -491,6 +491,18 @@ def test_upgrade_that_changes_nothing_is_not_repeated(
     for _ in range(3):
         assert _rebuild_code(built, incremental=True, acquire_lock=False) is True
     assert len(calls) == 1
+
+
+def test_full_rebuild_does_not_look_for_the_version(
+    built: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """It extracts every file anyway, and searching a large graph takes time."""
+    looked: list[Path] = []
+    monkeypatch.setattr("graphify.watch._graph_epoch", lambda out, current: looked.append(out) or current)
+    assert _rebuild_code(built, acquire_lock=False) is True
+    assert not looked
+    assert _rebuild_code(built, incremental=True, acquire_lock=False) is True
+    assert len(looked) == 1
 
 
 def test_hook_rebuild_does_not_vouch_for_files_it_kept(
