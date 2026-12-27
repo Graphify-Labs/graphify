@@ -107,6 +107,7 @@ from graphify.extractors.solidity import (  # noqa: F401
 from graphify.extractors.sql import _norm_ident as _sql_norm_ident, extract_sql  # noqa: F401
 from graphify.extractors.terraform import extract_terraform, prepare_terraform, resolve_terraform_modules  # noqa: F401
 from graphify.extractors.verilog import extract_verilog  # noqa: F401
+from graphify.extractors.vhdl import extract_vhdl  # noqa: F401
 from graphify.extractors.vbnet import extract_vbnet, resolve_vbnet_calls, resolve_vbnet_partial_calls  # noqa: F401
 from graphify.extractors.zig import extract_zig  # noqa: F401
 from graphify.security import sanitize_metadata
@@ -13642,6 +13643,8 @@ _DISPATCH: dict[str, Any] = {
     ".cl": extract_commonlisp,
     ".lsp": extract_commonlisp,
     ".asd": extract_commonlisp,
+    ".vhd": extract_vhdl,
+    ".vhdl": extract_vhdl,
     ".v": extract_verilog,
     ".sv": extract_verilog,
     ".svh": extract_verilog,
@@ -13693,6 +13696,8 @@ _DISPATCH: dict[str, Any] = {
 # rather than falling back like Pascal does. Used by the #1745 warning in
 # extract() to tell the user which extra restores the language.
 _EXTRA_FOR_EXTENSION = {
+    ".vhd": "vhdl",
+    ".vhdl": "vhdl",
     ".vb": "vbnet",
     ".r": "r",
     ".sol": "solidity",

@@ -321,6 +321,7 @@ Pi has no `PreToolUse` hook, so `graphify pi guard install` registers a native P
 | `terraform` | Terraform / HCL `.tf`/`.tfvars`/`.hcl` AST extraction | `uv tool install "graphifyy[terraform]"` |
 | `pascal` | Pascal / Delphi `.pas`/`.dpr`/`.dpk`/`.inc` AST extraction (more accurate `calls`/`inherits` edges; falls back to a regex extractor when absent) | `uv tool install "graphifyy[pascal]"` |
 | `ocaml` | OCaml `.ml`/`.mli` AST extraction | `uv tool install "graphifyy[ocaml]"` |
+| `vhdl` | VHDL `.vhd`/`.vhdl` design-unit extraction | `uv tool install "graphifyy[vhdl]"` |
 | `commonlisp` | Common Lisp `.lisp`/`.cl`/`.lsp`/`.asd` AST extraction | `uv tool install "graphifyy[commonlisp]"` |
 | `robot` | Robot Framework `.robot`/`.resource` extraction (suites, test cases, keywords, keyword-call and resource/library import edges) | `uv tool install "graphifyy[robot]"` |
 | `chinese` | Chinese query segmentation (jieba) | `uv tool install "graphifyy[chinese]"` |
@@ -406,6 +407,16 @@ The server also exposes PR tooling (`list_prs`, `get_pr_impact`, `triage_prs`) s
 ## What files it handles: ~40 languages
 
 graphify parses ~40 programming languages locally with tree-sitter AST, and maps docs, PDFs, images, and audio/video through an optional semantic pass. Full list: **[Supported inputs](https://docs.graphify.com/concepts/supported-inputs)**.
+
+### VHDL extraction boundaries
+
+The optional `vhdl` extra extracts entities, architectures, packages and package
+bodies with source locations. Architectures link to an unambiguous entity in the
+same file, regardless of declaration order or basic-identifier case. Extended
+identifiers retain their case. Ports, generics, processes, subprograms,
+instantiations, library/use resolution and cross-file elaboration are not yet
+modeled. Files with syntax errors return an extraction error rather than a partial
+graph.
 
 ---
 
