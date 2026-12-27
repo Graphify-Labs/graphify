@@ -117,6 +117,8 @@ _EXPECTED_EDGES = [
     ("pkg_service", "imports", "pkg_models_user"),
     ("pkg_service", "imports_from", "pkg_models"),
     ("pkg_service_helper", "calls", "pkg_service_service"),
+    # `Service().run()`: a method called on a fresh instance.
+    ("pkg_service_helper", "calls", "pkg_service_service_run"),
     ("pkg_service_service", "method", "pkg_service_service_run"),
     ("pkg_service_service", "uses", "pkg_models_user"),
     ("pkg_service_service_run", "calls", "pkg_models_make_user"),

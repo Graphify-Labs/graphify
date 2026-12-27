@@ -49,3 +49,102 @@ def test_typealias_is_a_sourced_node_not_a_sourceless_stub(tmp_path):
         if e["relation"] == "references" and e["target"] == alias["id"]
     }
     assert refs_to_alias, "references to the typealias did not bind to it"
+
+
+def test_typealias_emits_reference_edge_to_target_type(tmp_path):
+    r = _extract(
+        tmp_path,
+        "class Repository\n"
+        "typealias Repo = Repository\n"
+        "class Service(val repo: Repository)\n",
+    )
+    repo = _node(r, "Repository")
+    alias = _node(r, "Repo")
+    service = _node(r, "Service")
+    assert repo is not None and alias is not None and service is not None
+    assert repo.get("source_file") and alias.get("source_file")
+
+    alias_refs = [
+        e for e in r["edges"]
+        if e["relation"] == "references"
+        and e["source"] == alias["id"]
+        and e["target"] == repo["id"]
+    ]
+    assert alias_refs, f"expected references edge Repo -> Repository, got {r['edges']}"
+    assert alias_refs[0]["confidence"] == "EXTRACTED"
+    assert alias_refs[0]["source_location"] == "L2"
+
+    service_refs = [
+        e for e in r["edges"]
+        if e["relation"] == "references"
+        and e["source"] == service["id"]
+        and e["target"] == repo["id"]
+    ]
+    assert service_refs, "existing Service -> Repository edge must remain intact"
+
+
+def test_typealias_nullable_and_generic_targets_emit_reference_edges(tmp_path):
+    r = _extract(
+        tmp_path,
+        "class Repository\n"
+        "typealias OptRepo = Repository?\n"
+        "typealias RepoList = List<Repository>\n",
+    )
+    repo = _node(r, "Repository")
+    opt_repo = _node(r, "OptRepo")
+    repo_list = _node(r, "RepoList")
+    assert repo is not None and opt_repo is not None and repo_list is not None
+
+    opt_refs = [
+        e for e in r["edges"]
+        if e["relation"] == "references"
+        and e["source"] == opt_repo["id"]
+        and e["target"] == repo["id"]
+    ]
+    assert opt_refs and opt_refs[0]["confidence"] == "EXTRACTED"
+    assert opt_refs[0]["source_location"] == "L2"
+
+    list_refs = [
+        e for e in r["edges"]
+        if e["relation"] == "references"
+        and e["source"] == repo_list["id"]
+        and e["target"] == repo["id"]
+    ]
+    assert list_refs and list_refs[0]["confidence"] == "EXTRACTED"
+    assert list_refs[0]["source_location"] == "L3"
+    assert list_refs[0].get("context") == "generic_arg"
+
+
+def test_typealias_skips_qualified_type_params_and_self_reference(tmp_path):
+    r = _extract(
+        tmp_path,
+        "class Repository\n"
+        "class Box<T>\n"
+        "typealias RemoteRepo = other.Repository\n"
+        "typealias BoxAlias<T> = Box<T>\n"
+        "typealias Self = Self\n",
+    )
+    remote = _node(r, "RemoteRepo")
+    box_alias = _node(r, "BoxAlias")
+    box = _node(r, "Box")
+    self_alias = _node(r, "Self")
+    assert remote is not None and box_alias is not None and box is not None and self_alias is not None
+
+    assert not [
+        e for e in r["edges"]
+        if e["relation"] == "references" and e["source"] == remote["id"]
+    ], "qualified typealias target must not bind to a local type or package segment"
+
+    box_refs = [
+        e for e in r["edges"]
+        if e["relation"] == "references" and e["source"] == box_alias["id"]
+    ]
+    assert [e["target"] for e in box_refs] == [box["id"]]
+    assert _node(r, "T") is None, "type parameter in scope must not mint a stub node"
+
+    assert not [
+        e for e in r["edges"]
+        if e["relation"] == "references"
+        and e["source"] == self_alias["id"]
+        and e["target"] == self_alias["id"]
+    ], "self-referencing typealias must not emit a self-edge"

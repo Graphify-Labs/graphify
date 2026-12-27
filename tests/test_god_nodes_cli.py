@@ -85,3 +85,22 @@ def test_god_nodes_cli_top_zero_and_negative(monkeypatch, tmp_path, capsys):
         _run(monkeypatch, ["graphify", "god-nodes", "--graph", str(gp), "--top", "-1"])
     assert exc.value.code == 1
     assert "--top must be >= 0" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    ("extra_args", "expected_err"),
+    [
+        (["--graph"], "--graph requires a path"),
+        (["--graph", ""], "--graph requires a path"),
+        (["--graph="], "--graph requires a path"),
+        (["--top"], "--top requires a value"),
+        (["--exclude-hubs"], "--exclude-hubs requires a value"),
+    ],
+)
+def test_god_nodes_cli_rejects_missing_flag_values(monkeypatch, tmp_path, capsys, extra_args, expected_err):
+    gp = _write_graph(tmp_path)
+    base = ["graphify", "god-nodes"] if extra_args[0].startswith("--graph") else ["graphify", "god-nodes", "--graph", str(gp)]
+    with pytest.raises(SystemExit) as exc:
+        _run(monkeypatch, [*base, *extra_args])
+    assert exc.value.code == 1
+    assert expected_err in capsys.readouterr().err

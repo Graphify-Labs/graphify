@@ -113,7 +113,19 @@ def test_each_binding_gets_the_plain_use_target(tmp_path: Path):
     file_node = next(n["id"] for n in result["nodes"] if n.get("label") == "user.rs")
     assert sources == {file_node}
     assert all(e["source_file"].endswith("user.rs") for e in result["edges"] if e.get("context") == "import")
-    assert not any(k.startswith("_rust_use") for e in result["edges"] for k in e)
+    # Bookkeeping fields used only to resolve a use tree never leak into the
+    # final output, except _rust_use_module_path on an edge whose target is
+    # STILL a bare placeholder (deep/nested/b/c/read/bar_as_baz/fmt, none
+    # declared anywhere in this corpus): an incremental run that later adds
+    # the file defining one of those needs this path to widen out to this
+    # edge's importer (#5725), since a bare item placeholder never otherwise
+    # carries the module it would resolve to.
+    always_stripped = ("_rust_use_group", "_rust_use_binding", "_rust_use_name", "_rust_pub_use")
+    assert not any(k in e for e in result["edges"] for k in always_stripped)
+    resolved_targets = {"src_util", "src_util_parse", "src_util_render"}
+    assert not any(
+        "_rust_use_module_path" in e for e in result["edges"] if e.get("target") in resolved_targets
+    )
 
 
 def test_a_file_whose_only_use_is_a_root_group_gets_edges_from_its_file_node(tmp_path: Path):

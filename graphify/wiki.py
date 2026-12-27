@@ -56,7 +56,9 @@ def _safe_filename(name: str, limit: int = 200) -> str:
     ``__init__`` intact. Two labels that collapse to one slug are still
     separated by ``_unique_slug``.
     """
-    s = name.replace("/", "-").replace(" ", "_").replace(":", "-")
+    # Labels can arrive as JSON null or a number (#5462); normalize before
+    # string operations so one unlabelled node cannot abort the whole export.
+    s = ("" if name is None else str(name)).replace("/", "-").replace(" ", "_").replace(":", "-")
     s = s.replace("(", "").replace(")", "")
     s = _UNSAFE_SLUG_CHARS.sub('_', s)
     s = s.strip('. ')
@@ -66,9 +68,17 @@ def _safe_filename(name: str, limit: int = 200) -> str:
     return s.encode("utf-8")[:limit].decode("utf-8", "ignore") or "_"
 
 
+def _display_label(label: object) -> str:
+    """Render a label in article text, with the same 'unnamed' fallback as the slug."""
+    return "unnamed" if label is None or str(label) == "" else str(label)
+
+
 def _md_link_to(label: str, slug: str | None) -> str:
     """Link to the exact on-disk filename (#2597), or render plain text."""
-    text = label.replace("[", r"\[").replace("]", r"\]")
+    # Same fallback as _safe_filename, so an unlabelled article links to a
+    # non-empty destination with matching display text (#5462).
+    text = str(label) if label is not None else ""
+    text = (text or "unnamed").replace("[", r"\[").replace("]", r"\]")
     if slug is None:
         return text
     return f"[{text}]({slug}.md)"
@@ -116,7 +126,7 @@ def _community_article(
     sources = sorted({G.nodes[n].get("source_file") or "" for n in nodes} - {""})
 
     lines: list[str] = []
-    lines += [f"# {label}", ""]
+    lines += [f"# {_display_label(label)}", ""]
 
     meta_parts = [f"{len(nodes)} nodes"]
     if cohesion is not None:
@@ -126,7 +136,7 @@ def _community_article(
     lines += ["## Key Concepts", ""]
     for nid in top_nodes:
         d = G.nodes[nid]
-        node_label = d.get("label", nid)
+        node_label = _display_label(d.get("label", nid))
         src = d.get("source_file", "")
         degree = G.degree(nid)
         src_str = f" — `{src}`" if src else ""
@@ -174,7 +184,7 @@ def _god_node_article(
     community_slugs = community_slugs or {}
     god_slugs = god_slugs or {}
     d = G.nodes[nid]
-    node_label = d.get("label", nid)
+    node_label = _display_label(d.get("label", nid))
     src = d.get("source_file", "")
     cid = (node_community or {}).get(nid)
     community_name = labels.get(cid, f"Community {cid}") if cid is not None else None
@@ -183,7 +193,7 @@ def _god_node_article(
     lines += [f"# {node_label}", ""]
     lines += [f"> God node · {G.degree(nid)} connections · `{src}`", ""]
 
-    if cid is not None and community_name:
+    if cid is not None:
         lines += [f"**Community:** {_md_link_to(community_name, community_slugs.get(cid))}", ""]
 
     # Group neighbors by relation type
@@ -343,7 +353,15 @@ def to_wiki(
     # wiki/ entirely, so anything it did not produce this run is still removed.
     produced: set[str] = set()
 
-    labels = community_labels or {cid: f"Community {cid}" for cid in communities}
+    # Normalize per community: a missing OR null/empty community label falls back
+    # to "Community <cid>" (not the generic "unnamed"), so headings, filenames and
+    # cross-links stay meaningful. A falsy-but-real label (e.g. 0 / "0") is kept.
+    _raw_community_labels = community_labels or {}
+    labels = {
+        cid: (v if (v := _raw_community_labels.get(cid)) is not None and str(v) != ""
+              else f"Community {cid}")
+        for cid in communities
+    }
     cohesion = cohesion or {}
     god_nodes_data = god_nodes_data or []
 

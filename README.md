@@ -525,6 +525,21 @@ Commit or share the graph so your whole team queries the same context, and revie
 
 Beyond your AI assistant, query `graph.json` straight from the CLI with `graphify query`, `graphify path`, and `graphify explain`. A name that matches several nodes is refused with the candidates listed rather than guessed. Scripts can read the outcome from the exit code: `0` an answer, `3` an ambiguous name, `4` no matching node. See **[Ask better graph questions](https://docs.graphify.com/guides/querying)** and the **[query reference](https://docs.graphify.com/reference/query)**.
 
+For precise `file:line` structural lookups (tens of tokens instead of a full subgraph), use the terse lookup subcommands (`--graph path` supported on all of them; same `0`/`3`/`4` exit codes):
+
+- `graphify def NAME` — where a symbol is defined
+- `graphify callers NAME [--depth N]` — call sites of `NAME`, cross-checked against `rg`
+- `graphify callees NAME` — symbols called by `NAME`
+- `graphify chain FROM TO` — shortest directed call path between two symbols
+- `graphify importers FILE_OR_MODULE` — files importing a module or file
+- `graphify tests NAME` — test functions exercising `NAME`
+- `graphify outline FILE` — symbols defined in `FILE` in line order
+
+Repeated Python calls retain their unique file/line evidence in `also_seen`
+when dependency edges are merged, including raw/incremental graph output.
+`callers` reads those additional locations and still uses `rg` to report
+source matches whose call sites are genuinely absent from the graph.
+
 ---
 
 ## Environment variables

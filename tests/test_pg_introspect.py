@@ -331,6 +331,55 @@ def test_pg_introspect_fk_edges_survive_unparseable_function_stubs():
     )
 
 
+def _pg_viewdef_nested_joins(depth: int) -> str:
+    """A view body in the shape pg_get_viewdef writes for chained joins:
+    each join wraps the previous ones in another pair of parentheses."""
+    joins = "".join(
+        f" LEFT JOIN public.j{i} ON ((j{i}.id = j0.id)))" for i in range(1, depth + 1)
+    )
+    return " SELECT j0.id FROM " + "(" * depth + "public.j0" + joins
+
+
+@pytest.mark.parametrize(
+    "view_body",
+    [
+        pytest.param(_pg_viewdef_nested_joins(10), id="pg_get_viewdef-nested-joins"),
+        pytest.param(" SELECT ((((( 1", id="unbalanced-parenthesis"),
+    ],
+)
+def test_pg_introspect_fk_edges_survive_unparseable_view_bodies(view_body):
+    """FK edges must survive view bodies whose DDL the SQL grammar cannot
+    recover from.
+
+    tree-sitter-sql has no rule for a parenthesised joined table, which
+    pg_get_viewdef writes for every chained join. From tree-sitter-sql 0.3.12
+    on, eight or more nesting levels push error recovery to the end of the
+    input, so FK ALTER TABLEs emitted after the views were all lost. The
+    unbalanced-parenthesis body triggers the same recovery on every grammar
+    version. FKs must be emitted right after the tables."""
+    n = 6
+    mock_tables = [("public", f"t{i}", "BASE TABLE") for i in range(n + 1)]
+    mock_views = [("public", "overview", view_body)]
+    mock_fks = [
+        (f"fk{i}", "public", f"t{i}", ["ref_id"], "public", f"t{i+1}", ["id"])
+        for i in range(n)
+    ]
+
+    mock_psycopg = _make_mock_psycopg(mock_tables, mock_views, [], mock_fks)
+
+    with patch.dict("sys.modules", {"psycopg": mock_psycopg}):
+        res = introspect_postgres("postgresql://myuser:secret@myhost/mydb")
+
+    ids_to_labels = {node["id"]: node["label"] for node in res["nodes"]}
+    ref_pairs = {
+        (ids_to_labels[e["source"]], ids_to_labels[e["target"]])
+        for e in res["edges"]
+        if e["relation"] == "references"
+    }
+    expected = {(_q("public", f"t{i}"), _q("public", f"t{i+1}")) for i in range(n)}
+    assert ref_pairs == expected
+
+
 def test_pg_introspect_connection_error():
     """A psycopg.OperationalError must be re-raised as ConnectionError with a
     sanitized message (no DSN/credentials) and no stack-trace noise."""
