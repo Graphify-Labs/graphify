@@ -2489,23 +2489,59 @@ def build_from_json(extraction: dict, *, directed: bool = False, root: str | Pat
                 # type-only or deferred), and preserve its relation/location so
                 # `affected` still traverses the opposite direction.
                 if incoming_rel in ("imports_from", "re_exports"):
-                    if not attrs.get("type_only") and not attrs.get("deferred"):
+                    incoming_runtime = not attrs.get("type_only") and not attrs.get("deferred")
+                    if incoming_runtime:
                         existing["reverse_import"] = True
-                    if incoming_rel == "re_exports" or not existing.get("reverse_relation"):
-                        existing["reverse_relation"] = incoming_rel
+                    rev_rels = existing.get("reverse_relations")
+                    if not isinstance(rev_rels, dict):
+                        rev_rels = {}
+                        existing["reverse_relations"] = rev_rels
+                    rev_lines = edge_lines(attrs)
+                    prev = rev_rels.get(incoming_rel)
+                    if not isinstance(prev, dict):
+                        entry: dict = {}
                         if attrs.get("source_file"):
-                            existing["reverse_source_file"] = attrs["source_file"]
-                        else:
-                            existing.pop("reverse_source_file", None)
+                            entry["source_file"] = attrs["source_file"]
                         if attrs.get("source_location"):
-                            existing["reverse_source_location"] = attrs["source_location"]
-                        else:
-                            existing.pop("reverse_source_location", None)
-                        rev_lines = edge_lines(attrs)
+                            entry["source_location"] = attrs["source_location"]
                         if rev_lines:
-                            existing["reverse_also_seen"] = rev_lines
-                        else:
-                            existing.pop("reverse_also_seen", None)
+                            entry["also_seen"] = rev_lines
+                        if not incoming_runtime:
+                            entry["non_runtime"] = True
+                        rev_rels[incoming_rel] = entry
+                    else:
+                        prev_runtime = not prev.get("non_runtime")
+                        prev_file = prev.get("source_file")
+                        new_file = attrs.get("source_file")
+                        promote = incoming_runtime and not prev_runtime
+                        if promote:
+                            prev.pop("non_runtime", None)
+                            if new_file:
+                                prev["source_file"] = new_file
+                            else:
+                                prev.pop("source_file", None)
+                            if attrs.get("source_location"):
+                                prev["source_location"] = attrs["source_location"]
+                            else:
+                                prev.pop("source_location", None)
+                        elif not prev_file and new_file:
+                            prev["source_file"] = new_file
+                            if attrs.get("source_location"):
+                                prev["source_location"] = attrs["source_location"]
+                        if rev_lines:
+                            target_file = prev.get("source_file")
+                            if (
+                                prev_file
+                                and target_file
+                                and prev_file == target_file
+                                and (not new_file or new_file == target_file)
+                            ):
+                                prev["also_seen"] = sorted(
+                                    {n for n in prev.get("also_seen", []) if isinstance(n, int)}
+                                    | set(rev_lines)
+                                )
+                            elif promote or not prev.get("also_seen"):
+                                prev["also_seen"] = rev_lines
                 elif incoming_rel in ("calls", "indirect_call"):
                     # A dropped mutual-call leg is the other direction of a
                     # real call pair (visitor/descender, recursive descent).

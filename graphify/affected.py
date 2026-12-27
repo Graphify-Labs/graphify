@@ -61,22 +61,51 @@ class AffectedHit:
     via_lines: "tuple[int, ...]" = ()
 
 
-def _reverse_edge_data(data: dict) -> dict:
-    """Build an incoming-edge attribute view from a collapsed reverse leg (#5730)."""
-    rev_file = str(data.get("reverse_source_file") or "")
-    rev_loc = str(data.get("reverse_source_location") or "")
-    rev = {
-        "relation": data.get("reverse_relation"),
-        "source_file": rev_file,
-        "source_location": rev_loc,
-    }
-    rev_seen = data.get("reverse_also_seen")
-    if isinstance(rev_seen, list) and rev_seen:
-        rev["also_seen"] = [
-            {"source_file": rev_file, "source_location": f"L{n}"}
-            for n in rev_seen if isinstance(n, int)
+def _reverse_edges_data(data: dict) -> list[dict]:
+    """Build incoming-edge attribute views from collapsed reverse leg(s) (#5730)."""
+    rev_rels = data.get("reverse_relations")
+    if isinstance(rev_rels, dict) and rev_rels:
+        order = ("re_exports", "imports_from")
+        rel_names = [r for r in order if r in rev_rels] + [
+            r for r in sorted(rev_rels) if r not in order
         ]
-    return rev
+        out: list[dict] = []
+        for rel_name in rel_names:
+            entry = rev_rels.get(rel_name)
+            if not isinstance(entry, dict):
+                continue
+            rev_file = str(entry.get("source_file") or "")
+            rev_loc = str(entry.get("source_location") or "")
+            rev: dict = {
+                "relation": rel_name,
+                "source_file": rev_file,
+                "source_location": rev_loc,
+            }
+            rev_seen = entry.get("also_seen")
+            if isinstance(rev_seen, list) and rev_seen:
+                rev["also_seen"] = [
+                    {"source_file": rev_file, "source_location": f"L{n}"}
+                    for n in rev_seen if isinstance(n, int)
+                ]
+            out.append(rev)
+        if out:
+            return out
+    if data.get("reverse_relation"):
+        rev_file = str(data.get("reverse_source_file") or "")
+        rev_loc = str(data.get("reverse_source_location") or "")
+        rev = {
+            "relation": data.get("reverse_relation"),
+            "source_file": rev_file,
+            "source_location": rev_loc,
+        }
+        rev_seen = data.get("reverse_also_seen")
+        if isinstance(rev_seen, list) and rev_seen:
+            rev["also_seen"] = [
+                {"source_file": rev_file, "source_location": f"L{n}"}
+                for n in rev_seen if isinstance(n, int)
+            ]
+        return [rev]
+    return []
 
 
 def _node_label(graph: nx.Graph, node_id: str) -> str:
@@ -466,8 +495,9 @@ def affected_nodes(
                 return False
             if data["_tgt"] == current:
                 incoming.append((data["_src"], current, data))
-            elif data["_src"] == current and data.get("reverse_relation"):
-                incoming.append((data["_tgt"], current, _reverse_edge_data(data)))
+            elif data["_src"] == current:
+                for rev_data in _reverse_edges_data(data):
+                    incoming.append((data["_tgt"], current, rev_data))
             return True
 
         incoming = []
@@ -476,8 +506,9 @@ def affected_nodes(
                 if not _append_stored_edge(data):
                     incoming.append((source, current, data))
             for _source, neighbor, data in graph.out_edges(current, data=True):
-                if not _append_stored_edge(data) and data.get("reverse_relation"):
-                    incoming.append((neighbor, current, _reverse_edge_data(data)))
+                if not _append_stored_edge(data):
+                    for rev_data in _reverse_edges_data(data):
+                        incoming.append((neighbor, current, rev_data))
         else:
             for _, neighbor, data in graph.edges(current, data=True):
                 if not _append_stored_edge(data):

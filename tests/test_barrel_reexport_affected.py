@@ -127,6 +127,7 @@ def test_incremental_watch_clears_reverse_relation_when_reverse_leg_removed(tmp_
     data2 = json.loads(gp.read_text(encoding="utf-8"))
     for link in data2["links"]:
         assert not link.get("reverse_relation")
+        assert not link.get("reverse_relations")
     G2 = load_graph(gp)
     assert not any(h.node_id == "src_lib_index" for h in affected_nodes(G2, "src_lib_thing", depth=2))
 
@@ -166,3 +167,106 @@ def test_directed_reverse_relation_respects_stored_edge_direction():
         fwd_hits = affected_nodes(G, "B", depth=1, relations={"imports_from"})
         assert [(h.node_id, h.via_relation, h.via_file) for h in fwd_hits] == [("A", "imports_from", "a.ts")]
         assert affected_nodes(G, "A", depth=1, relations={"imports_from"}) == []
+
+
+def test_reverse_preserves_both_imports_from_and_re_exports(tmp_path):
+    """When the reverse file both imports and re-exports the target, both relations survive."""
+    extraction = {
+        "nodes": [
+            {"id": "a_file", "label": "a.ts", "source_file": "a.ts", "source_location": "L1"},
+            {"id": "b_file", "label": "b.ts", "source_file": "b.ts", "source_location": "L1"},
+        ],
+        "edges": [
+            {
+                "source": "a_file",
+                "target": "b_file",
+                "relation": "imports_from",
+                "confidence": "EXTRACTED",
+                "source_file": "a.ts",
+                "source_location": "L1",
+                "type_only": True,
+            },
+            {
+                "source": "b_file",
+                "target": "a_file",
+                "relation": "imports_from",
+                "confidence": "EXTRACTED",
+                "source_file": "b.ts",
+                "source_location": "L2",
+            },
+            {
+                "source": "b_file",
+                "target": "a_file",
+                "relation": "re_exports",
+                "confidence": "EXTRACTED",
+                "source_file": "b.ts",
+                "source_location": "L4",
+            },
+        ],
+        "hyperedges": [],
+    }
+    G = build_from_json(extraction, root=str(tmp_path))
+    gp = tmp_path / "graph.json"
+    assert to_json(G, {}, str(gp), force=True)
+    G_loaded = load_graph(gp)
+
+    for graph in (G, G_loaded):
+        imp_hits = affected_nodes(graph, "a_file", depth=1, relations={"imports_from"})
+        assert [(h.node_id, h.via_relation, h.via_file, h.via_location) for h in imp_hits] == [
+            ("b_file", "imports_from", "b.ts", "L2")
+        ]
+        reexp_hits = affected_nodes(graph, "a_file", depth=1, relations={"re_exports"})
+        assert [(h.node_id, h.via_relation, h.via_file, h.via_location) for h in reexp_hits] == [
+            ("b_file", "re_exports", "b.ts", "L4")
+        ]
+
+
+def test_runtime_reverse_import_promotes_location_over_type_only_reverse_import(tmp_path):
+    """A runtime reverse import overrides a prior type-only reverse leg's primary location."""
+    extraction = {
+        "nodes": [
+            {"id": "a_file", "label": "a.ts", "source_file": "a.ts", "source_location": "L1"},
+            {"id": "b_file", "label": "b.ts", "source_file": "b.ts", "source_location": "L1"},
+        ],
+        "edges": [
+            {
+                "source": "a_file",
+                "target": "b_file",
+                "relation": "imports_from",
+                "confidence": "EXTRACTED",
+                "source_file": "a.ts",
+                "source_location": "L1",
+            },
+            {
+                "source": "b_file",
+                "target": "a_file",
+                "relation": "imports_from",
+                "confidence": "EXTRACTED",
+                "source_file": "b.ts",
+                "source_location": "L1",
+                "type_only": True,
+            },
+            {
+                "source": "b_file",
+                "target": "a_file",
+                "relation": "imports_from",
+                "confidence": "EXTRACTED",
+                "source_file": "b.ts",
+                "source_location": "L5",
+            },
+        ],
+        "hyperedges": [],
+    }
+    G = build_from_json(extraction, root=str(tmp_path))
+    edge = G["a_file"]["b_file"]
+    assert edge.get("reverse_import") is True
+    rev_imp = edge["reverse_relations"]["imports_from"]
+    assert rev_imp["source_file"] == "b.ts"
+    assert rev_imp["source_location"] == "L5"
+    assert "non_runtime" not in rev_imp
+    assert rev_imp["also_seen"] == [1, 5]
+
+    hits = affected_nodes(G, "a_file", depth=1, relations={"imports_from"})
+    assert [(h.node_id, h.via_relation, h.via_location, h.via_lines) for h in hits] == [
+        ("b_file", "imports_from", "L5", (1, 5))
+    ]
