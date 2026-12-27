@@ -100,3 +100,49 @@ def test_header_impl_pair_is_still_folded_once(tmp_path):
         if widgets[0]["id"] in (e["source"], e["target"])
     ]
     assert len(keys) == len(set(keys))
+
+
+def test_merge_repoints_edges_from_other_files_to_dropped_objc_class_id():
+    from graphify.extractors.resolution import _merge_decl_def_classes
+
+    nodes = [
+        {"id": "feature_h_feature", "label": "Feature.h", "file_type": "code",
+         "source_file": "Feature.h"},
+        {"id": "feature_feature", "label": "Feature", "file_type": "code",
+         "source_file": "Feature.h"},
+        {"id": "feature_feature_class", "label": "Feature", "file_type": "code",
+         "source_file": "Feature.m", "_objc_class_base_id": "feature_feature"},
+        {"id": "other_other", "label": "Other", "file_type": "code",
+         "source_file": "Other.m"},
+    ]
+    edges = [
+        {"source": "other_other", "target": "feature_feature_class",
+         "relation": "references", "source_file": "Other.m"},
+    ]
+    _merge_decl_def_classes(nodes, edges)
+    assert [n["id"] for n in nodes] == ["feature_h_feature", "feature_feature", "other_other"]
+    assert edges[0]["target"] == "feature_feature"
+    assert all("_objc_class_base_id" not in n for n in nodes)
+
+
+def test_merge_keeps_edges_to_a_live_protocol_id():
+    from graphify.extractors.resolution import _merge_decl_def_classes
+
+    nodes = [
+        {"id": "feature_h_feature", "label": "Feature.h", "file_type": "code",
+         "source_file": "Feature.h"},
+        {"id": "feature_feature", "label": "<Feature>", "file_type": "code",
+         "source_file": "Feature.h"},
+        {"id": "feature_feature_class", "label": "Feature", "file_type": "code",
+         "source_file": "Feature.h", "_objc_class_base_id": "feature_feature"},
+        {"id": "feature_feature", "label": "Feature", "file_type": "code",
+         "source_file": "Feature.m"},
+        {"id": "other_other", "label": "Other", "file_type": "code",
+         "source_file": "Other.m"},
+    ]
+    edges = [
+        {"source": "other_other", "target": "feature_feature",
+         "relation": "implements", "source_file": "Other.m"},
+    ]
+    _merge_decl_def_classes(nodes, edges)
+    assert edges[0]["target"] == "feature_feature"

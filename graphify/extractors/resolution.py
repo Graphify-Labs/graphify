@@ -5498,6 +5498,8 @@ def _merge_decl_def_classes(
     merged_ids: set[str] = set()
     merged_files: dict[str, set[str]] = {}
     id_remap: dict[tuple[str, str], str] = {}
+    dropped_remap: dict[str, str] = {}
+    conflicting_remaps: set[str] = set()
     for nid, group in by_id.items():
         if len(group) < 2:
             continue
@@ -5609,9 +5611,31 @@ def _merge_decl_def_classes(
                     drop_objs.add(id(node))
                     if node_id != keeper_id:
                         id_remap[(node_id, str(node.get("source_file", "")))] = keeper_id
+                        previous = dropped_remap.setdefault(node_id, keeper_id)
+                        if previous != keeper_id:
+                            conflicting_remaps.add(node_id)
+
+    # The ObjC container/member markers are only needed for this pass; drop them
+    # so the absolute-path base ids never ship into graph.json.
+    for n in all_nodes:
+        n.pop("_objc_class_base_id", None)
+        n.pop("_objc_base_id", None)
+        n.pop("_objc_protocol_member", None)
+        n.pop("_objc_class_member", None)
 
     if not drop_objs:
         return
+
+    # An edge emitted by a file other than the dropped node's own file can still
+    # point at the dropped id. Re-point it whenever no surviving node keeps that
+    # id: a same-named protocol may still own it, in which case the edge is not
+    # dangling and must stay put.
+    surviving_ids = {str(n.get("id", "")) for n in all_nodes if id(n) not in drop_objs}
+    global_remap = {
+        node_id: keeper_id
+        for node_id, keeper_id in dropped_remap.items()
+        if node_id not in surviving_ids and node_id not in conflicting_remaps
+    }
 
     # Drop the redundant duplicate nodes. The surviving (header) node keeps its
     # own label/source_file (and now carries the impl's definition_file/
@@ -5634,9 +5658,13 @@ def _merge_decl_def_classes(
         kind = (member_kind.get((str(tgt), edge_file))
                 or member_kind.get((str(src), edge_file)))
         remapped_src = id_remap.get((str(src), edge_file))
+        if remapped_src is None:
+            remapped_src = global_remap.get(str(src))
         if remapped_src is not None:
             e["source"] = src = remapped_src
         remapped_tgt = id_remap.get((str(tgt), edge_file))
+        if remapped_tgt is None:
+            remapped_tgt = global_remap.get(str(tgt))
         if remapped_tgt is not None:
             e["target"] = tgt = remapped_tgt
         if src not in merged_ids and tgt not in merged_ids:
