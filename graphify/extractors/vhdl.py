@@ -82,8 +82,8 @@ def extract_vhdl(path: Path) -> dict:
         edge(file_id, nid, "defines", location)
         if kind == "entity":
             entities.setdefault(_name_key(name), []).append(nid)
-        elif entity_node is not None and entity_node.type in {"simple_name", "extended_simple_name"}:
-            architectures.append((nid, _name_key(entity), location))
+        elif entity_node is not None:
+            architectures.append((nid, _name_key(entity.rsplit(".", 1)[-1]), location))
 
     walk(root)
     for nid, entity, location in architectures:
