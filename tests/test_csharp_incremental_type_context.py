@@ -3,6 +3,8 @@
 ``_resolve_csharp_type_references`` and ``_resolve_cross_file_csharp_imports``
 only saw the changed batch, so an incremental rebuild turned every base,
 ``using`` and type reference into an unchanged file into a sourceless stub.
+Where a name has several definitions, the nearest one must win as in a full
+build, which needs both sides' paths spelled the same way.
 """
 from __future__ import annotations
 
@@ -94,4 +96,78 @@ def test_incremental_csharp_edges_match_a_full_build(tmp_path, monkeypatch, chan
 
     expected = _edges(full)
     assert (("User", "app/User.cs"), "implements", ("IThing", "lib/Lib.cs")) in expected
+    assert _edges(inc) == expected
+
+
+TWIN = {
+    "Lib/Result.cs": (
+        "namespace Acme.Lib;\n"
+        "public class Result { public Result() { } public Result(int code) { } }\n"
+        "public class Plain { }\n"
+    ),
+    "Lib/Log.cs": (
+        "namespace Acme.Lib;\n"
+        "public static class Log { public static void Write(int x) { } }\n"
+        "public class Service { public void Work() { } }\n"
+        "public enum Kind { Plain }\n"
+    ),
+    "App/RepoBase.cs": (
+        "using Acme.Lib;\nnamespace Acme.App;\n"
+        "public class RepoBase { protected Service inherited; protected void Audit(int x) { } }\n"
+    ),
+    "App/Repo.cs": (
+        "using Acme.Lib;\nnamespace Acme.App;\n"
+        "public class Repo : RepoBase {\n"
+        "    private Service own;\n"
+        "    public Result Save() {\n"
+        "        Audit(1); Log.Write(1); own.Work(); inherited.Work();\n"
+        "        var p = new Plain(); return new Result(1);\n"
+        "    }\n"
+        "}\n"
+    ),
+}
+
+
+@pytest.mark.parametrize("checkout", ["repo", "repo-feature"])
+def test_incremental_csharp_edges_stay_in_the_edited_checkout(tmp_path, monkeypatch, checkout):
+    corpus = {f"{d}/{name}": text for d in ("repo", "repo-feature") for name, text in TWIN.items()}
+    corpus["other/Result.cs"] = "namespace Other;\npublic class Result { }\n"
+    edited = f"{checkout}/App/Repo.cs"
+    change = {edited: corpus[edited] + "// edited\n"}
+    full, inc = tmp_path / "full", tmp_path / "inc"
+    _write(full, {**corpus, **change})
+    monkeypatch.chdir(full)
+    assert _rebuild_code(Path("."), force=True)
+
+    _write(inc, corpus)
+    monkeypatch.chdir(inc)
+    assert _rebuild_code(Path("."), force=True)
+    _write(inc, change)
+    assert _rebuild_code(Path("."), changed_paths=[Path(edited)])
+
+    expected = _edges(full)
+    assert (("Repo.Save()", edited), "calls", ("Result", f"{checkout}/Lib/Result.cs")) in expected
+    assert (("Repo", edited), "inherits", ("RepoBase", f"{checkout}/App/RepoBase.cs")) in expected
+    assert _edges(inc) == expected
+
+
+def test_decoy_members_in_a_remapped_extension_are_not_types(tmp_path, monkeypatch):
+    corpus = {
+        ".graphifyrc": "language.inc=.cs\n",
+        "app/Decoys.inc": DECOYS, "lib/Lib.cs": LIB, "lib/Widget.cs": WIDGET, "zapp/User.cs": USER,
+    }
+    change = {"zapp/User.cs": USER + "// edited\n"}
+    full, inc = tmp_path / "full", tmp_path / "inc"
+    _write(full, {**corpus, **change})
+    monkeypatch.chdir(full)
+    assert _rebuild_code(Path("."), force=True)
+
+    _write(inc, corpus)
+    monkeypatch.chdir(inc)
+    assert _rebuild_code(Path("."), force=True)
+    _write(inc, change)
+    assert _rebuild_code(Path("."), changed_paths=[Path("zapp/User.cs")])
+
+    expected = _edges(full)
+    assert (("User", "zapp/User.cs"), "references", ("Widget", "lib/Widget.cs")) in expected
     assert _edges(inc) == expected

@@ -4382,7 +4382,7 @@ def _rebuild_code_inner(
                         if not (edge.get("relation") == "references"
                                 and edge.get("context") in ("return_type", "type_constraint")
                                 or edge.get("relation") in ("case_of", "defines")
-                                and str(edge.get("source_file") or "").endswith(".cs")):
+                                and effective_suffix(str(edge.get("source_file") or "")) == ".cs"):
                             continue
                     if not _is_ast_tier(edge):
                         continue

@@ -14282,6 +14282,23 @@ def _extract_sequential(
 _PARALLEL_THRESHOLD = 20
 
 
+def _anchor_context_sources(records: list[dict] | None, root: Path) -> list[dict] | None:
+    """Copies of the context records with ``source_file`` made absolute under ``root``.
+
+    Persisted records are root-relative while a fresh extraction carries the
+    paths it was given. Path proximity compares the two spellings segment by
+    segment, so mixing them left every same-named candidate equally far away.
+    """
+    if not records:
+        return records
+    prefix = str(root)
+    return [
+        {**r, "source_file": os.path.join(prefix, sf)}
+        if (sf := r.get("source_file")) and not os.path.isabs(sf) else r
+        for r in records
+    ]
+
+
 def _with_resolution_context(all_nodes: list[dict], context: list[dict] | None) -> list[dict]:
     """Fresh nodes plus the unchanged corpus's, as a full build would see them.
 
@@ -15507,6 +15524,10 @@ def extract(
         all_nodes, all_edges, all_raw_calls, root, context_nodes=resolution_context_nodes,
         context_stub_ids=resolution_context_stub_ids,
     )
+    # Only now: the steps above derive ids from the persisted, relative paths.
+    if any(p.is_absolute() for p in paths):
+        resolution_context_nodes = _anchor_context_sources(resolution_context_nodes, walked_root)
+        resolution_context_edges = _anchor_context_sources(resolution_context_edges, walked_root)
     _merge_csharp_partial_class_nodes(per_file, all_nodes, all_edges, paths, root)
     _canonicalize_csharp_namespace_nodes(all_nodes, all_edges)
     # PHP namespace/use disambiguation must run BEFORE the unique-stub rewire:
@@ -15899,7 +15920,10 @@ def extract(
         elif rel == "method":
             _method_nids.add(e.get("target"))
     for e in (resolution_context_edges or []):
-        if e.get("relation") == "method":
+        rel = e.get("relation")
+        if rel in ("case_of", "defines"):
+            _member_nids.add(e.get("target"))
+        elif rel == "method":
             _method_nids.add(e.get("target"))
     # Top-level Elixir module names per file, for scoping unqualified Elixir
     # calls below. Read from `resolution_nodes` so an unchanged file's modules
@@ -16071,7 +16095,8 @@ def extract(
                 # `List()` method as an INFERRED hub.
                 if _csharp_method_owner is None:
                     _csharp_method_owner = {
-                        e["target"]: e["source"] for e in all_edges
+                        e["target"]: e["source"]
+                        for e in all_edges + list(resolution_context_edges or [])
                         if e.get("relation") == "method"
                     }
                 candidates = [c for c in candidates if c not in _csharp_method_owner]
@@ -16086,7 +16111,9 @@ def extract(
         stub_scope_hit = False
         if rc.get("via_stub") and rc.get("lang") == "csharp":
             if _csharp_stub_resolver is None:
-                _csharp_stub_resolver = CsharpNameResolver(all_nodes, all_edges)
+                _csharp_stub_resolver = CsharpNameResolver(
+                    resolution_nodes, all_edges + list(resolution_context_edges or [])
+                )
             caller_node = _csharp_stub_resolver.node_by_id.get(rc.get("caller_nid", ""))
             scoped = (
                 _csharp_stub_resolver.resolve_label(callee, caller_node, str(rc.get("source_file", "")))
@@ -16204,7 +16231,8 @@ def extract(
         if rc.get("lang") == "csharp" and not rc.get("csharp_new"):
             if _csharp_method_owner is None:
                 _csharp_method_owner = {
-                    e["target"]: e["source"] for e in all_edges
+                    e["target"]: e["source"]
+                    for e in all_edges + list(resolution_context_edges or [])
                     if e.get("relation") == "method"
                 }
             if _csharp_member_owner is None:
@@ -16263,10 +16291,11 @@ def extract(
                     # outer type and is left to _resolve_csharp_qualified_calls.
                     if rc.get("csharp_new") and rc.get("qualified_prefix"):
                         if _csharp_outer_type is None:
-                            labels = {n["id"]: str(n.get("label", "")) for n in all_nodes}
+                            labels = {n["id"]: str(n.get("label", "")) for n in resolution_nodes}
                             _csharp_outer_type = {
                                 e["target"]: labels.get(e["source"], "")
-                                for e in all_edges if e.get("relation") == "contains"
+                                for e in all_edges + list(resolution_context_edges or [])
+                                if e.get("relation") == "contains"
                             }
                         outer = str(rc["qualified_prefix"]).rsplit(".", 1)[-1]
                         nested = [c for c in candidates if _csharp_outer_type.get(c) == outer]
