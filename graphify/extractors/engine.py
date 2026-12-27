@@ -4708,7 +4708,8 @@ def _lexical_call_target(
             ))
         outer = class_parent.get(cls)
         cls = method_owner.get(outer, outer) if outer else None
-    return label_to_nid.get(callee)
+    fallback = label_to_nid.get(callee)
+    return None if fallback in method_owner else fallback
 
 def _scala_linearization(
     cls: str, class_bases: dict[str, list[str]], orders: dict[str, list[str]],

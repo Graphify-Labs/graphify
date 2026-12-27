@@ -16026,6 +16026,23 @@ def extract(
             # Go and JS/TS bare calls never reach class/type methods (methods
             # always require a receiver such as `this.m()` or `obj.m()`, #6298).
             candidates = [candidate for candidate in candidates if candidate not in _method_nids]
+        elif (
+            not rc.get("is_member_call")
+            and not rc.get("kotlin_function_reference")
+            and (
+                rc.get("lang") in ("java", "csharp")
+                or str(rc.get("source_file", "")).endswith((".java", ".cs", ".scala", ".cpp", ".cc", ".cxx", ".hpp"))
+            )
+        ):
+            # For Java/C#/Scala/C++, _lexical_call_target already checked the
+            # caller's own class, in-file bases, and enclosing classes. Any
+            # same-file method that still reaches this fallback belongs to an
+            # unrelated class and must not bind by bare name alone.
+            rc_sf = str(rc.get("source_file", ""))
+            candidates = [
+                candidate for candidate in candidates
+                if not (candidate in _method_nids and nid_to_source_file.get(candidate) == rc_sf)
+            ]
         if not candidates:
             continue
         # A bare Kotlin call has no `lang` tag and no argument count; it can still
