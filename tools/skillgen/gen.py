@@ -178,6 +178,45 @@ _VSCODE_QUERY_FIRST_EDIT = (
     "use the graph first. " + _TERSE_CLAUSE + " For a broad question about how a "
     'feature spans files, run `graphify query "<question>"` when',
 )
+# Temporal hand-off: the graph is structural and stores no session history, so
+# every always-on block routes session-history questions (why a change was
+# made, what was decided or tried) to session memory tools when a memory layer
+# is connected, instead of letting agents retry the graph.
+_TEMPORAL_SENTENCE = (
+    "The graph maps what the code is, not what happened. For session-history "
+    "questions (why a change was made, what was decided or tried before, what "
+    "changed recently), use session memory tools such as `memory_recall` from "
+    "agentmemory if connected; the graph stores no session history."
+)
+_TEMPORAL_EDIT = (_GRAPH_DIFF_EDIT[1], _GRAPH_DIFF_EDIT[1] + "\n- " + _TEMPORAL_SENTENCE)
+_ANTIGRAVITY_TEMPORAL_EDIT = (
+    "- After modifying code files in this session, run `graphify update .` "
+    "to keep the graph current (AST-only, no API cost)\n",
+    "- After modifying code files in this session, run `graphify update .` "
+    "to keep the graph current (AST-only, no API cost)\n- " + _TEMPORAL_SENTENCE + "\n",
+)
+_KIRO_TEMPORAL_EDIT = (
+    "Read `GRAPH_REPORT.md` only for broad architecture review or when "
+    "those commands do not surface enough context.\n",
+    "Read `GRAPH_REPORT.md` only for broad architecture review or when "
+    "those commands do not surface enough context. The graph maps what "
+    "the code is, not what happened: for session-history questions (why "
+    "a change was made, what was decided or tried before), use session "
+    "memory tools such as `memory_recall` from agentmemory if "
+    "connected.\n",
+)
+_VSCODE_TEMPORAL_EDIT = (
+    "(c) the graph is missing or stale.\n\n"
+    "Type `/graphify` in Copilot Chat",
+    "(c) the graph is missing or stale.\n\n"
+    "The graph maps what the code is, not what happened. For "
+    'session-history questions ("why was this\n'
+    'added", "what did we decide", "what changed recently"), use session '
+    "memory tools such as\n"
+    "`memory_recall` from agentmemory if connected; the graph stores no "
+    "session history.\n\n"
+    "Type `/graphify` in Copilot Chat",
+)
 ALWAYS_ON_SANCTIONED_EDITS: dict[str, tuple[tuple[str, str], ...]] = {
     # #1530: install guidance must stay host-generic — do not tell agents to
     # invoke a literal `skill` tool with `skill: "graphify"`, which is
@@ -192,12 +231,17 @@ ALWAYS_ON_SANCTIONED_EDITS: dict[str, tuple[tuple[str, str], ...]] = {
         _QUERY_FIRST_EDIT,
         _GRAPH_DIFF_EDIT,
         _SECTION_EDIT,
+        _TEMPORAL_EDIT,
     ),
-    "_CLAUDE_MD_SECTION": (_QUERY_FIRST_EDIT, _GRAPH_DIFF_EDIT, _SECTION_EDIT),
-    "_GEMINI_MD_SECTION": (_QUERY_FIRST_EDIT, _GRAPH_DIFF_EDIT, _SECTION_EDIT),
-    "_ANTIGRAVITY_RULES": (_ANTIGRAVITY_QUERY_FIRST_EDIT, _ANTIGRAVITY_SECTION_EDIT),
-    "_KIRO_STEERING": (_KIRO_QUERY_FIRST_EDIT,),
-    "_VSCODE_INSTRUCTIONS_SECTION": (_VSCODE_QUERY_FIRST_EDIT,),
+    "_CLAUDE_MD_SECTION": (_QUERY_FIRST_EDIT, _GRAPH_DIFF_EDIT, _SECTION_EDIT, _TEMPORAL_EDIT),
+    "_GEMINI_MD_SECTION": (_QUERY_FIRST_EDIT, _GRAPH_DIFF_EDIT, _SECTION_EDIT, _TEMPORAL_EDIT),
+    "_ANTIGRAVITY_RULES": (
+        _ANTIGRAVITY_QUERY_FIRST_EDIT,
+        _ANTIGRAVITY_SECTION_EDIT,
+        _ANTIGRAVITY_TEMPORAL_EDIT,
+    ),
+    "_KIRO_STEERING": (_KIRO_QUERY_FIRST_EDIT, _KIRO_TEMPORAL_EDIT),
+    "_VSCODE_INSTRUCTIONS_SECTION": (_VSCODE_QUERY_FIRST_EDIT, _VSCODE_TEMPORAL_EDIT),
 }
 
 # The full six-value file_type enum (Decision A). Every rendered platform — split
