@@ -7096,15 +7096,17 @@ def _resolve_python_member_calls(
             method_class[tgt] = src
 
     # pytest fixture nodes by name, for the fixture arm, with their repo-relative
-    # file: stamped on re-extracted files (_stamp_python_fixture_paths), already
-    # relative on an unchanged file's context node.
+    # file: stamped on re-extracted files (_stamp_python_fixture_paths), kept on
+    # an unchanged file's context node (_anchor_context_sources).
     fixture_locations: dict[str, str] = {}
     for result in per_file:
         fixture_locations.update(result.get("_python_fixture_files") or {})
     fixtures_by_name: dict[str, list[tuple[str, dict]]] = {}
     for n in all_nodes:
         if n.get("_py_fixture") and n.get("source_file"):
-            where = fixture_locations.get(n["id"]) or str(n["source_file"]).replace("\\", "/")
+            where = fixture_locations.get(n["id"]) or str(
+                n.get("_context_source_file") or n["source_file"]
+            ).replace("\\", "/")
             name = str(n.get("label", "")).strip().lstrip(".").removesuffix("()")
             fixtures_by_name.setdefault(name, []).append((where, n))
 
@@ -14288,12 +14290,13 @@ def _anchor_context_sources(records: list[dict] | None, root: Path) -> list[dict
     Persisted records are root-relative while a fresh extraction carries the
     paths it was given. Path proximity compares the two spellings segment by
     segment, so mixing them left every same-named candidate equally far away.
+    ``_context_source_file`` keeps the relative form for passes that need it.
     """
     if not records:
         return records
     prefix = str(root)
     return [
-        {**r, "source_file": os.path.join(prefix, sf)}
+        {**r, "source_file": os.path.join(prefix, sf), "_context_source_file": sf}
         if (sf := r.get("source_file")) and not os.path.isabs(sf) else r
         for r in records
     ]
