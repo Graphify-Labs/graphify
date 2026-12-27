@@ -96,7 +96,12 @@ def test_absolute_path_lookup_skips_getcwd(tmp_path, monkeypatch):
     calls = []
     real_getcwd = os.getcwd
     monkeypatch.chdir(tmp_path)
-    assert _source_key("a.py", tmp_path) == "a.py"  # warm the memo
+    # Warm both the relative and absolute memo entries before counting getcwd():
+    # on Windows (Python 3.14+), a cache miss calls Path.resolve() ->
+    # ntpath.realpath(), which invokes os.getcwd() internally even for an
+    # absolute path. Warming absolute ensures we test the memo lookup itself.
+    assert _source_key("a.py", tmp_path) == "a.py"
+    assert _source_key(absolute, tmp_path) == "a.py"
     monkeypatch.setattr(os, "getcwd", lambda: calls.append(1) or real_getcwd())
     assert _source_key(absolute, tmp_path) == "a.py"
     assert calls == []
