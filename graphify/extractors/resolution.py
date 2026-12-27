@@ -5453,10 +5453,31 @@ def _merge_decl_def_classes(
             break
         cpp_separate.update(children)
 
+    # ObjC protocol and class names share one id namespace. When a group mixes
+    # both, their members (e.g. a protocol requirement and a class method with
+    # the same selector) are distinct entities too: record which source files
+    # belong to the protocol and to the class so member groups can be split the
+    # same way instead of folding across the two entities.
+    mixed_container_files: dict[str, tuple[set[str], set[str]]] = {}
+    for nid, group in by_id.items():
+        if len(group) < 2:
+            continue
+        protocol_files: set[str] = set()
+        class_files: set[str] = set()
+        for node in group:
+            label = str(node.get("label", ""))
+            if label.startswith("<") and label.endswith(">"):
+                protocol_files.add(str(node.get("source_file", "")))
+            else:
+                class_files.add(str(node.get("source_file", "")))
+        if protocol_files and class_files:
+            mixed_container_files[nid] = (protocol_files, class_files)
+
     # Identify, per surviving id, which node to keep (header preferred). We can't
     # mutate all_nodes mid-scan, so collect a set of node object ids to drop.
     drop_objs: set[int] = set()
     merged_ids: set[str] = set()
+    merged_files: dict[str, set[str]] = {}
     for nid, group in by_id.items():
         if len(group) < 2:
             continue
@@ -5470,11 +5491,28 @@ def _merge_decl_def_classes(
         # one into the other, but still merge same-kind declarations and
         # definitions within each subset, leaving the cross-kind collision for
         # disambiguation to split.
-        subsets: dict[bool, list[dict]] = {}
-        for node in group:
-            label = str(node.get("label", ""))
-            is_protocol = label.startswith("<") and label.endswith(">")
-            subsets.setdefault(is_protocol, []).append(node)
+        subsets: dict[object, list[dict]] = {}
+        container = max(
+            (cid for cid in mixed_container_files if nid.startswith(cid + "_")),
+            key=len,
+            default=None,
+        )
+        if container is not None:
+            protocol_files, class_files = mixed_container_files[container]
+            for node in group:
+                sf = str(node.get("source_file", ""))
+                if sf in protocol_files:
+                    key: object = "protocol"
+                elif sf in class_files:
+                    key = "class"
+                else:
+                    key = "other"
+                subsets.setdefault(key, []).append(node)
+        else:
+            for node in group:
+                label = str(node.get("label", ""))
+                is_protocol = label.startswith("<") and label.endswith(">")
+                subsets.setdefault(is_protocol, []).append(node)
         for subset in subsets.values():
             if len(subset) < 2:
                 continue
@@ -5535,6 +5573,9 @@ def _merge_decl_def_classes(
                 if definition.get("source_location"):
                     keeper["definition_location"] = definition["source_location"]
 
+            merged_files.setdefault(nid, set()).update(
+                str(n.get("source_file", "")) for n in subset
+            )
             for node in subset:
                 if node is not keeper:
                     drop_objs.add(id(node))
@@ -5561,6 +5602,18 @@ def _merge_decl_def_classes(
         src = e.get("source")
         tgt = e.get("target")
         if src not in merged_ids and tgt not in merged_ids:
+            rewritten.append(e)
+            continue
+        # Only edges emitted by the merged declaration/definition files are
+        # twins. A same-id node of another kind (e.g. a class sharing an id
+        # with a merged protocol) stays in the graph for disambiguation, and
+        # its own edges must survive this pass.
+        merged_sources: set[str] = set()
+        if src in merged_ids:
+            merged_sources |= merged_files.get(src, set())
+        if tgt in merged_ids:
+            merged_sources |= merged_files.get(tgt, set())
+        if e.get("source_file") not in merged_sources:
             rewritten.append(e)
             continue
         if src == tgt:

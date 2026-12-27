@@ -283,6 +283,37 @@ def test_mixed_class_and_protocol_collision_still_merges_protocol_pair(tmp_path)
     assert Path(classes[0]["source_file"]).name == "Feature.mm"
 
 
+def test_protocol_and_class_with_same_selector_keep_their_own_method_edges(tmp_path):
+    (tmp_path / "Feature.h").write_text("@protocol Feature\n- (void)show;\n@end\n", encoding="utf-8")
+    (tmp_path / "Feature.m").write_text("@implementation Feature\n- (void)show {}\n@end\n", encoding="utf-8")
+    result = extract(sorted(tmp_path.glob("*")), root=tmp_path,
+                     cache_root=tmp_path / "cache", parallel=False)
+    protocol = next(n for n in result["nodes"] if n.get("label") == "<Feature>")
+    cls = next(n for n in result["nodes"] if n.get("label") == "Feature")
+    methods = {n["id"]: n for n in result["nodes"] if n.get("label") == "-show"}
+    assert len(methods) == 2
+    edges = {(e["source"], e["target"]) for e in result["edges"] if e.get("relation") == "method"}
+    protocol_method = next(i for i, n in methods.items() if Path(n["source_file"]).name == "Feature.h")
+    class_method = next(i for i, n in methods.items() if Path(n["source_file"]).name == "Feature.m")
+    assert (protocol["id"], protocol_method) in edges
+    assert (cls["id"], class_method) in edges
+
+
+def test_mixed_protocol_merge_keeps_class_method_edge(tmp_path):
+    (tmp_path / "Feature.h").write_text("@protocol Feature\n- (void)show;\n@end\n", encoding="utf-8")
+    (tmp_path / "Feature.m").write_text("@protocol Feature\n- (void)show;\n@end\n", encoding="utf-8")
+    (tmp_path / "Feature.mm").write_text("@interface Feature\n@end\n@implementation Feature\n- (void)show {}\n@end\n", encoding="utf-8")
+    result = extract(sorted(tmp_path.glob("*")), root=tmp_path,
+                     cache_root=tmp_path / "cache", parallel=False)
+    protocol = next(n for n in result["nodes"] if n.get("label") == "<Feature>")
+    cls = next(n for n in result["nodes"] if n.get("label") == "Feature")
+    methods = {n["id"]: n for n in result["nodes"] if n.get("label") == "-show"}
+    assert len(methods) == 2
+    edges = {(e["source"], e["target"]) for e in result["edges"] if e.get("relation") == "method"}
+    assert any(src == protocol["id"] and tgt in methods for src, tgt in edges)
+    assert any(src == cls["id"] and tgt in methods for src, tgt in edges)
+
+
 def test_multiple_literals_keep_each_location(tmp_path):
     result = _extract_objc(tmp_path, """@protocol Feature
 @end
