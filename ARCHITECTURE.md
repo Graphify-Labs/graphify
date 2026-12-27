@@ -202,7 +202,9 @@ modules reached by the fresh batch's imports and re-exports. It follows
 re-export chains and imports used by re-exported local bindings. Unchanged
 files supply resolver facts only, with their existing graph nodes and edges
 retaining source ownership. This lets a changed caller resolve through a
-barrel exactly as in a full build.
+barrel exactly as in a full build. The live module inventory accepts both bare
+file labels and directory-qualified labels used to disambiguate duplicate
+basenames. Rebuild graphs already missing these edges with `graphify update . --force`.
 
 Semantic response recovery requires one authoritative graph fragment. Multiple
 independent nonempty candidates or a top-level array of two or more fragments
@@ -464,6 +466,13 @@ semantic YAML/document record is retained across a later AST extractor
 upgrade. If AST disambiguation path-qualifies a file-node label, the shrink
 guard accounts for a plain same-source fold using the exact source identity
 instead of accepting a mere basename collision.
+
+## External import stubs on re-cluster
+
+`cluster-only` and `label` keep external import stubs already present in
+`graph.json`, even when a filtered graph has no remaining links to them.
+Pruning those stubs belongs to extraction. The normal shrink guard still
+checks the graph before the report or labels are written.
 
 ## Edge direction in graph.json
 

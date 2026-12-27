@@ -1120,6 +1120,72 @@ def extract_rust(path: Path) -> dict:
     raw_calls: list[dict] = []
     macro_arg_edges: list[dict] = []
 
+    def _resolve_chain_receiver_type(
+        expr_node,
+        self_type: str | None,
+        _depth: int = 0,
+    ) -> str | None:
+        if _depth > 16:
+            return None
+        expr_node = _rust_unwrap_receiver(expr_node)
+        if expr_node is None:
+            return None
+        if expr_node.type == "self":
+            return self_type or None
+        if expr_node.type == "struct_expression":
+            name_node = expr_node.child_by_field_name("name")
+            raw_qual = _read_text(name_node, source).strip() if name_node is not None else ""
+            lit_type = _rust_qualifier_type(name_node, source)
+            if lit_type == "Self":
+                return self_type or None
+            if lit_type is not None:
+                first_seg = raw_qual.split("::", 1)[0].split("<", 1)[0].strip()
+                roots = use_roots.get(first_seg, {"crate"})
+                if roots <= {"crate", "super", "self"} and ("::" not in raw_qual or first_seg == "self"):
+                    return lit_type
+            return None
+        if expr_node.type != "call_expression":
+            return None
+        r_fn = expr_node.child_by_field_name("function")
+        if r_fn is None:
+            return None
+        if r_fn.type == "scoped_identifier":
+            f_name_node = r_fn.child_by_field_name("name")
+            f_path_node = r_fn.child_by_field_name("path")
+            f_callee = _read_text(f_name_node, source) if f_name_node is not None else ""
+            f_raw_qual = _read_text(f_path_node, source).strip() if f_path_node is not None else ""
+            f_qual_type = _rust_qualifier_type(f_path_node, source)
+            if f_qual_type == "Self":
+                f_qual_type = self_type or ""
+                f_raw_qual = self_type or ""
+            if f_callee and f_qual_type and f_raw_qual:
+                first_seg = f_raw_qual.split("::", 1)[0].split("<", 1)[0].strip()
+                roots = use_roots.get(first_seg, {"crate"})
+                if roots <= {"crate", "super", "self"} and ("::" not in f_raw_qual or first_seg == "self"):
+                    rets = impl_rets.get((_rust_type_last_segment(f_qual_type), f_callee), set())
+                    if len(rets) == 1:
+                        return next(iter(rets))
+            return None
+        if r_fn.type == "identifier":
+            f_callee = _read_text(r_fn, source)
+            if f_callee and f_callee not in _LANGUAGE_BUILTIN_GLOBALS:
+                rets = fn_rets.get(f_callee, set())
+                if len(rets) == 1:
+                    return next(iter(rets))
+            return None
+        if r_fn.type == "field_expression":
+            m_field = r_fn.child_by_field_name("field")
+            m_recv = r_fn.child_by_field_name("value")
+            if m_field is None or m_recv is None:
+                return None
+            owner_type = _resolve_chain_receiver_type(m_recv, self_type, _depth + 1)
+            if not owner_type:
+                return None
+            rets = impl_rets.get((_rust_type_last_segment(owner_type), _read_text(m_field, source)), set())
+            if len(rets) == 1:
+                return next(iter(rets))
+        return None
+
     def walk_calls(
         node,
         caller_nid: str,
@@ -1204,6 +1270,8 @@ def extract_rust(path: Path) -> dict:
             struct_lit_qualifier: str | None = None
             chain_factory_qual: str = ""
             chain_factory_callee: str = ""
+            is_chained_field_call: bool = False
+            chain_field_resolved: bool = False
             if func_node:
                 if func_node.type == "identifier":
                     callee_name = _read_text(func_node, source)
@@ -1260,6 +1328,12 @@ def extract_rust(path: Path) -> dict:
                                     rets = fn_rets.get(f_callee, set())
                                     if len(rets) == 1:
                                         qualifier_type = next(iter(rets))
+                            elif recv_fn is not None and recv_fn.type == "field_expression":
+                                is_chained_field_call = True
+                                resolved_ret = _resolve_chain_receiver_type(unwrapped, self_type)
+                                if resolved_ret:
+                                    qualifier_type = resolved_ret
+                                    chain_field_resolved = True
                 elif func_node.type == "scoped_identifier":
                     # Type::method() — still allow in-file EXTRACTED match, but
                     # skip cross-file resolution: bare last-segment lookup ignores
@@ -1287,12 +1361,19 @@ def extract_rust(path: Path) -> dict:
                     owned = impl_methods.get((owner, callee_name), set())
                     tgt_nid = next(iter(owned)) if len(owned) == 1 else None
                     if (tgt_nid is None and qualifier_type is not None
-                            and struct_lit_qualifier is None and not chain_factory_callee):
+                            and struct_lit_qualifier is None and not chain_factory_callee
+                            and not chain_field_resolved):
                         # `Enum::Variant(x)` constructs a value: the variant node.
                         named = label_to_nid.get(callee_name)
                         tgt_nid = named if named in type_nids else None
                 elif is_member_call:
-                    tgt_nid = method_label_to_nid.get(callee_name)
+                    # `x.f()` can only name a method. An unresolved chained-field
+                    # receiver fails closed here instead of reaching the bare-name
+                    # `else` below, which would bind to a same-named free `fn f`.
+                    tgt_nid = (
+                        None if is_chained_field_call
+                        else method_label_to_nid.get(callee_name)
+                    )
                 elif is_scoped_call:
                     # `m::f()` names module m. It is in this file only for
                     # `self::f()` or an inline `mod m { .. }` declared here; any
@@ -1343,7 +1424,9 @@ def extract_rust(path: Path) -> dict:
                             "source_file": str_path,
                             "source_location": f"L{node.start_point[0] + 1}",
                         })
-                elif callee_name.lower() not in _RUST_TRAIT_METHOD_BLOCKLIST or chain_factory_callee:
+                elif (not is_chained_field_call) and (
+                    callee_name.lower() not in _RUST_TRAIT_METHOD_BLOCKLIST or chain_factory_callee
+                ):
                     # The blocklist suppresses ambiguous BARE member calls on an
                     # unknown receiver; a chained-factory call has already pinned
                     # the exact owner type (via the factory's single return type),
