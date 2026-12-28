@@ -1,0 +1,123 @@
+"""A Ruby `x.m()` call binds by the class of `x`, never by the method name alone.
+
+The file-wide name lookup linked `def save(record) = record.save` to itself and
+`items.size` to any `size` in the file, both tagged EXTRACTED.
+"""
+from __future__ import annotations
+
+from pathlib import Path
+
+import pytest
+
+from graphify.extract import extract
+
+
+def _calls(tmp_path: Path, **files: str) -> set[tuple[str, str]]:
+    paths = []
+    for stem, text in files.items():
+        path = tmp_path / f"{stem}.rb"
+        path.write_text(text, encoding="utf-8")
+        paths.append(path)
+    result = extract(paths, root=tmp_path, cache_root=tmp_path / "cache")
+    return {(e["source"], e["target"]) for e in result["edges"] if e["relation"] == "calls"}
+
+
+SERVICE = "class Service\n  def post(i)\n    i\n  end\nend\n"
+
+
+@pytest.mark.parametrize("body", [
+    "@service.post(i)",
+    "@service&.post(i)",
+    "i.post(1)",
+    "i.owner.post(1)",
+    "[i].each { |x| x.post(1) }",
+    "super.post(1)",
+])
+def test_delegating_method_does_not_call_itself(tmp_path, body):
+    calls = _calls(tmp_path, a=SERVICE + f"class Controller\n  def post(i)\n    {body}\n  end\nend\n")
+    assert calls == set()
+
+
+def test_untyped_receiver_does_not_bind_to_a_same_named_method(tmp_path):
+    calls = _calls(tmp_path, a=(
+        "class Basket\n  def size\n    1\n  end\nend\n"
+        "def total(items)\n  items.size\nend\n"
+    ))
+    assert calls == set()
+
+
+def test_typed_local_binds_to_its_class_in_the_same_file(tmp_path):
+    calls = _calls(tmp_path, a=SERVICE + (
+        "class Controller\n  def post(i)\n    s = Service.new\n    s.post(i)\n  end\nend\n"
+    ))
+    assert calls == {
+        ("a_controller_post", "a_service"),
+        ("a_controller_post", "a_service_post"),
+    }
+
+
+def test_self_and_bare_calls_still_bind_and_recursion_is_kept(tmp_path):
+    calls = _calls(tmp_path, a=(
+        "class Tree\n  def walk(n)\n    self.visit(n)\n    mark(n)\n    walk(n - 1)\n  end\n"
+        "  def visit(n)\n    n\n  end\n  def mark(n)\n    n\n  end\nend\n"
+    ))
+    assert calls == {
+        ("a_tree_walk", "a_tree_visit"),
+        ("a_tree_walk", "a_tree_mark"),
+        ("a_tree_walk", "a_tree_walk"),
+    }
+
+
+def test_self_class_call_binds_to_a_singleton_method(tmp_path):
+    calls = _calls(tmp_path, a=(
+        "class Base\n  def self.shared\n    1\n  end\nend\n"
+        "class Url < Base\n  def self.escape(s)\n    s\n  end\n"
+        "  class << self\n    def limit\n      9\n    end\n  end\n"
+        "  def to_s\n    self.class.escape(self.class.limit)\n    self.class.shared\n  end\nend\n"
+    ))
+    assert calls == {
+        ("a_url_to_s", "a_url_escape"),
+        ("a_url_to_s", "a_url_limit"),
+        ("a_url_to_s", "a_base_shared"),
+    }
+
+
+def test_self_class_call_does_not_bind_to_an_instance_method(tmp_path):
+    calls = _calls(tmp_path, a=(
+        "class Url\n  def name\n    self.class.name\n  end\n"
+        "  def label\n    self.class.name\n  end\nend\n"
+    ))
+    assert calls == set()
+
+
+def test_instance_method_does_not_hide_an_inherited_singleton_method(tmp_path):
+    calls = _calls(tmp_path, a=(
+        "class Base\n  def self.limit\n    9\n  end\nend\n"
+        "class Url < Base\n  def limit\n    self.class.limit\n  end\nend\n"
+    ))
+    assert calls == {("a_url_limit", "a_base_limit")}
+
+
+def test_own_singleton_method_wins_when_an_instance_method_shares_its_name(tmp_path):
+    calls = _calls(tmp_path, a=(
+        "class Base\n  def self.limit\n    9\n  end\nend\n"
+        "class Url < Base\n  def self.limit\n    8\n  end\n"
+        "  def limit\n    1\n  end\n  def to_s\n    self.class.limit\n  end\nend\n"
+    ))
+    assert calls == {("a_url_to_s", "a_url_limit")}
+
+
+def test_self_class_in_a_module_is_the_including_class(tmp_path):
+    calls = _calls(tmp_path, a=(
+        "module Worker\n  def self.settings\n    1\n  end\n"
+        "  def run\n    self.class.settings\n  end\nend\n"
+    ))
+    assert calls == set()
+
+
+def test_self_class_in_a_singleton_method_is_not_the_class_itself(tmp_path):
+    calls = _calls(tmp_path, a=(
+        "class Url\n  def self.limit\n    9\n  end\n"
+        "  def self.build\n    self.class.limit\n  end\nend\n"
+    ))
+    assert calls == set()

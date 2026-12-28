@@ -202,7 +202,9 @@ modules reached by the fresh batch's imports and re-exports. It follows
 re-export chains and imports used by re-exported local bindings. Unchanged
 files supply resolver facts only, with their existing graph nodes and edges
 retaining source ownership. This lets a changed caller resolve through a
-barrel exactly as in a full build.
+barrel exactly as in a full build. The live module inventory accepts both bare
+file labels and directory-qualified labels used to disambiguate duplicate
+basenames. Rebuild graphs already missing these edges with `graphify update . --force`.
 
 Semantic response recovery requires one authoritative graph fragment. Multiple
 independent nonempty candidates or a top-level array of two or more fragments
@@ -238,7 +240,7 @@ in an unqualified `Readonly` when the alias's scope does not shadow that name.
 The extractor retains each member's source location. Nested object members,
 other wrappers, and properties whose callability requires type resolution stay
 outside this extraction. These declarations can be reached through a resolved
-typed receiver and are excluded from bare call lookup. AST cache schema 60
+typed receiver and are excluded from bare call lookup. AST cache schema 58
 invalidates cached extractions that omitted function-typed properties.
 
 TypeScript named callables own directly declared function-valued `const`
@@ -436,7 +438,7 @@ pairs with the separate `definition_file` / `definition_location` site.
 Objective-C declarations and implementations in one file follow the same rule.
 Duplicate records only backfill an end location when the corresponding file and
 start location match. Build, JSON export and global graphs preserve both fields.
-AST cache schema 60 invalidates results that predate declaration ranges.
+AST cache schema 73 invalidates results that predate declaration ranges.
 
 `graphify section` and the `get_section` MCP tool return the text of a Markdown
 heading's section (`graphify/sections.py`). The section's end is found at read
@@ -480,6 +482,13 @@ semantic YAML/document record is retained across a later AST extractor
 upgrade. If AST disambiguation path-qualifies a file-node label, the shrink
 guard accounts for a plain same-source fold using the exact source identity
 instead of accepting a mere basename collision.
+
+## External import stubs on re-cluster
+
+`cluster-only` and `label` keep external import stubs already present in
+`graph.json`, even when a filtered graph has no remaining links to them.
+Pruning those stubs belongs to extraction. The normal shrink guard still
+checks the graph before the report or labels are written.
 
 ## Edge direction in graph.json
 
