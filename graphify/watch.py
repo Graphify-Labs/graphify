@@ -5007,12 +5007,31 @@ def _rebuild_code_inner(
             except Exception as cf_err:
                 print(f"[graphify watch] callflow HTML update skipped: {cf_err}")
 
+        # Refresh the wiki on the same opt-in-by-existence terms (#2006). No
+        # pruning: an automatic rebuild must not delete a page the user wrote.
+        wiki_written = False
+        if (out / "wiki" / "index.md").exists() and not keep_graph:
+            try:
+                from graphify.wiki import to_wiki
+                to_wiki(
+                    G, communities, out / "wiki",
+                    community_labels=curated_labels,
+                    cohesion=cohesion,
+                    god_nodes_data=gods,
+                    prune=False,
+                )
+                wiki_written = True
+            except Exception as wiki_err:
+                print(f"[graphify watch] wiki update skipped: {wiki_err}")
+
         if not keep_graph:
             print(f"[graphify watch] Rebuilt: {G.number_of_nodes()} nodes, "
                   f"{G.number_of_edges()} edges, {len(communities)} communities")
             products = "graph.json" + (", graph.html" if html_written else "") + " and GRAPH_REPORT.md"
             if callflow_files:
                 products += f", {len(callflow_files)} callflow HTML"
+            if wiki_written:
+                products += ", wiki/"
             print(f"[graphify watch] {products} updated in {out}")
         # Stamped last: every output this rebuild writes is on disk by now, and
         # the gate compares against those outputs as well as the input manifest.
