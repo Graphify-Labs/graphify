@@ -1014,7 +1014,7 @@ wheels = [
 
 [[package]]
 name = "graphifyy"
-version = "0.9.134"
+version = "0.9.137"
 source = { editable = "." }
 dependencies = [
     { name = "networkx", version = "3.6.1", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.12'" },
@@ -1077,6 +1077,7 @@ all = [
     { name = "robotframework" },
     { name = "starlette" },
     { name = "tiktoken" },
+    { name = "tree-sitter-blood" },
     { name = "tree-sitter-commonlisp" },
     { name = "tree-sitter-dm" },
     { name = "tree-sitter-hcl" },
@@ -1094,6 +1095,9 @@ anthropic = [
 ]
 bedrock = [
     { name = "boto3" },
+]
+blood = [
+    { name = "tree-sitter-blood" },
 ]
 chinese = [
     { name = "jieba", marker = "python_full_version < '3.12'" },
@@ -1258,8 +1262,8 @@ requires-dist = [
     { name = "pillow", marker = "extra == 'svg'", specifier = ">=13.0.0" },
     { name = "psycopg", extras = ["binary"], marker = "extra == 'all'" },
     { name = "psycopg", extras = ["binary"], marker = "extra == 'postgres'" },
-    { name = "pypdf", marker = "extra == 'all'", specifier = ">=6.21.4" },
-    { name = "pypdf", marker = "extra == 'pdf'", specifier = ">=6.21.4" },
+    { name = "pypdf", marker = "extra == 'all'", specifier = ">=7.2.0" },
+    { name = "pypdf", marker = "extra == 'pdf'", specifier = ">=7.2.0" },
     { name = "python-docx", marker = "extra == 'all'" },
     { name = "python-docx", marker = "extra == 'office'" },
     { name = "pyyaml", specifier = ">=6.0" },
@@ -1275,6 +1279,8 @@ requires-dist = [
     { name = "tomli", marker = "python_full_version < '3.11'", specifier = ">=2.0.1" },
     { name = "tree-sitter", specifier = ">=0.25,<0.26" },
     { name = "tree-sitter-bash", specifier = ">=0.23,<0.27" },
+    { name = "tree-sitter-blood", marker = "extra == 'all'", specifier = ">=0.1.1,<0.2" },
+    { name = "tree-sitter-blood", marker = "extra == 'blood'", specifier = ">=0.1.1,<0.2" },
     { name = "tree-sitter-c", specifier = ">=0.23,<0.25" },
     { name = "tree-sitter-c-sharp", specifier = ">=0.23,<0.25" },
     { name = "tree-sitter-commonlisp", marker = "extra == 'all'" },
@@ -1324,7 +1330,7 @@ requires-dist = [
     { name = "yt-dlp", marker = "extra == 'all'", specifier = ">=2026.7.4" },
     { name = "yt-dlp", marker = "extra == 'video'", specifier = ">=2026.7.4" },
 ]
-provides-extras = ["mcp", "neo4j", "falkordb", "pdf", "watch", "svg", "leiden", "office", "google", "postgres", "video", "kimi", "ollama", "bedrock", "anthropic", "gemini", "openai", "chinese", "sql", "pascal", "dm", "terraform", "ocaml", "commonlisp", "robot", "vbnet", "r", "erlang", "solidity", "all"]
+provides-extras = ["mcp", "neo4j", "falkordb", "pdf", "watch", "svg", "leiden", "office", "google", "postgres", "video", "kimi", "ollama", "bedrock", "anthropic", "gemini", "openai", "chinese", "sql", "pascal", "dm", "blood", "terraform", "ocaml", "commonlisp", "robot", "vbnet", "r", "erlang", "solidity", "all"]
 
 [package.metadata.requires-dev]
 dev = [
@@ -3058,11 +3064,11 @@ wheels = [
 
 [[package]]
 name = "pypdf"
-version = "6.21.4"
+version = "7.4.2"
 source = { registry = "https://pypi.org/simple" }
-sdist = { url = "https://files.pythonhosted.org/packages/1e/e1/ec8f4d155c997c45917153a5521e60d6ee6389d68abdcbc8e44e564caffc/pypdf-6.21.4.tar.gz", hash = "sha256:c8817e3f888d47a087872ded69812c1ef30cacb871d6e053e0c00bbaf0bc2163", size = 7109255, upload-time = "2026-10-28T17:00:54.81Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/34/eb/29d0fc2724ebf0d78be78e6d3f48b2eb3bb44440136b666a0becc2ce99b9/pypdf-7.4.2.tar.gz", hash = "sha256:f1051628b0743fbbb547b7d2a2cfac8a66dafd038605502b8a0f5fd815ce9f59", size = 7301874, upload-time = "2026-12-19T09:25:11.256Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/3f/4b/77e8ad4ac42c9d93600f40541a50e9feb3a61d2bbee2d76f659346072051/pypdf-6.21.4-py3-none-any.whl", hash = "sha256:33e4fb41ca352810eb4e9838aa0d82d6888a5f8bf682f43e99cce5faa666255c", size = 410430, upload-time = "2026-10-28T17:00:53.146Z" },
+    { url = "https://files.pythonhosted.org/packages/22/9e/d1dfa9f3fe72390050fff365c34137aab93f9d46771046fdd33ba0281ada/pypdf-7.4.2-py3-none-any.whl", hash = "sha256:50c057d2928b337757944aff50d9da4f72666381f9f94f3684f490f1380bd3f7", size = 441183, upload-time = "2026-12-19T09:25:08.781Z" },
 ]
 
 [[package]]
@@ -4177,6 +4183,18 @@ wheels = [
     { url = "https://files.pythonhosted.org/packages/f7/a0/c3050a6277dfcac8c480f514dc4fe49f3f65f0eac68b4702cbaca2584e85/tree_sitter_bash-0.25.1-cp310-abi3-musllinux_1_2_x86_64.whl", hash = "sha256:a3332d71c7b7d5f78259b19d02d0ea111fcb82b72712ee4a93aaa5b226d3f0a8", size = 230074, upload-time = "2025-12-02T17:01:05.05Z" },
     { url = "https://files.pythonhosted.org/packages/71/0f/203fe6b27211387f4b9ba8c4a321567ca4ded2624dae6ccdbd2b6e940e17/tree_sitter_bash-0.25.1-cp310-abi3-win_amd64.whl", hash = "sha256:52a6802d9218f86278aa3e8b459c3abdad67eed0fde1f9f13aca5b6c634217a6", size = 195574, upload-time = "2025-12-02T17:01:06.412Z" },
     { url = "https://files.pythonhosted.org/packages/47/75/4ca1a9fabd8fb5aea78cea70f7837ce4dbf2afae115f62051e5fa99cba1c/tree_sitter_bash-0.25.1-cp310-abi3-win_arm64.whl", hash = "sha256:59115057ec2bae319e8082ff29559861045002964c3431ccb0fc92aa4bc9bccb", size = 191196, upload-time = "2025-12-02T17:01:07.486Z" },
+]
+
+[[package]]
+name = "tree-sitter-blood"
+version = "0.1.1"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/e0/a3/7ea45cd07a40cd68d8441b604b9a1359b5245edc9a48c12fd958d25e50b9/tree_sitter_blood-0.1.1.tar.gz", hash = "sha256:3a45321e630f7c7640f529b1c3dc9f1083c91b6b4704d2c26c2f318457a12f54", size = 1131487, upload-time = "2026-12-28T02:10:06.742Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/1a/e6/5b7b5914b2bd437c9c25aeef03b896487c3ad5fb0c66c549d7969202c89a/tree_sitter_blood-0.1.1-cp39-abi3-manylinux1_x86_64.manylinux_2_28_x86_64.manylinux_2_5_x86_64.whl", hash = "sha256:3c715c1f457117031e2d4420e8db2fd50022ba04f1ffbfd5424706e4a6837484", size = 320092, upload-time = "2026-12-28T02:10:00.792Z" },
+    { url = "https://files.pythonhosted.org/packages/fa/a2/8c7cd86c070a8cbe217eeae963fdd11f61740a0fb90942eab82b05c0adfd/tree_sitter_blood-0.1.1-cp39-abi3-musllinux_1_2_x86_64.whl", hash = "sha256:09dbe8742c4f57f800be84293c43dcbe8e5a7092c86c8c0987cb39c62d3ec16d", size = 318857, upload-time = "2026-12-28T02:10:02.439Z" },
+    { url = "https://files.pythonhosted.org/packages/04/dd/a05b6217ec04e315bae4b3884373ca09a0d0218a1232efe67b030627c534/tree_sitter_blood-0.1.1-cp39-abi3-win32.whl", hash = "sha256:ed9e6c43a74a2f5ec665bbe8eeaf9600a3f966ae8610330dffb289640df394af", size = 281182, upload-time = "2026-12-28T02:10:04.006Z" },
+    { url = "https://files.pythonhosted.org/packages/c6/63/d2bd62ad6c704eb8032d56ff91b6ff0a9ec8fabfa8de58e5d73e88c9fb53/tree_sitter_blood-0.1.1-cp39-abi3-win_amd64.whl", hash = "sha256:b7fd1cf1b728be2516d01a0124632b29ab096d6e98a80176fcf169870cd7fd59", size = 282392, upload-time = "2026-12-28T02:10:05.361Z" },
 ]
 
 [[package]]

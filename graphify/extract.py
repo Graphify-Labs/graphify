@@ -33,6 +33,7 @@ from .go_dispatch import resolve_go_interface_dispatch
 from .kotlin_dispatch import resolve_kotlin_interface_dispatch
 from .java_dispatch import resolve_java_interface_dispatch
 from .swift_dispatch import resolve_swift_protocol_dispatch
+from .blood_dispatch import resolve_blood_dispatch_calls
 from .pascal_class_resolution import resolve_pascal_base_classes
 from .dfm_resolution import resolve_dfm_handlers
 from .pascal_resolution import resolve_pascal_inherited_calls
@@ -118,6 +119,8 @@ from graphify.extractors.terraform import extract_terraform, prepare_terraform, 
 from graphify.extractors.verilog import extract_verilog  # noqa: F401
 from graphify.extractors.vbnet import extract_vbnet, resolve_vbnet_calls, resolve_vbnet_partial_calls  # noqa: F401
 from graphify.extractors.zig import extract_zig  # noqa: F401
+from graphify.extractors.blood import extract_blood as _extract_blood_regex  # noqa: F401
+from graphify.extractors.blood_ts import extract_blood  # noqa: F401
 from graphify.security import sanitize_metadata
 from graphify.paths import disambiguate_ambiguous_candidates
 
@@ -12667,6 +12670,16 @@ register_language_resolver(
         "swift_protocol_dispatch", frozenset({".swift"}), resolve_swift_protocol_dispatch
     )
 )
+# Blood qualified-call dispatch: the tree-sitter extractor keeps the full dotted
+# path of a member/path call, so `Cart.new()` binds to the type's constructor
+# method and `std.num.by_key()` to the function declared in that namespace. Lives
+# in graphify.blood_dispatch; binds only unambiguous targets (a wrong edge is
+# worse than a missing one).
+register_language_resolver(
+    LanguageResolver(
+        "blood_dispatch", frozenset({".blood"}), resolve_blood_dispatch_calls
+    )
+)
 # Go member-level interface dispatch: the same edge, but Go types satisfy an
 # interface implicitly, so graphify.go_dispatch infers the implementers from
 # method sets before handing them to graphify.interface_dispatch.
@@ -13766,6 +13779,7 @@ _DISPATCH: dict[str, Any] = {
     ".luau": extract_lua,
     ".toc": extract_lua,
     ".zig": extract_zig,
+    ".blood": extract_blood,
     ".ps1": extract_powershell,
     ".psm1": extract_powershell,
     ".psd1": extract_powershell_manifest,
@@ -14442,6 +14456,95 @@ def _with_resolution_context(all_nodes: list[dict], context: list[dict] | None) 
         return all_nodes
     defined = {n["id"] for n in all_nodes if n.get("source_file")}
     return all_nodes + [n for n in context if n.get("id") and n["id"] not in defined]
+
+
+# Languages where constructing an object (`new Foo()`, `Foo()`, `Foo.new`) is
+# extracted as a `calls` edge onto the class node, and where moving that edge
+# onto the class's explicit constructor (the Java rule, #1373) makes "who calls
+# this constructor" answerable and lets a call-chain reach what the constructor
+# body itself calls. Keyed by source-file suffix -> the constructor method's
+# bare name. Java and C# resolve a construction to the constructor in their own
+# passes (and C# deliberately keeps the class edge beside it), so they carry no
+# bare class-target construction edge for this pass and are excluded here.
+_CONSTRUCTION_CTOR_NAME_BY_SUFFIX = {
+    ".py": "__init__", ".pyi": "__init__",
+    ".js": "constructor", ".jsx": "constructor",
+    ".mjs": "constructor", ".cjs": "constructor",
+    ".ts": "constructor", ".tsx": "constructor",
+    ".mts": "constructor", ".cts": "constructor",
+    ".php": "__construct", ".phtml": "__construct",
+    ".rb": "initialize",
+}
+
+
+def _redirect_construction_calls_to_constructors(
+    all_nodes: list[dict], all_edges: list[dict],
+    context_nodes: list[dict] | None = None,
+    context_edges: list[dict] | None = None,
+) -> None:
+    """Move a construction `calls` edge from the class onto its constructor.
+
+    In Python/JS/TS/PHP/Ruby a `new Foo()` / `Foo()` / `Foo.new` is extracted as
+    a `calls` edge onto the class node ``Foo``. When ``Foo`` declares an explicit
+    constructor (``__init__``, ``constructor``, ``__construct``, ``initialize``),
+    the call actually runs that constructor, so the edge is retargeted onto it:
+    the constructor's callers become discoverable and a call-chain can reach what
+    the constructor itself calls. A class with no written constructor keeps the
+    class edge (there is nothing to move it to). Mirrors the Java rule (#1373);
+    Java/C# are handled in their own passes and carry no edge for this one.
+
+    ``context_nodes``/``context_edges`` are the saved graph of files left
+    unchanged by an incremental rebuild. The class and its `method` edge can sit
+    there while only the caller's file is re-extracted, so the class -> ctor map
+    is built from the context too; without it an incremental rebuild would leave
+    the class edge that a full rebuild moves, and the two would disagree (#3989
+    neighbourhood: incremental must match full).
+    """
+    by_id = {n["id"]: n for n in (*all_nodes, *(context_nodes or [])) if n.get("id")}
+
+    # class node id -> its constructor method node id, built from the structural
+    # `method` edge (class -> `.<ctor>()`). Scoped to the languages above by the
+    # class node's own source-file suffix, which also keeps Java/C# out.
+    ctor_of_class: dict[str, str] = {}
+    for e in (*all_edges, *(context_edges or [])):
+        if e.get("relation") != "method":
+            continue
+        cls = by_id.get(e.get("source"))
+        method = by_id.get(e.get("target"))
+        if cls is None or method is None:
+            continue
+        sf = cls.get("source_file")
+        if not sf:
+            continue
+        ctor_name = _CONSTRUCTION_CTOR_NAME_BY_SUFFIX.get(PurePath(str(sf)).suffix.lower())
+        if ctor_name and method.get("label") == f".{ctor_name}()":
+            ctor_of_class[e["source"]] = e["target"]
+
+    if not ctor_of_class:
+        return
+
+    existing_calls = {
+        (e["source"], e["target"]) for e in all_edges if e.get("relation") == "calls"
+    }
+    dropped: list[int] = []
+    for i, e in enumerate(all_edges):
+        if e.get("relation") != "calls":
+            continue
+        ctor = ctor_of_class.get(e.get("target"))
+        if ctor is None or ctor == e.get("source"):
+            # No explicit constructor to move onto, or the move would make the
+            # constructor call itself (a self-loop); leave the class edge as is.
+            continue
+        if (e["source"], ctor) in existing_calls:
+            # A direct caller -> constructor call already exists (an explicit
+            # `__init__`/`initialize` call, or a second construction of the same
+            # class by this caller); drop the class edge rather than duplicate it.
+            dropped.append(i)
+            continue
+        e["target"] = ctor
+        existing_calls.add((e["source"], ctor))
+    for i in reversed(dropped):
+        del all_edges[i]
 
 
 def extract(
@@ -16915,6 +17018,15 @@ def extract(
         _df = _item.get("definition_file")
         if _df and "\\" in str(_df):
             _item["definition_file"] = PurePath(_df).as_posix()
+
+    # Move each Python/JS/TS/PHP/Ruby construction edge from the class onto its
+    # explicit constructor (the Java rule, #1373). Runs on the fully resolved
+    # edge list so both same-file and cross-file constructions are covered; the
+    # resolution context supplies the class -> ctor map for files an incremental
+    # rebuild left unchanged, so incremental and full rebuilds agree.
+    _redirect_construction_calls_to_constructors(
+        all_nodes, all_edges, resolution_context_nodes, resolution_context_edges
+    )
 
     from .build import _fold_also_seen
     for edge in all_edges:
