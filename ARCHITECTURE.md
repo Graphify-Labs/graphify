@@ -359,6 +359,13 @@ names, so callers without imports are included. This conservatively
 includes body-only edits, since provider declarations can change which method an
 unchanged caller selects. Files outside these dependencies and no-op updates stay
 out of the batch.
+In Python, JavaScript/TypeScript, Go, Kotlin, Groovy, Elixir and C/C++, an edit
+that adds, removes or renames a function, method or type refreshes the direct
+and transitive importers whose text contains that name (the class name, for a
+constructor), plus Go files of the same package. Other edits normally refresh
+none of them. Other languages are left out because their graphs record no import
+edges (Ruby, Swift) or because an importer re-extracted alone can lose links to
+unchanged files (PHP, Rust, C#, Lua, Objective-C).
 Dependencies without a recorded import path or shared indexed package still
 require a forced rebuild, including references from a newly adopted package.
 Existing persisted graphs and source-evidence artifacts with old IDs require

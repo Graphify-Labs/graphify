@@ -315,7 +315,8 @@ def test_incremental_survives_the_lock_path(
     time.sleep(0.01)
 
     assert _rebuild_code(built, incremental=True, block_on_lock=True) is True
-    assert calls == [["a.py"]]
+    # uses.py calls the function this edit renames.
+    assert calls == [["a.py", "uses.py"]]
 
 
 def test_incremental_does_not_queue_a_full_rebuild(
@@ -329,7 +330,8 @@ def test_incremental_does_not_queue_a_full_rebuild(
 
     calls = _spy_extract(monkeypatch)
     assert _rebuild_code(built, incremental=True) is True
-    assert calls == [["a.py"]]
+    # uses.py calls the function this edit renames.
+    assert calls == [["a.py", "uses.py"]]
     assert not (built / "graphify-out" / ".pending_full").exists()
 
 
