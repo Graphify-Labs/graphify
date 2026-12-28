@@ -1423,6 +1423,11 @@ def _reanchor_payload_in_place(payload: dict, path: "str | Path", root: Path) ->
         }
 
 
+def _is_ast_kind(kind: str) -> bool:
+    """Return True for the standard AST cache kind and logging-namespaced AST kinds."""
+    return kind == "ast" or kind.startswith("ast-logging")
+
+
 def cache_dir(root: Path = Path("."), kind: str = "ast",
               prompt_fp: str | None = None) -> Path:
     """Returns the cache directory for ``kind`` - creates it if needed.
@@ -1447,7 +1452,7 @@ def cache_dir(root: Path = Path("."), kind: str = "ast",
         cwd = os.getcwd()
     except OSError:
         cwd = ""
-    if kind == "ast" or kind.startswith("ast-logging"):
+    if _is_ast_kind(kind):
         namespace = f"v{_EXTRACTOR_VERSION}-s{_AST_CACHE_SCHEMA}-g{_grammar_fingerprint()}"
     else:
         namespace = f"p{prompt_fp}" if prompt_fp else ""
@@ -1465,7 +1470,7 @@ def cache_dir(root: Path = Path("."), kind: str = "ast",
     d = base / "cache" / kind
     if namespace:
         d = d / namespace
-    if kind == "ast" or kind.startswith("ast-logging"):
+    if _is_ast_kind(kind):
         _cleanup_stale_ast_entries(d.parent, d)
     d.mkdir(parents=True, exist_ok=True)
     _CACHE_DIR_MEMO[key] = d
@@ -1534,7 +1539,7 @@ def load_cached(path: Path, root: Path = Path("."), kind: str = "ast",
     global _legacy_semantic_hits, _corrupt_cache_entries
     location = cache_root if cache_root is not None else root
     try:
-        h = file_hash(path, root, cache_root=cache_root, include_frontmatter=kind == "ast")
+        h = file_hash(path, root, cache_root=cache_root, include_frontmatter=_is_ast_kind(kind))
     except OSError:
         return None
     h = _salted_key(h, salt)
@@ -1782,7 +1787,7 @@ def _save_cached_on_disk(result: dict, p: Path, root: Path, kind: str) -> dict:
     # target_file presence stamp (#, AST only). Read-only over ``result``; the
     # stamp is added to a fresh top-level dict and is itself anchored by the
     # id/path pass below, exactly as the old deepcopy path did.
-    if kind == "ast":
+    if _is_ast_kind(kind):
         targets = _present_target_files(result, root)
         if targets:
             work = {**result, _CACHED_TARGETS_KEY: targets}
@@ -1846,7 +1851,7 @@ def save_cached(path: Path, result: dict, root: Path = Path("."), kind: str = "a
     if isinstance(result, dict):
         on_disk = _save_cached_on_disk(result, p, root, kind)
     h = _salted_key(
-        file_hash(p, root, cache_root=cache_root, include_frontmatter=kind == "ast"),
+        file_hash(p, root, cache_root=cache_root, include_frontmatter=_is_ast_kind(kind)),
         salt,
     )
     location = cache_root if cache_root is not None else root
@@ -1903,10 +1908,10 @@ def cached_files(root: Path = Path(".")) -> set[str]:
     # semantic-deep/ holds --mode deep entries (#1894), and both semantic kinds
     # have per-prompt-fingerprint subdirs alongside pre-fingerprint flat entries
     # (#1939).
-    for kind in ("ast", "semantic", "semantic-deep"):
-        d = base / kind
-        if d.is_dir():
-            hashes.update(p.stem for p in d.glob("**/*.json"))
+    if base.is_dir():
+        for d in base.iterdir():
+            if d.is_dir() and (d.name in ("ast", "semantic", "semantic-deep") or d.name.startswith("ast-logging")):
+                hashes.update(p.stem for p in d.glob("**/*.json"))
     return hashes
 
 
@@ -1921,11 +1926,11 @@ def clear_cache(root: Path = Path(".")) -> None:
     # Namespaced entries, all globbed recursively: ast/ has per-version subdirs,
     # semantic-deep/ holds --mode deep entries (#1894), and both semantic kinds
     # have per-prompt-fingerprint subdirs (#1939).
-    for kind in ("ast", "semantic", "semantic-deep"):
-        d = base / kind
-        if d.is_dir():
-            for f in d.glob("**/*.json"):
-                f.unlink()
+    if base.is_dir():
+        for d in base.iterdir():
+            if d.is_dir() and (d.name in ("ast", "semantic", "semantic-deep") or d.name.startswith("ast-logging")):
+                for f in d.glob("**/*.json"):
+                    f.unlink()
 
 
 def prune_semantic_cache(root: Path, live_hashes: set[str]) -> int:
