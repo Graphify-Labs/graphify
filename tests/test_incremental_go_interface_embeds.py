@@ -10,6 +10,7 @@ import json
 import os
 import subprocess
 import sys
+from collections.abc import Mapping
 from pathlib import Path
 
 import pytest
@@ -56,7 +57,7 @@ def _shape(project: Path, command: str) -> tuple[set[str], set[tuple[str, str, s
     return nodes, edges
 
 
-def _apply(root: Path, files: "dict[str, str | None]") -> None:
+def _apply(root: Path, files: Mapping[str, str | None]) -> None:
     """Write ``files``; a ``None`` value deletes the file."""
     for rel, text in files.items():
         path = root.joinpath(*rel.split("/"))
@@ -165,6 +166,41 @@ def test_interface_edit_retires_dispatch_without_saved_shape(tmp_path, command, 
     _run(tmp_path, command)
     _, edges = _shape(tmp_path, command)
     assert not any(rel == "dispatches_to" for _, _, rel in edges)
+
+
+@pytest.mark.parametrize("command", sorted(_COMMANDS))
+def test_type_only_edits_retire_and_restore_dispatch(tmp_path, command):
+    interface = "package ex\ntype Reader interface { Read(int) int }\n"
+    impl = "package ex\ntype T struct{}\nfunc (T) Read(x int) int { return x }\n"
+    for files, count in [
+        ({"iface.go": interface, "impl.go": impl}, 1),
+        ({"iface.go": interface.replace("Read(int)", "Read(string)")}, 0),
+        ({"iface.go": interface}, 1),
+        ({"impl.go": impl.replace("int { return x }", 'string { return "" }')}, 0),
+    ]:
+        _apply(tmp_path, files)
+        _run(tmp_path, command)
+        _, edges = _shape(tmp_path, command)
+        assert sum(rel == "dispatches_to" for _, _, rel in edges) == count
+
+
+@pytest.mark.parametrize("command", sorted(_COMMANDS))
+def test_sibling_alias_shadows_a_predeclared_type_across_rebuilds(tmp_path, command):
+    interface = "package api\ntype Reader interface { Read(int) }\n"
+    _apply(tmp_path, {
+        "api/iface.go": interface,
+        "impl/impl.go": "package impl\ntype T struct{}\nfunc (T) Read(string) {}\n",
+    })
+    for files, count in [
+        ({}, 0),
+        ({"api/alias.go": "package api\ntype int = string\n"}, 1),
+        ({"api/iface.go": interface + "// edited\n"}, 1),
+        ({"api/alias.go": "package api\ntype ID = string\n"}, 0),
+    ]:
+        _apply(tmp_path, files)
+        _run(tmp_path, command)
+        _, edges = _shape(tmp_path, command)
+        assert sum(rel == "dispatches_to" for _, _, rel in edges) == count
 
 
 @pytest.mark.parametrize("command", sorted(_COMMANDS))

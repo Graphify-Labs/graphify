@@ -16542,6 +16542,13 @@ def extract(
     _stamp_python_fixture_paths(per_file, root)
     if resolution_context_nodes or resolution_context_edges:
         _rl_nodes = list(resolution_nodes)
+        # Dispatch compares Go package directories across fresh (often absolute)
+        # and saved (repo-relative) paths. Keep this mapping out of the AST cache.
+        for result, path in _go_sel:
+            if result and (table := result.get("go_type_table")):
+                directory = _walked(path).parent
+                if directory.is_relative_to(root):
+                    table["dispatch_dir"] = directory.relative_to(root).as_posix()
         # A changed `_test.go` that declares a method on an unchanged file's Go struct
         # mints its own node for it, which `_fold_go_types_into_context` leaves alone
         # and which shadows the declaration's above. The field names live only on the

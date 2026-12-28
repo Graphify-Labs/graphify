@@ -17,8 +17,8 @@ mechanism; they are not added to the graph.
 A named type T implements interface I here when T's methods (value and
 pointer receivers alike: the extractor hangs both off T's node) include every
 method name I requires. When both signatures are available, their parameter
-counts, result counts and variadic flags must also agree. Types are not
-compared. Other guards:
+counts, result counts and variadic flags must also agree. A parameter or
+result rules out a match only when both types are known and differ. Other guards:
 
 - Both ends are declared in a `.go` file, as in the C# and Swift passes.
 - An interface with no methods (`interface{}`, `any`) or only a type set is
@@ -43,6 +43,7 @@ from __future__ import annotations
 
 from pathlib import PurePath
 
+from graphify.extractors.go import _GO_PREDECLARED_TYPES
 from graphify.interface_dispatch import (
     declared_in,
     method_label,
@@ -54,6 +55,33 @@ _GO_SUFFIXES = (".go",)
 # Past this many structural implementers an interface is skipped, not truncated:
 # which ten to keep would be arbitrary.
 _MAX_IMPLICIT_IMPLEMENTERS = 10
+
+_MethodShape = tuple[int | str | None, ...]
+_BUILTIN_ALIASES = {"byte": "uint8", "rune": "int32"}
+
+
+def _method_shape(node: dict, package: PurePath, shadowed: set[tuple[PurePath, str]]) -> _MethodShape | None:
+    """Resolve predeclared aliases only after seeing sibling files in the package."""
+    shape = node.get("_go_method_shape")
+    if not isinstance(shape, list) or len(shape) < 3 or not all(isinstance(v, int) for v in shape[:3]):
+        return None
+    normalized = shape[:3]
+    for slot in shape[3:]:
+        if not isinstance(slot, str):
+            normalized.append(None)
+            continue
+        name = slot.lstrip("*[]")
+        canonical = _BUILTIN_ALIASES.get(name, name)
+        normalized.append(None if (package, name) in shadowed else slot.removesuffix(name) + canonical)
+    return tuple(normalized)
+
+
+def _compatible(required: _MethodShape | None, provided: _MethodShape | None) -> bool:
+    if required is None or provided is None:
+        return True
+    # Older graphs have only the first three entries (counts and variadic flag).
+    # Unknown slots do not prevent comparing the other positions.
+    return all(a is None or b is None or a == b for a, b in zip(required, provided))
 
 
 def _is_go_interface(node: dict | None) -> bool:
@@ -97,7 +125,21 @@ def resolve_go_interface_dispatch(
         return
     node_by_id = {n.get("id"): n for n in all_nodes}
 
-    methods: dict[str, dict[str, list[int] | None]] = {}
+    fresh_dirs = {
+        table["path"]: PurePath(table["dispatch_dir"]) for result in per_file
+        if (table := result.get("go_type_table")) and table.get("dispatch_dir")
+    }
+
+    def package_of(node: dict) -> PurePath:
+        source = node["source_file"]
+        return fresh_dirs.get(source) or PurePath(source).parent
+
+    shadowed = {
+        (package_of(n), n["label"]) for n in all_nodes
+        if n.get("_callable_class") and n.get("label") in _GO_PREDECLARED_TYPES and declared_in(n, _GO_SUFFIXES)
+    }
+
+    methods: dict[str, dict[str, _MethodShape | None]] = {}
     embeds: dict[str, set[str]] = {}
     type_set_constrained: set[str] = set()
     for e in all_edges:
@@ -105,16 +147,19 @@ def resolve_go_interface_dispatch(
         if rel == "method":
             mnode = node_by_id.get(e.get("target"))
             if mnode is not None and declared_in(mnode, _GO_SUFFIXES) and method_label(mnode):
-                methods.setdefault(source, {})[method_label(mnode)] = mnode.get("_go_method_shape")
+                shape = _method_shape(mnode, package_of(mnode), shadowed)
+                methods.setdefault(source, {})[method_label(mnode)] = shape
         elif source in interfaces and rel == "embeds":
             embeds.setdefault(source, set()).add(e.get("target"))
         elif source in interfaces and rel == "references" and e.get("context") == "type_constraint":
             type_set_constrained.add(source)
 
-    def required(iface: str, visiting: frozenset[str] = frozenset()) -> dict[str, list[int] | None] | None:
+    def required(iface: str, visiting: frozenset[str] = frozenset()) -> set[tuple[str, _MethodShape | None]] | None:
         # None: the method set is not fully known (an embedded interface outside
         # the corpus, or an embedding cycle, which Go rejects anyway).
-        requirements = dict(methods.get(iface, {}))
+        # Embedding may repeat a method under an alias. Keep both signatures
+        # so an unknown slot cannot overwrite a known one in either order.
+        requirements = set(methods.get(iface, {}).items())
         for embedded in embeds.get(iface, ()):
             if embedded not in interfaces or embedded in visiting:
                 return None
@@ -135,15 +180,14 @@ def resolve_go_interface_dispatch(
         needed = required(iface)
         if not needed:
             continue
-        package = PurePath(str(iface_node.get("source_file"))).parent
-        same_package_only = any(not name[:1].isupper() for name in needed)
+        package = package_of(iface_node)
+        names = {name for name, _ in needed}
+        same_package_only = any(not name[:1].isupper() for name in names)
         impls = [
             owner for owner, provided in candidates.items()
-            if needed.keys() <= provided.keys()
-            and all(shape is None or provided[name] is None or shape == provided[name]
-                    for name, shape in needed.items())
-            and (not same_package_only
-                 or PurePath(str(node_by_id[owner].get("source_file"))).parent == package)
+            if names <= provided.keys()
+            and all(_compatible(shape, provided[name]) for name, shape in needed)
+            and (not same_package_only or package_of(node_by_id[owner]) == package)
         ]
         if 0 < len(impls) <= _MAX_IMPLICIT_IMPLEMENTERS:
             inferred.extend({"source": impl, "target": iface, "relation": "implements"} for impl in impls)

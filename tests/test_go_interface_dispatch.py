@@ -240,6 +240,72 @@ func (Variadic) Read(xs ...int) int { return len(xs) }
     assert edge["confidence_score"] == 0.85
 
 
+def test_known_parameter_and_result_mismatches_are_filtered_before_the_cap(tmp_path):
+    # Counts alone leave too many candidates to emit even the valid edge.
+    extras = "".join(f"type T{i} struct{{}}\nfunc (T{i}) Read(bool) int {{ return 0 }}\n" for i in range(9))
+    dispatch, r = _extract(tmp_path, {"api.go": """package api
+type Reader interface { Read(int) int }
+type Good struct{}
+func (Good) Read(x int) (n int) { return x }
+type WrongParam struct{}
+func (WrongParam) Read(x string) int { return len(x) }
+type WrongResult struct{}
+func (WrongResult) Read(int) string { return "" }
+""" + extras})
+    assert dispatch == {(_find(r, ".Read()", "reader"), _find(r, ".Read()", "good"))}
+    edge, = [e for e in r["edges"] if e["relation"] == "dispatches_to"]
+    assert edge["confidence_score"] == 0.85
+
+
+def test_compare_known_slots_even_when_other_types_need_resolution(tmp_path):
+    dispatch, r = _extract(tmp_path, {
+        "api/api.go": """package api
+type ID = int
+type Writer interface { Write(id ID, a, b []byte, rest ...rune) (int, error) }
+""",
+        "impl/impl.go": """package impl
+import key "example.com/app/api"
+type Good struct{}
+func (Good) Write(int, []uint8, []uint8, ...int32) (n int, err error) { return }
+type BadParam struct{}
+func (BadParam) Write(key.ID, []byte, []string, ...rune) (int, error) { return 0, nil }
+type BadResult struct{}
+func (BadResult) Write(key.ID, []byte, []byte, ...rune) (n int, ok bool) { return }
+""",
+    })
+    assert dispatch == {(_find(r, ".Write()", "writer"), _find(r, ".Write()", "good"))}
+
+
+def test_shadowed_predeclared_types_do_not_rule_out_valid_methods(tmp_path):
+    dispatch, r = _extract(tmp_path, {
+        "api/alias.go": "package api\ntype int = string\n",
+        "api/api.go": "package api\ntype Reader interface { Read(int, bool) }\n",
+        "impl/impl.go": """package impl
+type Good struct{}
+func (Good) Read(string, bool) {}
+type Box[T any] struct{}
+func (Box[float64]) Read(string, float64) {}
+""",
+    })
+    assert dispatch == {(_find(r, ".Read()", "reader"), _find(r, ".Read()", name)) for name in ("good", "box")}
+
+
+def test_embedded_alias_does_not_mask_a_known_requirement(tmp_path):
+    dispatch, r = _extract(tmp_path, {"api.go": """package api
+type ID = int
+type Base interface { Read(*ID) }
+type Reader interface { Base; Read(*int); Close() }
+type Good struct{}
+func (Good) Read(*int) {}
+func (Good) Close() {}
+type Wrong struct{}
+func (Wrong) Read(*string) {}
+func (Wrong) Close() {}
+"""})
+    close = _find(r, ".Close()", "reader")
+    assert {target for source, target in dispatch if source == close} == {_find(r, ".Close()", "good")}
+
+
 def test_grouped_names_and_variadic_requirements_in_an_embedded_interface(tmp_path):
     dispatch, r = _extract(tmp_path, {"api.go": """package api
 type Base interface { Write(a, b int, tail ...int) (x, y int) }
