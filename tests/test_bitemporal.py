@@ -777,3 +777,31 @@ def test_rerunning_an_older_snapshot_logs_its_move_once():
     assert len(h["nodes"]["a"][0]["loc"]) == 1
     assert _loc(bt.at_commit(h, "shaOLDxx"), nid="a") == "L1"
     assert _loc(bt.as_of(h), nid="a") == "L5"
+
+
+def test_backfill_after_a_commitless_observation_keeps_the_later_line():
+    # March is seen at L1 by a build with no commit stamp; a later backfill of
+    # February at L5 must not take over the March valid view.
+    h = bt.empty_history()
+    bt.ingest(h, _graph([_node("a", loc="L1")], []), valid_time=_T[0], tx_time=_T[0],
+              commit="shaJANxx")
+    bt.ingest(h, _graph([_node("a", loc="L1")], []), valid_time=_T[2], tx_time=_T[1])
+    bt.ingest(h, _graph([_node("a", loc="L5")], []), valid_time=_T[1], tx_time=_T[3],
+              commit="shaFEBxx")
+    assert _loc(bt.as_of(h, valid_at="2026-03-15T00:00:00+00:00"), nid="a") == "L1"
+    assert _loc(bt.at_commit(h, "shaFEBxx"), nid="a") == "L5"
+
+
+def test_unrelated_partial_build_does_not_mark_a_move_as_backfill():
+    # A March partial build that does not contain a must not count as seeing a,
+    # so a's February move (ingested later) is an ordinary valid-time move.
+    h = bt.empty_history()
+    bt.ingest(h, _graph([_node("a", loc="L1")], []), valid_time=_T[0], tx_time=_T[0],
+              commit="shaJANxx")
+    bt.ingest(h, _graph([_node("b")], []), valid_time=_T[2], tx_time=_T[1],
+              commit="shaMARxx", scope_full=False)
+    bt.ingest(h, _graph([_node("a", loc="L5")], []), valid_time=_T[1], tx_time=_T[3],
+              commit="shaFEBxx", scope_full=False)
+    assert _loc(bt.as_of(h, valid_at="2026-02-15T00:00:00+00:00"), nid="a") == "L5"
+    assert _loc(bt.as_of(h, valid_at="2026-03-15T00:00:00+00:00"), nid="a") == "L5"
+    assert _loc(bt.as_of(h, valid_at="2026-01-15T00:00:00+00:00"), nid="a") == "L1"

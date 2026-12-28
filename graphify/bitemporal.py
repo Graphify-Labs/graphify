@@ -37,7 +37,8 @@ where each ``<version>`` is::
     {"valid_from": ISO, "valid_to": ISO|null,
      "tx_from": ISO, "tx_to": ISO|null,
      "attrs": {...},   # the full node/edge payload as stored in graph.json
-     "loc": [...]}     # optional: later source_location moves, see below
+     "loc": [...],     # optional: later source_location moves, see below
+     "seen": ISO}      # optional: latest valid time the version was observed at
 
 A line move alone (same fact, new ``source_location``) does not open a new
 version. It appends ``{"commit", "valid_from", "tx_from", "source_location"}``
@@ -306,12 +307,8 @@ def _ingest_bucket(
     report: IngestReport,
     kind: str,
     commit_seq: "int | None" = None,
-    run_valid_max: "list[str] | None" = None,
 ) -> None:
-    """Ingest one kind (nodes or edges) into its version bucket in place.
-
-    ``run_valid_max[k]`` is the latest valid time of earlier stamped runs with
-    ordinal ``k`` or later (see :func:`ingest`)."""
+    """Ingest one kind (nodes or edges) into its version bucket in place."""
     for key, attrs in incoming.items():
         versions = bucket.setdefault(key, [])
         cur = _live(versions)
@@ -331,11 +328,8 @@ def _ingest_bucket(
         cur_material = _material(cur["attrs"], drop)
         if cur_material == new_material:
             report.unchanged += 1
-            cf = cur.get("commit_from")
-            seen = (run_valid_max[cf] if run_valid_max and cf is not None
-                    and cf < len(run_valid_max) else None)
             if _note_location(cur, attrs, valid_time=valid_time, tx_time=tx_time,
-                              commit_seq=commit_seq, seen_valid=seen):
+                              commit_seq=commit_seq):
                 report.relocated += 1
             continue
         # Conflict: current belief and incoming fact disagree.
@@ -454,25 +448,28 @@ def _loc_of(attrs: dict) -> tuple:
 
 
 def _note_location(version: dict, attrs: dict, *, valid_time: str,
-                   tx_time: str, commit_seq: "int | None",
-                   seen_valid: "str | None" = None) -> bool:
+                   tx_time: str, commit_seq: "int | None") -> bool:
     """Record a location-only move of a materially unchanged fact.
 
     Appends a ``loc`` entry when the incoming ``source_location`` differs from
     what this run's own views (its commit, and its valid/tx instant) would
     otherwise show. Returns ``True`` when an entry was added.
 
-    ``seen_valid`` is the latest valid time this version was already observed
-    at. An older snapshot (``valid_time`` before it) cannot know where its line
-    stopped being true -- later builds at the old line left no entry -- so its
-    move is kept on the commit axis only (``axis: "commit"``) and never
-    overrides the valid-time view.
+    A snapshot older than the latest one this version was observed in (its
+    ``seen`` valid time, or its newest valid-axis point) cannot know where its
+    line stopped being true -- later builds at the old line left no entry -- so
+    its move is kept on the commit axis only (``axis: "commit"``) and never
+    overrides the valid-time view. ``seen`` itself is advanced here on every
+    in-order observation.
     """
     new = _loc_of(attrs)
-    known = [version.get("valid_from") or ""]
+    known = [version.get("valid_from") or "", version.get("seen") or ""]
     known += [e.get("valid_from") or "" for e in version.get("loc") or ()
               if e.get("axis") != "commit"]
-    backfill = valid_time < max(known + [seen_valid or ""])
+    latest = max(known)
+    backfill = valid_time < latest
+    if valid_time > latest:
+        version["seen"] = valid_time
     stale = False
     if not backfill:
         stale = _loc_of(_view_attrs(version, valid_at=valid_time, tx_at=tx_time)) != new
@@ -532,28 +529,15 @@ def ingest(
     nodes_in = {n["id"]: n for n in graph.get("nodes", []) if n.get("id")}
     edges_in = {edge_key(e): e for e in _edges_of(graph)}
 
-    # Suffix max of earlier stamped runs' valid times, so a live version opened
-    # at ordinal k knows the latest valid time it was seen at without storing it.
-    prior = history.get("commits", [])
-    if commit_seq is not None:
-        prior = prior[:-1]
-    run_valid_max = [""] * len(prior)
-    best = ""
-    for k in range(len(prior) - 1, -1, -1):
-        best = max(best, prior[k].get("valid_time") or "")
-        run_valid_max[k] = best
-
     _ingest_bucket(
         history["nodes"], nodes_in, valid_time=valid_time, tx_time=tx_time,
         policy=policy, scope_full=scope_full, drop=_NON_MATERIAL_NODE,
         report=report, kind="node", commit_seq=commit_seq,
-        run_valid_max=run_valid_max,
     )
     _ingest_bucket(
         history["edges"], edges_in, valid_time=valid_time, tx_time=tx_time,
         policy=policy, scope_full=scope_full, drop=_NON_MATERIAL_EDGE,
         report=report, kind="edge", commit_seq=commit_seq,
-        run_valid_max=run_valid_max,
     )
     return report
 
