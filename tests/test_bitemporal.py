@@ -738,3 +738,42 @@ def test_older_snapshot_move_does_not_override_the_version_line():
     assert _loc(bt.as_of(h), nid="a") == "L5"
     assert _loc(bt.at_commit(h, "shaOLDxx"), nid="a") == "L1"
     assert _loc(bt.at_commit(h, "shaNEWxx"), nid="a") == "L5"
+
+
+def test_backfilled_move_does_not_override_a_later_observation(tmp_path):
+    # Jan L1, Mar L1 (unchanged, nothing logged), then a backfill of Feb at L5.
+    # March was seen at L1, so the valid view at March must stay L1.
+    h = bt.empty_history()
+    for v, t, loc, sha in [(_T[0], _T[0], "L1", "shaJANxx"), (_T[2], _T[1], "L1", "shaMARxx"),
+                           (_T[1], _T[2], "L5", "shaFEBxx")]:
+        bt.ingest(h, _graph([_node("a", loc=loc)], []), valid_time=v, tx_time=t, commit=sha)
+    assert _loc(bt.as_of(h, valid_at="2026-03-15T00:00:00+00:00"), nid="a") == "L1"
+    assert _loc(bt.as_of(h), nid="a") == "L1"
+    assert _loc(bt.at_commit(h, "shaMARxx"), nid="a") == "L1"
+    assert _loc(bt.at_commit(h, "shaFEBxx"), nid="a") == "L5"
+    db = tmp_path / "h.db"
+    bt.export_sqlite(h, db)
+    for sha in ("shaJANxx", "shaMARxx", "shaFEBxx"):
+        assert _norm(bt.at_commit_sqlite(db, sha)) == _norm(bt.at_commit(h, sha))
+    for v in ("2026-01-15T00:00:00+00:00", "2026-02-15T00:00:00+00:00",
+              "2026-03-15T00:00:00+00:00"):
+        assert _norm(bt.as_of_sqlite(db, valid_at=v)) == _norm(bt.as_of(h, valid_at=v))
+
+
+def test_rerunning_an_older_snapshot_logs_its_move_once():
+    h = bt.empty_history()
+    bt.ingest(h, _graph([_node("a", loc="L5")], []), valid_time=_T[1], tx_time=_T[1],
+              commit="shaNEWxx")
+    r = bt.ingest(h, _graph([_node("a", loc="L1")], []), valid_time=_T[0], tx_time=_T[2],
+                  commit="shaOLDxx")
+    assert r.relocated == 1
+    for t in (_T[3], "2026-05-01T00:00:00+00:00"):
+        r = bt.ingest(h, _graph([_node("a", loc="L1")], []), valid_time=_T[0], tx_time=t,
+                      commit="shaOLDxx")
+        assert r.relocated == 0
+    r = bt.ingest(h, _graph([_node("a", loc="L1")], []), valid_time=_T[0],
+                  tx_time="2026-06-01T00:00:00+00:00")  # commitless rerun
+    assert r.relocated == 0
+    assert len(h["nodes"]["a"][0]["loc"]) == 1
+    assert _loc(bt.at_commit(h, "shaOLDxx"), nid="a") == "L1"
+    assert _loc(bt.as_of(h), nid="a") == "L5"
