@@ -7,7 +7,7 @@ import unicodedata
 
 from pathlib import Path
 from urllib.parse import unquote
-from graphify.detect import CODE_EXTENSIONS, DOC_EXTENSIONS, classify_file
+from graphify.detect import CODE_EXTENSIONS, DOC_EXTENSIONS, IMAGE_EXTENSIONS, classify_file
 from graphify.extractors.base import _file_stem, _make_id, _read_source_text
 from graphify.security import sanitize_metadata
 
@@ -33,7 +33,19 @@ _MD_REF_DEF_RE = re.compile(
 # carries the citation evidence for its section (#4804).
 _MD_REF_LINK_RE = re.compile(r'(?<!\!)\[([^\]]*)\]\[([^\]]*)\]')
 
+# Only a declaration at the start of a body line can label a wikilink.
+_MD_PREDICATE_RE = re.compile(r"^\s*(?:[-*+]\s+)?([\w][\w.-]*)::\s*$")
 _MD_WIKILINK_RE = re.compile(r'(?<!\!)\[\[([^\]|#]+?)(?:\\?\|[^\]]*|#[^\]]*)?\]\]')
+
+# An inline image embed: ``![alt](target)``. Same destination grammar as
+# _MD_INLINE_LINK_RE, but requires the leading ``!`` instead of excluding it
+# (#1057): a picture a document embeds is itself a citation, resolved the same
+# deferred, corpus-wide way a linked source file is (see add_image_link).
+_MD_IMAGE_RE = re.compile(
+    r'!\[[^\]]*\]\(\s*(?:'
+    r'<([^<>\n]+)>\s*(?:"[^"\n]*"|\'[^\'\n]*\'|\([^()\n]*\))?\s*'
+    r'|<?([^)\s>]+)>?(?:\s+[^)]*)?'
+    r')\)')
 
 # Document extensions a Markdown link may point at for a `references` edge, and
 # the extensions the Obsidian wikilink index covers.
@@ -98,6 +110,26 @@ def _fence_open(line: str) -> "tuple[str, int] | None":
     if run[0] == "`" and "`" in rest:
         return None
     return run[0], len(run)
+
+
+_MD_HTML_COMMENT_OPEN_RE = re.compile(r'^ {0,3}<!--')
+
+
+def _html_comment_opens(line: str) -> bool:
+    """True when ``line`` opens an HTML comment block that stays open past it.
+
+    CommonMark (HTML block, type 2): a line starting with ``<!--`` (up to three
+    spaces in) opens a block that runs to the first line containing ``-->``.
+    Nothing inside it is Markdown, so a ``## Heading`` there is not a heading
+    (#6162). A comment closed on its own opening line opens nothing.
+
+    The close is searched from the start of ``<!--``, not after it, as the
+    CommonMark reference parsers do: the degenerate ``<!-->`` and ``<!--->``
+    already contain ``-->`` and close at once instead of hiding every heading
+    below them.
+    """
+    m = _MD_HTML_COMMENT_OPEN_RE.match(line)
+    return m is not None and "-->" not in line[m.start():]
 
 
 def _fence_closes(line: str, fence: "tuple[str, int]") -> bool:
@@ -573,13 +605,14 @@ def extract_markdown(path: Path) -> dict:
 
     def add_edge(src: str, tgt: str, relation: str, line: int,
                  confidence: str = "EXTRACTED", weight: float = 1.0,
-                 target_file: "str | None" = None) -> None:
+                 target_file: "str | None" = None) -> dict:
         edge = {"source": src, "target": tgt, "relation": relation,
                 "confidence": confidence, "source_file": str_path,
                 "source_location": f"L{line}", "weight": weight}
         if target_file is not None:
             edge["target_file"] = target_file
         edges.append(edge)
+        return edge
 
     lines = source.splitlines()
     fm_lines, body_start = _split_frontmatter(lines)
@@ -619,11 +652,11 @@ def extract_markdown(path: Path) -> dict:
 
     # Dedup link edges by resolved target node so a hub doc that links to the
     # same sibling many times yields one edge, not N (keeps weights meaningful).
-    linked_targets: set[str] = set()
+    linked_targets: dict[str, dict] = {}
     seeded_citations: set[tuple[str, str]] = set()
 
     def add_link(raw: str, line: int, owner: str = file_nid,
-                 wikilink: bool = False) -> None:
+                 wikilink: bool = False, predicate: str | None = None) -> None:
         resolved = _resolve_markdown_link(raw, source_dir, wikilink=wikilink,
                                           exts=_MD_CITEABLE_EXTS)
         if resolved is None:
@@ -631,29 +664,7 @@ def extract_markdown(path: Path) -> dict:
         suffix = resolved.suffix.lower()
         if suffix in CODE_EXTENSIONS and suffix not in _MD_LINKABLE_EXTS:
             # Record source file link as citation; resolver mints edge if scanned (#4804).
-            try:
-                cited = os.path.relpath(
-                    str(resolved), str(source_dir)
-                ).replace("\\", "/")
-            except ValueError:  # different drives on Windows
-                cited = str(resolved).replace("\\", "/")
-            key = (owner, cited)
-            if key in seeded_citations:
-                return
-            seeded_citations.add(key)
-            raw_calls.append({
-                "caller_nid": file_nid,
-                "evidence_owner": owner,
-                "callee": "",
-                "is_member_call": False,
-                "language": "markdown",
-                "context": cited,
-                "source_file": str_path,
-                "source_location": f"L{line}",
-                "path": cited,
-                "file_link": True,
-                "wikilink": wikilink,
-            })
+            _record_file_citation(resolved, line, owner, wikilink=wikilink)
             return
         # Build the target ID with the SAME recipe as the target file's own
         # node (_make_id(str(path)) at extract time, canonicalized to
@@ -661,9 +672,18 @@ def extract_markdown(path: Path) -> dict:
         # resolved path means both endpoints get remapped identically, so the
         # edge merges into the existing doc node instead of spawning a ghost.
         tgt_nid = _make_id(str(resolved))
-        if tgt_nid == file_nid or tgt_nid in linked_targets:
+        if tgt_nid == file_nid:
             return
-        linked_targets.add(tgt_nid)
+        # Keep a single page reference, including when a plain link occurs
+        # before one or more author-declared predicates for the same target.
+        if tgt_nid not in linked_targets:
+            linked_targets[tgt_nid] = add_page_reference(resolved, tgt_nid, line)
+        if predicate:
+            linked_targets[tgt_nid].setdefault("declared_predicates", []).append(
+                {"predicate": predicate, "source_location": f"L{line}"}
+            )
+
+    def add_page_reference(resolved: Path, tgt_nid: str, line: int) -> dict:
         # Stamp the resolved target file (mirroring the JS/Python import
         # stamps, #1814/#2213) so the #2169 remap pass can canonicalize this
         # edge's target on an incremental run where the linked doc is not in
@@ -678,25 +698,78 @@ def extract_markdown(path: Path) -> dict:
                 target_file = str(resolved)
         except OSError:
             pass
-        add_edge(file_nid, tgt_nid, "references", line, target_file=target_file)
+        return add_edge(file_nid, tgt_nid, "references", line, target_file=target_file)
+
+    def _record_file_citation(resolved: Path, line: int, owner: str,
+                              wikilink: bool = False) -> None:
+        try:
+            cited = os.path.relpath(
+                str(resolved), str(source_dir)
+            ).replace("\\", "/")
+        except ValueError:  # different drives on Windows
+            cited = str(resolved).replace("\\", "/")
+        key = (owner, cited)
+        if key in seeded_citations:
+            return
+        seeded_citations.add(key)
+        raw_calls.append({
+            "caller_nid": file_nid,
+            "evidence_owner": owner,
+            "callee": "",
+            "is_member_call": False,
+            "language": "markdown",
+            "context": cited,
+            "source_file": str_path,
+            "source_location": f"L{line}",
+            "path": cited,
+            "file_link": True,
+            "wikilink": wikilink,
+        })
+
+    def add_image_link(raw: str, line: int, owner: str = file_nid) -> None:
+        """Record an inline image embed (``![alt](target)``) as a file citation.
+
+        An image's own node id is assigned by the semantic/vision extraction
+        pass from its content, not derived deterministically from its path the
+        way a document or heading node is (``_make_id(str(path))``), so unlike
+        ``add_link``'s document branch this never takes the direct-edge path.
+        The only safe link is the same deferred, source_file-matched citation
+        ``resolve_markdown_mentions`` already mints for a linked source file,
+        extended to also match an image-type node by source_file (#1057).
+        """
+        resolved = _resolve_markdown_link(raw, source_dir, exts=IMAGE_EXTENSIONS)
+        if resolved is None:
+            return
+        _record_file_citation(resolved, line, owner)
 
     # Track heading stack for nesting: [(level, nid), ...]
     heading_stack: list[tuple[int, str]] = []
     fence: "tuple[str, int] | None" = None  # (char, length) of the open fence
+    html_comment = False  # inside a multi-line `<!-- ... -->` block
 
     for line_num_0, line_text in enumerate(lines):
         line_num = line_num_0 + 1
 
-        # Skip over fenced code blocks so their contents are not parsed as
-        # headings, but do not emit nodes/edges for them (#1077).
-        if fence is not None:
-            if _fence_closes(line_text, fence):
-                fence = None
-            continue
-        opened = _fence_open(line_text)
-        if opened is not None:
-            fence = opened
-            continue
+        # An HTML comment block is not Markdown: no heading and no fence opens
+        # inside it, so a commented-out section neither becomes a node nor ends
+        # the section around it (#6162). Its lines are still scanned as prose.
+        comment_line = html_comment
+        if html_comment:
+            if "-->" in line_text:
+                html_comment = False
+        else:
+            # Skip over fenced code blocks so their contents are not parsed as
+            # headings, but do not emit nodes/edges for them (#1077).
+            if fence is not None:
+                if _fence_closes(line_text, fence):
+                    fence = None
+                continue
+            opened = _fence_open(line_text)
+            if opened is not None:
+                fence = opened
+                continue
+            if line_num_0 >= body_start and _html_comment_opens(line_text):
+                html_comment = comment_line = True
 
         # Inside the frontmatter block a leading `#` is a YAML comment, not an
         # H1. Links above are still scanned there on purpose: review workflows
@@ -712,6 +785,8 @@ def extract_markdown(path: Path) -> dict:
                     add_link(ref_defs[_label], line_num, owner=file_nid)
             for m in _MD_WIKILINK_RE.finditer(line_text):
                 add_link(m.group(1), line_num, owner=file_nid, wikilink=True)
+            for m in _MD_IMAGE_RE.finditer(line_text):
+                add_image_link(m.group(1) or m.group(2), line_num, owner=file_nid)
             ref_def = _MD_REF_DEF_RE.match(line_text)
             if ref_def:
                 _url = ref_def.group(2) or ref_def.group(3)
@@ -720,7 +795,7 @@ def extract_markdown(path: Path) -> dict:
             continue
 
         # Detect headings: # Heading, ## Heading, etc.
-        heading_match = _MD_ATX_HEADING_RE.match(line_text)
+        heading_match = None if comment_line else _MD_ATX_HEADING_RE.match(line_text)
         title = _MD_ATX_CLOSING_RE.sub("", heading_match.group(2).strip()) if heading_match else ""
         if heading_match and title:
             level = len(heading_match.group(1))
@@ -749,6 +824,8 @@ def extract_markdown(path: Path) -> dict:
                     add_link(ref_defs[_label], line_num, owner=h_nid)
             for m in _MD_WIKILINK_RE.finditer(title):
                 add_link(m.group(1), line_num, owner=h_nid, wikilink=True)
+            for m in _MD_IMAGE_RE.finditer(title):
+                add_image_link(m.group(1) or m.group(2), line_num, owner=h_nid)
             # A code span in the heading itself is that heading's mention.
             for m in _MD_CODE_SPAN_RE.finditer(title):
                 add_mention(h_nid, m.group(2), line_num)
@@ -765,7 +842,11 @@ def extract_markdown(path: Path) -> dict:
             if _label in ref_defs:
                 add_link(ref_defs[_label], line_num, owner=owner)
         for m in _MD_WIKILINK_RE.finditer(line_text):
-            add_link(m.group(1), line_num, owner=owner, wikilink=True)
+            declaration = _MD_PREDICATE_RE.fullmatch(line_text, 0, m.start())
+            add_link(m.group(1), line_num, owner=owner, wikilink=True,
+                     predicate=declaration.group(1) if declaration else None)
+        for m in _MD_IMAGE_RE.finditer(line_text):
+            add_image_link(m.group(1) or m.group(2), line_num, owner=owner)
         ref_def = _MD_REF_DEF_RE.match(line_text)
         if ref_def:
             # A definition is not a use. A document definition keeps its

@@ -1,9 +1,10 @@
 """Tests for graphify.wiki — Wikipedia-style article generation."""
+import os
 import re
 import pytest
 from pathlib import Path
 import networkx as nx
-from graphify.wiki import to_wiki, _index_md, _community_article, _god_node_article
+from graphify.wiki import to_wiki, _index_md, _community_article, _god_node_article, _display_label
 
 _MD_LINK = re.compile(r"\[([^\]]+)\]\(([^)]+)\)")
 
@@ -57,6 +58,37 @@ def test_to_wiki_returns_article_count(tmp_path):
     assert n == 3
 
 
+def test_to_wiki_tolerates_none_and_non_string_labels(tmp_path):
+    # #5462: a JSON-null community or god-node label, or a numeric label from
+    # an LLM extraction, must not abort the whole wiki export.
+    G = nx.Graph()
+    G.add_node("n1", label=None)
+    G.add_node("n2", label=123)
+    G.add_node("n3", label="render")
+    G.add_edge("n1", "n2", relation="calls", confidence="EXTRACTED")
+    communities = {0: ["n1", "n2"], 1: ["n3"]}
+    labels = {0: None, 1: 7}
+    gods = [{"id": "n1", "label": None, "degree": 1}]
+
+    n = to_wiki(G, communities, tmp_path, community_labels=labels, god_nodes_data=gods)
+    assert n == 3
+    assert (tmp_path / "index.md").exists()
+    # A null community label falls back to "Community <cid>" (not the generic
+    # "unnamed"); the numeric label still produces a resolvable filename.
+    assert (tmp_path / "Community_0.md").exists()
+    assert (tmp_path / "7.md").exists()
+    assert "[Community 0](Community_0.md)" in (tmp_path / "index.md").read_text()
+    # Community body uses the community fallback in its heading; a null NODE
+    # label inside key concepts still renders as "unnamed" (not "None").
+    community_text = (tmp_path / "Community_0.md").read_text(encoding="utf-8")
+    assert community_text.startswith("# Community 0\n")
+    assert "- **unnamed**" in community_text
+    # A god-node with a null label still falls back to "unnamed" (god nodes are
+    # not communities); it now claims the "unnamed" slug outright.
+    god_text = (tmp_path / "unnamed.md").read_text(encoding="utf-8")
+    assert god_text.startswith("# unnamed\n")
+
+
 def test_to_wiki_community_articles_created(tmp_path):
     G = _make_graph()
     to_wiki(G, COMMUNITIES, tmp_path, community_labels=LABELS)
@@ -68,6 +100,49 @@ def test_to_wiki_god_node_article_created(tmp_path):
     G = _make_graph()
     to_wiki(G, COMMUNITIES, tmp_path, community_labels=LABELS, god_nodes_data=GOD_NODES)
     assert (tmp_path / "parse.md").exists()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="NAME_MAX budget is the POSIX branch")
+def test_to_wiki_respects_target_filesystem_name_max(tmp_path, monkeypatch):
+    """#2109: article filenames honor a lower runtime NAME_MAX such as eCryptfs."""
+    monkeypatch.setattr(os, "pathconf", lambda _path, _name: 143)
+    gods = [{"id": "n1", "label": "g" * 170, "degree": 2}]
+
+    to_wiki(
+        _make_graph(),
+        COMMUNITIES,
+        tmp_path,
+        community_labels={0: "c" * 170, 1: "Rendering Layer"},
+        god_nodes_data=gods,
+    )
+
+    article_names = [p.name for p in tmp_path.glob("*.md")]
+    assert article_names
+    assert max(len(name.encode("utf-8")) for name in article_names) <= 143
+    for article in tmp_path.glob("*.md"):
+        for _, target in _inline_links(article.read_text()):
+            assert (tmp_path / target).exists(), (article.name, target)
+
+
+def test_to_wiki_multibyte_labels_fit_target_filesystem_name_max(tmp_path, monkeypatch):
+    """The NAME_MAX budget is in bytes, so multibyte labels must be capped in bytes."""
+    monkeypatch.setattr(os, "pathconf", lambda _path, _name: 143)
+    gods = [{"id": "n1", "label": "神" * 100, "degree": 2}]
+
+    to_wiki(
+        _make_graph(),
+        COMMUNITIES,
+        tmp_path,
+        community_labels={0: "文" * 100, 1: "Rendering Layer"},
+        god_nodes_data=gods,
+    )
+
+    article_names = [p.name for p in tmp_path.glob("*.md")]
+    assert article_names
+    assert max(len(name.encode("utf-8")) for name in article_names) <= 143
+    for article in tmp_path.glob("*.md"):
+        for _, target in _inline_links(article.read_text()):
+            assert (tmp_path / target).exists(), (article.name, target)
 
 
 def test_index_links_all_communities(tmp_path):
@@ -156,6 +231,25 @@ def test_god_node_article_links_community(tmp_path):
     to_wiki(G, COMMUNITIES, tmp_path, community_labels=LABELS, god_nodes_data=GOD_NODES)
     article = (tmp_path / "parse.md").read_text()
     assert "[Parsing Layer](Parsing_Layer.md)" in article
+
+
+def test_god_node_article_links_zero_label_community(tmp_path):
+    G = _make_graph()
+    to_wiki(G, COMMUNITIES, tmp_path, community_labels={0: 0, 1: "Rendering Layer"}, god_nodes_data=GOD_NODES)
+    article = (tmp_path / "parse.md").read_text()
+    assert "**Community:** [0](0.md)" in article
+
+
+def test_god_node_article_links_null_label_community(tmp_path):
+    G = _make_graph()
+    to_wiki(G, COMMUNITIES, tmp_path, community_labels={0: None, 1: "Rendering Layer"}, god_nodes_data=GOD_NODES)
+    article = (tmp_path / "parse.md").read_text()
+    # A null community label falls back to "Community <cid>", not "unnamed".
+    assert "**Community:** [Community 0](Community_0.md)" in article
+
+
+def test_display_label_treats_empty_string_as_unnamed():
+    assert _display_label("") == "unnamed"
 
 
 def test_to_wiki_skips_missing_god_node_ids(tmp_path):
@@ -564,6 +658,49 @@ def test_wiki_links_use_collision_suffixed_slug(tmp_path):
 # to link each row to the file that row's article was actually written to.
 
 
+def test_relationships_keep_same_labelled_communities_separate(tmp_path):
+    graph = nx.MultiDiGraph()
+    graph.add_edge("entry", "first")
+    graph.add_edge("entry", "second")
+    graph.add_edge("second", "entry")
+
+    to_wiki(
+        graph, {0: ["entry"], 1: ["first"], 2: ["second"]}, tmp_path,
+        community_labels={0: "Entry", 1: "Workers", 2: "Workers"},
+    )
+
+    article = (tmp_path / "Entry.md").read_text(encoding="utf-8")
+    assert "[Workers](Workers.md) (1 shared connections)" in article
+    assert "[Workers](Workers_2.md) (2 shared connections)" in article
+
+
+def test_god_node_links_use_node_and_community_ids(tmp_path):
+    graph = nx.DiGraph()
+    graph.add_nodes_from([
+        ("entry", {"label": "Entry"}),
+        ("first", {"label": "Worker"}),
+        ("second", {"label": "Worker"}),
+        ("unlisted", {"label": "Worker"}),
+    ])
+    graph.add_edge("entry", "second", relation="calls")
+    graph.add_edge("entry", "unlisted", relation="references")
+
+    to_wiki(
+        graph, {1: ["first"], 2: ["entry", "second", "unlisted"]}, tmp_path,
+        community_labels={1: "Workers", 2: "Workers"},
+        god_nodes_data=[
+            {"id": "first", "label": "Worker", "degree": 0},
+            {"id": "second", "label": "Worker", "degree": 1},
+            {"id": "entry", "label": "Entry", "degree": 2},
+        ],
+    )
+
+    article = (tmp_path / "Entry.md").read_text(encoding="utf-8")
+    assert "**Community:** [Workers](Workers_2.md)" in article
+    assert "### calls\n- [Worker](Worker_2.md)" in article
+    assert "### references\n- Worker\n" in article
+
+
 def test_index_links_same_labelled_communities_to_own_articles(tmp_path):
     """Two communities may carry the same label. Each is written to its own file
     (`Core.md`, `Core_2.md`), so the index rows must target one each. Resolving
@@ -630,3 +767,54 @@ def test_index_links_every_article_written(tmp_path):
     assert len(articles) == n == 4, sorted(articles)
     linked = {t for _, t in _inline_links((tmp_path / "index.md").read_text())}
     assert articles <= linked, sorted(articles - linked)  # no orphaned article
+
+
+def test_directed_wiki_preserves_incoming_and_parallel_evidence(tmp_path):
+    graph = nx.MultiDiGraph()
+    for node in ("hub", "caller", "peer"):
+        graph.add_node(node, label=node, file_type="code", source_file=f"{node}.py")
+    graph.add_edge("caller", "hub", relation="calls", confidence="AMBIGUOUS")
+    graph.add_edge("caller", "hub", relation="references", confidence="INFERRED")
+    graph.add_edge("hub", "caller", relation="references", confidence="EXTRACTED")
+    graph.add_edge("peer", "hub", relation="calls", confidence="EXTRACTED")
+
+    to_wiki(graph, {0: ["hub", "peer"], 1: ["caller"]}, tmp_path,
+            community_labels={0: "Hub Group", 1: "Callers"},
+            god_nodes_data=[{"id": "hub", "label": "hub", "degree": 4}])
+
+    hub = (tmp_path / "hub.md").read_text(encoding="utf-8")
+    assert "4 connections" in hub
+    assert "- caller `AMBIGUOUS`" in hub
+    assert "- caller `INFERRED`" in hub
+    assert "- caller `EXTRACTED`" in hub
+    community = (tmp_path / "Hub_Group.md").read_text(encoding="utf-8")
+    assert "3 shared connections" in community
+    assert "- AMBIGUOUS: 1 (25%)" in community
+    assert "- INFERRED: 1 (25%)" in community
+    assert "- EXTRACTED: 2 (50%)" in community
+
+
+def test_god_node_article_marks_incoming_edges_on_directed_graph():
+    """On a directed graph, an incident edge where the god node is the target is
+    marked `(incoming)` so a relation like `calls` is not read backwards (#5369)."""
+    G = nx.DiGraph()
+    for n, lbl in [("hub", "hub()"), ("callee", "callee()"), ("caller", "caller()")]:
+        G.add_node(n, label=lbl, source_file=f"{n}.py")
+    G.add_edge("hub", "callee", relation="calls", confidence="EXTRACTED")  # outgoing
+    G.add_edge("caller", "hub", relation="calls", confidence="EXTRACTED")  # incoming
+    article = _god_node_article(G, "hub", {})
+    callee_line = next(line for line in article.splitlines() if "callee()" in line)
+    caller_line = next(line for line in article.splitlines() if "caller()" in line)
+    assert "(incoming)" not in callee_line  # outgoing stays unmarked
+    assert "(incoming)" in caller_line      # incoming is marked
+
+
+def test_god_node_article_no_direction_marker_on_undirected_graph():
+    """Undirected exports have no edge direction, so no marker is added."""
+    G = nx.Graph()
+    for n, lbl in [("hub", "hub()"), ("a", "a()"), ("b", "b()")]:
+        G.add_node(n, label=lbl, source_file=f"{n}.py")
+    G.add_edge("hub", "a", relation="calls")
+    G.add_edge("b", "hub", relation="calls")
+    article = _god_node_article(G, "hub", {})
+    assert "(incoming)" not in article

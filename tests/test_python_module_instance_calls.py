@@ -82,3 +82,32 @@ def test_same_file_lowercase_class(tmp_path):
 ])
 def test_uncertain_module_bindings_are_unresolved(tmp_path, source):
     assert not _extract(tmp_path, source)
+
+
+# The scan that rejects these visits every named node in the file and matches
+# identifiers as raw bytes, so each name is pinned here together with a
+# lookalike that must still resolve -- including `execute` and `globalise`,
+# which share a byte length with `setattr`/`delattr` and `globals`.
+@pytest.mark.parametrize("mutator", [
+    "exec('g = 1')", "eval('g')", "globals()", "locals()", "vars()",
+    "setattr(mod, 'g', 1)", "delattr(mod, 'g')",
+    "alias = exec", "alias = delattr",
+])
+def test_namespace_mutator_reference_is_unresolved(tmp_path, mutator):
+    assert not _extract(
+        tmp_path,
+        f"from .service import Svc\ng = Svc()\n{mutator}\n"
+        "def run(): return g.create()\n",
+    )
+
+
+@pytest.mark.parametrize("lookalike", [
+    "execute()", "evaluate()", "local()", "var()", "globalise()",
+    "setattribute()", "alias = execute",
+])
+def test_name_that_merely_looks_like_a_mutator_still_resolves(tmp_path, lookalike):
+    assert len(_extract(
+        tmp_path,
+        f"from .service import Svc\ng = Svc()\n{lookalike}\n"
+        "def run(): return g.create()\n",
+    )) == 1

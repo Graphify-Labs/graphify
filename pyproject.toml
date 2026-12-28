@@ -4,13 +4,13 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "graphifyy"
-version = "0.9.111"
+version = "0.9.137"
 description = "AI coding assistant skill (Claude Code, CodeBuddy, Codex, OpenCode, Kilo Code, Cursor, Gemini CLI, Aider, OpenClaw, Factory Droid, Trae, Hermes, Kiro, Pi, Devin CLI, Google Antigravity) - turn any folder of code, docs, papers, images, or videos into a queryable knowledge graph"
 readme = "README.md"
 license = "Apache-2.0"
 license-files = ["LICENSE", "LICENSE-MIT", "NOTICE"]
 keywords = ["claude", "claude-code", "codex", "opencode", "kilo", "cursor", "gemini", "aider", "kiro", "pi", "devin", "knowledge-graph", "rag", "graphrag", "obsidian", "community-detection", "tree-sitter", "leiden", "llm"]
-requires-python = ">=3.11,<3.15"
+requires-python = ">=3.11.5,<3.15"
 dependencies = [
     "networkx>=3.4",
     "numpy>=1.21",
@@ -74,7 +74,7 @@ Issues = "https://github.com/Graphify-Labs/graphify/issues"
 mcp = ["mcp>=1,<3", "starlette>=1.3.1,<2", "anyio>=4.14.2"]
 neo4j = ["neo4j"]
 falkordb = ["falkordb"]
-pdf = ["pypdf>=6.21.4", "markdownify"]
+pdf = ["pypdf>=7.2.0", "markdownify"]
 watch = ["watchdog"]
 svg = ["matplotlib", "pillow>=13.0.0", "numpy>=2.0; python_version >= '3.13'"]
 leiden = [
@@ -124,6 +124,13 @@ pascal = ["tree-sitter-pascal"]
 # extract_dm() stops finding type definitions (a fresh `uvx --from graphifyy[dm]`
 # would otherwise pull it and silently break DM extraction). uv.lock pins 0.25.1.
 dm = ["tree-sitter-dm>=0.25,<0.26"]
+# extract_blood() uses tree-sitter-blood (Graphify Labs' fork of Anomaly's Blood
+# grammar) for AST-quality extraction -- correct method vs free-function split in
+# impl/service bodies, calls inside string interpolation, enum variants the regex
+# brace matcher missed -- and falls back to a regex extractor when it is absent,
+# so this stays optional. It ships prebuilt abi3 wheels for Linux/Windows and an
+# sdist (a ~2s C build) for macOS, so no toolchain is needed on the wheel paths.
+blood = ["tree-sitter-blood>=0.1.1,<0.2"]
 terraform = ["tree-sitter-hcl"]
 # tree-sitter-ocaml ships prebuilt abi3 wheels for every platform, so no C
 # toolchain is needed; kept optional because OCaml is a niche corpus language.
@@ -142,7 +149,7 @@ vbnet = ["tree-sitter-vb-dotnet==0.3.0"]
 r = ["tree-sitter-language-pack==0.11.0"]
 erlang = ["tree-sitter-language-pack==0.11.0"]
 solidity = ["tree-sitter-solidity==1.2.13"]
-all = ["mcp>=1,<3", "starlette>=1.3.1,<2", "anyio>=4.14.2", "neo4j", "falkordb", "pypdf>=6.21.4", "markdownify", "watchdog", "graspologic; python_version < '3.13'", "graspologic-native>=1.3.1,<2; python_version >= '3.13'", "python-docx", "openpyxl", "psycopg[binary]", "faster-whisper; python_version >= '3.11'", "av>=11,<19; python_version >= '3.11'", "yt-dlp>=2026.7.4", "matplotlib", "pillow>=13.0.0", "numpy>=2.0; python_version >= '3.13'", "openai", "tiktoken", "boto3", "anthropic", "tree-sitter-sql", "jieba; python_version < '3.12'", "jieba-py>=0.46.12,<1; python_version >= '3.12'", "tree-sitter-dm>=0.25,<0.26", "tree-sitter-hcl", "tree-sitter-pascal", "tree-sitter-ocaml", "tree-sitter-commonlisp", "robotframework>=4.0", "tree-sitter-vb-dotnet==0.3.0", "tree-sitter-language-pack==0.11.0", "tree-sitter-solidity==1.2.13"]
+all = ["mcp>=1,<3", "starlette>=1.3.1,<2", "anyio>=4.14.2", "neo4j", "falkordb", "pypdf>=7.2.0", "markdownify", "watchdog", "graspologic; python_version < '3.13'", "graspologic-native>=1.3.1,<2; python_version >= '3.13'", "python-docx", "openpyxl", "psycopg[binary]", "faster-whisper; python_version >= '3.11'", "av>=11,<19; python_version >= '3.11'", "yt-dlp>=2026.7.4", "matplotlib", "pillow>=13.0.0", "numpy>=2.0; python_version >= '3.13'", "openai", "tiktoken", "boto3", "anthropic", "tree-sitter-sql", "tree-sitter-blood>=0.1.1,<0.2", "jieba; python_version < '3.12'", "jieba-py>=0.46.12,<1; python_version >= '3.12'", "tree-sitter-dm>=0.25,<0.26", "tree-sitter-hcl", "tree-sitter-pascal", "tree-sitter-ocaml", "tree-sitter-commonlisp", "robotframework>=4.0", "tree-sitter-vb-dotnet==0.3.0", "tree-sitter-language-pack==0.11.0", "tree-sitter-solidity==1.2.13"]
 
 [project.scripts]
 graphify = "graphify.__main__:main"
@@ -160,6 +167,7 @@ dev = [
     "pyright>=1.1.409",
     "pytest>=9.0.3",
     "pytest-cov>=7.1.0",
+    "pytest-xdist>=3.6.0",
     "ruff>=0.15.13",
     "setuptools>=83.0.0",
     "wheel>=0.47.0",
@@ -173,6 +181,10 @@ dev = [
 # Install via: uv tool install graphifyy
 # Run without installing: uvx graphifyy install
 package = true
+# filelock is a transitive dependency (virtualenv/distlib, fsspec, ...). Floor it
+# at the fix for the CVE-2026-1443xx batch (25 low-severity Dependabot alerts),
+# so a future `uv lock` can't resolve it back below 4.3.0.
+constraint-dependencies = ["filelock>=4.3.0"]
 
 [tool.setuptools]
 packages = ["graphify", "graphify.extractors", "graphify.exporters"]
@@ -189,6 +201,13 @@ graphify = ["skill.md", "skill-codex.md", "skill-opencode.md", "skill-kilo.md", 
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+# `serial` marks tests that must not run under xdist parallelism: they assert
+# wall-clock timing (serve/reload latency) or drive their own process pools, so
+# concurrent CPU load from sibling workers makes them flaky. The fast path runs
+# `-n auto -m "not serial"`; a quick second pass runs `-m serial` serially.
+markers = [
+    "serial: run outside xdist parallelism (timing- or concurrency-sensitive)",
+]
 norecursedirs = [
     "graphify-benchmark", "graphify_eval", "graphify_test",
     "worked", "llm-stack-corpus", "llm-stack-demo", "product-site",

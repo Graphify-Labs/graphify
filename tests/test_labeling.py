@@ -1060,3 +1060,23 @@ def test_label_cli_drops_sentinel_and_bare_key_echoes(tmp_path, monkeypatch):
     assert labels["0"] == "Order Management"            # real name survives
     assert labels["5"] == "PaymentService"              # sentinel echo dropped -> hub label
     assert labels["7"] == "ShippingService"             # bare-key echo dropped -> hub label
+
+
+def test_label_still_applies_index_matches_scan():
+    """The precomputed membership index gives the same verdict as the scan."""
+    import random
+
+    from graphify.cluster import label_still_applies, members_by_community
+
+    rng = random.Random(7)
+    for _ in range(200):
+        nodes = [f"n{i}" for i in range(rng.randint(1, 40))]
+        previous = {n: rng.randint(0, 5) for n in nodes if rng.random() < 0.9}
+        index = members_by_community(previous)
+        for cid in range(-1, 7):
+            current = [n for n in nodes if rng.random() < 0.4]
+            saved_sig = rng.choice([None, "a", "b"])
+            current_sig = rng.choice([None, "a", "b"])
+            assert label_still_applies(
+                cid, current, previous, saved_sig, current_sig, index
+            ) == label_still_applies(cid, current, previous, saved_sig, current_sig)

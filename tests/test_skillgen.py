@@ -266,8 +266,8 @@ def test_audit_coverage_passes_for_codex_and_windows():
 
 UNIFIED_DESCRIPTION = (
     "Use for any question about a codebase, its architecture, file relationships, "
-    "or project content — especially when graphify-out/ exists, where the question "
-    "should be treated as a graphify query first. Turns any input (code, docs, "
+    "or project content — especially when graphify-out/ exists, where the existing "
+    "graph should answer the question before any raw file search. Turns any input (code, docs, "
     "papers, images, videos) into a persistent knowledge graph with god nodes, "
     "community detection, and query/path/explain tools."
 )
@@ -290,6 +290,30 @@ def test_descriptions_are_unified():
         assert "Provides persistent graph with god nodes" not in body, f"[{key}] kept old wording"
         assert "treat the question as a /graphify query." not in body, f"[{key}] kept old wording"
         assert "clustered communities" not in body, f"[{key}] kept old wording"
+
+
+def test_windows_launcher_recovers_registered_python(tmp_path):
+    import os
+    import shutil
+    import subprocess
+
+    shell = shutil.which("pwsh") or shutil.which("powershell")
+    if not shell:
+        pytest.skip("PowerShell unavailable")
+    core, _ = _platform_artifacts("windows")
+    probe = core.split("function Find-GraphifyPython", 1)[1].split("\n}", 1)[0]
+    script = "function Find-GraphifyPython" + probe + "\n}\nFind-GraphifyPython"
+    if os.name == "nt":
+        (tmp_path / "py.cmd").write_text('@echo off\necho  -V:3.13 * "%TEST_PYTHON%"\n')
+    else:
+        launcher = tmp_path / "py"
+        launcher.write_text('#!/bin/sh\nprintf \' -V:3.13 * "%s"\\n\' "$TEST_PYTHON"\n')
+        launcher.chmod(0o755)
+    env = dict(os.environ, PATH=str(tmp_path), LOCALAPPDATA=str(tmp_path),
+               TEST_PYTHON=sys.executable, PYTHONPATH=str(REPO_ROOT))
+    result = subprocess.run([shell, "-NoProfile", "-Command", script], cwd=tmp_path,
+                            env=env, capture_output=True, text=True, check=True)
+    assert Path(result.stdout.strip()) == Path(sys.executable)
 
 
 def test_windows_frontmatter_name_and_shell_and_extra():

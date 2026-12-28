@@ -123,7 +123,7 @@ _SEARCH_DENY = json.dumps({
 }, ensure_ascii=False, separators=(",", ":")) + "\n"
 _HOOK_SOURCE_EXTS = (
     '.py', '.js', '.cjs', '.ts', '.tsx', '.jsx', '.astro', '.vue', '.svelte', '.ejs', '.go',
-    '.rs', '.java', '.rb', '.c', '.h', '.cpp', '.hpp', '.cc', '.cs', '.kt',
+    '.rs', '.java', '.rb', '.c', '.h', '.cpp', '.hpp', '.cc', '.ino', '.cs', '.kt',
     '.swift', '.php', '.scala', '.lua', '.ps1', '.psm1', '.psd1',  # #4271: PowerShell sources are graphable too
     '.sh', '.md', '.rst', '.txt', '.mdx',
 )
@@ -141,6 +141,17 @@ _DEFAULT_NUDGE_GRAPH = "graphify-out/graph.json"
 # refusal from an answer: 0 answered, 3 ambiguous name, 4 no matching node.
 EXIT_AMBIGUOUS = 3
 EXIT_NOT_FOUND = 4
+
+# Data files that no JS/TS import resolves to and that carry no resolver
+# edges, so their AST failure cannot leave a JS/TS refresh incomplete (#6256).
+_JS_REFRESH_INERT_SUFFIXES = frozenset({".json", ".yaml", ".yml", ".toml"})
+
+# Terse `file:line` lookup subcommands handled by graphify/terse.py (dispatched
+# at the end of dispatch_command). Kept as a module constant so the dispatcher
+# and any future caller agree on the set.
+_TERSE_COMMANDS = frozenset(
+    {"def", "callers", "callees", "chain", "importers", "tests", "outline"}
+)
 
 
 def _nudge_for_out(nudge: str) -> str:
@@ -234,6 +245,280 @@ def _print_cloud_cta(out_dir: "Path", node_count: int = 0) -> None:
 
 def _default_graph_path() -> str:
     return str(Path(_GRAPHIFY_OUT) / "graph.json")
+
+
+def _history_paths(scan_root: "str | Path") -> "tuple[Path, Path]":
+    """``(graph.json, history.json)`` for a scanned root, honouring GRAPHIFY_OUT."""
+    out = Path(_GRAPHIFY_OUT)
+    out_dir = out if out.is_absolute() else Path(scan_root) / out
+    return out_dir / "graph.json", out_dir / "history.json"
+
+
+def _ingest_history_sidecar(scan_root: "str | Path") -> None:
+    """Fold the freshly built graph.json into the bitemporal history sidecar.
+
+    Valid time is the repo's HEAD commit time when available (the snapshot the
+    facts were extracted from), else the transaction time. Non-fatal: a history
+    failure must never fail the build itself.
+    """
+    from graphify import bitemporal as _bt
+    graph_json, history_json = _history_paths(scan_root)
+    if not graph_json.exists():
+        return
+    try:
+        graph = json.loads(graph_json.read_text(encoding="utf-8"))
+        history = _bt.load_history(history_json)
+        tx_time = _bt.now_iso()
+        valid_time = _bt.git_commit_time(scan_root) or tx_time
+        commit = _bt.git_head_sha(scan_root)
+        report = _bt.ingest(history, graph, valid_time=valid_time, tx_time=tx_time,
+                            commit=commit)
+        _bt.save_history(history_json, history)
+    except Exception as exc:  # pragma: no cover - defensive
+        print(f"[graphify history] skipped: {exc}", file=sys.stderr)
+        return
+    d = report.as_dict()
+    print(
+        f"History updated ({history_json}): "
+        f"+{d['added']} new, {d['reappeared']} reappeared, {d['revised']} revised, {d['superseded']} corrected, "
+        f"{d['tombstoned']} tombstoned, {d['unchanged']} unchanged "
+        f"(valid_time={valid_time})"
+    )
+
+
+_HISTORY_USAGE = (
+    "Usage:\n"
+    "  graphify history stats [--history PATH]\n"
+    "  graphify history timeline <node-or-edge-selector> [--history PATH]\n"
+    "  graphify history as-of <ISO> [--tx ISO] [--out PATH] [--store DB] [--history PATH]\n"
+    "  graphify history at-commit <sha> [--out PATH] [--store DB] [--history PATH]\n"
+    "  graphify history cite <selector> [--at-commit SHA | --as-of ISO [--tx ISO]]\n"
+    "                          [--repo PATH] [--context N] [--history PATH]\n"
+    "  graphify history neighbors <node-id> [--at-commit SHA | --as-of ISO [--tx ISO]]\n"
+    "                          [--store DB] [--history PATH]\n"
+    "  graphify history export-sqlite <db-path> [--history PATH]\n"
+    "  graphify history ingest <graph.json> [--valid ISO] [--tx ISO] [--commit SHA]\n"
+    "                          [--policy tx-latest|confidence|valid-latest]\n"
+    "                          [--partial] [--history PATH]"
+)
+
+
+def _cmd_history(argv: "list[str]") -> None:
+    """The `graphify history` subcommands: stats, timeline, as-of, ingest."""
+    from graphify import bitemporal as _bt
+    if not argv:
+        print(_HISTORY_USAGE, file=sys.stderr)
+        sys.exit(2)
+    sub, rest = argv[0], argv[1:]
+
+    def pop_opt(name: str, default=None):
+        if name in rest:
+            i = rest.index(name)
+            if i + 1 >= len(rest):
+                print(f"error: {name} requires a value", file=sys.stderr)
+                sys.exit(2)
+            val = rest[i + 1]
+            del rest[i:i + 2]
+            return val
+        return default
+
+    history_path = Path(pop_opt("--history") or (Path(_GRAPHIFY_OUT) / "history.json"))
+
+    if sub == "stats":
+        history = _bt.load_history(history_path)
+        s = _bt.stats(history)
+        print(f"history: {history_path}  (schema {s['schema']})")
+        print(f"  nodes: {s['node_entities']} entities, {s['node_versions']} versions, "
+              f"{s['node_live']} live, {s['node_tombstoned']} tombstoned")
+        print(f"  edges: {s['edge_entities']} entities, {s['edge_versions']} versions, "
+              f"{s['edge_live']} live, {s['edge_tombstoned']} tombstoned")
+        print(f"  commits recorded: {s['commits']}")
+        return
+
+    if sub == "timeline":
+        if not rest:
+            print("Usage: graphify history timeline <selector> [--history PATH]", file=sys.stderr)
+            sys.exit(2)
+        selector = rest[0]
+        history = _bt.load_history(history_path)
+        rows = _bt.timeline(history, selector)
+        if not rows:
+            print(f"no history for '{selector}'")
+            return
+        for r in rows:
+            closed_v = r["valid_to"] or "open"
+            closed_t = r["tx_to"] or "current"
+            tag = r["relation"] or r["confidence"] or r["kind"]
+            print(f"[{r['kind']}] {r['entity']} ({tag})")
+            print(f"    valid: {r['valid_from']} -> {closed_v}")
+            print(f"    tx:    {r['tx_from']} -> {closed_t}")
+        return
+
+    if sub == "neighbors":
+        if not rest:
+            print("Usage: graphify history neighbors <node-id> [--at-commit SHA | --as-of ISO [--tx ISO]] "
+                  "[--store DB] [--history PATH]", file=sys.stderr)
+            sys.exit(2)
+        sha = pop_opt("--at-commit")
+        valid_at = pop_opt("--as-of")
+        tx_at = pop_opt("--tx")
+        store = pop_opt("--store")
+        node_id = rest[0]
+        try:
+            if store:
+                sub_g = _bt.neighbors_sqlite(store, node_id, sha=sha,
+                                             valid_at=valid_at, tx_at=tx_at)
+            else:
+                history = _bt.load_history(history_path)
+                sub_g = _bt.neighbors(history, node_id, sha=sha,
+                                      valid_at=valid_at, tx_at=tx_at)
+        except (KeyError, ValueError) as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            sys.exit(4)
+        if sub_g["node"] is None and not sub_g["edges"]:
+            print(f"no neighbourhood for '{node_id}' in this view")
+            return
+        lbl = (sub_g["node"] or {}).get("label", node_id)
+        print(f"{lbl}  ({len(sub_g['edges'])} edges, {len(sub_g['neighbors'])} neighbours)")
+        for e in sub_g["edges"]:
+            s, t, rel = e.get("source"), e.get("target"), e.get("relation", "")
+            print(f"  [{rel}] {s} -> {t}")
+        return
+
+    if sub == "export-sqlite":
+        if not rest:
+            print("Usage: graphify history export-sqlite <db-path> [--history PATH]", file=sys.stderr)
+            sys.exit(2)
+        db_path = rest[0]
+        history = _bt.load_history(history_path)
+        summary = _bt.export_sqlite(history, db_path)
+        print(f"wrote {summary['versions']} versions, {summary['commits']} commits "
+              f"to {db_path}")
+        return
+
+    if sub == "as-of":
+        if not rest:
+            print("Usage: graphify history as-of <ISO-time> [--tx ISO] [--out PATH] [--store DB]", file=sys.stderr)
+            sys.exit(2)
+        out_path = pop_opt("--out")
+        tx_at = pop_opt("--tx")
+        store = pop_opt("--store")
+        valid_at = rest[0] if rest else None
+        if store:
+            graph = _bt.as_of_sqlite(store, valid_at=valid_at, tx_at=tx_at)
+        else:
+            history = _bt.load_history(history_path)
+            graph = _bt.as_of(history, valid_at=valid_at, tx_at=tx_at)
+        if out_path:
+            from graphify.paths import write_json_atomic
+            write_json_atomic(Path(out_path), graph, compact=True)
+            print(f"wrote {len(graph['nodes'])} nodes, {len(graph['links'])} edges to {out_path} "
+                  f"(valid_at={valid_at}, tx_at={tx_at or 'now'})")
+        else:
+            print(json.dumps(graph))
+        return
+
+    if sub == "at-commit":
+        if not rest:
+            print("Usage: graphify history at-commit <sha> [--out PATH] [--store DB]", file=sys.stderr)
+            sys.exit(2)
+        out_path = pop_opt("--out")
+        store = pop_opt("--store")
+        sha = rest[0]
+        try:
+            if store:
+                graph = _bt.at_commit_sqlite(store, sha)
+            else:
+                history = _bt.load_history(history_path)
+                graph = _bt.at_commit(history, sha)
+        except (KeyError, ValueError) as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            sys.exit(4)
+        if out_path:
+            from graphify.paths import write_json_atomic
+            write_json_atomic(Path(out_path), graph, compact=True)
+            print(f"wrote {len(graph['nodes'])} nodes, {len(graph['links'])} edges to {out_path} "
+                  f"(at commit {sha})")
+        else:
+            print(json.dumps(graph))
+        return
+
+    if sub == "cite":
+        if not rest:
+            print("Usage: graphify history cite <selector> [--at-commit SHA | --as-of ISO [--tx ISO]] "
+                  "[--repo PATH] [--context N] [--history PATH]", file=sys.stderr)
+            sys.exit(2)
+        sha = pop_opt("--at-commit")
+        valid_at = pop_opt("--as-of")
+        tx_at = pop_opt("--tx")
+        repo_root = pop_opt("--repo") or "."
+        try:
+            context = int(pop_opt("--context", "0"))
+        except ValueError:
+            print("error: --context must be an integer", file=sys.stderr)
+            sys.exit(2)
+        selector = rest[0]
+        history = _bt.load_history(history_path)
+        try:
+            rows = _bt.cite(history, selector, repo_root=repo_root, sha=sha,
+                            valid_at=valid_at, tx_at=tx_at, context=context)
+        except (KeyError, ValueError) as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            sys.exit(4)
+        if not rows:
+            print(f"no history for '{selector}'")
+            return
+        for r in rows:
+            where = f" @ {r['source']}" if r.get("source") else ""
+            loc = f"{r['file']}:{r['line']}" if r.get("file") and r.get("line") else "(no location)"
+            print(f"[{r['kind']}] {r['entity']}  {loc}{where}")
+            if r.get("text"):
+                for ln in r["text"]:
+                    print(f"  {ln['n']:>5}  {ln['line']}")
+            else:
+                print(f"  -- {r.get('reason', 'unavailable')}")
+        return
+
+    if sub == "ingest":
+        if not rest:
+            print("Usage: graphify history ingest <graph.json> [...]", file=sys.stderr)
+            sys.exit(2)
+        policy = pop_opt("--policy", _bt.ConflictPolicy.TX_LATEST)
+        if policy not in _bt.ConflictPolicy.ALL:
+            print(f"error: --policy must be one of {', '.join(_bt.ConflictPolicy.ALL)}",
+                  file=sys.stderr)
+            sys.exit(2)
+        valid_time = pop_opt("--valid")
+        tx_time = pop_opt("--tx")
+        commit = pop_opt("--commit")
+        partial = "--partial" in rest
+        if partial:
+            rest.remove("--partial")
+        graph_json = Path(rest[0])
+        if not graph_json.exists():
+            print(f"error: not found: {graph_json}", file=sys.stderr)
+            sys.exit(1)
+        graph = json.loads(graph_json.read_text(encoding="utf-8"))
+        history = _bt.load_history(history_path)
+        tx_time = tx_time or _bt.now_iso()
+        valid_time = valid_time or _bt.git_commit_time(graph_json.parent) or tx_time
+        if commit is None:
+            commit = _bt.git_head_sha(graph_json.parent)
+        report = _bt.ingest(history, graph, valid_time=valid_time, tx_time=tx_time,
+                            policy=policy, scope_full=not partial, commit=commit)
+        _bt.save_history(history_path, history)
+        d = report.as_dict()
+        print(f"ingested {graph_json} with policy={policy} "
+              f"(valid_time={valid_time}, commit={(commit or '-')[:12]}):")
+        print(f"  +{d['added']} new, {d['reappeared']} reappeared, {d['revised']} revised, "
+              f"{d['superseded']} corrected, "
+              f"{d['kept_existing']} kept, {d['tombstoned']} tombstoned, "
+              f"{d['unchanged']} unchanged")
+        return
+
+    print(f"error: unknown history subcommand '{sub}'", file=sys.stderr)
+    print(_HISTORY_USAGE, file=sys.stderr)
+    sys.exit(2)
 
 
 # Hint for a firing nudge: the graph nodes behind this very call and a command
@@ -601,8 +886,89 @@ def _handle_unverified_semantic_shrink(
     return incomplete, manifest_files, cleared_semantic
 
 
+def _read_graph_for_extraction(graph_path: Path) -> dict | None:
+    try:
+        data = json.loads(graph_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, RecursionError):
+        return None
+    return data if isinstance(data, dict) else None
+
+def _placeholder_stale_sources(
+    graph_path: Path,
+    manifest_path: Path,
+    root: Path,
+    stale_sources: list[str],
+    emitted_sources: "set[str]",
+    rebuilt: "list[Path]",
+) -> set[str]:
+    """Stale graph sources that are placeholders a full build keeps, not deleted files.
+
+    An unresolved dynamic import (``import('left-pad')``) mints a node whose
+    source_file is the specifier. _stale_graph_sources reads that unscanned path
+    as deleted, so the prune dropped the node and the referrer's edge to it.
+    The rules are those of watch._referenced_unscanned_identities (#4161):
+
+    - a path that produced located nodes or any edge was a real file: pruned;
+    - otherwise it stays when this run's AST pass emitted it again;
+    - or when manifest.json (the deletion evidence, #1795) never listed it and
+      an edge from a file that is neither stale nor re-extracted points at it.
+
+    The last rule needs a manifest that lists a current source. Paths compare
+    root-relative and NFC-normalized (#2210).
+    """
+    from graphify.paths import nfc
+    if not stale_sources:
+        return set()
+    try:
+        root = Path(root).resolve()
+        graph = json.loads(graph_path.read_text(encoding="utf-8"))
+    except (OSError, RuntimeError, ValueError):
+        return set()
+    if not isinstance(graph, dict):
+        return set()
+    try:
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        manifest = None
+
+    def rel(value: str) -> str:
+        p = Path(value)
+        try:
+            value = (p if p.is_absolute() else root / p).resolve().relative_to(root).as_posix()
+        except (OSError, RuntimeError, ValueError):
+            pass
+        return nfc(value)
+
+    def source(record: object) -> str:
+        # Persisted state can be corrupt: skip what _stale_graph_sources skips.
+        value = record.get("source_file") if isinstance(record, dict) else None
+        return value if isinstance(value, str) else ""
+
+    stale = set(stale_sources)
+    nodes = [n for n in graph.get("nodes") or [] if source(n)]
+    edges = [e for e in graph.get("links", graph.get("edges")) or [] if source(e)]
+    owner = {n["id"]: source(n) for n in nodes if source(n) in stale and isinstance(n.get("id"), str)}
+    produced = {source(n) for n in nodes if source(n) in stale and n.get("source_location")}
+    produced |= {source(e) for e in edges if source(e) in stale}
+    emitted = {rel(s) for s in emitted_sources if isinstance(s, str) and s}
+    keep = {s for s in stale if rel(s) in emitted}
+
+    scanned = {rel(k) for k in manifest} if isinstance(manifest, dict) else set()
+    if scanned & {rel(source(n)) for n in nodes if source(n) not in stale}:
+        rebuilt_rel = {rel(str(p)) for p in rebuilt}
+        for edge in edges:
+            if source(edge) in stale or rel(source(edge)) in rebuilt_rel:
+                continue
+            for endpoint in (edge.get("source"), edge.get("target")):
+                placeholder = owner.get(str(endpoint))
+                if placeholder and rel(placeholder) not in scanned:
+                    keep.add(placeholder)
+    return keep - produced
+
+
 def _stale_graph_sources(
     graph_path: Path,
+    data: dict | None,
     scan_root: Path,
     seen_files: set[str],
     detection: dict | None = None,
@@ -645,13 +1011,9 @@ def _stale_graph_sources(
     test (path-spelling drift the normalization didn't cover, walk errors,
     …) is KEPT and reported, never mass-evicted.
     """
+    if data is None:
+        return []
     from graphify.paths import nfc
-    try:
-        data = json.loads(graph_path.read_text(encoding="utf-8"))
-    except Exception:
-        return []
-    if not isinstance(data, dict):
-        return []
     try:
         root_res = scan_root.resolve()
     except (OSError, RuntimeError):
@@ -788,6 +1150,7 @@ def _stale_graph_sources(
 
 def _zero_node_stamped_code_sources(
     graph_path: Path,
+    data: dict | None,
     scan_root: Path,
     unchanged_code: list[str],
     manifest_path: Path | None = None,
@@ -814,7 +1177,7 @@ def _zero_node_stamped_code_sources(
     #1941: scan-root-relative, forward slash; absolute for out-of-root) and
     compares NFC-normalized (#2210/#2221).
     """
-    if not unchanged_code:
+    if data is None or not unchanged_code:
         return []
     from graphify.paths import nfc
     ast_empty: set[str] = set()
@@ -823,12 +1186,6 @@ def _zero_node_stamped_code_sources(
         for _k, _v in load_manifest(str(manifest_path), root=scan_root).items():
             if isinstance(_v, dict) and _v.get("ast_empty"):
                 ast_empty.add(nfc(_k))
-    try:
-        data = json.loads(graph_path.read_text(encoding="utf-8"))
-    except Exception:
-        return []
-    if not isinstance(data, dict):
-        return []
     try:
         root_res = scan_root.resolve()
     except (OSError, RuntimeError):
@@ -885,6 +1242,7 @@ def _zero_node_stamped_code_sources(
 
 def _zero_node_stamped_semantic_sources(
     graph_path: Path,
+    data: dict | None,
     scan_root: Path,
     unchanged_semantic: list[str],
 ) -> list[str]:
@@ -901,15 +1259,9 @@ def _zero_node_stamped_semantic_sources(
     #1941: scan-root-relative, forward slash; absolute for out-of-root) and
     compares NFC-normalized (#2210/#2221).
     """
-    if not unchanged_semantic:
+    if data is None or not unchanged_semantic:
         return []
     from graphify.paths import nfc
-    try:
-        data = json.loads(graph_path.read_text(encoding="utf-8"))
-    except Exception:
-        return []
-    if not isinstance(data, dict):
-        return []
     try:
         root_res = scan_root.resolve()
     except (OSError, RuntimeError):
@@ -1046,18 +1398,77 @@ def _prune_graph_json_sources(graph_path: Path, stale_sources: list[str]) -> int
         and e.get("source") not in removed_ids
         and e.get("target") not in removed_ids
     ]
-    kept_hyper = [
-        h for h in data.get("hyperedges", [])
-        if isinstance(h, dict) and h.get("source_file") not in stale
-    ]
+
+    def _prune_hyperedges(hyperedges) -> tuple[list, bool]:
+        """Drop stale-owned hyperedges and removed-node members (#5937).
+
+        Mirrors build_merge: members whose nodes no longer resolve are
+        dropped, and the hyperedge itself is dropped only when no valid
+        member remains (single-member hyperedges are legal). Returns the
+        kept list and whether anything changed, for the no-change guard.
+        """
+        if not isinstance(hyperedges, list):
+            return [], False
+        kept = []
+        changed = False
+        for h in hyperedges:
+            if not isinstance(h, dict):
+                changed = True
+                continue
+            if h.get("source_file") in stale:
+                changed = True
+                continue
+            member_keys = [
+                k
+                for k in ("nodes", "members", "node_ids")
+                if isinstance(h.get(k), list)
+            ]
+            if member_keys:
+                # Mirror build_merge: unhashable (malformed) members are
+                # dropped before the removed_ids membership test, so a bad
+                # member cannot abort the exclusion update with TypeError.
+                # Legacy aliases (members, node_ids) are filtered alongside
+                # nodes, or they keep referencing removed nodes.
+                primary = member_keys[0]
+                filtered = {}
+                for key in member_keys:
+                    valid = []
+                    for m in h[key]:
+                        try:
+                            hash(m)
+                        except TypeError:
+                            continue
+                        if m not in removed_ids:
+                            valid.append(m)
+                    filtered[key] = valid
+                if h[primary] and not filtered[primary]:
+                    changed = True
+                    continue
+                if any(filtered[k] != h[k] for k in member_keys):
+                    h = {**h, **filtered}
+                    changed = True
+            kept.append(h)
+        return kept, changed
+
+    kept_hyper, hyper_changed = _prune_hyperedges(data.get("hyperedges", []))
+    nested = data.get("graph")
+    nested_hyper: list = []
+    nested_changed = False
+    # to_json writes hyperedges twice -- top level and under
+    # graph.hyperedges -- and load_node_link_graph reads the nested slot, so
+    # both must be pruned or the excluded file's hyperedges survive (#5937).
+    if isinstance(nested, dict) and "hyperedges" in nested:
+        nested_hyper, nested_changed = _prune_hyperedges(nested.get("hyperedges"))
     if n_removed == 0 and len(kept_edges) == len(data.get(links_key, [])) and (
-        len(kept_hyper) == len(data.get("hyperedges", []))
+        not hyper_changed and not nested_changed
     ):
         return 0
     data["nodes"] = kept_nodes
     data[links_key] = kept_edges
     if "hyperedges" in data:
         data["hyperedges"] = kept_hyper
+    if isinstance(nested, dict) and "hyperedges" in nested:
+        nested["hyperedges"] = nested_hyper
     from graphify.export import backup_if_protected as _backup
     _backup(graph_path.parent)
     from graphify.paths import write_json_atomic
@@ -1922,17 +2333,26 @@ def _clone_repo(
         git_url = url
         url = url[:-4]
 
-    # Extract owner/repo from URL
-    m = _re.search(r"github\.com[:/]([^/]+)/([^/]+?)(?:\.git)?$", url)
-    if not m:
-        print(f"error: not a recognised GitHub URL: {url}", file=sys.stderr)
+    # Require an anchored GitHub HTTP(S)/SSH URL and safe owner/repo segments
+    m = _re.fullmatch(
+        r"(?:https?://(?:[^/@\s]+@)?(?:www\.)?github\.com/|(?:git@)?github\.com:|ssh://(?:git@)?github\.com/)([A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)/([A-Za-z0-9._-]+)",
+        url,
+    )
+    if not m or m.group(2) in (".", ".."):
+        print("error: not a recognised GitHub URL", file=sys.stderr)
         sys.exit(1)
     owner, repo = m.group(1), m.group(2)
 
     if out_dir:
         dest = out_dir
     else:
-        dest = Path.home() / ".graphify" / "repos" / owner / repo
+        repos_root = Path.home() / ".graphify" / "repos"
+        dest = repos_root / owner / repo
+        try:
+            dest.relative_to(repos_root)
+        except ValueError:
+            print(f"error: invalid clone destination: {dest}", file=sys.stderr)
+            sys.exit(1)
 
     if branch and branch.startswith("-"):
         print(f"error: invalid branch name: {branch!r}", file=sys.stderr)
@@ -1965,6 +2385,20 @@ def _clone_repo(
 def _reenter_main() -> None:
     from graphify.__main__ import main
     main()
+
+
+def _resolve_viz_show_hulls(graph_json_path: Path, *, no_hulls: bool) -> bool | None:
+    if no_hulls:
+        return False
+    from graphify.rcfile import RC_FILENAME, load_graphifyrc
+
+    root = _graph_root_for(graph_json_path)
+    try:
+        rc_cfg = load_graphifyrc(root)
+    except (ValueError, OSError) as exc:
+        print(f"warning: ignoring project settings in {root / RC_FILENAME}: {exc}", file=sys.stderr)
+        return None
+    return rc_cfg.get("viz_hulls")
 
 
 def dispatch_command(cmd: str) -> None:
@@ -2132,7 +2566,7 @@ def dispatch_command(cmd: str) -> None:
             print("Usage: graphify hook [install|uninstall|status]", file=sys.stderr)
             sys.exit(1)
     elif cmd == "query":
-        _query_usage = "Usage: graphify query \"<question>\" [--dfs] [--no-doc-demotion] [--context C] [--seed X] [--budget N] [--depth N] [--graph path]"
+        _query_usage = "Usage: graphify query \"<question>\" [--dfs] [--no-doc-demotion] [--context C] [--seed X] [--no-tests] [--exclude REGEX] [--budget N] [--depth N] [--graph path]"
         if len(sys.argv) < 3:
             print(_query_usage, file=sys.stderr)
             sys.exit(1)
@@ -2161,6 +2595,8 @@ def dispatch_command(cmd: str) -> None:
         graph_path = _default_graph_path()
         context_filters: list[str] = []
         seeds: list[str] = []
+        exclusions: list[re.Pattern[str]] = []
+        no_tests = False
         args = sys.argv[3:]
         i = 0
         while i < len(args):
@@ -2201,6 +2637,21 @@ def dispatch_command(cmd: str) -> None:
                 except ValueError:
                     print("error: --depth must be an integer from 1 to 6", file=sys.stderr)
                     sys.exit(1)
+            elif args[i] == "--no-tests":
+                no_tests = True
+                i += 1
+            elif args[i] == "--exclude" or args[i].startswith("--exclude="):
+                _, separator, pattern = args[i].partition("=")
+                i += 1
+                if not separator and i < len(args) and not args[i].startswith("--"):
+                    pattern = args[i]
+                    i += 1
+                if not pattern:
+                    sys.exit("error: --exclude needs a source path regex")
+                try:
+                    exclusions.append(re.compile(pattern))
+                except re.error as exc:
+                    sys.exit(f"error: invalid --exclude regex: {exc}")
             elif args[i] == "--context" and i + 1 < len(args):
                 context_filters.append(args[i + 1])
                 i += 2
@@ -2220,6 +2671,9 @@ def dispatch_command(cmd: str) -> None:
             elif args[i] == "--graph" and i + 1 < len(args):
                 graph_path = args[i + 1]
                 i += 2
+            elif args[i].startswith("--graph="):
+                graph_path = args[i].split("=", 1)[1]
+                i += 1
             else:
                 i += 1
         gp = Path(graph_path).resolve()
@@ -2260,6 +2714,17 @@ def dispatch_command(cmd: str) -> None:
             _rows = consumed_graph_rows(dict(_raw, links=_raw.get("links", [])))
             del _raw
             G = json_graph.node_link_graph(_rows, edges="links")
+            if no_tests or exclusions:
+                from graphify.paths import _is_test_path
+
+                excluded = []
+                for nid, node in G.nodes(data=True):
+                    source = str(node.get("source_file") or "").replace("\\", "/")
+                    if (no_tests and _is_test_path(source)) or any(rx.search(source) for rx in exclusions):
+                        excluded.append(nid)
+                if excluded:
+                    G.remove_nodes_from(excluded)
+                    G.graph.pop("_trigram_index", None)  # Saved postings describe the full graph.
             try:
                 if _legacy_ids:
                     print(
@@ -2292,6 +2757,8 @@ def dispatch_command(cmd: str) -> None:
         import time as _time
         _t0 = _time.perf_counter()
         _mode = "dfs" if use_dfs else "bfs"
+        # A persisted index may lack postings from the rows just loaded.
+        G._graphify_one_shot_query = not seeds and G.graph.get("_trigram_index") is None
         _result = _query_graph_text(
             G,
             question,
@@ -2339,13 +2806,23 @@ def dispatch_command(cmd: str) -> None:
         args = sys.argv[3:]
         i = 0
         while i < len(args):
-            if args[i] == "--graph" and i + 1 < len(args):
+            if args[i] == "--graph":
+                if i + 1 >= len(args) or not args[i + 1]:
+                    print("error: --graph requires a path", file=sys.stderr)
+                    sys.exit(1)
                 graph_path = args[i + 1]
                 i += 2
             elif args[i].startswith("--graph="):
-                graph_path = args[i].split("=", 1)[1]
+                val = args[i].split("=", 1)[1]
+                if not val:
+                    print("error: --graph requires a path", file=sys.stderr)
+                    sys.exit(1)
+                graph_path = val
                 i += 1
-            elif args[i] == "--depth" and i + 1 < len(args):
+            elif args[i] == "--depth":
+                if i + 1 >= len(args):
+                    print("error: --depth requires a value", file=sys.stderr)
+                    sys.exit(1)
                 try:
                     depth = int(args[i + 1])
                 except ValueError:
@@ -2359,14 +2836,24 @@ def dispatch_command(cmd: str) -> None:
                     print("error: --depth must be an integer", file=sys.stderr)
                     sys.exit(1)
                 i += 1
-            elif args[i] == "--relation" and i + 1 < len(args):
+            elif args[i] == "--relation":
+                if i + 1 >= len(args) or not args[i + 1]:
+                    print("error: --relation requires a value", file=sys.stderr)
+                    sys.exit(1)
                 relations.append(args[i + 1])
                 i += 2
             elif args[i].startswith("--relation="):
-                relations.append(args[i].split("=", 1)[1])
+                val = args[i].split("=", 1)[1]
+                if not val:
+                    print("error: --relation requires a value", file=sys.stderr)
+                    sys.exit(1)
+                relations.append(val)
                 i += 1
             else:
                 i += 1
+        if depth < 1:
+            print("error: --depth must be >= 1", file=sys.stderr)
+            sys.exit(1)
         gp = Path(graph_path).resolve()
         if not gp.exists():
             print(f"error: graph file not found: {gp}", file=sys.stderr)
@@ -2425,13 +2912,23 @@ def dispatch_command(cmd: str) -> None:
         args = sys.argv[2:]
         i = 0
         while i < len(args):
-            if args[i] == "--graph" and i + 1 < len(args):
+            if args[i] == "--graph":
+                if i + 1 >= len(args) or not args[i + 1]:
+                    print("error: --graph requires a path", file=sys.stderr)
+                    sys.exit(1)
                 graph_path = args[i + 1]
                 i += 2
             elif args[i].startswith("--graph="):
-                graph_path = args[i].split("=", 1)[1]
+                val = args[i].split("=", 1)[1]
+                if not val:
+                    print("error: --graph requires a path", file=sys.stderr)
+                    sys.exit(1)
+                graph_path = val
                 i += 1
-            elif args[i] == "--top" and i + 1 < len(args):
+            elif args[i] == "--top":
+                if i + 1 >= len(args):
+                    print("error: --top requires a value", file=sys.stderr)
+                    sys.exit(1)
                 try:
                     top_n = int(args[i + 1])
                 except ValueError:
@@ -2445,7 +2942,10 @@ def dispatch_command(cmd: str) -> None:
                     print("error: --top must be an integer", file=sys.stderr)
                     sys.exit(1)
                 i += 1
-            elif args[i] == "--exclude-hubs" and i + 1 < len(args):
+            elif args[i] == "--exclude-hubs":
+                if i + 1 >= len(args):
+                    print("error: --exclude-hubs requires a value", file=sys.stderr)
+                    sys.exit(1)
                 try:
                     gn_exclude_hubs = float(args[i + 1])
                 except ValueError:
@@ -2461,6 +2961,9 @@ def dispatch_command(cmd: str) -> None:
                 i += 1
             else:
                 i += 1
+        if top_n < 0:
+            print("error: --top must be >= 0", file=sys.stderr)
+            sys.exit(1)
         gp = Path(graph_path).resolve()
         if not gp.exists():
             print(f"error: graph file not found: {gp}", file=sys.stderr)
@@ -2480,6 +2983,89 @@ def dispatch_command(cmd: str) -> None:
             print("God nodes (most connected):")
             for rank, n in enumerate(gods, 1):
                 print(f"  {rank}. {_sanitize_label(str(n['label']))} - {n['degree']} edges")
+    elif cmd in ("cycles", "import-cycles", "import_cycles"):
+        from graphify.affected import load_graph
+        from graphify.analyze import find_import_cycles, format_import_cycles_text
+
+        graph_path = _default_graph_path()
+        max_length = 5
+        top_n = 20
+        as_json = "--json" in sys.argv
+        args = sys.argv[2:]
+        i = 0
+        while i < len(args):
+            if args[i] == "--graph":
+                if i + 1 >= len(args) or not args[i + 1]:
+                    print("error: --graph requires a path", file=sys.stderr)
+                    sys.exit(1)
+                graph_path = args[i + 1]
+                i += 2
+            elif args[i].startswith("--graph="):
+                val = args[i].split("=", 1)[1]
+                if not val:
+                    print("error: --graph requires a path", file=sys.stderr)
+                    sys.exit(1)
+                graph_path = val
+                i += 1
+            elif args[i] == "--max-length":
+                if i + 1 >= len(args):
+                    print("error: --max-length requires a value", file=sys.stderr)
+                    sys.exit(1)
+                try:
+                    max_length = int(args[i + 1])
+                except ValueError:
+                    print("error: --max-length must be an integer", file=sys.stderr)
+                    sys.exit(1)
+                i += 2
+            elif args[i].startswith("--max-length="):
+                try:
+                    max_length = int(args[i].split("=", 1)[1])
+                except ValueError:
+                    print("error: --max-length must be an integer", file=sys.stderr)
+                    sys.exit(1)
+                i += 1
+            elif args[i] == "--top":
+                if i + 1 >= len(args):
+                    print("error: --top requires a value", file=sys.stderr)
+                    sys.exit(1)
+                try:
+                    top_n = int(args[i + 1])
+                except ValueError:
+                    print("error: --top must be an integer", file=sys.stderr)
+                    sys.exit(1)
+                i += 2
+            elif args[i].startswith("--top="):
+                try:
+                    top_n = int(args[i].split("=", 1)[1])
+                except ValueError:
+                    print("error: --top must be an integer", file=sys.stderr)
+                    sys.exit(1)
+                i += 1
+            else:
+                i += 1
+        if max_length < 1:
+            print("error: --max-length must be >= 1", file=sys.stderr)
+            sys.exit(1)
+        if top_n < 0:
+            print("error: --top must be >= 0", file=sys.stderr)
+            sys.exit(1)
+        gp = Path(graph_path).resolve()
+        if not gp.exists():
+            print(f"error: graph file not found: {gp}", file=sys.stderr)
+            sys.exit(1)
+        if gp.suffix != ".json":
+            print("error: graph file must be a .json file", file=sys.stderr)
+            sys.exit(1)
+        try:
+            G = load_graph(gp)
+        except Exception as exc:
+            print(f"error: could not load graph: {exc}", file=sys.stderr)
+            sys.exit(1)
+        cycles = find_import_cycles(G, max_cycle_length=max_length, top_n=top_n)
+        if as_json:
+            print(json.dumps(cycles, indent=2))
+        else:
+            print(format_import_cycles_text(cycles))
     elif cmd == "save-result":
         # graphify save-result --question Q --answer A [--type T] [--nodes N1 N2 ...]
         #                      [--outcome useful|dead_end|corrected] [--correction TEXT]
@@ -2588,6 +3174,8 @@ def dispatch_command(cmd: str) -> None:
         for i, a in enumerate(args):
             if a == "--graph" and i + 1 < len(args):
                 graph_path = args[i + 1]
+            elif a.startswith("--graph="):
+                graph_path = a.split("=", 1)[1]
             elif a == "--directed":
                 if direction_flag == "undirected":
                     print(
@@ -2688,13 +3276,15 @@ def dispatch_command(cmd: str) -> None:
                 # can never continue on to the file that defines it, and a
                 # file-to-file dependency routed through a shared symbol finds
                 # no path at all even though both halves of the route exist
-                # (#3878). Add the implied reverse hop for traversal only — the
-                # printed segment still recovers the real stored `contains`
+                # (#3878). A `reverse_call` stamp on a kept call edge marks a
+                # mutual call whose other direction the undirected build
+                # dropped (#5944). Add both implied reverse hops for traversal
+                # only -- the printed segment still recovers the real stored
                 # edge and its true direction from G, same as any other hop.
                 _dg.add_edges_from(sorted(
                     (d.get("_tgt", v), d.get("_src", u))
                     for u, v, d in G.edges(data=True)
-                    if d.get("relation") == "contains"
+                    if d.get("relation") == "contains" or d.get("reverse_call")
                 ))
                 path_nodes, _n_routes, _routes_capped = _weakest_shortest_path(
                     _dg, G, src_nid, tgt_nid)
@@ -2729,7 +3319,14 @@ def dispatch_command(cmd: str) -> None:
             for a, b in ((u, v), (v, u)):
                 if G.has_edge(a, b):
                     for d in edge_datas(G, a, b):
-                        (fwd if d.get("_src", a) == u else bwd).append(d)
+                        # A reverse_call stamp means the dropped mutual-call
+                        # leg really runs along the traversed hop (#5944), so
+                        # it renders forward; a plain backward walk over a
+                        # stored edge keeps the backward arrow.
+                        if d.get("_src", a) == u or d.get("reverse_call"):
+                            fwd.append(d)
+                        else:
+                            bwd.append(d)
             datas = fwd or bwd
             hop_datas.append(datas)
             forward = bool(fwd)
@@ -2781,6 +3378,8 @@ def dispatch_command(cmd: str) -> None:
         for i, a in enumerate(args):
             if a == "--graph" and i + 1 < len(args):
                 graph_path = args[i + 1]
+            elif a.startswith("--graph="):
+                graph_path = a.split("=", 1)[1]
         gp = Path(graph_path).resolve()
         G = _load_cli_graph(gp)
         nid, refusal = _resolve_single_node(G, label)
@@ -2794,6 +3393,8 @@ def dispatch_command(cmd: str) -> None:
             f"  Source:    {d.get('source_file', '')} {d.get('source_location', '')}".rstrip()
         )
         print(f"  Type:      {d.get('file_type', '')}")
+        if d.get("warning"):
+            print(f"  warning: {d['warning']}")
         print(f"  Community: {d.get('community_name') or d.get('community', '')}")
         # Work-memory overlay: a derived experiential hint from `graphify reflect`,
         # merged in display-only from the .graphify_learning.json sidecar next to
@@ -2847,7 +3448,9 @@ def dispatch_command(cmd: str) -> None:
                 # Append the edge's location — the actual call/import/reference
                 # SITE (in the caller's file for an incoming call), not a def
                 # line (#BUG1). Labeled by [rel] so the meaning is unambiguous.
-                loc = edata.get("source_location") or ""
+                from graphify.build import edge_lines
+                lines = edge_lines(edata)
+                loc = ",".join(f"L{n}" for n in lines) if len(lines) > 1 else (edata.get("source_location") or "")
                 sfile = edata.get("source_file") or ""
                 at = f" {sfile}:{loc}" if loc else ""
                 print(f"  {arrow} {G.nodes[nb].get('label', nb)} [{rel}] [{conf}]{at}")
@@ -2907,6 +3510,8 @@ def dispatch_command(cmd: str) -> None:
         for i, a in enumerate(args):
             if a == "--graph" and i + 1 < len(args):
                 graph_path = args[i + 1]
+            elif a.startswith("--graph="):
+                graph_path = a.split("=", 1)[1]
             elif a == "--max-chars" and i + 1 < len(args):
                 try:
                     max_chars = max(1, int(args[i + 1]))
@@ -2958,6 +3563,8 @@ def dispatch_command(cmd: str) -> None:
                     print("error: --graph requires a path", file=sys.stderr)
                     sys.exit(1)
                 graph_path = Path(sys.argv[i])
+            elif arg.startswith("--graph="):
+                graph_path = Path(arg.split("=", 1)[1])
             elif arg == "--json":
                 json_output = True
             elif arg == "--max-examples":
@@ -3107,6 +3714,8 @@ def dispatch_command(cmd: str) -> None:
             a = args[i_arg]
             if a == "--graph" and i_arg + 1 < len(args):
                 graph_override = Path(args[i_arg + 1]); i_arg += 2
+            elif a.startswith("--graph="):
+                graph_override = Path(a.split("=", 1)[1]); i_arg += 1
             elif a == "--backend" and i_arg + 1 < len(args):
                 label_backend = args[i_arg + 1]; i_arg += 2
             elif a.startswith("--backend="):
@@ -3131,7 +3740,7 @@ def dispatch_command(cmd: str) -> None:
                 label_batch_size = int(args[i_arg + 1]); label_batch_size_explicit = True; i_arg += 2
             elif a.startswith("--batch-size="):
                 label_batch_size = int(a.split("=", 1)[1]); label_batch_size_explicit = True; i_arg += 1
-            elif a in ("--no-viz", "--missing-only") or a.startswith("--min-community-size="):
+            elif a in ("--no-viz", "--no-hulls", "--missing-only") or a.startswith("--min-community-size="):
                 i_arg += 1
             elif a.startswith("--"):
                 i_arg += 1
@@ -3179,11 +3788,13 @@ def dispatch_command(cmd: str) -> None:
             )
         _raw = json.loads(graph_json.read_text(encoding="utf-8"))
         _directed = bool(_raw.get("directed", False))
-        G = build_from_json(_raw, directed=_directed)
+        # A saved stub can already be isolated. Dropping it here trips the write guard.
+        G = build_from_json(_raw, directed=_directed, prune_external_stubs=False)
         print(f"Graph: {G.number_of_nodes()} nodes, {G.number_of_edges()} edges")
         stages.mark("load")
         print("Re-clustering...")
-        communities = cluster(G, resolution=co_resolution, exclude_hubs_percentile=co_exclude_hubs)
+        communities = cluster(G, resolution=co_resolution, exclude_hubs_percentile=co_exclude_hubs,
+                               cache_dir=graph_json.parent)
         # Mirror the watch/update path (#822): map new cids to prior ones by
         # node-overlap so the existing .graphify_labels.json keeps attaching
         # to the same conceptual community after re-clustering. Without this,
@@ -3267,7 +3878,9 @@ def dispatch_command(cmd: str) -> None:
                 community_member_sigs,
                 label_communities_by_hub,
                 label_still_applies,
+                members_by_community,
             )
+            previous_members = members_by_community(previous_node_community)
             sig_path = labels_path.parent / (labels_path.name + ".sig")
             saved_sigs: dict[int, str] = {}
             if sig_path.exists():
@@ -3302,6 +3915,7 @@ def dispatch_command(cmd: str) -> None:
                         previous_node_community,
                         saved_sigs.get(cid),
                         cur_sigs.get(cid),
+                        previous_members,
                     )
                 elif count_mismatch:
                     # No signature sidecar. A changed count used to drop every
@@ -3312,6 +3926,7 @@ def dispatch_command(cmd: str) -> None:
                         previous_node_community,
                         None,
                         None,
+                        previous_members,
                     )
                 else:
                     # No signature sidecar and an equal community count: that
@@ -3488,6 +4103,7 @@ def dispatch_command(cmd: str) -> None:
                         str(html_target),
                         community_labels=labels or None,
                         node_limit=viz_limit,
+                        show_hulls=_resolve_viz_show_hulls(graph_json, no_hulls="--no-hulls" in sys.argv),
                     )
                     if html_written:
                         _clear_html_stale_marker()
@@ -3511,6 +4127,7 @@ def dispatch_command(cmd: str) -> None:
     elif cmd == "update":
         force = os.environ.get("GRAPHIFY_FORCE", "").lower() in ("1", "true", "yes")
         no_cluster = False
+        with_history = False
         args = sys.argv[2:]
         watch_arg: str | None = None
         i = 0
@@ -3521,6 +4138,9 @@ def dispatch_command(cmd: str) -> None:
                 i += 1
             elif a == "--no-cluster":
                 no_cluster = True
+                i += 1
+            elif a == "--history":
+                with_history = True
                 i += 1
             elif a == "--enable-logging":
                 os.environ["GRAPHIFY_EXTRACT_LOGS"] = "1"
@@ -3573,6 +4193,8 @@ def dispatch_command(cmd: str) -> None:
             no_cluster=no_cluster,
             block_on_lock=True,
         )
+        if ok and with_history:
+            _ingest_history_sidecar(watch_path)
         if ok:
             print("Code graph updated. For doc/paper/image changes run /graphify --update in your AI assistant.")
             if not (
@@ -3589,6 +4211,9 @@ def dispatch_command(cmd: str) -> None:
                 file=sys.stderr,
             )
             sys.exit(1)
+
+    elif cmd == "history":
+        _cmd_history(sys.argv[2:])
 
     elif cmd == "hook-check":
         # Codex Desktop rejects hookSpecificOutput.additionalContext on PreToolUse.
@@ -3637,6 +4262,8 @@ def dispatch_command(cmd: str) -> None:
             a = args[i_arg]
             if a == "--graph" and i_arg + 1 < len(args):
                 graph_path = Path(args[i_arg + 1]); i_arg += 2
+            elif a.startswith("--graph="):
+                graph_path = Path(a.split("=", 1)[1]); i_arg += 1
             elif a == "--output" and i_arg + 1 < len(args):
                 output_path = Path(args[i_arg + 1]); i_arg += 2
             elif a == "--root" and i_arg + 1 < len(args):
@@ -3970,7 +4597,7 @@ def dispatch_command(cmd: str) -> None:
         subcmd = sys.argv[2] if len(sys.argv) > 2 else ""
         if subcmd not in ("html", "callflow-html", "obsidian", "wiki", "svg", "graphml", "neo4j", "falkordb"):
             print("Usage: graphify export <format>", file=sys.stderr)
-            print("  html      [--graph PATH] [--labels PATH] [--node-limit N] [--no-viz]", file=sys.stderr)
+            print("  html      [--graph PATH] [--labels PATH] [--node-limit N] [--no-viz] [--no-hulls]", file=sys.stderr)
             print("  callflow-html [GRAPH|DIR] [--graph PATH] [--labels PATH] [--report PATH] [--sections PATH] [--output HTML]", file=sys.stderr)
             print("            [--lang auto|zh-CN|en] [--max-sections N] [--diagram-scale N]", file=sys.stderr)
             print("  obsidian  [--graph PATH] [--labels PATH] [--dir PATH]", file=sys.stderr)
@@ -4001,6 +4628,7 @@ def dispatch_command(cmd: str) -> None:
         analysis_path = Path(_GRAPHIFY_OUT) / ".graphify_analysis.json"
         node_limit = 5000
         no_viz = False
+        no_hulls = False
         obsidian_dir = Path(_GRAPHIFY_OUT) / "obsidian"
         # Shared push-connection settings for the graph-database sinks (neo4j,
         # falkordb), parsed from the generic --push/--user/--password flags below.
@@ -4021,6 +4649,10 @@ def dispatch_command(cmd: str) -> None:
                 graph_path = Path(args[i + 1])
                 graph_path_explicit = True
                 i += 2
+            elif a.startswith("--graph="):
+                graph_path = Path(a.split("=", 1)[1])
+                graph_path_explicit = True
+                i += 1
             elif a == "--labels" and i + 1 < len(args):
                 labels_path = Path(args[i + 1])
                 labels_path_explicit = True
@@ -4061,6 +4693,8 @@ def dispatch_command(cmd: str) -> None:
                 node_limit = int(args[i + 1]); i += 2
             elif a == "--no-viz":
                 no_viz = True; i += 1
+            elif a == "--no-hulls":
+                no_hulls = True; i += 1
             elif a == "--dir" and i + 1 < len(args):
                 obsidian_dir = Path(args[i + 1]); i += 2
             elif a == "--push" and i + 1 < len(args):
@@ -4115,7 +4749,7 @@ def dispatch_command(cmd: str) -> None:
             sys.exit(0)
 
         from networkx.readwrite import json_graph as _jg
-        from graphify.build import build_from_json as _bfj
+        from graphify.paths import consumed_graph_rows, restore_arc_direction
         from graphify.security import check_graph_file_size_cap as _check_cap
 
         # Solution 3 (#1019): for the HTML view, an oversized graph.json should
@@ -4143,12 +4777,11 @@ def dispatch_command(cmd: str) -> None:
         _raw = json.loads(graph_path.read_text(encoding="utf-8"))
         if "links" not in _raw and "edges" in _raw:
             _raw = dict(_raw, links=_raw["edges"])
-        from graphify.paths import restore_arc_direction as _rad
-        _raw = _rad(_raw)
-        try:
-            G = _jg.node_link_graph(_raw, edges="links")
-        except TypeError:
-            G = _jg.node_link_graph(_raw)
+        if isinstance(_raw.get("nodes"), list) and isinstance(_raw.get("links"), list):
+            graph_data = consumed_graph_rows(_raw)
+        else:
+            graph_data = restore_arc_direction(_raw)
+        G = _jg.node_link_graph(graph_data, edges="links")
         if isinstance(_raw.get("hyperedges"), list):
             G.graph["hyperedges"] = _raw["hyperedges"]
 
@@ -4248,7 +4881,8 @@ def dispatch_command(cmd: str) -> None:
                 # path so the oversized graph still renders a usable artifact.
                 _effective_node_limit = 5000 if _over_cap else node_limit
                 _to_html(G, communities, str(out_dir / "graph.html"),
-                         community_labels=labels or None, node_limit=_effective_node_limit)
+                         community_labels=labels or None, node_limit=_effective_node_limit,
+                         show_hulls=_resolve_viz_show_hulls(graph_path, no_hulls=no_hulls))
                 if G.number_of_nodes() <= _effective_node_limit:
                     print(f"graph.html written - open in any browser, no server needed")
                 if _over_cap:
@@ -4692,12 +5326,14 @@ def dispatch_command(cmd: str) -> None:
                 "nodes for files outside this run's scope are preserved)"
             )
 
+        saved_graph = None
         if not has_path:
             detection = {}
             code_files = []
             doc_files = []
             paper_files = []
             image_files = []
+            video_files = []
             deleted_files = []
             excluded_files = []
             graph_stale_sources = []
@@ -4719,9 +5355,11 @@ def dispatch_command(cmd: str) -> None:
             doc_files = [Path(p) for p in new_by_type.get("document", [])]
             paper_files = [Path(p) for p in new_by_type.get("paper", [])]
             image_files = [Path(p) for p in new_by_type.get("image", [])]
+            video_files = [Path(p) for p in new_by_type.get("video", [])]
             deleted_files = list(detection.get("deleted_files", []))
             excluded_files = list(detection.get("excluded_files", []))
             unchanged_total = sum(len(v) for v in detection.get("unchanged_files", {}).values())
+            saved_graph = _read_graph_for_extraction(existing_graph_path)
             # #1909: derive the prune set from the existing graph itself, not
             # just the manifest. A file that became excluded without ever
             # being manifest-listed (every pre-#1897 graph is in this state)
@@ -4730,7 +5368,7 @@ def dispatch_command(cmd: str) -> None:
             _seen_files = {f for _fl in files_by_type.values() for f in _fl}
             _seen_files.update(detection.get("unclassified", []))
             graph_stale_sources = _stale_graph_sources(
-                existing_graph_path, target, _seen_files, detection=detection
+                existing_graph_path, saved_graph, target, _seen_files, detection=detection
             )
             # #2543 heal: manifests poisoned BEFORE failed-source unstamping
             # existed carry live hashes for code files whose extraction failed
@@ -4740,6 +5378,7 @@ def dispatch_command(cmd: str) -> None:
             # run it is now left unstamped, so this cannot wedge.
             _healed_sources = _zero_node_stamped_code_sources(
                 existing_graph_path,
+                saved_graph,
                 target,
                 detection.get("unchanged_files", {}).get("code", []),
                 manifest_path,
@@ -4760,6 +5399,7 @@ def dispatch_command(cmd: str) -> None:
                 _unchanged_sem.extend(detection.get("unchanged_files", {}).get(_k, []))
             _healed_sem_sources = _zero_node_stamped_semantic_sources(
                 existing_graph_path,
+                saved_graph,
                 target,
                 _unchanged_sem,
             )
@@ -4793,6 +5433,7 @@ def dispatch_command(cmd: str) -> None:
             doc_files = [Path(p) for p in files_by_type.get("document", [])]
             paper_files = [Path(p) for p in files_by_type.get("paper", [])]
             image_files = [Path(p) for p in files_by_type.get("image", [])]
+            video_files = [Path(p) for p in files_by_type.get("video", [])]
             deleted_files = []
             excluded_files = []
             graph_stale_sources = []
@@ -4801,7 +5442,8 @@ def dispatch_command(cmd: str) -> None:
                 _seen_files = {f for _fl in files_by_type.values() for f in _fl}
                 _seen_files.update(detection.get("unclassified", []))
                 graph_stale_sources = _stale_graph_sources(
-                    existing_graph_path, target, _seen_files, detection=detection
+                    existing_graph_path, _read_graph_for_extraction(existing_graph_path),
+                    target, _seen_files, detection=detection,
                 )
 
         semantic_files = doc_files + paper_files + image_files
@@ -4912,6 +5554,16 @@ def dispatch_command(cmd: str) -> None:
             print(
                 f"[graphify extract] {len(_sec)} file(s) skipped as potentially sensitive "
                 f"(rename or move if wrongly flagged): {_snames}{_smore}"
+            )
+        # Audio/video files are detected (classified together under the "video"
+        # bucket) but headless extract has no transcription step wired in, so they
+        # were previously dropped with no trace: a media-only corpus silently wrote
+        # an empty graph and exited 0 with no indication anything had been found
+        # and skipped (#5076).
+        if video_files:
+            print(
+                f"[graphify extract] {len(video_files)} audio/video file(s) detected but "
+                "not extracted (headless extract has no transcription step)"
             )
         stages.mark("detect")
 
@@ -5046,10 +5698,18 @@ def dispatch_command(cmd: str) -> None:
         # subtree, I/O error) yields a legitimately smaller graph that must not
         # be force-written over a complete one — same failure class as a crashed
         # pass. detect()/detect_incremental() already record these; consume them.
-        if detection.get("walk_errors"):
+        _ast_pass_incomplete = bool(detection.get("walk_errors"))
+        if _ast_pass_incomplete:
             _extraction_incomplete = True
 
-        if incremental_mode:
+        _refresh_js_resolution = bool(detection.get("resolution_inputs_changed"))
+        if _refresh_js_resolution:
+            # An unchanged importer may resolve differently after a resolver
+            # input changes. Re-resolve the code corpus without stale context,
+            # while still merging the existing graph and its semantic layer.
+            print("[graphify extract] JS/TS resolution inputs changed; re-extracting all code.")
+            code_files = [Path(p) for p in files_by_type.get("code", [])]
+        elif incremental_mode:
             from graphify.extractors.terraform import refresh_terraform_paths
             code_files = refresh_terraform_paths(
                 code_files, [Path(p) for p in files_by_type.get("code", [])],
@@ -5058,8 +5718,12 @@ def dispatch_command(cmd: str) -> None:
 
         # AST extraction on code files. Empty code list (docs-only corpus) is
         # the issue #698 case — skip cleanly instead of crashing inside extract().
+        # Deletions and exclusions can still schedule surviving code for
+        # C++ forward-declaration or ID-collision reconciliation.
+        if not (code_files or deleted_files or excluded_files or graph_stale_sources):
+            saved_graph = None
         ast_result: dict = {"nodes": [], "edges": [], "input_tokens": 0, "output_tokens": 0}
-        if code_files or (incremental_mode and existing_graph_path.exists()):
+        if code_files or saved_graph is not None:
             from graphify.extract import extract as _ast_extract
             # Anchor the cache at the output root, not the scanned project:
             # with --out, a <target>/graphify-out/cache/ would leak a
@@ -5069,6 +5733,8 @@ def dispatch_command(cmd: str) -> None:
             ast_kwargs: dict = {"cache_root": out_root, "root": target}
             if cli_max_workers is not None:
                 ast_kwargs["max_workers"] = cli_max_workers
+            if _refresh_js_resolution or force:
+                ast_kwargs["refresh_astro_cache"] = True
             # #2437/#2438 (the `graphify update` twin of watch's #2406 fix): an
             # incremental re-scan extracts only the changed code files, so the
             # cross-file resolvers cannot see a callee living in an unchanged
@@ -5080,7 +5746,7 @@ def dispatch_command(cmd: str) -> None:
             # live corpus — never a re-extracted, deleted, or excluded file, so
             # stale symbols cannot resurrect. Fails open (changed-batch-only
             # resolution, the pre-fix behavior) on an unreadable graph.
-            if incremental_mode and existing_graph_path.exists():
+            if saved_graph is not None and not _refresh_js_resolution:
                 _ctx_nodes: list[dict] = []
                 _ctx_edges: list[dict] = []
                 try:
@@ -5089,9 +5755,6 @@ def dispatch_command(cmd: str) -> None:
                         check_graph_file_size_cap as _ctx_size_cap,
                     )
                     _ctx_size_cap(existing_graph_path)
-                    _ctx_graph = json.loads(
-                        existing_graph_path.read_text(encoding="utf-8")
-                    )
                     _ctx_root = Path(os.path.abspath(target))
 
                     def _ctx_identity(source_file) -> str | None:
@@ -5115,12 +5778,54 @@ def dispatch_command(cmd: str) -> None:
                     # A C++ forward fold is re-established from all live source/proof files.
                     from graphify.extractors.resolution import _cpp_reconciliation_paths
                     code_files = _cpp_reconciliation_paths(
-                        list(code_files), _ctx_graph.get("nodes", []), _ctx_root,
+                        list(code_files), saved_graph.get("nodes", []), _ctx_root,
                         available_paths=[Path(p) for p in files_by_type.get("code", [])],
                         changed_paths=[Path(p) for p in [*deleted_files, *excluded_files, *graph_stale_sources]],
                     )
+                    # Files whose ids collide with a changed or deleted one are
+                    # salted apart only when extracted in one batch; the unchanged
+                    # importers of a deleted file (``includes`` partials too) or a
+                    # changed JS/TS barrel must re-extract so their placeholders
+                    # and edges match a full build. A source only the graph still
+                    # names (absent from the manifest) is gone too, so its
+                    # importers are widened like a deleted file's.
+                    from graphify.watch import (
+                        _context_salted_stub_ids,
+                        _incremental_partners,
+                    )
+                    _neighbour_partners = _incremental_partners(
+                        list(code_files),
+                        {
+                            _i for _i in (
+                                _ctx_identity(p)
+                                for p in [*deleted_files, *excluded_files, *graph_stale_sources]
+                            ) if _i
+                        },
+                        [Path(p) for p in files_by_type.get("code", [])],
+                        saved_graph,
+                        _ctx_identity,
+                        _ctx_root,
+                        set(),
+                    )
+                    code_files = list(code_files) + _neighbour_partners
+                    # Unchanged files re-extracted because a neighbour changed:
+                    # their AST cache entry replays the old resolution.
+                    if _neighbour_partners:
+                        ast_kwargs["refresh_paths"] = _neighbour_partners
                     _ctx_live.difference_update(_ctx_identity(p) for p in code_files)
-                    for _node in _ctx_graph.get("nodes", []):
+                    # Sourceless stub ids an unchanged file holds salted with its
+                    # path: a re-extracted file referencing the same type salts
+                    # its copy as well, as a full build would.
+                    _ctx_stub_ids = _context_salted_stub_ids(
+                        saved_graph.get("nodes", []),
+                        saved_graph.get("links", saved_graph.get("edges", [])),
+                        _ctx_identity,
+                        _ctx_root,
+                        _ctx_live,
+                    )
+                    if _ctx_stub_ids:
+                        ast_kwargs["resolution_context_stub_ids"] = _ctx_stub_ids
+                    for _node in saved_graph.get("nodes", []):
                         if not _node.get("id") or not _ctx_is_ast_tier(_node):
                             continue
                         _sf = _node.get("source_file")
@@ -5136,14 +5841,15 @@ def dispatch_command(cmd: str) -> None:
                         # Keep bounded resolver identity for unchanged nodes;
                         # these markers cannot be reconstructed from labels.
                         for _marker in (
-                            "_callable", "_callable_class", "_elixir_module", "_cpp_qualified",
+                            "_callable", "_callable_class", "_elixir_module", "_cpp_qualified", "_kotlin_class",
                             "_cpp_class_kind", "_cpp_fields", "_cpp_reconcile_files",
                             "_cpp_member_records", "_cpp_lookup", "_cpp_field_positions",
                             "_cpp_type_bindings", "_cpp_include_positions", "_cpp_include_paths",
                             "_rust_impl_key", "_rust_declaration_count",
                             "_ts_public_twin", "_py_property", "_java_ret", "_java_type",
-                            "_ts_fields", "_ts_static_fields",
-                            "_py_fixture", "_py_return_type", "_go_fields",
+                            "_ts_fields", "_ts_static_fields", "_ts_static_returns", "_ts_property_shape",
+                            "_ts_required_direct_methods",
+                            "_py_fixture", "_py_return_type", "_go_fields", "_go_field_names",
                             "_go_package_path",
                         ):
                             if _node.get(_marker) or (_marker.startswith("_cpp_") and isinstance(_node.get(_marker), (dict, list))):
@@ -5185,13 +5891,17 @@ def dispatch_command(cmd: str) -> None:
                         _ctx_nodes.append(_ctx_node)
                     # Import edges come too: a TS field inherited from an unchanged file
                     # is typed by that file's imports, as in a full build.
-                    for _edge in _ctx_graph.get(
-                        "links", _ctx_graph.get("edges", [])
+                    # Go `embeds` edges and type-set constraints complete an unchanged
+                    # interface's method set, which interface dispatch matches against.
+                    for _edge in saved_graph.get(
+                        "links", saved_graph.get("edges", [])
                     ):
                         if _edge.get("relation") not in (
-                            "contains", "method", "inherits", "imports", "imports_from"
+                            "contains", "method", "inherits", "imports", "imports_from",
+                            "embeds",
                         ):
-                            if not (_edge.get("relation") == "references" and _edge.get("context") == "return_type"):
+                            if not (_edge.get("relation") == "references"
+                                    and _edge.get("context") in ("return_type", "type_constraint")):
                                 continue
                         if not _ctx_is_ast_tier(_edge):
                             continue
@@ -5209,8 +5919,11 @@ def dispatch_command(cmd: str) -> None:
                             _ctx_edge["_cpp_include_proof"] = True
                         if _edge.get("relation") == "imports" and isinstance(_edge.get("source_location"), str):
                             _ctx_edge["source_location"] = _edge["source_location"]
-                        if _edge.get("context") == "return_type":
-                            _ctx_edge["context"] = "return_type"
+                        if _edge.get("relation") == "imports" and isinstance(_edge.get("_python_reexport_names"), list):
+                            # A package __init__.py's re-exports, for `pkg.Name()` calls.
+                            _ctx_edge["_python_reexport_names"] = _edge["_python_reexport_names"]
+                        if _edge.get("context") in ("return_type", "type_constraint"):
+                            _ctx_edge["context"] = _edge["context"]
                         _edge_metadata = _edge.get("metadata")
                         if (
                             isinstance(_edge_metadata, dict)
@@ -5236,8 +5949,9 @@ def dispatch_command(cmd: str) -> None:
                         _ctx_edges.append(_ctx_edge)
                 except Exception:
                     _ctx_nodes, _ctx_edges = [], []
+                    ast_kwargs.pop("resolution_context_stub_ids", None)
                 # Only the context lists are needed; free the full parse.
-                _ctx_graph = None
+                saved_graph = None
                 if _ctx_nodes:
                     ast_kwargs["resolution_context_nodes"] = _ctx_nodes
                 if _ctx_edges:
@@ -5256,10 +5970,20 @@ def dispatch_command(cmd: str) -> None:
                 if not cli_allow_partial:
                     sys.exit(1)
                 ast_result = {"nodes": [], "edges": [], "input_tokens": 0, "output_tokens": 0}
+                _ast_pass_incomplete = True
                 _extraction_incomplete = True  # the whole AST pass was lost
             # Only extract() reads the resolution context; free it before the
             # semantic pass and graph build.
             del ast_kwargs
+        # An unresolved `import()` target is a node whose source_file is the
+        # specifier; _stale_graph_sources reads that unscanned path as deleted.
+        # Keep the placeholders a full build keeps out of the prune (#4161).
+        if graph_stale_sources and existing_graph_path.exists():
+            _placeholders = _placeholder_stale_sources(
+                existing_graph_path, manifest_path, target, graph_stale_sources,
+                {n.get("source_file") for n in ast_result.get("nodes", [])}, code_files,
+            )
+            graph_stale_sources = [s for s in graph_stale_sources if s not in _placeholders]
         stages.mark("AST extract")
 
         # Semantic extraction on docs/papers/images. Check cache first.
@@ -5574,11 +6298,51 @@ def dispatch_command(cmd: str) -> None:
         # #2543: also drop AST sources that failed (missing optional extra /
         # zero-node anomaly) so they are not frozen as up-to-date.
         _failed_ast_sources = list(ast_result.get("failed_sources") or [])
+        _protected_failures: list[str] = []
         if _failed_ast_sources:
-            _extraction_incomplete = True
+            # #5245: a failed source with no saved AST records in the existing
+            # graph (most commonly one whose optional extra was never
+            # installed, so it has NEVER once succeeded) has nothing for the
+            # #479 shrink guard to protect, so its failure alone must not arm
+            # that guard and refuse an otherwise complete, unrelated run —
+            # retrying can never heal a permanently missing extra anyway. A
+            # failed source that DID have saved records (a parser regression
+            # on a file that used to succeed) still arms the guard as before.
+            from graphify.export import (
+                existing_graph_node_counts_by_source as _existing_counts_by_source,
+                MALFORMED_GRAPH as _shrink_malformed,
+            )
+            _existing_counts = _existing_counts_by_source(graph_json_path)
+            if _existing_counts is _shrink_malformed:
+                # Can't verify which failed sources had saved records; stay
+                # fail safe and treat every one of them as protected.
+                _protected_failures = list(_failed_ast_sources)
+            else:
+                # failed_sources holds the resolved paths detect() dispatched
+                # (absolute), while an existing graph's source_file is written
+                # root-relative — normalize both to the same key before
+                # comparing, or every lookup here would miss.
+                def _shrink_path_key(value) -> str:
+                    p = Path(value)
+                    if not p.is_absolute():
+                        p = Path(target) / p
+                    try:
+                        return os.path.normcase(str(p.resolve()))
+                    except (OSError, RuntimeError):
+                        return os.path.normcase(os.path.abspath(str(p)))
+
+                _counts_by_key = {
+                    _shrink_path_key(sf): n for sf, n in (_existing_counts or {}).items() if n
+                }
+                _protected_failures = [
+                    sf for sf in _failed_ast_sources if _counts_by_key.get(_shrink_path_key(sf))
+                ]
+            if _protected_failures:
+                _extraction_incomplete = True
             print(
                 f"[graphify extract] AST extraction incomplete for "
-                f"{len(_failed_ast_sources)} source(s); failed sources will not "
+                f"{len(_failed_ast_sources)} source(s): "
+                f"{', '.join(sorted(_failed_ast_sources))}; failed sources will not "
                 "replace saved AST records and remain pending for retry.",
                 file=sys.stderr,
             )
@@ -5622,6 +6386,41 @@ def dispatch_command(cmd: str) -> None:
             {f for _fl in files_by_type.values() for f in _fl}
             if has_path else None
         )
+        _resolution_inputs = detection.get("resolution_inputs", [])
+        if _scan_corpus is not None:
+            _scan_corpus.update(_resolution_inputs)
+
+        # #6256: a failed YAML, TOML or JSON file never blocks the
+        # resolver-snapshot save below; the JS/TS resolver never links to
+        # those. Any other failed source blocks it when it has saved records
+        # (the #5245 set) or is a JS/TS-family module (Vue, Svelte and Astro
+        # included), which imports can resolve to even on its first run, so
+        # the retry re-resolves its unchanged importers. Any other source that
+        # never succeeded had no edges for the refresh to leave stale. A
+        # source that can never parse (a Helm template, an invalid fixture)
+        # would otherwise stop every later save. Failed sources are still
+        # cleared from the manifest, so the next run retries them.
+        from graphify.extract import _lang_family
+        from graphify.rcfile import effective_suffix as _effective_suffix
+        _protected_failure_set = set(_protected_failures)
+        _refresh_blocking_failures = [
+            sf for sf in _failed_ast_sources
+            if _effective_suffix(sf).lower() not in _JS_REFRESH_INERT_SUFFIXES
+            and (sf in _protected_failure_set or _lang_family(sf) == "jsts")
+        ]
+
+        def _save_extract_manifest() -> None:
+            if _refresh_js_resolution and (_ast_pass_incomplete or _refresh_blocking_failures):
+                # Retrying only a failed callee would not repair edges of its
+                # unchanged callers. Keep the previous resolver snapshot so
+                # the full refresh retries even for a deleted input.
+                return
+            _save_manifest(
+                {**_manifest_files, "resolution_inputs": _resolution_inputs},
+                manifest_path=str(manifest_path), kind="both", root=target,
+                scan_corpus=_scan_corpus, clear_semantic=_cleared_semantic,
+                clear_ast=_cleared_ast or None, ast_empty=_ast_empty_sources or None,
+            )
 
         def _invalidate_file_manifest_for_db_graph() -> None:
             if has_path:
@@ -5650,6 +6449,7 @@ def dispatch_command(cmd: str) -> None:
             )
             if (
                 incremental_mode
+                and not (_refresh_js_resolution and _ast_pass_incomplete)
                 and not code_files
                 and not semantic_files
                 and not deleted_files
@@ -5677,7 +6477,16 @@ def dispatch_command(cmd: str) -> None:
                     "(--no-cluster); outputs left untouched."
                 )
                 try:
-                    _save_manifest(_manifest_files, manifest_path=str(manifest_path), kind="both", root=target, scan_corpus=_scan_corpus, clear_semantic=_cleared_semantic, clear_ast=_cleared_ast or None, ast_empty=_ast_empty_sources or None)
+                    _save_manifest(
+                        _manifest_files,
+                        manifest_path=str(manifest_path),
+                        kind="both",
+                        root=target,
+                        scan_corpus=_scan_corpus,
+                        clear_semantic=_cleared_semantic,
+                        clear_ast=_cleared_ast or None,
+                        restamp=False,
+                    )
                 except Exception as exc:
                     print(f"[graphify extract] warning: could not write manifest: {exc}", file=sys.stderr)
                 stages.total()
@@ -5825,7 +6634,7 @@ def dispatch_command(cmd: str) -> None:
                 )
             try:
                 if has_path:
-                    _save_manifest(_manifest_files, manifest_path=str(manifest_path), kind="both", root=target, scan_corpus=_scan_corpus, clear_semantic=_cleared_semantic, clear_ast=_cleared_ast or None, ast_empty=_ast_empty_sources or None)
+                    _save_extract_manifest()
             except Exception as exc:
                 print(f"[graphify extract] warning: could not write manifest: {exc}", file=sys.stderr)
             if global_merge:
@@ -5916,7 +6725,8 @@ def dispatch_command(cmd: str) -> None:
             )
             sys.exit(1)
 
-        communities = _cluster(G, resolution=cli_resolution, exclude_hubs_percentile=cli_exclude_hubs)
+        communities = _cluster(G, resolution=cli_resolution, exclude_hubs_percentile=cli_exclude_hubs,
+                                cache_dir=graphify_out)
         stages.mark("cluster")
         cohesion = _score_all(G, communities)
         try:
@@ -6046,7 +6856,7 @@ def dispatch_command(cmd: str) -> None:
         _wja(analysis_path, analysis, indent=2)
         try:
             if has_path:
-                _save_manifest(_manifest_files, manifest_path=str(manifest_path), kind="both", root=target, scan_corpus=_scan_corpus, clear_semantic=_cleared_semantic, clear_ast=_cleared_ast or None, ast_empty=_ast_empty_sources or None)
+                _save_extract_manifest()
         except Exception as exc:
             print(f"[graphify extract] warning: could not write manifest: {exc}", file=sys.stderr)
 
@@ -6271,6 +7081,14 @@ def dispatch_command(cmd: str) -> None:
         from graphify.paths import write_json_atomic as _wja
         _wja(out_path2, merged2, ensure_ascii=False)
         print(f"Merged: {len(merged2['nodes'])} nodes, {len(merged2['edges'])} edges")
+
+    elif cmd in _TERSE_COMMANDS:
+        # Terse `file:line` lookups (def/callers/callees/chain/importers/tests/
+        # outline): a token-cheap alternative to `query` for precise structural
+        # answers. Reads graph.json only; `callers` additionally cross-checks rg
+        # because the graph under-reports call sites. See graphify/terse.py.
+        from graphify.terse import dispatch_terse
+        sys.exit(dispatch_terse(cmd, sys.argv[2:]))
 
     elif Path(cmd).exists() or cmd in (".", "..") or cmd.startswith(("./", "../", "/", "~")):
         # User ran `graphify <path>` directly — treat as `graphify extract <path>`.

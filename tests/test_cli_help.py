@@ -66,6 +66,49 @@ def test_help_lists_every_install_platform():
         )
 
 
+def test_help_places_clones_own_options_after_clone_not_merge_graphs():
+    """#2636: `clone`'s own `--branch`/`--out` lines were appended after the
+    `merge-graphs` block instead of directly after `clone`, so the listing
+    read as though `merge-graphs` took `--branch` and a second, differently
+    described `--out`. Both option lines must sit between `clone` and
+    `merge-driver`, and `merge-graphs` must keep only its own `--out`."""
+    r = subprocess.run(
+        [PYTHON, "-m", "graphify", "--help"],
+        capture_output=True,
+        text=True,
+    )
+    assert r.returncode == 0, f"--help should exit 0: {r.stderr}"
+    out = r.stdout
+    clone_at = out.index("  clone <github-url>")
+    branch_at = out.index("--branch <branch>")
+    clone_out_at = out.index("clone to a custom directory")
+    merge_driver_at = out.index("  merge-driver <base>")
+    merge_graphs_at = out.index("  merge-graphs <g1> <g2>")
+    assert clone_at < branch_at < clone_out_at < merge_driver_at < merge_graphs_at
+    merge_graphs_block = out[merge_graphs_at:out.index("  add <url>")]
+    assert "--branch" not in merge_graphs_block
+    assert merge_graphs_block.count("--out") == 1
+
+
+def test_help_aligns_the_uninstall_and_diagnose_description_columns():
+    """#2636: four lines in the help text were one space short of the
+    two-space-wider description column every other entry uses, which breaks
+    alignment when the listing is viewed in a fixed-width font."""
+    r = subprocess.run(
+        [PYTHON, "-m", "graphify", "--help"],
+        capture_output=True,
+        text=True,
+    )
+    assert r.returncode == 0, f"--help should exit 0: {r.stderr}"
+    for line in (
+        "  droid uninstall         remove graphify section from AGENTS.md",
+        "  trae uninstall          remove graphify section from AGENTS.md",
+        "  trae-cn uninstall       remove graphify section from AGENTS.md",
+        "  diagnose multigraph     report same-endpoint edge collapse risk in graph.json",
+    ):
+        assert line in r.stdout, f"misaligned help line: {line!r}"
+
+
 def test_help_lists_project_query_defaults_and_depth_range():
     result = subprocess.run([PYTHON, "-m", "graphify", "--help"], capture_output=True, text=True)
     assert result.returncode == 0

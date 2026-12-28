@@ -217,11 +217,20 @@ def test_overloaded_callers_keep_body_scoped_receiver_types(tmp_path: Path):
         ),
     })
 
-    run = _find(result, ".run()", "checkout")
+    # Each overload is its own node (#5251), so each keeps the call its own
+    # body makes, typed by the receiver declared in that body.
+    runs = {
+        node["source_location"]: node["id"]
+        for node in result["nodes"]
+        if node.get("label") == ".run()" and "checkout" in node["id"]
+    }
+    run_int, run_string = runs["L2"], runs["L3"]
     gateway_charge = _find(result, ".charge()", "paymentgateway")
     audit_charge = _find(result, ".charge()", "auditlog")
-    assert (run, gateway_charge) in calls
-    assert (run, audit_charge) in calls
+    assert (run_int, gateway_charge) in calls
+    assert (run_string, audit_charge) in calls
+    assert (run_int, audit_charge) not in calls
+    assert (run_string, gateway_charge) not in calls
 
 
 def test_ambiguous_receiver_type_emits_no_edge(tmp_path: Path):
@@ -833,3 +842,62 @@ def test_schema_bump_retires_java_entries_cached_without_static_field_chains(
     r = extract(paths, root=tmp_path, cache_root=tmp_path, parallel=False)
     calls = {(e["source"], e["target"]) for e in r["edges"] if e["relation"] == "calls"}
     assert (_find(r, ".handle()", "handler"), _find(r, ".get()", "service")) in calls
+
+
+def test_package_qualified_static_method_call_resolves(tmp_path: Path):
+    calls, result = _calls(tmp_path, {
+        "app/MathUtil.java": (
+            "package app;\n"
+            "public class MathUtil { public static int add(int a, int b) { return a + b; } }\n"
+        ),
+        "other/MathUtil.java": (
+            "package other;\n"
+            "public class MathUtil { public static int add(int a, int b) { return 0; } }\n"
+        ),
+        "caller/Runner.java": (
+            "package caller;\n"
+            "public class Runner {\n"
+            "    public int go() { return app.MathUtil.add(1, 2); }\n"
+            "    public int wrong() { return nope.MathUtil.add(1, 2); }\n"
+            "}\n"
+        ),
+    })
+
+    app_add = _find(result, ".add()", "app_mathutil")
+    other_add = _find(result, ".add()", "other_mathutil")
+    go_nid = _find(result, ".go()", "runner")
+    wrong_nid = _find(result, ".wrong()", "runner")
+    assert (go_nid, app_add) in calls
+    assert (go_nid, other_add) not in calls
+    assert (wrong_nid, app_add) not in calls
+    assert (wrong_nid, other_add) not in calls
+
+
+def test_nested_class_enclosing_field_shadows_package_qualified_call(tmp_path: Path):
+    calls, result = _calls(tmp_path, {
+        "app/MathUtil.java": (
+            "package app;\n"
+            "public class MathUtil { public static int add(int a, int b) { return a + b; } }\n"
+        ),
+        "other/MathUtil.java": (
+            "package other;\n"
+            "public class MathUtil { public static int add(int a, int b) { return a + b; } }\n"
+        ),
+        "caller/Outer.java": (
+            "package caller;\n"
+            "public class Outer {\n"
+            "    private Object app;\n"
+            "    public class Inner {\n"
+            "        public int control() { return other.MathUtil.add(1, 2); }\n"
+            "        public int shadowed() { return app.MathUtil.add(1, 2); }\n"
+            "    }\n"
+            "}\n"
+        ),
+    })
+
+    app_add = _find(result, ".add()", "app_mathutil")
+    other_add = _find(result, ".add()", "other_mathutil")
+    control_nid = _find(result, ".control()", "inner")
+    shadowed_nid = _find(result, ".shadowed()", "inner")
+    assert (control_nid, other_add) in calls
+    assert (shadowed_nid, app_add) not in calls
