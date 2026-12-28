@@ -16024,9 +16024,9 @@ def extract(
             ]
             if direct_matches:
                 candidates = direct_matches
-        if rc.get("language") == "go" or _lang_family(rc.get("source_file")) == "jsts":
-            # Go and JS/TS bare calls never reach class/type methods (methods
-            # always require a receiver such as `this.m()` or `obj.m()`, #6298).
+        if rc.get("language") == "go" or _lang_family(rc.get("source_file")) in ("jsts", "php"):
+            # Go, JS/TS, and PHP bare calls never reach class/type methods (methods
+            # always require a receiver such as `this.m()`, `obj.m()`, or `$obj->m()`, #6298).
             candidates = [candidate for candidate in candidates if candidate not in _method_nids]
         if not candidates:
             continue
