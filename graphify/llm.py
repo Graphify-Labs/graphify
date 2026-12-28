@@ -3435,7 +3435,12 @@ def _call_llm(
     key = _get_backend_api_key(backend)
     if not key and backend == "ollama":
         ollama_url = _resolve_ollama_base_url(cfg.get("base_url", ""))
-        _validate_ollama_base_url(ollama_url)
+        try:
+            _validate_ollama_base_url(ollama_url)
+        except ValueError as exc:
+            # A refused OLLAMA_BASE_URL is a configuration error: nothing was
+            # sent, so retry layers must not treat it as a bad reply.
+            raise LLMConfigError(str(exc)) from exc
         key = "ollama"
     if not key and backend not in ("bedrock", "claude-cli"):
         raise LLMConfigError(

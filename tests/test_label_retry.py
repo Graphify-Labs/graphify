@@ -281,3 +281,27 @@ def test_label_communities_parallel_cancels_queued_batches_on_config_error(monke
     # batch per worker. The rest are cancelled before they start.
     assert all_cancelled.is_set()
     assert calls["n"] <= 3
+
+
+def test_label_batch_does_not_retry_a_refused_ollama_base_url(monkeypatch):
+    """A link-local/metadata OLLAMA_BASE_URL is refused before any request is
+    sent, so it is a configuration error, not an unparseable reply: one call,
+    no split-retry, and LLMConfigError (still a ValueError) reaches the caller.
+    """
+    monkeypatch.setenv("OLLAMA_BASE_URL", "http://169.254.169.254/v1")
+    monkeypatch.setattr(llm_mod, "_get_backend_api_key", lambda _backend: "")
+    calls = {"n": 0}
+    real_call_llm = llm_mod._call_llm
+
+    def counting_call_llm(prompt: str, **kwargs) -> str:
+        calls["n"] += 1
+        return real_call_llm(prompt, **kwargs)
+
+    monkeypatch.setattr(llm_mod, "_call_llm", counting_call_llm)
+    batch_cids = [1, 2, 3, 4, 5, 6, 7, 8]
+    batch_lines = [f"Community {cid}: node_{cid}" for cid in batch_cids]
+    with pytest.raises(llm_mod.LLMConfigError, match="link-local/metadata"):
+        llm_mod._label_batch_with_retry(
+            batch_cids, batch_lines, backend="ollama", model=None,
+        )
+    assert calls["n"] == 1
