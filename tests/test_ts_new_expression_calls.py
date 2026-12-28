@@ -25,6 +25,9 @@ def _calls(tmp_path: Path, files: dict[str, str]):
 
 
 def test_ts_new_expression_emits_calls_edge_in_file(tmp_path: Path):
+    # Foo declares an explicit constructor, so the construction edge lands on the
+    # constructor rather than the class (the Java rule, #1373): a bare class edge
+    # survives only when no constructor is written (see the cross-file case).
     calls, _ = _calls(tmp_path, {
         "main.ts": (
             "class Foo {\n"
@@ -35,7 +38,8 @@ def test_ts_new_expression_emits_calls_edge_in_file(tmp_path: Path):
             "}\n"
         )
     })
-    assert any(s == "caller()" and t == "Foo" for s, t in calls)
+    assert any(s == "caller()" and t == ".constructor()" for s, t in calls)
+    assert not any(s == "caller()" and t == "Foo" for s, t in calls)
 
 
 def test_ts_new_expression_resolves_cross_file(tmp_path: Path):

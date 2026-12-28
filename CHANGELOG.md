@@ -2,6 +2,17 @@
 
 Full release notes with details on each version: [GitHub Releases](https://github.com/Graphify-Labs/graphify/releases)
 
+## 0.9.137 (2026-12-28)
+
+Upgrades the Blood extractor to a real tree-sitter AST pass behind an optional dependency, and points construction call edges at the constructor in five more languages. Blood extraction output changes when the grammar is installed, and the Python, JavaScript, TypeScript, PHP, and Ruby call graphs change for any code that constructs objects, so cached extractions for the affected files re-run on the first build after upgrading (the AST cache is namespaced by version); there is no schema bump and nothing else re-extracts.
+
+### Blood
+- **blood** `.blood` now parses with the [tree-sitter-blood](https://github.com/Graphify-Labs/tree-sitter-blood) grammar (Graphify Labs' fork of Anomaly's Blood grammar) when the optional `graphifyy[blood]` dependency is installed, and falls back to the existing regex extractor when it is not, so the default install is unchanged and needs no C toolchain. The AST path emits the same node/edge/raw_calls schema but is materially more accurate: a `fn` inside an `impl`/`service`/`layer`/`bundle` body is correctly a method of its type rather than leaking out as a free function when an effect clause (`fails { E }`) sits before the body; calls inside string interpolation (`"${fmt(x)}"`) are resolved instead of lost to string-blanking; enum variants and `implements` edges the regex brace matcher missed are recovered; and a function body that the grammar attaches to a trailing `requires`-clause call is recovered so its calls are still found. Validated against the full ~6,500-file Blood tree: the AST path adds roughly 3,800 method edges, 6,100 enum-variant edges, and 1,700 resolved calls over the regex pass, with no structural edge lost beyond a handful of deeply nested clause cases.
+- **blood** Dotted calls now resolve to their target where the target is unambiguous: a function-on-type call such as `Cart.new()` binds to that type's `new` method, and a full-path call such as `std.num.by_key()` binds to the free function in the `std.num` namespace, while a call on a value such as `cart.total()` or `self.foo()` is correctly left unresolved. Calls written with explicit type arguments (`by_key<K, V>(...)`) are seen and dispatched rather than dropped.
+
+### Call graph
+- **python, javascript, typescript, php, ruby** A construction call now links to the class's constructor (`__init__`, `constructor`, `__construct`, `initialize`) when the class defines one, instead of stopping at the class node, matching the behavior already in place for Java and C#. When the class declares no constructor the edge still targets the class, so no call is lost. This makes caller-to-constructor paths traversable in the five languages that previously dead-ended at the type, and it applies on incremental rebuilds as well as full builds.
+
 ## 0.9.136 (2026-12-27)
 
 Adds a bitemporal history layer with conflict resolution, and sharpens the Blood extractor. The Blood extractor emits different edges than 0.9.135, so its cached extractions re-run on the first build after upgrading (the AST cache is namespaced by version); there is no schema bump and nothing else re-extracts.

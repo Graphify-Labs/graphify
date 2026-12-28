@@ -1,8 +1,11 @@
-"""Tests for the Blood extractor (graphify/extractors/blood.py).
+"""Tests for the regex Blood extractor (graphify/extractors/blood.py).
 
 Blood is Anomaly's systems language (Rust-like surface, effect clauses, no
-imports). The extractor is a regex fallback -- no Python tree-sitter binding
-exists -- so these tests pin the node/edge/raw_calls behaviour directly.
+imports). ``.blood`` dispatches through ``graphify.extractors.blood_ts``, which
+prefers the tree-sitter grammar (optional ``graphifyy[blood]`` dependency) and
+falls back to this regex extractor when the wheel is absent. These tests pin the
+regex fallback's node/edge/raw_calls behaviour directly; the AST path and the
+dispatch are covered in test_blood_ast_extractor.py.
 """
 from __future__ import annotations
 
@@ -11,6 +14,7 @@ from pathlib import Path
 from graphify.detect import CODE_EXTENSIONS, FileType, classify_file
 from graphify.extract import _DISPATCH, extract
 from graphify.extractors.blood import extract_blood
+from graphify.extractors.blood_ts import extract_blood as extract_blood_dispatch
 
 
 def _labels(result: dict) -> set[str]:
@@ -29,7 +33,7 @@ def _edges(result: dict, relation: str) -> set[tuple[str, str]]:
 def test_blood_extension_is_registered():
     assert ".blood" in CODE_EXTENSIONS
     assert ".blood" in _DISPATCH
-    assert _DISPATCH[".blood"] is extract_blood
+    assert _DISPATCH[".blood"] is extract_blood_dispatch
 
 
 def test_blood_file_classified_as_code(tmp_path):
