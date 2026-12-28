@@ -974,3 +974,97 @@ def test_terse_ignores_null_and_empty_src_tgt_markers(tmp_path):
     assert "b.py:2" in out or "callee()" in out
 
     assert terse.TerseGraph.edge_src({"_src": 0, "source": "fallback"}) == "0"
+
+
+def _same_basename_graph() -> "terse.TerseGraph":
+    return terse.TerseGraph(
+        {
+            "nodes": [
+                {"id": "a_idx", "label": "index.ts", "source_file": "pkg/a/index.ts", "source_location": "L1", "file_type": "code"},
+                {"id": "a_init", "label": "init()", "source_file": "pkg/a/index.ts", "source_location": "L2", "file_type": "code"},
+                {"id": "b_idx", "label": "index.ts", "source_file": "pkg/b/index.ts", "source_location": "L1", "file_type": "code"},
+                {"id": "b_init", "label": "init()", "source_file": "pkg/b/index.ts", "source_location": "L5", "file_type": "code"},
+                {"id": "u1", "label": "u1.ts", "source_file": "u1.ts", "source_location": "L1", "file_type": "code"},
+                {"id": "u2", "label": "u2.ts", "source_file": "u2.ts", "source_location": "L1", "file_type": "code"},
+            ],
+            "links": [
+                {"source": "u1", "target": "a_idx", "relation": "imports_from", "source_file": "u1.ts", "source_location": "L3"},
+                {"source": "u2", "target": "b_idx", "relation": "imports_from", "source_file": "u2.ts", "source_location": "L7"},
+            ],
+        },
+        Path("."),
+    )
+
+
+def test_outline_and_importers_respect_directory_prefix():
+    g = _same_basename_graph()
+
+    for target, expected_outline, expected_importers in [
+        ("pkg/a/index.ts", ["pkg/a/index.ts:2  init()"], ["u1.ts:3"]),
+        ("a/index", ["pkg/a/index.ts:2  init()"], ["u1.ts:3"]),
+        ("pkg/b/index.ts", ["pkg/b/index.ts:5  init()"], ["u2.ts:7"]),
+        ("index.ts", ["pkg/a/index.ts:2  init()", "pkg/b/index.ts:5  init()"], ["u1.ts:3", "u2.ts:7"]),
+    ]:
+        out, err = io.StringIO(), io.StringIO()
+        assert terse.cmd_outline(g, target, out, err) == terse.EXIT_OK, target
+        assert out.getvalue().splitlines() == expected_outline
+
+        out, err = io.StringIO(), io.StringIO()
+        assert terse.cmd_importers(g, target, out, err) == terse.EXIT_OK, target
+        assert out.getvalue().splitlines() == expected_importers
+
+
+def test_def_file_filter_respects_directory_prefix():
+    g = _same_basename_graph()
+    out, err = io.StringIO(), io.StringIO()
+    assert terse.cmd_def(g, "pkg/a/index.ts:init", out, err) == terse.EXIT_OK
+    assert out.getvalue().splitlines() == ["pkg/a/index.ts:2"]
+
+
+def test_absolute_path_matches_repo_relative_graph_path():
+    g = _same_basename_graph()
+    for target, expected_outline, expected_importers in [
+        ("/workspace/repo/pkg/a/index.ts", ["pkg/a/index.ts:2  init()"], ["u1.ts:3"]),
+        ("/workspace/repo/pkg/b/index.ts", ["pkg/b/index.ts:5  init()"], ["u2.ts:7"]),
+        (r"C:\workspace\repo\pkg\a\index.ts", ["pkg/a/index.ts:2  init()"], ["u1.ts:3"]),
+    ]:
+        out, err = io.StringIO(), io.StringIO()
+        assert terse.cmd_outline(g, target, out, err) == terse.EXIT_OK, target
+        assert out.getvalue().splitlines() == expected_outline
+
+        out, err = io.StringIO(), io.StringIO()
+        assert terse.cmd_importers(g, target, out, err) == terse.EXIT_OK, target
+        assert out.getvalue().splitlines() == expected_importers
+
+    out, err = io.StringIO(), io.StringIO()
+    assert terse.cmd_def(g, "/workspace/repo/pkg/a/index.ts:init", out, err) == terse.EXIT_OK
+    assert out.getvalue().splitlines() == ["pkg/a/index.ts:2"]
+
+
+def test_leading_dot_file_is_not_matched_by_bare_name():
+    g = terse.TerseGraph(
+        {
+            "nodes": [
+                {"id": "dotenv", "label": ".env", "source_file": ".env", "source_location": "L1", "file_type": "config"},
+                {"id": "dotenv_key", "label": "SECRET", "source_file": ".env", "source_location": "L1", "file_type": "config"},
+                {"id": "env_py", "label": "env.py", "source_file": "env.py", "source_location": "L1", "file_type": "code"},
+                {"id": "env_load", "label": "load_env()", "source_file": "env.py", "source_location": "L3", "file_type": "code"},
+                {"id": "app", "label": "app.py", "source_file": "app.py", "source_location": "L1", "file_type": "code"},
+            ],
+            "links": [
+                {"source": "app", "target": "env_py", "relation": "imports_from", "source_file": "app.py", "source_location": "L2"},
+            ],
+        },
+        Path("."),
+    )
+    out, err = io.StringIO(), io.StringIO()
+    assert terse.cmd_outline(g, "env", out, err) == terse.EXIT_OK
+    assert out.getvalue().splitlines() == ["env.py:3  load_env()"]
+
+    out, err = io.StringIO(), io.StringIO()
+    assert terse.cmd_importers(g, "env", out, err) == terse.EXIT_OK
+    assert out.getvalue().splitlines() == ["app.py:2"]
+
+    out, err = io.StringIO(), io.StringIO()
+    assert terse.cmd_outline(g, ".env", out, err) == terse.EXIT_OK
+    assert out.getvalue().splitlines() == [".env:1  SECRET"]
