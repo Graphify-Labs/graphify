@@ -8,6 +8,8 @@ from __future__ import annotations
 
 import json
 
+import pytest
+
 from graphify import bitemporal as bt
 from graphify.bitemporal import ConflictPolicy as CP
 
@@ -525,3 +527,22 @@ def test_sqlite_export_overwrites(tmp_path):
     bt.export_sqlite(small, db)
     assert _norm(bt.at_commit_sqlite(db, "only")) == _norm(bt.at_commit(small, "only"))
     assert db.stat().st_size <= first
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["graphify", "history", "neighbors", "--at-commit", "abc123"],
+        ["graphify", "history", "at-commit", "--out", "out.json"],
+        ["graphify", "history", "cite", "--repo", "."],
+        ["graphify", "history", "ingest", "--partial"],
+    ],
+)
+def test_cli_history_missing_positional_after_options_prints_usage(monkeypatch, capsys, argv):
+    from graphify.cli import dispatch_command
+
+    monkeypatch.setattr("sys.argv", argv)
+    with pytest.raises(SystemExit) as exc:
+        dispatch_command("history")
+    assert exc.value.code == 2
+    assert "Usage:" in capsys.readouterr().err
