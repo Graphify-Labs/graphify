@@ -15016,7 +15016,7 @@ def extract(
         refreshed = {_cpp_source_key(p, root) for p in expanded}
         return extract(
             expanded, cache_root=cache_root, root=root, parallel=parallel,
-            max_workers=max_workers,
+            max_workers=max_workers, apexlang_corpus=apexlang_corpus,
             resolution_context_nodes=[n for n in resolution_context_nodes or []
                                       if _cpp_source_key(n.get("source_file", ""), root) not in refreshed],
             resolution_context_edges=[e for e in resolution_context_edges or []

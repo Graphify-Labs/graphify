@@ -251,6 +251,50 @@ def test_cached_apexlang_extraction_refreshes_when_only_database_mirror_changes(
     assert reads() == unresolved
 
 
+def test_cpp_reconciliation_keeps_the_apexlang_corpus(tmp_path, monkeypatch):
+    """A C++ batch that pulls in an unchanged file re-enters extract(); the APEXlang
+    page in that batch must still resolve against the unchanged mirror."""
+    from graphify import extract as extract_module
+
+    app = tmp_path / "apps/HR/130/pages/page.apx"
+    table = tmp_path / "database/HR/tables/HR_WORKERS.sql"
+    forward = tmp_path / "forward.h"
+    definition = tmp_path / "widget.h"
+    for path, text in (
+        (app, SAMPLE_PAGE_APX),
+        (table, 'CREATE TABLE "HR"."HR_WORKERS" (ID NUMBER);\n'),
+        (forward, "namespace ui { class Widget; }\n"),
+        (definition, "namespace ui { class Widget { public: int size; }; }\n"),
+    ):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+    corpus = [app, table, forward, definition]
+    unchanged = extract([table, definition], root=tmp_path, cache_root=tmp_path, parallel=False)
+
+    batches = []
+    original = extract_module._cpp_reconciliation_paths
+
+    def record(paths, *args):
+        expanded = original(paths, *args)
+        batches.append({p.name for p in expanded})
+        return expanded
+
+    monkeypatch.setattr(extract_module, "_cpp_reconciliation_paths", record)
+    result = extract(
+        [app, forward], root=tmp_path, cache_root=tmp_path, parallel=False,
+        apexlang_corpus=corpus,
+        resolution_context_nodes=unchanged["nodes"],
+        resolution_context_edges=unchanged["edges"],
+    )
+
+    # Reconciliation ran, and the mirror was reachable only through the corpus.
+    assert batches[-1] == {"page.apx", "forward.h", "widget.h"}
+    reads = {e["target"] for e in result["edges"]
+             if e["source"] == "apex_app_130_page_10_region_active_workers"
+             and e["relation"] == "reads_from"}
+    assert "database_hr_tables_hr_workers_hr_hr_workers" in reads
+
+
 @pytest.mark.parametrize(("apx_suffix", "sql_suffix"), [(".apx", ".sql"), (".page", ".ddl")])
 def test_oracle_mirror_rewire_preserves_unresolved_schema_and_plain_sql_binding(
     tmp_path, apx_suffix, sql_suffix,
