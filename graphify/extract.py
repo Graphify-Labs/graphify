@@ -18,7 +18,7 @@ from typing import Any, Callable, Iterable
 
 from .cache import load_cached, save_cached
 from .cargo_introspect import package_name
-from .ids import STYLESHEET_REFERENCE_PREFIX
+from .ids import STYLESHEET_REFERENCE_PREFIX, label_key, label_name
 from .security import redact_secrets
 from .mcp_ingest import extract_mcp_config, is_mcp_config_path
 from .manifest_ingest import extract_package_manifest, is_package_manifest_path
@@ -5462,7 +5462,7 @@ def _node_label_key(node: dict, fold: bool = False) -> str:
     # `_Response` must not share a key with an external `Response` and absorb its
     # reference during stub rewiring (#4269). Only drop call/generic punctuation
     # (`()`, `<>`, `.`, whitespace) so `Foo()` and `Foo` still match.
-    key = re.sub(r"[^a-zA-Z0-9_]+", "", label)
+    key = label_name(label)
     return key.lower() if fold else key
 
 
@@ -6658,8 +6658,7 @@ def _resolve_swift_member_calls(
         tt = result.get("swift_type_table")
         if tt and tt.get("path"):
             type_table_by_file[tt["path"]] = tt.get("table", {})
-    def _key(label: str) -> str:
-        return re.sub(r"[^a-zA-Z0-9]+", "", str(label)).lower()
+    _key = label_key
 
     # A genuine Swift type is the target of a `contains` edge from its file node.
     # Bare type references create a same-label shadow node (via ensure_named_node)
@@ -6925,8 +6924,7 @@ def _resolve_python_member_calls(
 
     Must run after id-disambiguation so node ids and caller_nids are final.
     """
-    def _key(label: str) -> str:
-        return re.sub(r"[^a-zA-Z0-9]+", "", str(label)).lower()
+    _key = label_key
 
     def _is_python_file(source_file: object) -> bool:
         # The effective suffix honours a `.graphifyrc` language override. Only a
@@ -7553,8 +7551,7 @@ def _resolve_typescript_member_calls(
     for a merged graph to finish (#3152); the gate above never sees it, since it only
     vets a name that did match locally.
     """
-    def _key(label: str) -> str:
-        return re.sub(r"[^a-zA-Z0-9]+", "", str(label)).lower()
+    _key = label_key
 
     type_table_by_file: dict[str, dict[str, str]] = {}
     factory_by_file: dict[str, dict[str, tuple[str, str]]] = {}
@@ -8116,8 +8113,7 @@ def _resolve_cpp_member_calls(
         if tt and tt.get("path"):
             type_table_by_file[tt["path"]] = tt.get("table", {})
 
-    def _key(label: str) -> str:
-        return re.sub(r"[^a-zA-Z0-9]+", "", str(label)).lower()
+    _key = label_key
 
     # A genuine C++ type is the target of a `contains` edge from its file node;
     # bare-reference shadow nodes (ensure_named_node stubs) are not contained, so
@@ -10162,8 +10158,7 @@ def _resolve_objc_member_calls(
                     del merged[field]
                     field_conflicts.add((cls_nid, field))
 
-    def _key(label: str) -> str:
-        return re.sub(r"[^a-zA-Z0-9]+", "", str(label)).lower()
+    _key = label_key
 
     contained = {e.get("target") for e in all_edges if e.get("relation") == "contains"}
 

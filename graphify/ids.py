@@ -47,7 +47,7 @@ import re
 import unicodedata
 from pathlib import Path
 
-__all__ = ["normalize_id", "make_id", "decl_salt", "DeclIdRegistry"]
+__all__ = ["normalize_id", "make_id", "label_name", "label_key", "decl_salt", "DeclIdRegistry"]
 
 # The colon keeps unindexed stylesheets distinct from canonical file/symbol IDs.
 STYLESHEET_REFERENCE_PREFIX = "ref:stylesheet:"
@@ -59,6 +59,9 @@ STYLESHEET_REFERENCE_PREFIX = "ref:stylesheet:"
 # matches Unicode word characters, so ``re.UNICODE`` is redundant but kept for intent.
 _NONWORD_RE = re.compile(r"[^\w]+", re.UNICODE)
 _COLLAPSE_UNDERSCORE_RE = re.compile(r"_+")
+# What a node label carries besides the name (`.run()`, `List<T>`) is ASCII, so
+# every non-ASCII character belongs to the name.
+_LABEL_DECORATION_RE = re.compile(r"[^a-zA-Z0-9_\x80-\U0010ffff]+")
 
 
 @functools.lru_cache(maxsize=1 << 17)
@@ -112,6 +115,21 @@ def normalize_id(s: str) -> str:
     cur = _NONWORD_RE.sub("_", cur)
     cur = _COLLAPSE_UNDERSCORE_RE.sub("_", cur)
     return cur.strip("_")
+
+
+def label_name(label: object) -> str:
+    """The name in a node label, without its decoration: ``.run()`` -> ``run``."""
+    return _LABEL_DECORATION_RE.sub("", unicodedata.normalize("NFC", str(label)))
+
+
+def label_key(label: object) -> str:
+    """Key that compares two labels loosely: ``label_name`` without case and ``_``.
+
+    Two labels without the same letters never share a key, in any script. While
+    the key kept only ASCII letters, ``Заказ`` and ``Клиент`` both had an empty
+    one, and a call on either could bind to the other.
+    """
+    return label_name(label).replace("_", "").lower()
 
 
 def decl_salt(name: str) -> str:
