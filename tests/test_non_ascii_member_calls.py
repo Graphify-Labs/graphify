@@ -84,6 +84,10 @@ def test_ascii_keys_are_unchanged(label):
     assert label_key(label) == re.sub(r"[^a-zA-Z0-9]+", "", label).lower()
 
 
+def test_keys_ignore_case_like_node_ids_do():
+    assert label_key("ΛΟΓΟΣ") == label_key("λογοσ") and label_key("Größe") == label_key("GRÖSSE")
+
+
 def test_keys_ignore_how_an_accent_is_stored():
     # A file name can hold `й` as `и` plus a mark while the import holds one character.
     assert label_key(unicodedata.normalize("NFD", ".Модуль_й()")) == label_key("модульй")

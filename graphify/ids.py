@@ -129,7 +129,7 @@ def label_key(label: object) -> str:
     the key kept only ASCII letters, ``Заказ`` and ``Клиент`` both had an empty
     one, and a call on either could bind to the other.
     """
-    return label_name(label).replace("_", "").lower()
+    return label_name(label).replace("_", "").casefold()
 
 
 def decl_salt(name: str) -> str:
