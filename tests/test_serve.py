@@ -2529,3 +2529,12 @@ def test_import_cycles_rejects_malformed_and_bool_values():
     out = _import_cycles_text(G, {"max_cycle_length": "3", "top_n": "5"})
     assert "Import cycles (1 found):" in out
     assert "a.py -> b.py -> a.py (length 2)" in out
+
+
+def test_query_graph_text_rejects_non_string_question():
+    G = nx.DiGraph()
+    G.add_node("a", label="foo", file_type="code", source_file="a.py")
+
+    assert _query_graph_text(G, None) == "error: question must be a string"  # type: ignore[arg-type]
+    assert _query_graph_text(G, 123) == "error: question must be a string"  # type: ignore[arg-type]
+    assert _query_graph_text(G, "") == "No matching nodes found."

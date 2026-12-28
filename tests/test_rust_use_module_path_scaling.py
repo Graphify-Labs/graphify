@@ -40,9 +40,9 @@ def _rewire_inputs(root: Path, monkeypatch) -> tuple[list, list, Path]:
     captured: dict = {}
     real = ex._rewire_unique_stub_nodes
 
-    def spy(nodes, edges, root=None):
+    def spy(nodes, edges, root=None, *args, **kwargs):
         captured.update(nodes=copy.deepcopy(nodes), edges=copy.deepcopy(edges), root=root)
-        return real(nodes, edges, root=root)
+        return real(nodes, edges, root, *args, **kwargs)
 
     monkeypatch.setattr(ex, "_rewire_unique_stub_nodes", spy)
     ex.extract(sorted(root.rglob("*.rs")), root=root, parallel=False)

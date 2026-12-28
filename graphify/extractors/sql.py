@@ -608,6 +608,12 @@ def extract_sql(path: Path, content: str | bytes | None = None) -> dict:
                 return _read(c)
         return None
 
+    def _obj_ref_node(n):
+        for c in n.children:
+            if c.type == "object_reference":
+                return c
+        return None
+
     def _add_node(nid: str, label: str, line: int) -> None:
         if nid not in seen_ids:
             seen_ids.add(nid)
@@ -718,25 +724,37 @@ def extract_sql(path: Path, content: str | bytes | None = None) -> dict:
                 _walk_from_refs(node, nid, line)
 
         elif t == "create_function":
-            name = _obj_name(node)
+            obj_ref = _obj_ref_node(node)
+            name = _read(obj_ref) if obj_ref is not None else None
             if name:
+                # A DO block executing dollar-quoted dynamic SQL right before a
+                # real top-level CREATE FUNCTION can merge both into one
+                # create_function node: the grammar keeps the trailing
+                # statement's own name/args/body as direct children but anchors
+                # the whole node's start at the leading, unrelated junk (#6036).
+                # The object_reference child always carries its own real
+                # position, so that is this routine's line, not node.start.
+                stmt_line = obj_ref.start_point[0] + 1
                 nid = _make_id(stem, name)
-                _add_node(nid, f"{_clean_ident(name)}()", line)
+                _add_node(nid, f"{_clean_ident(name)}()", stmt_line)
                 routine_nids[_norm_ident(name)] = nid
-                structured_routine_lines[nid] = line
-                _walk_from_refs(node, nid, line)
+                structured_routine_lines[nid] = stmt_line
+                _walk_from_refs(node, nid, stmt_line)
                 _walk_writes(node, nid)
                 if node.has_error:
                     error_routines.add(nid)
 
         elif t == "create_procedure":
-            name = _obj_name(node)
+            obj_ref = _obj_ref_node(node)
+            name = _read(obj_ref) if obj_ref is not None else None
             if name:
+                # See the matching comment in create_function above (#6036).
+                stmt_line = obj_ref.start_point[0] + 1
                 nid = _make_id(stem, name)
-                _add_node(nid, f"{_clean_ident(name)}()", line)
+                _add_node(nid, f"{_clean_ident(name)}()", stmt_line)
                 routine_nids[_norm_ident(name)] = nid
-                structured_routine_lines[nid] = line
-                _walk_from_refs(node, nid, line)
+                structured_routine_lines[nid] = stmt_line
+                _walk_from_refs(node, nid, stmt_line)
                 _walk_writes(node, nid)
                 if node.has_error:
                     error_routines.add(nid)

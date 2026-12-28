@@ -191,10 +191,12 @@ def test_python_imports_under_type_checking_are_stamped(tmp_path):
             "        from pkg.models import Item as Nested\n"  # 10
             "if typing.TYPE_CHECKING:\n"                       # 11
             "    from pkg.models import Item as Attr\n"        # 12
+            "if sys.platform and (TYPE_CHECKING):\n"           # 13
+            "    from pkg.models import Item as Both\n"        # 14
         ),
     })
     stamped = _stamped_by_line(r, "service.py")
-    assert [line for line, flag in stamped.items() if flag] == [6, 7, 8, 10, 12]
+    assert [line for line, flag in stamped.items() if flag] == [6, 7, 8, 10, 12, 14]
 
 
 def test_python_imports_that_run_are_not_stamped(tmp_path):
@@ -211,11 +213,13 @@ def test_python_imports_that_run_are_not_stamped(tmp_path):
             "    from fallback import Item\n"                  # 6
             "if not TYPE_CHECKING:\n"                          # 7
             "    from models import Item as Late\n"            # 8
+            "if TYPE_CHECKING or models:\n"                    # 9
+            "    from models import Item as Either\n"          # 10
         ),
     })
     stamped = _stamped_by_line(r, "service.py")
     assert [line for line, flag in stamped.items() if flag] == [4]
-    assert {1, 2, 6, 8} <= set(stamped)
+    assert {1, 2, 6, 8, 10} <= set(stamped)
 
 
 @pytest.mark.parametrize("service_import, expected", [
