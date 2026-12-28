@@ -557,7 +557,7 @@ def extract_go(path: Path) -> dict:
     # local package name (including aliases) -> written Go import path
     go_imported_pkgs: dict[str, str] = {}
 
-    def add_node(nid: str, label: str, line: int, *, method=None) -> None:
+    def add_node(nid: str, label: str, line: int) -> None:
         if nid not in seen_ids:
             seen_ids.add(nid)
             nodes.append({
@@ -567,10 +567,6 @@ def extract_go(path: Path) -> dict:
                 "source_file": str_path,
                 "source_location": f"L{line}",
             })
-            if method is not None:
-                shape = _go_method_shape(method)
-                if shape is not None:
-                    nodes[-1]["_go_method_shape"] = shape
 
     def add_edge(src: str, tgt: str, relation: str, line: int,
                  confidence: str = "EXTRACTED", weight: float = 1.0,
@@ -802,6 +798,8 @@ def extract_go(path: Path) -> dict:
         return symbol_nid(plain_nid, name, "type")
 
     func_returns: dict[str, str] = {}
+    # Keep every method ID, even when its signature is unavailable.
+    method_shapes: dict[str, list[int] | None] = {}
 
     def walk(node) -> None:
         t = node.type
@@ -855,8 +853,9 @@ def extract_go(path: Path) -> dict:
                 add_node(parent_nid, receiver_type, line)
                 callable_class_nids.add(parent_nid)
                 method_nid = symbol_nid(_make_id(parent_nid, method_name), method_name)
-                add_node(method_nid, f".{method_name}()", line, method=node)
+                add_node(method_nid, f".{method_name}()", line)
                 add_edge(parent_nid, method_nid, "method", line)
+                method_shapes.setdefault(method_nid, _go_method_shape(node))
             else:
                 method_nid = symbol_nid(_make_id(stem, method_name), method_name)
                 add_node(method_nid, f"{method_name}()", line)
@@ -952,8 +951,9 @@ def extract_go(path: Path) -> dict:
                             m_name = _read_text(m_name_node, source)
                             m_line = elem.start_point[0] + 1
                             m_nid = symbol_nid(_make_id(type_nid, m_name), m_name)
-                            add_node(m_nid, f".{m_name}()", m_line, method=elem)
+                            add_node(m_nid, f".{m_name}()", m_line)
                             add_edge(type_nid, m_nid, "method", m_line)
+                            method_shapes.setdefault(m_nid, _go_method_shape(elem))
                             emit_go_method_refs(elem, m_nid, m_line, type_params)
                             continue
                         if elem.type != "type_elem":
@@ -1082,10 +1082,12 @@ def extract_go(path: Path) -> dict:
     type_table, package_types = _go_receiver_type_tables(root, source)
     local_type_names = {n["label"] for n in nodes if n["id"] in callable_class_nids}
 
-    method_nids = {e["target"] for e in edges if e["relation"] == "method"}
     label_to_nid: dict[str, str] = {}
     for n in nodes:
-        if n["id"] in method_nids:
+        if n["id"] in method_shapes:
+            shape = method_shapes[n["id"]]
+            if shape is not None:
+                n["_go_method_shape"] = shape
             continue
         raw = n["label"]
         normalised = raw.strip("()").lstrip(".")
