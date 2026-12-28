@@ -144,3 +144,13 @@ def test_check_update_path_and_flag_validation(tmp_path):
         text=True,
     )
     assert r_ok.returncode == 0
+
+    dash_dir = tmp_path / "-project"
+    dash_dir.mkdir()
+    r_dash = subprocess.run(
+        [PYTHON, "-m", "graphify", "check-update", "-project"],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+    )
+    assert r_dash.returncode == 0
