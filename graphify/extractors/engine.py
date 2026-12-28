@@ -15419,6 +15419,22 @@ def _extract_generic(
         for nid, outer in class_parent.items():
             scala_nested[outer, label_by_nid.get(nid, "")] = nid
 
+    # C#: index sourced types by (namespace, name) so `new Type()` and qualified
+    # `new Ns.Type()` do not collapse onto the last same-named type in the file.
+    csharp_node_ns: dict[str, str] = {}
+    csharp_types_by_ns: dict[tuple[str, str], list[str]] = {}
+    csharp_types_by_name: dict[str, list[str]] = {}
+    if config.ts_module == "tree_sitter_c_sharp":
+        for _n in nodes:
+            _meta = _n.get("metadata") or {}
+            _ns = str(_meta.get("namespace") or "")
+            if _ns:
+                csharp_node_ns[_n["id"]] = _ns
+            if _n.get("source_file") and _meta.get("type_path"):
+                _lbl = _n["label"]
+                csharp_types_by_ns.setdefault((_ns, _lbl), []).append(_n["id"])
+                csharp_types_by_name.setdefault(_lbl, []).append(_n["id"])
+
     # `self.class.m()` skips a class's instance `m`, so it can't hide an
     # inherited singleton `m`. A name a class declares both ways stays in: its
     # one node stands for the singleton method too, as for `Klass.m()`.
@@ -17196,16 +17212,34 @@ def _extract_generic(
                                 kotlin_factory_targets[factory] = method
                             if not method or kotlin_return_types.get(method) != owner:
                                 tgt_nid = None
-                    # A qualified `new A.B.Foo()` whose bare name matches only a
-                    # sourceless stub in this file would bind the call to the stub
-                    # and never reach _resolve_csharp_qualified_calls, the one pass
-                    # that can honour the namespace. Defer so it can.
+                    # C#: disambiguate `new Type()` and qualified `new Ns.Type()`
+                    # against this file's namespace index so a later sibling
+                    # namespace's same-named type cannot win the bare-name map.
                     if (
-                        csharp_qualified_prefix
-                        and tgt_nid
-                        and not nid_to_sf.get(tgt_nid)
+                        config.ts_module == "tree_sitter_c_sharp"
+                        and node.type == "object_creation_expression"
+                        and callee_name
                     ):
-                        tgt_nid = None
+                        if csharp_qualified_prefix:
+                            _ns_hits = csharp_types_by_ns.get((csharp_qualified_prefix, callee_name), ())
+                            if len(_ns_hits) == 1:
+                                tgt_nid = _ns_hits[0]
+                            elif tgt_nid and (
+                                not nid_to_sf.get(tgt_nid)
+                                or csharp_node_ns.get(tgt_nid, "") != csharp_qualified_prefix
+                            ):
+                                tgt_nid = None
+                        elif len(csharp_types_by_name.get(callee_name, ())) > 1:
+                            _ns = csharp_node_ns.get(caller_nid, "")
+                            tgt_nid = None
+                            while True:
+                                _ns_hits = csharp_types_by_ns.get((_ns, callee_name), ())
+                                if _ns_hits:
+                                    tgt_nid = _ns_hits[0] if len(_ns_hits) == 1 else None
+                                    break
+                                if not _ns:
+                                    break
+                                _ns = _ns.rsplit(".", 1)[0] if "." in _ns else ""
                     # `new X()` constructs a type, never a method that shares X's
                     # name (`static Bounds Bounds(..) => new Bounds(..)` on a type
                     # outside the corpus). Defer so the cross-file pass can look
