@@ -771,6 +771,8 @@ def extract_markdown(path: Path) -> dict:
             return
         _record_file_citation(resolved, line, owner)
 
+    looked_up_doc_spans: set[str] = set()
+
     def add_doc_span(span: str, line: int) -> None:
         """Link a code span naming an existing document in the scan root, as a link would (#5224).
 
@@ -785,9 +787,12 @@ def extract_markdown(path: Path) -> dict:
         text = span.strip()
         if " " in text and "/" not in text:
             return  # prose (`see the README.md`), not a path: never looked up
+        if text in looked_up_doc_spans:
+            return  # same answer as the first time; skip the filesystem checks
         fm = _MD_FILE_SPAN_RE.match(text)
         if not fm or "." + fm.group(2).lower() not in _MD_LINKABLE_EXTS or real_root is None:
             return
+        looked_up_doc_spans.add(text)
         bases = [real_source_dir]
         if not text.startswith(("./", "../")):
             bases.append(real_root)

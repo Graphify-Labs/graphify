@@ -42,7 +42,8 @@ to the code node that defines it:
   source files also mint doc->file references edges, and so do code spans
   holding a scanned source file's path, read relative to the document, else
   to the scan root, never by suffix (#5224).
-  The match is INFERRED (0.95, a named cross-file reference).
+  A bare-mention match is INFERRED (0.95, a named cross-file reference); a
+  doc->file edge is EXTRACTED (1.0), since the document names the file.
 * an inline image embed (``![alt](diagram.png)``) is cited the same deferred
   way as a linked source file, then mints a ``references`` edge to every
   ``image``-type node the semantic/vision pass extracted from that file,

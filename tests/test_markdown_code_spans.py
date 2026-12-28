@@ -1559,3 +1559,31 @@ def test_path_qualified_csharp_duplicate_classes_remain_ambiguous(tmp_path):
 
     classes = _node(r, "Classes")
     assert {t for (s, t) in _references(r) if s == classes["id"]} == set()
+
+
+def test_repeated_document_span_is_looked_up_once(tmp_path, monkeypatch):
+    """Repeating a document path does not repeat its filesystem checks (#5224)."""
+    import graphify.extractors.markdown as md
+    from graphify.extractors.base import set_active_scan_root
+
+    (tmp_path / "other.md").write_text("# Other\n")
+    doc = tmp_path / "spans.md"
+    doc.write_text("# Spans\n\n" + "See `other.md` and `missing.md`.\n\n" * 3)
+
+    looked_up = []
+    resolve = md._resolve_safe
+
+    def spy(candidate, root):
+        looked_up.append(Path(candidate).name)
+        return resolve(candidate, root)
+
+    monkeypatch.setattr(md, "_resolve_safe", spy)
+    previous = set_active_scan_root(tmp_path)
+    try:
+        r = md.extract_markdown(doc)
+    finally:
+        set_active_scan_root(previous)
+
+    assert looked_up.count("other.md") == 1
+    assert looked_up.count("missing.md") == 2, "document-relative, then root-relative"
+    assert len([e for e in r["edges"] if e["relation"] == "references"]) == 1
