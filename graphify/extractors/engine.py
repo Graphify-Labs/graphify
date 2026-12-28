@@ -15237,16 +15237,18 @@ def _extract_generic(
     _case_of_targets = {
         e.get("target") for e in edges if e.get("relation") == "case_of"
     }
-    # Python and JS/TS: a bare `f()` never names a class method (except inside a
-    # Python class body itself); methods require a receiver (`self`/`cls`/`this`/
-    # `obj`). The file-wide map lets a method shadow a same-named module function,
-    # import, or global (such as `fetch()`), so bare calls and JS/TS indirect
-    # references fall back to this method-free map instead (#4933, #6298).
+    # Python, JS/TS, and PHP: a bare `f()` never names a class method (except
+    # inside a Python class body itself); methods require a receiver (`self`/
+    # `cls`/`this`/`obj`/`$obj->`/`Cls::`). The file-wide map lets a method
+    # shadow a same-named module function, import, or global (such as `fetch()`),
+    # so bare calls and JS/TS indirect references fall back to this method-free
+    # map instead (#4933, #6298).
     free_label_to_nid: dict[str, str] = {}
     _bare_call_method_nids = (
         {e["target"] for e in edges if e.get("relation") == "method"}
         if config.ts_module in (
             "tree_sitter_python", "tree_sitter_javascript", "tree_sitter_typescript",
+            "tree_sitter_php",
         ) else set()
     )
     for n in nodes:
@@ -15283,6 +15285,7 @@ def _extract_generic(
             label_to_nid_ci[normalised.lower()] = n["id"]
             if config.ts_module in (
                 "tree_sitter_python", "tree_sitter_javascript", "tree_sitter_typescript",
+                "tree_sitter_php",
             ) and n["id"] not in _bare_call_method_nids:
                 free_label_to_nid[normalised] = n["id"]
         elif config.ts_module in ("tree_sitter_javascript", "tree_sitter_typescript"):
@@ -17185,7 +17188,15 @@ def _extract_generic(
                             (method_owner.get(caller_nid), callee_name)
                         )
                     else:
-                        tgt_nid = label_to_nid.get(callee_name)
+                        tgt_nid = (
+                            free_label_to_nid.get(callee_name)
+                            if (
+                                config.ts_module == "tree_sitter_php"
+                                and not is_member_call
+                                and node.type == "function_call_expression"
+                            )
+                            else label_to_nid.get(callee_name)
+                        )
                         # In value() = active().value(), the last name alone cannot
                         # prove recursion. Keep it only for a unique local factory
                         # known to return the caller's class.
