@@ -15248,6 +15248,7 @@ def _extract_generic(
         {e["target"] for e in edges if e.get("relation") == "method"}
         if config.ts_module in (
             "tree_sitter_python", "tree_sitter_javascript", "tree_sitter_typescript",
+            "tree_sitter_swift",
         ) else set()
     )
     for n in nodes:
@@ -15284,6 +15285,7 @@ def _extract_generic(
             label_to_nid_ci[normalised.lower()] = n["id"]
             if config.ts_module in (
                 "tree_sitter_python", "tree_sitter_javascript", "tree_sitter_typescript",
+                "tree_sitter_swift",
             ) and n["id"] not in _bare_call_method_nids:
                 free_label_to_nid[normalised] = n["id"]
         elif config.ts_module in ("tree_sitter_javascript", "tree_sitter_typescript"):
@@ -17144,7 +17146,8 @@ def _extract_generic(
                         tgt_nid = _self_call_target(
                             caller_nid, callee_name.casefold() if php_builtin_self_call else callee_name,
                             self_receiver or member_receiver or "",
-                            label_to_nid, scope_parents, method_owner, methods_by_owner,
+                            free_label_to_nid if config.ts_module == "tree_sitter_swift" else label_to_nid,
+                            scope_parents, method_owner, methods_by_owner,
                             _local_bases,
                             walk_bases=config.ts_module not in (
                                 "tree_sitter_javascript", "tree_sitter_typescript",
