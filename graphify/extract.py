@@ -16129,6 +16129,18 @@ def extract(
             # Go, JS/TS, and PHP bare calls never reach class/type methods (methods
             # always require a receiver such as `this.m()`, `obj.m()`, or `$obj->m()`, #6298).
             candidates = [candidate for candidate in candidates if candidate not in _method_nids]
+        elif (
+            not rc.get("is_member_call")
+            and str(rc.get("source_file", "")).endswith(".swift")
+        ):
+            # In Swift, _self_call_target already checked the caller's own type
+            # and in-file bases; free functions cannot reach class methods.
+            # Any same-file method still reaching this fallback is unrelated.
+            rc_sf = str(rc.get("source_file", ""))
+            candidates = [
+                candidate for candidate in candidates
+                if not (candidate in _method_nids and nid_to_source_file.get(candidate) == rc_sf)
+            ]
         if not candidates:
             continue
         # A bare Kotlin call has no `lang` tag and no argument count; it can still
