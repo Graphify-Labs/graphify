@@ -237,7 +237,7 @@ def extract_gdscript(path: Path) -> dict:
         args = kids[1].named_children
         ref = string_value(args[0]) if args else None
         target = resolve_res_path(ref, path, project_root) if ref else None
-        if target is None or target.suffix not in _LOADABLE_SUFFIXES:
+        if target is None or target.suffix.lower() not in _LOADABLE_SUFFIXES:
             return None
         return target
 
@@ -594,7 +594,7 @@ def resolve_gdscript_references(
     def script_file(rc: dict) -> str | None:
         path = source_path(rc)
         target = resolve_res_path(rc["resource"], path, project(path))
-        if target is not None and target.suffix == ".gd":
+        if target is not None and target.suffix.lower() == ".gd":
             return unique(files.get(source_identity(str(target)), set()))
         return None
 
@@ -664,12 +664,12 @@ def resolve_gdscript_references(
         wanted = {project(source_path(rc)) for rc in uid_refs}
         uids: dict[tuple[Path | None, str], set[str]] = defaultdict(set)
         for path, ids in files.items():
-            if path.suffix not in (".gd", ".tscn"):
+            if path.suffix.lower() not in (".gd", ".tscn"):
                 continue
             scope = project(path)
             if scope is None or scope not in wanted:
                 continue
-            uid_path = path.with_suffix(".gd.uid") if path.suffix == ".gd" else path
+            uid_path = path.with_name(f"{path.name}.uid") if path.suffix.lower() == ".gd" else path
             try:
                 if not uid_path.is_file() or not uid_path.resolve().is_relative_to(root.resolve()):
                     continue
@@ -677,7 +677,7 @@ def resolve_gdscript_references(
                     header = stream.readline(4096).strip()
             except (OSError, RuntimeError):
                 continue
-            match = re.fullmatch(r"(uid://[a-z0-9]+)", header) if path.suffix == ".gd" else (
+            match = re.fullmatch(r"(uid://[a-z0-9]+)", header) if path.suffix.lower() == ".gd" else (
                 re.search(r'\buid="(uid://[a-z0-9]+)"', header) if header.startswith("[gd_scene ") else None
             )
             if match:

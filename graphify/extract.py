@@ -12389,7 +12389,10 @@ register_language_resolver(
 )
 register_language_resolver(
     LanguageResolver(
-        "gdscript_references", frozenset({".gd", ".tscn", ".tres", ".godot"}), resolve_gdscript_references
+        "gdscript_references",
+        # Both cases, as for R: Godot ignores the case of an extension.
+        frozenset({".gd", ".tscn", ".tres", ".godot", ".GD", ".TSCN", ".TRES", ".GODOT"}),
+        resolve_gdscript_references,
     )
 )
 register_language_resolver(

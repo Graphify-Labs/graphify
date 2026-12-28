@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import importlib.util as _ilu
+import io
 import json
 import shutil
 import subprocess
@@ -10,6 +11,7 @@ from pathlib import Path
 
 import pytest
 
+from graphify import terse
 from graphify.detect import CODE_EXTENSIONS
 from graphify.extract import _DISPATCH, extract, extract_gdscript, extract_godot_resource
 
@@ -859,3 +861,80 @@ def test_quote_in_a_trailing_comment_does_not_open_a_string(tmp_path):
     body = ("func go(s):\n\tif s:\n\t\tvar jab = 1  # \"\n# note\n"
             "\t\tvar b = \"x\"\n\t\ts.connect(jab)\n")
     assert not _pairs(_scoping_project(tmp_path, body), "references")
+
+
+def _cased_project(root, case):
+    gd, tscn, tres = (case(s) for s in (".gd", ".tscn", ".tres"))
+    _write_files(root, **{
+        "project.godot": '[autoload]\nState="*uid://abc"\nHud="*uid://def"\n',
+        f"base{gd}": "func work():\n\tpass\nfunc _on_pressed():\n\tpass\n",
+        f"child{gd}": (f'extends "res://base{gd}"\nconst Util = preload("res://util{gd}")\n'
+                       "func go():\n\twork()\n\tUtil.assist()\n\tState.save()\n"),
+        f"util{gd}": "func assist():\n\tpass\n",
+        f"state{gd}": "func save():\n\tpass\n",
+        f"state{gd}.uid": "uid://abc\n",
+        f"hud{tscn}": '[gd_scene format=3 uid="uid://def"]\n',
+        f"stats{tres}": "[gd_resource]\n",
+        f"main{tscn}": (
+            "[gd_scene]\n"
+            f'[ext_resource type="Script" path="res://child{gd}" id="1"]\n'
+            f'[ext_resource type="Resource" path="res://stats{tres}" id="2"]\n'
+            '[node name="Main" type="Node"]\nscript = ExtResource("1")\n'
+            '[connection signal="pressed" from="." to="." method="_on_pressed"]\n'
+        ),
+    })
+    return sorted(p for p in root.iterdir() if p.suffix.lower() in (".gd", ".tscn", ".tres", ".godot"))
+
+
+@_needs_gdscript
+@pytest.mark.parametrize("project_file", [True, False])
+def test_uppercase_extensions_link_like_lowercase_ones(tmp_path, project_file):
+    def edges(folder, case):
+        root = tmp_path / folder
+        paths = _cased_project(root, case)
+        if not project_file:  # no lowercase suffix left to wake the resolver
+            paths = [p for p in paths if p.name != "project.godot"]
+        # one cache root for both projects: switching it mid-process warns
+        result = extract(paths, cache_root=tmp_path, root=root, parallel=False)
+        return {relation: {(a.lower(), b.lower()) for a, b in _pairs(result, relation)}
+                for relation in ("inherits", "calls", "references", "imports_from")}
+
+    lower = edges("lower", str.lower)
+    assert ("child.gd:.go()", "base.gd:.work()") in lower["calls"]
+    assert ("main.tscn:main.tscn", "base.gd:._on_pressed()") in lower["references"]
+    assert edges("upper", str.upper) == lower
+
+
+@_needs_gdscript
+def test_update_uppercase_scene_only_preserves_handler(tmp_path):
+    root = tmp_path / "game"
+    _cased_project(root, str.upper)
+    handler = ("main.TSCN:main.TSCN", "base.GD:._on_pressed()")
+    first, _ = _update(tmp_path, root, root)
+    assert handler in _pairs(first, "references")
+    with (root / "main.TSCN").open("a", encoding="utf-8") as stream:
+        stream.write("\n; edit\n")
+    changed, log = _update(tmp_path, root, root)
+    assert "re-extracting 1 of" in log
+    assert handler in _pairs(changed, "references")
+
+
+def test_gdscript_resolver_wakes_for_either_case():
+    from graphify.resolver_registry import registered_resolvers
+
+    suffixes = next(r.suffixes for r in registered_resolvers() if r.name == "gdscript_references")
+    assert {".gd", ".GD", ".tscn", ".TSCN", ".tres", ".TRES", ".godot", ".GODOT"} == suffixes
+
+
+@pytest.mark.parametrize(("target", "caller"), [("base.gd", "other.GD"), ("base.GD", "other.gd")])
+def test_callers_cross_check_reads_both_extension_cases(tmp_path, target, caller):
+    if shutil.which("rg") is None:
+        pytest.skip("ripgrep not installed")
+    _write_files(tmp_path, **{target: "func work():\n\tpass\n", caller: "func go():\n\twork()\n",
+                              "notes.md": "work()\n"})
+    node = {"id": "work", "label": ".work()", "source_file": target, "source_location": "L1"}
+    graph = terse.TerseGraph({"nodes": [node], "links": []}, tmp_path)
+    out = io.StringIO()
+    assert terse.cmd_callers(graph, "work", 1, out, io.StringIO()) == terse.EXIT_OK
+    assert f"{caller}:2" in out.getvalue()
+    assert "notes.md" not in out.getvalue()

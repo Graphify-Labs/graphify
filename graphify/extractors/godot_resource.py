@@ -107,7 +107,7 @@ def extract_godot_resource(path: Path) -> dict:
 
     def linked(ref: str) -> Path | None:
         target = resolve_res_path(ref, path, project_root)
-        return target if target is not None and target.suffix in _LINKED_SUFFIXES else None
+        return target if target is not None and target.suffix.lower() in _LINKED_SUFFIXES else None
 
     sections = _sections(text)
 
@@ -148,7 +148,7 @@ def extract_godot_resource(path: Path) -> dict:
             target = linked(ref)
             if target is None:
                 continue
-            if target.suffix == ".gd":
+            if target.suffix.lower() == ".gd":
                 resources[attrs.get("id", "")] = ref
             add_edge(file_id, _make_id(str(target)), "imports_from", line,
                      attrs.get("type") or None, target)
