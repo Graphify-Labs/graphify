@@ -79,6 +79,8 @@ class _SymbolImportFact:
     scope_id: str | None = None
     # Module-level ESM value import, used for scoped TypeScript call resolution.
     runtime_module_binding: bool = False
+    # A package __init__.py's import that leaves ``local_name`` bound in the package.
+    python_reexport: bool = False
 
 @dataclass(frozen=True)
 class _SymbolAliasFact:
@@ -140,6 +142,7 @@ class _SymbolResolutionFacts:
     star_exports: list[_StarExportFact] = field(default_factory=list)
     namespace_exports: list[_NamespaceExportFact] = field(default_factory=list)
     uses: list[_SymbolUseFact] = field(default_factory=list)
+    python_unresolved_imports: dict[Path, dict[str, str]] = field(default_factory=dict)
     js_module_value_aliases: set[tuple[Path, str, str]] = field(default_factory=set)
     js_module_function_lines: set[tuple[Path, str, int]] = field(default_factory=set)
     # File-to-file submodule imports from `from pkg import submod` (#1146).

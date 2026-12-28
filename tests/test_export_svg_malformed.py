@@ -5,11 +5,13 @@ from __future__ import annotations
 from pathlib import Path
 
 import networkx as nx
+import pytest
 
 from graphify.export import to_svg
 
 
 def test_to_svg_handles_null_bool_string_and_non_finite_weights(tmp_path: Path) -> None:
+    pytest.importorskip("matplotlib")
     G = nx.Graph()
     for nid in ("a", "b", "c", "d", "e", "f", "g"):
         G.add_node(nid, label=None if nid == "a" else (123 if nid == "b" else nid))

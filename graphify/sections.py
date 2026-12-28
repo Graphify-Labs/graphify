@@ -22,6 +22,7 @@ from graphify.extractors.markdown import (
     _MD_ATX_HEADING_RE,
     _fence_closes,
     _fence_open,
+    _html_comment_opens,
     _split_frontmatter,
 )
 from graphify.security import redact_secrets, sanitize_label
@@ -51,8 +52,14 @@ def _headings(lines: list[str]) -> list[tuple[int, int, str]]:
     _, body_start = _split_frontmatter(lines)
     out: list[tuple[int, int, str]] = []
     fence = None
+    html_comment = False
     # Like the extractor, track fences from the first line, frontmatter included.
     for i, text in enumerate(lines):
+        if html_comment:
+            # Nothing inside `<!-- ... -->` is a heading or a fence (#6162).
+            if "-->" in text:
+                html_comment = False
+            continue
         if fence is not None:
             if _fence_closes(text, fence):
                 fence = None
@@ -62,6 +69,9 @@ def _headings(lines: list[str]) -> list[tuple[int, int, str]]:
             fence = opened
             continue
         if i < body_start:
+            continue
+        if _html_comment_opens(text):
+            html_comment = True
             continue
         m = _MD_ATX_HEADING_RE.match(text)
         title = _MD_ATX_CLOSING_RE.sub("", m.group(2).strip()) if m else ""

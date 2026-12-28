@@ -6,7 +6,7 @@ the first one. The first declared overload keeps the plain id (a class without
 overloads, and the first overload, keep the ids they had) and every other
 signature gets a salted one. A call binds to the overload its argument count
 fits; when that is not unique (``run(String)`` / ``run(int)``) it binds to the
-first declared one, as before.
+first declared of those that fit (#5920).
 """
 from __future__ import annotations
 
@@ -190,16 +190,63 @@ _RUN_CALLER = """class Use {
 """
 
 
-def test_ambiguous_member_call_binds_to_the_first_declared_overload(tmp_path):
-    """`run(String)` and `run(int)` both fit one argument: the first declared
-    overload (`run()`) stands for the name, the policy the same-file walk and the
-    bare-name fallback use, not the first of those that fit."""
+def test_ambiguous_member_call_binds_to_the_first_declared_overload_that_fits(tmp_path):
+    """`run(String)` and `run(int)` both fit one argument: the first declared of
+    those stands for the name, never `run()`, which cannot take an argument
+    (#5920). The same-file walk and the bare-name fallback use the same rule."""
     r = _extract(tmp_path, {"Runner.java": _RUNNERS, "Use.java": _RUN_CALLER})
     runs = _methods(r, ".run()")
     go = next(n["id"] for n in r["nodes"] if n["label"] == ".go()")
     calls = _calls(r)
-    assert (go, runs["L2"]["id"]) in calls
-    assert (go, runs["L3"]["id"]) not in calls
+    assert (go, runs["L3"]["id"]) in calls
+    assert (go, runs["L2"]["id"]) not in calls
+    assert (go, runs["L4"]["id"]) not in calls
+
+
+# #5920: three overloads, a 2-argument call that two of them fit. Each path
+# bound the first declared overload, `build(String)`, which cannot take it.
+_BUILDS = """class Svc {
+  String build(String a) { return a; }
+  String build(String a, Integer n) { return a; }
+  String build(String a, Boolean b) { return a; }
+  String same() { return build("x", true); }
+}
+"""
+
+_BUILD_CALLER = """class Caller {
+  private final Svc svc = new Svc();
+  String direct() { return svc.build("x", Boolean.TRUE); }
+}
+"""
+
+
+def _assert_two_argument_build(r, caller_label):
+    builds = _methods(r, ".build()")
+    caller = next(n["id"] for n in r["nodes"] if n["label"] == caller_label)
+    calls = _calls(r)
+    assert (caller, builds["L2"]["id"]) not in calls
+    # Which of the two 2-argument overloads runs depends on argument types,
+    # which are not known here: the first declared one stands for the name.
+    assert (caller, builds["L3"]["id"]) in calls
+
+
+def test_same_file_call_never_binds_an_overload_its_arity_rules_out(tmp_path):
+    r = _extract(tmp_path, {"Svc.java": _BUILDS})
+    _assert_two_argument_build(r, ".same()")
+
+
+def test_member_call_never_binds_an_overload_its_arity_rules_out(tmp_path):
+    r = _extract(tmp_path, {"Svc.java": _BUILDS, "Caller.java": _BUILD_CALLER})
+    _assert_two_argument_build(r, ".direct()")
+
+
+def test_inherited_bare_call_never_binds_an_overload_its_arity_rules_out(tmp_path):
+    sub = """class Sub extends Svc {
+  String go() { return build("x", 1); }
+}
+"""
+    r = _extract(tmp_path, {"Svc.java": _BUILDS, "Sub.java": sub})
+    _assert_two_argument_build(r, ".go()")
 
 
 def test_overloads_with_differently_bounded_type_variables_are_distinct(tmp_path):

@@ -33,6 +33,10 @@ EXIT_NOT_FOUND = 4
 # Relations that represent one symbol calling another. `method` is a
 # class->member containment relation, not a call, so it is excluded here.
 CALL_RELATIONS = frozenset({"calls", "indirect_call"})
+# Bound for the member expansion in cmd_tests: outer type -> nested type ->
+# its methods is 2 edges; 8 leaves generous headroom without walking a
+# pathological graph forever.
+_MEMBER_EXPANSION_DEPTH = 8
 IMPORT_RELATIONS = frozenset({"imports", "imports_from"})
 
 TERSE_COMMANDS = frozenset(
@@ -53,7 +57,7 @@ _NON_SYMBOL_FILE_TYPES = frozenset(
 # ``.c``/``.cpp`` files. Scanning only the target's own extension would hide those
 # call sites and print "rg agrees" over a real graph miss.
 _JS_TS_GLOBS = ("*.ts", "*.tsx", "*.mts", "*.cts", "*.js", "*.jsx", "*.mjs", "*.cjs")
-_C_CPP_GLOBS = ("*.c", "*.h", "*.cc", "*.cpp", "*.cxx", "*.hpp", "*.hh", "*.hxx")
+_C_CPP_GLOBS = ("*.c", "*.h", "*.cc", "*.cpp", "*.cxx", "*.hpp", "*.hh", "*.hxx", "*.ino")
 _PY_GLOBS = ("*.py", "*.pyi")
 _KT_GLOBS = ("*.kt", "*.kts")
 _EX_GLOBS = ("*.ex", "*.exs")
@@ -96,6 +100,15 @@ class TerseGraph:
             if nid is not None:
                 self.nodes[str(nid)] = n
         self.links: list[dict] = list(raw.get("links") or raw.get("edges") or [])
+        # Files the extractor flagged as partially extracted (a syntax-error
+        # region cost them symbols). The record rides on the file node (see
+        # extract()); keyed by normalized source_file so lookups can warn
+        # instead of presenting an incomplete map as whole.
+        self.partial_files: dict[str, dict] = {}
+        for n in raw.get("nodes") or []:
+            info = n.get("partial_extraction")
+            if isinstance(info, dict) and n.get("source_file"):
+                self.partial_files[_norm_path(n["source_file"])] = info
         # Cache the source text of files we have already read for line lookups.
         self._line_cache: dict[str, list[str]] = {}
 
@@ -289,6 +302,25 @@ def _fmt_def(graph: TerseGraph, node: dict, with_text: bool = True) -> str:
     return loc
 
 
+def _partial_note(graph: TerseGraph, source_file: str) -> "str | None":
+    """The partial-extraction warning for ``source_file``, or None.
+
+    A file in this state lost symbols to a syntax-error region, so any
+    answer drawn from it (a def, an outline) may be incomplete even
+    though it looks authoritative.
+    """
+    info = graph.partial_files.get(_norm_path(source_file))
+    if not info:
+        return None
+    line = info.get("error_line")
+    kept = info.get("symbols_extracted")
+    where = f"syntax error at line {line}" if line else "syntax error"
+    return (
+        f"note: {source_file} was partially extracted ({where}; "
+        f"{kept} symbol(s) kept) — its symbols may be missing from this graph"
+    )
+
+
 def _not_found(out, name: str) -> int:
     file_filter, sym = _parse_name(name)
     sym = _symbol_of_label(sym)
@@ -403,10 +435,25 @@ def _run_rg(
 def cmd_def(graph: TerseGraph, name: str, out, err) -> int:
     nodes = resolve(graph, name)
     if not nodes:
-        return _not_found(err, name)
+        code = _not_found(err, name)
+        if graph.partial_files:
+            print(
+                f"note: this graph has {len(graph.partial_files)} partially "
+                "extracted file(s); the symbol may be among their missing "
+                "symbols",
+                file=err,
+            )
+        return code
     # def LISTS every definition (ambiguity is the answer here, not a refusal).
+    noted: set[str] = set()
     for n in nodes:
         print(_fmt_def(graph, n), file=out)
+        sf = str(n.get("source_file") or "")
+        if sf and sf not in noted:
+            note = _partial_note(graph, sf)
+            if note:
+                print(note, file=err)
+                noted.add(sf)
     return EXIT_OK
 
 
@@ -428,12 +475,33 @@ def _caller_rows(
     for e in graph.links:
         if e.get("relation") not in CALL_RELATIONS:
             continue
-        if graph.edge_tgt(e) != target_id:
+        if graph.edge_tgt(e) == target_id:
+            caller_id = graph.edge_src(e)
+            sites = _edge_sites(e)
+        elif e.get("reverse_call") and graph.edge_src(e) == target_id:
+            # The target is called through the reverse-direction leg the
+            # undirected build dropped (#5944). The stamp carries the dropped
+            # leg's call site; fall back to the caller's definition if absent.
+            caller_id = graph.edge_tgt(e)
+            stamp = e.get("reverse_call")
+            sites = (
+                [s for s in _edge_sites(stamp) if s[0]]
+                if isinstance(stamp, dict)
+                else []
+            )
+            if not sites:
+                # Older stamps without site info: point at the caller's
+                # definition rather than a misleading kept-leg site.
+                caller_node = graph.nodes.get(caller_id, {})
+                sites = [(
+                    str(caller_node.get("source_file") or ""),
+                    _loc_to_int(caller_node.get("source_location")),
+                )]
+        else:
             continue
-        caller_id = graph.edge_src(e)
         caller = graph.nodes.get(caller_id, {})
         caller_label = str(caller.get("label") or caller_id)
-        for f, ln in _edge_sites(e):
+        for f, ln in sites:
             key = (f, ln, caller_label, caller_id)
             if key not in seen:
                 seen.add(key)
@@ -519,11 +587,31 @@ def cmd_callees(graph: TerseGraph, name: str, out, err) -> int:
     for e in graph.links:
         if e.get("relation") not in CALL_RELATIONS:
             continue
-        if graph.edge_src(e) != source_id:
+        if graph.edge_src(e) == source_id:
+            callee_id = graph.edge_tgt(e)
+            sites = _edge_sites(e)
+        elif e.get("reverse_call") and graph.edge_tgt(e) == source_id:
+            # The source's own call into the surviving edge's source was the
+            # reverse-direction duplicate the undirected build dropped
+            # (#5944); the stamp carries the dropped leg's call site.
+            callee_id = graph.edge_src(e)
+            stamp = e.get("reverse_call")
+            sites = (
+                [s for s in _edge_sites(stamp) if s[0]]
+                if isinstance(stamp, dict)
+                else []
+            )
+            if not sites:
+                callee_node = graph.nodes.get(callee_id, {})
+                sites = [(
+                    str(callee_node.get("source_file") or ""),
+                    _loc_to_int(callee_node.get("source_location")),
+                )]
+        else:
             continue
-        callee = graph.nodes.get(graph.edge_tgt(e), {})
-        callee_label = str(callee.get("label") or graph.edge_tgt(e))
-        for f, ln in _edge_sites(e):
+        callee = graph.nodes.get(callee_id, {})
+        callee_label = str(callee.get("label") or callee_id)
+        for f, ln in sites:
             key = (f, ln, callee_label)
             if key not in seen:
                 seen.add(key)
@@ -555,6 +643,10 @@ def cmd_chain(graph: TerseGraph, from_name: str, to_name: str, out, err) -> int:
         if e.get("relation") not in CALL_RELATIONS:
             continue
         adj.setdefault(graph.edge_src(e), []).append((graph.edge_tgt(e), e))
+        if e.get("reverse_call"):
+            # A mutual call keeps one stored edge; the dropped leg runs the
+            # other way (#5944).
+            adj.setdefault(graph.edge_tgt(e), []).append((graph.edge_src(e), e))
 
     # Multi-source BFS from every start definition to the nearest goal.
     prev: dict[str, tuple[str, dict]] = {}
@@ -592,26 +684,35 @@ def cmd_chain(graph: TerseGraph, from_name: str, to_name: str, out, err) -> int:
             f"no call path from '{from_name}' to '{to_name}'", file=out
         )
         return EXIT_OK
-    # Reconstruct the edge path.
-    edges_path: list[dict] = []
+    # Reconstruct the traversed hops, keeping direction: a hop across a
+    # mutual-call stamp runs opposite to the stored edge (#5944).
+    hops: list[tuple[str, str, dict]] = []
     cur = found
     if closing is not None:
         cur, last_edge = closing
-        edges_path.append(last_edge)
+        hops.append((cur, found, last_edge))
     while cur in prev:
         parent, edge = prev[cur]
-        edges_path.append(edge)
+        hops.append((parent, cur, edge))
         cur = parent
-    edges_path.reverse()
-    for e in edges_path:
-        src_label = graph.nodes.get(graph.edge_src(e), {}).get(
-            "label", graph.edge_src(e)
-        )
-        tgt_label = graph.nodes.get(graph.edge_tgt(e), {}).get(
-            "label", graph.edge_tgt(e)
-        )
+    hops.reverse()
+    for frm, to, e in hops:
+        src_label = graph.nodes.get(frm, {}).get("label", frm)
+        tgt_label = graph.nodes.get(to, {}).get("label", to)
         f = str(e.get("source_file") or "")
         ln = _loc_to_int(e.get("source_location"))
+        stamp = e.get("reverse_call")
+        if (
+            stamp
+            and frm == graph.edge_tgt(e)
+            and to == graph.edge_src(e)
+            and isinstance(stamp, dict)
+            and isinstance(stamp.get("source_file"), str)
+        ):
+            # Reverse hop: show the dropped leg's call site, not the kept
+            # edge's (which describes the opposite call).
+            f = str(stamp["source_file"])
+            ln = _loc_to_int(stamp.get("source_location"))
         loc = f"{f}:{ln}" if ln else (f or "?")
         text = graph.source_line(f, ln)
         tail = f"  {text}" if text else ""
@@ -706,6 +807,33 @@ def cmd_tests(graph: TerseGraph, name: str, out, err) -> int:
     if isinstance(node, int):
         return node
     target_ids = {str(node["id"])}
+    # Tests exercise a type through its members far more often than through
+    # the type node itself: a Kotlin test in the same package calls
+    # `SelectionReport.render(...)`, and that calls edge targets the
+    # `.render()` member node, not `SelectionReport` — so a class with a
+    # thorough test suite reported "no tests found". Expand the target set
+    # with the members hung off this node (`method` edges, plus `contains`
+    # where a language emits membership that way) so member calls count.
+    # The expansion walks member edges transitively (bounded): a method of
+    # a nested class hangs two or more edges away, and a one-level walk
+    # silently dropped its tests. It never starts from a file node: a file
+    # `contains` every symbol it declares, so expanding one would report
+    # tests of unrelated symbols as exercising the file.
+    from graphify.build import _is_file_node_label
+
+    if not _is_file_node_label(node.get("label"), node.get("source_file")):
+        frontier = {str(node["id"])}
+        for _ in range(_MEMBER_EXPANSION_DEPTH):
+            nxt = {
+                graph.edge_tgt(e)
+                for e in graph.links
+                if graph.edge_src(e) in frontier
+                and e.get("relation") in ("method", "contains")
+            } - target_ids
+            if not nxt:
+                break
+            target_ids |= nxt
+            frontier = nxt
     rows: list[tuple[str, int | None, str]] = []
     seen: set[tuple[str, int | None, str]] = set()
     for e in graph.links:
@@ -778,10 +906,14 @@ def cmd_outline(graph: TerseGraph, target: str, out, err) -> int:
         rows.append((line, sf, label))
     if not rows:
         print(f"no symbols recorded for '{target}'", file=out)
-        return EXIT_OK
-    for line, sf, label in sorted(rows, key=lambda r: (r[1], r[0], r[2])):
-        loc = f"{sf}:{line}" if line else sf
-        print(f"{loc}  {label}", file=out)
+    else:
+        for line, sf, label in sorted(rows, key=lambda r: (r[1], r[0], r[2])):
+            loc = f"{sf}:{line}" if line else sf
+            print(f"{loc}  {label}", file=out)
+    for sf in sorted(source_files):
+        note = _partial_note(graph, sf)
+        if note:
+            print(note, file=err)
     return EXIT_OK
 
 
