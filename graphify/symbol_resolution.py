@@ -259,7 +259,11 @@ def resolve_python_import_guided_calls(
     """
 
     symbol_index = build_python_symbol_index(all_nodes)
-    known_pairs = existing_edge_pairs(all_edges)
+    known_call_sites: set[tuple[str, str, str, str]] = {
+        (str(edge["source"]), str(edge["target"]), "calls", str(edge.get("source_location") or ""))
+        for edge in all_edges
+        if edge.get("source") and edge.get("target") and edge.get("relation") == "calls"
+    }
     # Build result_by_file defensively:
     #   - skip indices past the end of per_file (paths shorter than per_file
     #     also OK; the zip-like behavior is what callers expect)
@@ -301,10 +305,12 @@ def resolve_python_import_guided_calls(
             caller = str(raw_call.get("caller_nid", ""))
             if not caller or caller == target:
                 continue
-            pair = (caller, target, "calls")
-            if pair in known_pairs:
+            call_location = raw_call.get("source_location") or imported.source_location
+            site = (caller, target, "calls", str(call_location or ""))
+            # A locationless calls edge already covers this (caller, target) pair.
+            if site in known_call_sites or (caller, target, "calls", "") in known_call_sites:
                 continue
-            known_pairs.add(pair)
+            known_call_sites.add(site)
             resolved_edges.append(
                 {
                     "source": caller,
@@ -314,7 +320,7 @@ def resolve_python_import_guided_calls(
                     "confidence": "EXTRACTED",
                     "confidence_score": 1.0,
                     "source_file": raw_call.get("source_file", source_file),
-                    "source_location": raw_call.get("source_location") or imported.source_location,
+                    "source_location": call_location,
                     "weight": 1.0,
                     "metadata": sanitize_metadata({
                         "resolver": "python_import_guided",

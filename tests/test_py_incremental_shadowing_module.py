@@ -28,7 +28,7 @@ _COMMANDS = {
 }
 
 
-def _run(project: Path, command: str) -> None:
+def _run(project: Path, command: str) -> str:
     env = {k: v for k, v in os.environ.items() if k not in _LLM_ENV_KEYS}
     env["GRAPHIFY_BACKEND"] = "none"
     result = subprocess.run(
@@ -36,6 +36,7 @@ def _run(project: Path, command: str) -> None:
         cwd=project, capture_output=True, text=True, env=env,
     )
     assert result.returncode == 0, result.stderr
+    return result.stdout
 
 
 def _shape(project: Path) -> tuple[set[str], set[tuple[str, str, str]]]:
@@ -255,6 +256,62 @@ def test_changed_initializer_refreshes_unchanged_clients(
     if edit == "switch":
         assert ("direct_run", "pkg_legacy_connect", "calls") in expected[1]
     assert _shape(inc) == expected
+
+
+@pytest.mark.parametrize("wrapper_after", [True, False], ids=["alias-to-wrapper", "wrapper-to-alias"])
+def test_update_retargets_unchanged_client_when_alias_becomes_wrapper_or_back(
+    tmp_path: Path, wrapper_after: bool, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Resolve the client's call again when only the package initializer changes."""
+    for key in ("GRAPHIFY_OUT", "GRAPHIFY_FORCE", "GRAPHIFY_NO_CACHE"):
+        monkeypatch.delenv(key, raising=False)
+
+    alias = 'from .totals import order_total as calculate_total\n__all__ = ["calculate_total"]\n'
+    wrapper = (
+        'from .totals import order_total\n__all__ = ["calculate_total"]\n'
+        "\n\ndef calculate_total(subtotal):\n    return order_total(subtotal)\n"
+    )
+    initializer = "billing/__init__.py"
+    _write(tmp_path, {
+        "app.py": (
+            "from billing import calculate_total\n\ndef checkout(subtotal):\n"
+            "    return calculate_total(subtotal)\n"
+        ),
+        initializer: alias if wrapper_after else wrapper,
+        "billing/totals.py": (
+            "from .discounts import apply_discount\n\ndef order_total(subtotal):\n"
+            "    return apply_discount(subtotal, 0.1)\n"
+        ),
+        "billing/discounts.py": "def apply_discount(subtotal, rate):\n    return subtotal * (1 - rate)\n",
+    })
+    _run(tmp_path, "update")
+    app = tmp_path / "app.py"
+    original_app = app.read_bytes(), app.stat().st_mtime_ns
+    wrapper_id = "billing_init_calculate_total"
+    total_id = "billing_totals_order_total"
+    checkout_id = "app_checkout"
+    old_target, new_target = (
+        (total_id, wrapper_id) if wrapper_after else (wrapper_id, total_id)
+    )
+    nodes, edges = _shape(tmp_path)
+    assert (wrapper_id in nodes) is not wrapper_after
+    assert (checkout_id, old_target, "calls") in edges
+    assert (checkout_id, new_target, "calls") not in edges
+
+    _write(tmp_path, {initializer: wrapper if wrapper_after else alias})
+    output = _run(tmp_path, "update")
+
+    assert "Incremental: re-extracting 1 of 4" in output
+    assert (app.read_bytes(), app.stat().st_mtime_ns) == original_app
+    nodes, edges = _shape(tmp_path)
+    assert (wrapper_id in nodes) is wrapper_after
+    assert (checkout_id, new_target, "calls") in edges
+    assert (checkout_id, old_target, "calls") not in edges
+    assert (total_id, "billing_discounts_apply_discount", "calls") in edges
+    if wrapper_after:
+        assert (wrapper_id, total_id, "calls") in edges
+    else:
+        assert all(wrapper_id not in (source, target) for source, target, _ in edges)
 
 
 @pytest.mark.parametrize("command", sorted(_COMMANDS))
