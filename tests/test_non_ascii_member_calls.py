@@ -84,8 +84,9 @@ def test_ascii_keys_are_unchanged(label):
     assert label_key(label) == re.sub(r"[^a-zA-Z0-9]+", "", label).lower()
 
 
-def test_keys_ignore_case_like_node_ids_do():
-    assert label_key("ΛΟΓΟΣ") == label_key("λογοσ") and label_key("Größe") == label_key("GRÖSSE")
+def test_keys_ignore_case_but_keep_different_letters_apart():
+    assert label_key("ΛΌΓΟΣ") == label_key("Λόγος") and label_key("ЗАКАЗ") == label_key("Заказ")
+    assert label_key("Straße") != label_key("Strasse")
 
 
 def test_keys_ignore_how_an_accent_is_stored():
