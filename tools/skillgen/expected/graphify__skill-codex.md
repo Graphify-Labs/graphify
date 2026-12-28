@@ -278,8 +278,8 @@ Both bounds matter. The line bound is not only about the 2000-line Read cap: a s
 **Step B2 - Dispatch ALL subagents in a single message (Codex)**
 
 > **Codex platform:** Uses `spawn_agent` + `wait_agent` + `close_agent` instead of the Agent tool.
-> Requires `multi_agent = true` under `[features]` in `~/.codex/config.toml`.
-> If `spawn_agent` is unavailable, tell the user to add that config and restart Codex.
+> Codex 0.168.0 and later enable these subagent tools by default; `[features].multi_agent` is deprecated there and setting it prints a startup warning.
+> If `spawn_agent` is unavailable, tell the user to check that `[agents].enabled` is not `false` in `~/.codex/config.toml`, or, on Codex older than 0.168.0, to add `multi_agent = true` under `[features]`, then restart Codex.
 
 Call `spawn_agent` once per chunk — ALL in the same response so they run in parallel. Build the message by wrapping the extraction prompt in task-delegation framing:
 
