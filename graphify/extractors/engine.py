@@ -10402,11 +10402,10 @@ def _read_csharp_type_name(node, source: bytes) -> tuple[str, bool, str] | None:
     return None
 
 def _ruby_new_class_name(node, source: bytes) -> str | None:
-    """Return ``ClassName`` if ``node`` is a ``ClassName.new(...)`` call, else None.
+    """Return the constant ``K`` if ``node`` is a ``K.new(...)`` call, else None.
 
-    Only a bare capitalized constant receiver counts (``Processor.new``);
-    namespaced (``A::B.new``) and dynamic receivers are intentionally ignored so
-    the binding stays unambiguous.
+    ``A::B.new`` keeps its whole path, which the resolver matches as a path and
+    never by its last segment. A dynamic receiver (``klass.new``) names no class.
     """
     if node is None or node.type != "call":
         return None
@@ -10414,9 +10413,9 @@ def _ruby_new_class_name(node, source: bytes) -> str | None:
     meth = node.child_by_field_name("method")
     if recv is None or meth is None:
         return None
-    if recv.type != "constant" or _read_text(meth, source) != "new":
+    if _read_text(meth, source) != "new":
         return None
-    return _read_text(recv, source)
+    return _ruby_const_full_name(recv, source) or None
 
 def _ruby_is_own_class(recv, source: bytes) -> bool:
     """Whether ``recv`` is ``self.class`` written directly inside a class.
@@ -16125,6 +16124,7 @@ def _extract_generic(
             callee_name: str | None = None
             is_member_call: bool = False
             ruby_self_class_call = False
+            ruby_new_class: str | None = None
             is_this_field_call: bool = False
             scala_receiver_type = ""
             # `this.m()` / `self.m()` / `super.m()` (and Swift's/Ruby's implicit
@@ -16679,6 +16679,9 @@ def _extract_generic(
                         member_receiver = _ruby_const_full_name(recv, source) or None
                     else:
                         ruby_self_class_call = _ruby_is_own_class(recv, source)
+                        # `Processor.new(x).run`: the receiver is an instance of
+                        # the class it constructs, no local needed to type it.
+                        ruby_new_class = _ruby_new_class_name(recv, source)
             else:
                 # Generic: get callee from call_function_field (or constructor on new_expression)
                 func_node = node.child_by_field_name(config.call_function_field) if config.call_function_field else None
@@ -17466,6 +17469,8 @@ def _extract_generic(
                             rc_entry["receiver_type"] = ruby_var_types.get(
                                 caller_nid, {}
                             ).get(member_receiver)
+                        elif ruby_new_class:
+                            rc_entry["receiver_type"] = ruby_new_class
                         # Python: the same, from typed parameters and locals.
                         if member_receiver and config.ts_module == "tree_sitter_python":
                             _py_type = python_var_types.get(caller_nid, {}).get(member_receiver)
