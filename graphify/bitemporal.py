@@ -627,11 +627,12 @@ def _cite_version(versions: list[dict], *, sha_seq: "int | None",
 
 def _iter_cite_targets(history: dict, selector: str):
     """Yield ``(kind, entity_label, versions)`` for entities matching ``selector``
-    (node id/label exact, edge key substring) -- the same rule as ``timeline``."""
+    (node id or any historical label, exact; edge key substring)."""
     for nid, versions in history.get("nodes", {}).items():
-        label = versions[-1]["attrs"].get("label") if versions else None
-        if selector == nid or selector == label:
-            yield ("node", label or nid, versions)
+        labels = {v.get("attrs", {}).get("label") for v in versions}
+        if selector == nid or selector in labels:
+            latest_label = versions[-1]["attrs"].get("label") if versions else None
+            yield ("node", latest_label or nid, versions)
     for key, versions in history.get("edges", {}).items():
         if selector in key:
             yield ("edge", key.replace(_SEP, " -> "), versions)
@@ -715,8 +716,8 @@ def timeline(history: dict, selector: str) -> list[dict]:
     """
     rows: list[dict] = []
     for nid, versions in history.get("nodes", {}).items():
-        label = versions[-1]["attrs"].get("label") if versions else None
-        if selector == nid or selector == label:
+        labels = {v.get("attrs", {}).get("label") for v in versions}
+        if selector == nid or selector in labels:
             for v in versions:
                 rows.append(_timeline_row("node", nid, v))
     for key, versions in history.get("edges", {}).items():
