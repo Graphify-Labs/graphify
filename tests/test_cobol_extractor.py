@@ -798,9 +798,10 @@ def test_cobol_procedure_division_using_operand_is_not_a_paragraph(tmp_path):
     "           EXEC CICS\n               RETURN\n           END-EXEC\n",
     "      * A comment without a period\n",
 ])
-def test_cobol_paragraph_after_a_line_without_a_period_is_kept(tmp_path, before):
+@pytest.mark.parametrize("layout", ["fixed", "tabs", "indented free"])
+def test_cobol_paragraph_after_a_line_without_a_period_is_kept(tmp_path, before, layout):
     source = tmp_path / "demo.cbl"
-    source.write_text(
+    text = (
         "       IDENTIFICATION DIVISION.\n"
         "       PROGRAM-ID. DEMO.\n"
         "       PROCEDURE DIVISION.\n"
@@ -808,14 +809,34 @@ def test_cobol_paragraph_after_a_line_without_a_period_is_kept(tmp_path, before)
         "           PERFORM WORK-PARA.\n"
         f"{before}"
         "       WORK-PARA.\n"
-        "           GOBACK.\n",
-        encoding="utf-8",
+        "           GOBACK.\n"
     )
+    if layout == "tabs":
+        text = text.replace("           ", "\t\t").replace("       ", "\t")
+    elif layout == "indented free":
+        text = ">>SOURCE FORMAT FREE\n" + text.replace("      * ", "       *> ")
+    source.write_text(text, encoding="utf-8")
 
     result = extract([source], cache_root=tmp_path)
 
     assert _paragraphs(result) == {"MAIN-PARA", "WORK-PARA"}
     assert _edge_labels(result, "calls") == {("MAIN-PARA", "WORK-PARA")}
+
+
+def test_cobol_indented_copybook_keeps_a_paragraph_after_a_line_without_a_period(tmp_path):
+    source = tmp_path / "work.cpy"
+    source.write_text(
+        "\tFIRST-PARA.\n"
+        "\t\tEVALUATE WS-CODE\n"
+        "\t\t\tWHEN 1 PERFORM NEXT-PARA\n"
+        "\t\tEND-EVALUATE.\n"
+        "\t\tEJECT\n"
+        "\tNEXT-PARA.\n"
+        "\t\tCONTINUE.\n",
+        encoding="utf-8",
+    )
+
+    assert _paragraphs(extract([source], cache_root=tmp_path)) == {"FIRST-PARA", "NEXT-PARA"}
 
 
 def test_cobol_tab_indented_paragraph_after_a_comment_is_kept(tmp_path):

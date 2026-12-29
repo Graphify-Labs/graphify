@@ -208,6 +208,11 @@ def _sentence_open_after(code: str, was_open: bool) -> bool:
     return was_open if text.startswith("*") else True
 
 
+def _indent(code: str) -> int:
+    expanded = code.expandtabs()
+    return len(expanded) - len(expanded.lstrip())
+
+
 def _starts_inside_string(code: str, offset: int) -> bool:
     """Whether *offset* lies inside a COBOL quoted literal."""
     for match in re.finditer(r"'(?:''|[^'])*'|\"(?:\"\"|[^\"])*\"", code):
@@ -308,15 +313,20 @@ def extract_cobol(path: Path) -> dict:
     program_stack: list[str] = []
     procedure_start = _procedure_copybook_start(code_lines)
     sentence_open = False
+    # Where headers begin: the indentation of the PROCEDURE DIVISION line, or of
+    # the first header in a copybook without one.
+    header_margin = 0
 
     for line, code in code_lines:
         upper = code.upper().strip()
         # A paragraph or section header starts a new sentence. An indented
         # `NAME.` inside an unfinished one is the end of that sentence: a scope
         # terminator (`END-EVALUATE.`) or the last operand of a statement split
-        # over several lines. A name at the left margin is still taken as a
+        # over several lines. A name at the header margin is still taken as a
         # header, since lines such as `EJECT` need no period before it.
-        ends_sentence = sentence_open and code[0].isspace()
+        if line == procedure_start:
+            header_margin = _indent(code)
+        ends_sentence = sentence_open and _indent(code) > header_margin
         sentence_open = _sentence_open_after(code, sentence_open)
 
         if in_exec:
@@ -376,6 +386,7 @@ def extract_cobol(path: Path) -> dict:
 
         if "PROCEDURE DIVISION" in upper:
             in_procedure = True
+            header_margin = _indent(code)
             current_scope = current_program
             continue
 
