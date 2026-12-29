@@ -59,6 +59,8 @@ STYLESHEET_REFERENCE_PREFIX = "ref:stylesheet:"
 # matches Unicode word characters, so ``re.UNICODE`` is redundant but kept for intent.
 _NONWORD_RE = re.compile(r"[^\w]+", re.UNICODE)
 _COLLAPSE_UNDERSCORE_RE = re.compile(r"_+")
+_MERGE_NONWORD_OR_UNDERSCORE_RE = re.compile(r"(?:[^\w]|_)+", re.UNICODE)
+_ALREADY_NORM_ASCII_RE = re.compile(r"[a-z0-9]+(?:_[a-z0-9]+)*", re.ASCII)
 
 
 @functools.lru_cache(maxsize=1 << 17)
@@ -99,6 +101,8 @@ def normalize_id(s: str) -> str:
     semantics are unchanged for every input.
     """
     if s.isascii():
+        if _ALREADY_NORM_ASCII_RE.fullmatch(s):
+            return s
         # ASCII fast-path: casefold==lower and NFKC is the identity on ASCII, so the
         # fixpoint loop would converge to exactly s.lower() (see docstring).
         cur = s.lower()
@@ -109,9 +113,7 @@ def normalize_id(s: str) -> str:
             if nxt == cur:
                 break
             cur = nxt
-    cur = _NONWORD_RE.sub("_", cur)
-    cur = _COLLAPSE_UNDERSCORE_RE.sub("_", cur)
-    return cur.strip("_")
+    return _MERGE_NONWORD_OR_UNDERSCORE_RE.sub("_", cur).strip("_")
 
 
 def decl_salt(name: str) -> str:
