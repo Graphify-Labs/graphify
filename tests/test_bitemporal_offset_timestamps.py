@@ -149,6 +149,11 @@ def test_empty_query_times_default_to_current_view_in_json_sqlite_and_neighbors(
     assert bt.neighbors_sqlite(db, "n", valid_at="", tx_at="")["node"]["label"] == "New"
 
 
+def test_comma_fraction_keeps_sub_microsecond_precision() -> None:
+    stamp = "2026-01-01T01:00:00,0000001+01:00"
+    assert bt._timestamp_storage(stamp) == "2026-01-01T00:00:00.0000001+00:00"
+
+
 @pytest.mark.parametrize("prefix", ["123456", "000000"])
 def test_sub_microsecond_offsets_do_not_collapse_to_one_timestamp(prefix: str) -> None:
     history = bt.empty_history()
