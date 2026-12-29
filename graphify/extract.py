@@ -16034,8 +16034,9 @@ def extract(
     _csharp_overload_cache: dict = {}  # filled on first use (#4584)
     _jvm_index = None  # built on first Kotlin/Java bare call (#4935)
     _kotlin_reference_index = None  # built on first deferred Kotlin `::name`
+    _module_contains = None
     for rc in all_raw_calls:
-        if rc.get("_ambiguous_python_import"):
+        if rc.get("_ambiguous_python_import") or rc.get("_python_unresolved_alias_reference"):
             continue
         callee = rc.get("callee", "")
         if not callee:
@@ -16152,6 +16153,19 @@ def extract(
             ]
             if direct_matches:
                 candidates = direct_matches
+            if rc.get("indirect"):
+                if _module_contains is None:
+                    _module_contains = {
+                        (edge["source"], edge["target"])
+                        for edge in all_edges + list(resolution_context_edges or [])
+                        if edge.get("relation") == "contains"
+                    }
+                candidates = [
+                    candidate for candidate in candidates
+                    if (nid_to_file_nid.get(candidate), candidate) in _module_contains
+                ]
+                if len(candidates) != 1:
+                    continue
         if rc.get("language") == "go" or _lang_family(rc.get("source_file")) in ("jsts", "php"):
             # Go, JS/TS, and PHP bare calls never reach class/type methods (methods
             # always require a receiver such as `this.m()`, `obj.m()`, or `$obj->m()`, #6298).
