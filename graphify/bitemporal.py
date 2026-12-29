@@ -805,10 +805,16 @@ def export_sqlite(history: dict, db_path: "str | Path") -> dict:
                 else:
                     src = tgt = None
                 for v in versions:
+                    # Normalize the version-row boundaries to UTC on the way in, the
+                    # same as the commits table above, so a legacy history whose rows
+                    # still carry non-UTC offsets is compared correctly by the raw
+                    # string range queries in _vis_sql / as_of_sqlite (the query side
+                    # is already normalized). Without this the JSON and SQLite paths
+                    # disagree for offset instants, which is the whole point of #6404.
                     batch.append((
                         kind, entity, src, tgt,
-                        v.get("valid_from"), v.get("valid_to"),
-                        v.get("tx_from"), v.get("tx_to"),
+                        _timestamp_storage(v.get("valid_from")), _timestamp_storage(v.get("valid_to")),
+                        _timestamp_storage(v.get("tx_from")), _timestamp_storage(v.get("tx_to")),
                         v.get("commit_from"), v.get("commit_to"),
                         json.dumps(v["attrs"], separators=(",", ":")),
                     ))

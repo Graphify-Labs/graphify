@@ -193,3 +193,31 @@ def test_sqlite_as_of_matches_json_for_offset_instants(tmp_path) -> None:
 
     assert [node["label"] for node in json_view["nodes"]] == ["Old"]
     assert [node["label"] for node in sqlite_view["nodes"]] == ["Old"]
+
+
+def test_sqlite_normalizes_legacy_non_utc_offset_version_rows(tmp_path) -> None:
+    # A history written before the instant-comparison fix can hold version rows
+    # whose boundaries still carry a non-UTC offset. export_sqlite must normalize
+    # those to UTC so the SQLite range queries (which compare raw strings against
+    # a normalized query) agree with the JSON path. Regression for #6404: the PR
+    # normalized only the commits table, leaving these rows mis-compared.
+    history = bt.empty_history()
+    history["nodes"]["n"] = [{
+        "valid_from": "2026-01-01T04:00:00+05:00",  # == 2025-12-31T23:00:00Z
+        "valid_to": None,
+        "tx_from": "2026-01-01T04:00:00+05:00",
+        "tx_to": None,
+        "attrs": _node("Old"),
+    }]
+    db = tmp_path / "legacy-offset-rows.db"
+    bt.export_sqlite(history, db)
+
+    query = {
+        "valid_at": "2025-12-31T23:30:00+00:00",  # after the row's UTC valid_from
+        "tx_at": "2026-06-01T00:00:00+00:00",
+    }
+    json_view = [node["label"] for node in bt.as_of(history, **query)["nodes"]]
+    sqlite_view = [node["label"] for node in bt.as_of_sqlite(db, **query)["nodes"]]
+
+    assert json_view == ["Old"]
+    assert sqlite_view == json_view
