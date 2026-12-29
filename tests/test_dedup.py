@@ -2394,3 +2394,23 @@ def test_reference_evidence_does_not_change_survivors_of_other_collisions():
     kept, _ = deduplicate_entities(nodes, edges, communities={})
     survivor = next(n for n in kept if n["id"] == "x_intro")
     assert (survivor["label"], survivor["source_file"]) == ("Introduction to X", "a/x.md")
+
+
+def test_source_segments_reused_across_stem_and_prefix_checks(monkeypatch):
+    import graphify.dedup as dedup
+
+    original = dedup.normalize_id
+    seen = []
+
+    def counted(value):
+        seen.append(value)
+        return original(value)
+
+    monkeypatch.setattr(dedup, "normalize_id", counted)
+    path = "App\\세션-42/Service.Core.py"
+    for _ in range(20):
+        assert dedup._full_stem(path) == "app_세션_42_service_core"
+        assert dedup._id_prefixes(path) == {
+            "app_세션_42_service_core", "세션_42_service_core", "service_core",
+        }
+    assert seen == ["App", "세션-42", "Service.Core"]

@@ -9,6 +9,7 @@ import re
 import sys
 import unicodedata
 from collections import defaultdict
+from functools import lru_cache
 from pathlib import Path
 
 from graphify._minhash import MinHash, MinHashLSH
@@ -305,6 +306,13 @@ def _is_code(node: dict) -> bool:
 _EXTENSION = re.compile(r"\.[^./]+$")
 
 
+@lru_cache(maxsize=1024)
+def _source_segments(source_file: str) -> tuple[str, ...]:
+    """Share immutable path slugs across symbols without caching filesystem state."""
+    stem = _EXTENSION.sub("", source_file.replace("\\", "/"))
+    return tuple(s for s in (normalize_id(p) for p in stem.split("/")) if s)
+
+
 def _id_prefixes(source_file: str) -> set[str]:
     """The ID prefixes a node extracted from ``source_file`` may legitimately mint.
 
@@ -321,8 +329,7 @@ def _id_prefixes(source_file: str) -> set[str]:
     encodes and the definer-wins collision rule (see ``_defines_id``,
     ``_collision_rank``) fell through to arrival-order for any such path.
     """
-    stem = _EXTENSION.sub("", source_file.replace("\\", "/"))
-    segments = [s for s in (normalize_id(p) for p in stem.split("/")) if s]
+    segments = _source_segments(source_file)
     return {"_".join(segments[i:]) for i in range(len(segments))}
 
 
@@ -718,8 +725,7 @@ def _report_id_collision(nid: str, survivor: dict, losers: list[dict]) -> None:
 
 def _full_stem(source_file: str) -> str:
     """The extension-stripped, slugified full-path stem a file's own IDs start with."""
-    stem = _EXTENSION.sub("", source_file.replace("\\", "/"))
-    return "_".join(s for s in (normalize_id(p) for p in stem.split("/")) if s)
+    return "_".join(_source_segments(source_file))
 
 
 def _extension_qualified_id(node: dict) -> str | None:
