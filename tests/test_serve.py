@@ -2538,3 +2538,24 @@ def test_query_graph_text_rejects_non_string_question():
     assert _query_graph_text(G, None) == "error: question must be a string"  # type: ignore[arg-type]
     assert _query_graph_text(G, 123) == "error: question must be a string"  # type: ignore[arg-type]
     assert _query_graph_text(G, "") == "No matching nodes found."
+
+
+def test_cut_lines_to_budget_counts_stream_without_retaining_tail():
+    import weakref
+
+    class Line(str):
+        pass
+
+    def lines():
+        yield "Header"
+        tail = Line("x" * 30)
+        ref = weakref.ref(tail)
+        yield tail
+        del tail
+        yield "last"
+        assert ref() is None
+
+    result = _cut_lines_to_budget(lines(), 3, "hint")
+    assert "showing 1 of 3 lines" in result
+    assert "token_budget=14" in result
+    assert "\n\nHeader\n..." in result

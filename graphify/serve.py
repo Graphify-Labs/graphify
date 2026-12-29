@@ -9,6 +9,7 @@ import unicodedata
 import warnings
 from array import array
 from collections import OrderedDict
+from collections.abc import Iterable, Iterator
 from pathlib import Path
 import threading
 from typing import NamedTuple
@@ -1935,27 +1936,35 @@ def _subgraph_to_text(G: nx.Graph, nodes: set[str], edges: list[tuple], token_bu
     return output
 
 
-def _cut_lines_to_budget(lines: list[str], token_budget: int, narrow_hint: str) -> str:
-    """Render pre-built lines under the same ~3-chars/token budget rule as
-    _subgraph_to_text; over-budget output is cut at a line boundary with a count and a
-    narrowing hint instead of flooding the caller's context window."""
-    output = "\n".join(lines)
+def _cut_lines_to_budget(lines: Iterable[str], token_budget: int, narrow_hint: str) -> str:
+    """Keep the budgeted prefix and count the rest for the exact truncation notice."""
     char_budget = token_budget * 3
-    if len(output) <= char_budget:
+    parts = []
+    total = count = 0
+    for count, line in enumerate(lines, 1):
+        if count > 1:
+            if total < char_budget:
+                parts.append("\n")
+            total += 1
+        if total < char_budget:
+            parts.append(line[:char_budget - total])
+        total += len(line)
+    output = "".join(parts)
+    if total <= char_budget:
         return output
-    cut_at = output[:char_budget].rfind("\n")
+    cut_at = output.rfind("\n")
     cut_at = cut_at if cut_at > 0 else char_budget
     kept = output[:cut_at]
     shown = kept.count("\n") + 1
-    cut_count = len(lines) - shown
-    full_budget = (len(output) + 2) // 3
+    cut_count = count - shown
+    full_budget = (total + 2) // 3
     # Announce truncation at the TOP as well, matching _subgraph_to_text — a
     # bottom-only marker reads as silence/absence (the BUG-2 fix rationale). The
     # notice sits outside char_budget by design (one bounded wrapper line).
     return (
-        f"[!] TRUNCATED: showing {shown} of {len(lines)} lines "
+        f"[!] TRUNCATED: showing {shown} of {count} lines "
         f"(~{token_budget}-token budget). Raise the token budget to {full_budget} "
-        f"to get all {len(lines)} (token_budget={full_budget}). {narrow_hint}\n\n"
+        f"to get all {count} (token_budget={full_budget}). {narrow_hint}\n\n"
         + kept
         + f"\n... (truncated — {cut_count} more lines cut by ~{token_budget}-token budget. "
         + narrow_hint
@@ -3859,19 +3868,21 @@ def _build_server(graph_path: str):
         if not nodes:
             return f"Community {cid} not found."
         header = _community_header(cid, G.nodes[nodes[0]].get("community_name"))
-        lines = [f"{header} ({len(nodes)} nodes):"]
-        for n in nodes:
-            d = G.nodes[n]
-            # Sanitise label and source_file (F-010).
-            lines.append(
-                f"  {sanitize_label(d.get('label', n))} "
-                f"[{sanitize_label(str(d.get('source_file', '')))}]"
-            )
+
+        def member_lines() -> Iterator[str]:
+            yield f"{header} ({len(nodes)} nodes):"
+            for n in nodes:
+                d = G.nodes[n]
+                yield (
+                    f"  {sanitize_label(d.get('label', n))} "
+                    f"[{sanitize_label(str(d.get('source_file', '')))}]"
+                )
+
         budget, err = _safe_int_arg(arguments, "token_budget", 2000, min_val=1)
         if err is not None:
             return err
         return _cut_lines_to_budget(
-            lines, budget, "Raise token_budget or use get_node for specific members"
+            member_lines(), budget, "Raise token_budget or use get_node for specific members"
         )
 
     def _tool_god_nodes(arguments: dict) -> str:
