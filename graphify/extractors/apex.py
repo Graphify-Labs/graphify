@@ -3,7 +3,7 @@ from __future__ import annotations
 
 
 from pathlib import Path
-from graphify.extractors.base import _file_stem, _make_id
+from graphify.extractors.base import _file_stem, _make_id, _read_source_text
 
 
 def extract_apex(path: Path) -> dict:
@@ -11,7 +11,7 @@ def extract_apex(path: Path) -> dict:
     Apex .cls and .trigger files using regex (no tree-sitter grammar on PyPI)."""
     import re as _re
     try:
-        source = path.read_text(encoding="utf-8", errors="replace")
+        source = _read_source_text(path)
     except OSError:
         return {"nodes": [], "edges": []}
 
@@ -73,8 +73,15 @@ def extract_apex(path: Path) -> dict:
         r"^\s*trigger\s+(\w+)\s+on\s+(\w+)\s*\(",
         _re.IGNORECASE,
     )
+    # A return type base token plus one optional generic group: a bare
+    # `[\w<>\[\]]+` class can't admit the dot in `Database.QueryLocator` or the
+    # comma/space in `Map<String, Object>`, so every such method signature is
+    # silently dropped (#3217). The generic group excludes `;{}()=` so a
+    # declaration-with-initializer (`Map<Id, X> m = new Map<Id, X>();`) or a
+    # control-flow line still does not match.
+    _RETTYPE = r"[\w.\[\]]+(?:\s*<[^;{}()=]*>)?"
     method_re = _re.compile(
-        rf"^{_ANNOTATION}\s*{_ACCESS}{_MOD}\s*(?:static\s+)?[\w<>\[\]]+\s+(\w+)\s*\([^)]*\)\s*(?:throws\s+\w+\s*)?\{{?",
+        rf"^{_ANNOTATION}\s*{_ACCESS}{_MOD}\s*(?:static\s+)?{_RETTYPE}\s+(\w+)\s*\([^)]*\)\s*(?:throws\s+\w+\s*)?\{{?",
         _re.IGNORECASE,
     )
     annotation_re = _re.compile(r"@(\w+)", _re.IGNORECASE)

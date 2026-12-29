@@ -192,15 +192,18 @@ def sanitize_semantic_fragment(fragment: dict) -> dict:
     """
     _invalid_ft = frozenset({"rationale", "concept"})
 
-    nodes: list[dict] = fragment.get("nodes", [])
-    edges: list[dict] = fragment.get("edges", [])
-    hyperedges: list[dict] = fragment.get("hyperedges", []) or []
+    raw_nodes = fragment.get("nodes")
+    raw_edges = fragment.get("edges")
+    raw_hyperedges = fragment.get("hyperedges")
+    nodes: list[dict] = [n for n in raw_nodes if isinstance(n, dict)] if isinstance(raw_nodes, list) else []
+    edges: list[dict] = [e for e in raw_edges if isinstance(e, dict)] if isinstance(raw_edges, list) else []
+    hyperedges: list[dict] = [h for h in raw_hyperedges if isinstance(h, dict)] if isinstance(raw_hyperedges, list) else []
 
     # ---- build lookup maps --------------------------------------------------
     node_by_id: dict[str, dict] = {}
     for n in nodes:
-        nid = n.get("id", "")
-        if nid:
+        nid = n.get("id")
+        if isinstance(nid, str) and nid:
             node_by_id[nid] = n
 
     # Pre-collect node IDs that source a `rationale_for` edge — these are
@@ -208,8 +211,8 @@ def sanitize_semantic_fragment(fragment: dict) -> dict:
     rationale_for_sources: set[str] = set()
     for e in edges:
         if e.get("relation") == "rationale_for":
-            src = e.get("source", "")
-            if src:
+            src = e.get("source")
+            if isinstance(src, str) and src:
                 rationale_for_sources.add(src)
 
     # ---- pass 1: identify nodes to remove + rationale candidates -----------
@@ -217,12 +220,13 @@ def sanitize_semantic_fragment(fragment: dict) -> dict:
     remove_ids: set[str] = set()
     keep_nodes: list[dict] = []
     for n in nodes:
-        nid = n.get("id", "")
-        if not nid:
+        nid = n.get("id")
+        if not isinstance(nid, str) or not nid:
             # Node without an id cannot be referenced — discard.
             continue
-        ft = n.get("file_type", "")
-        label = n.get("label", "")
+        raw_ft = n.get("file_type")
+        ft = raw_ft if isinstance(raw_ft, str) else ""
+        label = n.get("label")
         if ft in _invalid_ft:
             # Explicitly-invalid file_type ("rationale" or "concept"): if
             # the label looks like a sentence we may convert to attribute.
@@ -246,15 +250,18 @@ def sanitize_semantic_fragment(fragment: dict) -> dict:
     # attaching rationale meant for a different target.
     rationale_attrs: dict[str, list[str]] = {}
     for rn in rationale_candidates:
-        rn_id = rn.get("id", "")
-        text = rn.get("label", "").strip()
+        rn_id = rn.get("id")
+        raw_label = rn.get("label")
+        text = raw_label.strip() if isinstance(raw_label, str) else ""
+        if not isinstance(rn_id, str) or not rn_id or not text:
+            continue
         for e in edges:
             if e.get("relation") != "rationale_for":
                 continue
             if e.get("source") != rn_id:
                 continue
             target_id = e.get("target")
-            if target_id not in node_by_id or target_id in remove_ids:
+            if not isinstance(target_id, str) or target_id not in node_by_id or target_id in remove_ids:
                 continue
             rationale_attrs.setdefault(target_id, []).append(text)
 
@@ -265,15 +272,16 @@ def sanitize_semantic_fragment(fragment: dict) -> dict:
     # ---- pass 3: strip edges referencing removed nodes ----------------------
     keep_edges: list[dict] = []
     for e in edges:
-        src = e.get("source", "")
-        tgt = e.get("target", "")
+        src = e.get("source")
+        tgt = e.get("target")
+        if not isinstance(src, str) or not isinstance(tgt, str):
+            continue
         if src in remove_ids or tgt in remove_ids:
             continue
         keep_edges.append(e)
 
     # ---- pass 4: filter hyperedges to surviving node IDs --------------------
-    surviving_ids: set[str] = {n.get("id", "") for n in keep_nodes}
-    surviving_ids.discard("")
+    surviving_ids: set[str] = {n["id"] for n in keep_nodes}
     keep_hyperedges: list[dict] = []
     for he in hyperedges:
         if not isinstance(he, dict):
@@ -300,7 +308,7 @@ def sanitize_semantic_fragment(fragment: dict) -> dict:
     return fragment
 
 
-def _is_sentence_like_rationale_label(label: str) -> bool:
+def _is_sentence_like_rationale_label(label: object) -> bool:
     """Return True if *label* looks like prose / rationale text rather than an
     entity or concept name.
 
@@ -310,7 +318,7 @@ def _is_sentence_like_rationale_label(label: str) -> bool:
     - Contains at least one sentence-ending punctuation mark (``. ! ?``) or a
       colon (common in "Decision: ..." rationales).
     """
-    if not label:
+    if not isinstance(label, str) or not label:
         return False
     label = label.strip()
     if len(label) < _RATIONALE_MIN_CHARS:
@@ -328,9 +336,10 @@ def _append_rationale_attr(node: dict, texts: list[str]) -> None:
     double-newline separator so downstream consumers can distinguish distinct
     rationale fragments.
     """
-    existing = node.get("rationale", "")
+    existing = node.get("rationale")
+    existing_text = existing.strip() if isinstance(existing, str) else ""
     new_text = "\n\n".join(texts).strip()
-    if existing:
-        node["rationale"] = existing + "\n\n" + new_text
+    if existing_text:
+        node["rationale"] = existing_text + "\n\n" + new_text
     else:
         node["rationale"] = new_text

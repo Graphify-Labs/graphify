@@ -1,9 +1,14 @@
 """objc — moved verbatim from graphify/extract.py."""
 from __future__ import annotations
 
-from graphify.extractors.base import _file_stem, _make_id, _read_text
-from graphify.extractors.engine import _cpp_declarator_name, _semantic_reference_edge
+from graphify.extractors.base import _file_stem, _make_id, _read_source_bytes, _read_text
+from graphify.extractors.engine import (
+    _cpp_declarator_name,
+    _semantic_reference_edge,
+    _underscore_salted_nid,
+)
 from graphify.extractors.resolution import _resolve_c_include_path
+from graphify.security import sanitize_metadata
 from pathlib import Path
 from typing import Any
 import re
@@ -11,6 +16,33 @@ import re
 # A category stem splits only when both halves look like plain ObjC identifiers, so
 # `C++Bridge.h` and `Foo+.h` are left intact.
 _OBJC_STEM_PART = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+
+# Header routing and member extraction must agree on annotations between the closing brace and semicolon.
+# API_AVAILABLE can contain a comma-separated list of platform versions, e.g. ios(13.0), macos(10.15).
+_ENUM_PLATFORM_VERSION = rb"[a-zA-Z_]\w*\s*\(\s*\d+(?:\.\d+)*\s*\)"
+_OBJC_ENUM_TRAILER_RE = re.compile(
+    rb"\}(?:\s*(?:"
+    rb"API_AVAILABLE\s*\(\s*" + _ENUM_PLATFORM_VERSION + rb"(?:\s*,\s*" + _ENUM_PLATFORM_VERSION + rb")*\s*\)"
+    rb"|NS_SWIFT_NAME\s*\(\s*[a-zA-Z_]\w*(?:\.[a-zA-Z_]\w*)*\s*\)"
+    rb"))*\s*;"
+)
+
+# Declaration markers, matching what the generic engine puts on every other
+# language's definitions (#2438): `_callable` says "a real callable, not a
+# same-named data symbol", and `_callable_class` narrows that to a type, which is
+# callable only through a constructor. Passes that index declarations gate on
+# these, so a node without them is invisible to them.
+_CALLABLE = ("_callable",)
+_CALLABLE_CLASS = ("_callable", "_callable_class")
+
+
+def _objc_enum_text(data: bytes) -> bytes:
+    """Splice lines and strip comments for matching only. Keep the parser's source bytes intact."""
+    text = data.replace(b"\r\n", b"\n").replace(b"\r", b"\n")
+    text = text.replace(b"\\\n", b"")
+    # A bounded sample may end inside a comment. Consume that suffix once
+    # instead of searching for a missing terminator from each later opener.
+    return re.sub(rb"/\*.*?(?:\*/|\Z)|//[^\n]*", b" ", text, flags=re.DOTALL)
 
 
 def _objc_category_base_stem(stem: str) -> str:
@@ -42,13 +74,15 @@ def _objc_is_category(node) -> bool:
     return any(c.type == "(" for c in node.children)
 
 
-def _objc_local_var_types(body_node, source: bytes, table: dict[str, str]) -> None:
+def _objc_local_var_types(body_node, source: bytes, table: dict[str, str]) -> dict[Any, tuple[str, str]]:
     """Collect ``var -> ClassName`` from ObjC local declarations (``Foo *f = ...;``)
     in a method body, for receiver typing in the cross-file message-send pass
     (#1556). Only a capitalized ``type_identifier`` with a single named declarator
     is recorded; a built-in/lower-cased type or an un-nameable declarator is skipped
-    (precision over recall). Reuses the C++ declarator unwrapper (identical grammar).
+    (precision over recall). Keep the declaration sites of capitalized locals
+    so a variable can shadow a class only inside its own scope.
     """
+    declarations = {}
     stack = [body_node]
     while stack:
         n = stack.pop()
@@ -69,10 +103,13 @@ def _objc_local_var_types(body_node, source: bytes, table: dict[str, str]) -> No
                 ]
                 if type_name and type_name[:1].isupper() and len(declarators) == 1:
                     var = _cpp_declarator_name(declarators[0], source)
-                    if var and var not in table:
-                        table[var] = type_name
+                    if var:
+                        table.setdefault(var, type_name)
+                        if var[:1].isupper():
+                            declarations[n] = (var, type_name)
         for c in n.children:
             stack.append(c)
+    return declarations
 
 def extract_objc(path: Path) -> dict:
     """Extract interfaces, implementations, protocols, methods, and imports from .m/.mm/.h files."""
@@ -85,7 +122,10 @@ def extract_objc(path: Path) -> dict:
     try:
         language = Language(tsobjc.language())
         parser = Parser(language)
-        source = path.read_bytes()
+        source = _read_source_bytes(path)
+        # A directive in a CR-only source file otherwise consumes the entire file.
+        if b"\r" in source and b"\n" not in source:
+            source = source.replace(b"\r", b"\n")
         # tree-sitter-objc cannot expand these argument-less annotation macros (no
         # trailing ';'), and their presence before @interface makes the parser fail to
         # emit a class_interface node (#1475). Blank them to equal-length spaces so byte
@@ -104,6 +144,7 @@ def extract_objc(path: Path) -> dict:
     edges: list[dict] = []
     seen_ids: set[str] = set()
     method_bodies: list[tuple[str, Any, str]] = []
+    selectors: dict[tuple[str, str, tuple[str, ...], int], str] = {}
     # #1556: unresolved message sends saved for the cross-file ObjC resolver, plus a
     # per-file `var -> ClassName` table from `Foo *f = ...;` local declarations.
     raw_calls: list[dict] = []
@@ -115,20 +156,26 @@ def extract_objc(path: Path) -> dict:
     # same (class, field) tombstones the entry (None) — drop, don't guess.
     objc_field_types: dict[str, dict[str, str | None]] = {}
 
-    def add_node(nid: str, label: str, line: int) -> None:
+    def add_node(nid: str, label: str, line: int, markers: tuple[str, ...] = ()) -> None:
         if nid not in seen_ids:
             seen_ids.add(nid)
-            nodes.append({"id": nid, "label": label, "file_type": "code",
-                          "source_file": str_path, "source_location": f"L{line}"})
+            node = {"id": nid, "label": label, "file_type": "code",
+                    "source_file": str_path, "source_location": f"L{line}"}
+            for marker in markers:
+                node[marker] = True
+            nodes.append(node)
 
     def add_edge(src: str, tgt: str, relation: str, line: int,
                  confidence: str = "EXTRACTED", weight: float = 1.0,
-                 context: str | None = None) -> None:
+                 context: str | None = None,
+                 metadata: dict | None = None) -> None:
         edge = {"source": src, "target": tgt, "relation": relation,
                 "confidence": confidence, "source_file": str_path,
                 "source_location": f"L{line}", "weight": weight}
         if context:
             edge["context"] = context
+        if metadata:
+            edge["metadata"] = metadata
         edges.append(edge)
 
     file_nid = _make_id(str(path))
@@ -140,6 +187,25 @@ def extract_objc(path: Path) -> dict:
     def _get_name(node, field: str) -> str | None:
         n = node.child_by_field_name(field)
         return _read(n) if n else None
+
+    def _is_instance_pointer(method_type, class_name: str) -> bool:
+        """Match one pointer to this class, ignoring Objective-C parameter qualifiers."""
+        typ = next((c for c in method_type.named_children if c.type == "type_name"), None)
+        if typ is None or method_type.has_error:
+            return False
+        parts = [
+            c for c in typ.named_children
+            if c.type not in ("type_qualifier", "protocol_qualifier", "comment")
+        ]
+        # The grammar can parse these leading nullability specifiers as type identifiers.
+        if len(parts) == 3 and _read(parts[0]) in ("nonnull", "null_unspecified"):
+            parts = parts[1:]
+        return (
+            len(parts) == 2
+            and parts[0].type == "type_identifier" and _read(parts[0]) == class_name
+            and parts[1].type == "abstract_pointer_declarator"
+            and parts[1].child_by_field_name("declarator") is None
+        )
 
     def _type_identifiers(node):
         """Yield every type_identifier under a property's type node, descending
@@ -226,6 +292,264 @@ def extract_objc(path: Path) -> dict:
                     if entry is not None:
                         _record_field_type(cls_nid, *entry)
 
+    def _emit_enum(enum_spec, name: str, line: int,
+                   mapped_members: list[tuple[str, int]] | None = None) -> None:
+        """Emit a C-style enum type node plus a node + `case_of` edge per
+        enumerator, mirroring how every other language with enums models them
+        (Java #1719, C++ #3939, Swift). Objective-C is an object-oriented
+        extractor that already emits @interface/@protocol types, but plain
+        `enum`/`typedef enum` definitions were dropped entirely.
+        """
+        enum_nid = _make_id(stem, name)
+        add_node(enum_nid, name, line)
+        add_edge(file_nid, enum_nid, "contains", line)
+        if mapped_members is None:
+            body = next((c for c in enum_spec.children if c.type == "enumerator_list"), None)
+            if body is None:
+                return
+            mapped_members = []
+            for member in body.children:
+                if member.type != "enumerator":
+                    continue
+                mname = next((_read(c) for c in member.children if c.type == "identifier"), None)
+                if mname:
+                    mapped_members.append((mname, member.start_point[0] + 1))
+        for mname, m_line in mapped_members:
+            member_nid = _make_id(enum_nid, mname)
+            add_node(member_nid, mname, m_line)
+            add_edge(enum_nid, member_nid, "case_of", m_line)
+
+    def _macro_enum_members() -> list[tuple[str, int, list[tuple[str, int]]]]:
+        """Validate selected typedef macros without changing the original parse tree.
+
+        The Objective-C grammar does not expose these bodies as enum_specifiers.
+        Its macro header still has structural fields and tokens; use those to
+        select a declaration, then parse only its brace-delimited body
+        as a standalone enum. Every member must map back to the same source bytes.
+        """
+        def descendants(node, kind: str):
+            if node.type == kind:
+                yield node
+            for child in node.children:
+                yield from descendants(child, kind)
+
+        def leaves(node):
+            if node.type == "comment":
+                return
+            if not node.children:
+                yield node
+            else:
+                for child in node.children:
+                    yield from leaves(child)
+
+        source_leaves = list(leaves(root))
+        accepted = []
+        for macro in descendants(root, "macro_type_specifier"):
+            macro_name = macro.child_by_field_name("name")
+            if macro_name is None or _read(macro_name) not in (
+                "NS_ENUM", "NS_OPTIONS", "NS_CLOSED_ENUM"
+            ):
+                continue
+
+            # The closest preceding structural token in an enclosing node must
+            # be typedef. This excludes bare macro uses and text in definitions.
+            ancestor = macro.parent
+            while ancestor is not None:
+                preceding = [token for token in leaves(ancestor)
+                             if token.end_byte <= macro.start_byte]
+                if preceding and preceding[-1].type == "typedef":
+                    break
+                ancestor = ancestor.parent
+            if ancestor is None:
+                continue
+
+            tokens = list(leaves(macro))
+            opens = [token for token in tokens if token.type == "("]
+            closes = [token for token in tokens if token.type == ")"]
+            commas = [token for token in tokens if token.type == ","]
+            if len(opens) != 1 or len(closes) != 1 or len(commas) != 1:
+                continue
+            opening, closing, comma = opens[0], closes[0], commas[0]
+            if not (opening.end_byte <= comma.start_byte < comma.end_byte <= closing.start_byte):
+                continue
+            underlying = [node for node in descendants(macro, "type_descriptor")
+                          if opening.end_byte <= node.start_byte
+                          and node.end_byte <= comma.start_byte]
+            outer_types = [node for node in underlying if not any(
+                other is not node and other.start_byte <= node.start_byte
+                and node.end_byte <= other.end_byte for other in underlying
+            )]
+            names = [token for token in tokens
+                     if comma.end_byte <= token.start_byte < closing.start_byte
+                     and token.is_named]
+            if len(outer_types) != 1 or len(names) != 1 or names[0].type not in (
+                "identifier", "type_identifier"
+            ):
+                continue
+            # Valid headers also have grammar ERROR wrappers. Check complete
+            # argument spans rather than ignoring extra tokens inside them.
+            underlying_type = outer_types[0]
+            if any(token.is_missing for token in tokens) or any(
+                opening.end_byte <= token.start_byte < comma.start_byte
+                and not (underlying_type.start_byte <= token.start_byte
+                         and token.end_byte <= underlying_type.end_byte)
+                or comma.end_byte <= token.start_byte < closing.start_byte
+                and not (names[0].start_byte <= token.start_byte
+                         and token.end_byte <= names[0].end_byte)
+                for token in tokens
+            ):
+                continue
+
+            following = [token for token in source_leaves
+                         if token.start_byte >= macro.end_byte]
+            if not following or following[0].type != "{":
+                continue
+            open_brace = following[0]
+            depth = 0
+            close_brace = None
+            for token in following:
+                if token.type == "{":
+                    depth += 1
+                elif token.type == "}":
+                    depth -= 1
+                    if depth == 0:
+                        close_brace = token
+                        break
+                if depth < 0:
+                    break
+            if close_brace is None:
+                continue
+            # Between two annotations the grammar can insert a missing semicolon.
+            end = next((t.end_byte for t in following
+                        if t.start_byte >= close_brace.end_byte and t.type == ";" and not t.is_missing), None)
+            if end is None:
+                continue
+            trailer = _objc_enum_text(source[close_brace.start_byte:end])
+            if not _OBJC_ENUM_TRAILER_RE.fullmatch(trailer):
+                continue
+
+            name_bytes = source[names[0].start_byte:names[0].end_byte]
+            body_bytes = source[open_brace.start_byte:close_brace.end_byte]
+            prefix = b"enum " + name_bytes + b" "
+            fragment = prefix + body_bytes + b";"
+            fragment_root = parser.parse(fragment).root_node
+            if fragment_root.has_error and b"__attribute__" in fragment:
+                # The grammar splits "Name __attribute__((...)) = value" into
+                # an enumerator, a valid attribute and an error at the assignment.
+                # Mask just that attribute, preserving byte offsets and lines, then
+                # require the entire enum to pass the same checks as a plain body.
+                masked = bytearray(fragment)
+                for attr in descendants(fragment_root, "attribute_specifier"):
+                    prev = attr.prev_named_sibling
+                    if (attr.has_error or attr.parent is None or attr.parent.type != "enumerator_list"
+                            or prev is None or prev.type != "enumerator"
+                            or prev.child_by_field_name("value") is not None
+                            or not fragment[attr.end_byte:].lstrip().startswith(b"=")):
+                        continue
+                    span = slice(attr.start_byte, attr.end_byte)
+                    masked[span] = re.sub(rb"[^\r\n]", b" ", fragment[span])
+                if masked != fragment:
+                    fragment_root = parser.parse(bytes(masked)).root_node
+            enum_specs = list(descendants(fragment_root, "enum_specifier"))
+            if fragment_root.has_error or len(enum_specs) != 1:
+                continue
+            enum_spec = enum_specs[0]
+            enum_name = enum_spec.child_by_field_name("name")
+            body = enum_spec.child_by_field_name("body")
+            if (enum_name is None or fragment[enum_name.start_byte:enum_name.end_byte] != name_bytes
+                    or enum_spec.has_error or body is None or body.type != "enumerator_list"
+                    or body.has_error or body.start_byte != len(prefix)
+                    or body.end_byte != len(prefix) + len(body_bytes)):
+                continue
+            # Conditional members need preprocessor handling. Do not emit a
+            # partial enum when a clean body contains unsupported child nodes.
+            if any(child.type not in {"{", "}", ",", "comment", "enumerator", "attribute_specifier"}
+                   for child in body.children):
+                continue
+
+            members: list[tuple[str, int]] = []
+            previous_member_end = None
+            for member in body.children:
+                if member.type != "enumerator":
+                    continue
+                # This grammar can accept `Bad Other` as two clean enumerators.
+                # Require the separator token before every later member.
+                if previous_member_end is not None and not any(
+                    token.type == "," and previous_member_end <= token.start_byte < member.start_byte
+                    for token in body.children
+                ):
+                    break
+                identifier = member.child_by_field_name("name")
+                if identifier is None:
+                    identifier = next((c for c in member.children if c.type == "identifier"), None)
+                if identifier is None or member.has_error or identifier.start_byte < body.start_byte:
+                    break
+                original_start = open_brace.start_byte + identifier.start_byte - body.start_byte
+                original_end = open_brace.start_byte + identifier.end_byte - body.start_byte
+                name = fragment[identifier.start_byte:identifier.end_byte]
+                if original_end > close_brace.end_byte or source[original_start:original_end] != name:
+                    break
+                line = open_brace.start_point[0] + identifier.start_point[0] - body.start_point[0] + 1
+                members.append((name.decode("utf-8", errors="replace"), line))
+                previous_member_end = member.end_byte
+            else:
+                accepted.append((_read(names[0]), macro.start_point[0] + 1, members))
+        return accepted
+
+    macro_enums = _macro_enum_members()
+
+    # make_id casefolds and strips leading/trailing underscores, and a method's id
+    # was minted as plain _make_id(container, name) with no collision check, unlike
+    # every other object-oriented extractor (#3302, #4415, #5058, #5151, #5380). Two
+    # methods of one @interface/@implementation/@protocol differing only by a leading
+    # underscore or by case, such as -setup and -_setup (a common ObjC convention for
+    # a public method and its private helper), minted one node id; the second
+    # declaration overwrote the first, and its own calls were credited to the
+    # survivor instead.
+    #
+    # Pre scan every container's direct method/selector names, grouped by the id
+    # each name would fold to (one level down from the container, the same shape
+    # _make_id(stem, name) groups file level declarations by elsewhere), so a
+    # collision within one container's method set is told apart from an unrelated
+    # collision in a different container that happens to share a selector name.
+    method_name_groups: dict[str, set[str]] = {}
+
+    def _scan_method_groups(node, container_nid: str | None = None) -> None:
+        t = node.type
+        if t == "class_interface":
+            identifiers = [c for c in node.children if c.type == "identifier"]
+            if not identifiers:
+                for child in node.children:
+                    _scan_method_groups(child, container_nid)
+                return
+            name = _read(identifiers[0])
+            cls_stem = _objc_category_base_stem(stem) if _objc_is_category(node) else stem
+            container_nid = _make_id(cls_stem, name)
+        elif t == "class_implementation":
+            name = next((_read(c) for c in node.children if c.type == "identifier"), None)
+            if not name:
+                for child in node.children:
+                    _scan_method_groups(child, container_nid)
+                return
+            impl_stem = _objc_category_base_stem(stem) if _objc_is_category(node) else stem
+            container_nid = _make_id(impl_stem, name)
+        elif t == "protocol_declaration":
+            name = next((_read(c) for c in node.children if c.type == "identifier"), None)
+            if name:
+                container_nid = _make_id(stem, name)
+        elif t in ("method_declaration", "method_definition"):
+            if container_nid is not None:
+                parts = [_read(c) for c in node.children if c.type == "identifier"]
+                method_name = "".join(parts) if parts else None
+                if method_name:
+                    key = _make_id(container_nid, method_name)
+                    method_name_groups.setdefault(key, set()).add(method_name)
+            return
+        for child in node.children:
+            _scan_method_groups(child, container_nid)
+
+    _scan_method_groups(root)
+
     def walk(node, parent_nid: str | None = None) -> None:
         t = node.type
         line = node.start_point[0] + 1
@@ -255,7 +579,17 @@ def extract_objc(path: Path) -> dict:
                             else:
                                 module = raw.split("/")[-1].replace(".h", "")
                                 if module:
-                                    add_edge(file_nid, _make_id(module), "imports", line, context="import")
+                                    add_edge(
+                                        file_nid,
+                                        _make_id(module),
+                                        "imports",
+                                        line,
+                                        context="import",
+                                        metadata=sanitize_metadata({
+                                            "raw_include": raw,
+                                            "include_kind": "quoted",
+                                        }),
+                                    )
             return
 
         if t == "module_import":
@@ -284,7 +618,7 @@ def extract_objc(path: Path) -> dict:
             # produced fine when the members lived in `Foo.h` (#1556).
             cls_stem = _objc_category_base_stem(stem) if _objc_is_category(node) else stem
             cls_nid = _make_id(cls_stem, name)
-            add_node(cls_nid, name, line)
+            add_node(cls_nid, name, line, _CALLABLE_CLASS)
             add_edge(file_nid, cls_nid, "contains", line)
             # superclass is second identifier after ':'
             colon_seen = False
@@ -349,7 +683,7 @@ def extract_objc(path: Path) -> dict:
             impl_stem = _objc_category_base_stem(stem) if _objc_is_category(node) else stem
             impl_nid = _make_id(impl_stem, name)
             if impl_nid not in seen_ids:
-                add_node(impl_nid, name, line)
+                add_node(impl_nid, name, line, _CALLABLE_CLASS)
                 add_edge(file_nid, impl_nid, "contains", line)
             for child in node.children:
                 if child.type == "instance_variables":
@@ -367,7 +701,9 @@ def extract_objc(path: Path) -> dict:
                     break
             if name:
                 proto_nid = _make_id(stem, name)
-                add_node(proto_nid, f"<{name}>", line)
+                # A protocol is a type declaration like any other interface, and
+                # the engine marks a Java/C# interface the same way.
+                add_node(proto_nid, f"<{name}>", line, _CALLABLE_CLASS)
                 add_edge(file_nid, proto_nid, "contains", line)
                 # Adopted protocols: `@protocol Derived <Base, Other>`. These
                 # nest under a protocol_reference_list node (distinct from the
@@ -401,33 +737,114 @@ def extract_objc(path: Path) -> dict:
             parts = [_read(c) for c in node.children if c.type == "identifier"]
             method_name = "".join(parts) if parts else None
             if method_name:
-                method_nid = _make_id(container, method_name)
-                add_node(method_nid, f"{prefix}{method_name}", line)
+                method_nid = _underscore_salted_nid(
+                    _make_id(container, method_name), method_name, method_name_groups,
+                )
+                add_node(method_nid, f"{prefix}{method_name}", line, _CALLABLE)
+                arity = sum(c.type == "method_parameter" for c in node.children)
+                selectors[container, prefix, tuple(parts), arity] = method_nid
                 add_edge(container, method_nid, "method", line)
                 if t == "method_definition":
                     method_bodies.append((method_nid, node, container))
+            return
+
+        if t == "type_definition":
+            # `typedef enum { ... } Name;` / `typedef enum Tag { ... } Name;`.
+            # The enum body sits on a child enum_specifier that carries no usable
+            # name; the name callers reference is the typedef alias (the trailing
+            # type_identifier). NS_ENUM/NS_OPTIONS/NS_CLOSED_ENUM are handled separately through
+            # their structural macro headers and isolated enum body fragments.
+            enum_spec = next((c for c in node.children if c.type == "enum_specifier"), None)
+            if enum_spec is not None and any(
+                c.type == "enumerator_list" for c in enum_spec.children
+            ):
+                alias = next(
+                    (_read(c) for c in reversed(node.children) if c.type == "type_identifier"),
+                    None,
+                )
+                if alias is None:
+                    alias = next(
+                        (_read(c) for c in enum_spec.children if c.type == "type_identifier"),
+                        None,
+                    )
+                if alias:
+                    _emit_enum(enum_spec, alias, line)
+                    return
+            # Not an enum typedef: fall through to the generic recursion.
+
+        if t == "enum_specifier":
+            # A named C-style enum definition: `enum Color { Red, Green };`. Skip
+            # a bare reference / forward declaration (no enumerator_list) and an
+            # anonymous enum (no name): neither is a nameable definition.
+            name = next(
+                (_read(c) for c in node.children if c.type == "type_identifier"), None
+            )
+            if name and any(c.type == "enumerator_list" for c in node.children):
+                _emit_enum(node, name, line)
             return
 
         for child in node.children:
             walk(child, parent_nid)
 
     walk(root)
+    for name, line, members in macro_enums:
+        _emit_enum(None, name, line, members)
 
     # Second pass: resolve calls inside method bodies
-    all_method_nids = {n["id"] for n in nodes if n["id"] != file_nid}
+    local_classes = {n["label"]: n["id"] for n in nodes if n.get("_callable_class")}
+    bases = {e["source"]: e["target"] for e in edges if e["relation"] == "inherits"}
+
+    # The cross-file index lacks arity and method kind. Do not let it
+    # retry a local declaration rejected on those grounds.
+    local_names = {(owner, "".join(parts)) for owner, _, parts, _ in selectors}
+    class_names = {nid: name for name, nid in local_classes.items()}
     class_method_nids: dict[str, set[str]] = {}
     for m_nid, _, container_nid in method_bodies:
         class_method_nids.setdefault(container_nid, set()).add(m_nid)
     seen_calls: set[tuple[str, str]] = set()
-    # #1556: per-file `var -> ClassName` table from local declarations in every
-    # method body, so the cross-file resolver can type a `[f doThing]` receiver.
-    for _m_nid, body_node, _container in method_bodies:
-        _objc_local_var_types(body_node, source, objc_type_table)
+    # A dot read and an explicit message to its getter each have their own first location.
+    seen_accesses: set[tuple[str, str]] = set()
 
     for caller_nid, body_node, container_nid in method_bodies:
+        declarations = _objc_local_var_types(body_node, source, objc_type_table)
         sibling_nids = class_method_nids.get(container_nid, set())
+        caller_kind = next((c.type for c in body_node.children if c.type in ("+", "-")), "-")
 
-        def walk_calls(n) -> None:
+        class_name = class_names.get(container_nid)
+
+        def walk_calls(n, local_types: dict[str, str], dot_receivers: dict[str, str]) -> None:
+            # Keep evidence for sibling getters lexical. The file-wide type table
+            # can contain a same-named local from an entirely different method.
+            if n.type in ("compound_statement", "for_statement", "block_literal"):
+                dot_receivers = dot_receivers.copy()
+            if n.type == "method_parameter":
+                param = next((c for c in n.children if c.type == "identifier"), None)
+                declared = next((c for c in n.children if c.type == "method_type"), None)
+                if param and declared and class_name:
+                    dot_receivers[_read(param)] = "-" if _is_instance_pointer(declared, class_name) else ""
+            elif n.type in ("declaration", "parameter_declaration", "for_statement"):
+                # Fast enumeration puts the declarator directly on the for statement.
+                decls = n.children_by_field_name("declarator")
+                if n.type == "for_statement" and n.child_by_field_name("type") is not None:
+                    decls = [c for c in n.children if c.type in ("identifier", "pointer_declarator")][:1]
+                for decl in decls:
+                    if decl.type == "init_declarator":
+                        decl = decl.child_by_field_name("declarator")
+                    if decl is None:
+                        continue
+                    var = _cpp_declarator_name(decl, source)
+                    if var:
+                        inner = decl.child_by_field_name("declarator")
+                        pointer = decl.type == "pointer_declarator" and inner and inner.type == "identifier"
+                        same_class = class_name and _get_name(n, "type") == class_name
+                        dot_receivers[var] = "-" if pointer and same_class else ""
+
+            if declarations:
+                if n.type in ("compound_statement", "for_statement"):
+                    local_types = local_types.copy()
+                if n in declarations:
+                    var, type_name = declarations[n]
+                    local_types[var] = type_name
             if n.type == "message_expression":
                 # `[[Foo alloc] init]` is a message_expression whose method is the
                 # identifier `alloc` and whose receiver is the bare class identifier
@@ -438,11 +855,12 @@ def extract_objc(path: Path) -> dict:
                 # unknown/ambiguous class produces no false resolved edge (#1475).
                 meth = n.child_by_field_name("method")
                 recv = n.child_by_field_name("receiver")
-                if (meth is not None and meth.type == "identifier" and _read(meth) == "alloc"
-                        and recv is not None and recv.type == "identifier"):
-                    tname = _read(recv)
+                name = _read(recv) if recv is not None and recv.type == "identifier" else ""
+                local_type = local_types.get(name)
+                if (name and not local_type and meth is not None and meth.type == "identifier"
+                        and _read(meth) == "alloc"):
                     ref_line = n.start_point[0] + 1
-                    type_nid = ensure_named_node(tname, ref_line)
+                    type_nid = ensure_named_node(name, ref_line)
                     if type_nid != caller_nid:
                         edges.append(_semantic_reference_edge(
                             caller_nid, type_nid, "type", str_path, ref_line))
@@ -462,29 +880,54 @@ def extract_objc(path: Path) -> dict:
                 ]
                 method_name = "".join(sel_parts)
                 if method_name:
-                    needle = _make_id("", method_name).lstrip("_")
-                    for candidate in all_method_nids:
-                        if candidate.endswith(needle):
-                            pair = (caller_nid, candidate)
-                            if pair not in seen_calls and caller_nid != candidate:
-                                seen_calls.add(pair)
-                                add_edge(caller_nid, candidate, "calls", n.start_point[0] + 1,
-                                         confidence="EXTRACTED", weight=1.0, context="call")
+                    # Match the written selector on a known receiver. An id suffix
+                    # such as "init" also matches unrelated methods like "tabInit".
+                    owner, kind = None, "-"
+                    if name:
+                        if name == "self":
+                            owner, kind = container_nid, caller_kind
+                        elif name == "super":
+                            owner, kind = bases.get(container_nid), caller_kind
+                        elif local_type:
+                            owner = local_classes.get(local_type)
+                        elif name in local_classes:
+                            owner, kind = local_classes[name], "+"
+                    elif recv is not None and recv.type == "message_expression":
+                        inner = recv.child_by_field_name("receiver")
+                        selector = recv.child_by_field_name("method")
+                        if (inner is not None and inner.type == "identifier" and _read(inner) not in local_types
+                                and selector is not None and _read(selector) == "alloc"):
+                            owner = local_classes.get(_read(inner))
+                    arity = sum(c.type == ":" for c in n.children)
+                    local_name = (owner, method_name) in local_names
+                    candidate = None
+                    visited: set[str] = set()
+                    while owner and owner not in visited:
+                        visited.add(owner)
+                        candidate = selectors.get((owner, kind, tuple(sel_parts), arity))
+                        if candidate:
+                            break
+                        owner = bases.get(owner)
+                    if candidate and candidate != caller_nid and (caller_nid, candidate) not in seen_calls:
+                        seen_calls.add((caller_nid, candidate))
+                        add_edge(caller_nid, candidate, "calls", n.start_point[0] + 1, context="call")
                     # #1556: also emit a raw_call so the cross-file resolver can type
                     # the receiver and link to a method in ANOTHER file. A bare
                     # identifier receiver (`f`, `self`, `Foo`) is captured; a nested
                     # message send (`[[Foo alloc] init]`) has no simple receiver name
                     # to type, so it is left to the alloc/init `references` edge above.
-                    if recv is not None and recv.type == "identifier":
+                    if name and not local_name and not candidate:
                         raw_calls.append({
                             "caller_nid": caller_nid,
                             "callee": method_name,
                             "is_member_call": True,
                             "source_file": str_path,
                             "source_location": f"L{n.start_point[0] + 1}",
-                            "receiver": _read(recv),
+                            "receiver": name,
                             "lang": "objc",
                         })
+                        if local_type:
+                            raw_calls[-1]["objc_local_type"] = local_type
                     elif recv is not None and recv.type == "field_expression":
                         # `[self.bar doIt]`: capture ONLY the exact `self.<field>`
                         # shape and stamp the BARE field name, typed via the class's
@@ -508,20 +951,20 @@ def extract_objc(path: Path) -> dict:
                                 "lang": "objc",
                             })
             elif n.type == "field_expression":
-                # self.name / self.product.name — dot-syntax sugar for [self name].
-                # Resolve to a sibling method of the SAME class, matched by EXACT
-                # node id (a method id is _make_id(container, name)). A suffix
-                # substring match would mis-resolve self.name -> -surname and would
-                # let a substring-colliding sibling (-surname) suppress the real
-                # -name edge, so it must be an exact match (#1475).
-                for child in n.children:
-                    if child.type == "field_identifier":
-                        field_name = _read(child)
-                        target = _make_id(container_nid, field_name)
-                        if target in sibling_nids and target != caller_nid:
+                # Only the immediate receiver of a dot can establish the owner.
+                # Still descend into chains so self.child.name keeps self.child.
+                recv = n.child_by_field_name("argument")
+                while recv is not None and recv.type == "parenthesized_expression" and recv.named_child_count == 1:
+                    recv = recv.named_child(0)
+                if recv is not None and recv.type == "identifier" and _get_name(n, "operator") == ".":
+                    kind = dot_receivers.get(_read(recv))
+                    field_name = _get_name(n, "field")
+                    if kind and field_name:
+                        target = selectors.get((container_nid, kind, (field_name,), 0))
+                        if target and target in sibling_nids and target != caller_nid:
                             pair = (caller_nid, target)
-                            if pair not in seen_calls:
-                                seen_calls.add(pair)
+                            if pair not in seen_accesses:
+                                seen_accesses.add(pair)
                                 add_edge(caller_nid, target, "accesses",
                                          n.start_point[0] + 1,
                                          confidence="EXTRACTED", weight=1.0)
@@ -548,8 +991,11 @@ def extract_objc(path: Path) -> dict:
                                      confidence="EXTRACTED", weight=1.0,
                                      context="call")
             for child in n.children:
-                walk_calls(child)
-        walk_calls(body_node)
+                walk_calls(child, local_types, dot_receivers)
+        receivers = {"self": caller_kind}
+        if class_name:
+            receivers[class_name] = "+"
+        walk_calls(body_node, {}, receivers)
 
     result = {"nodes": nodes, "edges": edges, "raw_calls": raw_calls,
               "input_tokens": 0, "output_tokens": 0}

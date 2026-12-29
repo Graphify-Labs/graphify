@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import socket
 import urllib.error
 from pathlib import Path
 from typing import Any
@@ -53,6 +54,205 @@ def test_validate_url_rejects_data():
 def test_validate_url_rejects_empty_scheme():
     with pytest.raises(ValueError):
         validate_url("//no-scheme.example.com")
+
+@pytest.mark.parametrize("url", [
+    "http://",
+    "https://",
+    "http:///etc/passwd",
+    "https:///example.com/path",
+])
+def test_validate_url_rejects_missing_hostname(url):
+    with pytest.raises(ValueError, match="without a hostname"):
+        validate_url(url)
+
+
+@pytest.mark.parametrize("url", [
+    "http://example.com:abc/path",
+    "https://example.com:65536/path",
+    "http://example.com:0/path",
+])
+def test_validate_url_rejects_invalid_port(url):
+    with pytest.raises(ValueError, match="port"):
+        validate_url(url)
+
+
+@pytest.mark.parametrize("url", [
+    "https://user:secret@example.com/path",
+    "https://user@example.com/path",
+])
+def test_validate_url_rejects_embedded_credentials(url):
+    with pytest.raises(ValueError, match="embedded credentials"):
+        validate_url(url)
+
+
+# --- Regression tests for security fixes ------------------------------------
+
+def test_validate_url_redacts_credentials_in_error_message():
+    """Credentials in URL must not leak into error message (plaintext leakage)."""
+    urls = [
+        "https://alice:super_secret_pw@example.com/path",
+        "https://alice@example.com/path",
+    ]
+    for url in urls:
+        with pytest.raises(ValueError) as excinfo:
+            validate_url(url)
+        error_msg = str(excinfo.value)
+        assert "alice" not in error_msg, f"username leaked in error: {error_msg}"
+        assert "super_secret_pw" not in error_msg, f"password leaked in error: {error_msg}"
+        assert "credentials" in error_msg.lower()
+
+
+def test_validate_url_scheme_error_does_not_leak_credentials():
+    """A credential-bearing non-http(s) URL hits the scheme check first; it must
+    not echo the raw URL (which would leak the secret)."""
+    for url in ("ftp://user:topsecret@host/x", "gopher://alice:pw123@host/x"):
+        with pytest.raises(ValueError) as excinfo:
+            validate_url(url)
+        error_msg = str(excinfo.value)
+        assert "topsecret" not in error_msg and "pw123" not in error_msg, (
+            f"credential leaked in scheme error: {error_msg}"
+        )
+
+
+def test_validate_url_blocks_trailing_dot_fqdn_bypass():
+    """Trailing-dot FQDN (e.g., "metadata.google.internal.") must not bypass _BLOCKED_HOSTS."""
+    # These should be blocked immediately without DNS resolution
+    # Only hosts in _BLOCKED_HOSTS are blocked: metadata.google.internal, metadata.google.com
+    blocked_urls = [
+        "http://metadata.google.internal./",
+        "http://metadata.google.com./",
+    ]
+    with patch("socket.getaddrinfo") as mock_getaddrinfo:
+        mock_getaddrinfo.side_effect = AssertionError("DNS must not be called for blocked hosts")
+        for url in blocked_urls:
+            with pytest.raises(ValueError) as excinfo:
+                validate_url(url)
+            assert "blocked" in str(excinfo.value).lower() or "metadata" in str(excinfo.value).lower()
+
+
+def test_validate_url_normalizes_trailing_dot_hostname():
+    """Hostnames with trailing dots are normalized (e.g., "example.com." -> "example.com")."""
+    # This test verifies normalization doesn't break valid URLs
+    # Note: actual DNS resolution will fail for non-existent domains,
+    # but the normalization should happen before DNS.
+    with patch("socket.getaddrinfo") as mock_getaddrinfo:
+        mock_getaddrinfo.return_value = [
+            (socket.AF_INET, socket.SOCK_STREAM, 0, "", ("93.184.216.34", 0))
+        ]
+        # This should work - trailing dot is stripped before DNS
+        result = validate_url("http://example.com./path")
+        assert result == "http://example.com./path"
+        # Verify the host passed to DNS has NO trailing dot
+        mock_getaddrinfo.assert_called_once()
+        called_host = mock_getaddrinfo.call_args[0][0]
+        assert called_host == "example.com", f"Host passed to DNS has trailing dot: {called_host}"
+
+
+def test_validate_url_fails_closed_on_unparseable_resolved_ip():
+    """_resolve_and_validate must fail closed (raise) on unparseable IP from DNS."""
+    from graphify.security import _resolve_and_validate
+    with patch("socket.getaddrinfo") as mock_getaddrinfo:
+        # Return an unparseable address (e.g., garbage string that ipaddress can't parse)
+        mock_getaddrinfo.return_value = [
+            (socket.AF_INET, socket.SOCK_STREAM, 0, "", ("not-an-ip", 80))
+        ]
+        with pytest.raises(OSError, match="unresolvable IP address"):
+            _resolve_and_validate("example.com", 80)
+
+
+def test_tunnel_host_validated_in_ssrf_guarded_http(monkeypatch):
+    """_SSRFGuardedHTTPConnection must validate _tunnel_host before CONNECT tunnel."""
+    from graphify.security import _SSRFGuardedHTTPConnection, _resolve_and_validate
+    from unittest.mock import MagicMock
+
+    # Mock socket.getaddrinfo to return a blocked IP for the tunnel host
+    def mock_getaddrinfo(host, port, family=0, type=0, proto=0, flags=0):
+        if host == "metadata.google.internal":
+            # Return a blocked IP (127.0.0.1 is loopback, which is blocked)
+            return [(socket.AF_INET, socket.SOCK_STREAM, 0, "", ("127.0.0.1", port))]
+        # For other hosts, return a public IP
+        return [(socket.AF_INET, socket.SOCK_STREAM, 0, "", ("93.184.216.34", port))]
+
+    monkeypatch.setattr(socket, "getaddrinfo", mock_getaddrinfo)
+
+    # Mock socket.create_connection to avoid actual network calls
+    def mock_create_connection(*args, **kwargs):
+        mock_sock = MagicMock()
+        mock_sock.setsockopt = MagicMock()
+        mock_sock.settimeout = MagicMock()
+        return mock_sock
+
+    monkeypatch.setattr(socket, "create_connection", mock_create_connection)
+
+    # Mock _resolve_and_validate to track calls
+    original_resolve = _resolve_and_validate
+    calls = []
+
+    def tracking_resolve(host, port):
+        calls.append((host, port))
+        return original_resolve(host, port)
+
+    monkeypatch.setattr("graphify.security._resolve_and_validate", tracking_resolve)
+
+    conn = _SSRFGuardedHTTPConnection("example.com", 80)
+    conn._tunnel_host = "metadata.google.internal"  # blocked host
+    conn._tunnel_port = 80
+
+    # Should raise because tunnel_host is blocked
+    with pytest.raises(OSError, match="SSRF blocked"):
+        conn.connect()
+
+    # Verify _tunnel_host was validated
+    assert any("metadata.google.internal" in str(c[0]) for c in calls), "tunnel_host not validated"
+
+
+def test_tunnel_host_validated_in_ssrf_guarded_https(monkeypatch):
+    """_SSRFGuardedHTTPSConnection must validate _tunnel_host before CONNECT tunnel."""
+    from graphify.security import _SSRFGuardedHTTPSConnection, _resolve_and_validate
+    def mock_create_connection(*args, **kwargs):
+        mock_sock = MagicMock()
+        mock_sock.setsockopt = MagicMock()
+        mock_sock.settimeout = MagicMock()
+        return mock_sock
+
+    monkeypatch.setattr(socket, "create_connection", mock_create_connection)
+
+    # Mock socket.getaddrinfo to return a blocked IP for the tunnel host
+    def mock_getaddrinfo(host, port, family=0, type=0, proto=0, flags=0):
+        if host == "169.254.169.254":
+            # Return a blocked IP (127.0.0.1 is loopback, which is blocked)
+            return [(socket.AF_INET, socket.SOCK_STREAM, 0, "", ("127.0.0.1", port))]
+        # For other hosts, return a public IP
+        return [(socket.AF_INET, socket.SOCK_STREAM, 0, "", ("93.184.216.34", port))]
+
+    monkeypatch.setattr(socket, "getaddrinfo", mock_getaddrinfo)
+    monkeypatch.setattr(socket, "create_connection", mock_create_connection)
+
+    # Mock SSL context to avoid real TLS
+    mock_context = MagicMock()
+    def mock_wrap_socket(sock, server_hostname=None):
+        return sock
+    mock_context.wrap_socket = mock_wrap_socket
+
+    original_resolve = _resolve_and_validate
+    calls = []
+
+    def tracking_resolve(host, port):
+        calls.append((host, port))
+        return original_resolve(host, port)
+
+    monkeypatch.setattr("graphify.security._resolve_and_validate", tracking_resolve)
+
+    conn = _SSRFGuardedHTTPSConnection("example.com", 443)
+    conn._tunnel_host = "169.254.169.254"  # AWS metadata IP (blocked)
+    conn._tunnel_port = 443
+    conn._context = mock_context
+
+    with pytest.raises(OSError, match="SSRF blocked"):
+        conn.connect()
+
+    # Verify _tunnel_host was validated
+    assert any("169.254.169.254" in str(c[0]) for c in calls), "tunnel_host not validated"
 
 
 # ---------------------------------------------------------------------------
@@ -461,3 +661,109 @@ def test_sanitize_metadata_bool_not_coerced_to_int():
     assert out["flag_t"] is True
     assert out["flag_f"] is False
     assert out["num"] == 1
+
+
+# ── redact_secrets ────────────────────────────────────────────────────────────
+
+def test_redact_secrets_shapes():
+    from graphify.security import redact_secrets
+    cases = [
+        "ghp_" + "a" * 36,
+        "AKIA" + "IOSFODNN7EXAMPLE",
+        "sk_live_" + "x" * 24,
+        "xoxb-1234567890-abcdefghij",
+        "-----BEGIN OPENSSH PRIVATE KEY-----",
+        "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.abcdefghijk",
+    ]
+    for secret in cases:
+        out = redact_secrets(f"see {secret} here")
+        assert secret not in out and "[redacted]" in out, secret
+
+
+def test_redact_secrets_url_password_keeps_host():
+    from graphify.security import redact_secrets
+    assert redact_secrets("postgres://svc:hunter2@db.internal/app") == "postgres://[redacted]@db.internal/app"
+
+
+def test_redact_secrets_leaves_plain_text_and_none():
+    from graphify.security import redact_secrets
+    assert redact_secrets("use chunked processing; see https://example.com/a/b") == "use chunked processing; see https://example.com/a/b"
+    assert redact_secrets(None) == ""
+    assert redact_secrets("") == ""
+
+
+def test_redact_secrets_opaque_bearer_token():
+    # An opaque (non-JWT) Bearer token is redacted; the word "Bearer" is kept.
+    from graphify.security import redact_secrets
+    out = redact_secrets("Authorization: Bearer abcDEF123456ghiJKL789mnop")
+    assert "abcDEF123456ghiJKL789mnop" not in out
+    assert out == "Authorization: Bearer [redacted]"
+
+
+def test_redact_secrets_does_not_mangle_hashes_and_ids():
+    # Over-redaction guard: a credential-redactor that mangled ordinary
+    # high-entropy identifiers would corrupt real rationale labels. A git SHA,
+    # a sha256 digest and a UUID must pass through untouched.
+    from graphify.security import redact_secrets
+    for benign in (
+        "see commit 1a2b3c4d5e6f7a8b9c0d1e2f3a4b5c6d7e8f9a0b for context",
+        "digest sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "run id 550e8400-e29b-41d4-a716-446655440000 completed",
+        "class AkiaConfigProvider implements Provider",
+    ):
+        assert redact_secrets(benign) == benign, benign
+
+
+def test_redact_secrets_url_userinfo_edge_cases():
+    # Empty user (redis), `@` and `/` inside the password: all redacted up to
+    # the last `@`, host kept.
+    from graphify.security import redact_secrets
+    assert redact_secrets("redis://:s3cretpass@cache.internal") == "redis://[redacted]@cache.internal"
+    assert redact_secrets("https://svc:p@ss@host/x") == "https://[redacted]@host/x"
+    assert redact_secrets("https://svc:ab/cd@host") == "https://[redacted]@host"
+
+
+def test_redact_secrets_url_without_userinfo_untouched():
+    from graphify.security import redact_secrets
+    for benign in (
+        "https://host:8080/path?email=a@b.com",
+        "see https://example.com:443/a and mail ops@example.com",
+    ):
+        assert redact_secrets(benign) == benign, benign
+
+
+def test_redact_secrets_pem_body_redacted():
+    from graphify.security import redact_secrets
+    body = "MIIEvQIBADANBgkqhkiG9w0BAQEFAASC"
+    full = f"key:\n-----BEGIN RSA PRIVATE KEY-----\n{body}\n-----END RSA PRIVATE KEY-----\nafter"
+    assert redact_secrets(full) == "key:\n[redacted]\nafter"
+    # No END line (e.g. a truncated docstring): everything after the header goes.
+    assert body not in redact_secrets(f"-----BEGIN PRIVATE KEY-----\n{body}")
+
+
+def test_redact_secrets_tokens_glued_to_identifiers():
+    from graphify.security import redact_secrets
+    for secret, text in (
+        ("AKIAIOSFODNN7EXAMPLE", "AKIAIOSFODNN7EXAMPLE_prod"),
+        ("ghp_" + "a" * 36, "token_ghp_" + "a" * 36),
+        ("AIza" + "b" * 35, "AIza" + "b" * 35 + "_backup"),
+    ):
+        out = redact_secrets(text)
+        assert secret not in out and "[redacted]" in out, text
+
+
+def test_redact_secrets_slack_refresh_and_short_jwt():
+    from graphify.security import redact_secrets
+    for secret in (
+        "xoxe-1-" + "c" * 40,
+        "eyJhbGciOiJIUzI1NiJ9.e30." + "d" * 43,
+    ):
+        out = redact_secrets(f"see {secret} here")
+        assert secret not in out and "[redacted]" in out, secret
+
+
+def test_redact_secrets_sk_prefix_prose_untouched():
+    from graphify.security import redact_secrets
+    benign = "# NOTE: use the sk-learn-compatible-estimator-wrapper here"
+    assert redact_secrets(benign) == benign
+    assert "[redacted]" in redact_secrets("key sk-proj-" + "a1" * 12)
