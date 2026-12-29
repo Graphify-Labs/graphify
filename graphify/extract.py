@@ -7436,11 +7436,29 @@ def _resolve_python_member_calls(
             # config.get()`), so it names a value, not the imported module or class
             # it shares a name with. Its type is unknown here: no edge (#6163).
             continue
+        # Module resolution: match the receiver against the modules imported into
+        # the caller's own file, including local aliases bound by `as`.
+        rkey = _key(receiver)
+        caller_file = _file_node(caller)
+        if caller_file is None and rc.get("indirect") and caller in imported_by_filenode and caller not in file_of_node:
+            caller_file = str(caller)  # a module-level dispatch table: the caller IS the file
+        file_aliases = import_alias_by_filenode.get(caller_file, {})
+        plain_imports = plain_imported_by_filenode.get(caller_file or "", set())
+        mods = [t for t in imported_by_filenode.get(caller_file, ())
+                if (t in contains_children or t in reexports_by_filenode)
+                and t not in file_of_node
+                and (_module_stem_key(t) == rkey or file_aliases.get(t) == rkey
+                     or (t in plain_imports and _package_key(t) == rkey))]
         if receiver[:1].isupper():
             # Class arm (#1446): a capitalized receiver is a class reference; an
             # instance (`self`, `obj`) never collides with a same-spelled class.
+            # A capitalized name can also be an imported module or alias
+            # (`import m as M`, `import Config`); when no class owns the name,
+            # resolve it as a module before giving up.
             class_nids = class_def_nids.get(_key(receiver), [])
-            if len(class_nids) != 1:  # absent or ambiguous -> bail (god-node guard)
+            if len(class_nids) != 1:
+                if len(mods) == 1:
+                    _emit_call(caller, _module_member(mods[0], callee), rc)
                 continue
             _emit_call(caller, _method_of(class_nids[0], callee), rc)
         else:
@@ -7450,17 +7468,6 @@ def _resolve_python_member_calls(
             # never match), then to the single callable that module contains. A
             # receiver also matches the local alias bound on that import edge
             # (#2082), so an aliased import resolves the same as the bare name.
-            rkey = _key(receiver)
-            caller_file = _file_node(caller)
-            if caller_file is None and rc.get("indirect") and caller in imported_by_filenode and caller not in file_of_node:
-                caller_file = str(caller)  # a module-level dispatch table: the caller IS the file
-            file_aliases = import_alias_by_filenode.get(caller_file, {})
-            plain_imports = plain_imported_by_filenode.get(caller_file or "", set())
-            mods = [t for t in imported_by_filenode.get(caller_file, ())
-                    if (t in contains_children or t in reexports_by_filenode)
-                    and t not in file_of_node
-                    and (_module_stem_key(t) == rkey or file_aliases.get(t) == rkey
-                         or (t in plain_imports and _package_key(t) == rkey))]
             if len(mods) != 1:  # not an imported module, or ambiguous -> bail
                 continue
             _emit_call(caller, _module_member(mods[0], callee), rc)

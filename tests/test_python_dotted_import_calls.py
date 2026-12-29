@@ -99,3 +99,23 @@ def test_dotted_call_fails_closed_without_a_clean_binding_6161(tmp_path: Path, c
     calls = _calls(tmp_path, caller + CONTROL)
     assert ("c_ctrl", "z_g") in calls, "positive control: module member calls still resolve"
     assert not any(src == "c_h" and tgt.startswith(("pkg_", "x_")) for src, tgt in calls), calls
+
+def test_capitalized_module_alias_call_resolves(tmp_path: Path) -> None:
+    # `import m as M` binds a module to a capitalized name; the receiver is a
+    # module, not a class (#6400).
+    calls = _calls(tmp_path, "import pkg.mod as M\n\ndef h():\n    return M.f()\n")
+    assert any(src.endswith("c_h") and tgt == "pkg_mod_f" for src, tgt in calls)
+
+
+def test_capitalized_plain_module_name_call_resolves(tmp_path: Path) -> None:
+    files = {**PACKAGE, "Config.py": "def compute():\n    return 1\n", "c.py": "import Config\n\ndef h():\n    return Config.compute()\n"}
+    for name, text in files.items():
+        path = tmp_path / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+    result = extract(sorted(tmp_path.rglob("*.py")), root=tmp_path)
+    assert any(
+        e["relation"] == "calls" and e["source"].endswith("c_h")
+        and e["target"].endswith("config_compute")
+        for e in result["edges"]
+    )
