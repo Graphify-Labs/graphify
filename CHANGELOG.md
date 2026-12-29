@@ -2,6 +2,18 @@
 
 Full release notes with details on each version: [GitHub Releases](https://github.com/Graphify-Labs/graphify/releases)
 
+## 0.9.139 (2026-12-30)
+
+Fixes for the bitemporal history layer, plus a stable order for graph diffs. Extraction output is unchanged. History files and SQLite stores written by earlier versions still load; run `graphify history export-sqlite` again on a store exported by 0.9.137 or earlier, so its times are in UTC like the queries (#6404).
+
+### History
+- **bitemporal** A fact whose line moved without any other change kept the line it was first seen at, so `at_commit`, `as_of`, `neighbors` and `history cite` reported the old line at later commits, and `cite --at-commit` read the wrong lines from the git blob. A line move still opens no new version; it is recorded on the existing one, and every view (JSON and SQLite) reports the line as it stood then. Lines are tracked from the first build after upgrading, so line moves before that are not known. #6385.
+- **bitemporal** `history timeline` and `history cite` matched a label only against each node's latest version, so a renamed symbol could not be found by its old name. They now match any label the node has had. #6406, #6403. Thanks @shuhuNB515.
+- **cli** `graphify history neighbors`, `at-commit`, `cite` and `ingest` crashed with an `IndexError` when given options but no positional argument. They now print their usage and exit 2. #6384, #6383. Thanks @Shreyashgol.
+
+### Analysis
+- **analyze** `graph_diff` listed added and removed nodes and edges in set order, which changed between runs. They are now sorted. #6405, #6402. Thanks @shuhuNB515.
+
 ## 0.9.138 (2026-12-29)
 
 Call-binding accuracy fixes across several languages, a path-traversal fix in the terse CLI commands, and a bitemporal history correctness fix. The C#, PHP, Swift, Ruby, Kotlin, Java, Scala, C++, and Python changes alter AST-cached extraction output, so the AST cache schema is bumped (72 to 73) and cached extractions for those languages re-run on the first build after upgrading.
