@@ -90,6 +90,17 @@ def test_case_only_relabel_keeps_the_new_content_not_the_stale_twin(tmp_path):
     assert "# groups" not in body, body
 
 
+def test_case_only_relabel_without_prune_drops_only_the_stale_twin(tmp_path):
+    """A rebuild refresh (prune=False) must not leave both spellings behind (#2006)."""
+    g = _graph()
+    to_wiki(g, {0: ["a", "b"]}, tmp_path, community_labels={0: "groups"})
+    (tmp_path / "my-notes.md").write_text("# Mine\n", encoding="utf-8")
+    to_wiki(g, {0: ["a", "b"]}, tmp_path, community_labels={0: "Groups"}, prune=False)
+
+    listed = {p.name for p in tmp_path.glob("*.md")}
+    assert listed == {"Groups.md", "index.md", "my-notes.md"}
+
+
 def test_a_genuinely_absent_article_is_still_swept(tmp_path):
     """The folded comparison must not keep unrelated stale articles alive."""
     g = _graph()

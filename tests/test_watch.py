@@ -6427,3 +6427,49 @@ def test_rebuild_survives_wiki_refresh_failure(tmp_path, monkeypatch, capsys):
     _add_gamma_and_rebuild(tmp_path)
 
     assert "wiki update skipped: disk full" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(
+    "options",
+    [{}, {"incremental": True}, {"changed_paths": [Path("app.py")]}],
+    ids=["full", "incremental", "hook"],
+)
+def test_rebuild_retries_a_failed_wiki_refresh(tmp_path, monkeypatch, options):
+    """A wiki left stale by an error is refreshed by the next rebuild, even with no code change."""
+    wiki = _project_with_wiki(tmp_path)
+
+    def fail(*args, **kwargs):
+        raise OSError("disk full")
+
+    with monkeypatch.context() as patched:
+        patched.setattr("graphify.wiki.to_wiki", fail)
+        _add_gamma_and_rebuild(tmp_path)
+    assert "gamma" not in _wiki_text(wiki)
+
+    assert _rebuild_code(tmp_path, acquire_lock=False, **options) is True
+    assert "gamma" in _wiki_text(wiki)
+
+    # Retried once, not on every later rebuild.
+    monkeypatch.setattr("graphify.wiki.to_wiki", fail)
+    before = _wiki_text(wiki)
+    assert _rebuild_code(tmp_path, acquire_lock=False, **options) is True
+    assert not (tmp_path / "graphify-out" / ".wiki.stale").exists()
+    assert _wiki_text(wiki) == before
+
+
+@pytest.mark.skipif(
+    sys.platform == "win32" or not hasattr(os, "geteuid") or os.geteuid() == 0,
+    reason="needs POSIX permissions that apply to this user",
+)
+def test_rebuild_retries_when_the_wiki_folder_was_read_only(tmp_path):
+    """The retry must not depend on being able to write inside wiki/."""
+    wiki = _project_with_wiki(tmp_path)
+    wiki.chmod(0o555)
+    try:
+        _add_gamma_and_rebuild(tmp_path)
+    finally:
+        wiki.chmod(0o755)
+    assert "gamma" not in _wiki_text(wiki)
+
+    assert _rebuild_code(tmp_path, acquire_lock=False) is True
+    assert "gamma" in _wiki_text(wiki)

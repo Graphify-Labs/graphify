@@ -311,7 +311,8 @@ def to_wiki(
       - <CommunityName>.md  — one article per community
       - <GodNodeLabel>.md   — one article per god node
 
-    Other *.md files in ``output_dir`` are deleted unless ``prune`` is False.
+    Other *.md files in ``output_dir`` are deleted unless ``prune`` is False. A
+    file whose name differs from an article's only by case is always replaced.
 
     Returns the number of articles written (excluding index.md).
     """
@@ -489,8 +490,7 @@ def to_wiki(
             # the new case reach disk so the index.md link resolves.
             target = out / wanted
             if target.exists() and not target.samefile(old_article):
-                if prune:
-                    old_article.unlink()
+                old_article.unlink()
             else:
                 temp = out / f".{wanted}.case-tmp"
                 old_article.rename(temp)

@@ -3320,6 +3320,7 @@ def _inputs_unchanged(detected: dict, manifest_path: Path, root: Path) -> bool:
 
 
 _BUILD_STATE_NAME = ".graphify_build_state.json"
+_WIKI_STALE_MARKER = ".wiki.stale"
 
 
 def _extractor_epoch() -> str:
@@ -3923,9 +3924,16 @@ def _rebuild_code_inner(
 
         report_path = out / "GRAPH_REPORT.md"
         report_missing = not no_cluster and not report_path.exists()
+        # A wiki refresh that failed must be retried even if nothing changed since.
+        wiki_dir = out / "wiki"
+        wiki_marker = out / _WIKI_STALE_MARKER
+        wiki_stale = (
+            not no_cluster and wiki_marker.exists() and (wiki_dir / "index.md").exists()
+        )
         if changed_paths is None and not force:
             if (
                 not report_missing
+                and not wiki_stale
                 and _inputs_unchanged(detected, out / "manifest.json", watch_root)
                 and _build_state_matches(out, _build_state_now)
             ):
@@ -4019,7 +4027,7 @@ def _rebuild_code_inner(
                             f"[graphify watch] Incremental: none of the {scanned} scanned "
                             "files differ from the last build."
                         )
-                        if not excluded_rows and not report_missing:
+                        if not excluded_rows and not report_missing and not wiki_stale:
                             return True
 
         # #2495: hand reconcile the same ignore decisions the detect() call
@@ -4714,7 +4722,7 @@ def _rebuild_code_inner(
             except Exception:
                 same_topology = False
             # A missing report still needs the clustered report generator.
-            if same_topology and not report_missing:
+            if same_topology and not report_missing and not wiki_stale:
                 try:
                     from graphify.detect import save_manifest
                     # Full-scan save: prune excluded-but-alive rows (#1908);
@@ -5010,19 +5018,21 @@ def _rebuild_code_inner(
         # Refresh the wiki on the same opt-in-by-existence terms (#2006). No
         # pruning: an automatic rebuild must not delete a page the user wrote.
         wiki_written = False
-        if (out / "wiki" / "index.md").exists() and not keep_graph:
+        if (wiki_dir / "index.md").exists() and (wiki_stale or not keep_graph):
             try:
                 from graphify.wiki import to_wiki
+                wiki_marker.touch()
                 to_wiki(
-                    G, communities, out / "wiki",
+                    G, communities, wiki_dir,
                     community_labels=curated_labels,
                     cohesion=cohesion,
                     god_nodes_data=gods,
                     prune=False,
                 )
+                wiki_marker.unlink()
                 wiki_written = True
             except Exception as wiki_err:
-                print(f"[graphify watch] wiki update skipped: {wiki_err}")
+                print(f"[graphify watch] wiki update skipped: {wiki_err}; will retry on the next update")
 
         if not keep_graph:
             print(f"[graphify watch] Rebuilt: {G.number_of_nodes()} nodes, "
