@@ -800,7 +800,12 @@ def _hyperedge_key(he: object) -> str:
     return json.dumps(["value", he], sort_keys=True)
 
 
-def merge_hyperedges(current: list, other: list, base: "list | tuple" = ()) -> list:
+def merge_hyperedges(
+    current: list,
+    other: list,
+    base: "list | tuple" = (),
+    overridden: "list | None" = None,
+) -> list:
     """Three-way merge of two hyperedge lists, keeping first-seen order.
 
     An edit or deletion made on only one side since ``base`` is kept, and an edit
@@ -812,6 +817,9 @@ def merge_hyperedges(current: list, other: list, base: "list | tuple" = ()) -> l
     A side with no hyperedges at all is not read as having deleted them. That is
     what a rebuild by an affected release left behind (#6322), and honouring it
     would spread the loss; the semantic pass is the only way to get them back.
+
+    Pass a list as ``overridden`` to collect the ``current`` entries that lost to
+    a different ``other`` version, so the caller can report them.
     """
     ambiguous = set()
     for side in (current, other, base):
@@ -841,8 +849,12 @@ def merge_hyperedges(current: list, other: list, base: "list | tuple" = ()) -> l
         if key not in theirs:
             if not unchanged(key, he):  # else the other side deleted it
                 merged[key] = he
+        elif unchanged(key, theirs[key]):
+            merged[key] = he
         else:
-            merged[key] = he if unchanged(key, theirs[key]) else theirs[key]
+            merged[key] = theirs[key]
+            if overridden is not None and he != theirs[key] and not unchanged(key, he):
+                overridden.append(he)
     for key, he in theirs.items():
         if key not in ours and not unchanged(key, he):  # else we deleted it
             merged[key] = he

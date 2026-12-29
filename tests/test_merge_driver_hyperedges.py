@@ -102,6 +102,50 @@ def test_merge_driver_keeps_an_edit_made_on_one_side(tmp_path, ours, theirs, exp
     assert [(h["id"], h["label"]) for h in merged["hyperedges"]] == [("x", expected)]
 
 
+def _merge_stderr(tmp_path: Path, ours: list, theirs: list, base: list) -> str:
+    paths = [
+        str(_write_graph(tmp_path / f"{name}.json", hyperedges))
+        for name, hyperedges in (("base", base), ("cur", ours), ("oth", theirs))
+    ]
+    r = subprocess.run(
+        [sys.executable, "-m", "graphify", "merge-driver", *paths],
+        cwd=tmp_path, capture_output=True, text=True,
+    )
+    assert r.returncode == 0, r.stderr
+    return r.stderr
+
+
+@pytest.mark.parametrize("base", [[_he("x", "original")], []])
+def test_merge_driver_warns_when_both_sides_changed_a_hyperedge(tmp_path, base):
+    err = _merge_stderr(tmp_path, [_he("x", "ours")], [_he("x", "theirs")], base)
+    warnings = [line for line in err.splitlines() if "both sides changed" in line]
+    assert len(warnings) == 1
+    assert warnings[0].endswith('version of: "x"')
+
+
+@pytest.mark.parametrize("ours, theirs", [
+    ("edited", "original"),   # only we changed it
+    ("original", "edited"),   # only they changed it
+    ("same", "same"),         # both made the same change
+])
+def test_merge_driver_does_not_warn_without_a_conflict(tmp_path, ours, theirs):
+    err = _merge_stderr(
+        tmp_path, [_he("x", ours)], [_he("x", theirs)], [_he("x", "original")]
+    )
+    assert "both sides changed" not in err
+
+
+def test_merge_driver_conflict_warning_stays_one_short_line(tmp_path):
+    ids = ["a\nb\x1b[31m", *(f"h{i}" for i in range(6))]
+    err = _merge_stderr(
+        tmp_path, [_he(i, "ours") for i in ids], [_he(i, "theirs") for i in ids], []
+    )
+    warnings = [line for line in err.splitlines() if "both sides changed" in line]
+    assert len(warnings) == 1
+    assert "\x1b" not in err
+    assert warnings[0].endswith("and 2 more")
+
+
 _KEEP = _he("keep")
 
 

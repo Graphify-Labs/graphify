@@ -4357,8 +4357,10 @@ def dispatch_command(cmd: str) -> None:
                 _base_hyperedges = stored_hyperedges(_base_data)
         except (OSError, ValueError):
             pass
+        _overridden: list = []
         _hyperedges = merge_hyperedges(
-            stored_hyperedges(_cur_data), stored_hyperedges(_oth_data), _base_hyperedges
+            stored_hyperedges(_cur_data), stored_hyperedges(_oth_data), _base_hyperedges,
+            overridden=_overridden,
         )
         merged.graph["hyperedges"] = _hyperedges
         if merged.number_of_nodes() > _MERGE_MAX_NODES:
@@ -4383,6 +4385,16 @@ def dispatch_command(cmd: str) -> None:
         out_data["hyperedges"] = _hyperedges
         from graphify.paths import write_json_atomic
         write_json_atomic(_current_path, out_data, compact=True)
+        if _overridden:
+            # json.dumps keeps a hostile id from writing control codes or newlines.
+            _ids = ", ".join(json.dumps(he["id"]) for he in _overridden[:5])
+            if len(_overridden) > 5:
+                _ids += f", and {len(_overridden) - 5} more"
+            print(
+                "[graphify merge-driver] warning: both sides changed the same "
+                f"hyperedge; kept the other side's version of: {_ids}",
+                file=sys.stderr,
+            )
         sys.exit(0)
 
     elif cmd == "merge-graphs":
