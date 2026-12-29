@@ -76,6 +76,28 @@ def test_file_partition_counts_all_relationship_groups(monkeypatch):
     assert graph.number_of_edges() == 3
 
 
+def test_file_hub_filter_and_cache_count_relationship_groups(monkeypatch, tmp_path):
+    from importlib import import_module
+
+    clustering = import_module("graphify.cluster")
+    graph = nx.MultiDiGraph(granularity="file")
+    graph.add_edge("a", "b", weight=2)
+    graph.add_edges_from([("b", "c"), ("c", "d"), ("d", "a")])
+    selected = []
+
+    def partition(g, *, nodes, **kwargs):
+        selected.append(set(nodes))
+        return dict.fromkeys(nodes, 0)
+
+    monkeypatch.setattr(clustering, "_partition", partition)
+    clustering.cluster(graph, exclude_hubs_percentile=50, cache_dir=tmp_path)
+    # Same summed weights, but now a and b have three relationships each.
+    graph["a"]["b"][0]["weight"] = 1
+    graph.add_edge("b", "a", weight=1)
+    clustering.cluster(graph, exclude_hubs_percentile=50, cache_dir=tmp_path)
+    assert selected == [{"a", "b", "c", "d"}, {"c", "d"}]
+
+
 def test_file_only_inherits_main_filters_without_replacing_them(tmp_path):
     from graphify.watch import _write_build_config
 

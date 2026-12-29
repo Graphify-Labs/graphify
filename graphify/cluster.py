@@ -634,10 +634,14 @@ def cluster(
         except ValueError:
             pass
 
-    if G.is_multigraph() and G.graph.get("granularity") == "file":
-        # to_undirected() would discard reciprocal groups sharing an edge
-        # key. Reduce first so every backend and the cache see the same sum.
-        G = _stable_partition_graph(G, ambiguous_scale)
+    if G.is_directed() and G.is_multigraph() and G.graph.get("granularity") == "file":
+        # Keep each group for the cache and hub degrees. to_undirected()
+        # merges reciprocal edges sharing a key, so allocate fresh keys and
+        # sum the weights only when preparing the simple partition graph.
+        undirected = nx.MultiGraph(granularity="file")
+        undirected.add_nodes_from(G.nodes(data=True))
+        undirected.add_edges_from(G.edges(data=True))
+        G = undirected
     elif G.is_directed():
         G = G.to_undirected(as_view=not _has_conflicting_reciprocal_edges(G))
 
