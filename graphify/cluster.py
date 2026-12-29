@@ -380,6 +380,16 @@ def _stable_partition_graph(
             _effective_weight(row[2], ambiguous_scale),
         ),
     )
+    # A file projection has separate groups for direction, relation and import
+    # timing. Sum their individual contributions before collapsing the pair.
+    if G.is_multigraph() and G.graph.get("granularity") == "file":
+        for src, tgt, attrs in edge_rows:
+            weight = _effective_weight(attrs, ambiguous_scale)
+            if stable.has_edge(src, tgt):
+                stable[src][tgt]["weight"] += weight
+            else:
+                stable.add_edge(src, tgt, weight=weight)
+        return stable
     for src, tgt, attrs in edge_rows:
         clean_w, was_invalid = _coerce_weight_with_flag(attrs.get("weight", 1.0))
         needs_scale = ambiguous_scale != 1.0 and attrs.get("confidence") == "AMBIGUOUS"
@@ -607,8 +617,6 @@ def cluster(
     """
     if G.number_of_nodes() == 0:
         return {}
-    if G.is_directed():
-        G = G.to_undirected(as_view=not _has_conflicting_reciprocal_edges(G))
     if G.number_of_edges() == 0:
         return {i: [n] for i, n in enumerate(sorted(G.nodes))}
 
@@ -625,6 +633,13 @@ def cluster(
                 ambiguous_scale = val
         except ValueError:
             pass
+
+    if G.is_multigraph() and G.graph.get("granularity") == "file":
+        # to_undirected() would discard reciprocal groups sharing an edge
+        # key. Reduce first so every backend and the cache see the same sum.
+        G = _stable_partition_graph(G, ambiguous_scale)
+    elif G.is_directed():
+        G = G.to_undirected(as_view=not _has_conflicting_reciprocal_edges(G))
 
     # Partition cache: cluster() is deterministic for a fixed graph + params +
     # hash seed, so a topology-hash match means the persisted assignment is

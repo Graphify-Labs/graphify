@@ -5246,10 +5246,6 @@ def dispatch_command(cmd: str) -> None:
         # the skill.md pipeline.
         out_root = (out_dir.resolve() if out_dir else target)
         graphify_out = out_root / _GRAPHIFY_OUT
-        if file_only:
-            # A projection cannot serve as the baseline for a symbol rebuild.
-            graphify_out /= "file-only"
-        graphify_out.mkdir(parents=True, exist_ok=True)
         # Persist corpus-shaping options so later update/watch/hook rebuilds
         # use the same file set as the initial extraction (#1886).
         from graphify.watch import (
@@ -5267,10 +5263,15 @@ def dispatch_command(cmd: str) -> None:
         _effective_gitignore = False if no_gitignore else _read_build_gi(graphify_out)
         # An explicit list replaces the persisted one; omission reuses it.
         _effective_excludes = cli_excludes or _read_build_ex(graphify_out)
+        if file_only:
+            # Inherit the symbol graph's filters on each run. Keep projection
+            # overrides, manifests and output separate from the symbol graph.
+            graphify_out /= "file-only"
+        graphify_out.mkdir(parents=True, exist_ok=True)
         _write_build_cfg(
             graphify_out,
-            excludes=cli_excludes or None,
-            gitignore=False if no_gitignore else None,
+            excludes=_effective_excludes if file_only else cli_excludes or None,
+            gitignore=_effective_gitignore if file_only else (False if no_gitignore else None),
             code_only=True if code_only else None,
         )
 
@@ -6876,8 +6877,13 @@ def dispatch_command(cmd: str) -> None:
             from graphify.exporters.html import _viz_node_limit, to_html
 
             html_path = graphify_out / "graph.html"
-            if to_html(G, communities, str(html_path), node_limit=_viz_node_limit()):
+            limit = _viz_node_limit()
+            if limit > 0 and to_html(G, communities, str(html_path), node_limit=limit):
                 print(f"[graphify extract] wrote {html_path}")
+            else:
+                # The JSON has already changed. Never leave a previous view
+                # behind when HTML is disabled or aggregation is unusable.
+                html_path.unlink(missing_ok=True)
         if incremental_mode:
             _excl_note = f", {len(excluded_files)} excluded" if excluded_files else ""
             print(

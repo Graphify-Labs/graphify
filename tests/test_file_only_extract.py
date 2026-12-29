@@ -1,11 +1,22 @@
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
 
 import networkx as nx
+import pytest
 
 from graphify.analyze import file_level_graph
+
+
+def run_extract(root, *options, limit=5000):
+    subprocess.run(
+        [sys.executable, "-m", "graphify", "extract", str(root), "--code-only", *options],
+        cwd=Path(__file__).resolve().parents[1],
+        env={**os.environ, "GRAPHIFY_VIZ_NODE_LIMIT": str(limit), "GRAPHIFY_NO_AUTO_REFRESH": "1"},
+        check=True, capture_output=True, text=True,
+    )
 
 
 def test_file_projection_preserves_import_timing_and_evidence() -> None:
@@ -38,6 +49,67 @@ def test_file_projection_preserves_import_timing_and_evidence() -> None:
     assert immediate["confidence"] == "INFERRED"
     assert immediate["source_location"] == "L2"
     assert immediate["also_seen"][0]["source_location"] == "L1"
+    assert immediate["also_seen"][0]["confidence"] == "EXTRACTED"
+
+
+def test_file_partition_counts_all_relationship_groups(monkeypatch):
+    from importlib import import_module
+
+    clustering = import_module("graphify.cluster")
+
+    graph = nx.MultiDiGraph(granularity="file")
+    graph.add_edge("a", "b", relation="calls", weight=3)
+    graph.add_edge("a", "b", relation="imports_from", weight=2, confidence="AMBIGUOUS")
+    # Both directions can have the same networkx edge key (0).
+    graph.add_edge("b", "a", relation="calls", weight=4)
+    monkeypatch.setenv("GRAPHIFY_AMBIGUOUS_SCALE", "0.5")
+    seen = []
+
+    def partition(g, resolution, ambiguous_scale, **kwargs):
+        stable = clustering._stable_partition_graph(g, ambiguous_scale)
+        seen.append(stable["a"]["b"]["weight"])
+        return dict.fromkeys(g, 0)
+
+    monkeypatch.setattr(clustering, "_partition", partition)
+    clustering.cluster(graph)
+    assert seen == [8]
+    assert graph.number_of_edges() == 3
+
+
+def test_file_only_inherits_main_filters_without_replacing_them(tmp_path):
+    from graphify.watch import _write_build_config
+
+    output = tmp_path / "graphify-out"
+    _write_build_config(output, excludes=["hidden.py"], gitignore=False)
+    (tmp_path / ".gitignore").write_text("ignored.py\n", encoding="utf-8")
+    for name in ("visible", "hidden", "ignored"):
+        (tmp_path / f"{name}.py").write_text(f"def {name}(): pass\n", encoding="utf-8")
+
+    def files(*options):
+        run_extract(tmp_path, "--file-only", *options)
+        data = json.loads((output / "file-only" / "graph.json").read_text(encoding="utf-8"))
+        return {node["source_file"] for node in data["nodes"]}
+
+    assert files() == {"visible.py", "ignored.py"}
+    assert files("--exclude", "visible.py") == {"hidden.py", "ignored.py"}
+    assert files() == {"visible.py", "ignored.py"}
+
+
+@pytest.mark.parametrize("limit", [0, -1, 1])
+def test_disabled_or_unavailable_file_html_removes_only_stale_view(tmp_path, limit):
+    output = tmp_path / "graphify-out"
+    view = output / "file-only"
+    view.mkdir(parents=True)
+    (output / "graph.html").write_text("symbols", encoding="utf-8")
+    (view / "graph.html").write_text("stale", encoding="utf-8")
+    for name in ("a", "b"):
+        (tmp_path / f"{name}.py").write_text(f"def {name}(): pass\n", encoding="utf-8")
+    # Multiple isolated communities can aggregate even at zero unless explicitly disabled.
+    options = ("--no-cluster",) if limit > 0 else ()
+    run_extract(tmp_path, "--file-only", *options, limit=limit)
+    assert (view / "graph.json").exists()
+    assert not (view / "graph.html").exists()
+    assert (output / "graph.html").read_text(encoding="utf-8") == "symbols"
 
 
 def test_file_only_extract_writes_weighted_json_and_html_without_replacing_symbols(
@@ -51,12 +123,11 @@ def test_file_only_extract_writes_weighted_json_and_html_without_replacing_symbo
         encoding="utf-8",
     )
     (tmp_path / "isolated.py").write_text("def alone(): pass\n", encoding="utf-8")
-    command = [sys.executable, "-m", "graphify", "extract", str(tmp_path), "--code-only"]
-    subprocess.run(command, check=True, capture_output=True, text=True)
+    run_extract(tmp_path)
     output = tmp_path / "graphify-out"
     original = (output / "graph.json").read_bytes()
 
-    subprocess.run([*command, "--file-only"], check=True, capture_output=True, text=True)
+    run_extract(tmp_path, "--file-only")
 
     view = output / "file-only"
     data = json.loads((view / "graph.json").read_text(encoding="utf-8"))
@@ -67,10 +138,14 @@ def test_file_only_extract_writes_weighted_json_and_html_without_replacing_symbo
     ]
     call = next(edge for edge in data["links"] if edge["relation"] == "calls")
     assert (call["source"], call["target"], call["weight"]) == ("app.py", "library.py", 2)
-    assert "calls (2)" in (view / "graph.html").read_text(encoding="utf-8")
+    html = (view / "graph.html").read_text(encoding="utf-8")
+    edges, _ = json.JSONDecoder().raw_decode(html.split("const RAW_EDGES = ", 1)[1])
+    assert ("app.py", "library.py", "calls (2)") in {
+        (edge["from"], edge["to"], edge["label"]) for edge in edges
+    }
 
     (tmp_path / "isolated.py").unlink()
-    subprocess.run([*command, "--file-only", "--no-cluster"], check=True, capture_output=True, text=True)
+    run_extract(tmp_path, "--file-only", "--no-cluster")
     rebuilt = json.loads((view / "graph.json").read_text(encoding="utf-8"))
     assert sorted(node["source_file"] for node in rebuilt["nodes"]) == ["app.py", "library.py"]
     assert (output / "graph.json").read_bytes() == original
