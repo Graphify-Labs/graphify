@@ -51,6 +51,7 @@ import subprocess
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import cast
 
 SCHEMA = "bitemporal-1"
 
@@ -212,7 +213,7 @@ def _live(versions: list[dict]) -> dict | None:
 # ---------------------------------------------------------------------------
 
 def _rank(attrs: dict) -> tuple[int, float]:
-    conf = _CONFIDENCE_RANK.get(attrs.get("confidence"), 0)
+    conf = _CONFIDENCE_RANK.get(cast(str, attrs.get("confidence")), 0)
     try:
         weight = float(attrs.get("weight", 0.0))
     except (TypeError, ValueError):
@@ -594,11 +595,12 @@ def _cite_version(versions: list[dict], *, sha_seq: "int | None",
 
 def _iter_cite_targets(history: dict, selector: str):
     """Yield ``(kind, entity_label, versions)`` for entities matching ``selector``
-    (node id/label exact, edge key substring) -- the same rule as ``timeline``."""
+    (node id or any historical label, exact; edge key substring)."""
     for nid, versions in history.get("nodes", {}).items():
-        label = versions[-1]["attrs"].get("label") if versions else None
-        if selector == nid or selector == label:
-            yield ("node", label or nid, versions)
+        labels = {v.get("attrs", {}).get("label") for v in versions}
+        if selector == nid or selector in labels:
+            latest_label = versions[-1]["attrs"].get("label") if versions else None
+            yield ("node", latest_label or nid, versions)
     for key, versions in history.get("edges", {}).items():
         if selector in key:
             yield ("edge", key.replace(_SEP, " -> "), versions)
@@ -682,8 +684,8 @@ def timeline(history: dict, selector: str) -> list[dict]:
     """
     rows: list[dict] = []
     for nid, versions in history.get("nodes", {}).items():
-        label = versions[-1]["attrs"].get("label") if versions else None
-        if selector == nid or selector == label:
+        labels = {v.get("attrs", {}).get("label") for v in versions}
+        if selector == nid or selector in labels:
             for v in versions:
                 rows.append(_timeline_row("node", nid, v))
     for key, versions in history.get("edges", {}).items():
@@ -808,10 +810,10 @@ def _resolve_commit_seq_sqlite(con, sha: str) -> int:
 def _materialize_sqlite(rows) -> list[dict]:
     """Collapse ordered ``(entity, attrs, rank)`` rows to one chosen attrs per
     entity -- the highest-rank row wins (rows arrive ascending by rank)."""
-    chosen: dict[str, dict] = {}
+    chosen: dict[str, str] = {}
     for entity, attrs_json, _rank in rows:
         chosen[entity] = attrs_json  # later (higher rank) overwrites
-    return [json.loads(a) for a in chosen.values()]
+    return [json.loads(cast(str, a)) for a in chosen.values()]
 
 
 def at_commit_sqlite(db_path: "str | Path", sha: str) -> dict:
