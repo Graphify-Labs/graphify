@@ -7013,7 +7013,7 @@ def _resolve_python_member_calls(
     import_alias_by_filenode: dict[str, dict[str, str]] = {}
     # The same aliases as written, for matching a capitalized receiver exactly:
     # Python names are case-sensitive, so `import m as config` never binds `Config`.
-    import_alias_exact_by_filenode: dict[str, dict[str, str]] = {}
+    import_alias_exact_by_filenode: dict[str, dict[str, set[str]]] = {}
     # Targets of a plain, unaliased, undotted `import pkg` in each file. Only that
     # form binds a package's own name: `import pkg.sub` binds `pkg`, not `sub`,
     # and `from pkg import x` / `from . import x` never bind the package.
@@ -7038,7 +7038,8 @@ def _resolve_python_member_calls(
             alias = e.get("local_alias")
             if alias:
                 import_alias_by_filenode.setdefault(e.get("source"), {})[e.get("target")] = _key(alias)
-                import_alias_exact_by_filenode.setdefault(e.get("source"), {})[e.get("target")] = str(alias)
+                import_alias_exact_by_filenode.setdefault(e.get("source"), {}).setdefault(
+                    e.get("target"), set()).add(str(alias))
         if e.get("relation") == "imports" and e.get("_python_plain_import") is True:
             src, target = e.get("source"), e.get("target")
             if not isinstance(src, str) or not isinstance(target, str):
@@ -7073,6 +7074,15 @@ def _resolve_python_member_calls(
         if not sf or _source_file_stem(sf) != "__init__":
             return ""
         return _key(Path(sf).parent.name)
+
+    def _bound_module_name(nid: str) -> str:
+        # The name, as written, that an unaliased `import x` binds to `nid`: the
+        # module's file stem, or the package's directory for pkg/__init__.py.
+        sf = node_by_id.get(nid, {}).get("source_file") or ""
+        if not sf:
+            return ""
+        stem = _source_file_stem(sf)
+        return Path(sf).parent.name if stem == "__init__" else stem
 
     existing_pairs = {(e.get("source"), e.get("target")) for e in all_edges}
     # A dispatch-table value is only pre-empted by an edge that already says the
@@ -7452,23 +7462,24 @@ def _resolve_python_member_calls(
             caller_file = str(caller)  # a module-level dispatch table: the caller IS the file
         file_aliases = import_alias_by_filenode.get(caller_file, {})
         plain_imports = plain_imported_by_filenode.get(caller_file or "", set())
-        mods = [t for t in imported_by_filenode.get(caller_file, ())
-                if (t in contains_children or t in reexports_by_filenode)
-                and t not in file_of_node
-                and (_module_stem_key(t) == rkey or file_aliases.get(t) == rkey
-                     or (t in plain_imports and _package_key(t) == rkey))]
+        imported_mods = [t for t in imported_by_filenode.get(caller_file, ())
+                         if (t in contains_children or t in reexports_by_filenode)
+                         and t not in file_of_node]
         if receiver[:1].isupper():
             # A capitalized receiver names a module only when the caller's file
-            # binds that name to it: `import mathlib as M`, `from pkg import mod
-            # as M` or `import Config` (#6400). `from Engine import Engine` binds
-            # the class, not the module Engine.py, so it stays a class reference.
-            # The name must match exactly: `import m as config` and `import config`
-            # bind `config`, so `Config.run()` still names a class.
+            # binds that exact name to it: `import mathlib as M`, `from pkg import
+            # mod as M`, `import Config` or `import Pkg` (#6400). Python names are
+            # case-sensitive, so `import m as config` / `import config` never bind
+            # `Config`, and `from Engine import Engine` binds the class, not the
+            # module Engine.py: both stay class references.
             exact_aliases = import_alias_exact_by_filenode.get(caller_file or "", {})
-            mods = [t for t in mods
-                    if exact_aliases.get(t) == receiver
-                    or (t in plain_imports
-                        and _source_file_stem(node_by_id.get(t, {}).get("source_file") or "") == receiver)]
+            mods = [t for t in imported_mods
+                    if receiver in exact_aliases.get(t, ())
+                    or (t in plain_imports and _bound_module_name(t) == receiver)]
+        else:
+            mods = [t for t in imported_mods
+                    if _module_stem_key(t) == rkey or file_aliases.get(t) == rkey
+                    or (t in plain_imports and _package_key(t) == rkey)]
         if receiver[:1].isupper() and not mods:
             # Class arm (#1446): a capitalized receiver is a class reference; an
             # instance (`self`, `obj`) never collides with a same-spelled class.
