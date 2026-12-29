@@ -33,6 +33,8 @@ _MD_REF_DEF_RE = re.compile(
 # carries the citation evidence for its section (#4804).
 _MD_REF_LINK_RE = re.compile(r'(?<!\!)\[([^\]]*)\]\[([^\]]*)\]')
 
+# Only a declaration at the start of a body line can label a wikilink.
+_MD_PREDICATE_RE = re.compile(r"^\s*(?:[-*+]\s+)?([\w][\w.-]*)::\s*$")
 _MD_WIKILINK_RE = re.compile(r'(?<!\!)\[\[([^\]|#]+?)(?:\\?\|[^\]]*|#[^\]]*)?\]\]')
 
 # An inline image embed: ``![alt](target)``. Same destination grammar as
@@ -108,6 +110,26 @@ def _fence_open(line: str) -> "tuple[str, int] | None":
     if run[0] == "`" and "`" in rest:
         return None
     return run[0], len(run)
+
+
+_MD_HTML_COMMENT_OPEN_RE = re.compile(r'^ {0,3}<!--')
+
+
+def _html_comment_opens(line: str) -> bool:
+    """True when ``line`` opens an HTML comment block that stays open past it.
+
+    CommonMark (HTML block, type 2): a line starting with ``<!--`` (up to three
+    spaces in) opens a block that runs to the first line containing ``-->``.
+    Nothing inside it is Markdown, so a ``## Heading`` there is not a heading
+    (#6162). A comment closed on its own opening line opens nothing.
+
+    The close is searched from the start of ``<!--``, not after it, as the
+    CommonMark reference parsers do: the degenerate ``<!-->`` and ``<!--->``
+    already contain ``-->`` and close at once instead of hiding every heading
+    below them.
+    """
+    m = _MD_HTML_COMMENT_OPEN_RE.match(line)
+    return m is not None and "-->" not in line[m.start():]
 
 
 def _fence_closes(line: str, fence: "tuple[str, int]") -> bool:
@@ -583,13 +605,14 @@ def extract_markdown(path: Path) -> dict:
 
     def add_edge(src: str, tgt: str, relation: str, line: int,
                  confidence: str = "EXTRACTED", weight: float = 1.0,
-                 target_file: "str | None" = None) -> None:
+                 target_file: "str | None" = None) -> dict:
         edge = {"source": src, "target": tgt, "relation": relation,
                 "confidence": confidence, "source_file": str_path,
                 "source_location": f"L{line}", "weight": weight}
         if target_file is not None:
             edge["target_file"] = target_file
         edges.append(edge)
+        return edge
 
     lines = source.splitlines()
     fm_lines, body_start = _split_frontmatter(lines)
@@ -629,11 +652,11 @@ def extract_markdown(path: Path) -> dict:
 
     # Dedup link edges by resolved target node so a hub doc that links to the
     # same sibling many times yields one edge, not N (keeps weights meaningful).
-    linked_targets: set[str] = set()
+    linked_targets: dict[str, dict] = {}
     seeded_citations: set[tuple[str, str]] = set()
 
     def add_link(raw: str, line: int, owner: str = file_nid,
-                 wikilink: bool = False) -> None:
+                 wikilink: bool = False, predicate: str | None = None) -> None:
         resolved = _resolve_markdown_link(raw, source_dir, wikilink=wikilink,
                                           exts=_MD_CITEABLE_EXTS)
         if resolved is None:
@@ -649,9 +672,18 @@ def extract_markdown(path: Path) -> dict:
         # resolved path means both endpoints get remapped identically, so the
         # edge merges into the existing doc node instead of spawning a ghost.
         tgt_nid = _make_id(str(resolved))
-        if tgt_nid == file_nid or tgt_nid in linked_targets:
+        if tgt_nid == file_nid:
             return
-        linked_targets.add(tgt_nid)
+        # Keep a single page reference, including when a plain link occurs
+        # before one or more author-declared predicates for the same target.
+        if tgt_nid not in linked_targets:
+            linked_targets[tgt_nid] = add_page_reference(resolved, tgt_nid, line)
+        if predicate:
+            linked_targets[tgt_nid].setdefault("declared_predicates", []).append(
+                {"predicate": predicate, "source_location": f"L{line}"}
+            )
+
+    def add_page_reference(resolved: Path, tgt_nid: str, line: int) -> dict:
         # Stamp the resolved target file (mirroring the JS/Python import
         # stamps, #1814/#2213) so the #2169 remap pass can canonicalize this
         # edge's target on an incremental run where the linked doc is not in
@@ -666,7 +698,7 @@ def extract_markdown(path: Path) -> dict:
                 target_file = str(resolved)
         except OSError:
             pass
-        add_edge(file_nid, tgt_nid, "references", line, target_file=target_file)
+        return add_edge(file_nid, tgt_nid, "references", line, target_file=target_file)
 
     def _record_file_citation(resolved: Path, line: int, owner: str,
                               wikilink: bool = False) -> None:
@@ -713,20 +745,31 @@ def extract_markdown(path: Path) -> dict:
     # Track heading stack for nesting: [(level, nid), ...]
     heading_stack: list[tuple[int, str]] = []
     fence: "tuple[str, int] | None" = None  # (char, length) of the open fence
+    html_comment = False  # inside a multi-line `<!-- ... -->` block
 
     for line_num_0, line_text in enumerate(lines):
         line_num = line_num_0 + 1
 
-        # Skip over fenced code blocks so their contents are not parsed as
-        # headings, but do not emit nodes/edges for them (#1077).
-        if fence is not None:
-            if _fence_closes(line_text, fence):
-                fence = None
-            continue
-        opened = _fence_open(line_text)
-        if opened is not None:
-            fence = opened
-            continue
+        # An HTML comment block is not Markdown: no heading and no fence opens
+        # inside it, so a commented-out section neither becomes a node nor ends
+        # the section around it (#6162). Its lines are still scanned as prose.
+        comment_line = html_comment
+        if html_comment:
+            if "-->" in line_text:
+                html_comment = False
+        else:
+            # Skip over fenced code blocks so their contents are not parsed as
+            # headings, but do not emit nodes/edges for them (#1077).
+            if fence is not None:
+                if _fence_closes(line_text, fence):
+                    fence = None
+                continue
+            opened = _fence_open(line_text)
+            if opened is not None:
+                fence = opened
+                continue
+            if line_num_0 >= body_start and _html_comment_opens(line_text):
+                html_comment = comment_line = True
 
         # Inside the frontmatter block a leading `#` is a YAML comment, not an
         # H1. Links above are still scanned there on purpose: review workflows
@@ -752,7 +795,7 @@ def extract_markdown(path: Path) -> dict:
             continue
 
         # Detect headings: # Heading, ## Heading, etc.
-        heading_match = _MD_ATX_HEADING_RE.match(line_text)
+        heading_match = None if comment_line else _MD_ATX_HEADING_RE.match(line_text)
         title = _MD_ATX_CLOSING_RE.sub("", heading_match.group(2).strip()) if heading_match else ""
         if heading_match and title:
             level = len(heading_match.group(1))
@@ -799,7 +842,9 @@ def extract_markdown(path: Path) -> dict:
             if _label in ref_defs:
                 add_link(ref_defs[_label], line_num, owner=owner)
         for m in _MD_WIKILINK_RE.finditer(line_text):
-            add_link(m.group(1), line_num, owner=owner, wikilink=True)
+            declaration = _MD_PREDICATE_RE.fullmatch(line_text, 0, m.start())
+            add_link(m.group(1), line_num, owner=owner, wikilink=True,
+                     predicate=declaration.group(1) if declaration else None)
         for m in _MD_IMAGE_RE.finditer(line_text):
             add_image_link(m.group(1) or m.group(2), line_num, owner=owner)
         ref_def = _MD_REF_DEF_RE.match(line_text)

@@ -92,6 +92,7 @@ def test_large_graph_uses_canvas_binary_renderer(tmp_path):
     html = out.read_text(encoding="utf-8")
     assert 'data-graphify-renderer="canvas-large"' in html
     assert "enableLegendReordering(legendEl)" in html
+    assert "enableLegendGrouping(legendEl, toggleAllCommunities)" in html
     assert "new vis.Network" not in html
     assert 'id="graphify-payload"' in html
 

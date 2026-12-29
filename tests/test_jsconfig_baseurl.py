@@ -251,3 +251,36 @@ def test_edited_baseurl_is_observed_by_a_later_extract(tmp_path):
     assert _cid(tmp_path, tmp_path / "two" / "mods" / "Widget.js") in second, (
         "second extract() resolved through the baseUrl cached by the first run"
     )
+
+
+# --- malformed tsconfig JSON must fail closed, never crash (#6054) -----------
+#
+# A tsconfig whose top-level value, compilerOptions, baseUrl, or paths is null
+# or the wrong JSON type (an LLM- or hand-authored config, a template literal)
+# used to raise AttributeError / 'list' object has no attribute 'get' and abort
+# extraction. Each malformed shape must instead be treated as "no aliases /
+# baseUrl", so a relative import still resolves and a bare specifier stays
+# external (not fabricated under a garbage baseUrl).
+
+import pytest
+
+
+@pytest.mark.parametrize("config_text", [
+    "[]",                                              # top-level list
+    "null",                                            # top-level null
+    '{ "compilerOptions": null }',                     # null compilerOptions
+    '{ "compilerOptions": [] }',                       # non-dict compilerOptions
+    '{ "compilerOptions": { "baseUrl": 123 } }',       # non-string baseUrl
+    '{ "compilerOptions": { "baseUrl": null } }',      # null baseUrl
+    '{ "compilerOptions": { "baseUrl": ".", "paths": [] } }',    # non-dict paths
+    '{ "compilerOptions": { "baseUrl": ".", "paths": null } }',  # null paths
+])
+def test_malformed_tsconfig_fails_closed(tmp_path, config_text):
+    _write(tmp_path / "tsconfig.json", config_text + "\n")
+    local = _write(tmp_path / "packs" / "Local.js", "export default 1;\n")
+    f = _write(tmp_path / "packs" / "main.js",
+               "import L from './Local.js';\nexport default L;\n")
+    # The malformed config is treated as empty aliases/options rather than
+    # aborting the extract: no exception, and a relative import still resolves.
+    r = extract([f], cache_root=tmp_path)
+    assert _cid(tmp_path, local) in _targets(r)

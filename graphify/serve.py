@@ -973,7 +973,8 @@ def _score_query(
     # Dedupe tokens, order-preserving (as _pick_seeds already does): a repeated
     # query word must not double-count every tier, and with coverage scaling
     # below it would also inflate the matched-term ratio (#1602).
-    norm_terms = list(dict.fromkeys(tok for t in terms for tok in _search_tokens(t)))
+    raw_terms = [tok for t in terms for tok in _search_tokens(t)]
+    norm_terms = list(dict.fromkeys(raw_terms))
     n_terms = len(norm_terms)
     idf = _compute_idf(G, norm_terms)
     # Whole-query string for full-label matching (mirrors _find_node's `term`).
@@ -981,6 +982,20 @@ def _score_query(
     # Weight the full-query bonus by the rarest constituent term so a specific
     # multi-word label still outweighs common-token noise; floor at 1.0.
     joined_w = max((idf.get(t, 1.0) for t in norm_terms), default=1.0)
+    # Adjacent-term compounds (fork): consecutive query terms joined the way
+    # an identifier joins them — "selection report" is how the label
+    # SelectionReport tokenizes. Weighted by the rarer constituent, like the
+    # whole-query needle above. Consumed by the compound tier in the loop.
+    # Pairs come from the raw token sequence, NOT the deduped norm_terms:
+    # dedup first would invent adjacencies the user never typed ("cache
+    # lookup cache store" would pair "lookup" with "store"). Each distinct
+    # pair still counts once, so a repeated pair cannot double its bonus.
+    term_pairs: list[tuple[str, str, float]] = list(
+        dict.fromkeys(
+            (f"{a} {b}", f"{a}{b}", max(idf.get(a, 1.0), idf.get(b, 1.0)))
+            for a, b in zip(raw_terms, raw_terms[1:])
+        )
+    )
     # Trigram prefilter: score only nodes whose text could match a term, falling
     # back to the whole graph when the index isn't selective. The result is
     # identical either way — the per-node scoring below is unchanged and a
@@ -1064,6 +1079,21 @@ def _score_query(
                     qualifier_tokens, tail_key = qualified
                     if tail_key and tail_key == joined:
                         score += _QUALIFIED_MATCH_BONUS * joined_w / qualifier_tokens
+        # Adjacent-compound tier (fork): a label fusing two adjacent query
+        # terms into one identifier (SelectionReport for "selection report")
+        # matches neither the full-query tier (the query has more words) nor
+        # any per-term exact tier (no single term equals the compound), so
+        # the per-term prefix/substring sums bury it under single-word exact
+        # labels unrelated to the intent (a Filter class named "Selection").
+        # An exact compound match scores between the two: below the
+        # whole-query tier, above anything the per-term tiers can sum to
+        # for a partial-coverage node. The prefix form sits at the per-term
+        # exact tier's scale.
+        for pair_spaced, pair_flat, pair_w in term_pairs:
+            if pair_spaced == label_tokens or pair_flat in (norm_label, bare_label):
+                score += _EXACT_MATCH_BONUS * 5 * pair_w
+            elif label_tokens.startswith(pair_spaced) or norm_label.startswith(pair_flat):
+                score += _PREFIX_MATCH_BONUS * 10 * pair_w
         # Term coverage (#1602): scale the per-term exact/prefix tiers by the
         # squared fraction of query terms the node's LABEL matches, so a lone
         # generic word that happens to equal a short label (query term "home"
@@ -2026,6 +2056,8 @@ def _query_graph_text(
     seed_root: Path | None = None,
     demote_docs: bool = True,
 ) -> str:
+    if not isinstance(question, str):
+        return "error: question must be a string"
     # Explicit start nodes: an external ranker -- embeddings, a learned
     # retriever, grep -- can choose where the traversal begins instead of the
     # question's keyword matches. Each value resolves exactly as `affected`
@@ -3645,7 +3677,9 @@ def _build_server(graph_path: str):
     def _tool_query_graph(arguments: dict) -> str:
         import time as _time
         from graphify import querylog
-        question = arguments["question"]
+        question = arguments.get("question")
+        if not isinstance(question, str):
+            return "error: question must be a string"
         mode = arguments.get("mode") or "bfs"
         depth, err = _safe_int_arg(arguments, "depth", 3, min_val=1, max_val=6)
         if err is not None:
@@ -3709,10 +3743,9 @@ def _build_server(graph_path: str):
         target = arguments.get("target")
         if not isinstance(target, str) or not target.strip():
             return "Provide a target (node id, label or file path)."
-        try:
-            depth = _int_arg(arguments, "depth", 2, min_val=1, max_val=6)
-        except (TypeError, ValueError):
-            return "error: depth must be an integer"
+        depth, err = _safe_int_arg(arguments, "depth", 2, min_val=1, max_val=6)
+        if err is not None:
+            return err
         relations = arguments.get("relations")
         if isinstance(relations, str):
             relations = [relations]
@@ -3854,6 +3887,8 @@ def _build_server(graph_path: str):
                 return "error: exclude_hubs_percentile must be a number"
             if not math.isfinite(pct_val):
                 return "error: exclude_hubs_percentile must be a finite number"
+            if pct_val < 0 or pct_val > 100:
+                return "error: exclude_hubs_percentile must be between 0 and 100"
         top_n, err = _safe_int_arg(arguments, "top_n", 10, min_val=0)
         if err is not None:
             return err
@@ -3924,7 +3959,15 @@ def _build_server(graph_path: str):
 
     def _tool_get_pr_impact(arguments: dict) -> str:
         from graphify.prs import fetch_pr_files, compute_pr_impact, _gh, _parse_ci
-        number = int(arguments["pr_number"])
+        raw_pr = arguments.get("pr_number")
+        if raw_pr is None or isinstance(raw_pr, bool):
+            return "error: pr_number must be a positive integer"
+        try:
+            number = int(raw_pr)
+        except (TypeError, ValueError, OverflowError):
+            return "error: pr_number must be a positive integer"
+        if number < 1:
+            return "error: pr_number must be a positive integer"
         repo = arguments.get("repo") or None
         gh_cwd = None if repo else _graph_root()
         # Use gh pr view directly — works for any base branch, not just the default
@@ -4037,14 +4080,23 @@ def _build_server(graph_path: str):
         ]
 
     async def read_resource(uri: AnyUrl) -> str:
-        await _warm_graph(None)
-        _select_graph(None)  # resources read the server's default graph
         uri_str = str(uri)
+        # graphify://report reads a markdown file from disk — works without a graph.
+        # Use _default_graph_path (not active_graph_path, which may have been mutated
+        # by a prior project-specific tool call).
         if uri_str == "graphify://report":
-            report_path = Path(active_graph_path).parent / "GRAPH_REPORT.md"
+            report_path = Path(_default_graph_path).parent / "GRAPH_REPORT.md"
             if report_path.exists():
                 return report_path.read_text(encoding="utf-8")
             return "GRAPH_REPORT.md not found. Run graphify extract first."
+        # All other resources need a loaded graph.
+        try:
+            await _warm_graph(None)
+            _select_graph(None)  # resources read the server's default graph
+        except (OSError, RuntimeError):
+            return "No graph loaded. Run graphify extract to generate graphify-out/graph.json first."
+        if G is None:
+            return "No graph loaded. Run graphify extract to generate graphify-out/graph.json first."
         if uri_str == "graphify://stats":
             return _tool_graph_stats({})
         if uri_str == "graphify://god-nodes":

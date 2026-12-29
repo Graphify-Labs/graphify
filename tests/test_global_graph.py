@@ -136,6 +136,25 @@ def test_prune_repo_returns_zero_if_not_present():
     assert G.number_of_nodes() == 1
 
 
+def test_prune_repo_cleans_up_dangling_hyperedges():
+    """Removing a repo's nodes must also drop their ids from hyperedge members (#5452)."""
+    from graphify.build import prune_repo_from_graph
+    G = nx.Graph()
+    G.add_node("repoA::auth", repo="repoA", label="Auth")
+    G.add_node("repoA::user", repo="repoA", label="User")
+    G.add_node("repoB::api", repo="repoB", label="API")
+    G.graph["hyperedges"] = [
+        {"id": "he1", "nodes": ["repoA::auth", "repoB::api"]},
+        {"id": "he2", "nodes": ["repoA::auth", "repoA::user"]},
+    ]
+    removed = prune_repo_from_graph(G, "repoA")
+    assert removed == 2
+    hyperedges = G.graph["hyperedges"]
+    assert len(hyperedges) == 1
+    assert hyperedges[0]["id"] == "he1"
+    assert hyperedges[0]["nodes"] == ["repoB::api"]
+
+
 # ── global_graph.py ───────────────────────────────────────────────────────────
 
 def test_global_add_creates_global_graph(tmp_path):

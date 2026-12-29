@@ -189,3 +189,22 @@ def test_cycles_cli_rejects_invalid_bounds(monkeypatch, tmp_path, capsys):
         _run(monkeypatch, ["graphify", "cycles", "--graph", str(gp), "--max-length", "0"])
     assert exc_len.value.code == 1
     assert "--max-length must be >= 1" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    ("extra_args", "expected_err"),
+    [
+        (["--graph"], "--graph requires a path"),
+        (["--graph", ""], "--graph requires a path"),
+        (["--graph="], "--graph requires a path"),
+        (["--max-length"], "--max-length requires a value"),
+        (["--top"], "--top requires a value"),
+    ],
+)
+def test_cycles_cli_rejects_missing_flag_values(monkeypatch, tmp_path, capsys, extra_args, expected_err):
+    gp = _write_cycle_graph(tmp_path)
+    base = ["graphify", "cycles"] if extra_args[0].startswith("--graph") else ["graphify", "cycles", "--graph", str(gp)]
+    with pytest.raises(SystemExit) as exc:
+        _run(monkeypatch, [*base, *extra_args])
+    assert exc.value.code == 1
+    assert expected_err in capsys.readouterr().err

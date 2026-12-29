@@ -498,3 +498,30 @@ def test_affected_single_line_edge_keeps_plain_format(monkeypatch, tmp_path, cap
                         ["graphify", "affected", "transition_state", "--graph", str(gp)])
     mainmod.main()
     assert "apollo_pipeline_status.py:L158\n" in capsys.readouterr().out + "\n"
+
+
+@pytest.mark.parametrize(
+    ("extra", "expected_err"),
+    [
+        (["--depth", "0"], "--depth must be >= 1"),
+        (["--depth=-1"], "--depth must be >= 1"),
+        (["--depth"], "--depth requires a value"),
+        (["--relation"], "--relation requires a value"),
+        (["--relation="], "--relation requires a value"),
+        (["--graph"], "--graph requires a path"),
+        (["--graph="], "--graph requires a path"),
+    ],
+)
+def test_affected_cli_rejects_missing_flag_values_and_non_positive_depth(
+    monkeypatch, tmp_path, capsys, extra, expected_err
+):
+    gp = _write_callsite_graph(tmp_path)
+    monkeypatch.setattr(mainmod, "_check_skill_version", lambda _: None)
+    base_args = ["graphify", "affected", "transition_state"]
+    if not any(a.startswith("--graph") for a in extra):
+        base_args += ["--graph", str(gp)]
+    monkeypatch.setattr(mainmod.sys, "argv", base_args + extra)
+    with pytest.raises(SystemExit) as exc:
+        mainmod.main()
+    assert exc.value.code == 1
+    assert expected_err in capsys.readouterr().err
