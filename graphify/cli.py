@@ -4589,7 +4589,7 @@ def dispatch_command(cmd: str) -> None:
             print("  callflow-html [GRAPH|DIR] [--graph PATH] [--labels PATH] [--report PATH] [--sections PATH] [--output HTML]", file=sys.stderr)
             print("            [--lang auto|zh-CN|en] [--max-sections N] [--diagram-scale N]", file=sys.stderr)
             print("  obsidian  [--graph PATH] [--labels PATH] [--dir PATH]", file=sys.stderr)
-            print("  wiki      [--graph PATH] [--labels PATH]", file=sys.stderr)
+            print("  wiki      [--graph PATH] [--labels PATH] [--onboard]", file=sys.stderr)
             print("  svg       [--graph PATH] [--labels PATH]", file=sys.stderr)
             print("  graphml   [--graph PATH]", file=sys.stderr)
             print("  neo4j     [--graph PATH] [--push URI] [--user U] [--password P]", file=sys.stderr)
@@ -4601,6 +4601,7 @@ def dispatch_command(cmd: str) -> None:
         # Parse shared args
         args = sys.argv[3:]
         graph_path = Path(_GRAPHIFY_OUT) / "graph.json"
+        onboard = False
         graph_path_explicit = False
         labels_path = Path(_GRAPHIFY_OUT) / ".graphify_labels.json"
         labels_path_explicit = False
@@ -4640,6 +4641,9 @@ def dispatch_command(cmd: str) -> None:
             elif a.startswith("--graph="):
                 graph_path = Path(a.split("=", 1)[1])
                 graph_path_explicit = True
+                i += 1
+            elif a == "--onboard" and subcmd == "wiki":
+                onboard = True
                 i += 1
             elif a == "--labels" and i + 1 < len(args):
                 labels_path = Path(args[i + 1])
@@ -4896,6 +4900,13 @@ def dispatch_command(cmd: str) -> None:
                     file=sys.stderr,
                 )
                 sys.exit(1)
+            if onboard:
+                from graphify.onboard import walkthrough
+                from graphify.paths import write_text_atomic_if_changed
+                target = out_dir / "ONBOARDING.md"
+                write_text_atomic_if_changed(target, walkthrough(G, communities, labels, cohesion))
+                print(f"Walkthrough: {target}")
+                return
             if not gods_data:
                 gods_data = _god_nodes(G)
             n = _to_wiki(G, communities, str(out_dir / "wiki"),

@@ -1387,3 +1387,26 @@ def test_cluster_only_accepts_file_mention_folded_into_ast_twin(tmp_path):
     assert (out / "GRAPH_REPORT.md").exists()
     ids = {n["id"] for n in json.loads((out / "graph.json").read_text(encoding="utf-8"))["nodes"]}
     assert ids == {"readme", "src_config"}
+
+
+def test_onboard_preserves_wiki_and_stored_direction(tmp_path):
+    out = tmp_path / "graphify-out"
+    (out / "wiki").mkdir(parents=True)
+    index = out / "wiki" / "index.md"
+    index.write_text("existing wiki")
+    graph = {
+        "directed": False,
+        "nodes": [
+            {"id": "db", "community": 0},
+            {"id": "cli", "community": 1, "source_file": "main.py", "source_location": "L7"},
+        ],
+        "edges": [{"source": "db", "target": "cli", "_src": "cli", "_tgt": "db",
+                   "relation": "calls", "confidence": "EXTRACTED"}],
+    }
+    (out / "graph.json").write_text(json.dumps(graph))
+    result = _run(["export", "wiki", "--onboard"], tmp_path)
+    assert result.returncode == 0, result.stderr
+    text = (out / "ONBOARDING.md").read_text(encoding="utf-8")
+    assert text.index("Community 1") < text.index("Community 0")
+    assert "main.py:L7" in text and "calls `db`" in text
+    assert index.read_text() == "existing wiki"
