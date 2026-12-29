@@ -1,6 +1,8 @@
 """Regression tests for bitemporal timestamps with UTC offsets."""
 from __future__ import annotations
 
+import pytest
+
 from graphify import bitemporal as bt
 
 
@@ -125,10 +127,33 @@ def test_sqlite_as_of_normalizes_legacy_offset_versions(tmp_path) -> None:
     assert [node["label"] for node in view["nodes"]] == ["Old"]
 
 
-def test_sub_microsecond_offsets_do_not_collapse_to_one_timestamp() -> None:
+def test_empty_query_times_default_to_current_view_in_json_sqlite_and_neighbors(tmp_path, monkeypatch) -> None:
+    monkeypatch.setattr(bt, "now_iso", lambda: "2026-01-03T00:00:00+00:00")
     history = bt.empty_history()
-    first = "2026-01-01T00:00:00.1234561+00:00"
-    second = "2026-01-01T00:00:00.1234562+00:00"
+    bt.ingest(
+        history, _snapshot("Old"),
+        valid_time="2026-01-01T00:00:00+00:00",
+        tx_time="2026-01-01T00:00:00+00:00",
+    )
+    bt.ingest(
+        history, _snapshot("New"),
+        valid_time="2026-01-02T00:00:00+00:00",
+        tx_time="2026-01-02T00:00:00+00:00",
+    )
+    db = tmp_path / "empty-query-time.db"
+    bt.export_sqlite(history, db)
+
+    assert [n["label"] for n in bt.as_of(history, valid_at="", tx_at="")["nodes"]] == ["New"]
+    assert [n["label"] for n in bt.as_of_sqlite(db, valid_at="", tx_at="")["nodes"]] == ["New"]
+    assert bt.neighbors(history, "n", valid_at="", tx_at="")["node"]["label"] == "New"
+    assert bt.neighbors_sqlite(db, "n", valid_at="", tx_at="")["node"]["label"] == "New"
+
+
+@pytest.mark.parametrize("prefix", ["123456", "000000"])
+def test_sub_microsecond_offsets_do_not_collapse_to_one_timestamp(prefix: str) -> None:
+    history = bt.empty_history()
+    first = f"2026-01-01T00:00:00.{prefix}1+00:00"
+    second = f"2026-01-01T00:00:00.{prefix}2+00:00"
     bt.ingest(history, _snapshot("Old"), valid_time=first, tx_time=first)
     report = bt.ingest(history, _snapshot("New"), valid_time=second, tx_time=second)
 

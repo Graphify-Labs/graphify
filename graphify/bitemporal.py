@@ -189,16 +189,18 @@ def _timestamp_storage(value: "str | None") -> "str | None":
         parsed = datetime.fromisoformat(value)
         if parsed.tzinfo is None:
             parsed = parsed.replace(tzinfo=timezone.utc)
-        normalized = parsed.astimezone(timezone.utc).isoformat()
+        utc = parsed.astimezone(timezone.utc)
     except (ValueError, OverflowError):
         return value
     # datetime stores only microseconds. Keep any additional fractional digits
     # from the input so two valid sub-microsecond instants remain distinguishable.
     fraction = re.search(r"[Tt ]\d\d:\d\d:\d\d\.(\d+)", value)
-    if fraction and len(fraction.group(1)) > 6:
-        extra = fraction.group(1)[6:]
-        normalized = re.sub(r"(\.\d{6})", lambda match: match.group(1) + extra, normalized, count=1)
-    return normalized
+    if fraction:
+        extra = fraction.group(1)[6:].rstrip("0")
+        if extra:
+            whole = utc.isoformat(timespec="microseconds").removesuffix("+00:00")
+            return f"{whole}{extra}+00:00"
+    return utc.isoformat()
 
 
 def _is_open(version: dict) -> bool:
@@ -480,8 +482,8 @@ def as_of(history: dict, *, valid_at: str | None = None,
     plain graph dict (``nodes`` + ``links``) that the rest of graphify can load.
     """
     at = _timestamp_storage(now_iso()) or ""
-    valid_at = (_timestamp_storage(valid_at) or "") if valid_at is not None else at
-    tx_at = (_timestamp_storage(tx_at) or "") if tx_at is not None else at
+    valid_at = (_timestamp_storage(valid_at) or at) if valid_at is not None else at
+    tx_at = (_timestamp_storage(tx_at) or at) if tx_at is not None else at
 
     nodes: list[dict] = []
     for versions in history.get("nodes", {}).values():
@@ -614,8 +616,8 @@ def _cite_version(versions: list[dict], *, sha_seq: "int | None",
         at = now_iso()
         query_valid = valid_at if valid_at is not None else at
         query_tx = tx_at if tx_at is not None else at
-        query_valid_key = _timestamp_storage(query_valid) or ""
-        query_tx_key = _timestamp_storage(query_tx) or ""
+        query_valid_key = _timestamp_key(query_valid or at)
+        query_tx_key = _timestamp_key(query_tx or at)
         hits = [v for v in versions if _visible(v, query_valid_key, query_tx_key)]
         if hits:
             return max(hits, key=lambda v: _timestamp_key(v.get("tx_from")))
@@ -880,14 +882,16 @@ def _vis_sql(sha_seq: "int | None", valid_at: "str | None",
                 "AND (commit_to IS NULL OR ? < commit_to)",
                 [sha_seq, sha_seq], "commit_from")
     if valid_at is not None or tx_at is not None:
-        at = _timestamp_storage(now_iso())
-        v = _timestamp_storage(valid_at) if valid_at is not None else at
-        t = _timestamp_storage(tx_at) if tx_at is not None else at
+        at = _timestamp_storage(now_iso()) or ""
+        valid_at_key = _timestamp_storage(valid_at) if valid_at is not None else None
+        tx_at_key = _timestamp_storage(tx_at) if tx_at is not None else None
+        valid_at_key = valid_at_key or at
+        tx_at_key = tx_at_key or at
         return ("(valid_from IS NULL OR valid_from <= ?) "
                 "AND (valid_to IS NULL OR ? < valid_to) "
                 "AND (tx_from IS NULL OR tx_from <= ?) "
                 "AND (tx_to IS NULL OR ? < tx_to)",
-                [v or at, v or at, t or at, t or at], "tx_from")
+                [valid_at_key, valid_at_key, tx_at_key, tx_at_key], "tx_from")
     # current/live view: both intervals open.
     return ("valid_to IS NULL AND tx_to IS NULL", [], "tx_from")
 
@@ -989,8 +993,8 @@ def as_of_sqlite(db_path: "str | Path", *, valid_at: "str | None" = None,
     import sqlite3
 
     at = _timestamp_storage(now_iso()) or ""
-    valid_at = (_timestamp_storage(valid_at) or "") if valid_at is not None else at
-    tx_at = (_timestamp_storage(tx_at) or "") if tx_at is not None else at
+    valid_at = (_timestamp_storage(valid_at) or at) if valid_at is not None else at
+    tx_at = (_timestamp_storage(tx_at) or at) if tx_at is not None else at
     con = sqlite3.connect(str(db_path))
     try:
         def materialize(kind: str) -> list[dict]:
