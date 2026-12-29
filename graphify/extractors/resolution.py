@@ -4477,7 +4477,9 @@ def _apply_python_import_bindings(
         return
     for call in calls_by_file.get(resolved_path, []):
         name = call.get("callee")
-        binding = imported_names.get(name) if isinstance(name, str) else None
+        if not isinstance(name, str):
+            continue
+        binding = imported_names.get(name)
         if binding is None:
             continue
         scopes = local_import_scopes.get(name, ())
