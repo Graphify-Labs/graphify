@@ -425,6 +425,13 @@ def _id_collision_partners(
 # a full build gives an include of a deleted partial a stub node, like an import.
 _IMPORT_EDGE_RELATIONS = frozenset({"imports", "imports_from", "re_exports", "includes"})
 
+# Languages that can name a definition in another file without importing it, and
+# where a file re-extracted on its own keeps its links to unchanged files. C# and
+# PHP can do the first but not the second yet, so they would lose more than they get back.
+_UNIMPORTED_REFERENCE_SUFFIXES = (
+    ".kt", ".kts", ".java", ".scala", ".swift", ".rb", ".rake", ".jl", ".ps1", ".psm1", ".sql",
+)
+
 
 def _invalidated_import_partners(
     targets: list[Path],
@@ -489,23 +496,33 @@ def _invalidated_import_partners(
             break
         affected |= added
 
-    # SQL names a table, view or routine another file defines only through a
-    # sourceless stub, which the build binds to the definition. Once the defining
-    # file is gone, a full build leaves the referrer on that stub; an unchanged
-    # referrer holding the bound edge must re-extract to get it back. Every SQL
-    # edge but `contains` can cross files this way. The deleted file's own nodes
-    # are all that disappear, so this does not chain.
-    for edge in stored_edges:
-        if edge.get("relation") == "contains":
-            continue
-        raw_file = str(edge.get("source_file") or "")
-        if not raw_file.lower().endswith(".sql"):
-            continue
-        edge_file = identity(raw_file)
-        if not edge_file or edge_file not in corpus or edge_file in affected:
-            continue
-        if node_source.get(str(edge.get("target") or "")) in invalidated:
-            affected.add(edge_file)
+    # A Kotlin type in the same package, a Ruby constant or a SQL table has no
+    # import to follow. The build binds the referrer's sourceless stub to the
+    # definition. Once the defining file is gone, a full build leaves the referrer
+    # on that stub; an unchanged referrer holding the bound edge must re-extract to
+    # get it back. So must one on a stub that had two definitions to choose from,
+    # because now there may be only one. Outside SQL, a call to a missing
+    # definition is just dropped. The deleted file's own nodes are all that
+    # disappear, so this does not chain.
+    gone = {nid for nid, key in node_source.items() if key in invalidated and key not in corpus}
+    if gone:
+        names = {n.get("label") for n in stored_nodes if n.get("id") in gone}
+        gone |= {
+            n["id"] for n in stored_nodes
+            if n.get("id") and not n.get("source_file") and n.get("label") in names
+        }
+        for edge in stored_edges:
+            source, target = edge.get("source"), edge.get("target")
+            if source not in gone and target not in gone:
+                continue
+            suffixes = (".sql",) if edge.get("relation") == "calls" else _UNIMPORTED_REFERENCE_SUFFIXES
+            # Two definitions that name each other share one stored link, which may
+            # be credited to the deleted file, so the ends count as well.
+            files = {
+                identity(str(edge.get("source_file") or "")),
+                node_source.get(str(source)), node_source.get(str(target)),
+            }
+            affected |= {key for key in files & corpus.keys() if key.lower().endswith(suffixes)}
 
     have = {key for p in targets if (key := identity(str(p)))}
     return [corpus[key] for key in sorted(affected - invalidated - have) if key in corpus]
