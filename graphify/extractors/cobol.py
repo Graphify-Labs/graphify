@@ -195,17 +195,21 @@ def _mask_strings(code: str) -> str:
     return re.sub(r"'[^']*'|\"[^\"]*\"", lambda match: " " * len(match.group()), code)
 
 
+# Listing directives. They take no period and are not part of a sentence.
+_LISTING = re.compile(r"^(?:EJECT|SKIP[123])$", re.IGNORECASE)
+
+
 def _sentence_open_after(code: str, was_open: bool) -> bool:
     """Whether a sentence is still unfinished at the end of the line *code*.
 
     A sentence runs until a line ends in a period. A line that starts with `*`
     and has no period may be a comment (column 7 in a file read as free-format),
-    so it leaves the state as it was.
+    so it leaves the state as it was, and so does a listing directive.
     """
     text = code.strip()
     if text.endswith("."):
         return False
-    return was_open if text.startswith("*") else True
+    return was_open if text.startswith("*") or _LISTING.match(text) else True
 
 
 def _indent(code: str) -> int:
@@ -313,6 +317,7 @@ def extract_cobol(path: Path) -> dict:
     program_stack: list[str] = []
     procedure_start = _procedure_copybook_start(code_lines)
     sentence_open = False
+    after_exec = False
     # Where headers begin: the indentation of the PROCEDURE DIVISION line, or of
     # the first header after it if that is indented further. A copybook without
     # that line has only its first header.
@@ -325,10 +330,16 @@ def extract_cobol(path: Path) -> dict:
         # `NAME.` inside an unfinished one is the end of that sentence: a scope
         # terminator (`END-EVALUATE.`) or the last operand of a statement split
         # over several lines. A name at the header margin is still taken as a
-        # header, since lines such as `EJECT` need no period before it.
+        # header, since the period before it can be missing. After `END-EXEC`,
+        # which completes its statement, only a scope terminator can follow.
         if line == procedure_start:
             header_margin = _indent(code)
-        ends_sentence = sentence_open and _indent(code) > header_margin
+        ends_sentence = (
+            sentence_open
+            and _indent(code) > header_margin
+            and (not after_exec or upper.startswith("END-"))
+        )
+        after_exec = upper.endswith("END-EXEC")
         sentence_open = _sentence_open_after(code, sentence_open)
 
         if in_exec:

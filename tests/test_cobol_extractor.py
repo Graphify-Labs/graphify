@@ -801,7 +801,7 @@ def test_cobol_procedure_division_using_operand_is_not_a_paragraph(tmp_path):
     "           EXEC CICS\n               RETURN\n           END-EXEC\n",
     "      * A comment without a period\n",
 ])
-@pytest.mark.parametrize("layout", ["fixed", "tabs", "indented free", "below division"])
+@pytest.mark.parametrize("layout", ["fixed", "tabs", "indented free", "below division", "below section"])
 def test_cobol_paragraph_after_a_line_without_a_period_is_kept(tmp_path, before, layout):
     source = tmp_path / "demo.cbl"
     text = (
@@ -822,12 +822,35 @@ def test_cobol_paragraph_after_a_line_without_a_period_is_kept(tmp_path, before,
         # Free format with the paragraphs indented under PROCEDURE DIVISION.
         text = ">>SOURCE FORMAT FREE\n" + text.replace("      * ", "       *> ").replace(
             "       PROCEDURE", "PROCEDURE")
+    elif layout == "below section":
+        # The first header is a section, with its paragraphs indented under it.
+        text = ">>SOURCE FORMAT FREE\n" + text.replace("      * ", "       *> ").replace(
+            "       PROCEDURE", "PROCEDURE").replace(
+            "       MAIN-PARA.", "MAIN SECTION.\n       MAIN-PARA.")
     source.write_text(text, encoding="utf-8")
 
     result = extract([source], cache_root=tmp_path)
 
-    assert _paragraphs(result) == {"MAIN-PARA", "WORK-PARA"}
+    assert _paragraphs(result) - {"MAIN"} == {"MAIN-PARA", "WORK-PARA"}
     assert _edge_labels(result, "calls") == {("MAIN-PARA", "WORK-PARA")}
+
+
+def test_cobol_scope_terminator_after_end_exec_is_not_a_paragraph(tmp_path):
+    source = tmp_path / "demo.cbl"
+    source.write_text(
+        "       IDENTIFICATION DIVISION.\n"
+        "       PROGRAM-ID. DEMO.\n"
+        "       PROCEDURE DIVISION.\n"
+        "       MAIN-PARA.\n"
+        "           EVALUATE WS-CODE\n"
+        "               WHEN 1\n"
+        "                   EXEC CICS RETURN END-EXEC\n"
+        "           END-EVALUATE.\n"
+        "           GOBACK.\n",
+        encoding="utf-8",
+    )
+
+    assert _paragraphs(extract([source], cache_root=tmp_path)) == {"MAIN-PARA"}
 
 
 def test_cobol_indented_copybook_keeps_a_paragraph_after_a_line_without_a_period(tmp_path):
