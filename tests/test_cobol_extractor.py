@@ -720,3 +720,119 @@ def test_cobol_data_copybook_with_a_statement_lookalike_stays_data(tmp_path, lin
         "RECORD.cpy": "file", "WS-RECORD": "data_item", "WS-FILL": "data_item",
         "WS-NAME": "data_item", "WS-STATUS": "data_item",
     }
+
+
+def _paragraphs(result: dict) -> set[str]:
+    return {
+        node["label"] for node in result["nodes"]
+        if node.get("metadata", {}).get("kind") in ("paragraph", "section")
+    }
+
+
+@pytest.mark.parametrize("statement", [
+    # A scope terminator that ends the sentence.
+    "           EVALUATE WS-CODE\n"
+    "               WHEN 1\n"
+    "                   DISPLAY 'ONE'\n"
+    "           END-EVALUATE.\n",
+    # The last operand of a statement, on a line of its own.
+    "           MOVE 'DONE' TO WS-CODE\n"
+    "               WS-MESSAGE.\n",
+])
+@pytest.mark.parametrize("free", [False, True])
+def test_cobol_end_of_a_split_sentence_is_not_a_paragraph(tmp_path, statement, free):
+    """`END-EVALUATE.` or a last operand alone on its line was taken for a
+    paragraph header, and every call after it was credited to that name."""
+    text = (
+        "       IDENTIFICATION DIVISION.\n"
+        "       PROGRAM-ID. DEMO.\n"
+        "       PROCEDURE DIVISION.\n"
+        "       MAIN-PARA.\n"
+        f"{statement}"
+        "           PERFORM WORK-PARA.\n"
+        "           CALL 'AUDIT'.\n"
+        "           GOBACK.\n"
+        "       WORK-PARA.\n"
+        "           DISPLAY 'WORK'.\n"
+    )
+    if free:
+        lines = [line[7:] for line in text.splitlines()]
+        text = "\n".join([">>SOURCE FORMAT FREE", *lines, ""])
+    source = tmp_path / "demo.cbl"
+    source.write_text(text, encoding="utf-8")
+    audit = tmp_path / "audit.cbl"
+    audit.write_text(
+        "       IDENTIFICATION DIVISION.\n"
+        "       PROGRAM-ID. AUDIT.\n",
+        encoding="utf-8",
+    )
+
+    result = extract([source, audit], cache_root=tmp_path)
+
+    assert _paragraphs(result) == {"MAIN-PARA", "WORK-PARA"}
+    assert _edge_labels(result, "calls") == {
+        ("MAIN-PARA", "WORK-PARA"), ("MAIN-PARA", "AUDIT"),
+    }
+
+
+def test_cobol_procedure_division_using_operand_is_not_a_paragraph(tmp_path):
+    source = tmp_path / "demo.cbl"
+    source.write_text(
+        "       IDENTIFICATION DIVISION.\n"
+        "       PROGRAM-ID. DEMO.\n"
+        "       PROCEDURE DIVISION USING LK-FIRST\n"
+        "                                LK-SECOND.\n"
+        "       MAIN-PARA.\n"
+        "           GOBACK.\n",
+        encoding="utf-8",
+    )
+
+    assert _paragraphs(extract([source], cache_root=tmp_path)) == {"MAIN-PARA"}
+
+
+@pytest.mark.parametrize("before", [
+    # A listing directive has no period.
+    "           EJECT\n",
+    # Compilers accept a missing period here.
+    "           EXEC CICS RETURN END-EXEC\n",
+    "           EXEC CICS\n               RETURN\n           END-EXEC\n",
+    "      * A comment without a period\n",
+])
+def test_cobol_paragraph_after_a_line_without_a_period_is_kept(tmp_path, before):
+    source = tmp_path / "demo.cbl"
+    source.write_text(
+        "       IDENTIFICATION DIVISION.\n"
+        "       PROGRAM-ID. DEMO.\n"
+        "       PROCEDURE DIVISION.\n"
+        "       MAIN-PARA.\n"
+        "           PERFORM WORK-PARA.\n"
+        f"{before}"
+        "       WORK-PARA.\n"
+        "           GOBACK.\n",
+        encoding="utf-8",
+    )
+
+    result = extract([source], cache_root=tmp_path)
+
+    assert _paragraphs(result) == {"MAIN-PARA", "WORK-PARA"}
+    assert _edge_labels(result, "calls") == {("MAIN-PARA", "WORK-PARA")}
+
+
+def test_cobol_tab_indented_paragraph_after_a_comment_is_kept(tmp_path):
+    """Tab-indented source is read as free-format, which keeps `*` comments."""
+    source = tmp_path / "demo.cbl"
+    source.write_text(
+        "\tIDENTIFICATION DIVISION.\n"
+        "\tPROGRAM-ID. DEMO.\n"
+        "\tPROCEDURE DIVISION.\n"
+        "\tMAIN-PARA.\n"
+        "\t\tPERFORM WORK-PARA.\n"
+        "      * A comment without a period\n"
+        "\tWORK-PARA.\n"
+        "\t\tGOBACK.\n",
+        encoding="utf-8",
+    )
+
+    result = extract([source], cache_root=tmp_path)
+
+    assert _paragraphs(result) == {"MAIN-PARA", "WORK-PARA"}

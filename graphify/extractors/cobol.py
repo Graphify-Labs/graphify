@@ -195,6 +195,19 @@ def _mask_strings(code: str) -> str:
     return re.sub(r"'[^']*'|\"[^\"]*\"", lambda match: " " * len(match.group()), code)
 
 
+def _sentence_open_after(code: str, was_open: bool) -> bool:
+    """Whether a sentence is still unfinished at the end of the line *code*.
+
+    A sentence runs until a line ends in a period. A line that starts with `*`
+    and has no period may be a comment (column 7 in a file read as free-format),
+    so it leaves the state as it was.
+    """
+    text = code.strip()
+    if text.endswith("."):
+        return False
+    return was_open if text.startswith("*") else True
+
+
 def _starts_inside_string(code: str, offset: int) -> bool:
     """Whether *offset* lies inside a COBOL quoted literal."""
     for match in re.finditer(r"'(?:''|[^'])*'|\"(?:\"\"|[^\"])*\"", code):
@@ -294,9 +307,17 @@ def extract_cobol(path: Path) -> dict:
     # restore the right scope once their own body ends.
     program_stack: list[str] = []
     procedure_start = _procedure_copybook_start(code_lines)
+    sentence_open = False
 
     for line, code in code_lines:
         upper = code.upper().strip()
+        # A paragraph or section header starts a new sentence. An indented
+        # `NAME.` inside an unfinished one is the end of that sentence: a scope
+        # terminator (`END-EVALUATE.`) or the last operand of a statement split
+        # over several lines. A name at the left margin is still taken as a
+        # header, since lines such as `EJECT` need no period before it.
+        ends_sentence = sentence_open and code[0].isspace()
+        sentence_open = _sentence_open_after(code, sentence_open)
 
         if in_exec:
             if "END-EXEC" in upper:
@@ -376,7 +397,11 @@ def extract_cobol(path: Path) -> dict:
             continue
 
         paragraph = _PARAGRAPH.match(upper)
-        if paragraph and paragraph.group(1) not in _NOT_PARAGRAPHS:
+        if (
+            paragraph
+            and not ends_sentence
+            and paragraph.group(1) not in _NOT_PARAGRAPHS
+        ):
             name = paragraph.group(1).upper()
             key = (current_program, name.casefold())
             paragraph_id = paragraphs.get(key)
