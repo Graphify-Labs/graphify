@@ -54,7 +54,7 @@ def _local_caller_edges(graph, caller="caller.ts"):
         for edge in graph.get("links", graph.get("edges", []))
         if edge.get("source_file") == caller
         and edge["relation"] in {"imports_from", "imports", "calls"}
-        and source_files.get(edge["target"]) in {"alpha.ts", "beta.ts"}
+        and source_files.get(edge["target"]) in {"alpha.ts", "beta.ts", "gamma.ts"}
     }
 
 
@@ -194,3 +194,128 @@ def test_extract_retries_incomplete_refresh_after_deleting_last_config(
     recovered = _run(monkeypatch, root, out, raw=raw)
     assert _local_caller_edges(recovered) == set()
     assert "tsconfig.json" not in json.loads(manifest.read_text(encoding="utf-8"))
+
+
+_HELM_TEMPLATE = "{{- if .Values.enabled }}\nkind: Deployment\n{{- end }}\n"
+
+
+def _manifest_rows(out):
+    manifest = json.loads((out / "graphify-out" / "manifest.json").read_text(encoding="utf-8"))
+    return {key.replace("\\", "/").rsplit("/", 1)[-1]: row for key, row in manifest.items()}
+
+
+def _stamped(out, name):
+    # A failed source is either left out or kept with its hashes cleared.
+    return bool(_manifest_rows(out).get(name, {}).get("ast_hash"))
+
+
+@pytest.mark.parametrize("raw", [False, True])
+@pytest.mark.parametrize("parsed_before", [False, True])
+def test_extract_saves_refresh_when_a_data_file_never_parses(
+    tmp_path, monkeypatch, capsys, typescript_project, raw, parsed_before
+):
+    # #6256: a YAML file that cannot parse (Go-template syntax, so PyYAML
+    # rejects it on every run) must not block the manifest save after a JS/TS
+    # resolver change, whether it never parsed or parsed in an earlier run.
+    root = typescript_project
+    out = tmp_path / "output"
+    values = root / "chart" / "values.yaml"
+    values.parent.mkdir()
+    values.write_text("replicas: 2\n" if parsed_before else _HELM_TEMPLATE, encoding="utf-8")
+    _point_to(root, "alpha")
+    prior = _run(monkeypatch, root, out, raw=raw)
+    assert ("calls", "alpha.ts") in _local_caller_edges(prior)
+    assert _stamped(out, "values.yaml") is parsed_before
+    old_config = _manifest_rows(out)["tsconfig.base.json"]
+
+    values.write_text(_HELM_TEMPLATE, encoding="utf-8")
+    _point_to(root, "beta")
+    capsys.readouterr()
+    refreshed = _run(monkeypatch, root, out, raw=raw)
+    captured = capsys.readouterr()
+    assert "resolution inputs changed" in captured.out
+    assert "values.yaml" in captured.err
+    assert ("calls", "beta.ts") in _local_caller_edges(refreshed)
+    assert ("calls", "alpha.ts") not in _local_caller_edges(refreshed)
+    # The resolver snapshot moved forward...
+    assert _manifest_rows(out)["tsconfig.base.json"] != old_config
+    # ...while the failed source stays unstamped, so later runs retry it.
+    assert not _stamped(out, "values.yaml")
+
+    again = _run(monkeypatch, root, out, raw=raw)
+    captured = capsys.readouterr()
+    assert "resolution inputs changed" not in captured.out
+    assert "values.yaml" in captured.err
+    assert _local_caller_edges(again) == _local_caller_edges(refreshed)
+
+
+@pytest.mark.parametrize("raw", [False, True])
+def test_extract_still_retries_refresh_when_a_parsed_script_fails(
+    tmp_path, monkeypatch, capsys, typescript_project, raw
+):
+    # The #6256 exemption does not cover a JS/TS source that parsed before and
+    # fails during the refresh: the previous resolver snapshot is kept, even
+    # next to a data file that never parses.
+    root = typescript_project
+    out = tmp_path / "output"
+    (root / "values.yaml").write_text(_HELM_TEMPLATE, encoding="utf-8")
+    _point_to(root, "alpha")
+    _run(monkeypatch, root, out, raw=raw)
+    manifest = out / "graphify-out" / "manifest.json"
+    snapshot = manifest.read_bytes()
+
+    _point_to(root, "beta")
+    original = extract_mod._DISPATCH[".ts"]
+
+    def flaky_extractor(path):
+        if path.name == "beta.ts":
+            return {"nodes": [], "edges": [], "error": "transient failure"}
+        return original(path)
+
+    monkeypatch.setitem(extract_mod._DISPATCH, ".ts", flaky_extractor)
+    _run(monkeypatch, root, out, raw=raw, extra=("--allow-partial",))
+    assert manifest.read_bytes() == snapshot
+
+    monkeypatch.setitem(extract_mod._DISPATCH, ".ts", original)
+    capsys.readouterr()
+    recovered = _run(monkeypatch, root, out, raw=raw)
+    assert "resolution inputs changed" in capsys.readouterr().out
+    assert ("calls", "beta.ts") in _local_caller_edges(recovered)
+
+
+@pytest.mark.parametrize("raw", [False, True])
+def test_extract_still_retries_refresh_when_a_new_script_fails(
+    tmp_path, monkeypatch, capsys, typescript_project, raw
+):
+    # A JS/TS file that fails on its first run has no saved records, but the
+    # refresh resolved its unchanged importers without it. The previous
+    # resolver snapshot must stay, so the retry refreshes them too. The
+    # snapshot and "resolution inputs changed" checks pin that mechanism;
+    # the final edge check only confirms the recovered graph.
+    root = typescript_project
+    out = tmp_path / "output"
+    _point_to(root, "alpha")
+    _run(monkeypatch, root, out, raw=raw)
+    manifest = out / "graphify-out" / "manifest.json"
+    snapshot = manifest.read_bytes()
+
+    (root / "gamma.ts").write_text(
+        'export function read() { return "gamma"; }\n', encoding="utf-8"
+    )
+    _point_to(root, "gamma")
+    original = extract_mod._DISPATCH[".ts"]
+
+    def flaky_extractor(path):
+        if path.name == "gamma.ts":
+            return {"nodes": [], "edges": [], "error": "transient failure"}
+        return original(path)
+
+    monkeypatch.setitem(extract_mod._DISPATCH, ".ts", flaky_extractor)
+    _run(monkeypatch, root, out, raw=raw, extra=("--allow-partial",))
+    assert manifest.read_bytes() == snapshot
+
+    monkeypatch.setitem(extract_mod._DISPATCH, ".ts", original)
+    capsys.readouterr()
+    recovered = _run(monkeypatch, root, out, raw=raw)
+    assert "resolution inputs changed" in capsys.readouterr().out
+    assert ("calls", "gamma.ts") in _local_caller_edges(recovered)

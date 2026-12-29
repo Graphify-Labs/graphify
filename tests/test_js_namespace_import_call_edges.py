@@ -197,3 +197,60 @@ def test_namespace_member_call_to_callable_export_is_unaffected(tmp_path: Path):
         and nodes[e["source"]]["label"] == "go()"
     ]
     assert hits == [("go()", "handler()")]
+
+
+@pytest.mark.parametrize(
+    "barrel_files,consumer_code",
+    [
+        (
+            {"barrel.ts": "export * as ns from './helpers';\n"},
+            "import { ns } from './barrel';\nexport function go(x: string) { return ns.format(x); }\n",
+        ),
+        (
+            {
+                "barrel.ts": "export * as ns from './helpers';\n",
+                "rebarrel.ts": "export { ns } from './barrel';\n",
+            },
+            "import { ns as api } from './rebarrel';\nexport function go(x: string) { return api.format(x); }\n",
+        ),
+    ],
+)
+def test_namespace_reexport_star_as_resolves_member_call(
+    tmp_path: Path, barrel_files: dict[str, str], consumer_code: str,
+):
+    helper = _write(tmp_path / "helpers.ts", "export function format(x: string) { return x.trim(); }\n")
+    barrels = [_write(tmp_path / rel, code) for rel, code in barrel_files.items()]
+    user = _write(tmp_path / "user.ts", consumer_code)
+
+    graph = extract([helper, *barrels, user], root=tmp_path, cache_root=tmp_path / "cache", parallel=False)
+    nodes = {n["id"]: n for n in graph["nodes"]}
+    hits = [
+        (nodes[e["source"]]["label"], nodes[e["target"]]["label"], e["confidence"])
+        for e in graph["edges"]
+        if e["relation"] == "calls"
+        and e["source"] in nodes
+        and e["target"] in nodes
+        and nodes[e["source"]]["label"] == "go()"
+    ]
+    assert hits == [("go()", "format()", "EXTRACTED")]
+
+
+def test_namespace_reexport_star_as_shadowed_receiver_has_no_call_edge(tmp_path: Path):
+    helper = _write(tmp_path / "helpers.ts", "export function format(x: string) { return x.trim(); }\n")
+    barrel = _write(tmp_path / "barrel.ts", "export * as ns from './helpers';\n")
+    user = _write(
+        tmp_path / "user.ts",
+        "import { ns } from './barrel';\n"
+        "export function control(x: string) { return ns.format(x); }\n"
+        "export function go(ns: { format(x: string): string }) { return ns.format('a'); }\n",
+    )
+
+    graph = extract([helper, barrel, user], root=tmp_path, cache_root=tmp_path / "cache", parallel=False)
+    nodes = {n["id"]: n for n in graph["nodes"]}
+    calls = {
+        (nodes[e["source"]]["label"], nodes[e["target"]]["label"])
+        for e in graph["edges"]
+        if e["relation"] == "calls" and e["source"] in nodes and e["target"] in nodes
+    }
+    assert ("control()", "format()") in calls
+    assert ("go()", "format()") not in calls

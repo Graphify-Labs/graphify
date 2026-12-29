@@ -601,7 +601,7 @@ _EDGE_LANG_FAMILY: dict[str, str] = {
     ".java": "jvm", ".kt": "jvm", ".scala": "jvm", ".groovy": "jvm",
     ".c": "c", ".h": "c", ".cc": "c", ".cpp": "c", ".hpp": "c",
     ".cxx": "c", ".hh": "c", ".hxx": "c",
-    ".cu": "c", ".cuh": "c", ".metal": "c", ".m": "c", ".mm": "c",
+    ".cu": "c", ".cuh": "c", ".metal": "c", ".m": "c", ".mm": "c", ".ino": "c",
     ".rb": "rb", ".rake": "rb", ".php": "php", ".cs": "cs", ".swift": "swift", ".lua": "lua",
     # Everything else extract._LANG_FAMILY_BY_EXT knows (#5247): an extension
     # missing here resolves to no family, so the guard silently never fires
@@ -1101,19 +1101,25 @@ def _shortest_unique_suffix(sf: str, all_sfs: "set[str]") -> str:
 def _file_label_reassignments(items: "list[tuple]") -> dict:
     """Given (key, label, source_file) triples, return {key: new_label} for file
     nodes whose basename collides with another's — the shortest unique
-    directory-qualified suffix (#2032). Keys of non-colliding/basename-unique file
-    nodes are omitted (their label stays bare)."""
+    directory-qualified suffix (#2032). A file node whose basename no longer
+    collides gets its bare basename back: a node carried over from an earlier
+    graph can still hold the qualified label from when it did, e.g. after its
+    same-named sibling was deleted. Other keys are omitted."""
     from collections import Counter, defaultdict
     groups: dict[str, list[tuple]] = defaultdict(list)
     for key, label, sf in items:
         if sf and label and _is_file_node_label(str(label), str(sf)):
             basename = str(sf).replace("\\", "/").rsplit("/", 1)[-1]
-            groups[basename].append((key, str(sf)))
+            groups[basename].append((key, str(sf), str(label)))
     out: dict = {}
-    for members in groups.values():
-        distinct = {sf for _, sf in members}
+    for basename, members in groups.items():
+        distinct = {sf for _, sf, _ in members}
         if len(distinct) < 2:
-            continue  # no collision — leave the bare basename label
+            # No collision: the bare basename, also for a stale qualified label.
+            for key, _, label in members:
+                if label != basename:
+                    out[key] = basename
+            continue
 
         # Batch-compute shortest unique suffixes in O(M * D) linear time
         # instead of O(M^2 * D) all-pairs comparisons (#2032).
@@ -1136,7 +1142,7 @@ def _file_label_reassignments(items: "list[tuple]") -> dict:
                     break
             label_by_sf[sf] = resolved if resolved is not None else "/".join(parts)
 
-        for key, sf in members:
+        for key, sf, _ in members:
             out[key] = label_by_sf[sf]
     return out
 
@@ -1808,7 +1814,7 @@ def _doc_twin_remap(nodes: list) -> dict[str, str]:
 
 
 def build_from_json(extraction: dict, *, directed: bool = False, root: str | Path | None = None,
-                    dedup: bool = True) -> nx.Graph:
+                    dedup: bool = True, prune_external_stubs: bool = True) -> nx.Graph:
     """Build a NetworkX graph from an extraction dict.
 
     directed=True produces a DiGraph that preserves edge direction (source→target).
@@ -1818,6 +1824,8 @@ def build_from_json(extraction: dict, *, directed: bool = False, root: str | Pat
     dedup=False preserves distinct non-AST IDs rather than coalescing nodes by
         file and label. AST/semantic and document-file twin reconciliation
         remain enabled.
+    prune_external_stubs=False keeps isolated external import nodes when
+    re-clustering a saved graph without re-extracting its imports.
     """
     _root = str(Path(root).resolve()) if root else None
     # NetworkX <= 3.1 serialised edges as "links"; remap to "edges" for compatibility.
@@ -2540,6 +2548,12 @@ def build_from_json(extraction: dict, *, directed: bool = False, root: str | Pat
                 and existing_rel not in _GENERIC_RELATIONS
             ):
                 continue
+            # Likewise a file that both imports a symbol and calls it from
+            # module-level code: `imports` sorts after `calls`, so the call was
+            # overwritten. The call implies the import; the import does not imply
+            # the call. (`indirect_call` already wins by sorting last.)
+            if attrs.get("relation") == "imports" and existing_rel == "calls":
+                continue
             if existing_rel == attrs.get("relation"):
                 existing_conf = existing_attrs.get("confidence")
                 incoming_conf = attrs.get("confidence")
@@ -2592,7 +2606,7 @@ def build_from_json(extraction: dict, *, directed: bool = False, root: str | Pat
         )
     # A carried-over stub whose edges now resolve elsewhere is referenced by
     # nothing; a cold build never mints it, and the raw write path drops it too.
-    if stub_ids:
+    if prune_external_stubs and stub_ids:
         _he_members: set = set()
         for _he in extraction.get("hyperedges", []) or []:
             if isinstance(_he, dict):
@@ -3789,4 +3803,30 @@ def prune_repo_from_graph(G: nx.Graph, repo_tag: str) -> int:
     """Remove all nodes tagged with repo_tag from G in-place. Returns count removed."""
     to_remove = [n for n, d in G.nodes(data=True) if d.get("repo") == repo_tag]
     G.remove_nodes_from(to_remove)
+    # Revalidate hyperedge members so removed ids don't dangle (#5452).
+    hyperedges = G.graph.get("hyperedges")
+    if hyperedges and to_remove:
+        removed_set = set(to_remove)
+        kept: list = []
+        for he in hyperedges:
+            if not isinstance(he, dict):
+                kept.append(he)
+                continue
+            members = he.get("nodes")
+            if not isinstance(members, list):
+                kept.append(he)
+                continue
+            valid = []
+            for m in members:
+                try:
+                    drop = m in removed_set
+                except TypeError:
+                    drop = False
+                if not drop:
+                    valid.append(m)
+            if valid:
+                if valid != members:
+                    he = dict(he, nodes=valid)
+                kept.append(he)
+        G.graph["hyperedges"] = kept
     return len(to_remove)

@@ -21,7 +21,11 @@ from __future__ import annotations
 import tempfile
 from pathlib import Path
 
+import pytest
+
 from graphify.extract import extract, extract_pascal
+
+pytest.importorskip("tree_sitter_pascal")
 
 FIXTURES = Path(__file__).parent / "fixtures" / "pascal_singleton"
 DATA = FIXTURES / "Data.pas"
