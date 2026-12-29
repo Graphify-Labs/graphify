@@ -99,7 +99,8 @@ def walkthrough(G: nx.Graph, communities: dict, labels: dict, cohesion: dict) ->
         else:
             start = min(group)
             if deps.out_degree(start):
-                target = min(deps[start], key=lambda b: deps[start][b]["rank"])
+                candidates = (b for b in deps[start] if len(group) == 1 or b in group)
+                target = min(candidates, key=lambda b: deps[start][b]["rank"])
                 kind = "Cycle — one possible start" if len(group) > 1 else "Entry candidate"
                 reason = f"{kind}: {evidence(start, target)}."
             else:

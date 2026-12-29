@@ -50,3 +50,16 @@ def test_entry_prefers_a_local_call_over_an_external_import():
     assert "Community 1 — run" in text
     assert "calls `worker`" in text
     assert "1 node\n" in text
+
+
+def test_cycle_start_stays_inside_cycle_even_when_exit_ranks_higher():
+    graph = nx.DiGraph()
+    graph.add_edge("a", "b", relation="calls", confidence="INFERRED")
+    graph.add_edge("b", "a", relation="calls", confidence="EXTRACTED")
+    graph.add_edge("a", "exit", relation="calls", confidence="EXTRACTED")
+
+    text = walkthrough(graph, {0: ["a"], 1: ["b"], 2: ["exit"]}, {}, {})
+
+    start = next(line for line in text.splitlines() if line.startswith("Cycle"))
+    assert "calls `b`" in start and "[INFERRED]" in start
+    assert "calls `exit`" in text.split("## 3.")[1]
