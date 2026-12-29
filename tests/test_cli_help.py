@@ -109,6 +109,27 @@ def test_help_aligns_the_uninstall_and_diagnose_description_columns():
         assert line in r.stdout, f"misaligned help line: {line!r}"
 
 
+def test_check_update_rejects_unknown_option_and_missing_path(tmp_path):
+    missing = tmp_path / "does-not-exist"
+    unknown = subprocess.run(
+        [PYTHON, "-m", "graphify", "check-update", "--bogus"],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+    )
+    assert unknown.returncode == 1
+    assert "unknown check-update option: --bogus" in unknown.stderr
+
+    nonexistent = subprocess.run(
+        [PYTHON, "-m", "graphify", "check-update", str(missing)],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+    )
+    assert nonexistent.returncode == 1
+    assert f"path not found: {missing}" in nonexistent.stderr
+
+
 def test_help_lists_project_query_defaults_and_depth_range():
     result = subprocess.run([PYTHON, "-m", "graphify", "--help"], capture_output=True, text=True)
     assert result.returncode == 0
