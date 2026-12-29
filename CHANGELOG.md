@@ -2,6 +2,20 @@
 
 Full release notes with details on each version: [GitHub Releases](https://github.com/Graphify-Labs/graphify/releases)
 
+## 0.9.138 (2026-12-29)
+
+Call-binding accuracy fixes across five languages, plus a bitemporal history correctness fix. The C#, PHP, Swift, and Ruby changes alter AST-cached extraction output, so the AST cache schema is bumped (72 to 73) and cached extractions for those languages re-run on the first build after upgrading.
+
+### Call graph
+- **csharp** A same-file `new Type()` or `new Ns.Type()` bound to whichever same-named type was declared last in the file, ignoring namespaces, because the lookup used a file-wide bare-name map. It now binds to the type in scope for the caller's namespace (walking outward and failing closed when ambiguous), and qualified `new Ns.Type()` matches the full path. #6373. Thanks @Gaurav-meena95.
+- **php** A bare `foo()` call could bind to a same-named class method, and a later-defined method could shadow a real free function. PHP is now excluded from method binding for bare calls on both the in-file and cross-file paths, so a bare call reaches only a free function while `$obj->foo()` and `Class::foo()` still bind to the method. #6374. Thanks @Gaurav-meena95.
+- **swift** A bare `foo()` call could bind to an unrelated class method that merely lived in the same file. The free-function caller path now excludes class methods, so a bare call resolves to a free function and only real member calls reach methods. #6375. Thanks @Gaurav-meena95.
+- **ruby** A call on a chained or namespaced `Klass.new(...)` receiver (`Refund.new.pay`, `Billing::Charge.new(o).call`) did not bind to the class's instance method, and an instance receiver could wrongly bind to a `def self.m` singleton. The `.new` receiver is now typed as an instance of its class so the method binds and emits a construction edge, and instance receivers no longer reach singleton methods. #6381, #6380. Thanks @Deepanshu-Mehta.
+- **blood** A namespace-qualified type-method call such as `std.a.Cart.new()` pooled every same-named type across the whole corpus, so it was dropped as ambiguous or bound across namespaces by the same-file tie-breaker. It now respects the leading namespace and only considers types declared under it, mirroring the free-function path. #6388. Thanks @Gaurav-meena95.
+
+### History
+- **bitemporal** History comparisons compared ISO timestamp strings lexically, so two instants written with different UTC offsets did not sort chronologically: a later event could be classified as older, and `as_of()` could return the wrong historical graph around an offset boundary. Timestamps are now normalized to UTC instants before every comparison (ingest succession/correction, `as_of`, `timeline`, cite, neighbors, and the SQLite range queries), sub-microsecond precision is preserved, and `export_sqlite` normalizes legacy version rows so the JSON and SQLite views agree. #6407, #6404. Thanks @shuhuNB515.
+
 ## 0.9.137 (2026-12-28)
 
 Upgrades the Blood extractor to a real tree-sitter AST pass behind an optional dependency, and points construction call edges at the constructor in five more languages. Blood extraction output changes when the grammar is installed, and the Python, JavaScript, TypeScript, PHP, and Ruby call graphs change for any code that constructs objects, so cached extractions for the affected files re-run on the first build after upgrading (the AST cache is namespaced by version); there is no schema bump and nothing else re-extracts.
