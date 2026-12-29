@@ -7436,34 +7436,42 @@ def _resolve_python_member_calls(
             # config.get()`), so it names a value, not the imported module or class
             # it shares a name with. Its type is unknown here: no edge (#6163).
             continue
+        # Module arm (#1883): the receiver may be an imported module. Resolve it
+        # against the modules imported into the caller's own file (so `self`/`obj`/
+        # local instances, which are not imported modules, never match), then to
+        # the single callable that module contains. A receiver also matches the
+        # local alias bound on that import edge (#2082), so an aliased import
+        # resolves the same as the bare name.
+        rkey = _key(receiver)
+        caller_file = _file_node(caller)
+        if caller_file is None and rc.get("indirect") and caller in imported_by_filenode and caller not in file_of_node:
+            caller_file = str(caller)  # a module-level dispatch table: the caller IS the file
+        file_aliases = import_alias_by_filenode.get(caller_file, {})
+        plain_imports = plain_imported_by_filenode.get(caller_file or "", set())
+        mods = [t for t in imported_by_filenode.get(caller_file, ())
+                if (t in contains_children or t in reexports_by_filenode)
+                and t not in file_of_node
+                and (_module_stem_key(t) == rkey or file_aliases.get(t) == rkey
+                     or (t in plain_imports and _package_key(t) == rkey))]
         if receiver[:1].isupper():
+            # A capitalized receiver names a module only when the caller's file
+            # binds that name to it: `import mathlib as M`, `from pkg import mod
+            # as M` or `import Config` (#6400). `from Engine import Engine` binds
+            # the class, not the module Engine.py, so it stays a class reference.
+            mods = [t for t in mods
+                    if file_aliases.get(t) == rkey
+                    or (t in plain_imports and _module_stem_key(t) == rkey)]
+        if receiver[:1].isupper() and not mods:
             # Class arm (#1446): a capitalized receiver is a class reference; an
             # instance (`self`, `obj`) never collides with a same-spelled class.
-            class_nids = class_def_nids.get(_key(receiver), [])
+            class_nids = class_def_nids.get(rkey, [])
             if len(class_nids) != 1:  # absent or ambiguous -> bail (god-node guard)
                 continue
             _emit_call(caller, _method_of(class_nids[0], callee), rc)
-        else:
-            # Module arm (#1883): a lowercase receiver may be an imported module.
-            # Resolve it against the modules imported into the caller's own file
-            # (so `self`/`obj`/local instances, which are not imported modules,
-            # never match), then to the single callable that module contains. A
-            # receiver also matches the local alias bound on that import edge
-            # (#2082), so an aliased import resolves the same as the bare name.
-            rkey = _key(receiver)
-            caller_file = _file_node(caller)
-            if caller_file is None and rc.get("indirect") and caller in imported_by_filenode and caller not in file_of_node:
-                caller_file = str(caller)  # a module-level dispatch table: the caller IS the file
-            file_aliases = import_alias_by_filenode.get(caller_file, {})
-            plain_imports = plain_imported_by_filenode.get(caller_file or "", set())
-            mods = [t for t in imported_by_filenode.get(caller_file, ())
-                    if (t in contains_children or t in reexports_by_filenode)
-                    and t not in file_of_node
-                    and (_module_stem_key(t) == rkey or file_aliases.get(t) == rkey
-                         or (t in plain_imports and _package_key(t) == rkey))]
-            if len(mods) != 1:  # not an imported module, or ambiguous -> bail
-                continue
-            _emit_call(caller, _module_member(mods[0], callee), rc)
+            continue
+        if len(mods) != 1:  # not an imported module, or ambiguous -> bail
+            continue
+        _emit_call(caller, _module_member(mods[0], callee), rc)
 
     # A local bound to a uniquely resolved method call may take the method's
     # scalar return annotation. Container/union/unknown return types do not name
