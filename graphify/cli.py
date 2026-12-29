@@ -2566,7 +2566,7 @@ def dispatch_command(cmd: str) -> None:
             print("Usage: graphify hook [install|uninstall|status]", file=sys.stderr)
             sys.exit(1)
     elif cmd == "query":
-        _query_usage = "Usage: graphify query \"<question>\" [--dfs] [--no-doc-demotion] [--context C] [--seed X] [--no-tests] [--exclude REGEX] [--budget N] [--depth N] [--graph path]"
+        _query_usage = 'Usage: graphify query "<question>" [--json] [--dfs] [--no-doc-demotion] [--context C] [--seed X] [--no-tests] [--exclude REGEX] [--budget N] [--depth N] [--graph path]'
         if len(sys.argv) < 3:
             print(_query_usage, file=sys.stderr)
             sys.exit(1)
@@ -2598,9 +2598,12 @@ def dispatch_command(cmd: str) -> None:
         exclusions: list[re.Pattern[str]] = []
         no_tests = False
         args = sys.argv[3:]
+        as_json = "--json" in args
         i = 0
         while i < len(args):
-            if args[i] in ("--no-doc-demotion", "--no-demote-docs"):
+            if args[i] == "--json":
+                i += 1
+            elif args[i] in ("--no-doc-demotion", "--no-demote-docs"):
                 demote_docs_flag = False
                 i += 1
             elif args[i] in ("--demote-docs", "--doc-demotion"):
@@ -2784,7 +2787,29 @@ def dispatch_command(cmd: str) -> None:
             demote_docs=effective_demote_docs,
         )
         _touch_query_stamp(gp)
-        print(_result)
+        if as_json:
+            print(json.dumps({
+                "schema_version": 1,
+                "command": "query",
+                "graph": str(gp),
+                "question": question,
+                "answer": _result,
+                "results": [
+                    {
+                        "id": str(node_id),
+                        "label": node.get("label", node_id),
+                        "file_type": node.get("file_type", ""),
+                        "source_file": node.get("source_file", ""),
+                        "source_location": node.get("source_location", ""),
+                        "description": node.get("description", ""),
+                        "community_name": node.get("community_name") or node.get("community", ""),
+                    }
+                    for node_id, node in G.nodes(data=True)
+                    if f"NODE {sanitize_label(str(node.get('label', node_id)))} " in _result
+                ] if _result.startswith("Graph:") else [],
+            }, ensure_ascii=False))
+        else:
+            print(_result)
         if _is_ambiguity_refusal(_result):
             sys.exit(EXIT_AMBIGUOUS)
         if _result == _QUERY_NO_MATCH or _result.startswith("No unique node match for --seed:"):
@@ -3358,7 +3383,7 @@ def dispatch_command(cmd: str) -> None:
         _touch_query_stamp(gp)
 
     elif cmd == "explain":
-        _explain_usage = 'Usage: graphify explain "<node>" [--all] [--graph path]'
+        _explain_usage = 'Usage: graphify explain "<node>" [--json] [--all] [--graph path]'
         if len(sys.argv) < 3:
             print(_explain_usage, file=sys.stderr)
             sys.exit(1)
@@ -3374,6 +3399,7 @@ def dispatch_command(cmd: str) -> None:
         label = sys.argv[2]
         graph_path = _default_graph_path()
         args = sys.argv[3:]
+        as_json = "--json" in args
         show_all = "--all" in args
         for i, a in enumerate(args):
             if a == "--graph" and i + 1 < len(args):
@@ -3387,6 +3413,12 @@ def dispatch_command(cmd: str) -> None:
             print(refusal)
             sys.exit(EXIT_AMBIGUOUS if _is_ambiguity_refusal(refusal) else EXIT_NOT_FOUND)
         d = G.nodes[nid]
+        if as_json:
+            import io
+
+            json_text_buffer = io.StringIO()
+            saved_stdout = sys.stdout
+            sys.stdout = json_text_buffer
         print(f"Node: {d.get('label', nid)}")
         print(f"  ID:        {nid}")
         print(
@@ -3476,6 +3508,44 @@ def dispatch_command(cmd: str) -> None:
                     print(f"    {arrow} {sfile}: {count} {noun}")
                 if len(grouped) > 20:
                     print(f"    ... and {len(grouped) - 20} more files")
+        if as_json:
+            connections_json = []
+            for direction, nb, edata in connections:
+                from graphify.build import edge_lines
+
+                connections_json.append({
+                    "direction": direction,
+                    "id": str(nb),
+                    "label": G.nodes[nb].get("label", nb),
+                    "relation": edata.get("relation", ""),
+                    "confidence": _confidence_tag(edata),
+                    "source_file": edata.get("source_file") or "",
+                    "source_location": edata.get("source_location") or "",
+                    "lines": edge_lines(edata),
+                })
+            payload = {
+                "schema_version": 1,
+                "command": "explain",
+                "graph": str(gp),
+                "label": label,
+                "node": {
+                    "id": str(nid),
+                    "label": d.get("label", nid),
+                    "source_file": d.get("source_file", ""),
+                    "source_location": d.get("source_location", ""),
+                    "file_type": d.get("file_type", ""),
+                    "community": d.get("community", ""),
+                    "community_name": d.get("community_name", ""),
+                    "degree": G.degree(nid),
+                    "description": d.get("description", ""),
+                    "warning": d.get("warning", ""),
+                },
+                "connections": connections_json,
+            }
+            text_output = json_text_buffer.getvalue()
+            sys.stdout = saved_stdout
+            payload["text"] = text_output
+            print(json.dumps(payload, ensure_ascii=False))
         from graphify import querylog
         querylog.log_query(
             kind="explain",

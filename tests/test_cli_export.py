@@ -1192,6 +1192,36 @@ def test_cluster_only_preserves_built_at_commit_from_non_repo_cwd(tmp_path):
 
 # ── graphify query names its graph (#2789) ───────────────────────────────────
 
+def test_query_json_emits_machine_readable_schema(tmp_path):
+    _make_graph(tmp_path)
+    r = _run(["query", "Transformer", "--json"], tmp_path)
+    assert r.returncode == 0, r.stderr
+    payload = json.loads(r.stdout)
+    assert payload["schema_version"] == 1
+    assert payload["command"] == "query"
+    assert payload["question"] == "Transformer"
+    assert payload["graph"].endswith("graphify-out/graph.json")
+    assert payload["results"]
+    assert {"id", "label", "file_type", "source_file", "source_location", "description", "community_name"} <= payload["results"][0].keys()
+    assert "Traversal:" in payload["answer"]
+
+
+def test_explain_json_emits_node_and_connection_schema(tmp_path):
+    _make_graph(tmp_path)
+    r = _run(["explain", "Transformer", "--json"], tmp_path)
+    assert r.returncode == 0, r.stderr
+    payload = json.loads(r.stdout)
+    assert payload["schema_version"] == 1
+    assert payload["command"] == "explain"
+    assert payload["label"] == "Transformer"
+    assert payload["graph"].endswith("graphify-out/graph.json")
+    assert payload["node"]["label"] == "Transformer"
+    assert {"id", "label", "file_type", "source_file", "source_location", "community_name", "degree"} <= payload["node"].keys()
+    assert isinstance(payload["connections"], list)
+    assert payload["connections"]
+    assert {"direction", "label", "relation", "confidence"} <= payload["connections"][0].keys()
+
+
 def test_query_command_header_names_the_graph(tmp_path):
     """End-to-end: the CLI `query` command must actually wire the resolved graph
     path into the header. The header logic is unit-tested in
