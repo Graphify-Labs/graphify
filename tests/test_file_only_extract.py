@@ -81,7 +81,7 @@ def test_file_hub_filter_and_cache_count_relationship_groups(monkeypatch, tmp_pa
 
     clustering = import_module("graphify.cluster")
     graph = nx.MultiDiGraph(granularity="file")
-    graph.add_edge("a", "b", weight=2)
+    graph.add_edge("a", "b", key=0, weight=2)
     graph.add_edges_from([("b", "c"), ("c", "d"), ("d", "a")])
     selected = []
 
@@ -92,7 +92,7 @@ def test_file_hub_filter_and_cache_count_relationship_groups(monkeypatch, tmp_pa
     monkeypatch.setattr(clustering, "_partition", partition)
     clustering.cluster(graph, exclude_hubs_percentile=50, cache_dir=tmp_path)
     # Same summed weights, but now a and b have three relationships each.
-    graph["a"]["b"][0]["weight"] = 1
+    graph.add_edge("a", "b", key=0, weight=1)
     graph.add_edge("b", "a", weight=1)
     clustering.cluster(graph, exclude_hubs_percentile=50, cache_dir=tmp_path)
     assert selected == [{"a", "b", "c", "d"}, {"c", "d"}]
