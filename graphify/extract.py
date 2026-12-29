@@ -7011,6 +7011,9 @@ def _resolve_python_member_calls(
     # to the module in the importing file. Keyed by (importing file, target module)
     # so two files aliasing the same module differently each match their own.
     import_alias_by_filenode: dict[str, dict[str, str]] = {}
+    # The same aliases as written, for matching a capitalized receiver exactly:
+    # Python names are case-sensitive, so `import m as config` never binds `Config`.
+    import_alias_exact_by_filenode: dict[str, dict[str, str]] = {}
     # Targets of a plain, unaliased, undotted `import pkg` in each file. Only that
     # form binds a package's own name: `import pkg.sub` binds `pkg`, not `sub`,
     # and `from pkg import x` / `from . import x` never bind the package.
@@ -7035,6 +7038,7 @@ def _resolve_python_member_calls(
             alias = e.get("local_alias")
             if alias:
                 import_alias_by_filenode.setdefault(e.get("source"), {})[e.get("target")] = _key(alias)
+                import_alias_exact_by_filenode.setdefault(e.get("source"), {})[e.get("target")] = str(alias)
         if e.get("relation") == "imports" and e.get("_python_plain_import") is True:
             src, target = e.get("source"), e.get("target")
             if not isinstance(src, str) or not isinstance(target, str):
@@ -7458,9 +7462,13 @@ def _resolve_python_member_calls(
             # binds that name to it: `import mathlib as M`, `from pkg import mod
             # as M` or `import Config` (#6400). `from Engine import Engine` binds
             # the class, not the module Engine.py, so it stays a class reference.
+            # The name must match exactly: `import m as config` and `import config`
+            # bind `config`, so `Config.run()` still names a class.
+            exact_aliases = import_alias_exact_by_filenode.get(caller_file or "", {})
             mods = [t for t in mods
-                    if file_aliases.get(t) == rkey
-                    or (t in plain_imports and _module_stem_key(t) == rkey)]
+                    if exact_aliases.get(t) == receiver
+                    or (t in plain_imports
+                        and _source_file_stem(node_by_id.get(t, {}).get("source_file") or "") == receiver)]
         if receiver[:1].isupper() and not mods:
             # Class arm (#1446): a capitalized receiver is a class reference; an
             # instance (`self`, `obj`) never collides with a same-spelled class.

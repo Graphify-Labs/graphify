@@ -2043,6 +2043,29 @@ def test_python_from_import_same_named_class_stays_class_call(tmp_path):
     assert _python_call_targets(result, "use()") == [(".start()", "Engine.py")]
 
 
+@pytest.mark.parametrize("import_line", ["import mathlib as config", "import config"])
+def test_python_lowercase_module_binding_does_not_steal_capitalized_class_call(tmp_path, import_line):
+    """Python names are case-sensitive: `import mathlib as config` and `import
+    config` bind `config`, never `Config`, so `Config.run()` stays the local
+    class's method (#6400 must not match a module binding case-insensitively)."""
+    (tmp_path / "mathlib.py").write_text("def run():\n    return 1\n")
+    (tmp_path / "config.py").write_text("def run():\n    return 2\n")
+    caller = tmp_path / "caller.py"
+    caller.write_text(
+        f"{import_line}\n\n"
+        "class Config:\n"
+        "    @staticmethod\n"
+        "    def run():\n"
+        "        return 3\n\n"
+        "def use():\n"
+        "    return Config.run()\n"
+    )
+    result = extract(
+        [caller, tmp_path / "mathlib.py", tmp_path / "config.py"], cache_root=tmp_path
+    )
+    assert _python_call_targets(result, "use()") == [(".run()", "caller.py")]
+
+
 def test_python_try_except_from_import_alias_module_call_resolves(tmp_path):
     """The issue's own motivating shape (#2082): `from pkg import mod as alias`
     guarded by a `try:`/`except ImportError:` fallback assignment, the pattern
