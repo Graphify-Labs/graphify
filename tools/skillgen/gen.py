@@ -608,6 +608,14 @@ _DEFAULT_WRITER_AGENT = ("general-purpose agent", '`subagent_type="general-purpo
 _WRITER_AGENT = {"pi-subagents": ("the `delegate` agent", "the `delegate` agent")}
 
 
+def _interpreter_blocks(shell: str) -> tuple[str, str]:
+    """Share the verified install and guard blocks across split and inline skills."""
+    resolver = _read_fragment("shell/python-resolver-posix.md").rstrip("\n")
+    install = _read_fragment(f"shell/{shell}.md").rstrip("\n").replace("{{python_resolver}}", resolver)
+    interp_guard = _read_fragment(f"shell/interpreter-guard-{shell}.md").rstrip("\n").replace("{{python_resolver}}", resolver)
+    return install, interp_guard
+
+
 def _render_core(platform: Platform) -> str:
     """Fill the shared core template's per-platform slots for this platform.
 
@@ -620,9 +628,7 @@ def _render_core(platform: Platform) -> str:
     if platform.dispatch is None:
         raise ValueError(f"split platform '{platform.key}' is missing a dispatch variant")
 
-    resolver = _read_fragment("shell/python-resolver-posix.md").rstrip("\n")
-    install = _read_fragment(f"shell/{platform.shell}.md").rstrip("\n").replace("{{python_resolver}}", resolver)
-    interp_guard = _read_fragment(f"shell/interpreter-guard-{platform.shell}.md").rstrip("\n").replace("{{python_resolver}}", resolver)
+    install, interp_guard = _interpreter_blocks(platform.shell)
     dispatch = _read_fragment(f"dispatch/{platform.dispatch}.md").rstrip("\n")
     query_stub = _read_fragment(_QUERY_STUB).rstrip("\n")
     writer_agent, writer_agent_arg = _WRITER_AGENT.get(platform.dispatch, _DEFAULT_WRITER_AGENT)
@@ -693,6 +699,8 @@ def render(platform: Platform) -> list[RenderedArtifact]:
     """
     if platform.bucket == "monolith":
         body = _read_fragment(f"core/{platform.monolith}.md")
+        install, guard = _interpreter_blocks(platform.shell)
+        body = body.replace("@@INSTALL@@", install).replace("@@INTERP_GUARD@@", guard)
         return [RenderedArtifact(platform.skill_dst, body)]
 
     if platform.bucket != "split":
@@ -1281,110 +1289,59 @@ def _is_watch_injection_fix_line(line: str) -> bool:
     )
 
 
-_DURABLE_INTERPRETER_LINES = frozenset((
-    '# Resolve from the installed CLI/tool environment, never execute a workspace sidecar.',
-    '"$(cat graphify-out/.graphify_python)" -c "',
-    '"$(cat graphify-out/.graphify_python)" -m graphify save-result --question "Explain NODE_NAME" --answer "ANSWER" --type explain --nodes NODE_NAME',
-    '"$(cat graphify-out/.graphify_python)" -m graphify save-result --question "ORIGINAL_QUESTION" --answer "ANSWER" --type query --nodes NODE1 NODE2',
-    '"$(cat graphify-out/.graphify_python)" -m graphify save-result --question "Path from NODE_A to NODE_B" --answer "ANSWER" --type path_query --nodes NODE_A NODE_B',
-    '"$(cat graphify-out/.graphify_python)" -m graphify save-result --question "QUESTION" --answer "ANSWER" --type query --nodes NODE1 NODE2',
-    '"$(cat graphify-out/.graphify_python)" -m graphify.serve graphify-out/graph.json',
-    '"$(cat graphify-out/.graphify_python)" -m graphify.watch "$(cat graphify-out/.graphify_root)" --debounce 3',
-    '$(cat graphify-out/.graphify_python) -c "',
-    '$(cat graphify-out/.graphify_python) -m graphify save-result --question "Explain NODE_NAME" --answer "ANSWER" --type explain --nodes NODE_NAME',
-    '$(cat graphify-out/.graphify_python) -m graphify save-result --question "ORIGINAL_QUESTION" --answer "ANSWER" --type query --nodes NODE1 NODE2',
-    '$(cat graphify-out/.graphify_python) -m graphify save-result --question "Path from NODE_A to NODE_B" --answer "ANSWER" --type path_query --nodes NODE_A NODE_B',
-    '$(cat graphify-out/.graphify_python) -m graphify save-result --question "QUESTION" --answer "ANSWER" --type query --nodes NODE1 NODE2',
-    '$(cat graphify-out/.graphify_python) -m graphify.serve graphify-out/graph.json',
-    '$(cat graphify-out/.graphify_python) -m graphify.watch "$(cat graphify-out/.graphify_root)" --debounce 3',
-    '**In every subsequent bash block, replace `python3` with `"$(cat graphify-out/.graphify_python)"` to use the correct interpreter.**',
-    '**In every subsequent bash block, replace `python3` with `$(cat graphify-out/.graphify_python)` to use the correct interpreter.**',
+def _normalize_monolith_interpreters(
+    rendered: list[str], original: list[str],
+) -> list[str]:
+    """Undo only complete, anchored interpreter replacements before the multiset diff.
 
-    '"$PYTHON" -c "import graphify, sys; open(\'graphify-out/.graphify_python\', \'w\', encoding=\'utf-8\').write(sys.executable)" || exit 1',
-    '"$PYTHON" -c "import sys; open(\'graphify-out/.graphify_python\', \'w\').write(sys.executable)"',
-    '"$PYTHON" -c "import sys; open(\'graphify-out/.graphify_python\', \'w\', encoding=\'utf-8\').write(sys.executable)"',
-    '"$PYTHON" -m pip install graphifyy -q 2>/dev/null \\',
-    '"$_GRAPHIFY_INSTALL_PY" -m pip install graphifyy -q || { echo \'Graphify installation failed.\' >&2; exit 1; }',
-    '# 1. uv tool installs — most reliable on modern Mac/Linux',
-    '# 2. Read shebang from graphify binary (pipx and direct pip installs)',
-    '# 3. Fall back to python3',
-    '# Detect the correct Python interpreter (handles uv tool, pipx, venv, system installs)',
-    '# Force UTF-8 I/O on Windows (prevents garbled CJK/non-ASCII output)',
-    '# Never read a PE executable as a shebang or evaluate launcher contents.',
-    '# Only text launchers with a literal, single-path shebang are candidates.',
-    '# Resolve a persistent interpreter and verify graphify before saving it.',
-    '# Save only the interpreter that passed the persistent-path and import checks.',
-    '# Validate an existing sidecar too: old releases may have saved an ephemeral path.',
-    '# Write interpreter path for all subsequent steps (persists across invocations)',
-    '# uv tool dir identifies the persistent tool environment, including Windows.',
-    "''|*[!a-zA-Z0-9/_.@-]*) ;;",
-    '*)',
-    '*) "$_SHEBANG" -c "import graphify" 2>/dev/null && PYTHON="$_SHEBANG" ;;',
-    '*) graphify_accept_python "$_GRAPHIFY_SHEBANG" && return 0 ;;',
-    '*.exe|*.EXE) ;;',
-    '*[!a-zA-Z0-9/_.@-]*) ;;',
-    ';;',
-    'GRAPHIFY_BIN=$(which graphify 2>/dev/null)',
-    'IFS= read -r _GRAPHIFY_FIRST < "$_GRAPHIFY_BIN"',
-    'PYTHON=""',
-    'PYTHON="$_GRAPHIFY_RESOLVED"',
-    'PYTHON="python3"',
-    'PYTHON=$(head -1 "$GRAPHIFY_BIN" | tr -d \'#!\')',
-    '[ -n "$1" ] || return 1',
-    '[ -n "$_GRAPHIFY_INSTALL_PY" ] || { echo \'Install Python or uv first.\' >&2; exit 1; }',
-    '[ -n "$_GRAPHIFY_RESOLVED" ] || return 1',
-    '_GRAPHIFY_BIN=$(command -v graphify 2>/dev/null)',
-    '_GRAPHIFY_CANDIDATE=$(command -v "$_GRAPHIFY_COMMAND" 2>/dev/null)',
-    '_GRAPHIFY_INSTALL_PY=$(command -v python3 2>/dev/null || command -v python 2>/dev/null)',
-    '_GRAPHIFY_RESOLVED=$("$1" -c "import graphify, sys; from pathlib import Path; assert not any(part.startswith(\'archive-v\') for p in (Path(sys.executable), Path(sys.executable).resolve()) for part in p.parts), \'ephemeral uv interpreter\'; print(sys.executable)" 2>/dev/null) || return 1',
-    '_GRAPHIFY_SAVED=$(cat graphify-out/.graphify_python 2>/dev/null)',
-    '_GRAPHIFY_SHEBANG=${_GRAPHIFY_FIRST#\\#!}',
-    '_GRAPHIFY_TOOLS=$(pipx environment --value PIPX_LOCAL_VENVS 2>/dev/null)',
-    '_GRAPHIFY_TOOLS=$(uv tool dir 2>/dev/null)',
-    '_SHEBANG=$(head -1 "$GRAPHIFY_BIN" | tr -d \'#!\')',
-    '_UV_PY=$(uv tool run --from graphifyy python -c "import sys; print(sys.executable)" 2>/dev/null)',
-    '```',
-    '```bash',
-    'case "$PYTHON" in *[!a-zA-Z0-9/_.@-]*) PYTHON="python3" ;; esac',
-    'case "$_GRAPHIFY_BIN" in',
-    'case "$_GRAPHIFY_SHEBANG" in',
-    'case "$_SHEBANG" in',
-    'done',
-    'else',
-    'esac',
-    'export PYTHONUTF8=1',
-    'fi',
-    'for _GRAPHIFY_CANDIDATE in "$_GRAPHIFY_TOOLS/graphifyy/bin/python" "$_GRAPHIFY_TOOLS/graphifyy/Scripts/python.exe"; do',
-    'for _GRAPHIFY_COMMAND in python3 python; do',
-    'graphify_accept_python "$_GRAPHIFY_CANDIDATE" && return 0',
-    'graphify_accept_python() {',
-    "graphify_find_python || { echo 'No persistent Python interpreter can import graphify. Re-run Step 1.' >&2; exit 1; }",
-    "graphify_find_python || { echo 'No persistent Python interpreter can import graphify.' >&2; exit 1; }",
-    'graphify_find_python() {',
-    'if ! "$PYTHON" -c "import graphify" 2>/dev/null; then',
-    'if ! graphify_accept_python "$_GRAPHIFY_SAVED"; then',
-    'if ! graphify_find_python; then',
-    'if [ ! -f graphify-out/.graphify_python ]; then',
-    'if [ -f "$_GRAPHIFY_BIN" ] && [ "$(head -c 2 "$_GRAPHIFY_BIN" 2>/dev/null)" = \'#!\' ]; then',
-    'if [ -n "$GRAPHIFY_BIN" ]; then',
-    'if [ -n "$_GRAPHIFY_TOOLS" ]; then',
-    'if [ -n "$_UV_PY" ]; then PYTHON="$_UV_PY"; fi',
-    'if [ -z "$PYTHON" ] && [ -n "$GRAPHIFY_BIN" ]; then',
-    'if [ -z "$PYTHON" ] && command -v uv >/dev/null 2>&1; then',
-    'if [ -z "$PYTHON" ]; then PYTHON="python3"; fi',
-    'if command -v pipx >/dev/null 2>&1; then',
-    'if command -v uv >/dev/null 2>&1; then',
-    'mkdir -p graphify-out',
-    'return 1',
-    'uv tool install --upgrade graphifyy -q 2>&1 | tail -3',
-    "uv tool install --upgrade graphifyy -q || { echo 'Graphify installation failed.' >&2; exit 1; }",
-    '|| "$PYTHON" -m pip install graphifyy -q --break-system-packages 2>&1 | tail -3',
-    '}',
-))
+    A single 'fi', fence, or even a complete resolver elsewhere must still
+    count as drift. Aider had no subcommand guard in the pinned baseline.
+    """
+    install, guard = _interpreter_blocks("posix")
+    step = "### Step 1 - Ensure graphify is installed"
+    detect = "### Step 2 - Detect files"
+    heading = "## Interpreter guard for subcommands"
+    update = "## For --update (incremental re-extraction)"
+    guard_intro = "Run this block before each subcommand, even if the interpreter file already exists."
+    expected_guard = [heading, "", guard_intro, "", *guard.splitlines(), "", "---", ""]
+    for start, end, expected in (
+        (step, detect, [step, "", *install.splitlines(), ""]),
+        (heading, update, expected_guard),
+    ):
+        if rendered.count(start) != 1 or rendered.count(end) != 1:
+            raise ValueError(f"missing or duplicate section: {start} / {end}")
+        first, last = rendered.index(start), rendered.index(end)
+        if rendered[first:last] != expected:
+            raise ValueError(f"unexpected interpreter block at {start}")
+        old = original[original.index(start):original.index(end)] if start in original else []
+        rendered[first:last] = old
 
-def _is_durable_interpreter_line(line: str) -> bool:
-    """Exact old/new resolver lines sanctioned for #3943; no arbitrary shell drift."""
-    return line.strip() in _DURABLE_INTERPRETER_LINES
+    # Compare commands with their pinned counterparts, preserving counts.
+    quoted = '"$(cat graphify-out/.graphify_python)"'
+    save_args = {
+        "query": ('QUESTION', 'NODE1 NODE2'),
+        "path_query": ('Path from NODE_A to NODE_B', 'NODE_A NODE_B'),
+        "explain": ('Explain NODE_NAME', 'NODE_NAME'),
+    }
+    replacements = {
+        'The next `--update` will extract this Q&A as a node in the graph.':
+            'Replace `QUESTION` with the question, `ANSWER` with your full answer text, `SOURCE_NODES` with the list of node labels you cited. This closes the feedback loop: the next `--update` will extract this Q&A as a node in the graph.',
+    }
+    for kind, (question, nodes) in save_args.items():
+        replacements[
+            '# Pass GRAPHIFY_QUESTION and GRAPHIFY_ANSWER via the process environment and cited nodes as positional arguments. Never paste their values into the script.' + "\n"
+            '"$(cat graphify-out/.graphify_python)" -m graphify save-result --question="${GRAPHIFY_QUESTION:?}" --answer="${GRAPHIFY_ANSWER:?}" --type ' + kind + ' --nodes "$@"'
+        ] = (f'{quoted[1:-1]} -m graphify save-result --question "{question}" '
+             f'--answer "ANSWER" --type {kind} --nodes {nodes}')
+    text = "\n".join(rendered)
+    for new, old in replacements.items():
+        text = text.replace(new, old)
+    return [
+        line.replace(quoted, quoted[1:-1], 1)
+        if line.lstrip().startswith((quoted + " -c ", quoted + " -m ")) else line
+        for line in text.splitlines()
+    ]
+
 
 def _is_graph_diff_direction_fix_line(line: str) -> bool:
     """Whether a line is part of the --update graph-diff direction fix (#4067).
@@ -1670,8 +1627,6 @@ _SANCTIONED_MONOLITH_DIFFS = (
     _is_community_label_export_fix_line,
     _is_step1_root_marker_fix_line,
     _is_watch_injection_fix_line,
-    _is_durable_interpreter_line,
-
     _is_graph_diff_direction_fix_line,
     _is_persisted_scan_options_fix_line,
     _is_input_path_sidecar_fix_line,
@@ -1720,6 +1675,11 @@ def monolith_roundtrip(platform: Platform) -> list[str]:
         l for l in _normalise(_git_show(platform.roundtrip_ref)).splitlines()
         if not _is_trigger_line(l)
     ]
+
+    try:
+        rendered_lines = _normalize_monolith_interpreters(rendered_lines, original_lines)
+    except ValueError as exc:
+        return [f"[{platform.key}] unsanctioned monolith change: {exc}"]
 
     added = Counter(rendered_lines) - Counter(original_lines)
     removed = Counter(original_lines) - Counter(rendered_lines)

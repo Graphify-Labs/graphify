@@ -124,7 +124,7 @@ if ! graphify_find_python; then
     else
         _GRAPHIFY_INSTALL_PY=$(command -v python3 2>/dev/null || command -v python 2>/dev/null)
         [ -n "$_GRAPHIFY_INSTALL_PY" ] || { echo 'Install Python or uv first.' >&2; exit 1; }
-        "$_GRAPHIFY_INSTALL_PY" -m pip install graphifyy -q || { echo 'Graphify installation failed.' >&2; exit 1; }
+        "$_GRAPHIFY_INSTALL_PY" -m pip install graphifyy -q || { echo 'Graphify installation failed. For externally managed Python, use uv, pipx or a virtual environment.' >&2; exit 1; }
     fi
     graphify_find_python || { echo 'No persistent Python interpreter can import graphify.' >&2; exit 1; }
 fi
@@ -780,7 +780,7 @@ The graph is the map. Your job after the pipeline is to be the guide.
 
 ## Interpreter guard for subcommands
 
-Before running any subcommand below (`--update`, `--cluster-only`, `query`, `path`, `explain`, `add`), check that `.graphify_python` exists. If it's missing (e.g. user deleted `graphify-out/`), re-resolve the interpreter first:
+Run this block before each subcommand, even if the interpreter file already exists.
 
 ```bash
 # Resolve a persistent interpreter and verify graphify before saving it.

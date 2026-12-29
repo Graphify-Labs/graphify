@@ -6,7 +6,7 @@ if ! graphify_find_python; then
     else
         _GRAPHIFY_INSTALL_PY=$(command -v python3 2>/dev/null || command -v python 2>/dev/null)
         [ -n "$_GRAPHIFY_INSTALL_PY" ] || { echo 'Install Python or uv first.' >&2; exit 1; }
-        "$_GRAPHIFY_INSTALL_PY" -m pip install graphifyy -q || { echo 'Graphify installation failed.' >&2; exit 1; }
+        "$_GRAPHIFY_INSTALL_PY" -m pip install graphifyy -q || { echo 'Graphify installation failed. For externally managed Python, use uv, pipx or a virtual environment.' >&2; exit 1; }
     fi
     graphify_find_python || { echo 'No persistent Python interpreter can import graphify.' >&2; exit 1; }
 fi

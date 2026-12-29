@@ -128,7 +128,7 @@ if ! graphify_find_python; then
     else
         _GRAPHIFY_INSTALL_PY=$(command -v python3 2>/dev/null || command -v python 2>/dev/null)
         [ -n "$_GRAPHIFY_INSTALL_PY" ] || { echo 'Install Python or uv first.' >&2; exit 1; }
-        "$_GRAPHIFY_INSTALL_PY" -m pip install graphifyy -q || { echo 'Graphify installation failed.' >&2; exit 1; }
+        "$_GRAPHIFY_INSTALL_PY" -m pip install graphifyy -q || { echo 'Graphify installation failed. For externally managed Python, use uv, pipx or a virtual environment.' >&2; exit 1; }
     fi
     graphify_find_python || { echo 'No persistent Python interpreter can import graphify.' >&2; exit 1; }
 fi
@@ -943,7 +943,7 @@ The graph is the map. Your job after the pipeline is to be the guide.
 
 ## Interpreter guard for subcommands
 
-Before running any subcommand below (`--update`, `--cluster-only`, `query`, `path`, `explain`, `add`), check that `.graphify_python` exists. If it's missing (e.g. user deleted `graphify-out/`), re-resolve the interpreter first:
+Run this block before each subcommand, even if the interpreter file already exists.
 
 ```bash
 # Resolve a persistent interpreter and verify graphify before saving it.
@@ -994,13 +994,10 @@ graphify_find_python() {
     done
     return 1
 }
-# Validate an existing sidecar too: old releases may have saved an ephemeral path.
-_GRAPHIFY_SAVED=$(cat graphify-out/.graphify_python 2>/dev/null)
-if ! graphify_accept_python "$_GRAPHIFY_SAVED"; then
-    graphify_find_python || { echo 'No persistent Python interpreter can import graphify. Re-run Step 1.' >&2; exit 1; }
-    mkdir -p graphify-out
-    "$PYTHON" -c "import graphify, sys; open('graphify-out/.graphify_python', 'w', encoding='utf-8').write(sys.executable)" || exit 1
-fi
+# Resolve from the installed CLI/tool environment, never execute a workspace sidecar.
+graphify_find_python || { echo 'No persistent Python interpreter can import graphify. Re-run Step 1.' >&2; exit 1; }
+mkdir -p graphify-out
+"$PYTHON" -c "import graphify, sys; open('graphify-out/.graphify_python', 'w', encoding='utf-8').write(sys.executable)" || exit 1
 ```
 
 ---
@@ -1325,7 +1322,8 @@ Replace `QUESTION` with the user's actual question, `MODE` with `bfs` or `dfs`, 
 After writing the answer, save it back into the graph so it improves future queries:
 
 ```bash
-"$(cat graphify-out/.graphify_python)" -m graphify save-result --question "QUESTION" --answer "ANSWER" --type query --nodes NODE1 NODE2
+# Pass GRAPHIFY_QUESTION and GRAPHIFY_ANSWER via the process environment and cited nodes as positional arguments. Never paste their values into the script.
+"$(cat graphify-out/.graphify_python)" -m graphify save-result --question="${GRAPHIFY_QUESTION:?}" --answer="${GRAPHIFY_ANSWER:?}" --type query --nodes "$@"
 ```
 
 ---
@@ -1397,7 +1395,8 @@ Replace `NODE_A` and `NODE_B` with the actual concept names. Then explain the pa
 After writing the explanation, save it back:
 
 ```bash
-"$(cat graphify-out/.graphify_python)" -m graphify save-result --question "Path from NODE_A to NODE_B" --answer "ANSWER" --type path_query --nodes NODE_A NODE_B
+# Pass GRAPHIFY_QUESTION and GRAPHIFY_ANSWER via the process environment and cited nodes as positional arguments. Never paste their values into the script.
+"$(cat graphify-out/.graphify_python)" -m graphify save-result --question="${GRAPHIFY_QUESTION:?}" --answer="${GRAPHIFY_ANSWER:?}" --type path_query --nodes "$@"
 ```
 
 ---
@@ -1462,7 +1461,8 @@ Replace `NODE_NAME` with the concept. Then write a 3-5 sentence explanation usin
 After writing the explanation, save it back:
 
 ```bash
-"$(cat graphify-out/.graphify_python)" -m graphify save-result --question "Explain NODE_NAME" --answer "ANSWER" --type explain --nodes NODE_NAME
+# Pass GRAPHIFY_QUESTION and GRAPHIFY_ANSWER via the process environment and cited nodes as positional arguments. Never paste their values into the script.
+"$(cat graphify-out/.graphify_python)" -m graphify save-result --question="${GRAPHIFY_QUESTION:?}" --answer="${GRAPHIFY_ANSWER:?}" --type explain --nodes "$@"
 ```
 
 ---

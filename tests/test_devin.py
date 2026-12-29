@@ -1,5 +1,6 @@
 """Tests for graphify devin install / uninstall commands."""
 from pathlib import Path
+import re
 import sys
 from unittest.mock import patch
 import pytest
@@ -236,6 +237,21 @@ def test_devin_skill_file_exists_in_package():
     assert skill.exists(), "skill-devin.md missing from package"
 
 
+def _check_interpreter_calls(skill):
+    calls = []
+    for line in skill.splitlines():
+        if not re.search(r"\s-c\s", line) or "head -c 2 " in line:
+            continue
+        command, code = re.split(r"\s+-c\s+", line.strip(), maxsplit=1)
+        # The resolver probes a candidate and writes the verified path first.
+        if command in ('_GRAPHIFY_RESOLVED=$("$1"', '"$PYTHON"'):
+            continue
+        assert command == '"$(cat graphify-out/.graphify_python)"', line
+        assert code.startswith('"'), line
+        calls.append(line)
+    assert calls, "no saved interpreter calls found"
+
+
 def test_devin_skill_file_uses_python_c_syntax():
     """Devin skill must use inline python -c syntax (cross-platform, no bash heredocs).
 
@@ -244,11 +260,15 @@ def test_devin_skill_file_uses_python_c_syntax():
     interpreter paths containing spaces remain one executable argument.
     """
     import graphify
-    skill = (Path(graphify.__file__).parent / "skill-devin.md").read_text()
-    assert '"$(cat graphify-out/.graphify_python)" -c "' in skill, (
-        "skill-devin.md must quote the saved interpreter path"
-    )
+    skill = (Path(graphify.__file__).parent / "skill-devin.md").read_text(encoding="utf-8")
+    _check_interpreter_calls(skill)
     assert "#!/bin/bash" not in skill
+
+
+def test_one_quoted_call_cannot_mask_an_unquoted_call():
+    quoted = '"$(cat graphify-out/.graphify_python)" -c "'
+    with pytest.raises(AssertionError, match="graphify_python"):
+        _check_interpreter_calls(quoted + '\n    $(cat graphify-out/.graphify_python) -c "')
 
 
 def test_devin_skill_file_frontmatter_has_triggers():

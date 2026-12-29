@@ -73,81 +73,7 @@ Follow these steps in order unless the fast path above applies.
 
 ### Step 1 - Ensure graphify is installed
 
-```bash
-# Resolve a persistent interpreter and verify graphify before saving it.
-graphify_accept_python() {
-    [ -n "$1" ] || return 1
-    _GRAPHIFY_RESOLVED=$("$1" -c "import graphify, sys; from pathlib import Path; assert not any(part.startswith('archive-v') for p in (Path(sys.executable), Path(sys.executable).resolve()) for part in p.parts), 'ephemeral uv interpreter'; print(sys.executable)" 2>/dev/null) || return 1
-    [ -n "$_GRAPHIFY_RESOLVED" ] || return 1
-    PYTHON="$_GRAPHIFY_RESOLVED"
-}
-graphify_find_python() {
-    PYTHON=""
-    # uv tool dir identifies the persistent tool environment, including Windows.
-    if command -v uv >/dev/null 2>&1; then
-        _GRAPHIFY_TOOLS=$(uv tool dir 2>/dev/null)
-        if [ -n "$_GRAPHIFY_TOOLS" ]; then
-            for _GRAPHIFY_CANDIDATE in "$_GRAPHIFY_TOOLS/graphifyy/bin/python" "$_GRAPHIFY_TOOLS/graphifyy/Scripts/python.exe"; do
-                graphify_accept_python "$_GRAPHIFY_CANDIDATE" && return 0
-            done
-        fi
-    fi
-    if command -v pipx >/dev/null 2>&1; then
-        _GRAPHIFY_TOOLS=$(pipx environment --value PIPX_LOCAL_VENVS 2>/dev/null)
-        if [ -n "$_GRAPHIFY_TOOLS" ]; then
-            for _GRAPHIFY_CANDIDATE in "$_GRAPHIFY_TOOLS/graphifyy/bin/python" "$_GRAPHIFY_TOOLS/graphifyy/Scripts/python.exe"; do
-                graphify_accept_python "$_GRAPHIFY_CANDIDATE" && return 0
-            done
-        fi
-    fi
-    # Only text launchers with a literal, single-path shebang are candidates.
-    # Never read a PE executable as a shebang or evaluate launcher contents.
-    _GRAPHIFY_BIN=$(command -v graphify 2>/dev/null)
-    case "$_GRAPHIFY_BIN" in
-        *.exe|*.EXE) ;;
-        *)
-            if [ -f "$_GRAPHIFY_BIN" ] && [ "$(head -c 2 "$_GRAPHIFY_BIN" 2>/dev/null)" = '#!' ]; then
-                IFS= read -r _GRAPHIFY_FIRST < "$_GRAPHIFY_BIN"
-                _GRAPHIFY_SHEBANG=${_GRAPHIFY_FIRST#\#!}
-                case "$_GRAPHIFY_SHEBANG" in
-                    ''|*[!a-zA-Z0-9/_.@-]*) ;;
-                    *) graphify_accept_python "$_GRAPHIFY_SHEBANG" && return 0 ;;
-                esac
-            fi
-            ;;
-    esac
-    for _GRAPHIFY_COMMAND in python3 python; do
-        _GRAPHIFY_CANDIDATE=$(command -v "$_GRAPHIFY_COMMAND" 2>/dev/null)
-        graphify_accept_python "$_GRAPHIFY_CANDIDATE" && return 0
-    done
-    return 1
-}
-if ! graphify_find_python; then
-    if command -v uv >/dev/null 2>&1; then
-        uv tool install --upgrade graphifyy -q || { echo 'Graphify installation failed.' >&2; exit 1; }
-    else
-        _GRAPHIFY_INSTALL_PY=$(command -v python3 2>/dev/null || command -v python 2>/dev/null)
-        [ -n "$_GRAPHIFY_INSTALL_PY" ] || { echo 'Install Python or uv first.' >&2; exit 1; }
-        "$_GRAPHIFY_INSTALL_PY" -m pip install graphifyy -q || { echo 'Graphify installation failed.' >&2; exit 1; }
-    fi
-    graphify_find_python || { echo 'No persistent Python interpreter can import graphify.' >&2; exit 1; }
-fi
-# Save only the interpreter that passed the persistent-path and import checks.
-mkdir -p graphify-out
-"$PYTHON" -c "import graphify, sys; open('graphify-out/.graphify_python', 'w', encoding='utf-8').write(sys.executable)" || exit 1
-# Save scan root so `graphify update` (no args) knows where to look next time.
-# The scan path is passed through a quoted heredoc, never substituted into the
-# command line itself: a bare `cd <path>` (or an unquoted heredoc, which
-# still expands $()/backticks in its body) would let a malicious path execute
-# as shell code the moment this line runs.
-"$PYTHON" -c "import os, sys; out_path = os.path.abspath('graphify-out/.graphify_root'); os.chdir(sys.stdin.readline().rstrip('\n')); open(out_path, 'w', encoding='utf-8').write(os.getcwd())" <<'GRAPHIFY_ROOT_EOF'
-INPUT_PATH
-GRAPHIFY_ROOT_EOF
-```
-
-If the import succeeds, print nothing and move straight to Step 2.
-
-**In every subsequent bash block, replace `python3` with `"$(cat graphify-out/.graphify_python)"` to use the correct interpreter.**
+@@INSTALL@@
 
 ### Step 2 - Detect files
 
@@ -943,65 +869,9 @@ The graph is the map. Your job after the pipeline is to be the guide.
 
 ## Interpreter guard for subcommands
 
-Before running any subcommand below (`--update`, `--cluster-only`, `query`, `path`, `explain`, `add`), check that `.graphify_python` exists. If it's missing (e.g. user deleted `graphify-out/`), re-resolve the interpreter first:
+Run this block before each subcommand, even if the interpreter file already exists.
 
-```bash
-# Resolve a persistent interpreter and verify graphify before saving it.
-graphify_accept_python() {
-    [ -n "$1" ] || return 1
-    _GRAPHIFY_RESOLVED=$("$1" -c "import graphify, sys; from pathlib import Path; assert not any(part.startswith('archive-v') for p in (Path(sys.executable), Path(sys.executable).resolve()) for part in p.parts), 'ephemeral uv interpreter'; print(sys.executable)" 2>/dev/null) || return 1
-    [ -n "$_GRAPHIFY_RESOLVED" ] || return 1
-    PYTHON="$_GRAPHIFY_RESOLVED"
-}
-graphify_find_python() {
-    PYTHON=""
-    # uv tool dir identifies the persistent tool environment, including Windows.
-    if command -v uv >/dev/null 2>&1; then
-        _GRAPHIFY_TOOLS=$(uv tool dir 2>/dev/null)
-        if [ -n "$_GRAPHIFY_TOOLS" ]; then
-            for _GRAPHIFY_CANDIDATE in "$_GRAPHIFY_TOOLS/graphifyy/bin/python" "$_GRAPHIFY_TOOLS/graphifyy/Scripts/python.exe"; do
-                graphify_accept_python "$_GRAPHIFY_CANDIDATE" && return 0
-            done
-        fi
-    fi
-    if command -v pipx >/dev/null 2>&1; then
-        _GRAPHIFY_TOOLS=$(pipx environment --value PIPX_LOCAL_VENVS 2>/dev/null)
-        if [ -n "$_GRAPHIFY_TOOLS" ]; then
-            for _GRAPHIFY_CANDIDATE in "$_GRAPHIFY_TOOLS/graphifyy/bin/python" "$_GRAPHIFY_TOOLS/graphifyy/Scripts/python.exe"; do
-                graphify_accept_python "$_GRAPHIFY_CANDIDATE" && return 0
-            done
-        fi
-    fi
-    # Only text launchers with a literal, single-path shebang are candidates.
-    # Never read a PE executable as a shebang or evaluate launcher contents.
-    _GRAPHIFY_BIN=$(command -v graphify 2>/dev/null)
-    case "$_GRAPHIFY_BIN" in
-        *.exe|*.EXE) ;;
-        *)
-            if [ -f "$_GRAPHIFY_BIN" ] && [ "$(head -c 2 "$_GRAPHIFY_BIN" 2>/dev/null)" = '#!' ]; then
-                IFS= read -r _GRAPHIFY_FIRST < "$_GRAPHIFY_BIN"
-                _GRAPHIFY_SHEBANG=${_GRAPHIFY_FIRST#\#!}
-                case "$_GRAPHIFY_SHEBANG" in
-                    ''|*[!a-zA-Z0-9/_.@-]*) ;;
-                    *) graphify_accept_python "$_GRAPHIFY_SHEBANG" && return 0 ;;
-                esac
-            fi
-            ;;
-    esac
-    for _GRAPHIFY_COMMAND in python3 python; do
-        _GRAPHIFY_CANDIDATE=$(command -v "$_GRAPHIFY_COMMAND" 2>/dev/null)
-        graphify_accept_python "$_GRAPHIFY_CANDIDATE" && return 0
-    done
-    return 1
-}
-# Validate an existing sidecar too: old releases may have saved an ephemeral path.
-_GRAPHIFY_SAVED=$(cat graphify-out/.graphify_python 2>/dev/null)
-if ! graphify_accept_python "$_GRAPHIFY_SAVED"; then
-    graphify_find_python || { echo 'No persistent Python interpreter can import graphify. Re-run Step 1.' >&2; exit 1; }
-    mkdir -p graphify-out
-    "$PYTHON" -c "import graphify, sys; open('graphify-out/.graphify_python', 'w', encoding='utf-8').write(sys.executable)" || exit 1
-fi
-```
+@@INTERP_GUARD@@
 
 ---
 
@@ -1325,7 +1195,8 @@ Replace `QUESTION` with the user's actual question, `MODE` with `bfs` or `dfs`, 
 After writing the answer, save it back into the graph so it improves future queries:
 
 ```bash
-"$(cat graphify-out/.graphify_python)" -m graphify save-result --question "QUESTION" --answer "ANSWER" --type query --nodes NODE1 NODE2
+# Pass GRAPHIFY_QUESTION and GRAPHIFY_ANSWER via the process environment and cited nodes as positional arguments. Never paste their values into the script.
+"$(cat graphify-out/.graphify_python)" -m graphify save-result --question="${GRAPHIFY_QUESTION:?}" --answer="${GRAPHIFY_ANSWER:?}" --type query --nodes "$@"
 ```
 
 ---
@@ -1397,7 +1268,8 @@ Replace `NODE_A` and `NODE_B` with the actual concept names. Then explain the pa
 After writing the explanation, save it back:
 
 ```bash
-"$(cat graphify-out/.graphify_python)" -m graphify save-result --question "Path from NODE_A to NODE_B" --answer "ANSWER" --type path_query --nodes NODE_A NODE_B
+# Pass GRAPHIFY_QUESTION and GRAPHIFY_ANSWER via the process environment and cited nodes as positional arguments. Never paste their values into the script.
+"$(cat graphify-out/.graphify_python)" -m graphify save-result --question="${GRAPHIFY_QUESTION:?}" --answer="${GRAPHIFY_ANSWER:?}" --type path_query --nodes "$@"
 ```
 
 ---
@@ -1462,7 +1334,8 @@ Replace `NODE_NAME` with the concept. Then write a 3-5 sentence explanation usin
 After writing the explanation, save it back:
 
 ```bash
-"$(cat graphify-out/.graphify_python)" -m graphify save-result --question "Explain NODE_NAME" --answer "ANSWER" --type explain --nodes NODE_NAME
+# Pass GRAPHIFY_QUESTION and GRAPHIFY_ANSWER via the process environment and cited nodes as positional arguments. Never paste their values into the script.
+"$(cat graphify-out/.graphify_python)" -m graphify save-result --question="${GRAPHIFY_QUESTION:?}" --answer="${GRAPHIFY_ANSWER:?}" --type explain --nodes "$@"
 ```
 
 ---
