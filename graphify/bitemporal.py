@@ -194,7 +194,7 @@ def _timestamp_storage(value: "str | None") -> "str | None":
         return value
     # datetime stores only microseconds. Keep any additional fractional digits
     # from the input so two valid sub-microsecond instants remain distinguishable.
-    fraction = re.search(r"[Tt ]\d\d:\d\d:\d\d\.(\d+)", value)
+    fraction = re.search(r"[Tt ]\d\d:\d\d:\d\d[.,](\d+)", value)
     if fraction:
         extra = fraction.group(1)[6:].rstrip("0")
         if extra:
