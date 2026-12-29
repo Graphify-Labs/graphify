@@ -2066,6 +2066,32 @@ def test_python_lowercase_module_binding_does_not_steal_capitalized_class_call(t
     assert _python_call_targets(result, "use()") == [(".run()", "caller.py")]
 
 
+@pytest.mark.parametrize("receiver", ["M", "N"])
+def test_python_module_imported_under_two_capitalized_aliases_resolves_both(tmp_path, receiver):
+    """`import mathlib as M` and `import mathlib as N` in one file bind both
+    names to the module: neither alias may overwrite the other (#6400)."""
+    (tmp_path / "mathlib.py").write_text("def compute():\n    return 1\n")
+    caller = tmp_path / "caller.py"
+    caller.write_text(
+        "import mathlib as M\nimport mathlib as N\n\n"
+        f"def use():\n    return {receiver}.compute()\n"
+    )
+    result = extract([caller, tmp_path / "mathlib.py"], cache_root=tmp_path)
+    assert _python_call_targets(result, "use()") == [("compute()", "mathlib.py")]
+
+
+def test_python_capitalized_package_name_call_resolves(tmp_path):
+    """`import Pkg` binds the package Pkg/__init__.py under its directory's
+    name, so `Pkg.go()` resolves even though the file stem is `__init__` (#6400)."""
+    pkg = tmp_path / "Pkg"
+    pkg.mkdir()
+    (pkg / "__init__.py").write_text("def go():\n    return 1\n")
+    caller = tmp_path / "caller.py"
+    caller.write_text("import Pkg\n\ndef use():\n    return Pkg.go()\n")
+    result = extract([caller, pkg / "__init__.py"], cache_root=tmp_path)
+    assert _python_call_targets(result, "use()") == [("go()", "__init__.py")]
+
+
 def test_python_try_except_from_import_alias_module_call_resolves(tmp_path):
     """The issue's own motivating shape (#2082): `from pkg import mod as alias`
     guarded by a `try:`/`except ImportError:` fallback assignment, the pattern
