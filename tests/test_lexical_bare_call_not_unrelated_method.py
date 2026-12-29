@@ -96,3 +96,47 @@ def test_csharp_and_cpp_bare_calls_do_not_bind_to_unrelated_class_method(tmp_pat
     cpp_calls = _owner_calls(cpp_res)
     assert ("caller()", "Service.fetch()") not in cpp_calls
     assert ("caller()", "helper()") in cpp_calls
+
+
+def test_scala_bare_call_does_not_bind_to_unrelated_class_method(tmp_path: Path) -> None:
+    src = tmp_path / "App.scala"
+    src.write_text(
+        "class Service {\n"
+        "  def fetch(): Unit = {}\n"
+        "}\n"
+        "class Caller {\n"
+        "  def own(): Unit = {}\n"
+        "  def go(): Unit = {\n"
+        "    fetch()\n"
+        "    own()\n"
+        "  }\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    result = extract([src], root=tmp_path, cache_root=tmp_path, parallel=False)
+    calls = _owner_calls(result)
+    assert (".go()", "Service.fetch()") not in calls
+    assert (".go()", "Caller.own()") in calls
+
+
+def test_cpp_header_bare_call_does_not_bind_to_unrelated_class_method(tmp_path: Path) -> None:
+    # Inline C++ methods commonly live in headers. The engine parses .h/.cu/.cuh
+    # as tree_sitter_cpp, so the same-file method filter must cover them too, or
+    # the stripped EXTRACTED edge reappears as an INFERRED one (#6358 tweak).
+    src = tmp_path / "app.h"
+    src.write_text(
+        "class Service {\n"
+        "public:\n"
+        "    void fetch() {}\n"
+        "};\n"
+        "void helper() {}\n"
+        "void caller() {\n"
+        "    fetch();\n"
+        "    helper();\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    result = extract([src], root=tmp_path, cache_root=tmp_path, parallel=False)
+    calls = _owner_calls(result)
+    assert ("caller()", "Service.fetch()") not in calls
+    assert ("caller()", "helper()") in calls
