@@ -437,7 +437,12 @@ def generate(
     # regeneration never needs to reopen the original corpus (#3946).
     symbol_free = [d for _, d in G.nodes(data=True) if d.get("_no_structural_symbols")]
     if symbol_free:
-        symbol_free.sort(key=lambda d: (-d.get("_source_bytes", 0), d.get("source_file", "")))
+        def source_size(data):
+            # Early file-node snapshots used _source_bytes for this count.
+            size = data.get("_source_size_bytes", data.get("_source_bytes"))
+            return size if type(size) is int and size >= 0 else 0
+
+        symbol_free.sort(key=lambda d: (-source_size(d), d.get("source_file", "")))
         lines += [
             "", "## Files without structural symbols",
             f"{len(symbol_free)} JavaScript file(s) yielded no functions, classes, imports or calls. "
@@ -450,9 +455,10 @@ def generate(
             # Backslashes do not escape backticks inside Markdown code spans.
             # A longer delimiter and padding preserve arbitrary source names.
             delimiter = "`" * (max((len(run) for run in re.findall(r"`+", path)), default=0) + 1)
-            lines.append(f"- {delimiter} {path} {delimiter} — {data.get('_source_bytes', 0):,} bytes")
+            lines.append(f"- {delimiter} {path} {delimiter} — {source_size(data):,} bytes")
         if len(symbol_free) > 5:
             lines.append(f"- {len(symbol_free) - 5} more file(s).")
+        lines.append("")
         lines.append("Review these files and choose whether their data belongs in the graph before requesting semantic extraction.")
 
     # --- Gaps section ---

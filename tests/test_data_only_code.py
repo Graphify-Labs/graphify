@@ -31,7 +31,7 @@ def test_data_forms_are_visible_in_extraction_and_persisted_report(tmp_path, sou
     result = extract([p], root=tmp_path, cache_root=tmp_path, parallel=False)
     file_node = next(n for n in result["nodes"] if n["label"] == "bank.js")
     assert file_node["_no_structural_symbols"] is True
-    assert file_node["_source_bytes"] == len(source.encode("utf-8"))
+    assert file_node["_source_size_bytes"] == len(source.encode("utf-8"))
     assert result["failed_sources"] == []
     report = report_for(result)
     assert "## Files without structural symbols" in report
@@ -65,6 +65,33 @@ def test_report_bounds_list_and_orders_by_size(tmp_path):
     assert section.count(" bytes") == 5
     assert section.index("bank7.js") < section.index("bank6.js")
     assert "3 more" in section
+    assert "3 more file(s).\n\nReview these files" in section
+
+
+def test_size_comes_from_the_parsed_snapshot(tmp_path):
+    from graphify.extract import extract_js
+    from graphify.paths import stash_preread_bytes
+
+    path = tmp_path / "bank.js"
+    raw = 'window.BANK = ["private café"];'.encode("utf-16")
+    # The cache hashed the original contents before another writer replaced them.
+    path.write_bytes(b"function replacement() {}")
+    stash_preread_bytes(path, raw)
+    try:
+        result = extract_js(path)
+    finally:
+        stash_preread_bytes(path, None)
+    node = next(n for n in result["nodes"] if n.get("_no_structural_symbols"))
+    assert f"{len(raw)} bytes\n\nReview these files" in report_for(result)
+    assert node["_source_size_bytes"] == len(raw)
+    assert "_source_bytes" not in node
+    assert "private" not in json.dumps(node)
+
+
+def test_legacy_size_metadata_still_renders():
+    result = {"nodes": [{"id": "bank", "label": "bank.js", "source_file": "bank.js",
+                         "_no_structural_symbols": True, "_source_bytes": 1234}], "edges": []}
+    assert "1,234 bytes" in report_for(result)
 
 
 def test_syntax_errors_are_not_classified_as_data_only(tmp_path):
@@ -81,7 +108,7 @@ def test_byte_sizes_are_utf8_and_report_survives_source_removal(tmp_path, extens
     p.write_text(source, encoding="utf-8")
     r = extract([p], root=tmp_path, cache_root=tmp_path, parallel=False)
     expected = len(source.encode("utf-8"))
-    assert next(n for n in r["nodes"] if n.get("_no_structural_symbols"))["_source_bytes"] == expected
+    assert next(n for n in r["nodes"] if n.get("_no_structural_symbols"))["_source_size_bytes"] == expected
     p.unlink()
     assert f"{expected} bytes" in report_for(r)
 
@@ -122,5 +149,5 @@ def test_encoded_data_keeps_upstream_decoding_and_disk_size(tmp_path, encoding):
     p.write_bytes(raw)
     r = extract([p], root=tmp_path, cache_root=tmp_path, parallel=False)
     file_node = next(n for n in r["nodes"] if n.get("_no_structural_symbols"))
-    assert file_node["_source_bytes"] == len(raw)
+    assert file_node["_source_size_bytes"] == len(raw)
     assert not r.get("failed_sources")

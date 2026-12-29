@@ -14,7 +14,7 @@ from graphify.extractors.base import (
     _LANGUAGE_BUILTIN_GLOBALS,
     _file_stem,
     _make_id,
-    _read_source_bytes,
+    _read_source_with_size,
     _read_text,
 )
 from graphify.ids import DeclIdRegistry, decl_salt, normalize_id
@@ -11575,8 +11575,10 @@ def _extract_generic(
         return {"nodes": [], "edges": [], "error": parser_error}
 
     try:
-        source = _read_source_bytes(path) if source_override is None else source_override
-        source_bytes = path.stat().st_size if source_override is None else len(source_override)
+        if source_override is None:
+            source, source_size_bytes = _read_source_with_size(path)
+        else:
+            source, source_size_bytes = source_override, len(source_override)
         # Per-file memo for the `const {x} = this` scan (engine._ts_field_destructured_from_this):
         # its keys are byte ranges, which are unique inside one file.
         _ts_this_field_cache_clear()
@@ -18246,7 +18248,7 @@ def _extract_generic(
             file_node = next((n for n in nodes if n["id"] == file_nid), None)
             if file_node is not None:
                 file_node["_no_structural_symbols"] = True
-                file_node["_source_bytes"] = source_bytes
+                file_node["_source_size_bytes"] = source_size_bytes
 
     if config.ts_module == "tree_sitter_python":
         raw_calls.extend(_python_property_reads(

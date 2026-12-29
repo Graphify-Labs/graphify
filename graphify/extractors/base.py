@@ -172,6 +172,11 @@ def _read_source_bytes(path: Path, *, warn: bool = True) -> bytes:
     once per process on that last, guessed path — pass ``warn=False`` from
     secondary passes that re-read a file the extractor already read.
     """
+    return _read_source_with_size(path, warn=warn)[0]
+
+
+def _read_source_with_size(path: Path, *, warn: bool = True) -> tuple[bytes, int]:
+    """Return parser input and the original byte count from the same snapshot."""
     # Reuse the bytes cache.file_hash() just read for the cache key, when the
     # current context holds them for this path, so a cold build reads the file
     # once instead of twice (#perf). Falls back to a disk read for any path the
@@ -179,6 +184,10 @@ def _read_source_bytes(path: Path, *, warn: bool = True) -> bytes:
     raw = _take_preread_bytes(path)
     if raw is None:
         raw = path.read_bytes()
+    return _source_as_utf8(raw, path, warn=warn), len(raw)
+
+
+def _source_as_utf8(raw: bytes, path: Path, *, warn: bool) -> bytes:
     if raw.isascii():
         return raw
     try:
