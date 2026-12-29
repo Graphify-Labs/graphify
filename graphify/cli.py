@@ -281,7 +281,7 @@ def _ingest_history_sidecar(scan_root: "str | Path") -> None:
     print(
         f"History updated ({history_json}): "
         f"+{d['added']} new, {d['reappeared']} reappeared, {d['revised']} revised, {d['superseded']} corrected, "
-        f"{d['tombstoned']} tombstoned, {d['unchanged']} unchanged "
+        f"{d['tombstoned']} tombstoned, {d['unchanged']} unchanged ({d['relocated']} moved line) "
         f"(valid_time={valid_time})"
     )
 
@@ -511,7 +511,7 @@ def _cmd_history(argv: "list[str]") -> None:
         print(f"  +{d['added']} new, {d['reappeared']} reappeared, {d['revised']} revised, "
               f"{d['superseded']} corrected, "
               f"{d['kept_existing']} kept, {d['tombstoned']} tombstoned, "
-              f"{d['unchanged']} unchanged")
+              f"{d['unchanged']} unchanged ({d['relocated']} moved line)")
         return
 
     print(f"error: unknown history subcommand '{sub}'", file=sys.stderr)
