@@ -8,10 +8,12 @@ place of imports -- plus a few Blood-specific items (``service``/``layer``/
 ``bundle``/``namespace``) and effect clauses (``needs { ... }``/``fails { ... }``/
 ``provide { ... }``) between a function's return type and its body.
 
-There is no Python ``tree_sitter_blood`` binding on PyPI (the preview grammar
-ships for npm/Cargo/Go only) and Blood's compiler/spec are not yet public, so
-this is a regex extractor in the Pascal-fallback mould rather than a tree-sitter
-pass. It emits the same node/edge/raw_calls schema as the other extractors.
+This is the regex fallback, in the Pascal-fallback mould: ``.blood`` dispatches
+through ``graphify.extractors.blood_ts``, which prefers the tree-sitter grammar
+(the optional ``graphifyy[blood]`` dependency ``tree-sitter-blood``, Graphify
+Labs' fork of Anomaly's grammar) and falls back here when that wheel is absent.
+This pass emits the same node/edge/raw_calls schema as the AST path and the other
+extractors, so the two are interchangeable.
 
 Produces nodes for: the file, each ``namespace``, free functions, methods
 (``fn`` inside an ``impl``/``trait``), structs, enums (with a ``case_of`` edge

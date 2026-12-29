@@ -13,7 +13,7 @@ from typing import Callable
 from graphify.extractors.apex import extract_apex
 from graphify.extractors.bash import extract_bash
 from graphify.extractors.blade import extract_blade
-from graphify.extractors.blood import extract_blood
+from graphify.extractors.blood_ts import extract_blood
 from graphify.extractors.cobol import extract_cobol
 from graphify.extractors.commonlisp import extract_commonlisp
 from graphify.extractors.dart import extract_dart
