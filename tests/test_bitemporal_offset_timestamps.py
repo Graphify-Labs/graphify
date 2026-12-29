@@ -125,6 +125,20 @@ def test_sqlite_as_of_normalizes_legacy_offset_versions(tmp_path) -> None:
     assert [node["label"] for node in view["nodes"]] == ["Old"]
 
 
+def test_sub_microsecond_offsets_do_not_collapse_to_one_timestamp() -> None:
+    history = bt.empty_history()
+    first = "2026-01-01T00:00:00.1234561+00:00"
+    second = "2026-01-01T00:00:00.1234562+00:00"
+    bt.ingest(history, _snapshot("Old"), valid_time=first, tx_time=first)
+    report = bt.ingest(history, _snapshot("New"), valid_time=second, tx_time=second)
+
+    assert report.revised == 1
+    rows = history["nodes"]["n"]
+    assert rows[0]["valid_from"] == first
+    assert rows[0]["valid_to"] == second
+    assert rows[1]["valid_from"] == second
+
+
 def test_sqlite_as_of_matches_json_for_offset_instants(tmp_path) -> None:
     history = bt.empty_history()
     bt.ingest(
