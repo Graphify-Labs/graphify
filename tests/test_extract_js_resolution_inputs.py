@@ -60,6 +60,41 @@ def _local_caller_edges(graph, caller="caller.ts"):
 
 @pytest.mark.filterwarnings("ignore:stat index switched from cache root:RuntimeWarning")
 @pytest.mark.parametrize("raw", [False, True])
+def test_extract_replaces_typescript_call_sites_on_incremental_edit(
+    tmp_path, monkeypatch, typescript_project, raw,
+):
+    from graphify.terse import _edge_sites
+
+    root = typescript_project
+    _point_to(root, "alpha")
+    caller = root / "caller.ts"
+    output = tmp_path / "output"
+    header = 'import { read as load } from "@ports";\n'
+
+    def sites(graph):
+        labels = {node["id"]: node["label"] for node in graph["nodes"]}
+        return [
+            (labels[edge["source"]], sorted(_edge_sites(edge)))
+            for edge in graph.get("links", graph.get("edges", []))
+            if edge["relation"] == "calls" and edge.get("source_file") == "caller.ts"
+        ]
+
+    caller.write_text(header + "export function acquire() {\n  load();\n  load();\n  load();\n}\n",
+                      encoding="utf-8")
+    before = _run(monkeypatch, root, output, raw=raw)
+    assert sites(before) == [("acquire()", [("caller.ts", line) for line in (3, 4, 5)])]
+
+    caller.write_text(header + (
+        "export function acquire() {\n  load();\n\n  load();\n}\n"
+        "export function callback(load: () => void) {\n  load();\n}\n"
+    ), encoding="utf-8")
+    updated = _run(monkeypatch, root, output, raw=raw)
+    fresh = _run(monkeypatch, root, tmp_path / "fresh-output", raw=raw)
+    assert sites(updated) == sites(fresh) == [("acquire()", [("caller.ts", 3), ("caller.ts", 5)])]
+
+
+@pytest.mark.filterwarnings("ignore:stat index switched from cache root:RuntimeWarning")
+@pytest.mark.parametrize("raw", [False, True])
 @pytest.mark.parametrize("change", ["edit", "add", "remove"])
 def test_extract_refreshes_unchanged_typescript_importers(
     tmp_path, monkeypatch, typescript_project, raw, change

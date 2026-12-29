@@ -540,10 +540,11 @@ For precise `file:line` structural lookups (tens of tokens instead of a full sub
 - `graphify tests NAME` — test functions exercising `NAME`
 - `graphify outline FILE` — symbols defined in `FILE` in line order
 
-Repeated Python calls retain their unique file/line evidence in `also_seen`
-when dependency edges are merged, including raw/incremental graph output.
-`callers` reads those additional locations and still uses `rg` to report
-source matches whose call sites are genuinely absent from the graph.
+Repeated Python calls and resolved TypeScript import calls (including renamed
+imports) retain their unique file/line evidence in `also_seen` when dependency
+edges are merged, including raw and incremental graph output. `callers` reads
+those additional locations. Its `rg` cross-check finds textual matches; it
+does not verify lexical bindings or guarantee that all alias calls were found.
 
 ---
 

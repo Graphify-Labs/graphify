@@ -278,6 +278,39 @@ def test_repeated_python_calls_keep_all_sites_and_real_missing_callers(
         assert "missing.py:3" in out.getvalue()
 
 
+@pytest.mark.parametrize("suffix", [".ts", ".tsx"])
+@pytest.mark.parametrize("aliased", [True, False])
+def test_typescript_callers_retains_repeated_import_sites(tmp_path, suffix, aliased):
+    helper = tmp_path / "target.ts"
+    helper.write_text("export function renderValue(value: number) { return value; }\n", encoding="utf-8")
+    caller = tmp_path / f"caller{suffix}"
+    callee = "render" if aliased else "renderValue"
+    specifier = "renderValue as render" if aliased else "renderValue"
+    caller.write_text(
+        f"import {{ {specifier} }} from './target';\n"
+        "export function run() {\n"
+        f"  {callee}(1); {callee}(2);\n"
+        f"  {callee}(3);\n"
+        f"  return {callee}(4);\n"
+        "}\n",
+        encoding="utf-8",
+    )
+
+    extraction = extract([helper, caller], root=tmp_path, cache_root=tmp_path, parallel=False)
+    extraction["edges"] = dedupe_edges(extraction["edges"])
+    raw = json_graph.node_link_data(build_from_json(extraction, root=tmp_path, directed=True), edges="links")
+    calls = [link for link in raw["links"] if link["relation"] == "calls"]
+    assert len(calls) == 1
+    expected = [(caller.name, line) for line in (3, 4, 5)]
+    assert sorted(terse._edge_sites(calls[0])) == expected
+
+    out, err = io.StringIO(), io.StringIO()
+    assert terse.cmd_callers(terse.TerseGraph(raw, tmp_path), "renderValue", 1, out, err) == 0
+    assert [line for line in out.getvalue().splitlines() if line.startswith(f"{caller.name}:")] == [
+        f"{filename}:{line}  run()" for filename, line in expected
+    ]
+
+
 def test_callers_lists_graph_sites(graph_path):
     code, out, err = run("callers", "gamma", graph=graph_path)
     assert code == terse.EXIT_OK

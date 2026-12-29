@@ -133,6 +133,13 @@ Wiki community audits and relationships on directed graphs include incoming
 and outgoing edges. Each incident edge contributes once per community,
 including distinct reciprocal and parallel edges.
 
+Direct TypeScript calls to resolved imports (including renamed imports) keep
+distinct source lines on a single dependency via
+`also_seen`. Multiple calls on the same line are still one location. A bare
+call through a visible function parameter does not bind to a same-named import
+or exported function, and this does not infer a runtime target for the parameter.
+Run `graphify update . --force` to refresh unchanged callers in an existing graph.
+
 C calls through struct function-pointer fields stay unresolved unless evidence
 identifies the target. A bare name match is insufficient for field callees.
 AST cache schema 53 retires older call facts.
