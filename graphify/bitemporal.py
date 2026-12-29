@@ -187,11 +187,18 @@ def _timestamp_storage(value: "str | None") -> "str | None":
         return None
     try:
         parsed = datetime.fromisoformat(value)
-    except ValueError:
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=timezone.utc)
+        normalized = parsed.astimezone(timezone.utc).isoformat()
+    except (ValueError, OverflowError):
         return value
-    if parsed.tzinfo is None:
-        parsed = parsed.replace(tzinfo=timezone.utc)
-    return parsed.astimezone(timezone.utc).isoformat()
+    # datetime stores only microseconds. Keep any additional fractional digits
+    # from the input so two valid sub-microsecond instants remain distinguishable.
+    fraction = re.search(r"[Tt ]\d\d:\d\d:\d\d\.(\d+)", value)
+    if fraction and len(fraction.group(1)) > 6:
+        extra = fraction.group(1)[6:]
+        normalized = re.sub(r"(\.\d{6})", lambda match: match.group(1) + extra, normalized, count=1)
+    return normalized
 
 
 def _is_open(version: dict) -> bool:
@@ -351,7 +358,7 @@ def _ingest_bucket(
             # window) and open a new valid interval for the new value. This keeps
             # the valid axis gap-free so an as-of query at any past commit returns
             # the value that was true then.
-            cur["valid_to"] = valid_time
+            cur["valid_to"] = _timestamp_storage(valid_time) or valid_time
             _close_commit(cur, commit_seq)
             versions.append(_new_version(attrs, valid_time, tx_time, commit_seq))
             report.revised += 1
@@ -382,8 +389,10 @@ def _ingest_bucket(
 def _new_version(attrs: dict, valid_time: str, tx_time: str,
                  commit_seq: "int | None" = None) -> dict:
     v = {
-        "valid_from": valid_time, "valid_to": None,
-        "tx_from": tx_time, "tx_to": None,
+        "valid_from": _timestamp_storage(valid_time) or valid_time,
+        "valid_to": None,
+        "tx_from": _timestamp_storage(tx_time) or tx_time,
+        "tx_to": None,
         "attrs": attrs,
     }
     if commit_seq is not None:
