@@ -109,7 +109,7 @@ def test_extract_after_deleting_a_definition_keeps_the_reference(tmp_path: Path)
             command, cwd=root, capture_output=True, text=True, env={**env, "GRAPHIFY_BACKEND": "none"},
         )
         assert result.returncode == 0, result.stderr
-    assert _shape(root)[1] == _full_build(root, tmp_path / "full")[1]
+    assert _shape(root) == _full_build(root, tmp_path / "full")
 
 
 @pytest.mark.parametrize("files", [
