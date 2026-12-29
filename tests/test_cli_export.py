@@ -1204,6 +1204,44 @@ def test_query_json_emits_machine_readable_schema(tmp_path):
     assert payload["results"]
     assert {"id", "label", "file_type", "source_file", "source_location", "description", "community_name"} <= payload["results"][0].keys()
     assert "Traversal:" in payload["answer"]
+    assert {row["id"] for row in payload["results"]} == {
+        "n_transformer", "n_attention", "n_layernorm", "n_concept_attn"
+    }
+
+
+def test_query_json_includes_only_traversed_nodes_with_duplicate_labels(tmp_path):
+    _make_graph(tmp_path)
+    graph_path = tmp_path / "graphify-out" / "graph.json"
+    data = json.loads(graph_path.read_text())
+    data["nodes"].append({
+        "id": "n_unrelated_attention",
+        "label": "MultiHeadAttention",
+        "file_type": "code",
+        "source_file": "unrelated.py",
+        "source_location": "L1",
+    })
+    data["nodes"].append({
+        "id": "n_unrelated_attention_2",
+        "label": "MultiHeadAttention",
+        "file_type": "code",
+        "source_file": "other.py",
+        "source_location": "L1",
+    })
+    data["links"].append({
+        "source": "n_transformer",
+        "target": "n_attention",
+        "relation": "calls",
+        "source_file": "model.py",
+        "source_location": "L2",
+    })
+    graph_path.write_text(json.dumps(data))
+    r = _run(["query", "Transformer", "--json"], tmp_path)
+    assert r.returncode == 0, r.stderr
+    payload = json.loads(r.stdout)
+    assert {row["id"] for row in payload["results"]} == {
+        "n_transformer", "n_attention", "n_layernorm", "n_concept_attn"
+    }
+    assert not {"n_unrelated_attention", "n_unrelated_attention_2"} & {row["id"] for row in payload["results"]}
 
 
 def test_explain_json_emits_node_and_connection_schema(tmp_path):

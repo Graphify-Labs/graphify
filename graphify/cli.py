@@ -2578,7 +2578,7 @@ def dispatch_command(cmd: str) -> None:
         if len(sys.argv) == 3 and sys.argv[2] in ("--help", "-h"):
             print(_query_usage)
             return
-        from graphify.serve import _QUERY_NO_MATCH, _is_ambiguity_refusal, _query_graph_text
+        from graphify.serve import _QUERY_NO_MATCH, _is_ambiguity_refusal, _query_graph_text, _render_query
         from graphify.security import sanitize_label
         from networkx.readwrite import json_graph
         from graphify import querylog
@@ -2788,25 +2788,44 @@ def dispatch_command(cmd: str) -> None:
         )
         _touch_query_stamp(gp)
         if as_json:
+            result_nodes = []
+            rendered_nodes: list[tuple[str, str, str]] = []
+            for line in _result.splitlines():
+                if not line.startswith("NODE ") or " [src=" not in line:
+                    continue
+                label, metadata = line[5:].split(" [src=", 1)
+                source_file, separator, rest = metadata.partition(" loc=")
+                if not separator:
+                    continue
+                source_location, separator, _ = rest.partition(" community=")
+                if separator:
+                    rendered_nodes.append((label, source_file, source_location))
+            remaining_nodes = list(G.nodes(data=True))
+            for label, source_file, source_location in rendered_nodes:
+                for index, (node_id, node) in enumerate(remaining_nodes):
+                    if (
+                        sanitize_label(str(node.get("label", node_id))) == label
+                        and sanitize_label(str(node.get("source_file", ""))) == source_file
+                        and sanitize_label(str(node.get("source_location", ""))) == source_location
+                    ):
+                        result_nodes.append({
+                            "id": str(node_id),
+                            "label": node.get("label", node_id),
+                            "file_type": node.get("file_type", ""),
+                            "source_file": node.get("source_file", ""),
+                            "source_location": node.get("source_location", ""),
+                            "description": node.get("description", ""),
+                            "community_name": node.get("community_name") or node.get("community", ""),
+                        })
+                        remaining_nodes.pop(index)
+                        break
             print(json.dumps({
                 "schema_version": 1,
                 "command": "query",
                 "graph": str(gp),
                 "question": question,
                 "answer": _result,
-                "results": [
-                    {
-                        "id": str(node_id),
-                        "label": node.get("label", node_id),
-                        "file_type": node.get("file_type", ""),
-                        "source_file": node.get("source_file", ""),
-                        "source_location": node.get("source_location", ""),
-                        "description": node.get("description", ""),
-                        "community_name": node.get("community_name") or node.get("community", ""),
-                    }
-                    for node_id, node in G.nodes(data=True)
-                    if f"NODE {sanitize_label(str(node.get('label', node_id)))} " in _result
-                ] if _result.startswith("Graph:") else [],
+                "results": result_nodes,
             }, ensure_ascii=False))
         else:
             print(_result)
