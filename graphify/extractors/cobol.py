@@ -314,8 +314,10 @@ def extract_cobol(path: Path) -> dict:
     procedure_start = _procedure_copybook_start(code_lines)
     sentence_open = False
     # Where headers begin: the indentation of the PROCEDURE DIVISION line, or of
-    # the first header in a copybook without one.
+    # the first header after it if that is indented further. A copybook without
+    # that line has only its first header.
     header_margin = 0
+    header_found = False
 
     for line, code in code_lines:
         upper = code.upper().strip()
@@ -387,6 +389,7 @@ def extract_cobol(path: Path) -> dict:
         if "PROCEDURE DIVISION" in upper:
             in_procedure = True
             header_margin = _indent(code)
+            header_found = False
             current_scope = current_program
             continue
 
@@ -413,6 +416,9 @@ def extract_cobol(path: Path) -> dict:
             and not ends_sentence
             and paragraph.group(1) not in _NOT_PARAGRAPHS
         ):
+            if not header_found:
+                header_margin = max(header_margin, _indent(code))
+                header_found = True
             name = paragraph.group(1).upper()
             key = (current_program, name.casefold())
             paragraph_id = paragraphs.get(key)

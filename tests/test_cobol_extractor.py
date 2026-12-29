@@ -739,7 +739,7 @@ def _paragraphs(result: dict) -> set[str]:
     "           MOVE 'DONE' TO WS-CODE\n"
     "               WS-MESSAGE.\n",
 ])
-@pytest.mark.parametrize("free", [False, True])
+@pytest.mark.parametrize("free", [False, True, "below division"])
 def test_cobol_end_of_a_split_sentence_is_not_a_paragraph(tmp_path, statement, free):
     """`END-EVALUATE.` or a last operand alone on its line was taken for a
     paragraph header, and every call after it was credited to that name."""
@@ -755,7 +755,10 @@ def test_cobol_end_of_a_split_sentence_is_not_a_paragraph(tmp_path, statement, f
         "       WORK-PARA.\n"
         "           DISPLAY 'WORK'.\n"
     )
-    if free:
+    if free == "below division":
+        # The paragraphs are indented under PROCEDURE DIVISION.
+        text = ">>SOURCE FORMAT FREE\n" + text.replace("       PROCEDURE", "PROCEDURE")
+    elif free:
         lines = [line[7:] for line in text.splitlines()]
         text = "\n".join([">>SOURCE FORMAT FREE", *lines, ""])
     source = tmp_path / "demo.cbl"
@@ -798,7 +801,7 @@ def test_cobol_procedure_division_using_operand_is_not_a_paragraph(tmp_path):
     "           EXEC CICS\n               RETURN\n           END-EXEC\n",
     "      * A comment without a period\n",
 ])
-@pytest.mark.parametrize("layout", ["fixed", "tabs", "indented free"])
+@pytest.mark.parametrize("layout", ["fixed", "tabs", "indented free", "below division"])
 def test_cobol_paragraph_after_a_line_without_a_period_is_kept(tmp_path, before, layout):
     source = tmp_path / "demo.cbl"
     text = (
@@ -815,6 +818,10 @@ def test_cobol_paragraph_after_a_line_without_a_period_is_kept(tmp_path, before,
         text = text.replace("           ", "\t\t").replace("       ", "\t")
     elif layout == "indented free":
         text = ">>SOURCE FORMAT FREE\n" + text.replace("      * ", "       *> ")
+    elif layout == "below division":
+        # Free format with the paragraphs indented under PROCEDURE DIVISION.
+        text = ">>SOURCE FORMAT FREE\n" + text.replace("      * ", "       *> ").replace(
+            "       PROCEDURE", "PROCEDURE")
     source.write_text(text, encoding="utf-8")
 
     result = extract([source], cache_root=tmp_path)
