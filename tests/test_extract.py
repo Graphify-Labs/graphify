@@ -1978,6 +1978,71 @@ def test_python_import_as_alias_module_call_resolves(tmp_path):
     assert edges[0]["confidence"] == "EXTRACTED"
 
 
+def _python_call_targets(result: dict, caller_label: str) -> list[tuple[str, str]]:
+    nodes = {n["id"]: n for n in result["nodes"]}
+    return [
+        (nodes[e["target"]]["label"], Path(nodes[e["target"]].get("source_file") or "").name)
+        for e in result["edges"]
+        if e["relation"] == "calls" and nodes[e["source"]]["label"] == caller_label
+    ]
+
+
+@pytest.mark.parametrize("alias", ["M", "ML", "Ml", "MathLib", "M2"])
+def test_python_capitalized_import_alias_module_call_resolves(tmp_path, alias):
+    """`import mathlib as M` binds a module, not a class: `M.compute()` must
+    resolve like the lowercase alias does (#6400)."""
+    (tmp_path / "mathlib.py").write_text("def compute(x):\n    return x * 2\n")
+    caller = tmp_path / "caller.py"
+    caller.write_text(f"import mathlib as {alias}\n\ndef use(n):\n    return {alias}.compute(n)\n")
+    result = extract([caller, tmp_path / "mathlib.py"], cache_root=tmp_path)
+    assert _python_call_targets(result, "use()") == [("compute()", "mathlib.py")]
+
+
+def test_python_capitalized_from_import_alias_module_call_resolves(tmp_path):
+    """`from pkg import models as M` / `from . import models as M` (#6400)."""
+    pkg = tmp_path / "pkg"
+    pkg.mkdir()
+    (pkg / "__init__.py").write_text("")
+    (pkg / "models.py").write_text("def run():\n    return 1\n")
+    absolute = tmp_path / "absolute.py"
+    absolute.write_text("from pkg import models as M\n\ndef go_abs():\n    return M.run()\n")
+    relative = pkg / "relative.py"
+    relative.write_text("from . import models as M\n\ndef go_rel():\n    return M.run()\n")
+    result = extract(
+        [absolute, relative, pkg / "__init__.py", pkg / "models.py"], cache_root=tmp_path
+    )
+    assert _python_call_targets(result, "go_abs()") == [("run()", "models.py")]
+    assert _python_call_targets(result, "go_rel()") == [("run()", "models.py")]
+
+
+def test_python_capitalized_module_name_call_resolves(tmp_path):
+    """`import Config` / `Config.compute()`: a capitalized module name with no
+    alias is still the module (#6400)."""
+    (tmp_path / "Config.py").write_text("def compute():\n    return 1\n")
+    caller = tmp_path / "caller.py"
+    caller.write_text("import Config\n\ndef use():\n    return Config.compute()\n")
+    result = extract([caller, tmp_path / "Config.py"], cache_root=tmp_path)
+    assert _python_call_targets(result, "use()") == [("compute()", "Config.py")]
+
+
+def test_python_from_import_same_named_class_stays_class_call(tmp_path):
+    """`from Engine import Engine` binds the class, not the module Engine.py, so
+    `Engine.start()` is the class's method even though the module also defines a
+    top-level `start()` (#6400 must not route this through the module)."""
+    (tmp_path / "Engine.py").write_text(
+        "class Engine:\n"
+        "    @staticmethod\n"
+        "    def start():\n"
+        "        return 1\n\n"
+        "def start():\n"
+        "    return 2\n"
+    )
+    caller = tmp_path / "caller.py"
+    caller.write_text("from Engine import Engine\n\ndef use():\n    return Engine.start()\n")
+    result = extract([caller, tmp_path / "Engine.py"], cache_root=tmp_path)
+    assert _python_call_targets(result, "use()") == [(".start()", "Engine.py")]
+
+
 def test_python_try_except_from_import_alias_module_call_resolves(tmp_path):
     """The issue's own motivating shape (#2082): `from pkg import mod as alias`
     guarded by a `try:`/`except ImportError:` fallback assignment, the pattern
