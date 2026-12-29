@@ -15,6 +15,7 @@ from collections.abc import Iterable
 from pathlib import Path
 
 from graphify.extractors.base import _make_id
+from graphify.paths import _path_proximity_winner
 from graphify.rcfile import effective_suffix
 
 
@@ -47,11 +48,31 @@ def is_csharp_explicit_interface_node(node: dict) -> bool:
     )
 
 
-def _build_csharp_type_def_index(
+def _definition_sort_key(node: dict) -> tuple:
+    """Deterministic order for duplicate definitions, compared by path segment.
+
+    Comparing whole segments puts ``repo/...`` before ``repo-feature/...``
+    (a plain string compare puts ``-`` before ``/``), so when nothing nearer
+    decides, a reference from an unrelated folder binds to the canonical
+    checkout rather than to a worktree twin.
+    """
+    return (
+        str(node.get("source_file") or "").replace("\\", "/").split("/"),
+        str(node.get("source_location") or ""),
+        str(node.get("id") or ""),
+    )
+
+
+def _build_csharp_type_def_candidates(
     all_nodes: list[dict],
     all_edges: list[dict] | None = None,
-) -> dict[tuple[str, str], str]:
-    """Return deterministic ``(namespace, name) -> node_id`` C# type definitions."""
+) -> dict[tuple[str, str], list[tuple[str, str]]]:
+    """Return ``(namespace, name) -> [(node_id, source_file), ...]`` C# type definitions.
+
+    Candidates are sorted by source path segments, so element 0 is the
+    deterministic default. A scan root can hold the same checkout twice (a repo and its
+    worktree), giving a key several candidates.
+    """
     non_type_ids: set[str] = set()
 
     if all_edges is not None:
@@ -99,16 +120,38 @@ def _build_csharp_type_def_index(
         candidates.setdefault((namespace, label), []).append(node)
 
     return {
-        key: sorted(
-            nodes,
-            key=lambda node: (
-                str(node.get("source_file") or ""),
-                str(node.get("source_location") or ""),
-                str(node.get("id") or ""),
-            ),
-        )[0]["id"]
+        key: [
+            (node["id"], str(node.get("source_file") or ""))
+            for node in sorted(nodes, key=_definition_sort_key)
+        ]
         for key, nodes in candidates.items()
     }
+
+
+def _build_csharp_type_def_index(
+    all_nodes: list[dict],
+    all_edges: list[dict] | None = None,
+) -> dict[tuple[str, str], str]:
+    """Return deterministic ``(namespace, name) -> node_id`` C# type definitions."""
+    return {
+        key: nodes[0][0]
+        for key, nodes in _build_csharp_type_def_candidates(all_nodes, all_edges).items()
+    }
+
+
+def _pick_nearest_candidate(
+    candidates: list[tuple[str, str]], referrer_file: str
+) -> str:
+    """Choose among twin definitions the one closest to ``referrer_file``.
+
+    ``candidates`` is sorted, so element 0 is the default when proximity has no
+    unique winner or there is nothing to compare against.
+    """
+    if len(candidates) > 1 and referrer_file:
+        winner = _path_proximity_winner(referrer_file, dict(candidates))
+        if winner:
+            return winner
+    return candidates[0][0]
 
 
 def _strip_trailing_csharp_generic_args(target_fqn: str) -> str:
@@ -143,25 +186,27 @@ def _resolve_cross_file_csharp_imports(
     """
     _ = (per_file, paths)
     namespace_id_by_label: dict[str, str] = {}
-    for node in sorted(
-        all_nodes,
-        key=lambda node: (
-            str(node.get("source_file") or ""),
-            str(node.get("source_location") or ""),
-            str(node.get("id") or ""),
-        ),
-    ):
+    namespace_candidates: dict[str, list[tuple[str, str]]] = {}
+    for node in sorted(all_nodes, key=_definition_sort_key):
         if node.get("type") != "namespace":
             continue
         label = node.get("label")
         nid = node.get("id")
         if isinstance(label, str) and label and isinstance(nid, str) and nid:
             namespace_id_by_label.setdefault(label, nid)
+            namespace_candidates.setdefault(label, []).append(
+                (nid, str(node.get("source_file") or ""))
+            )
 
-    type_def_index = _build_csharp_type_def_index(all_nodes, all_edges)
-    if not namespace_id_by_label and not type_def_index:
+    type_def_candidates = _build_csharp_type_def_candidates(all_nodes, all_edges)
+    if not namespace_id_by_label and not type_def_candidates:
         return
 
+    node_file_by_id = {
+        node["id"]: str(node.get("source_file") or "")
+        for node in all_nodes
+        if isinstance(node.get("id"), str)
+    }
     repointed_from: set[str] = set()
     for edge in all_edges:
         if edge.get("relation") != "imports":
@@ -176,12 +221,20 @@ def _resolve_cross_file_csharp_imports(
 
         resolved = None
         if using_kind == "namespace":
-            resolved = namespace_id_by_label.get(target_fqn)
+            candidates = namespace_candidates.get(target_fqn)
+            if candidates:
+                resolved = _pick_nearest_candidate(
+                    candidates, node_file_by_id.get(edge.get("source"), "")
+                )
         elif using_kind == "alias":
             base_fqn = _strip_trailing_csharp_generic_args(html.unescape(target_fqn))
             prefix, sep, name = base_fqn.rpartition(".")
             if sep and prefix in namespace_id_by_label:
-                resolved = type_def_index.get((prefix, name))
+                type_candidates = type_def_candidates.get((prefix, name))
+                if type_candidates:
+                    resolved = _pick_nearest_candidate(
+                        type_candidates, node_file_by_id.get(edge.get("source"), "")
+                    )
 
         old_target = edge.get("target")
         if resolved and resolved != old_target:
@@ -323,7 +376,7 @@ class CsharpNameResolver:
             for node in all_nodes
             if isinstance(node.get("id"), str) and node.get("id")
         }
-        self.type_def_index = _build_csharp_type_def_index(all_nodes, all_edges)
+        self.type_def_candidates = _build_csharp_type_def_candidates(all_nodes, all_edges)
         self.known_namespaces = {
             node.get("label")
             for node in all_nodes
@@ -353,7 +406,7 @@ class CsharpNameResolver:
         # nested type -> the type that declares it, and member -> its owning type.
         self.holder_of_type: dict[str, str] = {}
         self.owner_of_member: dict[str, str] = {}
-        self._holder_nid_cache: dict[str, str | None] = {}
+        self._holder_nid_cache: dict[tuple[str, str], str | None] = {}
 
         for edge in all_edges:
             if edge.get("relation") != "imports":
@@ -499,6 +552,18 @@ class CsharpNameResolver:
             levels.append(visible)
         return levels
 
+    def _lookup_type(self, key: tuple[str, str], source_file: str) -> str | None:
+        """Type id for ``(namespace, name)``, preferring the referrer's own checkout.
+
+        A repo and its worktree hold twin copies of every type. The default
+        candidate is the lowest source file, and ``-`` sorts before ``/``, so
+        ``repo-feature/...`` would otherwise beat ``repo/...`` for everyone.
+        """
+        candidates = self.type_def_candidates.get(key)
+        if not candidates:
+            return None
+        return _pick_nearest_candidate(candidates, source_file)
+
     def _resolve_alias(self, label: str, source_node: dict, source_file: str) -> str | None:
         hits = set()
         for target_fqn, scope_kind, scope_id in self.aliases_by_file.get(source_file, {}).get(label, []):
@@ -511,7 +576,7 @@ class CsharpNameResolver:
                 namespace = ""
             if not simple_name:
                 continue
-            hit = self.type_def_index.get((namespace, simple_name))
+            hit = self._lookup_type((namespace, simple_name), source_file)
             if hit:
                 hits.add(hit)
         return next(iter(hits)) if len(hits) == 1 else None
@@ -601,32 +666,33 @@ class CsharpNameResolver:
                 return None, True
         return None, False
 
-    def _resolve_holder_nid(self, target_fqn: str) -> str | None:
+    def _resolve_holder_nid(self, target_fqn: str, source_file: str = "") -> str | None:
         base_fqn = _strip_trailing_csharp_generic_args(html.unescape(target_fqn)).strip()
         if not base_fqn:
             return None
-        if base_fqn in self._holder_nid_cache:
-            return self._holder_nid_cache[base_fqn]
+        cache_key = (base_fqn, source_file)
+        if cache_key in self._holder_nid_cache:
+            return self._holder_nid_cache[cache_key]
 
         prefix, sep, name = base_fqn.rpartition(".")
         if not sep:
-            nid = self.type_def_index.get(("", base_fqn))
-            self._holder_nid_cache[base_fqn] = nid
+            nid = self._lookup_type(("", base_fqn), source_file)
+            self._holder_nid_cache[cache_key] = nid
             return nid
 
-        top_hit = self.type_def_index.get((prefix, name))
+        top_hit = self._lookup_type((prefix, name), source_file)
         if top_hit:
-            self._holder_nid_cache[base_fqn] = top_hit
+            self._holder_nid_cache[cache_key] = top_hit
             return top_hit
 
-        parent_nid = self._resolve_holder_nid(prefix)
+        parent_nid = self._resolve_holder_nid(prefix, source_file)
         if parent_nid:
             nested_hit = self._resolve_nested_type(parent_nid, name)
             if nested_hit:
-                self._holder_nid_cache[base_fqn] = nested_hit
+                self._holder_nid_cache[cache_key] = nested_hit
                 return nested_hit
 
-        self._holder_nid_cache[base_fqn] = None
+        self._holder_nid_cache[cache_key] = None
         return None
 
     def resolve_type_name(
@@ -643,7 +709,7 @@ class CsharpNameResolver:
             may fall back (e.g. to the corpus-wide unique bare-name match).
         """
         if label.startswith("global::"):
-            return self._resolve_holder_nid(label.removeprefix("global::")), True
+            return self._resolve_holder_nid(label.removeprefix("global::"), source_file), True
         if "." in label:
             first, _, rest = label.partition(".")
             holder, decisive = self.resolve_type_name(first, source_node, source_file)
@@ -659,7 +725,7 @@ class CsharpNameResolver:
             qualified = self.resolve_qualified(name, qualifier, source_node, source_file)
             if qualified:
                 return qualified, True
-            return (None if decisive else self._resolve_holder_nid(label)), True
+            return (None if decisive else self._resolve_holder_nid(label, source_file)), True
         # Enclosing types come before anything a namespace declaration brings in,
         # `using` aliases included.
         enclosing_hit, enclosing_decisive = self._resolve_in_enclosing_types(label, source_node)
@@ -669,12 +735,12 @@ class CsharpNameResolver:
             return self._resolve_alias(label, source_node, source_file), True
         candidates: list[str] = []
         for namespace in self._scopes_for(source_node, source_file):
-            hit = self.type_def_index.get((namespace, label))
+            hit = self._lookup_type((namespace, label), source_file)
             if hit and hit not in candidates:
                 candidates.append(hit)
         for target_fqn, scope_kind, scope_id in self.static_usings_by_file.get(source_file, []):
             if self._using_in_scope(scope_kind, scope_id, source_node):
-                holder_nid = self._resolve_holder_nid(target_fqn)
+                holder_nid = self._resolve_holder_nid(target_fqn, source_file)
                 if holder_nid:
                     hit = self.nested_types_by_holder.get(holder_nid, {}).get(label)
                     if hit and hit not in candidates:
@@ -688,7 +754,7 @@ class CsharpNameResolver:
         if "." in ns:
             parts = ns.split(".")
             for i in range(len(parts) - 1, 0, -1):
-                hit = self.type_def_index.get((".".join(parts[:i]), label))
+                hit = self._lookup_type((".".join(parts[:i]), label), source_file)
                 if hit:
                     return hit, True
 
@@ -727,7 +793,7 @@ class CsharpNameResolver:
             if ".".join(namespace_parts[:i] + [head]) in self.declared_namespaces:
                 head_is_namespace = True
                 namespace_type = self._resolve_holder_nid(
-                    ".".join(namespace_parts[:i] + segments)
+                    ".".join(namespace_parts[:i] + segments), source_file
                 )
                 break
         head_type, decisive = self.resolve_type_name(head, source_node, source_file)
@@ -747,7 +813,7 @@ class CsharpNameResolver:
         holders: list[str] = []
         for target_fqn, scope_kind, scope_id in self.static_usings_by_file.get(source_file, []):
             if self._using_in_scope(scope_kind, scope_id, source_node):
-                holder = self._resolve_holder_nid(target_fqn)
+                holder = self._resolve_holder_nid(target_fqn, source_file)
                 if holder and holder not in holders:
                     holders.append(holder)
         return holders
@@ -772,12 +838,12 @@ class CsharpNameResolver:
             hits = set()
             for target_fqn, _scope_kind, _scope_id in in_scope:
                 alias_ns = _strip_trailing_csharp_generic_args(html.unescape(target_fqn))
-                hit = self.type_def_index.get((alias_ns, label))
+                hit = self._lookup_type((alias_ns, label), source_file)
                 if hit:
                     hits.add(hit)
             return next(iter(hits)) if len(hits) == 1 else None
         if qualifier in self.known_namespaces:
-            return self.type_def_index.get((qualifier, label))
+            return self._lookup_type((qualifier, label), source_file)
         return None
 
 

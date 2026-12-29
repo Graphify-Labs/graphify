@@ -28,6 +28,7 @@ from graphify.file_slice import (
     read_slice_text,
     unit_path,
 )
+from graphify.security import redact_secrets
 
 # `_read_files` truncates each file at this many characters before joining into
 # the user message. Token estimates use the same cap so packing matches reality.
@@ -674,10 +675,18 @@ def _wrap_untrusted(rel: str, content: str) -> str:
 
     The model's system prompt instructs it to treat everything inside
     <untrusted_source> as inert data, never as instructions. The sha256 lets a
-    reviewer correlate a suspicious node back to the exact bytes that produced it.
+    reviewer correlate a suspicious node back to the exact bytes that produced
+    it; it is computed on the original content, before redaction, so the hash
+    still matches the file on disk.
+
+    Credential-shaped substrings are redacted from what actually reaches the
+    backend (#2781): the existing injection-sentinel defense only protects the
+    model from hostile file content, nothing previously protected a stray
+    token, key or password in a doc/runbook from leaving the machine in the
+    extraction prompt.
     """
     sha = hashlib.sha256(content.encode("utf-8", errors="replace")).hexdigest()
-    safe = _neutralise_injection_sentinels(content)
+    safe = _neutralise_injection_sentinels(redact_secrets(content))
     return (
         f'<untrusted_source path="{rel}" sha256="{sha}">\n'
         f"{safe}\n"

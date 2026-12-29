@@ -4780,3 +4780,26 @@ def test_unreadable_git_file_is_skipped(tmp_path, monkeypatch):
         return real_open(self, *a, **k)
     monkeypatch.setattr(Path, "open", deny)
     assert detect_mod._is_valid_git_marker(tmp_path / ".git") is False
+
+
+def test_docx_to_markdown_none_style_name(tmp_path, monkeypatch):
+    """A paragraph whose style.name is None must not lose its text (#6001)."""
+    docx = pytest.importorskip("docx")
+    from docx.text.paragraph import Paragraph
+
+    d = docx.Document()
+    d.add_paragraph("visible text")
+    path = tmp_path / "test.docx"
+    d.save(str(path))
+
+    _real_style = Paragraph.style.fget
+
+    class _NullNameStyle:
+        name = None
+
+    def _patched(self):
+        return _NullNameStyle()
+
+    monkeypatch.setattr(Paragraph, "style", property(_patched))
+    result = detect_mod.docx_to_markdown(path)
+    assert "visible text" in result

@@ -80,6 +80,11 @@ def _html_styles() -> str:
   .legend-item { display: flex; align-items: center; gap: 8px; padding: 4px 0; cursor: pointer; border-radius: 4px; font-size: 12px; }
   .legend-item:hover { background: var(--border); padding-left: 4px; }
   .legend-item.dimmed { opacity: 0.35; }
+  #legend.grouped .legend-grip { display: none; }
+  #legend summary { cursor: pointer; padding: 5px 0; font-size: 12px; overflow-wrap: anywhere; }
+  #legend summary input { vertical-align: middle; margin-right: 6px; }
+  #legend details .legend-item { margin-left: 12px; }
+  .legend-grouping { display: block; font-size: 12px; cursor: pointer; margin-bottom: 8px; }
   .legend-grip { cursor: grab; color: inherit; background: transparent; border: 0; }
   .legend-dot { width: 12px; height: 12px; border-radius: 50%; flex-shrink: 0; }
   .legend-label { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -183,6 +188,69 @@ network.on('afterDrawing', function(ctx) {{
 </script>"""
 
 _LEGEND_ORDER_JS = """
+function enableLegendGrouping(legend, setVisibility) {
+  function prefix(row) {
+    const label = row.querySelector('.legend-label').textContent.trim();
+    const words = label.split(/\\s+/, 2);
+    return words.length < 2 || /^Community \\d+$/.test(label) ? '' : words[0];
+  }
+  const counts = new Map();
+  for (const row of legend.children) {
+    const key = prefix(row);
+    if (key) counts.set(key, (counts.get(key) || 0) + 1);
+  }
+  if (![...counts.values()].some(count => count > 1)) return;
+
+  const label = document.createElement('label');
+  label.className = 'legend-grouping';
+  const toggle = document.createElement('input');
+  toggle.type = 'checkbox';
+  label.append(toggle, ' Group by first word');
+  legend.before(label);
+  let flatOrder;
+  toggle.addEventListener('change', () => {
+    legend.classList.toggle('grouped', toggle.checked);
+    if (!toggle.checked) {
+      legend.replaceChildren(...flatOrder);
+      return;
+    }
+    // Snapshot the current drag order. Grouping never writes to local storage.
+    flatOrder = Array.from(legend.children);
+    const groups = new Map();
+    for (const row of flatOrder) {
+      const key = prefix(row);
+      if (!key || counts.get(key) < 2) continue;
+      if (!groups.has(key)) {
+        const group = document.createElement('details');
+        group.open = true;
+        const summary = document.createElement('summary');
+        const checkbox = document.createElement('input');
+        checkbox.type = 'checkbox';
+        checkbox.setAttribute('aria-label', 'Show communities starting with ' + key);
+        checkbox.addEventListener('change', () => {
+          setVisibility(!checkbox.checked, group);
+        });
+        summary.append(checkbox, key + ' (' + counts.get(key) + ')');
+        group.append(summary);
+        row.before(group);
+        groups.set(key, group);
+      }
+      groups.get(key).append(row);
+    }
+    syncLegendGroups();
+  });
+}
+
+function syncLegendGroups() {
+  for (const group of document.querySelectorAll('#legend details')) {
+    const checkbox = group.querySelector('summary input');
+    const total = group.querySelectorAll('.legend-cb').length;
+    const visible = group.querySelectorAll('.legend-cb:checked').length;
+    checkbox.checked = visible === total;
+    checkbox.indeterminate = visible > 0 && visible < total;
+  }
+}
+
 function enableLegendReordering(legend) {
   const rows = Array.from(legend.children);
   const key = 'graphify-legend-order:' + location.pathname;
@@ -494,23 +562,29 @@ const hiddenCommunities = new Set();
 const selectAllCb = document.getElementById('select-all-cb');
 
 function updateSelectAllState() {{
+  syncLegendGroups();
   const total = LEGEND.length;
   const hidden = hiddenCommunities.size;
   selectAllCb.checked = hidden === 0;
   selectAllCb.indeterminate = hidden > 0 && hidden < total;
 }}
 
-function toggleAllCommunities(hide) {{
-  document.querySelectorAll('.legend-item').forEach(item => {{
+function toggleAllCommunities(hide, scope = document) {{
+  const selected = new Set();
+  scope.querySelectorAll('.legend-item').forEach(item => {{
+    selected.add(item.dataset.community);
     hide ? item.classList.add('dimmed') : item.classList.remove('dimmed');
   }});
-  document.querySelectorAll('.legend-cb').forEach(cb => {{
+  scope.querySelectorAll('.legend-cb').forEach(cb => {{
     cb.checked = !hide;
   }});
   LEGEND.forEach(c => {{
+    if (!selected.has(String(c.cid))) return;
     if (hide) hiddenCommunities.add(c.cid); else hiddenCommunities.delete(c.cid);
   }});
-  const updates = RAW_NODES.map(n => ({{ id: n.id, hidden: hide }}));
+  const updates = RAW_NODES
+    .filter(n => scope === document || selected.has(String(n.community)))
+    .map(n => ({{ id: n.id, hidden: hide }}));
   nodesDS.update(updates);
   updateSelectAllState();
 }}
@@ -551,6 +625,7 @@ LEGEND.forEach(c => {{
   legendEl.appendChild(item);
 }});
 enableLegendReordering(legendEl);
+enableLegendGrouping(legendEl, toggleAllCommunities);
 </script>"""
 
 

@@ -394,3 +394,24 @@ def test_call_table_rows_without_whole_graph_params_unchanged(tmp_path):
     # semantics other call sites may rely on).
     export_node = [n for n in nodes if n["id"] == "export"]
     assert "External entry" in generate_call_table_rows(export_node, section_edges, "en")
+
+
+def test_mermaid_init_sets_max_text_size():
+    """Mermaid init directive must raise maxTextSize above the 50k default (#5447)."""
+    from graphify.callflow_html import mermaid_init
+    directive = mermaid_init(1.0)
+    assert "maxTextSize" in directive
+    parsed = json.loads(directive.split("\n")[0].removeprefix("%%{init: ").removesuffix("}%%"))
+    assert parsed["maxTextSize"] >= 200_000
+
+
+def test_callflow_html_client_script_sets_max_text_size(tmp_path):
+    """The client-side mermaid.initialize() must also set maxTextSize (#5447)."""
+    _make_graphify_out(tmp_path)
+    html_path = write_callflow_html(
+        tmp_path,
+        output="graphify-out/callflow.html",
+        max_sections=2,
+    )
+    html = Path(html_path).read_text(encoding="utf-8")
+    assert "maxTextSize" in html
