@@ -12051,6 +12051,8 @@ def _extract_generic(
     if config.ts_module == "tree_sitter_lua":
         lua_field_groups = _lua_pre_scan_field_collisions(root, source, stem)
 
+    added_nodes: dict[str, dict] = {}
+
     def add_node(nid: str, label: str, line: int, *, node_type: str | None = None,
                  metadata: dict | None = None, overload_stub: bool = False) -> None:
         if nid in seen_ids:
@@ -12082,6 +12084,10 @@ def _extract_generic(
         if merged:
             node["metadata"] = sanitize_metadata(merged)
         nodes.append(node)
+        added_nodes[nid] = node
+
+    def added_node(nid: str) -> dict:
+        return added_nodes.get(nid) or next(n for n in nodes if n["id"] == nid)
 
     def add_edge(src: str, tgt: str, relation: str, line: int,
                  confidence: str = "EXTRACTED", weight: float = 1.0,
@@ -14163,7 +14169,7 @@ def _extract_generic(
                     add_edge(parent_class_nid, member_nid, "method", line)
                     callable_def_nids.add(member_nid)
                     cpp_qualified_names[member_nid] = _cpp_qualified_name(node, name, source)
-                    member_node = next(n for n in nodes if n["id"] == member_nid)
+                    member_node = added_node(member_nid)
                     _cpp_attach_member_record(member_node, node, decl, name, source, qt_kind)
                 else:
                     add_node(member_nid, name, line)
@@ -14529,7 +14535,7 @@ def _extract_generic(
                     cpp_qualified_names[func_nid] = (
                         qualified if cpp_qualified_names.get(func_nid, qualified) == qualified else ""
                     )
-                    member_node = next(n for n in nodes if n["id"] == func_nid)
+                    member_node = added_node(func_nid)
                     _cpp_attach_member_record(member_node, node, declarator, func_name, source, qt_kind)
                 else:
                     qualified = _cpp_qualified_name(node, func_name, source)

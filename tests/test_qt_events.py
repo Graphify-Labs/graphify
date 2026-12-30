@@ -109,6 +109,18 @@ def test_comments_between_class_macros_keep_the_class(tmp_path, comment, newline
     assert nodes["name"]["type"] == "property"
 
 
+def test_macros_after_a_lone_cr_line_comment_stay_inside_the_comment():
+    from tree_sitter import Language, Parser
+    import tree_sitter_cpp
+    from graphify.extractors.qt_events import normalize_qt_macros
+
+    source = (b'class A : public QObject\r{\r    Q_OBJECT\r    QML_ELEMENT // note\r'
+              b'    int stray = 1;\r    QML_UNCREATABLE("x")\r};\r')
+    root = Parser(Language(tree_sitter_cpp.language())).parse(source).root_node
+    tail = source.index(b"// note")
+    assert normalize_qt_macros(root, source)[0][tail:] == source[tail:]
+
+
 def test_bare_qt_macros_do_not_shift_call_offsets(tmp_path):
     header = _write(tmp_path / "Panel.hpp", """
         #define MARKER Q_OBJECT
