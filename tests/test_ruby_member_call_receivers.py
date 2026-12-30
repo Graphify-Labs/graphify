@@ -121,3 +121,103 @@ def test_self_class_in_a_singleton_method_is_not_the_class_itself(tmp_path):
         "  def self.build\n    self.class.limit\n  end\nend\n"
     ))
     assert calls == set()
+
+
+@pytest.mark.parametrize("body", [
+    "Service.new.post(i)",
+    "Service.new(i).post(i)",
+    "Service.new(i)&.post(i)",
+    "Service.new { |s| s }.post(i)",
+    "[i].each { |x| Service.new(x).post(x) }",
+])
+def test_call_on_a_new_instance_binds_to_its_class(tmp_path, body):
+    caller = f"class Controller\n  def post(i)\n    {body}\n  end\nend\n"
+    decoy = "class Decoy\n  def post(i)\n    i\n  end\nend\n"
+    expected = {"service", "service_post"}
+
+    same_file = _calls(tmp_path, a=SERVICE + caller + decoy)
+    assert same_file == {("a_controller_post", f"a_{t}") for t in expected}
+
+    cross_file = _calls(tmp_path, s=SERVICE, c=caller + decoy)
+    assert cross_file == {("c_controller_post", f"s_{t}") for t in expected}
+
+
+@pytest.mark.parametrize("body", [
+    "Billing::Service.new(i).post(i)",
+    "::Billing::Service.new(i).post(i)",
+    "s = Billing::Service.new(i)\n    s.post(i)",
+])
+def test_namespaced_new_instance_binds_by_its_whole_path(tmp_path, body):
+    calls = _calls(
+        tmp_path,
+        b=f"module Billing\n{SERVICE}end\n",
+        s=f"module Shipping\n{SERVICE}end\n",
+        c=f"class Controller\n  def go(i)\n    {body}\n  end\nend\n",
+    )
+    assert calls == {
+        ("c_controller_go", "b_billing_service"),
+        ("c_controller_go", "b_billing_service_post"),
+    }
+
+
+@pytest.mark.parametrize("body", [
+    "Vendor::Service.new(i).post(i)",
+    "s = Vendor::Service.new(i)\n    s.post(i)",
+])
+def test_namespaced_new_instance_does_not_bind_by_its_last_segment(tmp_path, body):
+    calls = _calls(tmp_path, s=SERVICE, c=(
+        f"class Controller\n  def go(i)\n    {body}\n  end\nend\n"
+    ))
+    assert calls == set()
+
+
+def test_new_instance_of_an_ambiguous_class_stays_unresolved(tmp_path):
+    calls = _calls(
+        tmp_path,
+        b=f"module Billing\n{SERVICE}end\n",
+        s=f"module Shipping\n{SERVICE}end\n",
+        c="class Controller\n  def go(i)\n    Service.new(i).post(i)\n  end\nend\n",
+    )
+    assert calls == set()
+
+
+@pytest.mark.parametrize("body", [
+    "Service.new(i).owner.post(i)",
+    "Service.new(i).missing",
+])
+def test_only_a_method_of_the_new_instance_binds(tmp_path, body):
+    calls = _calls(tmp_path, a=SERVICE + (
+        "class Decoy\n  def missing\n    1\n  end\nend\n"
+        f"class Controller\n  def go(i)\n    {body}\n  end\nend\n"
+    ))
+    assert calls == {("a_controller_go", "a_service")}
+
+
+def test_new_instance_binds_to_an_inherited_method(tmp_path):
+    calls = _calls(tmp_path, a=SERVICE + (
+        "class Refund < Service\nend\n"
+        "class Controller\n  def go(i)\n    Refund.new(i).post(i)\n  end\nend\n"
+    ))
+    assert calls == {("a_controller_go", "a_refund"), ("a_controller_go", "a_service_post")}
+
+
+@pytest.mark.parametrize("body", [
+    "Service.new(i).post(i)",
+    "s = Service.new(i)\n    s.post(i)",
+])
+def test_instance_call_does_not_bind_to_a_singleton_method(tmp_path, body):
+    calls = _calls(tmp_path, a=(
+        "class Service\n  def self.post(i)\n    i\n  end\nend\n"
+        f"class Controller\n  def go(i)\n    {body}\n  end\nend\n"
+    ))
+    assert calls == {("a_controller_go", "a_service")}
+
+
+def test_new_instance_binds_when_class_and_instance_methods_share_a_name(tmp_path):
+    # `def self.post(i) = new(i).post` beside `def post`: one node stands for both.
+    calls = _calls(tmp_path, a=(
+        "class Service\n  def self.post(i)\n    new(i).post\n  end\n"
+        "  def post\n    1\n  end\nend\n"
+        "class Controller\n  def go(i)\n    Service.new(i).post\n  end\nend\n"
+    ))
+    assert calls == {("a_controller_go", "a_service"), ("a_controller_go", "a_service_post")}

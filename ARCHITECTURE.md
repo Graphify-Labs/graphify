@@ -129,6 +129,15 @@ explicit export refresh the function without claiming a call target or an
 import-time cycle. Older graphs missing both the package link and the
 resolved symbol need a forced rebuild to recover the dependency.
 
+Returning or assigning a Python function imported through an unconditional
+module-level `from ... import ... as ...` binding emits an inferred
+`indirect_call`, not a direct call. It resolves only to a module-level function
+in the imported file, not to an unrelated same-named symbol. A rebound alias,
+nearer local import, or unavailable target does not get such an edge. This
+does not trace through re-exports or provide a general references search.
+Use `graphify update . --force` to recover these edges for unchanged callers
+in an existing graph.
+
 Wiki community audits and relationships on directed graphs include incoming
 and outgoing edges. Each incident edge contributes once per community,
 including distinct reciprocal and parallel edges.
