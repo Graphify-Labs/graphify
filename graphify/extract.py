@@ -7014,9 +7014,11 @@ def _resolve_python_member_calls(
     # The same aliases as written, for matching a capitalized receiver exactly:
     # Python names are case-sensitive, so `import m as config` never binds `Config`.
     import_alias_exact_by_filenode: dict[str, dict[str, set[str]]] = {}
-    # Targets of a plain, unaliased, undotted `import pkg` in each file. Only that
-    # form binds a package's own name: `import pkg.sub` binds `pkg`, not `sub`,
-    # and `from pkg import x` / `from . import x` never bind the package.
+    # Targets of a plain, unaliased, undotted `import pkg` or an unaliased
+    # `from pkg import Mod` / `from . import Mod` submodule import in each file.
+    # Only these unaliased forms bind a module or package under its own name:
+    # `import pkg.sub` binds `pkg`, not `sub`, and `from pkg import Cls` binds
+    # the symbol rather than the module.
     plain_imported_by_filenode: dict[str, set[str]] = {}
     # Targets of an unaliased dotted `import pkg.sub`, by the path it spells: the
     # file then calls `pkg.sub.f()` with that whole path as the receiver (#6161).
@@ -7040,6 +7042,14 @@ def _resolve_python_member_calls(
                 import_alias_by_filenode.setdefault(e.get("source"), {})[e.get("target")] = _key(alias)
                 import_alias_exact_by_filenode.setdefault(e.get("source"), {}).setdefault(
                     e.get("target"), set()).add(str(alias))
+        if (
+            e.get("relation") == "imports_from"
+            and e.get("context") == "submodule_import"
+            and not e.get("local_alias")
+        ):
+            src, target = e.get("source"), e.get("target")
+            if isinstance(src, str) and isinstance(target, str):
+                plain_imported_by_filenode.setdefault(src, set()).add(target)
         if e.get("relation") == "imports" and e.get("_python_plain_import") is True:
             src, target = e.get("source"), e.get("target")
             if not isinstance(src, str) or not isinstance(target, str):
@@ -7349,7 +7359,7 @@ def _resolve_python_member_calls(
         caller = rc.get("caller_nid")
         # A dispatch-table `module.func` value takes the module arm only: its
         # receiver is a bare name the extractor already checked is not a local.
-        if rc.get("indirect") and not (receiver and callee and caller and not receiver[:1].isupper()):
+        if rc.get("indirect") and not (receiver and callee and caller):
             continue
         if not rc.get("indirect") and receiver in ("self", "cls", "super") and callee and caller and not rc.get("_python_super_args"):
             target = _inherited_method(caller, callee, skip_own=receiver == "super")
@@ -7481,6 +7491,8 @@ def _resolve_python_member_calls(
                     if _module_stem_key(t) == rkey or file_aliases.get(t) == rkey
                     or (t in plain_imports and _package_key(t) == rkey)]
         if receiver[:1].isupper() and not mods:
+            if rc.get("indirect"):
+                continue
             # Class arm (#1446): a capitalized receiver is a class reference; an
             # instance (`self`, `obj`) never collides with a same-spelled class.
             class_nids = class_def_nids.get(rkey, [])
