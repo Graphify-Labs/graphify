@@ -175,6 +175,9 @@ from graphify.extractors.resolution import (  # noqa: E402,F401
     _cpp_include_path,
     _fold_go_types_into_context,
     _python_under_type_checking,
+    _python_branches,
+    _python_import_stays_bound,
+    _python_module_bindings,
     _merge_go_package_types,
     _node_disambiguation_source_key,
     _package_entry_candidates,
@@ -963,6 +966,41 @@ def _missing_relative_module_name(attempted: Path, root: Path, raw: str) -> str:
     return ".".join(parts) if parts else f"ref:{raw}"
 
 
+# The last file's module-level bindings, shared by its import statements:
+# (source, bindings), swapped as one tuple so a concurrent reader never mixes files.
+_PY_MODULE_BINDINGS_MEMO: list = [(None, {})]
+
+
+def _python_import_rebound(node, name: str, source: bytes) -> "str | None":
+    """How a later module-level statement rebinds ``name`` after import ``node``:
+    "always" when one does on every path (`import m as M` then `class M:`), so
+    ``name`` no longer names the module once the module has run; "branch" when
+    only a statement in another branch of an ``if``/``match`` around the import
+    does, so either may be bound; None when the import stays bound. An import in
+    a function or class, or under ``TYPE_CHECKING``, is never flagged; the
+    try/except rules are those of ``_python_import_stays_bound``."""
+    root = node.parent
+    while root is not None and root.type != "module":
+        if root.type in ("function_definition", "class_definition"):
+            return None
+        root = root.parent
+    if root is None or _python_under_type_checking(node, source):
+        return None
+    memo_source, bindings = _PY_MODULE_BINDINGS_MEMO[0]
+    if memo_source is not source:
+        bindings = _python_module_bindings(root, source)
+        _PY_MODULE_BINDINGS_MEMO[0] = (source, bindings)
+    if _python_import_stays_bound(node, name, source, bindings):
+        return None
+    branches = _python_branches(node)
+    same_path = [b for b in bindings.get(name, ())
+                 if not any(branches.get(statement, block) != block
+                            for statement, block in _python_branches(b).items())]
+    if _python_import_stays_bound(node, name, source, {name: same_path}):
+        return "branch"
+    return "always"
+
+
 def _import_python(
     node, source: bytes, file_nid: str, stem: str, edges: list, str_path: str,
     scope_stack: list[str] | None = None, scan_root: Path | None = None,
@@ -1036,6 +1074,9 @@ def _import_python(
                     edge["local_alias"] = raw_alias.strip()
                 if type_only:
                     edge["type_only"] = True
+                rebound = _python_import_rebound(node, local_binding, source)
+                if rebound:
+                    edge["_python_import_rebound"] = rebound
                 edges.append(edge)
     elif t == "import_from_statement":
         module_node = node.child_by_field_name("module_name")
@@ -1165,6 +1206,9 @@ def _import_python(
                 }
                 if local != imported:
                     sub_edge["local_alias"] = local
+                    rebound = _python_import_rebound(node, local, source)
+                    if rebound:
+                        sub_edge["_python_import_rebound"] = rebound
                 if not raw.startswith("."):
                     sub_edge["_python_import_module"] = sub_name
                     sub_edge["_python_import_bindings"] = [(imported, local)]
@@ -7012,21 +7056,27 @@ def _resolve_python_member_calls(
     # The same aliases as written, for matching a capitalized receiver exactly:
     # Python names are case-sensitive, so `import m as config` never binds `Config`.
     import_alias_exact_by_filenode: dict[str, dict[str, set[str]]] = {}
-    # Last line on which each file binds a name to an imported module, keyed by
-    # (target module, bound name); "" stands for a plain `import pkg`'s own name.
-    # A later top-level `class M:` / `def M():` rebinds that name.
-    import_line_by_filenode: dict[str, dict[tuple[str, str], int]] = {}
+    # Plain `import Pkg` targets whose binding is still in place once the module
+    # has run, for matching a capitalized receiver (see import_alias_exact_by_filenode).
+    plain_bound_by_filenode: dict[str, set[str]] = {}
+    # Names a module-level import binds in one branch of an `if`/`match` and a
+    # class, def or assignment rebinds in another: either may be bound, so a
+    # capitalized receiver of that name gets no edge (#6427).
+    branch_bound_names_by_filenode: dict[str, set[str]] = {}
+    plain_branch_by_filenode: dict[str, set[str]] = {}  # the same, for a plain `import Pkg`
+    # The extractor flags the import edge it emits; the corpus pass can emit a
+    # second edge for the same statement (`from pkg import mod as M`) without the
+    # flag, so the flag is looked up by statement: file, target, bound name, line.
+    rebound_by_statement: dict[tuple, str] = {}
+    for e in all_edges:
+        flag = e.get("_python_import_rebound")
+        if flag and e.get("relation") in ("imports", "imports_from"):
+            rebound_by_statement[(e.get("source"), e.get("target"),
+                                  e.get("local_alias") or "", e.get("source_location"))] = flag
 
-    def _location_line(loc: object) -> "int | None":
-        m = re.match(r"L(\d+)", str(loc or ""))
-        return int(m.group(1)) if m else None
-
-    def _note_import_line(src: object, target: object, name: str, edge: dict) -> None:
-        line = _location_line(edge.get("source_location"))
-        if line is None or not isinstance(src, str) or not isinstance(target, str):
-            return
-        lines = import_line_by_filenode.setdefault(src, {})
-        lines[(target, name)] = max(lines.get((target, name), line), line)
+    def _rebound(e: dict) -> "str | None":
+        return e.get("_python_import_rebound") or rebound_by_statement.get(
+            (e.get("source"), e.get("target"), e.get("local_alias") or "", e.get("source_location")))
     # Targets of a plain, unaliased, undotted `import pkg` in each file. Only that
     # form binds a package's own name: `import pkg.sub` binds `pkg`, not `sub`,
     # and `from pkg import x` / `from . import x` never bind the package.
@@ -7051,16 +7101,23 @@ def _resolve_python_member_calls(
             alias = e.get("local_alias")
             if alias:
                 import_alias_by_filenode.setdefault(e.get("source"), {})[e.get("target")] = _key(alias)
-                import_alias_exact_by_filenode.setdefault(e.get("source"), {}).setdefault(
-                    e.get("target"), set()).add(str(alias))
-                _note_import_line(e.get("source"), e.get("target"), str(alias), e)
+                rebound = _rebound(e)
+                if not rebound:
+                    import_alias_exact_by_filenode.setdefault(e.get("source"), {}).setdefault(
+                        e.get("target"), set()).add(str(alias))
+                elif rebound == "branch" and isinstance(e.get("source"), str):
+                    branch_bound_names_by_filenode.setdefault(e["source"], set()).add(str(alias))
         if e.get("relation") == "imports" and e.get("_python_plain_import") is True:
             src, target = e.get("source"), e.get("target")
             if not isinstance(src, str) or not isinstance(target, str):
                 continue
             if not e.get("local_alias") and e.get("_python_plain_import_undotted") is True:
                 plain_imported_by_filenode.setdefault(src, set()).add(target)
-                _note_import_line(src, target, "", e)
+                rebound = _rebound(e)
+                if not rebound:
+                    plain_bound_by_filenode.setdefault(src, set()).add(target)
+                elif rebound == "branch":
+                    plain_branch_by_filenode.setdefault(src, set()).add(target)
             dotted = e.get("_python_plain_import_dotted")
             if isinstance(dotted, str) and dotted:
                 dotted_imported_by_filenode.setdefault(src, {}).setdefault(dotted, set()).add(target)
@@ -7486,23 +7543,19 @@ def _resolve_python_member_calls(
             # mod as M`, `import Config` or `import Pkg` (#6400). Python names are
             # case-sensitive, so `import m as config` / `import config` never bind
             # `Config`, and `from Engine import Engine` binds the class, not the
-            # module Engine.py: both stay class references.
+            # module Engine.py: both stay class references. A binding a later
+            # module-level `class M:` / `def M():` / `M = ...` replaces is left out
+            # of both maps (#6427).
             exact_aliases = import_alias_exact_by_filenode.get(caller_file or "", {})
+            if receiver in branch_bound_names_by_filenode.get(caller_file or "", ()) or any(
+                _bound_module_name(t) == receiver
+                for t in plain_branch_by_filenode.get(caller_file or "", ())
+            ):
+                continue  # module or a same-named definition, depending on the branch
+            plain_bound = plain_bound_by_filenode.get(caller_file or "", set())
             mods = [t for t in imported_mods
                     if receiver in exact_aliases.get(t, ())
-                    or (t in plain_imports and _bound_module_name(t) == receiver)]
-            # A top-level `class M:` or `def M():` after the import rebinds `M`
-            # in that file, so `M.f()` then names the definition, not the module.
-            if mods and caller_file:
-                defined = [_location_line(node_by_id.get(nid, {}).get("source_location"))
-                           for nid in contains_exact.get((caller_file, receiver), ())]
-                last_def = max((d for d in defined if d is not None), default=None)
-                if last_def is not None:
-                    import_lines = import_line_by_filenode.get(caller_file, {})
-                    mods = [t for t in mods
-                            if max(import_lines.get((t, receiver), -1),
-                                   import_lines.get((t, ""), -1) if t in plain_imports else -1)
-                            > last_def]
+                    or (t in plain_bound and _bound_module_name(t) == receiver)]
         else:
             mods = [t for t in imported_mods
                     if _module_stem_key(t) == rkey or file_aliases.get(t) == rkey
@@ -16870,6 +16923,7 @@ def extract(
         e.pop("_python_plain_import", None)
         e.pop("_python_plain_import_undotted", None)
         e.pop("_python_plain_import_dotted", None)
+        e.pop("_python_import_rebound", None)
         # `_python_reexport_names` is deliberately NOT popped, like `_callable`
         # and `_cpp_include_proof`: an incremental rebuild hands it back on an
         # unchanged package __init__.py's import edges as resolution context,
