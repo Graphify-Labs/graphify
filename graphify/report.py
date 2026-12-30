@@ -4,6 +4,7 @@ from datetime import date
 import json
 import math
 from pathlib import Path
+import re
 import networkx as nx
 
 
@@ -430,6 +431,35 @@ def generate(
                 f"- `{ul}` → `{vl}`  [AMBIGUOUS]",
                 f"  {d.get('source_file', '')} · relation: {d.get('relation', 'unknown')}",
             ]
+
+    # File nodes are intentionally omitted from Knowledge Gaps. Report the
+    # AST coverage limitation separately, using persisted metadata so report
+    # regeneration never needs to reopen the original corpus (#3946).
+    symbol_free = [d for _, d in G.nodes(data=True) if d.get("_no_structural_symbols")]
+    if symbol_free:
+        def source_size(data):
+            # Early file-node snapshots used _source_bytes for this count.
+            size = data.get("_source_size_bytes", data.get("_source_bytes"))
+            return size if type(size) is int and size >= 0 else 0
+
+        symbol_free.sort(key=lambda d: (-source_size(d), d.get("source_file", "")))
+        lines += [
+            "", "## Files without structural symbols",
+            f"{len(symbol_free)} JavaScript file(s) yielded no functions, classes, imports or calls. "
+            "They may contain data whose contents are not extracted by AST; "
+            "file nodes and simple bindings do not imply complete coverage.",
+        ]
+        for data in symbol_free[:5]:
+            path = str(data.get("source_file", data.get("label", "")))
+            path = path.replace("\n", "\\n").replace("\r", "\\r")
+            # Backslashes do not escape backticks inside Markdown code spans.
+            # A longer delimiter and padding preserve arbitrary source names.
+            delimiter = "`" * (max((len(run) for run in re.findall(r"`+", path)), default=0) + 1)
+            lines.append(f"- {delimiter} {path} {delimiter} — {source_size(data):,} bytes")
+        if len(symbol_free) > 5:
+            lines.append(f"- {len(symbol_free) - 5} more file(s).")
+        lines.append("")
+        lines.append("Review these files and choose whether their data belongs in the graph before requesting semantic extraction.")
 
     # --- Gaps section ---
     # Same threshold the Summary and Communities headers used (#3148): this
