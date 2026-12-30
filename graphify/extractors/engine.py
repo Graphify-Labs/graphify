@@ -1338,12 +1338,14 @@ def _java_local_type_refs(
     method_node,
     source: bytes,
 ) -> list[tuple[str, str, int]]:
-    """``(name, role, line)`` for Java local variable declaration types.
+    """``(name, role, line)`` for Java local declaration types.
 
-    A lambda has no method node of its own, so locals declared in a lambda
-    body are credited to the enclosing method. Locals in a nested or
-    anonymous type's methods are left to those methods, which are walked as
-    scopes of their own.
+    Covers ordinary locals, enhanced-for variables, try-with-resources
+    resources, and catch formal parameters (including multi-catch). A lambda
+    has no method node of its own, so locals declared in a lambda body are
+    credited to the enclosing method. Locals in a nested or anonymous type's
+    methods are left to those methods, which are walked as scopes of their
+    own.
     """
     body = method_node.child_by_field_name("body")
     if body is None:
@@ -1367,8 +1369,25 @@ def _java_local_type_refs(
             "annotation_type_body",
         ):
             continue
-        if node.type == "local_variable_declaration":
-            type_node = node.child_by_field_name("type")
+        if node.type in (
+            "local_variable_declaration",
+            "enhanced_for_statement",
+            "resource",
+            "catch_formal_parameter",
+        ):
+            if node.type == "catch_formal_parameter":
+                # Multi-catch types sit under catch_type rather than a
+                # `type` field; collecting from it yields one ref per
+                # alternative.
+                type_node = next(
+                    (child for child in node.children
+                     if child.type == "catch_type"),
+                    None,
+                )
+            else:
+                # An existing-variable resource (`try (existing)`) has no
+                # type field and declares nothing new.
+                type_node = node.child_by_field_name("type")
             if type_node is not None:
                 declared: list[tuple[str, str]] = []
                 # `var` is an inferred type, not a reference to a type named
