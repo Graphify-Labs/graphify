@@ -906,12 +906,12 @@ def graph_diff(G_old: nx.Graph, G_new: nx.Graph) -> dict:
     removed_node_ids = old_nodes - new_nodes
 
     new_nodes_list = [
-        {"id": n, "label": G_new.nodes[n].get("label", n)}
-        for n in added_node_ids
+        {"id": nid, "label": G_new.nodes[nid].get("label", nid)}
+        for nid in sorted(added_node_ids, key=lambda node: (type(node).__name__, str(node)))
     ]
     removed_nodes_list = [
-        {"id": n, "label": G_old.nodes[n].get("label", n)}
-        for n in removed_node_ids
+        {"id": nid, "label": G_old.nodes[nid].get("label", nid)}
+        for nid in sorted(removed_node_ids, key=lambda node: (type(node).__name__, str(node)))
     ]
 
     def edge_key(G: nx.Graph, u, v, data: dict) -> tuple:
@@ -963,27 +963,39 @@ def graph_diff(G_old: nx.Graph, G_new: nx.Graph) -> dict:
     added_edge_keys = (new_edge_keys - old_edge_keys) | reversed_edge_keys
     removed_edge_keys = (old_edge_keys - new_edge_keys) | reversed_edge_keys
 
-    new_edges_list = [
-        {
-            "source": _edge_endpoints(u, v, d)[0],
-            "target": _edge_endpoints(u, v, d)[1],
-            "relation": d.get("relation", ""),
-            "confidence": d.get("confidence", ""),
-        }
-        for k in added_edge_keys
-        for u, v, d in new_raw_edges[k]
-    ]
+    new_edges_list = sorted(
+        [
+            {
+                "source": _edge_endpoints(u, v, d)[0],
+                "target": _edge_endpoints(u, v, d)[1],
+                "relation": d.get("relation", ""),
+                "confidence": d.get("confidence", ""),
+            }
+            for key in added_edge_keys
+            for u, v, d in new_raw_edges[key]
+        ],
+        key=lambda edge: tuple(
+            (type(value).__name__, str(value))
+            for value in (edge["source"], edge["target"], edge["relation"], edge["confidence"])
+        ),
+    )
 
-    removed_edges_list = [
-        {
-            "source": _edge_endpoints(u, v, d)[0],
-            "target": _edge_endpoints(u, v, d)[1],
-            "relation": d.get("relation", ""),
-            "confidence": d.get("confidence", ""),
-        }
-        for k in removed_edge_keys
-        for u, v, d in old_raw_edges[k]
-    ]
+    removed_edges_list = sorted(
+        [
+            {
+                "source": _edge_endpoints(u, v, d)[0],
+                "target": _edge_endpoints(u, v, d)[1],
+                "relation": d.get("relation", ""),
+                "confidence": d.get("confidence", ""),
+            }
+            for key in removed_edge_keys
+            for u, v, d in old_raw_edges[key]
+        ],
+        key=lambda edge: tuple(
+            (type(value).__name__, str(value))
+            for value in (edge["source"], edge["target"], edge["relation"], edge["confidence"])
+        ),
+    )
 
     parts = []
     if new_nodes_list:
