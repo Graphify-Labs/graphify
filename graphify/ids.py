@@ -130,7 +130,8 @@ def label_key(label: object) -> str:
     one, and a call on either could bind to the other.
     """
     # Not casefold(): it would give the classes Straße and Strasse one key.
-    return label_name(label).replace("_", "").lower()
+    # lower() writes a Greek sigma at the end of a word as ς, elsewhere as σ.
+    return label_name(label).replace("_", "").lower().replace("ς", "σ")
 
 
 def decl_salt(name: str) -> str:
