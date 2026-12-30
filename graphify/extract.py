@@ -7011,6 +7011,9 @@ def _resolve_python_member_calls(
     # to the module in the importing file. Keyed by (importing file, target module)
     # so two files aliasing the same module differently each match their own.
     import_alias_by_filenode: dict[str, dict[str, str]] = {}
+    # The same aliases as written, for matching a capitalized receiver exactly:
+    # Python names are case-sensitive, so `import m as config` never binds `Config`.
+    import_alias_exact_by_filenode: dict[str, dict[str, set[str]]] = {}
     # Targets of a plain, unaliased, undotted `import pkg` in each file. Only that
     # form binds a package's own name: `import pkg.sub` binds `pkg`, not `sub`,
     # and `from pkg import x` / `from . import x` never bind the package.
@@ -7035,6 +7038,8 @@ def _resolve_python_member_calls(
             alias = e.get("local_alias")
             if alias:
                 import_alias_by_filenode.setdefault(e.get("source"), {})[e.get("target")] = _key(alias)
+                import_alias_exact_by_filenode.setdefault(e.get("source"), {}).setdefault(
+                    e.get("target"), set()).add(str(alias))
         if e.get("relation") == "imports" and e.get("_python_plain_import") is True:
             src, target = e.get("source"), e.get("target")
             if not isinstance(src, str) or not isinstance(target, str):
@@ -7069,6 +7074,15 @@ def _resolve_python_member_calls(
         if not sf or _source_file_stem(sf) != "__init__":
             return ""
         return _key(Path(sf).parent.name)
+
+    def _bound_module_name(nid: str) -> str:
+        # The name, as written, that an unaliased `import x` binds to `nid`: the
+        # module's file stem, or the package's directory for pkg/__init__.py.
+        sf = node_by_id.get(nid, {}).get("source_file") or ""
+        if not sf:
+            return ""
+        stem = _source_file_stem(sf)
+        return Path(sf).parent.name if stem == "__init__" else stem
 
     existing_pairs = {(e.get("source"), e.get("target")) for e in all_edges}
     # A dispatch-table value is only pre-empted by an edge that already says the
@@ -7436,34 +7450,47 @@ def _resolve_python_member_calls(
             # config.get()`), so it names a value, not the imported module or class
             # it shares a name with. Its type is unknown here: no edge (#6163).
             continue
+        # Module arm (#1883): the receiver may be an imported module. Resolve it
+        # against the modules imported into the caller's own file (so `self`/`obj`/
+        # local instances, which are not imported modules, never match), then to
+        # the single callable that module contains. A receiver also matches the
+        # local alias bound on that import edge (#2082), so an aliased import
+        # resolves the same as the bare name.
+        rkey = _key(receiver)
+        caller_file = _file_node(caller)
+        if caller_file is None and rc.get("indirect") and caller in imported_by_filenode and caller not in file_of_node:
+            caller_file = str(caller)  # a module-level dispatch table: the caller IS the file
+        file_aliases = import_alias_by_filenode.get(caller_file, {})
+        plain_imports = plain_imported_by_filenode.get(caller_file or "", set())
+        imported_mods = [t for t in imported_by_filenode.get(caller_file, ())
+                         if (t in contains_children or t in reexports_by_filenode)
+                         and t not in file_of_node]
         if receiver[:1].isupper():
+            # A capitalized receiver names a module only when the caller's file
+            # binds that exact name to it: `import mathlib as M`, `from pkg import
+            # mod as M`, `import Config` or `import Pkg` (#6400). Python names are
+            # case-sensitive, so `import m as config` / `import config` never bind
+            # `Config`, and `from Engine import Engine` binds the class, not the
+            # module Engine.py: both stay class references.
+            exact_aliases = import_alias_exact_by_filenode.get(caller_file or "", {})
+            mods = [t for t in imported_mods
+                    if receiver in exact_aliases.get(t, ())
+                    or (t in plain_imports and _bound_module_name(t) == receiver)]
+        else:
+            mods = [t for t in imported_mods
+                    if _module_stem_key(t) == rkey or file_aliases.get(t) == rkey
+                    or (t in plain_imports and _package_key(t) == rkey)]
+        if receiver[:1].isupper() and not mods:
             # Class arm (#1446): a capitalized receiver is a class reference; an
             # instance (`self`, `obj`) never collides with a same-spelled class.
-            class_nids = class_def_nids.get(_key(receiver), [])
+            class_nids = class_def_nids.get(rkey, [])
             if len(class_nids) != 1:  # absent or ambiguous -> bail (god-node guard)
                 continue
             _emit_call(caller, _method_of(class_nids[0], callee), rc)
-        else:
-            # Module arm (#1883): a lowercase receiver may be an imported module.
-            # Resolve it against the modules imported into the caller's own file
-            # (so `self`/`obj`/local instances, which are not imported modules,
-            # never match), then to the single callable that module contains. A
-            # receiver also matches the local alias bound on that import edge
-            # (#2082), so an aliased import resolves the same as the bare name.
-            rkey = _key(receiver)
-            caller_file = _file_node(caller)
-            if caller_file is None and rc.get("indirect") and caller in imported_by_filenode and caller not in file_of_node:
-                caller_file = str(caller)  # a module-level dispatch table: the caller IS the file
-            file_aliases = import_alias_by_filenode.get(caller_file, {})
-            plain_imports = plain_imported_by_filenode.get(caller_file or "", set())
-            mods = [t for t in imported_by_filenode.get(caller_file, ())
-                    if (t in contains_children or t in reexports_by_filenode)
-                    and t not in file_of_node
-                    and (_module_stem_key(t) == rkey or file_aliases.get(t) == rkey
-                         or (t in plain_imports and _package_key(t) == rkey))]
-            if len(mods) != 1:  # not an imported module, or ambiguous -> bail
-                continue
-            _emit_call(caller, _module_member(mods[0], callee), rc)
+            continue
+        if len(mods) != 1:  # not an imported module, or ambiguous -> bail
+            continue
+        _emit_call(caller, _module_member(mods[0], callee), rc)
 
     # A local bound to a uniquely resolved method call may take the method's
     # scalar return annotation. Container/union/unknown return types do not name
@@ -16007,8 +16034,9 @@ def extract(
     _csharp_overload_cache: dict = {}  # filled on first use (#4584)
     _jvm_index = None  # built on first Kotlin/Java bare call (#4935)
     _kotlin_reference_index = None  # built on first deferred Kotlin `::name`
+    _module_contains = None
     for rc in all_raw_calls:
-        if rc.get("_ambiguous_python_import"):
+        if rc.get("_ambiguous_python_import") or rc.get("_python_unresolved_alias_reference"):
             continue
         callee = rc.get("callee", "")
         if not callee:
@@ -16125,10 +16153,51 @@ def extract(
             ]
             if direct_matches:
                 candidates = direct_matches
-        if rc.get("language") == "go" or _lang_family(rc.get("source_file")) == "jsts":
-            # Go and JS/TS bare calls never reach class/type methods (methods
-            # always require a receiver such as `this.m()` or `obj.m()`, #6298).
+            if rc.get("indirect"):
+                if _module_contains is None:
+                    _module_contains = {
+                        (edge["source"], edge["target"])
+                        for edge in all_edges + list(resolution_context_edges or [])
+                        if edge.get("relation") == "contains"
+                    }
+                candidates = [
+                    candidate for candidate in candidates
+                    if (nid_to_file_nid.get(candidate), candidate) in _module_contains
+                ]
+                if len(candidates) != 1:
+                    continue
+        if rc.get("language") == "go" or _lang_family(rc.get("source_file")) in ("jsts", "php"):
+            # Go, JS/TS, and PHP bare calls never reach class/type methods (methods
+            # always require a receiver such as `this.m()`, `obj.m()`, or `$obj->m()`, #6298).
             candidates = [candidate for candidate in candidates if candidate not in _method_nids]
+        elif (
+            not rc.get("is_member_call")
+            and (
+                str(rc.get("source_file", "")).endswith(".swift")
+                or (
+                    not rc.get("kotlin_function_reference")
+                    and (
+                        rc.get("lang") in ("java", "csharp")
+                        or str(rc.get("source_file", "")).endswith(
+                            (".java", ".cs", ".scala", ".cpp", ".cc", ".cxx", ".hpp", ".h", ".cu", ".cuh")
+                        )
+                    )
+                )
+            )
+        ):
+            # In Swift, _self_call_target already checked the caller's own type
+            # and in-file bases; free functions cannot reach class methods (#6375).
+            # For Java/C#/Scala/C++, _lexical_call_target already checked the
+            # caller's own class, in-file bases, and enclosing classes (#6358).
+            # The C++ family also covers inline methods in headers (.h/.cu/.cuh),
+            # where the engine still parses with tree_sitter_cpp. Any same-file
+            # method that still reaches this fallback belongs to an unrelated
+            # class and must not bind by bare name alone.
+            rc_sf = str(rc.get("source_file", ""))
+            candidates = [
+                candidate for candidate in candidates
+                if not (candidate in _method_nids and nid_to_source_file.get(candidate) == rc_sf)
+            ]
         if not candidates:
             continue
         # A bare Kotlin call has no `lang` tag and no argument count; it can still
