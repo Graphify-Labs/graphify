@@ -4128,24 +4128,36 @@ def dispatch_command(cmd: str) -> None:
         with_history = False
         args = sys.argv[2:]
         watch_arg: str | None = None
-        for a in args:
+        i = 0
+        while i < len(args):
+            a = args[i]
             if a == "--force":
                 force = True
-                continue
-            if a == "--no-cluster":
+                i += 1
+            elif a == "--no-cluster":
                 no_cluster = True
-                continue
-            if a == "--history":
+                i += 1
+            elif a == "--history":
                 with_history = True
-                continue
-            if a.startswith("-"):
+                i += 1
+            elif a == "--enable-logging":
+                os.environ["GRAPHIFY_EXTRACT_LOGS"] = "1"
+                i += 1
+            elif a == "--logging-config" and i + 1 < len(args):
+                os.environ["GRAPHIFY_LOGGING_CONFIG"] = args[i + 1]
+                i += 2
+            elif a.startswith("--logging-config="):
+                os.environ["GRAPHIFY_LOGGING_CONFIG"] = a.split("=", 1)[1]
+                i += 1
+            elif a.startswith("-"):
                 print(f"error: unknown update option: {a}", file=sys.stderr)
                 sys.exit(2)
-            if watch_arg is not None:
+            elif watch_arg is not None:
                 print("error: update accepts at most one path argument", file=sys.stderr)
                 sys.exit(2)
-            watch_arg = a
-
+            else:
+                watch_arg = a
+                i += 1
         if watch_arg is not None:
             watch_path = Path(watch_arg)
         else:
@@ -5148,6 +5160,12 @@ def dispatch_command(cmd: str) -> None:
                 google_workspace = True; i += 1
             elif a == "--no-gitignore":
                 no_gitignore = True; i += 1
+            elif a == "--enable-logging":
+                os.environ["GRAPHIFY_EXTRACT_LOGS"] = "1"; i += 1
+            elif a == "--logging-config" and i + 1 < len(args):
+                os.environ["GRAPHIFY_LOGGING_CONFIG"] = args[i + 1]; i += 2
+            elif a.startswith("--logging-config="):
+                os.environ["GRAPHIFY_LOGGING_CONFIG"] = a.split("=", 1)[1]; i += 1
             elif a == "--global":
                 global_merge = True; i += 1
             elif a == "--as" and i + 1 < len(args):
