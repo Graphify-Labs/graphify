@@ -655,12 +655,24 @@ def _merge_missing_attributes(survivor: dict, duplicate: dict) -> dict:
         # ghost-merge (#2068) and watch deletion logic (#2091 review).
         if key == "_origin":
             continue
+        # Defer end lines until the file and start line have been merged.
+        if key in ("source_end_location", "definition_end_location"):
+            continue
         if value is None:
             continue
         # Treat an explicit None on the survivor as absent — the codebase emits
         # `source_location: None`, and that is exactly the attribute #2091 loses.
         if merged.get(key) is None:
             merged[key] = value
+    # An end location is only meaningful beside the file/start it was measured from.
+    for key, fields in (
+        ("source_end_location", ("source_file", "source_location")),
+        ("definition_end_location", ("definition_file", "definition_location")),
+    ):
+        if survivor.get(key) is not None or duplicate.get(key) is None:
+            continue
+        if all(duplicate.get(field) and merged.get(field) == duplicate[field] for field in fields):
+            merged[key] = duplicate[key]
     return merged
 
 
