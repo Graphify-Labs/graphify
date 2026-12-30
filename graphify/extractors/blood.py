@@ -8,10 +8,12 @@ place of imports -- plus a few Blood-specific items (``service``/``layer``/
 ``bundle``/``namespace``) and effect clauses (``needs { ... }``/``fails { ... }``/
 ``provide { ... }``) between a function's return type and its body.
 
-There is no Python ``tree_sitter_blood`` binding on PyPI (the preview grammar
-ships for npm/Cargo/Go only) and Blood's compiler/spec are not yet public, so
-this is a regex extractor in the Pascal-fallback mould rather than a tree-sitter
-pass. It emits the same node/edge/raw_calls schema as the other extractors.
+This is the regex fallback, in the Pascal-fallback mould: ``.blood`` dispatches
+through ``graphify.extractors.blood_ts``, which prefers the tree-sitter grammar
+(the optional ``graphifyy[blood]`` dependency ``tree-sitter-blood``, Graphify
+Labs' fork of Anomaly's grammar) and falls back here when that wheel is absent.
+This pass emits the same node/edge/raw_calls schema as the AST path and the other
+extractors, so the two are interchangeable.
 
 Produces nodes for: the file, each ``namespace``, free functions, methods
 (``fn`` inside an ``impl``/``trait``), structs, enums (with a ``case_of`` edge
@@ -65,6 +67,10 @@ _NS_RE = re.compile(r'\bnamespace\b\s+(' + _SEG + r'(?:\.' + _SEG + r')*)')
 _TEST_NAME_RE = re.compile(r'\s*"((?:\\.|[^"\\\n])*)"')
 # A call site: a (possibly dotted) path followed by ``(``.
 _CALL_RE = re.compile(r'(' + _SEG + r'(?:\s*\.\s*' + _SEG + r')*)\s*\(')
+# A type-name token inside a signature or field-type region: a (possibly
+# dotted, possibly raw) identifier path. The reference pass keeps only those
+# whose final segment is Capitalized and resolves to a type declared in-file.
+_TYPE_TOK_RE = re.compile(_SEG + r'(?:\.' + _SEG + r')*')
 
 
 def _unraw(s: str) -> str:
@@ -283,6 +289,19 @@ def extract_blood(path: Path) -> dict:
     # (caller_nid, scan_start, scan_end) bodies to scan for calls once every
     # free function node is known.
     func_bodies: list[tuple[str, int, int]] = []
+    # Declared type name -> its node id (None when the name is declared more than
+    # once in this file, so a reference to it is ambiguous and dropped). Used to
+    # resolve type references in signatures and fields to same-file type nodes.
+    type_name_to_nid: dict[str, str | None] = {}
+    # (source_nid, signature/field fragment, line, context) sites to scan for
+    # type references once every type node is known (types may be forward-used).
+    type_ref_sites: list[tuple[str, str, int, str]] = []
+
+    def reg_type(name: str, nid: str) -> None:
+        if name in type_name_to_nid and type_name_to_nid[name] != nid:
+            type_name_to_nid[name] = None
+        else:
+            type_name_to_nid[name] = nid
 
     # Precomputed newline offsets: a file with thousands of call sites would
     # otherwise rescan from the start for every one (quadratic).
@@ -378,6 +397,7 @@ def extract_blood(path: Path) -> dict:
                 elif owner:
                     owner_nid = _make_id(stem, owner)
                     add_node(owner_nid, owner, line)
+                    reg_type(owner, owner_nid)
                     nid = _make_id(owner_nid, name)
                     add_node(nid, f".{name}()", line)
                     add_edge(owner_nid, nid, "method", line)
@@ -386,6 +406,11 @@ def extract_blood(path: Path) -> dict:
                     add_node(nid, f"{name}()", line)
                     add_edge(container_nid, nid, "contains", line)
                     add_free_fn(name, nid)
+                # The signature (params, return type, effect clauses) up to the
+                # body is scanned later for references to declared types.
+                sig_end = bstart if bstart is not None else item_end
+                type_ref_sites.append((nid, blanked[dm.end():sig_end], line,
+                                       "signature_type"))
                 if bstart is not None:
                     func_bodies.append((nid, bstart, bend))
                 pos = max(item_end, kw_end)
@@ -402,6 +427,7 @@ def extract_blood(path: Path) -> dict:
                 nid = _make_id(stem, name)
                 add_node(nid, name, line)
                 add_edge(container_nid, nid, "contains", line)
+                reg_type(name, nid)
                 # Find the body ``{``: step over generics and any ``: Super``
                 # clause (a ``layer``/``service`` can name a parent). A bodyless
                 # forward declaration ends at ``;`` before any ``{``.
@@ -416,7 +442,11 @@ def extract_blood(path: Path) -> dict:
                         _scan_variants(bo + 1, bend, nid)
                     elif kw in _METHOD_CONTAINERS:
                         scan(bo + 1, bend, nid, in_type=True)
-                    # struct bodies hold fields only; nothing to recurse into.
+                    # A struct/enum body carries field and variant-payload types;
+                    # link the type to each declared type it names.
+                    if kw in ("struct", "enum"):
+                        type_ref_sites.append(
+                            (nid, blanked[bo + 1:bend], line, "field_type"))
                     pos = bend + 1
                 else:
                     pos = sc + 1 if sc != -1 else max(q, kw_end)
@@ -440,6 +470,7 @@ def extract_blood(path: Path) -> dict:
                     continue
                 type_nid = _make_id(stem, type_name)
                 add_node(type_nid, type_name, line)
+                reg_type(type_name, type_nid)
                 if fm and trait_name:
                     same = _make_id(stem, trait_name)
                     trait_nid = same if same in seen_ids else _make_id(trait_name)
@@ -470,10 +501,12 @@ def extract_blood(path: Path) -> dict:
             # const / type alias: a named declaration with no scannable body.
             im = _IDENT_RE.match(blanked, kw_end, end)
             if im:
-                name = _unraw(im.group(1))
+                name = _unraw(im.group(1)).split(".")[-1]
                 nid = _make_id(stem, name)
                 add_node(nid, name, line)
                 add_edge(container_nid, nid, "contains", line)
+                if kw == "type":
+                    reg_type(name, nid)
                 pos = _expr_end(blanked, im.end(), end)
             else:
                 pos = kw_end
@@ -542,6 +575,10 @@ def extract_blood(path: Path) -> dict:
     # resolver rather than guessed.
     for caller_nid, bstart, bend in func_bodies:
         for cm in _CALL_RE.finditer(blanked, bstart, bend):
+            # An ``@name(...)`` is an attribute/annotation (@derive, @inline,
+            # @intrinsic, @overflow, ...), not a function call.
+            if cm.start() > 0 and blanked[cm.start() - 1] == "@":
+                continue
             pathtext = re.sub(r'\s+', '', cm.group(1))
             raw_last = pathtext.split(".")[-1]
             callee = _unraw(raw_last)
@@ -571,6 +608,21 @@ def extract_blood(path: Path) -> dict:
                     "is_member_call": False, "source_file": str_path,
                     "source_location": f"L{call_line}",
                 })
+
+    # Type-reference edges. A function references the types in its signature
+    # (parameters, return, effect clauses); a struct/enum references its field
+    # and variant-payload types. Only names that resolve to a type declared in
+    # this file are linked -- primitives, generic parameters and external types
+    # have no local node and are skipped, which keeps precision high and avoids
+    # god nodes. Cross-file type resolution is left to the shared resolvers.
+    for src_nid, frag, ln, ctx in type_ref_sites:
+        for tm in _TYPE_TOK_RE.finditer(frag):
+            tname = _unraw(tm.group(0)).split(".")[-1]
+            if not tname[:1].isupper():
+                continue
+            tgt = type_name_to_nid.get(tname)
+            if tgt and tgt != src_nid:
+                add_edge(src_nid, tgt, "references", ln, context=ctx)
 
     clean_edges = [e for e in edges
                    if e["source"] in seen_ids and e["target"] in seen_ids]

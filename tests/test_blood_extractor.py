@@ -1,8 +1,11 @@
-"""Tests for the Blood extractor (graphify/extractors/blood.py).
+"""Tests for the regex Blood extractor (graphify/extractors/blood.py).
 
 Blood is Anomaly's systems language (Rust-like surface, effect clauses, no
-imports). The extractor is a regex fallback -- no Python tree-sitter binding
-exists -- so these tests pin the node/edge/raw_calls behaviour directly.
+imports). ``.blood`` dispatches through ``graphify.extractors.blood_ts``, which
+prefers the tree-sitter grammar (optional ``graphifyy[blood]`` dependency) and
+falls back to this regex extractor when the wheel is absent. These tests pin the
+regex fallback's node/edge/raw_calls behaviour directly; the AST path and the
+dispatch are covered in test_blood_ast_extractor.py.
 """
 from __future__ import annotations
 
@@ -11,6 +14,7 @@ from pathlib import Path
 from graphify.detect import CODE_EXTENSIONS, FileType, classify_file
 from graphify.extract import _DISPATCH, extract
 from graphify.extractors.blood import extract_blood
+from graphify.extractors.blood_ts import extract_blood as extract_blood_dispatch
 
 
 def _labels(result: dict) -> set[str]:
@@ -29,7 +33,7 @@ def _edges(result: dict, relation: str) -> set[tuple[str, str]]:
 def test_blood_extension_is_registered():
     assert ".blood" in CODE_EXTENSIONS
     assert ".blood" in _DISPATCH
-    assert _DISPATCH[".blood"] is extract_blood
+    assert _DISPATCH[".blood"] is extract_blood_dispatch
 
 
 def test_blood_file_classified_as_code(tmp_path):
@@ -316,6 +320,73 @@ def test_blood_workspace_manifest(tmp_path):
     r = extract_blood(f)
     assert "Workspace" in _labels(r)
     assert ("workspace.blood", "Workspace") in _edges(r, "contains")
+
+
+def test_blood_signature_types_emit_references(tmp_path):
+    # A function references the locally-declared types in its signature:
+    # parameters and the return type. Primitives (u64) and undeclared external
+    # types (Reader) have no local node and must not produce an edge.
+    src = (
+        "namespace app\n"
+        "struct Config { }\n"
+        "struct Report { }\n"
+        "fn build(cfg: Config, n: u64) -> Report {\n"
+        "    Report { }\n"
+        "}\n"
+    )
+    f = tmp_path / "s.blood"
+    f.write_text(src)
+    r = extract_blood(f)
+    refs = _edges(r, "references")
+    assert ("build()", "Config") in refs
+    assert ("build()", "Report") in refs
+    # No reference to a primitive or to a type that is not declared in-file.
+    assert not any(tgt == "u64" for _, tgt in refs)
+    assert not any(tgt == "Reader" for _, tgt in refs)
+
+
+def test_blood_field_types_emit_references(tmp_path):
+    # A struct references the locally-declared types of its fields.
+    src = (
+        "namespace app\n"
+        "struct Inner { }\n"
+        "struct Outer {\n"
+        "    inner: Inner,\n"
+        "    count: u32,\n"
+        "}\n"
+    )
+    f = tmp_path / "f.blood"
+    f.write_text(src)
+    r = extract_blood(f)
+    refs = _edges(r, "references")
+    assert ("Outer", "Inner") in refs
+    assert not any(tgt == "u32" for _, tgt in refs)
+    # A struct must not reference itself.
+    assert ("Outer", "Outer") not in refs
+
+
+def test_blood_attributes_are_not_calls(tmp_path):
+    # ``@derive(...)``/``@inline(...)`` etc. are attributes, not function calls,
+    # and must not land in raw_calls or mint call edges.
+    src = (
+        "namespace app\n"
+        "@derive(Debug, Clone)\n"
+        "@inline(always)\n"
+        "fn helper() -> () {\n"
+        "    real()\n"
+        "}\n"
+        "fn real() -> () { }\n"
+    )
+    f = tmp_path / "a.blood"
+    f.write_text(src)
+    r = extract_blood(f)
+    # Attributes land in neither raw_calls nor call edges.
+    callees = {rc["callee"] for rc in r["raw_calls"]}
+    assert "derive" not in callees
+    assert "inline" not in callees
+    assert not any(tgt in {"derive", "inline"} for _, tgt in _edges(r, "calls"))
+    # The genuine call still resolves to the local free function.
+    assert ("helper()", "real()") in _edges(r, "calls")
 
 
 def test_blood_end_to_end_through_extract(tmp_path):
