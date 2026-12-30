@@ -1209,7 +1209,7 @@ def _import_python(
                 }
                 if local != imported:
                     sub_edge["local_alias"] = local
-                    sub_edge["_python_import_rebound"] = _python_import_rebound(node, local, source) or ""
+                sub_edge["_python_import_rebound"] = _python_import_rebound(node, local, source) or ""
                 if not raw.startswith("."):
                     sub_edge["_python_import_module"] = sub_name
                     sub_edge["_python_import_bindings"] = [(imported, local)]
@@ -7110,6 +7110,9 @@ def _resolve_python_member_calls(
     # Every import binding a later module-level statement rebinds, always or in a
     # branch, as (target, alias, "" for a plain import), for the lowercase arm.
     rebound_imports_by_filenode: dict[str, set[tuple[str, str]]] = {}
+    # Targets of an unaliased `from pkg import mod` whose binding stays: they keep
+    # the lowercase name `mod` bound even if another import of it is rebound.
+    from_bound_by_filenode: dict[str, set[str]] = {}
     # The extractor marks each import edge it emits ("" when the binding stays);
     # the corpus pass can emit a second edge for the same statement (`from pkg
     # import mod as M`) without the mark, so marks are gathered by statement:
@@ -7162,6 +7165,15 @@ def _resolve_python_member_calls(
                     rebound_imports_by_filenode.setdefault(e["source"], set()).add((e["target"], str(alias)))
                     if rebound == "branch":
                         branch_bound_names_by_filenode.setdefault(e["source"], set()).add(str(alias))
+        if (e.get("relation") == "imports_from" and not alias
+                and isinstance(e.get("_python_import_rebound"), str)):
+            src, target = e.get("source"), e.get("target")
+            if isinstance(src, str) and isinstance(target, str):
+                # `from pkg import mod` binds `mod`, like a plain `import mod` (#6427).
+                if _rebound(e):
+                    rebound_imports_by_filenode.setdefault(src, set()).add((target, ""))
+                else:
+                    from_bound_by_filenode.setdefault(src, set()).add(target)
         if e.get("relation") == "imports" and e.get("_python_plain_import") is True:
             src, target = e.get("source"), e.get("target")
             if not isinstance(src, str) or not isinstance(target, str):
@@ -7622,7 +7634,8 @@ def _resolve_python_member_calls(
                 any(receiver in names
                     for names in import_alias_exact_by_filenode.get(caller_file or "", {}).values())
                 or any(_bound_module_name(t) == receiver
-                       for t in plain_bound_by_filenode.get(caller_file or "", ()))
+                       for t in plain_bound_by_filenode.get(caller_file or "", set())
+                       | from_bound_by_filenode.get(caller_file or "", set()))
             ):
                 continue
             mods = [t for t in imported_mods

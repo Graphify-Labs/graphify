@@ -2249,6 +2249,26 @@ def test_python_same_line_imports_are_told_apart(tmp_path, line, receiver, expec
     assert _python_call_targets(result, "use()") == expected
 
 
+@pytest.mark.parametrize("rebinding,expected", [
+    ("class mathlib:\n    @staticmethod\n    def run():\n        return 2\n", []),
+    ("mathlib = None\n", []),
+    ("if FLAG:\n    mathlib = None\n", []),
+    ("mathlib = None\nfrom pkg import mathlib\n", [("run()", "mathlib.py")]),
+    ("", [("run()", "mathlib.py")]),
+])
+def test_python_rebound_unaliased_from_import_gets_no_module_edge(tmp_path, rebinding, expected):
+    """`from pkg import mathlib` binds `mathlib` like `import mathlib` does: a later
+    module-level class or assignment replaces it, unless it is imported again (#6427)."""
+    (tmp_path / "pkg").mkdir()
+    (tmp_path / "pkg" / "__init__.py").write_text("")
+    (tmp_path / "pkg" / "mathlib.py").write_text("def run():\n    return 1\n")
+    caller = tmp_path / "caller.py"
+    caller.write_text(f"from pkg import mathlib\n\n{rebinding}\ndef use():\n    return mathlib.run()\n")
+    files = [caller, tmp_path / "pkg" / "__init__.py", tmp_path / "pkg" / "mathlib.py"]
+    result = extract(files, cache_root=tmp_path)
+    assert _python_call_targets(result, "use()") == expected
+
+
 def test_old_ast_cache_does_not_hide_class_rebinding_capitalized_import(tmp_path, monkeypatch):
     """An AST cache written before import edges recorded `_python_import_rebound`
     must be re-extracted, or `M.run()` keeps resolving to the module (#6427)."""
