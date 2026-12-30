@@ -7,12 +7,15 @@ is no `implements` edge for the shared dispatch mechanism to read, and the
 concrete method used to sit unreachable from every call through the interface.
 
 `resolve_go_interface_dispatch` infers the implementers from method sets (every
-method name the interface requires) and links each requirement to the matching
-method. Confidence falls as the implementer count grows (0.85 / 0.75 / 0.65).
+method name the interface requires with a compatible signature shape) and links
+each requirement to the matching method. Confidence falls as the implementer count grows (0.85 / 0.75 / 0.65).
 """
 from __future__ import annotations
 
 from pathlib import Path
+from unittest.mock import patch
+
+import pytest
 
 from graphify.extract import extract
 
@@ -220,3 +223,175 @@ def test_a_non_go_interface_is_untouched(tmp_path):
     ]
     resolve_go_interface_dispatch([], nodes, edges)
     assert not any(e["relation"] == "dispatches_to" for e in edges)
+
+
+def test_incompatible_signatures_do_not_contribute_to_dispatch_or_confidence(tmp_path):
+    dispatch, r = _extract(tmp_path, {"api.go": """package api
+type Reader interface { Read(int) int }
+type Good struct{}
+func (*Good) Read(x int) (n int) { return x }
+type NoArgs struct{}
+func (NoArgs) Read() int { return 0 }
+type TwoResults struct{}
+func (TwoResults) Read(x int) (int, error) { return x, nil }
+type Variadic struct{}
+func (Variadic) Read(xs ...int) int { return len(xs) }
+"""})
+    assert dispatch == {(_find(r, ".Read()", "reader"), _find(r, ".Read()", "good"))}
+    edge, = [e for e in r["edges"] if e["relation"] == "dispatches_to"]
+    assert edge["confidence"] == "INFERRED"
+    assert edge["confidence_score"] == 0.85
+
+
+def test_known_parameter_and_result_mismatches_are_filtered_before_the_cap(tmp_path):
+    # Counts alone leave too many candidates to emit even the valid edge.
+    extras = "".join(f"type T{i} struct{{}}\nfunc (T{i}) Read(bool) int {{ return 0 }}\n" for i in range(9))
+    dispatch, r = _extract(tmp_path, {"api.go": """package api
+type Reader interface { Read(int) int }
+type Good struct{}
+func (Good) Read(x int) (n int) { return x }
+type WrongParam struct{}
+func (WrongParam) Read(x string) int { return len(x) }
+type WrongResult struct{}
+func (WrongResult) Read(int) string { return "" }
+""" + extras})
+    assert dispatch == {(_find(r, ".Read()", "reader"), _find(r, ".Read()", "good"))}
+    edge, = [e for e in r["edges"] if e["relation"] == "dispatches_to"]
+    assert edge["confidence_score"] == 0.85
+
+
+def test_compare_known_slots_even_when_other_types_need_resolution(tmp_path):
+    dispatch, r = _extract(tmp_path, {
+        "api/api.go": """package api
+type ID = int
+type Writer interface { Write(id ID, a, b []byte, rest ...rune) (int, error) }
+""",
+        "impl/impl.go": """package impl
+import key "example.com/app/api"
+type Good struct{}
+func (Good) Write(int, []uint8, []uint8, ...int32) (n int, err error) { return }
+type BadParam struct{}
+func (BadParam) Write(key.ID, []byte, []string, ...rune) (int, error) { return 0, nil }
+type BadResult struct{}
+func (BadResult) Write(key.ID, []byte, []byte, ...rune) (n int, ok bool) { return }
+""",
+    })
+    assert dispatch == {(_find(r, ".Write()", "writer"), _find(r, ".Write()", "good"))}
+
+
+def _assert_reader_dispatch(tmp_path, required, provided, *, matches):
+    _, cold = _extract(tmp_path, {"api.go": f"""package api
+type Reader interface {{ Read(xs {required}) int }}
+type Impl struct{{}}
+func (Impl) Read(xs {provided}) int {{ return 0 }}
+"""})
+    # A second cold extraction would hide regressions in cached signatures.
+    with patch("graphify.extract._safe_extract_with_xaml_root", side_effect=AssertionError("expected a cache hit")):
+        warm = extract([tmp_path / "api.go"], cache_root=tmp_path / "cache", root=tmp_path, parallel=False)
+
+    for graph in (cold, warm):
+        source = _find(graph, ".Read()", "reader")
+        target = _find(graph, ".Read()", "impl")
+        edges = [(e["source"], e["target"], e["confidence_score"]) for e in graph["edges"]
+                 if e["relation"] == "dispatches_to"]
+        assert edges == ([(source, target, 0.85)] if matches else [])
+
+
+@pytest.mark.parametrize(("required", "provided"), [
+    ("map[string]byte", "map[string]uint8"),
+    ("map[string]rune", "map[string]int32"),
+    ("chan byte", "chan uint8"),
+    ("chan rune", "chan int32"),
+    ("...byte", "...uint8"),
+    ("...rune", "...int32"),
+])
+def test_builtin_aliases_preserve_map_channel_and_variadic_dispatch(tmp_path, required, provided):
+    _assert_reader_dispatch(tmp_path, required, provided, matches=True)
+
+
+@pytest.mark.parametrize(("provided", "matches"), [
+    ("...int", True),
+    ("int", False),
+    ("[]int", False),
+    ("...string", False),
+    ("...[]int", False),
+])
+def test_variadic_dispatch_requires_matching_flag_and_element_type(tmp_path, provided, matches):
+    _assert_reader_dispatch(tmp_path, "...int", provided, matches=matches)
+
+
+def test_shadowed_predeclared_types_do_not_rule_out_valid_methods(tmp_path):
+    dispatch, r = _extract(tmp_path, {
+        "api/alias.go": "package api\ntype int = string\n",
+        "api/api.go": "package api\ntype Reader interface { Read(int, bool) }\n",
+        "impl/impl.go": """package impl
+type Good struct{}
+func (Good) Read(string, bool) {}
+type Box[T any] struct{}
+func (Box[float64]) Read(string, float64) {}
+""",
+    })
+    assert dispatch == {(_find(r, ".Read()", "reader"), _find(r, ".Read()", name)) for name in ("good", "box")}
+
+
+def test_embedded_alias_does_not_mask_a_known_requirement(tmp_path):
+    dispatch, r = _extract(tmp_path, {"api.go": """package api
+type ID = int
+type Base interface { Read(*ID) }
+type Reader interface { Base; Read(*int); Close() }
+type Good struct{}
+func (Good) Read(*int) {}
+func (Good) Close() {}
+type Wrong struct{}
+func (Wrong) Read(*string) {}
+func (Wrong) Close() {}
+"""})
+    close = _find(r, ".Close()", "reader")
+    assert {target for source, target in dispatch if source == close} == {_find(r, ".Close()", "good")}
+
+
+def test_grouped_names_and_variadic_requirements_in_an_embedded_interface(tmp_path):
+    dispatch, r = _extract(tmp_path, {"api.go": """package api
+type Base interface { Write(a, b int, tail ...int) (x, y int) }
+type Writer interface { Base; Flush() }
+type Good struct{}
+func (Good) Write(int, int, ...int) (int, int) { return 0, 0 }
+func (Good) Flush() {}
+type Bad struct{}
+func (Bad) Write(a, b, c int) (x, y int) { return }
+func (Bad) Flush() {}
+"""})
+    assert dispatch == {
+        (_find(r, ".Write()", "base"), _find(r, ".Write()", "good")),
+        (_find(r, ".Flush()", "writer"), _find(r, ".Flush()", "good")),
+    }
+
+
+def test_filter_incompatible_methods_before_the_implementer_cap(tmp_path):
+    from graphify.go_dispatch import _MAX_IMPLICIT_IMPLEMENTERS
+
+    extras = "".join(
+        f"type Bad{i} struct{{}}\nfunc (Bad{i}) Read() int {{ return 0 }}\n"
+        for i in range(_MAX_IMPLICIT_IMPLEMENTERS)
+    )
+    dispatch, r = _extract(tmp_path, {"api.go": (
+        "package api\ntype Reader interface { Read(int) int }\n"
+        "type Good struct{}\nfunc (Good) Read(x int) int { return x }\n" + extras
+    )})
+    assert dispatch == {(_find(r, ".Read()", "reader"), _find(r, ".Read()", "good"))}
+
+
+def test_missing_saved_signature_preserves_name_based_matching(tmp_path):
+    from graphify.go_dispatch import resolve_go_interface_dispatch
+
+    _, graph = _extract(tmp_path, {"old.go": (
+        "package api\ntype Reader interface { Read(int) int }\n"
+        "type Old struct{}\nfunc (Old) Read() int { return 0 }\n"
+    )})
+    old = _find(graph, ".Read()", "old_read")
+    for node in graph["nodes"]:
+        if node["id"] == old:
+            node.pop("_go_method_shape")
+    edges = graph["edges"]
+    resolve_go_interface_dispatch([], graph["nodes"], edges)
+    assert any(e["relation"] == "dispatches_to" and e["target"] == old for e in edges)

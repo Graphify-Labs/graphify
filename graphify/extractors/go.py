@@ -174,6 +174,44 @@ def _go_strip_generic_args(type_text: str) -> str:
     return type_text.split("[", 1)[0].strip()
 
 
+def _go_method_shape(node, source: bytes, type_params: frozenset[str]) -> list[int | str | None] | None:
+    """Counts and variadic flag, then one type per parameter and result.
+
+    Only record predeclared names and their pointer/slice forms. A named or
+    qualified type could be an alias, so leave its slot unknown.
+    """
+    params = node.child_by_field_name("parameters")
+    result = node.child_by_field_name("result")
+    if params is None or params.has_error or (result is not None and result.has_error):
+        return None
+
+    def type_key(t) -> str | None:
+        prefix = ""
+        while t is not None and t.type in ("pointer_type", "slice_type", "parenthesized_type"):
+            prefix += {"pointer_type": "*", "slice_type": "[]"}.get(t.type, "")
+            t = next((c for c in t.named_children if not c.is_extra), None)
+        if t is None or t.type != "type_identifier":
+            return None
+        name = _read_text(t, source)
+        return prefix + name if name in _GO_PREDECLARED_TYPES and name not in type_params else None
+
+    def slots(group) -> list[str | None]:
+        if group is None:
+            return []
+        if group.type != "parameter_list":  # A single unnamed result.
+            return [type_key(group)]
+        types = []
+        for child in group.named_children:
+            if child.type in ("parameter_declaration", "variadic_parameter_declaration"):
+                count = max(1, len(child.children_by_field_name("name")))  # (x, y int)
+                types.extend([type_key(child.child_by_field_name("type"))] * count)
+        return types
+
+    inputs, outputs = slots(params), slots(result)
+    variadic = any(c.type == "variadic_parameter_declaration" for c in params.named_children)
+    return [len(inputs), len(outputs), variadic, *inputs, *outputs]
+
+
 def _go_single_type_name(node, source: bytes) -> str | None:
     """The one declared type a Go type expression names, or None.
 
@@ -775,6 +813,8 @@ def extract_go(path: Path) -> dict:
         return symbol_nid(plain_nid, name, "type")
 
     func_returns: dict[str, str] = {}
+    # Keep every method ID, even when its signature is unavailable.
+    method_shapes: dict[str, list[int | str | None] | None] = {}
 
     def walk(node) -> None:
         t = node.type
@@ -830,6 +870,8 @@ def extract_go(path: Path) -> dict:
                 method_nid = symbol_nid(_make_id(parent_nid, method_name), method_name)
                 add_node(method_nid, f".{method_name}()", line)
                 add_edge(parent_nid, method_nid, "method", line)
+                type_params = _go_type_param_names(node, source)
+                method_shapes.setdefault(method_nid, _go_method_shape(node, source, type_params))
             else:
                 method_nid = symbol_nid(_make_id(stem, method_name), method_name)
                 add_node(method_nid, f"{method_name}()", line)
@@ -927,6 +969,7 @@ def extract_go(path: Path) -> dict:
                             m_nid = symbol_nid(_make_id(type_nid, m_name), m_name)
                             add_node(m_nid, f".{m_name}()", m_line)
                             add_edge(type_nid, m_nid, "method", m_line)
+                            method_shapes.setdefault(m_nid, _go_method_shape(elem, source, type_params))
                             emit_go_method_refs(elem, m_nid, m_line, type_params)
                             continue
                         if elem.type != "type_elem":
@@ -1055,10 +1098,12 @@ def extract_go(path: Path) -> dict:
     type_table, package_types = _go_receiver_type_tables(root, source)
     local_type_names = {n["label"] for n in nodes if n["id"] in callable_class_nids}
 
-    method_nids = {e["target"] for e in edges if e["relation"] == "method"}
     label_to_nid: dict[str, str] = {}
     for n in nodes:
-        if n["id"] in method_nids:
+        if n["id"] in method_shapes:
+            shape = method_shapes[n["id"]]
+            if shape is not None:
+                n["_go_method_shape"] = shape
             continue
         raw = n["label"]
         normalised = raw.strip("()").lstrip(".")
