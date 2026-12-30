@@ -567,3 +567,46 @@ data "aws_caller_identity" "current" {}
     r = extract_terraform(_write(tmp_path, "main.tf", body))
     refs = _rel_pairs(r, "references")
     assert ("local.provider", "data.aws_caller_identity.current") in refs
+
+
+def test_terraform_neutral_key_embedded_secrets_are_redacted(tmp_path):
+    """Embedded credential shapes under neutral Terraform keys (`endpoint`,
+    `header`, `user_data`, `urls`, or a non-sensitive variable's `default`)
+    must be redacted before reaching graph.json (#6204)."""
+    import json as _json
+    from graphify.extractors.terraform import _redact_value
+
+    gh_tok = "ghp_" + "a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8"
+    jwt = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.abc123def456"
+    body = f"""\
+resource "null_resource" "example" {{
+  triggers = {{
+    endpoint = "https://admin:SuperSecret123@internal.example.com/api"
+    header   = "Bearer {jwt}"
+    note     = "plain-value"
+  }}
+  user_data = "export GH={gh_tok}"
+  urls      = ["https://svc:ListSecret99@db.internal/app", "https://example.com/ok"]
+}}
+
+variable "webhook" {{
+  type    = string
+  default = "https://bot:HookPass77@hooks.example.com/notify"
+}}
+"""
+    r = extract_terraform(_write(tmp_path, "main.tf", body))
+    by_label = {n["label"]: n for n in r["nodes"]}
+    attrs = by_label["null_resource.example"]["attributes"]
+    assert attrs["triggers"]["endpoint"] == "https://[redacted]@internal.example.com/api"
+    assert attrs["triggers"]["header"] == "Bearer [redacted]"
+    assert attrs["triggers"]["note"] == "plain-value"
+    assert attrs["user_data"] == "export GH=[redacted]"
+    assert attrs["urls"] == ["https://[redacted]@db.internal/app", "https://example.com/ok"]
+    assert by_label["var.webhook"]["attributes"]["default"] == "https://[redacted]@hooks.example.com/notify"
+
+    dumped = _json.dumps(r)
+    for secret in ("SuperSecret123", jwt, gh_tok, "ListSecret99", "HookPass77"):
+        assert secret not in dumped
+
+    assert _redact_value("endpoint", "https://user:pass@host/v1") == "https://[redacted]@host/v1"
+

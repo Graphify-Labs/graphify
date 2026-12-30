@@ -14,6 +14,7 @@ from graphify.security import (
     _METADATA_MAX_ATTRIBUTES,
     _METADATA_MAX_LIST_ITEMS,
     _METADATA_MAX_VALUE_LEN,
+    redact_secrets,
 )
 
 
@@ -54,7 +55,17 @@ def _redact_value(key: str, value: object) -> object:
     if _SENSITIVE_KEY_RE.search(key):
         return _REDACTED
     if isinstance(value, dict):
-        redacted = {k: _redact_value(str(k), v) for k, v in value.items()}
+        redacted: dict[object, object] = {}
+        for k, v in value.items():
+            out_key: object = redact_secrets(k) if isinstance(k, str) else k
+            if isinstance(out_key, str) and out_key in redacted:
+                n = 2
+                candidate = f"{out_key} ({n})"
+                while candidate in redacted:
+                    n += 1
+                    candidate = f"{out_key} ({n})"
+                out_key = candidate
+            redacted[out_key] = _redact_value(str(k), v)
         # Name/value-pair idiom (ECS `environment`/`secrets`, `[{name, value}]`):
         # the secret signal is the `name` literal, not a key, so key matching
         # alone let `{ name = "DB_PASSWORD", value = "hunter2" }` leak (#3787).
@@ -68,6 +79,8 @@ def _redact_value(key: str, value: object) -> object:
         return redacted
     if isinstance(value, (list, tuple)):
         return [_redact_value(key, item) for item in value]
+    if isinstance(value, str):
+        return redact_secrets(value)
     return value
 
 
@@ -332,6 +345,7 @@ def extract_terraform(path: Path) -> dict:
 
     def _clean_val_str(text: str) -> str:
         text = _CONTROL_CHAR_RE.sub("", str(text))
+        text = redact_secrets(text)
         if len(text) > _METADATA_MAX_VALUE_LEN:
             text = text[:_METADATA_MAX_VALUE_LEN]
         return text
@@ -445,7 +459,9 @@ def extract_terraform(path: Path) -> dict:
                         continue
                     if not isinstance(module_source, str):
                         continue
-                    nodes_by_id[owner]["module_source"] = module_source.replace("$${", "${").replace("%%{", "%{")
+                    nodes_by_id[owner]["module_source"] = redact_secrets(
+                        module_source.replace("$${", "${").replace("%%{", "%{")
+                    )
                     nodes_by_id[owner]["module_source_location"] = f"L{attr.start_point[0] + 1}"
         elif btype == "variable" and labels:
             owner = _add_node(f"var.{labels[0]}", f"var.{labels[0]}", line)
