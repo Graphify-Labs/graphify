@@ -103,9 +103,19 @@ def resolve_blood_dispatch_calls(
             receiver_last = segs[-2]
             target = None
             # function on a type: Cart.new -> the `.new()` of the type `Cart`.
+            # When qualified (`std.a.Cart.new`), constrain `Cart` to the type
+            # declared in namespace `std.a` instead of mixing all same-named types.
             if receiver_last[:1].isupper():
                 cands: set[str] = set()
-                for tnid in bare_named.get(receiver_last, ()):
+                if len(segs) >= 3:
+                    type_ns = ".".join(segs[:-2])
+                    type_nodes = [
+                        tnid for tnid in bare_named.get(receiver_last, ())
+                        if label_of.get(container_of.get(tnid, ""), "") == type_ns
+                    ]
+                else:
+                    type_nodes = list(bare_named.get(receiver_last, ()))
+                for tnid in type_nodes:
                     cands |= methods_of.get(tnid, {}).get(callee, set())
                 target = choose(cands, caller)
             # free function by namespace path: std.num.by_key -> `by_key` declared

@@ -130,13 +130,17 @@ class TerseGraph:
             return ""
         lines = self._line_cache.get(source_file)
         if lines is None:
-            try:
-                text = (self.root / source_file).read_text(
-                    encoding="utf-8", errors="replace"
-                )
-                lines = text.splitlines()
-            except (OSError, ValueError):
+            from graphify.sections import _resolve_inside
+
+            resolved = _resolve_inside(source_file, self.root)
+            if resolved is None:
                 lines = []
+            else:
+                try:
+                    text = resolved.read_text(encoding="utf-8", errors="replace")
+                    lines = text.splitlines()
+                except (OSError, ValueError):
+                    lines = []
             self._line_cache[source_file] = lines
         if 1 <= line <= len(lines):
             return lines[line - 1].strip()

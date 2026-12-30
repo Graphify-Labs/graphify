@@ -4,15 +4,16 @@ Ruby has no type annotations and reuses method names heavily, so resolving
 ``obj.method()`` by globally-unique name is both lossy (drops on collision) and
 unsafe (can attach to the wrong same-named method). This resolver instead uses
 the receiver's *type*, inferred at extraction time from local
-``var = ClassName.new`` bindings and carried on each member-call raw_call as
-``receiver_type``.
+``var = ClassName.new`` bindings or a ``ClassName.new(...)`` receiver, and
+carried on each member-call raw_call as ``receiver_type``.
 
 It resolves three shapes, at EXTRACTED (1.0) confidence and only when the
 target is certain (single owning class, single owned method) — bail otherwise:
 
   * ``Processor.new``          -> a ``calls`` edge to the ``Processor`` class
-  * ``p.run`` where ``p`` is a ``Processor`` -> a ``calls`` edge to the direct
-    or safely inherited ``Processor#run`` instance method
+  * ``p.run`` where ``p`` is a ``Processor``, or ``Processor.new.run`` -> a
+    ``calls`` edge to the direct or safely inherited ``Processor#run`` instance
+    method
   * bare ``run`` in a subclass -> promote the existing inferred edge when the
     same-kind method is uniquely proven by the extracted inheritance chain
 
@@ -504,14 +505,20 @@ def resolve_ruby_member_calls(
                     _emit(caller, method_nid or class_nid, rc)
             continue
 
-        # `p.run` where p's type is known -> edge to that class's method.
+        # `p.run` or `Processor.new.run` where the receiver's class is known ->
+        # edge to that class's method.
         receiver_type = rc.get("receiver_type")
         if not receiver_type:
             continue
-        class_nid = _unique_class(str(receiver_type))
+        type_raw = str(receiver_type)
+        class_nid = (_class_by_const_path(type_raw) if "::" in type_raw
+                     else _unique_class(type_raw))
         if class_nid is None:
             continue
         method_nid = method_index.get((class_nid, str(callee)))
+        if _ruby_method_kind(node_by_id.get(str(method_nid))) == "singleton":
+            # The receiver is an instance; `def self.run` does not answer it.
+            method_nid = None
         if (
             method_nid is None
             and ruby_context_complete
