@@ -2166,6 +2166,71 @@ def test_python_capitalized_module_import_and_class_in_other_branches_fail_close
     assert _python_call_targets(result, "use()") == []
 
 
+@pytest.mark.parametrize("prefix,indent", [("", ""), ("if DEBUG:\n    import mathlib as M\n", "    ")])
+def test_python_conditional_class_after_capitalized_import_fails_closed(tmp_path, prefix, indent):
+    """`class M:` under an `if` the import is not under may or may not run, so
+    `M.run()` gets no edge, not one to the class (#6427)."""
+    (tmp_path / "mathlib.py").write_text("def run():\n    return 1\n")
+    caller = tmp_path / "caller.py"
+    caller.write_text(
+        (prefix or "import mathlib as M\n") + f"{indent}if FLAG:\n{indent}    class M:\n"
+        f"{indent}        @staticmethod\n{indent}        def run():\n{indent}            return 2\n\n"
+        "def use():\n    return M.run()\n"
+    )
+    result = extract([caller, tmp_path / "mathlib.py"], cache_root=tmp_path)
+    assert _python_call_targets(result, "use()") == []
+
+
+def test_python_class_in_same_branch_as_capitalized_import_shadows_it(tmp_path):
+    """The import and `class M:` in the same `if` block: whenever the import runs,
+    the class replaces it, so `M.run()` is the class's method (#6427)."""
+    (tmp_path / "mathlib.py").write_text("def run():\n    return 1\n")
+    caller = tmp_path / "caller.py"
+    caller.write_text(
+        "if DEBUG:\n    import mathlib as M\n    class M:\n"
+        "        @staticmethod\n        def run():\n            return 2\n\n"
+        "def use():\n    return M.run()\n"
+    )
+    result = extract([caller, tmp_path / "mathlib.py"], cache_root=tmp_path)
+    assert _python_call_targets(result, "use()") == [(".run()", "caller.py")]
+
+
+@pytest.mark.parametrize("source", [
+    "import mathlib as m\n\nclass m:\n    @staticmethod\n    def run():\n        return 2\n",
+    "import mathlib as m\n\nm = None\n",
+    "import mathlib as m\n\nif FLAG:\n    m = None\n",
+])
+def test_python_rebound_lowercase_import_alias_gets_no_module_edge(tmp_path, source):
+    """A lowercase alias a later module-level class or assignment rebinds no longer
+    names the module, so `m.run()` gets no edge to it (#6427)."""
+    (tmp_path / "mathlib.py").write_text("def run():\n    return 1\n")
+    caller = tmp_path / "caller.py"
+    caller.write_text(source + "\ndef use():\n    return m.run()\n")
+    result = extract([caller, tmp_path / "mathlib.py"], cache_root=tmp_path)
+    assert _python_call_targets(result, "use()") == []
+
+
+def test_python_rebound_plain_lowercase_import_gets_no_module_edge(tmp_path):
+    """`import mathlib` then `mathlib = None`: `mathlib.run()` is not the module's (#6427)."""
+    (tmp_path / "mathlib.py").write_text("def run():\n    return 1\n")
+    caller = tmp_path / "caller.py"
+    caller.write_text("import mathlib\n\nmathlib = None\n\ndef use():\n    return mathlib.run()\n")
+    result = extract([caller, tmp_path / "mathlib.py"], cache_root=tmp_path)
+    assert _python_call_targets(result, "use()") == []
+
+
+def test_python_lowercase_alias_imported_again_after_rebinding_resolves(tmp_path):
+    """`m = None` then `import mathlib as m` again: the later import is what binds
+    `m`, so `m.run()` is the module's (#6427)."""
+    (tmp_path / "mathlib.py").write_text("def run():\n    return 1\n")
+    caller = tmp_path / "caller.py"
+    caller.write_text(
+        "import mathlib as m\n\nm = None\nimport mathlib as m\n\ndef use():\n    return m.run()\n"
+    )
+    result = extract([caller, tmp_path / "mathlib.py"], cache_root=tmp_path)
+    assert _python_call_targets(result, "use()") == [("run()", "mathlib.py")]
+
+
 def test_old_ast_cache_does_not_hide_class_rebinding_capitalized_import(tmp_path, monkeypatch):
     """An AST cache written before import edges recorded `_python_import_rebound`
     must be re-extracted, or `M.run()` keeps resolving to the module (#6427)."""

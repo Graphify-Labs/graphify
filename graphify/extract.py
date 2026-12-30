@@ -992,10 +992,13 @@ def _python_import_rebound(node, name: str, source: bytes) -> "str | None":
         _PY_MODULE_BINDINGS_MEMO[0] = (source, bindings)
     if _python_import_stays_bound(node, name, source, bindings):
         return None
+    # A rebinding runs whenever the import does only when every if/match branch
+    # it sits in is one the import sits in too: `import m as M` then `if X:
+    # class M:` may leave either bound.
     branches = _python_branches(node)
     same_path = [b for b in bindings.get(name, ())
-                 if not any(branches.get(statement, block) != block
-                            for statement, block in _python_branches(b).items())]
+                 if all(branches.get(statement) == block
+                        for statement, block in _python_branches(b).items())]
     if _python_import_stays_bound(node, name, source, {name: same_path}):
         return "branch"
     return "always"
@@ -7106,6 +7109,9 @@ def _resolve_python_member_calls(
     # capitalized receiver of that name gets no edge (#6427).
     branch_bound_names_by_filenode: dict[str, set[str]] = {}
     plain_branch_by_filenode: dict[str, set[str]] = {}  # the same, for a plain `import Pkg`
+    # Every import binding a later module-level statement rebinds, always or in a
+    # branch, as (target, alias, "" for a plain import), for the lowercase arm.
+    rebound_imports_by_filenode: dict[str, set[tuple[str, str]]] = {}
     # The extractor flags the import edge it emits; the corpus pass can emit a
     # second edge for the same statement (`from pkg import mod as M`) without the
     # flag, so the flag is looked up by statement: file, target, bound name, line.
@@ -7147,8 +7153,10 @@ def _resolve_python_member_calls(
                 if not rebound:
                     import_alias_exact_by_filenode.setdefault(e.get("source"), {}).setdefault(
                         e.get("target"), set()).add(str(alias))
-                elif rebound == "branch" and isinstance(e.get("source"), str):
-                    branch_bound_names_by_filenode.setdefault(e["source"], set()).add(str(alias))
+                elif isinstance(e.get("source"), str) and isinstance(e.get("target"), str):
+                    rebound_imports_by_filenode.setdefault(e["source"], set()).add((e["target"], str(alias)))
+                    if rebound == "branch":
+                        branch_bound_names_by_filenode.setdefault(e["source"], set()).add(str(alias))
         if e.get("relation") == "imports" and e.get("_python_plain_import") is True:
             src, target = e.get("source"), e.get("target")
             if not isinstance(src, str) or not isinstance(target, str):
@@ -7158,8 +7166,10 @@ def _resolve_python_member_calls(
                 rebound = _rebound(e)
                 if not rebound:
                     plain_bound_by_filenode.setdefault(src, set()).add(target)
-                elif rebound == "branch":
-                    plain_branch_by_filenode.setdefault(src, set()).add(target)
+                else:
+                    rebound_imports_by_filenode.setdefault(src, set()).add((target, ""))
+                    if rebound == "branch":
+                        plain_branch_by_filenode.setdefault(src, set()).add(target)
             dotted = e.get("_python_plain_import_dotted")
             if isinstance(dotted, str) and dotted:
                 dotted_imported_by_filenode.setdefault(src, {}).setdefault(dotted, set()).add(target)
@@ -7599,6 +7609,17 @@ def _resolve_python_member_calls(
                     if receiver in exact_aliases.get(t, ())
                     or (t in plain_bound and _bound_module_name(t) == receiver)]
         else:
+            # A name a later module-level class, def or assignment rebinds (`import
+            # mathlib as m` then `m = None`) no longer names the module, unless an
+            # import that stays bound binds it too (#6427).
+            if any(receiver == (alias or _bound_module_name(t))
+                   for t, alias in rebound_imports_by_filenode.get(caller_file or "", ())) and not (
+                any(receiver in names
+                    for names in import_alias_exact_by_filenode.get(caller_file or "", {}).values())
+                or any(_bound_module_name(t) == receiver
+                       for t in plain_bound_by_filenode.get(caller_file or "", ()))
+            ):
+                continue
             mods = [t for t in imported_mods
                     if _module_stem_key(t) == rkey or file_aliases.get(t) == rkey
                     or (t in plain_imports and _package_key(t) == rkey)]
