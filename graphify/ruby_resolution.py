@@ -27,11 +27,7 @@ import re
 from typing import Any
 
 from .build import _is_file_node_label
-
-
-def _key(label: str) -> str:
-    """Normalize a class/method label to a comparison key (drop punctuation)."""
-    return re.sub(r"[^a-zA-Z0-9]+", "", str(label)).lower()
+from .ids import label_key as _key
 
 
 def _method_name(label: object) -> str:

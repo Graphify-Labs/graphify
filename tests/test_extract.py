@@ -2092,6 +2092,103 @@ def test_python_capitalized_package_name_call_resolves(tmp_path):
     assert _python_call_targets(result, "use()") == [("go()", "__init__.py")]
 
 
+@pytest.mark.parametrize("binding", ["import mathlib as M", "from pkg import mathlib as M", "import M"])
+def test_python_class_defined_after_module_import_shadows_it(tmp_path, binding):
+    """A top-level `class M:` after the import rebinds `M` in that file, so
+    `M.run()` calls the class's method, not the module's function."""
+    pkg = tmp_path / "pkg"
+    pkg.mkdir()
+    (pkg / "__init__.py").write_text("")
+    (pkg / "mathlib.py").write_text("def run():\n    return 1\n")
+    (tmp_path / "mathlib.py").write_text("def run():\n    return 1\n")
+    (tmp_path / "M.py").write_text("def run():\n    return 1\n")
+    caller = tmp_path / "caller.py"
+    caller.write_text(
+        f"{binding}\n\nclass M:\n    @staticmethod\n    def run():\n        return 2\n\n"
+        "def use():\n    return M.run()\n"
+    )
+    files = [caller, tmp_path / "mathlib.py", tmp_path / "M.py", pkg / "__init__.py", pkg / "mathlib.py"]
+    result = extract(files, cache_root=tmp_path)
+    assert _python_call_targets(result, "use()") == [(".run()", "caller.py")]
+
+
+def test_python_module_import_after_same_named_class_wins(tmp_path):
+    """The reverse order: `import mathlib as M` after `class M:` rebinds `M` to
+    the module, so `M.run()` resolves to the module's function."""
+    (tmp_path / "mathlib.py").write_text("def run():\n    return 1\n")
+    caller = tmp_path / "caller.py"
+    caller.write_text(
+        "class M:\n    @staticmethod\n    def run():\n        return 2\n\n"
+        "import mathlib as M\n\ndef use():\n    return M.run()\n"
+    )
+    result = extract([caller, tmp_path / "mathlib.py"], cache_root=tmp_path)
+    assert _python_call_targets(result, "use()") == [("run()", "mathlib.py")]
+
+
+def test_python_assignment_after_capitalized_module_import_rebinds_it(tmp_path):
+    """`M = None` after `import mathlib as M` rebinds `M`: `M.run()` no longer
+    names the module, and with no class `M` it gets no edge (#6427)."""
+    (tmp_path / "mathlib.py").write_text("def run():\n    return 1\n")
+    caller = tmp_path / "caller.py"
+    caller.write_text("import mathlib as M\nM = None\n\ndef use():\n    return M.run()\n")
+    result = extract([caller, tmp_path / "mathlib.py"], cache_root=tmp_path)
+    assert _python_call_targets(result, "use()") == []
+
+
+def test_python_except_fallback_class_keeps_capitalized_module_import(tmp_path):
+    """A `class M:` in the `except ImportError:` of the import's own `try` is the
+    fallback when the import fails; the import in the `try` body is what binds
+    `M`, so `M.run()` stays the module's function (#6427)."""
+    (tmp_path / "mathlib.py").write_text("def run():\n    return 1\n")
+    caller = tmp_path / "caller.py"
+    caller.write_text(
+        "try:\n    import mathlib as M\nexcept ImportError:\n    class M:\n"
+        "        @staticmethod\n        def run():\n            return 2\n\n"
+        "def use():\n    return M.run()\n"
+    )
+    result = extract([caller, tmp_path / "mathlib.py"], cache_root=tmp_path)
+    assert _python_call_targets(result, "use()") == [("run()", "mathlib.py")]
+
+
+@pytest.mark.parametrize("binding", ["import mathlib as M", "import M"])
+def test_python_capitalized_module_import_and_class_in_other_branches_fail_closed(tmp_path, binding):
+    """The import in one branch of an `if` and `class M:` in the other: either may
+    bind `M`, so `M.run()` gets no edge rather than a guess (#6427)."""
+    (tmp_path / "mathlib.py").write_text("def run():\n    return 1\n")
+    (tmp_path / "M.py").write_text("def run():\n    return 1\n")
+    caller = tmp_path / "caller.py"
+    caller.write_text(
+        f"import sys\nif sys.version_info >= (3,):\n    {binding}\nelse:\n    class M:\n"
+        "        @staticmethod\n        def run():\n            return 2\n\n"
+        "def use():\n    return M.run()\n"
+    )
+    result = extract([caller, tmp_path / "mathlib.py", tmp_path / "M.py"], cache_root=tmp_path)
+    assert _python_call_targets(result, "use()") == []
+
+
+def test_old_ast_cache_does_not_hide_class_rebinding_capitalized_import(tmp_path, monkeypatch):
+    """An AST cache written before import edges recorded `_python_import_rebound`
+    must be re-extracted, or `M.run()` keeps resolving to the module (#6427)."""
+    import graphify.cache as cache
+
+    assert cache._AST_CACHE_SCHEMA >= 74
+    (tmp_path / "mathlib.py").write_text("def run():\n    return 1\n")
+    caller = tmp_path / "caller.py"
+    caller.write_text(
+        "import mathlib as M\n\nclass M:\n    @staticmethod\n    def run():\n        return 2\n\n"
+        "def use():\n    return M.run()\n"
+    )
+    files = [caller, tmp_path / "mathlib.py"]
+    with monkeypatch.context() as old:
+        old.setattr(cache, "_AST_CACHE_SCHEMA", 73)
+        extract(files, cache_root=tmp_path / "cache", parallel=False)
+    for path in (tmp_path / "cache").rglob("*.json"):
+        value = path.read_text(encoding="utf-8")
+        path.write_text(value.replace('"_python_import_rebound"', '"old_rebound"'), encoding="utf-8")
+    fresh = extract(files, cache_root=tmp_path / "cache", parallel=False)
+    assert _python_call_targets(fresh, "use()") == [(".run()", "caller.py")]
+
+
 def test_python_try_except_from_import_alias_module_call_resolves(tmp_path):
     """The issue's own motivating shape (#2082): `from pkg import mod as alias`
     guarded by a `try:`/`except ImportError:` fallback assignment, the pattern
