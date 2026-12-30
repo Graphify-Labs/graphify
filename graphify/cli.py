@@ -281,7 +281,7 @@ def _ingest_history_sidecar(scan_root: "str | Path") -> None:
     print(
         f"History updated ({history_json}): "
         f"+{d['added']} new, {d['reappeared']} reappeared, {d['revised']} revised, {d['superseded']} corrected, "
-        f"{d['tombstoned']} tombstoned, {d['unchanged']} unchanged "
+        f"{d['tombstoned']} tombstoned, {d['unchanged']} unchanged ({d['relocated']} moved line) "
         f"(valid_time={valid_time})"
     )
 
@@ -322,6 +322,12 @@ def _cmd_history(argv: "list[str]") -> None:
             return val
         return default
 
+    def require_pos(usage: str) -> str:
+        if not rest:
+            print(usage, file=sys.stderr)
+            sys.exit(2)
+        return rest[0]
+
     history_path = Path(pop_opt("--history") or (Path(_GRAPHIFY_OUT) / "history.json"))
 
     if sub == "stats":
@@ -355,15 +361,14 @@ def _cmd_history(argv: "list[str]") -> None:
         return
 
     if sub == "neighbors":
-        if not rest:
-            print("Usage: graphify history neighbors <node-id> [--at-commit SHA | --as-of ISO [--tx ISO]] "
-                  "[--store DB] [--history PATH]", file=sys.stderr)
-            sys.exit(2)
         sha = pop_opt("--at-commit")
         valid_at = pop_opt("--as-of")
         tx_at = pop_opt("--tx")
         store = pop_opt("--store")
-        node_id = rest[0]
+        node_id = require_pos(
+            "Usage: graphify history neighbors <node-id> [--at-commit SHA | --as-of ISO [--tx ISO]] "
+            "[--store DB] [--history PATH]"
+        )
         try:
             if store:
                 sub_g = _bt.neighbors_sqlite(store, node_id, sha=sha,
@@ -419,12 +424,9 @@ def _cmd_history(argv: "list[str]") -> None:
         return
 
     if sub == "at-commit":
-        if not rest:
-            print("Usage: graphify history at-commit <sha> [--out PATH] [--store DB]", file=sys.stderr)
-            sys.exit(2)
         out_path = pop_opt("--out")
         store = pop_opt("--store")
-        sha = rest[0]
+        sha = require_pos("Usage: graphify history at-commit <sha> [--out PATH] [--store DB]")
         try:
             if store:
                 graph = _bt.at_commit_sqlite(store, sha)
@@ -444,10 +446,6 @@ def _cmd_history(argv: "list[str]") -> None:
         return
 
     if sub == "cite":
-        if not rest:
-            print("Usage: graphify history cite <selector> [--at-commit SHA | --as-of ISO [--tx ISO]] "
-                  "[--repo PATH] [--context N] [--history PATH]", file=sys.stderr)
-            sys.exit(2)
         sha = pop_opt("--at-commit")
         valid_at = pop_opt("--as-of")
         tx_at = pop_opt("--tx")
@@ -457,7 +455,10 @@ def _cmd_history(argv: "list[str]") -> None:
         except ValueError:
             print("error: --context must be an integer", file=sys.stderr)
             sys.exit(2)
-        selector = rest[0]
+        selector = require_pos(
+            "Usage: graphify history cite <selector> [--at-commit SHA | --as-of ISO [--tx ISO]] "
+            "[--repo PATH] [--context N] [--history PATH]"
+        )
         history = _bt.load_history(history_path)
         try:
             rows = _bt.cite(history, selector, repo_root=repo_root, sha=sha,
@@ -480,9 +481,6 @@ def _cmd_history(argv: "list[str]") -> None:
         return
 
     if sub == "ingest":
-        if not rest:
-            print("Usage: graphify history ingest <graph.json> [...]", file=sys.stderr)
-            sys.exit(2)
         policy = pop_opt("--policy", _bt.ConflictPolicy.TX_LATEST)
         if policy not in _bt.ConflictPolicy.ALL:
             print(f"error: --policy must be one of {', '.join(_bt.ConflictPolicy.ALL)}",
@@ -494,7 +492,7 @@ def _cmd_history(argv: "list[str]") -> None:
         partial = "--partial" in rest
         if partial:
             rest.remove("--partial")
-        graph_json = Path(rest[0])
+        graph_json = Path(require_pos("Usage: graphify history ingest <graph.json> [...]"))
         if not graph_json.exists():
             print(f"error: not found: {graph_json}", file=sys.stderr)
             sys.exit(1)
@@ -513,7 +511,7 @@ def _cmd_history(argv: "list[str]") -> None:
         print(f"  +{d['added']} new, {d['reappeared']} reappeared, {d['revised']} revised, "
               f"{d['superseded']} corrected, "
               f"{d['kept_existing']} kept, {d['tombstoned']} tombstoned, "
-              f"{d['unchanged']} unchanged")
+              f"{d['unchanged']} unchanged ({d['relocated']} moved line)")
         return
 
     print(f"error: unknown history subcommand '{sub}'", file=sys.stderr)
