@@ -72,8 +72,11 @@ def resolve_blood_dispatch_calls(
         elif rel == "contains" and tgt in is_blood:
             container_of[tgt] = src
 
-    existing: set[tuple[str, str]] = {
-        (e["source"], e["target"]) for e in all_edges
+    # Keep different source lines for the build's also_seen evidence, while
+    # leaving a site already resolved by another pass alone.
+    existing = {
+        (e["source"], e["target"], e.get("source_file"), e.get("source_location"))
+        for e in all_edges
         if e.get("relation") in ("calls", "indirect_call")
         and e.get("source") and e.get("target")
     }
@@ -127,9 +130,12 @@ def resolve_blood_dispatch_calls(
                     if label_of.get(container_of.get(f, ""), "") == namespace
                 }
                 target = choose(cands, caller)
-            if target is None or (caller, target) in existing:
+            if target is None:
                 continue
-            existing.add((caller, target))
+            site = (caller, target, rc.get("source_file"), rc.get("source_location"))
+            if site in existing:
+                continue
+            existing.add(site)
             added.append({
                 "source": caller, "target": target, "relation": "calls",
                 "confidence": "INFERRED", "context": "call",
