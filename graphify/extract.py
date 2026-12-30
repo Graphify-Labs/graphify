@@ -14394,8 +14394,13 @@ def _redirect_construction_calls_to_constructors(
     if not ctor_of_class:
         return
 
+    # The graph builder folds distinct sites into also_seen. Only collapse
+    # copies of the same site here, including explicit constructor calls.
+    def site(edge: dict, target: str) -> tuple:
+        return (edge["source"], target, edge.get("source_file"), edge.get("source_location"))
+
     existing_calls = {
-        (e["source"], e["target"]) for e in all_edges if e.get("relation") == "calls"
+        site(e, e["target"]) for e in all_edges if e.get("relation") == "calls"
     }
     dropped: list[int] = []
     for i, e in enumerate(all_edges):
@@ -14406,14 +14411,12 @@ def _redirect_construction_calls_to_constructors(
             # No explicit constructor to move onto, or the move would make the
             # constructor call itself (a self-loop); leave the class edge as is.
             continue
-        if (e["source"], ctor) in existing_calls:
-            # A direct caller -> constructor call already exists (an explicit
-            # `__init__`/`initialize` call, or a second construction of the same
-            # class by this caller); drop the class edge rather than duplicate it.
+        key = site(e, ctor)
+        if key in existing_calls:
             dropped.append(i)
             continue
         e["target"] = ctor
-        existing_calls.add((e["source"], ctor))
+        existing_calls.add(key)
     for i in reversed(dropped):
         del all_edges[i]
 
