@@ -13,6 +13,9 @@ each requirement to the matching method. Confidence falls as the implementer cou
 from __future__ import annotations
 
 from pathlib import Path
+from unittest.mock import patch
+
+import pytest
 
 from graphify.extract import extract
 
@@ -274,6 +277,47 @@ func (BadResult) Write(key.ID, []byte, []byte, ...rune) (n int, ok bool) { retur
 """,
     })
     assert dispatch == {(_find(r, ".Write()", "writer"), _find(r, ".Write()", "good"))}
+
+
+def _assert_reader_dispatch(tmp_path, required, provided, *, matches):
+    _, cold = _extract(tmp_path, {"api.go": f"""package api
+type Reader interface {{ Read(xs {required}) int }}
+type Impl struct{{}}
+func (Impl) Read(xs {provided}) int {{ return 0 }}
+"""})
+    # A second cold extraction would hide regressions in cached signatures.
+    with patch("graphify.extract._safe_extract_with_xaml_root", side_effect=AssertionError("expected a cache hit")):
+        warm = extract([tmp_path / "api.go"], cache_root=tmp_path / "cache", root=tmp_path, parallel=False)
+
+    for graph in (cold, warm):
+        source = _find(graph, ".Read()", "reader")
+        target = _find(graph, ".Read()", "impl")
+        edges = [(e["source"], e["target"], e["confidence_score"]) for e in graph["edges"]
+                 if e["relation"] == "dispatches_to"]
+        assert edges == ([(source, target, 0.85)] if matches else [])
+
+
+@pytest.mark.parametrize(("required", "provided"), [
+    ("map[string]byte", "map[string]uint8"),
+    ("map[string]rune", "map[string]int32"),
+    ("chan byte", "chan uint8"),
+    ("chan rune", "chan int32"),
+    ("...byte", "...uint8"),
+    ("...rune", "...int32"),
+])
+def test_builtin_aliases_preserve_map_channel_and_variadic_dispatch(tmp_path, required, provided):
+    _assert_reader_dispatch(tmp_path, required, provided, matches=True)
+
+
+@pytest.mark.parametrize(("provided", "matches"), [
+    ("...int", True),
+    ("int", False),
+    ("[]int", False),
+    ("...string", False),
+    ("...[]int", False),
+])
+def test_variadic_dispatch_requires_matching_flag_and_element_type(tmp_path, provided, matches):
+    _assert_reader_dispatch(tmp_path, "...int", provided, matches=matches)
 
 
 def test_shadowed_predeclared_types_do_not_rule_out_valid_methods(tmp_path):
