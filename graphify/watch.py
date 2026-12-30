@@ -3946,7 +3946,14 @@ def _rebuild_code_inner(
         # None — the full path. "No rows" means the baseline is unknown, and the
         # only safe reading of unknown is "do the work"; `detect_incremental`
         # makes the same call for `graphify extract` (#1925).
-        if incremental and changed_paths is None and not force and (out / "graph.json").is_file():
+        
+        if (
+            incremental
+            and changed_paths is None
+            and not force
+            and (out / "graph.json").is_file()
+            and _build_state_matches(out, _build_state_now)
+        ):
             manifest = load_manifest(str(out / "manifest.json"), root=watch_root)
             if manifest:
                 resolution_inputs = detected.get("resolution_inputs") or []

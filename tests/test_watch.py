@@ -6355,3 +6355,42 @@ def test_markdown_reconcile_code_only_update_keeps_links(tmp_path):
         )
 
     assert _refs(after) == _refs(before)
+
+
+def test_incremental_update_reextracts_on_epoch_mismatch(tmp_path):
+    """An incremental update without --force re-extracts when build epoch changes (#6347)."""
+    corpus = tmp_path / "corpus"
+    corpus.mkdir()
+    (corpus / "a.py").write_text("def helper():\n    return 1\n", encoding="utf-8")
+    (corpus / "b.py").write_text(
+        "from a import helper\n\ndef main():\n    return helper()\n",
+        encoding="utf-8",
+    )
+
+    assert (
+        _rebuild_code(corpus, incremental=True, no_cluster=True, acquire_lock=False)
+        is True
+    )
+    out = corpus / "graphify-out"
+    graph_path = out / "graph.json"
+    state_path = out / ".graphify_build_state.json"
+
+    graph = json.loads(graph_path.read_text(encoding="utf-8"))
+    assert any(edge.get("relation") == "calls" for edge in graph["links"])
+
+    # Simulate an older build graph missing the `calls` edge and having a stale epoch
+    graph["links"] = [
+        edge for edge in graph["links"] if edge.get("relation") != "calls"
+    ]
+    graph_path.write_text(json.dumps(graph), encoding="utf-8")
+
+    state = json.loads(state_path.read_text(encoding="utf-8"))
+    state["epoch"] = "v0.9.100-s50-g0"
+    state_path.write_text(json.dumps(state), encoding="utf-8")
+
+    assert (
+        _rebuild_code(corpus, incremental=True, no_cluster=True, acquire_lock=False)
+        is True
+    )
+    rebuilt = json.loads(graph_path.read_text(encoding="utf-8"))
+    assert any(edge.get("relation") == "calls" for edge in rebuilt["links"])
