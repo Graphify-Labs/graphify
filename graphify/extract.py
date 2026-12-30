@@ -1077,9 +1077,9 @@ def _import_python(
                     edge["local_alias"] = raw_alias.strip()
                 if type_only:
                     edge["type_only"] = True
-                rebound = _python_import_rebound(node, local_binding, source)
-                if rebound:
-                    edge["_python_import_rebound"] = rebound
+                # "" when the binding stays: the resolver tells this edge from the
+                # corpus pass's unflagged copy of the same statement.
+                edge["_python_import_rebound"] = _python_import_rebound(node, local_binding, source) or ""
                 edges.append(edge)
     elif t == "import_from_statement":
         module_node = node.child_by_field_name("module_name")
@@ -1209,9 +1209,7 @@ def _import_python(
                 }
                 if local != imported:
                     sub_edge["local_alias"] = local
-                    rebound = _python_import_rebound(node, local, source)
-                    if rebound:
-                        sub_edge["_python_import_rebound"] = rebound
+                    sub_edge["_python_import_rebound"] = _python_import_rebound(node, local, source) or ""
                 if not raw.startswith("."):
                     sub_edge["_python_import_module"] = sub_name
                     sub_edge["_python_import_bindings"] = [(imported, local)]
@@ -7112,19 +7110,26 @@ def _resolve_python_member_calls(
     # Every import binding a later module-level statement rebinds, always or in a
     # branch, as (target, alias, "" for a plain import), for the lowercase arm.
     rebound_imports_by_filenode: dict[str, set[tuple[str, str]]] = {}
-    # The extractor flags the import edge it emits; the corpus pass can emit a
-    # second edge for the same statement (`from pkg import mod as M`) without the
-    # flag, so the flag is looked up by statement: file, target, bound name, line.
-    rebound_by_statement: dict[tuple, str] = {}
+    # The extractor marks each import edge it emits ("" when the binding stays);
+    # the corpus pass can emit a second edge for the same statement (`from pkg
+    # import mod as M`) without the mark, so marks are gathered by statement:
+    # file, target, bound name, line. Two identical imports on one line share a
+    # key (`import m as x; import m as x`); if either stays bound, so does the
+    # name, and the key is not rebound.
+    rebound_by_statement: dict[tuple, set[str]] = {}
     for e in all_edges:
         flag = e.get("_python_import_rebound")
-        if flag and e.get("relation") in ("imports", "imports_from"):
-            rebound_by_statement[(e.get("source"), e.get("target"),
-                                  e.get("local_alias") or "", e.get("source_location"))] = flag
+        if isinstance(flag, str) and e.get("relation") in ("imports", "imports_from"):
+            rebound_by_statement.setdefault((e.get("source"), e.get("target"),
+                                             e.get("local_alias") or "", e.get("source_location")),
+                                            set()).add(flag)
 
     def _rebound(e: dict) -> "str | None":
-        return e.get("_python_import_rebound") or rebound_by_statement.get(
+        flags = rebound_by_statement.get(
             (e.get("source"), e.get("target"), e.get("local_alias") or "", e.get("source_location")))
+        if not flags or "" in flags:
+            return None
+        return "branch" if "branch" in flags else "always"
     # Targets of a plain, unaliased, undotted `import pkg` in each file. Only that
     # form binds a package's own name: `import pkg.sub` binds `pkg`, not `sub`,
     # and `from pkg import x` / `from . import x` never bind the package.

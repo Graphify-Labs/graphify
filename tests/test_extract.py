@@ -2231,6 +2231,24 @@ def test_python_lowercase_alias_imported_again_after_rebinding_resolves(tmp_path
     assert _python_call_targets(result, "use()") == [("run()", "mathlib.py")]
 
 
+@pytest.mark.parametrize("line,receiver,expected", [
+    ("import mathlib as m; import mathlib as m", "m", [("run()", "mathlib.py")]),
+    ("import mathlib as M; import mathlib as M", "M", [("run()", "mathlib.py")]),
+    ("import mathlib as m; m = None; import mathlib as m", "m", [("run()", "mathlib.py")]),
+    ("import mathlib; import mathlib", "mathlib", [("run()", "mathlib.py")]),
+    ("import mathlib as m; m = None", "m", []),
+])
+def test_python_same_line_imports_are_told_apart(tmp_path, line, receiver, expected):
+    """Two imports of one name on one line share file, target, alias and line; the
+    later one still binds the name, so the earlier one's rebinding must not hide
+    it (#6427)."""
+    (tmp_path / "mathlib.py").write_text("def run():\n    return 1\n")
+    caller = tmp_path / "caller.py"
+    caller.write_text(f"{line}\n\ndef use():\n    return {receiver}.run()\n")
+    result = extract([caller, tmp_path / "mathlib.py"], cache_root=tmp_path)
+    assert _python_call_targets(result, "use()") == expected
+
+
 def test_old_ast_cache_does_not_hide_class_rebinding_capitalized_import(tmp_path, monkeypatch):
     """An AST cache written before import edges recorded `_python_import_rebound`
     must be re-extracted, or `M.run()` keeps resolving to the module (#6427)."""
