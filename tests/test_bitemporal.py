@@ -8,6 +8,8 @@ from __future__ import annotations
 
 import json
 
+import pytest
+
 from graphify import bitemporal as bt
 from graphify.bitemporal import ConflictPolicy as CP
 
@@ -525,3 +527,324 @@ def test_sqlite_export_overwrites(tmp_path):
     bt.export_sqlite(small, db)
     assert _norm(bt.at_commit_sqlite(db, "only")) == _norm(bt.at_commit(small, "only"))
     assert db.stat().st_size <= first
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["graphify", "history", "neighbors", "--at-commit", "abc123"],
+        ["graphify", "history", "at-commit", "--out", "out.json"],
+        ["graphify", "history", "cite", "--repo", "."],
+        ["graphify", "history", "ingest", "--partial"],
+    ],
+)
+def test_cli_history_missing_positional_after_options_prints_usage(monkeypatch, capsys, argv):
+    from graphify.cli import dispatch_command
+
+    monkeypatch.setattr("sys.argv", argv)
+    with pytest.raises(SystemExit) as exc:
+        dispatch_command("history")
+    assert exc.value.code == 2
+    assert "Usage:" in capsys.readouterr().err
+
+
+# --- line moves of unchanged facts ---------------------------------------
+#
+# A fact whose line moved is not a new version, but every view must still report
+# the line as it stood in that view, not the line first recorded.
+
+_T = ["2026-01-01T00:00:00+00:00", "2026-02-01T00:00:00+00:00",
+      "2026-03-01T00:00:00+00:00", "2026-04-01T00:00:00+00:00"]
+
+
+def _moved_history():
+    # a: L1 -> L5 -> L5 -> L1 (moves back); a->b edge: L2 -> L6 -> L6 -> L6.
+    h = bt.empty_history()
+    for i, (na, ea) in enumerate([("L1", "L2"), ("L5", "L6"),
+                                  ("L5", "L6"), ("L1", "L6")]):
+        bt.ingest(h, _graph([_node("a", loc=na), _node("b")], [_edge("a", "b", loc=ea)]),
+                  valid_time=_T[i], tx_time=_T[i], commit=f"sha{i}xxx")
+    return h
+
+
+def _loc(graph, nid=None, edge=None):
+    if nid is not None:
+        return next(n for n in graph["nodes"] if n["id"] == nid).get("source_location")
+    return next(e for e in graph["links"]
+                if (e["source"], e["target"]) == edge).get("source_location")
+
+
+def test_line_move_keeps_one_version_and_logs_the_move():
+    h = bt.empty_history()
+    bt.ingest(h, _graph([_node("a", loc="L1")], []), valid_time=_T[0], tx_time=_T[0],
+              commit="sha0xxx")
+    r = bt.ingest(h, _graph([_node("a", loc="L5")], []), valid_time=_T[1],
+                  tx_time=_T[1], commit="sha1xxx")
+    assert r.unchanged == 1 and r.relocated == 1 and r.revised == 0
+    assert len(h["nodes"]["a"]) == 1
+    r = bt.ingest(h, _graph([_node("a", loc="L5")], []), valid_time=_T[2],
+                  tx_time=_T[2], commit="sha2xxx")
+    assert r.unchanged == 1 and r.relocated == 0  # same line: nothing logged
+    assert len(h["nodes"]["a"][0]["loc"]) == 1
+
+
+def test_at_commit_returns_the_line_of_that_commit():
+    h = _moved_history()
+    want_a = ["L1", "L5", "L5", "L1"]
+    want_e = ["L2", "L6", "L6", "L6"]
+    for i in range(4):
+        g = bt.at_commit(h, f"sha{i}xxx")
+        assert _loc(g, nid="a") == want_a[i], i
+        assert _loc(g, edge=("a", "b")) == want_e[i], i
+    assert len(h["nodes"]["a"]) == 1 and len(h["edges"][bt.edge_key(_edge("a", "b"))]) == 1
+
+
+def test_as_of_returns_the_line_of_that_valid_and_tx_time():
+    h = _moved_history()
+    assert _loc(bt.as_of(h, valid_at="2026-01-15T00:00:00+00:00"), nid="a") == "L1"
+    assert _loc(bt.as_of(h, valid_at="2026-02-15T00:00:00+00:00"), nid="a") == "L5"
+    assert _loc(bt.as_of(h, valid_at="2026-04-15T00:00:00+00:00"), nid="a") == "L1"
+    assert _loc(bt.as_of(h), nid="a") == "L1"
+    # As known before the move was recorded, Feb still shows the old line.
+    assert _loc(bt.as_of(h, valid_at="2026-02-15T00:00:00+00:00",
+                         tx_at="2026-01-15T00:00:00+00:00"), nid="a") == "L1"
+
+
+def test_neighbors_return_the_line_of_the_view():
+    h = _moved_history()
+    sub = bt.neighbors(h, "a", sha="sha1xxx")
+    assert sub["node"]["source_location"] == "L5"
+    assert sub["edges"][0]["source_location"] == "L6"
+    assert bt.neighbors(h, "a", sha="sha0xxx")["edges"][0]["source_location"] == "L2"
+    assert bt.neighbors(h, "b", sha="sha3xxx")["neighbors"][0]["source_location"] == "L1"
+    assert bt.neighbors(h, "a")["node"]["source_location"] == "L1"
+
+
+def test_sqlite_line_moves_match_json(tmp_path):
+    h = _moved_history()
+    db = tmp_path / "h.db"
+    bt.export_sqlite(h, db)
+    for i in range(4):
+        sha = f"sha{i}xxx"
+        assert _norm(bt.at_commit_sqlite(db, sha)) == _norm(bt.at_commit(h, sha))
+        for n in ("a", "b"):
+            assert _nbr_norm(bt.neighbors_sqlite(db, n, sha=sha)) == \
+                   _nbr_norm(bt.neighbors(h, n, sha=sha))
+    assert _loc(bt.at_commit_sqlite(db, "sha1xxx"), nid="a") == "L5"
+    assert _loc(bt.at_commit_sqlite(db, "sha0xxx"), edge=("a", "b")) == "L2"
+    for v in ("2026-01-15T00:00:00+00:00", "2026-02-15T00:00:00+00:00",
+              "2026-04-15T00:00:00+00:00"):
+        assert _norm(bt.as_of_sqlite(db, valid_at=v)) == _norm(bt.as_of(h, valid_at=v))
+        assert _nbr_norm(bt.neighbors_sqlite(db, "a", valid_at=v)) == \
+               _nbr_norm(bt.neighbors(h, "a", valid_at=v))
+    assert _loc(bt.as_of_sqlite(db, valid_at="2026-02-15T00:00:00+00:00"), nid="a") == "L5"
+    assert _nbr_norm(bt.neighbors_sqlite(db, "a")) == _nbr_norm(bt.neighbors(h, "a"))
+
+
+def test_sqlite_store_without_loc_column_still_reads(tmp_path):
+    # A store exported before the loc column existed reads as before.
+    import sqlite3
+    h = _multi_commit_history()
+    db = tmp_path / "h.db"
+    bt.export_sqlite(h, db)
+    con = sqlite3.connect(str(db))
+    con.execute("ALTER TABLE versions DROP COLUMN loc")
+    con.commit()
+    con.close()
+    assert _norm(bt.at_commit_sqlite(db, "sha1bbb")) == _norm(bt.at_commit(h, "sha1bbb"))
+    assert _nbr_norm(bt.neighbors_sqlite(db, "b", sha="sha1bbb")) == \
+           _nbr_norm(bt.neighbors(h, "b", sha="sha1bbb"))
+
+
+def test_history_without_loc_log_loads_as_before(tmp_path):
+    # A history written before the fix has no "loc" key: base attrs apply.
+    h = _moved_history()
+    for versions in list(h["nodes"].values()) + list(h["edges"].values()):
+        for v in versions:
+            v.pop("loc", None)
+    p = tmp_path / "history.json"
+    bt.save_history(p, h)
+    old = bt.load_history(p)
+    assert _loc(bt.at_commit(old, "sha2xxx"), nid="a") == "L1"
+    # The next build logs its line against the old file without error.
+    bt.ingest(old, _graph([_node("a", loc="L7"), _node("b")], [_edge("a", "b", loc="L6")]),
+              valid_time="2026-05-01T00:00:00+00:00",
+              tx_time="2026-05-01T00:00:00+00:00", commit="sha4xxx")
+    assert _loc(bt.at_commit(old, "sha4xxx"), nid="a") == "L7"
+    assert _loc(bt.at_commit(old, "sha4xxx"), edge=("a", "b")) == "L6"
+
+
+def test_line_move_then_real_change_keeps_each_commit_right():
+    h = _moved_history()
+    bt.ingest(h, _graph([_node("a", loc="L3", kind="x"), _node("b")],
+                        [_edge("a", "b", loc="L6")]),
+              valid_time="2026-05-01T00:00:00+00:00",
+              tx_time="2026-05-01T00:00:00+00:00", commit="sha4xxx")
+    assert len(h["nodes"]["a"]) == 2
+    assert _loc(bt.at_commit(h, "sha1xxx"), nid="a") == "L5"
+    assert _loc(bt.at_commit(h, "sha3xxx"), nid="a") == "L1"
+    assert _loc(bt.at_commit(h, "sha4xxx"), nid="a") == "L3"
+
+
+def _moved_repo(tmp_path):
+    # Foo is at L2 at c0; c1 adds two lines above it, so Foo moves to L4.
+    repo = tmp_path / "r"
+    repo.mkdir()
+    _run_git(repo, "init", "-q")
+    m = repo / "m.py"
+    m.write_text("import x\nclass Foo:\n    pass\n")
+    _run_git(repo, "add", "m.py")
+    _run_git(repo, "commit", "-q", "-m", "c0")
+    sha0 = _head(repo)
+    m.write_text("import x\nimport y\nimport z\nclass Foo:\n    pass\n")
+    _run_git(repo, "commit", "-qam", "c1")
+    sha1 = _head(repo)
+    h = bt.empty_history()
+    for i, (sha, loc) in enumerate([(sha0, "L2"), (sha1, "L4")]):
+        node = {"id": "Foo", "label": "Foo", "file_type": "code",
+                "source_file": "m.py", "source_location": loc}
+        bt.ingest(h, _graph([node], []), valid_time=_T[i], tx_time=_T[i], commit=sha)
+    return repo, h, sha0, sha1
+
+
+def test_cite_at_commit_reads_the_moved_line(tmp_path):
+    repo, h, sha0, sha1 = _moved_repo(tmp_path)
+    at0 = bt.cite(h, "Foo", repo_root=repo, sha=sha0)[0]
+    assert at0["line"] == 2 and at0["text"][0]["line"] == "class Foo:"
+    at1 = bt.cite(h, "Foo", repo_root=repo, sha=sha1)[0]
+    assert at1["line"] == 4 and at1["text"][0]["line"] == "class Foo:"
+    cur = bt.cite(h, "Foo", repo_root=repo)[0]
+    assert cur["line"] == 4 and cur["text"][0]["line"] == "class Foo:"
+    asof = bt.cite(h, "Foo", repo_root=repo, valid_at="2026-01-15T00:00:00+00:00")[0]
+    assert asof["line"] == 2
+
+
+def test_cli_history_cite_at_commit_reads_the_moved_line(tmp_path, capsys):
+    from graphify.cli import _cmd_history
+    repo, h, sha0, sha1 = _moved_repo(tmp_path)
+    hp = tmp_path / "history.json"
+    bt.save_history(hp, h)
+    _cmd_history(["cite", "Foo", "--at-commit", sha1[:10], "--repo", str(repo),
+                  "--history", str(hp)])
+    out = capsys.readouterr().out
+    assert "m.py:4" in out and "class Foo:" in out
+    _cmd_history(["cite", "Foo", "--at-commit", sha0[:10], "--repo", str(repo),
+                  "--history", str(hp)])
+    out = capsys.readouterr().out
+    assert "m.py:2" in out and "class Foo:" in out
+
+
+def test_commit_view_logged_after_a_commitless_run():
+    # A build without a commit stamp logs the move; the next stamped build at the
+    # same line must still log it on the commit axis or at_commit shows L1.
+    h = bt.empty_history()
+    bt.ingest(h, _graph([_node("a", loc="L1")], []), valid_time=_T[0], tx_time=_T[0],
+              commit="sha0xxx")
+    bt.ingest(h, _graph([_node("a", loc="L5")], []), valid_time=_T[1], tx_time=_T[1])
+    bt.ingest(h, _graph([_node("a", loc="L5")], []), valid_time=_T[2], tx_time=_T[2],
+              commit="sha1xxx")
+    assert _loc(bt.at_commit(h, "sha0xxx"), nid="a") == "L1"
+    assert _loc(bt.at_commit(h, "sha1xxx"), nid="a") == "L5"
+
+
+def test_older_snapshot_move_does_not_override_the_version_line():
+    # An out-of-order build of an older commit logs its line on the commit axis,
+    # but on the valid axis it predates the version and must not replace its line.
+    h = bt.empty_history()
+    bt.ingest(h, _graph([_node("a", loc="L5")], []), valid_time=_T[1], tx_time=_T[1],
+              commit="shaNEWxx")
+    bt.ingest(h, _graph([_node("a", loc="L1")], []), valid_time=_T[0], tx_time=_T[2],
+              commit="shaOLDxx")
+    assert _loc(bt.as_of(h, valid_at="2026-03-15T00:00:00+00:00"), nid="a") == "L5"
+    assert _loc(bt.as_of(h), nid="a") == "L5"
+    assert _loc(bt.at_commit(h, "shaOLDxx"), nid="a") == "L1"
+    assert _loc(bt.at_commit(h, "shaNEWxx"), nid="a") == "L5"
+
+
+def test_backfilled_move_does_not_override_a_later_observation(tmp_path):
+    # Jan L1, Mar L1 (unchanged, nothing logged), then a backfill of Feb at L5.
+    # March was seen at L1, so the valid view at March must stay L1.
+    h = bt.empty_history()
+    for v, t, loc, sha in [(_T[0], _T[0], "L1", "shaJANxx"), (_T[2], _T[1], "L1", "shaMARxx"),
+                           (_T[1], _T[2], "L5", "shaFEBxx")]:
+        bt.ingest(h, _graph([_node("a", loc=loc)], []), valid_time=v, tx_time=t, commit=sha)
+    assert _loc(bt.as_of(h, valid_at="2026-03-15T00:00:00+00:00"), nid="a") == "L1"
+    assert _loc(bt.as_of(h), nid="a") == "L1"
+    assert _loc(bt.at_commit(h, "shaMARxx"), nid="a") == "L1"
+    assert _loc(bt.at_commit(h, "shaFEBxx"), nid="a") == "L5"
+    db = tmp_path / "h.db"
+    bt.export_sqlite(h, db)
+    for sha in ("shaJANxx", "shaMARxx", "shaFEBxx"):
+        assert _norm(bt.at_commit_sqlite(db, sha)) == _norm(bt.at_commit(h, sha))
+    for v in ("2026-01-15T00:00:00+00:00", "2026-02-15T00:00:00+00:00",
+              "2026-03-15T00:00:00+00:00"):
+        assert _norm(bt.as_of_sqlite(db, valid_at=v)) == _norm(bt.as_of(h, valid_at=v))
+
+
+def test_rerunning_an_older_snapshot_logs_its_move_once():
+    h = bt.empty_history()
+    bt.ingest(h, _graph([_node("a", loc="L5")], []), valid_time=_T[1], tx_time=_T[1],
+              commit="shaNEWxx")
+    r = bt.ingest(h, _graph([_node("a", loc="L1")], []), valid_time=_T[0], tx_time=_T[2],
+                  commit="shaOLDxx")
+    assert r.relocated == 1
+    for t in (_T[3], "2026-05-01T00:00:00+00:00"):
+        r = bt.ingest(h, _graph([_node("a", loc="L1")], []), valid_time=_T[0], tx_time=t,
+                      commit="shaOLDxx")
+        assert r.relocated == 0
+    r = bt.ingest(h, _graph([_node("a", loc="L1")], []), valid_time=_T[0],
+                  tx_time="2026-06-01T00:00:00+00:00")  # commitless rerun
+    assert r.relocated == 0
+    assert len(h["nodes"]["a"][0]["loc"]) == 1
+    assert _loc(bt.at_commit(h, "shaOLDxx"), nid="a") == "L1"
+    assert _loc(bt.as_of(h), nid="a") == "L5"
+
+
+def test_backfill_after_a_commitless_observation_keeps_the_later_line():
+    # March is seen at L1 by a build with no commit stamp; a later backfill of
+    # February at L5 must not take over the March valid view.
+    h = bt.empty_history()
+    bt.ingest(h, _graph([_node("a", loc="L1")], []), valid_time=_T[0], tx_time=_T[0],
+              commit="shaJANxx")
+    bt.ingest(h, _graph([_node("a", loc="L1")], []), valid_time=_T[2], tx_time=_T[1])
+    bt.ingest(h, _graph([_node("a", loc="L5")], []), valid_time=_T[1], tx_time=_T[3],
+              commit="shaFEBxx")
+    assert _loc(bt.as_of(h, valid_at="2026-03-15T00:00:00+00:00"), nid="a") == "L1"
+    assert _loc(bt.at_commit(h, "shaFEBxx"), nid="a") == "L5"
+
+
+def test_unrelated_partial_build_does_not_mark_a_move_as_backfill():
+    # A March partial build that does not contain a must not count as seeing a,
+    # so a's February move (ingested later) is an ordinary valid-time move.
+    h = bt.empty_history()
+    bt.ingest(h, _graph([_node("a", loc="L1")], []), valid_time=_T[0], tx_time=_T[0],
+              commit="shaJANxx")
+    bt.ingest(h, _graph([_node("b")], []), valid_time=_T[2], tx_time=_T[1],
+              commit="shaMARxx", scope_full=False)
+    bt.ingest(h, _graph([_node("a", loc="L5")], []), valid_time=_T[1], tx_time=_T[3],
+              commit="shaFEBxx", scope_full=False)
+    assert _loc(bt.as_of(h, valid_at="2026-02-15T00:00:00+00:00"), nid="a") == "L5"
+    assert _loc(bt.as_of(h, valid_at="2026-03-15T00:00:00+00:00"), nid="a") == "L5"
+    assert _loc(bt.as_of(h, valid_at="2026-01-15T00:00:00+00:00"), nid="a") == "L1"
+
+
+def test_line_moves_compare_offset_times_as_instants(tmp_path):
+    # A history written before times were stored in UTC keeps its offsets. 00:00+05:00 is
+    # 19:00Z the day before, so the 20:00Z build is the later one although its text sorts first.
+    h = bt.empty_history()
+    bt.ingest(h, _graph([_node("a", loc="L1")], []), valid_time="2025-12-31T19:00:00+00:00",
+              tx_time="2025-12-31T19:00:00+00:00", commit="sha0xxx")
+    h["nodes"]["a"][0]["valid_from"] = "2026-01-01T00:00:00+05:00"
+    h["nodes"]["a"][0]["tx_from"] = "2026-01-01T00:00:00+05:00"
+    bt.ingest(h, _graph([_node("a", loc="L5")], []), valid_time="2025-12-31T20:00:00+00:00",
+              tx_time="2025-12-31T20:00:00+00:00", commit="sha1xxx")
+    assert "axis" not in h["nodes"]["a"][0]["loc"][0]  # in order, not a backfill
+    db = tmp_path / "h.db"
+    bt.export_sqlite(h, db)
+    for at, want in [("2026-01-01T00:30:00+05:00", "L1"), ("2026-01-01T01:30:00+05:00", "L5"),
+                     ("2025-12-31T19:30:00+00:00", "L1"), ("2025-12-31T20:30:00+00:00", "L5")]:
+        q = {"valid_at": at, "tx_at": "2026-01-02T00:00:00+00:00"}
+        assert _loc(bt.as_of(h, **q), nid="a") == want, at
+        assert _loc(bt.as_of_sqlite(db, **q), nid="a") == want, at
+        assert bt.neighbors(h, "a", **q)["node"]["source_location"] == want, at
+        assert bt.neighbors_sqlite(db, "a", **q)["node"]["source_location"] == want, at
