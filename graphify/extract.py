@@ -63,6 +63,7 @@ from graphify.extractors.base import (  # noqa: F401
     set_active_scan_root,
 )
 from graphify.extractors.apex import extract_apex  # noqa: F401
+from graphify.extractors.advpl import extract_advpl, resolve_advpl_references  # noqa: F401
 from graphify.extractors.bash import extract_bash  # noqa: F401
 from graphify.extractors.blade import extract_blade  # noqa: F401
 from graphify.extractors.cobol import extract_cobol, resolve_cobol_copybook_performs  # noqa: F401
@@ -5413,6 +5414,7 @@ def _canonicalize_csharp_namespace_nodes(all_nodes: list[dict], all_edges: list[
 # may fold case. Everywhere else, case is semantic (`Path` the class vs `PATH` the
 # env var are distinct) and folding manufactures false edges / super-hubs (#1581).
 _CASE_INSENSITIVE_EXTS = frozenset({
+    ".prw", ".prx", ".tlpp", ".ch", ".th",                       # AdvPL / TLPP
     ".php", ".phtml", ".php3", ".php4", ".php5", ".php7", ".phps",  # PHP fns/classes
     ".sql",                                                          # SQL identifiers
     ".nim", ".nims", ".nimble",                                      # Nim (style-insensitive)
@@ -5468,6 +5470,7 @@ _LANG_FAMILY_BY_EXT: dict[str, str] = {
     ".ex": "elixir", ".exs": "elixir",
     ".jl": "julia",
     ".dart": "dart",
+    ".prw": "advpl", ".prx": "advpl", ".tlpp": "advpl", ".ch": "advpl", ".th": "advpl",
     ".sql": "sql",
     ".sh": "shell", ".bash": "shell",
     ".ps1": "powershell", ".psm1": "powershell", ".psd1": "powershell",
@@ -12503,6 +12506,16 @@ register_language_resolver(
 )
 register_language_resolver(
     LanguageResolver(
+        "advpl_references",
+        # Both cases, as for COBOL: Protheus sources are often named `PROG.PRW`.
+        frozenset({
+            ".prw", ".prx", ".tlpp", ".ch", ".th", ".PRW", ".PRX", ".TLPP", ".CH", ".TH",
+        }),
+        resolve_advpl_references,
+    )
+)
+register_language_resolver(
+    LanguageResolver(
         "cobol_copybook_performs",
         # Both cases, as for R: the gate compares suffixes as written, and
         # mainframe source is often delivered as `PROG.CBL` with `BOOK.CPY`.
@@ -13725,6 +13738,11 @@ def extract_xaml(path: Path) -> dict:
 
 
 _DISPATCH: dict[str, Any] = {
+    ".prw": extract_advpl,
+    ".prx": extract_advpl,
+    ".tlpp": extract_advpl,
+    ".ch": extract_advpl,
+    ".th": extract_advpl,
     ".py": extract_python,
     ".js": extract_js,
     ".jsx": extract_js,
@@ -16214,6 +16232,10 @@ def extract(
         # resolve_cobol_copybook_performs binds those. A corpus-wide name match
         # would link `PERFORM INIT` to any program's INIT paragraph.
         if rc.get("cobol_perform"):
+            continue
+        # AdvPL/TLPP names have their own visibility rules (`U_` prefix, file-local
+        # `Static Function`); resolve_advpl_references applies them.
+        if rc.get("language") == "advpl":
             continue
         # A Go predeclared function is never a cross-file call: the extractor
         # already drops bare `append(s, x)` (extractors/go.py), so this is the

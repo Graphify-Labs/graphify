@@ -437,6 +437,61 @@ def test_update_prunes_a_removed_imports_edge(tmp_path):
     assert not stale, f"removed import's edge survived update (stale): {stale}"
 
 
+def test_advpl_update_replaces_changed_symbols(tmp_path):
+    project = tmp_path / "advpl-project"
+    project.mkdir()
+    source = project / "main.prw"
+    header = project / "common.ch"
+    source.write_text(
+        '#include "common.ch"\nUser Function BeforeChange()\nReturn HeaderValue()\n',
+        encoding="utf-8",
+    )
+    header.write_text("Function HeaderValue()\nReturn 1\n", encoding="utf-8")
+
+    first = _run(["extract", str(project), "--no-cluster"], tmp_path)
+    assert first.returncode == 0, first.stderr
+    graph_path = project / "graphify-out" / "graph.json"
+    before = json.loads(graph_path.read_text(encoding="utf-8"))
+    assert "BeforeChange()" in {node["label"] for node in before["nodes"]}
+
+    source.write_text(
+        '#include "common.ch"\nUser Function AfterChange()\nReturn HeaderValue()\n',
+        encoding="utf-8",
+    )
+    second = _run(["update", str(project), "--no-cluster"], tmp_path)
+    assert second.returncode == 0, second.stderr
+    after = json.loads(graph_path.read_text(encoding="utf-8"))
+    labels = {node["label"] for node in after["nodes"]}
+
+    assert "AfterChange()" in labels
+    assert "BeforeChange()" not in labels
+    assert "common.ch" in labels
+
+
+def test_advpl_update_keeps_static_functions_file_local(tmp_path):
+    """Visibility of an unchanged file's functions must survive an update."""
+    project = tmp_path / "advpl-static"
+    project.mkdir()
+    (project / "library.prw").write_text(
+        "Static Function Hidden()\nReturn\nUser Function Shared()\nReturn\n", encoding="utf-8"
+    )
+    source = project / "main.prw"
+    body = "Function Main()\nHidden()\nU_Shared()\nReturn\n"
+    source.write_text(body, encoding="utf-8")
+    first = _run(["extract", str(project), "--no-cluster"], tmp_path)
+    assert first.returncode == 0, first.stderr
+    graph_path = project / "graphify-out" / "graph.json"
+
+    source.write_text(body + "// changed\n", encoding="utf-8")
+    for command in (["extract", str(project), "--code-only", "--no-cluster"],
+                    ["update", str(project), "--no-cluster"]):
+        result = _run(command, tmp_path)
+        assert result.returncode == 0, result.stderr
+        targets = {e["target"] for e in _edges(graph_path) if e["relation"] == "calls"}
+        assert targets == {"library_shared"}
+        source.write_text(body + "// changed again\n", encoding="utf-8")
+
+
 def test_update_preserves_cross_file_imports_and_calls_to_unchanged_file(tmp_path):
     """#3776: incremental update must resolve symbols defined in unchanged files."""
     proj = tmp_path / "proj"
