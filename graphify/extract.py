@@ -14463,7 +14463,7 @@ _CONSTRUCTION_CTOR_NAME_BY_SUFFIX = {
     ".ts": "constructor", ".tsx": "constructor",
     ".mts": "constructor", ".cts": "constructor",
     ".php": "__construct", ".phtml": "__construct",
-    ".rb": "initialize",
+    ".rb": "initialize", ".rake": "initialize",
 }
 
 
@@ -14494,7 +14494,7 @@ def _redirect_construction_calls_to_constructors(
 
     # class node id -> its constructor method node id, built from the structural
     # `method` edge (class -> `.<ctor>()`). Scoped to the languages above by the
-    # class node's own source-file suffix, which also keeps Java/C# out.
+    # class node's effective suffix, including project language overrides.
     ctor_of_class: dict[str, str] = {}
     for e in (*all_edges, *(context_edges or [])):
         if e.get("relation") != "method":
@@ -14509,7 +14509,7 @@ def _redirect_construction_calls_to_constructors(
         sf = cls.get("source_file")
         if not sf:
             continue
-        ctor_name = _CONSTRUCTION_CTOR_NAME_BY_SUFFIX.get(PurePath(str(sf)).suffix.lower())
+        ctor_name = _CONSTRUCTION_CTOR_NAME_BY_SUFFIX.get(effective_suffix(str(sf)).lower())
         if ctor_name and method.get("label") == f".{ctor_name}()":
             ctor_of_class[e["source"]] = e["target"]
         elif ctor_name == "__construct":
