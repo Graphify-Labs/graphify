@@ -13,18 +13,19 @@ from graphify.extractors.base import _file_stem, _make_id, _read_source_bytes
 # (the ERROR scan captured `dbo.[usp_Mixed]`, the fallback stopped at `dbo`,
 # and _add_node's id-dedupe never fired because the ids differed).
 #
-# Each name part is a bare identifier, a double-quoted (delimited) one, or a
-# T-SQL bracket-delimited one, so CREATE OR REPLACE FUNCTION "public"."fn"(...)
-# and CREATE PROCEDURE [dbo].[usp_Load] ... are both recovered. A bare [\w$.]+
+# Each name part is a bare identifier, a double-quoted (delimited) one, a
+# T-SQL bracket-delimited one, or a MySQL/MariaDB backtick-delimited one, so
+# CREATE OR REPLACE FUNCTION "public"."fn"(...), CREATE PROCEDURE [dbo].[usp_Load] ...,
+# and CREATE PROCEDURE `app`.`usp_Load`(...) are all recovered. A bare [\w$.]+
 # stops dead at the leading delimiter, which silently dropped every quoted
-# PL/pgSQL routine (#2180) and every bracket-named T-SQL procedure. T-SQL's
+# PL/pgSQL routine (#2180), bracket-named T-SQL procedure, and backtick-named
+# MySQL/MariaDB routine/trigger/table. T-SQL's
 # AS BEGIN...END body idiom lands in recovery (from tree-sitter-sql 0.3.12 it
 # may also partially parse; see #5236 below) — and T-SQL spells re-creation CREATE OR ALTER
 # (it has no OR REPLACE), so accept that form too, mirroring fb_proc_or_trigger.
-# Inside a bracket-delimited part, a literal ] is escaped by doubling
-# ([a]]b] names the identifier a]b), so consume ]] before treating a
-# lone ] as the closing delimiter — stopping at the first ] truncated
-# the name and minted a phantom that could collide with a real [a].
+# Inside a bracket- or backtick-delimited part, a literal closer is escaped by
+# doubling ([a]]b] names a]b; `a``b` names a`b), so consume doubled closers
+# before treating a lone closer as the end of the identifier.
 # PROC is T-SQL's official shorthand for PROCEDURE and equally common in the
 # wild; the optional (?:EDURE)? still requires trailing whitespace, so a word
 # that merely starts with PROC cannot match.
@@ -36,12 +37,13 @@ from graphify.extractors.base import _file_stem, _make_id, _read_source_bytes
 # CREATE OR REPLACE [NON]EDITIONABLE PROCEDURE|FUNCTION|TRIGGER, so the
 # optional edition keyword is accepted here and in _TRIGGER_RECOVERY_RX;
 # without it such files recovered no routine at all (#5167).
+_DELIM_IDENT_ATOM = r"(?:\"(?:[^\"\n]|\"\")+\"|\[(?:[^\]\n]|\]\])+\]|`(?:[^`\n]|``)+`|[\w$]+)"
+_TRIGGER_IDENT = _DELIM_IDENT_ATOM + r"(?:\s*\.\s*" + _DELIM_IDENT_ATOM + r")*"
 _ROUTINE_RECOVERY_RX = re.compile(
     r"\bCREATE\s+(?:OR\s+(?:REPLACE|ALTER)\s+)?(?:(?:NON)?EDITIONABLE\s+)?"
     r"(?:FUNCTION|PROC(?:EDURE)?)\s+"
     r"(?:IF\s+NOT\s+EXISTS\s+)?"
-    r"((?:\"(?:[^\"\n]|\"\")+\"|\[(?:[^\]\n]|\]\])+\]|[\w$]+)"
-    r"(?:\s*\.\s*(?:\"(?:[^\"\n]|\"\")+\"|\[(?:[^\]\n]|\]\])+\]|[\w$]+))*)",
+    r"(" + _TRIGGER_IDENT + r")",
     re.IGNORECASE,
 )
 
@@ -52,10 +54,6 @@ _ROUTINE_RECOVERY_RX = re.compile(
 # `name()`, but a trigger is not callable); it is recovered here instead, with
 # the subject table taken from the first ON after the name (the timing clause,
 # `BEFORE INSERT`, carries none). Same delimited-identifier atom as above.
-_TRIGGER_IDENT = (
-    r"(?:\"(?:[^\"\n]|\"\")+\"|\[(?:[^\]\n]|\]\])+\]|[\w$]+)"
-    r"(?:\s*\.\s*(?:\"(?:[^\"\n]|\"\")+\"|\[(?:[^\]\n]|\]\])+\]|[\w$]+))*"
-)
 _TRIGGER_RECOVERY_RX = re.compile(
     r"\bCREATE\s+(?:OR\s+(?:REPLACE|ALTER)\s+)?(?:(?:NON)?EDITIONABLE\s+)?TRIGGER\s+"
     r"(?:IF\s+NOT\s+EXISTS\s+)?"
@@ -213,9 +211,9 @@ def _scan_sql(text: str) -> tuple[str, list[tuple[int, int]]]:
                     break
                 j += 1
             i = _blank(j)
-        elif c == '"' or c == "[":
+        elif c in ('"', "[", "`"):
             # Delimited identifier: preserve verbatim. Doubled closers are
-            # escapes. A span is DISTRUSTED when it is unterminated (no
+            # escapes ("" in ANSI, ]] in T-SQL, `` in MySQL/MariaDB). A span is DISTRUSTED when it is unterminated (no
             # closer before the newline) or would swallow a comment opener
             # on its way to the closer ('SELECT [Col FROM t -- CREATE PROC
             # [dbo]' closes on [dbo]'s bracket) — a stray delimiter is
@@ -242,7 +240,7 @@ def _scan_sql(text: str) -> tuple[str, list[tuple[int, int]]]:
             # same /, an irreducible divergence whose only closure would be
             # blanking to EOF on every */* sequence (accepted, documented
             # limitation; the token sequence appears in no dialect's idiom).
-            closer = '"' if c == '"' else "]"
+            closer = '"' if c == '"' else ("]" if c == "[" else "`")
             j = i + 1
             closed = False
             while j < n and text[j] != "\n":
