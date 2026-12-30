@@ -495,11 +495,12 @@ def _invalidated_import_partners(
     # referrer holding the bound edge must re-extract to get it back. Every SQL
     # edge but `contains` can cross files this way. The deleted file's own nodes
     # are all that disappear, so this does not chain.
+    from graphify.extractors.plsql import SQL_SUFFIXES
     for edge in stored_edges:
         if edge.get("relation") == "contains":
             continue
         raw_file = str(edge.get("source_file") or "")
-        if not raw_file.lower().endswith(".sql"):
+        if effective_suffix(raw_file).lower() not in SQL_SUFFIXES:
             continue
         edge_file = identity(raw_file)
         if not edge_file or edge_file not in corpus or edge_file in affected:

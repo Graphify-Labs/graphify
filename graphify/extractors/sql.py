@@ -3,8 +3,11 @@ from __future__ import annotations
 
 import re
 
+from bisect import bisect_left
 from pathlib import Path
 from graphify.extractors.base import _file_stem, _make_id, _read_source_bytes
+from graphify.extractors.plsql import declared_names, is_plsql_source, plsql_body_calls
+from graphify.rcfile import effective_suffix
 
 # Recovers CREATE FUNCTION/PROCEDURE statements the grammar could not parse
 # structurally. Used by BOTH recovery sites — the walk-time ERROR-node scan and
@@ -91,6 +94,9 @@ _TABLE_RECOVERY_RX = re.compile(
 #   parse error arms the whole-file scan. (Dialects where other quoting
 #   carries strings — MySQL double quotes, PostgreSQL dollar-quoting — are
 #   NOT modelled; DDL inside those still reaches the scan.)
+# - Oracle q'[...]' literals are BLANKED through their own closer. The quotes
+#   inside need no escaping, so read as an ordinary string one ends too early
+#   and the rest of the dynamic SQL is scanned as code.
 # - double-quoted and bracket-delimited identifiers are PRESERVED verbatim —
 #   they are exactly the delimited names the recovery regex must see ("" and
 #   ]] escapes consumed, mirroring _ROUTINE_RECOVERY_RX).
@@ -113,9 +119,42 @@ _TABLE_RECOVERY_RX = re.compile(
 # unmodelled quoting dialects above; only same-line dynamic SQL is blanked.
 # Closing it would need a real string heuristic (e.g. an end-of-line opening
 # quote), judged not worth the swallow risk in a recovery-only path.
+#
+# PL/SQL is the exception, because calls are read from its masked bodies: there a
+# closed literal is blanked across lines (see _plsql_string_end).
 
 
-def _scan_sql(text: str) -> tuple[str, list[tuple[int, int]]]:
+_Q_QUOTE_PREFIX_RX = re.compile(r"(?<![\w$#])N?Q$", re.IGNORECASE)
+_Q_QUOTE_CLOSERS = {"[": "]", "(": ")", "{": "}", "<": ">"}
+
+
+def _q_quote_end(text: str, i: int) -> int:
+    """End offset of the Oracle `q'[...]'` literal whose quote is text[i], or 0."""
+    if not _Q_QUOTE_PREFIX_RX.search(text[max(0, i - 3):i]) or i + 1 >= len(text):
+        return 0
+    delimiter = text[i + 1]
+    if delimiter.isspace() or delimiter == "'":
+        return 0
+    closer = text.find(_Q_QUOTE_CLOSERS.get(delimiter, delimiter) + "'", i + 2)
+    return closer + 2 if closer != -1 else 0
+
+
+_STRING_RX = re.compile(r"'(?:[^']|'')*+'")
+# SQL*Plus lines of free text, where an apostrophe opens no string.
+_SQLPLUS_TEXT_RX = re.compile(r"[ \t]*(?:REM(?:ARK)?|PRO(?:M(?:PT?)?)?)[ \t]++(?!:=)", re.IGNORECASE)
+
+
+def _plsql_string_end(text: str, i: int) -> int:
+    """End offset of the PL/SQL string opening at text[i], which may span lines,
+    or 0 when it has no believable end: it is unclosed, crosses the `/` line that
+    ends a SQL*Plus statement, or is an apostrophe in a PROMPT or REM line."""
+    m = _STRING_RX.match(text, i)
+    if m is None or _SLASH_LINE_RX.search(text, i, m.end()):
+        return 0
+    return 0 if _SQLPLUS_TEXT_RX.match(text, text.rfind("\n", 0, i) + 1, i) else m.end()
+
+
+def _scan_sql(text: str, *, plsql: bool = False) -> tuple[str, list[tuple[int, int]]]:
     """Blank comment and string-literal spans, preserving every offset.
 
     One output character per input character: non-newline characters inside
@@ -134,6 +173,8 @@ def _scan_sql(text: str) -> tuple[str, list[tuple[int, int]]]:
     masked text, and the recovery scan must skip a match that starts there
     (identifier data, not DDL — 'SELECT 1 AS [CREATE PROCEDURE x pending]'
     must not mint a routine).
+
+    With ``plsql`` a closed single-quoted string is blanked across lines.
     """
     ident_spans: list[tuple[int, int]] = []
     out: list[str] = []
@@ -203,6 +244,10 @@ def _scan_sql(text: str) -> tuple[str, list[tuple[int, int]]]:
         if c == "'":
             # Single-quoted string: blank it. '' is an escaped quote; a
             # newline abandons the literal (see the comment above).
+            string_end = _q_quote_end(text, i) or (plsql and _plsql_string_end(text, i))
+            if string_end:
+                i = _blank(string_end)
+                continue
             j = i + 1
             while j < n and text[j] != "\n":
                 if text[j] == "'":
@@ -419,11 +464,17 @@ def _package_members(masked: str, start: int, limit: int) -> list[tuple[str, int
     pkg_head = _PLSQL_HEAD_END_RX.search(masked, start, limit)
     if pkg_head is None or pkg_head.group() == ";":
         return []
+    return _subprograms(masked, pkg_head.end(), limit)
+
+
+def _subprograms(masked: str, start: int, limit: int) -> list[tuple[str, int, tuple[int, int] | None, bool]]:
+    """The subprograms of a declarative part starting at masked[start], in the
+    form _package_members returns."""
     members: list[tuple[str, int, tuple[int, int] | None, bool]] = []
     stack: list[bool] = []  # per open block: True while in a declarative part
     open_member: tuple[int, int] | None = None
     in_init = False
-    for tok in _PLSQL_BLOCK_RX.finditer(masked, pkg_head.end(), limit):
+    for tok in _PLSQL_BLOCK_RX.finditer(masked, start, limit):
         if tok.group(1):
             if stack and not stack[-1]:
                 continue
@@ -453,6 +504,90 @@ def _package_members(masked: str, start: int, limit: int) -> list[tuple[str, int
                 members[idx] = (name, pos, (body_start, tok.start()), is_def)
                 open_member = None
     return members
+
+
+# `x IS NULL`: a condition, not the IS that opens a body.
+_IS_PREDICATE_RX = re.compile(r"\s+(?:NOT|NULL|TRUE|FALSE|UNKNOWN|DISTINCT)\b", re.IGNORECASE)
+_ROUTINE_KEYWORD_RX = re.compile(r"\b(?:PROCEDURE|FUNCTION)\b", re.IGNORECASE)
+_TRIGGER_BODY_RX = re.compile(r"\b(?:DECLARE|BEGIN|CALL|COMPOUND\s+TRIGGER)\b", re.IGNORECASE)
+_SLASH_LINE_RX = re.compile(r"^[ \t]*/[ \t\r]*$", re.MULTILINE)
+# What only an Oracle trigger has; other dialects write `NEW.id` with no colon.
+_ORACLE_TRIGGER_RX = re.compile(r"(?<![\w:]):(?:NEW|OLD|PARENT)\s*\.|\bCOMPOUND\s+TRIGGER\b", re.IGNORECASE)
+
+
+def _opens_with_is(masked: str, start: int, limit: int) -> bool:
+    """Whether the routine whose name ends at masked[start] opens its body with
+    IS. Of the dialects read here only PL/SQL does."""
+    head = _PLSQL_HEAD_END_RX.search(masked, start, limit)
+    return (head is not None and head.group().upper() == "IS"
+            and not _IS_PREDICATE_RX.match(masked, head.end()))
+
+
+def _trigger_limit(masked: str, start: int) -> int:
+    """Where the trigger whose header ends at masked[start] ends at the latest."""
+    end = _BODY_END_RX.search(masked, start)
+    limit = end.start() if end else len(masked)
+    slash = _SLASH_LINE_RX.search(masked, start, limit)
+    return slash.start() if slash else limit
+
+
+def _is_oracle_trigger(masked: str, start: int) -> bool:
+    return _ORACLE_TRIGGER_RX.search(masked, start, _trigger_limit(masked, start)) is not None
+
+
+def _trigger_body(masked: str, start: int) -> tuple[int, int] | None:
+    """The body span of the trigger whose header ends at masked[start]. It stops at
+    the END of the trigger's own block, or at the limit when that is not found."""
+    limit = _trigger_limit(masked, start)
+    body = _TRIGGER_BODY_RX.search(masked, start, limit)
+    if body is None:
+        return None
+    # COMPOUND TRIGGER opens a block that has no BEGIN of its own. Each routine
+    # nested in a DECLARE part brings one more block before the trigger's.
+    depth = 1 if body.group().upper().startswith("COMPOUND") else 0
+    blocks = 1
+    for tok in _PLSQL_BLOCK_RX.finditer(masked, body.start(), limit):
+        if tok.group(1):
+            head = _PLSQL_HEAD_END_RX.search(masked, tok.end(), limit)
+            if (depth == 0 and head is not None and head.group() != ";"
+                    and not _PLSQL_CALL_SPEC_RX.match(masked, head.end(), limit)):
+                blocks += 1
+        elif tok.group(2):
+            depth += 1
+        elif not tok.group(3):
+            depth -= 1
+            if depth <= 0:
+                depth, blocks = 0, blocks - 1
+                if blocks == 0:
+                    return body.start(), tok.start()
+    return body.start(), limit
+
+
+def _scan_source(text: str, suffix: str) -> tuple[str, list[tuple[int, int]], bool]:
+    """_scan_sql's result for a whole file, and whether the file is PL/SQL.
+
+    The dialect is read from the line-scoped mask. A PL/SQL file, or one with a
+    PL/SQL routine or trigger, is then scanned again with strings that may span
+    lines."""
+    masked, ident_spans = _scan_sql(text)
+    is_plsql = is_plsql_source(masked, suffix)
+    if (is_plsql
+            or any(_opens_with_is(masked, m.end(), len(masked)) for m in _ROUTINE_RECOVERY_RX.finditer(masked))
+            or any(_is_oracle_trigger(masked, m.end()) for m in _TRIGGER_RECOVERY_RX.finditer(masked))):
+        masked, ident_spans = _scan_sql(text, plsql=True)
+    return masked, ident_spans, is_plsql
+
+
+def _standalone_plsql_span(masked: str, start: int, limit: int) -> tuple[int, int, int] | None:
+    """(header start, body start, body end) of the `CREATE ... PROCEDURE|FUNCTION`
+    at masked[start], or None when its END is not found."""
+    keyword = _ROUTINE_KEYWORD_RX.search(masked, start, limit)
+    if keyword is None:
+        return None
+    for _name, pos, span, _is_def in _subprograms(masked, keyword.start(), limit)[:1]:
+        if span is not None and pos == keyword.start():
+            return keyword.end(), span[0], span[1]
+    return None
 
 
 # A `GO` batch separator is a client-tool command, not SQL: tree-sitter-sql reads it as an
@@ -598,6 +733,7 @@ def extract_sql(path: Path, content: str | bytes | None = None) -> dict:
     # this to drop that duplicate once it owns the package-qualified member.
     structured_routine_lines: dict[str, int] = {}
     error_routines: set[str] = set()  # walk routines whose node holds an ERROR
+    raw_calls: list[dict] = []  # PL/SQL calls, bound by resolve_plsql_calls
 
     def _read(n) -> str:
         return source[n.start_byte:n.end_byte].decode("utf-8", errors="replace")
@@ -1159,8 +1295,9 @@ def extract_sql(path: Path, content: str | bytes | None = None) -> dict:
     # masked source so resolution sees the real id; the node itself is
     # emitted in the has_error fallback, alongside the recovered routines
     # and triggers.
-    if root.has_error:
-        _masked, _ident_spans = _scan_sql(src_text)
+    scan = _scan_source(src_text, effective_suffix(path)) if root.has_error else None
+    if scan is not None:
+        _masked, _ident_spans, _ = scan
         for m in _TABLE_RECOVERY_RX.finditer(_masked):
             if any(s <= m.start() < e for s, e in _ident_spans):
                 continue
@@ -1238,7 +1375,7 @@ def extract_sql(path: Path, content: str | bytes | None = None) -> dict:
     # strings in MySQL's default mode, PostgreSQL dollar-quoted bodies). Every
     # observed drop shape leaves an ERROR node in the tree, so has_error loses
     # nothing while protecting clean corpora (#2180 follow-up).
-    if root.has_error:
+    if scan is not None:
         # The mask blanks comments (nesting-aware) and single-quoted strings
         # (offset-preserving), so commented-out DDL and single-quoted dynamic
         # SQL cannot fabricate a routine when an unrelated error arms this
@@ -1249,7 +1386,28 @@ def extract_sql(path: Path, content: str | bytes | None = None) -> dict:
         # ('SELECT 1 AS [CREATE PROCEDURE x pending]') and is skipped — the
         # name a genuine statement captures is allowed to be a delimited
         # identifier; its CREATE never is.
-        masked_src, ident_spans = _scan_sql(src_text)
+        masked_src, ident_spans, is_plsql = scan
+        newlines = [nl.start() for nl in re.finditer("\n", masked_src)]
+
+        def _mark_plsql(nid: str, kind: str, package: str | None = None) -> None:
+            """Record what resolve_plsql_calls needs to know about a node."""
+            node = next((n for n in reversed(nodes) if n["id"] == nid), None)
+            if node is not None and "metadata" not in node:
+                node["metadata"] = {"language": "plsql", "kind": kind}
+                if package:
+                    node["metadata"]["module"] = _clean_ident(package)
+
+        def _add_plsql_calls(nid: str, start: int, end: int, hidden: set[str]) -> None:
+            seen_calls: set[tuple[str, int]] = set()
+            for callee, pos in plsql_body_calls(masked_src, start, end, hidden):
+                call_line = bisect_left(newlines, pos) + 1
+                if (callee, call_line) in seen_calls:
+                    continue
+                seen_calls.add((callee, call_line))
+                raw_calls.append({"caller_nid": nid, "callee": callee, "language": "plsql",
+                                  "is_member_call": False, "source_file": str_path,
+                                  "source_location": f"L{call_line}"})
+
         routine_matches = [
             m for m in _ROUTINE_RECOVERY_RX.finditer(masked_src)
             if not any(s <= m.start() < e for s, e in ident_spans)
@@ -1289,19 +1447,28 @@ def extract_sql(path: Path, content: str | bytes | None = None) -> dict:
             # keeps its tree-based reads_from; scanning it too would double them.
             from_tree = fn_nid in seen_ids
             _add_node(fn_nid, f"{_clean_ident(fn_name)}()", fn_line)
+            end = _BODY_END_RX.search(masked_src, m.end())
+            body_start, body_end = m.end(), end.start() if end else len(masked_src)
+            plsql_routine = is_plsql or _opens_with_is(masked_src, m.end(), body_end)
+            if plsql_routine:
+                _mark_plsql(fn_nid, "definition")
+                plsql_span = _standalone_plsql_span(masked_src, m.start(), body_end)
+                if plsql_span is not None:
+                    header, body_start, body_end = plsql_span
+                    _add_plsql_calls(fn_nid, body_start, body_end,
+                                     declared_names(masked_src[header:body_end]))
             if from_tree and fn_nid not in error_routines:
                 continue
-            end = _BODY_END_RX.search(masked_src, m.end())
             # A walk routine with an ERROR in it keeps the edges the walk found;
             # the scan adds only what the ERROR hid.
             seen_refs: set[tuple[str, str]] = {
                 (e["relation"], e["target"]) for e in edges if e["source"] == fn_nid}
-            for relation, tbl, pos in _routine_body_refs(masked_src[m.end():end.start() if end else len(masked_src)]):
+            for relation, tbl, pos in _routine_body_refs(masked_src[body_start:body_end], plsql=plsql_routine):
                 tbl_nid = table_nids.get(_norm_ident(tbl)) or _ref_stub(_clean_ident(tbl))
                 if (relation, tbl_nid) in seen_refs:
                     continue
                 seen_refs.add((relation, tbl_nid))
-                _add_edge(fn_nid, tbl_nid, relation, masked_src.count("\n", 0, m.end() + pos) + 1)
+                _add_edge(fn_nid, tbl_nid, relation, masked_src.count("\n", 0, body_start + pos) + 1)
 
         # Bodies before specs, so a member's node carries the line of its
         # definition when a spec precedes the body in the same file.
@@ -1316,7 +1483,20 @@ def extract_sql(path: Path, content: str | bytes | None = None) -> dict:
             limit = end.start() if end else len(masked_src)
             pkg_line = masked_src.count("\n", 0, m.start()) + 1
             limit_line = masked_src.count("\n", 0, limit) + 1
-            for member, pos, span, is_def in _package_members(masked_src, m.end(), limit):
+            _mark_plsql(pkg_nid, "package_body" if m.group(1) else "package")
+            if m.group(1):
+                raw_calls.append({"caller_nid": pkg_nid, "callee": _norm_ident(pkg_name),
+                                  "language": "plsql", "plsql_package_body": True,
+                                  "is_member_call": False, "source_file": str_path,
+                                  "source_location": f"L{pkg_line}"})
+            package_members = _package_members(masked_src, m.end(), limit)
+            package_names: set[str] = set()  # package-level variables, cursors and types
+            level_start = m.end()
+            for _member, pos, span, _is_def in package_members:
+                package_names |= declared_names(masked_src[level_start:pos], subprograms=False)
+                semicolon = masked_src.find(";", span[1] if span else pos, limit)
+                level_start = max(level_start, semicolon)
+            for member, pos, span, is_def in package_members:
                 if m.group(1) and not is_def:
                     continue
                 member_nid = _make_id(stem, f"{pkg_name}.{member}")
@@ -1340,9 +1520,14 @@ def extract_sql(path: Path, content: str | bytes | None = None) -> dict:
                     nodes.append({"id": member_nid, "label": f"{_clean_ident(pkg_name)}.{member}()",
                                   "file_type": "code", "source_file": str_path,
                                   "source_location": f"L{member_line}"})
+                    _mark_plsql(member_nid, "definition" if is_def else "declaration", pkg_name)
                     _add_edge(pkg_nid, member_nid, "contains", member_line)
                 if span is None:
                     continue
+                keyword = _ROUTINE_KEYWORD_RX.match(masked_src, pos)
+                header = keyword.end() if keyword else pos
+                _add_plsql_calls(member_nid, span[0], span[1],
+                                 package_names | declared_names(masked_src[header:span[1]]))
                 seen_refs = member_refs.setdefault(member_nid, set())
                 for relation, tbl, ref_pos in _routine_body_refs(masked_src[span[0]:span[1]], plsql=True):
                     tbl_nid = table_nids.get(_norm_ident(tbl)) or _ref_stub(_clean_ident(tbl))
@@ -1365,6 +1550,21 @@ def extract_sql(path: Path, content: str | bytes | None = None) -> dict:
             tbl_name = m.group(2)
             tbl_nid = table_nids.get(_norm_ident(tbl_name)) or _ref_stub(tbl_name)
             _add_edge(trig_nid, tbl_nid, "triggers", trig_line)
+            if not (is_plsql or _is_oracle_trigger(masked_src, m.end())):
+                continue
+            body = _trigger_body(masked_src, m.end())
+            if body is None:
+                continue
+            body_start, body_end = body
+            _mark_plsql(trig_nid, "trigger")
+            _add_plsql_calls(trig_nid, body_start, body_end, declared_names(masked_src[body_start:body_end]))
+            seen_refs = set()
+            for relation, tbl, pos in _routine_body_refs(masked_src[body_start:body_end], plsql=True):
+                tbl_nid = table_nids.get(_norm_ident(tbl)) or _ref_stub(_clean_ident(tbl))
+                if (relation, tbl_nid) not in seen_refs:
+                    seen_refs.add((relation, tbl_nid))
+                    _add_edge(trig_nid, tbl_nid, relation,
+                              masked_src.count("\n", 0, body_start + pos) + 1)
 
         # Tables the grammar dropped into an ERROR node (#4613), pre-registered
         # above so references already resolved to this id. _add_node dedupes,
@@ -1378,4 +1578,4 @@ def extract_sql(path: Path, content: str | bytes | None = None) -> dict:
             # raw name so it matches the pre-pass registration the FK edges resolved to.
             _add_node(_make_id(stem, tbl_name), _clean_ident(tbl_name), tbl_line)
 
-    return {"nodes": nodes, "edges": edges}
+    return {"nodes": nodes, "edges": edges, "raw_calls": raw_calls}

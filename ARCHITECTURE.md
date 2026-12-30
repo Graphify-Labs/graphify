@@ -619,6 +619,46 @@ its inferred edge while retaining the existing callee/receiver deduplication.
 This is static branch-wise syntax coverage, not proof that all branches execute together.
 AST cache schema 43 invalidates older template and conditional recovery records.
 
+### Oracle PL/SQL calls
+
+`extract_sql` reads `.sql` and the usual Oracle extensions: `.pks`, `.pkb`, `.pck`,
+`.pls`, `.plsql`, `.prc`, `.fnc` and `.trg`. Map any other extension with
+`language.<ext>=plsql` in `.graphifyrc`. A `.sql` file counts as PL/SQL when it
+creates a package, uses `EDITIONABLE`, or ends a statement with a SQL*Plus `/`
+line. In any other `.sql` file two forms still count on their own: a routine whose
+body opens with `IS`, and a trigger that uses `:new.`, `:old.` or `:parent.` or is a
+`COMPOUND TRIGGER`. Everything else there records no calls, and its
+`SELECT ... INTO v` is read as a table write. That includes a standalone Oracle
+routine whose body opens with `AS`, because T-SQL writes the same, and an Oracle
+trigger with none of those marks. Such a file needs a `/` line, an Oracle
+extension, or `language.sql=plsql` in `.graphifyrc`.
+
+In a file with PL/SQL a closed string literal is skipped across lines, so
+multi-line dynamic SQL is not read as code. A quote that is unclosed, sits in a
+`PROMPT` or `REM` line, or would pair across a `/` line is skipped only to the end
+of its line.
+
+`graphify/extractors/plsql.py` collects candidate calls from package members,
+standalone routines and trigger bodies. `resolve_plsql_calls` binds them after
+every file is extracted. An unqualified name is looked up in the caller's own
+package, then among standalone routines. `a.b` is a member of package `a`, or a
+routine of schema `a` when the corpus names that schema. When several routines
+match, those of the caller's schema win if its DDL names one and any match, and
+then the caller's file decides; otherwise there is no edge. A call binds to the
+package body's definition, or to the spec's declaration when no body is in the
+corpus; a body in another schema does not stand in for it. A body in another file
+than its spec gets an `implements` edge to it. Edges within one file are
+`EXTRACTED`, across files `INFERRED`.
+
+`f(1)` may index a collection and `a.b` may be a record field, so a name hidden by
+a parameter, local or package-body variable, cursor, nested routine or table alias
+is not a call. Unsupported: dynamic SQL, database links, synonyms, object type
+methods, package initialization blocks, wrapped source, variables declared only
+in a package spec, and an unqualified function used without parentheses in an
+expression (`x := get_rate;`). Overloads share one node, so calls between them,
+like recursion, make no edge. An incremental update does not revisit an unchanged
+caller when a routine it calls is added later; a full build does.
+
 ## Adding a new language extractor
 
 1. Add an `extract_<lang>(path: Path) -> dict` function following the existing pattern (tree-sitter parse → walk nodes → collect `nodes` and `edges` → call-graph second pass for INFERRED `calls` edges). New languages go in their own module under `graphify/extractors/` - see `graphify/extractors/MIGRATION.md`; `extract.py` re-exports them while the existing ones are ported out of it.
