@@ -1,6 +1,7 @@
 """resolution — moved verbatim from graphify/extract.py."""
 from __future__ import annotations
 
+from dataclasses import dataclass
 from typing import Any, Callable, Iterable, cast
 from pathlib import Path
 from graphify.extractors.models import LanguageConfig, _JS_CACHE_BYPASS_SUFFIXES, _NamespaceExportFact, _StarExportFact, _SymbolAliasFact, _SymbolDeclarationFact, _SymbolExportFact, _SymbolImportFact, _SymbolResolutionFacts, _SymbolUseFact, _WORKSPACE_PACKAGE_CACHE  # noqa: E402,F401
@@ -4128,8 +4129,14 @@ def _python_call_identifier(node, source: bytes) -> str | None:
         return _read_text(function_node, source)
     return None
 
-_PythonImportBinding = tuple[str, str, str | None]
-_PythonImportScopes = dict[str, tuple[tuple[int, int], ...]]
+@dataclass(frozen=True)
+class _PythonImportBinding:
+    target: tuple[str, str, str | None]
+    stays_bound: bool
+    line: int
+
+
+_PythonImportScopes = dict[str, tuple[tuple[int, int, int, int], ...]]
 
 
 def _extend_symbol_resolution_facts(
@@ -4362,7 +4369,7 @@ def _collect_python_facts_for_path(
     source, root_node = parsed
     imported_names: dict[str, _PythonImportBinding] = {}
     unresolved: dict[str, str] = {}
-    local_import_scopes: dict[str, list[tuple[int, int]]] = {}
+    local_import_scopes: dict[str, list[tuple[int, int, int, int]]] = {}
     top_level_bodies = _python_top_level_function_bodies(path, root_node, source)
 
     # A function-local import binds its name only inside that function's own
@@ -4393,7 +4400,7 @@ def _collect_python_facts_for_path(
             if scope is not None and scope.type == "function_definition":
                 for _, local in imported_pairs:
                     local_import_scopes.setdefault(local, []).append(
-                        (scope.start_byte, scope.end_byte)
+                        (scope.start_byte, scope.end_byte, scope.start_point[0] + 1, scope.end_point[0] + 1)
                     )
         if node.type != "import_from_statement":
             continue
@@ -4405,18 +4412,19 @@ def _collect_python_facts_for_path(
             continue
         target_path = _resolve_python_module_path(module_name, path, root, level)
         if node.parent is not None and node.parent.type == "module":
+            external = level == 0 and bool(module_name) and target_path is None
             for imported, local in imported_pairs:
-                if (
-                    level == 0 and module_name and target_path is None
-                    and _python_import_stays_bound(node, local, source, module_bindings)
-                ):
+                stays_bound = (external or imported != local) and _python_import_stays_bound(
+                    node, local, source, module_bindings,
+                )
+                if external and stays_bound:
                     unresolved[local] = module_name
                 else:
                     unresolved.pop(local, None)
-                imported_names[local] = (
-                    imported,
-                    module_name if level == 0 else "",
-                    str(target_path) if target_path is not None else None,
+                imported_names[local] = _PythonImportBinding(
+                    (imported, module_name if level == 0 else "",
+                     str(target_path) if target_path is not None else None),
+                    stays_bound, node.start_point[0] + 1,
                 )
         if target_path is not None:
             # #1146: `from pkg import submod` — if the target is a package
@@ -4517,7 +4525,7 @@ def _apply_python_import_bindings(
     imported_names: dict[str, _PythonImportBinding],
     local_import_scopes: _PythonImportScopes,
 ) -> None:
-    # Constrain direct-call fallback to the explicitly imported name and
+    # Constrain bare-name fallback to the explicitly imported name and
     # module, including imports the fact resolver could not resolve (#5229).
     # Only unconditional top-level imports apply file-wide. For explicitly
     # supplied files outside the scan root, failure to resolve a module does
@@ -4526,12 +4534,31 @@ def _apply_python_import_bindings(
     if not resolved_path.is_relative_to(root_resolved):
         return
     for call in calls_by_file.get(resolved_path, []):
-        if call.get("callee") in imported_names:
-            scopes = local_import_scopes.get(call["callee"], ())
+        name = call.get("callee")
+        if not isinstance(name, str):
+            continue
+        binding = imported_names.get(name)
+        if binding is None:
+            continue
+        scopes = local_import_scopes.get(name, ())
+        if call.get("indirect"):
+            if binding.target[0] == name:
+                continue
+            location = str(call.get("source_location") or "").removeprefix("L")
+            line = int(location) if location.isascii() and location.isdecimal() else 0
+            module_scope = call["caller_nid"] == _make_id(str(path))
+            if (
+                not binding.stays_bound or binding.target[2] is None or not line
+                or (module_scope and line <= binding.line)
+                or any(first <= line <= last for _, _, first, last in scopes)
+            ):
+                call["_python_unresolved_alias_reference"] = True
+                continue
+        else:
             site = call.get("_python_call_site")
-            if scopes and (not site or any(start <= site[0] < end for start, end in scopes)):
+            if scopes and (not site or any(start <= site[0] < end for start, end, _, _ in scopes)):
                 continue  # A nearer import shadows the module binding.
-            call["_python_import_binding"] = imported_names[call["callee"]]
+        call["_python_import_binding"] = binding.target
 
 
 # A spawn pool start is ~1-3 s on Windows (spawn + grammar import), so this
@@ -4650,7 +4677,8 @@ def _collect_python_symbol_resolution_facts(
     calls_by_file: dict[Path, list[dict]] = {}
     for call in raw_calls or []:
         source_file = call.get("source_file")
-        if source_file and not call.get("is_member_call") and not call.get("indirect"):
+        if (source_file and not call.get("is_member_call")
+                and (not call.get("indirect") or call.get("context") in ("assignment", "return"))):
             calls_by_file.setdefault(_resolve_cached(source_file), []).append(call)
 
     root_resolved = _resolve_cached(root)

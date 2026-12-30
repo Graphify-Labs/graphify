@@ -72,8 +72,11 @@ def resolve_blood_dispatch_calls(
         elif rel == "contains" and tgt in is_blood:
             container_of[tgt] = src
 
-    existing: set[tuple[str, str]] = {
-        (e["source"], e["target"]) for e in all_edges
+    # Keep different source lines for the build's also_seen evidence, while
+    # leaving a site already resolved by another pass alone.
+    existing = {
+        (e["source"], e["target"], e.get("source_file"), e.get("source_location"))
+        for e in all_edges
         if e.get("relation") in ("calls", "indirect_call")
         and e.get("source") and e.get("target")
     }
@@ -103,9 +106,19 @@ def resolve_blood_dispatch_calls(
             receiver_last = segs[-2]
             target = None
             # function on a type: Cart.new -> the `.new()` of the type `Cart`.
+            # When qualified (`std.a.Cart.new`), constrain `Cart` to the type
+            # declared in namespace `std.a` instead of mixing all same-named types.
             if receiver_last[:1].isupper():
                 cands: set[str] = set()
-                for tnid in bare_named.get(receiver_last, ()):
+                if len(segs) >= 3:
+                    type_ns = ".".join(segs[:-2])
+                    type_nodes = [
+                        tnid for tnid in bare_named.get(receiver_last, ())
+                        if label_of.get(container_of.get(tnid, ""), "") == type_ns
+                    ]
+                else:
+                    type_nodes = list(bare_named.get(receiver_last, ()))
+                for tnid in type_nodes:
                     cands |= methods_of.get(tnid, {}).get(callee, set())
                 target = choose(cands, caller)
             # free function by namespace path: std.num.by_key -> `by_key` declared
@@ -117,9 +130,12 @@ def resolve_blood_dispatch_calls(
                     if label_of.get(container_of.get(f, ""), "") == namespace
                 }
                 target = choose(cands, caller)
-            if target is None or (caller, target) in existing:
+            if target is None:
                 continue
-            existing.add((caller, target))
+            site = (caller, target, rc.get("source_file"), rc.get("source_location"))
+            if site in existing:
+                continue
+            existing.add(site)
             added.append({
                 "source": caller, "target": target, "relation": "calls",
                 "confidence": "INFERRED", "context": "call",

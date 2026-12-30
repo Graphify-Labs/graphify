@@ -18,7 +18,7 @@ from typing import Any, Callable, Iterable
 
 from .cache import load_cached, save_cached
 from .cargo_introspect import package_name
-from .ids import STYLESHEET_REFERENCE_PREFIX
+from .ids import STYLESHEET_REFERENCE_PREFIX, label_key, label_name
 from .security import redact_secrets
 from .mcp_ingest import extract_mcp_config, is_mcp_config_path
 from .manifest_ingest import extract_package_manifest, is_package_manifest_path
@@ -185,6 +185,9 @@ from graphify.extractors.resolution import (  # noqa: E402,F401
     _cpp_include_path,
     _fold_go_types_into_context,
     _python_under_type_checking,
+    _python_branches,
+    _python_import_stays_bound,
+    _python_module_bindings,
     _merge_go_package_types,
     _node_disambiguation_source_key,
     _package_entry_candidates,
@@ -973,6 +976,41 @@ def _missing_relative_module_name(attempted: Path, root: Path, raw: str) -> str:
     return ".".join(parts) if parts else f"ref:{raw}"
 
 
+# The last file's module-level bindings, shared by its import statements:
+# (source, bindings), swapped as one tuple so a concurrent reader never mixes files.
+_PY_MODULE_BINDINGS_MEMO: list = [(None, {})]
+
+
+def _python_import_rebound(node, name: str, source: bytes) -> "str | None":
+    """How a later module-level statement rebinds ``name`` after import ``node``:
+    "always" when one does on every path (`import m as M` then `class M:`), so
+    ``name`` no longer names the module once the module has run; "branch" when
+    only a statement in another branch of an ``if``/``match`` around the import
+    does, so either may be bound; None when the import stays bound. An import in
+    a function or class, or under ``TYPE_CHECKING``, is never flagged; the
+    try/except rules are those of ``_python_import_stays_bound``."""
+    root = node.parent
+    while root is not None and root.type != "module":
+        if root.type in ("function_definition", "class_definition"):
+            return None
+        root = root.parent
+    if root is None or _python_under_type_checking(node, source):
+        return None
+    memo_source, bindings = _PY_MODULE_BINDINGS_MEMO[0]
+    if memo_source is not source:
+        bindings = _python_module_bindings(root, source)
+        _PY_MODULE_BINDINGS_MEMO[0] = (source, bindings)
+    if _python_import_stays_bound(node, name, source, bindings):
+        return None
+    branches = _python_branches(node)
+    same_path = [b for b in bindings.get(name, ())
+                 if not any(branches.get(statement, block) != block
+                            for statement, block in _python_branches(b).items())]
+    if _python_import_stays_bound(node, name, source, {name: same_path}):
+        return "branch"
+    return "always"
+
+
 def _import_python(
     node, source: bytes, file_nid: str, stem: str, edges: list, str_path: str,
     scope_stack: list[str] | None = None, scan_root: Path | None = None,
@@ -1046,6 +1084,9 @@ def _import_python(
                     edge["local_alias"] = raw_alias.strip()
                 if type_only:
                     edge["type_only"] = True
+                rebound = _python_import_rebound(node, local_binding, source)
+                if rebound:
+                    edge["_python_import_rebound"] = rebound
                 edges.append(edge)
     elif t == "import_from_statement":
         module_node = node.child_by_field_name("module_name")
@@ -1175,6 +1216,9 @@ def _import_python(
                 }
                 if local != imported:
                     sub_edge["local_alias"] = local
+                    rebound = _python_import_rebound(node, local, source)
+                    if rebound:
+                        sub_edge["_python_import_rebound"] = rebound
                 if not raw.startswith("."):
                     sub_edge["_python_import_module"] = sub_name
                     sub_edge["_python_import_bindings"] = [(imported, local)]
@@ -4271,6 +4315,47 @@ def _stamp_cpp_condition_provenance(nodes: list[dict], edges: list[dict]) -> Non
                     stamp(entry, "file", "line")
 
 
+# A Qt QML registration macro standing on its own line. Named explicitly: a
+# project's own QML_* functions are ordinary calls and must survive.
+_CPP_QML_MACRO_RE = re.compile(
+    rb'^[ \t]*QML_(?:'
+    rb'ADDED_IN_MINOR_VERSION|ANONYMOUS|ATTACHED|'
+    rb'CONSTRUCTIBLE_VALUE|CUSTOMPARSER|ELEMENT|EXTENDED|'
+    rb'EXTENDED_NAMESPACE|FOREIGN|FOREIGN_NAMESPACE|'
+    rb'IMPLEMENTS_INTERFACES|INTERFACE|NAMED_ELEMENT|'
+    rb'NAMESPACE_EXTENDED|REMOVED_IN_MINOR_VERSION|'
+    rb'SEQUENTIAL_CONTAINER|SINGLETON|STRUCTURED_VALUE|UNAVAILABLE|'
+    rb'UNCREATABLE|VALUE_TYPE'
+    rb')\b'
+    rb'(?:[ \t]*\((?:[^()"\n]|"(?:\\.|[^"\\\n])*")*\))?'
+    rb'[ \t]*;?(?=[ \t]*(?://|/\*|\r?$))',
+    re.MULTILINE,
+)
+
+
+def _normalize_cpp_qml_macros(source: bytes) -> bytes:
+    """Blank Qt's ``QML_*`` registration macros, preserving byte offsets.
+
+    They expand to declarations but carry no ``;``, so tree-sitter-cpp can lose
+    the whole enclosing class. Only a macro alone on its line (optionally
+    followed by a comment) is matched; arguments that span lines or nest
+    parentheses are unsupported.
+    """
+    if not _CPP_QML_MACRO_RE.search(source):
+        return source
+
+    excluded_spans = _cpp_comment_and_literal_spans(source)
+    excluded_starts = [start for start, _ in excluded_spans]
+
+    def repl(m: re.Match[bytes]) -> bytes:
+        index = bisect_right(excluded_starts, m.start()) - 1
+        if index >= 0 and m.start() < excluded_spans[index][1]:
+            return m.group(0)
+        return b" " * len(m.group(0))
+
+    return _CPP_QML_MACRO_RE.sub(repl, source)
+
+
 def extract_cpp(path: Path) -> dict:
     """Extract functions, classes, and includes from a .cpp/.cc/.cxx/.hpp file.
 
@@ -4291,6 +4376,7 @@ def extract_cpp(path: Path) -> dict:
         return _augment_cpp_string_tests(path, _extract_generic(path, _CPP_CONFIG))
     source_override = _normalize_cpp_cli(source) or source
     source_override = _normalize_cpp_export_macros(source_override)
+    source_override = _normalize_cpp_qml_macros(source_override)
     source_override = _normalize_cpp_directive_comments(source_override)
     result = _extract_generic(
         path, _CPP_CONFIG, source_override=source_override
@@ -5474,7 +5560,7 @@ def _node_label_key(node: dict, fold: bool = False) -> str:
     # `_Response` must not share a key with an external `Response` and absorb its
     # reference during stub rewiring (#4269). Only drop call/generic punctuation
     # (`()`, `<>`, `.`, whitespace) so `Foo()` and `Foo` still match.
-    key = re.sub(r"[^a-zA-Z0-9_]+", "", label)
+    key = label_name(label)
     return key.lower() if fold else key
 
 
@@ -6670,8 +6756,7 @@ def _resolve_swift_member_calls(
         tt = result.get("swift_type_table")
         if tt and tt.get("path"):
             type_table_by_file[tt["path"]] = tt.get("table", {})
-    def _key(label: str) -> str:
-        return re.sub(r"[^a-zA-Z0-9]+", "", str(label)).lower()
+    _key = label_key
 
     # A genuine Swift type is the target of a `contains` edge from its file node.
     # Bare type references create a same-label shadow node (via ensure_named_node)
@@ -6937,8 +7022,7 @@ def _resolve_python_member_calls(
 
     Must run after id-disambiguation so node ids and caller_nids are final.
     """
-    def _key(label: str) -> str:
-        return re.sub(r"[^a-zA-Z0-9]+", "", str(label)).lower()
+    _key = label_key
 
     def _is_python_file(source_file: object) -> bool:
         # The effective suffix honours a `.graphifyrc` language override. Only a
@@ -7023,6 +7107,30 @@ def _resolve_python_member_calls(
     # to the module in the importing file. Keyed by (importing file, target module)
     # so two files aliasing the same module differently each match their own.
     import_alias_by_filenode: dict[str, dict[str, str]] = {}
+    # The same aliases as written, for matching a capitalized receiver exactly:
+    # Python names are case-sensitive, so `import m as config` never binds `Config`.
+    import_alias_exact_by_filenode: dict[str, dict[str, set[str]]] = {}
+    # Plain `import Pkg` targets whose binding is still in place once the module
+    # has run, for matching a capitalized receiver (see import_alias_exact_by_filenode).
+    plain_bound_by_filenode: dict[str, set[str]] = {}
+    # Names a module-level import binds in one branch of an `if`/`match` and a
+    # class, def or assignment rebinds in another: either may be bound, so a
+    # capitalized receiver of that name gets no edge (#6427).
+    branch_bound_names_by_filenode: dict[str, set[str]] = {}
+    plain_branch_by_filenode: dict[str, set[str]] = {}  # the same, for a plain `import Pkg`
+    # The extractor flags the import edge it emits; the corpus pass can emit a
+    # second edge for the same statement (`from pkg import mod as M`) without the
+    # flag, so the flag is looked up by statement: file, target, bound name, line.
+    rebound_by_statement: dict[tuple, str] = {}
+    for e in all_edges:
+        flag = e.get("_python_import_rebound")
+        if flag and e.get("relation") in ("imports", "imports_from"):
+            rebound_by_statement[(e.get("source"), e.get("target"),
+                                  e.get("local_alias") or "", e.get("source_location"))] = flag
+
+    def _rebound(e: dict) -> "str | None":
+        return e.get("_python_import_rebound") or rebound_by_statement.get(
+            (e.get("source"), e.get("target"), e.get("local_alias") or "", e.get("source_location")))
     # Targets of a plain, unaliased, undotted `import pkg` in each file. Only that
     # form binds a package's own name: `import pkg.sub` binds `pkg`, not `sub`,
     # and `from pkg import x` / `from . import x` never bind the package.
@@ -7047,12 +7155,23 @@ def _resolve_python_member_calls(
             alias = e.get("local_alias")
             if alias:
                 import_alias_by_filenode.setdefault(e.get("source"), {})[e.get("target")] = _key(alias)
+                rebound = _rebound(e)
+                if not rebound:
+                    import_alias_exact_by_filenode.setdefault(e.get("source"), {}).setdefault(
+                        e.get("target"), set()).add(str(alias))
+                elif rebound == "branch" and isinstance(e.get("source"), str):
+                    branch_bound_names_by_filenode.setdefault(e["source"], set()).add(str(alias))
         if e.get("relation") == "imports" and e.get("_python_plain_import") is True:
             src, target = e.get("source"), e.get("target")
             if not isinstance(src, str) or not isinstance(target, str):
                 continue
             if not e.get("local_alias") and e.get("_python_plain_import_undotted") is True:
                 plain_imported_by_filenode.setdefault(src, set()).add(target)
+                rebound = _rebound(e)
+                if not rebound:
+                    plain_bound_by_filenode.setdefault(src, set()).add(target)
+                elif rebound == "branch":
+                    plain_branch_by_filenode.setdefault(src, set()).add(target)
             dotted = e.get("_python_plain_import_dotted")
             if isinstance(dotted, str) and dotted:
                 dotted_imported_by_filenode.setdefault(src, {}).setdefault(dotted, set()).add(target)
@@ -7081,6 +7200,15 @@ def _resolve_python_member_calls(
         if not sf or _source_file_stem(sf) != "__init__":
             return ""
         return _key(Path(sf).parent.name)
+
+    def _bound_module_name(nid: str) -> str:
+        # The name, as written, that an unaliased `import x` binds to `nid`: the
+        # module's file stem, or the package's directory for pkg/__init__.py.
+        sf = node_by_id.get(nid, {}).get("source_file") or ""
+        if not sf:
+            return ""
+        stem = _source_file_stem(sf)
+        return Path(sf).parent.name if stem == "__init__" else stem
 
     existing_pairs = {(e.get("source"), e.get("target")) for e in all_edges}
     # A dispatch-table value is only pre-empted by an edge that already says the
@@ -7448,34 +7576,55 @@ def _resolve_python_member_calls(
             # config.get()`), so it names a value, not the imported module or class
             # it shares a name with. Its type is unknown here: no edge (#6163).
             continue
+        # Module arm (#1883): the receiver may be an imported module. Resolve it
+        # against the modules imported into the caller's own file (so `self`/`obj`/
+        # local instances, which are not imported modules, never match), then to
+        # the single callable that module contains. A receiver also matches the
+        # local alias bound on that import edge (#2082), so an aliased import
+        # resolves the same as the bare name.
+        rkey = _key(receiver)
+        caller_file = _file_node(caller)
+        if caller_file is None and rc.get("indirect") and caller in imported_by_filenode and caller not in file_of_node:
+            caller_file = str(caller)  # a module-level dispatch table: the caller IS the file
+        file_aliases = import_alias_by_filenode.get(caller_file, {})
+        plain_imports = plain_imported_by_filenode.get(caller_file or "", set())
+        imported_mods = [t for t in imported_by_filenode.get(caller_file, ())
+                         if (t in contains_children or t in reexports_by_filenode)
+                         and t not in file_of_node]
         if receiver[:1].isupper():
+            # A capitalized receiver names a module only when the caller's file
+            # binds that exact name to it: `import mathlib as M`, `from pkg import
+            # mod as M`, `import Config` or `import Pkg` (#6400). Python names are
+            # case-sensitive, so `import m as config` / `import config` never bind
+            # `Config`, and `from Engine import Engine` binds the class, not the
+            # module Engine.py: both stay class references. A binding a later
+            # module-level `class M:` / `def M():` / `M = ...` replaces is left out
+            # of both maps (#6427).
+            exact_aliases = import_alias_exact_by_filenode.get(caller_file or "", {})
+            if receiver in branch_bound_names_by_filenode.get(caller_file or "", ()) or any(
+                _bound_module_name(t) == receiver
+                for t in plain_branch_by_filenode.get(caller_file or "", ())
+            ):
+                continue  # module or a same-named definition, depending on the branch
+            plain_bound = plain_bound_by_filenode.get(caller_file or "", set())
+            mods = [t for t in imported_mods
+                    if receiver in exact_aliases.get(t, ())
+                    or (t in plain_bound and _bound_module_name(t) == receiver)]
+        else:
+            mods = [t for t in imported_mods
+                    if _module_stem_key(t) == rkey or file_aliases.get(t) == rkey
+                    or (t in plain_imports and _package_key(t) == rkey)]
+        if receiver[:1].isupper() and not mods:
             # Class arm (#1446): a capitalized receiver is a class reference; an
             # instance (`self`, `obj`) never collides with a same-spelled class.
-            class_nids = class_def_nids.get(_key(receiver), [])
+            class_nids = class_def_nids.get(rkey, [])
             if len(class_nids) != 1:  # absent or ambiguous -> bail (god-node guard)
                 continue
             _emit_call(caller, _method_of(class_nids[0], callee), rc)
-        else:
-            # Module arm (#1883): a lowercase receiver may be an imported module.
-            # Resolve it against the modules imported into the caller's own file
-            # (so `self`/`obj`/local instances, which are not imported modules,
-            # never match), then to the single callable that module contains. A
-            # receiver also matches the local alias bound on that import edge
-            # (#2082), so an aliased import resolves the same as the bare name.
-            rkey = _key(receiver)
-            caller_file = _file_node(caller)
-            if caller_file is None and rc.get("indirect") and caller in imported_by_filenode and caller not in file_of_node:
-                caller_file = str(caller)  # a module-level dispatch table: the caller IS the file
-            file_aliases = import_alias_by_filenode.get(caller_file, {})
-            plain_imports = plain_imported_by_filenode.get(caller_file or "", set())
-            mods = [t for t in imported_by_filenode.get(caller_file, ())
-                    if (t in contains_children or t in reexports_by_filenode)
-                    and t not in file_of_node
-                    and (_module_stem_key(t) == rkey or file_aliases.get(t) == rkey
-                         or (t in plain_imports and _package_key(t) == rkey))]
-            if len(mods) != 1:  # not an imported module, or ambiguous -> bail
-                continue
-            _emit_call(caller, _module_member(mods[0], callee), rc)
+            continue
+        if len(mods) != 1:  # not an imported module, or ambiguous -> bail
+            continue
+        _emit_call(caller, _module_member(mods[0], callee), rc)
 
     # A local bound to a uniquely resolved method call may take the method's
     # scalar return annotation. Container/union/unknown return types do not name
@@ -7538,8 +7687,7 @@ def _resolve_typescript_member_calls(
     for a merged graph to finish (#3152); the gate above never sees it, since it only
     vets a name that did match locally.
     """
-    def _key(label: str) -> str:
-        return re.sub(r"[^a-zA-Z0-9]+", "", str(label)).lower()
+    _key = label_key
 
     type_table_by_file: dict[str, dict[str, str]] = {}
     factory_by_file: dict[str, dict[str, tuple[str, str]]] = {}
@@ -8101,8 +8249,7 @@ def _resolve_cpp_member_calls(
         if tt and tt.get("path"):
             type_table_by_file[tt["path"]] = tt.get("table", {})
 
-    def _key(label: str) -> str:
-        return re.sub(r"[^a-zA-Z0-9]+", "", str(label)).lower()
+    _key = label_key
 
     # A genuine C++ type is the target of a `contains` edge from its file node;
     # bare-reference shadow nodes (ensure_named_node stubs) are not contained, so
@@ -10276,8 +10423,7 @@ def _resolve_objc_member_calls(
                     del merged[field]
                     field_conflicts.add((cls_nid, field))
 
-    def _key(label: str) -> str:
-        return re.sub(r"[^a-zA-Z0-9]+", "", str(label)).lower()
+    _key = label_key
 
     contained = {e.get("target") for e in all_edges if e.get("relation") == "contains"}
 
@@ -14473,7 +14619,7 @@ _CONSTRUCTION_CTOR_NAME_BY_SUFFIX = {
     ".ts": "constructor", ".tsx": "constructor",
     ".mts": "constructor", ".cts": "constructor",
     ".php": "__construct", ".phtml": "__construct",
-    ".rb": "initialize",
+    ".rb": "initialize", ".rake": "initialize",
 }
 
 
@@ -14504,7 +14650,7 @@ def _redirect_construction_calls_to_constructors(
 
     # class node id -> its constructor method node id, built from the structural
     # `method` edge (class -> `.<ctor>()`). Scoped to the languages above by the
-    # class node's own source-file suffix, which also keeps Java/C# out.
+    # class node's effective suffix, including project language overrides.
     ctor_of_class: dict[str, str] = {}
     for e in (*all_edges, *(context_edges or [])):
         if e.get("relation") != "method":
@@ -14513,18 +14659,31 @@ def _redirect_construction_calls_to_constructors(
         method = by_id.get(e.get("target"))
         if cls is None or method is None:
             continue
+        # JS/TS static constructor() is called via Box.constructor(), never new Box().
+        if method.get("_ts_static_method"):
+            continue
         sf = cls.get("source_file")
         if not sf:
             continue
-        ctor_name = _CONSTRUCTION_CTOR_NAME_BY_SUFFIX.get(PurePath(str(sf)).suffix.lower())
+        ctor_name = _CONSTRUCTION_CTOR_NAME_BY_SUFFIX.get(effective_suffix(str(sf)).lower())
         if ctor_name and method.get("label") == f".{ctor_name}()":
             ctor_of_class[e["source"]] = e["target"]
+        elif ctor_name == "__construct":
+            # PHP also accepts mixed ASCII case. Keep the original node label.
+            label = method.get("label")
+            if isinstance(label, str) and label.isascii() and label.lower() == ".__construct()":
+                ctor_of_class[e["source"]] = e["target"]
 
     if not ctor_of_class:
         return
 
+    # The graph builder folds distinct sites into also_seen. Only collapse
+    # copies of the same site here, including explicit constructor calls.
+    def site(edge: dict, target: str) -> tuple:
+        return (edge["source"], target, edge.get("source_file"), edge.get("source_location"))
+
     existing_calls = {
-        (e["source"], e["target"]) for e in all_edges if e.get("relation") == "calls"
+        site(e, e["target"]) for e in all_edges if e.get("relation") == "calls"
     }
     dropped: list[int] = []
     for i, e in enumerate(all_edges):
@@ -14535,14 +14694,12 @@ def _redirect_construction_calls_to_constructors(
             # No explicit constructor to move onto, or the move would make the
             # constructor call itself (a self-loop); leave the class edge as is.
             continue
-        if (e["source"], ctor) in existing_calls:
-            # A direct caller -> constructor call already exists (an explicit
-            # `__init__`/`initialize` call, or a second construction of the same
-            # class by this caller); drop the class edge rather than duplicate it.
+        key = site(e, ctor)
+        if key in existing_calls:
             dropped.append(i)
             continue
         e["target"] = ctor
-        existing_calls.add((e["source"], ctor))
+        existing_calls.add(key)
     for i in reversed(dropped):
         del all_edges[i]
 
@@ -15975,10 +16132,10 @@ def extract(
         for e in (*all_edges, *(resolution_context_edges or ()))
         if e.get("relation") == "case_of"
     }
-    # Likewise a PHP method is never what a plain function call names: it needs a receiver
-    # (`$this->`, `Foo::`), which the extractor marks as a member call and resolves on its
-    # own. Without this the Laravel helper `dispatch(new X)` bound to any in-corpus static
-    # method called `dispatch`.
+    # The call pass below already refuses to bind a bare PHP call to a method (#6374).
+    # Methods stay out of the index as well, so a method spelled exactly like the call
+    # does not stop the case-insensitive lookup from finding the function it names
+    # (`fetch()` -> `function Fetch()` next to an unrelated `->fetch()`).
     _php_method_nids = {
         e.get("target")
         for e in (*all_edges, *(resolution_context_edges or ()))
@@ -16188,8 +16345,9 @@ def extract(
     _csharp_overload_cache: dict = {}  # filled on first use (#4584)
     _jvm_index = None  # built on first Kotlin/Java bare call (#4935)
     _kotlin_reference_index = None  # built on first deferred Kotlin `::name`
+    _module_contains = None
     for rc in all_raw_calls:
-        if rc.get("_ambiguous_python_import"):
+        if rc.get("_ambiguous_python_import") or rc.get("_python_unresolved_alias_reference"):
             continue
         callee = rc.get("callee", "")
         if not callee:
@@ -16306,10 +16464,51 @@ def extract(
             ]
             if direct_matches:
                 candidates = direct_matches
-        if rc.get("language") == "go" or _lang_family(rc.get("source_file")) == "jsts":
-            # Go and JS/TS bare calls never reach class/type methods (methods
-            # always require a receiver such as `this.m()` or `obj.m()`, #6298).
+            if rc.get("indirect"):
+                if _module_contains is None:
+                    _module_contains = {
+                        (edge["source"], edge["target"])
+                        for edge in all_edges + list(resolution_context_edges or [])
+                        if edge.get("relation") == "contains"
+                    }
+                candidates = [
+                    candidate for candidate in candidates
+                    if (nid_to_file_nid.get(candidate), candidate) in _module_contains
+                ]
+                if len(candidates) != 1:
+                    continue
+        if rc.get("language") == "go" or _lang_family(rc.get("source_file")) in ("jsts", "php"):
+            # Go, JS/TS, and PHP bare calls never reach class/type methods (methods
+            # always require a receiver such as `this.m()`, `obj.m()`, or `$obj->m()`, #6298).
             candidates = [candidate for candidate in candidates if candidate not in _method_nids]
+        elif (
+            not rc.get("is_member_call")
+            and (
+                str(rc.get("source_file", "")).endswith(".swift")
+                or (
+                    not rc.get("kotlin_function_reference")
+                    and (
+                        rc.get("lang") in ("java", "csharp")
+                        or str(rc.get("source_file", "")).endswith(
+                            (".java", ".cs", ".scala", ".cpp", ".cc", ".cxx", ".hpp", ".h", ".cu", ".cuh")
+                        )
+                    )
+                )
+            )
+        ):
+            # In Swift, _self_call_target already checked the caller's own type
+            # and in-file bases; free functions cannot reach class methods (#6375).
+            # For Java/C#/Scala/C++, _lexical_call_target already checked the
+            # caller's own class, in-file bases, and enclosing classes (#6358).
+            # The C++ family also covers inline methods in headers (.h/.cu/.cuh),
+            # where the engine still parses with tree_sitter_cpp. Any same-file
+            # method that still reaches this fallback belongs to an unrelated
+            # class and must not bind by bare name alone.
+            rc_sf = str(rc.get("source_file", ""))
+            candidates = [
+                candidate for candidate in candidates
+                if not (candidate in _method_nids and nid_to_source_file.get(candidate) == rc_sf)
+            ]
         if not candidates:
             continue
         # A bare Kotlin call has no `lang` tag and no argument count; it can still
@@ -16974,6 +17173,7 @@ def extract(
         e.pop("_python_plain_import", None)
         e.pop("_python_plain_import_undotted", None)
         e.pop("_python_plain_import_dotted", None)
+        e.pop("_python_import_rebound", None)
         # `_python_reexport_names` is deliberately NOT popped, like `_callable`
         # and `_cpp_include_proof`: an incremental rebuild hands it back on an
         # unchanged package __init__.py's import edges as resolution context,

@@ -62,3 +62,14 @@ def test_receiver_calls_to_the_method_still_resolve(tmp_path):
     })
     assert (".store()", ".dispatch()") in calls
     assert (".again()", ".dispatch()") in calls
+
+
+def test_a_same_spelled_method_does_not_hide_a_function_of_another_case(tmp_path):
+    calls = _calls(tmp_path, {
+        "Bus.php": BUS,
+        "helpers.php": "<?php\nfunction Dispatch($job) { return $job; }\n",
+        "Ctl.php": "<?php\nnamespace App;\nclass Ctl {\n"
+                   "    public function store() { return dispatch(new Job()); }\n}\n",
+    })
+    assert (".store()", "Dispatch()") in calls
+    assert (".store()", ".dispatch()") not in calls

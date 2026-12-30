@@ -4718,7 +4718,8 @@ def _lexical_call_target(
             ))
         outer = class_parent.get(cls)
         cls = method_owner.get(outer, outer) if outer else None
-    return label_to_nid.get(callee)
+    fallback = label_to_nid.get(callee)
+    return None if fallback in method_owner else fallback
 
 def _scala_linearization(
     cls: str, class_bases: dict[str, list[str]], orders: dict[str, list[str]],
@@ -10412,11 +10413,10 @@ def _read_csharp_type_name(node, source: bytes) -> tuple[str, bool, str] | None:
     return None
 
 def _ruby_new_class_name(node, source: bytes) -> str | None:
-    """Return ``ClassName`` if ``node`` is a ``ClassName.new(...)`` call, else None.
+    """Return the constant ``K`` if ``node`` is a ``K.new(...)`` call, else None.
 
-    Only a bare capitalized constant receiver counts (``Processor.new``);
-    namespaced (``A::B.new``) and dynamic receivers are intentionally ignored so
-    the binding stays unambiguous.
+    ``A::B.new`` keeps its whole path, which the resolver matches as a path and
+    never by its last segment. A dynamic receiver (``klass.new``) names no class.
     """
     if node is None or node.type != "call":
         return None
@@ -10424,9 +10424,9 @@ def _ruby_new_class_name(node, source: bytes) -> str | None:
     meth = node.child_by_field_name("method")
     if recv is None or meth is None:
         return None
-    if recv.type != "constant" or _read_text(meth, source) != "new":
+    if _read_text(meth, source) != "new":
         return None
-    return _read_text(recv, source)
+    return _ruby_const_full_name(recv, source) or None
 
 def _ruby_is_own_class(recv, source: bytes) -> bool:
     """Whether ``recv`` is ``self.class`` written directly inside a class.
@@ -12089,8 +12089,10 @@ def _extract_generic(
         return nid if (nid in seen_ids and nid != file_nid) else None
 
     def decl_node(nid: str, name: str, kind: str, label: str, line: int,
-                  **kwargs) -> str:
-        resolved = decl_registry.resolve(nid, name, kind, seen_ids)
+                  *, register_lookup: bool = True, **kwargs) -> str:
+        resolved = decl_registry.resolve(
+            nid, name, kind, seen_ids, register_lookup=register_lookup
+        )
         add_node(resolved, label, line, **kwargs)
         return resolved
 
@@ -14280,12 +14282,15 @@ def _extract_generic(
                     # from a nested type can already have claimed its graph ID.
                     owner_node, member_name = ts_merged_methods[node]
                     owner_node.setdefault("_ts_required_direct_methods", []).append(member_name)
-                add_node(
+                func_nid = decl_node(
                     func_nid,
+                    sanitized_name,
+                    "fn",
                     f".{func_name}()",
                     line,
                     metadata=method_metadata,
                     overload_stub=overload_stub,
+                    register_lookup=False,
                 )
                 if (config.ts_module in ("tree_sitter_javascript", "tree_sitter_typescript")
                         and t in _JS_MEMBER_METHOD_TYPES
@@ -15284,16 +15289,19 @@ def _extract_generic(
     _case_of_targets = {
         e.get("target") for e in edges if e.get("relation") == "case_of"
     }
-    # Python and JS/TS: a bare `f()` never names a class method (except inside a
-    # Python class body itself); methods require a receiver (`self`/`cls`/`this`/
-    # `obj`). The file-wide map lets a method shadow a same-named module function,
-    # import, or global (such as `fetch()`), so bare calls and JS/TS indirect
-    # references fall back to this method-free map instead (#4933, #6298).
+    # Python, JS/TS, and PHP: a bare `f()` never names a class method (except
+    # inside a Python class body itself); methods require a receiver (`self`/
+    # `cls`/`this`/`obj`/`$obj->`/`Cls::`). The file-wide map lets a method
+    # shadow a same-named module function, import, or global (such as `fetch()`),
+    # so bare calls and JS/TS indirect references fall back to this method-free
+    # map instead (#4933, #6298).
     free_label_to_nid: dict[str, str] = {}
     _bare_call_method_nids = (
         {e["target"] for e in edges if e.get("relation") == "method"}
         if config.ts_module in (
             "tree_sitter_python", "tree_sitter_javascript", "tree_sitter_typescript",
+            "tree_sitter_php",
+            "tree_sitter_swift",
         ) else set()
     )
     for n in nodes:
@@ -15330,6 +15338,8 @@ def _extract_generic(
             label_to_nid_ci[normalised.lower()] = n["id"]
             if config.ts_module in (
                 "tree_sitter_python", "tree_sitter_javascript", "tree_sitter_typescript",
+                "tree_sitter_php",
+                "tree_sitter_swift",
             ) and n["id"] not in _bare_call_method_nids:
                 free_label_to_nid[normalised] = n["id"]
         elif config.ts_module in ("tree_sitter_javascript", "tree_sitter_typescript"):
@@ -15465,6 +15475,22 @@ def _extract_generic(
         for nid, outer in class_parent.items():
             scala_nested[outer, label_by_nid.get(nid, "")] = nid
 
+    # C#: index sourced types by (namespace, name) so `new Type()` and qualified
+    # `new Ns.Type()` do not collapse onto the last same-named type in the file.
+    csharp_node_ns: dict[str, str] = {}
+    csharp_types_by_ns: dict[tuple[str, str], list[str]] = {}
+    csharp_types_by_name: dict[str, list[str]] = {}
+    if config.ts_module == "tree_sitter_c_sharp":
+        for _n in nodes:
+            _meta = _n.get("metadata") or {}
+            _ns = str(_meta.get("namespace") or "")
+            if _ns:
+                csharp_node_ns[_n["id"]] = _ns
+            if _n.get("source_file") and _meta.get("type_path"):
+                _lbl = _n["label"]
+                csharp_types_by_ns.setdefault((_ns, _lbl), []).append(_n["id"])
+                csharp_types_by_name.setdefault(_lbl, []).append(_n["id"])
+
     # `self.class.m()` skips a class's instance `m`, so it can't hide an
     # inherited singleton `m`. A name a class declares both ways stays in: its
     # one node stands for the singleton method too, as for `Klass.m()`.
@@ -15535,8 +15561,10 @@ def _extract_generic(
             pending.extend(kotlin_bases.get(current, ()))
         return None
 
-    def _kotlin_factory_method(parts: list[str], call, owner: str) -> str | None:
+    def _kotlin_factory_method(parts: list[str], call, owner: str | None) -> str | None:
         if len(parts) == 1:
+            if not owner:
+                return None
             factory_owner = owner
         elif len(parts) == 2:
             # A binding can shadow the object in Registry.active().value().
@@ -16255,6 +16283,7 @@ def _extract_generic(
             callee_name: str | None = None
             is_member_call: bool = False
             ruby_self_class_call = False
+            ruby_new_class: str | None = None
             is_this_field_call: bool = False
             scala_receiver_type = ""
             # `this.m()` / `self.m()` / `super.m()` (and Swift's/Ruby's implicit
@@ -16809,6 +16838,9 @@ def _extract_generic(
                         member_receiver = _ruby_const_full_name(recv, source) or None
                     else:
                         ruby_self_class_call = _ruby_is_own_class(recv, source)
+                        # `Processor.new(x).run`: the receiver is an instance of
+                        # the class it constructs, no local needed to type it.
+                        ruby_new_class = _ruby_new_class_name(recv, source)
             else:
                 # Generic: get callee from call_function_field (or constructor on new_expression)
                 func_node = node.child_by_field_name(config.call_function_field) if config.call_function_field else None
@@ -17290,7 +17322,8 @@ def _extract_generic(
                         tgt_nid = _self_call_target(
                             caller_nid, callee_name.casefold() if php_builtin_self_call else callee_name,
                             self_receiver or member_receiver or "",
-                            label_to_nid, scope_parents, method_owner, methods_by_owner,
+                            free_label_to_nid if config.ts_module == "tree_sitter_swift" else label_to_nid,
+                            scope_parents, method_owner, methods_by_owner,
                             _local_bases,
                             walk_bases=config.ts_module not in (
                                 "tree_sitter_javascript", "tree_sitter_typescript",
@@ -17312,7 +17345,15 @@ def _extract_generic(
                             (method_owner.get(caller_nid), callee_name)
                         )
                     else:
-                        tgt_nid = label_to_nid.get(callee_name)
+                        tgt_nid = (
+                            free_label_to_nid.get(callee_name)
+                            if (
+                                config.ts_module == "tree_sitter_php"
+                                and not is_member_call
+                                and node.type == "function_call_expression"
+                            )
+                            else label_to_nid.get(callee_name)
+                        )
                         # In value() = active().value(), the last name alone cannot
                         # prove recursion. Keep it only for a unique local factory
                         # known to return the caller's class.
@@ -17327,31 +17368,82 @@ def _extract_generic(
                             target_owner = kotlin_method_owner.get(tgt_nid)
                             if target_owner in kotlin_anonymous_owners and target_owner != _caller_owner:
                                 tgt_nid = None
-                        if kotlin_call_receiver is not None and tgt_nid is not None and (
-                            tgt_nid == caller_nid
-                            or (_caller_owner is not None
-                                and kotlin_method_owner.get(tgt_nid) == _caller_owner)
-                        ):
+                        if kotlin_call_receiver is not None and tgt_nid is not None:
                             factory, parts = kotlin_call_receiver
-                            owner = _caller_owner
-                            method = _kotlin_factory_method(parts, factory, owner) if owner else None
+                            method = _kotlin_factory_method(parts, factory, _caller_owner)
                             if method:
                                 # Record ambiguity too, so the inner call cannot fall back to a bare name.
                                 if method in kotlin_overloaded_methods:
                                     method = None
                                 kotlin_factory_targets[factory] = method
-                            if not method or kotlin_return_types.get(method) != owner:
+                            ret_owner = kotlin_return_types.get(method) if method else None
+                            if ret_owner is not None:
+                                resolved_tgt = kotlin_methods_by_owner.get((ret_owner, callee_name))
+                                if resolved_tgt is None:
+                                    ret_name = type_paths.get(ret_owner, kotlin_labels.get(ret_owner, ""))
+                                    if ret_name in kotlin_aliases:
+                                        expanded = _kotlin_alias_target(ret_name, kotlin_aliases)
+                                        if expanded:
+                                            ret_name = expanded
+                                    if ret_name:
+                                        level = [ret_name]
+                                        seen_bases: set[str] = set()
+                                        while level and resolved_tgt is None:
+                                            seen_bases.update(level)
+                                            hits = {
+                                                kotlin_methods_by_owner[(cand, callee_name)]
+                                                for bname in level
+                                                for cand in kotlin_types_by_label.get(bname.rsplit(".", 1)[-1], ())
+                                                if (cand, callee_name) in kotlin_methods_by_owner
+                                            }
+                                            if len(hits) == 1:
+                                                resolved_tgt = hits.pop()
+                                                break
+                                            if len(hits) > 1:
+                                                break
+                                            level = [
+                                                nxt
+                                                for bname in level
+                                                for nxt in kotlin_bases.get(bname, ())
+                                                if nxt not in seen_bases
+                                            ]
+                                        if resolved_tgt is None:
+                                            resolved_tgt = _kotlin_object_fallback(ret_name, callee_name)
+                                tgt_nid = resolved_tgt
+                            elif (
+                                tgt_nid == caller_nid
+                                or (_caller_owner is not None and kotlin_method_owner.get(tgt_nid) == _caller_owner)
+                                or (kotlin_method_owner.get(tgt_nid) is not None and bool(parts))
+                            ):
                                 tgt_nid = None
-                    # A qualified `new A.B.Foo()` whose bare name matches only a
-                    # sourceless stub in this file would bind the call to the stub
-                    # and never reach _resolve_csharp_qualified_calls, the one pass
-                    # that can honour the namespace. Defer so it can.
+                    # C#: disambiguate `new Type()` and qualified `new Ns.Type()`
+                    # against this file's namespace index so a later sibling
+                    # namespace's same-named type cannot win the bare-name map.
                     if (
-                        csharp_qualified_prefix
-                        and tgt_nid
-                        and not nid_to_sf.get(tgt_nid)
+                        config.ts_module == "tree_sitter_c_sharp"
+                        and node.type == "object_creation_expression"
+                        and callee_name
                     ):
-                        tgt_nid = None
+                        if csharp_qualified_prefix:
+                            _ns_hits = csharp_types_by_ns.get((csharp_qualified_prefix, callee_name), ())
+                            if len(_ns_hits) == 1:
+                                tgt_nid = _ns_hits[0]
+                            elif tgt_nid and (
+                                not nid_to_sf.get(tgt_nid)
+                                or csharp_node_ns.get(tgt_nid, "") != csharp_qualified_prefix
+                            ):
+                                tgt_nid = None
+                        elif len(csharp_types_by_name.get(callee_name, ())) > 1:
+                            _ns = csharp_node_ns.get(caller_nid, "")
+                            tgt_nid = None
+                            while True:
+                                _ns_hits = csharp_types_by_ns.get((_ns, callee_name), ())
+                                if _ns_hits:
+                                    tgt_nid = _ns_hits[0] if len(_ns_hits) == 1 else None
+                                    break
+                                if not _ns:
+                                    break
+                                _ns = _ns.rsplit(".", 1)[0] if "." in _ns else ""
                     # `new X()` constructs a type, never a method that shares X's
                     # name (`static Bounds Bounds(..) => new Bounds(..)` on a type
                     # outside the corpus). Defer so the cross-file pass can look
@@ -17578,6 +17670,8 @@ def _extract_generic(
                             rc_entry["receiver_type"] = ruby_var_types.get(
                                 caller_nid, {}
                             ).get(member_receiver)
+                        elif ruby_new_class:
+                            rc_entry["receiver_type"] = ruby_new_class
                         # Python: the same, from typed parameters and locals.
                         if member_receiver and config.ts_module == "tree_sitter_python":
                             _py_type = python_var_types.get(caller_nid, {}).get(member_receiver)
