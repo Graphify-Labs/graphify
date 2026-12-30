@@ -2,6 +2,10 @@
 
 Full release notes with details on each version: [GitHub Releases](https://github.com/Graphify-Labs/graphify/releases)
 
+## Unreleased
+
+- Fix: **explain** neighbour ranking prefers EXTRACTED edges and lower-degree nodes, so a growing graph's hubs no longer crowd the default top-20 list (#3143).
+
 ## 0.9.139 (2026-12-30)
 
 Fixes for the bitemporal history layer and a stable order for graph diffs, call-binding and name-matching accuracy fixes across several languages, and a fix for an orphaned backup file after a concurrent atomic write. The Python import-rebinding change, a C++ parsing fix for Qt QML macros, and a node-id fix for a nested type colliding with a same-cased method all alter AST-cached extraction output, so the AST cache schema is bumped (73 to 74) and cached extractions re-run on the first build after upgrading; the constructor-resolution and non-ASCII name-matching fixes run in post-cache resolution passes and need no rebuild. History files and SQLite stores written by earlier versions still load; run `graphify history export-sqlite` again on a store exported by 0.9.137 or earlier, so its times are in UTC like the queries (#6404).
