@@ -2163,9 +2163,9 @@ def test_python_capitalized_module_dispatch_table_indirect_call_resolves(tmp_pat
 
 def test_python_capitalized_class_in_dispatch_table_emits_no_indirect_call(tmp_path):
     """Dispatch-table values take the module arm only: a capitalized receiver
-    that is not bound to an imported module (a class, `from Engine import Engine`,
-    or a lowercase-imported module) must not enter the class arm or emit a false
-    `indirect_call` edge."""
+    that is not bound to an imported module (a local class, `from Engine import
+    Engine`, or a local class `Config` when only lowercase `import config` is
+    imported) must not enter the class arm or emit a false `indirect_call` edge."""
     (tmp_path / "Engine.py").write_text(
         "class Engine:\n"
         "    @staticmethod\n"
@@ -2178,7 +2178,7 @@ def test_python_capitalized_class_in_dispatch_table_emits_no_indirect_call(tmp_p
     caller = tmp_path / "caller.py"
     caller.write_text(
         "from Engine import Engine\n"
-        "import config\n\n"
+        "import config  # lowercase module: must not satisfy capitalized `Config.run`\n\n"
         "class Helper:\n"
         "    @staticmethod\n"
         "    def compute():\n"
@@ -2198,6 +2198,100 @@ def test_python_capitalized_class_in_dispatch_table_emits_no_indirect_call(tmp_p
     )
     indirect_edges = [e for e in result["edges"] if e["relation"] == "indirect_call"]
     assert indirect_edges == []
+
+
+def test_python_capitalized_submodule_shadowed_by_local_class_keeps_class_call(tmp_path):
+    """A local `class Mod` after `from pkg import Mod` shadows the submodule:
+    direct `Mod.run()` must still resolve to the local class method and a
+    dispatch table must not emit an `indirect_call` to `pkg/Mod.py`."""
+    pkg = tmp_path / "pkg"
+    pkg.mkdir()
+    (pkg / "__init__.py").write_text("")
+    (pkg / "Mod.py").write_text("def run():\n    return 1\n")
+    caller = tmp_path / "caller.py"
+    caller.write_text(
+        "from pkg import Mod\n\n"
+        "class Mod:\n"
+        "    @staticmethod\n"
+        "    def run():\n"
+        "        return 2\n\n"
+        "HANDLERS = {'m': Mod.run}\n\n"
+        "def go():\n"
+        "    return Mod.run()\n"
+    )
+    result = extract(
+        [pkg / "__init__.py", pkg / "Mod.py", caller],
+        cache_root=tmp_path,
+        root=tmp_path,
+    )
+    nodes = {n["id"]: n for n in result["nodes"]}
+    go_targets = {
+        (nodes[e["target"]]["label"], Path(nodes[e["target"]]["source_file"]).name)
+        for e in result["edges"]
+        if e["relation"] == "calls" and nodes[e["source"]]["label"] == "go()"
+    }
+    assert go_targets == {(".run()", "caller.py")}
+    assert [e for e in result["edges"] if e["relation"] == "indirect_call"] == []
+
+
+def test_python_package_class_takes_precedence_over_same_named_submodule(tmp_path):
+    """In Python, `from pkg import Mod` binds a class defined or re-exported by
+    `pkg/__init__.py` rather than the same-named sibling module `pkg/Mod.py`."""
+    # Case 1: `pkg1/__init__.py` defines `class ModOne` directly alongside `pkg1/ModOne.py`.
+    pkg1 = tmp_path / "pkg1"
+    pkg1.mkdir()
+    (pkg1 / "__init__.py").write_text(
+        "class ModOne:\n"
+        "    @staticmethod\n"
+        "    def run():\n"
+        "        return 1\n"
+    )
+    (pkg1 / "ModOne.py").write_text("def run():\n    return 2\n")
+    caller1 = tmp_path / "caller1.py"
+    caller1.write_text(
+        "from pkg1 import ModOne\n\n"
+        "def go1():\n"
+        "    return ModOne.run()\n"
+    )
+
+    # Case 2: `pkg2/__init__.py` re-exports `from .ModTwo import ModTwo`.
+    pkg2 = tmp_path / "pkg2"
+    pkg2.mkdir()
+    (pkg2 / "__init__.py").write_text("from .ModTwo import ModTwo\n")
+    (pkg2 / "ModTwo.py").write_text(
+        "class ModTwo:\n"
+        "    @staticmethod\n"
+        "    def run():\n"
+        "        return 3\n\n"
+        "def run():\n"
+        "    return 4\n"
+    )
+    caller2 = tmp_path / "caller2.py"
+    caller2.write_text(
+        "from pkg2 import ModTwo\n\n"
+        "def go2():\n"
+        "    return ModTwo.run()\n"
+    )
+
+    res = extract(
+        [
+            pkg1 / "__init__.py", pkg1 / "ModOne.py", caller1,
+            pkg2 / "__init__.py", pkg2 / "ModTwo.py", caller2,
+        ],
+        cache_root=tmp_path,
+        root=tmp_path,
+    )
+    nodes = {n["id"]: n for n in res["nodes"]}
+
+    def _call_targets(caller_label: str) -> set[tuple[str, str]]:
+        return {
+            (nodes[e["target"]]["label"], Path(nodes[e["target"]]["source_file"]).name)
+            for e in res["edges"]
+            if e["relation"] == "calls" and nodes[e["source"]]["label"] == caller_label
+        }
+
+    assert _call_targets("go1()") == {(".run()", "__init__.py")}
+    assert _call_targets("go2()") == {(".run()", "ModTwo.py")}
 
 
 def test_python_try_except_from_import_alias_module_call_resolves(tmp_path):
