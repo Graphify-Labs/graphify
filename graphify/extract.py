@@ -14388,13 +14388,13 @@ def _redirect_construction_calls_to_constructors(
         if not sf:
             continue
         ctor_name = _CONSTRUCTION_CTOR_NAME_BY_SUFFIX.get(PurePath(str(sf)).suffix.lower())
-        label = method.get("label")
-        # PHP method names are case-insensitive. Keep the declaration's
-        # original spelling on the node and fold only for this comparison.
-        if ctor_name == "__construct" and isinstance(label, str) and label.isascii():
-            label = label.lower()
-        if ctor_name and label == f".{ctor_name}()":
+        if ctor_name and method.get("label") == f".{ctor_name}()":
             ctor_of_class[e["source"]] = e["target"]
+        elif ctor_name == "__construct":
+            # PHP also accepts mixed ASCII case. Keep the original node label.
+            label = method.get("label")
+            if isinstance(label, str) and label.isascii() and label.lower() == ".__construct()":
+                ctor_of_class[e["source"]] = e["target"]
 
     if not ctor_of_class:
         return
