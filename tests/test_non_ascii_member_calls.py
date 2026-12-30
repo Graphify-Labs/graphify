@@ -87,6 +87,7 @@ def test_ascii_keys_are_unchanged(label):
 def test_keys_ignore_case_but_keep_different_letters_apart():
     assert label_key("ΛΌΓΟΣ") == label_key("Λόγος") and label_key("ЗАКАЗ") == label_key("Заказ")
     assert label_key("Straße") != label_key("Strasse")
+    assert label_key("ΤΙΜΕΣ_ΛΙΣΤΑ") == label_key("τιμες_λιστα")
 
 
 def test_keys_ignore_how_an_accent_is_stored():
