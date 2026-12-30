@@ -681,6 +681,27 @@ def test_monolith_roundtrip_caps_generic_shell_lines(monkeypatch):
         assert len(problems) == 3, f"[{key}]\n" + "\n".join(problems)
 
 
+def test_monolith_roundtrip_generic_lines_need_sanctioned_block(monkeypatch):
+    """The generic-line budget is matched by location, not text alone: with
+    the sanctioned blocks absent (baseline == rendered, budget fully unused),
+    generic shell lines added on their own must still flag as drift."""
+    platforms = gen.load_platforms()
+    real_render = gen.render
+    baselines = {key: real_render(platforms[key])[0].content for key in ("aider", "devin")}
+
+    def render_with_drift(platform):
+        arts = real_render(platform)
+        drift = "\n```\nimport json\n\"\n"
+        arts[0] = type(arts[0])(path=arts[0].path, content=arts[0].content + drift)
+        return arts
+
+    monkeypatch.setattr(gen, "render", render_with_drift)
+    for key in ("aider", "devin"):
+        monkeypatch.setattr(gen, "_git_show", lambda ref, _b=baselines[key]: _b)
+        problems = gen.monolith_roundtrip(platforms[key])
+        assert len(problems) == 3, f"[{key}]\n" + "\n".join(problems)
+
+
 def test_monoliths_carry_the_1392_runbook_fixes():
     """The four #1392 data-loss/correctness fixes are present in both monoliths.
 

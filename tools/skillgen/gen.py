@@ -1578,8 +1578,11 @@ def _is_terse_routing_line(line: str) -> bool:
 # Generic shell lines shared by the sanctioned added blocks (#4447 fast path,
 # #4812 manifest save, and the --update detect populate). Matching them by
 # text alone would let an unrelated copy anywhere in the monolith pass as
-# sanctioned, so monolith_roundtrip caps how many net-added copies of each
-# are allowed: exactly the copies the sanctioned blocks add (3 per monolith).
+# sanctioned, so monolith_roundtrip allows a net-added copy only when it sits
+# inside an added block that also carries a sanctioned non-generic line (its
+# location ties it to a sanctioned block), capped at exactly the copies the
+# sanctioned blocks add (3 per monolith). A generic line added on its own —
+# or while the sanctioned blocks are absent — flags as drift.
 _GENERIC_SHELL_LINE_BUDGET = {
     "```": 3,
     "```bash": 3,
@@ -1665,8 +1668,34 @@ def monolith_roundtrip(platform: Platform) -> list[str]:
     added = Counter(rendered_lines) - Counter(original_lines)
     removed = Counter(original_lines) - Counter(rendered_lines)
 
+    # Location check for the generic shell lines: count, per generic text,
+    # how many added copies sit inside an inserted/replaced block that also
+    # contains a sanctioned non-generic line. Only those copies may draw on
+    # the budget, so an unrelated copy elsewhere cannot spend it.
+    import difflib
+
+    contextual: Counter = Counter()
+    matcher = difflib.SequenceMatcher(None, original_lines, rendered_lines, autojunk=False)
+    for tag, _i1, _i2, j1, j2 in matcher.get_opcodes():
+        if tag not in ("insert", "replace"):
+            continue
+        block = rendered_lines[j1:j2]
+        if not any(
+            line.strip() not in _GENERIC_SHELL_LINE_BUDGET
+            and _is_sanctioned_monolith_diff(line)
+            and line.strip()
+            for line in block
+        ):
+            continue
+        for line in block:
+            if line.strip() in _GENERIC_SHELL_LINE_BUDGET:
+                contextual[line.strip()] += 1
+
     problems: list[str] = []
-    shell_budget = dict(_GENERIC_SHELL_LINE_BUDGET)
+    shell_budget = {
+        text: min(cap, contextual[text])
+        for text, cap in _GENERIC_SHELL_LINE_BUDGET.items()
+    }
     for line in added.elements():
         stripped = line.strip()
         if stripped in shell_budget and shell_budget[stripped] > 0:
