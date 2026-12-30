@@ -7012,6 +7012,21 @@ def _resolve_python_member_calls(
     # The same aliases as written, for matching a capitalized receiver exactly:
     # Python names are case-sensitive, so `import m as config` never binds `Config`.
     import_alias_exact_by_filenode: dict[str, dict[str, set[str]]] = {}
+    # Last line on which each file binds a name to an imported module, keyed by
+    # (target module, bound name); "" stands for a plain `import pkg`'s own name.
+    # A later top-level `class M:` / `def M():` rebinds that name.
+    import_line_by_filenode: dict[str, dict[tuple[str, str], int]] = {}
+
+    def _location_line(loc: object) -> "int | None":
+        m = re.match(r"L(\d+)", str(loc or ""))
+        return int(m.group(1)) if m else None
+
+    def _note_import_line(src: object, target: object, name: str, edge: dict) -> None:
+        line = _location_line(edge.get("source_location"))
+        if line is None or not isinstance(src, str) or not isinstance(target, str):
+            return
+        lines = import_line_by_filenode.setdefault(src, {})
+        lines[(target, name)] = max(lines.get((target, name), line), line)
     # Targets of a plain, unaliased, undotted `import pkg` in each file. Only that
     # form binds a package's own name: `import pkg.sub` binds `pkg`, not `sub`,
     # and `from pkg import x` / `from . import x` never bind the package.
@@ -7038,12 +7053,14 @@ def _resolve_python_member_calls(
                 import_alias_by_filenode.setdefault(e.get("source"), {})[e.get("target")] = _key(alias)
                 import_alias_exact_by_filenode.setdefault(e.get("source"), {}).setdefault(
                     e.get("target"), set()).add(str(alias))
+                _note_import_line(e.get("source"), e.get("target"), str(alias), e)
         if e.get("relation") == "imports" and e.get("_python_plain_import") is True:
             src, target = e.get("source"), e.get("target")
             if not isinstance(src, str) or not isinstance(target, str):
                 continue
             if not e.get("local_alias") and e.get("_python_plain_import_undotted") is True:
                 plain_imported_by_filenode.setdefault(src, set()).add(target)
+                _note_import_line(src, target, "", e)
             dotted = e.get("_python_plain_import_dotted")
             if isinstance(dotted, str) and dotted:
                 dotted_imported_by_filenode.setdefault(src, {}).setdefault(dotted, set()).add(target)
@@ -7474,6 +7491,18 @@ def _resolve_python_member_calls(
             mods = [t for t in imported_mods
                     if receiver in exact_aliases.get(t, ())
                     or (t in plain_imports and _bound_module_name(t) == receiver)]
+            # A top-level `class M:` or `def M():` after the import rebinds `M`
+            # in that file, so `M.f()` then names the definition, not the module.
+            if mods and caller_file:
+                defined = [_location_line(node_by_id.get(nid, {}).get("source_location"))
+                           for nid in contains_exact.get((caller_file, receiver), ())]
+                last_def = max((d for d in defined if d is not None), default=None)
+                if last_def is not None:
+                    import_lines = import_line_by_filenode.get(caller_file, {})
+                    mods = [t for t in mods
+                            if max(import_lines.get((t, receiver), -1),
+                                   import_lines.get((t, ""), -1) if t in plain_imports else -1)
+                            > last_def]
         else:
             mods = [t for t in imported_mods
                     if _module_stem_key(t) == rkey or file_aliases.get(t) == rkey
