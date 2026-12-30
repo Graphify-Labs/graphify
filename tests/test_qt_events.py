@@ -81,6 +81,34 @@ def test_comments_and_literals_are_not_qt_declarations(tmp_path):
     assert {"text", "count", ".ordinary()", ".Q_INVOKABLE()"} <= {n["label"] for n in result["nodes"]}
 
 
+@pytest.mark.parametrize("comment,newline", [
+    ("// exposed to QML", "\n"), ("/* exposed to QML */", "\n"), ("// exposed to QML", "\r\n"),
+])
+def test_comments_between_class_macros_keep_the_class(tmp_path, comment, newline):
+    source = dedent(f"""\
+        class Backend final : public QObject
+        {{
+            Q_OBJECT
+            QML_ELEMENT {comment}
+            QML_UNCREATABLE("Backend is provided by the application (see main).")
+            Q_PROPERTY(QString name READ name NOTIFY pathChanged FINAL)
+
+        public:
+            QString name() const {{ return name_; }}
+
+        signals:
+            void pathChanged();
+        }};
+    """).replace("\n", newline)
+    header = tmp_path / "Backend.h"
+    header.write_bytes(source.encode())
+    nodes = {n["label"]: n for n in extract_cpp(header)["nodes"]}
+    assert nodes["Backend"]["source_location"] == "L1"
+    assert nodes[".name()"]["source_location"] == "L9"
+    assert nodes[".pathChanged()"]["type"] == "signal"
+    assert nodes["name"]["type"] == "property"
+
+
 def test_bare_qt_macros_do_not_shift_call_offsets(tmp_path):
     header = _write(tmp_path / "Panel.hpp", """
         #define MARKER Q_OBJECT

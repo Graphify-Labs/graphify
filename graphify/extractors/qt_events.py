@@ -48,7 +48,8 @@ def normalize_qt_macros(root, source: bytes) -> tuple[bytes, dict[int, str]]:
             scope = scope.parent
         if scope is None:
             # Recovery can split a contiguous class macro block across several ERROR nodes.
-            if match[3] or not class_macro_end or source[class_macro_end:start].strip():
+            gap = re.sub(_COMMENT, b"", source[class_macro_end:start] + b"\n")
+            if match[3] or not class_macro_end or gap.strip():
                 continue
         elif scope.type.startswith("preproc_") or (scope.type == "compound_statement") != bool(match[3]):
             continue
