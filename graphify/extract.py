@@ -7135,6 +7135,7 @@ def _resolve_python_member_calls(
     # `pkg.Engine()` resolves although __init__.py does not contain Engine.
     reexports_by_filenode: dict[str, dict[str, set[str]]] = {}
     external_plain_imports: dict[str, dict[str, list[str]]] = {}
+    submodule_plain_candidates: list[tuple[str, str]] = []
     for e in all_edges:
         reexport_names = e.get("_python_reexport_names")
         if e.get("relation") == "imports" and isinstance(reexport_names, list):
@@ -7160,7 +7161,7 @@ def _resolve_python_member_calls(
         ):
             src, target = e.get("source"), e.get("target")
             if isinstance(src, str) and isinstance(target, str):
-                plain_imported_by_filenode.setdefault(src, set()).add(target)
+                submodule_plain_candidates.append((src, target))
         if e.get("relation") == "imports" and e.get("_python_plain_import") is True:
             src, target = e.get("source"), e.get("target")
             if not isinstance(src, str) or not isinstance(target, str):
@@ -7209,6 +7210,43 @@ def _resolve_python_member_calls(
             return ""
         stem = _source_file_stem(sf)
         return Path(sf).parent.name if stem == "__init__" else stem
+
+    if submodule_plain_candidates:
+        init_file_by_dir: dict[str, str] = {}
+        for nid in (*contains_children, *reexports_by_filenode):
+            if nid in file_of_node or nid in owner_of:
+                continue
+            sf = node_by_id.get(nid, {}).get("source_file") or ""
+            if sf and _source_file_stem(sf) == "__init__":
+                init_file_by_dir[Path(sf).parent.as_posix()] = nid
+        for src, target in submodule_plain_candidates:
+            mod_name = _bound_module_name(target)
+            if not mod_name:
+                continue
+            # A local definition of the same name in the importing file shadows
+            # the imported submodule (e.g. `from pkg import Mod` + `class Mod`).
+            if contains_exact.get((src, mod_name)):
+                continue
+            # In Python, `from pkg import Mod` binds a symbol defined or
+            # re-exported by `pkg/__init__.py` before falling back to `pkg/Mod.py`.
+            target_sf = node_by_id.get(target, {}).get("source_file") or ""
+            if target_sf:
+                target_path = Path(target_sf)
+                pkg_dir = (
+                    target_path.parent.parent
+                    if _source_file_stem(target_sf) == "__init__"
+                    else target_path.parent
+                ).as_posix()
+                pkg_init = init_file_by_dir.get(pkg_dir)
+                if pkg_init is not None and (
+                    contains_exact.get((pkg_init, mod_name))
+                    or any(
+                        r != target
+                        for r in reexports_by_filenode.get(pkg_init, {}).get(mod_name, ())
+                    )
+                ):
+                    continue
+            plain_imported_by_filenode.setdefault(src, set()).add(target)
 
     existing_pairs = {(e.get("source"), e.get("target")) for e in all_edges}
     # A dispatch-table value is only pre-empted by an edge that already says the
