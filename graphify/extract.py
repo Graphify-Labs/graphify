@@ -14379,6 +14379,9 @@ def _redirect_construction_calls_to_constructors(
         method = by_id.get(e.get("target"))
         if cls is None or method is None:
             continue
+        # JS/TS static constructor() is called via Box.constructor(), never new Box().
+        if method.get("_ts_static_method"):
+            continue
         sf = cls.get("source_file")
         if not sf:
             continue
