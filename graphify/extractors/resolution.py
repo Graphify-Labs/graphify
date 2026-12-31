@@ -1283,6 +1283,9 @@ def _disambiguate_colliding_node_ids(
     salted (``b_swift_int`` for a type ``Int`` two files reference). A batch
     stub with one of these ids collides with it just as it would in a full
     build, so it is salted with its own path even when it is alone in the batch.
+    The same goes for a batch stub with the id of a ``context_nodes`` node: the
+    class ``K`` referenced from ``b.rb`` and the file ``K.rb`` are both ``k``, and
+    left there the reference would land on the file instead of the class.
     """
     _retarget_imports_to_context_file_nodes(nodes, edges, root, context_nodes)
     by_id: dict[str, list[dict]] = {}
@@ -1302,11 +1305,27 @@ def _disambiguate_colliding_node_ids(
 
     remap: dict[tuple[str, str], str] = {}
     ambiguous_ids: set[str] = set()
-    taken_stub_ids = frozenset(context_stub_ids or ())
+    defined_ids: set[str] = set()  # held by a node of a file outside the batch
+    prefixes: dict[str, str] = {}
+    for node in context_nodes or ():
+        nid, source_file = node.get("id"), node.get("source_file")
+        if not nid or not source_file or node.get("type") in ("module", "namespace"):
+            continue
+        if source_file not in prefixes:
+            prefixes[source_file] = _make_id(_node_disambiguation_source_key(node, root)) + "_"
+        # The stored id is salted already if the last build saw the collision.
+        defined_ids.add(nid.removeprefix(prefixes[source_file]) or nid)
+    taken_stub_ids = defined_ids.union(context_stub_ids or ())
+    # Files naming such an id. An edge stamped with ``target_file`` means the file.
+    named_in: dict[str, set[str]] = {}
+    for edge in edges if defined_ids else ():
+        if edge.get("target") in defined_ids and not edge.get("target_file"):
+            key = _source_key(str(edge.get("source_file", "")), root)
+            named_in.setdefault(edge["target"], set()).add(key)
     for old_id, group in by_id.items():
         source_keys = {_node_disambiguation_source_key(node, root) for node in group}
         if len(group) < 2 or len(source_keys) < 2:
-            # Alone in this batch, but a file outside it holds the same stub.
+            # Alone in this batch, but a file outside it holds the same id.
             if old_id not in taken_stub_ids or any(n.get("source_file") for n in group):
                 continue
         ambiguous_ids.add(old_id)
@@ -1341,6 +1360,15 @@ def _disambiguate_colliding_node_ids(
             remap[(old_id, source_key)] = new_id
             if new_id != old_id:
                 node["id"] = new_id
+        # A base class stub records no origin_file, so nothing above salted it. It
+        # takes the path of the first file naming it, for every file that does.
+        left = [n for n in group if n["id"] == old_id and not n.get("source_file")]
+        users = sorted(k for k in named_in.get(old_id, ()) if k and (old_id, k) not in remap)
+        if left and users:
+            shared_id = _make_id(users[0], old_id)
+            for node in left:
+                node["id"] = shared_id
+            remap.update({(old_id, key): shared_id for key in users})
         for node in group:
             for folded_file in folded_files.get(id(node), ()):
                 folded_key = _source_key(folded_file, root)
