@@ -796,6 +796,63 @@ def _go_package_partners(
     return [corpus[key] for key in sorted(partners)]
 
 
+def _go_added_file_importers(
+    targets: list[Path],
+    code_files: list[Path],
+    stored_nodes: list[dict],
+    stored_edges: list[dict],
+    identity: "Callable[[str], str | None]",
+    exclude: "set[Path]",
+) -> list[Path]:
+    """Unchanged Go files that import a package a new file joined.
+
+    A Go import names a package, and a full build points it at every file of
+    that package. An importer in another package therefore gains an
+    ``imports_from`` edge when a file is added, though its own source did not
+    change and its import was already resolved, so no placeholder leads to it.
+    Editing a file that is already in the graph widens nothing.
+    """
+    from graphify.build import _is_ast_tier
+
+    changed = {
+        key for p in targets
+        if p.suffix.lower() == ".go" and (key := identity(str(p)))
+    }
+    if not changed:
+        return []
+    node_source = {
+        node["id"]: source for node in stored_nodes
+        if isinstance(node.get("id"), str) and node.get("source_file")
+        and (source := identity(str(node["source_file"])))
+        and source.lower().endswith(".go")
+    }
+    # A file with no stored node is new to its package.
+    grown = {str(Path(key).parent) for key in changed - set(node_source.values())}
+    if not grown:
+        return []
+
+    corpus: dict[str, Path] = {}
+    for path in code_files:
+        absolute = Path(os.path.abspath(path))
+        if absolute.suffix.lower() != ".go" or absolute in exclude or not absolute.is_file():
+            continue
+        key = identity(str(absolute))
+        if key and key not in changed:
+            corpus[key] = absolute
+
+    partners: set[str] = set()
+    for edge in stored_edges:
+        if edge.get("relation") != "imports_from" or not _is_ast_tier(edge):
+            continue
+        provider = node_source.get(str(edge.get("target") or ""))
+        if provider is None or str(Path(provider).parent) not in grown:
+            continue
+        owner = identity(str(edge["source_file"])) if edge.get("source_file") else None
+        if owner in corpus:
+            partners.add(owner)
+    return [corpus[key] for key in sorted(partners)]
+
+
 _BARREL_IMPORT_RELATIONS = frozenset({"imports", "imports_from", "re_exports"})
 
 # `export * from`, `export * as ns from`, `export { a, b as c } from`,
@@ -1242,7 +1299,10 @@ def _incremental_partners(
         already=widened,
     )
     kotlin = _kotlin_callback_partners(targets, deleted, code_files, nodes, identity, exclude)
-    widened = widened + go_package + kotlin
+    go_importers = _go_added_file_importers(
+        targets, code_files, nodes, edges, identity, exclude,
+    )
+    widened = widened + go_package + kotlin + go_importers
     shadowed = _js_shadowed_importers(
         widened, code_files, nodes, edges, identity, exclude,
     )
@@ -1256,7 +1316,7 @@ def _incremental_partners(
     )
     # A file the chain adds after the collision pass needs its own collision
     # partners, or it is re-extracted alone and loses the salt a full build gives.
-    later = [*java_callers, *invalidated_importers, *added_importers, *go_package, *kotlin, *shadowed, *py_shadowed, *barrel]
+    later = [*java_callers, *invalidated_importers, *added_importers, *go_package, *kotlin, *go_importers, *shadowed, *py_shadowed, *barrel]
     if later:
         collision += _id_collision_partners(
             widened + barrel, deleted, code_files, nodes, identity, root, exclude, edges,
