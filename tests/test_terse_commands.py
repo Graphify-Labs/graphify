@@ -974,3 +974,53 @@ def test_terse_ignores_null_and_empty_src_tgt_markers(tmp_path):
     assert "b.py:2" in out or "callee()" in out
 
     assert terse.TerseGraph.edge_src({"_src": 0, "source": "fallback"}) == "0"
+
+
+def test_source_line_refuses_paths_outside_root(tmp_path):
+    root = tmp_path / "repo"
+    root.mkdir()
+    inside = root / "app.py"
+    inside.write_text("def ok():\n    return 1\n", encoding="utf-8")
+    secret = tmp_path / "secret.txt"
+    secret.write_text("TOP_SECRET_TOKEN\n", encoding="utf-8")
+
+    rel_escape = "../secret.txt"
+    abs_escape = str(secret)
+    graph = terse.TerseGraph(
+        {
+            "nodes": [
+                {"id": "ok", "label": "ok()", "source_file": "app.py", "source_location": "L1", "file_type": "code"},
+                {"id": "rel", "label": "rel()", "source_file": rel_escape, "source_location": "L1", "file_type": "code"},
+                {"id": "abs", "label": "abs()", "source_file": abs_escape, "source_location": "L1", "file_type": "code"},
+            ],
+            "links": [],
+        },
+        root,
+    )
+
+    assert graph.source_line("app.py", 1) == "def ok():"
+    assert graph.source_line(rel_escape, 1) == ""
+    assert graph.source_line(abs_escape, 1) == ""
+
+    out, err = io.StringIO(), io.StringIO()
+    assert terse.cmd_def(graph, "rel", out, err) == terse.EXIT_OK
+    assert "TOP_SECRET_TOKEN" not in out.getvalue()
+
+    out, err = io.StringIO(), io.StringIO()
+    assert terse.cmd_def(graph, "abs", out, err) == terse.EXIT_OK
+    assert "TOP_SECRET_TOKEN" not in out.getvalue()
+
+
+def test_source_line_refuses_symlink_outside_root(tmp_path):
+    root = tmp_path / "repo"
+    root.mkdir()
+    secret = tmp_path / "secret.txt"
+    secret.write_text("SYMLINK_SECRET\n", encoding="utf-8")
+    link = root / "link.py"
+    try:
+        link.symlink_to(secret)
+    except OSError:
+        pytest.skip("symlinks are not permitted in this environment")
+
+    graph = terse.TerseGraph({"nodes": [], "links": []}, root)
+    assert graph.source_line("link.py", 1) == ""
