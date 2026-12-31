@@ -151,7 +151,11 @@ def _plsql_string_end(text: str, i: int) -> int:
     m = _STRING_RX.match(text, i)
     if m is None or _SLASH_LINE_RX.search(text, i, m.end()):
         return 0
-    return 0 if _SQLPLUS_TEXT_RX.match(text, text.rfind("\n", 0, i) + 1, i) else m.end()
+    before = text[text.rfind("\n", 0, i) + 1:i]
+    # `prompt || '...` is a variable of that name: in prose no operator precedes the quote.
+    if _SQLPLUS_TEXT_RX.match(before) and not before.rstrip().endswith(("||", "=", ">", "(", ",")):
+        return 0
+    return m.end()
 
 
 def _scan_sql(text: str, *, plsql: bool = False) -> tuple[str, list[tuple[int, int]]]:
@@ -1485,7 +1489,7 @@ def extract_sql(path: Path, content: str | bytes | None = None) -> dict:
             limit_line = masked_src.count("\n", 0, limit) + 1
             _mark_plsql(pkg_nid, "package_body" if m.group(1) else "package")
             if m.group(1):
-                raw_calls.append({"caller_nid": pkg_nid, "callee": _norm_ident(pkg_name),
+                raw_calls.append({"caller_nid": pkg_nid, "callee": pkg_name,
                                   "language": "plsql", "plsql_package_body": True,
                                   "is_member_call": False, "source_file": str_path,
                                   "source_location": f"L{pkg_line}"})

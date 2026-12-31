@@ -34,6 +34,7 @@ _NAME = _IDENT + r"(?:\s*\.\s*" + _IDENT + r")*"
 # The lookahead keeps a match from stopping short of the whole name, and drops
 # `f@link` and `t.c%TYPE`; the lookbehind drops `:new.id` and `f(x).y`.
 _REF_RX = re.compile(r"(?<![\w$#.:%@\"])(" + _NAME + r")(?![\w$#\"%]|\s*[.@])")
+_PART_RX = re.compile(r"\"(?:[^\"]|\"\")*\"|[^\".]+")
 _AFTER_RX = re.compile(r"\s*(\(|;|:=|=>)?")
 _PREV_WORD_RX = re.compile(r"([\w$#]+)\s*$")
 _END_LOOP_RX = re.compile(r"\bEND\s+LOOP\s*$", re.IGNORECASE)
@@ -72,8 +73,15 @@ def is_plsql_source(masked: str, suffix: str) -> bool:
 
 
 def _parts(name: str) -> tuple[str, ...]:
-    """`"HR" . Pay_Pkg` -> ("hr", "pay_pkg"); quoted case is folded, as for tables."""
-    return tuple(p.strip().strip('"').lower() for p in name.split("."))
+    """`"HR" . Pay_Pkg` -> ("hr", "pay_pkg"); quoted case is folded, as for tables.
+    A dot inside quotes belongs to the name: `"hr.eu".pkg` -> ("hr.eu", "pkg")."""
+    parts = (p.strip() for p in _PART_RX.findall(name))
+    return tuple(p.strip('"').lower() for p in parts if p) or ("",)
+
+
+def _dotted(parts: Iterable[str]) -> str:
+    """The inverse of :func:`_parts`: a part holding a dot is quoted."""
+    return ".".join(f'"{p}"' if "." in p else p for p in parts)
 
 
 def declared_names(text: str, *, subprograms: bool = True) -> set[str]:
@@ -117,7 +125,7 @@ def plsql_body_calls(masked: str, start: int, end: int, hidden: Iterable[str]) -
             )
             if not statement and (len(parts) == 1 or after in (":=", "=>") or previous == "from"):
                 continue
-        yield ".".join(parts), m.start()
+        yield _dotted(parts), m.start()
 
 
 @dataclass(frozen=True)
@@ -163,15 +171,14 @@ def resolve_plsql_calls(per_file: list[dict], all_nodes: list[dict], all_edges: 
     its spec in another file.
 
     An unqualified name is looked up in the caller's own package, then among
-    standalone routines. `a.b` is a member of package `a` or a routine of schema
-    `a`; `a.b.c` is a member of package `a.b`. A name with no routine, or with
-    several, gets no edge.
+    standalone routines. `a.b` is a member of package `a` or a routine declared
+    in schema `a`; `a.b.c` is a member of package `a.b`. A name with no routine,
+    or with several, gets no edge.
     """
     by_id: dict[str, _Routine] = {}
     members: dict[tuple[str, str], list[_Routine]] = defaultdict(list)
     standalone: dict[str, list[_Routine]] = defaultdict(list)
     specs: dict[str, list[_Routine]] = defaultdict(list)
-    schemas: set[str] = set()
     for node in all_nodes:
         metadata = _plsql_metadata(node)
         nid = node.get("id")
@@ -186,8 +193,6 @@ def resolve_plsql_calls(per_file: list[dict], all_nodes: list[dict], all_edges: 
             kind == "definition", str(node.get("source_file") or ""),
         )
         by_id[nid] = routine
-        if routine.schema:
-            schemas.add(routine.schema)
         if kind == "package":
             specs[routine.name].append(routine)
         elif kind in ("definition", "declaration"):
@@ -196,15 +201,16 @@ def resolve_plsql_calls(per_file: list[dict], all_nodes: list[dict], all_edges: 
             else:
                 standalone[routine.name].append(routine)
 
-    def find(parts: list[str], caller: _Routine) -> _Routine | None:
+    def find(parts: tuple[str, ...], caller: _Routine) -> _Routine | None:
         if len(parts) == 1:
             own = members.get((caller.package, parts[0]), []) if caller.package else []
             own = [r for r in own if not (r.schema and caller.schema and r.schema != caller.schema)]
             return _only(own or standalone.get(parts[0], []), caller)
         if len(parts) == 2:
             found = list(members.get((parts[0], parts[1]), []))
-            if parts[0] in schemas:
-                found += _of_schema(standalone.get(parts[1], []), parts[0])
+            # Only a routine declared in schema `a`: one whose DDL names no schema
+            # may live anywhere, and its bare name alone is weak evidence.
+            found += [r for r in standalone.get(parts[1], []) if r.schema == parts[0]]
             return _only(found, caller)
         if len(parts) == 3:
             return _only(_of_schema(members.get((parts[1], parts[2]), []), parts[0]), caller)
@@ -221,7 +227,7 @@ def resolve_plsql_calls(per_file: list[dict], all_nodes: list[dict], all_edges: 
             caller = by_id.get(raw.get("caller_nid", ""))
             if caller is None:
                 continue
-            parts = raw["callee"].split(".")
+            parts = _parts(raw["callee"])
             if raw.get("plsql_package_body"):
                 found = specs.get(parts[-1], [])
                 target = _only(_of_schema(found, parts[-2]) if len(parts) > 1 else found, caller)

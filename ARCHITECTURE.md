@@ -639,16 +639,15 @@ multi-line dynamic SQL is not read as code. A quote that is unclosed, sits in a
 of its line.
 
 `graphify/extractors/plsql.py` collects candidate calls from package members,
-standalone routines and trigger bodies. `resolve_plsql_calls` binds them after
-every file is extracted. An unqualified name is looked up in the caller's own
-package, then among standalone routines. `a.b` is a member of package `a`, or a
-routine of schema `a` when the corpus names that schema. When several routines
-match, those of the caller's schema win if its DDL names one and any match, and
-then the caller's file decides; otherwise there is no edge. A call binds to the
-package body's definition, or to the spec's declaration when no body is in the
-corpus; a body in another schema does not stand in for it. A body in another file
-than its spec gets an `implements` edge to it. Edges within one file are
-`EXTRACTED`, across files `INFERRED`.
+standalone routines and trigger bodies. `resolve_plsql_calls` binds them after every
+file is extracted. An unqualified name is looked up in the caller's own package,
+then among standalone routines. `a.b` is a member of package `a`, or a standalone
+routine whose own DDL names schema `a`. When several routines match, those of the
+caller's schema win if its DDL names one and any match, and then the caller's file
+decides; otherwise there is no edge. A call binds to the package body's definition,
+or to the spec's declaration when no body is in the corpus; a body in another schema
+does not stand in for it. A body in another file than its spec gets an `implements`
+edge to it. Edges within one file are `EXTRACTED`, across files `INFERRED`.
 
 `f(1)` may index a collection and `a.b` may be a record field, so a name hidden by
 a parameter, local or package-body variable, cursor, nested routine or table alias

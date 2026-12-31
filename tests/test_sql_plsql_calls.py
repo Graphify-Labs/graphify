@@ -162,8 +162,18 @@ def test_multi_line_dynamic_sql_does_not_end_the_body(tmp_path, end):
     assert calls == [("p()", "log_util.info()", "log.pkb", "L7")]
 
 
-@pytest.mark.parametrize("before", ["PROMPT Creating Bob's package\n", "BEGIN x := 'oops; END;\n/\n"],
-                         ids=["prompt", "unclosed"])
+@pytest.mark.parametrize("line", [
+    "prompt || 'BEGIN", "rem = 'BEGIN", "pro VARCHAR2(99) := 'BEGIN", "remark , 'BEGIN", "prompt := 'BEGIN"])
+def test_a_variable_named_like_a_sqlplus_command_can_precede_a_multi_line_string(tmp_path, line):
+    calls = _calls(tmp_path, {"log.pkb": LOG_BODY, "app.sql": _member(
+        f"x := y ||\n    {line}\n    log_util.info(1);\n  END;';\n    log_util.info(2);")})
+    assert calls == [("app.go()", "log_util.info()", "log.pkb", "L8")]
+
+
+@pytest.mark.parametrize("before", [
+    "PROMPT Creating Bob's package\n", "PROMPT *** Bob's package ***\n", "REM - Bob's package\n",
+    "BEGIN x := 'oops; END;\n/\n",
+], ids=["prompt", "prompt-banner", "rem-dash", "unclosed"])
 def test_a_stray_quote_does_not_swallow_the_code_below(tmp_path, before):
     calls = _calls(tmp_path, {"log.pkb": LOG_BODY, "app.sql": before + _member("log_util.info('x');")})
     assert [c[:3] for c in calls] == [("app.go()", "log_util.info()", "log.pkb")]
@@ -205,6 +215,29 @@ def test_ambiguous_names_stay_unbound_unless_scope_decides(tmp_path):
         ("hr.c_named()", "fin.notify()", "fin.prc"),
         ("hr.c_same()", "hr.notify()", "hr.prc"),
     ]
+
+
+def test_a_schema_qualified_call_needs_a_routine_declared_in_that_schema(tmp_path):
+    files = {
+        "other.prc": "CREATE PROCEDURE hr.other IS\nBEGIN\n  NULL;\nEND;\n/\n",
+        "fn.prc": "CREATE PROCEDURE fn IS\nBEGIN\n  NULL;\nEND;\n/\n",
+        "c.prc": "CREATE PROCEDURE c IS\nBEGIN\n  hr.fn;\nEND;\n/\n",
+    }
+    assert _calls(tmp_path, files) == []
+    files["hr_fn.prc"] = "CREATE PROCEDURE hr.fn IS\nBEGIN\n  NULL;\nEND;\n/\n"
+    assert _calls(tmp_path, files) == [("c()", "hr.fn()", "hr_fn.prc", "L3")]
+
+
+def test_a_dot_inside_a_quoted_schema_is_part_of_its_name(tmp_path):
+    files = _write(tmp_path, {
+        "a.pks": 'CREATE PACKAGE "hr.eu".a AS\n  PROCEDURE f(n NUMBER);\nEND;\n/\n',
+        "a.pkb": 'CREATE PACKAGE BODY "hr.eu".a AS\n  PROCEDURE f(n NUMBER) IS BEGIN NULL; END;\nEND;\n/\n',
+        "s.prc": 'CREATE PROCEDURE "hr.eu".s IS\nBEGIN\n  NULL;\nEND;\n/\n',
+        "c.prc": 'CREATE PROCEDURE c IS\nBEGIN\n  "hr.eu".a.f(1);\n  "HR.EU" . s;\nEND;\n/\n',
+    })
+    result = extract(files, root=tmp_path, cache_root=tmp_path)
+    assert [(c[2], c[3]) for c in _edges(result, "calls")] == [("a.pkb", "L3"), ("s.prc", "L4")]
+    assert [e[2] for e in _edges(result, "implements")] == ["a.pks"]
 
 
 def test_a_keyword_after_a_comma_does_not_hide_later_calls(tmp_path):
