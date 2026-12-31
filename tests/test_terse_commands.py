@@ -12,6 +12,7 @@ import io
 import json
 import shutil
 import subprocess
+import tracemalloc
 from pathlib import Path
 
 import pytest
@@ -653,6 +654,89 @@ def test_callers_rg_scans_the_whole_language_family(
     assert f"{call_file}:1" in miss_block
     assert "other.py" not in miss_block
     assert f"{def_file}:1" not in miss_block  # the definition line
+
+
+@pytest.mark.parametrize("line", [
+    "function one() { return target(1); }",             # JS/PHP one-line body
+    "private function one() { return $this->f->target(1); }",
+    "func one() int { return target(1) }",
+    "def one(): return target(1)",
+    "private var total: Int { target(1) }",             # Swift computed property
+    "private final int x = Tools.target(1);",           # Java field initialiser
+    "public int Total => target(1);",                   # C# expression body
+    "public Child(int n) : base(target(n)) {}",
+    "function one(x = target(1)) {}",                   # default argument
+    "private val x by target(1)",                       # Kotlin delegate
+    "private val x by tools.target(1)",
+    "private object One : target(1)",                   # Kotlin parent constructor
+    "def one, do: target(1)",                           # Elixir one-liner
+    "def one, do: 1 + Tools.target(1)",
+    "default: return target(1);",                       # starts with the letters "def"
+    "defer target(1)",
+    "static::target(1);",                               # PHP late static binding
+    "fn.target(1);",                                    # JS variable named fn
+    "fn -> target(1) end,",                             # Elixir anonymous function
+    "function target(n) { return n ? target(n - 1) : 0; }",
+])
+def test_a_line_that_calls_the_symbol_is_not_its_definition(line):
+    assert not terse._is_definition_line(line, "target")
+
+
+@pytest.mark.parametrize("line", [
+    "def target(n):",
+    "def self.target(n)",
+    "function target(n) {",
+    "function* target(n) {",
+    "func target(_ n: Int) -> Int {",
+    "func (s *Stack[T]) target(n int) int {",
+    "fn target(n: i32) -> i32 {",
+    "private fun <T : Any> String.target(n: T) {",
+    "public static <T extends Comparable<T>> List<T> target(int n) {",
+    "public (int, string) target(int n)",
+    "private static function &target($n) {",
+    "defp target([h | t], acc) do",                     # Elixir
+    "defmacro target(x) do",
+    "public @Size(max = 10) String target(int n) {",    # parentheses in an annotation
+    "public static async Task<(int id, string name)> target(int n)",
+    "private fun List<(Int) -> Boolean>.target(n: Int) {",
+    "static void Tools::target(int n) {",
+])
+def test_a_definition_line_is_still_recognised(line):
+    assert terse._is_definition_line(line, "target")
+
+
+def test_a_long_minified_line_is_not_copied_for_every_call():
+    line = "x" + "target(1);" * 20_000
+    tracemalloc.start()
+    try:
+        assert not terse._is_definition_line(line, "target")
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert peak < 1_000_000
+
+
+@pytest.mark.skipif(shutil.which("rg") is None, reason="needs ripgrep")
+def test_callers_reports_a_missed_call_on_a_line_opening_with_a_definition_keyword(tmp_path):
+    (tmp_path / "a.js").write_text("function target(n) {\n  return n;\n}\n", encoding="utf-8")
+    (tmp_path / "b.js").write_text(
+        "function one() { return target(1); }\n"
+        "function two(k) {\n  switch (k) {\n    default: return target(2);\n  }\n}\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "c.js").write_text("function target(n) {\n  return -n;\n}\n", encoding="utf-8")
+    graph = terse.TerseGraph({"nodes": [
+        {"id": "a_target", "label": "target()", "source_file": "a.js", "source_location": "L1"},
+    ], "links": []}, tmp_path)
+    out = io.StringIO()
+
+    assert terse.cmd_callers(graph, "target", 1, out, io.StringIO()) == terse.EXIT_OK
+
+    text = out.getvalue()
+    assert "rg found 2 call line(s)" in text
+    assert "b.js:1  function one()" in text
+    assert "b.js:4  default: return target(2);" in text
+    assert "c.js" not in text       # another definition of the same name, not a call
 
 
 def test_ext_to_glob_families_are_symmetric():

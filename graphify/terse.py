@@ -433,6 +433,46 @@ def _run_rg(
     return hits
 
 
+# What may stand before a name on the line that defines it: a definition keyword
+# or modifier, then only more modifiers, types and qualifiers. ``(``, ``{``, ``=``
+# and ``;`` start a parameter list, a body or a value, so a name after one of them
+# is used, not defined; so is one after ``static::``, ``fn.`` or ``fn ->``, where the
+# keyword opens no definition. The groups allowed are part of a signature: a Go
+# receiver or C# tuple type after a keyword, annotation arguments, type arguments.
+# Quantifiers are possessive: no backtracking, whatever the line holds.
+_DEF_PREFIX = re.compile(
+    r"\s*+(?=(?:def(?:p|macrop?|guardp?|delegate)?|func|function|fn|public|private"
+    r"|static)\b(?!\s*+->|\.|::))"
+    r"(?:\b(?:func|public|private|protected|internal|static|async|override|virtual)"
+    r"\s*+\([^()]*+\)"
+    r"|@[\w.:]++\s*+\([^()]*+\)"
+    r"|<(?:->|[^<>;{}])*+>"
+    r"|[^(){}=;])*+"
+)
+
+# Where a body or a value starts without any of those characters: an Elixir
+# one-liner (``def f, do: ...``), a Kotlin delegate (``val x by ...``) and the
+# parent constructor in a class or object header (``object A : Base(...)``).
+_BODY_START = re.compile(r"\bdo:|\bby\s|\b(?:class|object)\b[^:]{0,200}+:(?!:)")
+
+
+def _is_definition_line(text: str, symbol: str) -> bool:
+    """Whether every ``symbol(`` in ``text`` is the name being defined.
+
+    A line can open with a definition keyword and still call ``symbol``: a
+    one-line body (``function f() { return symbol(1); }``), an initialiser
+    (``private int x = symbol(1);``), a Kotlin delegate (``private val x by
+    symbol(1)``). Those are call sites and must reach the graph-miss report.
+    """
+    found = False
+    for m in re.finditer(r"\b" + re.escape(symbol) + r"\s*\(", text):
+        found = True
+        if (_DEF_PREFIX.fullmatch(text, 0, m.start()) is None
+                or _BODY_START.search(text, 0, m.start())):
+            return False
+    return found
+
+
 # ---------------------------------------------------------------------------
 # Commands
 # ---------------------------------------------------------------------------
@@ -563,9 +603,8 @@ def cmd_callers(graph: TerseGraph, name: str, depth: int, out, err) -> int:
     for f, ln, text in hits:
         if (f, ln) in graph_sites or (f, ln) in def_sites:
             continue
-        # Skip the definition keyword line even if the node had no recorded line.
-        if re.match(r"\s*(def|func|function|fn|public|private|static).*\b"
-                    + re.escape(sym_simple) + r"\s*\(", text):
+        # Skip the definition line even if the node had no recorded line.
+        if _is_definition_line(text, sym_simple):
             continue
         misses.append((f, ln, text))
     if not misses:
