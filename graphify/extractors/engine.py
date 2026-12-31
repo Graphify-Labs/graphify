@@ -3857,7 +3857,11 @@ def _swift_constructor_type(call_node, source: bytes) -> str | None:
     Only upper-cased callees are treated as types so a free-function call like
     ``configure()`` in an initializer is not mistaken for a constructor.
     """
-    first = call_node.children[0] if call_node.children else None
+    return _swift_constructed_type(call_node.children[0] if call_node.children else None, source)
+
+
+def _swift_constructed_type(first, source: bytes) -> str | None:
+    """The type a call's callee names (``Foo`` or ``Outer.Inner``), or None."""
     if first is not None and first.type == "simple_identifier":
         text = _read_text(first, source)
         if text and text[:1].isupper():
@@ -16221,6 +16225,7 @@ def _extract_generic(
             self_receiver: str | None = None
             is_scoped_call: bool = False
             swift_receiver: str | None = None
+            swift_new_receiver = False
             member_receiver: str | None = None
             # Python `pkg.mod.f()`: the dotted module path the receiver spells.
             python_dotted_receiver: str | None = None
@@ -16285,6 +16290,12 @@ def _extract_generic(
                         # resolve it through the file's type table.
                         recv_node = _swift_operand_tail(first.children[0]) if first.children else None
                         swift_receiver = _swift_receiver_name(recv_node, source)
+                        if recv_node is not None and recv_node.type == "call_expression":
+                            # `Service().fetch()`: the receiver is a new instance of
+                            # the type it constructs, no local needed to type it.
+                            swift_receiver = _swift_constructed_type(
+                                _swift_operand_tail(recv_node.children[0]), source)
+                            swift_new_receiver = swift_receiver is not None
                         if recv_node is not None and recv_node.type == "self_expression":
                             self_receiver = "self"
                         elif recv_node is not None and recv_node.type == "super_expression":
@@ -17513,6 +17524,8 @@ def _extract_generic(
                             "source_location": f"L{node.start_point[0] + 1}",
                             "receiver": swift_receiver or member_receiver,
                         }
+                        if swift_new_receiver:
+                            rc_entry["swift_new_receiver"] = True
                         if config.ts_module in (
                             "tree_sitter_javascript", "tree_sitter_typescript",
                         ) and is_member_call:
