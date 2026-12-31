@@ -284,7 +284,7 @@ def generate(
         + (f" ({shown_count} shown, {thin_count_summary} thin omitted)" if thin_count_summary else ""),
         f"- Extraction: {ext_pct}% EXTRACTED · {inf_pct}% INFERRED · {amb_pct}% AMBIGUOUS"
         + (f" · INFERRED: {inf_count} edges (avg confidence: {inf_avg})" if inf_avg is not None else ""),
-        f"- Token cost: {token_cost.get('input', 0):,} input · {token_cost.get('output', 0):,} output",
+        f"- Token cost: {0 if not isinstance(token_cost, dict) or token_cost.get('input') is None or isinstance(token_cost.get('input'), bool) or not isinstance(token_cost.get('input'), (int, float)) else token_cost['input']:,} input · {0 if not isinstance(token_cost, dict) or token_cost.get('output') is None or isinstance(token_cost.get('output'), bool) or not isinstance(token_cost.get('output'), (int, float)) else token_cost['output']:,} output",
     ]
 
     if built_at_commit:
@@ -316,8 +316,18 @@ def generate(
         "",
         "## God Nodes (most connected - your core abstractions)",
     ]
-    for i, node in enumerate(god_node_list, 1):
-        lines.append(f"{i}. `{node['label']}` - {node['degree']} edges")
+    rank = 0
+    for node in god_node_list or ():
+        if not isinstance(node, dict):
+            continue
+        rank += 1
+        raw_label = node.get("label")
+        raw_id = node.get("id")
+        fallback = "" if raw_id is None else str(raw_id)
+        node_label = fallback if raw_label is None or raw_label == "" else str(raw_label)
+        raw_deg = node.get("degree")
+        deg = 0 if raw_deg is None else raw_deg
+        lines.append(f"{rank}. `{node_label}` - {deg} edges")
 
     lines += ["", "## Surprising Connections (you probably didn't know these)"]
     if surprise_list:
