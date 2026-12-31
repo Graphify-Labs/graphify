@@ -3552,32 +3552,41 @@ def dispatch_command(cmd: str) -> None:
         json_output = False
         extract_path: Path | None = None
 
+        def _take_diag_flag(flag: str, noun: str) -> tuple[str | None, int]:
+            article = "an" if noun[:1].lower() in "aeiou" else "a"
+            if arg == flag:
+                if i + 1 >= len(sys.argv) or not sys.argv[i + 1]:
+                    print(f"error: {flag} requires {article} {noun}", file=sys.stderr)
+                    sys.exit(1)
+                return sys.argv[i + 1], i + 2
+            if arg.startswith(f"{flag}="):
+                val = arg.split("=", 1)[1]
+                if not val:
+                    print(f"error: {flag} requires {article} {noun}", file=sys.stderr)
+                    sys.exit(1)
+                return val, i + 1
+            return None, i
+
         i = 3
         while i < len(sys.argv):
             arg = sys.argv[i]
-            if arg == "--graph":
-                i += 1
-                if i >= len(sys.argv):
-                    print("error: --graph requires a path", file=sys.stderr)
-                    sys.exit(1)
-                graph_path = Path(sys.argv[i])
-            elif arg.startswith("--graph="):
-                graph_path = Path(arg.split("=", 1)[1])
-            elif arg == "--json":
+            if (val_and_next := _take_diag_flag("--graph", "path"))[0] is not None:
+                graph_path = Path(val_and_next[0])
+                i = val_and_next[1]
+                continue
+            if arg == "--json":
                 json_output = True
-            elif arg == "--max-examples":
-                i += 1
-                if i >= len(sys.argv):
-                    print("error: --max-examples requires an integer", file=sys.stderr)
-                    sys.exit(1)
+            elif (val_and_next := _take_diag_flag("--max-examples", "integer"))[0] is not None:
                 try:
-                    max_examples = int(sys.argv[i])
+                    max_examples = int(val_and_next[0])
                 except ValueError:
                     print("error: --max-examples requires an integer", file=sys.stderr)
                     sys.exit(1)
                 if max_examples < 0:
                     print("error: --max-examples must be >= 0", file=sys.stderr)
                     sys.exit(1)
+                i = val_and_next[1]
+                continue
             elif arg == "--directed":
                 if direction_flag == "undirected":
                     print(
@@ -3596,12 +3605,10 @@ def dispatch_command(cmd: str) -> None:
                     sys.exit(1)
                 direction_flag = "undirected"
                 directed = False
-            elif arg == "--extract-path":
-                i += 1
-                if i >= len(sys.argv):
-                    print("error: --extract-path requires a path", file=sys.stderr)
-                    sys.exit(1)
-                extract_path = Path(sys.argv[i])
+            elif (val_and_next := _take_diag_flag("--extract-path", "path"))[0] is not None:
+                extract_path = Path(val_and_next[0])
+                i = val_and_next[1]
+                continue
             else:
                 print(f"error: unknown diagnose option {arg}", file=sys.stderr)
                 sys.exit(1)

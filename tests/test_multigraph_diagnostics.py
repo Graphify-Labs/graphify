@@ -548,3 +548,58 @@ def test_diagnose_multigraph_cli_rejects_conflicting_direction_flags(
 
     assert exc_info.value.code == 1
     assert "--directed and --undirected are mutually exclusive" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    ("flag_args", "expected_err"),
+    [
+        (["--graph="], "--graph requires a path"),
+        (["--graph", ""], "--graph requires a path"),
+        (["--extract-path="], "--extract-path requires a path"),
+        (["--extract-path", ""], "--extract-path requires a path"),
+        (["--max-examples="], "--max-examples requires an integer"),
+        (["--max-examples=abc"], "--max-examples requires an integer"),
+    ],
+)
+def test_diagnose_multigraph_cli_rejects_empty_or_invalid_equals_flags(
+    monkeypatch,
+    capsys,
+    flag_args,
+    expected_err,
+) -> None:
+    monkeypatch.setattr(mainmod, "_check_skill_version", lambda _: None)
+    monkeypatch.setattr(
+        mainmod.sys,
+        "argv",
+        ["graphify", "diagnose", "multigraph", *flag_args],
+    )
+    with pytest.raises(SystemExit) as exc_info:
+        mainmod.main()
+    assert exc_info.value.code == 1
+    assert expected_err in capsys.readouterr().err
+
+
+def test_diagnose_multigraph_cli_accepts_equals_flags(
+    monkeypatch,
+    tmp_path: Path,
+    capsys,
+) -> None:
+    graph_path = tmp_path / "graph.json"
+    graph_path.write_text(json.dumps(_diagnostic_fixture()), encoding="utf-8")
+    monkeypatch.setattr(mainmod, "_check_skill_version", lambda _: None)
+    monkeypatch.setattr(
+        mainmod.sys,
+        "argv",
+        [
+            "graphify",
+            "diagnose",
+            "multigraph",
+            f"--graph={graph_path}",
+            "--max-examples=1",
+            "--json",
+        ],
+    )
+    mainmod.main()
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["summary"]["directed_same_endpoint_collapsed_edges"] == 3
+    assert len(payload["examples"]) <= 1
