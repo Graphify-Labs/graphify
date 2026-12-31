@@ -1631,14 +1631,17 @@ def _target_file_present(target: str, root: Path) -> bool:
 
 def _present_target_files(result: dict, root: Path) -> list[str]:
     """The ``target_file`` stamps in ``result`` that name an existing file."""
-    present: set[str] = set()
+    checked: set[str] = set()
+    present: list[str] = []
     for edge in result.get("edges", []) or []:
         if not isinstance(edge, dict):
             continue
         target = edge.get("target_file")
-        if isinstance(target, str) and target and target not in present:
-            if _target_file_present(target, root):
-                present.add(target)
+        if not isinstance(target, str) or not target or target in checked:
+            continue
+        checked.add(target)
+        if _target_file_present(target, root):
+            present.append(target)
     return sorted(present)
 
 
