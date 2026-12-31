@@ -298,6 +298,8 @@ def test_prior_ast_cache_is_not_reused(tmp_path, monkeypatch):
         old.setattr(cache, "_AST_CACHE_SCHEMA", 47)
         old.setattr(extract_module, "_escape_csharp_contextual_names", lambda source: None)
         before = _extract(tmp_path, {"Tilt.cs": CASCADE})
-    assert not {"Check", "After"} & set(_methods(before))
+    # The tree-sitter 0.25 runtime loses both methods; 0.26+ recovers Check but
+    # still loses After. Either way the pre-fix extraction is incomplete.
+    assert not {"Check", "After"} <= set(_methods(before))
     after = _extract(tmp_path, {"Tilt.cs": CASCADE})
     assert {"Check", "After"} <= set(_methods(after))
