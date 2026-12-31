@@ -1,7 +1,10 @@
 """Tests for graphify query CLI context filtering."""
 from __future__ import annotations
 
+import io
 import json
+import shutil
+import sys
 from pathlib import Path
 
 import pytest
@@ -417,6 +420,46 @@ def test_query_root_marker_is_absolute_directory_or_falls_back(monkeypatch, tmp_
         monkeypatch.chdir(cwd)
         expected = project if marker_kind == "bom-absolute" else directory
         assert _graph_root_for(gp) == expected
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Windows file names cannot end with a space")
+@pytest.mark.parametrize("newline", ["", "\n", "\r\n"])
+@pytest.mark.parametrize("sibling", [False, True])
+def test_query_root_marker_keeps_a_trailing_space_in_the_folder_name(monkeypatch, tmp_path, sibling, newline):
+    from graphify.cli import _graph_root_for
+
+    project = tmp_path / "proj "
+    project.mkdir()
+    if sibling:
+        (tmp_path / "proj").mkdir()
+    directory = tmp_path / "shared"
+    directory.mkdir()
+    (directory / ".graphify_root").write_bytes((str(project) + newline).encode("utf-8"))
+    monkeypatch.setattr("graphify.paths.GRAPHIFY_OUT", "graphify-out")
+
+    assert _graph_root_for(directory / "graph.json") == project
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Windows file names cannot end with a space")
+@pytest.mark.skipif(shutil.which("rg") is None, reason="needs ripgrep")
+def test_callers_cross_check_searches_a_project_whose_name_ends_with_a_space(tmp_path):
+    from graphify import terse
+
+    project = tmp_path / "proj "
+    project.mkdir()
+    (project / "a.py").write_text("def target():\n    return 1\n", encoding="utf-8")
+    (project / "b.py").write_text("VALUE = target()\n", encoding="utf-8")
+    directory = tmp_path / "shared"
+    directory.mkdir()
+    (directory / ".graphify_root").write_text(str(project), encoding="utf-8")
+    gp = directory / "graph.json"
+    gp.write_text(json.dumps({"nodes": [
+        {"id": "a_target", "label": "target()", "source_file": "a.py", "source_location": "L1"},
+    ], "links": []}), encoding="utf-8")
+    out = io.StringIO()
+
+    assert terse.dispatch_terse("callers", ["target", "--graph", str(gp)], out=out) == terse.EXIT_OK
+    assert "b.py:1  VALUE = target()" in out.getvalue()
 
 
 @pytest.mark.parametrize("failure", [OSError("unreadable"), UnicodeError("bad encoding"), ValueError("invalid path")])
