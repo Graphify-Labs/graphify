@@ -142,19 +142,37 @@ def _q_quote_end(text: str, i: int) -> int:
 _STRING_RX = re.compile(r"'(?:[^']|'')*+'")
 # SQL*Plus lines of free text, where an apostrophe opens no string.
 _SQLPLUS_TEXT_RX = re.compile(r"[ \t]*(?:REM(?:ARK)?|PRO(?:M(?:PT?)?)?)[ \t]++(?!:=)", re.IGNORECASE)
+# A PL/SQL unit, which runs to its `/` line, or a SQL statement with no `;` yet.
+# Within one, SQL*Plus reads no commands, so `prompt` and `rem` are ordinary names.
+_OPEN_STATEMENT_RX = re.compile(
+    r"^[ \t]*(?:(?:DECLARE|BEGIN|CREATE\s+(?:OR\s+REPLACE\s+)?(?:(?:NON)?EDITIONABLE\s+)?"
+    r"(?:PROCEDURE|FUNCTION|PACKAGE|TRIGGER|TYPE))\b"
+    r"|(?:CREATE|SELECT|WITH|INSERT|UPDATE|DELETE|MERGE)\b[^;]*\Z)",
+    re.IGNORECASE | re.MULTILINE,
+)
 
 
-def _plsql_string_end(text: str, i: int) -> int:
+def _in_open_statement(masked: str) -> bool:
+    """Whether the masked text ends inside a statement SQL*Plus is still reading."""
+    start = max((m.end() for m in _SLASH_LINE_RX.finditer(masked)), default=0)
+    return _OPEN_STATEMENT_RX.search(masked, start) is not None
+
+
+def _plsql_string_end(text: str, i: int, masked: list[str]) -> int:
     """End offset of the PL/SQL string opening at text[i], which may span lines,
     or 0 when it has no believable end: it is unclosed, crosses the `/` line that
-    ends a SQL*Plus statement, or is an apostrophe in a PROMPT or REM line."""
+    ends a SQL*Plus statement, or is an apostrophe in a PROMPT or REM line.
+    ``masked`` holds the pieces of the masked text before i."""
     m = _STRING_RX.match(text, i)
     if m is None or _SLASH_LINE_RX.search(text, i, m.end()):
         return 0
     before = text[text.rfind("\n", 0, i) + 1:i]
-    # `prompt || '...` is a variable of that name: in prose no operator precedes the quote.
-    if _SQLPLUS_TEXT_RX.match(before) and not before.rstrip().endswith(("||", "=", ">", "(", ",")):
-        return 0
+    if _SQLPLUS_TEXT_RX.match(before):
+        # `prompt || '...` is a variable of that name, but only inside a statement:
+        # anywhere else the line is prose, whatever precedes the quote.
+        operator = before.rstrip().endswith(("||", "=", ">", "(", ","))
+        if not operator or not _in_open_statement("".join(masked)):
+            return 0
     return m.end()
 
 
@@ -248,7 +266,7 @@ def _scan_sql(text: str, *, plsql: bool = False) -> tuple[str, list[tuple[int, i
         if c == "'":
             # Single-quoted string: blank it. '' is an escaped quote; a
             # newline abandons the literal (see the comment above).
-            string_end = _q_quote_end(text, i) or (plsql and _plsql_string_end(text, i))
+            string_end = _q_quote_end(text, i) or (plsql and _plsql_string_end(text, i, out))
             if string_end:
                 i = _blank(string_end)
                 continue

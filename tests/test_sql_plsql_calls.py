@@ -179,6 +179,21 @@ def test_a_stray_quote_does_not_swallow_the_code_below(tmp_path, before):
     assert [c[:3] for c in calls] == [("app.go()", "log_util.info()", "log.pkb")]
 
 
+@pytest.mark.parametrize("line", [
+    "PROMPT a || 'b", "PROMPT Loading, 'app", "REM x = 'y", "remark (' a", "PROMPT begin => 'x"])
+@pytest.mark.parametrize("before", [
+    "", "CREATE TABLE t (id NUMBER);\n", "BEGIN NULL; END;\n/\n"], ids=["first", "after-sql", "after-block"])
+def test_an_operator_before_a_quote_in_sqlplus_text_opens_no_string(tmp_path, before, line):
+    calls = _calls(tmp_path, {"log.pkb": LOG_BODY, "app.sql": f"{before}{line}\n" + _member("log_util.info('x');")})
+    assert [c[:3] for c in calls] == [("app.go()", "log_util.info()", "log.pkb")]
+
+
+def test_a_column_named_like_a_sqlplus_command_can_take_a_multi_line_string(tmp_path):
+    calls = _calls(tmp_path, {"log.pkb": LOG_BODY, "app.sql": (
+        "UPDATE t SET\n  rem = 'one\ntwo';\n" + _member("log_util.info('x');"))})
+    assert [c[:3] for c in calls] == [("app.go()", "log_util.info()", "log.pkb")]
+
+
 @pytest.mark.parametrize("name", ["emp.plsql", "emp.PLS", "emp.tab"])
 def test_a_table_in_an_oracle_file_binds_reads_from_other_files(tmp_path, name):
     _write(tmp_path, {".graphifyrc": "language.tab=plsql\n"})
