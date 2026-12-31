@@ -2450,51 +2450,44 @@ def dispatch_command(cmd: str) -> None:
             env_key = ""
             pricing_input = 0.0
             pricing_output = 0.0
+            def _take_provider_flag(flag: str, noun: str) -> tuple[str | None, int]:
+                article = "an" if noun[:1].lower() in "aeiou" else "a"
+                arg = args[i]
+                if arg == flag:
+                    if i + 1 >= len(args) or not args[i + 1]:
+                        print(f"Error: {flag} requires {article} {noun}.", file=sys.stderr)
+                        sys.exit(1)
+                    return args[i + 1], i + 2
+                if arg.startswith(f"{flag}="):
+                    val = arg.split("=", 1)[1]
+                    if not val:
+                        print(f"Error: {flag} requires {article} {noun}.", file=sys.stderr)
+                        sys.exit(1)
+                    return val, i + 1
+                return None, i
+
+            def _parse_price_flag(flag: str, raw: str) -> float:
+                try:
+                    return _valid_price(float(raw))
+                except ValueError:
+                    print(
+                        f"Error: invalid price for {flag}: '{raw}' (expected a finite, non-negative number)",
+                        file=sys.stderr,
+                    )
+                    sys.exit(1)
+
             i = 1
             while i < len(args):
-                a = args[i]
-                if a == "--base-url" and i + 1 < len(args):
-                    base_url = args[i + 1]; i += 2
-                elif a.startswith("--base-url="):
-                    base_url = a.split("=", 1)[1]; i += 1
-                elif a == "--default-model" and i + 1 < len(args):
-                    default_model = args[i + 1]; i += 2
-                elif a.startswith("--default-model="):
-                    default_model = a.split("=", 1)[1]; i += 1
-                elif a == "--env-key" and i + 1 < len(args):
-                    env_key = args[i + 1]; i += 2
-                elif a.startswith("--env-key="):
-                    env_key = a.split("=", 1)[1]; i += 1
-                elif a == "--pricing-input" and i + 1 < len(args):
-                    try:
-                        pricing_input = _valid_price(float(args[i + 1]))
-                    except ValueError:
-                        print(f"Error: invalid price for --pricing-input: '{args[i + 1]}' (expected a finite, non-negative number)", file=sys.stderr)
-                        sys.exit(1)
-                    i += 2
-                elif a.startswith("--pricing-input="):
-                    val = a.split("=", 1)[1]
-                    try:
-                        pricing_input = _valid_price(float(val))
-                    except ValueError:
-                        print(f"Error: invalid price for --pricing-input: '{val}' (expected a finite, non-negative number)", file=sys.stderr)
-                        sys.exit(1)
-                    i += 1
-                elif a == "--pricing-output" and i + 1 < len(args):
-                    try:
-                        pricing_output = _valid_price(float(args[i + 1]))
-                    except ValueError:
-                        print(f"Error: invalid price for --pricing-output: '{args[i + 1]}' (expected a finite, non-negative number)", file=sys.stderr)
-                        sys.exit(1)
-                    i += 2
-                elif a.startswith("--pricing-output="):
-                    val = a.split("=", 1)[1]
-                    try:
-                        pricing_output = _valid_price(float(val))
-                    except ValueError:
-                        print(f"Error: invalid price for --pricing-output: '{val}' (expected a finite, non-negative number)", file=sys.stderr)
-                        sys.exit(1)
-                    i += 1
+                if (val_and_next := _take_provider_flag("--base-url", "URL"))[0] is not None:
+                    base_url = val_and_next[0]; i = val_and_next[1]
+                elif (val_and_next := _take_provider_flag("--default-model", "model"))[0] is not None:
+                    default_model = val_and_next[0]; i = val_and_next[1]
+                elif (val_and_next := _take_provider_flag("--env-key", "env var name"))[0] is not None:
+                    env_key = val_and_next[0]; i = val_and_next[1]
+                elif (val_and_next := _take_provider_flag("--pricing-input", "price"))[0] is not None:
+                    pricing_input = _parse_price_flag("--pricing-input", val_and_next[0]); i = val_and_next[1]
+                elif (val_and_next := _take_provider_flag("--pricing-output", "price"))[0] is not None:
+                    pricing_output = _parse_price_flag("--pricing-output", val_and_next[0]); i = val_and_next[1]
                 else:
                     i += 1
             if not base_url or not default_model or not env_key:
