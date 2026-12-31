@@ -6894,7 +6894,8 @@ def _resolve_swift_member_calls(
         # declaring file's local type table.
         if receiver[:1].isupper():
             type_name = receiver
-            type_qualified = True
+            # `Type().method()` is typed by inference, like `let t = Type()`.
+            type_qualified = not rc.get("swift_new_receiver")
         else:
             type_name = type_table_by_file.get(rc.get("source_file", ""), {}).get(receiver)
             type_qualified = False
@@ -6922,6 +6923,8 @@ def _resolve_swift_member_calls(
             continue
         type_nid = type_defs[0]
         method_nid = _member(type_nid, callee)
+        if method_nid is None and rc.get("swift_new_receiver"):
+            continue  # the construction already links the caller to the type
         target = method_nid or type_nid
         relation = "calls" if method_nid else "references"
         if target == caller or (caller, target) in existing_pairs:
