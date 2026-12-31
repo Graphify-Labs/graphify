@@ -4,6 +4,7 @@ A crash, kill, or disk-full mid-write must not leave a truncated/corrupt file
 that a later load chokes on. `write_text_atomic` writes a temp file in the same
 directory then `os.replace`s it into place; on failure the original is untouched.
 """
+import errno
 import json
 import os
 import sys
@@ -266,6 +267,40 @@ def test_os_replace_with_fallback_restores_destination_on_final_rename_failure(t
     assert dst.read_text(encoding="utf-8") == "ORIGINAL"
     leftover = {p.name for p in tmp_path.iterdir()}
     assert leftover == {"dst.json", "src.tmp"}, f"unexpected leftover files: {leftover}"
+
+
+def test_os_replace_with_fallback_cleans_backup_if_concurrent_writer_publishes(tmp_path, monkeypatch):
+    """A concurrent publish must not strand the old destination backup."""
+    from graphify.paths import os_replace_with_fallback
+
+    dst = tmp_path / "stat-index.json"
+    dst.write_text("old", encoding="utf-8")
+    src = tmp_path / "new.tmp"
+    src.write_text("mine", encoding="utf-8")
+
+    def denied_replace(a, b):
+        raise PermissionError(errno.EACCES, "Access is denied")
+
+    real_rename = os.rename
+
+    def concurrent_rename(a, b, *args, **kwargs):
+        if ".gfy-replace-bak-" in str(a) and str(b) == str(dst) and dst.exists():
+            raise FileExistsError(errno.EEXIST, "destination already exists", str(dst))
+        if ".gfy-replace-" in str(a) and ".gfy-replace-bak-" not in str(a) and str(b) == str(dst):
+            raise FileExistsError(errno.EEXIST, "destination already exists", str(dst))
+        real_rename(a, b, *args, **kwargs)
+        if ".gfy-replace-bak-" in str(b):
+            dst.write_text("theirs", encoding="utf-8")
+
+    monkeypatch.setattr(os, "replace", denied_replace)
+    monkeypatch.setattr(os, "rename", concurrent_rename)
+
+    with pytest.raises(FileExistsError):
+        os_replace_with_fallback(src, dst)
+
+    assert dst.read_text(encoding="utf-8") == "theirs"
+    assert not list(tmp_path.glob(".gfy-replace-bak-*.tmp"))
+    assert not list(tmp_path.glob(".gfy-replace-*.tmp"))
 
 
 def test_os_replace_with_fallback_is_a_noop_when_src_equals_dst(tmp_path, monkeypatch):

@@ -12253,8 +12253,10 @@ def _extract_generic(
         return nid if (nid in seen_ids and nid != file_nid) else None
 
     def decl_node(nid: str, name: str, kind: str, label: str, line: int,
-                  **kwargs) -> str:
-        resolved = decl_registry.resolve(nid, name, kind, seen_ids)
+                  *, register_lookup: bool = True, **kwargs) -> str:
+        resolved = decl_registry.resolve(
+            nid, name, kind, seen_ids, register_lookup=register_lookup
+        )
         add_node(resolved, label, line, **kwargs)
         return resolved
 
@@ -14165,7 +14167,9 @@ def _extract_generic(
                         parent_class_nid, node, name, source, cpp_member_groups
                     )
                     qt_kind = qt_member_kind(node, qt_annotations, cpp_section_state.get(parent_class_nid))
-                    add_node(member_nid, f".{name}()", line)
+                    member_nid = decl_node(
+                        member_nid, name, "fn", f".{name}()", line, register_lookup=False
+                    )
                     add_edge(parent_class_nid, member_nid, "method", line)
                     callable_def_nids.add(member_nid)
                     cpp_qualified_names[member_nid] = _cpp_qualified_name(node, name, source)
@@ -14440,12 +14444,15 @@ def _extract_generic(
                     # from a nested type can already have claimed its graph ID.
                     owner_node, member_name = ts_merged_methods[node]
                     owner_node.setdefault("_ts_required_direct_methods", []).append(member_name)
-                add_node(
+                func_nid = decl_node(
                     func_nid,
+                    sanitized_name,
+                    "fn",
                     f".{func_name}()",
                     line,
                     metadata=method_metadata,
                     overload_stub=overload_stub,
+                    register_lookup=False,
                 )
                 if (config.ts_module in ("tree_sitter_javascript", "tree_sitter_typescript")
                         and t in _JS_MEMBER_METHOD_TYPES
