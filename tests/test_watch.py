@@ -6355,3 +6355,27 @@ def test_markdown_reconcile_code_only_update_keeps_links(tmp_path):
         )
 
     assert _refs(after) == _refs(before)
+
+
+@pytest.mark.parametrize("communities", [[0, 1, 2, 3], [0, 0, 0, 0]])
+def test_missing_html_skips_a_view_that_cannot_render(tmp_path, monkeypatch, capsys, communities):
+    """Too many communities, or one, gives no aggregated view; do not load the graph to learn that."""
+    from graphify.watch import _reconcile_graph_html
+
+    out = tmp_path / "graphify-out"
+    out.mkdir()
+    graph = {
+        "directed": False,
+        "multigraph": False,
+        "nodes": [{"id": n, "label": n, "community": c} for n, c in zip("abcd", communities)],
+        "links": [{"source": "a", "target": "b", "relation": "calls"}],
+    }
+    monkeypatch.setenv("GRAPHIFY_VIZ_NODE_LIMIT", "3")
+
+    def no_load(*args, **kwargs):
+        raise AssertionError("loaded the graph for a view that cannot render")
+
+    monkeypatch.setattr("graphify.paths.load_node_link_graph", no_load)
+    assert _reconcile_graph_html(out, graph) is None
+    assert not (out / "graph.html").exists()
+    assert "graph.html skipped" in capsys.readouterr().out
