@@ -233,6 +233,8 @@ class CppTypeLookup:
         if name in facts["members"]:
             if kind == "field":
                 result = type_nid if name in node.get("_cpp_fields", {}) else False
+            elif kind == "method_set":
+                result = type_nid if facts["methods"].get(name) else False
             else:
                 result = type_nid if facts["methods"].get(name) == 1 else False
             self._member_cache[key] = result

@@ -98,6 +98,16 @@ def test_nested_type_and_method_differing_in_case_are_two_nodes(tmp_path, name):
     assert not any(src == by_label["Record"] for src, _ in calls)
 
 
+@pytest.mark.parametrize("body", [
+    "void change(bool);\n    void change(int, int) {}",
+    "void change(int, int) {}\n    void change(bool);",
+])
+def test_cpp_prototype_and_inline_overload_share_one_method(tmp_path, body):
+    result = _extract(tmp_path, "a.hpp", f"class Store {{\npublic:\n    {body}\n}};\n")
+
+    assert [n["id"] for n in result["nodes"] if n["label"] == ".change()"] == ["a_store_change"]
+
+
 def test_registry_register_lookup_false_does_not_pollute_file_lookup():
     taken = set()
     registry = DeclIdRegistry()

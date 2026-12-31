@@ -76,7 +76,8 @@ def test_all_extra_is_the_union_of_every_other_extra():
     other extra must be in it. `psycopg[binary]` from `[postgres]` was missing, so
     an `[all]` install still failed on `graphify extract --postgres` (#3482)."""
     extras = _extras()
-    union = {dep for name, deps in extras.items() if name != "all" for dep in deps}
+    # [qml] is sdist-only and needs a C compiler, so [all] must stay installable without it.
+    union = {dep for name, deps in extras.items() if name not in {"all", "qml"} for dep in deps}
     missing = sorted(union - set(extras["all"]))
     assert not missing, f"[all] is missing dependencies from other extras: {missing}"
 
