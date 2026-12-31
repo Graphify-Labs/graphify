@@ -351,12 +351,20 @@ def existing_graph_node_counts_by_source(path: "str | Path"):
 
 def _sanitize_non_finite_json(value: object) -> object:
     """Replace non-finite floats (NaN/Inf/-Inf) with None so JSON output is RFC 8259 valid."""
+    isfinite = math.isfinite
     if isinstance(value, float):
-        return value if math.isfinite(value) else None
+        return value if isfinite(value) else None
     if isinstance(value, list):
         out = None
         for idx, item in enumerate(value):
-            cleaned = _sanitize_non_finite_json(item)
+            if isinstance(item, float):
+                cleaned = item if isfinite(item) else None
+            elif isinstance(item, (list, dict)):
+                cleaned = _sanitize_non_finite_json(item)
+            else:
+                if out is not None:
+                    out.append(item)
+                continue
             if cleaned is not item:
                 if out is None:
                     out = list(value[:idx])
@@ -367,11 +375,19 @@ def _sanitize_non_finite_json(value: object) -> object:
     if isinstance(value, dict):
         out = None
         for k, v in value.items():
-            cleaned = _sanitize_non_finite_json(v)
-            if cleaned is not v:
-                if out is None:
-                    out = dict(value)
-                out[k] = cleaned
+            if isinstance(v, float):
+                if isfinite(v):
+                    continue
+                cleaned = None
+            elif isinstance(v, (list, dict)):
+                cleaned = _sanitize_non_finite_json(v)
+                if cleaned is v:
+                    continue
+            else:
+                continue
+            if out is None:
+                out = dict(value)
+            out[k] = cleaned
         return out if out is not None else value
     return value
 
