@@ -630,12 +630,12 @@ def to_json(G: nx.Graph, communities: dict[int, list[str]], output_path: str, *,
     commit = built_at_commit if built_at_commit is not None else _git_head(Path(output_path).resolve().parent)
     if commit:
         data["built_at_commit"] = commit
-    # Atomic write, but with the two big item lists serialised one item at a time
-    # by the C one-shot encoder: json.dump() streams through the pure-Python
-    # _make_iterencode (it is not a one-shot encode), which is ~2x slower per byte
-    # and is the single largest cost of this phase on a 367 MB graph. The bytes are
-    # identical — same encoder settings, same insertion order, same item objects.
-    _write_graph_json_atomic(output_path, data)
+    from graphify.paths import graph_json_lines_enabled, write_graph_json_atomic
+
+    if graph_json_lines_enabled():
+        write_graph_json_atomic(output_path, data)
+    else:
+        _write_graph_json_atomic(output_path, data)
     return True
 
 
