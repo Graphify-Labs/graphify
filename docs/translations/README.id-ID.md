@@ -56,7 +56,7 @@ Ketik `/graphify` di asisten pengkodean AI Anda dan ia akan memetakan seluruh pr
 **Mulai** (30 detik). Membutuhkan Python 3.11.5–3.14 dan uv (atau pipx):
 
 ```bash
-uv tool install graphifyy      # install the CLI (or: pipx install graphifyy)
+uv tool install --python 3.14 graphifyy      # install the CLI (or: pipx install graphifyy)
 graphify install               # sets up Claude Code (the default)
 ```
 
@@ -222,7 +222,7 @@ Quickstart dua-perintah ada di bagian atas README ini. Bagian ini mencakup metod
 **Metode instalasi** (pilih salah satu):
 
 ```bash
-uv tool install graphifyy   # recommended, isolated env (if 'graphify' isn't found after, run: uv tool update-shell)
+uv tool install --python 3.14 graphifyy   # recommended, isolated env (if 'graphify' isn't found after, run: uv tool update-shell)
 pipx install graphifyy      # alternative
 pip install graphifyy       # may need PATH setup, see Troubleshooting below
 ```
@@ -280,7 +280,7 @@ Pengguna Codex juga memerlukan `multi_agent = true` di bawah `[features]` dalam 
 
 `--platform agents` (alias `--platform skills`) menargetkan lokasi [Agent-Skills](https://github.com/anthropics/skills) cross-framework generik: lokasi user-global `~/.agents/skills/` sesuai spesifikasi (dibaca oleh `npx skills` dan framework yang patuh spesifikasi) untuk instalasi global, dan `./.agents/skills/` untuk instalasi proyek (`--project`). Perintah `graphify install` polos tetap single-platform (Claude Code) secara desain: gunakan platform bernama `agents` ketika Anda ingin skill dapat ditemukan oleh framework apa pun yang membaca `.agents/skills`.
 
-Pi tidak memiliki hook `PreToolUse`, jadi `graphify pi guard install` mendaftarkan ekstensi Pi native (melalui `pi install <package directory>` milik Pi sendiri) yang menjalankan `graphify hook-guard` yang terpasang sebelum pemanggilan `read`, `grep`, `find`, dan `bash` bergaya pencarian milik Pi. Keputusan graf fresh/stale dan penolakan pembacaan terindeks sekali-per-sesi `GRAPHIFY_HOOK_STRICT=1` berasal dari kebijakan yang sama, jadi Pi menyamai perilaku hook Claude Code; panduan tiba sebagai pesan steering `<system-reminder source="graphify">`. Ia membutuhkan Pi 0.58.4 atau yang lebih baru: versi sebelumnya membiarkan pesan steering melewati sisa batch pemanggilan tool paralel. Paket ini dikirim di dalam instalasi Graphify, jadi instal Graphify secara persisten (`uv tool install graphifyy` atau `pipx install graphifyy`, bukan `uvx`), mulai ulang Pi setelah menginstal atau memutakhirkan, dan hapus dengan `graphify pi guard uninstall`. Hanya target berkas lokal yang diperiksa; hook membutuhkan `graphify` di entri `PATH` absolut di luar proyek, dibatasi pada pemanggilan dua detik, 256 KiB-masuk/64 KiB-keluar, dan fails open. Paket yang sama juga dimuat di [Oh My Pi](https://github.com/can1357/oh-my-pi): `omp plugin install "$(graphify pi guard path)"`. Path yang terdaftar berisi versi Python dan venv, jadi jalankan ulang `graphify pi guard install` setelah mengubah salah satunya, dan hapus entri lama dengan `pi remove <old path>`.
+Pi tidak memiliki hook `PreToolUse`, jadi `graphify pi guard install` mendaftarkan ekstensi Pi native (melalui `pi install <package directory>` milik Pi sendiri) yang menjalankan `graphify hook-guard` yang terpasang sebelum pemanggilan `read`, `grep`, `find`, dan `bash` bergaya pencarian milik Pi. Keputusan graf fresh/stale dan penolakan pembacaan terindeks sekali-per-sesi `GRAPHIFY_HOOK_STRICT=1` berasal dari kebijakan yang sama, jadi Pi menyamai perilaku hook Claude Code; panduan tiba sebagai pesan steering `<system-reminder source="graphify">`. Ia membutuhkan Pi 0.58.4 atau yang lebih baru: versi sebelumnya membiarkan pesan steering melewati sisa batch pemanggilan tool paralel. Paket ini dikirim di dalam instalasi Graphify, jadi instal Graphify secara persisten (`uv tool install --python 3.14 graphifyy` atau `pipx install graphifyy`, bukan `uvx`), mulai ulang Pi setelah menginstal atau memutakhirkan, dan hapus dengan `graphify pi guard uninstall`. Hanya target berkas lokal yang diperiksa; hook membutuhkan `graphify` di entri `PATH` absolut di luar proyek, dibatasi pada pemanggilan dua detik, 256 KiB-masuk/64 KiB-keluar, dan fails open. Paket yang sama juga dimuat di [Oh My Pi](https://github.com/can1357/oh-my-pi): `omp plugin install "$(graphify pi guard path)"`. Path yang terdaftar berisi versi Python dan venv, jadi jalankan ulang `graphify pi guard install` setelah mengubah salah satunya, dan hapus entri lama dengan `pi remove <old path>`.
 
 > Codex menggunakan `$graphify` alih-alih `/graphify`.
 
@@ -291,31 +291,31 @@ Pi tidak memiliki hook `PreToolUse`, jadi `graphify pi guard install` mendaftark
 
 | Extra | Apa yang ditambahkan | Install |
 |---|---|---|
-| `pdf` | Ekstraksi PDF | `uv tool install "graphifyy[pdf]"` |
-| `office` | Dukungan `.docx` dan `.xlsx` | `uv tool install "graphifyy[office]"` |
-| `google` | Rendering Google Sheets | `uv tool install "graphifyy[google]"` |
-| `video` | Transkripsi video/audio (faster-whisper + yt-dlp) | `uv tool install "graphifyy[video]"` |
-| `mcp` | Server MCP stdio | `uv tool install "graphifyy[mcp]"` |
-| `neo4j` | Dukungan push Neo4j | `uv tool install "graphifyy[neo4j]"` |
-| `falkordb` | Dukungan push FalkorDB | `uv tool install "graphifyy[falkordb]"` |
-| `svg` | Ekspor graf SVG | `uv tool install "graphifyy[svg]"` |
-| `leiden` | Deteksi komunitas Leiden (graspologic di Python < 3.13; backend native di 3.13+) | `uv tool install "graphifyy[leiden]"` |
-| `ollama` | Inferensi lokal Ollama | `uv tool install "graphifyy[ollama]"` |
-| `openai` | OpenAI / API yang kompatibel dengan OpenAI | `uv tool install "graphifyy[openai]"` |
-| `gemini` | Google Gemini API | `uv tool install "graphifyy[gemini]"` |
-| `anthropic` | Anthropic Claude API (`--backend claude`, menggunakan `ANTHROPIC_API_KEY`) | `uv tool install "graphifyy[anthropic]"` |
-| `bedrock` | AWS Bedrock (menggunakan IAM, tanpa API key) | `uv tool install "graphifyy[bedrock]"` |
-| `azure` | Azure OpenAI Service (`--backend azure`, menggunakan `AZURE_OPENAI_API_KEY` + `AZURE_OPENAI_ENDPOINT`) | `uv tool install "graphifyy[openai]"` |
-| `sql` | Ekstraksi schema SQL | `uv tool install "graphifyy[sql]"` |
-| `postgres` | Introspeksi PostgreSQL langsung (`--postgres DSN`) | `uv tool install "graphifyy[postgres]"` |
-| `dm` | Ekstraksi AST BYOND DreamMaker `.dm`/`.dme` (mungkin perlu compiler C + `python3-dev` jika tidak ada wheel yang cocok dengan platform Anda) | `uv tool install "graphifyy[dm]"` |
-| `terraform` | Ekstraksi AST Terraform / HCL `.tf`/`.tfvars`/`.hcl` | `uv tool install "graphifyy[terraform]"` |
-| `pascal` | Ekstraksi AST Pascal / Delphi `.pas`/`.dpr`/`.dpk`/`.inc` (edge `calls`/`inherits` lebih akurat; mundur ke ekstraktor regex bila tidak ada) | `uv tool install "graphifyy[pascal]"` |
-| `ocaml` | Ekstraksi AST OCaml `.ml`/`.mli` | `uv tool install "graphifyy[ocaml]"` |
-| `commonlisp` | Ekstraksi AST Common Lisp `.lisp`/`.cl`/`.lsp`/`.asd` | `uv tool install "graphifyy[commonlisp]"` |
-| `robot` | Ekstraksi Robot Framework `.robot`/`.resource` (suites, test cases, keywords, edge keyword-call dan resource/library import) | `uv tool install "graphifyy[robot]"` |
-| `chinese` | Segmentasi query bahasa Mandarin (jieba) | `uv tool install "graphifyy[chinese]"` |
-| `all` | Semua yang di atas | `uv tool install "graphifyy[all]"` |
+| `pdf` | Ekstraksi PDF | `uv tool install --python 3.14 "graphifyy[pdf]"` |
+| `office` | Dukungan `.docx` dan `.xlsx` | `uv tool install --python 3.14 "graphifyy[office]"` |
+| `google` | Rendering Google Sheets | `uv tool install --python 3.14 "graphifyy[google]"` |
+| `video` | Transkripsi video/audio (faster-whisper + yt-dlp) | `uv tool install --python 3.14 "graphifyy[video]"` |
+| `mcp` | Server MCP stdio | `uv tool install --python 3.14 "graphifyy[mcp]"` |
+| `neo4j` | Dukungan push Neo4j | `uv tool install --python 3.14 "graphifyy[neo4j]"` |
+| `falkordb` | Dukungan push FalkorDB | `uv tool install --python 3.14 "graphifyy[falkordb]"` |
+| `svg` | Ekspor graf SVG | `uv tool install --python 3.14 "graphifyy[svg]"` |
+| `leiden` | Deteksi komunitas Leiden (graspologic di Python < 3.13; backend native di 3.13+) | `uv tool install --python 3.14 "graphifyy[leiden]"` |
+| `ollama` | Inferensi lokal Ollama | `uv tool install --python 3.14 "graphifyy[ollama]"` |
+| `openai` | OpenAI / API yang kompatibel dengan OpenAI | `uv tool install --python 3.14 "graphifyy[openai]"` |
+| `gemini` | Google Gemini API | `uv tool install --python 3.14 "graphifyy[gemini]"` |
+| `anthropic` | Anthropic Claude API (`--backend claude`, menggunakan `ANTHROPIC_API_KEY`) | `uv tool install --python 3.14 "graphifyy[anthropic]"` |
+| `bedrock` | AWS Bedrock (menggunakan IAM, tanpa API key) | `uv tool install --python 3.14 "graphifyy[bedrock]"` |
+| `azure` | Azure OpenAI Service (`--backend azure`, menggunakan `AZURE_OPENAI_API_KEY` + `AZURE_OPENAI_ENDPOINT`) | `uv tool install --python 3.14 "graphifyy[openai]"` |
+| `sql` | Ekstraksi schema SQL | `uv tool install --python 3.14 "graphifyy[sql]"` |
+| `postgres` | Introspeksi PostgreSQL langsung (`--postgres DSN`) | `uv tool install --python 3.14 "graphifyy[postgres]"` |
+| `dm` | Ekstraksi AST BYOND DreamMaker `.dm`/`.dme` (mungkin perlu compiler C + `python3-dev` jika tidak ada wheel yang cocok dengan platform Anda) | `uv tool install --python 3.14 "graphifyy[dm]"` |
+| `terraform` | Ekstraksi AST Terraform / HCL `.tf`/`.tfvars`/`.hcl` | `uv tool install --python 3.14 "graphifyy[terraform]"` |
+| `pascal` | Ekstraksi AST Pascal / Delphi `.pas`/`.dpr`/`.dpk`/`.inc` (edge `calls`/`inherits` lebih akurat; mundur ke ekstraktor regex bila tidak ada) | `uv tool install --python 3.14 "graphifyy[pascal]"` |
+| `ocaml` | Ekstraksi AST OCaml `.ml`/`.mli` | `uv tool install --python 3.14 "graphifyy[ocaml]"` |
+| `commonlisp` | Ekstraksi AST Common Lisp `.lisp`/`.cl`/`.lsp`/`.asd` | `uv tool install --python 3.14 "graphifyy[commonlisp]"` |
+| `robot` | Ekstraksi Robot Framework `.robot`/`.resource` (suites, test cases, keywords, edge keyword-call dan resource/library import) | `uv tool install --python 3.14 "graphifyy[robot]"` |
+| `chinese` | Segmentasi query bahasa Mandarin (jieba) | `uv tool install --python 3.14 "graphifyy[chinese]"` |
+| `all` | Semua yang di atas | `uv tool install --python 3.14 "graphifyy[all]"` |
 
 </details>
 
@@ -370,7 +370,7 @@ gemini extensions install https://github.com/Graphify-Labs/Graphify-gemini-exten
 
 [![Install in Gemini CLI](https://img.shields.io/badge/Gemini%20CLI-Install%20extension-4285F4?logo=googlegemini&logoColor=white)](https://github.com/Graphify-Labs/Graphify-gemini-extension)
 
-Lebih suka tetap lokal? Instal server stdio dengan `uv tool install "graphifyy[mcp]"` dan jalankan `graphify-mcp` terhadap `graph.json` Anda sendiri — tanpa perlu akun.
+Lebih suka tetap lokal? Instal server stdio dengan `uv tool install --python 3.14 "graphifyy[mcp]"` dan jalankan `graphify-mcp` terhadap `graph.json` Anda sendiri — tanpa perlu akun.
 
 Setelah terhubung, agen Anda mendapatkan tool berikut:
 

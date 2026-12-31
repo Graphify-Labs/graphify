@@ -56,7 +56,7 @@ Skriv `/graphify` i din AI-kodeassistent, og den kortlægger hele dit projekt (k
 **Kom godt i gang** (30 sekunder). Kræver Python 3.11.5–3.14 og uv (eller pipx):
 
 ```bash
-uv tool install graphifyy      # install the CLI (or: pipx install graphifyy)
+uv tool install --python 3.14 graphifyy      # install the CLI (or: pipx install graphifyy)
 graphify install               # sets up Claude Code (the default)
 ```
 
@@ -222,7 +222,7 @@ Hurtigstarten med to kommandoer er øverst i denne README. Denne sektion dækker
 **Installationsmetoder** (vælg én):
 
 ```bash
-uv tool install graphifyy   # recommended, isolated env (if 'graphify' isn't found after, run: uv tool update-shell)
+uv tool install --python 3.14 graphifyy   # recommended, isolated env (if 'graphify' isn't found after, run: uv tool update-shell)
 pipx install graphifyy      # alternative
 pip install graphifyy       # may need PATH setup, see Troubleshooting below
 ```
@@ -280,7 +280,7 @@ Codex-brugere skal også have `multi_agent = true` under `[features]` i `~/.code
 
 `--platform agents` (alias `--platform skills`) retter sig mod de generiske placeringer for [Agent-Skills](https://github.com/anthropics/skills) på tværs af frameworks: specifikationens brugerglobale `~/.agents/skills/` (læses af `npx skills` og specifikationskonforme frameworks) for en global installation, og `./.agents/skills/` for en projektinstallation (`--project`). Det blotte `graphify install` forbliver enkeltplatform (Claude Code) med vilje: brug den navngivne `agents`-platform, når du ønsker, at skillet skal kunne opdages af ethvert framework, der læser `.agents/skills`.
 
-Pi har ingen `PreToolUse`-hook, så `graphify pi guard install` registrerer en indbygget Pi-udvidelse (via Pis egen `pi install <package directory>`), der kører den installerede `graphify hook-guard` før Pis `read`-, `grep`-, `find`- og søgeagtige `bash`-kald. Beslutninger om frisk/forældet graf og `GRAPHIFY_HOOK_STRICT=1`-afvisningen af indekseret læsning én gang pr. session kommer fra samme politik, så Pi matcher Claude Codes hook-adfærd; vejledning ankommer som en `<system-reminder source="graphify">`-styringsbesked. Den kræver Pi 0.58.4 eller nyere: tidligere versioner lader en styringsbesked springe resten af en parallel værktøjskaldsbatch over. Pakken leveres inde i Graphify-installationen, så installér Graphify vedvarende (`uv tool install graphifyy` eller `pipx install graphifyy`, ikke `uvx`), genstart Pi efter installation eller opgradering, og fjern den med `graphify pi guard uninstall`. Kun lokale filmål inspiceres; hooken kræver `graphify` på en absolut `PATH`-post uden for projektet, er afgrænset til et to-sekunders kald på 256 KiB-ind/64 KiB-ud og fejler åbent. Den samme pakke indlæses også i [Oh My Pi](https://github.com/can1357/oh-my-pi): `omp plugin install "$(graphify pi guard path)"`. Den registrerede sti indeholder Python-versionen og venv'et, så kør `graphify pi guard install` igen efter at have ændret en af dem, og fjern den gamle post med `pi remove <old path>`.
+Pi har ingen `PreToolUse`-hook, så `graphify pi guard install` registrerer en indbygget Pi-udvidelse (via Pis egen `pi install <package directory>`), der kører den installerede `graphify hook-guard` før Pis `read`-, `grep`-, `find`- og søgeagtige `bash`-kald. Beslutninger om frisk/forældet graf og `GRAPHIFY_HOOK_STRICT=1`-afvisningen af indekseret læsning én gang pr. session kommer fra samme politik, så Pi matcher Claude Codes hook-adfærd; vejledning ankommer som en `<system-reminder source="graphify">`-styringsbesked. Den kræver Pi 0.58.4 eller nyere: tidligere versioner lader en styringsbesked springe resten af en parallel værktøjskaldsbatch over. Pakken leveres inde i Graphify-installationen, så installér Graphify vedvarende (`uv tool install --python 3.14 graphifyy` eller `pipx install graphifyy`, ikke `uvx`), genstart Pi efter installation eller opgradering, og fjern den med `graphify pi guard uninstall`. Kun lokale filmål inspiceres; hooken kræver `graphify` på en absolut `PATH`-post uden for projektet, er afgrænset til et to-sekunders kald på 256 KiB-ind/64 KiB-ud og fejler åbent. Den samme pakke indlæses også i [Oh My Pi](https://github.com/can1357/oh-my-pi): `omp plugin install "$(graphify pi guard path)"`. Den registrerede sti indeholder Python-versionen og venv'et, så kør `graphify pi guard install` igen efter at have ændret en af dem, og fjern den gamle post med `pi remove <old path>`.
 
 > Codex bruger `$graphify` i stedet for `/graphify`.
 
@@ -291,31 +291,31 @@ Pi har ingen `PreToolUse`-hook, så `graphify pi guard install` registrerer en i
 
 | Ekstra | Hvad det tilføjer | Installér |
 |---|---|---|
-| `pdf` | PDF-ekstraktion | `uv tool install "graphifyy[pdf]"` |
-| `office` | Understøttelse af `.docx` og `.xlsx` | `uv tool install "graphifyy[office]"` |
-| `google` | Rendering af Google Sheets | `uv tool install "graphifyy[google]"` |
-| `video` | Transskribering af video/lyd (faster-whisper + yt-dlp) | `uv tool install "graphifyy[video]"` |
-| `mcp` | MCP stdio-server | `uv tool install "graphifyy[mcp]"` |
-| `neo4j` | Understøttelse af push til Neo4j | `uv tool install "graphifyy[neo4j]"` |
-| `falkordb` | Understøttelse af push til FalkorDB | `uv tool install "graphifyy[falkordb]"` |
-| `svg` | SVG-grafeksport | `uv tool install "graphifyy[svg]"` |
-| `leiden` | Leiden-fællesskabsdetektering (graspologic på Python < 3.13; indbygget backend på 3.13+) | `uv tool install "graphifyy[leiden]"` |
-| `ollama` | Lokal inferens med Ollama | `uv tool install "graphifyy[ollama]"` |
-| `openai` | OpenAI / OpenAI-kompatible API'er | `uv tool install "graphifyy[openai]"` |
-| `gemini` | Google Gemini API | `uv tool install "graphifyy[gemini]"` |
-| `anthropic` | Anthropic Claude API (`--backend claude`, bruger `ANTHROPIC_API_KEY`) | `uv tool install "graphifyy[anthropic]"` |
-| `bedrock` | AWS Bedrock (bruger IAM, ingen API-nøgle) | `uv tool install "graphifyy[bedrock]"` |
-| `azure` | Azure OpenAI Service (`--backend azure`, bruger `AZURE_OPENAI_API_KEY` + `AZURE_OPENAI_ENDPOINT`) | `uv tool install "graphifyy[openai]"` |
-| `sql` | Ekstraktion af SQL-skema | `uv tool install "graphifyy[sql]"` |
-| `postgres` | Live-introspektion af PostgreSQL (`--postgres DSN`) | `uv tool install "graphifyy[postgres]"` |
-| `dm` | BYOND DreamMaker `.dm`/`.dme` AST-ekstraktion (kan kræve en C-compiler + `python3-dev`, hvis intet wheel matcher din platform) | `uv tool install "graphifyy[dm]"` |
-| `terraform` | Terraform / HCL `.tf`/`.tfvars`/`.hcl` AST-ekstraktion | `uv tool install "graphifyy[terraform]"` |
-| `pascal` | Pascal / Delphi `.pas`/`.dpr`/`.dpk`/`.inc` AST-ekstraktion (mere præcise `calls`/`inherits`-kanter; falder tilbage til en regex-ekstraktor, når den mangler) | `uv tool install "graphifyy[pascal]"` |
-| `ocaml` | OCaml `.ml`/`.mli` AST-ekstraktion | `uv tool install "graphifyy[ocaml]"` |
-| `commonlisp` | Common Lisp `.lisp`/`.cl`/`.lsp`/`.asd` AST-ekstraktion | `uv tool install "graphifyy[commonlisp]"` |
-| `robot` | Robot Framework `.robot`/`.resource`-ekstraktion (suites, testcases, nøgleord, kanter for nøgleordskald og ressource-/biblioteksimport) | `uv tool install "graphifyy[robot]"` |
-| `chinese` | Kinesisk forespørgselssegmentering (jieba) | `uv tool install "graphifyy[chinese]"` |
-| `all` | Alt ovenstående | `uv tool install "graphifyy[all]"` |
+| `pdf` | PDF-ekstraktion | `uv tool install --python 3.14 "graphifyy[pdf]"` |
+| `office` | Understøttelse af `.docx` og `.xlsx` | `uv tool install --python 3.14 "graphifyy[office]"` |
+| `google` | Rendering af Google Sheets | `uv tool install --python 3.14 "graphifyy[google]"` |
+| `video` | Transskribering af video/lyd (faster-whisper + yt-dlp) | `uv tool install --python 3.14 "graphifyy[video]"` |
+| `mcp` | MCP stdio-server | `uv tool install --python 3.14 "graphifyy[mcp]"` |
+| `neo4j` | Understøttelse af push til Neo4j | `uv tool install --python 3.14 "graphifyy[neo4j]"` |
+| `falkordb` | Understøttelse af push til FalkorDB | `uv tool install --python 3.14 "graphifyy[falkordb]"` |
+| `svg` | SVG-grafeksport | `uv tool install --python 3.14 "graphifyy[svg]"` |
+| `leiden` | Leiden-fællesskabsdetektering (graspologic på Python < 3.13; indbygget backend på 3.13+) | `uv tool install --python 3.14 "graphifyy[leiden]"` |
+| `ollama` | Lokal inferens med Ollama | `uv tool install --python 3.14 "graphifyy[ollama]"` |
+| `openai` | OpenAI / OpenAI-kompatible API'er | `uv tool install --python 3.14 "graphifyy[openai]"` |
+| `gemini` | Google Gemini API | `uv tool install --python 3.14 "graphifyy[gemini]"` |
+| `anthropic` | Anthropic Claude API (`--backend claude`, bruger `ANTHROPIC_API_KEY`) | `uv tool install --python 3.14 "graphifyy[anthropic]"` |
+| `bedrock` | AWS Bedrock (bruger IAM, ingen API-nøgle) | `uv tool install --python 3.14 "graphifyy[bedrock]"` |
+| `azure` | Azure OpenAI Service (`--backend azure`, bruger `AZURE_OPENAI_API_KEY` + `AZURE_OPENAI_ENDPOINT`) | `uv tool install --python 3.14 "graphifyy[openai]"` |
+| `sql` | Ekstraktion af SQL-skema | `uv tool install --python 3.14 "graphifyy[sql]"` |
+| `postgres` | Live-introspektion af PostgreSQL (`--postgres DSN`) | `uv tool install --python 3.14 "graphifyy[postgres]"` |
+| `dm` | BYOND DreamMaker `.dm`/`.dme` AST-ekstraktion (kan kræve en C-compiler + `python3-dev`, hvis intet wheel matcher din platform) | `uv tool install --python 3.14 "graphifyy[dm]"` |
+| `terraform` | Terraform / HCL `.tf`/`.tfvars`/`.hcl` AST-ekstraktion | `uv tool install --python 3.14 "graphifyy[terraform]"` |
+| `pascal` | Pascal / Delphi `.pas`/`.dpr`/`.dpk`/`.inc` AST-ekstraktion (mere præcise `calls`/`inherits`-kanter; falder tilbage til en regex-ekstraktor, når den mangler) | `uv tool install --python 3.14 "graphifyy[pascal]"` |
+| `ocaml` | OCaml `.ml`/`.mli` AST-ekstraktion | `uv tool install --python 3.14 "graphifyy[ocaml]"` |
+| `commonlisp` | Common Lisp `.lisp`/`.cl`/`.lsp`/`.asd` AST-ekstraktion | `uv tool install --python 3.14 "graphifyy[commonlisp]"` |
+| `robot` | Robot Framework `.robot`/`.resource`-ekstraktion (suites, testcases, nøgleord, kanter for nøgleordskald og ressource-/biblioteksimport) | `uv tool install --python 3.14 "graphifyy[robot]"` |
+| `chinese` | Kinesisk forespørgselssegmentering (jieba) | `uv tool install --python 3.14 "graphifyy[chinese]"` |
+| `all` | Alt ovenstående | `uv tool install --python 3.14 "graphifyy[all]"` |
 
 </details>
 
@@ -370,7 +370,7 @@ gemini extensions install https://github.com/Graphify-Labs/Graphify-gemini-exten
 
 [![Install in Gemini CLI](https://img.shields.io/badge/Gemini%20CLI-Install%20extension-4285F4?logo=googlegemini&logoColor=white)](https://github.com/Graphify-Labs/Graphify-gemini-extension)
 
-Foretrækker du at blive lokal? Installér stdio-serveren med `uv tool install "graphifyy[mcp]"`, og kør `graphify-mcp` mod din egen `graph.json` — ingen konto nødvendig.
+Foretrækker du at blive lokal? Installér stdio-serveren med `uv tool install --python 3.14 "graphifyy[mcp]"`, og kør `graphify-mcp` mod din egen `graph.json` — ingen konto nødvendig.
 
 Når du er forbundet, får din agent disse værktøjer:
 
