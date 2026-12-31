@@ -16,6 +16,7 @@ from graphify.extractors.blade import extract_blade
 from graphify.extractors.blood_ts import extract_blood
 from graphify.extractors.cobol import extract_cobol
 from graphify.extractors.commonlisp import extract_commonlisp
+from graphify.extractors.csproj import extract_csproj
 from graphify.extractors.dart import extract_dart
 from graphify.extractors.dm import extract_dm, extract_dmf, extract_dmi, extract_dmm
 from graphify.extractors.elixir import extract_elixir
@@ -35,6 +36,7 @@ from graphify.extractors.r import extract_r
 from graphify.extractors.razor import extract_razor
 from graphify.extractors.rust import extract_rust
 from graphify.extractors.sln import extract_sln
+from graphify.extractors.slnx import extract_slnx
 from graphify.extractors.solidity import extract_solidity
 from graphify.extractors.sql import extract_sql
 from graphify.extractors.terraform import extract_terraform
@@ -51,6 +53,7 @@ LANGUAGE_EXTRACTORS: dict[str, Callable[[Path], dict]] = {
     "liquid": extract_liquid,
     "shopify_theme_json": extract_shopify_theme_json,
     "commonlisp": extract_commonlisp,
+    "csproj": extract_csproj,
     "dart": extract_dart,
     "delphi_form": extract_delphi_form,
     "dm": extract_dm,
@@ -73,6 +76,7 @@ LANGUAGE_EXTRACTORS: dict[str, Callable[[Path], dict]] = {
     "razor": extract_razor,
     "rust": extract_rust,
     "sln": extract_sln,
+    "slnx": extract_slnx,
     "solidity": extract_solidity,
     "sql": extract_sql,
     "terraform": extract_terraform,
