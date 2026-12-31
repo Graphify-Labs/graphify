@@ -237,3 +237,40 @@ def test_dispatch_command_provider_add_rejects_non_finite_or_negative_pricing(
     assert exc.value.code == 1
     assert "invalid price for --pricing-input" in capsys.readouterr().err
     assert not providers_file.exists()
+
+
+@pytest.mark.parametrize(
+    ("extra_args", "expected_err"),
+    [
+        (["--pricing-input"], "--pricing-input requires a price"),
+        (["--pricing-input="], "--pricing-input requires a price"),
+        (["--pricing-output"], "--pricing-output requires a price"),
+        (["--pricing-output="], "--pricing-output requires a price"),
+    ],
+)
+def test_dispatch_command_provider_add_rejects_missing_pricing_value(
+    tmp_path, monkeypatch, capsys, extra_args, expected_err
+):
+    import sys
+    from graphify import cli, llm
+
+    providers_file = tmp_path / "providers.json"
+    monkeypatch.setattr(llm, "_custom_providers_path", lambda global_=True: providers_file)
+    monkeypatch.delitem(llm.BACKENDS, "mycustom", raising=False)
+
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "graphify", "provider", "add", "mycustom",
+            "--base-url=http://localhost:8080/v1",
+            "--default-model=model-x",
+            "--env-key=MY_KEY",
+            *extra_args,
+        ],
+    )
+    with pytest.raises(SystemExit) as exc:
+        cli.dispatch_command("provider")
+    assert exc.value.code == 1
+    assert expected_err in capsys.readouterr().err
+    assert not providers_file.exists()
