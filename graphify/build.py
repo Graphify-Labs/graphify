@@ -327,9 +327,12 @@ def _fold_also_seen(winner: dict, loser: dict) -> None:
     """
     own = _evidence(winner)
     kept: list[dict] = []
+    seen: set[tuple] = set()
     for raw in (*edge_evidence(winner)[1:], loser, *edge_evidence(loser)[1:]):
         ev = _evidence(raw)
-        if ev and not ev.items() <= own.items() and ev not in kept:
+        key = tuple(ev.items())
+        if ev and key not in seen and not ev.items() <= own.items():
+            seen.add(key)
             kept.append(ev)
     if kept:
         winner["also_seen"] = sorted(kept, key=_evidence_sort_key)
