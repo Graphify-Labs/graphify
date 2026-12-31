@@ -20,6 +20,7 @@ import pytest
 
 import graphify
 import graphify.__main__ as mainmod
+from tests.test_wheel_packaging import _wheel_build_lock
 
 
 PKG_DIR = Path(graphify.__file__).parent
@@ -413,8 +414,6 @@ def _build_wheel_names(repo_root):
     declared dev dependency, so an environment that runs this test is expected to
     have it. A silent skip is how a packaging regression slips through CI.
     """
-    import contextlib
-    import hashlib
     import subprocess
     import sys
     import tempfile
@@ -430,24 +429,8 @@ def _build_wheel_names(repo_root):
 
     # Serialise with the other `python -m build --no-isolation` builder
     # (test_wheel_packaging): both write the checkout's shared `build/` dir, so
-    # two concurrent pytest runs on one checkout must not build at once (#4603).
-    # Keyed by repo path in the temp dir; fcntl is released by the OS on kill.
-    @contextlib.contextmanager
-    def _wheel_build_lock():
-        try:
-            import fcntl
-        except ImportError:
-            yield
-            return
-        key = hashlib.sha256(str(repo_root).encode()).hexdigest()[:16]
-        lock_path = Path(tempfile.gettempdir()) / f"graphify-wheel-build-{key}.lock"
-        with open(lock_path, "a+") as fh:
-            fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
-            try:
-                yield
-            finally:
-                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
-
+    # they must not build at once (#4603). One shared lock, so the two builders
+    # cannot drift apart on platform support again (#5877).
     with tempfile.TemporaryDirectory() as outdir, _wheel_build_lock():
         result = subprocess.run(
             [sys.executable, "-m", "build", "--wheel", "--no-isolation", "--outdir", outdir, str(repo_root)],
@@ -463,6 +446,42 @@ def _build_wheel_names(repo_root):
         assert wheels, "no wheel was produced"
         with zipfile.ZipFile(wheels[0]) as zf:
             return set(zf.namelist())
+
+
+def test_wheel_content_build_waits_for_the_shared_build_lock(tmp_path, monkeypatch):
+    """The wheel-content build waits while another builder holds the lock (#5877).
+
+    Its own fcntl-only lock was a no-op on Windows, so this build could run in
+    the shared ``build/`` dir alongside test_wheel_packaging's under xdist.
+    """
+    import subprocess
+    import tempfile
+    import threading
+    import zipfile
+
+    # An isolated lock file, so a real build in another worker never blocks this.
+    monkeypatch.setattr(tempfile, "gettempdir", lambda: str(tmp_path))
+    build_started = threading.Event()
+
+    def fake_build(cmd, **kwargs):
+        build_started.set()
+        outdir = Path(cmd[cmd.index("--outdir") + 1])
+        with zipfile.ZipFile(outdir / "graphifyy-0-py3-none-any.whl", "w") as zf:
+            zf.writestr("graphify/__init__.py", "")
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    monkeypatch.setattr(subprocess, "run", fake_build)
+    names: list[set[str]] = []
+    builder = threading.Thread(
+        target=lambda: names.append(_build_wheel_names(PKG_DIR.parent)), daemon=True
+    )
+    with _wheel_build_lock():
+        builder.start()
+        assert not build_started.wait(timeout=0.5), (
+            "wheel-content build ran while another builder held the lock"
+        )
+    builder.join(timeout=30)
+    assert names == [{"graphify/__init__.py"}]
 
 
 def test_built_wheel_ships_the_full_skill_payload():
