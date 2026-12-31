@@ -98,3 +98,20 @@ def test_zero_cap_reports_no_cycle():
     _two_file_cycle(G)
 
     assert find_import_cycles(G, top_n=0) == []
+
+
+def test_format_import_cycles_text_handles_malformed_and_empty_entries():
+    from graphify.analyze import format_import_cycles_text
+
+    assert (
+        format_import_cycles_text([None, {"cycle": None}, {"cycle": [], "length": 0}])
+        == "No circular import dependencies detected."
+    )
+    out = format_import_cycles_text(
+        [
+            {"cycle": None, "length": None},
+            {"cycle": ["a.py", "b.py"], "length": None},
+        ]
+    )
+    assert "Import cycles (1 found):" in out
+    assert "1. a.py -> b.py -> a.py (length 2)" in out
