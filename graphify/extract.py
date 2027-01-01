@@ -16948,6 +16948,13 @@ def extract(
             if df_path.is_absolute():
                 new_df, _, _ = _sf_entry(str(df), df_path)
                 item["definition_file"] = new_df
+        _meta = item.get("metadata")
+        if isinstance(_meta, dict):
+            for _site in _meta.get("definition_sites") or []:
+                if isinstance(_site, dict) and _site.get("source_file"):
+                    _sdf = Path(str(_site["source_file"]))
+                    if _sdf.is_absolute():
+                        _site["source_file"], _, _ = _sf_entry(str(_site["source_file"]), _sdf)
         # A parked member call records the call-SITE file (the .m), which differs
         # from the caller node's own source_file (often the .h) and so is not
         # relativized by the source_file arm above. Left absolute it leaks the
@@ -17074,6 +17081,13 @@ def extract(
         _df = _item.get("definition_file")
         if _df and "\\" in str(_df):
             _item["definition_file"] = PurePath(_df).as_posix()
+        _meta = _item.get("metadata")
+        if isinstance(_meta, dict):
+            for _site in _meta.get("definition_sites") or []:
+                if isinstance(_site, dict):
+                    _sdf = _site.get("source_file")
+                    if _sdf and "\\" in str(_sdf):
+                        _site["source_file"] = PurePath(_sdf).as_posix()
 
     # Move each Python/JS/TS/PHP/Ruby construction edge from the class onto its
     # explicit constructor (the Java rule, #1373). Runs on the fully resolved

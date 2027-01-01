@@ -5412,7 +5412,9 @@ def _merge_decl_def_classes(
     to the surviving id. We only drop the redundant duplicate node and prefer the
     header's label — but the dropped impl node's provenance is preserved on the
     survivor as ``definition_file`` / ``definition_location``, so the definition
-    site is still reachable from the merged node.
+    site is still reachable from the merged node. When several impl files fold
+    into one keeper (an ObjC class whose members span categories), every impl
+    site is recorded in ``metadata["definition_sites"]``.
 
     GOD-NODE GUARDS (false merges are the main risk):
 
@@ -5575,7 +5577,12 @@ def _merge_decl_def_classes(
                 base_headers = [h for h in headers if "+" not in _source_stem(h)]
                 if len(base_headers) > 1:
                     continue
-                keeper = base_headers[0] if base_headers else min(headers, key=_source_stem)
+                keeper = base_headers[0] if base_headers else min(
+                    headers,
+                    key=lambda h: (_source_stem(h),
+                                   str(h.get("source_file", "")),
+                                   str(h.get("source_location", ""))),
+                )
             # The keeper is the DECLARATION, so without this the graph reports the
             # header as the symbol's only location and the definition site — the file
             # and line a reader actually wants — is discarded with the dropped node.
@@ -5599,6 +5606,17 @@ def _merge_decl_def_classes(
                     keeper["definition_file"] = definition["source_file"]
                 if definition.get("source_location"):
                     keeper["definition_location"] = definition["source_location"]
+                # A class split across several category implementations keeps
+                # only one definition_file above; record every impl site so the
+                # other files and locations stay reachable (same record shape
+                # as cpp_declaration_sites).
+                sites = [
+                    {"source_file": str(n["source_file"]),
+                     "source_location": str(n.get("source_location", ""))}
+                    for n in impls if n.get("source_file")
+                ]
+                if sites:
+                    keeper.setdefault("metadata", {})["definition_sites"] = sites
 
             subset_files = {str(n.get("source_file", "")) for n in subset}
             keeper_id = str(keeper.get("id", ""))

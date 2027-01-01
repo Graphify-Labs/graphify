@@ -1786,6 +1786,19 @@ def _relativize_source_files(payload: dict, root: Path, *, scope: Path | None = 
                     item[key] = resolved.relative_to(root).as_posix()
                 except ValueError:
                     continue
+            for site in ((item.get("metadata") or {}).get("definition_sites") or []):
+                if not isinstance(site, dict) or not site.get("source_file"):
+                    continue
+                source_path = Path(site["source_file"])
+                if not source_path.is_absolute():
+                    continue
+                try:
+                    resolved = source_path.resolve()
+                    if scope is not None and not _is_relative_to(resolved, scope):
+                        continue
+                    site["source_file"] = resolved.relative_to(root).as_posix()
+                except ValueError:
+                    continue
 
 
 def _rebase_relative_source_files(payload: dict, source_root: Path, target_root: Path) -> None:
@@ -1795,8 +1808,9 @@ def _rebase_relative_source_files(payload: dict, source_root: Path, target_root:
     for bucket in ("nodes", "edges", "hyperedges"):
         for item in payload.get(bucket, []):
             declarations = (item.get("metadata") or {}).get("cpp_declaration_sites", [])
+            definitions = (item.get("metadata") or {}).get("definition_sites", [])
             proofs = [{"source_file": sf} for sf in item.get("_cpp_reconcile_files", [])]
-            for record in [item, *declarations, *proofs]:
+            for record in [item, *declarations, *definitions, *proofs]:
                 for key in _PORTABLE_PATH_KEYS:
                     source = record.get(key)
                     if not source or Path(source).is_absolute():
