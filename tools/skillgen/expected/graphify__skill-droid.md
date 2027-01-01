@@ -263,9 +263,10 @@ Path('graphify-out/.graphify_uncached.txt').write_text('\n'.join(uncached), enco
 # interrupted run, and Step B3 merges every .graphify_chunk_*.json it finds.
 for stale in Path('graphify-out').glob('.graphify_chunk_*.json'):
     stale.unlink()
-# Same for the partial list: an --update stops before Step 9 removes it, and a stale
-# one would keep a file this build serves from the cache unstamped (#4814).
+# Same for an --update's partial list and extraction snapshot: it stops before Step 9
+# removes them, and a stale one would leave a file this build read unstamped (#4814, #4811).
 Path('graphify-out/.graphify_partial.txt').unlink(missing_ok=True)
+Path('graphify-out/.graphify_extract_run.json').unlink(missing_ok=True)
 print(f'Cache: {len(all_files)-len(uncached)} files hit, {len(uncached)} files need extraction')
 "
 ```
@@ -672,9 +673,7 @@ INPUT_PATH = Path('graphify-out/.graphify_root').read_text(encoding=\"utf-8-sig\
 from graphify.cli import _stamped_manifest_files
 _corpus = detect.get('all_files') or detect['files']
 # A file a subagent only partly read DID produce output, so the stamp filter alone would
-# keep it - but its node set covers just the head of the file, and stamping it means
-# detect_incremental reads it as done and never re-queues it, leaving the truncated graph
-# live forever. Name those files so they stay unstamped and are retried next run (#2225).
+# mark it done with just its head in the graph; name it so it is retried next run (#2225).
 _pf = Path('graphify-out/.graphify_partial.txt')
 _partial = {l.strip() for l in _pf.read_text(encoding=\"utf-8\").splitlines() if l.strip()} if _pf.exists() else set()
 _manifest_files = _stamped_manifest_files(_corpus, extract, Path(INPUT_PATH), partial_source_files=_partial)
@@ -714,7 +713,7 @@ cost_path.write_text(json.dumps(cost, indent=2, ensure_ascii=False), encoding=\"
 print(f'This run: {input_tok:,} input tokens, {output_tok:,} output tokens')
 print(f'All time: {cost[\"total_input_tokens\"]:,} input, {cost[\"total_output_tokens\"]:,} output ({len(cost[\"runs\"])} runs)')
 "
-rm -f graphify-out/.graphify_detect.json graphify-out/.graphify_extract.json graphify-out/.graphify_ast.json graphify-out/.graphify_semantic.json graphify-out/.graphify_analysis.json graphify-out/.graphify_partial.txt
+rm -f graphify-out/.graphify_detect.json graphify-out/.graphify_extract.json graphify-out/.graphify_ast.json graphify-out/.graphify_semantic.json graphify-out/.graphify_analysis.json graphify-out/.graphify_extract_run.json graphify-out/.graphify_partial.txt
 find graphify-out -maxdepth 1 -name '.graphify_chunk_*.json' -delete 2>/dev/null
 rm -f graphify-out/.needs_update 2>/dev/null || true
 ```
