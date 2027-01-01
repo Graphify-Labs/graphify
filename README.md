@@ -419,6 +419,7 @@ graphify parses ~40 programming languages locally with tree-sitter AST, and maps
 /graphify . --cluster-only --exclude-hubs 99     # suppress utility super-hubs from most-connected-component rankings
 /graphify . --no-viz               # skip the HTML, just the report + JSON
 /graphify . --wiki                 # build a markdown wiki from the graph
+graphify export wiki --onboard     # write ONBOARDING.md beside graph.json without changing wiki/
 graphify export callflow-html      # Mermaid architecture/call-flow HTML (auto-regenerates on every git commit if hook is installed)
 
 /graphify query "what connects auth to the database?"
