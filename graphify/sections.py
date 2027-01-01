@@ -25,6 +25,7 @@ from graphify.extractors.markdown import (
     _html_comment_opens,
     _split_frontmatter,
 )
+from graphify.rcfile import get_language_overrides, load_graphifyrc
 from graphify.security import redact_secrets, sanitize_label
 
 DEFAULT_MAX_CHARS = 8000
@@ -113,10 +114,29 @@ def section_root(gp: Path) -> Path:
     return root
 
 
-def is_section_node(node: dict) -> bool:
+def _language_overrides(root: Path | None = None) -> dict[str, str]:
+    if root is not None:
+        try:
+            langs = load_graphifyrc(Path(root)).get("languages")
+            return dict(langs) if isinstance(langs, dict) else {}
+        except (ValueError, OSError):
+            return {}
+    return get_language_overrides()
+
+
+def is_section_node(
+    node: dict,
+    *,
+    root: Path | None = None,
+    overrides: dict[str, str] | None = None,
+) -> bool:
     kind = node.get("node_kind")
-    suffix = Path(str(node.get("source_file") or "")).suffix.lower()
-    return kind in ("heading", "page") and suffix in _MARKDOWN_SUFFIXES
+    if kind not in ("heading", "page"):
+        return False
+    raw_suffix = Path(str(node.get("source_file") or "")).suffix.lower()
+    mapping = overrides if overrides is not None else _language_overrides(root)
+    suffix = mapping.get(raw_suffix, raw_suffix)
+    return suffix in _MARKDOWN_SUFFIXES
 
 
 def read_section(node: dict, root: Path,
@@ -124,7 +144,7 @@ def read_section(node: dict, root: Path,
     """Read the section a heading (or page) node opens. ``(section, "")`` or ``(None, reason)``."""
     label = str(node.get("label") or "")
     source_file = str(node.get("source_file") or "")
-    if not is_section_node(node):
+    if not is_section_node(node, root=root):
         return None, (f"'{label}' is not a Markdown heading or page. "
                       "get_section reads Markdown sections only.")
     if node.get("repo"):
@@ -186,7 +206,9 @@ def format_section(section: Section, label: str) -> str:
 _SECTION_VIEW_GRAPH_KEYS = frozenset({"_logical_directed"})
 
 
-def resolve_section_query(G, query: str) -> "tuple[str | None, str]":
+def resolve_section_query(
+    G, query: str, *, root: Path | None = None
+) -> "tuple[str | None, str]":
     """Resolve a heading label, node id or ``path::Heading`` to one section node.
 
     An explicit node id takes precedence. For a name or path query, retry
@@ -194,10 +216,15 @@ def resolve_section_query(G, query: str) -> "tuple[str | None, str]":
     """
     from graphify.serve import _is_ambiguity_refusal, _resolve_single_node
 
+    overrides = _language_overrides(root)
     nid, err = _resolve_single_node(G, query)
-    if nid is not None and (query == nid or is_section_node(G.nodes[nid])):
+    if nid is not None and (
+        query == nid or is_section_node(G.nodes[nid], overrides=overrides)
+    ):
         return nid, ""
-    sections = G.subgraph([n for n, d in G.nodes(data=True) if is_section_node(d)])
+    sections = G.subgraph(
+        [n for n, d in G.nodes(data=True) if is_section_node(d, overrides=overrides)]
+    )
     # A subgraph view shares G.graph, so it would reuse the full graph's search
     # caches (ids of nodes not in the view) or store its own over the full
     # graph's. Keep public graph metadata and the logical direction flag, but

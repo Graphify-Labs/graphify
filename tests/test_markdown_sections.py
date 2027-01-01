@@ -268,3 +268,74 @@ def test_mcp_get_section_and_get_node_hint(tmp_path: Path) -> None:
     assert "Max 30s." in text
     assert "Refunds take 5 days." in scoped
     assert "get_section returns" in node
+
+
+def test_read_section_and_resolve_honor_graphifyrc_markdown_override(tmp_path: Path) -> None:
+    from graphify.rcfile import set_language_overrides
+    from graphify.sections import is_section_node
+
+    root = tmp_path / "proj"
+    root.mkdir()
+    (root / ".graphifyrc").write_text("language.txt=markdown\n", encoding="utf-8")
+    notes = root / "notes.txt"
+    notes.write_text(DOC, encoding="utf-8")
+    assert _rebuild_code(root, acquire_lock=False, no_cluster=True) is True
+
+    other = tmp_path / "other"
+    other.mkdir()
+    py_md = tmp_path / "py_md"
+    py_md.mkdir()
+    (py_md / ".graphifyrc").write_text("language.md=python\n", encoding="utf-8")
+
+    try:
+        set_language_overrides(None)
+        graph = json.loads((root / "graphify-out" / "graph.json").read_text(encoding="utf-8"))
+        retry_node = next(
+            n
+            for n in graph["nodes"]
+            if n.get("label") == "Retry policy" and n.get("source_file") == "notes.txt"
+        )
+        section, reason = read_section(retry_node, root)
+        assert section is not None, reason
+        assert "Retries 3 times with backoff." in section.text
+
+        G = nx.DiGraph()
+        G.add_node("retry_code", label="Retry policy", file_type="code",
+                   source_file="retry.py", source_location="L1")
+        G.add_node("retry_doc", **{k: v for k, v in retry_node.items() if k != "id"})
+        assert resolve_section_query(G, "Retry policy", root=root) == ("retry_doc", "")
+
+        set_language_overrides({".txt": ".md"})
+        assert is_section_node(retry_node, root=other) is False
+        assert is_section_node(
+            {"label": "Intro", "node_kind": "heading", "source_file": "design.md"},
+            root=py_md,
+        ) is False
+    finally:
+        set_language_overrides(None)
+
+
+def test_cli_and_mcp_section_honor_graphifyrc_markdown_override(tmp_path: Path) -> None:
+    from tests.test_serve_http import _call_tool, _client, _init_session
+    import graphify.serve as serve_mod
+
+    root = tmp_path / "proj"
+    root.mkdir()
+    (root / ".graphifyrc").write_text("language.txt=markdown\n", encoding="utf-8")
+    (root / "notes.txt").write_text(DOC, encoding="utf-8")
+    assert _rebuild_code(root, acquire_lock=False, no_cluster=True) is True
+
+    out = _run_cli(root, "Retry policy")
+    assert out.returncode == 0, out.stderr
+    assert "notes.txt:L8-L15" in out.stdout
+    assert "Max 30s." in out.stdout
+
+    app = serve_mod._build_http_app(str(root / "graphify-out" / "graph.json"),
+                                    json_response=True)
+    with _client(app) as client:
+        headers = _init_session(client)
+        text = _call_tool(client, headers, "get_section", {"label": "Limits"}, rid=2)
+        node = _call_tool(client, headers, "get_node", {"label": "Limits"}, rid=3)
+    assert text.startswith("Section: Limits  [notes.txt:L14-L15]"), text
+    assert "Max 30s." in text
+    assert "get_section returns" in node
