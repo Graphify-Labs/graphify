@@ -860,3 +860,4 @@ def test_blob_lines_decode_like_worktree_lines(tmp_path):
         subprocess.run(git + args, check=True)
     at_commit = bt._blob_lines_at(tmp_path, "a.py", "HEAD")
     assert at_commit == bt._worktree_lines(tmp_path, "a.py")
+    assert at_commit == ["# caf\u00e9 \u201d \ufffd"]
