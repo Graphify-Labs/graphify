@@ -63,6 +63,7 @@ LANGUAGE_ALIASES: dict[str, str] = {
     "swift": ".swift",
     "lua": ".lua",
     "zig": ".zig",
+    "mojo": ".mojo",
     "elixir": ".ex",
     "julia": ".jl",
     "dart": ".dart",

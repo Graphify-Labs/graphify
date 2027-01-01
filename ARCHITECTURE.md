@@ -619,6 +619,17 @@ its inferred edge while retaining the existing callee/receiver deduplication.
 This is static branch-wise syntax coverage, not proof that all branches execute together.
 AST cache schema 43 invalidates older template and conditional recovery records.
 
+Mojo (`.mojo`) extracts via `graphify/extractors/mojo.py`. With the
+`tree-sitter-mojo` grammar installed (the `mojo` extra; dmitry-salin's
+grammar, pulled from git at a pinned tag because it is not on PyPI yet),
+`struct`/`trait`/`enum` declarations, their methods, imports, bare and
+member calls (`call`/`member_call` nodes) are extracted like other
+languages, with `self.` calls bound to the enclosing type and a unique
+same-file method name bound as INFERRED. Without the grammar, the extractor
+falls back to the Python grammar (always present): `def`/`class` extraction
+still works, while `struct`/`trait` headers degrade to ERROR nodes whose
+members are still walked.
+
 ## Adding a new language extractor
 
 1. Add an `extract_<lang>(path: Path) -> dict` function following the existing pattern (tree-sitter parse → walk nodes → collect `nodes` and `edges` → call-graph second pass for INFERRED `calls` edges). New languages go in their own module under `graphify/extractors/` - see `graphify/extractors/MIGRATION.md`; `extract.py` re-exports them while the existing ones are ported out of it.

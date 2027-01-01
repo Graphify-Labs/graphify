@@ -10,6 +10,7 @@ written so an AI agent can execute it in a single session.
 |---|---|
 | blade | yes |
 | zig | yes |
+| mojo | yes (new language, not a migration) |
 | elixir | yes |
 | razor | yes |
 | dart | yes |
