@@ -476,6 +476,33 @@ def test_diagnose_multigraph_cli_max_examples_zero(monkeypatch, tmp_path: Path, 
     assert "\nexamples:" not in capsys.readouterr().out
 
 
+def test_diagnose_multigraph_cli_accepts_equals_form_flags(
+    monkeypatch, tmp_path: Path, capsys
+) -> None:
+    graph_path = tmp_path / "graph.json"
+    graph_path.write_text(json.dumps(_diagnostic_fixture()), encoding="utf-8")
+    missing_extract_path = tmp_path / "missing-extract.py"
+    monkeypatch.setattr(mainmod, "_check_skill_version", lambda _: None)
+    monkeypatch.setattr(
+        mainmod.sys,
+        "argv",
+        [
+            "graphify",
+            "diagnose",
+            "multigraph",
+            f"--graph={graph_path}",
+            "--max-examples=0",
+            f"--extract-path={missing_extract_path}",
+        ],
+    )
+
+    mainmod.main()
+
+    out = capsys.readouterr().out
+    assert "\nexamples:" not in out
+    assert "producer_suppression_error: file not found" in out
+
+
 def test_diagnose_multigraph_cli_json_output(monkeypatch, tmp_path: Path, capsys) -> None:
     graph_path = tmp_path / "graph.json"
     graph_path.write_text(json.dumps(_diagnostic_fixture()), encoding="utf-8")
@@ -499,9 +526,17 @@ def test_diagnose_multigraph_cli_json_output(monkeypatch, tmp_path: Path, capsys
         ([], "Usage: graphify diagnose multigraph"),
         (["wrong"], "Usage: graphify diagnose multigraph"),
         (["multigraph", "--graph"], "error: --graph requires a path"),
+        (["multigraph", "--graph="], "error: --graph requires a path"),
+        (["multigraph", "--graph", ""], "error: --graph requires a path"),
         (["multigraph", "--max-examples"], "error: --max-examples requires an integer"),
+        (["multigraph", "--max-examples="], "error: --max-examples requires an integer"),
         (["multigraph", "--max-examples", "many"], "error: --max-examples requires an integer"),
+        (["multigraph", "--max-examples=many"], "error: --max-examples requires an integer"),
         (["multigraph", "--max-examples", "-1"], "error: --max-examples must be >= 0"),
+        (["multigraph", "--max-examples=-1"], "error: --max-examples must be >= 0"),
+        (["multigraph", "--extract-path"], "error: --extract-path requires a path"),
+        (["multigraph", "--extract-path="], "error: --extract-path requires a path"),
+        (["multigraph", "--extract-path", ""], "error: --extract-path requires a path"),
         (["multigraph", "--unknown"], "error: unknown diagnose option --unknown"),
     ],
 )
