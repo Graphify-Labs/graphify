@@ -63,6 +63,13 @@ uv tool install graphifyy      # install the CLI (or: pipx install graphifyy)
 graphify install               # sets up Claude Code (the default)
 ```
 
+In containers or other environments without a system Python, `uv` may choose a
+Python version newer than Graphify supports. Pin a supported version, for example:
+
+```bash
+uv tool install graphifyy --python 3.14
+```
+
 Using a different assistant? Name it explicitly:
 
 ```bash
