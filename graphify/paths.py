@@ -560,17 +560,20 @@ def out_path(*parts: str) -> Path:
 def graph_root_for(gp: Path) -> Path:
     """Resolve the selected graph's project without interpreting paths via CWD."""
     try:
-        text = (gp.parent / ".graphify_root").read_text(encoding="utf-8-sig").strip()
-        if text:
-            root = Path(text)
-            if root.is_absolute():
-                try:
-                    resolved = root.resolve()
-                except RuntimeError:
-                    pass  # Path resolution can report a symlink loop this way.
-                else:
-                    if resolved.is_dir():
-                        return resolved
+        text = (gp.parent / ".graphify_root").read_text(encoding="utf-8-sig")
+        # The value as written comes first: a folder name can end with a space, and
+        # trimming it made ``proj `` its sibling ``proj``, or no folder at all (#4346).
+        # The trimmed value still covers a marker with stray whitespace around it.
+        for value in dict.fromkeys((text.removesuffix("\n"), text.strip())):
+            root = Path(value)
+            if not root.is_absolute():
+                continue
+            try:
+                resolved = root.resolve()
+            except RuntimeError:
+                continue  # Path resolution can report a symlink loop this way.
+            if resolved.is_dir():
+                return resolved
     except (OSError, UnicodeError, ValueError):
         pass
 
