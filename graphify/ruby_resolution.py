@@ -314,7 +314,17 @@ def resolve_ruby_member_calls(
             fq_label_map.setdefault(tuple(segs), []).append(nid)
             last_segment_map.setdefault(segs[-1], []).append(nid)
 
-    existing_pairs = {(e.get("source"), e.get("target")) for e in all_edges}
+    # The builder folds distinct call sites into also_seen. Keep mixin
+    # relationships deduplicated by endpoints as before.
+    def _edge_key(source: object, target: object, relation: object, record: dict) -> tuple:
+        if relation == "calls":
+            return source, target, record.get("source_file") or "", record.get("source_location")
+        return source, target
+
+    existing = {
+        _edge_key(e.get("source"), e.get("target"), e.get("relation"), e)
+        for e in all_edges
+    }
 
     def _unique_class(name: str) -> str | None:
         nids = class_def_nids.get(_key(name), [])
@@ -346,9 +356,10 @@ def resolve_ruby_member_calls(
               relation: str = "calls", context: str = "call") -> None:
         if not caller or not target or caller == target:
             return
-        if (caller, target) in existing_pairs:
+        key = _edge_key(caller, target, relation, rc)
+        if key in existing:
             return
-        existing_pairs.add((caller, target))
+        existing.add(key)
         all_edges.append({
             "source": caller,
             "target": target,
