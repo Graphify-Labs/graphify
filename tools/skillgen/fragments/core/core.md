@@ -216,6 +216,9 @@ Path('graphify-out/.graphify_uncached.txt').write_text('\n'.join(uncached), enco
 # interrupted run, and Step B3 merges every .graphify_chunk_*.json it finds.
 for stale in Path('graphify-out').glob('.graphify_chunk_*.json'):
     stale.unlink()
+# Same for the partial list: an --update stops before Step 9 removes it, and a stale
+# one would keep a file this build serves from the cache unstamped (#4814).
+Path('graphify-out/.graphify_partial.txt').unlink(missing_ok=True)
 print(f'Cache: {len(all_files)-len(uncached)} files hit, {len(uncached)} files need extraction')
 "
 ```
