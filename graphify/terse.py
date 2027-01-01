@@ -433,6 +433,70 @@ def _run_rg(
     return hits
 
 
+# What may stand before a name on the line that defines it: any annotations, a
+# definition keyword or modifier, then only more modifiers, types and qualifiers.
+# ``(``, ``{``, ``=`` and ``;`` start a parameter list, a body or a value, so a name
+# after one of them is used, not defined; so is one after ``static::``, ``fn.`` or
+# ``fn ->``, where the keyword opens no definition. The groups allowed are part of a
+# signature: a Go receiver or C# tuple type after a keyword, annotation arguments,
+# type arguments. Quantifiers are possessive: no backtracking, whatever the line holds.
+_ANNOTATION_ARGS = r"\s*+\((?:[^()]|\((?:[^()]|\([^()]*+\))*+\))*+\)"
+_DEF_OPENING = (
+    r"\s*+(?:@[\w.:]++(?:" + _ANNOTATION_ARGS + r")?\s*+)*+"
+    r"(?=(?:def(?:p|macrop?|guardp?|delegate)?|func|function|fn|public|private"
+    r"|static)\b(?!\s*+->|\.|::))"
+)
+_DEF_PREFIX = re.compile(
+    _DEF_OPENING
+    + r"(?:\b(?:func|public|private|protected|internal|static|async|override|virtual)"
+    r"\s*+\([^()]*+\)"
+    r"|@[\w.:]++" + _ANNOTATION_ARGS
+    + r"|<(?:->|[^<>;{}])*+>"
+    r"|[^(){}=;])*+"
+)
+
+# Where a body or a value starts without any of those characters: an Elixir
+# one-liner (``def f, do: ...``), a Kotlin delegate (``val x by ...``) and the
+# parent constructor in a class or object header (``object A : Base(...)``).
+_BODY_START = re.compile(r"\bdo:|\bby\s|\b(?:class|object)\b[^:]{0,200}+:(?!:)")
+
+
+# Where a trailing comment starts. ``//`` divides in Python and steps a range in
+# Elixir; ``#[`` opens a PHP attribute and ``#{`` an interpolation.
+_SLASH_COMMENT = re.compile(r"(?<!\S)//")
+_HASH_COMMENT = re.compile(r"(?<!\S)#(?![\[{])")
+_COMMENT = {
+    **{g[1:]: _HASH_COMMENT for g in (*_PY_GLOBS, *_EX_GLOBS, "*.rb")},
+    ".php": re.compile(r"(?<!\S)(?://|#(?![\[{]))"),
+}
+
+
+def _is_definition_line(text: str, symbol: str, ext: str = "") -> bool:
+    """Whether every ``symbol(`` in ``text`` is the name being defined.
+
+    A line can open with a definition keyword and still call ``symbol``: a
+    one-line body (``function f() { return symbol(1); }``), an initialiser
+    (``private int x = symbol(1);``), a Kotlin delegate (``private val x by
+    symbol(1)``). Those are call sites and must reach the graph-miss report.
+
+    On a line that opens with a definition keyword, a trailing comment (in the
+    syntax of ``ext``) is ignored: it calls nothing. Its marker counts only after the
+    last quote of the line, so one inside a string never hides a call.
+    """
+    comment = None
+    if re.match(_DEF_OPENING, text):
+        last_quote = max(text.rfind(q) for q in "\"'`")
+        comment = _COMMENT.get(ext, _SLASH_COMMENT).search(text, last_quote + 1)
+    found = comment is not None
+    end = comment.start() if comment else len(text)
+    for m in re.compile(r"\b" + re.escape(symbol) + r"\s*\(").finditer(text, 0, end):
+        found = True
+        if (_DEF_PREFIX.fullmatch(text, 0, m.start()) is None
+                or _BODY_START.search(text, 0, m.start())):
+            return False
+    return found
+
+
 # ---------------------------------------------------------------------------
 # Commands
 # ---------------------------------------------------------------------------
@@ -563,9 +627,8 @@ def cmd_callers(graph: TerseGraph, name: str, depth: int, out, err) -> int:
     for f, ln, text in hits:
         if (f, ln) in graph_sites or (f, ln) in def_sites:
             continue
-        # Skip the definition keyword line even if the node had no recorded line.
-        if re.match(r"\s*(def|func|function|fn|public|private|static).*\b"
-                    + re.escape(sym_simple) + r"\s*\(", text):
+        # Skip the definition line even if the node had no recorded line.
+        if _is_definition_line(text, sym_simple, ext):
             continue
         misses.append((f, ln, text))
     if not misses:
