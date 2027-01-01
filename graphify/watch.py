@@ -5,6 +5,7 @@ import errno
 import inspect
 import json
 import logging
+import mmap
 import os
 import posixpath
 import multiprocessing
@@ -3476,6 +3477,38 @@ def _write_build_state(out: Path, state: dict, *, full_clean: bool) -> None:
         pass
 
 
+def _graph_epoch(out: Path, current: str) -> str:
+    """The extractor that wrote the oldest nodes in the stored graph.
+
+    The answer is ``current`` only if something shows it. A build stamp does, as
+    long as graph.json is still the file it was written for. If another command
+    wrote graph.json since, or there is no stamp (``graphify extract`` writes
+    none), graph.json has to name this version too. It is searched for, because
+    parsing a large graph is slow.
+    """
+    from graphify.cache import _EXTRACTOR_VERSION
+    from graphify.paths import os_long_path
+    try:
+        stamp = json.loads((out / _BUILD_STATE_NAME).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        stamp = None
+    if not isinstance(stamp, dict) or not isinstance(stamp.get("epoch"), str):
+        stamp = {}
+    try:
+        with open(os_long_path(out / "graph.json"), "rb") as f:
+            st = os.fstat(f.fileno())
+            if (stamp.get("graph_size"), stamp.get("graph_mtime_ns")) == (st.st_size, st.st_mtime_ns):
+                return stamp["epoch"]
+            with mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as text:
+                found = re.search(rb'"graphify_version"\s*:\s*"([^"]+)"', text)
+                version = found.group(1).decode("utf-8", "replace") if found else None
+    except (OSError, ValueError):  # missing, or empty
+        return "unknown"
+    if version is None:
+        return "unknown"
+    return stamp.get("epoch", current) if version == _EXTRACTOR_VERSION else f"v{version}"
+
+
 def _build_state_matches(out: Path, state: dict) -> bool:
     """True when ``out`` still holds exactly what the last stamped rebuild wrote.
 
@@ -3650,7 +3683,8 @@ def _rebuild_code(
     ``changed_paths`` is None and ``force`` is False, so an explicit list always
     wins and ``--force`` always means a full rebuild. A manifest that is
     missing, unreadable or empty leaves the full path in place: "no rows" means
-    "unknown", never "nothing changed".
+    "unknown", never "nothing changed". So does a graph that this graphify version
+    is not known to have written, because its unchanged files may be out of date.
 
     ``acquire_lock`` (default True) takes a non-blocking per-repo flock around
     the rebuild so concurrent post-commit hooks across multiple repos do not
@@ -3920,6 +3954,19 @@ def _rebuild_code_inner(
             scan_digest=_scan_digest(detected),
             code_only=_code_only,
         )
+
+        # An incremental rebuild keeps the nodes of every file it does not
+        # extract, so it is only right on a graph this extractor wrote.
+        graph_epoch = _build_state_now["epoch"]
+        if incremental or changed_paths is not None:
+            graph_epoch = _graph_epoch(out, graph_epoch)
+        if incremental and changed_paths is None and graph_epoch != _build_state_now["epoch"]:
+            if (out / "graph.json").is_file():
+                print(
+                    "[graphify watch] The graph is from another graphify version; "
+                    "re-extracting every file once."
+                )
+            incremental = False
 
         report_path = out / "GRAPH_REPORT.md"
         report_missing = not no_cluster and not report_path.exists()
@@ -4507,8 +4554,12 @@ def _rebuild_code_inner(
             that fails before this point leaves the previous stamp in place, and
             the gate compares against the outputs too, so it cannot vouch for a
             graph that was half written.
+
+            An incremental rebuild keeps older nodes, so it keeps their epoch too.
             """
-            _write_build_state(out, _build_state_now, full_clean=changed_paths is None)
+            full = changed_paths is None
+            epoch = _build_state_now["epoch"] if full else graph_epoch
+            _write_build_state(out, {**_build_state_now, "epoch": epoch}, full_clean=full)
 
         # Preserve semantic nodes/edges from a previous full run.
         # AST-only rebuild replaces nodes for changed files; everything else is kept.

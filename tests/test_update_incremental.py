@@ -431,3 +431,90 @@ def test_cli_update_force_keeps_the_full_path(tmp_path: Path) -> None:
     forced = _cli(["update", ".", "--force"], root)
     assert forced.returncode == 0, forced.stderr
     assert "Incremental:" not in forced.stdout
+
+
+def _drop_calls(root: Path) -> None:
+    """Leave the graph as an extractor that did not find ``calls`` edges would."""
+    path = root / "graphify-out" / "graph.json"
+    data = json.loads(path.read_text())
+    data["links"] = [e for e in data["links"] if e["relation"] != "calls"]
+    path.write_text(json.dumps(data))
+
+
+def _has_calls(root: Path) -> bool:
+    data = json.loads((root / "graphify-out" / "graph.json").read_text())
+    return any(e["relation"] == "calls" for e in data["links"])
+
+
+def _edit_graph_section(root: Path, **values: object) -> None:
+    path = root / "graphify-out" / "graph.json"
+    data = json.loads(path.read_text())
+    data["graph"] = {**values, **{k: v for k, v in data["graph"].items() if k not in values}}
+    path.write_text(json.dumps({**data, "graph": {k: v for k, v in data["graph"].items() if v is not None}}))
+
+
+@pytest.mark.parametrize("case", ["upgraded", "upgraded-no-stamp", "rewritten-by-older", "unknown"])
+def test_graph_from_another_version_is_rebuilt_once(
+    built: Path, monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    """No file changed, but the unchanged files may come from another extractor."""
+    _drop_calls(built)
+    stamp = built / "graphify-out" / ".graphify_build_state.json"
+    if case.startswith("upgraded"):
+        monkeypatch.setattr("graphify.cache._EXTRACTOR_VERSION", "999.0.0")
+    if case == "upgraded-no-stamp":  # `graphify extract` writes none
+        stamp.unlink()
+        # Hyperedges come before the version, and text in them is not the version.
+        text = '"graphify_version":"999.0.0"' + "x" * 100_000
+        _edit_graph_section(built, hyperedges=[{"label": text}])
+    elif case == "rewritten-by-older":  # the stamp still names this version
+        _edit_graph_section(built, graphify_version="0.0.1")
+    elif case == "unknown":
+        stamp.unlink()
+        _edit_graph_section(built, graphify_version=None)
+
+    calls = _spy_extract(monkeypatch)
+    assert _rebuild_code(built, incremental=True, acquire_lock=False) is True
+    assert _has_calls(built)
+    assert len(calls) == 1
+
+    assert _rebuild_code(built, incremental=True, acquire_lock=False) is True
+    assert len(calls) == 1, "the graph is current now, so nothing is left to extract"
+
+
+def test_upgrade_that_changes_nothing_is_not_repeated(
+    built: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """graph.json is not written again then, so it keeps naming the old version."""
+    monkeypatch.setattr("graphify.cache._EXTRACTOR_VERSION", "999.0.0")
+    calls = _spy_extract(monkeypatch)
+    for _ in range(3):
+        assert _rebuild_code(built, incremental=True, acquire_lock=False) is True
+    assert len(calls) == 1
+
+
+def test_full_rebuild_does_not_look_for_the_version(
+    built: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """It extracts every file anyway, and searching a large graph takes time."""
+    looked: list[Path] = []
+    monkeypatch.setattr("graphify.watch._graph_epoch", lambda out, current: looked.append(out) or current)
+    assert _rebuild_code(built, acquire_lock=False) is True
+    assert not looked
+    assert _rebuild_code(built, incremental=True, acquire_lock=False) is True
+    assert len(looked) == 1
+
+
+def test_hook_rebuild_does_not_vouch_for_files_it_kept(
+    built: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The hook re-extracts the files it names. The rest are still the old ones."""
+    _drop_calls(built)
+    monkeypatch.setattr("graphify.cache._AST_CACHE_SCHEMA", 10_000)
+    changed = built / "src" / "b.py"
+    changed.write_text("def fb():\n    return 2\n")
+    assert _rebuild_code(built, changed_paths=[changed], acquire_lock=False) is True
+    assert not _has_calls(built)
+
+    assert _rebuild_code(built, incremental=True, acquire_lock=False) is True
+    assert _has_calls(built)
