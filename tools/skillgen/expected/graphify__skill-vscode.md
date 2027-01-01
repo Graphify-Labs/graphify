@@ -671,11 +671,12 @@ INPUT_PATH = Path('graphify-out/.graphify_root').read_text(encoding=\"utf-8-sig\
 # types are gated on output.
 from graphify.cli import _stamped_manifest_files
 _corpus = detect.get('all_files') or detect['files']
-# A file a subagent only partly read DID produce output, so the stamp filter alone would
-# mark it done with just its head in the graph; name it so it is retried next run (#2225).
+# A partly read file DID produce output, but only for its head; name it so it is retried (#2225).
 _pf = Path('graphify-out/.graphify_partial.txt')
 _partial = {l.strip() for l in _pf.read_text(encoding=\"utf-8\").splitlines() if l.strip()} if _pf.exists() else set()
-_manifest_files = _stamped_manifest_files(_corpus, extract, Path(INPUT_PATH), partial_source_files=_partial)
+# After an --update, stamp from its pre-merge snapshot: extract now holds old nodes too (#4811).
+_snap = json.loads(_snapf.read_text(encoding=\"utf-8\")) if (_snapf := Path('graphify-out/.graphify_extract_run.json')).exists() else {'extraction': extract, 'partial': _partial}
+_manifest_files = _stamped_manifest_files(_corpus, _snap['extraction'], Path(INPUT_PATH), partial_source_files=set(_snap['partial']))
 # Files dispatched this run (the changed subset) but NOT stamped above still carry
 # a stale semantic_hash from a prior run; clear it so detect_incremental re-queues
 # them instead of reading them as unchanged (#1948).
