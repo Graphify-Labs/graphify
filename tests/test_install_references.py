@@ -295,8 +295,12 @@ def test_claude_install_ships_lean_core_and_references(tmp_path):
     assert "references/extraction-spec.md" in body
     # The full embedded subagent prompt was moved out into the references.
     assert '"file_type":"code|document|paper|image|rationale|concept"' not in body
-    # The lean core is materially smaller than the old ~1156-line monolith.
-    assert len(body.splitlines()) < 900
+    # The lean core is materially smaller than the old ~1156-line monolith. The
+    # ceiling has a little headroom for the #4762 per-block `.graphify_root` reads
+    # (one line per Python block), the A1 Graphify Cloud section and the #4309
+    # heredocs that carry the spec path and labels, while staying well under the
+    # monolith.
+    assert len(body.splitlines()) < 850
     # The version stamp covers SKILL.md + references/ together.
     assert (skill_dir / ".graphify_version").read_text() == mainmod.__version__
     # The eight on-demand fragments all landed.
@@ -333,13 +337,13 @@ def test_gemini_install_references_all_resolve(tmp_path):
 
 
 def test_claude_twins_ride_the_claude_bundle(tmp_path):
-    """antigravity and kimi reuse claude's split bundle, so they go progressive too.
+    """antigravity, kimi, and minimax reuse claude's split bundle, so they go progressive too.
 
     gemini has no _PLATFORM_CONFIG entry but installs claude's skill.md body
     verbatim; that body is the lean progressive core, so gemini must ride the
     claude references bundle as well or it ships a SKILL.md with dead pointers.
     """
-    for platform in ("antigravity", "kimi", "gemini"):
+    for platform in ("antigravity", "kimi", "minimax", "gemini"):
         refs_src = mainmod._packaged_skill_refs_dir(platform)
         assert refs_src is not None
         assert refs_src == PKG_DIR / "skills" / "claude" / "references"

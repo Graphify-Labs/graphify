@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 from pathlib import Path
+from typing import Any
 from graphify.ids import DeclIdRegistry
 from graphify.extractors.base import (
     _LANGUAGE_BUILTIN_GLOBALS,
@@ -198,6 +199,108 @@ def _go_single_type_name(node, source: bytes) -> str | None:
     return name if name and name not in _GO_PREDECLARED_TYPES else None
 
 
+def _go_literal_element_value(element):
+    """Read just the value of a positional or keyed Go composite literal element."""
+    if element.type == "keyed_element":
+        element = element.child_by_field_name("value")
+    if element is None or element.type != "literal_element" or element.has_error:
+        return None
+    # Only parentheses are transparent. The normal walk reaches nested literals
+    # (including elided types) and handles actual calls such as `s.Build()`.
+    while element is not None and element.type in ("literal_element", "parenthesized_expression"):
+        element = next((child for child in element.named_children if not child.is_extra), None)
+    return element
+
+
+def _go_single_factory_return_type(
+    result_node, source: bytes, go_imported_pkgs: dict[str, str],
+) -> str | None:
+    """Return the single non-error return type of a Go function, or None."""
+    if result_node is None:
+        return None
+    type_node = None
+    if result_node.type != "parameter_list":
+        type_node = result_node
+    else:
+        params = [c for c in result_node.children if c.type == "parameter_declaration"]
+        if len(params) == 1:
+            type_node = params[0].child_by_field_name("type") or next(
+                (c for c in params[0].children if c.is_named), None,
+            )
+        elif len(params) == 2:
+            second_type = params[1].child_by_field_name("type") or next(
+                (c for c in params[1].children if c.is_named), None,
+            )
+            if second_type is not None and _read_text(second_type, source) == "error":
+                type_node = params[0].child_by_field_name("type") or next(
+                    (c for c in params[0].children if c.is_named), None,
+                )
+    if type_node is None:
+        return None
+    ret = _go_single_type_name(type_node, source)
+    if not ret:
+        return None
+    if "." in ret:
+        alias, _, bare = ret.partition(".")
+        imp = go_imported_pkgs.get(alias)
+        return f"{imp}.{bare}" if imp else None
+    return ret
+
+
+def _go_call_factory_target(call_node, source: bytes) -> tuple[str | None, str] | None:
+    """Extract ``(pkg_alias_or_None, func_name)`` from a Go call expression."""
+    fn = call_node.child_by_field_name("function")
+    if fn is None:
+        return None
+    if fn.type == "identifier":
+        name = _read_text(fn, source)
+        return (None, name) if name else None
+    if fn.type == "selector_expression":
+        operand = fn.child_by_field_name("operand")
+        field = fn.child_by_field_name("field")
+        if operand is not None and operand.type == "identifier" and field is not None:
+            pkg = _read_text(operand, source)
+            name = _read_text(field, source)
+            if pkg and name:
+                return (pkg, name)
+    return None
+
+
+def _go_inferred_factory_bindings(
+    node, source: bytes,
+) -> dict[str, tuple[str | None, str] | None]:
+    """Bind ``x := pkg.NewFoo()`` / ``x, err := NewFoo()`` to ``(pkg_alias, func_name)``."""
+    t = node.type
+    if t == "short_var_declaration":
+        left, right = node.child_by_field_name("left"), node.child_by_field_name("right")
+        if left is None or right is None:
+            return {}
+        names = [c for c in left.children if c.type == "identifier"]
+        values = [c for c in right.children if c.is_named]
+    elif t == "var_spec":
+        if node.child_by_field_name("type") is not None:
+            return {}
+        names = [c for c in node.children if c.type in ("field_identifier", "identifier")]
+        value = node.child_by_field_name("value")
+        values = [c for c in value.children if c.is_named] if value is not None else []
+    elif t in ("range_clause", "receive_statement") and any(c.type == ":=" for c in node.children):
+        left = node.child_by_field_name("left")
+        return {
+            _read_text(c, source): None
+            for c in (left.named_children if left is not None else ())
+            if c.type == "identifier"
+        }
+    else:
+        return {}
+    if len(values) == 1 and values[0].type == "call_expression" and len(names) in (1, 2):
+        target = _go_call_factory_target(values[0], source)
+        out: dict[str, tuple[str | None, str] | None] = {_read_text(names[0], source): target}
+        if len(names) == 2:
+            out[_read_text(names[1], source)] = None
+        return out
+    return {_read_text(n, source): None for n in names}
+
+
 def _go_inferred_composite_bindings(names, values, source: bytes):
     """Pair same-position declared names with composite-literal values.
 
@@ -261,7 +364,7 @@ def _go_receiver_type_table(
                 for name_node in names:
                     name = _read_text(name_node, source)
                     table.setdefault(name, inferred.get(name))
-        elif t == "range_clause" and any(c.type == ":=" for c in n.children):
+        elif t in ("range_clause", "receive_statement") and any(c.type == ":=" for c in n.children):
             left = n.child_by_field_name("left")
             for name_node in left.named_children if left is not None else ():
                 if name_node.type == "identifier":
@@ -270,24 +373,102 @@ def _go_receiver_type_table(
     return table
 
 
-def _go_struct_field_types(root, source: bytes) -> dict[str, dict[str, str]]:
-    """``struct name -> {field name -> TypeName}`` for every struct this file declares.
+def _go_receiver_type_tables(
+    root, source: bytes,
+) -> tuple[dict[str, str | None], dict[str, str | None]]:
+    """Both file-level receiver tables from one walk: ``(all, package_only)``.
 
-    Only a named field whose type `_go_single_type_name` accepts is kept, the same rule
+    `extract_go` needs the whole-file table and the package-scope-only table at the
+    same time, and each used to walk the tree itself. The two rules differ only by
+    the node types `package_only` skips, so one pass can fill both: a skipped node
+    contributes to ``all`` and not to ``package_only``. Every ``setdefault`` sees
+    nodes in the same pre-order as before, so both dicts are identical.
+    """
+    all_table: dict[str, str | None] = {}
+    package_table: dict[str, str | None] = {}
+    stack: list[tuple[Any, bool]] = [(root, True)]
+    while stack:
+        n, package_visible = stack.pop()
+        t = n.type
+        if t == "block" or (t == "func_literal" and n != root):
+            continue
+        if package_visible and t in (
+            "function_declaration", "method_declaration", "func_literal", "type_declaration",
+        ):
+            # The original package-only walk skipped these subtrees entirely, so the
+            # flag turns "do not descend" into a per-branch state both tables share.
+            package_visible = False
+        package_ok = package_visible
+        if t in (
+            "field_declaration", "parameter_declaration",
+            "variadic_parameter_declaration", "var_spec",
+        ):
+            names = [c for c in n.children if c.type in ("field_identifier", "identifier")]
+            type_name = (None if t == "variadic_parameter_declaration"
+                         else _go_single_type_name(n.child_by_field_name("type"), source))
+            inferred = {}
+            if t == "var_spec" and not type_name:
+                value = n.child_by_field_name("value")
+                if value is not None:
+                    inferred = dict(_go_inferred_composite_bindings(
+                        names, [c for c in value.children if c.is_named], source,
+                    ))
+            for name_node in names:
+                name = _read_text(name_node, source)
+                bound = type_name or inferred.get(name)
+                all_table.setdefault(name, bound)
+                if package_ok:
+                    package_table.setdefault(name, bound)
+        elif t == "short_var_declaration":
+            left, right = n.child_by_field_name("left"), n.child_by_field_name("right")
+            if left is not None and right is not None:
+                names = [c for c in left.children if c.type == "identifier"]
+                values = [c for c in right.children if c.is_named]
+                inferred = dict(_go_inferred_composite_bindings(names, values, source))
+                for name_node in names:
+                    name = _read_text(name_node, source)
+                    bound = inferred.get(name)
+                    all_table.setdefault(name, bound)
+                    if package_ok:
+                        package_table.setdefault(name, bound)
+        elif t in ("range_clause", "receive_statement") and any(c.type == ":=" for c in n.children):
+            left = n.child_by_field_name("left")
+            for name_node in left.named_children if left is not None else ():
+                if name_node.type == "identifier":
+                    name = _read_text(name_node, source)
+                    all_table.setdefault(name, None)
+                    if package_ok:
+                        package_table.setdefault(name, None)
+        stack.extend((child, package_visible) for child in reversed(n.children))
+    return all_table, package_table
+
+
+def _go_struct_field_types(
+    root, source: bytes,
+) -> tuple[dict[str, dict[str, str]], dict[str, list[str]]]:
+    """``struct name -> {field name -> TypeName}`` for every struct this file declares,
+    and ``struct name -> [field name]`` for every field whatever its type.
+
+    Only a named field whose type `_go_single_type_name` accepts is typed, the same rule
     the flat receiver table applies. Unlike that table it stays keyed by the struct, so a
-    method in another file of the package can read the fields of its own receiver.
+    method in another file of the package can read the fields of its own receiver. The
+    untyped name list exists because any field (`Log func(string)`) hides a method of
+    the same name promoted from an embedded type. An embedded type is a field too, under
+    its bare type name: `*pkg.Log` declares the field `Log`.
     """
     fields_by_struct: dict[str, dict[str, str]] = {}
+    names_by_struct: dict[str, list[str]] = {}
     stack = [root]
     while stack:
         n = stack.pop()
-        if n.type in ("function_declaration", "method_declaration"):
+        if n.type in ("function_declaration", "method_declaration", "func_literal"):
             continue
         if n.type == "type_spec":
             name_node = n.child_by_field_name("name")
             body = n.child_by_field_name("type")
             if name_node is not None and body is not None and body.type == "struct_type":
                 fields: dict[str, str] = {}
+                names: set[str] = set()
                 for fdl in body.children:
                     if fdl.type != "field_declaration_list":
                         continue
@@ -295,14 +476,23 @@ def _go_struct_field_types(root, source: bytes) -> dict[str, dict[str, str]]:
                         if field.type != "field_declaration":
                             continue
                         type_name = _go_single_type_name(field.child_by_field_name("type"), source)
-                        for c in field.children if type_name else ():
-                            if c.type == "field_identifier":
-                                fields.setdefault(_read_text(c, source), type_name)
+                        named = [_read_text(c, source) for c in field.children
+                                 if c.type == "field_identifier"]
+                        names.update(named)
+                        if type_name:
+                            for name in named:
+                                fields.setdefault(name, type_name)
+                        embedded = None if named else field.child_by_field_name("type")
+                        if embedded is not None:
+                            bare = _read_text(embedded, source).partition("[")[0]
+                            names.add(bare.rpartition(".")[2].strip("* \t"))
                 if fields:
                     fields_by_struct[_read_text(name_node, source)] = fields
+                if names:
+                    names_by_struct[_read_text(name_node, source)] = sorted(names)
             continue
         stack.extend(n.children)
-    return fields_by_struct
+    return fields_by_struct, names_by_struct
 
 
 def extract_go(path: Path) -> dict:
@@ -373,7 +563,9 @@ def extract_go(path: Path) -> dict:
 
     file_nid = _make_id(str(path))
     add_node(file_nid, path.name, 1)
-    decl_registry = DeclIdRegistry(reserved_ids=(file_nid,))
+    # The stem id is what the file node becomes once ids are made repo-relative.
+    # A blank `func _()` normalizes to it, so reserve it to salt the function apart.
+    decl_registry = DeclIdRegistry(reserved_ids=(file_nid, _make_id(stem)))
 
     def ensure_named_node(name: str, line: int) -> str:
         nid = type_symbol_nid(name)
@@ -409,7 +601,9 @@ def extract_go(path: Path) -> dict:
         params = func_node.child_by_field_name("parameters")
         if params is not None:
             for p in params.children:
-                if p.type != "parameter_declaration":
+                # `opts ...Option` is a variadic_parameter_declaration, with
+                # the same `type` field.
+                if p.type not in ("parameter_declaration", "variadic_parameter_declaration"):
                     continue
                 type_node = p.child_by_field_name("type")
                 refs: list[tuple[str, str]] = []
@@ -580,6 +774,8 @@ def extract_go(path: Path) -> dict:
             return decl_registry.resolve(plain_nid, name, "type", seen_ids)
         return symbol_nid(plain_nid, name, "type")
 
+    func_returns: dict[str, str] = {}
+
     def walk(node) -> None:
         t = node.type
 
@@ -593,6 +789,11 @@ def extract_go(path: Path) -> dict:
                 callable_nids.add(func_nid)
                 add_edge(file_nid, func_nid, "contains", line)
                 emit_go_method_refs(node, func_nid, line)
+                ret_type = _go_single_factory_return_type(
+                    node.child_by_field_name("result"), source, go_imported_pkgs,
+                )
+                if ret_type:
+                    func_returns[func_name] = ret_type
                 body = node.child_by_field_name("body")
                 if body:
                     function_bodies.append(
@@ -829,7 +1030,8 @@ def extract_go(path: Path) -> dict:
     # A `pkg.T` field is stored as `<import path>.T`: the method file reading it may not
     # import `pkg` at all, so the qualifier is settled by this file's imports.
     struct_fields: dict[str, dict[str, str]] = {}
-    for name, fields in _go_struct_field_types(root, source).items():
+    field_types, field_names = _go_struct_field_types(root, source)
+    for name, fields in field_types.items():
         typed: dict[str, str] = {}
         for field, type_name in fields.items():
             alias, dot, bare = type_name.partition(".")
@@ -842,9 +1044,15 @@ def extract_go(path: Path) -> dict:
     if struct_fields:
         file_node = next(n for n in nodes if n["id"] == file_nid)
         file_node["_go_fields"] = dict(sorted(struct_fields.items()))
+    # Every field, typed or not, on the struct's own node (which graph.json
+    # keeps, so an incremental rebuild gets it back): a field hides a method of the
+    # same name that an embedded type would otherwise promote.
+    names_by_nid = {type_symbol_nid(name): names for name, names in field_names.items()}
+    for n in nodes:
+        if n["id"] in names_by_nid:
+            n["_go_field_names"] = names_by_nid[n["id"]]
 
-    type_table = _go_receiver_type_table(root, source)
-    package_types = _go_receiver_type_table(root, source, package_only=True)
+    type_table, package_types = _go_receiver_type_tables(root, source)
     local_type_names = {n["label"] for n in nodes if n["id"] in callable_class_nids}
 
     method_nids = {e["target"] for e in edges if e["relation"] == "method"}
@@ -860,7 +1068,10 @@ def extract_go(path: Path) -> dict:
     raw_calls: list[dict] = []
 
     def walk_calls(node, caller_nid: str, self_name: str | None,
-                   self_type: str | None, scope_types: dict[str, str | None]) -> None:
+                   self_type: str | None, scope_types: dict[str, str | None],
+                   scope_factories: dict[str, tuple[str | None, str] | None] | None = None) -> None:
+        if scope_factories is None:
+            scope_factories = {}
         if node.type in ("function_declaration", "method_declaration"):
             return
         if node.type in (
@@ -869,8 +1080,29 @@ def extract_go(path: Path) -> dict:
             "communication_case", "default_case", "func_literal",
         ):
             scope_types = scope_types.copy()
+            scope_factories = scope_factories.copy()
             if node.type == "func_literal":
-                scope_types.update(_go_receiver_type_table(node, source))
+                new_types = _go_receiver_type_table(node, source)
+                scope_types.update(new_types)
+                for k, v in new_types.items():
+                    if v is not None:
+                        scope_factories.pop(k, None)
+                scope_factories.update(_go_inferred_factory_bindings(node, source))
+            elif (node.type in ("type_case", "default_case") and node.parent is not None
+                  and node.parent.type == "type_switch_statement"):
+                # Each clause declares its own alias. A multi-type, nil or default
+                # clause still hides the outer name but proves no concrete type.
+                alias = node.parent.child_by_field_name("alias")
+                if alias is not None:
+                    types = node.children_by_field_name("type")
+                    narrowed = _go_single_type_name(types[0], source) if len(types) == 1 else None
+                    for name in alias.named_children:
+                        if name.type == "identifier":
+                            binding = _read_text(name, source)
+                            scope_types[binding] = None if narrowed == "nil" else narrowed
+                            # The alias is a fresh type-switch variable, so any factory
+                            # binding the outer scope gave this name no longer applies.
+                            scope_factories.pop(binding, None)
         if node.type == "call_expression":
             func_node = node.child_by_field_name("function")
             callee_name: str | None = None
@@ -879,6 +1111,7 @@ def extract_go(path: Path) -> dict:
             package_receiver: str | None = None
             member_receiver: str | None = None
             member_receiver_type: str | None = None
+            factory_receiver: tuple[str | None, str] | None = None
             field_owner: str | None = None
             import_path: str | None = None
             if func_node:
@@ -889,29 +1122,53 @@ def extract_go(path: Path) -> dict:
                     field = func_node.child_by_field_name("field")
                     operand = func_node.child_by_field_name("operand")
                     receiver_name = _read_text(operand, source) if operand else ""
-                    # Package-qualified call (e.g. fmt.Println) → allow cross-file resolution.
-                    # Receiver method call (e.g. s.logger.Log) → skip, no import evidence.
-                    is_member_call = receiver_name not in go_imported_pkgs
+                    # A visible local binding takes precedence over a same-named
+                    # import, even when its receiver type is unknown.
+                    is_member_call = (
+                        receiver_name in scope_types or receiver_name not in go_imported_pkgs
+                    )
                     if not is_member_call:
                         package_receiver = receiver_name
                         import_path = go_imported_pkgs[receiver_name]
                     elif operand is not None and operand.type == "identifier":
                         member_receiver = receiver_name
                         member_receiver_type = scope_types.get(receiver_name)
+                        if member_receiver_type is None:
+                            factory_receiver = scope_factories.get(receiver_name)
                         if receiver_name not in scope_types and receiver_name in local_type_names:
                             member_receiver_type = receiver_name
+                    elif operand is not None and operand.type == "composite_literal":
+                        type_name = _go_single_type_name(
+                            operand.child_by_field_name("type"), source
+                        )
+                        if type_name:
+                            member_receiver = type_name
+                            member_receiver_type = type_name
+                    elif operand is not None and operand.type == "call_expression":
+                        factory_receiver = _go_call_factory_target(operand, source)
+                        if factory_receiver is not None:
+                            member_receiver = factory_receiver[1]
                     elif operand is not None and operand.type == "parenthesized_expression":
                         expression = operand
                         while (expression.type == "parenthesized_expression"
                                and expression.named_children):
                             expression = expression.named_children[0]
-                        if (expression.type == "unary_expression"
-                                and _read_text(expression, source).startswith("*")):
-                            expression = expression.child_by_field_name("operand")
-                            name = _read_text(expression, source) if expression is not None else ""
-                            if name in local_type_names and name not in scope_types:
-                                member_receiver = name
-                                member_receiver_type = name
+                        if expression.type == "unary_expression":
+                            op_text = _read_text(expression, source)
+                            inner_op = expression.child_by_field_name("operand")
+                            if op_text.startswith("*"):
+                                name = _read_text(inner_op, source) if inner_op is not None else ""
+                                if name in local_type_names and name not in scope_types:
+                                    member_receiver = name
+                                    member_receiver_type = name
+                            elif (op_text.startswith("&") and inner_op is not None
+                                  and inner_op.type == "composite_literal"):
+                                type_name = _go_single_type_name(
+                                    inner_op.child_by_field_name("type"), source
+                                )
+                                if type_name:
+                                    member_receiver = type_name
+                                    member_receiver_type = type_name
                     elif operand is not None and operand.type == "selector_expression":
                         # `s.logger.Log()` names the receiver by the field only when `s` is
                         # this method's own receiver; any other head could be a package or
@@ -951,7 +1208,7 @@ def extract_go(path: Path) -> dict:
                             "weight": 1.0,
                         })
                 elif callee_name:
-                    raw_calls.append({
+                    rc_entry = {
                         "caller_nid": caller_nid,
                         "callee": callee_name,
                         "is_member_call": is_member_call,
@@ -970,17 +1227,19 @@ def extract_go(path: Path) -> dict:
                         "import_path": import_path,
                         "source_file": str_path,
                         "source_location": f"L{node.start_point[0] + 1}",
-                    })
-            # A method value passed as an argument (`routing.Wrap(s.Handle)`,
-            # `r.Get("/p", s.Handle)`) is how Go registers a handler or callback. It is
-            # not a call here, so it never reached the branch above and the method had
-            # no caller. Record it for the member-call resolver as an indirect call
-            # through the receiver's declared type (#1566). `s.field.Handle` is typed
-            # through the field, as a direct `s.field.M()` is, only when `s` is this
-            # method's own receiver.
-            args = node.child_by_field_name("arguments")
-            for arg in args.children if args is not None else ():
-                if arg.type != "selector_expression":
+                    }
+                    if factory_receiver is not None:
+                        rc_entry["_go_receiver_factory"] = list(factory_receiver)
+                    raw_calls.append(rc_entry)
+        # A method passed as an argument or stored in a handler table is an
+        # indirect call (#1566). Both use the same scoped receiver and field
+        # lookup. Never treat a map key as a stored handler.
+        if node.type in ("call_expression", "literal_value"):
+            literal = node.type == "literal_value"
+            args = node if literal else node.child_by_field_name("arguments")
+            for item in args.named_children if args is not None else ():
+                arg = _go_literal_element_value(item) if literal else item
+                if arg is None or arg.type != "selector_expression":
                     continue
                 operand = arg.child_by_field_name("operand")
                 field = arg.child_by_field_name("field")
@@ -989,7 +1248,7 @@ def extract_go(path: Path) -> dict:
                 arg_field_owner: str | None = None
                 if operand.type == "identifier":
                     name = _read_text(operand, source)
-                    if name in go_imported_pkgs:
+                    if name in go_imported_pkgs and name not in scope_types:
                         continue
                     arg_receiver_type = scope_types.get(name)
                 elif operand.type == "selector_expression":
@@ -1008,7 +1267,7 @@ def extract_go(path: Path) -> dict:
                     "callee": _read_text(field, source),
                     "is_member_call": True,
                     "indirect": True,
-                    "context": "argument",
+                    "context": "collection" if literal else "argument",
                     "language": "go",
                     "receiver": None,
                     "member_receiver": name,
@@ -1020,9 +1279,16 @@ def extract_go(path: Path) -> dict:
                     "source_location": f"L{arg.start_point[0] + 1}",
                 })
         for child in node.children:
-            walk_calls(child, caller_nid, self_name, self_type, scope_types)
-            if child.type in ("short_var_declaration", "var_spec", "range_clause"):
-                scope_types.update(_go_receiver_type_table(child, source))
+            walk_calls(child, caller_nid, self_name, self_type, scope_types, scope_factories)
+            # A select receive declaration takes effect only after its channel
+            # expression. Its element type is unknown to the receiver table.
+            if child.type in ("short_var_declaration", "var_spec", "range_clause", "receive_statement"):
+                new_types = _go_receiver_type_table(child, source)
+                scope_types.update(new_types)
+                for k, v in new_types.items():
+                    if v is not None:
+                        scope_factories.pop(k, None)
+                scope_factories.update(_go_inferred_factory_bindings(child, source))
 
     for caller_nid, body_node, self_name, self_type, scope_types in function_bodies:
         walk_calls(body_node, caller_nid, self_name, self_type, scope_types)
@@ -1039,5 +1305,8 @@ def extract_go(path: Path) -> dict:
         "edges": clean_edges,
         "raw_calls": raw_calls,
         "go_imports": dict(go_imported_pkgs),
-        "go_type_table": {"path": str_path, "table": type_table, "package_vars": package_types},
+        "go_type_table": {
+            "path": str_path, "table": type_table, "package_vars": package_types,
+            "package_path": package_path, "func_returns": func_returns,
+        },
     }

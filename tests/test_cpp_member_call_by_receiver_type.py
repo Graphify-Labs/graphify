@@ -85,3 +85,24 @@ def test_auto_receiver_keeps_its_in_file_binding(tmp_path):
         "void run() { auto w = make(); w.paint(); }\n"
     )})
     assert ("widget.cpp:run()", "widget.cpp:.paint()") in calls
+
+
+def test_cross_file_namespace_qualified_call_resolves(tmp_path):
+    calls = _calls(tmp_path, {
+        "helper.hpp": "namespace util { void greet(); }\n",
+        "helper.cpp": "#include \"helper.hpp\"\nnamespace util { void greet() {} }\n",
+        "main.cpp": "#include \"helper.hpp\"\nint main() { util::greet(); return 0; }\n",
+    })
+    assert ("main.cpp:main()", "helper.cpp:greet()") in calls
+
+
+def test_cross_file_namespace_qualified_call_does_not_bind_wrong_namespace(tmp_path):
+    calls = _calls(tmp_path, {
+        "helper.cpp": "namespace util { void greet() {} }\n",
+        "main.cpp": (
+            "int control() { util::greet(); return 0; }\n"
+            "int wrong() { other::greet(); return 0; }\n"
+        ),
+    })
+    assert ("main.cpp:control()", "helper.cpp:greet()") in calls
+    assert ("main.cpp:wrong()", "helper.cpp:greet()") not in calls

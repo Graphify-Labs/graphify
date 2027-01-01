@@ -120,6 +120,29 @@ def test_export_html_no_viz_removes_file(tmp_path):
     assert not (out / "graph.html").exists()
 
 
+def test_export_html_no_hulls_and_rcfile_viz_hulls_5787(tmp_path):
+    out = _make_graph(tmp_path)
+    graph_path = out / "graph.json"
+    data = json.loads(graph_path.read_text(encoding="utf-8"))
+    data["hyperedges"] = [
+        {"id": "he1", "label": "flow", "nodes": ["n_attention", "n_layernorm", "n_concept_attn"]}
+    ]
+    graph_path.write_text(json.dumps(data), encoding="utf-8")
+
+    r_flag = _run(["export", "html", "--no-hulls"], tmp_path)
+    assert r_flag.returncode == 0, r_flag.stderr
+    html_flag = (out / "graph.html").read_text(encoding="utf-8")
+    assert "let showHulls = false;" in html_flag
+    assert 'id="hulls-cb" onchange=' in html_flag
+
+    (tmp_path / ".graphifyrc").write_text("viz_hulls=false\n", encoding="utf-8")
+    r_rc = _run(["export", "html"], tmp_path)
+    assert r_rc.returncode == 0, r_rc.stderr
+    html_rc = (out / "graph.html").read_text(encoding="utf-8")
+    assert "let showHulls = false;" in html_rc
+    assert 'id="hulls-cb" onchange=' in html_rc
+
+
 def test_export_html_error_without_graph(tmp_path):
     r = _run(["export", "html"], tmp_path)
     assert r.returncode != 0
@@ -990,6 +1013,34 @@ def test_cluster_only_happy_path_exits_zero(tmp_path):
     assert r.returncode == 0, r.stderr
     assert "Done -" in r.stdout, r.stdout
     assert "communities" in r.stdout
+
+
+@pytest.mark.parametrize("command", ["cluster-only", "label"])
+def test_reclustering_preserves_external_stubs(tmp_path, command):
+    """Filtering out an import can leave its stub isolated in a saved graph."""
+    out = tmp_path / "graphify-out"
+    out.mkdir()
+    path = out / "graph.json"
+    stub = {"external": True, "type": "external", "file_type": "concept", "source_file": ""}
+    nodes = [
+        {"id": "a", "label": "a.py", "file_type": "code", "source_file": "a.py"},
+        {"id": "b", "label": "b.py", "file_type": "code", "source_file": "b.py"},
+        {**stub, "id": "unused", "label": "unused"},
+        {**stub, "id": "member", "label": "member"},
+    ]
+    links = [{"source": "a", "target": "b", "relation": "imports",
+              "confidence": "EXTRACTED", "confidence_score": 1.0, "source_file": "a.py"}]
+    group = {"id": "group", "nodes": ["a", "b", "member"], "relation": "participate_in"}
+    path.write_text(json.dumps({"nodes": nodes, "links": links, "hyperedges": [group]}), encoding="utf-8")
+
+    result = _run([command, ".", "--no-viz"], tmp_path, env={**os.environ, "GRAPHIFY_BACKEND": "none"})
+
+    assert result.returncode == 0, result.stderr
+    saved = json.loads(path.read_text(encoding="utf-8"))
+    assert {node["id"] for node in saved["nodes"]} == {"a", "b", "unused", "member"}
+    assert saved["links"] == links
+    assert saved["hyperedges"][0]["nodes"] == group["nodes"]
+    assert (out / "GRAPH_REPORT.md").is_file()
 
 
 def test_cluster_only_preserves_parallel_edges(tmp_path):

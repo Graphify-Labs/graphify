@@ -1,0 +1,306 @@
+"""An explicit Python import must not fall back to an unrelated local name (#5229)."""
+from __future__ import annotations
+
+from pathlib import Path
+
+import pytest
+
+from graphify.extract import extract
+
+
+def _write(root: Path, name: str, source: str) -> Path:
+    path = root / name
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(source, encoding="utf-8")
+    return path
+
+
+def _calls(result: dict, context_nodes: list[dict] | None = None) -> set[tuple[str, str, str, str]]:
+    nodes = {node["id"]: node for node in [*(context_nodes or []), *result["nodes"]]}
+    return {
+        (
+            nodes[edge["source"]]["label"],
+            nodes[edge["target"]]["label"],
+            nodes[edge["target"]]["source_file"],
+            edge["confidence"],
+        )
+        for edge in result["edges"]
+        if edge["relation"] == "calls"
+    }
+
+
+@pytest.mark.parametrize(
+    ("declaration", "callee", "definition"),
+    [
+        ("from sqlalchemy import text", "text", "def text(*args): pass\n"),
+        ("from sqlalchemy import text as render", "render", "def render(*args): pass\n"),
+        ("from rdflib import Graph", "Graph", "class Graph: pass\n"),
+    ],
+)
+@pytest.mark.parametrize("relative_paths", [False, True])
+def test_external_import_does_not_call_same_named_local_symbol(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, relative_paths: bool,
+    declaration: str, callee: str, definition: str,
+) -> None:
+    caller = _write(
+        tmp_path, "app/migrate.py",
+        f"{declaration}\n\ndef check():\n    return {callee}()\n",
+    )
+    target = _write(tmp_path, "tools/convert.py", definition)
+    paths = [caller, target]
+    if relative_paths:
+        monkeypatch.chdir(tmp_path)
+        paths = [path.relative_to(tmp_path) for path in paths]
+    options = {"root": tmp_path, "cache_root": tmp_path / "out", "parallel": False}
+
+    # Resolution must obey the import on both a cold extraction and a warm AST hit.
+    for _ in range(2):
+        result = extract(paths, **options)
+        assert any(node["source_file"] == "tools/convert.py" for node in result["nodes"])
+        assert not _calls(result)
+
+
+def test_importing_another_symbol_from_decoy_module_is_not_call_evidence(tmp_path: Path) -> None:
+    caller = _write(
+        tmp_path, "app/migrate.py",
+        "from sqlalchemy import text\n"
+        "from tools.convert import helper\n\n"
+        "def check():\n    return text()\n",
+    )
+    target = _write(
+        tmp_path, "tools/convert.py",
+        "def text(): pass\ndef helper(): pass\n",
+    )
+
+    result = extract([caller, target], root=tmp_path, cache_root=tmp_path / "out", parallel=False)
+
+    assert not _calls(result)
+
+
+def test_external_import_does_not_bind_to_an_unchanged_symbol(tmp_path: Path) -> None:
+    caller = _write(
+        tmp_path, "app/migrate.py",
+        "from sqlalchemy import text\ndef check():\n    return text()\n",
+    )
+    target = _write(tmp_path, "tools/convert.py", "def text(): pass\n")
+    options = {"root": tmp_path, "cache_root": tmp_path / "out", "parallel": False}
+    original = extract([caller, target], **options)
+
+    result = extract(
+        [caller], **options,
+        resolution_context_nodes=original["nodes"],
+        resolution_context_edges=original["edges"],
+    )
+
+    assert not _calls(result, original["nodes"])
+
+
+@pytest.mark.parametrize("alias", ["text", "render"])
+def test_internal_import_still_resolves_to_its_declared_module(tmp_path: Path, alias: str) -> None:
+    caller = _write(
+        tmp_path, "app/migrate.py",
+        f"from tools.convert import text as {alias}\ndef check():\n    return {alias}()\n",
+    )
+    target = _write(tmp_path, "tools/convert.py", "def text(): pass\n")
+    decoy = _write(tmp_path, "other.py", f"def {alias}(): pass\n")
+
+    result = extract([caller, target, decoy], root=tmp_path, cache_root=tmp_path / "out", parallel=False)
+
+    assert _calls(result) == {("check()", "text()", "tools/convert.py", "EXTRACTED")}
+
+
+def test_local_definition_can_shadow_external_import(tmp_path: Path) -> None:
+    caller = _write(
+        tmp_path, "app/migrate.py",
+        "from sqlalchemy import text\n"
+        "def check():\n"
+        "    def text(): return 1\n"
+        "    return text()\n",
+    )
+    decoy = _write(tmp_path, "other.py", "def text(): pass\n")
+
+    result = extract([caller, decoy], root=tmp_path, cache_root=tmp_path / "out", parallel=False)
+
+    assert _calls(result) == {("check()", "text()", "app/migrate.py", "EXTRACTED")}
+
+
+def test_internal_import_in_classmethod_is_preserved(tmp_path: Path) -> None:
+    caller = _write(
+        tmp_path, "app/migrate.py",
+        "from tools.convert import text as render\n"
+        "class Runner:\n"
+        "    @classmethod\n"
+        "    def check(cls):\n"
+        "        return render()\n",
+    )
+    target = _write(tmp_path, "tools/convert.py", "def text(): pass\n")
+
+    result = extract([caller, target], root=tmp_path, cache_root=tmp_path / "out", parallel=False)
+
+    assert _calls(result) == {(".check()", "text()", "tools/convert.py", "EXTRACTED")}
+
+
+def test_function_local_import_shadows_module_alias(tmp_path: Path) -> None:
+    caller = _write(
+        tmp_path, "app/migrate.py",
+        "from original import text as render\n"
+        "def check():\n    from replacement import text as render\n    return render()\n",
+    )
+    original = _write(tmp_path, "original.py", "def text(): pass\n")
+    replacement = _write(tmp_path, "replacement.py", "def text(): pass\n")
+
+    result = extract(
+        [caller, original, replacement], root=tmp_path, cache_root=tmp_path / "out", parallel=False,
+    )
+
+    assert _calls(result) == {("check()", "text()", "replacement.py", "EXTRACTED")}
+
+
+def test_nested_function_call_does_not_bind_to_same_file_definition(tmp_path: Path) -> None:
+    # Review of #5428: a call inside a nested function, to a name its enclosing function
+    # imported, must not bind to the same-named definition in this file.
+    _write(tmp_path, "pkg/__init__.py", "")
+    helper = _write(tmp_path, "pkg/helper.py", "def run(): pass\n")
+    module = _write(
+        tmp_path, "pkg/mod.py",
+        "def run(): pass\n\n"
+        "def outer():\n"
+        "    from .helper import run\n"
+        "    def inner():\n"
+        "        run()\n"
+        "    return inner\n",
+    )
+
+    result = extract([module, helper], root=tmp_path, cache_root=tmp_path / "out", parallel=False)
+
+    calls = _calls(result)
+    assert any(target == "run()" and path == "pkg/helper.py" for _, target, path, _ in calls)
+    assert not any(target == "run()" and path == "pkg/mod.py" for _, target, path, _ in calls)
+
+
+def test_function_local_import_is_not_a_package_reexport(tmp_path: Path) -> None:
+    # Review of #5428: an import inside a function in __init__.py must not re-export the name.
+    init = _write(tmp_path, "pkg/__init__.py", "def setup():\n    from .helper import run\n    return run\n")
+    helper = _write(tmp_path, "pkg/helper.py", "def run(): pass\n")
+    consumer = _write(tmp_path, "app.py", "from pkg import run\ndef main():\n    run()\n")
+
+    result = extract([consumer, helper, init], root=tmp_path, cache_root=tmp_path / "out", parallel=False)
+
+    assert _calls(result) == set()
+
+
+@pytest.mark.parametrize(
+    ("declaration", "target"),
+    [
+        ("from fastapi import Request", ""),
+        ("from fastapi import Incoming as Request", ""),
+        ("from models import Request", "models.py"),
+        ("", "models.py"),
+    ],
+)
+def test_annotation_respects_import(tmp_path: Path, declaration: str, target: str) -> None:
+    app = _write(
+        tmp_path, "app.py",
+        f"{declaration}\ndef handler(req: Request) -> list[Request]: pass\n",
+    )
+    models = _write(tmp_path, "models.py", "class Request: pass\n")
+    local = _write(tmp_path, "local.py", "from models import Request\ndef make() -> Request: pass\n")
+    for _ in range(2):  # Cold and warm AST cache.
+        result = extract([app, models, local], root=tmp_path, parallel=False, cache_root=tmp_path / "out")
+        files = {node["id"]: Path(node["source_file"]).name for node in result["nodes"]}
+        refs = {
+            (edge["source"], edge["context"], files[edge["target"]]) for edge in result["edges"]
+            if edge["relation"] == "references"
+        }
+        assert refs == {
+            ("app_handler", "parameter_type", target),
+            ("app_handler", "generic_arg", target),
+            ("local_make", "return_type", "models.py"),
+        }
+
+
+def test_annotation_finds_package_under_another_source_root(tmp_path: Path) -> None:
+    app = _write(tmp_path, "app.py", "from pkg import Request\ndef handle(req: Request): pass\n")
+    package = _write(tmp_path, "lib/pkg/__init__.py", "class Request: pass\n")
+    result = extract([app, package], root=tmp_path, parallel=False, cache_root=tmp_path / "out")
+    files = {n["id"]: n["source_file"] for n in result["nodes"]}
+    targets = [Path(files[e["target"]]) for e in result["edges"] if e["relation"] == "references"]
+    assert targets == [package.relative_to(tmp_path)]
+
+
+@pytest.mark.parametrize("forward", [True, False])
+def test_annotation_respects_local_class_after_import(tmp_path: Path, forward: bool) -> None:
+    definition = "class Request: pass\n"
+    handler = "def handle(req: Request): pass\n"
+    app = _write(
+        tmp_path, "app.py",
+        "from __future__ import annotations\nfrom fastapi import Request\n"
+        + (handler + definition if forward else definition + handler),
+    )
+    result = extract([app], root=tmp_path, parallel=False, cache_root=tmp_path / "out")
+    assert [e["target"] for e in result["edges"] if e["relation"] == "references"] == ["app_request"]
+
+
+@pytest.mark.parametrize(
+    ("binding", "target"),
+    [
+        ("def Config(): pass", "app_config"),
+        ("if True:\n    class Config: pass", "app_config"),
+        ("import models\nConfig = models.Config", "models_config"),
+        ("from models import Local\nConfig = Local", "models_local"),
+    ],
+)
+def test_deferred_annotation_follows_module_rebinding(tmp_path: Path, binding: str, target: str) -> None:
+    app = _write(
+        tmp_path, "app.py",
+        "from __future__ import annotations\nfrom ext import Config\n"
+        f"def handle(c: Config): pass\n{binding}\n",
+    )
+    paths = [app]
+    if "models" in binding:
+        paths.append(_write(tmp_path, "models.py", "class Config: pass\nclass Local: pass\n"))
+    result = extract(paths, root=tmp_path, parallel=False, cache_root=tmp_path / "out")
+    assert [e["target"] for e in result["edges"] if e["relation"] == "references"] == [target]
+
+
+def test_namespace_submodule_clears_only_its_own_binding(tmp_path: Path) -> None:
+    from graphify.extractors.resolution import _collect_python_facts_for_path
+
+    app = _write(tmp_path, "app.py", "from nspkg import models as m, missing\ndef f(x: m.Response): pass\n")
+    models = _write(tmp_path, "nspkg/models.py", "class Response: pass\n")
+    facts, _, _ = _collect_python_facts_for_path(app, tmp_path, set())
+    assert facts.python_unresolved_imports[app.resolve()] == {"missing": "nspkg"}
+    result = extract([app, models], root=tmp_path, parallel=False, cache_root=tmp_path / "out")
+    assert [e["target"] for e in result["edges"] if e["relation"] == "references"] == ["nspkg_models_response"]
+
+
+@pytest.mark.parametrize(
+    ("declaration", "name"),
+    [("import requests", "requests"), ("import requests as r", "r"), ("from ext import api as r", "r")],
+)
+def test_qualified_annotations_keep_distinct_modules(tmp_path: Path, declaration: str, name: str) -> None:
+    app = _write(
+        tmp_path, "app.py",
+        f"{declaration}\nimport models as local\n"
+        f"def handle(x: {name}.Response, y: local.Response) -> list[{name}.Response]: pass\n",
+    )
+    models = _write(tmp_path, "models.py", "class Response: pass\n")
+    for _ in range(2):
+        result = extract([app, models], root=tmp_path, parallel=False, cache_root=tmp_path / "out")
+        files = {n["id"]: n["source_file"] for n in result["nodes"]}
+        refs = sorted(
+            (e["context"], files[e["target"]]) for e in result["edges"]
+            if e["relation"] == "references"
+        )
+        assert refs == [("generic_arg", ""), ("parameter_type", ""), ("parameter_type", "models.py")]
+
+
+def test_class_supersedes_earlier_annotation_alias(tmp_path: Path) -> None:
+    app = _write(
+        tmp_path, "app.py",
+        "from ext import Config\nfrom models import Local\nConfig = Local\n"
+        "class Config: pass\ndef handle(c: Config): pass\n",
+    )
+    models = _write(tmp_path, "models.py", "class Local: pass\n")
+    result = extract([app, models], root=tmp_path, parallel=False, cache_root=tmp_path / "out")
+    assert [e["target"] for e in result["edges"] if e["relation"] == "references"] == ["app_config"]

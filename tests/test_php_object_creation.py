@@ -1,4 +1,4 @@
-"""PHP `new Foo(...)` links the constructing method to Foo (#3115).
+"""PHP `new Foo(...)` links the constructing method to Foo's constructor (#3115).
 
 `object_creation_expression` was absent from `_PHP_CONFIG.call_types`, so a
 class a method merely constructs got no edge at all. Java has taken
@@ -6,6 +6,12 @@ class a method merely constructs got no edge at all. Java has taken
 On the reporter's Symfony corpus 505 `new X(` sites across 178 classes were
 invisible - worst on message-bus code, where construction IS the control flow
 (`$bus->dispatch(new SomeCommand(...))`: 0 of 22 sites had any edge).
+
+When the constructed class declares an explicit `__construct`, the edge lands on
+the constructor rather than the class (the Java-rule move, #1373): the class
+stays reachable through the class -> `.__construct()` method edge, and a call
+chain now reaches what the constructor body itself calls. A class with no
+written constructor keeps the bare class edge.
 """
 from __future__ import annotations
 
@@ -36,7 +42,8 @@ def test_new_in_assignment_links_to_the_constructed_class(tmp_path):
     calls, _ = _extract(tmp_path, {"Foo.php": FOO, "Caller.php": (
         "<?php\nnamespace App;\nclass Caller {\n"
         "    public function run(): void { $a = new Foo(); }\n}\n")})
-    assert (".run()", "Foo") in calls
+    assert (".run()", ".__construct()") in calls
+    assert (".run()", "Foo") not in calls
 
 
 def test_new_in_argument_position_links_the_message_bus_shape(tmp_path):
@@ -44,14 +51,16 @@ def test_new_in_argument_position_links_the_message_bus_shape(tmp_path):
     calls, _ = _extract(tmp_path, {"Bar.php": BAR, "Caller.php": (
         "<?php\nnamespace App;\nclass Caller {\n"
         "    public function run($bus): void { $bus->dispatch(new Bar(2)); }\n}\n")})
-    assert (".run()", "Bar") in calls
+    assert (".run()", ".__construct()") in calls
+    assert (".run()", "Bar") not in calls
 
 
 def test_qualified_new_names_the_last_segment(tmp_path):
     calls, _ = _extract(tmp_path, {"Bar.php": BAR, "Caller.php": (
         "<?php\nclass Caller {\n"
         "    public function run(): void { $b = new \\App\\Bar(); }\n}\n")})
-    assert (".run()", "Bar") in calls
+    assert (".run()", ".__construct()") in calls
+    assert (".run()", "Bar") not in calls
 
 
 def test_dynamic_and_self_construction_produce_no_junk(tmp_path):
@@ -94,4 +103,5 @@ def test_cross_file_dispatcher_reaches_the_command_class(tmp_path):
             "class Records {\n"
             "    public function attach($bus): void { $bus->dispatch(new AttachRecord(7)); }\n}\n"),
     })
-    assert (".attach()", "AttachRecord") in calls
+    assert (".attach()", ".__construct()") in calls
+    assert (".attach()", "AttachRecord") not in calls

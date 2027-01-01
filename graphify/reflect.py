@@ -720,7 +720,8 @@ def _content_hash(path: Path) -> str:
     committed sidecar stays valid across machines/checkouts."""
     import hashlib
     try:
-        return hashlib.sha256(path.read_bytes()).hexdigest()
+        with path.open("rb") as f:
+            return hashlib.file_digest(f, "sha256").hexdigest()
     except OSError:
         return ""
 

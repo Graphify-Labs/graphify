@@ -1022,3 +1022,21 @@ def test_is_stale_true_when_source_file_vanishes(tmp_path):
 
     src.unlink()  # the tracked source disappears
     assert _is_stale(entry, gp) is True
+
+
+def test_content_hash_streams_without_read_bytes(tmp_path, monkeypatch):
+    import hashlib
+    from pathlib import Path
+    from graphify.reflect import _content_hash
+
+    payload = b"def login(): return True\n" * 100
+    target = tmp_path / "auth.py"
+    target.write_bytes(payload)
+    expected = hashlib.sha256(payload).hexdigest()
+
+    def _forbid_read_bytes(self):
+        raise AssertionError("_content_hash must stream via hashlib.file_digest instead of read_bytes()")
+
+    monkeypatch.setattr(Path, "read_bytes", _forbid_read_bytes)
+    assert _content_hash(target) == expected
+    assert _content_hash(tmp_path / "missing.py") == ""
