@@ -1291,9 +1291,15 @@ def deduplicate_entities(
         exact_merges += 1
 
     def _crossfile_join(members: list[dict], *, with_prot: bool) -> None:
-        for index, left in enumerate(members):
-            for right in members[index + 1:]:
-                _crossfile_union(left, right, with_prot=with_prot)
+        # Same-file matches are already joined. Only concepts can join
+        # across files, so the first concept reaches every eligible member.
+        # Any it cannot join belongs to a different protected component,
+        # and those components cannot join each other either.
+        concepts = (node for node in members if node.get("file_type") == "concept")
+        first = next(concepts, None)
+        if first is not None:
+            for node in concepts:
+                _crossfile_union(first, node, with_prot=with_prot)
 
     for key, group in norm_to_nodes.items():
         if len(group) <= 1:
