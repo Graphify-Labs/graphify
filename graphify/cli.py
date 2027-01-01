@@ -2406,31 +2406,31 @@ def dispatch_command(cmd: str) -> None:
         subcmd = sys.argv[2] if len(sys.argv) > 2 else ""
         global_path = _custom_providers_path(global_=True)
 
+        def _load_providers() -> dict:
+            if not global_path.is_file():
+                return {}
+            try:
+                loaded = _json.loads(global_path.read_text(encoding="utf-8"))
+            except Exception:
+                return {}
+            return loaded if isinstance(loaded, dict) else {}
+
         if subcmd == "list":
             global_path.parent.mkdir(parents=True, exist_ok=True)
-            existing: dict = {}
-            if global_path.is_file():
-                try:
-                    existing = _json.loads(global_path.read_text(encoding="utf-8"))
-                except Exception:
-                    pass
+            existing = _load_providers()
             if not existing:
                 print("No custom providers registered.")
             else:
-                for name in existing:
-                    print(f"  {name}  ({existing[name].get('base_url', '')})")
+                for name, cfg in existing.items():
+                    base = cfg.get("base_url", "") if isinstance(cfg, dict) else ""
+                    print(f"  {name}  ({base})")
 
         elif subcmd == "show":
             name = sys.argv[3] if len(sys.argv) > 3 else ""
             if not name:
                 print("Usage: graphify provider show <name>", file=sys.stderr)
                 sys.exit(1)
-            existing = {}
-            if global_path.is_file():
-                try:
-                    existing = _json.loads(global_path.read_text(encoding="utf-8"))
-                except Exception:
-                    pass
+            existing = _load_providers()
             if name not in existing:
                 print(f"Provider '{name}' not found.", file=sys.stderr)
                 sys.exit(1)
@@ -2505,12 +2505,7 @@ def dispatch_command(cmd: str) -> None:
                 print(f"Error: refusing to add provider with unsafe base_url {base_url!r}.", file=sys.stderr)
                 sys.exit(1)
             global_path.parent.mkdir(parents=True, exist_ok=True)
-            existing = {}
-            if global_path.is_file():
-                try:
-                    existing = _json.loads(global_path.read_text(encoding="utf-8"))
-                except Exception:
-                    pass
+            existing = _load_providers()
             existing[name] = {
                 "base_url": base_url,
                 "default_model": default_model,
@@ -2526,12 +2521,7 @@ def dispatch_command(cmd: str) -> None:
             if not name:
                 print("Usage: graphify provider remove <name>", file=sys.stderr)
                 sys.exit(1)
-            existing = {}
-            if global_path.is_file():
-                try:
-                    existing = _json.loads(global_path.read_text(encoding="utf-8"))
-                except Exception:
-                    pass
+            existing = _load_providers()
             if name not in existing:
                 print(f"Provider '{name}' not found.", file=sys.stderr)
                 sys.exit(1)
@@ -4221,12 +4211,26 @@ def dispatch_command(cmd: str) -> None:
         )
         sys.exit(0)
     elif cmd == "check-update":
-        if len(sys.argv) < 3:
+        args = sys.argv[2:]
+        if args and args[0] == "--":
+            args = args[1:]
+            allow_dash = True
+        else:
+            allow_dash = False
+        if not args:
             print("Usage: graphify check-update <path>", file=sys.stderr)
+            sys.exit(1)
+        target = args[0]
+        watch_path = Path(target).resolve()
+        if not watch_path.exists():
+            if not allow_dash and target.startswith("-"):
+                print(f"error: unknown check-update option: {target}", file=sys.stderr)
+            else:
+                print(f"error: path not found: {watch_path}", file=sys.stderr)
             sys.exit(1)
         from graphify.watch import check_update
 
-        check_update(Path(sys.argv[2]).resolve())
+        check_update(watch_path)
         sys.exit(0)
     elif cmd == "tree":
         # Emit a D3 v7 collapsible-tree HTML view of graph.json:
@@ -4973,10 +4977,20 @@ def dispatch_command(cmd: str) -> None:
             tag = None
             i = 0
             while i < len(args):
-                if args[i] == "--as" and i + 1 < len(args):
+                a = args[i]
+                if a == "--as":
+                    if i + 1 >= len(args) or not args[i + 1]:
+                        print("error: --as requires a repo tag", file=sys.stderr)
+                        sys.exit(1)
                     tag = args[i + 1]; i += 2
+                elif a.startswith("--as="):
+                    val = a.split("=", 1)[1]
+                    if not val:
+                        print("error: --as requires a repo tag", file=sys.stderr)
+                        sys.exit(1)
+                    tag = val; i += 1
                 elif not source:
-                    source = Path(args[i]); i += 1
+                    source = Path(a); i += 1
                 else:
                     i += 1
             if not source:
@@ -5018,7 +5032,8 @@ def dispatch_command(cmd: str) -> None:
             else:
                 print(f"Global graph: {_global_path()}")
                 for tag, info in repos.items():
-                    print(f"  {tag}: {info.get('node_count', '?')} nodes, added {info.get('added_at', '?')[:10]}")
+                    added_at = str(info.get("added_at") or "?")[:10]
+                    print(f"  {tag}: {info.get('node_count', '?')} nodes, added {added_at}")
         elif subcmd == "path":
             print(_global_path())
         else:
