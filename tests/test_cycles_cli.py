@@ -176,7 +176,9 @@ def test_cycles_cli_missing_graph_errors(monkeypatch, tmp_path, capsys):
 def test_cycles_cli_top_zero_returns_no_cycles(monkeypatch, tmp_path, capsys):
     gp = _write_cycle_graph(tmp_path)
     _run(monkeypatch, ["graphify", "cycles", "--graph", str(gp), "--top", "0"])
-    assert capsys.readouterr().out == "Import cycles (more than 0 found, 0 shown):\n"
+    assert capsys.readouterr().out == (
+        "Import cycles (more than 0 found, 0 shown):\nSearched for cycles of up to 5 files.\n"
+    )
 
     _run(monkeypatch, ["graphify", "cycles", "--graph", str(gp), "--top", "0", "--json"])
     assert json.loads(capsys.readouterr().out) == []

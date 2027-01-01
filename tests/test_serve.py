@@ -2463,14 +2463,16 @@ def test_import_cycles_text_reports_cycles_and_respects_bounds():
     assert "a.py -> b.py -> c.py -> a.py (length 3)" in out
 
     bounded = _import_cycles_text(G, {"max_cycle_length": 2, "top_n": 10})
-    assert "Import cycles (1 found):" in bounded
+    assert bounded.startswith("Import cycles (1 found):\nSearched for cycles of up to 2 files.\n")
     assert "length 3" not in bounded
 
     null_args = _import_cycles_text(G, {"max_cycle_length": None, "top_n": None})
     assert "Import cycles (2 found):" in null_args
 
     zero_top = _import_cycles_text(G, {"top_n": 0})
-    assert zero_top == "Import cycles (more than 0 found, 0 shown):"
+    assert zero_top == (
+        "Import cycles (more than 0 found, 0 shown):\nSearched for cycles of up to 5 files."
+    )
 
     acyclic = nx.DiGraph()
     acyclic.add_node("a", label="a.py", source_file="a.py")
@@ -2494,12 +2496,13 @@ def test_import_cycles_text_says_when_its_limits_cut_the_answer():
 
     default = _import_cycles_text(G, {}).splitlines()
     assert default[0] == "Import cycles (more than 20 found, 20 shown):"
-    assert len(default) == 21
+    assert default[1] == "Searched for cycles of up to 5 files."
+    assert len(default) == 22
 
     # Exactly as many as allowed is a complete list, not a cut one.
     exact = _import_cycles_text(G, {"top_n": 25}).splitlines()
     assert exact[0] == "Import cycles (25 found):"
-    assert len(exact) == 26
+    assert len(exact) == 27
 
     assert _import_cycles_text(G, {"max_cycle_length": 1}) == (
         "No circular import dependencies detected. Searched for cycles of up to 1 file."

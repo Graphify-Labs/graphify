@@ -1148,11 +1148,11 @@ def format_import_cycles_text(
     ``top_n`` the caller asks find_import_cycles() for one cycle more: the
     extra one is not listed, it only tells a cut list from a complete one.
     """
+    searched = ""
+    if max_cycle_length is not None:
+        searched = f"Searched for cycles of up to {max_cycle_length} file{'s' if max_cycle_length != 1 else ''}."
     if not cycles:
-        text = "No circular import dependencies detected."
-        if max_cycle_length is not None:
-            text += f" Searched for cycles of up to {max_cycle_length} file{'s' if max_cycle_length != 1 else ''}."
-        return text
+        return f"No circular import dependencies detected. {searched}".rstrip()
     from .security import sanitize_label
 
     if top_n is not None and len(cycles) > top_n:
@@ -1160,6 +1160,8 @@ def format_import_cycles_text(
         lines = [f"Import cycles (more than {top_n} found, {top_n} shown):"]
     else:
         lines = [f"Import cycles ({len(cycles)} found):"]
+    if searched:
+        lines.append(searched)
     for rank, entry in enumerate(cycles, 1):
         chain = [sanitize_label(str(f)) for f in entry["cycle"]]
         chain_str = " -> ".join([*chain, chain[0]])
