@@ -511,6 +511,76 @@ def _invalidated_import_partners(
     return [corpus[key] for key in sorted(affected - invalidated - have) if key in corpus]
 
 
+def _same_stem_importers(
+    targets: list[Path],
+    deleted: "set[str]",
+    code_files: list[Path],
+    stored_nodes: list[dict],
+    stored_edges: list[dict],
+    identity: "Callable[[str], str | None]",
+    root: Path,
+    exclude: "set[Path]",
+) -> list[Path]:
+    """Unchanged files with an edge into the same-stem sibling of an added or deleted file.
+
+    ``foo.c`` and ``foo.h`` both yield the id ``foo``, so extract() salts them
+    (``foo_h_foo``) while both exist. Adding or deleting ``foo.c`` therefore
+    renames the nodes of ``foo.h``. ``_id_collision_partners`` re-extracts
+    ``foo.h``, but ``main.c`` including it still held an edge to the old id,
+    which the merge dropped or left on a placeholder. An edit adds or removes no
+    file, so it widens nothing here, and a file that only imports ``main.c`` is
+    left alone because the ids of ``main.c`` do not change.
+    """
+    from graphify.build import _is_ast_tier
+    from graphify.extract import _file_node_id
+
+    def _stem(key: str) -> "str | None":
+        try:
+            return _file_node_id(Path(key).relative_to(root))
+        except ValueError:
+            return None
+
+    node_source: dict[str, str] = {}
+    for node in stored_nodes:
+        nid = node.get("id")
+        source = identity(str(node.get("source_file"))) if node.get("source_file") else None
+        if isinstance(nid, str) and source:
+            node_source[nid] = source
+    stored_sources = set(node_source.values())
+
+    have = {key for p in targets if (key := identity(str(p)))}
+    moved = (have - stored_sources) | set(deleted)
+    stems = {stem for key in moved if (stem := _stem(key))}
+    if not stems:
+        return []
+    siblings = {
+        source for source in stored_sources - moved if _stem(source) in stems
+    }
+    if not siblings:
+        return []
+
+    corpus: dict[str, Path] = {}
+    for path in code_files:
+        absolute = Path(os.path.abspath(path))
+        if absolute in exclude or not absolute.is_file():
+            continue
+        key = identity(str(absolute))
+        if key:
+            corpus[key] = absolute
+
+    partners: set[str] = set()
+    for edge in stored_edges:
+        target = edge.get("target")
+        if not isinstance(target, str) or node_source.get(target) not in siblings:
+            continue
+        if not _is_ast_tier(edge):
+            continue
+        owner = identity(str(edge.get("source_file"))) if edge.get("source_file") else None
+        if owner in corpus and owner not in have:
+            partners.add(owner)
+    return [corpus[key] for key in sorted(partners)]
+
+
 # A file with one of these stems is imported by its directory (`./lib` for
 # `lib/index.ts`, `pkg.mod` for `pkg/mod/__init__.py`, `mod m` for `m/mod.rs`).
 _DIRECTORY_MODULE_STEMS = frozenset({"index", "__init__", "mod"})
@@ -1222,7 +1292,10 @@ def _incremental_partners(
         targets, deleted, code_files, nodes, identity, root, exclude, edges,
     )
     java_callers = _java_constructor_callers(targets, code_files, nodes, edges, identity, exclude)
-    widened = targets + collision + java_callers
+    same_stem = _same_stem_importers(
+        targets, deleted, code_files, nodes, edges, identity, root, exclude,
+    )
+    widened = targets + collision + java_callers + same_stem
     invalidated = deleted | {
         key for path in targets
         if path.suffix.lower() == ".java" and (key := identity(str(path)))
@@ -1256,7 +1329,10 @@ def _incremental_partners(
     )
     # A file the chain adds after the collision pass needs its own collision
     # partners, or it is re-extracted alone and loses the salt a full build gives.
-    later = [*java_callers, *invalidated_importers, *added_importers, *go_package, *kotlin, *shadowed, *py_shadowed, *barrel]
+    later = [
+        *java_callers, *same_stem, *invalidated_importers, *added_importers, *go_package,
+        *kotlin, *shadowed, *py_shadowed, *barrel,
+    ]
     if later:
         collision += _id_collision_partners(
             widened + barrel, deleted, code_files, nodes, identity, root, exclude, edges,
