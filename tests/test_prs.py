@@ -26,6 +26,7 @@ from graphify.prs import (
     fetch_prs,
     attach_graph_impact,
     cmd_prs,
+    render_dashboard,
 )
 
 
@@ -383,6 +384,22 @@ class TestFormatPrsText:
         out = format_prs_text([], base="v8")
         assert "Open PRs targeting v8: 0" in out
         assert "(0 on wrong base, not shown)" in out
+
+    def test_full_page_is_not_presented_as_the_total(self, capsys):
+        """fetch_prs() reads 50 PRs: on a repo with more, "50" is not the count."""
+        note = "Only the 50 newest open PRs were read"
+        prs_50 = [make_pr(number=i, base_branch="v8" if i % 2 else "main") for i in range(1, 51)]
+
+        out = format_prs_text(prs_50, base="v8")
+        assert "Open PRs targeting v8: 25" in out
+        assert note in out
+        render_dashboard(prs_50, base="v8")
+        assert note in capsys.readouterr().out
+
+        # Fewer than asked for means gh returned them all.
+        assert note not in format_prs_text(prs_50[1:], base="v8")
+        render_dashboard(prs_50[1:], base="v8")
+        assert note not in capsys.readouterr().out
 
 
 # ── _detect_default_branch ────────────────────────────────────────────────────

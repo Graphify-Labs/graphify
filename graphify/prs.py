@@ -248,10 +248,21 @@ def _parse_pr_dict(item: dict, expected_base: str) -> PRInfo:
     )
 
 
+# How many open PRs fetch_prs() reads, newest first.
+_PR_LIST_LIMIT = 50
+
+
+def pr_limit_note(prs: list[PRInfo]) -> str:
+    """A line for answers built on fetch_prs() when its limit was reached, else ""."""
+    if len(prs) < _PR_LIST_LIMIT:
+        return ""
+    return f"Only the {_PR_LIST_LIMIT} newest open PRs were read; older ones, if any, are not counted or shown."
+
+
 def fetch_prs(
     repo: str | None = None,
     base: str | None = None,
-    limit: int = 50,
+    limit: int = _PR_LIST_LIMIT,
     cwd: str | Path | None = None,
 ) -> list[PRInfo]:
     resolved_base = base or _detect_default_branch(repo, cwd=cwd)
@@ -392,6 +403,8 @@ def format_prs_text(prs: list["PRInfo"], base: str) -> str:
     actionable = [p for p in prs if p.base_branch == base]
     wrong = len(prs) - len(actionable)
     lines = [f"Open PRs targeting {base}: {len(actionable)}  ({wrong} on wrong base, not shown)\n"]
+    if note := pr_limit_note(prs):
+        lines.append(note)
     for p in sorted(actionable, key=lambda x: (_STATUS_ORDER.index(x.status) if x.status in _STATUS_ORDER else 99, x.days_old)):
         impact = f"  blast_radius={p.blast_radius}" if p.blast_radius else ""
         lines.append(
@@ -523,6 +536,8 @@ def render_dashboard(prs: list[PRInfo], base: str = "v8", show_wrong_base: bool 
 
     print()
     print(bold(f"  graphify prs  ·  base: {base}  ·  {len(actionable)} PRs"))
+    if note := pr_limit_note(prs):
+        print(dim(f"  {note}"))
     print()
 
     if not actionable:
