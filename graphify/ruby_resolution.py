@@ -28,6 +28,11 @@ from typing import Any
 
 from .build import _is_file_node_label
 from .ids import label_key as _key
+from .rcfile import effective_suffix
+
+
+def _is_ruby_file(source_file: str) -> bool:
+    return effective_suffix(source_file) in (".rb", ".rake")
 
 
 def _method_name(label: object) -> str:
@@ -66,7 +71,7 @@ def _ruby_raw_calls(per_file: list[dict]) -> list[dict]:
             if not isinstance(rc, dict):
                 continue
             sf = str(rc.get("source_file", ""))
-            if sf.endswith((".rb", ".rake")):
+            if _is_ruby_file(sf):
                 calls.append(rc)
     return calls
 
@@ -89,7 +94,7 @@ def resolve_ruby_member_calls(
     ruby_file_nodes = [
         node
         for node in all_nodes
-        if str(node.get("source_file", "")).endswith((".rb", ".rake"))
+        if _is_ruby_file(str(node.get("source_file", "")))
         and _is_file_node_label(node.get("label"), node.get("source_file"))
     ]
     ruby_context_complete = bool(ruby_file_nodes) and all(
@@ -154,9 +159,7 @@ def resolve_ruby_member_calls(
         if cnode is not None:
             class_source = str(cnode.get("source_file", ""))
             method_source = str(node_by_id.get(tgt, {}).get("source_file", ""))
-            if not class_source.endswith((".rb", ".rake")) or not method_source.endswith(
-                (".rb", ".rake")
-            ):
+            if not _is_ruby_file(class_source) or not _is_ruby_file(method_source):
                 continue
             clabel = str(cnode.get("label", ""))
             class_def_nids.setdefault(_key(clabel), []).append(src)
@@ -174,12 +177,12 @@ def resolve_ruby_member_calls(
     # Also register class/module container nodes that own no `method` edge — a
     # method-less `Class.new(StandardError)` or an empty module — so a constant
     # receiver still resolves to a real node (#1640/#1634). External base stubs
-    # carry an empty source_file, so the `.rb` filter keeps them out.
+    # carry an empty source_file, so the language filter keeps them out.
     for n in all_nodes:
         nid = n.get("id")
         sf = str(n.get("source_file", ""))
         label = str(n.get("label", ""))
-        if nid and sf.endswith((".rb", ".rake")) and _BARE_CONST_RE.match(label):
+        if nid and _is_ruby_file(sf) and _BARE_CONST_RE.match(label):
             class_def_nids.setdefault(_key(label), []).append(str(nid))
             if "::" in label:
                 class_def_nids.setdefault(_key(label.split("::")[-1]), []).append(str(nid))
