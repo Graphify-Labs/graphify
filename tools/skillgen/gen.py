@@ -472,7 +472,7 @@ def _render_frontmatter(platform: Platform) -> str:
 # untranslated bash to the Windows variant. ``_POWERSHELL_BANNED_TOKENS`` is the
 # belt-and-braces post-check on the final body.
 
-_PY_INVOKE_POSIX = '$(cat graphify-out/.graphify_python) -c "'
+_PY_INVOKE_POSIX = '"$(cat graphify-out/.graphify_python)" -c "'
 _PY_INVOKE_PS_OPEN = "@'"
 _PY_INVOKE_PS_CLOSE = "'@ | & (Get-Content graphify-out\\.graphify_python) -"
 _MKDIR_POSIX = "mkdir -p graphify-out"
@@ -530,7 +530,7 @@ def _translate_bash_block(lines: list[str]) -> list[str]:
                 in_py = False
             else:
                 out.append(_unescape_bash_dq(line))
-        elif line == _PY_INVOKE_POSIX:
+        elif line in (_PY_INVOKE_POSIX, '$(cat graphify-out/.graphify_python) -c "'):
             out.append(_PY_INVOKE_PS_OPEN)
             in_py = True
         elif line == _MKDIR_POSIX:
@@ -608,6 +608,14 @@ _DEFAULT_WRITER_AGENT = ("general-purpose agent", '`subagent_type="general-purpo
 _WRITER_AGENT = {"pi-subagents": ("the `delegate` agent", "the `delegate` agent")}
 
 
+def _interpreter_blocks(shell: str) -> tuple[str, str]:
+    """Share the verified install and guard blocks across split and inline skills."""
+    resolver = _read_fragment("shell/python-resolver-posix.md").rstrip("\n")
+    install = _read_fragment(f"shell/{shell}.md").rstrip("\n").replace("{{python_resolver}}", resolver)
+    interp_guard = _read_fragment(f"shell/interpreter-guard-{shell}.md").rstrip("\n").replace("{{python_resolver}}", resolver)
+    return install, interp_guard
+
+
 def _render_core(platform: Platform) -> str:
     """Fill the shared core template's per-platform slots for this platform.
 
@@ -620,8 +628,7 @@ def _render_core(platform: Platform) -> str:
     if platform.dispatch is None:
         raise ValueError(f"split platform '{platform.key}' is missing a dispatch variant")
 
-    install = _read_fragment(f"shell/{platform.shell}.md").rstrip("\n")
-    interp_guard = _read_fragment(f"shell/interpreter-guard-{platform.shell}.md").rstrip("\n")
+    install, interp_guard = _interpreter_blocks(platform.shell)
     dispatch = _read_fragment(f"dispatch/{platform.dispatch}.md").rstrip("\n")
     query_stub = _read_fragment(_QUERY_STUB).rstrip("\n")
     writer_agent, writer_agent_arg = _WRITER_AGENT.get(platform.dispatch, _DEFAULT_WRITER_AGENT)
@@ -692,6 +699,8 @@ def render(platform: Platform) -> list[RenderedArtifact]:
     """
     if platform.bucket == "monolith":
         body = _read_fragment(f"core/{platform.monolith}.md")
+        install, guard = _interpreter_blocks(platform.shell)
+        body = body.replace("@@INSTALL@@", install).replace("@@INTERP_GUARD@@", guard)
         return [RenderedArtifact(platform.skill_dst, body)]
 
     if platform.bucket != "split":
@@ -1280,6 +1289,60 @@ def _is_watch_injection_fix_line(line: str) -> bool:
     )
 
 
+def _normalize_monolith_interpreters(
+    rendered: list[str], original: list[str],
+) -> list[str]:
+    """Undo only complete, anchored interpreter replacements before the multiset diff.
+
+    A single 'fi', fence, or even a complete resolver elsewhere must still
+    count as drift. Aider had no subcommand guard in the pinned baseline.
+    """
+    install, guard = _interpreter_blocks("posix")
+    step = "### Step 1 - Ensure graphify is installed"
+    detect = "### Step 2 - Detect files"
+    heading = "## Interpreter guard for subcommands"
+    update = "## For --update (incremental re-extraction)"
+    guard_intro = "Run this block before each subcommand, even if the interpreter file already exists."
+    expected_guard = [heading, "", guard_intro, "", *guard.splitlines(), "", "---", ""]
+    for start, end, expected in (
+        (step, detect, [step, "", *install.splitlines(), ""]),
+        (heading, update, expected_guard),
+    ):
+        if rendered.count(start) != 1 or rendered.count(end) != 1:
+            raise ValueError(f"missing or duplicate section: {start} / {end}")
+        first, last = rendered.index(start), rendered.index(end)
+        if rendered[first:last] != expected:
+            raise ValueError(f"unexpected interpreter block at {start}")
+        old = original[original.index(start):original.index(end)] if start in original else []
+        rendered[first:last] = old
+
+    # Compare commands with their pinned counterparts, preserving counts.
+    quoted = '"$(cat graphify-out/.graphify_python)"'
+    save_args = {
+        "query": ('QUESTION', 'NODE1 NODE2'),
+        "path_query": ('Path from NODE_A to NODE_B', 'NODE_A NODE_B'),
+        "explain": ('Explain NODE_NAME', 'NODE_NAME'),
+    }
+    replacements = {
+        'The next `--update` will extract this Q&A as a node in the graph.':
+            'Replace `QUESTION` with the question, `ANSWER` with your full answer text, `SOURCE_NODES` with the list of node labels you cited. This closes the feedback loop: the next `--update` will extract this Q&A as a node in the graph.',
+    }
+    for kind, (question, nodes) in save_args.items():
+        replacements[
+            '# Pass GRAPHIFY_QUESTION and GRAPHIFY_ANSWER via the process environment and cited nodes as positional arguments. Never paste their values into the script.' + "\n"
+            '"$(cat graphify-out/.graphify_python)" -m graphify save-result --question="${GRAPHIFY_QUESTION:?}" --answer="${GRAPHIFY_ANSWER:?}" --type ' + kind + ' --nodes "$@"'
+        ] = (f'{quoted[1:-1]} -m graphify save-result --question "{question}" '
+             f'--answer "ANSWER" --type {kind} --nodes {nodes}')
+    text = "\n".join(rendered)
+    for new, old in replacements.items():
+        text = text.replace(new, old)
+    return [
+        line.replace(quoted, quoted[1:-1], 1)
+        if line.lstrip().startswith((quoted + " -c ", quoted + " -m ")) else line
+        for line in text.splitlines()
+    ]
+
+
 def _is_graph_diff_direction_fix_line(line: str) -> bool:
     """Whether a line is part of the --update graph-diff direction fix (#4067).
 
@@ -1612,6 +1675,11 @@ def monolith_roundtrip(platform: Platform) -> list[str]:
         l for l in _normalise(_git_show(platform.roundtrip_ref)).splitlines()
         if not _is_trigger_line(l)
     ]
+
+    try:
+        rendered_lines = _normalize_monolith_interpreters(rendered_lines, original_lines)
+    except ValueError as exc:
+        return [f"[{platform.key}] unsanctioned monolith change: {exc}"]
 
     added = Counter(rendered_lines) - Counter(original_lines)
     removed = Counter(original_lines) - Counter(rendered_lines)
