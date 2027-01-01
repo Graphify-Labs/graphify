@@ -6355,3 +6355,121 @@ def test_markdown_reconcile_code_only_update_keeps_links(tmp_path):
         )
 
     assert _refs(after) == _refs(before)
+
+
+# --- wiki refresh on rebuild (#2006) ---
+
+def _project_with_wiki(tmp_path):
+    """Build a two-function project and export its wiki; returns the wiki folder."""
+    (tmp_path / "app.py").write_text(
+        "def alpha():\n    return beta()\n\ndef beta():\n    return 1\n", encoding="utf-8"
+    )
+    assert _rebuild_code(tmp_path, acquire_lock=False) is True
+    subprocess.run(
+        [sys.executable, "-m", "graphify", "export", "wiki"],
+        cwd=tmp_path, check=True, capture_output=True,
+    )
+    return tmp_path / "graphify-out" / "wiki"
+
+
+def _add_gamma_and_rebuild(tmp_path):
+    (tmp_path / "app.py").write_text(
+        "def alpha():\n    return beta()\n\ndef beta():\n    return gamma()\n\n"
+        "def gamma():\n    return 1\n",
+        encoding="utf-8",
+    )
+    assert _rebuild_code(tmp_path, acquire_lock=False) is True
+    graph = (tmp_path / "graphify-out" / "graph.json").read_text(encoding="utf-8")
+    assert "gamma" in graph
+
+
+def _wiki_text(wiki):
+    return "\n".join(page.read_text(encoding="utf-8") for page in wiki.glob("*.md"))
+
+
+def test_rebuild_refreshes_existing_wiki(tmp_path):
+    """An exported wiki must describe the current code after a rebuild."""
+    wiki = _project_with_wiki(tmp_path)
+    assert "beta" in _wiki_text(wiki)
+    assert "gamma" not in _wiki_text(wiki)
+
+    _add_gamma_and_rebuild(tmp_path)
+
+    assert "gamma" in _wiki_text(wiki)
+
+
+def test_rebuild_keeps_hand_written_wiki_pages(tmp_path):
+    """An automatic refresh must not delete a page the user added."""
+    wiki = _project_with_wiki(tmp_path)
+    note = wiki / "my-notes.md"
+    note.write_text("# Mine\n", encoding="utf-8")
+
+    _add_gamma_and_rebuild(tmp_path)
+
+    assert note.read_text(encoding="utf-8") == "# Mine\n"
+
+
+def test_rebuild_does_not_create_a_wiki(tmp_path):
+    """Users who never exported a wiki must not get one."""
+    _add_gamma_and_rebuild(tmp_path)
+
+    assert not (tmp_path / "graphify-out" / "wiki").exists()
+
+
+def test_rebuild_survives_wiki_refresh_failure(tmp_path, monkeypatch, capsys):
+    """A wiki error is reported but must not fail the graph update."""
+    _project_with_wiki(tmp_path)
+
+    def fail(*args, **kwargs):
+        raise OSError("disk full")
+
+    monkeypatch.setattr("graphify.wiki.to_wiki", fail)
+    _add_gamma_and_rebuild(tmp_path)
+
+    assert "wiki update skipped: disk full" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(
+    "options",
+    [{}, {"incremental": True}, {"changed_paths": [Path("app.py")]}],
+    ids=["full", "incremental", "hook"],
+)
+def test_rebuild_retries_a_failed_wiki_refresh(tmp_path, monkeypatch, options):
+    """A wiki left stale by an error is refreshed by the next rebuild, even with no code change."""
+    wiki = _project_with_wiki(tmp_path)
+
+    def fail(*args, **kwargs):
+        raise OSError("disk full")
+
+    with monkeypatch.context() as patched:
+        patched.setattr("graphify.wiki.to_wiki", fail)
+        _add_gamma_and_rebuild(tmp_path)
+    assert "gamma" not in _wiki_text(wiki)
+
+    assert _rebuild_code(tmp_path, acquire_lock=False, **options) is True
+    assert "gamma" in _wiki_text(wiki)
+
+    # Retried once, not on every later rebuild.
+    monkeypatch.setattr("graphify.wiki.to_wiki", fail)
+    before = _wiki_text(wiki)
+    assert _rebuild_code(tmp_path, acquire_lock=False, **options) is True
+    assert not (tmp_path / "graphify-out" / ".wiki.stale").exists()
+    assert _wiki_text(wiki) == before
+
+
+@pytest.mark.skipif(
+    sys.platform == "win32" or not hasattr(os, "geteuid") or os.geteuid() == 0,
+    reason="needs POSIX permissions that apply to this user",
+)
+def test_rebuild_retries_when_the_wiki_folder_was_read_only(tmp_path):
+    """The retry must not depend on being able to write inside wiki/."""
+    wiki = _project_with_wiki(tmp_path)
+    wiki.chmod(0o555)
+    try:
+        _add_gamma_and_rebuild(tmp_path)
+    finally:
+        wiki.chmod(0o755)
+    assert "gamma" not in _wiki_text(wiki)
+
+    assert _rebuild_code(tmp_path, acquire_lock=False) is True
+    assert "gamma" in _wiki_text(wiki)

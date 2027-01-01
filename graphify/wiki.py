@@ -301,6 +301,8 @@ def to_wiki(
     community_labels: dict[int, str] | None = None,
     cohesion: dict[int, float] | None = None,
     god_nodes_data: list[dict] | None = None,
+    *,
+    prune: bool = True,
 ) -> int:
     """Generate a Wikipedia-style wiki from the graph.
 
@@ -308,6 +310,9 @@ def to_wiki(
       - index.md            — agent entry point, catalog of all articles
       - <CommunityName>.md  — one article per community
       - <GodNodeLabel>.md   — one article per god node
+
+    Other *.md files in ``output_dir`` are deleted unless ``prune`` is False. A
+    file whose name differs from an article's only by case is always replaced.
 
     Returns the number of articles written (excluding index.md).
     """
@@ -472,7 +477,8 @@ def to_wiki(
             continue
         wanted = produced_by_fold.get(old_article.name.casefold())
         if wanted is None:
-            old_article.unlink()
+            if prune:
+                old_article.unlink()
         elif old_article.name != wanted:
             # Case-only relabel. On a case-SENSITIVE filesystem (ext4, most Linux
             # CI and production hosts) this run already wrote the correct content
