@@ -7,10 +7,12 @@ This builds the wheel once and asserts every committed skill artifact ships in i
 """
 from __future__ import annotations
 
+import errno
 import hashlib
 import subprocess
 import sys
 import tempfile
+import time
 import zipfile
 from contextlib import contextmanager
 from pathlib import Path
@@ -55,6 +57,9 @@ def _expected_artifacts() -> list[Path]:
     return bodies + refs + always
 
 
+_WHEEL_LOCK_CONTENDED_ERRNOS = frozenset({errno.EACCES, errno.EDEADLK})
+
+
 @contextmanager
 def _wheel_build_lock():
     """Serialise wheel builds that share one checkout's ``build/`` dir (#4603).
@@ -64,23 +69,86 @@ def _wheel_build_lock():
     concurrent pytest runs deleted each other's staged files and one run then
     skipped all dependent tests. The lock file lives in the system temp dir,
     keyed by the repo path, so it is shared across processes on the same
-    checkout without adding anything to the checkout itself. fcntl locks are
-    released by the OS even when the holder is killed, so a dead run never
-    wedges later ones. Platforms without fcntl fall back to no locking.
+    checkout without adding anything to the checkout itself. fcntl.flock is used
+    on POSIX and msvcrt.locking on Windows; both are released by the OS even
+    when the holder is killed, so a dead run never wedges later ones.
+    Platforms without either locking API fall back to no locking.
     """
     try:
         import fcntl
     except ImportError:
+        fcntl = None
+    try:
+        import msvcrt
+    except ImportError:
+        msvcrt = None
+    if fcntl is None and msvcrt is None:
         yield
         return
     key = hashlib.sha256(str(REPO).encode()).hexdigest()[:16]
     lock_path = Path(tempfile.gettempdir()) / f"graphify-wheel-build-{key}.lock"
     with open(lock_path, "a+") as fh:
-        fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+        if fcntl is not None:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+            return
+        # Windows byte-range locks are mandatory and non-blocking msvcrt calls
+        # report contention as EACCES/EDEADLK; poll until the other xdist
+        # worker releases the lock. If the filesystem cannot lock at all, run
+        # unlocked rather than spinning forever.
+        acquired = False
+        while True:
+            try:
+                fh.seek(0)
+                msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+                acquired = True
+                break
+            except OSError as exc:
+                if exc.errno not in _WHEEL_LOCK_CONTENDED_ERRNOS:
+                    break
+                time.sleep(0.05)
         try:
             yield
         finally:
-            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+            if acquired:
+                try:
+                    fh.seek(0)
+                    msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+                except OSError:
+                    pass
+
+
+def test_wheel_build_lock_falls_back_to_msvcrt_on_windows(tmp_path, monkeypatch):
+    """Without fcntl (Windows), the lock must poll msvcrt and unlock on exit (#5877).
+
+    Before the fix the function imported fcntl only and yielded with no lock
+    when it was unavailable, so concurrent Windows xdist workers raced in build/.
+    """
+    calls: list[int] = []
+    contended = {"first": True}
+
+    class FakeMsvcrt:
+        LK_NBLCK = 2
+        LK_UNLCK = 0
+
+        @staticmethod
+        def locking(_fd, mode, _nbytes):
+            calls.append(mode)
+            if mode == FakeMsvcrt.LK_NBLCK and contended.pop("first", False):
+                raise OSError(errno.EACCES, "lock held by another worker")
+
+    monkeypatch.setitem(sys.modules, "fcntl", None)
+    monkeypatch.setitem(sys.modules, "msvcrt", FakeMsvcrt)
+    monkeypatch.setattr(tempfile, "gettempdir", lambda: str(tmp_path))
+
+    with _wheel_build_lock():
+        assert calls == [FakeMsvcrt.LK_NBLCK, FakeMsvcrt.LK_NBLCK]
+
+    assert calls[-1] == FakeMsvcrt.LK_UNLCK
+    assert (tmp_path / f"graphify-wheel-build-{hashlib.sha256(str(REPO).encode()).hexdigest()[:16]}.lock").exists()
 
 
 @pytest.fixture(scope="module")
