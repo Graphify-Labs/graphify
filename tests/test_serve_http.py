@@ -390,6 +390,36 @@ def test_pr_tool_failure_sets_iserror(tmp_path, monkeypatch):
         assert "gh" in result["content"][0]["text"].lower()
 
 
+@pytest.mark.parametrize("base, first_line", [
+    ("main", "Actionable PRs targeting main: {n}"),
+    ("other", "No actionable PRs targeting other."),
+])
+def test_triage_prs_says_when_it_read_only_the_first_page(tmp_path, monkeypatch, base, first_line):
+    """With more open PRs than one gh page, the count is not the total."""
+    import graphify.prs as prs_mod
+
+    page: list = []
+    monkeypatch.setattr(prs_mod, "fetch_prs", lambda **k: page)
+    monkeypatch.setattr(prs_mod, "fetch_worktrees", lambda **k: {})
+    monkeypatch.setattr(prs_mod, "fetch_pr_files", lambda *a, **k: [])
+
+    app = serve_mod._build_http_app(_graph_file(tmp_path), json_response=True)
+    with _client(app) as client:
+        headers = _init_session(client)
+        for req_id, n in ((2, 50), (3, 49)):
+            page[:] = [
+                prs_mod._parse_pr_dict({"number": i, "title": f"PR {i}", "baseRefName": "main"}, base)
+                for i in range(n)
+            ]
+            resp = client.post("/mcp", headers=headers, json={
+                "jsonrpc": "2.0", "id": req_id, "method": "tools/call",
+                "params": {"name": "triage_prs", "arguments": {"base": base}},
+            })
+            text = resp.json()["result"]["content"][0]["text"]
+            assert text.startswith(first_line.format(n=n))
+            assert ("Only the 50 newest open PRs were read" in text) is (n == 50)
+
+
 def test_normal_tool_result_is_not_iserror(tmp_path):
     """A successful tool result must not be marked isError."""
     app = serve_mod._build_http_app(_graph_file(tmp_path), json_response=True)

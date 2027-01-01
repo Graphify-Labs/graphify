@@ -3998,7 +3998,10 @@ def _build_server(graph_path: str):
 
     def _tool_triage_prs(arguments: dict) -> str:
         from concurrent.futures import ThreadPoolExecutor, as_completed
-        from graphify.prs import fetch_prs, fetch_worktrees, fetch_pr_files, compute_pr_impact, _STATUS_ORDER, _detect_default_branch
+        from graphify.prs import (
+            fetch_prs, fetch_worktrees, fetch_pr_files, compute_pr_impact, pr_limit_note,
+            _STATUS_ORDER, _detect_default_branch,
+        )
         repo = arguments.get("repo") or None
         gh_cwd = None if repo else _graph_root()
         base = arguments.get("base") or _detect_default_branch(repo, cwd=gh_cwd)
@@ -4010,8 +4013,9 @@ def _build_server(graph_path: str):
         for pr in prs:
             pr.worktree_path = worktrees.get(pr.branch)
         actionable = [p for p in prs if p.base_branch == base and p.status not in ("WRONG-BASE", "STALE")]
+        note = pr_limit_note(prs)
         if not actionable:
-            return f"No actionable PRs targeting {base}."
+            return f"No actionable PRs targeting {base}." + (f"\n{note}" if note else "")
         # Fetch diffs concurrently then compute graph impact using in-memory G
         workers = min(8, len(actionable))
         with ThreadPoolExecutor(max_workers=workers) as pool:
@@ -4033,6 +4037,8 @@ def _build_server(graph_path: str):
             "Rank these by review priority. Higher blast_radius = more graph communities affected = higher merge risk.\n"
         )
         lines = [header]
+        if note:
+            lines.append(note)
         for p in sorted(actionable, key=lambda x: (_STATUS_ORDER.index(x.status) if x.status in _STATUS_ORDER else 99)):
             impact = f"  blast_radius={p.blast_radius}" if p.blast_radius else ""
             wt = f"  worktree={p.worktree_path}" if p.worktree_path else ""
