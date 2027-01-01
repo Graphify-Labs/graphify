@@ -2056,6 +2056,48 @@ def _is_ignored(
     return _eval(path)
 
 
+def _is_reincluded_by_explicit_rule(
+    path: Path,
+    root: Path,
+    patterns: list[tuple[Path, str]],
+) -> bool:
+    """Whether the last explicit ignore rule matching *path* itself is a ``!`` re-include.
+
+    Only .graphifyignore and --exclude patterns count (never .gitignore), per
+    #6156. Evaluates the same gitignore pattern semantics as _is_ignored for
+    the target path itself, without the ancestor parent-exclusion walk.
+    """
+    if not patterns:
+        return False
+    path = Path(os.path.abspath(path))
+    path_parts = path.parts
+    folded = tuple(map(os.path.normcase, path_parts)) if _CASEFOLD_PATHS else None
+    target_name = _nfc(path.name)
+    try:
+        is_dir = path.is_dir()
+    except OSError:
+        is_dir = False
+    last_negated: bool | None = None
+    for anchor, pattern in patterns:
+        negated, directory_only, path_relative, p = _parse_ignore_pattern(pattern)
+        if not p:
+            continue
+        rel = _lexical_relative(path, path_parts, anchor, folded)
+        if rel is None or rel == ".":
+            continue
+        if path_relative:
+            matched = _match_anchored_ignore_pattern(rel, p)
+        elif _CASEFOLD_PATHS:
+            matched = fnmatch.fnmatch(target_name, p)
+        else:
+            matched = fnmatch.fnmatchcase(target_name, p)
+        if matched and directory_only and not is_dir:
+            matched = False
+        if matched:
+            last_negated = negated
+    return bool(last_negated)
+
+
 def _is_scan_ignored(
     path: Path,
     root: Path,
@@ -2140,29 +2182,28 @@ def ignored_predicate(
             return True
         # Noise-dir pruning: os.walk never descends these, so anything beneath
         # one is excluded from the corpus regardless of ignore patterns.
+        # Load ignore files along this path's own lineage — detect()'s walk
+        # would have loaded exactly these before reaching the file (#1206).
         parent = root
         for part in rel_parts[:-1]:
             if _is_noise_dir(part, parent):
                 return True
             parent = parent / part
+            if parent not in loaded_dirs:
+                loaded_dirs.add(parent)
+                patterns.extend(_load_dir_own_ignore(parent, gitignore=gitignore))
+                explicit_patterns.extend(
+                    _load_dir_own_ignore(parent, gitignore=False)
+                )
             if parent not in linked_boundaries:
                 main_root = _linked_worktree_main_root(parent)
                 linked_boundaries[parent] = (
                     main_root is not None and _resolves_under_root(main_root, root)
                 )
-            if linked_boundaries[parent]:
+            if linked_boundaries[parent] and not _is_reincluded_by_explicit_rule(
+                parent, root, explicit_patterns
+            ):
                 return True
-        # Load ignore files along this path's own lineage — detect()'s walk
-        # would have loaded exactly these before reaching the file (#1206).
-        ancestor = root
-        for part in rel_parts[:-1]:
-            ancestor = ancestor / part
-            if ancestor not in loaded_dirs:
-                loaded_dirs.add(ancestor)
-                patterns.extend(_load_dir_own_ignore(ancestor, gitignore=gitignore))
-                explicit_patterns.extend(
-                    _load_dir_own_ignore(ancestor, gitignore=False)
-                )
         return _is_scan_ignored(
             path,
             root,
@@ -2454,8 +2495,13 @@ def detect(root: Path, *, follow_symlinks: bool | None = None, google_workspace:
                     # its .git file + commondir back-pointer identify it.
                     _wt_main = _linked_worktree_main_root(child)
                     if _wt_main is not None and _resolves_under_root(_wt_main, root):
-                        pruned_noise.append(str(child) + os.sep)
-                        continue
+                        # A .graphifyignore (or --exclude) `!` re-include naming
+                        # the worktree wins over the duplicate-checkout prune (#6156).
+                        if not _is_reincluded_by_explicit_rule(
+                            child, root, explicit_ignore_patterns
+                        ):
+                            pruned_noise.append(str(child) + os.sep)
+                            continue
                     # Directory-level pruning: ONE ignore evaluation excludes the
                     # whole subtree — os.walk never descends, so a 29k-file
                     # ignored dir costs one check, not one per contained file.
