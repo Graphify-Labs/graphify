@@ -41,13 +41,30 @@ how many times the caller has already casefolded.
 """
 from __future__ import annotations
 
+import functools
 import hashlib
 import re
 import unicodedata
+from pathlib import Path
 
-__all__ = ["normalize_id", "make_id", "decl_salt", "DeclIdRegistry"]
+__all__ = ["normalize_id", "make_id", "label_name", "label_key", "decl_salt", "DeclIdRegistry"]
+
+# The colon keeps unindexed stylesheets distinct from canonical file/symbol IDs.
+STYLESHEET_REFERENCE_PREFIX = "ref:stylesheet:"
+
+# Pre-compiled at module level so the hot path (hundreds of thousands of calls
+# per large-repo extract) doesn't re-parse the pattern on every call. ``re`` caches
+# compiled patterns internally, but compiling once here skips even the cache lookup
+# and makes the UNICODE semantics explicit. ``\w`` on a ``str`` pattern already
+# matches Unicode word characters, so ``re.UNICODE`` is redundant but kept for intent.
+_NONWORD_RE = re.compile(r"[^\w]+", re.UNICODE)
+_COLLAPSE_UNDERSCORE_RE = re.compile(r"_+")
+# What a node label carries besides the name (`.run()`, `List<T>`) is ASCII, so
+# every non-ASCII character belongs to the name.
+_LABEL_DECORATION_RE = re.compile(r"[^a-zA-Z0-9_\x80-\U0010ffff]+")
 
 
+@functools.lru_cache(maxsize=1 << 17)
 def normalize_id(s: str) -> str:
     r"""Normalize a single ID string to its canonical form.
 
@@ -72,16 +89,49 @@ def normalize_id(s: str) -> str:
     with a hard cap as a termination guard. Only then apply the ``[^\w]+`` filter,
     so every combining mark casefold introduced has been fully normalized before
     it is filtered (#2614 and its combining-mark follow-on).
+
+    Performance: the result is memoised (``functools.lru_cache``) because the same
+    id strings recur across the AST extractor, the builder's edge-endpoint
+    reconciliation and the dedup pass, and pure-ASCII inputs — the overwhelming
+    majority of real identifiers — take an ASCII fast-path. For a pure-ASCII ``s``,
+    ``s.casefold() == s.lower()`` stays ASCII, NFKC is the identity on ASCII, and the
+    loop therefore reaches its fixpoint at ``s.lower()`` in two passes; computing
+    ``s.lower()`` directly is byte-identical to running the loop, verified by a
+    differential check over every identifier harvested from this source tree plus an
+    adversarial Unicode set. Non-ASCII inputs still run the full fixpoint loop, so
+    semantics are unchanged for every input.
     """
-    cur = s
-    for _ in range(6):
-        nxt = unicodedata.normalize("NFKC", cur.casefold())
-        if nxt == cur:
-            break
-        cur = nxt
-    cur = re.sub(r"[^\w]+", "_", cur, flags=re.UNICODE)
-    cur = re.sub(r"_+", "_", cur)
+    if s.isascii():
+        # ASCII fast-path: casefold==lower and NFKC is the identity on ASCII, so the
+        # fixpoint loop would converge to exactly s.lower() (see docstring).
+        cur = s.lower()
+    else:
+        cur = s
+        for _ in range(6):
+            nxt = unicodedata.normalize("NFKC", cur.casefold())
+            if nxt == cur:
+                break
+            cur = nxt
+    cur = _NONWORD_RE.sub("_", cur)
+    cur = _COLLAPSE_UNDERSCORE_RE.sub("_", cur)
     return cur.strip("_")
+
+
+def label_name(label: object) -> str:
+    """The name in a node label, without its decoration: ``.run()`` -> ``run``."""
+    return _LABEL_DECORATION_RE.sub("", unicodedata.normalize("NFC", str(label)))
+
+
+def label_key(label: object) -> str:
+    """Key that compares two labels loosely: ``label_name`` without case and ``_``.
+
+    Two labels without the same letters never share a key, in any script. While
+    the key kept only ASCII letters, ``Заказ`` and ``Клиент`` both had an empty
+    one, and a call on either could bind to the other.
+    """
+    # Not casefold(): it would give the classes Straße and Strasse one key.
+    # lower() writes a Greek sigma at the end of a word as ς, elsewhere as σ.
+    return label_name(label).replace("_", "").lower().replace("ς", "σ")
 
 
 def decl_salt(name: str) -> str:
@@ -94,11 +144,16 @@ def decl_salt(name: str) -> str:
 class DeclIdRegistry:
     """Assign unique ids to declarations in one file.
 
-    Ownership is keyed by the id the declaration would have used, so two
-    declarations whose names normalize alike (``Foo`` / ``_Foo``, or ``Base`` in
-    two namespaces) stay distinct. A reference lookup by name only answers when
-    exactly one declaration in the file spells that name; an ambiguous name
-    keeps the caller's existing fallback.
+    Ownership is keyed by the id the declaration would have used plus its kind.
+    The first declaration to claim an id keeps it; a later one whose names
+    normalize alike is salted apart when it is a different kind spelled
+    differently (``class Foo`` / ``function foo``, #4904) or the same kind
+    spelled differently only by leading/trailing underscores (``_save`` /
+    ``save``, #2810). A same-kind respelling that differs otherwise (``Foo`` /
+    ``FOO``) and an identical spelling (prototype + body, a reopened class) reuse
+    the id. A reference lookup by name only answers when exactly one
+    declaration in the file spells that name; an ambiguous name keeps the
+    caller's existing fallback.
     """
 
     def __init__(self, reserved_ids=()):
@@ -109,45 +164,73 @@ class DeclIdRegistry:
         self._by_name: dict[tuple[str, str], set[str]] = {}
         self._salted: set[str] = set()
         self._spelled: dict[str, str] = {}
+        self._respelled: dict[tuple[str, str, str], str] = {}
 
-    def resolve(self, nid: str, name: str, kind: str, taken) -> str:
+    def resolve(self, nid: str, name: str, kind: str, taken, *,
+                register_lookup: bool = True) -> str:
         key = (kind, nid)
         owner = self._owners.get(nid)
         if owner == key:
-            return self._assigned[key]
-        if nid not in taken and owner is None:
+            first = self._spelled.get(nid, name)
+            if name == first or name.strip("_") != first.strip("_"):
+                resolved = self._assigned[key]
+            else:
+                # Same kind, spelled apart only by underscores (`_save` then
+                # `save`): two declarations, not a re-declaration (#2810). Salted
+                # from the spelling like any other collision, memoised per spelling.
+                resolved = self._respelled.get((kind, nid, name))
+                if resolved is None:
+                    resolved = self._salt(nid, name, kind, taken)
+                    self._owners[resolved] = (kind, resolved)
+                    self._assigned[(kind, resolved)] = resolved
+                    self._respelled[(kind, nid, name)] = resolved
+        elif nid not in taken and owner is None:
             self._owners[nid] = key
             self._assigned[key] = nid
             self._spelled[nid] = name
-            self._by_name.setdefault((kind, normalize_id(name)), set()).add(nid)
-            return nid
-        assigned = self._assigned.get(key)
-        if assigned is not None:
-            return assigned
-        # An id already used by a real declaration is a duplicate reference to
-        # that declaration (prototype owner, same name re-declared); reuse it
-        # instead of minting a second node. Only a salted id, whose owner stole
-        # the spelling from this declaration, forces a counter-salt (#4854). A
-        # different kind only counts as a duplicate when spelled the same (TS
-        # `class Foo` + `namespace Foo`): `class Foo` + `function foo` are two (#4904).
-        if (nid in taken and owner is not None and owner[0] != "file"
+            resolved = nid
+        elif (assigned := self._assigned.get(key)) is not None:
+            resolved = assigned
+        elif (nid in taken and owner is not None and owner[0] != "file"
                 and nid not in self._salted
                 and (owner[0] == kind or self._spelled.get(nid) == name)):
-            return nid
+            # An id already used by a real declaration is a duplicate reference to
+            # that declaration (prototype owner, same name re-declared); reuse it
+            # instead of minting a second node. Only a salted id, whose owner stole
+            # the spelling from this declaration, forces a counter-salt (#4854). A
+            # different kind only counts as a duplicate when spelled the same (TS
+            # `class Foo` + `namespace Foo`): `class Foo` + `function foo` are two (#4904).
+            resolved = nid
+        else:
+            resolved = self._salt(nid, name, kind, taken)
+            self._owners[resolved] = key
+            self._assigned[key] = resolved
+        if register_lookup:
+            self._by_name.setdefault((kind, normalize_id(name)), set()).add(resolved)
+        return resolved
+
+    def _salt(self, nid: str, name: str, kind: str, taken) -> str:
+        """Mint and record a salted id for ``name``; the caller records ownership."""
         base = make_id(nid, decl_salt(name))
         candidate = base
         counter = 2
         while candidate in taken or candidate in self._owners:
             candidate = make_id(base, str(counter))
             counter += 1
-        self._owners[candidate] = key
-        self._assigned[key] = candidate
         self._salted.add(candidate)
-        self._by_name.setdefault((kind, normalize_id(name)), set()).add(candidate)
+        self._spelled[candidate] = name
         return candidate
 
     def lookup(self, name: str, kinds=("type", "fn", "var", "ns", "alias")) -> str | None:
         norm = normalize_id(name)
+        # A declaration spelled exactly like the reference wins over one that
+        # only normalizes alike: once #4904 keeps `Session` and `session()`
+        # apart, `Session s;` names the declaration spelled `Session`, whatever
+        # its kind. Without an exact spelling the kind order decides, as before.
+        exact = {i for kind in kinds for i in self._by_name.get((kind, norm), ())
+                 if self._spelled.get(i) == name}
+        if len(exact) == 1:
+            return next(iter(exact))
         for kind in kinds:
             ids = self._by_name.get((kind, norm))
             if ids:
@@ -163,3 +246,29 @@ def make_id(*parts: str) -> str:
     what the builder produces from the joined string.
     """
     return normalize_id("_".join(p.strip("_.") for p in parts if p))
+
+
+def _file_stem(path: Path) -> str:
+    """Stem used as the node-ID prefix for a file and its symbols.
+
+    The full path (extension dropped) is preserved as path segments; ``make_id``
+    later collapses the separators to underscores. Using every segment — not just
+    the immediate parent dir (#1504) — means same-named files in different
+    directories get distinct IDs instead of colliding into one
+    last-writer-wins node:
+
+        docs/v1/api/README.md -> docs/v1/api/README -> docs_v1_api_readme
+        docs/v2/api/README.md -> docs/v2/api/README -> docs_v2_api_readme
+
+    Top-level files keep a bare stem (``setup.py`` -> ``setup``). When passed an
+    absolute path the whole path is encoded; the extract() id-remap post-pass
+    re-derives the canonical repo-relative form from ``source_file`` so the on-disk
+    location can't leak into the persisted IDs (#502).
+
+    Returns "" for a path with no name (``Path('.')`` — a source_file that equals
+    the scan root, so it has no per-file stem). Guarding here keeps
+    ``path.with_suffix("")`` from raising ``ValueError: '.' has an empty name`` and
+    protects every caller, not just ``_semantic_id_remap`` (#1618)."""
+    if not path.name:
+        return ""
+    return path.with_suffix("").as_posix()

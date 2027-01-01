@@ -25,7 +25,9 @@ from tools.skillgen import gen
 
 # Values the agent pastes by hand. IS_DIRECTED is deliberately absent: it is a
 # True/False taken from the user's own --directed flag, and the corpus cannot reach it.
-PASTED_PLACEHOLDERS = ("INPUT_PATH", "LABELS_DICT", "SPEC_PATH")
+# INPUT_PATH is matched only as the old quoted literal: since #4762 the scripts bind a
+# Python variable of that name from graphify-out/.graphify_root, which is safe.
+PASTED_PLACEHOLDERS = ("'INPUT_PATH'", "LABELS_DICT", "SPEC_PATH")
 
 # The closing quote may open a heredoc (Step 1 hands the scan path to Python that way);
 # the heredoc body is the sanctioned channel and is not part of the script.
@@ -104,97 +106,7 @@ def test_step5_loads_labels_as_json_data(path: str, content: str):
         assert "json.loads" in body, f"{path}: Step 5 does not parse the labels as JSON"
 
 
-# --- read_scan_root: the one place the root is read ---------------------------
-
-
-def _write_root(tmp_path: Path, text: str) -> Path:
-    out = tmp_path / "graphify-out"
-    out.mkdir()
-    (out / ".graphify_root").write_text(text, encoding="utf-8")
-    return out
-
-
-def test_read_scan_root_returns_the_recorded_root(tmp_path, monkeypatch):
-    from graphify.paths import read_scan_root
-
-    project = tmp_path / "project"
-    project.mkdir()
-    _write_root(project, str(project))
-    monkeypatch.chdir(project)
-    assert read_scan_root() == project.resolve()
-
-
-@pytest.mark.skipif(sys.platform == "win32", reason="Windows does not allow a trailing space in a folder name")
-def test_read_scan_root_keeps_a_trailing_space(tmp_path, monkeypatch):
-    """`.strip()` turned `proj ` into its sibling `proj` (#4346)."""
-    from graphify.paths import read_scan_root
-
-    spaced = tmp_path / "proj "
-    spaced.mkdir()
-    (tmp_path / "proj").mkdir()
-    _write_root(tmp_path, str(spaced))
-    monkeypatch.chdir(tmp_path)
-    assert read_scan_root() == spaced.resolve()
-
-
-def test_read_scan_root_accepts_a_subdirectory_of_the_cwd(tmp_path, monkeypatch):
-    from graphify.paths import read_scan_root
-
-    (tmp_path / "pkg").mkdir()
-    _write_root(tmp_path, str(tmp_path / "pkg"))
-    monkeypatch.chdir(tmp_path)
-    assert read_scan_root() == (tmp_path / "pkg").resolve()
-
-
-def test_read_scan_root_allows_a_root_outside_the_cwd(tmp_path, monkeypatch):
-    """`/graphify ~/other/project` records a root that is not under the cwd."""
-    from graphify.paths import read_scan_root
-
-    scanned = tmp_path / "scanned"
-    scanned.mkdir()
-    cwd = tmp_path / "cwd"
-    cwd.mkdir()
-    _write_root(cwd, str(scanned))
-    monkeypatch.chdir(cwd)
-    assert read_scan_root() == scanned.resolve()
-
-
-def test_read_scan_root_rejects_a_root_that_is_not_a_directory(tmp_path, monkeypatch):
-    from graphify.paths import read_scan_root
-
-    _write_root(tmp_path, str(tmp_path / "missing"))
-    monkeypatch.chdir(tmp_path)
-    with pytest.raises(ValueError, match="not a directory"):
-        read_scan_root()
-
-
-def test_read_scan_root_rejects_an_empty_file(tmp_path, monkeypatch):
-    from graphify.paths import read_scan_root
-
-    _write_root(tmp_path, "")
-    monkeypatch.chdir(tmp_path)
-    with pytest.raises(ValueError, match="empty"):
-        read_scan_root()
-
-
-def test_read_scan_root_requires_step1_to_have_run(tmp_path, monkeypatch):
-    from graphify.paths import read_scan_root
-
-    monkeypatch.chdir(tmp_path)
-    with pytest.raises(FileNotFoundError, match="run Step 1 first"):
-        read_scan_root()
-
-
-@pytest.mark.skipif(sys.platform == "win32", reason="'$(' is not valid in a Windows file name")
-def test_read_scan_root_treats_shell_syntax_as_a_plain_name(tmp_path, monkeypatch):
-    from graphify.paths import read_scan_root
-
-    hostile = tmp_path / "proj$(touch PWNED)"
-    hostile.mkdir()
-    _write_root(tmp_path, str(hostile))
-    monkeypatch.chdir(tmp_path)
-    assert read_scan_root() == hostile.resolve()
-    assert not (tmp_path / "PWNED").exists()
+# --- the real heredocs, run with hostile text -----------------------------------
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="runs the bash block")

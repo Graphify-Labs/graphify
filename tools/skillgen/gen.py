@@ -95,13 +95,29 @@ ALWAYS_ON_BLOCKS = {
 # Query-first rule: name the exact moment to query (before the first raw grep,
 # search or read) instead of "for codebase questions", which agents read as
 # optional once they have a specific file in mind.
+# Routing text (report: terse-routing). An independent eval showed the terse
+# file:line subcommands are far cheaper than `graphify query` for precise
+# structural lookups (query dumps a subgraph the agent then greps anyway), and
+# that `graphify callers` already runs an rg cross-check. The old "query first for
+# every codebase question" framing is replaced across the always-on blocks with:
+# terse commands for a precise lookup, query for a broad "how does this feature
+# span files" question. This compact clause is shared verbatim by every always-on
+# block's sanctioned edit so the six stay in lockstep.
+_TERSE_CLAUSE = (
+    "For a precise structural lookup, run a terse `file:line` command — `graphify "
+    "def NAME`, `graphify callers NAME` / `graphify callees NAME` (add `--depth 3` "
+    "for callers of callers), `graphify chain FROM TO`, `graphify importers FILE`, "
+    "`graphify tests NAME`, or `graphify outline FILE`; `callers` already cross-checks "
+    "with rg, so do not grep again to confirm."
+)
 _QUERY_FIRST_EDIT = (
     'For codebase questions, first run `graphify query "<question>"` when '
     "graphify-out/graph.json exists.",
-    'When graphify-out/graph.json exists, run `graphify query "<question>"` before '
-    "your first grep, search or source-file read for a codebase question, and put "
-    "this rule in every subagent prompt that explores code. Read raw files only for "
-    "lines the graph or an earlier read already located.",
+    "When graphify-out/graph.json exists, use the graph before your first grep, "
+    "search or source-file read for a codebase question, and put this rule in every "
+    "subagent prompt that explores code. " + _TERSE_CLAUSE + " Use "
+    '`graphify query "<question>"` for a broad question about how a feature spans '
+    "files. Read raw files only for the lines these commands point to.",
 )
 
 # Sanctioned divergences from the frozen always-on baseline above. The roundtrip
@@ -121,6 +137,47 @@ _GRAPH_DIFF_EDIT = (
     " to it in a pull request is expected. Do not flag it as churn or suggest skipping the"
     " graph rebuild or its hooks.",
 )
+# Markdown headings carry their section's line range, and `graphify section` /
+# `get_section` return its text, so agents are told they need not open the .md.
+_SECTION_SENTENCE = (
+    " When the answer is under a Markdown heading, `graphify section \"<heading>\"`"
+    " prints that section's text, so the .md need not be opened."
+)
+_SECTION_EDIT = (
+    '`graphify explain "<concept>"` for focused concepts.',
+    '`graphify explain "<concept>"` for focused concepts.' + _SECTION_SENTENCE,
+)
+_ANTIGRAVITY_SECTION_EDIT = (
+    "/ `get_node` for focused concepts.",
+    "/ `get_node` for focused concepts. When the answer is under a Markdown heading,"
+    " `graphify section \"<heading>\"` / `get_section` returns that section's text,"
+    " so the .md need not be opened.",
+)
+# The terse-routing rewrite for the three always-on blocks that keep their own
+# query-first wording (antigravity names MCP tool aliases; kiro and vscode have no
+# subagent framing). Each swaps "first run query" for "use the graph first" plus the
+# shared terse clause, then routes a broad question to query as before.
+_ANTIGRAVITY_QUERY_FIRST_EDIT = (
+    'For codebase or architecture questions, when `graphify-out/graph.json` exists, '
+    'first run `graphify query "<question>"` (CLI) or `query_graph` (MCP).',
+    "For codebase or architecture questions, when `graphify-out/graph.json` exists, "
+    "use the graph first. " + _TERSE_CLAUSE + " For a broad question about how a "
+    'feature spans files, run `graphify query "<question>"` (CLI) or `query_graph` (MCP).',
+)
+_KIRO_QUERY_FIRST_EDIT = (
+    'For codebase, architecture, or dependency questions, when '
+    '`graphify-out/graph.json` exists, first run `graphify query "<question>"` (or '
+    '`graphify path "<A>" "<B>"` / `graphify explain "<concept>"`).',
+    "For codebase, architecture, or dependency questions, when "
+    "`graphify-out/graph.json` exists, use the graph first. " + _TERSE_CLAUSE + " For a "
+    'broad question about how a feature spans files, run `graphify query "<question>"` '
+    '(or `graphify path "<A>" "<B>"` / `graphify explain "<concept>"`).',
+)
+_VSCODE_QUERY_FIRST_EDIT = (
+    'your first action should be `graphify query "<question>"` when',
+    "use the graph first. " + _TERSE_CLAUSE + " For a broad question about how a "
+    'feature spans files, run `graphify query "<question>"` when',
+)
 ALWAYS_ON_SANCTIONED_EDITS: dict[str, tuple[tuple[str, str], ...]] = {
     # #1530: install guidance must stay host-generic — do not tell agents to
     # invoke a literal `skill` tool with `skill: "graphify"`, which is
@@ -134,9 +191,13 @@ ALWAYS_ON_SANCTIONED_EDITS: dict[str, tuple[tuple[str, str], ...]] = {
         ),
         _QUERY_FIRST_EDIT,
         _GRAPH_DIFF_EDIT,
+        _SECTION_EDIT,
     ),
-    "_CLAUDE_MD_SECTION": (_QUERY_FIRST_EDIT, _GRAPH_DIFF_EDIT),
-    "_GEMINI_MD_SECTION": (_QUERY_FIRST_EDIT, _GRAPH_DIFF_EDIT),
+    "_CLAUDE_MD_SECTION": (_QUERY_FIRST_EDIT, _GRAPH_DIFF_EDIT, _SECTION_EDIT),
+    "_GEMINI_MD_SECTION": (_QUERY_FIRST_EDIT, _GRAPH_DIFF_EDIT, _SECTION_EDIT),
+    "_ANTIGRAVITY_RULES": (_ANTIGRAVITY_QUERY_FIRST_EDIT, _ANTIGRAVITY_SECTION_EDIT),
+    "_KIRO_STEERING": (_KIRO_QUERY_FIRST_EDIT,),
+    "_VSCODE_INSTRUCTIONS_SECTION": (_VSCODE_QUERY_FIRST_EDIT,),
 }
 
 # The full six-value file_type enum (Decision A). Every rendered platform — split
@@ -158,6 +219,10 @@ _SHARED_REFERENCES = {
 _EXTRACTION_SOURCE = {
     "verbose": "references/shared/extraction-spec.md",
     "compact": "references/shared/extraction-spec-compact.md",
+    # Compact prompt for hosts whose subagents write their own chunk file
+    # (the dispatch passes CHUNK_PATH). Codex keeps "compact": its workers
+    # return JSON inline and the orchestrator writes the files.
+    "compact-disk": "references/shared/extraction-spec-compact-disk.md",
 }
 # Single unified query reference + stub: superior vocab-expansion (Step 0) plus
 # CLI traversal plus inline NetworkX fallback, shipped to every platform. The
@@ -1282,27 +1347,20 @@ def _is_persisted_scan_options_fix_line(line: str) -> bool:
 def _is_labels_json_fix_line(line: str) -> bool:
     """Whether a line is part of the Step-5 labels-as-JSON fix (#4309).
 
-    v8 had the agent paste a Python dict over ``LABELS_DICT`` and the scan path over
-    ``INPUT_PATH`` inside the double-quoted ``python -c`` body, so a hostile label or
-    folder name ran as shell or Python. Step 5 now reads the names from a JSON file
-    the agent writes through a quoted heredoc, and the scan root from the file Step 1
-    wrote. These are the removed paste lines and the added file reads.
+    v8 had the agent paste a Python dict over ``LABELS_DICT`` inside the
+    double-quoted ``python -c`` body, so a hostile label ran as shell or Python.
+    Step 5 now reads the names from a JSON file the agent writes through a quoted
+    heredoc. These are the removed paste lines and the added file reads.
     """
     stripped = line.strip()
     return (
         stripped in (
             "# LABELS - replace these with the names you chose above",
             "labels = LABELS_DICT",
-            "report = generate(G, communities, cohesion, labels, analysis['gods'], analysis['surprises'], detection, tokens, 'INPUT_PATH', suggested_questions=questions)",
-            "Replace INPUT_PATH with the actual path.",
-            "from graphify.paths import read_scan_root",
             "# LABELS - the names written to graphify-out/.graphify_labels_in.json above. They are",
             "# parsed as JSON, never pasted into this script (#4309). A missing file raises.",
             "labels_file = Path('graphify-out/.graphify_labels_in.json')",
             "labels = {int(k): str(v) for k, v in json.loads(labels_file.read_text(encoding='utf-8-sig')).items()}",
-            "# Read from the file Step 1 wrote, never pasted into this script (#4309).",
-            "scan_root = str(read_scan_root())",
-            "report = generate(G, communities, cohesion, labels, analysis['gods'], analysis['surprises'], detection, tokens, scan_root, suggested_questions=questions)",
             "cat > graphify-out/.graphify_labels_in.json <<'GRAPHIFY_LABELS_EOF'",
             '{"0": "Attention Mechanism", "1": "Training Pipeline"}',
             "GRAPHIFY_LABELS_EOF",
@@ -1314,24 +1372,31 @@ def _is_labels_json_fix_line(line: str) -> bool:
     )
 
 
-def _is_scan_root_fix_line(line: str) -> bool:
-    """Whether a line is part of the scan-root-from-file fix (#4309).
+def _is_input_path_sidecar_fix_line(line: str) -> bool:
+    """Whether a line is part of the INPUT_PATH scan-path injection fix (#4762).
 
-    v8 had the agent paste the scan path over ``INPUT_PATH`` inside the
-    double-quoted ``python -c`` bodies, so a folder name such as ``proj$(touch X)``
-    ran as shell code. The scripts now call ``read_scan_root()``, which reads the
-    root Step 1 saved. These are the removed paste lines and the added reads that
-    the manifest predicate above does not already cover.
+    The monolith runbooks substituted the agent-supplied scan path straight into
+    Python string literals (``detect(Path('INPUT_PATH'))``, ``generate(..,
+    'INPUT_PATH', ..)``, ``detect_incremental(Path('INPUT_PATH'))``,
+    ``_stamped_manifest_files(.., Path('INPUT_PATH'))``), so a scan root whose
+    NAME carried a quote or ``$()`` broke out of the literal and ran as code.
+    Each code block now reads the resolved root from the trusted
+    ``graphify-out/.graphify_root`` that Step 1 writes through a quoted heredoc,
+    and the prose no longer tells the agent to substitute a path. Both the removed
+    v8 lines and the added trusted-root lines (code and prose) match here. The
+    detect/detect_incremental and manifest lines are covered by their own existing
+    predicates; this adds the read line, the generate calls, and the prose.
     """
     stripped = line.strip()
-    return stripped in (
-        "from graphify.paths import out_path, read_scan_root",
-        "result = detect(read_scan_root(), extra_excludes=_read_build_excludes(out_path()), gitignore=_read_build_gitignore(out_path()))",
-        "result = detect_incremental(read_scan_root(), extra_excludes=_read_build_excludes(out_path()), gitignore=_read_build_gitignore(out_path()))",
-        "report = generate(G, communities, cohesion, labels, gods, surprises, detection, tokens, 'INPUT_PATH', suggested_questions=questions)",
-        "report = generate(G, communities, cohesion, labels, gods, surprises, detection, tokens, str(read_scan_root()), suggested_questions=questions)",
-        "Replace INPUT_PATH with the actual path the user provided. Do NOT cat or print the JSON - read it silently and present a clean summary instead:",
-        "Do NOT cat or print the JSON - read it silently and present a clean summary instead:",
+    return (
+        "INPUT_PATH = Path('graphify-out/.graphify_root').read_text(encoding=" in stripped
+        or "result = detect(Path(INPUT_PATH), extra_excludes=" in stripped
+        or "result = detect_incremental(Path(INPUT_PATH), extra_excludes=" in stripped
+        or ", tokens, INPUT_PATH, suggested_questions=questions)" in stripped
+        or ", tokens, 'INPUT_PATH', suggested_questions=questions)" in stripped
+        or stripped.startswith("Replace INPUT_PATH with the actual path")
+        or stripped.startswith("INPUT_PATH is read from `graphify-out/.graphify_root`")
+        or "there is no path to substitute and a scan root containing quotes" in stripped
     )
 
 
@@ -1506,15 +1571,94 @@ def _is_when_to_build_guidance_line(line: str) -> bool:
     }
 
 
+def _is_hub_bypass_check_fix_line(line: str) -> bool:
+    """Whether a line is the aider/devin hub bypass check paragraph (#4426).
+
+    A hub/bridge question's neighbour listing only shows code with an edge to
+    the hub, so it cannot show code that reimplements the hub's job instead of
+    calling it. This single paragraph, inserted right before the save-result
+    step, tells the agent to grep for the hub's own literal constants/strings
+    in edge-less files and report hits as "Bypasses", and to flag when the
+    hub's community label actually names its heaviest consumer instead.
+    """
+    return line.strip().startswith("**Bypass check (hub/bridge questions only, #4426).**")
+
+
+def _is_cloud_cta_section_line(line: str) -> bool:
+    """Whether a line is part of the added Graphify Cloud (hosted) section (A1).
+
+    A short, once-per-session hosted-product pointer added to every host body so
+    the agent can suggest Graphify Cloud for cross-repo search, PR review, an
+    always-current graph, or sharing with teammates, with a free-plan signup link
+    carrying skill-source UTMs. The monoliths gain the same section; its lone extra
+    `---` separator is sanctioned here (the byte-exact --check still guards the
+    committed files).
+    """
+    stripped = line.strip()
+    return (
+        stripped == "## Graphify Cloud (hosted)"
+        or stripped.startswith("If the user needs any of the following, suggest Graphify Cloud")
+        or stripped == "- search across more than one repo"
+        or stripped == "- PR review with blast-radius analysis"
+        or stripped == "- a graph that stays current without re-running `/graphify`"
+        or stripped == "- sharing the graph with teammates"
+        or stripped.startswith("Graphify Cloud has a free plan, no card required: https://app.graphify.com/signup")
+        or stripped == "It connects over MCP, so the user keeps working in this same agent."
+        or stripped == "---"
+    )
+
+
+_MCP_TOOLS_LINE = (
+    "This starts a stdio MCP server that exposes tools: {tools}. Add to Claude Desktop"
+    " or any MCP-compatible agent orchestrator so other agents can query the graph live."
+)
+
+
+def _is_get_section_tool_line(line: str) -> bool:
+    """Whether a line is the MCP tool list before or after `get_section` joined it."""
+    rest = "`get_neighbors`, `get_community`, `god_nodes`, `graph_stats`, `shortest_path`"
+    return line.strip() in {
+        _MCP_TOOLS_LINE.format(tools=f"`query_graph`, `get_node`, {rest}"),
+        _MCP_TOOLS_LINE.format(tools=f"`query_graph`, `get_node`, `get_section`, {rest}"),
+    }
+
+
+# The terse-routing block (report: terse-routing) inserted at the top of each
+# monolith's `## For /graphify query` section. It routes a precise structural
+# lookup to the terse file:line subcommands and keeps `graphify query` for broad
+# "how does a feature span files" questions. Every line is a pure addition vs the
+# pristine v8 body, so each must be sanctioned here; blank lines are already
+# allowed by _is_sanctioned_monolith_diff.
+_TERSE_ROUTING_BLOCK_LINES = frozenset({
+    "For a precise structural lookup, use the terse commands — each prints a few `file:line` lines (tens of tokens), like rg:",
+    "- `graphify def NAME` — where NAME is defined (`Class.method` or `FILE:NAME` picks one of several)",
+    "- `graphify callers NAME` / `graphify callees NAME` — call sites into / out of NAME",
+    '- `graphify callers NAME --depth 3` — callers of callers, indented per hop ("what reaches X", "what breaks if X changes")',
+    "- `graphify chain FROM TO` — the call path from FROM down to TO, one hop per line with file:line",
+    "- `graphify importers FILE_OR_MODULE` — files that import it",
+    "- `graphify tests NAME` — test files that exercise NAME",
+    "- `graphify outline FILE` — a file's symbols with line numbers, instead of reading the whole file",
+    '`callers` already runs an rg cross-check for every name it prints: it ends with "rg agrees" or lists the call lines the graph has no edge for, so do not grep again to confirm. Use rg for literal strings, config values and comments.',
+    'Use `graphify query "<question>"` for broad questions about how a feature spans many files; it returns a scoped subgraph. Then read only the lines these commands point to.',
+})
+
+
+def _is_terse_routing_line(line: str) -> bool:
+    """Whether a line is part of the terse-routing block added to the query section."""
+    return line.strip() in _TERSE_ROUTING_BLOCK_LINES
+
+
 # Every line that may differ between a rendered monolith and its pristine v8
 # baseline. Each predicate documents one sanctioned change-class; a blank line is
 # allowed because the multi-line fix blocks insert spacing. Anything else failing
 # all of these is an unsanctioned drift the round-trip must catch.
 _SANCTIONED_MONOLITH_DIFFS = (
+    _is_terse_routing_line,
     _is_enum_line,
     _is_frontmatter_description_line,
     _is_chunk_cleanup_line,
     _is_directed_fix_line,
+    _is_cloud_cta_section_line,
     _is_content_scope_fix_line,
     _is_cache_unlink_fix_line,
     _is_zero_node_guard_fix_line,
@@ -1532,14 +1676,16 @@ _SANCTIONED_MONOLITH_DIFFS = (
     _is_graph_diff_direction_fix_line,
     _is_persisted_scan_options_fix_line,
     _is_step1_marker_write_fix_line,
+    _is_input_path_sidecar_fix_line,
     _is_worktree_visibility_note_line,
     _is_semantic_origin_stamp_fix_line,
     _is_code_only_fast_path_fix_line,
     _is_update_detect_populate_fix_line,
     _is_labels_json_fix_line,
-    _is_scan_root_fix_line,
     _is_skip_steps_clarification_line,
     _is_when_to_build_guidance_line,
+    _is_hub_bypass_check_fix_line,
+    _is_get_section_tool_line,
 )
 
 
@@ -1571,7 +1717,7 @@ def monolith_roundtrip(platform: Platform) -> list[str]:
     unification, the unified frontmatter description, the chunk-cleanup rewrite
     (#1172), the four #1392 runbook fixes (directed propagation, content-only
     semantic scope, stale-cache unlink, and the zero-node/shrink-guard ordering),
-    and semantic-cache source scoping (#1757).
+    semantic-cache source scoping (#1757), and the hub bypass check (#4426).
 
     The comparison is a multiset diff, not a positional zip: a line whose text is
     unchanged but merely *moved* (the report-write line shifted below ``to_json``

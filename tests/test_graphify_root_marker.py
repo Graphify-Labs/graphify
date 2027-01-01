@@ -122,3 +122,22 @@ def test_no_module_strips_the_marker_after_decoding_it():
         if "utf-8-sig" in line and ".strip()" in line
     ]
     assert not offenders, offenders
+
+
+def test_no_shipped_skill_strips_the_marker_it_reads():
+    """The skill blocks read the marker inline (#4762), so they need the same rule
+    as the hook bodies: drop one trailing newline, keep the spaces."""
+    import graphify
+
+    pkg = Path(graphify.__file__).parent
+    reads = [
+        (path.relative_to(pkg), number, line)
+        for path in pkg.rglob("*.md")
+        for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1)
+        if ".graphify_root').read_text(" in line
+    ]
+    assert reads, "no skill block reads .graphify_root inline any more"
+    offenders = [f"{path}:{number}" for path, number, line in reads
+                 if ".strip()" in line
+                 or ".removesuffix(chr(10)).removesuffix(chr(13))" not in line]
+    assert not offenders, offenders
