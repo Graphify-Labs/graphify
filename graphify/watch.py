@@ -1195,6 +1195,165 @@ def _java_constructor_callers(
     ]
 
 
+def _edited_symbols(
+    stored: list[dict], methods: list[dict], node_by_id: dict[str, dict], fresh: dict,
+) -> "set[tuple[str, str]]":
+    """(owning type, label) of each symbol an edited file gained or lost, from
+    its stored nodes and ``method`` edges and a fresh extraction of it."""
+    # A node without a source file stands in for a type declared elsewhere.
+    declared = [n for n in fresh.get("nodes", []) if n.get("source_file")]
+    ids = {n["id"] for n in stored}
+    # A Go method or a Swift extension can sit apart from its type, which only
+    # a file extracted alone then lists as its own.
+    elsewhere = {
+        ("", str(node_by_id[e["source"]].get("label") or "")) for e in methods
+        if e.get("source") in node_by_id and e["source"] not in ids
+    }
+
+    def symbols(nodes: list[dict], edges: list[dict], by_id: dict) -> "set[tuple[str, str]]":
+        owners = {
+            e.get("target"): str(by_id[e["source"]].get("label") or "") for e in edges
+            if e.get("relation") == "method" and e.get("source") in by_id
+        }
+        return {
+            (owners.get(n.get("id"), ""), label) for n in nodes
+            if _SYMBOL_NAME_RE.match(label := str(n.get("label") or ""))
+        }
+
+    fresh_by_id = {n.get("id"): n for n in fresh.get("nodes", [])}
+    return (
+        symbols(stored, methods, node_by_id)
+        ^ (symbols(declared, fresh.get("edges", []), fresh_by_id) - elsewhere)
+    )
+
+
+# `save()`, `.save()`, `save!()` and `Store`, but not a file name or a docstring.
+_SYMBOL_NAME_RE = re.compile(r"\.?([^\W\d][\w$]*)[!?]?(?:\(\))?$")
+_SYMBOL_TOKEN_RE = re.compile(r"[^\W\d][\w$]*")
+
+# Languages whose importers can be re-extracted alone and still resolve every
+# file they use. PHP, Rust, C#, Lua and Objective-C importers can lose links to
+# unchanged files that way. Every importer of an edited Java file is re-extracted
+# already.
+_SYMBOL_REFRESH_SUFFIXES = frozenset({
+    ".py", ".pyi", ".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx", ".mts", ".cts",
+    ".go", ".kt", ".kts", ".groovy", ".ex", ".exs",
+    ".c", ".cc", ".cpp", ".cxx", ".h", ".hh", ".hpp", ".hxx",
+})
+
+
+def _changed_symbol_importers(
+    targets: list[Path],
+    code_files: list[Path],
+    stored_nodes: list[dict],
+    stored_edges: list[dict],
+    identity: "Callable[[str], str | None]",
+    root: Path,
+    exclude: "set[Path]",
+) -> list[Path]:
+    """Unchanged importers that name a symbol a changed file gained or lost.
+
+    ``app.py`` calling ``save`` from ``store.py`` holds no ``calls`` edge while
+    ``store.py`` has no ``save``, and nothing in the stored graph says it is
+    waiting for one. Once ``save`` is added (or comes back after a rename is
+    undone) only re-extracting ``app.py`` draws the edge a full build has.
+
+    A changed file is parsed here to compare its symbols with the stored ones,
+    so an edit that keeps every symbol widens nothing. Importers are followed
+    transitively, since a name can arrive through a re-export or a base class,
+    but only a file whose text has one of the changed names is returned.
+    A Go file also sees its own package's files without importing them. A match
+    in a comment only costs a re-extraction.
+    """
+    from graphify.build import _is_ast_tier
+    from graphify.extract import (
+        _CONSTRUCTION_CTOR_NAME_BY_SUFFIX, _get_extractor, _safe_extract_with_xaml_root,
+    )
+    from graphify.paths import stash_preread_bytes
+
+    changed = {
+        key: Path(os.path.abspath(p)) for p in targets
+        if p.suffix.lower() in _SYMBOL_REFRESH_SUFFIXES and (key := identity(str(p)))
+    }
+    node_source: dict[str, str] = {}
+    node_by_id: dict[str, dict] = {}
+    before: dict[str, list[dict]] = {}
+    for node in stored_nodes:
+        key = identity(str(node["source_file"])) if node.get("source_file") else None
+        if key and isinstance(node.get("id"), str):
+            node_source[node["id"]] = key
+            node_by_id[node["id"]] = node
+            if key in changed and _is_ast_tier(node):
+                before.setdefault(key, []).append(node)
+    if not before:
+        return []
+
+    importers: dict[str, set[str]] = {}
+    methods: dict[str, list[dict]] = {}
+    for edge in stored_edges:
+        relation = edge.get("relation")
+        provider = node_source.get(str(edge.get("target") or ""))
+        if relation == "method" and provider in before:
+            methods.setdefault(provider, []).append(edge)
+        elif relation in _IMPORT_EDGE_RELATIONS and provider and edge.get("source_file"):
+            owner = identity(str(edge["source_file"]))
+            if owner and owner != provider:
+                importers.setdefault(provider, set()).add(owner)
+
+    corpus: dict[str, Path] = {}
+    go_packages: dict[Path, set[str]] = {}
+    for path in code_files:
+        absolute = Path(os.path.abspath(path))
+        key = identity(str(absolute)) if absolute not in exclude else None
+        if key and absolute.suffix.lower() in _SYMBOL_REFRESH_SUFFIXES:
+            corpus[key] = absolute
+            if absolute.suffix == ".go":
+                go_packages.setdefault(absolute.parent, set()).add(key)
+
+    texts: dict[str, set[str]] = {}
+    partners: set[str] = set()
+    for key, nodes in before.items():
+        path = changed[key]
+        reachable: set[str] = set()
+        pending = [key]
+        while pending:
+            for owner in importers.get(pending.pop(), ()):
+                if owner not in reachable:
+                    reachable.add(owner)
+                    pending.append(owner)
+        if path.suffix == ".go":
+            reachable |= go_packages.get(path.parent, set())
+        reachable = (reachable & corpus.keys()) - changed.keys() - partners
+        extractor = _get_extractor(path) if reachable and path.is_file() else None
+        if extractor is None:
+            continue
+        # A long-running watch may still hold this file's bytes from before the edit.
+        stash_preread_bytes(path, None)
+        fresh = _safe_extract_with_xaml_root(extractor, path, root)
+        if fresh.get("error"):
+            continue
+        constructor = _CONSTRUCTION_CTOR_NAME_BY_SUFFIX.get(path.suffix.lower())
+        names = set()
+        for owner_label, label in _edited_symbols(
+            nodes, methods.get(key, []), node_by_id, fresh,
+        ):
+            name = _SYMBOL_NAME_RE.match(label).group(1)
+            # Callers of a constructor write the class name: `Store()`.
+            names.add(owner_label if owner_label and name == constructor else name)
+        if not names:
+            continue
+        for owner in reachable:
+            if owner not in texts:
+                try:
+                    text = corpus[owner].read_text(encoding="utf-8", errors="replace")
+                except OSError:
+                    text = ""
+                texts[owner] = set(_SYMBOL_TOKEN_RE.findall(text))
+            if not names.isdisjoint(texts[owner]):
+                partners.add(owner)
+    return [corpus[key] for key in sorted(partners)]
+
+
 def _incremental_partners(
     targets: list[Path],
     deleted: "set[str]",
@@ -1214,7 +1373,8 @@ def _incremental_partners(
     (including package ``__init__.py`` submodules), importers of edited Python
     package initializers and their parent packages, then the JS/TS importers of
     any barrel among the widened set, so a barrel's colliding sibling and a
-    deleted partial's importers are both followed.
+    deleted partial's importers are both followed. Last come the importers that
+    name a symbol an edited file gained or lost.
     """
     nodes = stored_graph.get("nodes", [])
     edges = stored_graph.get("links", stored_graph.get("edges", []))
@@ -1254,12 +1414,17 @@ def _incremental_partners(
     barrel = _js_barrel_importers(
         widened, deleted, code_files, nodes, edges, identity, exclude,
     )
+    # Not part of the chain: these files are unchanged and their own importers
+    # were followed, so a package or barrel here brings in none of its others.
+    symbol_importers = _changed_symbol_importers(
+        targets, code_files, nodes, edges, identity, root, exclude,
+    )
     # A file the chain adds after the collision pass needs its own collision
     # partners, or it is re-extracted alone and loses the salt a full build gives.
-    later = [*java_callers, *invalidated_importers, *added_importers, *go_package, *kotlin, *shadowed, *py_shadowed, *barrel]
+    later = [*java_callers, *invalidated_importers, *added_importers, *go_package, *kotlin, *shadowed, *py_shadowed, *barrel, *symbol_importers]
     if later:
         collision += _id_collision_partners(
-            widened + barrel, deleted, code_files, nodes, identity, root, exclude, edges,
+            widened + barrel + symbol_importers, deleted, code_files, nodes, identity, root, exclude, edges,
         )
     seen = {Path(os.path.abspath(p)).as_posix() for p in targets}
     out: list[Path] = []
