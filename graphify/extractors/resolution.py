@@ -1255,6 +1255,11 @@ def _retarget_imports_to_context_file_nodes(
             edge["target"] = next(iter(ids))
 
 
+def _path_salt(source_key: str) -> str:
+    """Tells apart two paths that ``_make_id`` normalizes to the same id."""
+    return hashlib.sha1(source_key.encode("utf-8")).hexdigest()[:6]
+
+
 def _disambiguate_colliding_node_ids(
     nodes: list[dict],
     edges: list[dict],
@@ -1283,7 +1288,12 @@ def _disambiguate_colliding_node_ids(
     salted (``b_swift_int`` for a type ``Int`` two files reference). A batch
     stub with one of these ids collides with it just as it would in a full
     build, so it is salted with its own path even when it is alone in the batch.
+    The same goes for a batch stub with the id of a ``context_nodes`` node: the
+    class ``K`` referenced from ``b.rb`` and the file ``K.rb`` are both ``k``, and
+    left there the reference would land on the file instead of the class.
     """
+    from graphify.extract import _file_node_id
+
     _retarget_imports_to_context_file_nodes(nodes, edges, root, context_nodes)
     by_id: dict[str, list[dict]] = {}
     # Files whose copy of a node an earlier merge folded into it (Go, #5304). Their
@@ -1302,11 +1312,34 @@ def _disambiguate_colliding_node_ids(
 
     remap: dict[tuple[str, str], str] = {}
     ambiguous_ids: set[str] = set()
-    taken_stub_ids = frozenset(context_stub_ids or ())
+    held_ids: set[str] = set()  # of the nodes of files outside the batch
+    taken_stub_ids = set(context_stub_ids or ())
+    # file -> what its salted ids start and end with, and its own id
+    salts: dict[str, tuple[str, str, str]] = {}
+    for node in context_nodes or ():
+        nid, source_file = node.get("id"), node.get("source_file")
+        if not nid or not source_file or node.get("type") in ("module", "namespace"):
+            continue
+        if source_file not in salts:
+            key = _node_disambiguation_source_key(node, root)
+            salts[source_file] = (_make_id(key) + "_", "_" + _path_salt(key), _file_node_id(Path(key)))
+        prefix, suffix, file_id = salts[source_file]
+        held_ids.add(nid)
+        # The stored id is salted already if the last build saw the collision. What is
+        # left then starts with the file's id. Otherwise the name only looks salted:
+        # ``k_rb_foo`` is also the class ``Rb_foo`` in ``K.rb``.
+        bare = nid.removeprefix(prefix).removesuffix(suffix)
+        taken_stub_ids.add(bare if (bare + "_").startswith(file_id + "_") else nid)
+    # Files naming such an id. An edge stamped with ``target_file`` means the file.
+    named_in: dict[str, set[str]] = {}
+    for edge in edges if held_ids else ():
+        if edge.get("target") in held_ids and not edge.get("target_file"):
+            key = _source_key(str(edge.get("source_file", "")), root)
+            named_in.setdefault(edge["target"], set()).add(key)
     for old_id, group in by_id.items():
         source_keys = {_node_disambiguation_source_key(node, root) for node in group}
         if len(group) < 2 or len(source_keys) < 2:
-            # Alone in this batch, but a file outside it holds the same stub.
+            # Alone in this batch, but a file outside it holds the same id.
             if old_id not in taken_stub_ids or any(n.get("source_file") for n in group):
                 continue
         ambiguous_ids.add(old_id)
@@ -1334,13 +1367,22 @@ def _disambiguate_colliding_node_ids(
             if not source_key:
                 continue
             if source_key in needs_hash:
-                salt = hashlib.sha1(source_key.encode("utf-8")).hexdigest()[:6]
-                new_id = _make_id(source_key, old_id, salt)
+                new_id = _make_id(source_key, old_id, _path_salt(source_key))
             else:
                 new_id = naive.get(source_key) or _make_id(source_key, old_id)
             remap[(old_id, source_key)] = new_id
             if new_id != old_id:
                 node["id"] = new_id
+        # A base class stub records no origin_file, so nothing above salted it: a full
+        # build keeps one for all files. Only if its id is another node's right now,
+        # it takes the path of the first file naming it, for every file that does.
+        left = [n for n in group if n["id"] == old_id and not n.get("source_file")]
+        users = sorted(k for k in named_in.get(old_id, ()) if k and (old_id, k) not in remap)
+        if left and users:
+            shared_id = _make_id(users[0], old_id)
+            for node in left:
+                node["id"] = shared_id
+            remap.update({(old_id, key): shared_id for key in users})
         for node in group:
             for folded_file in folded_files.get(id(node), ()):
                 folded_key = _source_key(folded_file, root)
