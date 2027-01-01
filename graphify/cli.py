@@ -3555,23 +3555,26 @@ def dispatch_command(cmd: str) -> None:
         i = 3
         while i < len(sys.argv):
             arg = sys.argv[i]
-            if arg == "--graph":
-                i += 1
-                if i >= len(sys.argv):
+            if arg == "--graph" or arg.startswith("--graph="):
+                if arg == "--graph":
+                    i += 1
+                    raw_val = sys.argv[i] if i < len(sys.argv) else ""
+                else:
+                    raw_val = arg.split("=", 1)[1]
+                if not raw_val:
                     print("error: --graph requires a path", file=sys.stderr)
                     sys.exit(1)
-                graph_path = Path(sys.argv[i])
-            elif arg.startswith("--graph="):
-                graph_path = Path(arg.split("=", 1)[1])
+                graph_path = Path(raw_val)
             elif arg == "--json":
                 json_output = True
-            elif arg == "--max-examples":
-                i += 1
-                if i >= len(sys.argv):
-                    print("error: --max-examples requires an integer", file=sys.stderr)
-                    sys.exit(1)
+            elif arg == "--max-examples" or arg.startswith("--max-examples="):
+                if arg == "--max-examples":
+                    i += 1
+                    raw_val = sys.argv[i] if i < len(sys.argv) else ""
+                else:
+                    raw_val = arg.split("=", 1)[1]
                 try:
-                    max_examples = int(sys.argv[i])
+                    max_examples = int(raw_val)
                 except ValueError:
                     print("error: --max-examples requires an integer", file=sys.stderr)
                     sys.exit(1)
@@ -3596,12 +3599,16 @@ def dispatch_command(cmd: str) -> None:
                     sys.exit(1)
                 direction_flag = "undirected"
                 directed = False
-            elif arg == "--extract-path":
-                i += 1
-                if i >= len(sys.argv):
+            elif arg == "--extract-path" or arg.startswith("--extract-path="):
+                if arg == "--extract-path":
+                    i += 1
+                    raw_val = sys.argv[i] if i < len(sys.argv) else ""
+                else:
+                    raw_val = arg.split("=", 1)[1]
+                if not raw_val:
                     print("error: --extract-path requires a path", file=sys.stderr)
                     sys.exit(1)
-                extract_path = Path(sys.argv[i])
+                extract_path = Path(raw_val)
             else:
                 print(f"error: unknown diagnose option {arg}", file=sys.stderr)
                 sys.exit(1)
