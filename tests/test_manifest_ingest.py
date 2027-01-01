@@ -314,3 +314,32 @@ def test_pom_inherits_groupid_and_resolves_properties(tmp_path):
                  if d.get("relation") == "depends_on"}
     assert frozenset(("org.acme:acme-server", "org.acme:acme-rsc")) in dep_edges
     assert frozenset(("org.acme:acme-web", "org.acme:acme-server")) in dep_edges
+
+
+def test_extract_package_manifest_ignores_non_string_name_and_version(tmp_path):
+    bad_py = _write(tmp_path / "bad_py" / "pyproject.toml", "[project]\nname = 123\n")
+    res_bad_py = extract_package_manifest(bad_py)
+    assert res_bad_py["nodes"] == []
+    assert res_bad_py["edges"] == []
+
+    good_py = _write(
+        tmp_path / "good_py" / "pyproject.toml",
+        '[project]\nname = "demo"\nversion = 1\n',
+    )
+    res_good_py = extract_package_manifest(good_py)
+    pkg_nodes = _pkg_nodes(res_good_py)
+    assert len(pkg_nodes) == 1
+    assert pkg_nodes[0]["label"] == "demo"
+    assert "version" not in pkg_nodes[0]
+
+    bad_apm = _write(tmp_path / "bad_apm" / "apm.yml", "name: 123\n")
+    res_bad_apm = extract_package_manifest(bad_apm)
+    assert res_bad_apm["nodes"] == []
+    assert res_bad_apm["edges"] == []
+
+    good_apm = _write(tmp_path / "good_apm" / "apm.yml", "name: demo\nversion: 1\n")
+    res_good_apm = extract_package_manifest(good_apm)
+    apm_nodes = _pkg_nodes(res_good_apm)
+    assert len(apm_nodes) == 1
+    assert apm_nodes[0]["label"] == "demo"
+    assert "version" not in apm_nodes[0]
