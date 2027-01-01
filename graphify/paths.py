@@ -572,9 +572,11 @@ def graph_root_for(gp: Path) -> Path:
     """Resolve the selected graph's project without interpreting paths via CWD."""
     try:
         text = read_root_marker(gp.parent / ".graphify_root")
-        if text:
-            root = Path(text)
-            if root.is_absolute():
+        # The exact path first: a folder name may end in a space (#4346). Trim only
+        # when that folder does not exist, for a marker padded by hand.
+        for candidate in dict.fromkeys((text, text.strip())):
+            root = Path(candidate)
+            if candidate and root.is_absolute():
                 try:
                     resolved = root.resolve()
                 except RuntimeError:

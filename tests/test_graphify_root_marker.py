@@ -64,6 +64,15 @@ def test_infer_merge_root_does_not_switch_to_a_sibling(tmp_path):
     assert _infer_merge_root(marker.parent / "graph.json") == str(spaced.resolve())
 
 
+@trailing_space
+def test_graph_root_for_does_not_switch_to_a_sibling(tmp_path):
+    from graphify.paths import graph_root_for
+
+    spaced, _ = _spaced_and_sibling(tmp_path)
+    marker = _marker(tmp_path, str(spaced))
+    assert graph_root_for(marker.parent / "graph.json") == spaced.resolve()
+
+
 def test_hook_bodies_read_the_marker_without_stripping_spaces():
     """The hook bodies are copied into .git/hooks, so they can't import the helper.
     They must apply the same rule inline."""
