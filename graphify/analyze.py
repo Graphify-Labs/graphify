@@ -1137,13 +1137,29 @@ def find_import_cycles(
     return result
 
 
-def format_import_cycles_text(cycles: list[dict]) -> str:
-    """Format find_import_cycles() output into a human-readable summary."""
+def format_import_cycles_text(
+    cycles: list[dict],
+    top_n: int | None = None,
+    max_cycle_length: int | None = None,
+) -> str:
+    """Format find_import_cycles() output into a human-readable summary.
+
+    Pass the limits of the search to have them named in the answer. For
+    ``top_n`` the caller asks find_import_cycles() for one cycle more: the
+    extra one is not listed, it only tells a cut list from a complete one.
+    """
     if not cycles:
-        return "No circular import dependencies detected."
+        text = "No circular import dependencies detected."
+        if max_cycle_length is not None:
+            text += f" Searched for cycles of up to {max_cycle_length} file{'s' if max_cycle_length != 1 else ''}."
+        return text
     from .security import sanitize_label
 
-    lines = [f"Import cycles ({len(cycles)} found):"]
+    if top_n is not None and len(cycles) > top_n:
+        cycles = cycles[:top_n]
+        lines = [f"Import cycles (more than {top_n} found, {top_n} shown):"]
+    else:
+        lines = [f"Import cycles ({len(cycles)} found):"]
     for rank, entry in enumerate(cycles, 1):
         chain = [sanitize_label(str(f)) for f in entry["cycle"]]
         chain_str = " -> ".join([*chain, chain[0]])
