@@ -1292,6 +1292,8 @@ def _disambiguate_colliding_node_ids(
     class ``K`` referenced from ``b.rb`` and the file ``K.rb`` are both ``k``, and
     left there the reference would land on the file instead of the class.
     """
+    from graphify.extract import _file_node_id
+
     _retarget_imports_to_context_file_nodes(nodes, edges, root, context_nodes)
     by_id: dict[str, list[dict]] = {}
     # Files whose copy of a node an earlier merge folded into it (Go, #5304). Their
@@ -1312,18 +1314,22 @@ def _disambiguate_colliding_node_ids(
     ambiguous_ids: set[str] = set()
     held_ids: set[str] = set()  # of the nodes of files outside the batch
     taken_stub_ids = set(context_stub_ids or ())
-    salts: dict[str, tuple[str, str]] = {}  # file -> what its salted ids start and end with
+    # file -> what its salted ids start and end with, and its own id
+    salts: dict[str, tuple[str, str, str]] = {}
     for node in context_nodes or ():
         nid, source_file = node.get("id"), node.get("source_file")
         if not nid or not source_file or node.get("type") in ("module", "namespace"):
             continue
         if source_file not in salts:
             key = _node_disambiguation_source_key(node, root)
-            salts[source_file] = (_make_id(key) + "_", "_" + _path_salt(key))
-        prefix, suffix = salts[source_file]
+            salts[source_file] = (_make_id(key) + "_", "_" + _path_salt(key), _file_node_id(Path(key)))
+        prefix, suffix, file_id = salts[source_file]
         held_ids.add(nid)
-        # The stored id is salted already if the last build saw the collision.
-        taken_stub_ids.add(nid.removeprefix(prefix).removesuffix(suffix) or nid)
+        # The stored id is salted already if the last build saw the collision. What is
+        # left then starts with the file's id. Otherwise the name only looks salted:
+        # ``k_rb_foo`` is also the class ``Rb_foo`` in ``K.rb``.
+        bare = nid.removeprefix(prefix).removesuffix(suffix)
+        taken_stub_ids.add(bare if (bare + "_").startswith(file_id + "_") else nid)
     # Files naming such an id. An edge stamped with ``target_file`` means the file.
     named_in: dict[str, set[str]] = {}
     for edge in edges if held_ids else ():

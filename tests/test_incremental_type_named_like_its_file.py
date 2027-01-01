@@ -136,6 +136,17 @@ def test_two_files_with_the_same_path_id(tmp_path: Path) -> None:
     assert _shape(root) == _full_build(root, tmp_path / "full")
 
 
+def test_an_id_that_only_looks_salted_takes_no_other_id(tmp_path: Path) -> None:
+    """The class ``Rb_base`` in ``K.rb`` is ``k_rb_base``, like a salted ``base``."""
+    root = tmp_path / "corpus"
+    _write(root, {"K.rb": "class Rb_base\nend\n"})
+    assert _rebuild_code(root, acquire_lock=False) is True
+
+    _update(root, {"B.rb": "class B < Base\nend\n"})
+    graph = json.loads((root / "graphify-out" / "graph.json").read_text(encoding="utf-8"))
+    assert [e["target"] for e in graph["links"] if e["relation"] == "inherits"] == ["base"]
+
+
 def test_a_base_class_no_file_defines_keeps_its_id(tmp_path: Path) -> None:
     root = tmp_path / "corpus"
     field = "class {name} {{\n  var v: Base\n}}\n"
