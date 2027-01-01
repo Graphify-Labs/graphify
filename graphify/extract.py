@@ -10702,7 +10702,7 @@ def _resolve_kotlin_import_targets(
                     continue
                 by_label.setdefault(label.strip("()"), set()).add(n["id"])
     for node in all_nodes:
-        if not str(node.get("source_file", "")).endswith((".kt", ".kts")):
+        if effective_suffix(str(node.get("source_file", ""))).lower() not in (".kt", ".kts"):
             continue
         metadata = node.get("metadata") or {}
         package = metadata.get("namespace")
@@ -10714,7 +10714,7 @@ def _resolve_kotlin_import_targets(
     for e in all_edges:
         if e.get("relation") != "imports":
             continue
-        if not str(e.get("source_file", "")).endswith((".kt", ".kts")):
+        if effective_suffix(str(e.get("source_file", ""))).lower() not in (".kt", ".kts"):
             continue
         fqn = (e.get("metadata") or {}).get("target_fqn", "")
         pkg, _, name = str(fqn).rpartition(".")
@@ -12263,7 +12263,7 @@ def _resolve_kotlin_member_calls(
         if edge.get("relation") != "imports":
             continue
         source_file = str(edge.get("source_file") or "")
-        if not source_file.endswith((".kt", ".kts")):
+        if effective_suffix(source_file).lower() not in (".kt", ".kts"):
             continue
         fqn = (edge.get("metadata") or {}).get("target_fqn")
         if isinstance(fqn, str) and fqn and not fqn.endswith(".*"):
