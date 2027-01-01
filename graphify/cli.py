@@ -3049,11 +3049,12 @@ def dispatch_command(cmd: str) -> None:
         except Exception as exc:
             print(f"error: could not load graph: {exc}", file=sys.stderr)
             sys.exit(1)
-        cycles = find_import_cycles(G, max_cycle_length=max_length, top_n=top_n)
+        # One more than asked for, so the text can say when --top cut the list.
+        cycles = find_import_cycles(G, max_cycle_length=max_length, top_n=top_n + 1)
         if as_json:
-            print(json.dumps(cycles, indent=2))
+            print(json.dumps(cycles[:top_n], indent=2))
         else:
-            print(format_import_cycles_text(cycles))
+            print(format_import_cycles_text(cycles, top_n=top_n, max_cycle_length=max_length))
     elif cmd == "save-result":
         # graphify save-result --question Q --answer A [--type T] [--nodes N1 N2 ...]
         #                      [--outcome useful|dead_end|corrected] [--correction TEXT]

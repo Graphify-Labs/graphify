@@ -3180,8 +3180,9 @@ def _import_cycles_text(G: nx.Graph, arguments: dict) -> str:
         top_n = _int_arg(arguments, "top_n", 20, min_val=0)
     except (TypeError, ValueError, OverflowError):
         return "error: top_n must be an integer"
-    cycles = find_import_cycles(G, max_cycle_length=max_cycle_length, top_n=top_n)
-    return format_import_cycles_text(cycles)
+    # One more than asked for, so the answer can say when top_n cut the list.
+    cycles = find_import_cycles(G, max_cycle_length=max_cycle_length, top_n=top_n + 1)
+    return format_import_cycles_text(cycles, top_n=top_n, max_cycle_length=max_cycle_length)
 
 
 def _shortest_path_text(G: nx.Graph, arguments: dict) -> str:

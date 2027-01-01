@@ -2463,20 +2463,50 @@ def test_import_cycles_text_reports_cycles_and_respects_bounds():
     assert "a.py -> b.py -> c.py -> a.py (length 3)" in out
 
     bounded = _import_cycles_text(G, {"max_cycle_length": 2, "top_n": 10})
-    assert "Import cycles (1 found):" in bounded
+    assert bounded.startswith("Import cycles (1 found):\nSearched for cycles of up to 2 files.\n")
     assert "length 3" not in bounded
 
     null_args = _import_cycles_text(G, {"max_cycle_length": None, "top_n": None})
     assert "Import cycles (2 found):" in null_args
 
     zero_top = _import_cycles_text(G, {"top_n": 0})
-    assert zero_top == "No circular import dependencies detected."
+    assert zero_top == (
+        "Import cycles (more than 0 found, 0 shown):\nSearched for cycles of up to 5 files."
+    )
 
     acyclic = nx.DiGraph()
     acyclic.add_node("a", label="a.py", source_file="a.py")
     acyclic.add_node("b", label="b.py", source_file="b.py")
     acyclic.add_edge("a", "b", relation="imports_from", source_file="a.py")
-    assert _import_cycles_text(acyclic, {}) == "No circular import dependencies detected."
+    assert _import_cycles_text(acyclic, {}) == (
+        "No circular import dependencies detected. Searched for cycles of up to 5 files."
+    )
+
+
+def test_import_cycles_text_says_when_its_limits_cut_the_answer():
+    """On a graph with 25 cycles "20 found" reads as the total, and "none
+    detected" reads as an all-clear when a limit is what hid them."""
+    G = nx.DiGraph()
+    for i in range(25):
+        a, b = f"m{i}/a.py", f"m{i}/b.py"
+        G.add_node(a, label=a, source_file=a)
+        G.add_node(b, label=b, source_file=b)
+        G.add_edge(a, b, relation="imports_from", source_file=a)
+        G.add_edge(b, a, relation="imports_from", source_file=b)
+
+    default = _import_cycles_text(G, {}).splitlines()
+    assert default[0] == "Import cycles (more than 20 found, 20 shown):"
+    assert default[1] == "Searched for cycles of up to 5 files."
+    assert len(default) == 22
+
+    # Exactly as many as allowed is a complete list, not a cut one.
+    exact = _import_cycles_text(G, {"top_n": 25}).splitlines()
+    assert exact[0] == "Import cycles (25 found):"
+    assert len(exact) == 27
+
+    assert _import_cycles_text(G, {"max_cycle_length": 1}) == (
+        "No circular import dependencies detected. Searched for cycles of up to 1 file."
+    )
 
 
 def test_query_graph_and_induced_edges_handle_mixed_int_and_str_node_ids():
