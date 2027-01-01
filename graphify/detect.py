@@ -568,6 +568,11 @@ def classify_file(path: Path) -> FileType | None:
         return _shebang_file_type(path)
     if ext in CODE_EXTENSIONS:
         return FileType.CODE
+    # Only a MyBatis mapper is code among .xml files (#5198): other XML (Spring
+    # config, Android layouts, build files) stays unclassified as before.
+    if ext == ".xml":
+        from graphify.extractors.mybatis import looks_like_mybatis_mapper
+        return FileType.CODE if looks_like_mybatis_mapper(path) else None
     if ext in PAPER_EXTENSIONS:
         # PDFs inside Xcode asset catalogs are vector icons, not papers
         if any(part.endswith(tuple(_ASSET_DIR_MARKERS)) for part in path.parts):
