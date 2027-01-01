@@ -7,6 +7,10 @@ from pathlib import Path
 from typing import Any
 from graphify.extractors.base import _file_stem, _make_id, _read_source_bytes, _read_text
 
+# `function script:Foo` declares `Foo`, and both `Foo` and `script:Foo` call it. Any
+# other prefix (`env:`, `function:`) does not name a function callable as `Foo`.
+_PS_SCOPE_MODIFIER_RE = re.compile(r"^(?:global|local|script|private):(?=.)", re.IGNORECASE)
+
 
 def extract_powershell(path: Path) -> dict:
     """Extract functions, classes, methods, and using statements from a .ps1 file."""
@@ -114,13 +118,40 @@ def extract_powershell(path: Path) -> dict:
                         return _read_text(tid, source)
         return None
 
+    def _file_level_function_names(node):
+        # Skips what a function, class or script block declares inside itself: a bare
+        # call at file level cannot reach it.
+        for child in node.children:
+            if child.type == "function_statement":
+                name_node = next((c for c in child.children if c.type == "function_name"), None)
+                if name_node:
+                    yield _read_text(name_node, source)
+                continue
+            if child.type == "class_statement":
+                continue
+            if child.type == "command":
+                cmd = next((c for c in child.children if c.type == "command_name"), None)
+                if cmd is None or _read_text(cmd, source).lower() not in _PS_NAMED_BLOCK_CMDS:
+                    continue
+            yield from _file_level_function_names(child)
+
+    # `function global:Foo` next to a script-scope `function Foo` is one function or
+    # two depending on how the script is run, so keep the global one as its own node.
+    script_scope_names = {
+        _PS_SCOPE_MODIFIER_RE.sub("", name).lower()
+        for name in _file_level_function_names(root) if not name.lower().startswith("global:")
+    }
+
     def walk(node, parent_class_nid: str | None = None) -> None:
         t = node.type
 
         if t == "function_statement":
             name_node = next((c for c in node.children if c.type == "function_name"), None)
             if name_node:
-                func_name = _read_text(name_node, source)
+                raw_name = _read_text(name_node, source)
+                func_name = _PS_SCOPE_MODIFIER_RE.sub("", raw_name)
+                if raw_name.lower().startswith("global:") and func_name.lower() in script_scope_names:
+                    func_name = raw_name
                 line = node.start_point[0] + 1
                 func_nid = _make_id(stem, func_name)
                 add_node(func_nid, f"{func_name}()", line)
@@ -292,12 +323,28 @@ def extract_powershell(path: Path) -> dict:
                             for el in child.children:
                                 if el.type == "generic_token":
                                     tokens.append(_read_text(el, source))
+                    using_kind = tokens[0].lower() if tokens else ""
                     module_tokens = [t for t in tokens
                                      if t.lower() not in ("namespace", "module", "assembly")]
                     if module_tokens:
-                        module_name = module_tokens[-1].split(".")[-1]
-                        add_edge(file_nid, _make_id(module_name), "imports_from",
-                                 node.start_point[0] + 1)
+                        raw = module_tokens[-1]
+                        if using_kind == "namespace":
+                            module_name = raw.split(".")[-1]
+                        else:
+                            # `module`/`assembly` name a file or library
+                            # (Helpers.psm1, System.Data.dll): a trailing module
+                            # or assembly extension is not a namespace separator,
+                            # so splitting on it like the namespace form returned
+                            # the extension itself instead of the name. Strip only
+                            # a known extension, so a dotted module name with no
+                            # file extension (Az.Accounts) keeps its full name
+                            # rather than losing its last segment.
+                            module_name = re.sub(
+                                r'\.(psm1|psd1|ps1|dll|exe)$', '', raw, flags=re.IGNORECASE
+                            ).split('/')[-1].split('\\')[-1]
+                        if module_name:
+                            add_edge(file_nid, _make_id(module_name), "imports_from",
+                                     node.start_point[0] + 1)
                 elif cmd_text == "import-module":
                     # Collect generic_token args; skip command_parameter flags like -Name
                     # The module name is the first generic_token (or the one after -Name)
@@ -348,9 +395,12 @@ def extract_powershell(path: Path) -> dict:
         if node.type == "command":
             cmd_name_node = next((c for c in node.children if c.type == "command_name"), None)
             if cmd_name_node:
-                cmd_text = _read_text(cmd_name_node, source)
+                raw_cmd = _read_text(cmd_name_node, source)
+                cmd_text = _PS_SCOPE_MODIFIER_RE.sub("", raw_cmd)
                 if cmd_text.lower() not in _PS_SKIP:
-                    tgt_nid = label_to_nid.get(cmd_text.lower())
+                    # A `global:Foo` call reaches a `global:Foo` kept as its own node.
+                    tgt_nid = (label_to_nid.get(raw_cmd.lower())
+                               or label_to_nid.get(cmd_text.lower()))
                     if tgt_nid and tgt_nid != caller_nid:
                         pair = (caller_nid, tgt_nid)
                         if pair not in seen_call_pairs:

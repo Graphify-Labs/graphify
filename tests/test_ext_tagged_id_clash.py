@@ -63,6 +63,7 @@ def _assert_unique_ids(result: dict) -> None:
 @pytest.mark.parametrize("absolute", [False, True], ids=["relative", "absolute"])
 def test_variable_named_like_the_sibling_extension_keeps_its_own_node(tmp_path, monkeypatch, absolute):
     """The issue: x.mjs with ``const sql`` next to x.sql. Both nodes survive, apart."""
+    pytest.importorskip("tree_sitter_sql")
     result = _run(tmp_path, {"esquema/x.mjs": ISSUE_MJS, "esquema/x.sql": SQL}, monkeypatch, absolute=absolute)
 
     file_node = _node(result, "x.mjs", "esquema/x.mjs")
@@ -74,6 +75,7 @@ def test_variable_named_like_the_sibling_extension_keeps_its_own_node(tmp_path, 
 
 def test_the_file_node_is_still_found_by_label_after_build(tmp_path, monkeypatch):
     """What ``graphify explain "x.mjs"`` needs: build() must not drop the file node."""
+    pytest.importorskip("tree_sitter_sql")
     result = _run(tmp_path, {"esquema/x.mjs": ISSUE_MJS, "esquema/x.sql": SQL}, monkeypatch)
     labels = {d.get("label") for _, d in build([result]).nodes(data=True)}
     assert {"x.mjs", "sql", "x.sql"} <= labels
@@ -82,6 +84,7 @@ def test_the_file_node_is_still_found_by_label_after_build(tmp_path, monkeypatch
 def test_edges_follow_the_right_node_when_x_mjs_also_imports_x_sql(tmp_path, monkeypatch):
     """One id string, three meanings: the import (stamped with target_file) ends on the
     x.sql FILE node; ``contains`` and ``calls`` end on the ``sql`` VARIABLE; no self-loop."""
+    pytest.importorskip("tree_sitter_sql")
     mjs = 'import raw from "./x.sql";\n' + ISSUE_MJS
     result = _run(tmp_path, {"esquema/x.mjs": mjs, "esquema/x.sql": SQL}, monkeypatch)
     file_node = _node(result, "x.mjs", "esquema/x.mjs")["id"]
@@ -153,6 +156,7 @@ def test_an_unstamped_import_on_a_contested_key_ends_where_it_ends_without_the_v
      {"x.mjs": "esquema_x_mjs_esquema_x", "x.sql": "esquema_x_sql_esquema_x"}),
 ])
 def test_controls_with_a_sibling_keep_todays_ids(tmp_path, monkeypatch, name, mjs, expect):
+    pytest.importorskip("tree_sitter_sql")
     result = _run(tmp_path, {"esquema/x.mjs": mjs, "esquema/x.sql": SQL}, monkeypatch)
     got = {n["label"]: n["id"] for n in result["nodes"] if n["label"] in expect}
     assert got == expect, name
@@ -182,6 +186,7 @@ def test_a_swift_type_named_like_the_sibling_extension_keeps_both_file_nodes(tmp
     """struct sql and ``extension sql`` in x.swift next to x.sql. The recorded extension nid must
     follow the type node. If it follows the file-level rename instead, _merge_swift_extensions
     removes every node with that id, and both file nodes go with it."""
+    pytest.importorskip("tree_sitter_sql")
     files = {"sw/x.swift": "struct sql {\n    func run() {}\n}\n\nextension sql {\n    func extra() {}\n}\n",
              "sw/x.sql": SQL}
     result = _run(tmp_path, files, monkeypatch)

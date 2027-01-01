@@ -3,9 +3,9 @@
 ``ids.make_id`` keeps Unicode letters and digits (``docs/tz/ЛЗ4.md`` ->
 ``docs_tz_лз4``), but the prompts said ids are "only [a-z0-9_]". A model cannot
 follow both, so it invented a different stem per chunk and per run. The prompts now
-state the real rule and hand the model each file's canonical stem; these tests pin
-the wording, the stem helper, the stem in the chunk prompt, and the skill's code
-step that writes the stems for the subagents.
+state the real rule (#4467) and hand the model each file's canonical stem; these tests
+pin the stem helper, the stem in the chunk prompt, the sentence that tells the model
+to copy it, and the skill's code step that writes the stems for the subagents.
 """
 from __future__ import annotations
 
@@ -52,17 +52,16 @@ def test_the_spec_scan_sees_every_host():
 
 def test_llm_prompt_states_the_unicode_rule():
     assert "only [a-z0-9_]" not in _EXTRACTION_SYSTEM
-    assert "letters and digits of any script are kept" in _EXTRACTION_SYSTEM.lower()
-    assert _EXTRACTION_SYSTEM.count("never transliterated") == 1
-    assert "Cyrillic" not in _EXTRACTION_SYSTEM
+    assert "non-ASCII letters and digits are kept as-is" in _EXTRACTION_SYSTEM
+    assert "never respell, shorten or transliterate" in _EXTRACTION_SYSTEM
     assert 'stem="..."' in _EXTRACTION_SYSTEM
 
 
 @pytest.mark.parametrize("path,content", _spec_artifacts(), ids=[p for p, _ in _spec_artifacts()])
 def test_spec_states_the_unicode_rule(path: str, content: str):
     assert "only `[a-z0-9_]`" not in content, path
-    assert "Letters and digits of any script are kept as written" in content, path
-    assert "never transliterated" in content, path
+    assert "non-ASCII letters and digits are kept as-is" in content, path
+    assert re.search(r"never respell(ed)?\b.*?transliterate", content), path
     assert "<TAB>stem" in content, path
 
 
@@ -180,7 +179,7 @@ def _cache_step_body(text: str) -> str:
 def test_skill_cache_step_writes_a_stem_for_every_uncached_file(tmp_path: Path):
     skill = (REPO_ROOT / "graphify" / "skill.md").read_text(encoding="utf-8")
     body = _cache_step_body(skill)
-    assert body.count("INPUT_PATH") == 1, "the scan root is set once and reused"
+    assert body.count("INPUT_PATH = ") == 1, "the scan root is read once and reused"
 
     for rel in (CYRILLIC, "docs/guide.md"):
         (tmp_path / rel).parent.mkdir(parents=True, exist_ok=True)
@@ -194,7 +193,8 @@ def test_skill_cache_step_writes_a_stem_for_every_uncached_file(tmp_path: Path):
         {"files": {"document": [str(tmp_path / CYRILLIC), str(tmp_path / "docs/guide.md")]}},
         ensure_ascii=False), encoding="utf-8")
 
-    script = body.replace("INPUT_PATH", ".").replace("SPEC_PATH", str(spec))
+    (out / ".graphify_root").write_text(".", encoding="utf-8")  # Step 1 records the scan root
+    script = body.replace("SPEC_PATH", str(spec))
     done = subprocess.run([sys.executable, "-c", script], cwd=tmp_path, capture_output=True,
                           text=True, env={**os.environ, "PYTHONPATH": str(REPO_ROOT)})
     assert done.returncode == 0, done.stderr
@@ -218,7 +218,7 @@ def _skill_artifacts() -> list[tuple[str, str]]:
 
 @pytest.mark.parametrize("path,content", _skill_artifacts(), ids=[p for p, _ in _skill_artifacts()])
 def test_skill_hands_the_stems_to_the_subagents(path: str, content: str):
-    assert "file_id_stem(f, root)" in content, path
+    assert "file_id_stem(f, INPUT_PATH)" in content, path
     assert "`path<TAB>stem`" in content, path
     assert "fall back to `.graphify_uncached.txt`" in content, path
     assert ".graphify_uncached_stems.txt" in content.split("Clean up temp files:")[-1].splitlines()[0], path

@@ -3,6 +3,7 @@ from __future__ import annotations
 from pathlib import Path
 import pytest
 from graphify.extract import (
+    extract_python,
     extract_java, extract_c, extract_cpp, extract_ruby,
     extract_csharp, extract_kotlin, extract_scala, extract_php,
     extract_swift, extract_go, extract_julia, extract_js, extract_fortran,
@@ -466,6 +467,70 @@ end
     assert any(i.endswith("_foo_bang") for i in ids)
     assert any(i.endswith("_foo_pred") for i in ids)
     assert any(i.endswith("_foo_eq") for i in ids)
+
+
+def test_ruby_def_passed_to_access_modifier_stays_a_method(tmp_path: Path):
+    """`private def x` passes the method definition as an argument to a call.
+
+    The call node used to drop the class link, so the method became a
+    file-level function and calls to it bound to that function instead.
+    """
+    f = tmp_path / "billing.rb"
+    f.write_text("""\
+class Billing
+  def charge
+    validate
+  end
+
+  private def validate
+  end
+
+  private_class_method def self.audit
+  end
+end
+""")
+    r = extract_ruby(f)
+    assert "error" not in r
+    labels = {n["label"] for n in r["nodes"]}
+    assert ".validate()" in labels and "validate()" not in labels
+    assert ".audit()" in labels and "audit()" not in labels
+    methods = _edge_labels(r, "method")
+    assert ("Billing", "validate") in methods
+    assert ("Billing", "audit") in methods
+    assert (".charge()", ".validate()") in _calls(r)
+
+
+# ── Python ──────────────────────────────────────────────────────────────────
+
+def test_python_parameterized_base_inherits_edge(tmp_path):
+    """`class C(Base[T])` must still emit an inherits edge to the base type.
+
+    The Python heritage handler only matched bare `identifier` bases in the
+    `superclasses` list. A parameterized base parses as a `subscript` node
+    (its `value` field is the base type; the `[...]` holds only type params),
+    so it fell through and the heritage edge was silently dropped -- every
+    `Generic[T]` / `Repo[User]` base lost its `inherits` edge.
+    """
+    source = tmp_path / "heritage.py"
+    source.write_text(
+        "class Base: pass\n"
+        "class Mixin: pass\n"
+        "class Repo(Base[int]): pass\n"
+        "class Multi(Mixin, Base[list[str]]): pass\n"
+        "def make_base(): return Base\n"
+        "class Dynamic(make_base()): pass\n"
+    )
+    result = extract_python(source)
+    inherits = _edge_labels(result, "inherits")
+    # Parameterized base must resolve to the base type, not be dropped.
+    assert ("Repo", "Base") in inherits
+    assert ("Multi", "Base") in inherits
+    # Bare-identifier bases must keep working (regression guard).
+    assert ("Multi", "Mixin") in inherits
+    # Generic arguments and dynamic base factories are not concrete parents.
+    assert ("Multi", "list") not in inherits
+    assert ("Multi", "str") not in inherits
+    assert ("Dynamic", "make_base") not in inherits
 
 
 # ── C# ───────────────────────────────────────────────────────────────────────
@@ -1059,6 +1124,27 @@ def test_kotlin_emits_in_file_calls():
     assert (".post()", ".buildRequest()") in calls
     assert ("createClient()", "Config") in calls
     assert ("createClient()", "HttpClient") in calls
+
+
+def test_kotlin_call_under_prefix_operator_is_kept(tmp_path):
+    """tree-sitter-kotlin parses `!isEmpty()` as `(!isEmpty)()`: the callee
+    slot holds the `unary_expression`, so the call itself was dropped."""
+    f = tmp_path / "Validator.kt"
+    f.write_text("""\
+class Validator {
+    fun check(): Boolean = !isEmpty()
+    fun negated(): Int = -bonus()
+    fun isEmpty(): Boolean {
+        return false
+    }
+    fun bonus(): Int {
+        return 1
+    }
+}
+""")
+    calls = _calls(extract_kotlin(f))
+    assert (".check()", ".isEmpty()") in calls
+    assert (".negated()", ".bonus()") in calls
 
 
 def test_kotlin_splits_inherits_and_implements():
@@ -1695,6 +1781,34 @@ def test_swift_call_edges_have_call_context():
     call_edges = _edges_with_relation(r, "calls")
     assert call_edges
     assert all(e.get("context") == "call" for e in call_edges)
+
+
+def test_swift_call_that_is_an_operator_operand_is_kept(tmp_path):
+    """tree-sitter-swift parses `base + bonus()` as `(base + bonus)()` and
+    `!isEmpty()` as `(!isEmpty)()`: the callee slot holds the operator
+    expression, so the call to its last operand was dropped."""
+    f = tmp_path / "Validator.swift"
+    f.write_text("""\
+final class Validator {
+    var base: Int { 1 }
+    func check() -> Bool { return !isEmpty() }
+    func total() -> Int { return base + bonus() }
+    func scaled() -> Int { return base * self.factor() }
+    func mixed() -> Int { return base + base * factor() }
+    func implicit() -> Other { return .make() }
+    func isEmpty() -> Bool { false }
+    func bonus() -> Int { 1 }
+    func factor() -> Int { 2 }
+    func make() -> Int { 3 }
+}
+""")
+    calls = _calls(extract_swift(f))
+    assert (".check()", ".isEmpty()") in calls
+    assert (".total()", ".bonus()") in calls
+    assert (".scaled()", ".factor()") in calls
+    assert (".mixed()", ".factor()") in calls
+    # `.make()` is an implicit member of `Other`, not a call on self.
+    assert (".implicit()", ".make()") not in calls
 
 
 def test_swift_extension_across_files_merges_into_canonical_type():
@@ -2689,6 +2803,67 @@ def test_fortran_capital_F_parses_preprocessed():
     assert any("compute_volume" in l for l in labels)
 
 
+def test_fortran_derived_type_extends_emits_inherits_edge(tmp_path):
+    """`type, extends(base) :: derived` is Fortran's derived-type inheritance
+    syntax. It was never handled — only the bare `type :: name` form was read —
+    so every extends() clause was silently dropped and no inherits edge was
+    ever emitted, unlike every other OOP language extractor in this codebase.
+    """
+    src = tmp_path / "geom.f90"
+    src.write_text(
+        "module geom\n"
+        "  type :: shape\n"
+        "    real :: area\n"
+        "  end type shape\n"
+        "  type, extends(shape) :: circle\n"
+        "    real :: radius\n"
+        "  end type circle\n"
+        "end module geom\n",
+        encoding="utf-8",
+    )
+    r = extract_fortran(src)
+    assert "error" not in r
+    assert ("circle", "shape") in _edge_labels(r, "inherits")
+
+
+def test_fortran_abstract_extends_also_emits_inherits_edge(tmp_path):
+    """`type, abstract, extends(base) :: derived` combines the abstract and
+    extends specifiers; the inherits edge must still be emitted alongside the
+    plain extends() case."""
+    src = tmp_path / "shapes.f90"
+    src.write_text(
+        "module shapes\n"
+        "  type, abstract :: shape\n"
+        "    real :: area\n"
+        "  end type shape\n"
+        "  type, abstract, extends(shape) :: polygon\n"
+        "    integer :: sides\n"
+        "  end type polygon\n"
+        "end module shapes\n",
+        encoding="utf-8",
+    )
+    r = extract_fortran(src)
+    assert "error" not in r
+    assert ("polygon", "shape") in _edge_labels(r, "inherits")
+
+
+def test_fortran_plain_derived_type_has_no_inherits_edge(tmp_path):
+    """Control: a derived type with no extends() clause must not gain a
+    spurious inherits edge from this fix."""
+    src = tmp_path / "plain.f90"
+    src.write_text(
+        "module plain\n"
+        "  type :: point\n"
+        "    real :: x, y\n"
+        "  end type point\n"
+        "end module plain\n",
+        encoding="utf-8",
+    )
+    r = extract_fortran(src)
+    assert "error" not in r
+    assert _edge_labels(r, "inherits") == set()
+
+
 def test_fortran_type_bound_procedures_link_to_the_type(tmp_path):
     """A derived type's `contains` section binds procedures as its methods.
 
@@ -2791,6 +2966,84 @@ def test_fortran_type_bound_procedure_from_other_module_is_sourceless(tmp_path):
         assert e["source"] in node_ids and e["target"] in node_ids, e
     stub = next(n for n in r["nodes"] if n["label"] == "external_render")
     assert stub["source_file"] == ""
+
+
+def test_fortran_subroutine_call_to_another_module_is_sourceless(tmp_path):
+    """A `call` to a subroutine implemented in another module resolves to a
+    sourceless stub the corpus rewire can collapse, never a dangling edge.
+
+    The target id used to be computed directly from this file's own stem
+    (`_make_id(stem, callee)`), which never matched the callee's real node in
+    its own file, so every cross-file `call` dangled permanently."""
+    src = tmp_path / "caller.f90"
+    src.write_text(
+        "program caller\n"
+        "  use greeter_mod\n"
+        "  call greet()\n"
+        "end program caller\n",
+        encoding="utf-8",
+    )
+    r = extract_fortran(src)
+    node_ids = {n["id"] for n in r["nodes"]}
+    for e in r["edges"]:
+        assert e["source"] in node_ids and e["target"] in node_ids, e
+    stub = next(n for n in r["nodes"] if n["label"] == "greet")
+    assert stub["source_file"] == ""
+    assert ("caller", "greet") in _edge_labels(r, "calls")
+
+
+def test_fortran_subroutine_call_resolves_across_files(tmp_path):
+    """End to end: a cross-file `call` lands on the callee's real node, not a
+    dangling stub, once the corpus rewire runs over both files together."""
+    from graphify.extract import extract
+
+    mod = tmp_path / "greeter_mod.f90"
+    mod.write_text(
+        "module greeter_mod\n"
+        "contains\n"
+        "  subroutine greet()\n"
+        "    print *, \"hello\"\n"
+        "  end subroutine greet\n"
+        "end module greeter_mod\n",
+        encoding="utf-8",
+    )
+    caller = tmp_path / "caller.f90"
+    caller.write_text(
+        "program caller\n"
+        "  use greeter_mod\n"
+        "  call greet()\n"
+        "end program caller\n",
+        encoding="utf-8",
+    )
+    result = extract([mod, caller], cache_root=tmp_path / "cache")
+    labels = {n["id"]: n["label"] for n in result["nodes"]}
+    call_edges = [
+        (labels.get(e["source"]), labels.get(e["target"]))
+        for e in result["edges"] if e["relation"] == "calls"
+    ]
+    assert ("caller", "greet()") in call_edges, call_edges
+    # the target really is the subroutine's own sourced node, not a leftover stub
+    real_greet = next(n for n in result["nodes"] if n["label"] == "greet()")
+    assert real_greet["source_file"].endswith("greeter_mod.f90")
+
+
+def test_fortran_same_file_subroutine_call_is_unaffected(tmp_path):
+    """Control: a same-file call must keep resolving to its own file's node."""
+    src = tmp_path / "samefile.f90"
+    src.write_text(
+        "program samefile\n"
+        "  call helper()\n"
+        "contains\n"
+        "  subroutine helper()\n"
+        "    print *, \"hi\"\n"
+        "  end subroutine helper\n"
+        "end program samefile\n",
+        encoding="utf-8",
+    )
+    r = extract_fortran(src)
+    assert ("samefile", "helper") in _edge_labels(r, "calls")
+    helper = next(n for n in r["nodes"] if n["label"] == "helper()")
+    assert helper["source_file"] != ""
 
 
 # ── PowerShell ───────────────────────────────────────────────────────────────
@@ -3184,6 +3437,67 @@ def test_powershell_script_scope_walk_does_not_duplicate_function_calls(tmp_path
     callers |= {c["caller_nid"] for c in r["raw_calls"]}
     assert file_nid not in callers, f"File node became a caller; callers={callers}"
 
+
+# ── PowerShell: using statement ──────────────────────────────────────────────
+
+def test_powershell_using_module_with_extension_resolves_to_stem(tmp_path):
+    """`using module Helpers.psm1` must resolve to 'helpers', not the extension.
+
+    The value after `using module`/`using assembly` is a file or library name
+    (an extension to strip), not a dotted namespace path (a hierarchy to
+    descend) like `using namespace`. Splitting on the last '.' for every form
+    alike takes the extension instead of the name.
+    """
+    f = tmp_path / "main.ps1"
+    f.write_text("using module Helpers.psm1\n")
+    r = extract_powershell(f)
+    targets = {e["target"] for e in r["edges"] if e["relation"] == "imports_from"}
+    assert any("helpers" in t for t in targets), f"Missing using-module Helpers edge; targets={targets}"
+    assert not any(t.endswith("psm1") or t == "psm1" for t in targets), (
+        f"using-module edge resolved to the file extension instead of the name; targets={targets}"
+    )
+
+
+def test_powershell_using_assembly_with_extension_resolves_to_stem(tmp_path):
+    """`using assembly System.Data.dll` must resolve to the library name, not 'dll'."""
+    f = tmp_path / "main.ps1"
+    f.write_text("using assembly System.Data.dll\n")
+    r = extract_powershell(f)
+    targets = {e["target"] for e in r["edges"] if e["relation"] == "imports_from"}
+    assert not any(t == "dll" for t in targets), (
+        f"using-assembly edge resolved to the file extension instead of the name; targets={targets}"
+    )
+
+
+def test_powershell_using_namespace_keeps_last_segment(tmp_path):
+    """Control: `using namespace` must keep taking the last dotted segment (unchanged)."""
+    f = tmp_path / "main.ps1"
+    f.write_text("using namespace System.Management.Automation\n")
+    r = extract_powershell(f)
+    targets = {e["target"] for e in r["edges"] if e["relation"] == "imports_from"}
+    assert any("automation" in t for t in targets), (
+        f"Missing using-namespace Automation edge; targets={targets}"
+    )
+
+
+def test_powershell_using_module_without_extension_keeps_full_name(tmp_path):
+    """A dotted module name with no file extension must keep its full name.
+
+    Only a real module/assembly extension (.psm1/.psd1/.ps1/.dll/.exe) is a file
+    suffix; a dotted name like `Az.Accounts` is the module name itself, so the
+    last segment must not be stripped (it would otherwise resolve to 'az')."""
+    f = tmp_path / "main.ps1"
+    f.write_text("using module Az.Accounts\n")
+    r = extract_powershell(f)
+    targets = {e["target"] for e in r["edges"] if e["relation"] == "imports_from"}
+    assert not any(t == "az" for t in targets), (
+        f"using-module dropped the dotted name's last segment; targets={targets}"
+    )
+    assert any("accounts" in t for t in targets), (
+        f"using-module lost the Az.Accounts name; targets={targets}"
+    )
+
+
 # ── PowerShell manifest (.psd1) (#1331) ──────────────────────────────────────
 
 def test_powershell_psd1_dispatched():
@@ -3285,6 +3599,111 @@ def test_powershell_functions_in_file_scope_begin_block_are_extracted(tmp_path):
     assert "Get-Foo()" in labels and "Get-Bar()" in labels
     # the call between the two helpers (inside Get-Foo's body) is recovered
     assert ("Get-Foo", "Get-Bar") in _edge_labels(r, "calls")
+
+
+@pytest.mark.parametrize("scope", ["global:", "script:", "local:", "private:", "SCRIPT:"])
+def test_powershell_scope_qualified_function_is_named_without_its_scope(tmp_path, scope):
+    """`function script:Write-Log` declares `Write-Log`, so a bare call reaches it."""
+    f = tmp_path / "mod.ps1"
+    f.write_text(
+        f"function {scope}Write-Log {{ param($m) $m }}\n"
+        "function Start-Work { Write-Log 'hi' }\n"
+    )
+    r = extract_powershell(f)
+    labels = {n["label"] for n in r["nodes"]}
+    assert "Write-Log()" in labels, f"Scope modifier kept in the name; labels={labels}"
+    assert ("Start-Work", "Write-Log") in _edge_labels(r, "calls")
+
+
+def test_powershell_scope_qualified_call_resolves(tmp_path):
+    """`script:Write-Log` calls the same function a bare `Write-Log` does."""
+    f = tmp_path / "mod.ps1"
+    f.write_text(
+        "function Write-Log { param($m) $m }\n"
+        "function Start-Work { script:Write-Log 'hi' }\n"
+        "function Reset-Work { global:Write-Log 'hi' }\n"
+        "function Stop-Work { global:Get-External }\n"
+    )
+    r = extract_powershell(f)
+    assert ("Start-Work", "Write-Log") in _edge_labels(r, "calls")
+    assert ("Reset-Work", "Write-Log") in _edge_labels(r, "calls")
+    assert "Get-External" in {c["callee"] for c in r["raw_calls"]}
+
+
+def test_powershell_scope_qualified_function_resolves_across_files(tmp_path):
+    from graphify.extract import extract
+
+    lib = tmp_path / "log.ps1"
+    lib.write_text("function global:Write-Log { param($m) $m }\n")
+    main = tmp_path / "main.ps1"
+    main.write_text(". .\\log.ps1\nfunction Start-Work { Write-Log 'hi' }\n")
+    r = extract([lib, main], cache_root=tmp_path, parallel=False)
+    assert ("Start-Work", "Write-Log") in _edge_labels(r, "calls")
+
+
+def test_powershell_non_scope_prefix_is_kept(tmp_path):
+    """Only a scope modifier is dropped. `function env:Write-Log` and a
+    module-qualified `Logger\\Write-Log` do not name the local `Write-Log`."""
+    f = tmp_path / "mod.ps1"
+    f.write_text(
+        "function env:Write-Log { 1 }\n"
+        "function Start-Work { Write-Log 'hi' }\n"
+        "function Stop-Work { Logger\\Write-Log 'hi' }\n"
+    )
+    r = extract_powershell(f)
+    assert "env:Write-Log()" in {n["label"] for n in r["nodes"]}
+    assert not _edge_labels(r, "calls")
+
+
+@pytest.mark.parametrize("global_first", [True, False])
+def test_powershell_global_function_beside_a_same_named_one_stays_apart(tmp_path, global_first):
+    """Run as a child script these are two functions, so neither declaration is lost.
+    A bare call reaches the script-scope one, a `global:` call the global one."""
+    decls = ["function global:Helper { 1 }\n", "function Helper { 2 }\n"]
+    f = tmp_path / "mod.ps1"
+    f.write_text(
+        "".join(decls if global_first else decls[::-1])
+        + "function Run { Helper }\n"
+        "function RunGlobal { global:Helper }\n"
+    )
+    r = extract_powershell(f)
+    assert {"global:Helper()", "Helper()"} <= {n["label"] for n in r["nodes"]}
+    calls = _edge_labels(r, "calls")
+    assert ("Run", "Helper") in calls and ("RunGlobal", "global:Helper") in calls
+    assert ("Run", "global:Helper") not in calls
+
+
+def test_powershell_global_function_beside_one_in_a_begin_block_stays_apart(tmp_path):
+    """A file-scope begin block runs in the script scope, unlike a function body."""
+    f = tmp_path / "mod.ps1"
+    f.write_text("begin {\n    function global:Helper { 1 }\n    function Helper { 2 }\n}\n")
+    labels = {n["label"] for n in extract_powershell(f)["nodes"]}
+    assert {"global:Helper()", "Helper()"} <= labels
+
+
+@pytest.mark.parametrize("other", [
+    "function Wrapper { function Helper { 2 } }\n",
+    "Invoke-Command { function Helper { 2 } }\n",
+    "class C { [void] M() { function Helper { 2 } } }\n",
+])
+def test_powershell_inner_function_does_not_take_a_global_functions_calls(tmp_path, other):
+    """A `Helper` declared inside a function, script block or method is not visible at
+    file level, so a bare call there still reaches `function global:Helper`."""
+    f = tmp_path / "mod.ps1"
+    f.write_text("function global:Helper { 1 }\n" + other + "function Run { Helper }\n")
+    r = extract_powershell(f)
+    helper = next(n for n in r["nodes"] if n["source_location"] == "L1" and n["label"] != f.name)
+    run = next(n for n in r["nodes"] if n["label"] == "Run()")
+    assert (run["id"], helper["id"]) in {
+        (e["source"], e["target"]) for e in r["edges"] if e["relation"] == "calls"
+    }
+
+
+def test_powershell_scope_modifier_without_a_name_is_kept(tmp_path):
+    """`function script:` parses but names nothing, so it must not become `()`."""
+    f = tmp_path / "mod.ps1"
+    f.write_text("function script: { 1 }\n")
+    assert "script:()" in {n["label"] for n in extract_powershell(f)["nodes"]}
 
 
 # ── TypeScript dynamic imports ───────────────────────────────────────────────
@@ -3614,6 +4033,38 @@ def test_markdown_contains_edges():
     assert len(contains_edges) >= 5, f"expected >= 5 contains edges, got {len(contains_edges)}"
 
 
+def _atx_headings(tmp_path, src: str) -> list[tuple[str, str]]:
+    path = tmp_path / "doc.md"
+    path.write_text(src, encoding="utf-8")
+    return [(n["label"], n["source_location"]) for n in extract_markdown(path)["nodes"]
+            if n.get("node_kind") == "heading"]
+
+
+def test_markdown_heading_closing_sequence_is_not_part_of_the_label(tmp_path):
+    """CommonMark: `## Setup ##` is the heading "Setup". The closing run of `#`
+    used to stay in the label (and so in GRAPH_REPORT.md, query and explain)."""
+    src = "# Title #\n\n## Setup ##   \n\n### Deep ###########\n"
+    assert _atx_headings(tmp_path, src) == [("Title", "L1"), ("Setup", "L3"), ("Deep", "L5")]
+
+
+def test_markdown_heading_keeps_a_hash_that_is_part_of_the_text(tmp_path):
+    """Only a whitespace-separated closing run is stripped: `C#` and an escaped
+    `\\#` stay, and a heading made of nothing but hashes yields no node."""
+    src = "## C# Guide\n\n## Uses C#\n\n## Trailing \\#\n\n## ##\n"
+    assert _atx_headings(tmp_path, src) == [
+        ("C# Guide", "L1"), ("Uses C#", "L3"), ("Trailing \\#", "L5"),
+    ]
+
+
+def test_markdown_heading_indented_up_to_three_spaces_is_a_heading(tmp_path):
+    """CommonMark allows 0-3 spaces before an ATX heading; four make an indented
+    code block. One to three spaces used to drop the heading entirely."""
+    src = "# Top\n\n   ## Three Spaces\n\n ### One Space\n\n    #### Four Is Code\n"
+    assert _atx_headings(tmp_path, src) == [
+        ("Top", "L1"), ("Three Spaces", "L3"), ("One Space", "L5"),
+    ]
+
+
 def test_markdown_fenced_heading_not_parsed():
     """A '## heading' inside a fenced block must not produce a heading node (#1077).
 
@@ -3644,6 +4095,62 @@ def test_markdown_fenced_heading_not_parsed():
     assert any("Another Real Heading" in l for l in labels), f"'Another Real Heading' missing: {labels}"
     assert not any("Not A Heading" in l for l in labels), \
         f"fenced '## Not A Heading' was incorrectly parsed as a node: {labels}"
+
+
+def _md_heading_labels(tmp_path, src: str) -> list[str]:
+    path = tmp_path / "doc.md"
+    path.write_text(src, encoding="utf-8")
+    r = extract_markdown(path)
+    return [n["label"] for n in r["nodes"] if n.get("node_kind") == "heading"]
+
+
+def test_markdown_tilde_fence_contents_are_not_headings(tmp_path):
+    """CommonMark `~~~` fences are code blocks too; their `## ...` lines were
+    parsed as headings because only ``` toggled the fence."""
+    labels = _md_heading_labels(tmp_path, "# Top\n\n~~~\n## Not A Heading\n~~~\n\n## After\n")
+    assert labels == ["Top", "After"]
+
+
+def test_markdown_longer_fence_is_not_closed_by_a_shorter_inner_fence(tmp_path):
+    """A doc showing a fenced example wraps it in a longer fence. The inner ```
+    lines must not toggle the block: a closing run needs the opener's length."""
+    src = (
+        "# Guide\n\n"
+        "````markdown\n"
+        "```bash\n"
+        "# Not A Heading\n"
+        "```\n"
+        "````\n\n"
+        "## After\n"
+    )
+    assert _md_heading_labels(tmp_path, src) == ["Guide", "After"]
+
+
+def test_markdown_backtick_run_inside_a_tilde_fence_is_content(tmp_path):
+    """``` inside a ~~~ block neither opens nor closes anything; the ~~~ closes
+    the block and the heading after it is real."""
+    src = "# Top\n\n~~~\n```\n~~~\n\n## After\n"
+    assert _md_heading_labels(tmp_path, src) == ["Top", "After"]
+
+
+def test_markdown_fence_run_followed_by_text_does_not_close(tmp_path):
+    """A closing fence carries no info string; ``` followed by text is content."""
+    src = "# Top\n\n```js\n``` not a close\n# Still Code\n```\n\n## End\n"
+    assert _md_heading_labels(tmp_path, src) == ["Top", "End"]
+
+
+def test_markdown_inline_triple_backtick_span_does_not_open_a_fence(tmp_path):
+    """A line that starts with an inline ```code``` span is prose: a backtick
+    fence's info string cannot contain a backtick. Treating it as an opener hid
+    every heading after it."""
+    src = "# Top\n\n```x``` is inline code\n\n## Next\n"
+    assert _md_heading_labels(tmp_path, src) == ["Top", "Next"]
+
+
+def test_markdown_indented_fence_in_a_list_still_skips_its_contents(tmp_path):
+    """Fences nested in list items are indented; they keep working."""
+    src = "# Top\n\n1. Step\n\n    ```bash\n    # Not A Heading\n    ```\n\n## After\n"
+    assert _md_heading_labels(tmp_path, src) == ["Top", "After"]
 
 def test_markdown_no_dangling_edges():
     r = extract_markdown(FIXTURES / "deploy_guide.md")
@@ -4488,6 +4995,50 @@ def test_apex_method_extraction():
     assert any("createAccounts" in l for l in labels)
     assert any("deleteOldAccounts" in l for l in labels)
 
+def test_apex_method_return_type_with_comma_dot_or_nesting_is_not_dropped(tmp_path):
+    """A bare `[\\w<>\\[\\]]+` return-type token cannot admit the comma/space in
+    `Map<String, Object>` or the dot in `Database.QueryLocator`, so every such
+    method vanished with no node, no edges, no warning (#3217)."""
+    source = tmp_path / "Repro.cls"
+    source.write_text(
+        "public with sharing class Repro {\n"
+        "    public static String simpleReturn() { return ''; }\n"
+        "    public static Map<String, Object> commaGeneric() { return null; }\n"
+        "    public Database.QueryLocator dottedReturn(Database.BatchableContext bc) { return null; }\n"
+        "    private static List<Map<String, Id>> nestedGeneric() { return null; }\n"
+        "}\n"
+    )
+    labels = {n["label"] for n in extract_apex(source)["nodes"]}
+    assert labels == {
+        "Repro.cls", "Repro",
+        ".simpleReturn()", ".commaGeneric()", ".dottedReturn()", ".nestedGeneric()",
+    }
+
+
+def test_apex_method_return_type_fix_does_not_match_initializers_or_control_flow(tmp_path):
+    """The widened return-type token must stay anchored to a real method
+    signature: a generic local declared with an initializer, or a
+    control-flow line reusing the same `<...>` shape, must not start
+    matching just because the base token now admits dots too."""
+    source = tmp_path / "Repro2.cls"
+    source.write_text(
+        "public with sharing class Repro2 {\n"
+        "    public void run() {\n"
+        "        Map<Id, Repro2> m = new Map<Id, Repro2>();\n"
+        "        if (m != null) {\n"
+        "            for (Id k : m.keySet()) {\n"
+        "                System.debug(k);\n"
+        "            }\n"
+        "        }\n"
+        "        List<String> names = new List<String>();\n"
+        "    }\n"
+        "    public static Map<String, List<Object>> deepGeneric() { return null; }\n"
+        "}\n"
+    )
+    labels = {n["label"] for n in extract_apex(source)["nodes"]}
+    assert labels == {"Repro2.cls", "Repro2", ".run()", ".deepGeneric()"}
+
+
 def test_apex_contains_and_method_relations():
     r = extract_apex(FIXTURES / "sample.cls")
     relations = _relations(r)
@@ -4658,6 +5209,50 @@ def test_systemverilog_no_dangling_edges():
     for e in r["edges"]:
         assert e["source"] in node_ids, f"dangling source: {e}"
         assert e["target"] in node_ids, f"dangling target: {e}"
+
+
+def test_systemverilog_class_task_method_gets_a_node():
+    """A class method declared `task` instead of `function` must get the same
+    treatment a `function` method does: its own node and a `method` edge from
+    the class. The function-only harvest silently dropped every task method.
+    """
+    r = extract_verilog(FIXTURES / "sample.sv")
+    assert ("DataProcessor", "reset") in _edge_labels(r, "method")
+    assert ("reset", "Config") in _edge_labels(r, "references", "parameter_type")
+
+
+def test_systemverilog_task_locals_do_not_leak_into_class_fields():
+    """A task method's own local declarations must not be scanned as class
+    fields, exactly like a function's already aren't. Only `function...
+    endfunction` bodies were stripped before the field regex ran, so a type
+    declared purely as a task-local variable (`Flag`, never a real field)
+    showed up as a false `references`/`field` edge from the class.
+    """
+    r = extract_verilog(FIXTURES / "sample.sv")
+    assert ("DataProcessor", "Flag") not in _edge_labels(r, "references", "field")
+
+
+def test_systemverilog_constructor_method_gets_a_node():
+    """A `new` constructor has no return type, but the function-header regex
+    always required one (`function TYPE NAME(...)`), so `function new(...)` -
+    the single most common class method in SystemVerilog - matched nothing at
+    all: no node, no `method` edge, and its parameter types vanished too.
+    """
+    r = extract_verilog(FIXTURES / "sample.sv")
+    assert ("DataProcessor", "new") in _edge_labels(r, "method")
+    assert ("new", "Config") in _edge_labels(r, "references", "parameter_type")
+
+
+def test_systemverilog_explicit_return_type_function_still_works():
+    """Control: a function with an explicit return type (the adjacent, already
+    working case) must still separate its return type from its name correctly
+    after the header regex's return type became optional."""
+    r = extract_verilog(FIXTURES / "sample.sv")
+    assert ("DataProcessor", "build") in _edge_labels(r, "method")
+    assert ("build", "Result") in _edge_labels(r, "references", "return_type")
+    assert ("build", "Payload") in _edge_labels(r, "references", "parameter_type")
+    # The return type must not be swallowed as part of the method name.
+    assert "Resultbuild" not in _labels(r)
 
 
 # ── Header/impl class merge + .h routing (#1547 C++, #1556 ObjC/Swift) ─────────
@@ -4976,6 +5571,41 @@ def test_cl_crossfile_superclass_inherits_edge_survives(tmp_path):
     assert ("service-dog", "base-animal") in inherits
     base = next(n for n in r["nodes"] if n["label"] == "base-animal")
     assert base["source_file"] == "", "cross-file superclass must be a sourceless stub"
+
+
+@_needs_commonlisp
+def test_cl_forward_referenced_superclass_binds_to_local_node(tmp_path):
+    """A superclass listed before its own defclass form, in the same file,
+    must still bind to that file's local node instead of a sourceless stub.
+
+    ensure_class_ref used to check only seen_ids, which is populated in file
+    order as _walk_forms reaches each form. A subclass appearing above its
+    parent asked before the parent's node existed, so it got the external-stub
+    treatment meant for a genuinely different file, splitting "parent" into
+    two unconnected nodes in the same file.
+    """
+    f = tmp_path / "fwd.lisp"
+    f.write_text(
+        "(defclass child (parent) ())\n"
+        "(defclass parent () ())\n"
+    )
+    r = extract_commonlisp(f)
+    assert "error" not in r
+    parent_nodes = [n for n in r["nodes"] if n["label"] == "parent"]
+    assert len(parent_nodes) == 1, "forward-referenced parent must not split into two nodes"
+    assert parent_nodes[0]["source_file"] == str(f)
+
+    id_to_node = {n["id"]: n for n in r["nodes"]}
+    inherits = {
+        (id_to_node[e["source"]]["label"], id_to_node[e["target"]]["label"])
+        for e in r["edges"]
+        if e["relation"] == "inherits"
+        and e["source"] in id_to_node and e["target"] in id_to_node
+    }
+    assert ("child", "parent") in inherits
+    assert id_to_node[
+        next(e["target"] for e in r["edges"] if e["relation"] == "inherits")
+    ]["source_file"] == str(f), "inherits edge must target the local parent node, not a stub"
 
 
 @_needs_commonlisp
@@ -5470,6 +6100,254 @@ def test_zig_tagged_union_variants_emit_case_of_nodes(tmp_path):
     assert not any(src_lbl == "rectangle" for src_lbl, _ in case_of)
 
 
+@_needs_zig
+def test_zig_bare_call_does_not_cross_resolve_to_a_same_named_method(tmp_path):
+    """A bare call (`helper()`) must bind to the free function of that name,
+    never to an unrelated struct's method sharing the name.
+
+    `is_member_call` was computed but never consulted: the lookup matched
+    either `f"{callee}()"` or `f".{callee}()"` for every call regardless of
+    whether it was written with a receiver, so a bare call landed on whichever
+    of the two happened to come first in the file's own node list.
+    """
+    src = (
+        "const Box = struct {\n"
+        "    pub fn helper(self: Box) i32 {\n"
+        "        return 1;\n"
+        "    }\n"
+        "};\n"
+        "\n"
+        "fn helper() i32 {\n"
+        "    return 2;\n"
+        "}\n"
+        "\n"
+        "fn caller() i32 {\n"
+        "    return helper();\n"
+        "}\n"
+    )
+    f = tmp_path / "zigtest.zig"
+    f.write_text(src)
+    r = extract_zig(f)
+    assert "error" not in r
+    id_to_label = {n["id"]: n["label"] for n in r["nodes"]}
+    calls = {
+        (id_to_label.get(e["source"], e["source"]),
+         id_to_label.get(e["target"], e["target"]))
+        for e in r["edges"] if e["relation"] == "calls"
+    }
+    assert ("caller()", "helper()") in calls
+    assert ("caller()", ".helper()") not in calls
+
+
+@_needs_zig
+def test_zig_member_call_does_not_cross_resolve_to_a_same_named_free_function(tmp_path):
+    """The reverse control: a member call (`b.helper()`) must bind to the
+    receiver's own method, never to an unrelated free function of the same
+    name."""
+    src = (
+        "const Box = struct {\n"
+        "    pub fn helper(self: Box) i32 {\n"
+        "        return 1;\n"
+        "    }\n"
+        "};\n"
+        "\n"
+        "fn helper() i32 {\n"
+        "    return 2;\n"
+        "}\n"
+        "\n"
+        "fn caller(b: Box) i32 {\n"
+        "    return b.helper();\n"
+        "}\n"
+    )
+    f = tmp_path / "zigtest.zig"
+    f.write_text(src)
+    r = extract_zig(f)
+    assert "error" not in r
+    id_to_label = {n["id"]: n["label"] for n in r["nodes"]}
+    calls = {
+        (id_to_label.get(e["source"], e["source"]),
+         id_to_label.get(e["target"], e["target"]))
+        for e in r["edges"] if e["relation"] == "calls"
+    }
+    assert ("caller()", ".helper()") in calls
+    assert ("caller()", "helper()") not in calls
+
+
+_ZIG_TWO_TYPES = """
+const std = @import("std");
+const other = @import("other.zig");
+const Arena = std.heap.ArenaAllocator;
+
+const Parser = struct {
+    pub fn init() Parser { return .{}; }
+    pub fn deinit(self: *Parser) void { _ = self; }
+    pub fn next(self: *Parser) void { _ = self; }
+};
+
+const Lexer = struct {
+    const Self = @This();
+    pub fn init() !Self { return .{}; }
+    pub fn deinit(self: *Self) void { _ = self; }
+    pub fn reset(self: *Self) void { self.deinit(); }
+};
+"""
+
+
+@_needs_zig
+@pytest.mark.parametrize("body, expected", [
+    # The receiver names or holds a type declared in this file.
+    ("fn caller() void { _ = Lexer.init(); }", {"lexer_init"}),
+    ("fn caller() void { var l = try Lexer.init(); defer l.deinit(); }",
+     {"lexer_init", "lexer_deinit"}),
+    ("fn caller() void { var l: Lexer = .init(); l.deinit(); }", {"lexer_init", "lexer_deinit"}),
+    ("fn caller() void { var l: Lexer = try .init(); }", {"lexer_init"}),
+    ("fn caller() void { var l = Lexer{}; l.deinit(); }", {"lexer_deinit"}),
+    ("fn caller(l: ?*Lexer) void { l.?.deinit(); }", {"lexer_deinit"}),
+    ("const L = Lexer;\nfn caller() void { _ = L.init(); }", {"lexer_init"}),
+    ("fn make() Lexer { return .{}; }\nfn caller() void { var l = make(); l.deinit(); }",
+     {"make", "lexer_deinit"}),
+    ("fn get() ?Lexer { return null; }\nfn caller() void { var l = get() orelse return; l.deinit(); }",
+     {"get", "lexer_deinit"}),
+    ("const Pair = struct { p: Parser, l: ?*Lexer };\nfn caller(x: *Pair) void { x.l.?.deinit(); }",
+     {"lexer_deinit"}),
+    ("const Mode = enum { on, off, fn deinit(m: Mode) void { _ = m; } };\n"
+     "fn caller() void { Mode.on.deinit(); }", {"mode_deinit"}),
+    # The same name in sibling blocks is two variables, each with its own type.
+    ("fn caller() void { { var a = Parser{}; a.deinit(); } { var a = Lexer{}; a.deinit(); } }",
+     {"parser_deinit", "lexer_deinit"}),
+    ("fn caller(x: anytype) void { { var a = Lexer{}; a.deinit(); } if (x) |a| { a.deinit(); } }",
+     {"lexer_deinit"}),
+    ("fn caller(x: anytype) void { if (x) |a| { _ = a; } else { var a = Lexer{}; a.deinit(); } }",
+     {"lexer_deinit"}),
+    ("fn caller(f: *const fn (l: Parser) void, l: *Lexer) void { l.deinit(); }", {"lexer_deinit"}),
+    # The receiver lives in std or another module: nothing here is the target.
+    ("fn caller() void { var a = std.heap.ArenaAllocator.init(x); a.deinit(); }", set()),
+    ("fn caller() void { var a = Arena.init(x); a.deinit(); }", set()),
+    ("fn caller(it: *std.mem.TokenIterator) void { it.next(); }", set()),
+    ("fn caller() void { _ = other.Thing.init(); }", set()),
+    ("fn caller() void { other.sub.Thing.next(); }", set()),
+    ("const up = @import(\"../std.zig\");\n"
+     "fn caller() void { var it = up.mem.split(x); it.next(); }", set()),
+    ("const Own = struct { it: std.mem.TokenIterator };\nfn caller(o: *Own) void { o.it.next(); }",
+     set()),
+    ("const Own = struct { gpa: std.mem.Allocator };\n"
+     "fn caller(o: *Own) void { var it = std.io.lines(o.gpa); it.next(); }", set()),
+    ("fn caller() void { const S = struct {}; S.next(); }", set()),
+    # The receiver is unknown: only a method one type declares is a safe match.
+    ("fn caller(x: anytype) void { x.next(); x.deinit(); }", {"parser_next"}),
+    ("fn helper() void {}\nfn caller(x: anytype) void { x.helper(); }", set()),
+    ("fn caller(h: *other.Handle) void { h.parser.next(); }", {"parser_next"}),
+    ("fn caller(a: std.mem.Allocator) void { const p = a.create(Parser); p.next(); }",
+     {"parser_next"}),
+    ("fn caller(x: anytype) void { if (x) |v| { v.next(); } else { const v = std.a; } }",
+     {"parser_next"}),
+    ("fn caller() void { const x = .{}; x.next(); }", {"parser_next"}),
+    ("fn caller(f: *const fn (Lexer) void) void { _ = Lexer.init(); }", {"lexer_init"}),
+])
+def test_zig_member_call_binds_to_its_receivers_type(tmp_path, body, expected):
+    """`Lexer.init()` and `std...init()` both used to bind to `Parser.init`, the
+    first `.init()` in the file, because the receiver was never looked at."""
+    f = tmp_path / "z.zig"
+    f.write_text(_ZIG_TWO_TYPES + body + "\n", encoding="utf-8")
+    r = extract_zig(f)
+    assert "error" not in r
+    assert len({n["id"] for n in r["nodes"] if n["label"] == ".init()"}) == 2
+    caller = next(n["id"] for n in r["nodes"] if n["label"] == "caller()")
+    prefix = caller.removesuffix("caller")
+    calls = {e["target"].removeprefix(prefix) for e in r["edges"]
+             if e["relation"] == "calls" and e["source"] == caller}
+    assert calls == expected
+
+
+@_needs_zig
+def test_zig_unknown_receiver_guess_is_inferred_not_extracted(tmp_path):
+    """A dotted call whose receiver type is resolved is EXTRACTED; a call on an
+    unknown receiver bound only because a single type declares the name is a
+    guess, so it is INFERRED (on the rubric), not a full-confidence edge."""
+    f = tmp_path / "z.zig"
+    f.write_text(
+        _ZIG_TWO_TYPES
+        + "fn exact() void { var l: Lexer = undefined; l.reset(); }\n"
+        + "fn guess(x: anytype) void { x.next(); }\n",
+        encoding="utf-8")
+    r = extract_zig(f)
+    assert "error" not in r
+    conf = {e["target"].rsplit("_", 1)[1]: e["confidence"]
+            for e in r["edges"] if e["relation"] == "calls"}
+    assert conf.get("reset") == "EXTRACTED"   # receiver type known
+    assert conf.get("next") == "INFERRED"     # receiver unknown, sole-declarer guess
+
+
+@_needs_zig
+def test_zig_self_call_binds_to_the_enclosing_type(tmp_path):
+    f = tmp_path / "z.zig"
+    f.write_text(_ZIG_TWO_TYPES, encoding="utf-8")
+    calls = [(e["source"], e["target"]) for e in extract_zig(f)["edges"]
+             if e["relation"] == "calls"]
+    assert len(calls) == 1
+    assert calls[0][0].endswith("lexer_reset") and calls[0][1].endswith("lexer_deinit")
+
+
+@_needs_zig
+def test_zig_file_that_is_a_struct_resolves_self_calls(tmp_path):
+    """A Zig file is itself a struct, usually named with `const Self = @This()`, so
+    `self.x()` reaches the file's own function -- not a nested type's `x`."""
+    f = tmp_path / "Queue.zig"
+    f.write_text(
+        "const Self = @This();\nlexer: Lexer,\n"
+        "const Lexer = struct { pub fn flush(self: *Lexer) void { _ = self; } };\n"
+        "pub fn flush(self: *Self) void { _ = self; }\n"
+        "pub fn a(self: *Self) void { self.flush(); }\n"
+        "pub fn b(self: *Self) void { self.lexer.flush(); }\n", encoding="utf-8")
+    calls = {(e["source"].rsplit("_", 1)[1], e["target"].endswith("lexer_flush"))
+             for e in extract_zig(f)["edges"] if e["relation"] == "calls"}
+    assert calls == {("a", False), ("b", True)}
+
+
+@_needs_zig
+@pytest.mark.parametrize("top_level", [False, True])
+def test_zig_same_named_nested_types_stay_apart(tmp_path, top_level):
+    """`A.Inner` and `B.Inner` shared one node, merging their methods. A top-level
+    type keeps the plain id even when a nested one is declared before it."""
+    inner = "const Inner = struct { pub fn init() Inner { return .{}; } };\n"
+    f = tmp_path / "z.zig"
+    f.write_text(
+        f"const A = struct {{ {inner} pub fn go() void {{ _ = Inner.init(); }} }};\n"
+        f"const B = struct {{ {inner} pub fn go() void {{ _ = Inner.init(); }} }};\n"
+        + (inner if top_level else "")
+        + "fn both() void { _ = A.Inner.init(); _ = B.Inner.init(); }\n", encoding="utf-8")
+    r = extract_zig(f)
+    prefix = next(n["id"] for n in r["nodes"] if n["label"] == "A").removesuffix("a")
+    ids = {n["id"].removeprefix(prefix) for n in r["nodes"] if n["label"] == "Inner"}
+    a = "a_inner" if top_level else "inner"
+    assert ids == {a, "b_inner"} | ({"inner"} if top_level else set())
+    calls = {(e["source"].removeprefix(prefix), e["target"].removeprefix(prefix))
+             for e in r["edges"] if e["relation"] == "calls"}
+    assert calls == {("a_go", f"{a}_init"), ("b_go", "b_inner_init"),
+                     ("both", f"{a}_init"), ("both", "b_inner_init")}
+
+
+@_needs_zig
+def test_zig_very_long_receiver_chain_keeps_the_rest_of_the_file(tmp_path):
+    f = tmp_path / "z.zig"
+    chain = "".join(f"const v{i} = v{i - 1}.x;" for i in range(1, 1500))
+    f.write_text(_ZIG_TWO_TYPES + "fn caller(v0: Lexer) void { " + chain +
+                 " v1499.deinit(); _ = Lexer.init(); }\n", encoding="utf-8")
+    calls = {e["target"] for e in extract_zig(f)["edges"]
+             if e["relation"] == "calls" and e["source"].endswith("caller")}
+    assert len(calls) == 1 and calls.pop().endswith("lexer_init")
+
+
+@_needs_zig
+def test_zig_self_referential_bindings_terminate(tmp_path):
+    f = tmp_path / "z.zig"
+    chain = "".join(f"const v{i} = std.f(v{i + 1}, v{i + 1}, v{i + 1});" for i in range(60))
+    f.write_text(
+        _ZIG_TWO_TYPES + "const A = B;\nconst B = A;\n"
+        "fn caller() void { A.next(); " + chain + " v0.next(); }\n", encoding="utf-8")
+    assert "error" not in extract_zig(f)
+
+
 @_needs_commonlisp
 def test_cl_ids_are_path_qualified_across_directories(tmp_path):
     """Two same-named .lisp files in DIFFERENT directories must mint distinct
@@ -5639,6 +6517,58 @@ def test_robot_keyword_matching_is_case_space_underscore_insensitive(tmp_path):
                     if e["relation"] == "calls" and e["source"] == tc_id]
     assert styled_calls, "no call edges extracted"
     assert all(e["target"] == def_id for e in styled_calls), styled_calls
+
+
+@_needs_robot
+def test_robot_duplicate_test_case_names_get_separate_nodes(tmp_path):
+    # Robot only WARNS on a duplicate test case name in one suite, it still
+    # runs both - unlike a duplicate keyword definition, which Robot itself
+    # rejects. Stem-qualifying by name alone collapsed both onto one node, so
+    # the second test's own calls landed on the first test's id and line.
+    suite = tmp_path / "dupe.robot"
+    suite.write_text(
+        "*** Test Cases ***\n"
+        "Login Test\n"
+        "    Click Button\n"
+        "\n"
+        "Login Test\n"
+        "    Open Browser\n",
+        encoding="utf-8",
+    )
+    r = extract_robot(suite)
+    assert r.get("error") is None
+    from graphify.extractors.robot import _kw_id
+    tc_nodes = [n for n in r["nodes"] if n["label"] == "Login Test"]
+    assert len(tc_nodes) == 2, tc_nodes
+    assert {n["source_location"] for n in tc_nodes} == {"L2", "L5"}
+    by_loc = {n["source_location"]: n["id"] for n in tc_nodes}
+    first_calls = {e["target"] for e in r["edges"]
+                   if e["relation"] == "calls" and e["source"] == by_loc["L2"]}
+    second_calls = {e["target"] for e in r["edges"]
+                    if e["relation"] == "calls" and e["source"] == by_loc["L5"]}
+    assert first_calls == {_kw_id("Click Button")}
+    assert second_calls == {_kw_id("Open Browser")}
+
+
+@_needs_robot
+def test_robot_unique_test_case_name_keeps_the_plain_id(tmp_path):
+    # Control: a file with no duplicate test case name is completely
+    # unaffected by the duplicate-name salting above.
+    suite = tmp_path / "plain.robot"
+    suite.write_text(
+        "*** Test Cases ***\n"
+        "Login Test\n"
+        "    Click Button\n"
+        "\n"
+        "Logout Test\n"
+        "    Open Browser\n",
+        encoding="utf-8",
+    )
+    r = extract_robot(suite)
+    from graphify.extractors.base import _make_id, _file_stem
+    stem = _file_stem(suite)
+    tc_id = next(n["id"] for n in r["nodes"] if n["label"] == "Login Test")
+    assert tc_id == _make_id(stem, "Login Test")
 
 
 def test_robot_extractor_degrades_gracefully_without_robotframework():
