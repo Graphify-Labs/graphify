@@ -391,6 +391,44 @@ def test_install_project_codex_writes_skill_and_agents(tmp_path, monkeypatch):
     assert not (home / ".codex" / "skills" / "graphify" / "SKILL.md").exists()
 
 
+@pytest.mark.parametrize(
+    "hooks_content",
+    [
+        "{ not valid json\n",
+        '{"hooks": null}\n',
+        '{"hooks": {"PreToolUse": "not-a-list"}}\n',
+    ],
+)
+def test_codex_project_install_is_atomic_on_invalid_hooks(tmp_path, monkeypatch, capsys, hooks_content):
+    """A bad existing .codex/hooks.json must fail before writing skill or AGENTS.md (#2416)."""
+    from graphify.__main__ import main
+
+    home = tmp_path / "home"
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / "AGENTS.md").write_text("# Existing instructions\n", encoding="utf-8")
+    (project / ".codex").mkdir()
+    (project / ".codex" / "hooks.json").write_text(hooks_content, encoding="utf-8")
+
+    def snapshot():
+        return {
+            p.relative_to(project).as_posix(): p.read_bytes()
+            for p in sorted(project.rglob("*"))
+            if p.is_file()
+        }
+
+    before = snapshot()
+    monkeypatch.chdir(project)
+    monkeypatch.setattr(sys, "argv", ["graphify", "install", "--project", "--platform", "codex"])
+    with patch("graphify.__main__.Path.home", return_value=home):
+        with pytest.raises(SystemExit) as exc:
+            main()
+
+    assert exc.value.code == 1
+    assert snapshot() == before
+    assert "refusing to modify" in capsys.readouterr().err
+
+
 def test_claude_subcommand_project_install_and_uninstall_are_project_scoped(tmp_path, monkeypatch):
     from graphify.__main__ import main
     home = tmp_path / "home"
