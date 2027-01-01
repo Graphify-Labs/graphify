@@ -82,9 +82,10 @@ def _discover_root_manifest(root: Path) -> Path | None:
 
 
 def _member_manifest_paths(root: Path, root_data: dict[str, Any]) -> list[Path]:
+    root_resolved = root.resolve()
     paths: list[Path] = []
     if isinstance(root_data.get("package"), dict):
-        paths.append(root / "Cargo.toml")
+        paths.append(root_resolved / "Cargo.toml")
 
     workspace = root_data.get("workspace")
     members = workspace.get("members", []) if isinstance(workspace, dict) else []
@@ -92,10 +93,18 @@ def _member_manifest_paths(root: Path, root_data: dict[str, Any]) -> list[Path]:
         return paths
 
     for pattern in members:
-        if not isinstance(pattern, str):
+        if not isinstance(pattern, str) or not pattern.strip():
             continue
-        for member in sorted(root.glob(pattern)):
-            manifest = member / "Cargo.toml"
+        if Path(pattern).is_absolute():
+            continue
+        try:
+            matches = sorted(root_resolved.glob(pattern))
+        except (ValueError, NotImplementedError, OSError):
+            continue
+        for member in matches:
+            manifest = (member / "Cargo.toml").resolve()
+            if not manifest.is_relative_to(root_resolved):
+                continue
             if manifest.is_file() and manifest not in paths:
                 paths.append(manifest)
     return paths
@@ -127,7 +136,7 @@ def introspect_cargo(root: str | Path) -> dict[str, Any]:
         if not isinstance(package, dict):
             continue
         name = package.get("name")
-        if isinstance(name, str):
+        if isinstance(name, str) and name:
             crates[name] = (f"crate:{name}", manifest, data)
 
     nodes = [
