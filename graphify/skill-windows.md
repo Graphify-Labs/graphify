@@ -69,6 +69,8 @@ Only when the path is one or more `https://github.com/...` URLs, or several loca
 
 ### Step 1 - Ensure graphify is installed
 
+If the scan path contains a line break (a newline or carriage return), stop and ask the user for a different path. Do not run the block below: a path line could end the here-string early and run the lines after it as shell.
+
 ```powershell
 # Detect Python with graphify — uv/pipx-aware (fixes #831)
 New-Item -ItemType Directory -Force -Path graphify-out | Out-Null
@@ -145,16 +147,37 @@ if (-not $GRAPHIFY_PYTHON) {
 # rebuild fails with WinError 123 (#3028). WriteAllText with an explicit BOM-less
 # encoding writes the bytes POSIX writes, and adds no trailing newline.
 $Utf8NoBom = New-Object System.Text.UTF8Encoding $false
-[System.IO.File]::WriteAllText((Join-Path $PWD 'graphify-out\.graphify_python'), [string]$GRAPHIFY_PYTHON, $Utf8NoBom)
+# Remove last run's markers first, then write each through a temp file and a rename,
+# and stop with the file name if a write fails (#4346), so a full disk can't leave an
+# empty or stale marker behind.
+$OutDir = Join-Path $PWD 'graphify-out'
+foreach ($name in '.graphify_python', '.graphify_root') {
+    Remove-Item -LiteralPath (Join-Path $OutDir $name) -Force -ErrorAction SilentlyContinue
+}
+function Save-GraphifyMarker([string]$Name, [string]$Text) {
+    if (-not $Text) { throw "graphify: nothing to write to graphify-out\$Name" }
+    $path = Join-Path $OutDir $Name
+    $tmp = "$path.tmp"
+    try {
+        [System.IO.File]::WriteAllText($tmp, $Text, $Utf8NoBom)
+        Move-Item -LiteralPath $tmp -Destination $path -Force -ErrorAction Stop
+    } catch {
+        Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
+        throw "graphify: could not write graphify-out\$Name ($($_.Exception.Message); is the disk full?)"
+    }
+}
+Save-GraphifyMarker '.graphify_python' ([string]$GRAPHIFY_PYTHON)
 # Save scan root so `graphify update` (no args) knows where to look next time.
-# INPUT_PATH is captured through a single-quoted (literal) here-string, never
-# substituted directly into the command line: an unquoted bareword argument
-# substituted here would let a malicious path (a stray `;`, `|`, or `$(...)`)
-# execute as script code the moment this line runs.
+# PowerShell never expands the scan path: it is captured through a single-quoted
+# (literal) here-string, not the command line. A path with a line break is refused,
+# because a line starting with '@ would end the here-string early and run the lines
+# after it as script code.
 $InputPathRaw = @'
 INPUT_PATH
 '@
-[System.IO.File]::WriteAllText((Join-Path $PWD 'graphify-out\.graphify_root'), (Resolve-Path $InputPathRaw.Trim()).Path, $Utf8NoBom)
+$InputPathChecked = $InputPathRaw -replace '\n$', ''
+if ($InputPathChecked.Contains("`n") -or $InputPathChecked.Contains("`r")) { throw 'graphify: the scan path has a line break, so it was not used; give a single-line path' }
+Save-GraphifyMarker '.graphify_root' (Resolve-Path $InputPathRaw.Trim()).Path
 ```
 
 If the import succeeds, print nothing and move straight to Step 2.
@@ -170,7 +193,7 @@ from graphify.detect import detect
 from pathlib import Path
 from graphify.paths import out_path
 from graphify.watch import _read_build_excludes, _read_build_gitignore
-INPUT_PATH = Path('graphify-out/.graphify_root').read_text(encoding="utf-8-sig").strip()
+INPUT_PATH = Path('graphify-out/.graphify_root').read_text(encoding="utf-8-sig").removesuffix(chr(10)).removesuffix(chr(13))
 result = detect(Path(INPUT_PATH), extra_excludes=_read_build_excludes(out_path()), gitignore=_read_build_gitignore(out_path()))
 # Write the sidecar from Python, not a shell redirect, so the same block renders
 # on PowerShell hosts without console-encoding drift (#2528).
@@ -196,7 +219,7 @@ Then act on it:
 - If `total_files` is 0: stop with "No supported files found in [path]."
 - If `skipped_sensitive` is non-empty: report the count and list the skipped file names, so a wrongly-flagged source or doc is visible and can be renamed or moved (#2106).
 - If `total_words` > 2,000,000 OR `total_files` > 500: show the warning. Then compute the top 5 first-level subdirectories by file count:
-  - Read `scan_root` from the detect JSON (always an absolute path to the resolved INPUT_PATH).
+  - Read `scan_root` from the detect JSON (always an absolute path to the resolved scan root).
   - Concatenate all file lists across all types (`code`, `document`, `paper`, `image`, `video`).
   - Filter out any path that starts with `scan_root + "/graphify-out/"` to exclude converted sidecars.
   - For each file, strip the `scan_root` prefix and take the first path component. Files directly in `scan_root` with no subdirectory count as `(root)`.
@@ -240,7 +263,7 @@ import json
 
 code_files = []
 detect = json.loads(Path('graphify-out/.graphify_detect.json').read_text(encoding="utf-8"))
-INPUT_PATH = Path('graphify-out/.graphify_root').read_text(encoding="utf-8-sig").strip()
+INPUT_PATH = Path('graphify-out/.graphify_root').read_text(encoding="utf-8-sig").removesuffix(chr(10)).removesuffix(chr(13))
 for f in detect.get('files', {}).get('code', []):
     code_files.extend(collect_files(Path(f)) if Path(f).is_dir() else [Path(f)])
 
@@ -281,9 +304,12 @@ Before dispatching subagents, print a timing estimate:
 
 Before dispatching any subagents, check which files already have cached extraction results:
 
-SPEC_PATH below is the **absolute** path of the `references/extraction-spec.md` that ships beside this SKILL.md — the same file Step B2 loads and hands to every subagent. It is the extraction prompt, so cache entries are attributed to it: when a graphify upgrade changes the prompt, entries produced by the old one are re-extracted instead of replayed, and unchanged prompts keep their entries (#1939). Substitute the real path in both Step B0 and Step B3 — pass the same one to each, and do not drop the argument.
+SPEC_PATH below is the **absolute** path of the `references/extraction-spec.md` that ships beside this SKILL.md — the same file Step B2 loads and hands to every subagent. It is the extraction prompt, so cache entries are attributed to it: when a graphify upgrade changes the prompt, entries produced by the old one are re-extracted instead of replayed, and unchanged prompts keep their entries (#1939). The first lines of the block below write it to a file: replace the SPEC_PATH line with the real path. The heredoc marker is quoted, so the shell leaves the text alone and the path never lands inside a script (#4309). Step B3 reads the same file, so both steps use the same prompt.
 
 ```powershell
+@'
+SPEC_PATH
+'@ | Set-Content -Encoding utf8 graphify-out\.graphify_spec_path
 @'
 import json
 from graphify.cache import check_semantic_cache
@@ -295,8 +321,8 @@ detect = json.loads(Path('graphify-out/.graphify_detect.json').read_text(encodin
 # every source file (#1392). Video is transcribed to a document in Step 2.5 first.
 all_files = [f for cat in ('document', 'paper', 'image') for f in detect['files'].get(cat, [])]
 
-INPUT_PATH = Path('graphify-out/.graphify_root').read_text(encoding="utf-8-sig").strip()
-cached_nodes, cached_edges, cached_hyperedges, uncached = check_semantic_cache(all_files, root=INPUT_PATH, prompt_file='SPEC_PATH')
+INPUT_PATH = Path('graphify-out/.graphify_root').read_text(encoding="utf-8-sig").removesuffix(chr(10)).removesuffix(chr(13))
+cached_nodes, cached_edges, cached_hyperedges, uncached = check_semantic_cache(all_files, root=INPUT_PATH, prompt_file=Path('graphify-out/.graphify_spec_path').read_text(encoding='utf-8-sig').strip())
 
 # Always (re)write the cache file: write hits, else DELETE any leftover from a prior
 # run so Part C never merges a stale .graphify_cached.json (#1392).
@@ -367,7 +393,7 @@ import json, glob
 from pathlib import Path
 from graphify.cache import drop_unreported_chunk_sources
 
-INPUT_PATH = Path('graphify-out/.graphify_root').read_text(encoding="utf-8-sig").strip()
+INPUT_PATH = Path('graphify-out/.graphify_root').read_text(encoding="utf-8-sig").removesuffix(chr(10)).removesuffix(chr(13))
 covered = {}
 for c in sorted(glob.glob('graphify-out/.graphify_chunk_*.json')):
     d = json.loads(Path(c).read_text(encoding="utf-8"))
@@ -424,7 +450,7 @@ print(f'Merged {len(chunks)} chunks: {total_in:,} in / {total_out:,} out tokens'
 '@ | & (Get-Content graphify-out\.graphify_python) -
 ```
 
-Save new results to cache. Pass the same SPEC_PATH as Step B0 — it stamps each entry with the prompt that produced it, and a write under a different prompt than the read lands where the next run won't look (#1939):
+Save new results to cache. It reads the SPEC_PATH Step B0 wrote — it stamps each entry with the prompt that produced it, and a write under a different prompt than the read lands where the next run won't look (#1939):
 ```powershell
 @'
 import json
@@ -437,8 +463,8 @@ uncached = [line for line in Path('graphify-out/.graphify_uncached.txt').read_te
 # so the next --update re-dispatches it instead of serving a truncated extraction forever
 # (#2225). Same contract the library path uses for a truncated LLM response (#933/#1950).
 partial = [line for line in Path('graphify-out/.graphify_partial.txt').read_text(encoding="utf-8").splitlines() if line] if Path('graphify-out/.graphify_partial.txt').exists() else []
-INPUT_PATH = Path('graphify-out/.graphify_root').read_text(encoding="utf-8-sig").strip()
-saved = save_semantic_cache(new.get('nodes', []), new.get('edges', []), new.get('hyperedges', []), root=INPUT_PATH, allowed_source_files=uncached, prompt_file='SPEC_PATH', partial_source_files=partial)
+INPUT_PATH = Path('graphify-out/.graphify_root').read_text(encoding="utf-8-sig").removesuffix(chr(10)).removesuffix(chr(13))
+saved = save_semantic_cache(new.get('nodes', []), new.get('edges', []), new.get('hyperedges', []), root=INPUT_PATH, allowed_source_files=uncached, prompt_file=Path('graphify-out/.graphify_spec_path').read_text(encoding='utf-8-sig').strip(), partial_source_files=partial)
 note = f' ({len(partial)} left partial for retry)' if partial else ''
 print(f'Cached {saved} files' + note)
 '@ | & (Get-Content graphify-out\.graphify_python) -
@@ -539,7 +565,7 @@ from pathlib import Path
 
 extraction = json.loads(Path('graphify-out/.graphify_extract.json').read_text(encoding="utf-8"))
 detection  = json.loads(Path('graphify-out/.graphify_detect.json').read_text(encoding="utf-8"))
-INPUT_PATH = Path('graphify-out/.graphify_root').read_text(encoding="utf-8-sig").strip()
+INPUT_PATH = Path('graphify-out/.graphify_root').read_text(encoding="utf-8-sig").removesuffix(chr(10)).removesuffix(chr(13))
 
 # root= mirrors the --update runbook (#1361): relativize source_file to the same
 # base so the full build and incremental --update never drift apart on re-extract.
@@ -597,7 +623,7 @@ from pathlib import Path
 from graphify.diagnostics import diagnose_extraction, format_diagnostic_report
 
 extraction = json.loads(Path('graphify-out/.graphify_extract.json').read_text(encoding="utf-8"))
-INPUT_PATH = Path('graphify-out/.graphify_root').read_text(encoding="utf-8-sig").strip()
+INPUT_PATH = Path('graphify-out/.graphify_root').read_text(encoding="utf-8-sig").removesuffix(chr(10)).removesuffix(chr(13))
 summary = diagnose_extraction(extraction, directed=IS_DIRECTED, root=INPUT_PATH)
 print(format_diagnostic_report(summary))
 flags = [f'{summary[k]} {label}' for k, label in (
@@ -617,9 +643,12 @@ Substitute `IS_DIRECTED` as in Step 4 (INPUT_PATH is read from `graphify-out/.gr
 
 Read `graphify-out/.graphify_analysis.json`. For each community key, look at its node labels and write a 2-5 word plain-language name (e.g. "Attention Mechanism", "Training Pipeline", "Data Loading").
 
-Then regenerate the report and save the labels for the visualizer:
+The first lines of the block below write the names as JSON, keyed by community number. Replace the example names with yours and escape any `"` or `\` inside a name. The heredoc marker is quoted, so the shell leaves the text alone. The rest regenerates the report and saves the labels for the visualizer:
 
 ```powershell
+@'
+{"0": "Attention Mechanism", "1": "Training Pipeline"}
+'@ | Set-Content -Encoding utf8 graphify-out\.graphify_labels_in.json
 @'
 import sys, json
 from graphify.build import build_from_json
@@ -632,7 +661,7 @@ from pathlib import Path
 extraction = json.loads(Path('graphify-out/.graphify_extract.json').read_text(encoding="utf-8"))
 detection  = json.loads(Path('graphify-out/.graphify_detect.json').read_text(encoding="utf-8"))
 analysis   = json.loads(Path('graphify-out/.graphify_analysis.json').read_text(encoding="utf-8"))
-INPUT_PATH = Path('graphify-out/.graphify_root').read_text(encoding="utf-8-sig").strip()
+INPUT_PATH = Path('graphify-out/.graphify_root').read_text(encoding="utf-8-sig").removesuffix(chr(10)).removesuffix(chr(13))
 
 # root= as in Step 4 / the --update runbook (#1361) — same base for node-key parity.
 G = build_from_json(extraction, root=INPUT_PATH, directed=IS_DIRECTED)
@@ -640,8 +669,9 @@ communities = {int(k): v for k, v in analysis['communities'].items()}
 cohesion = {int(k): v for k, v in analysis['cohesion'].items()}
 tokens = {'input': extraction.get('input_tokens', 0), 'output': extraction.get('output_tokens', 0)}
 
-# LABELS - replace these with the names you chose above
-labels = LABELS_DICT
+# The names written above, parsed as JSON and never pasted into this script (#4309).
+labels_file = Path('graphify-out/.graphify_labels_in.json')
+labels = {int(k): str(v) for k, v in json.loads(labels_file.read_text(encoding='utf-8-sig')).items()}
 
 # Regenerate questions with real community labels (labels affect question phrasing)
 questions = suggest_questions(G, communities, labels)
@@ -656,11 +686,12 @@ wrote = to_json(G, communities, 'graphify-out/graph.json', community_labels=labe
 if not wrote:
     print('ERROR: refused to shrink graphify-out/graph.json (existing graph has more nodes; #479).')
     print('If this shrink is intentional (you deleted files), re-run a full build with --force.')
+if wrote: labels_file.unlink()  # consumed; a missing file next run is then an error, not stale labels
 print('Report updated with community labels')
 '@ | & (Get-Content graphify-out\.graphify_python) -
 ```
 
-Replace `LABELS_DICT` with the actual dict you constructed (e.g. `{0: "Attention Mechanism", 1: "Training Pipeline"}`).
+Replace `IS_DIRECTED` with `True` or `False` as in Step 4.
 INPUT_PATH is read from `graphify-out/.graphify_root`; there is no path to substitute.
 
 ### Step 6 - Generate Obsidian vault (opt-in) + HTML
@@ -701,7 +732,7 @@ from graphify.detect import save_manifest
 # Save manifest for --update
 detect = json.loads(Path('graphify-out/.graphify_detect.json').read_text(encoding="utf-8"))
 extract = json.loads(Path('graphify-out/.graphify_extract.json').read_text(encoding="utf-8"))
-INPUT_PATH = Path('graphify-out/.graphify_root').read_text(encoding="utf-8-sig").strip()
+INPUT_PATH = Path('graphify-out/.graphify_root').read_text(encoding="utf-8-sig").removesuffix(chr(10)).removesuffix(chr(13))
 # In --update mode, 'all_files' carries the full corpus; 'files' is the changed
 # subset. Full-rebuild mode populates only 'files', so the fallback handles that.
 # root= relativizes the manifest keys to the scan root (same base as the build),
