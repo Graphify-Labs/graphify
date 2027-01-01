@@ -89,7 +89,7 @@ def test_new_files_reference_the_type_and_not_its_file(tmp_path: Path, case: str
 
 
 def test_editing_the_type_and_then_its_user_keeps_the_reference(tmp_path: Path) -> None:
-    suffix, definition, user = _CASES["ruby"]
+    _, definition, user = _CASES["ruby"]
     root = tmp_path / "corpus"
     _write(root, {"K.rb": definition, "B.rb": user.format(name="B")})
     assert _rebuild_code(root, acquire_lock=False) is True
@@ -107,6 +107,32 @@ def test_a_name_with_two_definitions_stays_a_placeholder(tmp_path: Path) -> None
 
     _update(root, {"B.rb": "class B < K\nend\n"})
     assert (("B", "B.rb"), "inherits", ("K", "")) in _shape(root)[1]
+    assert _shape(root) == _full_build(root, tmp_path / "full")
+
+
+@pytest.mark.parametrize("case", _SHARED)
+def test_another_user_of_an_undefined_base_class_shares_its_placeholder(tmp_path: Path, case: str) -> None:
+    suffix, definition, user = _CASES[case]
+    root = tmp_path / "corpus"
+    _write(root, {f"K{suffix}": definition.replace("K", "Other"), f"B{suffix}": user.format(name="B")})
+    assert _rebuild_code(root, acquire_lock=False) is True
+
+    _update(root, {f"C{suffix}": user.format(name="C")})
+    assert _shape(root) == _full_build(root, tmp_path / "full")
+
+
+def test_two_files_with_the_same_path_id(tmp_path: Path) -> None:
+    """``foo-bar.rb`` and ``foo_bar.rb`` need a hash in their ids to be told apart."""
+    root = tmp_path / "corpus"
+    _write(root, {
+        "foo-bar.rb": "class One\nend\n", "foo_bar.rb": "class Two\nend\n", "B.rb": "class B < Foo_bar\nend\n",
+    })
+    assert _rebuild_code(root, acquire_lock=False) is True
+
+    _update(root, {"B.rb": "class B < Foo_bar\nend\n# edited\n"})
+    (root / "foo-bar.rb").unlink()
+    _update(root, {})
+    assert (("B", "B.rb"), "inherits", ("Foo_bar", "")) in _shape(root)[1]
     assert _shape(root) == _full_build(root, tmp_path / "full")
 
 

@@ -1255,6 +1255,11 @@ def _retarget_imports_to_context_file_nodes(
             edge["target"] = next(iter(ids))
 
 
+def _path_salt(source_key: str) -> str:
+    """Tells apart two paths that ``_make_id`` normalizes to the same id."""
+    return hashlib.sha1(source_key.encode("utf-8")).hexdigest()[:6]
+
+
 def _disambiguate_colliding_node_ids(
     nodes: list[dict],
     edges: list[dict],
@@ -1305,21 +1310,24 @@ def _disambiguate_colliding_node_ids(
 
     remap: dict[tuple[str, str], str] = {}
     ambiguous_ids: set[str] = set()
-    defined_ids: set[str] = set()  # held by a node of a file outside the batch
-    prefixes: dict[str, str] = {}
+    held_ids: set[str] = set()  # of the nodes of files outside the batch
+    taken_stub_ids = set(context_stub_ids or ())
+    salts: dict[str, tuple[str, str]] = {}  # file -> what its salted ids start and end with
     for node in context_nodes or ():
         nid, source_file = node.get("id"), node.get("source_file")
         if not nid or not source_file or node.get("type") in ("module", "namespace"):
             continue
-        if source_file not in prefixes:
-            prefixes[source_file] = _make_id(_node_disambiguation_source_key(node, root)) + "_"
+        if source_file not in salts:
+            key = _node_disambiguation_source_key(node, root)
+            salts[source_file] = (_make_id(key) + "_", "_" + _path_salt(key))
+        prefix, suffix = salts[source_file]
+        held_ids.add(nid)
         # The stored id is salted already if the last build saw the collision.
-        defined_ids.add(nid.removeprefix(prefixes[source_file]) or nid)
-    taken_stub_ids = defined_ids.union(context_stub_ids or ())
+        taken_stub_ids.add(nid.removeprefix(prefix).removesuffix(suffix) or nid)
     # Files naming such an id. An edge stamped with ``target_file`` means the file.
     named_in: dict[str, set[str]] = {}
-    for edge in edges if defined_ids else ():
-        if edge.get("target") in defined_ids and not edge.get("target_file"):
+    for edge in edges if held_ids else ():
+        if edge.get("target") in held_ids and not edge.get("target_file"):
             key = _source_key(str(edge.get("source_file", "")), root)
             named_in.setdefault(edge["target"], set()).add(key)
     for old_id, group in by_id.items():
@@ -1353,15 +1361,15 @@ def _disambiguate_colliding_node_ids(
             if not source_key:
                 continue
             if source_key in needs_hash:
-                salt = hashlib.sha1(source_key.encode("utf-8")).hexdigest()[:6]
-                new_id = _make_id(source_key, old_id, salt)
+                new_id = _make_id(source_key, old_id, _path_salt(source_key))
             else:
                 new_id = naive.get(source_key) or _make_id(source_key, old_id)
             remap[(old_id, source_key)] = new_id
             if new_id != old_id:
                 node["id"] = new_id
-        # A base class stub records no origin_file, so nothing above salted it. It
-        # takes the path of the first file naming it, for every file that does.
+        # A base class stub records no origin_file, so nothing above salted it: a full
+        # build keeps one for all files. Only if its id is another node's right now,
+        # it takes the path of the first file naming it, for every file that does.
         left = [n for n in group if n["id"] == old_id and not n.get("source_file")]
         users = sorted(k for k in named_in.get(old_id, ()) if k and (old_id, k) not in remap)
         if left and users:
