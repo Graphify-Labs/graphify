@@ -2433,6 +2433,8 @@ def build_from_json(extraction: dict, *, directed: bool = False, root: str | Pat
                 if (
                     src_fam is not None and tgt_fam is not None and src_fam != tgt_fam
                     and src_fam != "liquid"
+                    # A model's `__tablename__` names its SQL table exactly.
+                    and attrs.get("context") != "orm_table"
                 ):
                     continue
         # A file-level import or re-export cannot carry useful connectivity when

@@ -5878,6 +5878,8 @@ def dispatch_command(cmd: str) -> None:
                                     "min_arity",
                                     "variadic",
                                     "signature",
+                                    # SQLAlchemy models (see watch.py).
+                                    "sqlalchemy_model",
                                 )
                                 if key in _metadata
                             }
