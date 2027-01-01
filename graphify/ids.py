@@ -171,26 +171,17 @@ class DeclIdRegistry:
         key = (kind, nid)
         owner = self._owners.get(nid)
         if owner == key:
-            first = self._spelled.get(nid, name)
-            if name == first or name.strip("_") != first.strip("_"):
-                resolved = self._assigned[key]
-            else:
-                # Same kind, spelled apart only by underscores (`_save` then
-                # `save`): two declarations, not a re-declaration (#2810). Salted
-                # from the spelling like any other collision, memoised per spelling.
-                resolved = self._respelled.get((kind, nid, name))
-                if resolved is None:
-                    resolved = self._salt(nid, name, kind, taken)
-                    self._owners[resolved] = (kind, resolved)
-                    self._assigned[(kind, resolved)] = resolved
-                    self._respelled[(kind, nid, name)] = resolved
+            resolved = self._reuse_or_respell(nid, self._assigned[key], name, kind, taken)
         elif nid not in taken and owner is None:
             self._owners[nid] = key
             self._assigned[key] = nid
             self._spelled[nid] = name
             resolved = nid
         elif (assigned := self._assigned.get(key)) is not None:
-            resolved = assigned
+            # Another kind or reserved file id owns `nid`, so this kind's first
+            # declaration was salted into `assigned`; still keep underscore-only
+            # respellings (`_save` / `save`) distinct (#2810, #6457).
+            resolved = self._reuse_or_respell(nid, assigned, name, kind, taken)
         elif (nid in taken and owner is not None and owner[0] != "file"
                 and nid not in self._salted
                 and (owner[0] == kind or self._spelled.get(nid) == name)):
@@ -207,6 +198,24 @@ class DeclIdRegistry:
             self._assigned[key] = resolved
         if register_lookup:
             self._by_name.setdefault((kind, normalize_id(name)), set()).add(resolved)
+        return resolved
+
+    def _reuse_or_respell(
+        self, nid: str, assigned: str, name: str, kind: str, taken
+    ) -> str:
+        """Reuse ``assigned`` unless ``name`` differs from its spelling only by ``_``."""
+        first = self._spelled.get(assigned, name)
+        if name == first or name.strip("_") != first.strip("_"):
+            return assigned
+        # Same kind, spelled apart only by underscores (`_save` then
+        # `save`): two declarations, not a re-declaration (#2810). Salted
+        # from the spelling like any other collision, memoised per spelling.
+        resolved = self._respelled.get((kind, nid, name))
+        if resolved is None:
+            resolved = self._salt(nid, name, kind, taken)
+            self._owners[resolved] = (kind, resolved)
+            self._assigned[(kind, resolved)] = resolved
+            self._respelled[(kind, nid, name)] = resolved
         return resolved
 
     def _salt(self, nid: str, name: str, kind: str, taken) -> str:
