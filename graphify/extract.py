@@ -1959,9 +1959,9 @@ def _import_lua(node, source: bytes, file_nid: str, stem: str, edges: list, str_
     if m:
         raw_module = m.group(1)
         if raw_module:
-            tgt_nid = _resolve_lua_import_target(raw_module, str_path)
+            tgt_nid, resolved = _resolve_lua_import_target(raw_module, str_path)
             if tgt_nid:
-                edges.append({
+                edge = {
                     "source": file_nid,
                     "target": tgt_nid,
                     "relation": "imports",
@@ -1971,7 +1971,12 @@ def _import_lua(node, source: bytes, file_nid: str, stem: str, edges: list, str_
                     "source_file": str_path,
                     "source_location": str(node.start_point[0] + 1),
                     "weight": 1.0,
-                })
+                }
+                if resolved is not None:
+                    # Stamp the resolved target, as _import_c does (#2243): when the
+                    # module is outside this batch, nothing else relativizes its id.
+                    edge["target_file"] = str(resolved)
+                edges.append(edge)
 
 
 _LUA_CONFIG = LanguageConfig(
