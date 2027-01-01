@@ -5480,6 +5480,29 @@ def _merge_decl_def_classes(
         if protocol_files and class_files:
             mixed_container_files[nid] = (protocol_files, class_files)
 
+    # A member node's container comes from its `container -> member` edge, not
+    # from an id prefix: an unrelated class `Foo_Bar` must not be classified
+    # against a mixed `Foo` protocol/class just because its member ids start
+    # with `foo_`.
+    container_bases: dict[str, str] = {}
+    for n in all_nodes:
+        nid = n.get("id")
+        base = n.get("_objc_class_base_id")
+        if isinstance(nid, str) and isinstance(base, str):
+            container_bases[nid] = base
+    container_ids = set(mixed_container_files) | set(container_bases)
+    member_containers: dict[str, set[str]] = {}
+    for e in all_edges:
+        source = e.get("source")
+        target = e.get("target")
+        if (
+            isinstance(source, str)
+            and isinstance(target, str)
+            and source in container_ids
+            and e.get("relation") in {"method", "defines", "contains"}
+        ):
+            member_containers.setdefault(target, set()).add(source)
+
     # The ObjC extractor marks each method node with the kind of container that
     # declared it, so a class method in a file that also declares a same-named
     # protocol is not mistaken for a protocol requirement (and vice versa).
@@ -5516,11 +5539,13 @@ def _merge_decl_def_classes(
         # definitions within each subset, leaving the cross-kind collision for
         # disambiguation to split.
         subsets: dict[object, list[dict]] = {}
-        container = max(
-            (cid for cid in mixed_container_files if nid.startswith(cid + "_")),
-            key=len,
-            default=None,
-        )
+        containers = {
+            container_bases.get(owner, owner)
+            for node in group
+            for owner in member_containers.get(str(node.get("id", "")), ())
+            if container_bases.get(owner, owner) in mixed_container_files
+        }
+        container = next(iter(containers)) if len(containers) == 1 else None
         protocol_files: set[str] = set()
         class_files: set[str] = set()
         if container is not None:

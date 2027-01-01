@@ -135,6 +135,34 @@ def test_merge_keeps_edges_to_a_live_protocol_id():
          "source_file": "Feature.h"},
         {"id": "feature_feature_class", "label": "Feature", "file_type": "code",
          "source_file": "Feature.h", "_objc_class_base_id": "feature_feature"},
+        {"id": "feature_feature_impl", "label": "Feature", "file_type": "code",
+         "source_file": "Feature.m", "_objc_class_base_id": "feature_feature"},
+        {"id": "other_other", "label": "Other", "file_type": "code",
+         "source_file": "Other.m"},
+    ]
+    edges = [
+        {"source": "other_other", "target": "feature_feature",
+         "relation": "implements", "source_file": "Other.m"},
+    ]
+    _merge_decl_def_classes(nodes, edges)
+    assert edges[0]["target"] == "feature_feature"
+    protocol = next(n for n in nodes if n["id"] == "feature_feature")
+    assert protocol["label"] == "<Feature>"
+    cls = next(n for n in nodes if n["id"] == "feature_feature_class")
+    assert Path(cls["definition_file"]).name == "Feature.m"
+    assert all(n["id"] != "feature_feature_impl" for n in nodes)
+
+
+def test_merge_keeps_live_protocol_id_when_dropped_impl_shares_it():
+    from graphify.extractors.resolution import _merge_decl_def_classes
+
+    nodes = [
+        {"id": "feature_h_feature", "label": "Feature.h", "file_type": "code",
+         "source_file": "Feature.h"},
+        {"id": "feature_feature", "label": "<Feature>", "file_type": "code",
+         "source_file": "Feature.h"},
+        {"id": "feature_feature_class", "label": "Feature", "file_type": "code",
+         "source_file": "Feature.h", "_objc_class_base_id": "feature_feature"},
         {"id": "feature_feature", "label": "Feature", "file_type": "code",
          "source_file": "Feature.m"},
         {"id": "other_other", "label": "Other", "file_type": "code",
@@ -146,3 +174,33 @@ def test_merge_keeps_edges_to_a_live_protocol_id():
     ]
     _merge_decl_def_classes(nodes, edges)
     assert edges[0]["target"] == "feature_feature"
+    protocol = next(n for n in nodes if n["id"] == "feature_feature")
+    assert protocol["label"] == "<Feature>"
+    cls = next(n for n in nodes if n["id"] == "feature_feature_class")
+    assert Path(cls["definition_file"]).name == "Feature.m"
+
+
+def test_mixed_container_does_not_claim_members_of_a_longer_class_name():
+    from graphify.extractors.resolution import _merge_decl_def_classes
+
+    nodes = [
+        {"id": "foo", "label": "<Foo>", "file_type": "code", "source_file": "Foo.h"},
+        {"id": "foo_class", "label": "Foo", "file_type": "code",
+         "source_file": "Foo.h", "_objc_class_base_id": "foo"},
+        {"id": "foo", "label": "Foo", "file_type": "code", "source_file": "Foo.m"},
+        {"id": "foo_bar_render", "label": "-render", "file_type": "code",
+         "source_file": "Foo.h"},
+        {"id": "foo_bar_render", "label": "-render", "file_type": "code",
+         "source_file": "Foo.m"},
+    ]
+    edges = [
+        {"source": "foo_bar", "target": "foo_bar_render", "relation": "method",
+         "source_file": "Foo.h"},
+        {"source": "foo_bar", "target": "foo_bar_render", "relation": "method",
+         "source_file": "Foo.m"},
+    ]
+    _merge_decl_def_classes(nodes, edges)
+    renders = [n for n in nodes if n.get("label") == "-render"]
+    assert len(renders) == 1
+    assert Path(renders[0]["source_file"]).name == "Foo.h"
+    assert Path(renders[0]["definition_file"]).name == "Foo.m"

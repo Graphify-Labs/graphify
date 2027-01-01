@@ -360,6 +360,31 @@ def test_class_methods_link_when_protocol_and_class_share_a_header(tmp_path):
     assert all(src != protocol["id"] for src, tgt in edges if tgt == hides[0]["id"])
 
 
+def test_salted_class_methods_link_when_protocol_and_class_share_a_header(tmp_path):
+    (tmp_path / "Feature.h").write_text(
+        "@protocol Feature\n- (void)show;\n@end\n"
+        "@interface Feature\n- (void)render;\n- (void)_render;\n@end\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "Feature.m").write_text(
+        "@implementation Feature\n- (void)render { [self _render]; }\n- (void)_render {}\n@end\n",
+        encoding="utf-8",
+    )
+    result = extract(sorted(tmp_path.glob("*")), root=tmp_path,
+                     cache_root=tmp_path / "cache", parallel=False)
+    cls = next(n for n in result["nodes"] if n.get("label") == "Feature")
+    renders = [n for n in result["nodes"] if n.get("label") in ("-render", "-_render")]
+    assert len(renders) == 2
+    render = next(n for n in renders if n["label"] == "-render")
+    private = next(n for n in renders if n["label"] == "-_render")
+    assert Path(render["definition_file"]).name == "Feature.m"
+    assert Path(private["definition_file"]).name == "Feature.m"
+    edges = {(e["source"], e["target"], e.get("relation")) for e in result["edges"]}
+    assert (cls["id"], render["id"], "method") in edges
+    assert (cls["id"], private["id"], "method") in edges
+    assert (render["id"], private["id"], "calls") in edges
+
+
 def test_multiple_literals_keep_each_location(tmp_path):
     result = _extract_objc(tmp_path, """@protocol Feature
 @end
