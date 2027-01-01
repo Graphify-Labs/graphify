@@ -26,10 +26,18 @@ def test_remapped_rust_associated_calls(tmp_path: Path, caller_ext: str, impl_ex
         encoding="utf-8",
     )
     result = extract([caller, impl], root=tmp_path, cache_root=tmp_path / "out", parallel=False)
-    labels = {n["id"]: n["label"] for n in result["nodes"]}
+    nodes = {n["id"]: n for n in result["nodes"]}
+    methods = [
+        edge["target"] for edge in result["edges"]
+        if edge["relation"] == "method"
+        and nodes[edge["source"]]["label"] == "Boxed"
+        and nodes[edge["target"]]["label"] == ".make()"
+        and Path(nodes[edge["target"]]["source_file"]).name == impl.name
+    ]
+    assert len(methods) == 1
     calls = {
-        (labels[e["source"]], labels[e["target"]])
+        (nodes[e["source"]]["label"], e["target"])
         for e in result["edges"] if e["relation"] == "calls"
     }
-    assert ("call_qual()", ".make()") in calls
-    assert ("call_bare()", ".make()") in calls
+    assert ("call_qual()", methods[0]) in calls
+    assert ("call_bare()", methods[0]) in calls
