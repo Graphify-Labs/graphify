@@ -328,7 +328,7 @@ def resolve_ruby_member_calls(
     def _edge_key(source: object, target: object, relation: object,
                   context: object, record: dict) -> tuple:
         if relation != "calls":
-            return source, target
+            return source, target, relation
         path = record.get("source_file") or ""
         line = record.get("source_location")
         key = (source, target, context or "call", path, line)

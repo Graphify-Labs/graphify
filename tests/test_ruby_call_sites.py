@@ -109,3 +109,19 @@ def test_ruby_redirect_keeps_distinct_evidence(tmp_path: Path, located: bool):
     assert {e["target"] for e in calls} == {init}
     expected = ["call"] if located else []
     assert [e["context"] for e in calls] == expected + ["constructor", "constructor"]
+
+
+def test_nested_module_can_be_both_contained_and_included(tmp_path: Path):
+    path = tmp_path / "service.rb"
+    path.write_text(
+        "class Service\n  module Logging\n  end\n"
+        "  include Logging\n  include Logging\nend\n",
+        encoding="utf-8",
+    )
+    result = extract([path], root=tmp_path, cache_root=tmp_path / "out", parallel=False)
+    labels = {node["id"]: node["label"] for node in result["nodes"]}
+    relations = [
+        edge["relation"] for edge in result["edges"]
+        if labels[edge["source"]] == "Service" and labels[edge["target"]] == "Service::Logging"
+    ]
+    assert sorted(relations) == ["contains", "mixes_in"]
