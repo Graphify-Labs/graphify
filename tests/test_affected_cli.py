@@ -59,6 +59,34 @@ def test_affected_cli_relation_filter_limits_reverse_traversal(monkeypatch, tmp_
     assert "Relations: calls" in out
     assert "X()" in out
     assert "__init__.py" not in out
+    assert "No edge in this graph" not in out
+
+
+def test_affected_cli_names_a_relation_no_edge_has(monkeypatch, tmp_path, capsys):
+    """A mistyped relation matches nothing, which must not read as "no impact"."""
+    graph_path = _write_graph(tmp_path)
+    monkeypatch.setattr(mainmod, "_check_skill_version", lambda _: None)
+
+    def run(*relations):
+        flags = [arg for relation in relations for arg in ("--relation", relation)]
+        monkeypatch.setattr(
+            mainmod.sys, "argv", ["graphify", "affected", "Foo", *flags, "--graph", str(graph_path)]
+        )
+        mainmod.main()
+        return capsys.readouterr().out
+
+    note = "No edge in this graph has the relation: cals (relations it has: calls, imports, re_exports)"
+    only_typo = run("cals")
+    assert note in only_typo
+    assert "No affected nodes found." in only_typo
+
+    # The rest of the list still works, and only the mistyped one is named.
+    mixed = run("calls", "cals")
+    assert note in mixed
+    assert "X()" in mixed
+
+    # A graph rarely has every default relation, so those get no note.
+    assert "No edge in this graph" not in run()
 
 
 def test_affected_cli_forces_directed_on_undirected_graph(monkeypatch, tmp_path, capsys):

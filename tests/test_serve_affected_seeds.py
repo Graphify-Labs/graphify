@@ -96,6 +96,15 @@ def test_affected_lists_callers_of_a_symbol(mcp):
     assert "run_app()" in text
 
 
+def test_affected_names_a_relation_no_edge_has(mcp):
+    client, headers = mcp
+    text = _call(client, headers, "affected", {"target": "helper()", "relations": ["cals"]}, 2)
+    assert "No edge in this graph has the relation: cals (relations it has: calls)" in text
+    text = _call(client, headers, "affected", {"target": "helper()", "relations": ["calls"]}, 3)
+    assert "No edge in this graph" not in text
+    assert "run_app()" in text
+
+
 def test_affected_accepts_a_repo_relative_file_path(mcp):
     client, headers = mcp
     # Resolves through the graph root derived from <root>/graphify-out/graph.json,
