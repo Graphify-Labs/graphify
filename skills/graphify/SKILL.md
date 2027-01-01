@@ -100,15 +100,44 @@ if ! "$PYTHON" -c "import graphify" 2>/dev/null; then
           || "$PYTHON" -m pip install graphifyy -q --break-system-packages 2>&1 | tail -3
     fi
 fi
-# Write interpreter path for all subsequent steps (persists across invocations)
-mkdir -p graphify-out
-"$PYTHON" -c "import sys; open('graphify-out/.graphify_python', 'w', encoding='utf-8').write(sys.executable)"
-# Save scan root so `graphify update` (no args) knows where to look next time.
+# Save the interpreter path and the scan root for all later steps.
+# One Python call writes both (#4346): it first removes last run's files, writes
+# each through a temp file and a rename, and exits 1 naming the file if a write
+# fails, so a full disk can't leave an empty or stale marker behind.
 # The shell never expands the scan path: it goes through a quoted heredoc, not the
 # command line. A path with a line break is refused, because it could end the
 # heredoc early and run the lines after it as shell; the Python below also
 # rejects input of more than one line.
-"$PYTHON" -c "import os, sys; out_path = os.path.abspath('graphify-out/.graphify_root'); raw = sys.stdin.read(); path = raw[:-1] if raw.endswith('\n') else raw; sys.exit('graphify: the scan path has a line break, so it was not used; give a single-line path') if ('\n' in path or '\r' in path) else None; os.chdir(path); open(out_path, 'w', encoding='utf-8').write(os.getcwd())" <<'GRAPHIFY_ROOT_EOF'
+mkdir -p graphify-out
+"$PYTHON" -c "
+import os, sys
+out = os.path.abspath('graphify-out')
+for name in ('.graphify_python', '.graphify_root'):
+    try:
+        os.remove(os.path.join(out, name))
+    except FileNotFoundError:
+        pass
+def save(name, text):
+    path = os.path.join(out, name)
+    tmp = path + '.tmp'
+    try:
+        with open(tmp, 'w', encoding='utf-8') as f:
+            f.write(text)
+        os.replace(tmp, path)
+    except OSError as e:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        sys.exit(f'graphify: could not write graphify-out/{name} ({e.strerror}; is the disk full?)')
+save('.graphify_python', sys.executable)
+raw = sys.stdin.read()
+path = raw[:-1] if raw.endswith('\n') else raw
+if '\n' in path or '\r' in path:
+    sys.exit('graphify: the scan path has a line break, so it was not used; give a single-line path')
+os.chdir(path)
+save('.graphify_root', os.getcwd())
+" <<'GRAPHIFY_ROOT_EOF'
 INPUT_PATH
 GRAPHIFY_ROOT_EOF
 ```
@@ -126,7 +155,7 @@ from graphify.detect import detect
 from pathlib import Path
 from graphify.paths import out_path
 from graphify.watch import _read_build_excludes, _read_build_gitignore
-INPUT_PATH = Path('graphify-out/.graphify_root').read_text(encoding=\"utf-8-sig\").strip()
+INPUT_PATH = Path('graphify-out/.graphify_root').read_text(encoding=\"utf-8-sig\").removesuffix(chr(10)).removesuffix(chr(13))
 result = detect(Path(INPUT_PATH), extra_excludes=_read_build_excludes(out_path()), gitignore=_read_build_gitignore(out_path()))
 # Write the sidecar from Python, not a shell redirect, so the same block renders
 # on PowerShell hosts without console-encoding drift (#2528).
@@ -196,7 +225,7 @@ import json
 
 code_files = []
 detect = json.loads(Path('graphify-out/.graphify_detect.json').read_text(encoding=\"utf-8\"))
-INPUT_PATH = Path('graphify-out/.graphify_root').read_text(encoding=\"utf-8-sig\").strip()
+INPUT_PATH = Path('graphify-out/.graphify_root').read_text(encoding=\"utf-8-sig\").removesuffix(chr(10)).removesuffix(chr(13))
 for f in detect.get('files', {}).get('code', []):
     code_files.extend(collect_files(Path(f)) if Path(f).is_dir() else [Path(f)])
 
@@ -254,7 +283,7 @@ detect = json.loads(Path('graphify-out/.graphify_detect.json').read_text(encodin
 # every source file (#1392). Video is transcribed to a document in Step 2.5 first.
 all_files = [f for cat in ('document', 'paper', 'image') for f in detect['files'].get(cat, [])]
 
-INPUT_PATH = Path('graphify-out/.graphify_root').read_text(encoding=\"utf-8-sig\").strip()
+INPUT_PATH = Path('graphify-out/.graphify_root').read_text(encoding=\"utf-8-sig\").removesuffix(chr(10)).removesuffix(chr(13))
 cached_nodes, cached_edges, cached_hyperedges, uncached = check_semantic_cache(all_files, root=INPUT_PATH, prompt_file=Path('graphify-out/.graphify_spec_path').read_text(encoding='utf-8-sig').strip())
 
 # Always (re)write the cache file: write hits, else DELETE any leftover from a prior
@@ -326,7 +355,7 @@ import json, glob
 from pathlib import Path
 from graphify.cache import drop_unreported_chunk_sources
 
-INPUT_PATH = Path('graphify-out/.graphify_root').read_text(encoding=\"utf-8-sig\").strip()
+INPUT_PATH = Path('graphify-out/.graphify_root').read_text(encoding=\"utf-8-sig\").removesuffix(chr(10)).removesuffix(chr(13))
 covered = {}
 for c in sorted(glob.glob('graphify-out/.graphify_chunk_*.json')):
     d = json.loads(Path(c).read_text(encoding=\"utf-8\"))
@@ -396,7 +425,7 @@ uncached = [line for line in Path('graphify-out/.graphify_uncached.txt').read_te
 # so the next --update re-dispatches it instead of serving a truncated extraction forever
 # (#2225). Same contract the library path uses for a truncated LLM response (#933/#1950).
 partial = [line for line in Path('graphify-out/.graphify_partial.txt').read_text(encoding=\"utf-8\").splitlines() if line] if Path('graphify-out/.graphify_partial.txt').exists() else []
-INPUT_PATH = Path('graphify-out/.graphify_root').read_text(encoding=\"utf-8-sig\").strip()
+INPUT_PATH = Path('graphify-out/.graphify_root').read_text(encoding=\"utf-8-sig\").removesuffix(chr(10)).removesuffix(chr(13))
 saved = save_semantic_cache(new.get('nodes', []), new.get('edges', []), new.get('hyperedges', []), root=INPUT_PATH, allowed_source_files=uncached, prompt_file=Path('graphify-out/.graphify_spec_path').read_text(encoding='utf-8-sig').strip(), partial_source_files=partial)
 note = f' ({len(partial)} left partial for retry)' if partial else ''
 print(f'Cached {saved} files' + note)
@@ -498,7 +527,7 @@ from pathlib import Path
 
 extraction = json.loads(Path('graphify-out/.graphify_extract.json').read_text(encoding=\"utf-8\"))
 detection  = json.loads(Path('graphify-out/.graphify_detect.json').read_text(encoding=\"utf-8\"))
-INPUT_PATH = Path('graphify-out/.graphify_root').read_text(encoding=\"utf-8-sig\").strip()
+INPUT_PATH = Path('graphify-out/.graphify_root').read_text(encoding=\"utf-8-sig\").removesuffix(chr(10)).removesuffix(chr(13))
 
 # root= mirrors the --update runbook (#1361): relativize source_file to the same
 # base so the full build and incremental --update never drift apart on re-extract.
@@ -556,7 +585,7 @@ from pathlib import Path
 from graphify.diagnostics import diagnose_extraction, format_diagnostic_report
 
 extraction = json.loads(Path('graphify-out/.graphify_extract.json').read_text(encoding=\"utf-8\"))
-INPUT_PATH = Path('graphify-out/.graphify_root').read_text(encoding=\"utf-8-sig\").strip()
+INPUT_PATH = Path('graphify-out/.graphify_root').read_text(encoding=\"utf-8-sig\").removesuffix(chr(10)).removesuffix(chr(13))
 summary = diagnose_extraction(extraction, directed=IS_DIRECTED, root=INPUT_PATH)
 print(format_diagnostic_report(summary))
 flags = [f'{summary[k]} {label}' for k, label in (
@@ -594,7 +623,7 @@ from pathlib import Path
 extraction = json.loads(Path('graphify-out/.graphify_extract.json').read_text(encoding=\"utf-8\"))
 detection  = json.loads(Path('graphify-out/.graphify_detect.json').read_text(encoding=\"utf-8\"))
 analysis   = json.loads(Path('graphify-out/.graphify_analysis.json').read_text(encoding=\"utf-8\"))
-INPUT_PATH = Path('graphify-out/.graphify_root').read_text(encoding=\"utf-8-sig\").strip()
+INPUT_PATH = Path('graphify-out/.graphify_root').read_text(encoding=\"utf-8-sig\").removesuffix(chr(10)).removesuffix(chr(13))
 
 # root= as in Step 4 / the --update runbook (#1361) — same base for node-key parity.
 G = build_from_json(extraction, root=INPUT_PATH, directed=IS_DIRECTED)
@@ -665,7 +694,7 @@ from graphify.detect import save_manifest
 # Save manifest for --update
 detect = json.loads(Path('graphify-out/.graphify_detect.json').read_text(encoding=\"utf-8\"))
 extract = json.loads(Path('graphify-out/.graphify_extract.json').read_text(encoding=\"utf-8\"))
-INPUT_PATH = Path('graphify-out/.graphify_root').read_text(encoding=\"utf-8-sig\").strip()
+INPUT_PATH = Path('graphify-out/.graphify_root').read_text(encoding=\"utf-8-sig\").removesuffix(chr(10)).removesuffix(chr(13))
 # In --update mode, 'all_files' carries the full corpus; 'files' is the changed
 # subset. Full-rebuild mode populates only 'files', so the fallback handles that.
 # root= relativizes the manifest keys to the scan root (same base as the build),
