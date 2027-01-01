@@ -6904,3 +6904,54 @@ def test_mojo_fallback_without_grammar_still_extracts_defs(tmp_path, monkeypatch
     r = mojo_mod.extract_mojo(f)
     assert "error" not in r
     assert ("main()", "helper()") in _mojo_calls(r)
+
+
+@_needs_mojo
+def test_mojo_fn_declarations_extracted(tmp_path):
+    # Most Mojo code uses `fn`, which the tree-sitter-mojo grammar does not
+    # know (only `def`); the extractor normalizes `fn` heads before parsing.
+    f = tmp_path / "widget.mojo"
+    f.write_text(
+        "struct Widget:\n"
+        "    var size: Int\n"
+        "\n"
+        "    fn __init__(out self, size: Int):\n"
+        "        self.size = size\n"
+        "\n"
+        "    fn area(self) -> Int:\n"
+        "        return self.size * self.size\n"
+        "\n"
+        "fn make_widget(n: Int) -> Widget:\n"
+        "    var w = Widget(n)\n"
+        "    _ = w.area()\n"
+        "    return w\n"
+    )
+    r = extract_mojo(f)
+    assert "error" not in r
+    labels = _mojo_labels(r)
+    assert {"Widget", ".__init__()", ".area()", "make_widget()"} <= labels
+    calls = _mojo_calls(r)
+    assert ("make_widget()", "Widget") in calls
+    assert ("make_widget()", ".area()") in calls
+
+
+def test_mojo_fn_fallback_without_grammar_still_extracts_fns(tmp_path, monkeypatch):
+    # Python-grammar fallback: `fn` heads normalize to `def`, so top-level
+    # functions and their calls survive (struct scoping is lost, as with
+    # `def` under the fallback).
+    import sys
+
+    import graphify.extractors.mojo as mojo_mod
+
+    f = tmp_path / "fallback_fn.mojo"
+    f.write_text(
+        "fn helper() -> Int:\n"
+        "    return 1\n"
+        "\n"
+        "fn main():\n"
+        "    _ = helper()\n"
+    )
+    monkeypatch.setitem(sys.modules, "tree_sitter_mojo", None)
+    r = mojo_mod.extract_mojo(f)
+    assert "error" not in r
+    assert ("main()", "helper()") in _mojo_calls(r)

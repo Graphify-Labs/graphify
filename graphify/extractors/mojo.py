@@ -11,9 +11,17 @@ so two grammars can parse it:
   the Mojo grammar is not installed. `def` functions, `class` types, calls
   and imports still extract; `struct`/`trait` headers become ERROR nodes
   and their members are recovered best-effort by walking through them.
+
+Both grammars predate Mojo's `fn` keyword (most Mojo code today): the
+grammar only knows `def`, so `fn` declarations parse as ERROR nodes with no
+`function_declaration`. `_normalize_fn` rewrites a line-start `fn name(`
+declaration head to `def name(` before parsing; line numbers are preserved
+(the extractor only reports lines, never columns), and every text read uses
+the normalized source, so names stay consistent.
 """
 from __future__ import annotations
 
+import re
 from pathlib import Path
 from typing import Any
 
@@ -70,6 +78,16 @@ def _conformance_names(node, source: bytes) -> list[str]:
     return [n for n in names if n]
 
 
+# A `fn` declaration head at line start: `fn name(`, `    fn __init__(out self,`.
+# The call-shape lookahead keeps identifiers/strings that merely start a line
+# with `fn` from being rewritten.
+_FN_DECL_HEAD = re.compile(rb"(?m)^([ \t]*)fn(?=[ \t]+[A-Za-z_][A-Za-z0-9_]*[ \t]*\()")
+
+
+def _normalize_fn(source: bytes) -> bytes:
+    return _FN_DECL_HEAD.sub(rb"\1def", source)
+
+
 def extract_mojo(path: Path) -> dict:
     """Extract types, functions, imports and calls from a .mojo file."""
     try:
@@ -93,7 +111,7 @@ def extract_mojo(path: Path) -> dict:
 
     try:
         parser = Parser(language)
-        source = _read_source_bytes(path)
+        source = _normalize_fn(_read_source_bytes(path))
         root = parser.parse(source).root_node
     except Exception as e:  # noqa: BLE001
         return {"nodes": [], "edges": [], "error": str(e)}
