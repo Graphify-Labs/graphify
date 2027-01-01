@@ -310,9 +310,14 @@ def resolve_markdown_mentions(
             parents.setdefault(str(e.get("target")), set()).add(str(e.get("source")))
     nodes_by_id = {n["id"]: n for n in all_nodes if n.get("id")}
     node_ids = set(nodes_by_id)
+    # Keep separate lines and evidence strengths until the builder folds
+    # them. A later path-qualified citation can outrank an inferred mention.
+    def _site(caller: str, target: str, record: dict, confidence: str) -> tuple:
+        return caller, target, record.get("source_file", ""), record.get("source_location"), confidence
+
     existing = {
-        (e.get("source"), e.get("target"))
-        for e in all_edges if e.get("relation") == "references"
+        _site(e["source"], e["target"], e, e.get("confidence", ""))
+        for e in all_edges if e.get("relation") == "references" and e.get("source") and e.get("target")
     }
 
     # _evidence is a pure function of the node id here: nodes_by_id and parents
@@ -494,9 +499,10 @@ def resolve_markdown_mentions(
                 targets.append(code_target)
             targets.extend(image_file_nodes.get(target_file, ()))
         for target in targets:
-            if target == caller or (caller, target) in existing:
+            site = _site(caller, target, rc, "EXTRACTED")
+            if target == caller or site in existing:
                 continue
-            existing.add((caller, target))
+            existing.add(site)
             all_edges.append({
                 "source": caller,
                 "target": target,
@@ -513,11 +519,12 @@ def resolve_markdown_mentions(
         caller = str(rc.get("caller_nid", ""))
         if target is None or target == caller:
             return
-        if (caller, target) in existing:
-            # Retain target as section-scoped citation evidence (#4609, #4804).
-            cited_targets.setdefault(caller, set()).add(target)
+        # Retain target as section-scoped citation evidence (#4609, #4804).
+        cited_targets.setdefault(caller, set()).add(target)
+        site = _site(caller, target, rc, confidence)
+        if site in existing:
             return
-        existing.add((caller, target))
+        existing.add(site)
         all_edges.append({
             "source": caller,
             "target": target,
@@ -529,7 +536,6 @@ def resolve_markdown_mentions(
             "source_location": rc.get("source_location"),
             "weight": 1.0,
         })
-        cited_targets.setdefault(caller, set()).add(target)
 
     # Pass 1: explicit evidence resolves directly (path, dotted chain, or trailing ()).
     bare: list[dict] = []
