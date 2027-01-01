@@ -196,3 +196,31 @@ def test_run_benchmark_rejects_oversized_graph(monkeypatch, tmp_path):
     monkeypatch.setattr("graphify.security._MAX_GRAPH_FILE_BYTES", 8)
     with pytest.raises(ValueError, match="exceeds"):
         run_benchmark(str(graph_file))
+
+
+def test_cli_benchmark_accepts_graph_flag_and_rejects_missing_value(tmp_path, monkeypatch, capsys):
+    from graphify.cli import dispatch_command
+
+    G = _make_graph()
+    graph_file = tmp_path / "custom.json"
+    _write_graph(G, graph_file)
+
+    for argv in (
+        ["graphify", "benchmark", "--graph", str(graph_file)],
+        ["graphify", "benchmark", f"--graph={graph_file}"],
+    ):
+        monkeypatch.setattr("sys.argv", argv)
+        dispatch_command("benchmark")
+        out = capsys.readouterr().out
+        assert "reduction" in out.lower()
+
+    for bad_argv in (
+        ["graphify", "benchmark", "--graph"],
+        ["graphify", "benchmark", "--graph="],
+    ):
+        monkeypatch.setattr("sys.argv", bad_argv)
+        with pytest.raises(SystemExit) as exc:
+            dispatch_command("benchmark")
+        assert exc.value.code == 1
+        err = capsys.readouterr().err
+        assert "--graph requires a path" in err
