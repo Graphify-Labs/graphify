@@ -168,12 +168,14 @@ def _suppress_output():
 def _sorted_native_edges(
     G: nx.Graph,
     ambiguous_scale: float = 1.0,
+    induced: "tuple[list, list] | None" = None,
 ) -> list[tuple[str, str, float]] | None:
     # A simple graph has one edge per unordered pair. The stable graph inserts
     # nodes and edges in lexical order, so its edge iterator emits precisely
     # these canonical pairs in the same order, including self-loops.
     edges: list[tuple[str, str, float]] = []
-    for u, v, attrs in G.edges(data=True):
+    all_rows = induced[1] if induced is not None else G.edges(data=True)
+    for u, v, attrs in all_rows:
         # Preserve the stable graph's argument validation and any custom
         # conversions by leaving unusual attributes on the existing path.
         if type(attrs) is not dict:
@@ -204,6 +206,7 @@ def _native_leiden(
     *,
     stable_graph: collections.abc.Callable[[], nx.Graph] | None = None,
     ambiguous_scale: float = 1.0,
+    induced: "tuple[list, list] | None" = None,
 ) -> dict[str, int] | None:
     """Call graspologic_native.leiden() directly, bypassing graspologic's own
     package import.
@@ -231,19 +234,22 @@ def _native_leiden(
         return None
 
     edges = None
+    node_seq = induced[0] if induced is not None else G
     if (
         stable_graph is not None
         and not G.is_directed()
         and not G.is_multigraph()
-        and all(type(node) is str for node in G)
+        and all(type(node) is str for node in node_seq)
     ):
         try:
-            edges = _sorted_native_edges(G, ambiguous_scale=ambiguous_scale)
+            edges = _sorted_native_edges(
+                G, ambiguous_scale=ambiguous_scale, induced=induced
+            )
         except (ValueError, OverflowError):
             pass  # Retry with the stable graph's original conversion and validation order.
     id_to_node: dict[str, object] = {}
     if edges is not None:
-        nodes = sorted(G)
+        nodes = sorted(node_seq)
         id_to_node = {node: node for node in nodes}
     else:
         # When a stable_graph is supplied, _stable_partition_graph() has ALREADY
@@ -419,7 +425,8 @@ def _partition(
     if nodes is not None:
         if induced is None:
             induced = _induced_rows(G, nodes)
-        G = G.subgraph(nodes)
+        if induced is None:
+            G = G.subgraph(nodes)
     stable = None
 
     def get_stable_graph() -> nx.Graph:
@@ -435,6 +442,7 @@ def _partition(
         resolution,
         stable_graph=get_stable_graph,
         ambiguous_scale=ambiguous_scale,
+        induced=induced,
     )
     if native_result is not None:
         return native_result
