@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from collections import ChainMap
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 import hashlib
 import importlib
@@ -40,7 +40,8 @@ def _csharp_namespace_id(dotted_name: str) -> str:
 _JSX_ELEMENT_TYPES = frozenset({"jsx_opening_element", "jsx_self_closing_element"})
 
 REFERENCE_CONTEXTS = frozenset({
-    "field", "parameter_type", "return_type", "generic_arg", "attribute", "value", "type",
+    "field", "parameter_type", "return_type", "local_type", "generic_arg",
+    "attribute", "value", "type",
 })
 
 def _source_location(line: int | str | None) -> str | None:
@@ -1331,6 +1332,72 @@ def _java_method_receiver_types(
         table.pop(name, None)
     table.update({f"this.{name}": type_name for name, type_name in field_types.items()})
     return table
+
+
+def _java_local_type_refs(
+    method_node,
+    source: bytes,
+) -> list[tuple[str, str, int]]:
+    """``(name, role, line)`` for Java local declaration types.
+
+    Covers ordinary locals, enhanced-for variables, try-with-resources
+    resources, and catch formal parameters (including multi-catch). A lambda
+    has no method node of its own, so locals declared in a lambda body are
+    credited to the enclosing method. Locals in a nested or anonymous type's
+    methods are left to those methods, which are walked as scopes of their
+    own.
+    """
+    body = method_node.child_by_field_name("body")
+    if body is None:
+        return []
+    refs: list[tuple[str, str, int]] = []
+    stack = list(reversed(body.children))
+    while stack:
+        node = stack.pop()
+        if node.type in (
+            "method_declaration",
+            "constructor_declaration",
+            "compact_constructor_declaration",
+            "class_declaration",
+            "interface_declaration",
+            "record_declaration",
+            "enum_declaration",
+            "annotation_type_declaration",
+            "class_body",
+            "interface_body",
+            "enum_body_declarations",
+            "annotation_type_body",
+        ):
+            continue
+        if node.type in (
+            "local_variable_declaration",
+            "enhanced_for_statement",
+            "resource",
+            "catch_formal_parameter",
+        ):
+            if node.type == "catch_formal_parameter":
+                # Multi-catch types sit under catch_type rather than a
+                # `type` field; collecting from it yields one ref per
+                # alternative.
+                type_node = next(
+                    (child for child in node.children
+                     if child.type == "catch_type"),
+                    None,
+                )
+            else:
+                # An existing-variable resource (`try (existing)`) has no
+                # type field and declares nothing new.
+                type_node = node.child_by_field_name("type")
+            if type_node is not None:
+                declared: list[tuple[str, str]] = []
+                # `var` is an inferred type, not a reference to a type named
+                # var; type parameters in scope are likewise not references.
+                skip = _java_type_parameters_in_scope(type_node, source) | {"var"}
+                _java_collect_type_refs(type_node, source, False, declared, skip)
+                line = node.start_point[0] + 1
+                refs.extend((name, role, line) for name, role in declared)
+        stack.extend(reversed(node.children))
+    return refs
 
 
 def _java_has_modifier(declaration_node, modifier: str) -> bool:
@@ -3416,16 +3483,79 @@ def _lua_field_leaf(name: str) -> str:
     return name.rsplit(".", 1)[-1]
 
 
-def _lua_pre_scan_field_collisions(root, source: bytes, stem: str) -> dict[str, set[str]]:
+def _lua_key_name(table: str | None, key, source: bytes) -> str | None:
+    """Name of one table entry: `M.load` for `M.load`, `M["load"]` and
+    `{ load = ... }`, `M["a/b"]` for a string that is no identifier. None for a
+    computed key (`M[k]`, `{ [k] = ... }`)."""
+    if not table or key is None:
+        return None
+    text = _read_text(key, source).strip("\"'")
+    if not text:
+        return None
+    if key.type == "string" and not text.isidentifier():
+        return f'{table}["{text}"]'
+    computed = key.type != "string" and key.prev_sibling is not None and key.prev_sibling.type == "["
+    return None if computed else f"{table}.{text}"
+
+
+def _lua_target_name(target, source: bytes) -> str | None:
+    if target.type == "identifier":
+        return _read_text(target, source)
+    table = target.child_by_field_name("table")
+    if table is None:
+        return None
+    return _lua_key_name(_lua_target_name(table, source),
+                         target.child_by_field_name("field"), source)
+
+
+def _lua_named_functions(statement, source: bytes) -> list[tuple[Any, str]]:
+    """The functions an `assignment_statement` names: `f = function() end`,
+    `M.f = function() end` and `M = { f = function() end }`."""
+    lists = {c.type: c for c in statement.children}
+    pending = [
+        (value, _lua_target_name(target, source))
+        for target, value in zip(lists["variable_list"].children_by_field_name("name"),
+                                 lists["expression_list"].children_by_field_name("value"))
+    ]
+    found = []
+    for value, name in pending:  # grows while tables are opened
+        if name and value.type == "function_definition":
+            found.append((value, name))
+        elif name and value.type == "table_constructor":
+            for item in value.named_children:
+                entry = item.child_by_field_name("value")
+                if entry is not None and entry.type in ("function_definition", "table_constructor"):
+                    key = item.child_by_field_name("name")
+                    pending.append((entry, _lua_key_name(name, key, source)))
+    return found
+
+
+def _lua_pre_scan_function_names(root, source: bytes) -> dict[Any, str]:
+    names: dict[Any, str] = {}
+    stack = [root]
+    while stack:
+        n = stack.pop()
+        if n.type == "assignment_statement":
+            names.update(_lua_named_functions(n, source))
+        stack.extend(n.children)
+    return names
+
+
+def _lua_pre_scan_field_collisions(root, source: bytes, stem: str,
+                                   assigned: Iterable[str] = ()) -> dict[str, set[str]]:
     """Group a Lua file's table-field functions by the id they would get.
 
     ``make_id`` drops ``_`` and folds case, so ``function M._load()`` /
     ``function M.load()`` (or ``Runner:_start()`` / ``Runner:start()``) in one
     file minted one id: the second declaration vanished and its calls were
     credited to its twin. Only dotted/colon names are grouped; a bare
-    ``_x`` / ``x`` pair is the module-level rule's (#2810).
+    ``_x`` / ``x`` pair is the module-level rule's (#2810). ``assigned`` holds
+    the names of the functions written as `M.load = function() end`.
     """
     names: dict[str, set[str]] = {}
+    for text in map(_lua_field_name, assigned):
+        if not text.isidentifier() and normalize_id(_lua_field_leaf(text)):
+            names.setdefault(_make_id(stem, text), set()).add(text)
     stack = [root]
     while stack:
         n = stack.pop()
@@ -3794,7 +3924,11 @@ def _swift_constructor_type(call_node, source: bytes) -> str | None:
     Only upper-cased callees are treated as types so a free-function call like
     ``configure()`` in an initializer is not mistaken for a constructor.
     """
-    first = call_node.children[0] if call_node.children else None
+    return _swift_constructed_type(call_node.children[0] if call_node.children else None, source)
+
+
+def _swift_constructed_type(first, source: bytes) -> str | None:
+    """The type a call's callee names (``Foo`` or ``Outer.Inner``), or None."""
     if first is not None and first.type == "simple_identifier":
         text = _read_text(first, source)
         if text and text[:1].isupper():
@@ -11858,8 +11992,11 @@ def _extract_generic(
     # Callable ids an `@overload` stub claimed first; the implementation moves them.
     python_overload_stub_nids: set[str] = set()
     lua_field_groups: dict[str, set[str]] = {}
+    lua_function_names: dict[Any, str] = {}
     if config.ts_module == "tree_sitter_lua":
-        lua_field_groups = _lua_pre_scan_field_collisions(root, source, stem)
+        lua_function_names = _lua_pre_scan_function_names(root, source)
+        lua_field_groups = _lua_pre_scan_field_collisions(
+            root, source, stem, lua_function_names.values())
 
     def add_node(nid: str, label: str, line: int, *, node_type: str | None = None,
                  metadata: dict | None = None, overload_stub: bool = False) -> None:
@@ -14027,10 +14164,13 @@ def _extract_generic(
             return
 
         # Function types
-        if t in config.function_types:
+        lua_function_name = lua_function_names.get(node) if lua_function_names else None
+        if t in config.function_types or lua_function_name:
             # Swift deinit/subscript have no name field — resolve before generic fallback
-            if t == "deinit_declaration":
-                func_name: str | None = "deinit"
+            if lua_function_name:
+                func_name: str | None = lua_function_name
+            elif t == "deinit_declaration":
+                func_name = "deinit"
             elif t == "subscript_declaration":
                 func_name = "subscript"
             elif config.resolve_function_name_fn is not None:
@@ -14454,6 +14594,12 @@ def _extract_generic(
                         target_nid = ensure_named_node(ref_name, line)
                         if target_nid != func_nid:
                             add_edge(func_nid, target_nid, "references", line, context=ctx)
+                for ref_name, role, local_line in _java_local_type_refs(node, source):
+                    ctx = "generic_arg" if role == "generic_arg" else "local_type"
+                    target_nid = ensure_named_node(ref_name, local_line)
+                    if target_nid != func_nid:
+                        add_edge(func_nid, target_nid, "references", local_line,
+                                 context=ctx)
                 annotation_targets: set[str] = set()
                 for anno_name, anno_raw in _java_annotation_names(node, source):
                     # Inline-qualified: keep the dotted name (#2504); see the
@@ -14798,6 +14944,9 @@ def _extract_generic(
                         scope_parents=scope_parents,
                         lexical_nids_by_scope=lexical_nids_by_scope,
                     )
+                if lua_function_name:
+                    # What is declared inside keeps its own node, as in a callback.
+                    walk(body, parent_class_nid)
                 if config.ts_module == "tree_sitter_php":
                     # Manually walk the body to find nested closures, passing the 
                     # body node itself so `walk()` visits its children.
@@ -16022,6 +16171,9 @@ def _extract_generic(
         receiver_types: dict[str, str] | tuple | None = None,
         extra_locals: frozenset[str] = frozenset(),
     ) -> None:
+        if (lua_function_names and node in lua_function_names
+                and node.child_by_field_name("body") in _tracked_body_ids):
+            return  # `f = function() end` with a node of its own
         if node.type in config.function_boundary_types:
             # JS/TS: an inline/returned closure not separately tracked in
             # function_bodies would otherwise drop its calls at this boundary.
@@ -16146,6 +16298,7 @@ def _extract_generic(
             self_receiver: str | None = None
             is_scoped_call: bool = False
             swift_receiver: str | None = None
+            swift_new_receiver = False
             member_receiver: str | None = None
             # Python `pkg.mod.f()`: the dotted module path the receiver spells.
             python_dotted_receiver: str | None = None
@@ -16210,6 +16363,12 @@ def _extract_generic(
                         # resolve it through the file's type table.
                         recv_node = _swift_operand_tail(first.children[0]) if first.children else None
                         swift_receiver = _swift_receiver_name(recv_node, source)
+                        if recv_node is not None and recv_node.type == "call_expression":
+                            # `Service().fetch()`: the receiver is a new instance of
+                            # the type it constructs, no local needed to type it.
+                            swift_receiver = _swift_constructed_type(
+                                _swift_operand_tail(recv_node.children[0]), source)
+                            swift_new_receiver = swift_receiver is not None
                         if recv_node is not None and recv_node.type == "self_expression":
                             self_receiver = "self"
                         elif recv_node is not None and recv_node.type == "super_expression":
@@ -17438,6 +17597,8 @@ def _extract_generic(
                             "source_location": f"L{node.start_point[0] + 1}",
                             "receiver": swift_receiver or member_receiver,
                         }
+                        if swift_new_receiver:
+                            rc_entry["swift_new_receiver"] = True
                         if config.ts_module in (
                             "tree_sitter_javascript", "tree_sitter_typescript",
                         ) and is_member_call:
