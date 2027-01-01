@@ -98,5 +98,6 @@ Each edge has:
 - `confidence_score` — float (INFERRED only)
 - `source_file` — where the relationship was found
 - `also_seen` — optional; when the same relation between the same two nodes was found more than once, the edge keeps the highest-confidence copy and lists each other copy's `confidence`, `confidence_score`, `source_file` and `source_location` here, weakest first. `graphify path` shows their tags next to the edge's own (`[AMBIGUOUS/INFERRED]`)
+- `other_relations` — optional; when two different specific relations were found between the same two nodes in the same direction (for example a function that defines a nested function and also calls it: `contains` and `calls`), the edge keeps one relation and lists the other relation's sites here, each with its `relation`, `confidence`, `confidence_score`, `source_file` and `source_location`. Unlike `also_seen`, these entries are for a different relation than the edge's own. Not recorded when the other relation is generic (`references`, `uses`, `mentions`) or, in an undirected graph, when it ran the opposite way
 
 Hyperedges (group relationships connecting 3+ nodes) live in `G.graph["hyperedges"]`.
