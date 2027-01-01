@@ -309,6 +309,10 @@ Path('graphify-out/.graphify_uncached.txt').write_text('\n'.join(uncached), enco
 # interrupted run, and Step B3 merges every .graphify_chunk_*.json it finds.
 for stale in Path('graphify-out').glob('.graphify_chunk_*.json'):
     stale.unlink()
+# Same for an --update's partial list and extraction snapshot: it stops before Step 9
+# removes them, and a stale one would leave a file this build read unstamped (#4814, #4811).
+Path('graphify-out/.graphify_partial.txt').unlink(missing_ok=True)
+Path('graphify-out/.graphify_extract_run.json').unlink(missing_ok=True)
 print(f'Cache: {len(all_files)-len(uncached)} files hit, {len(uncached)} files need extraction')
 '@ | & (Get-Content graphify-out\.graphify_python) -
 ```
@@ -717,13 +721,12 @@ INPUT_PATH = Path('graphify-out/.graphify_root').read_text(encoding="utf-8-sig")
 # types are gated on output.
 from graphify.cli import _stamped_manifest_files
 _corpus = detect.get('all_files') or detect['files']
-# A file a subagent only partly read DID produce output, so the stamp filter alone would
-# keep it - but its node set covers just the head of the file, and stamping it means
-# detect_incremental reads it as done and never re-queues it, leaving the truncated graph
-# live forever. Name those files so they stay unstamped and are retried next run (#2225).
+# A partly read file DID produce output, but only for its head; name it so it is retried (#2225).
 _pf = Path('graphify-out/.graphify_partial.txt')
 _partial = {l.strip() for l in _pf.read_text(encoding="utf-8").splitlines() if l.strip()} if _pf.exists() else set()
-_manifest_files = _stamped_manifest_files(_corpus, extract, Path(INPUT_PATH), partial_source_files=_partial)
+# After an --update, stamp from its pre-merge snapshot: extract now holds old nodes too (#4811).
+_snap = json.loads(_snapf.read_text(encoding="utf-8")) if (_snapf := Path('graphify-out/.graphify_extract_run.json')).exists() else {'extraction': extract, 'partial': _partial}
+_manifest_files = _stamped_manifest_files(_corpus, _snap['extraction'], Path(INPUT_PATH), partial_source_files=set(_snap['partial']))
 # Files dispatched this run (the changed subset) but NOT stamped above still carry
 # a stale semantic_hash from a prior run; clear it so detect_incremental re-queues
 # them instead of reading them as unchanged (#1948).
@@ -760,7 +763,7 @@ cost_path.write_text(json.dumps(cost, indent=2, ensure_ascii=False), encoding="u
 print(f'This run: {input_tok:,} input tokens, {output_tok:,} output tokens')
 print(f'All time: {cost["total_input_tokens"]:,} input, {cost["total_output_tokens"]:,} output ({len(cost["runs"])} runs)')
 '@ | & (Get-Content graphify-out\.graphify_python) -
-Remove-Item -Force -ErrorAction SilentlyContinue graphify-out\.graphify_detect.json, graphify-out\.graphify_extract.json, graphify-out\.graphify_ast.json, graphify-out\.graphify_semantic.json, graphify-out\.graphify_analysis.json, graphify-out\.graphify_partial.txt
+Remove-Item -Force -ErrorAction SilentlyContinue graphify-out\.graphify_detect.json, graphify-out\.graphify_extract.json, graphify-out\.graphify_ast.json, graphify-out\.graphify_semantic.json, graphify-out\.graphify_analysis.json, graphify-out\.graphify_extract_run.json, graphify-out\.graphify_partial.txt
 Get-ChildItem graphify-out -Filter '.graphify_chunk_*.json' -File -ErrorAction SilentlyContinue | Remove-Item -Force
 Remove-Item -Force -ErrorAction SilentlyContinue graphify-out\.needs_update
 ```

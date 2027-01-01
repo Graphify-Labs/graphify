@@ -38,7 +38,10 @@ def test_update_preserves_undispatched_semantic_stamps(tmp_path, monkeypatch, ho
     block = "from graphify.cli import _stamped_manifest_files" + block.split("print('[graphify update] Manifest saved.')", 1)[0]
     # Since #4762 the block reads the scan root from .graphify_root into INPUT_PATH
     # above this slice; provide that resolved value directly in the exec scope.
-    scope = {"incremental": incremental, "new_extraction": json.loads(extraction_path.read_text(encoding="utf-8")),
+    # Same for _snap, this run's extraction saved just before build_merge (#4811).
+    new_extraction = json.loads(extraction_path.read_text(encoding="utf-8"))
+    scope = {"incremental": incremental, "new_extraction": new_extraction,
+             "_snap": {"extraction": new_extraction, "partial": []},
              "Path": Path, "save_manifest": save_manifest, "INPUT_PATH": "."}
     exec(compile(block, str(artifact.path), "exec"), scope)
     after = load_manifest(root=tmp_path)
