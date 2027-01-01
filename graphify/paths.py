@@ -176,7 +176,11 @@ def os_replace_with_fallback(src: "str | Path", dst: "str | Path") -> None:
                 try:
                     os.rename(backup, dst)
                 except OSError:
-                    pass  # best-effort restore; the swap failure below still propagates
+                    if os.path.lexists(dst):
+                        try:
+                            os.unlink(backup)
+                        except OSError:
+                            pass
             raise
         if backup is not None:
             try:

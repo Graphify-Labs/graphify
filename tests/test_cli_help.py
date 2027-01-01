@@ -119,3 +119,38 @@ def test_help_lists_project_query_defaults_and_depth_range():
     assert "query_budget" in result.stdout and "query_depth" in result.stdout
     assert "selected graph project's .graphifyrc" in result.stdout
     assert "Explicit options override project values" in result.stdout
+
+
+def test_check_update_path_and_flag_validation(tmp_path):
+    r_flag = subprocess.run(
+        [PYTHON, "-m", "graphify", "check-update", "--bogus"],
+        capture_output=True,
+        text=True,
+    )
+    assert r_flag.returncode == 1
+    assert "unknown check-update option" in r_flag.stderr
+
+    r_missing = subprocess.run(
+        [PYTHON, "-m", "graphify", "check-update", str(tmp_path / "missing")],
+        capture_output=True,
+        text=True,
+    )
+    assert r_missing.returncode == 1
+    assert "path not found" in r_missing.stderr
+
+    r_ok = subprocess.run(
+        [PYTHON, "-m", "graphify", "check-update", str(tmp_path)],
+        capture_output=True,
+        text=True,
+    )
+    assert r_ok.returncode == 0
+
+    dash_dir = tmp_path / "-project"
+    dash_dir.mkdir()
+    r_dash = subprocess.run(
+        [PYTHON, "-m", "graphify", "check-update", "-project"],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+    )
+    assert r_dash.returncode == 0

@@ -1978,6 +1978,419 @@ def test_python_import_as_alias_module_call_resolves(tmp_path):
     assert edges[0]["confidence"] == "EXTRACTED"
 
 
+def _python_call_targets(result: dict, caller_label: str) -> list[tuple[str, str]]:
+    nodes = {n["id"]: n for n in result["nodes"]}
+    return [
+        (nodes[e["target"]]["label"], Path(nodes[e["target"]].get("source_file") or "").name)
+        for e in result["edges"]
+        if e["relation"] == "calls" and nodes[e["source"]]["label"] == caller_label
+    ]
+
+
+@pytest.mark.parametrize("alias", ["M", "ML", "Ml", "MathLib", "M2"])
+def test_python_capitalized_import_alias_module_call_resolves(tmp_path, alias):
+    """`import mathlib as M` binds a module, not a class: `M.compute()` must
+    resolve like the lowercase alias does (#6400)."""
+    (tmp_path / "mathlib.py").write_text("def compute(x):\n    return x * 2\n")
+    caller = tmp_path / "caller.py"
+    caller.write_text(f"import mathlib as {alias}\n\ndef use(n):\n    return {alias}.compute(n)\n")
+    result = extract([caller, tmp_path / "mathlib.py"], cache_root=tmp_path)
+    assert _python_call_targets(result, "use()") == [("compute()", "mathlib.py")]
+
+
+def test_python_capitalized_from_import_alias_module_call_resolves(tmp_path):
+    """`from pkg import models as M` / `from . import models as M` (#6400)."""
+    pkg = tmp_path / "pkg"
+    pkg.mkdir()
+    (pkg / "__init__.py").write_text("")
+    (pkg / "models.py").write_text("def run():\n    return 1\n")
+    absolute = tmp_path / "absolute.py"
+    absolute.write_text("from pkg import models as M\n\ndef go_abs():\n    return M.run()\n")
+    relative = pkg / "relative.py"
+    relative.write_text("from . import models as M\n\ndef go_rel():\n    return M.run()\n")
+    result = extract(
+        [absolute, relative, pkg / "__init__.py", pkg / "models.py"], cache_root=tmp_path
+    )
+    assert _python_call_targets(result, "go_abs()") == [("run()", "models.py")]
+    assert _python_call_targets(result, "go_rel()") == [("run()", "models.py")]
+
+
+def test_python_capitalized_module_name_call_resolves(tmp_path):
+    """`import Config` / `Config.compute()`: a capitalized module name with no
+    alias is still the module (#6400)."""
+    (tmp_path / "Config.py").write_text("def compute():\n    return 1\n")
+    caller = tmp_path / "caller.py"
+    caller.write_text("import Config\n\ndef use():\n    return Config.compute()\n")
+    result = extract([caller, tmp_path / "Config.py"], cache_root=tmp_path)
+    assert _python_call_targets(result, "use()") == [("compute()", "Config.py")]
+
+
+def test_python_from_import_same_named_class_stays_class_call(tmp_path):
+    """`from Engine import Engine` binds the class, not the module Engine.py, so
+    `Engine.start()` is the class's method even though the module also defines a
+    top-level `start()` (#6400 must not route this through the module)."""
+    (tmp_path / "Engine.py").write_text(
+        "class Engine:\n"
+        "    @staticmethod\n"
+        "    def start():\n"
+        "        return 1\n\n"
+        "def start():\n"
+        "    return 2\n"
+    )
+    caller = tmp_path / "caller.py"
+    caller.write_text("from Engine import Engine\n\ndef use():\n    return Engine.start()\n")
+    result = extract([caller, tmp_path / "Engine.py"], cache_root=tmp_path)
+    assert _python_call_targets(result, "use()") == [(".start()", "Engine.py")]
+
+
+@pytest.mark.parametrize("import_line", ["import mathlib as config", "import config"])
+def test_python_lowercase_module_binding_does_not_steal_capitalized_class_call(tmp_path, import_line):
+    """Python names are case-sensitive: `import mathlib as config` and `import
+    config` bind `config`, never `Config`, so `Config.run()` stays the local
+    class's method (#6400 must not match a module binding case-insensitively)."""
+    (tmp_path / "mathlib.py").write_text("def run():\n    return 1\n")
+    (tmp_path / "config.py").write_text("def run():\n    return 2\n")
+    caller = tmp_path / "caller.py"
+    caller.write_text(
+        f"{import_line}\n\n"
+        "class Config:\n"
+        "    @staticmethod\n"
+        "    def run():\n"
+        "        return 3\n\n"
+        "def use():\n"
+        "    return Config.run()\n"
+    )
+    result = extract(
+        [caller, tmp_path / "mathlib.py", tmp_path / "config.py"], cache_root=tmp_path
+    )
+    assert _python_call_targets(result, "use()") == [(".run()", "caller.py")]
+
+
+@pytest.mark.parametrize("receiver", ["M", "N"])
+def test_python_module_imported_under_two_capitalized_aliases_resolves_both(tmp_path, receiver):
+    """`import mathlib as M` and `import mathlib as N` in one file bind both
+    names to the module: neither alias may overwrite the other (#6400)."""
+    (tmp_path / "mathlib.py").write_text("def compute():\n    return 1\n")
+    caller = tmp_path / "caller.py"
+    caller.write_text(
+        "import mathlib as M\nimport mathlib as N\n\n"
+        f"def use():\n    return {receiver}.compute()\n"
+    )
+    result = extract([caller, tmp_path / "mathlib.py"], cache_root=tmp_path)
+    assert _python_call_targets(result, "use()") == [("compute()", "mathlib.py")]
+
+
+def test_python_capitalized_package_name_call_resolves(tmp_path):
+    """`import Pkg` binds the package Pkg/__init__.py under its directory's
+    name, so `Pkg.go()` resolves even though the file stem is `__init__` (#6400)."""
+    pkg = tmp_path / "Pkg"
+    pkg.mkdir()
+    (pkg / "__init__.py").write_text("def go():\n    return 1\n")
+    caller = tmp_path / "caller.py"
+    caller.write_text("import Pkg\n\ndef use():\n    return Pkg.go()\n")
+    result = extract([caller, pkg / "__init__.py"], cache_root=tmp_path)
+    assert _python_call_targets(result, "use()") == [("go()", "__init__.py")]
+
+
+@pytest.mark.parametrize("binding", ["import mathlib as M", "from pkg import mathlib as M", "import M"])
+def test_python_class_defined_after_module_import_shadows_it(tmp_path, binding):
+    """A top-level `class M:` after the import rebinds `M` in that file, so
+    `M.run()` calls the class's method, not the module's function."""
+    pkg = tmp_path / "pkg"
+    pkg.mkdir()
+    (pkg / "__init__.py").write_text("")
+    (pkg / "mathlib.py").write_text("def run():\n    return 1\n")
+    (tmp_path / "mathlib.py").write_text("def run():\n    return 1\n")
+    (tmp_path / "M.py").write_text("def run():\n    return 1\n")
+    caller = tmp_path / "caller.py"
+    caller.write_text(
+        f"{binding}\n\nclass M:\n    @staticmethod\n    def run():\n        return 2\n\n"
+        "def use():\n    return M.run()\n"
+    )
+    files = [caller, tmp_path / "mathlib.py", tmp_path / "M.py", pkg / "__init__.py", pkg / "mathlib.py"]
+    result = extract(files, cache_root=tmp_path)
+    assert _python_call_targets(result, "use()") == [(".run()", "caller.py")]
+
+
+def test_python_module_import_after_same_named_class_wins(tmp_path):
+    """The reverse order: `import mathlib as M` after `class M:` rebinds `M` to
+    the module, so `M.run()` resolves to the module's function."""
+    (tmp_path / "mathlib.py").write_text("def run():\n    return 1\n")
+    caller = tmp_path / "caller.py"
+    caller.write_text(
+        "class M:\n    @staticmethod\n    def run():\n        return 2\n\n"
+        "import mathlib as M\n\ndef use():\n    return M.run()\n"
+    )
+    result = extract([caller, tmp_path / "mathlib.py"], cache_root=tmp_path)
+    assert _python_call_targets(result, "use()") == [("run()", "mathlib.py")]
+
+
+def test_python_assignment_after_capitalized_module_import_rebinds_it(tmp_path):
+    """`M = None` after `import mathlib as M` rebinds `M`: `M.run()` no longer
+    names the module, and with no class `M` it gets no edge (#6427)."""
+    (tmp_path / "mathlib.py").write_text("def run():\n    return 1\n")
+    caller = tmp_path / "caller.py"
+    caller.write_text("import mathlib as M\nM = None\n\ndef use():\n    return M.run()\n")
+    result = extract([caller, tmp_path / "mathlib.py"], cache_root=tmp_path)
+    assert _python_call_targets(result, "use()") == []
+
+
+def test_python_except_fallback_class_keeps_capitalized_module_import(tmp_path):
+    """A `class M:` in the `except ImportError:` of the import's own `try` is the
+    fallback when the import fails; the import in the `try` body is what binds
+    `M`, so `M.run()` stays the module's function (#6427)."""
+    (tmp_path / "mathlib.py").write_text("def run():\n    return 1\n")
+    caller = tmp_path / "caller.py"
+    caller.write_text(
+        "try:\n    import mathlib as M\nexcept ImportError:\n    class M:\n"
+        "        @staticmethod\n        def run():\n            return 2\n\n"
+        "def use():\n    return M.run()\n"
+    )
+    result = extract([caller, tmp_path / "mathlib.py"], cache_root=tmp_path)
+    assert _python_call_targets(result, "use()") == [("run()", "mathlib.py")]
+
+
+@pytest.mark.parametrize("binding", ["import mathlib as M", "import M"])
+def test_python_capitalized_module_import_and_class_in_other_branches_fail_closed(tmp_path, binding):
+    """The import in one branch of an `if` and `class M:` in the other: either may
+    bind `M`, so `M.run()` gets no edge rather than a guess (#6427)."""
+    (tmp_path / "mathlib.py").write_text("def run():\n    return 1\n")
+    (tmp_path / "M.py").write_text("def run():\n    return 1\n")
+    caller = tmp_path / "caller.py"
+    caller.write_text(
+        f"import sys\nif sys.version_info >= (3,):\n    {binding}\nelse:\n    class M:\n"
+        "        @staticmethod\n        def run():\n            return 2\n\n"
+        "def use():\n    return M.run()\n"
+    )
+    result = extract([caller, tmp_path / "mathlib.py", tmp_path / "M.py"], cache_root=tmp_path)
+    assert _python_call_targets(result, "use()") == []
+
+
+def test_old_ast_cache_does_not_hide_class_rebinding_capitalized_import(tmp_path, monkeypatch):
+    """An AST cache written before import edges recorded `_python_import_rebound`
+    must be re-extracted, or `M.run()` keeps resolving to the module (#6427)."""
+    import graphify.cache as cache
+
+    assert cache._AST_CACHE_SCHEMA >= 74
+    (tmp_path / "mathlib.py").write_text("def run():\n    return 1\n")
+    caller = tmp_path / "caller.py"
+    caller.write_text(
+        "import mathlib as M\n\nclass M:\n    @staticmethod\n    def run():\n        return 2\n\n"
+        "def use():\n    return M.run()\n"
+    )
+    files = [caller, tmp_path / "mathlib.py"]
+    with monkeypatch.context() as old:
+        old.setattr(cache, "_AST_CACHE_SCHEMA", 73)
+        extract(files, cache_root=tmp_path / "cache", parallel=False)
+    for path in (tmp_path / "cache").rglob("*.json"):
+        value = path.read_text(encoding="utf-8")
+        path.write_text(value.replace('"_python_import_rebound"', '"old_rebound"'), encoding="utf-8")
+    fresh = extract(files, cache_root=tmp_path / "cache", parallel=False)
+    assert _python_call_targets(fresh, "use()") == [(".run()", "caller.py")]
+
+
+def test_python_capitalized_from_import_submodule_call_resolves(tmp_path):
+    """`from pkg import CapMod` / `from . import CapMod` bind an unaliased
+    capitalized submodule: `CapMod.run()` must resolve to the module, while an
+    aliased `from pkg import CapMod as C` binds only `C`."""
+    pkg = tmp_path / "pkg"
+    pkg.mkdir()
+    (pkg / "__init__.py").write_text("")
+    (pkg / "CapMod.py").write_text("def run():\n    return 1\n")
+    absolute = tmp_path / "absolute.py"
+    absolute.write_text("from pkg import CapMod\n\ndef go_abs():\n    return CapMod.run()\n")
+    relative = pkg / "relative.py"
+    relative.write_text("from . import CapMod\n\ndef go_rel():\n    return CapMod.run()\n")
+    aliased = tmp_path / "aliased.py"
+    aliased.write_text(
+        "from pkg import CapMod as C\n\n"
+        "def go_alias():\n    return C.run()\n\n"
+        "def go_unbound():\n    return CapMod.run()\n"
+    )
+    result = extract(
+        [absolute, relative, aliased, pkg / "__init__.py", pkg / "CapMod.py"],
+        cache_root=tmp_path,
+        root=tmp_path,
+    )
+    assert _python_call_targets(result, "go_abs()") == [("run()", "CapMod.py")]
+    assert _python_call_targets(result, "go_rel()") == [("run()", "CapMod.py")]
+    assert _python_call_targets(result, "go_alias()") == [("run()", "CapMod.py")]
+    assert _python_call_targets(result, "go_unbound()") == []
+
+
+def test_python_capitalized_module_dispatch_table_indirect_call_resolves(tmp_path):
+    """Dispatch-table `module.func` values must resolve capitalized module
+    aliases, capitalized module names, and unaliased capitalized submodules as
+    INFERRED `indirect_call` edges, matching lowercase module bindings."""
+    pkg = tmp_path / "pkg"
+    pkg.mkdir()
+    (pkg / "__init__.py").write_text("")
+    (pkg / "CapMod.py").write_text("def run():\n    return 1\n")
+    (tmp_path / "mathlib.py").write_text("def compute():\n    return 2\n")
+    (tmp_path / "Config.py").write_text("def load():\n    return 3\n")
+    caller = tmp_path / "caller.py"
+    caller.write_text(
+        "import mathlib as M\n"
+        "import Config\n"
+        "from pkg import CapMod\n\n"
+        "HANDLERS = {'a': M.compute, 'b': Config.load, 'c': CapMod.run}\n\n"
+        "def build_routes():\n"
+        "    return [M.compute, Config.load, CapMod.run]\n"
+    )
+    result = extract(
+        [caller, tmp_path / "mathlib.py", tmp_path / "Config.py", pkg / "__init__.py", pkg / "CapMod.py"],
+        cache_root=tmp_path,
+        root=tmp_path,
+    )
+    nodes = {n["id"]: n for n in result["nodes"]}
+
+    def _indirect_targets(caller_label: str) -> set[tuple[str, str]]:
+        return {
+            (nodes[e["target"]]["label"], Path(nodes[e["target"]].get("source_file") or "").name)
+            for e in result["edges"]
+            if e["relation"] == "indirect_call"
+            and e["confidence"] == "INFERRED"
+            and nodes[e["source"]]["label"] == caller_label
+        }
+
+    expected = {("compute()", "mathlib.py"), ("load()", "Config.py"), ("run()", "CapMod.py")}
+    assert _indirect_targets("caller.py") == expected
+    assert _indirect_targets("build_routes()") == expected
+
+
+def test_python_capitalized_class_in_dispatch_table_emits_no_indirect_call(tmp_path):
+    """Dispatch-table values take the module arm only: a capitalized receiver
+    that is not bound to an imported module (a local class, `from Engine import
+    Engine`, or a local class `Config` when only lowercase `import config` is
+    imported) must not enter the class arm or emit a false `indirect_call` edge."""
+    (tmp_path / "Engine.py").write_text(
+        "class Engine:\n"
+        "    @staticmethod\n"
+        "    def start():\n"
+        "        return 1\n\n"
+        "def start():\n"
+        "    return 2\n"
+    )
+    (tmp_path / "config.py").write_text("def run():\n    return 3\n")
+    caller = tmp_path / "caller.py"
+    caller.write_text(
+        "from Engine import Engine\n"
+        "import config  # lowercase module: must not satisfy capitalized `Config.run`\n\n"
+        "class Helper:\n"
+        "    @staticmethod\n"
+        "    def compute():\n"
+        "        return 4\n\n"
+        "class Config:\n"
+        "    @staticmethod\n"
+        "    def run():\n"
+        "        return 5\n\n"
+        "HANDLERS = {'e': Engine.start, 'h': Helper.compute, 'c': Config.run}\n\n"
+        "def build_routes():\n"
+        "    return [Engine.start, Helper.compute, Config.run]\n"
+    )
+    result = extract(
+        [caller, tmp_path / "Engine.py", tmp_path / "config.py"],
+        cache_root=tmp_path,
+        root=tmp_path,
+    )
+    indirect_edges = [e for e in result["edges"] if e["relation"] == "indirect_call"]
+    assert indirect_edges == []
+
+
+def test_python_capitalized_submodule_shadowed_by_local_class_keeps_class_call(tmp_path):
+    """A local `class Mod` after `from pkg import Mod` shadows the submodule:
+    direct `Mod.run()` must still resolve to the local class method and a
+    dispatch table must not emit an `indirect_call` to `pkg/Mod.py`."""
+    pkg = tmp_path / "pkg"
+    pkg.mkdir()
+    (pkg / "__init__.py").write_text("")
+    (pkg / "Mod.py").write_text("def run():\n    return 1\n")
+    caller = tmp_path / "caller.py"
+    caller.write_text(
+        "from pkg import Mod\n\n"
+        "class Mod:\n"
+        "    @staticmethod\n"
+        "    def run():\n"
+        "        return 2\n\n"
+        "HANDLERS = {'m': Mod.run}\n\n"
+        "def go():\n"
+        "    return Mod.run()\n"
+    )
+    result = extract(
+        [pkg / "__init__.py", pkg / "Mod.py", caller],
+        cache_root=tmp_path,
+        root=tmp_path,
+    )
+    nodes = {n["id"]: n for n in result["nodes"]}
+    go_targets = {
+        (nodes[e["target"]]["label"], Path(nodes[e["target"]]["source_file"]).name)
+        for e in result["edges"]
+        if e["relation"] == "calls" and nodes[e["source"]]["label"] == "go()"
+    }
+    assert go_targets == {(".run()", "caller.py")}
+    assert [e for e in result["edges"] if e["relation"] == "indirect_call"] == []
+
+
+def test_python_package_class_takes_precedence_over_same_named_submodule(tmp_path):
+    """In Python, `from pkg import Mod` binds a class defined or re-exported by
+    `pkg/__init__.py` rather than the same-named sibling module `pkg/Mod.py`."""
+    # Case 1: `pkg1/__init__.py` defines `class ModOne` directly alongside `pkg1/ModOne.py`.
+    pkg1 = tmp_path / "pkg1"
+    pkg1.mkdir()
+    (pkg1 / "__init__.py").write_text(
+        "class ModOne:\n"
+        "    @staticmethod\n"
+        "    def run():\n"
+        "        return 1\n"
+    )
+    (pkg1 / "ModOne.py").write_text("def run():\n    return 2\n")
+    caller1 = tmp_path / "caller1.py"
+    caller1.write_text(
+        "from pkg1 import ModOne\n\n"
+        "def go1():\n"
+        "    return ModOne.run()\n"
+    )
+
+    # Case 2: `pkg2/__init__.py` re-exports `from .ModTwo import ModTwo`.
+    pkg2 = tmp_path / "pkg2"
+    pkg2.mkdir()
+    (pkg2 / "__init__.py").write_text("from .ModTwo import ModTwo\n")
+    (pkg2 / "ModTwo.py").write_text(
+        "class ModTwo:\n"
+        "    @staticmethod\n"
+        "    def run():\n"
+        "        return 3\n\n"
+        "def run():\n"
+        "    return 4\n"
+    )
+    caller2 = tmp_path / "caller2.py"
+    caller2.write_text(
+        "from pkg2 import ModTwo\n\n"
+        "def go2():\n"
+        "    return ModTwo.run()\n"
+    )
+
+    res = extract(
+        [
+            pkg1 / "__init__.py", pkg1 / "ModOne.py", caller1,
+            pkg2 / "__init__.py", pkg2 / "ModTwo.py", caller2,
+        ],
+        cache_root=tmp_path,
+        root=tmp_path,
+    )
+    nodes = {n["id"]: n for n in res["nodes"]}
+
+    def _call_targets(caller_label: str) -> set[tuple[str, str]]:
+        return {
+            (nodes[e["target"]]["label"], Path(nodes[e["target"]]["source_file"]).name)
+            for e in res["edges"]
+            if e["relation"] == "calls" and nodes[e["source"]]["label"] == caller_label
+        }
+
+    assert _call_targets("go1()") == {(".run()", "__init__.py")}
+    assert _call_targets("go2()") == {(".run()", "ModTwo.py")}
+
+
 def test_python_try_except_from_import_alias_module_call_resolves(tmp_path):
     """The issue's own motivating shape (#2082): `from pkg import mod as alias`
     guarded by a `try:`/`except ImportError:` fallback assignment, the pattern
