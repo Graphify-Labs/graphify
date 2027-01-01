@@ -523,6 +523,16 @@ def format_affected(
         f"Relations: {', '.join(relation_list)}",
         f"Depth: {depth}",
     ]
+    if relation_list != DEFAULT_AFFECTED_RELATIONS:
+        # A relation no edge has ("cals" for "calls") matches nothing, and the
+        # answer would then read as "nothing depends on this".
+        present = {str(data.get("relation") or "") for _, _, data in graph.edges(data=True)} - {""}
+        unmatched = [relation for relation in relation_list if relation not in present]
+        if unmatched:
+            lines.append(
+                f"No edge in this graph has the relation: {', '.join(unmatched)} "
+                f"(relations it has: {', '.join(sorted(present)) or 'none'})"
+            )
     if not hits:
         lines.append("No affected nodes found.")
         return "\n".join(lines)
