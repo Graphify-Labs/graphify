@@ -410,7 +410,14 @@ _HTML_TEMPLATE = r"""<!DOCTYPE html>
     <svg id="tree-svg" width="{svg_width}" height="{svg_height}"></svg>
   </div>
 
-  <script src="https://d3js.org/d3.v7.min.js"></script>
+  <!-- Pin D3 to an immutable release and verify it with Subresource Integrity.
+       The unversioned d3js.org/d3.v7.min.js alias can change under us without a
+       hash update, so a compromised or altered CDN response would execute in
+       every exported tree viewer. Hash verified against the upstream
+       7.9.0 distribution. Bumping D3 MUST update both the URL and the hash. -->
+  <script src="https://unpkg.com/d3@7.9.0/dist/d3.min.js"
+          integrity="sha384-CjloA8y00+1SDAUkjs099PVfnY2KmDC2BZnws9kh8D/lX1s46w6EPhpXdqMfjK6i"
+          crossorigin="anonymous"></script>
   <script>
     const initialJsonData = {data_json};
 

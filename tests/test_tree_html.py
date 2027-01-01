@@ -15,7 +15,7 @@ from pathlib import Path
 
 import pytest
 
-from graphify.tree_html import build_tree
+from graphify.tree_html import build_tree, emit_html
 
 PYTHON = sys.executable
 
@@ -49,6 +49,29 @@ def _write_graph(tmp_path: Path, graph: dict) -> Path:
 
 
 # ── build_tree unit tests ─────────────────────────────────────────────────────
+
+
+def test_tree_html_pins_d3_version_with_sri():
+    """The tree viewer must load a pinned D3 build with Subresource Integrity.
+
+    The old tag pointed at the mutable ``d3js.org/d3.v7.min.js`` alias with no
+    ``integrity`` attribute, so a changed or compromised CDN response could
+    execute arbitrary script in every exported viewer, and the browser opened
+    the CDN without a hash to verify (#6207). Mirror the vis-network pin in
+    ``graphify/exporters/html.py``: an exact npm version, a sha384 SRI hash
+    verified against the upstream 7.9.0 file, and ``crossorigin="anonymous"``
+    (required for SRI on a cross-origin script). Bumping D3 MUST update both
+    the URL and the hash here and in the template.
+    """
+    html = emit_html(build_tree(_graph({"pkg/a.py": "func_a"})), title="t", header="h")
+
+    assert "https://unpkg.com/d3@7.9.0/dist/d3.min.js" in html
+    assert 'src="https://d3js.org/d3.v7.min.js"' not in html
+    assert (
+        'integrity="sha384-CjloA8y00+1SDAUkjs099PVfnY2KmDC2BZnws9kh8D/lX1s46w6EPhpXdqMfjK6i"'
+        in html
+    )
+    assert 'crossorigin="anonymous"' in html
 
 
 def test_build_tree_accepts_src_and_file_aliases():
