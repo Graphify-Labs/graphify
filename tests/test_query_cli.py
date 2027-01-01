@@ -261,16 +261,16 @@ def _capture_query_settings(monkeypatch, graph_path, flags):
 
 
 @pytest.mark.parametrize("settings, flags, expected", [
-    ("", [], (2000, 2)),
-    ("query_budget=4000\n", [], (4000, 2)),
-    ("query_depth=4\n", [], (2000, 4)),
-    ("query_budget=4000\nquery_depth=4\n", [], (4000, 4)),
-    ("query_budget=4000\nquery_depth=4\n", ["--budget", "5000"], (5000, 4)),
-    ("query_budget=4000\nquery_depth=4\n", ["--depth=6"], (4000, 6)),
-    ("query_budget=4000\nquery_depth=4\n", ["--budget=5000", "--depth", "1"], (5000, 1)),
-    ("query_budget=4000\n", ["--budget=0"], (0, 2)),
-    ("query_budget=4000\n", ["--budget", "-2"], (-2, 2)),
-    ("query_budget=4000\n", ["--budget"], (4000, 2)),
+    ("", [], (4000, 2)),
+    ("query_budget=3100\n", [], (3100, 2)),
+    ("query_depth=4\n", [], (4000, 4)),
+    ("query_budget=3100\nquery_depth=4\n", [], (3100, 4)),
+    ("query_budget=3100\nquery_depth=4\n", ["--budget", "5000"], (5000, 4)),
+    ("query_budget=3100\nquery_depth=4\n", ["--depth=6"], (3100, 6)),
+    ("query_budget=3100\nquery_depth=4\n", ["--budget=5000", "--depth", "1"], (5000, 1)),
+    ("query_budget=3100\n", ["--budget=0"], (0, 2)),
+    ("query_budget=3100\n", ["--budget", "-2"], (-2, 2)),
+    ("query_budget=3100\n", ["--budget"], (3100, 2)),
     ("", ["--budget", "3000", "--budget=5000", "--depth=3", "--depth", "5"], (5000, 5)),
 ])
 def test_query_settings_precedence_and_execution_log_agree(monkeypatch, tmp_path, settings, flags, expected):
@@ -316,10 +316,10 @@ def test_query_rejects_invalid_explicit_depth(monkeypatch, tmp_path, capsys, fla
 
 
 @pytest.mark.parametrize("settings, flags, expected", [
-    ("query_budget=4000\nquery_depth=7\n", [], (2000, 2)),
+    ("query_budget=3100\nquery_depth=7\n", [], (4000, 2)),
     ("query_depth=4\nviz_node_limit=-1\n", ["--budget=5000"], (5000, 2)),
-    ("query_budget=4000\nmalformed\n", ["--depth=3"], (2000, 3)),
-    ("query_budget=4000\nquery_depth=no\n", ["--budget=5000", "--depth=3"], (5000, 3)),
+    ("query_budget=3100\nmalformed\n", ["--depth=3"], (4000, 3)),
+    ("query_budget=3100\nquery_depth=no\n", ["--budget=5000", "--depth=3"], (5000, 3)),
 ])
 def test_bad_project_settings_warn_once_and_discard_all_defaults(monkeypatch, tmp_path, capsys, settings, flags, expected):
     (tmp_path / ".graphifyrc").write_text(settings, encoding="utf-8")

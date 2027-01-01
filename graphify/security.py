@@ -29,7 +29,7 @@ _MAX_TEXT_BYTES  = 10_485_760   # 10 MB hard cap for HTML / text
 # discoverable and so existing callers/tests that reference it directly keep
 # working; the effective cap is resolved at call time by
 # ``_max_graph_file_bytes`` (which lets ``GRAPHIFY_MAX_GRAPH_BYTES`` override it).
-_MAX_GRAPH_FILE_BYTES = 512 * 1024 * 1024   # 512 MiB
+_MAX_GRAPH_FILE_BYTES = 1024 * 1024 * 1024   # 1 GiB
 
 
 def _max_graph_file_bytes() -> int:
@@ -40,7 +40,7 @@ def _max_graph_file_bytes() -> int:
     be plain bytes (``671088640``) or carry an ``MB`` / ``GB`` suffix
     (``640MB``, ``2GB`` — case-insensitive, binary multipliers: ``MB`` is
     1024*1024 and ``GB`` is 1024*1024*1024, i.e. MiB / GiB).
-    Falls back to ``_MAX_GRAPH_FILE_BYTES`` (512 MiB) when the env var is unset,
+    Falls back to ``_MAX_GRAPH_FILE_BYTES`` (1 GiB) when the env var is unset,
     blank, or unparseable.
 
     Read fresh on every call so the env var can be set before import and still

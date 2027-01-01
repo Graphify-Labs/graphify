@@ -634,7 +634,7 @@ graphify export obsidian
 Generate the HTML graph (always, unless `--no-viz`):
 
 ```bash
-graphify export html  # auto-aggregates to community view if graph > 5000 nodes
+graphify export html  # local HTML uses Canvas above 5000 nodes and aggregates above 128000 by default
 # or: graphify export html --no-viz
 ```
 
@@ -794,6 +794,7 @@ For a precise structural lookup, use the terse commands — each prints a few `f
 - `graphify chain FROM TO` — the call path from FROM down to TO, one hop per line with file:line
 - `graphify importers FILE_OR_MODULE` — files that import it
 - `graphify tests NAME` — test files that exercise NAME
+- `graphify browse [PATH] [--community ID] [--limit N] [--offset N]` lists indexed folders, files and symbols. Start at `.`, then pass each full path returned. Use Next offset to continue. For a broad community name, inspect the relevant branch before concluding a symbol is absent. Cross-check source and extraction coverage.
 - `graphify outline FILE` — a file's symbols with line numbers, instead of reading the whole file
 
 `callers` already runs an rg cross-check for every name it prints: it ends with "rg agrees" or lists the call lines the graph has no edge for, so do not grep again to confirm. Use rg for literal strings, config values and comments.

@@ -7,7 +7,7 @@ One ``key=value`` per line, ``#`` comments, blank lines ignored. Keys:
 
 ``query_budget=<positive int>`` and ``query_depth=<int 1-6>``
     Project defaults for the public ``graphify query`` command. Explicit query
-    options override these values; absent settings retain budget 2000, depth 2.
+    options override these values; absent settings retain budget 4000, depth 2.
 
 ``language.<ext>=<language | .ext>``
     Treat files with extension ``<ext>`` as the named language for

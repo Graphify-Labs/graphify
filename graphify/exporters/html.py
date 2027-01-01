@@ -11,7 +11,8 @@ import networkx as nx
 from graphify.security import sanitize_label
 
 
-MAX_NODES_FOR_VIZ = 5_000
+MAX_NODES_FOR_VIZ = 128_000
+_CANVAS_RENDER_THRESHOLD = 5_000
 _HTML_STALE_MARKER = ".graph.html.stale"
 
 def _viz_node_limit() -> int:
@@ -76,6 +77,12 @@ def _html_styles() -> str:
   .neighbor-link:hover { background: var(--border); }
   #neighbors-list { max-height: 160px; overflow-y: auto; margin-top: 4px; }
   #legend-wrap { flex: 1; overflow-y: auto; padding: 12px; }
+  .explore-members, .member-browser button { color: var(--text); cursor: pointer; border: 0; background: transparent; }
+  .explore-members { font-size: 18px; padding: 0 6px; }
+  .member-browser { overflow-wrap: anywhere; font-size: 12px; line-height: 1.5; }
+  .member-browser button { text-align: left; width: 100%; padding: 6px; font: inherit; }
+  .member-browser button:hover, .explore-members:hover { background: var(--border); }
+  .member-path { margin: 8px 0; padding: 6px; font-weight: 600; color: var(--text-2); }
   #legend-wrap h3 { font-size: 13px; color: var(--text-2); margin-bottom: 10px; text-transform: uppercase; letter-spacing: 0.05em; }
   .legend-item { display: flex; align-items: center; gap: 8px; padding: 4px 0; cursor: pointer; border-radius: 4px; font-size: 12px; }
   .legend-item:hover { background: var(--border); padding-left: 4px; }
@@ -187,7 +194,97 @@ network.on('afterDrawing', function(ctx) {{
 }});
 </script>"""
 
-_LEGEND_ORDER_JS = """
+_LEGEND_ORDER_JS = r"""
+function normalizeSourcePath(path) {
+  // U+005C is one Windows path separator in the emitted JavaScript.
+  return (path || '(no source)').replaceAll('\\', '/');
+}
+
+// Open only the selected branch. All names come from the graph, including
+// in aggregated exports, and must be treated as untrusted text.
+function attachExplorer(row, title, getMembers, focus) {
+  const open = document.createElement('button');
+  open.type = 'button';
+  open.className = 'explore-members';
+  open.textContent = '\u203a';
+  open.title = 'Browse folders, files and symbols';
+  open.ariaLabel = 'Browse ' + title;
+  row.appendChild(open);
+  open.addEventListener('click', event => {
+    event.stopPropagation();
+    const wrap = document.getElementById('legend-wrap');
+    const pane = document.createElement('div');
+    pane.className = 'member-browser';
+    const previous = Array.from(wrap.children).map(el => [el, el.style.display]);
+    const scroll = wrap.scrollTop;
+    for (const [el] of previous) el.style.display = 'none';
+    wrap.append(pane);
+    const stack = [];
+    function button(text, action) {
+      const el = document.createElement('button');
+      el.type = 'button';
+      el.textContent = text;
+      el.onclick = action;
+      pane.append(el);
+      return el;
+    }
+    function render(items, depth, offset = 0) {
+      pane.replaceChildren();
+      wrap.scrollTop = 0;
+      const back = button(stack.length ? '\u2039 Back' : '\u2039 Communities', () => {
+        if (stack.length) return render(...stack.pop());
+        pane.remove();
+        for (const [el, display] of previous) el.style.display = display;
+        wrap.scrollTop = scroll;
+        open.focus({preventScroll: true});
+      });
+      back.focus({preventScroll: true});
+      const heading = document.createElement('div');
+      heading.className = 'member-path';
+      heading.textContent = title +
+        (depth ? ' \u203a ' + items[0].parts.slice(0, depth).join(' / ') : '');
+      pane.append(heading);
+      const children = new Map();
+      const entries = [];
+      for (const item of items) {
+        if (depth === item.parts.length) {
+          entries.push({text: item.label, item});
+          continue;
+        }
+        const name = item.parts[depth];
+        const folder = depth + 1 < item.parts.length;
+        const key = name + (folder ? '/' : '');
+        if (!children.has(key)) children.set(key, {text: key, members: []});
+        children.get(key).members.push(item);
+      }
+      for (const child of children.values()) entries.push(child);
+      entries.sort((a, b) => a.text.localeCompare(b.text, undefined, {numeric:true}));
+      for (const entry of entries.slice(offset, offset + 80)) {
+        if (entry.members) {
+          button('\u203a  ' + entry.text + '  \xb7  ' + entry.members.length, () => {
+            stack.push([items, depth, offset]);
+            render(entry.members, depth + 1);
+          });
+        } else if (focus) {
+          button(entry.text, () => focus(entry.item.id));
+        } else {
+          const leaf = document.createElement('div');
+          leaf.textContent = entry.text;
+          pane.append(leaf);
+        }
+      }
+      if (offset) button('\u2039 Previous', () => render(items, depth, offset - 80));
+      if (offset + 80 < entries.length) button('Next \u203a', () => render(items, depth, offset + 80));
+    }
+    const items = getMembers().map(([path, label, id]) => ({
+      parts: normalizeSourcePath(path).split('/').filter(Boolean),
+      label, id
+    }));
+    render(items, 0);
+  });
+}
+
+""" + """
 function enableLegendGrouping(legend, setVisibility) {
   function prefix(row) {
     const label = row.querySelector('.legend-label').textContent.trim();
@@ -590,6 +687,11 @@ function toggleAllCommunities(hide, scope = document) {{
 }}
 
 const legendEl = document.getElementById('legend');
+const indexed = new Map();
+for (const node of RAW_NODES) {{
+  if (!indexed.has(node.community)) indexed.set(node.community, []);
+  indexed.get(node.community).push(node);
+}}
 LEGEND.forEach(c => {{
   const item = document.createElement('div');
   item.className = 'legend-item';
@@ -622,6 +724,12 @@ LEGEND.forEach(c => {{
     cb.checked = !cb.checked;
     cb.dispatchEvent(new Event('change'));
   }};
+  const group = indexed.get(c.cid) || [];
+  if (group.length) {{
+    const aggregate = group[0].indexedMembers;
+    attachExplorer(item, c.label, () => aggregate || group.map(n => [n.source_file, n.label, n.id]),
+                   aggregate ? null : focusNode);
+  }}
   legendEl.appendChild(item);
 }});
 enableLegendReordering(legendEl);
@@ -681,6 +789,8 @@ def to_html(
     node_limit: int | None = None,
     learning_overlay: dict | None = None,
     show_hulls: bool | None = None,
+    force_canvas: bool = False,
+    _member_index: dict | None = None,
 ) -> bool:
     """Generate an interactive vis.js HTML visualization of the graph.
 
@@ -688,6 +798,7 @@ def to_html(
     community filter, physics clustering by community, confidence-styled edges.
     Raises ValueError if graph exceeds MAX_NODES_FOR_VIZ.
 
+    force_canvas enables the interactive layout and detail selectors on small graphs.
     If member_counts is provided (aggregated community view), node sizes are
     based on community member counts rather than graph degree.
 
@@ -699,8 +810,7 @@ def to_html(
     the requested limit, a self-contained Canvas renderer is used instead of
     the force-simulation view (see ``html_large``).
 
-    Returns True when the output was written. Returns False when an aggregated
-    view would contain fewer than two communities and is intentionally skipped.
+    Returns False when an aggregate has fewer than two communities and no indexed sources.
     """
     limit = node_limit if node_limit is not None else _viz_node_limit()
     if G.number_of_nodes() > limit:
@@ -721,7 +831,7 @@ def to_html(
             for (cu, cv), w in edge_counts.items():
                 meta.add_edge(str(cu), str(cv), weight=w,
                               relation=f"{w} cross-community edges", confidence="AGGREGATED")
-            if meta.number_of_nodes() <= 1:
+            if meta.number_of_nodes() <= 1 and not any(G.nodes[n].get("source_file") for n in node_to_community if n in G):
                 print("Single community - aggregated view not useful. Skipping graph.html.")
                 return False
             meta_communities = {cid: [str(cid)] for cid in communities}
@@ -750,13 +860,23 @@ def to_html(
                         "nodes": comm_ids,
                     })
                 meta.graph["hyperedges"] = remapped
+            # Preserve the indexed paths and symbols even when individual edges
+            # are too expensive to render. Reuse the existing JS-safe serializer.
+            index = {
+                str(cid): [
+                    (str(G.nodes[n].get("source_file") or ""),
+                     str(G.nodes[n].get("label") or n), str(n))
+                    for n in members if n in G
+                ]
+                for cid, members in communities.items()
+            }
             written = to_html(meta, meta_communities, output_path,
                               community_labels=community_labels, member_counts=mc,
-                              show_hulls=show_hulls)
+                              show_hulls=show_hulls, force_canvas=force_canvas, _member_index=index)
             if not written:
                 return False
             print(f"graph.html written (aggregated: {meta.number_of_nodes()} community nodes, {meta.number_of_edges()} cross-community edges)")
-            print("Tip: run with --obsidian for full node-level detail.")
+            print("Open the community browser in the legend to inspect files and symbols.")
             return True
         raise ValueError(
             f"Graph has {G.number_of_nodes()} nodes - too large for HTML viz "
@@ -767,10 +887,10 @@ def to_html(
     # Above the vis-network comfort zone, use the Canvas renderer instead of
     # feeding 20k+ nodes and 50k edges into a browser-side force simulation.
     # This branch is reached when the effective limit allows node-level output:
-    # an explicit --node-limit from the CLI (its default of 5000 aggregates
+    # an explicit --node-limit from the CLI (its default of 128000 aggregates
     # instead) or a larger GRAPHIFY_VIZ_NODE_LIMIT.  A bare node_limit=None
     # above the effective limit raises earlier rather than aggregating.
-    if G.number_of_nodes() > MAX_NODES_FOR_VIZ:
+    if force_canvas or G.number_of_nodes() > _CANVAS_RENDER_THRESHOLD:
         from graphify.exporters.html_large import to_large_html
         written = to_large_html(
             G,
@@ -778,6 +898,7 @@ def to_html(
             output_path,
             community_labels=community_labels,
             member_counts=member_counts,
+            member_index=_member_index,
             learning_overlay=_load_learning_overlay(output_path, learning_overlay),
             title=_html_document_title(output_path),
         )
@@ -836,6 +957,8 @@ def to_html(
         }
         if member_counts:
             node["member_count"] = member_counts.get(cid, len(communities.get(cid, [])))
+            if _member_index is not None:
+                node["indexedMembers"] = _member_index.get(str(cid), [])
         # Conditional learning fields — only present for annotated nodes, so
         # un-annotated output keeps the exact pre-feature node dict shape.
         entry = learning_overlay.get(str(node_id)) if learning_overlay else None

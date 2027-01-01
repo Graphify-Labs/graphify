@@ -1647,7 +1647,7 @@ def _dfs(G: nx.Graph, start_nodes: list[str], depth: int) -> tuple[set[str], lis
     return {ids[i] for i in visited}, [(ids[u], ids[v]) for u, v in edges_seen]
 
 
-def _subgraph_to_text(G: nx.Graph, nodes: set[str], edges: list[tuple], token_budget: int = 2000, *, seeds: list[str] | None = None, scores: dict[str, float] | None = None) -> str:
+def _subgraph_to_text(G: nx.Graph, nodes: set[str], edges: list[tuple], token_budget: int = 4000, *, seeds: list[str] | None = None, scores: dict[str, float] | None = None) -> str:
     """Render subgraph as text, cutting at token_budget (approx 3 chars/token).
 
     seeds: exact-match nodes rendered first before the degree-sorted expansion,
@@ -2049,7 +2049,7 @@ def _query_graph_text(
     *,
     mode: str = "bfs",
     depth: int = 3,
-    token_budget: int = 2000,
+    token_budget: int = 4000,
     context_filters: list[str] | None = None,
     graph_path: str | None = None,
     seeds: list[str] | None = None,
@@ -3463,7 +3463,7 @@ def _build_server(graph_path: str):
                         "mode": {"type": "string", "enum": ["bfs", "dfs"], "default": "bfs",
                                  "description": "bfs=broad context, dfs=trace a specific path"},
                         "depth": {"type": "integer", "default": 3, "description": "Traversal depth (1-6)"},
-                        "token_budget": {"type": "integer", "default": 2000, "description": "Max output tokens"},
+                        "token_budget": {"type": "integer", "default": 4000, "description": "Max output tokens"},
                         "context_filter": {
                             "type": "array",
                             "items": {"type": "string"},
@@ -3547,18 +3547,21 @@ def _build_server(graph_path: str):
                         "label": {"type": "string"},
                         "node_id": {"type": "string", "description": "Alias for label (node id)"},
                         "relation_filter": {"type": "string", "description": "Optional: filter by relation type"},
-                        "token_budget": {"type": "integer", "default": 2000, "description": "Max output tokens"},
+                        "token_budget": {"type": "integer", "default": 4000, "description": "Max output tokens"},
                     },
                 },
             ),
             types.Tool(
                 name="get_community",
-                description="Get all nodes in a community by community ID.",
+                description="List community nodes. Set path to . for folders, then pass a directory or file to browse its children. Use offset for more entries.",
                 inputSchema={
                     "type": "object",
                     "properties": {
                         "community_id": {"type": "integer", "description": "Community ID (0-indexed by size)"},
-                        "token_budget": {"type": "integer", "default": 2000, "description": "Max output tokens"},
+                        "path": {"type": "string", "description": "Indexed path to browse, starting at ."},
+                        "offset": {"type": "integer", "minimum": 0, "default": 0},
+                        "limit": {"type": "integer", "minimum": 1, "default": 100},
+                        "token_budget": {"type": "integer", "default": 4000, "description": "Max output tokens"},
                     },
                     "required": ["community_id"],
                 },
@@ -3684,7 +3687,7 @@ def _build_server(graph_path: str):
         depth, err = _safe_int_arg(arguments, "depth", 3, min_val=1, max_val=6)
         if err is not None:
             return err
-        budget, err = _safe_int_arg(arguments, "token_budget", 2000, min_val=1)
+        budget, err = _safe_int_arg(arguments, "token_budget", 4000, min_val=1)
         if err is not None:
             return err
         context_filter = arguments.get("context_filter")
@@ -3840,7 +3843,7 @@ def _build_server(graph_path: str):
             return err
         lines = [f"Neighbors of {sanitize_label(G.nodes[nid].get('label', nid))}:"]
         lines.extend(_neighbor_lines(G, nid, rel_filter))
-        budget, err = _safe_int_arg(arguments, "token_budget", 2000, min_val=1)
+        budget, err = _safe_int_arg(arguments, "token_budget", 4000, min_val=1)
         if err is not None:
             return err
         return _cut_lines_to_budget(
@@ -3859,6 +3862,23 @@ def _build_server(graph_path: str):
         if not nodes:
             return f"Community {cid} not found."
         header = _community_header(cid, G.nodes[nodes[0]].get("community_name"))
+        if "path" in arguments or "offset" in arguments or "limit" in arguments:
+            from graphify.browse import browse_members
+
+            path = arguments.get("path", ".")
+            if not isinstance(path, str):
+                return "error: path must be a string"
+            offset, err = _safe_int_arg(arguments, "offset", 0, min_val=0)
+            if err:
+                return err
+            limit, err = _safe_int_arg(arguments, "limit", 100, min_val=1)
+            if err:
+                return err
+            budget, err = _safe_int_arg(arguments, "token_budget", 4000, min_val=1)
+            if err:
+                return err
+            lines = browse_members(((n, G.nodes[n]) for n in nodes), path, offset, limit)
+            return _cut_lines_to_budget(lines, budget, "Reduce limit or raise token_budget before paging.")
         lines = [f"{header} ({len(nodes)} nodes):"]
         for n in nodes:
             d = G.nodes[n]
@@ -3867,7 +3887,7 @@ def _build_server(graph_path: str):
                 f"  {sanitize_label(d.get('label', n))} "
                 f"[{sanitize_label(str(d.get('source_file', '')))}]"
             )
-        budget, err = _safe_int_arg(arguments, "token_budget", 2000, min_val=1)
+        budget, err = _safe_int_arg(arguments, "token_budget", 4000, min_val=1)
         if err is not None:
             return err
         return _cut_lines_to_budget(

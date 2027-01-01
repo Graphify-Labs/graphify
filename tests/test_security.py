@@ -430,8 +430,8 @@ def test_sanitize_label_none_returns_empty():
 # check_graph_file_size_cap (#F4 — graph-load memory bomb protection)
 # ---------------------------------------------------------------------------
 
-def test_graph_size_cap_default_is_512_mib():
-    assert _MAX_GRAPH_FILE_BYTES == 512 * 1024 * 1024
+def test_graph_size_cap_default_is_1_gib():
+    assert _MAX_GRAPH_FILE_BYTES == 1024 * 1024 * 1024
 
 
 # ---------------------------------------------------------------------------
