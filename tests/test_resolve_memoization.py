@@ -80,7 +80,12 @@ def test_absolute_path_lookup_skips_getcwd(tmp_path, monkeypatch):
     calls = []
     real_getcwd = os.getcwd
     monkeypatch.chdir(tmp_path)
-    assert _resolve_cached("a.py") == expected  # warm the memo
+    # Warm both the relative and absolute memo entries before counting getcwd():
+    # on Windows (Python 3.14+), a cache miss calls Path.resolve() ->
+    # ntpath.realpath(), which invokes os.getcwd() internally even for an
+    # absolute path. Warming target ensures we test the memo lookup itself.
+    assert _resolve_cached("a.py") == expected
+    assert _resolve_cached(target) == expected
     monkeypatch.setattr(os, "getcwd", lambda: calls.append(1) or real_getcwd())
     assert _resolve_cached(target) == expected
     assert _resolve_cached(str(target)) == expected
