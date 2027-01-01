@@ -70,3 +70,42 @@ def _memo_keys() -> set[tuple[str, str]]:
     paths._cached_realpath(os.path.abspath(__file__), "")
     hit = paths._cached_realpath.cache_info().hits > before
     return {(os.path.abspath(__file__), "")} if hit else set()
+
+
+def test_apply_symbol_resolution_facts_memoizes_resolve_per_call(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    src = Path("a.py")
+    src.write_text("def foo():\n    return 1\n", encoding="utf-8")
+    dst = Path("b.py")
+    dst.write_text("from a import foo\nfoo()\n", encoding="utf-8")
+
+    calls = 0
+    real_resolve = resolution._resolve_cached
+
+    def counting_resolve(p):
+        nonlocal calls
+        calls += 1
+        return real_resolve(p)
+
+    monkeypatch.setattr(resolution, "_resolve_cached", counting_resolve)
+    facts = resolution._SymbolResolutionFacts()
+    for _ in range(10):
+        facts.uses.append(
+            resolution._SymbolUseFact(
+                file_path=dst,
+                source_id="b_caller",
+                local_name="foo",
+                relation="calls",
+                context="call",
+                line=2,
+            )
+        )
+    nodes = [
+        {"id": "a_foo", "label": "foo()", "source_file": str(src)},
+        {"id": "b_caller", "label": "b.py", "source_file": str(dst)},
+    ]
+    resolution._apply_symbol_resolution_facts([src, dst], nodes, [], tmp_path, facts)
+    # 10 repeated uses of dst must resolve each unique path at most once inside
+    # a single _apply_symbol_resolution_facts call (without the memo, this hits
+    # _resolve_cached >= 14 times for the 10 uses plus initial file/parent checks).
+    assert calls <= 5, f"expected per-call memoization, got {calls} resolve calls"
