@@ -1,19 +1,19 @@
 """Explicit backend selection + disable switch for ambient-key auto-detection (#4361).
 
 `detect_backend()` picks a cloud provider purely from whichever API key is set
-in the environment, and community labeling additionally falls back to `claude -p`
-when the CLI is on PATH. Keys in a developer environment are often there for
+in the environment. Keys in a developer environment are often there for
 other tools, so a bare `graphify extract .` could send uncached documents to a
 provider the user did not intend.
 
 These tests pin the additions that put the user back in control:
 
 - `GRAPHIFY_BACKEND=<name>` selects a backend explicitly, overriding ambient keys;
-- `GRAPHIFY_BACKEND=none` disables every LLM backend, including the `claude -p`
-  fallback, so the AST pass keeps working;
+- `GRAPHIFY_BACKEND=none` disables auto-detection, while an explicit labeling backend wins;
 - auto-detection reports the exact environment variable that selected it.
 """
 from __future__ import annotations
+
+from unittest.mock import Mock
 
 import pytest
 
@@ -58,21 +58,32 @@ def test_extract_files_direct_refuses_cleanly_when_disabled(monkeypatch):
         llm.extract_files_direct([], backend=None)
 
 
-def test_generate_community_labels_skips_claude_cli_when_disabled(monkeypatch):
+def test_generate_community_labels_skips_keys_and_claude_cli_when_disabled(monkeypatch):
     monkeypatch.setenv("GRAPHIFY_BACKEND", "none")
-    monkeypatch.setattr(llm, "_claude_cli_available", lambda: True)
-
-    calls = {"n": 0}
-
-    def _spy(*args, **kwargs):  # pragma: no cover - must not run
-        calls["n"] += 1
-        return {}
-
-    monkeypatch.setattr(llm, "label_communities", _spy)
+    monkeypatch.setenv("OPENAI_API_KEY", "unused")
+    monkeypatch.setattr("shutil.which", lambda name: "/usr/local/bin/claude")
+    run = Mock()
+    label = Mock()
+    monkeypatch.setattr("subprocess.run", run)
+    monkeypatch.setattr(llm, "label_communities", label)
 
     labels, source = llm.generate_community_labels(
         None, {0: ["a"], 1: ["b"]}, quiet=True
     )
+    label.assert_not_called()
+    run.assert_not_called()
     assert source == "placeholder"
     assert labels == {0: "Community 0", 1: "Community 1"}
-    assert calls["n"] == 0, "no backend may be contacted when GRAPHIFY_BACKEND=none"
+
+
+@pytest.mark.parametrize("backend", ["gemini", "claude-cli"])
+def test_explicit_label_backend_overrides_disabled_detection(monkeypatch, backend):
+    monkeypatch.setenv("GRAPHIFY_BACKEND", "none")
+    label = Mock(return_value={0: "Orders"})
+    monkeypatch.setattr(llm, "label_communities", label)
+
+    labels, source = llm.generate_community_labels(None, {0: ["a"]}, backend=backend)
+
+    assert source == "llm"
+    assert labels == {0: "Orders"}
+    assert label.call_args.kwargs["backend"] == backend
